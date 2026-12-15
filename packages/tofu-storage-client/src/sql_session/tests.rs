@@ -395,3 +395,69 @@ fn older_sql_sidecars_do_not_receive_owner_dependent_claims() {
         Some("query")
     );
 }
+
+#[test]
+fn public_pages_records_enforce_owner_and_hex_key_scope_on_sql_sidecar() {
+    use super::desktop_and_knowledge::resource_record_kind;
+
+    let ns = "tofu.public_pages.v1";
+    let secret = "0123456789abcdef0123456789abcdef";
+    let own_key = format!("7:{secret}");
+
+    let list_ok = json!({
+        "namespace": ns,
+        "prefix": "7:",
+        "after_key": "",
+        "limit": 256,
+        "user_id": 7,
+    });
+    assert_eq!(
+        resource_record_kind(7, "record.list", list_ok.as_object().unwrap()),
+        Some("query")
+    );
+
+    let list_cross_owner = json!({
+        "namespace": ns,
+        "prefix": "8:",
+        "user_id": 7,
+    });
+    assert_eq!(
+        resource_record_kind(7, "record.list", list_cross_owner.as_object().unwrap()),
+        None
+    );
+
+    let put_ok = json!({
+        "namespace": ns,
+        "key": own_key,
+        "user_id": 7,
+        "value": { "owner_id": 7, "token": format!("7-{secret}") },
+        "expected_version": 0,
+    });
+    assert_eq!(
+        resource_record_kind(7, "record.put", put_ok.as_object().unwrap()),
+        Some("command")
+    );
+
+    let put_bad_key = json!({
+        "namespace": ns,
+        "key": "7:not-32-hex",
+        "user_id": 7,
+        "value": { "owner_id": 7 },
+        "expected_version": 0,
+    });
+    assert_eq!(
+        resource_record_kind(7, "record.put", put_bad_key.as_object().unwrap()),
+        None
+    );
+
+    let delete_ok = json!({
+        "namespace": ns,
+        "key": own_key,
+        "user_id": 7,
+        "expected_version": 1,
+    });
+    assert_eq!(
+        resource_record_kind(7, "record.delete", delete_ok.as_object().unwrap()),
+        Some("command")
+    );
+}

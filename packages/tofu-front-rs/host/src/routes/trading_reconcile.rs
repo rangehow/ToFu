@@ -10,25 +10,32 @@
 //! - `POST` `/api/v4/trading/reconcile/action/{plan_date}/{symbol}/status`
 //! - `GET` / `HEAD` `/api/v4/trading/reconcile/adoption`
 
-use super::trading::{manifest_is_missing, require_trading_owner, ReadError, PLUGIN_INCOMPATIBLE};
+use super::trading::{
+    manifest_is_missing, register_trading_manifest, require_trading_owner, retained_row, ReadError,
+    PLUGIN_INCOMPATIBLE,
+};
 use super::trading_cash::{read_cash, CashSnapshot};
 use super::trading_holdings::read_holdings;
 use super::{
     local_now, now_millis, parse_json_body, percent_decode_segment, v4_bad_request,
     v4_json_response, v4_not_found, v4_problem_with_code, v4_storage_problem, NativeRoutes,
-    RouteStorageError,
 };
 use crate::{auth::AuthContext, BoxBody};
 use http::{HeaderMap, Method, Response, StatusCode};
+use serde::de::DeserializeOwned;
+use serde::Serialize;
 use serde_json::{json, Map, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use tofu_bytes_util::sha256_hex;
+use tofu_storage_client::contract::{trading_row_key, TRADING_GET, TRADING_PUT};
 use tofu_trading::reconcile::{
     compute_adoption_summary, compute_reconcile_plan, compute_slippage_bps, validate_target_weight,
     ActionRecord, ActualPosition, ReconcilePolicy, TargetAllocation,
 };
 
-const TARGET_NAMESPACE: &str = "trading_reconcile_target_v1";
-const ACTION_NAMESPACE: &str = "trading_reconcile_action_v1";
+const CONFIG_TABLE: &str = "trading_user_config";
+const TARGETS_CONFIG_KEY: &str = "reconcile_targets";
+const ACTIONS_CONFIG_KEY: &str = "reconcile_actions";
 
 const PREFIX: &str = "/api/v4/trading/reconcile/";
 const PLAN_PATH: &str = "/api/v4/trading/reconcile/plan";
@@ -127,11 +134,149 @@ pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
     )
 }
 
-fn json_map(value: Value) -> Map<String, Value> {
-    match value {
-        Value::Object(m) => m,
-        _ => Map::new(),
+fn config_row_key(owner: u64, config_key: &str) -> Result<String, ReadError> {
+    trading_row_key(owner, CONFIG_TABLE, &[json!(owner), json!(config_key)])
+        .ok_or(ReadError::InvalidReceipt)
+}
+
+fn reconcile_read_error_response(
+    method: &Method,
+    error: ReadError,
+    path: &str,
+    request_id: &str,
+) -> Response<BoxBody> {
+    match error {
+        ReadError::Storage(err) => v4_storage_problem(method, &err, path, request_id, true),
+        ReadError::InvalidReceipt => v4_problem_with_code(
+            method,
+            StatusCode::BAD_GATEWAY,
+            "trading_reconcile_integrity",
+            "Retained trading reconciliation state or its write receipt is invalid",
+            path,
+            request_id,
+        ),
     }
+}
+
+async fn read_config_map<T: DeserializeOwned>(
+    routes: &NativeRoutes,
+    owner: u64,
+    config_key: &str,
+) -> Result<(BTreeMap<String, T>, u64), ReadError> {
+    let key = config_row_key(owner, config_key)?;
+    let receipt = match routes
+        .query(
+            TRADING_GET,
+            Map::from_iter([("key".into(), json!(key)), ("user_id".into(), json!(owner))]),
+        )
+        .await
+    {
+        Err(error)
+            if error.code == PLUGIN_INCOMPATIBLE && manifest_is_missing(routes, owner).await? =>
+        {
+            return Ok((BTreeMap::new(), 0));
+        }
+        result => result?,
+    };
+    if receipt.is_null() {
+        return Ok((BTreeMap::new(), 0));
+    }
+    let row = retained_row(&receipt, owner, CONFIG_TABLE, &key).ok_or(ReadError::InvalidReceipt)?;
+    if row["user_id"].as_u64() != Some(owner) || row["key"] != config_key {
+        return Err(ReadError::InvalidReceipt);
+    }
+    let version = receipt["version"]
+        .as_u64()
+        .ok_or(ReadError::InvalidReceipt)?;
+    let map = match &row["value"] {
+        Value::Null => BTreeMap::new(),
+        other => serde_json::from_value::<BTreeMap<String, T>>(other.clone())
+            .map_err(|_| ReadError::InvalidReceipt)?,
+    };
+    Ok((map, version))
+}
+
+async fn write_config_map<T: Serialize>(
+    routes: &NativeRoutes,
+    owner: u64,
+    config_key: &str,
+    map: &BTreeMap<String, T>,
+    expected_version: u64,
+) -> Result<u64, ReadError> {
+    let key = config_row_key(owner, config_key)?;
+    let committed_version = expected_version
+        .checked_add(1)
+        .ok_or(ReadError::InvalidReceipt)?;
+    let value = serde_json::to_value(map).map_err(|_| ReadError::InvalidReceipt)?;
+    let payload = json!({
+        "user_id": owner,
+        "expected_version": expected_version,
+        "document": {
+            "key": key,
+            "logical_table": CONFIG_TABLE,
+            "owner_user_id": owner,
+            "row": {
+                "user_id": owner,
+                "key": config_key,
+                "value": value,
+            },
+            "source": "runtime",
+            "schema_version": 1,
+        },
+    });
+    let id_bytes = serde_json::to_vec(&payload).map_err(|_| ReadError::InvalidReceipt)?;
+    let cmd_id = format!("trading-{config_key}:{}", sha256_hex(&id_bytes));
+    let payload_map = payload
+        .as_object()
+        .cloned()
+        .ok_or(ReadError::InvalidReceipt)?;
+    let receipt = match routes
+        .command(TRADING_PUT, payload_map.clone(), Some(cmd_id.clone()))
+        .await
+    {
+        Err(error)
+            if error.code == PLUGIN_INCOMPATIBLE && manifest_is_missing(routes, owner).await? =>
+        {
+            register_trading_manifest(routes, owner).await?;
+            routes
+                .command(TRADING_PUT, payload_map, Some(cmd_id))
+                .await?
+        }
+        result => result?,
+    };
+    if receipt["key"] != key || receipt["version"].as_u64() != Some(committed_version) {
+        return Err(ReadError::InvalidReceipt);
+    }
+    Ok(committed_version)
+}
+
+fn sorted_targets(map: &BTreeMap<String, TargetAllocation>) -> Vec<TargetAllocation> {
+    let mut out: Vec<TargetAllocation> = map.values().cloned().collect();
+    out.sort_by(|a, b| {
+        b.approved
+            .cmp(&a.approved)
+            .then_with(|| {
+                b.target_weight
+                    .partial_cmp(&a.target_weight)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .then_with(|| a.symbol.cmp(&b.symbol))
+    });
+    out
+}
+
+async fn load_targets(
+    routes: &NativeRoutes,
+    owner: u64,
+) -> Result<(BTreeMap<String, TargetAllocation>, u64), ReadError> {
+    read_config_map(routes, owner, TARGETS_CONFIG_KEY).await
+}
+
+async fn load_actions(
+    routes: &NativeRoutes,
+    owner: u64,
+) -> Result<(BTreeMap<String, ActionRecord>, u64), ReadError> {
+    read_config_map(routes, owner, ACTIONS_CONFIG_KEY).await
 }
 
 fn normalize_symbol(raw: &str) -> Option<String> {
@@ -152,147 +297,8 @@ fn today_iso() -> String {
     format!("{:04}-{:02}-{:02}", dt.year, dt.month, dt.day)
 }
 
-fn target_key(owner: u64, symbol: &str) -> String {
-    format!("{owner}:{symbol}")
-}
-
-fn action_key(owner: u64, plan_date: &str, symbol: &str) -> String {
-    format!("{owner}:{plan_date}:{symbol}")
-}
-
-async fn list_targets(
-    routes: &NativeRoutes,
-    owner: u64,
-) -> Result<Vec<(TargetAllocation, i64)>, RouteStorageError> {
-    let prefix = format!("{owner}:");
-    let mut after = String::new();
-    let mut out = Vec::new();
-    loop {
-        let page = routes
-            .query(
-                "record.list",
-                json_map(json!({
-                    "namespace": TARGET_NAMESPACE,
-                    "prefix": prefix,
-                    "after_key": after,
-                    "limit": 256,
-                    "user_id": owner,
-                })),
-            )
-            .await?;
-        let Some(rows) = page.as_array() else {
-            break;
-        };
-        for row in rows {
-            if let Some(k) = row["key"].as_str() {
-                after = k.to_owned();
-            }
-            let version = row["version"].as_i64().unwrap_or(1);
-            if let Ok(target) = serde_json::from_value::<TargetAllocation>(row["value"].clone()) {
-                out.push((target, version));
-            }
-        }
-        if rows.len() < 256 {
-            break;
-        }
-    }
-    out.sort_by(|a, b| {
-        b.0.approved
-            .cmp(&a.0.approved)
-            .then_with(|| {
-                b.0.target_weight
-                    .partial_cmp(&a.0.target_weight)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            })
-            .then_with(|| a.0.symbol.cmp(&b.0.symbol))
-    });
-    Ok(out)
-}
-
-async fn get_target(
-    routes: &NativeRoutes,
-    owner: u64,
-    symbol: &str,
-) -> Result<Option<(TargetAllocation, i64)>, RouteStorageError> {
-    let row = routes
-        .query(
-            "record.get",
-            json_map(json!({
-                "namespace": TARGET_NAMESPACE,
-                "key": target_key(owner, symbol),
-                "user_id": owner,
-            })),
-        )
-        .await?;
-    if row.is_null() {
-        return Ok(None);
-    }
-    let version = row["version"].as_i64().unwrap_or(1);
-    let Ok(target) = serde_json::from_value::<TargetAllocation>(row["value"].clone()) else {
-        return Ok(None);
-    };
-    Ok(Some((target, version)))
-}
-
-async fn list_actions(
-    routes: &NativeRoutes,
-    owner: u64,
-) -> Result<Vec<ActionRecord>, RouteStorageError> {
-    let prefix = format!("{owner}:");
-    let mut after = String::new();
-    let mut out = Vec::new();
-    loop {
-        let page = routes
-            .query(
-                "record.list",
-                json_map(json!({
-                    "namespace": ACTION_NAMESPACE,
-                    "prefix": prefix,
-                    "after_key": after,
-                    "limit": 256,
-                    "user_id": owner,
-                })),
-            )
-            .await?;
-        let Some(rows) = page.as_array() else {
-            break;
-        };
-        for row in rows {
-            if let Some(k) = row["key"].as_str() {
-                after = k.to_owned();
-            }
-            if let Ok(action) = serde_json::from_value::<ActionRecord>(row["value"].clone()) {
-                out.push(action);
-            }
-        }
-        if rows.len() < 256 {
-            break;
-        }
-    }
-    Ok(out)
-}
-
-async fn get_action_version(
-    routes: &NativeRoutes,
-    owner: u64,
-    plan_date: &str,
-    symbol: &str,
-) -> Result<i64, RouteStorageError> {
-    let row = routes
-        .query(
-            "record.get",
-            json_map(json!({
-                "namespace": ACTION_NAMESPACE,
-                "key": action_key(owner, plan_date, symbol),
-                "user_id": owner,
-            })),
-        )
-        .await?;
-    if row.is_null() {
-        Ok(0)
-    } else {
-        Ok(row["version"].as_i64().unwrap_or(0))
-    }
+fn action_entry_key(plan_date: &str, symbol: &str) -> String {
+    format!("{plan_date}:{symbol}")
 }
 
 pub(crate) async fn handle(
@@ -367,14 +373,14 @@ async fn handle_plan(
         }
     };
     let (targets_res, actions_res) =
-        tokio::join!(list_targets(routes, owner), list_actions(routes, owner));
-    let targets: Vec<TargetAllocation> = match targets_res {
-        Ok(rows) => rows.into_iter().map(|(t, _)| t).collect(),
-        Err(err) => return v4_storage_problem(method, &err, path, request_id, true),
+        tokio::join!(load_targets(routes, owner), load_actions(routes, owner));
+    let targets = match targets_res {
+        Ok((map, _)) => sorted_targets(&map),
+        Err(err) => return reconcile_read_error_response(method, err, path, request_id),
     };
-    let actions = match actions_res {
-        Ok(rows) => rows,
-        Err(err) => return v4_storage_problem(method, &err, path, request_id, true),
+    let actions: Vec<ActionRecord> = match actions_res {
+        Ok((map, _)) => map.into_values().collect(),
+        Err(err) => return reconcile_read_error_response(method, err, path, request_id),
     };
 
     let plan_date = today_iso();
@@ -426,11 +432,11 @@ async fn handle_list_targets(
     path: &str,
     request_id: &str,
 ) -> Response<BoxBody> {
-    let rows = match list_targets(routes, owner).await {
-        Ok(rows) => rows,
-        Err(err) => return v4_storage_problem(method, &err, path, request_id, true),
+    let (map, _) = match load_targets(routes, owner).await {
+        Ok(pair) => pair,
+        Err(err) => return reconcile_read_error_response(method, err, path, request_id),
     };
-    let targets: Vec<TargetAllocation> = rows.into_iter().map(|(t, _)| t).collect();
+    let targets = sorted_targets(&map);
     let approved_weight_sum: f64 = (targets
         .iter()
         .filter(|t| t.approved)
@@ -511,19 +517,15 @@ async fn handle_upsert_target(
         .unwrap_or(if approved { "owner" } else { "ai" })
         .to_owned();
 
-    let all = match list_targets(routes, owner).await {
-        Ok(rows) => rows,
-        Err(err) => return v4_storage_problem(method, &err, path, request_id, true),
+    let (mut all, version) = match load_targets(routes, owner).await {
+        Ok(pair) => pair,
+        Err(err) => return reconcile_read_error_response(method, err, path, request_id),
     };
-    let existing_version = all
-        .iter()
-        .find(|(t, _)| t.symbol == symbol)
-        .map_or(0, |(_, v)| *v);
     if approved {
         let other_approved: f64 = all
-            .iter()
-            .filter(|(t, _)| t.approved && t.symbol != symbol)
-            .map(|(t, _)| t.target_weight)
+            .values()
+            .filter(|t| t.approved && t.symbol != symbol)
+            .map(|t| t.target_weight)
             .sum();
         if other_approved + target_weight > 100.001 {
             return v4_bad_request(
@@ -548,21 +550,9 @@ async fn handle_upsert_target(
         updated_at: now,
         approved_at: approved.then_some(now),
     };
-    if let Err(err) = routes
-        .command(
-            "record.put",
-            json_map(json!({
-                "namespace": TARGET_NAMESPACE,
-                "key": target_key(owner, &symbol),
-                "user_id": owner,
-                "value": record,
-                "expected_version": existing_version,
-            })),
-            Some(format!("trading-target-upsert:{owner}:{symbol}:{now}")),
-        )
-        .await
-    {
-        return v4_storage_problem(method, &err, path, request_id, true);
+    all.insert(symbol, record.clone());
+    if let Err(err) = write_config_map(routes, owner, TARGETS_CONFIG_KEY, &all, version).await {
+        return reconcile_read_error_response(method, err, path, request_id);
     }
     v4_json_response(
         method,
@@ -583,17 +573,17 @@ async fn handle_approve_target(
     let Some(symbol) = normalize_symbol(raw_symbol) else {
         return v4_bad_request(method, "Invalid target symbol.", path, request_id);
     };
-    let all = match list_targets(routes, owner).await {
-        Ok(rows) => rows,
-        Err(err) => return v4_storage_problem(method, &err, path, request_id, true),
+    let (mut all, version) = match load_targets(routes, owner).await {
+        Ok(pair) => pair,
+        Err(err) => return reconcile_read_error_response(method, err, path, request_id),
     };
-    let Some((mut target, version)) = all.iter().find(|(t, _)| t.symbol == symbol).cloned() else {
+    let Some(mut target) = all.get(&symbol).cloned() else {
         return v4_not_found(method, "Target allocation not found.", path, request_id);
     };
     let other_approved: f64 = all
-        .iter()
-        .filter(|(t, _)| t.approved && t.symbol != symbol)
-        .map(|(t, _)| t.target_weight)
+        .values()
+        .filter(|t| t.approved && t.symbol != symbol)
+        .map(|t| t.target_weight)
         .sum();
     if other_approved + target.target_weight > 100.001 {
         return v4_bad_request(
@@ -612,21 +602,9 @@ async fn handle_approve_target(
     target.approved = true;
     target.approved_at = Some(now);
     target.updated_at = now;
-    if let Err(err) = routes
-        .command(
-            "record.put",
-            json_map(json!({
-                "namespace": TARGET_NAMESPACE,
-                "key": target_key(owner, &symbol),
-                "user_id": owner,
-                "value": target,
-                "expected_version": version,
-            })),
-            Some(format!("trading-target-approve:{owner}:{symbol}:{now}")),
-        )
-        .await
-    {
-        return v4_storage_problem(method, &err, path, request_id, true);
+    all.insert(symbol, target.clone());
+    if let Err(err) = write_config_map(routes, owner, TARGETS_CONFIG_KEY, &all, version).await {
+        return reconcile_read_error_response(method, err, path, request_id);
     }
     v4_json_response(
         method,
@@ -647,28 +625,15 @@ async fn handle_delete_target(
     let Some(symbol) = normalize_symbol(raw_symbol) else {
         return v4_bad_request(method, "Invalid target symbol.", path, request_id);
     };
-    let existing = match get_target(routes, owner, &symbol).await {
-        Ok(found) => found,
-        Err(err) => return v4_storage_problem(method, &err, path, request_id, true),
+    let (mut all, version) = match load_targets(routes, owner).await {
+        Ok(pair) => pair,
+        Err(err) => return reconcile_read_error_response(method, err, path, request_id),
     };
-    let Some((_, version)) = existing else {
+    if all.remove(&symbol).is_none() {
         return v4_not_found(method, "Target allocation not found.", path, request_id);
-    };
-    let now = now_millis();
-    if let Err(err) = routes
-        .command(
-            "record.delete",
-            json_map(json!({
-                "namespace": TARGET_NAMESPACE,
-                "key": target_key(owner, &symbol),
-                "user_id": owner,
-                "expected_version": version,
-            })),
-            Some(format!("trading-target-delete:{owner}:{symbol}:{now}")),
-        )
-        .await
-    {
-        return v4_storage_problem(method, &err, path, request_id, true);
+    }
+    if let Err(err) = write_config_map(routes, owner, TARGETS_CONFIG_KEY, &all, version).await {
+        return reconcile_read_error_response(method, err, path, request_id);
     }
     v4_json_response(
         method,
@@ -756,9 +721,9 @@ async fn handle_record_action_status(
         None
     };
 
-    let expected_version = match get_action_version(routes, owner, plan_date, &symbol).await {
-        Ok(v) => v,
-        Err(err) => return v4_storage_problem(method, &err, path, request_id, true),
+    let (mut actions_map, version) = match load_actions(routes, owner).await {
+        Ok(pair) => pair,
+        Err(err) => return reconcile_read_error_response(method, err, path, request_id),
     };
     let now = now_millis();
     let record = ActionRecord {
@@ -775,28 +740,13 @@ async fn handle_record_action_status(
         acted_at: now,
         note,
     };
-    if let Err(err) = routes
-        .command(
-            "record.put",
-            json_map(json!({
-                "namespace": ACTION_NAMESPACE,
-                "key": action_key(owner, plan_date, &symbol),
-                "user_id": owner,
-                "value": record,
-                "expected_version": expected_version,
-            })),
-            Some(format!(
-                "trading-action-status:{owner}:{plan_date}:{symbol}:{now}"
-            )),
-        )
-        .await
+    actions_map.insert(action_entry_key(plan_date, &symbol), record.clone());
+    if let Err(err) =
+        write_config_map(routes, owner, ACTIONS_CONFIG_KEY, &actions_map, version).await
     {
-        return v4_storage_problem(method, &err, path, request_id, true);
+        return reconcile_read_error_response(method, err, path, request_id);
     }
-    let all_actions = match list_actions(routes, owner).await {
-        Ok(rows) => rows,
-        Err(_) => vec![record.clone()],
-    };
+    let all_actions: Vec<ActionRecord> = actions_map.into_values().collect();
     let adoption = compute_adoption_summary(&all_actions);
     v4_json_response(
         method,
@@ -816,10 +766,11 @@ async fn handle_adoption(
     path: &str,
     request_id: &str,
 ) -> Response<BoxBody> {
-    let actions = match list_actions(routes, owner).await {
-        Ok(rows) => rows,
-        Err(err) => return v4_storage_problem(method, &err, path, request_id, true),
+    let (actions_map, _) = match load_actions(routes, owner).await {
+        Ok(pair) => pair,
+        Err(err) => return reconcile_read_error_response(method, err, path, request_id),
     };
+    let actions: Vec<ActionRecord> = actions_map.into_values().collect();
     let summary = compute_adoption_summary(&actions);
     v4_json_response(
         method,

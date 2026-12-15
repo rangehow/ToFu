@@ -124,12 +124,14 @@ pub(super) fn router_read_scope(
     Some(in_partition && payload.get("tenant_id").is_none_or(|tenant| tenant == ""))
 }
 
+const PUBLIC_PAGES_NAMESPACE: &str = "tofu.public_pages.v1";
+
 pub(super) fn resource_record_kind(
     owner: u64,
     operation: &str,
     payload: &Map<String, Value>,
 ) -> Option<&'static str> {
-    use tofu_contracts::desktop_pairing::node_id;
+    use tofu_contracts::desktop_pairing::{lower_hex, node_id};
 
     if payload.get("user_id").and_then(Value::as_u64) != Some(owner)
         || payload.get("tenant_id").is_some_and(|tenant| tenant != "")
@@ -143,6 +145,42 @@ pub(super) fn resource_record_kind(
     let prefix = format!("{owner_key}:");
     let owned_node = |key: &str| key.strip_prefix(&prefix).is_some_and(node_id);
     let key = payload.get("key").and_then(Value::as_str);
+    if namespace.as_str() == Some(PUBLIC_PAGES_NAMESPACE) {
+        let owned_public_key = |k: &str| {
+            k.strip_prefix(&prefix)
+                .is_some_and(|secret| lower_hex(secret, 32))
+        };
+        return match operation {
+            "record.list" => (payload.get("prefix").and_then(Value::as_str)
+                == Some(prefix.as_str())
+                && ["after_key", "before_key"].iter().all(|field| {
+                    payload.get(*field).is_none_or(|value| {
+                        value
+                            .as_str()
+                            .is_some_and(|cursor| cursor.is_empty() || owned_public_key(cursor))
+                    })
+                }))
+            .then_some("query"),
+            "record.get" => key.is_some_and(owned_public_key).then_some("query"),
+            "record.put" => {
+                let value = payload.get("value")?.as_object()?;
+                (key.is_some_and(owned_public_key)
+                    && value.get("owner_id").and_then(Value::as_u64) == Some(owner)
+                    && payload
+                        .get("expected_version")
+                        .and_then(Value::as_i64)
+                        .is_some_and(|version| version >= 0))
+                .then_some("command")
+            }
+            "record.delete" => (key.is_some_and(owned_public_key)
+                && payload
+                    .get("expected_version")
+                    .and_then(Value::as_i64)
+                    .is_some_and(|version| version > 0))
+            .then_some("command"),
+            _ => None,
+        };
+    }
     if namespace == &storage["config"] {
         return (operation == "record.get" && key == Some(owner_key.as_str())).then_some("query");
     }
@@ -322,14 +360,16 @@ impl SqlSession {
         let resource_kind = if matches!(
             operation,
             "record.get" | "record.list" | "record.put" | "record.delete"
-        ) && [
-            "config",
-            "native_manifest",
-            "ssh_observation",
-            "workspace_write",
-        ]
-        .iter()
-        .any(|field| payload.get("namespace") == Some(&resource_storage[*field]))
+        ) && (payload.get("namespace").and_then(Value::as_str)
+            == Some(PUBLIC_PAGES_NAMESPACE)
+            || [
+                "config",
+                "native_manifest",
+                "ssh_observation",
+                "workspace_write",
+            ]
+            .iter()
+            .any(|field| payload.get("namespace") == Some(&resource_storage[*field])))
         {
             let Some(kind) = resource_record_kind(self.owner, operation, payload) else {
                 return Err(refusal(

@@ -1,0 +1,511 @@
+//! Smart routing, multi-subscription overflow/fallback, model listing (v2 + flat),
+//! and per-API-key real usage accounting for `/v1/*` compatibility routes.
+
+use crate::auth::AuthContext;
+use crate::rate_limit::ApiKeyRateLimiter;
+use crate::routes::http_client::{
+    resolve_owner_provider_target, resolve_secret_plaintext, ResolvedProviderTarget,
+};
+use crate::routes::oauth_live_quota::{resolve_claude_bearer, resolve_codex_bearer};
+use crate::routes::{now_seconds, tenant_id_str, update_json_file_atomic, NativeRoutes};
+use chrono::Utc;
+use serde_json::{json, Map, Value};
+use std::collections::{BTreeMap, HashSet};
+use std::path::PathBuf;
+use std::sync::Arc;
+use tofu_model_routing::domain::{NativeModelSelection, ProviderOfferingRef};
+use tofu_model_routing::health::{classify_failure, target_for_failure, HealthTarget};
+use tofu_model_routing::native_route::{
+    capability_routes_for_authority, native_route_finalize, native_route_prepare,
+};
+use tofu_model_routing::selection::CompiledAuthority;
+use tofu_model_routing::traversal::{compile_candidates, compile_fallbacks, CompileOptions};
+
+#[derive(Clone, Debug)]
+pub(super) struct CompatCandidate {
+    pub target: ResolvedProviderTarget,
+    pub provider_id: String,
+    pub deployment_id: String,
+    pub connection_id: String,
+    pub credential_id: String,
+    pub subscription_account_id: String,
+}
+
+impl CompatCandidate {
+    pub(super) fn health_target(&self, status_code: Option<i64>, kind: &str) -> HealthTarget {
+        target_for_failure(
+            &self.provider_id,
+            &self.deployment_id,
+            &self.connection_id,
+            &self.credential_id,
+            &self.subscription_account_id,
+            status_code,
+            kind,
+        )
+    }
+}
+
+/// Extract OpenAI `/v1/models` entries from either a v2 `tofu.model-routing/v2`
+/// document or a legacy flat document.
+pub(super) fn extract_v1_models(row: &Map<String, Value>) -> Vec<Value> {
+    let Some(doc) = row.get("document").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    let mut models = Vec::new();
+    let mut seen = HashSet::new();
+
+    // Build provider_access_id -> (provider_id, enabled) lookup for v2 docs.
+    let mut access_map: BTreeMap<&str, (&str, bool)> = BTreeMap::new();
+    if let Some(accesses) = doc.get("provider_accesses").and_then(Value::as_array) {
+        for pa in accesses.iter().filter_map(Value::as_object) {
+            let id = pa
+                .get("id")
+                .or_else(|| pa.get("provider_access_id"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let provider = pa.get("provider_id").and_then(Value::as_str).unwrap_or(id);
+            let enabled = pa.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+            if !id.is_empty() {
+                access_map.insert(id, (provider, enabled));
+            }
+        }
+    }
+
+    if let Some(offerings) = doc.get("offerings").and_then(Value::as_array) {
+        for item in offerings.iter().filter_map(Value::as_object) {
+            if item.get("enabled").and_then(Value::as_bool) == Some(false)
+                || item.get("stale").and_then(Value::as_bool) == Some(true)
+            {
+                continue;
+            }
+            // Check v2 provider_access enabled state if referenced.
+            let pa_id = item
+                .get("provider_access_id")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if let Some((_, enabled)) = access_map.get(pa_id) {
+                if !enabled {
+                    continue;
+                }
+            }
+            // v2 nested model ref: `offering.model.{creator_id, model_id}`
+            let nested_model = item.get("model").and_then(Value::as_object);
+            let id = nested_model
+                .and_then(|m| m.get("model_id").and_then(Value::as_str))
+                .or_else(|| item.get("model_id").and_then(Value::as_str))
+                .or_else(|| item.get("wire_model_id").and_then(Value::as_str))
+                .or_else(|| item.get("wire_model").and_then(Value::as_str))
+                .unwrap_or("");
+            let owned_by = nested_model
+                .and_then(|m| m.get("creator_id").and_then(Value::as_str))
+                .or_else(|| access_map.get(pa_id).map(|(p, _)| *p))
+                .or_else(|| item.get("provider_id").and_then(Value::as_str))
+                .unwrap_or("tofu");
+            if !id.is_empty() && seen.insert(id.to_owned()) {
+                models.push(json!({
+                    "id": id,
+                    "object": "model",
+                    "created": 0,
+                    "owned_by": owned_by,
+                }));
+            }
+        }
+    }
+    models
+}
+
+/// Resolve an ordered failover candidate list using `tofu-model-routing`
+/// (with HealthTable ranking, multi-subscription overflow, and fallback
+/// compilation), gracefully falling back to legacy flat route resolution for
+/// non-v2 fixture documents.
+pub(super) async fn resolve_compat_candidates(
+    routes: &NativeRoutes,
+    ctx: &AuthContext,
+    owner_id: i64,
+    requested_model: Option<&str>,
+    creator_id: Option<&str>,
+    preferred_provider: Option<&str>,
+    capability: &str,
+) -> Result<Vec<CompatCandidate>, String> {
+    let tenant = tenant_id_str(Some(ctx));
+    let mut payload = Map::new();
+    payload.insert("owner_user_id".to_owned(), Value::from(owner_id));
+    payload.insert("tenant_id".to_owned(), Value::String(tenant.clone()));
+
+    let row_val = routes
+        .query("model_routing.get", payload)
+        .await
+        .map_err(|e| format!("Failed to read model routing configuration: {}", e.message))?;
+
+    let revision = row_val["revision"].as_i64().unwrap_or(0);
+    let doc = row_val.get("document").cloned().unwrap_or(Value::Null);
+    let is_v2 = doc.get("schema").and_then(Value::as_str) == Some("tofu.model-routing/v2")
+        || doc.get("provider_accesses").is_some();
+
+    if is_v2 {
+        if let Ok(authority) = CompiledAuthority::from_normalized(doc.clone()) {
+            let protocols: Vec<String> = if capability == "embedding" {
+                vec!["openai".into(), "openai_chat".into(), "local".into()]
+            } else {
+                vec![
+                    "openai".into(),
+                    "openai_chat".into(),
+                    "openai_responses".into(),
+                    "anthropic".into(),
+                    "anthropic_messages".into(),
+                    "local".into(),
+                    "local_serve".into(),
+                ]
+            };
+            let cap = if capability == "embedding" {
+                "embedding"
+            } else {
+                "text"
+            };
+            let now = now_seconds();
+            let options = CompileOptions {
+                required_capabilities: vec![cap.into()],
+                required_protocols: protocols.clone(),
+                required_context: 1,
+                now,
+                health_now: Some(now),
+                ..CompileOptions::default()
+            };
+
+            let req_model_trimmed = requested_model.map(str::trim).filter(|s| !s.is_empty());
+            let creator_trimmed = creator_id.map(str::trim).unwrap_or("");
+            let pref_provider_trimmed = preferred_provider.map(str::trim).unwrap_or("");
+
+            let primary_selection = if let Some(m) = req_model_trimmed {
+                authority
+                    .resolve_compatible_model(m, creator_trimmed, pref_provider_trimmed)
+                    .ok()
+            } else {
+                capability_routes_for_authority(&authority, cap, &protocols, now)
+                    .ok()
+                    .and_then(|choices| {
+                        choices.into_iter().find_map(|choice| {
+                            let pid = choice["provider_id"].as_str()?;
+                            let oid = choice["offering_id"].as_str()?;
+                            Some(NativeModelSelection {
+                                model: None,
+                                provider_offering: Some(ProviderOfferingRef {
+                                    provider_id: pid.to_owned(),
+                                    offering_id: oid.to_owned(),
+                                }),
+                                preferred_provider_id: if !pref_provider_trimmed.is_empty() {
+                                    pref_provider_trimmed.to_owned()
+                                } else {
+                                    pid.to_owned()
+                                },
+                            })
+                        })
+                    })
+            };
+
+            if let Some(selection) = primary_selection {
+                let mut compiled_list = {
+                    let mut health = routes
+                        .route_health
+                        .lock()
+                        .unwrap_or_else(|poison| poison.into_inner());
+                    let mut list =
+                        compile_candidates(&authority, &selection, &options, Some(&mut health))
+                            .map(|t| t.candidates)
+                            .unwrap_or_default();
+                    let orig_provider = list
+                        .first()
+                        .map(|c| c.score.provider_id.clone())
+                        .unwrap_or_else(|| pref_provider_trimmed.to_owned());
+                    if let Ok(fallbacks) = compile_fallbacks(
+                        &authority,
+                        &selection,
+                        &options,
+                        Some(&mut health),
+                        &orig_provider,
+                        &[],
+                    ) {
+                        for fb in fallbacks {
+                            if !list.iter().any(|existing| {
+                                existing.score.deployment_id == fb.score.deployment_id
+                                    && existing.score.credential_id == fb.score.credential_id
+                                    && existing.subscription_account_id
+                                        == fb.subscription_account_id
+                            }) {
+                                list.push(fb);
+                            }
+                        }
+                    }
+                    list
+                };
+
+                let mut resolved = Vec::new();
+                for cand in compiled_list.drain(..) {
+                    let cand_provider_id = cand.score.provider_id.clone();
+                    let cand_deployment_id = cand.score.deployment_id.clone();
+                    let cand_credential_id = cand.score.credential_id.clone();
+                    let cand_connection_id = cand
+                        .connection
+                        .get("connection_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    let cand_model_id = cand
+                        .model
+                        .as_ref()
+                        .and_then(|m| m.get("model_id"))
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    let cand_wire_model = cand
+                        .deployment
+                        .get("wire_model_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or(&cand_model_id)
+                        .to_owned();
+                    let cand_json = cand.to_json();
+                    let Ok(prepared) = native_route_prepare(
+                        std::slice::from_ref(&cand_json),
+                        owner_id,
+                        &tenant,
+                        revision,
+                        true,
+                        None,
+                    ) else {
+                        continue;
+                    };
+                    let reference = prepared["secret_reference"].as_str().unwrap_or_default();
+                    let oauth_provider = cand_json["credential"]["oauth_provider"]
+                        .as_str()
+                        .or_else(|| prepared["metadata"]["oauth_provider"].as_str())
+                        .unwrap_or_default();
+                    let secret = if !reference.is_empty() {
+                        resolve_secret_plaintext(
+                            routes.route_store(),
+                            &routes.config_dir(),
+                            owner_id,
+                            &tenant,
+                            reference,
+                        )
+                        .await
+                    } else if oauth_provider.eq_ignore_ascii_case("codex")
+                        || cand_provider_id.contains("codex")
+                    {
+                        resolve_codex_bearer(routes, owner_id, ctx, doc.as_object())
+                            .await
+                            .map(|b| b.access_token)
+                    } else if oauth_provider.eq_ignore_ascii_case("claude")
+                        || cand_provider_id.contains("claude_oauth")
+                    {
+                        resolve_claude_bearer(routes, owner_id, ctx, doc.as_object())
+                            .await
+                            .map(|b| b.access_token)
+                    } else {
+                        None
+                    };
+                    if cand_json["credential"]["kind"].as_str() != Some("local_identity")
+                        && secret.as_deref().unwrap_or("").is_empty()
+                    {
+                        continue;
+                    }
+                    let Some(config) = prepared["metadata"].as_object() else {
+                        continue;
+                    };
+                    let Some(headers) = prepared["headers"].as_object() else {
+                        continue;
+                    };
+                    let Ok(binding) = native_route_finalize(
+                        &cand_json,
+                        prepared["base_url"].as_str().unwrap_or_default(),
+                        headers,
+                        config,
+                        secret.as_deref(),
+                        owner_id,
+                        &tenant,
+                        revision,
+                        &[],
+                        false,
+                        None,
+                    ) else {
+                        continue;
+                    };
+                    let metadata = &binding["metadata"];
+                    let private = &binding["private"];
+                    let protocol = metadata["protocol"].as_str().unwrap_or("openai");
+                    let base_url = private["endpoint"]
+                        .as_str()
+                        .or_else(|| prepared["base_url"].as_str())
+                        .unwrap_or_default()
+                        .to_owned();
+                    if base_url.is_empty() {
+                        continue;
+                    }
+                    let extra_headers = private["headers"]
+                        .as_object()
+                        .map(|m| {
+                            m.iter()
+                                .filter(|(name, _)| {
+                                    !name.eq_ignore_ascii_case("content-type")
+                                        && !name.eq_ignore_ascii_case("accept")
+                                })
+                                .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned())))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    resolved.push(CompatCandidate {
+                        target: ResolvedProviderTarget {
+                            model_id: metadata["logical_model"]
+                                .as_str()
+                                .unwrap_or(&cand_model_id)
+                                .to_owned(),
+                            wire_model: metadata["wire_model"]
+                                .as_str()
+                                .unwrap_or(&cand_wire_model)
+                                .to_owned(),
+                            provider_id: cand_provider_id.clone(),
+                            base_url,
+                            protocol: protocol.to_owned(),
+                            api_key: String::new(),
+                            extra_headers,
+                            paid_chat: None,
+                        },
+                        provider_id: cand_provider_id,
+                        deployment_id: cand_deployment_id,
+                        connection_id: cand_connection_id,
+                        credential_id: cand_credential_id,
+                        subscription_account_id: cand.subscription_account_id,
+                    });
+                }
+                if !resolved.is_empty() {
+                    return Ok(resolved);
+                }
+            }
+        }
+    }
+
+    // Legacy flat document fallback (used by older fixtures and simplified configs).
+    let target = resolve_owner_provider_target(
+        routes,
+        owner_id,
+        &tenant,
+        requested_model,
+        preferred_provider,
+        capability,
+    )
+    .await?;
+    Ok(vec![CompatCandidate {
+        provider_id: target.provider_id.clone(),
+        deployment_id: target.wire_model.clone(),
+        connection_id: target.base_url.clone(),
+        credential_id: String::new(),
+        subscription_account_id: String::new(),
+        target,
+    }])
+}
+
+pub(super) fn record_candidate_failure(
+    routes: &NativeRoutes,
+    cand: &CompatCandidate,
+    status_code: Option<i64>,
+    kind: &str,
+) {
+    let target = cand.health_target(status_code, kind);
+    let reason = classify_failure(status_code, kind);
+    let mut health = routes
+        .route_health
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    health.record_failure(target, reason, None, now_seconds());
+}
+
+pub(super) fn record_candidate_success(routes: &NativeRoutes, cand: &CompatCandidate) {
+    let mut health = routes
+        .route_health
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    health.record_success(
+        &cand.provider_id,
+        &cand.deployment_id,
+        &cand.connection_id,
+        &cand.credential_id,
+        &cand.subscription_account_id,
+    );
+}
+
+/// Persist real request/token usage into `<config_dir>/usage.json` (read by
+/// `GET /api/v4/usage`) and update the in-process TPD rate limiter.
+pub(super) fn record_api_key_usage(
+    config_dir: PathBuf,
+    rate_limiter: Arc<ApiKeyRateLimiter>,
+    key_id: String,
+    model_id: String,
+    total_tokens: u64,
+) {
+    if key_id.is_empty() {
+        return;
+    }
+    if total_tokens > 0 {
+        rate_limiter.record_tokens(&key_id, total_tokens);
+    }
+    let day = Utc::now().format("%Y-%m-%d").to_string();
+    let usage_path = config_dir.join("usage.json");
+    crate::spawn_blocking(move || {
+        if let Err(err) = update_json_file_atomic(
+            &usage_path,
+            json!({ "days": {} }),
+            false,
+            |mut current| -> Result<(Option<Value>, ()), ()> {
+                if !current.is_object() {
+                    current = json!({ "days": {} });
+                }
+                let root = current.as_object_mut().expect("object");
+                let days = root
+                    .entry("days".to_owned())
+                    .or_insert_with(|| Value::Object(Map::new()));
+                if !days.is_object() {
+                    *days = Value::Object(Map::new());
+                }
+                let day_map = days
+                    .as_object_mut()
+                    .expect("days map")
+                    .entry(day.clone())
+                    .or_insert_with(|| Value::Object(Map::new()));
+                if !day_map.is_object() {
+                    *day_map = Value::Object(Map::new());
+                }
+                let key_entry = day_map
+                    .as_object_mut()
+                    .expect("day map")
+                    .entry(key_id.clone())
+                    .or_insert_with(|| json!({ "requests": 0, "tokens": 0, "by_model": {} }));
+                if let Some(obj) = key_entry.as_object_mut() {
+                    let reqs = obj.get("requests").and_then(Value::as_u64).unwrap_or(0);
+                    let toks = obj.get("tokens").and_then(Value::as_u64).unwrap_or(0);
+                    obj.insert("requests".into(), Value::from(reqs.saturating_add(1)));
+                    obj.insert(
+                        "tokens".into(),
+                        Value::from(toks.saturating_add(total_tokens)),
+                    );
+                    if !model_id.is_empty() {
+                        let by_model = obj
+                            .entry("by_model".to_owned())
+                            .or_insert_with(|| Value::Object(Map::new()));
+                        if let Some(bm) = by_model.as_object_mut() {
+                            let prev = bm.get(&model_id).and_then(Value::as_u64).unwrap_or(0);
+                            bm.insert(
+                                model_id.clone(),
+                                Value::from(prev.saturating_add(total_tokens.max(1))),
+                            );
+                        }
+                    }
+                }
+                Ok((Some(current), ()))
+            },
+        ) {
+            eprintln!(
+                "[compat_llm] failed to persist API key usage receipt ({}): {err:?}",
+                usage_path.display()
+            );
+        }
+    });
+}

@@ -225,6 +225,7 @@ pub fn route_for_tool(name: &str) -> Option<ToolRoute> {
         | "motion_video_mux"
         | "generate_image"
         | "generate_video"
+        | "generate_music"
         | "generate_audio_stem"
         | "generate_speech"
         | "slides_to_video" => Some(ToolRoute::Native),

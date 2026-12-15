@@ -1,0 +1,24 @@
+[plugin]
+id = "tofu.trading"
+name = "ToFu Trading"
+version = "0.1.0"
+api_version = 1
+description = "Native Rust historical replay, ledger, holdings, and simulation archive plugin"
+license = "MIT"
+capabilities = ["storage", "ui"]
+
+[storage]
+namespace = "tofu.trading"
+version = 1
+tables = ["rows"]
+operations = ["get_row", "list_rows", "put_row", "mutate_rows"]
+
+[ui]
+api_namespace = "trading"
+
+[[ui.slots]]
+slot = "page"
+id = "trading-replays"
+title = "Trading Replays"
+entry = "trading-replays.js"
+route = "/trading.html"

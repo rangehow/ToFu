@@ -375,6 +375,9 @@ struct OpenApiDocuments {
     path_count: usize,
 }
 
+const OFFLINE_OPENAPI_DOCS_HTML: &str = include_str!("offline_docs.html");
+const OFFLINE_OPENAPI_REDOC_HTML: &str = include_str!("offline_redoc.html");
+
 fn build_openapi_documents() -> Result<OpenApiDocuments, String> {
     const CONTRACT: &str = include_str!("../../../../../contracts/api_v1.yaml");
     let mut published: Map<String, Value> =
@@ -1105,31 +1108,21 @@ pub(crate) async fn handle(
             ));
         }
         (&Method::GET | &Method::HEAD, "/api/docs") => {
-            let html = "<!doctype html><html><head><meta charset=\"utf-8\"><title>ToFu API Docs</title>\
-                        <link rel=\"stylesheet\" href=\"https://unpkg.com/swagger-ui-dist@5/swagger-ui.css\"></head>\
-                        <body><div id=\"swagger-ui\"></div>\
-                        <script src=\"https://unpkg.com/swagger-ui-dist@5/swagger-ui-bundle.js\"></script>\
-                        <script>window.onload=()=>SwaggerUIBundle({url:'/api/openapi.json',dom_id:'#swagger-ui'});</script>\
-                        </body></html>";
             return Some(text_body_response(
                 method,
                 StatusCode::OK,
                 "text/html; charset=utf-8",
                 "no-cache",
-                html.as_bytes().to_vec(),
+                OFFLINE_OPENAPI_DOCS_HTML.as_bytes().to_vec(),
             ));
         }
         (&Method::GET | &Method::HEAD, "/api/redoc") => {
-            let html = "<!doctype html><html><head><meta charset=\"utf-8\"><title>ToFu ReDoc</title></head>\
-                        <body><redoc spec-url=\"/api/openapi.json\"></redoc>\
-                        <script src=\"https://cdn.redoc.ly/redoc/latest/bundles/redoc.standalone.js\"></script>\
-                        </body></html>";
             return Some(text_body_response(
                 method,
                 StatusCode::OK,
                 "text/html; charset=utf-8",
                 "no-cache",
-                html.as_bytes().to_vec(),
+                OFFLINE_OPENAPI_REDOC_HTML.as_bytes().to_vec(),
             ));
         }
         _ => {}

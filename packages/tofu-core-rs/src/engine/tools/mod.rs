@@ -2062,6 +2062,7 @@ impl ProductionToolPort {
                 }
                 "generate_image"
                 | "generate_video"
+                | "generate_music"
                 | "generate_audio_stem"
                 | "generate_speech" => {
                     let deliverable_ws = self.deliverable_workspace();

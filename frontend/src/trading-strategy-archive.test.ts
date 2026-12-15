@@ -2,7 +2,7 @@
 
 import { afterEach, expect, it, vi } from 'vitest';
 import shell from './application-shell/trading-replays.html?raw';
-import { createPluginApiHost } from './plugins/ports';
+import { createTradingPluginHost } from './trading-plugin-host';
 import { mountTradingStrategyArchive } from './trading-strategy-archive';
 
 afterEach(() => {
@@ -33,7 +33,7 @@ it('loads archived strategy records on demand and distinguishes zero from an unk
   });
   vi.stubGlobal('fetch', fetch);
   const root = document.getElementById('tradingReplay')!;
-  mountTradingStrategyArchive(root, createPluginApiHost(document));
+  mountTradingStrategyArchive(root, createTradingPluginHost(document));
   expect(fetch).not.toHaveBeenCalled();
   root.querySelector<HTMLDetailsElement>('#tradingStrategyArchive')!.open = true;
   await vi.waitFor(() => expect(root.querySelector<HTMLElement>('#tradingStrategyContent')?.hidden).toBe(false));

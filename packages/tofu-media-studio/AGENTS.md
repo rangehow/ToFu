@@ -12,7 +12,7 @@ procedural VFX passes, immutable `motion-cutlist-v1` compositor, `rustfft`
 stem analysis & `motion-audio-v2` score engine, and `media_model_facts.json`
 pre-spend cost quote/ledger gate).
 
-Entry points: `src/slides/` (`src/slides/AGENTS.md`), `src/motion/`
+Entry points: `src/generation/` (unified multimodal adapters & crash-consistent async state machine), `src/slides/` (`src/slides/AGENTS.md`), `src/motion/`
 (`src/motion/AGENTS.md`), `src/motion/cinema/`, `src/common.rs`, `src/lib.rs`.
 
 ## Boundaries
@@ -36,4 +36,4 @@ make test-contracts
 make test-frontend
 ```
 
-Domain authority: `docs/modules/production.md`, `docs/SLIDE_MOTION.md`.
+Domain authority: `docs/MEDIA_GENERATION.md`, `docs/modules/production.md`, `docs/SLIDE_MOTION.md`.

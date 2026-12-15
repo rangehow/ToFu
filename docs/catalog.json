@@ -150,6 +150,10 @@
       "guard": "packages/tofu-project/tests/delivery_harness_e2e.rs"
     },
     {
+      "path": "contracts/media_generation_v1.schema.json",
+      "guard": "packages/tofu-media-studio/src/generation/mod.rs"
+    },
+    {
       "path": "contracts/router_v1.schema.json"
     },
     {
@@ -617,6 +621,7 @@
     "docs/runbooks/CODEX_ACCOUNT_USAGE.md",
     "docs/contracts/EXECUTION_ACCOUNT_CONTINUITY.md",
     "docs/NATIVE_REPOSITORY_DISCOVERY.md",
+    "docs/MEDIA_GENERATION.md",
     "docs/MEDIA_SOURCE_ADMISSION.md",
     "docs/SLIDE_MOTION.md",
     "docs/SLIDES_BENCHMARK.md",

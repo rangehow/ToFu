@@ -10,7 +10,6 @@
 //! - `tofu project-memory mcp [--project PATH]`  (stdio JSON-RPC 2.0 MCP server)
 
 use std::fs;
-use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
@@ -437,26 +436,15 @@ fn cmd_init_agents_link(args: &[String]) -> i32 {
 fn cmd_mcp(args: &[String]) -> i32 {
     let (project_opt, _, _) = take_project_flag(args);
     let root = resolve_target_project(project_opt.as_deref());
-    let store = ProjectMemoryStore::new(&root);
-    let stdin = io::stdin();
-    let mut stdout = io::stdout();
-    for line in stdin.lock().lines() {
-        let Ok(raw) = line else { break };
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Ok(req) = serde_json::from_str::<Value>(trimmed) else {
-            continue;
-        };
-        if let Some(resp) = handle_mcp_request(&store, &req) {
-            if let Ok(encoded) = serde_json::to_string(&resp) {
-                let _ = writeln!(stdout, "{encoded}");
-                let _ = stdout.flush();
-            }
-        }
-    }
-    0
+    crate::mcp_serve::serve_stdio_blocking(crate::mcp_serve::McpServeConfig {
+        domains: std::collections::BTreeSet::from([crate::mcp_serve::ProfileDomain::Memory]),
+        project: root,
+        api_url: std::env::var("TOFU_API_URL")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty()),
+        api_token_env: None,
+    })
 }
 
 /// Pure JSON-RPC 2.0 MCP handler (also unit-testable without stdio).

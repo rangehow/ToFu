@@ -165,6 +165,22 @@ pub(super) async fn approve(
     };
 
     // A wake is advisory. The item and its active index are already committed.
+    if let Some(hub) = routes.push_hub() {
+        let frame = json!({
+            "type": "approval.approved",
+            "item_id": item_id,
+            "thread": item.get("thread").and_then(Value::as_str).unwrap_or(""),
+            "state": item.get("state").and_then(Value::as_str).unwrap_or("queued"),
+        })
+        .to_string();
+        hub.deliver(
+            "approval",
+            item_id,
+            &owner.to_string(),
+            None,
+            std::sync::Arc::from(frame),
+        );
+    }
     if item.get("state").and_then(Value::as_str) != Some("sent") {
         routes.channel_outbox_wake().notify_one();
         if let Some(execution) = routes.task_execution().cloned() {

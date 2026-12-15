@@ -1,10 +1,10 @@
 /** Display the index comparison for the currently selected terminal replay. */
 
 import { t } from './i18n';
-import type { PluginApiHostV1 } from './plugins/ports';
+import type { TradingPluginApiHostV1 } from './trading-plugin-host';
 import { mountTerminalReplayReport, renderReplayReportRows } from './trading-replay-report';
 
-export function mountTradingReplayBenchmark(root: HTMLElement, host: PluginApiHostV1) {
+export function mountTradingReplayBenchmark(root: HTMLElement, host: TradingPluginApiHostV1) {
   const panel = root.querySelector<HTMLDetailsElement>('#tradingReplayBenchmark');
   return mountTerminalReplayReport(panel, host.api.trading.replayBenchmark, (result, data) => {
     const locale = root.ownerDocument.documentElement.lang || undefined;

@@ -2,13 +2,13 @@
 
 import { t } from './i18n';
 import { createDisclosureSummary } from './ui/disclosure';
-import type { PluginApiHostV1 } from './plugins/ports';
+import type { TradingPluginApiHostV1 } from './trading-plugin-host';
 
 function percent(value: number | null | undefined): string {
   return typeof value === 'number' && Number.isFinite(value) ? String(value) + '%' : '—';
 }
 
-export function mountTradingStrategyArchive(root: HTMLElement, host: PluginApiHostV1): void {
+export function mountTradingStrategyArchive(root: HTMLElement, host: TradingPluginApiHostV1): void {
   const panel = root.querySelector<HTMLDetailsElement>('#tradingStrategyArchive');
   const status = panel?.querySelector<HTMLElement>('#tradingStrategyStatus');
   const table = panel?.querySelector<HTMLElement>('#tradingStrategyContent');

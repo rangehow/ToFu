@@ -718,9 +718,9 @@
                   </div>
                   <!-- One-shot launcher — creative image canvas. -->
                   <div class="submenu-divider" role="separator"></div>
-                  <div class="submenu-item" id="imageGenModeBtn" role="button" tabindex="0" data-tofu-action="toggleSubmenu('submenuExtras');enterImageGenMode()" title="Creative image canvas">
+                  <div class="submenu-item" id="imageGenModeBtn" role="button" tabindex="0" data-tofu-action="toggleSubmenu('submenuExtras');enterImageGenMode()" title="Multimodal creation canvas">
                     <span class="submenu-item-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2" ry="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg></span>
-                    <span class="submenu-item-text"><span class="submenu-item-name" data-i18n="toolbar.creativeMode">创作模式</span><span class="submenu-item-desc" data-i18n="toolbar.creativeModeDesc">切换到图像创作画布</span></span>
+                    <span class="submenu-item-text"><span class="submenu-item-name" data-i18n="toolbar.creativeMode">多模态创作</span><span class="submenu-item-desc" data-i18n="toolbar.creativeModeDesc">图片 · 视频 · 音乐 · 配音统一画布</span></span>
                   </div>
                   <!-- Hidden badges for JS compatibility -->
                   <span class="tool-badge" id="translateBadge" style="display:none">译</span>
@@ -744,50 +744,8 @@
             </button>
             </div><!-- /input-actions-right -->
           </div>
-          <!-- ═══ Image Generation Mode Toolbar — single-row canvas bar ═══ -->
-          <div class="ig-toolbar" id="igModeToolbar">
-            <button class="ig-exit" data-tofu-action="exitImageGenMode()" data-i18n-title="toolbar.exitCreativeTooltip" title="退出创作模式 (Esc)">
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
-            </button>
-            <!-- Model picker — reuses preset-toggle-wrapper pattern -->
-            <div class="preset-toggle-wrapper ig-model-wrapper" id="igModelPicker">
-              <div class="preset-toggle ig-preset" data-brand="generic" data-tofu-action="toggleIgModelDropdown(event)" title="Select image model">
-                <span class="ps-icon" id="igModelIcon"></span>
-                <span class="ps-label" id="igModelLabel">Gemini 3.1 Flash</span>
-                <span class="ps-arrow"><svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg></span>
-              </div>
-              <!-- Populated dynamically by _loadIgModels() -->
-              <div class="preset-dropdown ig-preset-dropdown" id="igModelDropdown"></div>
-            </div>
-            <span class="ig-sep"></span>
-            <!-- Aspect ratio — inline pill bar (like thinking-depth-bar) -->
-            <div class="ig-seg" id="igAspectBar">
-              <button class="ig-pill active" data-ar="1:1" data-tofu-action="selectIgAspect(this)" title="1:1 正方形" data-i18n-title="ig.square">1:1</button>
-              <button class="ig-pill" data-ar="16:9" data-tofu-action="selectIgAspect(this)" title="16:9 横屏宽幅" data-i18n-title="ig.landscape">16:9</button>
-              <button class="ig-pill" data-ar="9:16" data-tofu-action="selectIgAspect(this)" title="9:16 竖屏" data-i18n-title="ig.portrait">9:16</button>
-              <button class="ig-pill" data-ar="4:3" data-tofu-action="selectIgAspect(this)" title="4:3 经典" data-i18n-title="ig.classic">4:3</button>
-              <button class="ig-pill" data-ar="3:4" data-tofu-action="selectIgAspect(this)" title="3:4 竖版" data-i18n-title="ig.tallPortrait">3:4</button>
-            </div>
-            <span class="ig-sep"></span>
-            <!-- Resolution — inline pill bar -->
-            <div class="ig-seg" id="igResolutionBar">
-              <button class="ig-pill ig-pill-q active" data-res="1K" data-tofu-action="selectIgResolution(this)" data-i18n-title="ig.stdResTooltip" title="1024px · 标准分辨率">1K</button>
-              <button class="ig-pill ig-pill-q" data-res="2K" data-tofu-action="selectIgResolution(this)" data-i18n-title="ig.hdResTooltip" title="2048px · 高清分辨率">2K</button>
-            </div>
-            <span class="ig-sep"></span>
-            <!-- Gacha batch count — inline pill bar -->
-            <div class="ig-seg" id="igCountBar">
-              <button class="ig-pill ig-pill-n active" data-count="1" data-tofu-action="selectIgCount(this)" title="生成单张图片" data-i18n-title="ig.singleDesc" data-i18n="ig.single">单抽</button>
-              <button class="ig-pill ig-pill-n" data-count="2" data-tofu-action="selectIgCount(this)" title="同时生成 2 张，多个选择" data-i18n-title="ig.doubleDesc" data-i18n="ig.double">2连</button>
-              <button class="ig-pill ig-pill-n" data-count="4" data-tofu-action="selectIgCount(this)" title="同时生成 4 张，大量出图！" data-i18n-title="ig.quadDesc" data-i18n="ig.quad">4连</button>
-            </div>
-            <span class="ig-flex"></span>
-            <!-- Generate button -->
-            <button class="ig-generate-btn" id="igGenerateBtn" data-tofu-action="generateImageDirect()" data-i18n-title="ig.generateTooltip" title="生成 (Enter)">
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
-              <span class="ig-gen-text" data-i18n="toolbar.generate">生成</span>
-            </button>
-          </div>
+          <!-- ═══ Unified Multimodal Creation Toolbar (dynamically hydrated from /api/v4/media/capabilities) ═══ -->
+          <div class="ig-toolbar ms-toolbar" id="igModeToolbar" aria-label="多模态创作工具栏"></div>
         </div>
         <div class="welcome-shortcuts">
           <div id="welcomeStudioLaunchpadHost"></div>

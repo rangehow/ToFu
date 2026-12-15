@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, expect, it, vi } from 'vitest';
 import shell from './application-shell/trading-replays.html?raw';
-import { createPluginApiHost } from './plugins/ports';
+import { createTradingPluginHost } from './trading-plugin-host';
 import { mountTradingReplayJob } from './trading-replay-jobs';
 
 afterEach(() => {
@@ -37,7 +37,7 @@ it.each([
       {headers: {'Content-Type': 'application/json'}});
   });
   vi.stubGlobal('fetch', fetch);
-  mountTradingReplayJob(document.getElementById('tradingReplay')!, createPluginApiHost(document));
+  mountTradingReplayJob(document.getElementById('tradingReplay')!, createTradingPluginHost(document));
   const form = document.querySelector<HTMLFormElement>('#tradingManagedReplayForm')!;
   const file = form.querySelector<HTMLInputElement>('input[type=file]')!;
   Object.defineProperty(file, 'files', {value: [{text: async () => JSON.stringify(scenario)}]});
@@ -73,7 +73,7 @@ it('lists active owned replay IDs on demand and links them to their durable stat
   });
   vi.stubGlobal('fetch', fetch);
   const root = document.getElementById('tradingReplay')!;
-  mountTradingReplayJob(root, createPluginApiHost(document));
+  mountTradingReplayJob(root, createTradingPluginHost(document));
   expect(fetch).not.toHaveBeenCalled();
   root.querySelector<HTMLDetailsElement>('#tradingManagedReplay')!.open = true;
   root.querySelector<HTMLDetailsElement>('#tradingActiveReplayJobs')!.open = true;
@@ -101,7 +101,7 @@ it('saves the requested listed prices before submitting a replay that reuses the
     return Response.json({data, meta: {requestId: 'price-snapshot-browser'}});
   });
   vi.stubGlobal('fetch', fetch);
-  mountTradingReplayJob(document.getElementById('tradingReplay')!, createPluginApiHost(document));
+  mountTradingReplayJob(document.getElementById('tradingReplay')!, createTradingPluginHost(document));
   const form = document.querySelector<HTMLFormElement>('#tradingManagedReplayForm')!;
   const file = form.querySelector<HTMLInputElement>('input[type=file]')!;
   Object.defineProperty(file, 'files', {value: [{text: async () => JSON.stringify({
@@ -129,7 +129,7 @@ it('opens the retained report from an inspected cancelled job', async () => {
     });
   });
   vi.stubGlobal('fetch', fetch);
-  mountTradingReplayJob(document.getElementById('tradingReplay')!, createPluginApiHost(document));
+  mountTradingReplayJob(document.getElementById('tradingReplay')!, createTradingPluginHost(document));
   const anchor = document.querySelector<HTMLAnchorElement>('#tradingManagedReplayOpen')!;
   await vi.waitFor(() => expect(anchor.hidden).toBe(false));
   const url = new URL(anchor.href);

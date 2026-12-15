@@ -1,0 +1,406 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://tofu.local/contracts/media_generation_v1.schema.json",
+  "title": "Tofu unified multimodal media generation v1",
+  "description": "Single-authority contract for subscription-backed multimodal generation across image, video, music, and speech: capability matrix, declarative parameter schemas, subscription source provenance, pricing estimates, persistent async job state machine, and owner-scoped media assets.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "contract_version",
+    "modalities",
+    "models",
+    "subscriptions"
+  ],
+  "properties": {
+    "contract_version": { "const": "tofu.media-generation/v1" },
+    "modalities": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/modalitySummary" }
+    },
+    "models": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/mediaModelCapability" }
+    },
+    "subscriptions": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/subscriptionSource" }
+    }
+  },
+  "$defs": {
+    "modality": {
+      "type": "string",
+      "enum": ["image", "video", "music", "speech"]
+    },
+    "inputModality": {
+      "type": "string",
+      "enum": ["text", "image", "audio", "video"]
+    },
+    "executionProtocol": {
+      "type": "string",
+      "enum": ["sync", "async_poll", "sse_stream"]
+    },
+    "providerAdapter": {
+      "type": "string",
+      "enum": [
+        "openai",
+        "google_gemini",
+        "minimax",
+        "dashscope",
+        "volcengine_ark",
+        "kling",
+        "runway",
+        "pixverse",
+        "xai",
+        "suno",
+        "openrouter",
+        "openai_compat"
+      ]
+    },
+    "jobStatus": {
+      "type": "string",
+      "enum": [
+        "queued",
+        "submitting",
+        "rendering",
+        "downloading",
+        "ready",
+        "failed",
+        "cancelled"
+      ]
+    },
+    "subscriptionSourceKind": {
+      "type": "string",
+      "enum": ["oauth", "plan_key", "api_credit", "api_key", "local"]
+    },
+    "quotaStatus": {
+      "type": "string",
+      "enum": ["ok", "nearly_spent", "exhausted", "cooldown", "unknown"]
+    },
+    "parameterControlType": {
+      "type": "string",
+      "enum": [
+        "enum",
+        "number",
+        "integer",
+        "boolean",
+        "text",
+        "textarea",
+        "media_ref",
+        "media_ref_list"
+      ]
+    },
+    "parameterOption": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["value", "label"],
+      "properties": {
+        "value": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "label": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "hint": { "type": "string", "maxLength": 256 }
+      }
+    },
+    "parameterField": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["key", "label", "control_type", "group"],
+      "properties": {
+        "key": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "label": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "control_type": { "$ref": "#/$defs/parameterControlType" },
+        "group": { "enum": ["primary", "advanced", "reference"] },
+        "required": { "type": "boolean" },
+        "default_value": {},
+        "options": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/parameterOption" }
+        },
+        "min": { "type": "number" },
+        "max": { "type": "number" },
+        "step": { "type": "number" },
+        "unit": { "type": "string", "maxLength": 32 },
+        "placeholder": { "type": "string", "maxLength": 256 },
+        "description": { "type": "string", "maxLength": 512 }
+      }
+    },
+    "subscriptionSource": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "source_kind",
+        "provider_id",
+        "provider_name",
+        "channel_tier",
+        "quota_status",
+        "overflow_available"
+      ],
+      "properties": {
+        "source_kind": { "$ref": "#/$defs/subscriptionSourceKind" },
+        "provider_id": { "type": "string", "minLength": 1, "maxLength": 256 },
+        "provider_name": { "type": "string", "minLength": 1, "maxLength": 256 },
+        "subscription_id": { "type": "string", "maxLength": 128 },
+        "credential_id": { "type": "string", "maxLength": 256 },
+        "account_id": { "type": "string", "maxLength": 128 },
+        "account_alias": { "type": "string", "maxLength": 128 },
+        "channel_tier": { "type": "integer", "minimum": 0, "maximum": 10 },
+        "quota_status": { "$ref": "#/$defs/quotaStatus" },
+        "quota_remaining_percent": { "type": "number", "minimum": 0, "maximum": 100 },
+        "overflow_available": { "type": "boolean" },
+        "unlocked_modalities": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/modality" }
+        }
+      }
+    },
+    "pricingEstimate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "currency",
+        "unit",
+        "estimated",
+        "pricing_known",
+        "included_in_subscription"
+      ],
+      "properties": {
+        "currency": { "enum": ["USD", "CNY"] },
+        "unit": {
+          "enum": [
+            "per_image",
+            "per_second",
+            "per_request",
+            "per_minute",
+            "per_million_characters",
+            "included_in_plan",
+            "unknown"
+          ]
+        },
+        "unit_price": { "type": "number", "minimum": 0 },
+        "estimated_cost": { "type": "number", "minimum": 0 },
+        "tier": { "type": "string", "maxLength": 128 },
+        "estimated": { "type": "boolean" },
+        "pricing_known": { "type": "boolean" },
+        "included_in_subscription": { "type": "boolean" }
+      }
+    },
+    "modalitySummary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["modality", "capability", "unlocked", "model_count"],
+      "properties": {
+        "modality": { "$ref": "#/$defs/modality" },
+        "capability": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "unlocked": { "type": "boolean" },
+        "model_count": { "type": "integer", "minimum": 0 },
+        "default_model_id": { "type": "string", "maxLength": 256 },
+        "default_provider_id": { "type": "string", "maxLength": 256 }
+      }
+    },
+    "mediaModelCapability": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "creator_id",
+        "model_id",
+        "wire_model_id",
+        "display_name",
+        "provider_id",
+        "provider_name",
+        "offering_id",
+        "deployment_id",
+        "modality",
+        "capability",
+        "input_modalities",
+        "output_modalities",
+        "execution_protocol",
+        "provider_adapter",
+        "supports_edit",
+        "supports_first_last_frame",
+        "supports_lyrics",
+        "supports_instrumental",
+        "supports_native_audio",
+        "parameters",
+        "subscription_source",
+        "pricing_estimate",
+        "priority"
+      ],
+      "properties": {
+        "creator_id": { "type": "string", "minLength": 1, "maxLength": 256 },
+        "model_id": { "type": "string", "minLength": 1, "maxLength": 256 },
+        "wire_model_id": { "type": "string", "minLength": 1, "maxLength": 256 },
+        "display_name": { "type": "string", "minLength": 1, "maxLength": 256 },
+        "provider_id": { "type": "string", "minLength": 1, "maxLength": 256 },
+        "provider_name": { "type": "string", "minLength": 1, "maxLength": 256 },
+        "offering_id": { "type": "string", "minLength": 1, "maxLength": 256 },
+        "deployment_id": { "type": "string", "minLength": 1, "maxLength": 256 },
+        "modality": { "$ref": "#/$defs/modality" },
+        "capability": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "input_modalities": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/inputModality" }
+        },
+        "output_modalities": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/inputModality" }
+        },
+        "execution_protocol": { "$ref": "#/$defs/executionProtocol" },
+        "provider_adapter": { "$ref": "#/$defs/providerAdapter" },
+        "supports_edit": { "type": "boolean" },
+        "supports_first_last_frame": { "type": "boolean" },
+        "supports_lyrics": { "type": "boolean" },
+        "supports_instrumental": { "type": "boolean" },
+        "supports_native_audio": { "type": "boolean" },
+        "parameters": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/parameterField" }
+        },
+        "media_profile": { "type": "object", "additionalProperties": true },
+        "media_pricing": { "type": "object", "additionalProperties": true },
+        "subscription_source": { "$ref": "#/$defs/subscriptionSource" },
+        "pricing_estimate": { "$ref": "#/$defs/pricingEstimate" },
+        "priority": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "mediaAsset": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "asset_id",
+        "owner_user_id",
+        "generation_id",
+        "modality",
+        "mime_type",
+        "filename",
+        "size_bytes",
+        "sha256",
+        "asset_url",
+        "created_at_ms"
+      ],
+      "properties": {
+        "asset_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "owner_user_id": { "type": "integer", "minimum": 1 },
+        "generation_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "modality": { "$ref": "#/$defs/modality" },
+        "mime_type": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "filename": { "type": "string", "minLength": 1, "maxLength": 256 },
+        "size_bytes": { "type": "integer", "minimum": 0 },
+        "sha256": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "width": { "type": "integer", "minimum": 1 },
+        "height": { "type": "integer", "minimum": 1 },
+        "duration_s": { "type": "number", "minimum": 0 },
+        "asset_url": { "type": "string", "minLength": 1, "maxLength": 1024 },
+        "preview_url": { "type": "string", "maxLength": 1024 },
+        "created_at_ms": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "mediaInputRef": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["role"],
+      "properties": {
+        "role": {
+          "enum": ["reference_image", "first_frame", "last_frame", "source_audio", "source_video"]
+        },
+        "asset_id": { "type": "string", "maxLength": 128 },
+        "url": { "type": "string", "maxLength": 2048 },
+        "data_uri": { "type": "string" },
+        "mime_type": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 256 }
+      }
+    },
+    "generationJob": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "generation_id",
+        "owner_user_id",
+        "tenant_id",
+        "modality",
+        "status",
+        "prompt",
+        "model_id",
+        "creator_id",
+        "wire_model_id",
+        "provider_id",
+        "provider_name",
+        "provider_adapter",
+        "execution_protocol",
+        "subscription_source",
+        "params",
+        "input_refs",
+        "assets",
+        "created_at_ms",
+        "updated_at_ms"
+      ],
+      "properties": {
+        "generation_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "owner_user_id": { "type": "integer", "minimum": 1 },
+        "tenant_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "conversation_id": { "type": "string", "maxLength": 128 },
+        "modality": { "$ref": "#/$defs/modality" },
+        "status": { "$ref": "#/$defs/jobStatus" },
+        "progress_percent": { "type": "integer", "minimum": 0, "maximum": 100 },
+        "stage_message": { "type": "string", "maxLength": 512 },
+        "prompt": { "type": "string" },
+        "model_id": { "type": "string", "minLength": 1, "maxLength": 256 },
+        "creator_id": { "type": "string", "minLength": 1, "maxLength": 256 },
+        "wire_model_id": { "type": "string", "minLength": 1, "maxLength": 256 },
+        "provider_id": { "type": "string", "minLength": 1, "maxLength": 256 },
+        "provider_name": { "type": "string", "minLength": 1, "maxLength": 256 },
+        "provider_adapter": { "$ref": "#/$defs/providerAdapter" },
+        "execution_protocol": { "$ref": "#/$defs/executionProtocol" },
+        "subscription_source": { "$ref": "#/$defs/subscriptionSource" },
+        "params": { "type": "object", "additionalProperties": true },
+        "input_refs": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/mediaInputRef" }
+        },
+        "provider_task_id": { "type": "string", "maxLength": 256 },
+        "assets": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/mediaAsset" }
+        },
+        "revised_prompt": { "type": "string" },
+        "response_text": { "type": "string" },
+        "pricing_estimate": { "$ref": "#/$defs/pricingEstimate" },
+        "actual_cost_usd": { "type": "number", "minimum": 0 },
+        "currency": { "enum": ["USD", "CNY"] },
+        "error": { "type": "string" },
+        "error_code": { "type": "string", "maxLength": 128 },
+        "created_at_ms": { "type": "integer", "minimum": 0 },
+        "updated_at_ms": { "type": "integer", "minimum": 0 },
+        "started_at_ms": { "type": "integer", "minimum": 0 },
+        "finished_at_ms": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "createGenerationRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["modality", "prompt"],
+      "properties": {
+        "modality": { "$ref": "#/$defs/modality" },
+        "prompt": { "type": "string", "minLength": 1 },
+        "model_id": { "type": "string", "maxLength": 256 },
+        "provider_id": { "type": "string", "maxLength": 256 },
+        "conversation_id": { "type": "string", "maxLength": 128 },
+        "params": { "type": "object", "additionalProperties": true },
+        "input_refs": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/mediaInputRef" }
+        },
+        "wait": { "type": "boolean" }
+      }
+    },
+    "listGenerationsResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["generations", "total"],
+      "properties": {
+        "generations": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/generationJob" }
+        },
+        "total": { "type": "integer", "minimum": 0 }
+      }
+    }
+  }
+}

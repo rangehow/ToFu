@@ -3126,15 +3126,20 @@ dependencies = [
  "getrandom 0.2.17",
  "hex",
  "libc",
+ "rmcp",
  "rustix",
  "rustls",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
+ "tofu-contracts",
  "tofu-core-utils",
  "tofu-manager",
  "tofu-memory",
  "tofu-model-routing",
+ "tofu-search-native",
+ "tokio",
+ "toml",
  "ureq",
  "webpki-roots 1.0.12",
 ]
@@ -3314,6 +3319,7 @@ dependencies = [
  "regex",
  "reqwest",
  "ring",
+ "rmcp",
  "rustix",
  "rustls",
  "serde",
@@ -3354,6 +3360,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tokio-tungstenite",
+ "toml",
  "url",
  "webpki-roots 1.0.12",
 ]
@@ -3444,6 +3451,7 @@ dependencies = [
 name = "tofu-media-studio"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "crc32fast",
  "flate2",
  "fs2",

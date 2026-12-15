@@ -1,9 +1,9 @@
 /** Read archived or provider market history on explicit demand. */
 
 import { t } from './i18n';
-import type { PluginApiHostV1 } from './plugins/ports';
+import type { TradingPluginApiHostV1 } from './trading-plugin-host';
 
-export function mountTradingMarketHistory(root: HTMLElement, host: PluginApiHostV1): void {
+export function mountTradingMarketHistory(root: HTMLElement, host: TradingPluginApiHostV1): void {
   const details = root.querySelector<HTMLDetailsElement>('#tradingMarketHistory');
   const form = details?.querySelector<HTMLFormElement>('#tradingMarketHistoryQuery');
   const submit = form?.querySelector<HTMLButtonElement>('button');

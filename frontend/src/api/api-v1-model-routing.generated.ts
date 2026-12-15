@@ -101,6 +101,14 @@ export type ModelRoutingMediaProfile = {
   "audio_formats"?: ReadonlyArray<string>;
   "max_input_chars"?: number;
   "max_audio_bytes"?: number;
+  "generation_modality"?: "image" | "video" | "music" | "speech";
+  "fps_options"?: ReadonlyArray<number>;
+  "supports_first_last_frame"?: boolean;
+  "supports_edit"?: boolean;
+  "supports_lyrics"?: boolean;
+  "supports_instrumental"?: boolean;
+  "styles"?: ReadonlyArray<string>;
+  "execution_protocol"?: "sync" | "async_poll" | "sse_stream";
 };
 
 export type ModelRoutingCreator = {

@@ -25,6 +25,7 @@ use serde_json::{json, Map, Value};
 use std::sync::OnceLock;
 
 const API_V4_CONTRACT_YAML: &str = include_str!("../../../../../contracts/api_v4.yaml");
+const API_V1_FULL_CONTRACT_YAML: &str = include_str!("../../../../../contracts/api_v1.yaml");
 
 const DESC_OPEN: &str =
     "No credential required. Best for local personal installs and frontend-only deployments.";
@@ -39,6 +40,61 @@ struct ApiV4MetaContract {
     min_desktop_build: String,
     min_android_build: u64,
     openapi_json: Vec<u8>,
+}
+
+fn build_unified_v4_openapi(v4_doc: &Value) -> Vec<u8> {
+    let mut full: Map<String, Value> =
+        serde_yaml::from_str(API_V1_FULL_CONTRACT_YAML).expect("valid contracts/api_v1.yaml");
+    full.remove("x-tofu-unpublished-routes");
+    if let Some(paths) = full.get_mut("paths").and_then(Value::as_object_mut) {
+        for item in paths.values_mut().filter_map(Value::as_object_mut) {
+            for operation in item.values_mut().filter_map(Value::as_object_mut) {
+                operation.remove("x-tofu-route");
+            }
+        }
+        // Overlay any rich typed operations defined specifically in api_v4.yaml
+        // (such as project-dispatch DAG and bootstrap meta routes).
+        if let Some(v4_paths) = v4_doc.get("paths").and_then(Value::as_object) {
+            for (path, item) in v4_paths {
+                paths.insert(path.clone(), item.clone());
+            }
+        }
+    }
+    // Preserve v4 top-level contract identity and minimum-build metadata.
+    for key in [
+        "openapi",
+        "x-tofu-contract",
+        "x-tofu-api-major",
+        "x-tofu-release-stage",
+        "x-tofu-minimum-builds",
+        "info",
+    ] {
+        if let Some(val) = v4_doc.get(key) {
+            full.insert(key.to_owned(), val.clone());
+        }
+    }
+    // Merge components.schemas/responses/parameters/securitySchemes from api_v4.yaml
+    // onto the full OpenAPI 3.1 component library.
+    if let Some(v4_components) = v4_doc.get("components").and_then(Value::as_object) {
+        let full_components = full
+            .entry("components".to_owned())
+            .or_insert_with(|| Value::Object(Map::new()));
+        if let Some(fc_obj) = full_components.as_object_mut() {
+            for (section, section_val) in v4_components {
+                if let Some(v4_map) = section_val.as_object() {
+                    let target = fc_obj
+                        .entry(section.clone())
+                        .or_insert_with(|| Value::Object(Map::new()));
+                    if let Some(target_map) = target.as_object_mut() {
+                        for (k, v) in v4_map {
+                            target_map.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Value::Object(full).to_string().into_bytes()
 }
 
 fn api_v4_contract() -> &'static ApiV4MetaContract {
@@ -59,7 +115,7 @@ fn api_v4_contract() -> &'static ApiV4MetaContract {
             min_android_build: minimum_builds["android"]
                 .as_u64()
                 .expect("contracts/api_v4.yaml must declare x-tofu-minimum-builds.android"),
-            openapi_json: document.to_string().into_bytes(),
+            openapi_json: build_unified_v4_openapi(&document),
         }
     })
 }

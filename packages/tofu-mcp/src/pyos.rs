@@ -261,6 +261,7 @@ pub fn basename(path: &str) -> &str {
 }
 
 /// CPython's `OSError` subclass name for an errno (PEP 3151).
+#[cfg(unix)]
 pub fn os_error_name(error: &std::io::Error) -> &'static str {
     match error.raw_os_error() {
         Some(libc::EACCES) | Some(libc::EPERM) => "PermissionError",
@@ -274,7 +275,24 @@ pub fn os_error_name(error: &std::io::Error) -> &'static str {
     }
 }
 
+/// CPython's `OSError` subclass name for a non-Unix `io::Error`.
+#[cfg(not(unix))]
+pub fn os_error_name(error: &std::io::Error) -> &'static str {
+    use std::io::ErrorKind;
+    match error.kind() {
+        ErrorKind::PermissionDenied => "PermissionError",
+        ErrorKind::NotFound => "FileNotFoundError",
+        ErrorKind::IsADirectory => "IsADirectoryError",
+        ErrorKind::NotADirectory => "NotADirectoryError",
+        ErrorKind::AlreadyExists => "FileExistsError",
+        ErrorKind::Interrupted => "InterruptedError",
+        ErrorKind::TimedOut => "TimeoutError",
+        _ => "OSError",
+    }
+}
+
 /// `os.strerror(errno)`.
+#[cfg(unix)]
 pub fn strerror(error: &std::io::Error) -> String {
     match error.raw_os_error() {
         Some(code) => {
@@ -284,6 +302,12 @@ pub fn strerror(error: &std::io::Error) -> String {
         }
         None => error.to_string(),
     }
+}
+
+/// OS error description on non-Unix targets where `raw_os_error()` is not a POSIX errno.
+#[cfg(not(unix))]
+pub fn strerror(error: &std::io::Error) -> String {
+    error.to_string()
 }
 
 #[cfg(test)]

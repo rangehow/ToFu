@@ -3,7 +3,9 @@
 use super::vscode_settings;
 use crate::{ctl, healthcheck, prepare};
 use std::fs::{self, File};
+#[cfg(unix)]
 use std::os::fd::AsRawFd;
+#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -85,11 +87,11 @@ fn validate_checkout(path: &Path) -> Result<(), String> {
 fn load_key(path: &Path) -> Result<String, String> {
     use std::io::Read;
 
-    let mut file = File::options()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(path)
-        .map_err(|error| error.to_string())?;
+    let mut opts = File::options();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(libc::O_NONBLOCK);
+    let mut file = opts.open(path).map_err(|error| error.to_string())?;
     let meta = file.metadata().map_err(|error| error.to_string())?;
     if !meta.is_file() {
         return Err("The API key must be stored in a regular file".into());
@@ -134,13 +136,29 @@ pub(crate) fn initialize_storage(
     if sqlite_authority_bytes(&data).is_some() {
         return Err("Existing SQLite data requires an explicit storage migration before TofuDB initialization".into());
     }
-    let binary = managed_engine_destination(project, environment);
-    let status = Command::new(&binary)
+    let mut binary = managed_engine_destination(project, environment);
+    if !binary.is_file() {
+        let exe_name = tofu_manager::win32::exe_name("tofu-db");
+        for candidate in [
+            project.join("bin").join(&exe_name),
+            project.join("target/release").join(&exe_name),
+            project.join("current/bin").join(&exe_name),
+        ] {
+            if candidate.is_file() {
+                binary = candidate;
+                break;
+            }
+        }
+    }
+    let mut command = Command::new(&binary);
+    command
         .current_dir(project)
         .envs(environment)
         .arg("init")
         .arg("--data-dir")
-        .arg(&authority)
+        .arg(&authority);
+    tofu_manager::win32::configure_background_command(&mut command);
+    let status = command
         .status()
         .map_err(|error| format!("Could not run {}: {error}", binary.display()))?;
     if !status.success() {
@@ -152,20 +170,41 @@ pub(crate) fn initialize_storage(
 fn lock_installation(project: &Path) -> Result<File, String> {
     let logs = project.join("logs");
     log_retention::ensure_private_log_directory(&logs).map_err(|error| error.to_string())?;
-    let lock = File::options()
-        .create(true)
-        .append(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(logs.join(".native-install.lock"))
-        .map_err(|error| error.to_string())?;
-    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
-        return Err(format!(
-            "Cannot lock source installation: {}",
-            std::io::Error::last_os_error()
-        ));
+    let lock_path = logs.join(".native-install.lock");
+    #[cfg(unix)]
+    {
+        let lock = File::options()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&lock_path)
+            .map_err(|error| error.to_string())?;
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
+            return Err(format!(
+                "Cannot lock source installation: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(lock)
     }
-    Ok(lock)
+    #[cfg(not(unix))]
+    {
+        if let Ok(meta) = fs::symlink_metadata(&lock_path) {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err("Installation lock path must be a regular file".into());
+            }
+        }
+        let lock = File::options()
+            .create(true)
+            .append(true)
+            .open(&lock_path)
+            .map_err(|error| error.to_string())?;
+        #[cfg(windows)]
+        tofu_manager::win32::lock_file(&lock, true, false)
+            .map_err(|error| format!("Cannot lock source installation: {error}"))?;
+        Ok(lock)
+    }
 }
 
 fn install_frontend(project: &Path, environment: &envpolicy::Env) -> Result<(), String> {
@@ -294,6 +333,7 @@ pub(super) fn run(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
 
     fn scratch(label: &str) -> PathBuf {
@@ -493,54 +533,58 @@ mod tests {
         );
 
         // Failing engine binary fails closed with exit status.
-        let failing_bin = dir.join("failing-tofu-db");
-        fs::write(&failing_bin, "#!/bin/sh\nexit 7\n").expect("write failing bin");
-        fs::set_permissions(&failing_bin, fs::Permissions::from_mode(0o700))
-            .expect("chmod failing bin");
-        env.insert(
-            "TOFUDB_BIN".into(),
-            failing_bin.to_string_lossy().into_owned(),
-        );
-        let fail_err = initialize_storage(&dir, &env).unwrap_err();
-        assert!(
-            fail_err.starts_with("Native storage initialization failed ("),
-            "unexpected failure error: {fail_err}"
-        );
+        #[cfg(unix)]
+        {
+            let failing_bin = dir.join("failing-tofu-db");
+            fs::write(&failing_bin, "#!/bin/sh\nexit 7\n").expect("write failing bin");
+            fs::set_permissions(&failing_bin, fs::Permissions::from_mode(0o700))
+                .expect("chmod failing bin");
+            env.insert(
+                "TOFUDB_BIN".into(),
+                failing_bin.to_string_lossy().into_owned(),
+            );
+            let fail_err = initialize_storage(&dir, &env).unwrap_err();
+            assert!(
+                fail_err.starts_with("Native storage initialization failed ("),
+                "unexpected failure error: {fail_err}"
+            );
 
-        // Succeeding engine binary receives `init --data-dir <authority>` and creates authority markers.
-        let args_log = dir.join("init-args.txt");
-        let ok_bin = dir.join("ok-tofu-db");
-        fs::write(
-            &ok_bin,
-            format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nmkdir -p \"$3\"\n: > \"$3/CONTROL\"\n: > \"$3/store-format.v1\"\nexit 0\n",
-                args_log.display()
-            ),
-        )
-        .expect("write ok bin");
-        fs::set_permissions(&ok_bin, fs::Permissions::from_mode(0o700)).expect("chmod ok bin");
-        env.insert("TOFUDB_BIN".into(), ok_bin.to_string_lossy().into_owned());
-        assert_eq!(initialize_storage(&dir, &env), Ok(()));
-        let recorded = fs::read_to_string(&args_log).expect("read init args");
-        assert_eq!(
-            recorded.lines().collect::<Vec<_>>(),
-            vec![
-                "init",
-                "--data-dir",
-                data_dir.join("tofudb-authority").to_string_lossy().as_ref()
-            ]
-        );
+            // Succeeding engine binary receives `init --data-dir <authority>` and creates authority markers.
+            let args_log = dir.join("init-args.txt");
+            let ok_bin = dir.join("ok-tofu-db");
+            fs::write(
+                &ok_bin,
+                format!(
+                    "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nmkdir -p \"$3\"\n: > \"$3/CONTROL\"\n: > \"$3/store-format.v1\"\nexit 0\n",
+                    args_log.display()
+                ),
+            )
+            .expect("write ok bin");
+            fs::set_permissions(&ok_bin, fs::Permissions::from_mode(0o700)).expect("chmod ok bin");
+            env.insert("TOFUDB_BIN".into(), ok_bin.to_string_lossy().into_owned());
+            assert_eq!(initialize_storage(&dir, &env), Ok(()));
+            let recorded = fs::read_to_string(&args_log).expect("read init args");
+            assert_eq!(
+                recorded.lines().collect::<Vec<_>>(),
+                vec![
+                    "init",
+                    "--data-dir",
+                    data_dir.join("tofudb-authority").to_string_lossy().as_ref()
+                ]
+            );
 
-        // Second call sees existing CONTROL + store-format.v1 and becomes an idempotent no-op.
-        env.insert(
-            "TOFUDB_BIN".into(),
-            failing_bin.to_string_lossy().into_owned(),
-        );
-        assert_eq!(initialize_storage(&dir, &env), Ok(()));
+            // Second call sees existing CONTROL + store-format.v1 and becomes an idempotent no-op.
+            env.insert(
+                "TOFUDB_BIN".into(),
+                failing_bin.to_string_lossy().into_owned(),
+            );
+            assert_eq!(initialize_storage(&dir, &env), Ok(()));
+        }
 
         fs::remove_dir_all(&dir).expect("remove dir");
     }
 
+    #[cfg(unix)]
     #[test]
     fn lock_installation_enforces_private_permissions_and_refuses_symlinks() {
         let dir = scratch("lock");

@@ -1299,7 +1299,6 @@ impl ActiveTurnRegistry {
         Ok(pending)
     }
 
-    #[cfg(target_os = "linux")]
     pub(in crate::engine) fn has_pending_steer(
         &self,
         owner: u64,

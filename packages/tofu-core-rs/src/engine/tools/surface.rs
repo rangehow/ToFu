@@ -2464,6 +2464,7 @@ mod tests {
                 tofu_contracts::timer_management::create_specification(),
                 super::super::device_wait::specification().clone(),
             ];
+            #[cfg(unix)]
             super::super::working_facts::project_specifications(&mut specs);
             specs.push(super::super::response_documents::specification());
             specs.push(super::super::file_effect_inspection::specification());
@@ -2668,6 +2669,7 @@ mod tests {
             tofu_contracts::timer_management::create_specification(),
             super::super::device_wait::specification().clone(),
         ];
+        #[cfg(unix)]
         super::super::working_facts::project_specifications(&mut specs);
         specs.push(super::super::response_documents::specification());
         specs.push(super::super::file_effect_inspection::specification());

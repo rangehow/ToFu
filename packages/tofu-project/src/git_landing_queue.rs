@@ -12,7 +12,6 @@ use crate::radar_queue_core::{mq_fingerprint, mq_repair_accepted};
 use crate::workspace_meta::wt_main_worktree;
 use fs2::FileExt;
 use std::fs::{File, OpenOptions};
-use std::os::unix::fs::OpenOptionsExt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -38,12 +37,10 @@ impl Drop for QueueLease {
 }
 
 fn lock(common: &Path, name: &str) -> ProjectResult<File> {
-    Ok(OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .mode(0o600)
-        .open(common.join(name))?)
+    let mut opts = OpenOptions::new();
+    opts.create(true).truncate(false).write(true);
+    crate::fs_compat::set_open_mode(&mut opts, 0o600);
+    Ok(opts.open(common.join(name))?)
 }
 
 fn now() -> u64 {
@@ -1199,7 +1196,7 @@ impl LandingQueue {
         Ok(serde_json::from_slice(&output.stdout).ok())
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn repairs(&self, dispatcher: &Path) -> ProjectResult<()> {
         self.dispatch_repairs(&|request| Self::dispatch_executable(dispatcher, request))
             .map(|_| ())
@@ -1258,6 +1255,7 @@ impl LandingQueue {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
     fn git(path: &Path, args: &[&str]) -> String {
@@ -1297,6 +1295,7 @@ mod tests {
         main.join(".git").join("tofu-merge-queue.json")
     }
 
+    #[cfg(unix)]
     #[test]
     fn blocked_branch_does_not_hold_ready_commits_or_dispatch_again_after_an_unrelated_merge() {
         let root = TempDirGuard::new("tofu-merge-queue-test-").unwrap();
@@ -1600,6 +1599,7 @@ printf '{"commandId":"%s","disposition":"replayed"}\n' "$id"
         assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), stamp);
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_failed_bootstrap_names_what_failed_instead_of_a_missing_configuration() {
         let root = TempDirGuard::new("tofu-merge-queue-test-").unwrap();

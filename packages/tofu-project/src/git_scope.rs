@@ -336,16 +336,13 @@ fn is_searchable_dir(path: &str) -> bool {
     let Ok(meta) = fs::metadata(path) else {
         return false;
     };
-    if !meta.is_dir() {
-        return false;
-    }
     #[cfg(unix)]
     {
-        (meta.permissions().mode() & 0o111) != 0
+        meta.is_dir() && (meta.permissions().mode() & 0o111) != 0
     }
     #[cfg(not(unix))]
     {
-        true
+        meta.is_dir()
     }
 }
 

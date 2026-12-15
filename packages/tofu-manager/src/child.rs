@@ -10,6 +10,7 @@ use crate::envpolicy::Env;
 use crate::timing::{now, sleep, Deadline};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -71,11 +72,16 @@ trait PrivateDir {
 
 impl PrivateDir for fs::DirBuilder {
     fn mode_private(&mut self) -> &mut Self {
-        use std::os::unix::fs::DirBuilderExt;
-        self.mode(0o700)
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            self.mode(0o700);
+        }
+        self
     }
 }
 
+#[cfg(unix)]
 fn stop_group(child: &mut Child, grace: f64) {
     let pid = child.id() as libc::pid_t;
     unsafe {
@@ -91,6 +97,15 @@ fn stop_group(child: &mut Child, grace: f64) {
     unsafe {
         libc::killpg(pid, libc::SIGKILL);
     }
+    let _ = child.wait();
+}
+
+#[cfg(windows)]
+fn stop_group(child: &mut Child, _grace: f64, job: Option<&crate::win32::ProcessJob>) {
+    if let Some(job) = job {
+        job.terminate(1);
+    }
+    let _ = child.kill();
     let _ = child.wait();
 }
 
@@ -187,6 +202,8 @@ pub fn run(spec: Spec) -> Result<Output, String> {
         } else {
             Stdio::null()
         });
+    crate::win32::configure_background_command(&mut command);
+    #[cfg(unix)]
     unsafe {
         command.pre_exec(|| {
             libc::setsid();
@@ -195,6 +212,8 @@ pub fn run(spec: Spec) -> Result<Output, String> {
     }
     let started = now();
     let deadline = Deadline::after(spec.timeout);
+    #[cfg(windows)]
+    let child_job = crate::win32::ProcessJob::new().ok();
     let mut child = command.spawn().map_err(|error| {
         format!(
             "{} could not start {} in {}: {error}",
@@ -203,6 +222,10 @@ pub fn run(spec: Spec) -> Result<Output, String> {
             spec.cwd.display()
         )
     })?;
+    #[cfg(windows)]
+    if let Some(ref job) = child_job {
+        let _ = job.assign_child(&child);
+    }
     if let Some(input) = spec.stdin {
         if let Some(mut pipe) = child.stdin.take() {
             let _ = pipe.write_all(&input);
@@ -280,12 +303,18 @@ pub fn run(spec: Spec) -> Result<Output, String> {
         sleep(0.1);
     };
     let exit_code = status.and_then(|status| status.code());
+    #[cfg(unix)]
     let signal = status.and_then(|status| {
         use std::os::unix::process::ExitStatusExt;
         status.signal()
     });
+    #[cfg(not(unix))]
+    let signal: Option<i32> = None;
     if !failure.is_empty() || exit_code != Some(0) {
+        #[cfg(unix)]
         stop_group(&mut child, spec.termination_grace);
+        #[cfg(windows)]
+        stop_group(&mut child, spec.termination_grace, child_job.as_ref());
     }
     if spec.progress.is_some() && failure.is_empty() {
         for relay in relays.iter_mut() {

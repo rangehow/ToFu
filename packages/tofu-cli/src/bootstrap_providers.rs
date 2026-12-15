@@ -9,6 +9,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpStream, ToSocketAddrs};
+#[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -93,11 +94,31 @@ pub fn bootstrap_data_root(base_dir: &Path, env: &Env) -> PathBuf {
     }
 
     let per_user_data = || -> PathBuf {
+        if cfg!(windows) {
+            if let Some(local) = env
+                .get("LOCALAPPDATA")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+            {
+                return PathBuf::from(local).join("Tofu").join("data");
+            }
+            if let Some(profile) = env
+                .get("USERPROFILE")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+            {
+                return PathBuf::from(profile)
+                    .join("AppData")
+                    .join("Local")
+                    .join("Tofu")
+                    .join("data");
+            }
+        }
         let home = env
             .get("HOME")
             .filter(|h| !h.is_empty())
             .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("/tmp"));
+            .unwrap_or_else(std::env::temp_dir);
         if cfg!(target_os = "macos") {
             home.join("Library/Application Support/Tofu/data")
         } else {
@@ -883,11 +904,15 @@ fn atomic_write_json(
     let tmp = parent.join(format!("{prefix}{}-{seq}.tmp", std::process::id()));
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
+    #[cfg(unix)]
     if let Some(m) = mode {
         opts.mode(m);
     }
+    #[cfg(not(unix))]
+    let _ = mode;
     let write_res = (|| -> io::Result<()> {
         let mut file = opts.open(&tmp)?;
+        #[cfg(unix)]
         if let Some(m) = mode {
             let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(m));
         }
@@ -936,15 +961,19 @@ pub fn persist_provider(
         server_config_lock::acquire(&config_path).map_err(|error| error.to_string())?;
     let (mut config, config_mode): (Map<String, Value>, u32) =
         match fs::read_to_string(&config_path) {
-            Ok(text) => (
-                serde_json::from_str(&text)
-                    .map_err(|error| format!("Invalid server configuration: {error}"))?,
-                fs::metadata(&config_path)
+            Ok(text) => {
+                let parsed = serde_json::from_str(&text)
+                    .map_err(|error| format!("Invalid server configuration: {error}"))?;
+                #[cfg(unix)]
+                let existing_mode = fs::metadata(&config_path)
                     .map_err(|error| error.to_string())?
                     .permissions()
                     .mode()
-                    & 0o777,
-            ),
+                    & 0o777;
+                #[cfg(not(unix))]
+                let existing_mode = 0o600;
+                (parsed, existing_mode)
+            }
             Err(error) if error.kind() == io::ErrorKind::NotFound => (Map::new(), 0o600),
             Err(error) => return Err(error.to_string()),
         };

@@ -310,54 +310,119 @@ impl LifecycleManager {
         if let Some(error) = self.identity_error(s, status) {
             return (false, false, error);
         }
-        if unsafe { libc::kill(pid as i32, libc::SIGTERM) } != 0 {
-            let error = std::io::Error::last_os_error();
-            if error.raw_os_error() == Some(libc::ESRCH) {
+        #[cfg(unix)]
+        {
+            if unsafe { libc::kill(pid as i32, libc::SIGTERM) } != 0 {
+                let error = std::io::Error::last_os_error();
+                if error.raw_os_error() == Some(libc::ESRCH) {
+                    return (true, false, "already stopped".into());
+                }
+                return (false, false, format!("SIGTERM failed: {error}"));
+            }
+            let started = Instant::now();
+            mlog!(
+                Info,
+                "worker pid={pid} SIGTERM sent; waiting up to {timeout:.1}s for graceful shutdown"
+            );
+            let deadline = Deadline::after(timeout);
+            while !deadline.expired() {
+                if !procfs::pid_is_alive(pid) {
+                    return (
+                        true,
+                        false,
+                        Self::log_terminated_worker_exit(status, started.elapsed().as_secs_f64()),
+                    );
+                }
+                sleep(0.2);
+            }
+            mlog!(
+                Warning,
+                "worker pid={pid} still alive {:.1}s after SIGTERM; escalating to SIGKILL (worker shutdown sequence was pre-empted)",
+                started.elapsed().as_secs_f64()
+            );
+            if unsafe { libc::kill(pid as i32, libc::SIGKILL) } != 0 {
+                let error = std::io::Error::last_os_error();
+                if error.raw_os_error() == Some(libc::ESRCH) {
+                    return (true, false, "stopped cleanly".into());
+                }
+                return (false, false, format!("SIGKILL failed: {error}"));
+            }
+            let deadline = Deadline::after(2.0);
+            while !deadline.expired() {
+                if !procfs::pid_is_alive(pid) {
+                    mlog!(
+                        Info,
+                        "worker pid={pid} exited after SIGKILL ({:.1}s after SIGTERM)",
+                        started.elapsed().as_secs_f64()
+                    );
+                    return (true, true, "stopped with SIGKILL".into());
+                }
+                sleep(0.1);
+            }
+            (false, true, format!("pid {pid} survived SIGKILL"))
+        }
+        #[cfg(windows)]
+        {
+            if !procfs::pid_is_alive(pid) {
                 return (true, false, "already stopped".into());
             }
-            return (false, false, format!("SIGTERM failed: {error}"));
-        }
-        let started = Instant::now();
-        mlog!(
-            Info,
-            "worker pid={pid} SIGTERM sent; waiting up to {timeout:.1}s for graceful shutdown"
-        );
-        let deadline = Deadline::after(timeout);
-        while !deadline.expired() {
-            if !procfs::pid_is_alive(pid) {
-                return (
-                    true,
-                    false,
-                    Self::log_terminated_worker_exit(status, started.elapsed().as_secs_f64()),
-                );
-            }
-            sleep(0.2);
-        }
-        mlog!(
-            Warning,
-            "worker pid={pid} still alive {:.1}s after SIGTERM; escalating to SIGKILL (worker shutdown sequence was pre-empted)",
-            started.elapsed().as_secs_f64()
-        );
-        if unsafe { libc::kill(pid as i32, libc::SIGKILL) } != 0 {
-            let error = std::io::Error::last_os_error();
-            if error.raw_os_error() == Some(libc::ESRCH) {
-                return (true, false, "stopped cleanly".into());
-            }
-            return (false, false, format!("SIGKILL failed: {error}"));
-        }
-        let deadline = Deadline::after(2.0);
-        while !deadline.expired() {
-            if !procfs::pid_is_alive(pid) {
+            let started = Instant::now();
+            // Closing the supervised worker's stdin pipe delivers a graceful
+            // shutdown signal to `tofu-server` without requiring a console.
+            let signaled = {
+                let mut guard = self
+                    .worker_control
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if guard.as_ref().is_some_and(|(held_pid, _)| *held_pid == pid) {
+                    *guard = None;
+                    true
+                } else {
+                    false
+                }
+            };
+            if signaled {
                 mlog!(
                     Info,
-                    "worker pid={pid} exited after SIGKILL ({:.1}s after SIGTERM)",
+                    "worker pid={pid} control pipe closed; waiting up to {timeout:.1}s for graceful shutdown"
+                );
+                let deadline = Deadline::after(timeout);
+                while !deadline.expired() {
+                    if !procfs::pid_is_alive(pid) {
+                        return (
+                            true,
+                            false,
+                            Self::log_terminated_worker_exit(
+                                status,
+                                started.elapsed().as_secs_f64(),
+                            ),
+                        );
+                    }
+                    sleep(0.2);
+                }
+                mlog!(
+                    Warning,
+                    "worker pid={pid} still alive {:.1}s after graceful close; terminating process",
                     started.elapsed().as_secs_f64()
                 );
-                return (true, true, "stopped with SIGKILL".into());
             }
-            sleep(0.1);
+            if !crate::win32::terminate_pid(pid as u32, 1) && !procfs::pid_is_alive(pid) {
+                return (true, false, "stopped cleanly".into());
+            }
+            let deadline = Deadline::after(2.0);
+            while !deadline.expired() {
+                if !procfs::pid_is_alive(pid) {
+                    mlog!(
+                        Info,
+                        "worker pid={pid} terminated ({:.1}s elapsed)",
+                        started.elapsed().as_secs_f64()
+                    );
+                    return (true, true, "terminated".into());
+                }
+                sleep(0.1);
+            }
+            (false, true, format!("pid {pid} survived TerminateProcess"))
         }
-        (false, true, format!("pid {pid} survived SIGKILL"))
     }
 
     pub fn stop(&self, source: &str) -> Object {

@@ -6,7 +6,6 @@ use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::{File, OpenOptions};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use tofu_contracts::assignment_publication::DeliveryMode;
 
 use crate::landing_ops_core::{
@@ -41,11 +40,10 @@ struct OwnedGitLock {
 
 impl IndexLock {
     fn acquire(index: &Path) -> ProjectResult<Self> {
-        let lease = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .mode(0o600)
+        let mut opts = OpenOptions::new();
+        opts.create(true).truncate(false).write(true);
+        crate::fs_compat::set_open_mode(&mut opts, 0o600);
+        let lease = opts
             // landing-fix: 166d58ed5 tofu-landing-publication.lock
             .open(index.with_file_name("tofu-landing-publication.lock"))?;
         // Serialize competing native publishers cleanly via blocking flock
@@ -89,11 +87,20 @@ impl OwnedGitLock {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
             Err(error) => return Err(error.into()),
         }
-        OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&owner)?;
+        let mut owner_opts = OpenOptions::new();
+        owner_opts.write(true).create_new(true);
+        crate::fs_compat::set_open_mode(&mut owner_opts, 0o600);
+        #[cfg(unix)]
+        owner_opts.open(&owner)?;
+        #[cfg(not(unix))]
+        {
+            let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let mut owner_file = owner_opts.open(&owner)?;
+            owner_file.write_all(
+                format!("tofu-landing-owner:{}:{seq}\n", std::process::id()).as_bytes(),
+            )?;
+            owner_file.flush()?;
+        }
         let lock = Self { path, owner };
         fs::hard_link(&lock.owner, &lock.path).map_err(|error| {
             if error.kind() == std::io::ErrorKind::AlreadyExists {
@@ -109,14 +116,35 @@ impl OwnedGitLock {
     }
 
     fn owns(path: &Path, owner: &Path) -> bool {
-        match (fs::symlink_metadata(path), fs::symlink_metadata(owner)) {
-            (Ok(path), Ok(owner)) => {
-                path.is_file()
-                    && owner.is_file()
-                    && path.dev() == owner.dev()
-                    && path.ino() == owner.ino()
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            match (fs::symlink_metadata(path), fs::symlink_metadata(owner)) {
+                (Ok(path), Ok(owner)) => {
+                    path.is_file()
+                        && owner.is_file()
+                        && path.dev() == owner.dev()
+                        && path.ino() == owner.ino()
+                }
+                _ => false,
             }
-            _ => false,
+        }
+        #[cfg(not(unix))]
+        {
+            match (fs::symlink_metadata(path), fs::symlink_metadata(owner)) {
+                (Ok(path_meta), Ok(owner_meta))
+                    if path_meta.is_file()
+                        && owner_meta.is_file()
+                        && path_meta.len() > 0
+                        && path_meta.len() == owner_meta.len() =>
+                {
+                    match (fs::read(path), fs::read(owner)) {
+                        (Ok(p), Ok(o)) => p.starts_with(b"tofu-landing-owner:") && p == o,
+                        _ => false,
+                    }
+                }
+                _ => false,
+            }
         }
     }
 }
@@ -198,14 +226,7 @@ fn read(path: &Path) -> ProjectResult<Vec<u8>> {
 }
 
 fn read_record(path: &Path) -> ProjectResult<PendingLanding> {
-    use rustix::fs::{open, Mode, OFlags};
-    let fd = open(
-        path,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .map_err(std::io::Error::from)?;
-    let file = File::from(fd);
+    let file = crate::fs_compat::open_regular_nofollow(path)?;
     if !file.metadata()?.is_file() {
         return Err(landing_err("Publication receipt must be an ordinary file"));
     }
@@ -436,6 +457,10 @@ fn hash(bytes: &[u8]) -> String {
 }
 
 fn sync(path: &Path) -> ProjectResult<()> {
+    #[cfg(not(unix))]
+    if path.is_dir() {
+        return Ok(());
+    }
     File::open(path)
         .and_then(|file| file.sync_all())
         .map_err(|error| landing_err(format!("syncing {}: {error}", path.display())))
@@ -444,10 +469,10 @@ fn sync(path: &Path) -> ProjectResult<()> {
 fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> ProjectResult<()> {
     let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let temporary = path.with_file_name(format!(".tofu-landing-{}-{seq}", std::process::id()));
-    let mut output = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(mode)
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    crate::fs_compat::set_open_mode(&mut opts, mode);
+    let mut output = opts
         .open(&temporary)
         .map_err(|error| landing_err(format!("creating {}: {error}", temporary.display())))?;
     let guard = PreparedLandingIndex(temporary);
@@ -1032,7 +1057,7 @@ fn finish_inner(
     managed_adoption::install_admin(index, pending_admin)?;
     if let Some(bytes) = prepared_index_bytes {
         let mode = match fs::metadata(index) {
-            Ok(metadata) => metadata.permissions().mode(),
+            Ok(metadata) => crate::fs_compat::permissions_mode(&metadata),
             Err(error) if record.input_snapshot && error.kind() == std::io::ErrorKind::NotFound => {
                 0o600
             }
@@ -1250,9 +1275,9 @@ fn verify_generated_tree(
         )));
     }
     if matches!(family, "runtime" | "styles") && root.join("node_modules").is_dir() {
-        std::os::unix::fs::symlink(
-            root.join("node_modules"),
-            snapshot.path().join("node_modules"),
+        crate::fs_compat::symlink_auto(
+            &root.join("node_modules"),
+            &snapshot.path().join("node_modules"),
         )?;
     }
     let verified = Command::new(&generator[0])
@@ -1467,7 +1492,7 @@ fn write_bundle(
     manifest: &ResolutionManifest,
     inputs: &[ConflictInputs],
 ) -> ProjectResult<()> {
-    std::fs::DirBuilder::new().mode(0o700).create(directory)?;
+    crate::fs_compat::create_dir_private(directory)?;
     for input in inputs {
         for (side, bytes) in [
             ("base", &input.base),
@@ -2750,7 +2775,8 @@ mod tests {
             fs::write(top.join(&name), format!("line1-{idx}\nline2-{idx}\n")).unwrap();
         }
         fs::write(top.join("win.bat"), "echo hello\necho world\n").unwrap();
-        std::os::unix::fs::symlink("batch/file-00.txt", top.join("link.txt")).unwrap();
+        crate::fs_compat::symlink_auto(Path::new("batch/file-00.txt"), &top.join("link.txt"))
+            .unwrap();
         git(top, &["add", "batch", "win.bat", "link.txt"]);
         git(
             top,
@@ -2838,6 +2864,7 @@ mod tests {
     /// behind then claims an interruption that never happened, and every later
     /// landing refuses with `an interrupted landing is pending` until a person
     /// runs recover-landing.
+    #[cfg(unix)]
     #[test]
     fn a_land_that_aborts_before_mutation_leaves_no_pending_record() {
         use std::os::unix::fs::PermissionsExt;

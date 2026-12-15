@@ -1,3 +1,4 @@
+#![cfg(unix)]
 //! The manager-activation prover may only call a manager active on a
 //! `/proc/self/exe`-derived digest that equals the published file's digest.
 //!

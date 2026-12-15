@@ -28,7 +28,7 @@ fn main() {
         println!("tofu-runtime-ops-cli {}", tofu_runtime_ops::VERSION);
         return;
     }
-    let res = if args[0] == "rootless-vm"
+    let res: Result<(), String> = if args[0] == "rootless-vm"
         && args.get(1).is_some_and(|subcommand| {
             matches!(
                 subcommand.as_str(),

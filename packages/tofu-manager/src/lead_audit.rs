@@ -28,17 +28,11 @@ pub fn stream_directory(logs_dir: &Path) -> PathBuf {
 }
 
 fn local_date(epoch: f64) -> String {
-    let seconds = epoch.floor() as libc::time_t;
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    unsafe {
-        libc::localtime_r(&seconds, &mut tm);
-    }
-    format!(
-        "{:04}-{:02}-{:02}",
-        tm.tm_year + 1900,
-        tm.tm_mon + 1,
-        tm.tm_mday
-    )
+    let seconds = epoch.floor() as i64;
+    let Some(civil) = crate::timing::local_civil(seconds) else {
+        return "1970-01-01".to_owned();
+    };
+    format!("{:04}-{:02}-{:02}", civil.year, civil.month, civil.day)
 }
 
 /// Extract the `YYYY-MM-DD` date from a filename matching `^lead-audit-(\d{4}-\d{2}-\d{2})\.jsonl$`.
@@ -119,7 +113,7 @@ pub fn record(kind: &str, fields: &Object, logs_dir: &Path) -> bool {
     record_at(kind, fields, logs_dir, crate::timing::now())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::os::unix::fs::{symlink, PermissionsExt};

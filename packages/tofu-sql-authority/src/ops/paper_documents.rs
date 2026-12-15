@@ -5,8 +5,6 @@
 //! Records go through the generic record primitive (`_records._record_get` /
 //! `_record_put`): sorted orjson BLOBs with a per-record version.
 
-use std::io::Read;
-
 use serde_json::{json, Map, Value};
 
 use super::paper_artifacts::contract::{limit, python_json_dumps, sha256_hex, source_binding_key, validate};
@@ -168,7 +166,7 @@ fn projection(session: &Session<'_>, owner: i64, row: &Map<String, Value>) -> Op
 /// `secrets.token_hex(32)`.
 fn token_hex_32() -> OpResult<String> {
     let mut bytes = [0u8; 32];
-    match std::fs::File::open("/dev/urandom").and_then(|mut file| file.read_exact(&mut bytes)) {
+    match crate::platform::fill_os_random(&mut bytes) {
         Ok(()) => Ok(hex::encode(bytes)),
         Err(error) => internal(format!("urandom: {error}")),
     }

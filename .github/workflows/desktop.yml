@@ -77,16 +77,16 @@ jobs:
           fi
           cargo build --locked --profile dist --target "${{ matrix.rust_target }}" \
             -p tofu-cli --bin tofu \
+            -p tofu-manager --bin tofu-manager \
             -p tofu-db --bin tofu-db \
             -p tofu-sql-authority --bin tofu-sql-authority \
             -p tofu-server --bin tofu-server \
             -p tofu-overleaf-mcp --bin tofu-overleaf-mcp \
             -p tofu-node --bin tofu-node
-          mkdir -p target/release
-          cp "target/${{ matrix.rust_target }}/dist/"tofu* target/release/
           npm ci
           npm run build:frontend
-          bash scripts/build_desktop_bundle.sh --skip-build
+          node scripts/frontend_bundle_digest.mjs --project . --quiet
+          bash scripts/build_desktop_bundle.sh --skip-build --bin-dir "target/${{ matrix.rust_target }}/dist"
 
       - name: Collect artifacts
         id: collect
@@ -107,8 +107,52 @@ jobs:
             asset="Tofu-${version}-macos-${{ matrix.asset_arch }}.dmg"
           fi
           [[ -f "dist/${asset}" ]] || { echo "missing dist/${asset}" >&2; exit 1; }
+          [[ -f "dist/${asset}.sha256" ]] || { echo "missing dist/${asset}.sha256" >&2; exit 1; }
           echo "asset=${asset}" >> "${GITHUB_OUTPUT}"
           echo "version=${version}" >> "${GITHUB_OUTPUT}"
+
+      - name: Smoke-verify packaged bundle
+        run: |
+          set -euo pipefail
+          asset="dist/${{ steps.collect.outputs.asset }}"
+          smoke_dir="$(mktemp -d)"
+          trap 'rm -rf "$smoke_dir"' EXIT
+
+          if [[ "${{ matrix.asset_os }}" == "windows" ]]; then
+            zip_win="$(cygpath -w "$asset")"
+            out_win="$(cygpath -w "$smoke_dir")"
+            powershell -NoProfile -NonInteractive -Command \
+              "Expand-Archive -LiteralPath '$zip_win' -DestinationPath '$out_win' -Force"
+            node scripts/frontend_bundle_digest.mjs --project "$smoke_dir" --quiet
+            "$smoke_dir/Tofu.exe" --help >/dev/null
+            "$smoke_dir/bin/tofu.exe" version --json >/dev/null
+            "$smoke_dir/bin/tofu-manager.exe" source-fingerprint >/dev/null
+            "$smoke_dir/bin/tofu-server.exe" --help >/dev/null
+            "$smoke_dir/bin/tofu-db.exe" --build-info >/dev/null
+            "$smoke_dir/bin/tofu-node.exe" --help >/dev/null
+            "$smoke_dir/bin/tofu-project-cli.exe" --help >/dev/null
+            # Verify multicall argv[0] dispatch for tofu-engine.exe & tofu-mcp-host.exe.
+            engine_help="$("$smoke_dir/bin/tofu-engine.exe" --help 2>&1 || true)"
+            [[ "$engine_help" == *"tofu-engine"* ]] || { echo "tofu-engine.exe multicall check failed: $engine_help" >&2; exit 1; }
+            mcp_help="$("$smoke_dir/bin/tofu-mcp-host.exe" --help 2>&1 || true)"
+            [[ "$mcp_help" == *"tofu-mcp-host"* ]] || { echo "tofu-mcp-host.exe multicall check failed: $mcp_help" >&2; exit 1; }
+          elif [[ "${{ matrix.asset_os }}" == "linux" ]]; then
+            tar -xzf "$asset" -C "$smoke_dir"
+            node scripts/frontend_bundle_digest.mjs --project "$smoke_dir" --quiet
+            "$smoke_dir/Tofu" --help >/dev/null
+            "$smoke_dir/bin/tofu" version --json >/dev/null
+            "$smoke_dir/bin/tofu-manager" source-fingerprint >/dev/null
+            "$smoke_dir/bin/tofu-server" --help >/dev/null
+            "$smoke_dir/bin/tofu-db" --build-info >/dev/null
+            "$smoke_dir/bin/tofu-node" --help >/dev/null
+            "$smoke_dir/bin/tofu-project-cli" --help >/dev/null
+          else
+            node scripts/frontend_bundle_digest.mjs --project "dist/desktop/Tofu.app/Contents/Resources" --quiet
+            if [[ "$(uname -m)" == "${{ matrix.asset_arch }}" ]]; then
+              "dist/desktop/Tofu.app/Contents/MacOS/Tofu" --help >/dev/null
+              "dist/desktop/Tofu.app/Contents/Resources/bin/tofu-manager" source-fingerprint >/dev/null
+            fi
+          fi
 
       - uses: actions/upload-artifact@v4
         with:

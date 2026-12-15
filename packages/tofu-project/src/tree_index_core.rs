@@ -5,7 +5,6 @@
 use serde_json::{json, Value};
 use std::fs::{self, File};
 use std::io::Write;
-use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 use crate::error::{ProjectError, ProjectResult};
@@ -365,18 +364,28 @@ pub fn storage_scan_dir(
             Ok(m) => m,
             Err(_) => return json!({"ok": false}),
         };
-        let is_reg = (info.mode() & 0o170000) == 0o100000;
-        if !is_reg || info.nlink() != 1 || owner_uid.is_some_and(|u| info.uid() != u) {
+        let is_reg = (crate::fs_compat::meta_mode(&info) & 0o170000) == 0o100000;
+        #[cfg(unix)]
+        let owned_single_link = {
+            use std::os::unix::fs::MetadataExt;
+            info.nlink() == 1 && !owner_uid.is_some_and(|u| info.uid() != u)
+        };
+        #[cfg(not(unix))]
+        let owned_single_link = {
+            let _ = owner_uid;
+            true
+        };
+        if !is_reg || !owned_single_link {
             continue;
         }
-        let mtime = info.mtime() as f64 + (info.mtime_nsec() as f64 / 1_000_000_000.0);
+        let mtime = crate::fs_compat::meta_mtime_secs_f64(&info);
         if let Some(pid) = staging_pid {
             if now_s - mtime > orphan_age_s {
                 stale_staging.push((name, pid));
             }
             continue;
         }
-        let size = info.size();
+        let size = info.len();
         total += size;
         if name == target_name {
             replacement = size;

@@ -28,6 +28,7 @@ use std::fmt;
 use std::fs;
 use std::io::{self, BufReader, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
@@ -650,6 +651,7 @@ pub struct PgInterruptHandle(PgInterruptSocket);
 #[derive(Debug)]
 enum PgInterruptSocket {
     Tcp(TcpStream),
+    #[cfg(unix)]
     Unix(UnixStream),
 }
 
@@ -659,6 +661,7 @@ impl PgInterruptHandle {
             PgInterruptSocket::Tcp(s) => {
                 let _ = s.shutdown(Shutdown::Both);
             }
+            #[cfg(unix)]
             PgInterruptSocket::Unix(s) => {
                 let _ = s.shutdown(Shutdown::Both);
             }
@@ -841,6 +844,7 @@ fn build_tls_config(config: &PgConfig) -> Result<Arc<ClientConfig>, PgError> {
 enum PgStream {
     Tcp(TcpStream),
     TcpTls(Box<StreamOwned<ClientConnection, TcpStream>>),
+    #[cfg(unix)]
     Unix(UnixStream),
 }
 
@@ -855,6 +859,7 @@ impl PgStream {
                 s.sock.set_read_timeout(timeout)?;
                 s.sock.set_write_timeout(timeout)
             }
+            #[cfg(unix)]
             PgStream::Unix(s) => {
                 s.set_read_timeout(timeout)?;
                 s.set_write_timeout(timeout)
@@ -866,6 +871,7 @@ impl PgStream {
         match self {
             PgStream::Tcp(s) => s.set_read_timeout(timeout),
             PgStream::TcpTls(s) => s.sock.set_read_timeout(timeout),
+            #[cfg(unix)]
             PgStream::Unix(s) => s.set_read_timeout(timeout),
         }
     }
@@ -874,6 +880,7 @@ impl PgStream {
         match self {
             PgStream::Tcp(s) => Ok(PgInterruptHandle(PgInterruptSocket::Tcp(s.try_clone()?))),
             PgStream::TcpTls(s) => Ok(PgInterruptHandle(PgInterruptSocket::Tcp(s.sock.try_clone()?))),
+            #[cfg(unix)]
             PgStream::Unix(s) => Ok(PgInterruptHandle(PgInterruptSocket::Unix(s.try_clone()?))),
         }
     }
@@ -884,6 +891,7 @@ impl Read for PgStream {
         match self {
             PgStream::Tcp(s) => s.read(buf),
             PgStream::TcpTls(s) => s.read(buf),
+            #[cfg(unix)]
             PgStream::Unix(s) => s.read(buf),
         }
     }
@@ -894,6 +902,7 @@ impl Write for PgStream {
         match self {
             PgStream::Tcp(s) => s.write(buf),
             PgStream::TcpTls(s) => s.write(buf),
+            #[cfg(unix)]
             PgStream::Unix(s) => s.write(buf),
         }
     }
@@ -902,6 +911,7 @@ impl Write for PgStream {
         match self {
             PgStream::Tcp(s) => s.flush(),
             PgStream::TcpTls(s) => s.flush(),
+            #[cfg(unix)]
             PgStream::Unix(s) => s.flush(),
         }
     }
@@ -1471,12 +1481,22 @@ fn open_stream(config: &PgConfig) -> Result<(PgStream, bool), PgError> {
         if matches!(config.sslmode, PgSslMode::Require | PgSslMode::VerifyCa | PgSslMode::VerifyFull) {
             return Err(PgError::config("TLS sslmode requires TCP, not a Unix domain socket"));
         }
-        let path = config.unix_socket_path();
-        let unix = UnixStream::connect(&path)
-            .map_err(|e| PgError::transport(format!("cannot connect to Unix socket {}: {e}", path.display())))?;
-        unix.set_read_timeout(Some(config.connect_timeout)).map_err(PgError::from_io)?;
-        unix.set_write_timeout(Some(config.connect_timeout)).map_err(PgError::from_io)?;
-        return Ok((PgStream::Unix(unix), false));
+        #[cfg(unix)]
+        {
+            let path = config.unix_socket_path();
+            let unix = UnixStream::connect(&path)
+                .map_err(|e| PgError::transport(format!("cannot connect to Unix socket {}: {e}", path.display())))?;
+            unix.set_read_timeout(Some(config.connect_timeout)).map_err(PgError::from_io)?;
+            unix.set_write_timeout(Some(config.connect_timeout)).map_err(PgError::from_io)?;
+            return Ok((PgStream::Unix(unix), false));
+        }
+        #[cfg(not(unix))]
+        {
+            return Err(PgError::transport(format!(
+                "Unix domain sockets are not supported on this platform ({})",
+                config.unix_socket_path().display()
+            )));
+        }
     }
 
     let addrs: Vec<SocketAddr> = (config.host.as_str(), config.port)

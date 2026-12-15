@@ -10,7 +10,9 @@
 use serde_json::{Map, Value};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
+#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
+#[cfg(unix)]
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 
@@ -31,22 +33,40 @@ struct StoreLock {
 impl StoreLock {
     fn acquire(path: &Path, exclusive: bool) -> StoreLock {
         let mut options = OpenOptions::new();
-        options.read(true).write(true).mode(0o644);
+        options.read(true).write(true);
+        #[cfg(unix)]
+        options.mode(0o644);
         if exclusive {
             options.create(true);
         }
         let Ok(file) = options.open(lock_path(path)) else {
             return StoreLock { _file: None };
         };
-        let operation = if exclusive {
-            libc::LOCK_EX
-        } else {
-            libc::LOCK_SH
-        };
-        unsafe {
-            libc::flock(file.as_raw_fd(), operation);
+        #[cfg(unix)]
+        {
+            let operation = if exclusive {
+                libc::LOCK_EX
+            } else {
+                libc::LOCK_SH
+            };
+            unsafe {
+                libc::flock(file.as_raw_fd(), operation);
+            }
+        }
+        #[cfg(windows)]
+        {
+            let _ = crate::win32::lock_file(&file, exclusive, false);
         }
         StoreLock { _file: Some(file) }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for StoreLock {
+    fn drop(&mut self) {
+        if let Some(ref file) = self._file {
+            let _ = crate::win32::unlock_file(file);
+        }
     }
 }
 
@@ -94,14 +114,14 @@ pub fn write_atomic(path: &Path, value: &Value) -> io::Result<()> {
     let mut text = python_pretty(value);
     text.push('\n');
     let result = (|| {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o644)
-            .open(&temporary)?;
+        let mut options = OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        options.mode(0o644);
+        let mut file = options.open(&temporary)?;
         file.write_all(text.as_bytes())?;
         file.sync_all()?;
+        drop(file);
         fs::rename(&temporary, path)
     })();
     if result.is_err() {
@@ -122,14 +142,14 @@ pub fn write_private_atomic(path: &Path, value: &Value) -> io::Result<()> {
     let temporary = path.with_file_name(format!(".{}.{}.tmp", name, std::process::id()));
     let _lock = StoreLock::acquire(path, true);
     let result = (|| {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&temporary)?;
+        let mut options = OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        let mut file = options.open(&temporary)?;
         file.write_all(python_pretty(value).as_bytes())?;
         file.sync_all()?;
+        drop(file);
         fs::rename(&temporary, path)
     })();
     if result.is_err() {

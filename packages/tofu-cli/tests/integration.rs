@@ -1,3 +1,4 @@
+#![cfg(unix)]
 //! End-to-end Rust integration tests for the unified `tofu` binary:
 //! loopback mock supervisor HTTP protocol parity, live health/doctor probes,
 //! lock/storage-lease inspection, version inventory, log tailing, and

@@ -15,8 +15,8 @@ use crate::routes::http_client::{
     open_post_stream, request_bytes, sse_channel_response, OpenedStreamResponse,
 };
 use crate::routes::llm_live::{
-    build_upstream_chat_request_with_options, is_anthropic_protocol, is_responses_protocol,
-    parse_blocking_completion, UpstreamChatOptions,
+    apply_session_affinity_headers, build_upstream_chat_request_with_options,
+    is_anthropic_protocol, is_responses_protocol, parse_blocking_completion, UpstreamChatOptions,
 };
 use crate::routes::{
     now_millis, now_seconds, parse_json_body, percent_decode_segment, random_hex,
@@ -836,6 +836,7 @@ fn build_passthrough_responses_request(
     target: &crate::routes::http_client::ResolvedProviderTarget,
     obj: &Map<String, Value>,
     stream: bool,
+    headers: &HeaderMap,
 ) -> (String, Vec<(String, String)>, Vec<u8>) {
     let mut hdrs = vec![
         ("Content-Type".to_owned(), "application/json".to_owned()),
@@ -851,6 +852,15 @@ fn build_passthrough_responses_request(
     for (k, v) in &target.extra_headers {
         hdrs.push((k.clone(), v.clone()));
     }
+    apply_session_affinity_headers(
+        &mut hdrs,
+        target,
+        headers
+            .get("x-opencode-session")
+            .and_then(|v| v.to_str().ok()),
+        headers.get("mt-session-id").and_then(|v| v.to_str().ok()),
+        obj.get("user").and_then(Value::as_str),
+    );
     if !target.api_key.is_empty()
         && !hdrs
             .iter()
@@ -1042,6 +1052,10 @@ pub(crate) async fn handle(
                 service_tier: obj.get("service_tier").and_then(Value::as_str),
                 store: obj.get("store").and_then(Value::as_bool),
                 anthropic_beta: headers.get("anthropic-beta").and_then(|v| v.to_str().ok()),
+                opencode_session: headers
+                    .get("x-opencode-session")
+                    .and_then(|v| v.to_str().ok()),
+                mt_session_id: headers.get("mt-session-id").and_then(|v| v.to_str().ok()),
                 input_is_anthropic: false,
             };
 
@@ -1361,6 +1375,10 @@ pub(crate) async fn handle(
                 metadata: obj.get("metadata"),
                 service_tier: obj.get("service_tier").and_then(Value::as_str),
                 store: obj.get("store").and_then(Value::as_bool),
+                opencode_session: headers
+                    .get("x-opencode-session")
+                    .and_then(|v| v.to_str().ok()),
+                mt_session_id: headers.get("mt-session-id").and_then(|v| v.to_str().ok()),
                 ..UpstreamChatOptions::default()
             };
             let resp_id = format!(
@@ -1371,7 +1389,12 @@ pub(crate) async fn handle(
             if stream {
                 return match open_streaming_candidate_with_failover(routes, &candidates, |cand| {
                     if is_responses_protocol(&cand.target.protocol) {
-                        build_passthrough_responses_request(&cand.target, &passthrough_obj, true)
+                        build_passthrough_responses_request(
+                            &cand.target,
+                            &passthrough_obj,
+                            true,
+                            headers,
+                        )
                     } else {
                         build_upstream_chat_request_with_options(
                             &cand.target,
@@ -1444,7 +1467,12 @@ pub(crate) async fn handle(
             let mut last_err: Option<(StatusCode, String)> = None;
             for (idx, cand) in candidates.iter().enumerate() {
                 let (url, hdrs, req_bytes) = if is_responses_protocol(&cand.target.protocol) {
-                    build_passthrough_responses_request(&cand.target, &passthrough_obj, false)
+                    build_passthrough_responses_request(
+                        &cand.target,
+                        &passthrough_obj,
+                        false,
+                        headers,
+                    )
                 } else {
                     build_upstream_chat_request_with_options(&cand.target, &messages, false, &opts)
                 };
@@ -1908,6 +1936,10 @@ pub(crate) async fn handle(
                 metadata: obj.get("metadata"),
                 service_tier: obj.get("service_tier").and_then(Value::as_str),
                 anthropic_beta: headers.get("anthropic-beta").and_then(|v| v.to_str().ok()),
+                opencode_session: headers
+                    .get("x-opencode-session")
+                    .and_then(|v| v.to_str().ok()),
+                mt_session_id: headers.get("mt-session-id").and_then(|v| v.to_str().ok()),
                 input_is_anthropic: true,
                 ..UpstreamChatOptions::default()
             };

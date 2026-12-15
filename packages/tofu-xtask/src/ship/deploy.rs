@@ -16,7 +16,8 @@ use super::planner::{compute_ship_plan, ProbeOutcome, ShipMode, ShipPlan, Verify
 use super::probe::{parse_probe_spec, run_probes, run_verify_cmds};
 use super::publish::{
     build_and_activate_release, create_ship_scratch, measure_live_manifest_sha, poll_live_digest,
-    prune_old_releases, run_script_checked, ship_usage, ActivatedRelease,
+    prune_old_releases, prune_stale_frontend_assets, run_script_checked, ship_usage,
+    ActivatedRelease,
 };
 
 pub(crate) fn run_ship(args: &[String], root: &Path) -> Result<ExitCode, String> {
@@ -243,6 +244,7 @@ pub(crate) fn run_ship(args: &[String], root: &Path) -> Result<ExitCode, String>
                     )?;
                 }
             }
+            let _ = prune_stale_frontend_assets(root);
             let probe_results = run_probes(&server_url, &probes);
             let cmd_results =
                 run_verify_cmds(root, &server_url, port, "ship:frontend-only", &verify_cmds);
@@ -457,6 +459,7 @@ pub(crate) fn run_ship(args: &[String], root: &Path) -> Result<ExitCode, String>
             &scratch,
         )?;
         prune_old_releases(root);
+        let _ = prune_stale_frontend_assets(root);
         emit_ship_verdict(
             json_output,
             true,

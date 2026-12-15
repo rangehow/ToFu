@@ -33,12 +33,14 @@ use tokio::net::TcpListener;
 
 struct MockRoutingStore {
     routing_doc: Mutex<Value>,
+    records: Mutex<std::collections::BTreeMap<(String, String), (Value, i64)>>,
 }
 
 impl MockRoutingStore {
     fn new(doc: Value) -> Self {
         Self {
             routing_doc: Mutex::new(doc),
+            records: Mutex::new(std::collections::BTreeMap::new()),
         }
     }
 }
@@ -47,22 +49,122 @@ impl ApiStoragePort for MockRoutingStore {
     fn query(
         &self,
         operation: &str,
-        _payload: &Map<String, Value>,
+        payload: &Map<String, Value>,
     ) -> Result<Value, RouteStorageError> {
-        if operation == "model_routing.get" {
-            let doc = self.routing_doc.lock().unwrap().clone();
-            return Ok(json!({ "revision": 1, "document": doc }));
+        match operation {
+            "model_routing.get" => {
+                let doc = self.routing_doc.lock().unwrap().clone();
+                Ok(json!({ "revision": 1, "document": doc }))
+            }
+            "record.get" => {
+                let ns = payload
+                    .get("namespace")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let key = payload.get("key").and_then(Value::as_str).unwrap_or("");
+                Ok(self
+                    .records
+                    .lock()
+                    .unwrap()
+                    .get(&(ns.to_owned(), key.to_owned()))
+                    .map(|(val, ver)| json!({ "key": key, "value": val, "version": ver }))
+                    .unwrap_or(Value::Null))
+            }
+            "record.list" => {
+                let ns = payload
+                    .get("namespace")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let prefix = payload.get("prefix").and_then(Value::as_str).unwrap_or("");
+                let after = payload
+                    .get("after_key")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let include_value = payload
+                    .get("include_value")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                let limit = payload.get("limit").and_then(Value::as_u64).unwrap_or(1000) as usize;
+                let guard = self.records.lock().unwrap();
+                let mut rows: Vec<Value> = guard
+                    .iter()
+                    .filter(|((row_ns, key), _)| {
+                        row_ns == ns
+                            && key.starts_with(prefix)
+                            && (after.is_empty() || key.as_str() > after)
+                    })
+                    .map(|((_, key), (val, ver))| {
+                        if include_value {
+                            json!({ "key": key, "value": val, "version": ver })
+                        } else {
+                            json!({ "key": key, "version": ver })
+                        }
+                    })
+                    .collect();
+                rows.truncate(limit);
+                Ok(Value::Array(rows))
+            }
+            _ => Ok(json!({ "items": [] })),
         }
-        Ok(json!({ "items": [] }))
     }
 
     fn command(
         &self,
-        _operation: &str,
-        _payload: &Map<String, Value>,
+        operation: &str,
+        payload: &Map<String, Value>,
         _command_id: Option<&str>,
     ) -> Result<Value, RouteStorageError> {
-        Ok(json!({ "ok": true }))
+        match operation {
+            "record.put" => {
+                let ns = payload
+                    .get("namespace")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let key = payload
+                    .get("key")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let expected = payload
+                    .get("expected_version")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                let val = payload.get("value").cloned().unwrap_or(Value::Null);
+                let mut guard = self.records.lock().unwrap();
+                let cur = guard
+                    .get(&(ns.clone(), key.clone()))
+                    .map(|(_, v)| *v)
+                    .unwrap_or(0);
+                if cur != expected {
+                    return Err(RouteStorageError::new(
+                        "database_conflict",
+                        "version mismatch",
+                        false,
+                        None,
+                        None,
+                    ));
+                }
+                let next = cur + 1;
+                guard.insert((ns, key.clone()), (val.clone(), next));
+                Ok(json!({ "key": key, "value": val, "version": next }))
+            }
+            "record.delete" => {
+                let ns = payload
+                    .get("namespace")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let key = payload
+                    .get("key")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                self.records.lock().unwrap().remove(&(ns, key));
+                Ok(json!({ "deleted": true }))
+            }
+            _ => Ok(json!({ "ok": true })),
+        }
     }
 }
 
@@ -684,6 +786,152 @@ async fn compat_v1_preserves_anthropic_tools_system_array_and_serves_v1_response
         key_usage["tokens"].as_u64().unwrap(),
         145,
         "key_usage={key_usage}"
+    );
+}
+
+#[tokio::test]
+async fn compat_v1_forwards_and_seals_opencode_session_header() {
+    let captured: Arc<Mutex<Vec<(String, HashMap<String, String>)>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let captured_srv = Arc::clone(&captured);
+
+    let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = mock_listener.accept().await else {
+                break;
+            };
+            let cap = Arc::clone(&captured_srv);
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let _ = http1::Builder::new()
+                    .serve_connection(
+                        io,
+                        service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+                            let cap = Arc::clone(&cap);
+                            async move {
+                                let path = req.uri().path().to_owned();
+                                let mut hdrs = HashMap::new();
+                                for (k, v) in req.headers() {
+                                    if let Ok(s) = v.to_str() {
+                                        hdrs.insert(k.as_str().to_ascii_lowercase(), s.to_owned());
+                                    }
+                                }
+                                let _ = req.into_body().collect().await;
+                                cap.lock().unwrap().push((path, hdrs));
+                                let body = json!({
+                                    "id": "chatcmpl-oc",
+                                    "object": "chat.completion",
+                                    "created": 1,
+                                    "model": "deepseek-v4.1-flash",
+                                    "choices": [{
+                                        "index": 0,
+                                        "message": { "role": "assistant", "content": "OK" },
+                                        "finish_reason": "stop"
+                                    }],
+                                    "usage": { "prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12 }
+                                });
+                                Ok::<_, std::convert::Infallible>(
+                                    hyper::Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header("content-type", "application/json")
+                                        .body(Full::new(Bytes::from(body.to_string())))
+                                        .unwrap(),
+                                )
+                            }
+                        }),
+                    )
+                    .await;
+            });
+        }
+    });
+
+    let base = format!("http://{mock_addr}/v1");
+    let routing_doc = json!({
+        "providers": [
+            { "provider_id": "opencode_go", "protocol": "openai", "base_url": base }
+        ],
+        "connections": [
+            { "connection_id": "conn-oc", "provider_id": "opencode_go", "protocol": "openai", "base_url": base }
+        ],
+        "credentials": [],
+        "offerings": [
+            {
+                "offering_id": "off-oc",
+                "model_id": "deepseek-v4.1-flash",
+                "wire_model": "deepseek-v4.1-flash",
+                "provider_id": "opencode_go",
+                "connection_id": "conn-oc",
+                "enabled": true,
+                "capabilities": ["chat"]
+            }
+        ]
+    });
+
+    let mut tokens = HashMap::new();
+    tokens.insert("tofu_live_oc".into(), make_ctx("k-oc", &["chat"], 0, 0));
+    let srv = start_test_host(routing_doc, tokens, None).await;
+    let client = http_client();
+
+    // 1. Explicit x-opencode-session forwarded verbatim on /v1/chat/completions
+    let r = client
+        .post(format!("http://{}/v1/chat/completions", srv.addr))
+        .bearer_auth("tofu_live_oc")
+        .header("x-opencode-session", "bench-session-42")
+        .json(&json!({
+            "model": "deepseek-v4.1-flash",
+            "messages": [{ "role": "user", "content": "hi" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+
+    // 2. Missing x-opencode-session automatically sealed for opencode_go target
+    let r = client
+        .post(format!("http://{}/v1/chat/completions", srv.addr))
+        .bearer_auth("tofu_live_oc")
+        .json(&json!({
+            "model": "deepseek-v4.1-flash",
+            "user": "bench-user-7",
+            "messages": [{ "role": "user", "content": "hi" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+
+    // 3. Explicit x-opencode-session forwarded on /v1/messages too
+    let r = client
+        .post(format!("http://{}/v1/messages", srv.addr))
+        .header("x-api-key", "tofu_live_oc")
+        .header("x-opencode-session", "bench-msg-99")
+        .json(&json!({
+            "model": "deepseek-v4.1-flash",
+            "max_tokens": 32,
+            "messages": [{ "role": "user", "content": "hi" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+
+    let caps = captured.lock().unwrap();
+    assert_eq!(caps.len(), 3);
+    assert_eq!(
+        caps[0].1.get("x-opencode-session").map(String::as_str),
+        Some("bench-session-42")
+    );
+    let sealed = caps[1]
+        .1
+        .get("x-opencode-session")
+        .expect("opencode_go must receive synthesized x-opencode-session when omitted");
+    assert_eq!(sealed.len(), 36, "sealed={sealed}");
+    assert_eq!(&sealed[14..15], "5", "sealed={sealed}");
+    assert_eq!(
+        caps[2].1.get("x-opencode-session").map(String::as_str),
+        Some("bench-msg-99")
     );
 }
 

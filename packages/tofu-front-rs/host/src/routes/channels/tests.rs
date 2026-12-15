@@ -2039,15 +2039,36 @@ async fn feishu_first_class_probe_card_send_token_refresh_and_inbound_challenge(
             .expect("pairing code generated")
             .to_owned();
 
-        // Inbound url_verification challenge returns exact challenge.
+        // Inbound url_verification challenge returns exact challenge when authenticated
+        // via X-Lark-Signature (public callback, no Bearer PAT required).
+        let ch_body = br#"{"type":"url_verification","challenge":"verify-token-99"}"#;
+        let ch_sig = tofu_channels_router::channels::protocol_host::sign_feishu_callback(
+            "1730000010",
+            "nonce-ch",
+            "sec-feishu-ok",
+            ch_body,
+        );
+        let mut ch_hdrs = json_headers();
+        ch_hdrs.insert(
+            http::header::HeaderName::from_static("x-lark-request-timestamp"),
+            http::header::HeaderValue::from_static("1730000010"),
+        );
+        ch_hdrs.insert(
+            http::header::HeaderName::from_static("x-lark-request-nonce"),
+            http::header::HeaderValue::from_static("nonce-ch"),
+        );
+        ch_hdrs.insert(
+            http::header::HeaderName::from_static("x-lark-signature"),
+            http::header::HeaderValue::from_str(&ch_sig).unwrap(),
+        );
         let ch_resp = super::handle(
             &routes,
             &Method::POST,
             "/api/v4/channels/feishu/inbound",
             None,
-            &json_headers(),
-            br#"{"type":"url_verification","challenge":"verify-token-99"}"#,
-            Some(&principal),
+            &ch_hdrs,
+            ch_body,
+            None,
             "req-fs-challenge",
         )
         .await
@@ -2065,10 +2086,15 @@ async fn feishu_first_class_probe_card_send_token_refresh_and_inbound_challenge(
             },
         );
 
-        // Inbound im.message.receive_v1 with pairing code pairs owner and enqueues PAIRED_TEXT.
+        // Inbound im.message.receive_v1 with verification token & app_id pairs owner
+        // without requiring a ToFu Bearer PAT.
         let inbound_event = json!({
             "schema": "2.0",
-            "header": { "event_type": "im.message.receive_v1" },
+            "header": {
+                "event_type": "im.message.receive_v1",
+                "app_id": "cli_fs_1",
+                "token": "sec-feishu-ok"
+            },
             "event": {
                 "sender": { "sender_id": { "open_id": "ou_owner_1" } },
                 "message": {
@@ -2088,7 +2114,7 @@ async fn feishu_first_class_probe_card_send_token_refresh_and_inbound_challenge(
             None,
             &json_headers(),
             &serde_json::to_vec(&inbound_event).unwrap(),
-            Some(&principal),
+            None,
             "req-fs-pair",
         )
         .await
@@ -2267,6 +2293,7 @@ async fn webhook_hmac_signed_outbound_and_verified_inbound() {
         .await;
 
         let (_dir, routes) = setup_routes(Arc::clone(&store));
+        let routes = routes.with_test_webhook_loopback();
         store.seed_router_and_conversation(&routes, 1, "router-wh");
         let principal = admin_principal(1);
         let secret = "whsec_super_secret_123";
@@ -2315,7 +2342,7 @@ async fn webhook_hmac_signed_outbound_and_verified_inbound() {
             None,
             &bad_hdrs,
             &inbound_bytes,
-            Some(&principal),
+            None,
             "req-wh-bad-sig",
         )
         .await
@@ -2348,7 +2375,7 @@ async fn webhook_hmac_signed_outbound_and_verified_inbound() {
             None,
             &ok_hdrs,
             &inbound_bytes,
-            Some(&principal),
+            None,
             "req-wh-ok-sig",
         )
         .await
@@ -2750,4 +2777,319 @@ async fn qq_bridge_transparent_401_token_refresh_recovery_and_plain_formatting()
     })
     .await
     .expect("qq 401 refresh test timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn feishu_and_webhook_inbound_public_fail_closed_and_outbound_ssrf_blocked() {
+    let store = MockChannelStore::new();
+    let (_dir, routes) = setup_routes(Arc::clone(&store));
+    let principal = admin_principal(1);
+
+    // 1. Unconfigured public Feishu & Webhook inbound callbacks MUST fail closed with 403
+    //    even with no Bearer PAT (`principal = None`).
+    let unconf_fs = super::handle(
+        &routes,
+        &Method::POST,
+        "/api/v4/channels/feishu/inbound",
+        None,
+        &json_headers(),
+        br#"{"type":"url_verification","challenge":"c-unconf"}"#,
+        None,
+        "req-fs-unconf",
+    )
+    .await
+    .expect("feishu inbound handled");
+    assert_eq!(read_http_response(unconf_fs).await.0, 403);
+
+    let unconf_wh = super::handle(
+        &routes,
+        &Method::POST,
+        "/api/v4/channels/webhook/inbound",
+        None,
+        &json_headers(),
+        br#"{"messageId":"m1","senderId":"u1","text":"hi"}"#,
+        None,
+        "req-wh-unconf",
+    )
+    .await
+    .expect("webhook inbound handled");
+    assert_eq!(read_http_response(unconf_wh).await.0, 403);
+
+    // 2. Webhook account with missing vault secret MUST fail closed (403), NEVER fail-open!
+    store.seed_record(
+        CHANNELS_NAMESPACE,
+        "u1/account/webhook",
+        json!({
+            "channel": "webhook",
+            "enabled": true,
+            "appId": "https://hooks.example.com/hook",
+            "credential": { "name": "channel.u1.webhook.missing", "managed": true }
+        }),
+    );
+    let missing_vault_wh = super::handle(
+        &routes,
+        &Method::POST,
+        "/api/v4/channels/webhook/inbound",
+        None,
+        &json_headers(),
+        br#"{"messageId":"m1","senderId":"u1","text":"hi"}"#,
+        Some(&principal),
+        "req-wh-missing-vault",
+    )
+    .await
+    .expect("webhook missing vault handled");
+    assert_eq!(
+        read_http_response(missing_vault_wh).await.0,
+        403,
+        "missing vault secret must fail closed (403), never fail-open!"
+    );
+
+    // 3. Feishu configured with vault secret: unsigned callback rejected (401),
+    //    forged X-Lark-Signature rejected (401) even when token matches,
+    //    valid X-Lark-Signature or valid verification token accepted with `principal = None` (200).
+    let feishu_secret = "feishu-inbound-secret-1";
+    crate::routes::fernet::vault_set_entry(
+        &routes.config_dir(),
+        "channel.u1.feishu",
+        feishu_secret,
+        None,
+    )
+    .ok()
+    .expect("vault set feishu");
+    store.seed_record(
+        CHANNELS_NAMESPACE,
+        "u1/account/feishu",
+        json!({
+            "channel": "feishu",
+            "enabled": true,
+            "appId": "cli_feishu_sec_1",
+            "credential": { "name": "channel.u1.feishu", "managed": true }
+        }),
+    );
+    let unsigned_body = br#"{"type":"url_verification","challenge":"c-unsigned"}"#;
+    let unsigned_fs = super::handle(
+        &routes,
+        &Method::POST,
+        "/api/v4/channels/feishu/inbound",
+        None,
+        &json_headers(),
+        unsigned_body,
+        Some(&principal),
+        "req-fs-unsigned",
+    )
+    .await
+    .expect("feishu unsigned handled");
+    assert_eq!(
+        read_http_response(unsigned_fs).await.0,
+        401,
+        "unsigned Feishu callback must be rejected with 401"
+    );
+
+    // Valid token + forged X-Lark-Signature must still be rejected (no downgrade).
+    let token_body = serde_json::to_vec(&json!({
+        "type": "url_verification",
+        "token": feishu_secret,
+        "challenge": "c-downgrade"
+    }))
+    .unwrap();
+    let mut forged_hdrs = json_headers();
+    forged_hdrs.insert(
+        http::header::HeaderName::from_static("x-lark-request-timestamp"),
+        http::header::HeaderValue::from_static("1730000001"),
+    );
+    forged_hdrs.insert(
+        http::header::HeaderName::from_static("x-lark-request-nonce"),
+        http::header::HeaderValue::from_static("nonce-1"),
+    );
+    forged_hdrs.insert(
+        http::header::HeaderName::from_static("x-lark-signature"),
+        http::header::HeaderValue::from_static("deadbeef"),
+    );
+    let forged_fs = super::handle(
+        &routes,
+        &Method::POST,
+        "/api/v4/channels/feishu/inbound",
+        None,
+        &forged_hdrs,
+        &token_body,
+        None,
+        "req-fs-forged",
+    )
+    .await
+    .expect("feishu forged handled");
+    assert_eq!(read_http_response(forged_fs).await.0, 401);
+
+    // Valid X-Lark-Signature with `principal = None` succeeds (200).
+    let sig_body = br#"{"type":"url_verification","challenge":"c-signed"}"#;
+    let good_sig = tofu_channels_router::channels::protocol_host::sign_feishu_callback(
+        "1730000002",
+        "nonce-2",
+        feishu_secret,
+        sig_body,
+    );
+    let mut good_fs_hdrs = json_headers();
+    good_fs_hdrs.insert(
+        http::header::HeaderName::from_static("x-lark-request-timestamp"),
+        http::header::HeaderValue::from_static("1730000002"),
+    );
+    good_fs_hdrs.insert(
+        http::header::HeaderName::from_static("x-lark-request-nonce"),
+        http::header::HeaderValue::from_static("nonce-2"),
+    );
+    good_fs_hdrs.insert(
+        http::header::HeaderName::from_static("x-lark-signature"),
+        http::header::HeaderValue::from_str(&good_sig).unwrap(),
+    );
+    let ok_fs = super::handle(
+        &routes,
+        &Method::POST,
+        "/api/v4/channels/feishu/inbound",
+        None,
+        &good_fs_hdrs,
+        sig_body,
+        None,
+        "req-fs-ok-sig",
+    )
+    .await
+    .expect("feishu signed handled");
+    let (ok_fs_status, ok_fs_json) = read_http_response(ok_fs).await;
+    assert_eq!(ok_fs_status, 200);
+    assert_eq!(ok_fs_json["data"]["challenge"], "c-signed");
+
+    // Valid verification token with `principal = None` succeeds (200).
+    let ok_tok = super::handle(
+        &routes,
+        &Method::POST,
+        "/api/v4/channels/feishu/inbound",
+        None,
+        &json_headers(),
+        &token_body,
+        None,
+        "req-fs-ok-tok",
+    )
+    .await
+    .expect("feishu token handled");
+    let (ok_tok_status, ok_tok_json) = read_http_response(ok_tok).await;
+    assert_eq!(ok_tok_status, 200);
+    assert_eq!(ok_tok_json["data"]["challenge"], "c-downgrade");
+
+    // 4. Multi-owner public Webhook inbound routing without Bearer PAT.
+    let wh_secret_u2 = "whsec-owner-2-distinct";
+    crate::routes::fernet::vault_set_entry(
+        &routes.config_dir(),
+        "channel.u2.webhook",
+        wh_secret_u2,
+        None,
+    )
+    .ok()
+    .expect("vault set webhook u2");
+    store.seed_record(
+        CHANNELS_NAMESPACE,
+        "u2/account/webhook",
+        json!({
+            "channel": "webhook",
+            "enabled": true,
+            "appId": "https://hooks.example.com/u2",
+            "credential": { "name": "channel.u2.webhook", "managed": true }
+        }),
+    );
+    let wh_body = serde_json::to_vec(&json!({
+        "messageId": "wh-u2-1",
+        "senderId": "sender-u2",
+        "peer": "sender-u2",
+        "kind": "uid",
+        "text": "hello owner 2",
+    }))
+    .unwrap();
+    let wh_sig =
+        tofu_channels_router::channels::protocol_host::sign_webhook_payload(wh_secret_u2, &wh_body);
+    let mut wh_hdrs = json_headers();
+    wh_hdrs.insert(
+        http::header::HeaderName::from_static("x-tofu-signature-256"),
+        http::header::HeaderValue::from_str(&wh_sig).unwrap(),
+    );
+    let ok_wh_u2 = super::handle(
+        &routes,
+        &Method::POST,
+        "/api/v4/channels/webhook/inbound",
+        None,
+        &wh_hdrs,
+        &wh_body,
+        None,
+        "req-wh-u2-public",
+    )
+    .await
+    .expect("webhook u2 public handled");
+    assert_eq!(read_http_response(ok_wh_u2).await.0, 200);
+    let encoded_u2_peer = tofu_channels_router::channels::model::bot_encode("sender-u2").unwrap();
+    assert!(
+        store
+            .get_record(
+                CHANNELS_NAMESPACE,
+                &format!("u2/thread/webhook:uid:{encoded_u2_peer}")
+            )
+            .is_some(),
+        "public webhook callback must route to owner 2 whose secret verified the HMAC"
+    );
+    assert!(
+        store
+            .get_record(
+                CHANNELS_NAMESPACE,
+                &format!("u1/thread/webhook:uid:{encoded_u2_peer}")
+            )
+            .is_none(),
+        "public webhook callback for owner 2 must not leak into owner 1"
+    );
+
+    // 5. Outbound webhook URL SSRF blocking: production paths NEVER self-grant allow_loopback.
+    for evil_url in [
+        "http://127.0.0.1:15000/hook",
+        "http://localhost:15000/hook",
+        "https://169.254.169.254/latest/meta-data/",
+        "https://10.0.0.1/hook",
+        "https://nonexistent-tofu-channel-ssrf.invalid/hook",
+    ] {
+        let put_resp = super::handle(
+            &routes,
+            &Method::PUT,
+            "/api/v4/channels/webhook",
+            None,
+            &json_headers(),
+            &serde_json::to_vec(&json!({ "appId": evil_url, "enabled": false })).unwrap(),
+            Some(&principal),
+            "req-wh-ssrf-put",
+        )
+        .await
+        .expect("webhook put handled");
+        assert_eq!(
+            read_http_response(put_resp).await.0,
+            400,
+            "PUT /api/v4/channels/webhook must reject SSRF URL {evil_url}"
+        );
+
+        let evil_account: Map<String, Value> = serde_json::from_value(json!({
+            "channel": "webhook",
+            "enabled": true,
+            "appId": evil_url,
+        }))
+        .unwrap();
+        let outcome = super::webhook_bridge::send_outbox_message(
+            &routes,
+            &evil_account,
+            "webhook:uid:u1",
+            "u1",
+            "ping",
+            "mk-ssrf",
+            None,
+        )
+        .await;
+        assert!(
+            matches!(
+                outcome,
+                super::inbound_delivery::SendOutcome::Failed { ref code, .. }
+                if code == "invalid_input"
+            ),
+            "send_outbox_message must fail closed for SSRF URL {evil_url}, got {outcome:?}"
+        );
+    }
 }

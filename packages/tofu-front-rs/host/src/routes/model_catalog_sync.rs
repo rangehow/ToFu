@@ -33,7 +33,9 @@ use tofu_model_routing::catalog_overlay::{
 };
 
 use crate::auth::AuthContext;
-use crate::routes::http_client::request_bytes;
+use crate::routes::http_client::{
+    request_bytes_public_validated_redirects, validate_public_https_fetch_url_async,
+};
 use crate::routes::providers_ext::{commit_candidate_document, load_authority_document};
 use crate::routes::{
     now_seconds, parse_json_body, require_owner_id, sha256_hex, v4_bad_request,
@@ -55,33 +57,65 @@ fn env_non_empty(key: &str) -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
-fn validate_feed_url(raw: &str) -> Result<String, String> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FeedUrlTrust {
+    /// Untrusted caller-supplied HTTP request body: strictly public `https://`
+    /// only, validated via `validate_public_https_fetch_url_async`.
+    HttpBody,
+    /// Explicit server-process environment variable (`TOFU_MODEL_CATALOG_URL`):
+    /// may point to a local `file://` bundle or a public `https://` URL.
+    ServerEnv,
+    /// Previously persisted `meta.feed_url` or `TOFU_RELEASES_BASE`: strictly
+    /// public `https://` only so a legacy/poisoned metadata file can never
+    /// trigger `file://` or SSRF.
+    PublicHttps,
+}
+
+fn validate_feed_url_syntax(raw: &str, allow_file: bool) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("feed_url must not be empty".to_owned());
     }
     if let Some(path) = trimmed.strip_prefix("file://") {
+        if !allow_file {
+            return Err(
+                "file:// feed_url is only permitted via server environment TOFU_MODEL_CATALOG_URL"
+                    .to_owned(),
+            );
+        }
         if path.trim().is_empty() {
             return Err("file:// feed_url must name a file path".to_owned());
         }
         return Ok(trimmed.to_owned());
     }
     let parsed = url::Url::parse(trimmed).map_err(|e| format!("invalid feed_url: {e}"))?;
-    if !matches!(parsed.scheme(), "https" | "http") {
+    if parsed.scheme() != "https" {
         return Err(format!(
-            "unsupported feed_url scheme {:?} (expected https, http, or file)",
+            "unsupported feed_url scheme {:?} (only https:// is allowed)",
             parsed.scheme()
         ));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("feed_url must not contain credentials".to_owned());
     }
     Ok(trimmed.to_owned())
 }
 
-fn resolve_feed_url(explicit: Option<&str>, meta: &CatalogOverlayMeta) -> Result<String, String> {
-    if let Some(url) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
-        return validate_feed_url(url);
+async fn validate_feed_url_async(raw: &str, trust: FeedUrlTrust) -> Result<String, String> {
+    let allow_file = matches!(trust, FeedUrlTrust::ServerEnv);
+    let normalized = validate_feed_url_syntax(raw, allow_file)?;
+    if normalized.starts_with("file://") {
+        return Ok(normalized);
     }
+    validate_public_https_fetch_url_async(&normalized, None).await?;
+    Ok(normalized)
+}
+
+fn resolve_status_feed_url(meta: &CatalogOverlayMeta) -> Option<String> {
     if let Some(env_url) = env_non_empty("TOFU_MODEL_CATALOG_URL") {
-        return validate_feed_url(&env_url);
+        if let Ok(valid) = validate_feed_url_syntax(&env_url, true) {
+            return Some(valid);
+        }
     }
     if let Some(saved) = meta
         .feed_url
@@ -89,8 +123,8 @@ fn resolve_feed_url(explicit: Option<&str>, meta: &CatalogOverlayMeta) -> Result
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        if let Ok(valid) = validate_feed_url(saved) {
-            return Ok(valid);
+        if let Ok(valid) = validate_feed_url_syntax(saved, false) {
+            return Some(valid);
         }
     }
     if let Some(base) = env_non_empty("TOFU_RELEASES_BASE") {
@@ -98,9 +132,45 @@ fn resolve_feed_url(explicit: Option<&str>, meta: &CatalogOverlayMeta) -> Result
             "{}/latest/download/model-catalog-bundle.json",
             base.trim_end_matches('/')
         );
-        return validate_feed_url(&candidate);
+        if let Ok(valid) = validate_feed_url_syntax(&candidate, false) {
+            return Some(valid);
+        }
     }
-    Ok(DEFAULT_CATALOG_FEED_URL.to_owned())
+    Some(DEFAULT_CATALOG_FEED_URL.to_owned())
+}
+
+async fn resolve_feed_url_for_sync(
+    explicit: Option<&str>,
+    meta: &CatalogOverlayMeta,
+) -> Result<(String, bool), String> {
+    if let Some(url) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        let validated = validate_feed_url_async(url, FeedUrlTrust::HttpBody).await?;
+        return Ok((validated, true));
+    }
+    if let Some(env_url) = env_non_empty("TOFU_MODEL_CATALOG_URL") {
+        let validated = validate_feed_url_async(&env_url, FeedUrlTrust::ServerEnv).await?;
+        let persistable = !validated.starts_with("file://");
+        return Ok((validated, persistable));
+    }
+    if let Some(saved) = meta
+        .feed_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Ok(valid) = validate_feed_url_async(saved, FeedUrlTrust::PublicHttps).await {
+            return Ok((valid, true));
+        }
+    }
+    if let Some(base) = env_non_empty("TOFU_RELEASES_BASE") {
+        let candidate = format!(
+            "{}/latest/download/model-catalog-bundle.json",
+            base.trim_end_matches('/')
+        );
+        let validated = validate_feed_url_async(&candidate, FeedUrlTrust::PublicHttps).await?;
+        return Ok((validated, true));
+    }
+    Ok((DEFAULT_CATALOG_FEED_URL.to_owned(), true))
 }
 
 fn file_url_to_path(url: &str) -> Option<PathBuf> {
@@ -173,7 +243,7 @@ pub(crate) fn build_catalog_sync_status(routes: &NativeRoutes) -> Value {
     let meta = load_overlay_meta(&config_dir);
     let active = active_catalog_overlay();
     let (builtin_models, effective_pricing_count) = builtin_catalog_counts(routes);
-    let feed_url = resolve_feed_url(None, &meta).ok();
+    let feed_url = resolve_status_feed_url(&meta);
 
     if let Some(overlay) = active {
         json!({
@@ -269,14 +339,15 @@ async fn fetch_bundle_with_etag(
     if let Some(etag) = if_none_match.map(str::trim).filter(|s| !s.is_empty()) {
         req_headers.push(("If-None-Match".to_owned(), etag.to_owned()));
     }
-    let response = request_bytes(
+    let response = request_bytes_public_validated_redirects(
         "GET",
         url,
         &req_headers,
         None,
         CATALOG_FETCH_TIMEOUT_SECS,
-        true,
         MAX_CATALOG_BUNDLE_BYTES,
+        true,
+        None,
     )
     .await
     .map_err(|e| format!("catalog feed fetch failed: {}", e.detail))?;
@@ -312,14 +383,15 @@ async fn fetch_optional_detached_sig(feed_url: &str) -> Option<Vec<u8>> {
         return tokio::fs::read(&path).await.ok();
     }
     let headers = vec![("Accept".to_owned(), "application/json".to_owned())];
-    let resp = request_bytes(
+    let resp = request_bytes_public_validated_redirects(
         "GET",
         &sig_url,
         &headers,
         None,
         CATALOG_FETCH_TIMEOUT_SECS,
-        true,
         DETACHED_SIG_MAX_BYTES,
+        true,
+        None,
     )
     .await
     .ok()?;
@@ -374,14 +446,17 @@ pub(crate) async fn handle_post_catalog_sync(
 
     let config_dir = routes.config_dir();
     let existing_meta = load_overlay_meta(&config_dir);
-    let feed_url = match resolve_feed_url(explicit_feed, &existing_meta) {
-        Ok(url) => url,
-        Err(msg) => return v4_bad_request(method, &msg, path, request_id),
-    };
+    let (feed_url, persistable_feed_url) =
+        match resolve_feed_url_for_sync(explicit_feed, &existing_meta).await {
+            Ok(resolved) => resolved,
+            Err(msg) => return v4_bad_request(method, &msg, path, request_id),
+        };
 
     let if_none_match = if force {
         None
-    } else if existing_meta.feed_url.as_deref() == Some(feed_url.as_str()) {
+    } else if existing_meta.feed_url.as_deref() == Some(feed_url.as_str())
+        || (!persistable_feed_url && existing_meta.etag.is_some())
+    {
         existing_meta.etag.as_deref()
     } else {
         None
@@ -391,7 +466,8 @@ pub(crate) async fn handle_post_catalog_sync(
     let fetched = match fetch_bundle_with_etag(&feed_url, if_none_match).await {
         Ok(outcome) => outcome,
         Err(err_msg) => {
-            // Offline / unreachable fallback: keep active verified overlay or builtin intact.
+            // Offline / unreachable fallback: keep active verified overlay or builtin intact,
+            // and NEVER overwrite the persisted `feed_url` with an untrusted/failed URL.
             let mut fallback_meta = existing_meta;
             if fallback_meta.catalog_version.is_none() {
                 if let Some(active) = active_catalog_overlay() {
@@ -400,7 +476,6 @@ pub(crate) async fn handle_post_catalog_sync(
                     fallback_meta.verified_key_id = Some(active.verified_key_id.clone());
                 }
             }
-            fallback_meta.feed_url = Some(feed_url);
             fallback_meta.last_error = Some(err_msg);
             let _ = persist_overlay_meta_atomic(&config_dir, &fallback_meta);
             let status = build_catalog_sync_status(routes);
@@ -425,7 +500,9 @@ pub(crate) async fn handle_post_catalog_sync(
             let mut meta = existing_meta;
             meta.synced_at = Some(now);
             meta.etag = etag.or(meta.etag);
-            meta.feed_url = Some(feed_url);
+            if persistable_feed_url {
+                meta.feed_url = Some(feed_url);
+            }
             meta.last_error = None;
             let _ = persist_overlay_meta_atomic(&config_dir, &meta);
             let status = build_catalog_sync_status(routes);
@@ -500,7 +577,11 @@ pub(crate) async fn handle_post_catalog_sync(
                 published_at: Some(verified.published_at.clone()),
                 synced_at: Some(now),
                 etag,
-                feed_url: Some(feed_url),
+                feed_url: if persistable_feed_url {
+                    Some(feed_url)
+                } else {
+                    existing_meta.feed_url
+                },
                 verified_key_id: Some(verified.verified_key_id.clone()),
                 bundle_sha256: Some(verified.bundle_sha256.clone()),
                 last_error: None,
@@ -688,38 +769,22 @@ mod tests {
         serde_json::from_slice(&bytes).unwrap()
     }
 
-    async fn spawn_bundle_http_server(
-        body: Vec<u8>,
-        etag: String,
+    async fn spawn_redirect_http_server(
+        locations: Vec<String>,
     ) -> (String, tokio::task::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let handle = tokio::spawn(async move {
-            for _ in 0..4 {
+            for location in locations {
                 let Ok((mut sock, _)) = listener.accept().await else {
                     break;
                 };
                 let mut buf = vec![0u8; 4096];
-                let n = sock.read(&mut buf).await.unwrap_or(0);
-                let req_text = String::from_utf8_lossy(&buf[..n]);
-                let matched_etag = req_text.lines().any(|line| {
-                    let lower = line.to_ascii_lowercase();
-                    lower.starts_with("if-none-match:")
-                        && line.split_once(':').is_some_and(|(_, v)| v.trim() == etag)
-                });
-                if matched_etag {
-                    let resp = format!(
-                        "HTTP/1.1 304 Not Modified\r\nETag: {etag}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                    );
-                    let _ = sock.write_all(resp.as_bytes()).await;
-                } else {
-                    let header = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nETag: {etag}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        body.len()
-                    );
-                    let _ = sock.write_all(header.as_bytes()).await;
-                    let _ = sock.write_all(&body).await;
-                }
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
                 let _ = sock.flush().await;
                 let _ = sock.shutdown().await;
             }
@@ -859,10 +924,14 @@ mod tests {
         let routes = NativeRoutes::with_store(store.clone()).with_data_dir(&data_dir);
         let auth = crate::auth::local_admin_context();
 
-        // 1. Live signed cloud sync over loopback HTTP.
-        let (feed_url, server_handle) =
-            spawn_bundle_http_server(signed_bytes.clone(), "\"v2026-12-15-99\"".into()).await;
-        let sync_body = serde_json::to_vec(&json!({ "feed_url": feed_url })).unwrap();
+        // 1. Live signed catalog sync via server-env `TOFU_MODEL_CATALOG_URL=file://...`.
+        let signed_path = tmp.path().join("model-catalog-bundle.json");
+        std::fs::write(&signed_path, &signed_bytes).unwrap();
+        std::env::set_var(
+            "TOFU_MODEL_CATALOG_URL",
+            format!("file://{}", signed_path.display()),
+        );
+        let sync_body = b"{}";
         let mut headers = HeaderMap::new();
         headers.insert(
             http::header::CONTENT_TYPE,
@@ -873,7 +942,7 @@ mod tests {
             &Method::POST,
             "/api/v4/model-routing/catalog/sync",
             &headers,
-            &sync_body,
+            sync_body,
             "req-1",
             1,
             "",
@@ -914,13 +983,13 @@ mod tests {
             "sec_keep_me"
         );
 
-        // 2. Second sync with same ETag returns 304 Not Modified (zero reload).
+        // 2. Second sync with same ETag returns not_modified (zero reload).
         let resp_304 = handle_post_catalog_sync(
             &routes,
             &Method::POST,
             "/api/v4/model-routing/catalog/sync",
             &headers,
-            &sync_body,
+            sync_body,
             "req-2",
             1,
             "",
@@ -936,11 +1005,11 @@ mod tests {
         tampered["pricing_tables"]["model_pricing"]["gpt-6.4-nova"]["input"] = json!(0.01);
         let tampered_path = tmp.path().join("tampered.json");
         std::fs::write(&tampered_path, serde_json::to_vec(&tampered).unwrap()).unwrap();
-        let tamper_body = serde_json::to_vec(&json!({
-            "feed_url": format!("file://{}", tampered_path.display()),
-            "force": true,
-        }))
-        .unwrap();
+        std::env::set_var(
+            "TOFU_MODEL_CATALOG_URL",
+            format!("file://{}", tampered_path.display()),
+        );
+        let tamper_body = serde_json::to_vec(&json!({ "force": true })).unwrap();
         let resp_tamper = handle_post_catalog_sync(
             &routes,
             &Method::POST,
@@ -959,11 +1028,11 @@ mod tests {
         );
 
         // 4. Offline unreachable feed gracefully falls back while retaining verified overlay.
-        let offline_body = serde_json::to_vec(&json!({
-            "feed_url": "file:///nonexistent-tofu-catalog-bundle-does-not-exist.json",
-            "force": true,
-        }))
-        .unwrap();
+        std::env::set_var(
+            "TOFU_MODEL_CATALOG_URL",
+            "file:///nonexistent-tofu-catalog-bundle-does-not-exist.json",
+        );
+        let offline_body = serde_json::to_vec(&json!({ "force": true })).unwrap();
         let resp_offline = handle_post_catalog_sync(
             &routes,
             &Method::POST,
@@ -1011,9 +1080,148 @@ mod tests {
         assert_eq!(status_json["data"]["source"], "cloud_overlay");
         assert_eq!(status_json["data"]["catalog_version"], "2026.12.15.99");
 
-        server_handle.abort();
+        std::env::remove_var("TOFU_MODEL_CATALOG_URL");
         std::env::remove_var("TOFU_MODEL_CATALOG_PUBLIC_KEYS");
         clear_catalog_overlay();
         clear_pricing_overlay();
+    }
+
+    #[tokio::test]
+    async fn redirect_hop_to_private_ip_or_non_https_is_blocked_fail_closed() {
+        let targets = vec![
+            "http://169.254.169.254/latest/meta-data/".to_owned(),
+            "https://169.254.169.254/latest/meta-data/".to_owned(),
+            "https://127.0.0.1:15000/api/health".to_owned(),
+            "https://10.0.0.1/internal".to_owned(),
+            "file:///etc/passwd".to_owned(),
+            "http://github.com/downgrade.json".to_owned(),
+        ];
+        let (url, handle) = spawn_redirect_http_server(targets.clone()).await;
+        for target in &targets {
+            let err = crate::routes::http_client::request_bytes_validated_redirects_after_initial(
+                "GET",
+                &url,
+                &[],
+                None,
+                5,
+                MAX_CATALOG_BUNDLE_BYTES,
+                true,
+                None,
+            )
+            .await
+            .expect_err(&format!("redirect to {target} must be blocked"));
+            assert!(
+                err.detail.contains("Blocked redirect target"),
+                "expected Blocked redirect target error for {target}, got: {}",
+                err.detail
+            );
+        }
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn http_body_rejects_file_oracle_http_and_ssrf_without_poisoning_persisted_feed_url() {
+        let _guard = ENV_LOCK.lock().await;
+        clear_catalog_overlay();
+        clear_pricing_overlay();
+        std::env::remove_var("TOFU_MODEL_CATALOG_URL");
+        std::env::remove_var("TOFU_RELEASES_BASE");
+
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let config_dir = data_dir.join("config");
+        std::fs::create_dir_all(&config_dir).unwrap();
+
+        let original_feed =
+            "https://github.com/rangehow/ToFu/releases/latest/download/model-catalog-bundle.json";
+        let initial_meta = CatalogOverlayMeta {
+            feed_url: Some(original_feed.to_owned()),
+            ..Default::default()
+        };
+        persist_overlay_meta_atomic(&config_dir, &initial_meta).unwrap();
+
+        let probe_file = tmp.path().join("secret.txt");
+        std::fs::write(&probe_file, b"secret-content").unwrap();
+
+        let store = Arc::new(InMemoryRoutingStore::new(json!({})));
+        let routes = NativeRoutes::with_store(store).with_data_dir(&data_dir);
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            http::header::CONTENT_TYPE,
+            http::HeaderValue::from_static("application/json"),
+        );
+
+        let evil_urls = [
+            format!("file://{}", probe_file.display()),
+            "file:///nonexistent-tofu-oracle-probe.json".to_owned(),
+            "http://127.0.0.1:15000/api/health".to_owned(),
+            "http://169.254.169.254/latest/meta-data/".to_owned(),
+            "https://169.254.169.254/latest/meta-data/".to_owned(),
+            "https://127.0.0.1/catalog.json".to_owned(),
+            "https://10.0.0.1/catalog.json".to_owned(),
+            "https://172.16.0.1/catalog.json".to_owned(),
+            "https://192.168.1.1/catalog.json".to_owned(),
+            "https://[::1]/catalog.json".to_owned(),
+            "https://localhost/catalog.json".to_owned(),
+            "https://localhost./catalog.json".to_owned(),
+            "https://user:pass@github.com/catalog.json".to_owned(),
+            "http://github.com/rangehow/ToFu/releases/latest/download/model-catalog-bundle.json"
+                .to_owned(),
+        ];
+
+        for evil in &evil_urls {
+            let body = serde_json::to_vec(&json!({ "feed_url": evil, "force": true })).unwrap();
+            let resp = handle_post_catalog_sync(
+                &routes,
+                &Method::POST,
+                "/api/v4/model-routing/catalog/sync",
+                &headers,
+                &body,
+                "req-evil",
+                1,
+                "",
+            )
+            .await;
+            assert_eq!(
+                resp.status(),
+                StatusCode::BAD_REQUEST,
+                "expected 400 rejecting unsafe HTTP body feed_url={evil}, got {}",
+                resp.status()
+            );
+            let meta_after = load_overlay_meta(&config_dir);
+            assert_eq!(
+                meta_after.feed_url.as_deref(),
+                Some(original_feed),
+                "rejected feed_url={evil} must never poison persisted feed_url"
+            );
+        }
+
+        // Offline failure via server env `TOFU_MODEL_CATALOG_URL=file://...` must also
+        // preserve the persisted cloud `feed_url` rather than overwriting it.
+        std::env::set_var(
+            "TOFU_MODEL_CATALOG_URL",
+            "file:///nonexistent-tofu-env-fallback.json",
+        );
+        let resp_offline = handle_post_catalog_sync(
+            &routes,
+            &Method::POST,
+            "/api/v4/model-routing/catalog/sync",
+            &headers,
+            b"{}",
+            "req-env-offline",
+            1,
+            "",
+        )
+        .await;
+        std::env::remove_var("TOFU_MODEL_CATALOG_URL");
+        assert_eq!(resp_offline.status(), StatusCode::OK);
+        let payload = read_body_json(resp_offline).await;
+        assert_eq!(payload["data"]["sync_outcome"], "offline_fallback");
+        let meta_after_offline = load_overlay_meta(&config_dir);
+        assert_eq!(
+            meta_after_offline.feed_url.as_deref(),
+            Some(original_feed),
+            "failed sync must never overwrite persisted feed_url"
+        );
     }
 }

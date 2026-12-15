@@ -179,7 +179,69 @@ pub(crate) struct UpstreamChatOptions<'a> {
     pub service_tier: Option<&'a str>,
     pub store: Option<bool>,
     pub anthropic_beta: Option<&'a str>,
+    pub opencode_session: Option<&'a str>,
+    pub mt_session_id: Option<&'a str>,
     pub input_is_anthropic: bool,
+}
+
+fn format_compat_session_uuid(seed: &str) -> String {
+    let hex = sha256_hex(format!("tofu-compat-session:{seed}").as_bytes());
+    let b = u8::from_str_radix(&hex[16..18], 16).unwrap_or(0);
+    let variant = format!("{:02x}", (b & 0x3f) | 0x80);
+    format!(
+        "{}-{}-5{}-{}{}-{}",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[13..16],
+        variant,
+        &hex[18..20],
+        &hex[20..32]
+    )
+}
+
+pub(crate) fn apply_session_affinity_headers(
+    hdrs: &mut Vec<(String, String)>,
+    target: &ResolvedProviderTarget,
+    opencode_session: Option<&str>,
+    mt_session_id: Option<&str>,
+    user: Option<&str>,
+) {
+    if let Some(session) = opencode_session.map(str::trim).filter(|s| !s.is_empty()) {
+        if !hdrs
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("x-opencode-session"))
+        {
+            hdrs.push(("x-opencode-session".to_owned(), session.to_owned()));
+        }
+    }
+    if let Some(session) = mt_session_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if !hdrs
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("mt-session-id"))
+        {
+            hdrs.push(("Mt-Session-Id".to_owned(), session.to_owned()));
+        }
+    }
+    let is_opencode_go = target.provider_id.eq_ignore_ascii_case("opencode_go")
+        || target
+            .base_url
+            .to_ascii_lowercase()
+            .contains("opencode.ai/inference/go");
+    if is_opencode_go
+        && !hdrs
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("x-opencode-session"))
+    {
+        let fallback_seed = user
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("{}:{}", target.provider_id, target.wire_model));
+        hdrs.push((
+            "x-opencode-session".to_owned(),
+            format_compat_session_uuid(&fallback_seed),
+        ));
+    }
 }
 
 fn flatten_text_blocks(value: &Value) -> String {
@@ -668,6 +730,13 @@ pub(crate) fn build_upstream_chat_request_with_options(
     for (k, v) in &target.extra_headers {
         hdrs.push((k.clone(), v.clone()));
     }
+    apply_session_affinity_headers(
+        &mut hdrs,
+        target,
+        opts.opencode_session,
+        opts.mt_session_id,
+        opts.user,
+    );
 
     if is_anthropic_protocol(&target.protocol) {
         if !target.api_key.is_empty()

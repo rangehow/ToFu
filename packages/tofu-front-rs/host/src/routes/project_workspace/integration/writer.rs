@@ -206,6 +206,8 @@ pub(in crate::routes::project_workspace) async fn mutate(
                 .await;
         }
         if existing["state"] != "discarded" {
+            let managed = existing["managed"] == true || existing["managed"] == 1;
+            let workspace_path = existing["workspace_path"].as_str().map(PathBuf::from);
             let mut payload = identity();
             payload.insert("now".into(), json!(now_seconds()));
             payload.insert("workspace_witness".into(), existing);
@@ -214,6 +216,20 @@ pub(in crate::routes::project_workspace) async fn mutate(
                 .await
             {
                 return v4_storage_problem(method, &error, path, request_id, false);
+            }
+            if managed {
+                if let Some(workspace_path) = workspace_path {
+                    let reclaim_project = context.clone();
+                    let managed_root = routes.data_dir().join("integration/worktrees");
+                    let _ = crate::spawn_blocking(move || {
+                        tofu_project::worktree_prune::reclaim_managed_integration_worktree(
+                            &reclaim_project,
+                            &managed_root,
+                            &workspace_path,
+                        )
+                    })
+                    .await;
+                }
             }
             routes.notify_project_integration(owner, &context.to_string_lossy());
         }

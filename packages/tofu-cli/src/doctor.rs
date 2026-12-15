@@ -12,18 +12,18 @@ use crate::dispatch;
 use crate::http_client::{self, percent_encode};
 use crate::login_url::parse_env_boolean;
 use serde_json::{json, Map, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 #[cfg(unix)]
 use std::ffi::CString;
 use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::UNIX_EPOCH;
 use tofu_manager::datapaths;
 use tofu_manager::envpolicy::{self, Env};
@@ -1100,6 +1100,395 @@ fn gib_text(bytes: Option<u64>) -> String {
     }
 }
 
+fn mib_text(bytes: u64) -> String {
+    format!("{:.1} MiB", (bytes as f64) / ((1u64 << 20) as f64))
+}
+
+fn collect_manifest_asset_refs(
+    manifest_path: &Path,
+    referenced: &mut HashSet<String>,
+) -> Result<bool, String> {
+    let text = match fs::read_to_string(manifest_path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err.to_string()),
+    };
+    let parsed: Value = serde_json::from_str(&text).map_err(|err| err.to_string())?;
+    let Some(obj) = parsed.as_object() else {
+        return Err("manifest root must be a JSON object".into());
+    };
+    let mut record_ref = |raw: &str| {
+        let normalized = raw.trim().trim_start_matches("./").trim_start_matches('/');
+        if !normalized.is_empty() && !normalized.contains("..") {
+            referenced.insert(normalized.to_owned());
+        }
+    };
+    for entry in obj.values() {
+        let Some(entry_obj) = entry.as_object() else {
+            continue;
+        };
+        if let Some(file) = entry_obj.get("file").and_then(Value::as_str) {
+            record_ref(file);
+        }
+        for key in ["css", "assets"] {
+            if let Some(items) = entry_obj.get(key).and_then(Value::as_array) {
+                for item in items {
+                    if let Some(path) = item.as_str() {
+                        record_ref(path);
+                    }
+                }
+            }
+        }
+    }
+    Ok(true)
+}
+
+fn walk_asset_files(
+    dir: &Path,
+    vite_root: &Path,
+    referenced: &HashSet<String>,
+    total_files: &mut u64,
+    total_bytes: &mut u64,
+    referenced_files: &mut u64,
+    referenced_bytes: &mut u64,
+    unreferenced_files: &mut u64,
+    unreferenced_bytes: &mut u64,
+) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        if name.to_string_lossy().starts_with(".publish-") {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            walk_asset_files(
+                &path,
+                vite_root,
+                referenced,
+                total_files,
+                total_bytes,
+                referenced_files,
+                referenced_bytes,
+                unreferenced_files,
+                unreferenced_bytes,
+            );
+            continue;
+        }
+        if !meta.is_file() {
+            continue;
+        }
+        let Ok(rel) = path.strip_prefix(vite_root) else {
+            continue;
+        };
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        let len = meta.len();
+        *total_files = total_files.saturating_add(1);
+        *total_bytes = total_bytes.saturating_add(len);
+        if referenced.contains(&rel_str) {
+            *referenced_files = referenced_files.saturating_add(1);
+            *referenced_bytes = referenced_bytes.saturating_add(len);
+        } else {
+            *unreferenced_files = unreferenced_files.saturating_add(1);
+            *unreferenced_bytes = unreferenced_bytes.saturating_add(len);
+        }
+    }
+}
+
+/// Read-only audit of `static/vite/assets/` against `manifest.json` and
+/// optional `previous-manifest.json` (zero-downtime rolling window).
+pub fn frontend_assets_hygiene_snapshot(project: &Path) -> Value {
+    let vite_root = project.join("static/vite");
+    let assets_dir = vite_root.join("assets");
+    if !assets_dir.is_dir() {
+        return json!({
+            "available": false,
+            "assetsDir": assets_dir.to_string_lossy(),
+            "manifestPresent": vite_root.join("manifest.json").is_file(),
+            "manifestValid": false,
+            "previousManifestPresent": vite_root.join("previous-manifest.json").is_file(),
+            "totalFiles": 0,
+            "totalBytes": 0,
+            "referencedFiles": 0,
+            "referencedBytes": 0,
+            "unreferencedFiles": 0,
+            "unreferencedBytes": 0,
+        });
+    }
+    let mut referenced = HashSet::new();
+    let mut manifest_error: Option<String> = None;
+    let current = collect_manifest_asset_refs(&vite_root.join("manifest.json"), &mut referenced);
+    let previous =
+        collect_manifest_asset_refs(&vite_root.join("previous-manifest.json"), &mut referenced);
+    let (manifest_present, manifest_valid) = match current {
+        Ok(true) => (true, true),
+        Ok(false) => (false, false),
+        Err(err) => {
+            manifest_error = Some(err);
+            (true, false)
+        }
+    };
+    let (previous_present, previous_valid) = match previous {
+        Ok(true) => (true, true),
+        Ok(false) => (false, true),
+        Err(err) => {
+            if manifest_error.is_none() {
+                manifest_error = Some(format!("previous-manifest.json: {err}"));
+            }
+            (true, false)
+        }
+    };
+
+    let mut total_files = 0u64;
+    let mut total_bytes = 0u64;
+    let mut referenced_files = 0u64;
+    let mut referenced_bytes = 0u64;
+    let mut unreferenced_files = 0u64;
+    let mut unreferenced_bytes = 0u64;
+    walk_asset_files(
+        &assets_dir,
+        &vite_root,
+        &referenced,
+        &mut total_files,
+        &mut total_bytes,
+        &mut referenced_files,
+        &mut referenced_bytes,
+        &mut unreferenced_files,
+        &mut unreferenced_bytes,
+    );
+    let fully_valid = manifest_valid && previous_valid;
+    json!({
+        "available": true,
+        "assetsDir": assets_dir.to_string_lossy(),
+        "manifestPresent": manifest_present,
+        "manifestValid": fully_valid,
+        "previousManifestPresent": previous_present,
+        "manifestError": manifest_error,
+        "totalFiles": total_files,
+        "totalBytes": total_bytes,
+        "referencedFiles": if fully_valid { referenced_files } else { 0 },
+        "referencedBytes": if fully_valid { referenced_bytes } else { 0 },
+        "unreferencedFiles": if fully_valid { unreferenced_files } else { 0 },
+        "unreferencedBytes": if fully_valid { unreferenced_bytes } else { 0 },
+    })
+}
+
+/// Fast read-only Git worktree hygiene snapshot (single `git worktree list` +
+/// single `git rev-list --stdin --not HEAD` ancestry batch).
+pub fn git_worktree_hygiene_snapshot(project: &Path) -> Value {
+    let wt_out = match Command::new("git")
+        .arg("-C")
+        .arg(project)
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "worktree",
+            "list",
+            "--porcelain",
+            "-z",
+        ])
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .output()
+    {
+        Ok(out) if out.status.success() => out,
+        Ok(out) => {
+            return json!({
+                "available": false,
+                "error": String::from_utf8_lossy(&out.stderr).trim().chars().take(200).collect::<String>(),
+            });
+        }
+        Err(err) => {
+            return json!({
+                "available": false,
+                "error": err.to_string(),
+            });
+        }
+    };
+    let raw = String::from_utf8_lossy(&wt_out.stdout);
+    struct WtItem {
+        path: PathBuf,
+        head: Option<String>,
+        locked: bool,
+        prunable: bool,
+    }
+    let mut items: Vec<WtItem> = Vec::new();
+    let mut current: Option<WtItem> = None;
+    for token in raw.split('\0') {
+        if token.is_empty() {
+            if let Some(item) = current.take() {
+                items.push(item);
+            }
+            continue;
+        }
+        if let Some(path) = token.strip_prefix("worktree ") {
+            if let Some(prev) = current.take() {
+                items.push(prev);
+            }
+            current = Some(WtItem {
+                path: PathBuf::from(path),
+                head: None,
+                locked: false,
+                prunable: false,
+            });
+            continue;
+        }
+        let Some(item) = current.as_mut() else {
+            continue;
+        };
+        if let Some(head) = token.strip_prefix("HEAD ") {
+            let trimmed = head.trim();
+            if !trimmed.is_empty() {
+                item.head = Some(trimmed.to_owned());
+            }
+        } else if token == "locked" || token.starts_with("locked ") {
+            item.locked = true;
+        } else if token == "prunable" || token.starts_with("prunable ") {
+            item.prunable = true;
+        }
+    }
+    if let Some(item) = current.take() {
+        items.push(item);
+    }
+
+    let total = items.len() as u64;
+    let linked = total.saturating_sub(1);
+    let main_root = items
+        .first()
+        .map(|it| canonical_path(&it.path))
+        .unwrap_or_else(|| canonical_path(project));
+    let integration_root = main_root.join("data/integration/worktrees");
+    let raw_integration_root = project.join("data/integration/worktrees");
+
+    let mut missing: u64 = 0;
+    let mut prunable: u64 = 0;
+    let mut locked: u64 = 0;
+    let mut integration: u64 = 0;
+    let mut candidate_heads: Vec<&str> = Vec::new();
+
+    for item in items.iter().skip(1) {
+        if item.locked {
+            locked += 1;
+        }
+        if item.prunable {
+            prunable += 1;
+        }
+        let exists = item.path.exists();
+        if !exists {
+            missing += 1;
+        }
+        let check_path = if exists {
+            canonical_path(&item.path)
+        } else {
+            item.path.clone()
+        };
+        if check_path.starts_with(&integration_root) || item.path.starts_with(&raw_integration_root)
+        {
+            integration += 1;
+        }
+        let is_spare = item
+            .path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|name| name.starts_with(".spare-"));
+        if exists && !item.locked && !item.prunable && !is_spare {
+            if let Some(head) = item.head.as_deref() {
+                if matches!(head.len(), 40 | 64) && head.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    candidate_heads.push(head);
+                }
+            }
+        }
+    }
+
+    let merged_linked: u64 = if candidate_heads.is_empty() {
+        0
+    } else {
+        let head_ok = Command::new("git")
+            .arg("-C")
+            .arg(&main_root)
+            .args([
+                "-c",
+                "core.fsmonitor=false",
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                "HEAD",
+            ])
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .output()
+            .ok()
+            .is_some_and(|out| out.status.success());
+        if !head_ok {
+            0
+        } else {
+            let unmerged_set: Option<HashSet<String>> = Command::new("git")
+                .arg("-C")
+                .arg(&main_root)
+                .args([
+                    "-c",
+                    "core.fsmonitor=false",
+                    "rev-list",
+                    "--stdin",
+                    "--not",
+                    "HEAD",
+                ])
+                .env("GIT_OPTIONAL_LOCKS", "0")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .ok()
+                .and_then(|mut child| {
+                    if let Some(mut stdin) = child.stdin.take() {
+                        let mut uniq = HashSet::new();
+                        for head in &candidate_heads {
+                            if uniq.insert(*head) && writeln!(stdin, "{head}").is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    let out = child.wait_with_output().ok()?;
+                    if !out.status.success() {
+                        return None;
+                    }
+                    Some(
+                        String::from_utf8_lossy(&out.stdout)
+                            .lines()
+                            .map(str::trim)
+                            .filter(|line| !line.is_empty())
+                            .map(str::to_owned)
+                            .collect(),
+                    )
+                });
+            match unmerged_set {
+                Some(unmerged) => candidate_heads
+                    .iter()
+                    .filter(|head| !unmerged.contains(**head))
+                    .count() as u64,
+                None => 0,
+            }
+        }
+    };
+
+    json!({
+        "available": true,
+        "totalWorktrees": total,
+        "linkedWorktrees": linked,
+        "missingWorktrees": missing,
+        "prunableWorktrees": prunable,
+        "lockedWorktrees": locked,
+        "integrationWorktrees": integration,
+        "mergedLinkedWorktrees": merged_linked,
+    })
+}
+
 /// Build the complete structured diagnostic report for `tofu doctor` / `tofu ctl health`.
 pub fn build_doctor_report(opts: &DoctorOptions) -> Value {
     let project = canonical_path(&opts.project);
@@ -1229,6 +1618,8 @@ pub fn build_doctor_report(opts: &DoctorOptions) -> Value {
     let disk = disk_snapshot(&project);
     let snapshot = sqlite_snapshot_status(&project, &ambient, &dotenv);
     let storage_authority = storage_authority_probe(&project, &storage_data_dir);
+    let git_worktrees = git_worktree_hygiene_snapshot(&project);
+    let frontend_assets = frontend_assets_hygiene_snapshot(&project);
 
     let binaries = dispatch::binary_inventory(Some(&project));
     let binaries_found = binaries
@@ -1562,6 +1953,46 @@ pub fn build_doctor_report(opts: &DoctorOptions) -> Value {
         );
     }
 
+    if git_worktrees.get("available") == Some(&Value::Bool(true)) {
+        let linked = git_worktrees["linkedWorktrees"].as_u64().unwrap_or(0);
+        let missing = git_worktrees["missingWorktrees"].as_u64().unwrap_or(0);
+        let prunable = git_worktrees["prunableWorktrees"].as_u64().unwrap_or(0);
+        let integration = git_worktrees["integrationWorktrees"].as_u64().unwrap_or(0);
+        let merged = git_worktrees["mergedLinkedWorktrees"].as_u64().unwrap_or(0);
+        if missing > 0 || prunable > 0 || merged > 0 {
+            push_finding(
+                &mut findings,
+                "stale_git_worktrees",
+                "warning",
+                format!(
+                    "Git repository has {linked} linked worktree(s) ({merged} already merged into HEAD, {missing} missing, {prunable} prunable, {integration} under data/integration/worktrees)"
+                ),
+                Some("tofu project prune-worktrees --dry-run"),
+            );
+        }
+    }
+
+    if frontend_assets.get("available") == Some(&Value::Bool(true))
+        && frontend_assets.get("manifestValid") == Some(&Value::Bool(true))
+    {
+        let unreferenced_files = frontend_assets["unreferencedFiles"].as_u64().unwrap_or(0);
+        let unreferenced_bytes = frontend_assets["unreferencedBytes"].as_u64().unwrap_or(0);
+        let total_bytes = frontend_assets["totalBytes"].as_u64().unwrap_or(0);
+        if unreferenced_files > 0 {
+            push_finding(
+                &mut findings,
+                "stale_frontend_assets",
+                "warning",
+                format!(
+                    "static/vite/assets/ contains {unreferenced_files} unreferenced hashed asset file(s) ({} redundant of {} total)",
+                    mib_text(unreferenced_bytes),
+                    mib_text(total_bytes),
+                ),
+                Some("make ship"),
+            );
+        }
+    }
+
     let errors: Vec<String> = findings
         .iter()
         .filter(|item| item.get("severity").and_then(Value::as_str) == Some("error"))
@@ -1626,6 +2057,8 @@ pub fn build_doctor_report(opts: &DoctorOptions) -> Value {
         "memory": memory,
         "disk": disk,
         "snapshot": snapshot,
+        "gitWorktrees": git_worktrees,
+        "frontendAssets": frontend_assets,
         "legacyGuardDisabled": guard_flag_disabled,
         "legacyGuardLoops": guard_loops,
         "legacyGuardCron": legacy_cron,
@@ -1742,6 +2175,31 @@ pub fn print_doctor_human(report: &Value) {
             gib_text(disk["totalBytes"].as_u64()),
         );
     }
+    let wt = &report["gitWorktrees"];
+    if wt["available"].as_bool().unwrap_or(false) {
+        println!(
+            "Worktree: {} total ({} linked, {} merged, {} missing, {} integration)",
+            wt["totalWorktrees"].as_u64().unwrap_or(0),
+            wt["linkedWorktrees"].as_u64().unwrap_or(0),
+            wt["mergedLinkedWorktrees"].as_u64().unwrap_or(0),
+            wt["missingWorktrees"].as_u64().unwrap_or(0),
+            wt["integrationWorktrees"].as_u64().unwrap_or(0),
+        );
+    }
+    let assets = &report["frontendAssets"];
+    if assets["available"].as_bool().unwrap_or(false) {
+        let total_files = assets["totalFiles"].as_u64().unwrap_or(0);
+        let total_bytes = assets["totalBytes"].as_u64().unwrap_or(0);
+        let unref_files = assets["unreferencedFiles"].as_u64().unwrap_or(0);
+        let unref_bytes = assets["unreferencedBytes"].as_u64().unwrap_or(0);
+        println!(
+            "Assets  : {} files ({}) | {} unreferenced ({})",
+            total_files,
+            mib_text(total_bytes),
+            unref_files,
+            mib_text(unref_bytes),
+        );
+    }
 
     let found = report["binariesFound"].as_u64().unwrap_or(0);
     let total = report["binariesTotal"].as_u64().unwrap_or(0);
@@ -1844,5 +2302,121 @@ mod tests {
             &empty
         )
         .is_none());
+    }
+
+    #[test]
+    fn frontend_assets_hygiene_detects_unreferenced_assets_and_respects_previous_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        let vite = dir.path().join("static/vite");
+        let assets = vite.join("assets");
+        fs::create_dir_all(&assets).unwrap();
+
+        fs::write(assets.join("cur.js"), b"0123456789").unwrap();
+        fs::write(assets.join("cur.css"), b"01234").unwrap();
+        fs::write(assets.join("prev.js"), b"abcdef").unwrap();
+        fs::write(assets.join("stale.js"), vec![b'x'; 100]).unwrap();
+        fs::write(assets.join(".publish-1234-tmp"), b"temp").unwrap();
+
+        fs::write(
+            vite.join("manifest.json"),
+            r#"{"src/main.ts":{"file":"assets/cur.js","css":["assets/cur.css"]}}"#,
+        )
+        .unwrap();
+        fs::write(
+            vite.join("previous-manifest.json"),
+            r#"{"src/main.ts":{"file":"assets/prev.js"}}"#,
+        )
+        .unwrap();
+
+        let snap = frontend_assets_hygiene_snapshot(dir.path());
+        assert_eq!(snap["available"], true);
+        assert_eq!(snap["manifestValid"], true);
+        assert_eq!(snap["totalFiles"], 4);
+        assert_eq!(snap["referencedFiles"], 3);
+        assert_eq!(snap["referencedBytes"], 21);
+        assert_eq!(snap["unreferencedFiles"], 1);
+        assert_eq!(snap["unreferencedBytes"], 100);
+    }
+
+    #[test]
+    fn git_worktree_hygiene_counts_merged_missing_and_integration_worktrees() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let run = |cwd: &Path, args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(cwd)
+                .args([
+                    "-c",
+                    "user.name=Doctor Test",
+                    "-c",
+                    "user.email=doc@test.local",
+                ])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        run(root, &["init", "-b", "main"]);
+        fs::write(root.join("a.txt"), "hello\n").unwrap();
+        run(root, &["add", "a.txt"]);
+        run(root, &["commit", "-m", "init"]);
+        let head = run(root, &["rev-parse", "HEAD"]);
+
+        let merged_wt = root.join("data/integration/worktrees/merged-wt");
+        fs::create_dir_all(merged_wt.parent().unwrap()).unwrap();
+        run(
+            root,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                merged_wt.to_str().unwrap(),
+                &head,
+            ],
+        );
+
+        let missing_wt = dir.path().join("vanished-wt");
+        run(
+            root,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                missing_wt.to_str().unwrap(),
+                &head,
+            ],
+        );
+        fs::remove_dir_all(&missing_wt).unwrap();
+
+        let unmerged_wt = dir.path().join("unmerged-wt");
+        run(
+            root,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "feat-unmerged",
+                unmerged_wt.to_str().unwrap(),
+                &head,
+            ],
+        );
+        fs::write(unmerged_wt.join("b.txt"), "wip\n").unwrap();
+        run(&unmerged_wt, &["add", "b.txt"]);
+        run(&unmerged_wt, &["commit", "-m", "unmerged"]);
+
+        let snap = git_worktree_hygiene_snapshot(root);
+        assert_eq!(snap["available"], true, "{snap}");
+        assert_eq!(snap["totalWorktrees"], 4, "{snap}");
+        assert_eq!(snap["linkedWorktrees"], 3, "{snap}");
+        assert_eq!(snap["missingWorktrees"], 1, "{snap}");
+        assert_eq!(snap["integrationWorktrees"], 1, "{snap}");
+        assert_eq!(snap["mergedLinkedWorktrees"], 1, "{snap}");
     }
 }

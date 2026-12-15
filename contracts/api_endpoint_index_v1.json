@@ -3117,11 +3117,9 @@
       "tags": [
         "channels"
       ],
-      "scope": "conversations",
-      "public": false,
-      "requiredScopes": [
-        "conversations"
-      ],
+      "scope": "",
+      "public": true,
+      "requiredScopes": null,
       "documented": true,
       "owner": "packages/tofu-front-rs/host/src/routes/channels.rs",
       "handler": "feishu_inbound_v1",
@@ -3634,11 +3632,9 @@
       "tags": [
         "channels"
       ],
-      "scope": "conversations",
-      "public": false,
-      "requiredScopes": [
-        "conversations"
-      ],
+      "scope": "",
+      "public": true,
+      "requiredScopes": null,
       "documented": true,
       "owner": "packages/tofu-front-rs/host/src/routes/channels.rs",
       "handler": "webhook_inbound_v1",
@@ -8427,9 +8423,11 @@
       "tags": [
         "memory"
       ],
-      "scope": "",
+      "scope": "agents:memory",
       "public": false,
-      "requiredScopes": null,
+      "requiredScopes": [
+        "agents:memory"
+      ],
       "documented": true,
       "owner": "packages/tofu-front-rs/host/src/routes/memory.rs",
       "handler": "promote_memory_v1",
@@ -8531,9 +8529,11 @@
       "tags": [
         "memory"
       ],
-      "scope": "",
+      "scope": "agents:memory",
       "public": false,
-      "requiredScopes": null,
+      "requiredScopes": [
+        "agents:memory"
+      ],
       "documented": true,
       "owner": "packages/tofu-front-rs/host/src/routes/memory.rs",
       "handler": "search_memories_v1",

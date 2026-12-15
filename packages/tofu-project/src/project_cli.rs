@@ -12,6 +12,9 @@ use crate::delivery_manifest::validate_manifest_report;
 use crate::git_landing_engine::{publication, queue::LandingQueue};
 use crate::git_lanes_engine::{prepare_managed_folder, ManagedFolderOptions};
 use crate::landing_source_pin::{self, SourcePin};
+use crate::worktree_prune::{
+    format_prune_report_human, prune_worktrees, report_to_json, PruneWorktreesOptions,
+};
 
 const USAGE: &str = "\
 tofu-project-cli — pure-Rust project landing, workspace folder preparation, landing-queue, and deterministic delivery CLI
@@ -30,6 +33,7 @@ USAGE:
   tofu-project-cli drain-delivery [--into <CHECKOUT>] [--manifest <PATH>] [--no-self-rebuild] [--retry-ship]
   tofu-project-cli delivery-status [--into <CHECKOUT>] [--manifest <PATH>]
   tofu-project-cli validate-delivery-manifest [--into <CHECKOUT>] [--manifest <PATH>]
+  tofu-project-cli prune-worktrees [--into <CHECKOUT>] [--dry-run | --apply] [--json]
   tofu-project-cli version
 ";
 
@@ -333,6 +337,56 @@ fn run_delivery_harness(args: &[String]) -> Result<bool, String> {
     Ok(matches!(result["status"].as_str(), Some("ok" | "queued")))
 }
 
+fn run_prune_worktrees(args: &[String]) -> Result<bool, String> {
+    let mut checkout: Option<std::path::PathBuf> = None;
+    let mut dry_run = false;
+    let mut apply = false;
+    let mut json_output = false;
+    let mut idx = 0usize;
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "--into" => {
+                let value = args.get(idx + 1).ok_or("--into requires a checkout path")?;
+                if checkout.replace(std::path::PathBuf::from(value)).is_some() {
+                    return Err("duplicate prune-worktrees option: --into".into());
+                }
+                idx += 2;
+            }
+            "--dry-run" => {
+                dry_run = true;
+                idx += 1;
+            }
+            "--apply" => {
+                apply = true;
+                idx += 1;
+            }
+            "--json" => {
+                json_output = true;
+                idx += 1;
+            }
+            option => return Err(format!("unexpected prune-worktrees option: {option}")),
+        }
+    }
+    if dry_run && apply {
+        return Err("prune-worktrees accepts either --dry-run or --apply, not both".into());
+    }
+    let checkout =
+        checkout.map_or_else(|| env::current_dir().map_err(|error| error.to_string()), Ok)?;
+    let environment: std::collections::HashMap<String, String> = env::vars().collect();
+    let report = prune_worktrees(
+        &checkout,
+        PruneWorktreesOptions { apply },
+        Some(&environment),
+    )
+    .map_err(|error| error.to_json_string())?;
+    if json_output {
+        println!("{}", report_to_json(&report));
+    } else {
+        println!("{}", format_prune_report_human(&report));
+    }
+    Ok(report.errors == 0)
+}
+
 pub fn run_from_env() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     run_from_args(&args)
@@ -401,6 +455,16 @@ pub fn run_from_args(args: &[String]) -> ExitCode {
         "land" | "prepare-landing" | "recover-landing"
     ) {
         return match run_landing(args) {
+            Ok(true) => ExitCode::SUCCESS,
+            Ok(false) => ExitCode::FAILURE,
+            Err(error) => {
+                eprintln!("{error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if args[0] == "prune-worktrees" {
+        return match run_prune_worktrees(&args[1..]) {
             Ok(true) => ExitCode::SUCCESS,
             Ok(false) => ExitCode::FAILURE,
             Err(error) => {

@@ -372,15 +372,22 @@ pub(crate) async fn handle(
             if *method != Method::POST {
                 return None;
             }
-            Some(handle_feishu_inbound(routes, method, path, body, principal, request_id).await)
+            Some(
+                handle_feishu_inbound(
+                    routes, method, path, query, headers, body, principal, request_id,
+                )
+                .await,
+            )
         }
         ChannelRoute::WebhookInbound => {
             if *method != Method::POST {
                 return None;
             }
             Some(
-                handle_webhook_inbound(routes, method, path, headers, body, principal, request_id)
-                    .await,
+                handle_webhook_inbound(
+                    routes, method, path, query, headers, body, principal, request_id,
+                )
+                .await,
             )
         }
         ChannelRoute::Threads(channel) => {
@@ -1862,40 +1869,46 @@ async fn handle_retry_outbox(
     }
 }
 
+fn resolve_inbound_owner_hint(
+    query: Option<&str>,
+    headers: &HeaderMap,
+    principal: Option<&AuthContext>,
+) -> Result<Option<i64>, &'static str> {
+    if let Some(raw) = query_param(query, "owner_id").or_else(|| {
+        headers
+            .get("x-tofu-owner-id")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned)
+    }) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return trimmed
+                .parse::<i64>()
+                .ok()
+                .filter(|&id| id > 0)
+                .map(Some)
+                .ok_or("owner_id must be a positive integer");
+        }
+    }
+    Ok(require_owner_id(principal))
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn handle_feishu_inbound(
     routes: &NativeRoutes,
     method: &Method,
     path: &str,
+    query: Option<&str>,
+    headers: &HeaderMap,
     body: &[u8],
     principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Response<BoxBody> {
-    let Some(ctx) = principal else {
-        return v4_unauthorized(method, path, request_id);
+    let owner_hint = match resolve_inbound_owner_hint(query, headers, principal) {
+        Ok(hint) => hint,
+        Err(msg) => return v4_bad_request(method, msg, path, request_id),
     };
-    let Some(owner_id) = require_owner_id(principal) else {
-        return v4_unauthorized(method, path, request_id);
-    };
-    if !ctx.has_scope("conversations") {
-        return v4_forbidden(
-            method,
-            "Missing required scope: conversations",
-            path,
-            request_id,
-        );
-    }
-    let payload: Value = match serde_json::from_slice::<Value>(body) {
-        Ok(val) if val.is_object() => val,
-        _ => {
-            return v4_bad_request(
-                method,
-                "Feishu inbound payload must be a JSON object",
-                path,
-                request_id,
-            );
-        }
-    };
-    match feishu_bridge::handle_inbound_event(routes, owner_id, &payload).await {
+    match feishu_bridge::handle_inbound_event(routes, owner_hint, headers, body).await {
         Ok(Some(challenge)) => v4_json_response(
             method,
             StatusCode::OK,
@@ -1903,34 +1916,43 @@ async fn handle_feishu_inbound(
             request_id,
         ),
         Ok(None) => v4_json_response(method, StatusCode::OK, &json!({"ok": true}), request_id),
-        Err(msg) => v4_internal_error(method, &msg, path, request_id),
+        Err((400, msg)) => v4_bad_request(method, &msg, path, request_id),
+        Err((401, msg)) => v4_problem_with_code(
+            method,
+            StatusCode::UNAUTHORIZED,
+            "auth_failed",
+            &msg,
+            path,
+            request_id,
+        ),
+        Err((403, msg)) => v4_problem_with_code(
+            method,
+            StatusCode::FORBIDDEN,
+            "channel_inbound_auth_unconfigured",
+            &msg,
+            path,
+            request_id,
+        ),
+        Err((_, msg)) => v4_internal_error(method, &msg, path, request_id),
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_webhook_inbound(
     routes: &NativeRoutes,
     method: &Method,
     path: &str,
+    query: Option<&str>,
     headers: &HeaderMap,
     body: &[u8],
     principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Response<BoxBody> {
-    let Some(ctx) = principal else {
-        return v4_unauthorized(method, path, request_id);
+    let owner_hint = match resolve_inbound_owner_hint(query, headers, principal) {
+        Ok(hint) => hint,
+        Err(msg) => return v4_bad_request(method, msg, path, request_id),
     };
-    let Some(owner_id) = require_owner_id(principal) else {
-        return v4_unauthorized(method, path, request_id);
-    };
-    if !ctx.has_scope("conversations") {
-        return v4_forbidden(
-            method,
-            "Missing required scope: conversations",
-            path,
-            request_id,
-        );
-    }
-    match webhook_bridge::handle_inbound_event(routes, owner_id, headers, body).await {
+    match webhook_bridge::handle_inbound_event(routes, owner_hint, headers, body).await {
         Ok(ingested) => v4_json_response(
             method,
             StatusCode::OK,
@@ -1946,7 +1968,14 @@ async fn handle_webhook_inbound(
             path,
             request_id,
         ),
-        Err((409, msg)) => channel_error(method, "channel_unavailable", &msg, path, request_id),
+        Err((403, msg)) => v4_problem_with_code(
+            method,
+            StatusCode::FORBIDDEN,
+            "channel_inbound_auth_unconfigured",
+            &msg,
+            path,
+            request_id,
+        ),
         Err((_, msg)) => v4_internal_error(method, &msg, path, request_id),
     }
 }
@@ -2824,9 +2853,11 @@ async fn handle_bot_account_update(
         match validate_channel_text_field(&parsed, "appId", app_id_limit) {
             Ok(v) => {
                 if channel == "webhook" {
-                    let allow_loopback =
-                        v.starts_with("http://127.0.0.1:") || v.starts_with("http://localhost:");
-                    if let Err(err) = platforms::webhook_validate_target_url(&v, allow_loopback) {
+                    let allow_loopback_for_test =
+                        cfg!(test) && routes.test_webhook_loopback_allowed();
+                    if let Err(err) =
+                        platforms::webhook_validate_target_url(&v, allow_loopback_for_test)
+                    {
                         return Some(channel_error(
                             method,
                             "invalid_update",
@@ -2834,6 +2865,23 @@ async fn handle_bot_account_update(
                             path,
                             request_id,
                         ));
+                    }
+                    if !allow_loopback_for_test {
+                        if let Err(detail) =
+                            crate::routes::http_client::validate_public_fetch_url_async(
+                                &v,
+                                Some("TOFU_WEBHOOK_ALLOW_HOSTS"),
+                            )
+                            .await
+                        {
+                            return Some(channel_error(
+                                method,
+                                "invalid_update",
+                                &detail,
+                                path,
+                                request_id,
+                            ));
+                        }
                     }
                 }
                 app_id = Some(v);

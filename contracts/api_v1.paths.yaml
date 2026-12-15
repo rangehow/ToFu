@@ -40306,7 +40306,8 @@ paths:
               schema:
                 $ref: '#/components/schemas/Problem'
       security:
-      - bearerAuth: []
+      - bearerAuth:
+        - agents:memory
       x-tofu-http-response-contract: tofu.api/v4
   /api/v4/memory/{memory_id}/promote:
     post:
@@ -40402,7 +40403,8 @@ paths:
               type: object
               additionalProperties: true
       security:
-      - bearerAuth: []
+      - bearerAuth:
+        - agents:memory
       x-tofu-http-response-contract: tofu.api/v4
   /api/v4/memory/actions/clear:
     get:
@@ -81940,7 +81942,7 @@ paths:
       operationId: api_v1_channels_v4_update_thread_feishu_v1_29_put
       tags:
       - channels
-      summary: Set a 企业微信 thread's ingress mode or reply policy (null restores the default)
+      summary: Set a 飞书 thread's ingress mode or reply policy (null restores the default)
       description: ''
       parameters:
       - name: thread_key
@@ -82702,7 +82704,7 @@ paths:
       operationId: api_v1_channels_v4_update_thread_telegram_v1_33_put
       tags:
       - channels
-      summary: Set a 企业微信 thread's ingress mode or reply policy (null restores the default)
+      summary: Set a Telegram thread's ingress mode or reply policy (null restores the default)
       description: ''
       parameters:
       - name: thread_key
@@ -83464,7 +83466,7 @@ paths:
       operationId: api_v1_channels_v4_update_thread_webhook_v1_37_put
       tags:
       - channels
-      summary: Set a 企业微信 thread's ingress mode or reply policy (null restores the default)
+      summary: Set a Webhook thread's ingress mode or reply policy (null restores the default)
       description: ''
       parameters:
       - name: thread_key
@@ -85080,9 +85082,7 @@ paths:
             schema:
               type: object
               additionalProperties: true
-      security:
-      - bearerAuth:
-        - conversations
+      security: []
       x-tofu-http-response-contract: tofu.api/v4
   /api/v4/channels/webhook/inbound:
     post:
@@ -85107,9 +85107,7 @@ paths:
             schema:
               type: object
               additionalProperties: true
-      security:
-      - bearerAuth:
-        - conversations
+      security: []
       x-tofu-http-response-contract: tofu.api/v4
   /api/v4/logs/compress:
     post:

@@ -27,12 +27,14 @@ struct Feed {
     owners: BTreeMap<i64, Arc<AsyncMutex<Option<Baseline>>>>,
     pending: BTreeSet<i64>,
     /// Conversations observed in `scopes` for an owner whose latest
-    /// `read_office_facts` proved they are NOT bound coordinator conversations.
-    /// Avoids full-owner Office fan-out storms during unrelated chat streaming,
-    /// while clearing automatically on global (`None`) invalidations or binding changes.
-    non_coordinator_convs: BTreeMap<i64, BTreeSet<String>>,
+    /// `read_office_facts` proved they are NOT Office-tracked conversations
+    /// (neither bound coordinators/Watchdog, assigned Workers, nor live busy/alarm
+    /// conversations). Avoids full-owner Office fan-out storms during unrelated
+    /// personal chat streaming, while preserving 100% of Worker & Coordinator
+    /// lifecycle notifications and clearing on global (`None`) invalidations.
+    non_office_convs: BTreeMap<i64, BTreeSet<String>>,
     /// Triggering conversation IDs queued for the next owner refresh so any
-    /// non-coordinator conversation can be classified once.
+    /// non-office conversation can be classified once.
     pending_convs: BTreeMap<i64, BTreeSet<String>>,
     running: bool,
 }
@@ -76,7 +78,7 @@ impl OfficeReports {
                     }
                     if !conv_id.is_empty()
                         && feed
-                            .non_coordinator_convs
+                            .non_office_convs
                             .get(owner)
                             .is_some_and(|ignored| ignored.contains(conv_id))
                     {
@@ -92,9 +94,9 @@ impl OfficeReports {
                 }
             }
             None => {
-                // Global/record-level invalidation (including binding writes):
-                // clear negative caches so any newly bound coordinator is picked up.
-                feed.non_coordinator_convs.clear();
+                // Global/record-level invalidation (including binding & assignment writes):
+                // clear negative caches so any newly bound coordinator or delegated Worker is picked up.
+                feed.non_office_convs.clear();
                 let owners: Vec<i64> = feed.owners.keys().copied().collect();
                 for owner in owners {
                     if Self::subscribed(routes, owner) {
@@ -139,12 +141,17 @@ impl OfficeReports {
                                 .feed
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner());
-                            let ignored = feed.non_coordinator_convs.entry(owner).or_default();
-                            for conv_id in &projection.coordinator_convs {
+                            let ignored = feed.non_office_convs.entry(owner).or_default();
+                            for conv_id in projection.all_tracked_convs() {
+                                ignored.remove(conv_id);
+                            }
+                            for conv_id in baseline.projection.all_tracked_convs() {
                                 ignored.remove(conv_id);
                             }
                             for conv_id in triggered_convs {
-                                if !projection.coordinator_convs.contains(&conv_id) {
+                                if !projection.is_tracked(&conv_id)
+                                    && !baseline.projection.is_tracked(&conv_id)
+                                {
                                     ignored.insert(conv_id);
                                 }
                             }
@@ -178,8 +185,8 @@ impl OfficeReports {
         let projection = read_office_facts(routes, owner).await?;
         {
             let mut feed = self.feed.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(ignored) = feed.non_coordinator_convs.get_mut(&owner) {
-                for conv_id in &projection.coordinator_convs {
+            if let Some(ignored) = feed.non_office_convs.get_mut(&owner) {
+                for conv_id in projection.all_tracked_convs() {
                     ignored.remove(conv_id);
                 }
             }
@@ -351,5 +358,275 @@ impl Baseline {
                 Arc::from(Value::Object(frame).to_string()),
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::push::client::{Outgoing, PushClient};
+    use crate::push::hub::PushHub;
+    use crate::routes::router::bindings::{
+        COORDINATION_BINDING_NAMESPACE, DISPATCH_CUTOVER_FORMAT,
+    };
+    use crate::routes::{sha256_hex, ApiStoragePort, RouteStorageError};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    struct OfficeSyncTestStore {
+        worker_running: AtomicBool,
+        reads: AtomicUsize,
+    }
+
+    impl OfficeSyncTestStore {
+        fn new(worker_running: bool) -> Arc<Self> {
+            Arc::new(Self {
+                worker_running: AtomicBool::new(worker_running),
+                reads: AtomicUsize::new(0),
+            })
+        }
+    }
+
+    impl ApiStoragePort for OfficeSyncTestStore {
+        fn query(
+            &self,
+            operation: &str,
+            payload: &Map<String, Value>,
+        ) -> Result<Value, RouteStorageError> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            let proj = "/workspace/demo";
+            match operation {
+                "record.list" => {
+                    let ns = payload
+                        .get("namespace")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if ns == COORDINATION_BINDING_NAMESPACE {
+                        let after = payload
+                            .get("after_key")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let key = format!("1:{}", sha256_hex(proj.as_bytes()));
+                        if key.as_str() > after {
+                            return Ok(json!([{
+                                "key": key,
+                                "version": 1,
+                                "value": {
+                                    "user_id": 1,
+                                    "projectPath": proj,
+                                    "conversationId": "lead-demo"
+                                }
+                            }]));
+                        }
+                    }
+                    Ok(Value::Array(Vec::new()))
+                }
+                "conversation.get" => {
+                    let cid = payload.get("conv_id").and_then(Value::as_str).unwrap_or("");
+                    if cid == "lead-demo" {
+                        return Ok(json!({
+                            "metadata": {
+                                "id": "lead-demo",
+                                "settings": { "projectPath": proj }
+                            }
+                        }));
+                    }
+                    Ok(Value::Null)
+                }
+                "project.dispatch.get" => {
+                    let col = payload
+                        .get("collection")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if col == "head" {
+                        return Ok(json!({
+                            "value": {
+                                "format": "tofu.project-dispatch.storage/v2",
+                                "owner": 1,
+                                "projectPath": proj,
+                                "state": {
+                                    "format": DISPATCH_CUTOVER_FORMAT,
+                                    "phase": "ready"
+                                }
+                            }
+                        }));
+                    }
+                    if col == "assignments" {
+                        let id_hash = payload.get("id").and_then(Value::as_str).unwrap_or("");
+                        let mk = |aid: &str, recipient: &str, status: &str| {
+                            json!({
+                                "value": {
+                                    "record": {
+                                        "id": aid,
+                                        "grant": { "owner": 1, "revision": 1 },
+                                        "request": {
+                                            "coordinatorId": "lead-demo",
+                                            "recipientId": recipient
+                                        },
+                                        "execution": {
+                                            "status": status
+                                        }
+                                    }
+                                }
+                            })
+                        };
+                        if id_hash == sha256_hex(b"asgn-run") {
+                            return Ok(mk("asgn-run", "worker-run", "running"));
+                        }
+                        if id_hash == sha256_hex(b"asgn-queued") {
+                            return Ok(mk("asgn-queued", "worker-queued", "queued"));
+                        }
+                        if id_hash == sha256_hex(b"asgn-susp") {
+                            return Ok(mk("asgn-susp", "worker-susp", "blocked"));
+                        }
+                    }
+                    Ok(Value::Null)
+                }
+                "project.dispatch.list" => Ok(json!([
+                    { "key": "assignments:order:3", "value": { "id": "asgn-run" } },
+                    { "key": "assignments:order:2", "value": { "id": "asgn-queued" } },
+                    { "key": "assignments:order:1", "value": { "id": "asgn-susp" } }
+                ])),
+                "worker_job.active.list" => {
+                    let mut jobs = vec![
+                        json!({
+                            "user_id": 1,
+                            "conversation_id": "worker-queued",
+                            "task_id": "conversation-attempt:att-queued",
+                            "status": "queued"
+                        }),
+                        json!({
+                            "user_id": 1,
+                            "conversation_id": "worker-susp",
+                            "task_id": "conversation-attempt:att-susp",
+                            "status": "suspended"
+                        }),
+                    ];
+                    if self.worker_running.load(Ordering::SeqCst) {
+                        // Brand-new attempt ID not yet stamped onto the assignment row:
+                        // placement must still attach coordinatorId & projectPath via placements_by_conv.
+                        jobs.push(json!({
+                            "user_id": 1,
+                            "conversation_id": "worker-run",
+                            "task_id": "conversation-attempt:att-fresh",
+                            "status": "running"
+                        }));
+                    }
+                    Ok(Value::Array(jobs))
+                }
+                _ => Ok(Value::Null),
+            }
+        }
+
+        fn command(
+            &self,
+            _operation: &str,
+            _payload: &Map<String, Value>,
+            _command_id: Option<&str>,
+        ) -> Result<Value, RouteStorageError> {
+            Ok(Value::Null)
+        }
+    }
+
+    #[tokio::test]
+    async fn office_facts_filters_non_running_worker_jobs_and_attaches_worker_placements() {
+        let store = OfficeSyncTestStore::new(true);
+        let routes = NativeRoutes::with_store(store);
+        let proj = read_office_facts(&routes, 1).await.expect("office facts");
+
+        // Only genuinely running jobs become `busy`; queued and suspended jobs are excluded.
+        assert_eq!(proj.busy.facts.len(), 1);
+        let busy_fact = proj.busy.facts.values().next().expect("running busy fact");
+        assert_eq!(busy_fact["conversationId"], "worker-run");
+        assert_eq!(busy_fact["coordinatorId"], "lead-demo");
+        assert_eq!(busy_fact["projectPath"], "/workspace/demo");
+        assert_eq!(busy_fact["assignmentId"], "asgn-run");
+
+        // All assigned Workers remain tracked alongside coordinators.
+        assert!(proj.is_tracked("lead-demo"));
+        assert!(proj.is_tracked("worker-run"));
+        assert!(proj.is_tracked("worker-queued"));
+        assert!(proj.is_tracked("worker-susp"));
+        assert!(!proj.is_tracked("personal-chat"));
+    }
+
+    #[tokio::test]
+    async fn office_reports_never_blacklists_worker_scope_notifications() {
+        let store = OfficeSyncTestStore::new(true);
+        let hub = Arc::new(PushHub::new());
+        let client = Arc::new(PushClient::new("1".into(), String::new(), 64));
+        let sid = hub.register(Arc::clone(&client), hub.generation()).unwrap();
+        hub.subscribe(sid, CHANNEL, TASK);
+        let routes = NativeRoutes::with_store(store.clone()).with_push_hub(hub);
+
+        // Initial snapshot seeds baseline with worker-run busy.
+        let snap = routes
+            .office_reports
+            .snapshot(&routes, 1)
+            .await
+            .expect("snapshot");
+        let facts = snap["facts"].as_array().expect("facts array");
+        assert!(facts
+            .iter()
+            .any(|f| f["fact"] == "busy" && f["conversationId"] == "worker-run"));
+
+        // First scope notification contains both a Worker and an unrelated personal chat.
+        routes.office_reports.schedule(
+            &routes,
+            Some(&[
+                (1, "worker-run".to_owned()),
+                (1, "personal-chat".to_owned()),
+            ]),
+        );
+        for _ in 0..40 {
+            let idle = {
+                let feed = routes.office_reports.feed.lock().unwrap();
+                !feed.running && feed.pending.is_empty()
+            };
+            if idle {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        {
+            let feed = routes.office_reports.feed.lock().unwrap();
+            let ignored = feed.non_office_convs.get(&1);
+            assert!(ignored.is_some_and(|s| s.contains("personal-chat")));
+            assert!(ignored.is_none_or(|s| !s.contains("worker-run")));
+        }
+
+        // Unrelated personal chat streaming triggers zero extra storage reads.
+        let reads_before_personal = store.reads.load(Ordering::SeqCst);
+        routes
+            .office_reports
+            .schedule(&routes, Some(&[(1, "personal-chat".to_owned())]));
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        assert_eq!(store.reads.load(Ordering::SeqCst), reads_before_personal);
+
+        // Now worker-run finishes; a second scope notification for worker-run MUST NOT be ignored
+        // and MUST emit a `busy` cleared push frame.
+        store.worker_running.store(false, Ordering::SeqCst);
+        routes
+            .office_reports
+            .schedule(&routes, Some(&[(1, "worker-run".to_owned())]));
+        let mut emitted = Vec::new();
+        for _ in 0..60 {
+            while let Some(Outgoing::Text(text)) = client.try_next() {
+                emitted.push(serde_json::from_str::<Value>(&text).expect("json frame"));
+            }
+            if emitted
+                .iter()
+                .any(|f| f["fact"] == "busy" && f["state"] == "cleared")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            emitted.iter().any(|f| f["fact"] == "busy"
+                && f["state"] == "cleared"
+                && f["conversationId"] == "worker-run"),
+            "expected busy cleared push frame for worker-run, got: {emitted:?}"
+        );
     }
 }

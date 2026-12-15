@@ -31,7 +31,7 @@ import { formatWageCny } from './payroll';
 import { sheetFor } from './sprites';
 import { advanceChange, settledBlend, showChange, type Blend, type FloorChange } from './tween';
 import {
-  ART_FADE_MS, boxOf, createSceneLayerStore, DROP_MS, HOUR_MS, IDLE_TICK_MS, MINUTE_MS, TIP_MS, TWEEN_MS,
+  ART_FADE_MS, boxOf, createSceneLayerStore, DROP_MS, HOUR_MS, MINUTE_MS, TIP_MS, TWEEN_MS,
   type OfficeFacility, type OpenTarget, type WalkPlan, type WorldScenePorts, type WorldSceneText,
 } from './scene-layers';
 import {
@@ -69,6 +69,8 @@ export function createWorldScene(ports: WorldScenePorts) {
   const seenDocuments = new Set<string>();
   const landed = new Map<string, number>();
   let selected = '';
+  let marqueeSelected = new Set<string>();
+  let teamColorsKey = '';
   let followId = '';
   let lastFocus = '';
   let lastHover = '';
@@ -157,8 +159,17 @@ export function createWorldScene(ports: WorldScenePorts) {
       if (layout) {
         for (const [id, actor] of actors) {
           const actorMoving = isMoving(actor);
-          if (actorMoving) { stepActor(actor, dt, layout); targetsDirty = true; }
-          if (actor.gone) { actors.delete(id); drawnSheet.delete(id); }
+          if (actorMoving) {
+            stepActor(actor, dt, layout);
+            // Pointer hit-testing queries live poses directly; only sync accessible DOM targets when a walk settles or leaves.
+            if (!isMoving(actor) || actor.gone) targetsDirty = true;
+          }
+          if (actor.gone) {
+            actors.delete(id);
+            drawnSheet.delete(id);
+            marqueeSelected.delete(id);
+            targetsDirty = true;
+          }
         }
       }
       for (const [id, age] of landed) { if (age >= DROP_MS) landed.delete(id); else landed.set(id, age + dt); }
@@ -173,8 +184,8 @@ export function createWorldScene(ports: WorldScenePorts) {
       const layout = layoutNow();
       if (!layout || !office || !shown || reveal <= 0) return;
       renderer.draw(frame, {
-        layout, office, blend: shown, moving: Boolean(moving), still, theme, shapeKey, actorsVersion,
-        reveal, furniture, selected, tip, actors, teamsByKey, pending, landed, drawnSheet, sheetFade, labelOf,
+        layout, office, blend: shown, moving: Boolean(moving), still, theme, shapeKey, teamColorsKey, actorsVersion,
+        reveal, furniture, selected, marqueeSelected, tip, actors, teamsByKey, pending, landed, drawnSheet, sheetFade, labelOf,
         onFocusObserved(focusId, focused) {
           if (focusId !== lastFocus) {
             lastFocus = focusId;
@@ -184,9 +195,11 @@ export function createWorldScene(ports: WorldScenePorts) {
       });
     },
     nextWake(now, motionless) {
-      const hour = HOUR_MS - ((performance.timeOrigin + now) % HOUR_MS);
+      const epoch = performance.timeOrigin + now;
+      const hour = HOUR_MS - (epoch % HOUR_MS);
       if (!layoutNow()) return Infinity;
-      if (reveal < 1 || (art.theme() !== null && furniture < 1) || [...sheetFade.values()].some(value => value < 1)) return 0;
+      if (reveal < 1 || (art.theme() !== null && furniture < 1)) return 0;
+      for (const value of sheetFade.values()) if (value < 1) return 0;
       if (moving || landed.size || (tip.id && tip.alpha < 1) || (lastHover || lastFocus) !== tip.id) return 0;
       if (particles.busy) return 0;
       let anyActive = false;
@@ -198,20 +211,35 @@ export function createWorldScene(ports: WorldScenePorts) {
           anyActive = true;
         }
       }
-      // Under reduced motion only the wall clocks change, once a minute.
-      if (motionless || still) return Math.min(hour, MINUTE_MS - ((performance.timeOrigin + now) % MINUTE_MS));
-      if (!actors.size) return hour;
+      const nextMinute = Math.min(hour, MINUTE_MS - (epoch % MINUTE_MS));
+      // Under reduced motion or when every person on the floor is idle, sleep cleanly until the next minute (0% idle CPU).
+      if (motionless || still || !anyActive) return nextMinute;
       // Beat-locked cadence: sprite typing cells and static exception/decision emphasis advance cleanly
-      // on BEAT_MS (125 ms) boundaries without spinning 60–144 Hz repaints when nothing is in motion.
-      const cadence = anyActive ? BEAT_MS : IDLE_TICK_MS;
-      return Math.min(hour, Math.max(16, cadence - ((performance.timeOrigin + now) % cadence)));
+      // on exact BEAT_MS (125 ms) boundaries without spinning 60–144 Hz repaints when nothing is in motion.
+      const toBeat = BEAT_MS - (epoch % BEAT_MS) || BEAT_MS;
+      return Math.min(hour, toBeat);
     },
-    hit(point) { return targets.hitAt(point)?.id ?? ''; },
+    hit(point) { return targets.hitAt(point, actors, layoutNow())?.id ?? ''; },
     targets() {
       if (targetsDirty) rebuildTargets();
       return targets.targetList();
     },
     activate(id, source) { targets.activate(id, source, office); },
+    tapFloor() {
+      if (marqueeSelected.size) {
+        marqueeSelected = new Set();
+        ports.onMarqueeChange?.([], true);
+        ports.wake();
+      }
+    },
+    selectRect(worldRect, commit) {
+      const ids = targets.hitsInRect(worldRect, actors, layoutNow());
+      marqueeSelected = new Set(ids);
+      ports.onMarqueeChange?.(ids, commit);
+      ports.wake();
+    },
+    shortcut(key) { return ports.shortcut?.(key) ?? false; },
+    onViewChange(zoom) { ports.onViewChange?.(zoom); },
     follow() { return targets.follow(followId, () => { followId = ''; }); },
     setStill(next) {
       still = next;
@@ -238,6 +266,7 @@ export function createWorldScene(ports: WorldScenePorts) {
       const quiet = settling || isSettling;
       office = next;
       teamsByKey = new Map(next.teams.map(team => [team.key, team]));
+      teamColorsKey = next.teams.map(team => team.color).join();
       settling = isSettling;
       for (const team of next.teams) {
         tagLabels(team.workers.map(worker => worker.name)).forEach((label, index) => labels.set(team.workers[index].id, label));
@@ -278,6 +307,13 @@ export function createWorldScene(ports: WorldScenePorts) {
       targetsDirty = true;
       ports.wake();
     },
+    clearMarquee() {
+      if (!marqueeSelected.size) return;
+      marqueeSelected = new Set();
+      ports.onMarqueeChange?.([], true);
+      ports.wake();
+    },
+    marqueeIds: () => [...marqueeSelected],
     /** Spawns a floating "+¥" receipt over the person's desk when real daily spend rises. */
     popWage(personId: string, deltaCny: number) {
       if (still || deltaCny < 0.01) return;
@@ -320,6 +356,7 @@ export function createWorldScene(ports: WorldScenePorts) {
     dispose() {
       disposed = true;
       actors.clear();
+      marqueeSelected.clear();
       layers.clear();
       targets.clear();
       renderer.clear();

@@ -94,17 +94,17 @@ To calibrate ToFu's figure repertoire, section depth budgets, and anti-AI-slop r
 | Experiments & Analysis words (~31%) | **1,718** | 1,206–2,020 | Blueprint target 1,200–1,900w with BAD vs. GOOD analytical exemplars |
 | Limitations + Conclusion words | **293** | 195–447 | Blueprint target 180–320w + 160–260w |
 | Body figures (60% multi-panel) | **8** | 5–9 | 12 pure-vector archetypes incl. `composite`, `architecture_flow`, `qualitative_case`, `stacked_bar`, `radar`, `multipanel` |
-| Body tables | **3** | 2–5 | `render_booktabs_table_tex` with shrink-only `adjustbox`, zero-overhang `\rowcolor[0pt][0pt]`, `is_oracle` exclusion, `group_header` |
+| Body tables | **3** | 2–5 | `render_booktabs_table_tex` with shrink-only `adjustbox`, zero-slit `\aboverulesep=0pt`/`\rowcolor`, `is_oracle` exclusion, `group_header`, optional ACL `caption_below`/`footnote` |
 | Display equations | **12** | 4–20 | Math-aware escaping in all figures/tables + Method equation audit |
 | Figure caption words | **34** | 25–48 | Self-contained 25–45w analytical captions |
 | Inline citations / `\ref`+`\eqref` | **64** (`9.6/1k`) / **297** (`50.8/1k`) | — | Zero orphan floats (`unreferenced_labels` check) + live Symbol & Label Registry |
 
 ### Dominant Body Figure Archetypes (223 Main-Body Figures)
 
-- **Scaling / training / dynamics curves (`15.7%`)**: `line` (with shaded CI bands, `vertical_marker`, inward-clamped `annotations`, `clip=false`) and `multipanel` (`groupplot`).
-- **Qualitative side-by-side case studies (`14.8%`)**: `qualitative_case` (pure TikZ prompt + baseline failure vs. proposed success card, zero `tcolorbox` dependency).
-- **Multi-branch architecture & overview diagrams (`14.3%`)**: `architecture_flow` (parallel branches, orthogonal fan-out/fan-in buses, fusion operator circle, residual arc), `staged_pipeline`, `paradigm_contrast`, and `composite` (2-panel teaser combining diagram + headline chart).
-- **Pareto / efficiency frontiers (`4.5%`)**, **Breakdown / ablation bars (`8.1%`)**, **Sensitivity heatmaps (`4.0%`)**, and **Multi-axis capability profiles**: `pareto` (polyline-segment intersection avoidance), `bar` (numeric ticks immune to parentheses/math, error-bar-aware labels, horizontal mode), `stacked_bar`, `heatmap` (WCAG 2.1 contrast + colorbar + gold best-cell outline), `radar`, plus `render_algorithm_tex` and `render_takeaway_box_tex`.
+- **Scaling / training / dynamics curves (`15.7%`)**: `line` (unified `\sffamily`, white-halo markers, exact `log_x` ticks, balanced legend grids, shaded CI bands, `vertical_marker`, 2D collision-avoiding `annotations`, `clip=false`) and `multipanel` (`groupplot` supporting 2–6 panels incl. `2×2` / `3×2`, deterministic scoped legend IDs `tofuLeg<hash>`, union legends, `(a)/(b)/(c)/(d)` auto-prefixes).
+- **Qualitative side-by-side case studies (`14.8%`)**: `qualitative_case` (pure TikZ prompt + equal-height baseline failure vs. proposed success cards with clipped left vertical accent stripes and `×`/`✓` verdicts, zero `tcolorbox` dependency).
+- **Multi-branch architecture & overview diagrams (`14.3%`)**: `architecture_flow` (height-aware branch spacing, smooth rounded fan-out/fan-in buses, fusion operator circle, residual arc, bounding-box-anchored legend), `staged_pipeline`, `paradigm_contrast` (symmetric container widths, compact teaser mode, clipped left accent stripes), and `composite` (2/3/4-panel teaser with automatic compact/font harmonization).
+- **Pareto / efficiency frontiers (`4.5%`)**, **Breakdown / ablation bars (`8.1%`)**, **Sensitivity heatmaps (`4.0%`)**, and **Multi-axis capability profiles**: `pareto` (white-halo markers, tinted `Ours` pills, polyline/leader collision avoidance), `bar` (horizontal 2-line wrapped category labels, per-bar error-bar & reference-line collision-free labels, horizontal mode), `stacked_bar`, `heatmap` (top title, dynamic cell width, WCAG 2.1 AA contrast, polarity-aware colorbar, inset gold best-cell border), `radar` (off-spoke bisector ring ticks with white pills, alternating ring bands, unified `\sffamily`), plus `render_algorithm_tex` (`Input:`/`Output:`, `▷` comments, `wide` option, complexity footer rule) and `render_takeaway_box_tex` (clipped rounded left accent bar). Four publication palettes are built in: `editorial`, `okabe_ito`, `nature` (NPG), and `acl`.
 
 ### Anti-AI-Slop Transition & Voice Law (per 1,000 Body Words)
 

@@ -11,7 +11,7 @@ const TAB_ALIASES: Readonly<Record<string, string>> = {
   general: 'theme language shortcut font system prompt appearance 通用 主题 语言 快捷键 提示词',
   'models-hub': 'model picker default visibility provider key base url openai anthropic deepseek gemini catalog routing pricing reasoning oauth subscription claude chatgpt login account 模型 模型选择 默认模型 服务商 密钥 接口 目录 路由 价格 推理 订阅 登录 账号',
   capabilities: 'web google brave exa tavily search bilingual translation language voice stt tts audio whisper 能力 搜索 联网 翻译 双语 语音 朗读 听写',
-  extensions: 'mcp model context protocol server plugin skill package zip workflow builtin command browser shell 工具 扩展 插件 技能 内置',
+  extensions: 'mcp model context protocol server plugin skill package zip workflow builtin command browser shell webhook pat api key token claude code cursor codex developer integration 工具 扩展 插件 技能 内置 集成 开发者 密钥 回调',
   connections: 'network proxy http socks bypass mirror remote tunnel cloudflare tailscale frp mobile qr phone public device node ssh relay desktop 网络 资源 代理 镜像 公网 穿透 隧道 手机 扫码 二维码 设备 远程 节点',
   messaging: 'feishu wecom wechat qq github dx bot channel 消息 飞书 企微 微信 机器人',
   preferences: 'context memory profile preference 我的上下文 记忆 偏好',
@@ -32,6 +32,7 @@ const TAB_ALIASES: Readonly<Record<string, string>> = {
   mcp: 'model context protocol server plugin 插件 工具服务',
   skills: 'skill package zip workflow 技能 包',
   tools: 'builtin command browser shell 工具 内置',
+  integrations: 'mcp server webhook pat token api key claude code cursor codex developer 集成 开发者 密钥 回调',
   database: 'tofudb sqlite storage backup wal 数据库 存储 备份',
   advanced: 'debug logs experimental flags trace 高级 调试 日志 追踪',
 };

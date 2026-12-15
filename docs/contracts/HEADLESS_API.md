@@ -611,7 +611,9 @@ X-Tofu-Delivery: whd_…
 X-Tofu-Event: done
 ```
 
-Verify using the per-subscription `secret` (returned once on creation or secret rotation). Outbound delivery re-validates SSRF rules on every attempt (`TOFU_WEBHOOK_ALLOW_HOSTS` may opt in private/loopback hosts for intranet or local testing) and records every attempt receipt to `<config_dir>/webhook_deliveries.json`.
+Verify using the per-subscription `secret` (returned once on creation or secret rotation). Subscriptions (`webhooks.subscriptions.v1`) and bounded evict-only delivery receipts (`webhooks.deliveries.v1`) live in pluggable `record.*` storage (TofuDB or SQL Sidecar) keyed by explicit `owner_id`, with an in-memory per-owner subscription cache invalidated directly on CRUD writes (zero hot-path disk I/O on `PushHub` events; legacy `<config_dir>/webhooks.json` entries are imported lazily once on CRUD). Outbound delivery re-validates fail-closed SSRF rules via `http_client::validate_public_fetch_url_async` on every attempt (DNS errors, loopback, RFC1918, link-local, and cloud metadata IPs fail closed; `TOFU_WEBHOOK_ALLOW_HOSTS` may opt in explicit intranet/local hosts).
+
+Note on memory endpoints: `GET /api/v4/memory/search` and `POST /api/v4/memory/{memory_id}/promote` require explicit `agents:memory` scope alongside the rest of `/api/v4/memory/*`.
 
 ### 3.6 Real-time push — `WS /api/push`
 

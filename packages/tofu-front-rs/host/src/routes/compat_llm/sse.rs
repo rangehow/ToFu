@@ -15,7 +15,7 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 
 use super::{anthropic_error_body, openai_error_body};
-use crate::routes::http_client::stream_post_lines;
+use crate::routes::http_client::{open_post_stream, OpenedStreamResponse};
 use crate::routes::llm_live::{
     is_anthropic_protocol, is_responses_protocol, provider_stream_failure,
 };
@@ -143,6 +143,7 @@ struct TranslatorState {
     resp_tools: BTreeMap<usize, ToolBuffer>,
     resp_next_output_index: usize,
     resp_tool_output_indices: BTreeMap<usize, usize>,
+    completed_response: Option<Value>,
 }
 
 impl TranslatorState {
@@ -169,6 +170,7 @@ impl TranslatorState {
             resp_tools: BTreeMap::new(),
             resp_next_output_index: 0,
             resp_tool_output_indices: BTreeMap::new(),
+            completed_response: None,
         }
     }
 
@@ -895,24 +897,26 @@ impl TranslatorState {
                     ));
                     output_items.push(fc_item);
                 }
+                let completed_response = json!({
+                    "id": self.id,
+                    "object": "response",
+                    "created_at": self.created,
+                    "status": "completed",
+                    "model": self.model,
+                    "output": output_items,
+                    "output_text": self.resp_text_accum,
+                    "usage": {
+                        "input_tokens": self.input_tokens,
+                        "output_tokens": self.output_tokens,
+                        "total_tokens": self.total_tokens(),
+                    }
+                });
+                self.completed_response = Some(completed_response.clone());
                 out.push(data_frame(
                     Some("response.completed"),
                     &json!({
                         "type": "response.completed",
-                        "response": {
-                            "id": self.id,
-                            "object": "response",
-                            "created_at": self.created,
-                            "status": "completed",
-                            "model": self.model,
-                            "output": output_items,
-                            "output_text": self.resp_text_accum,
-                            "usage": {
-                                "input_tokens": self.input_tokens,
-                                "output_tokens": self.output_tokens,
-                                "total_tokens": self.total_tokens(),
-                            }
-                        }
+                        "response": completed_response,
                     }),
                 ));
             }
@@ -921,14 +925,15 @@ impl TranslatorState {
     }
 }
 
-pub(super) async fn relay(
+pub(super) async fn relay_opened(
     client: Dialect,
     provider: Dialect,
     id: String,
     model: String,
-    request: (String, Vec<(String, String)>, Vec<u8>),
+    opened: OpenedStreamResponse,
     sender: mpsc::Sender<Bytes>,
     on_usage: Option<Arc<dyn Fn(u64) + Send + Sync>>,
+    on_complete: Option<Arc<dyn Fn(Value) + Send + Sync>>,
 ) {
     const MALFORMED: &str = "Provider returned an invalid streaming event.";
     const PROVIDER_ERROR: &str = "Provider returned a streaming error.";
@@ -941,16 +946,15 @@ pub(super) async fn relay(
         }
     }
 
-    let (url, headers, body) = request;
     let mut framer =
         SseFramer::new(MAX_SSE_EVENT_BYTES).expect("the provider SSE event limit is positive");
     let (line_sender, mut lines) = mpsc::channel::<String>(64);
-    let mut transport = crate::spawn_task(async move {
-        stream_post_lines(&url, &headers, body, 180, line_sender).await
-    });
+    let mut transport =
+        crate::spawn_task(async move { opened.stream_lines_into(line_sender).await });
     let mut completed = false;
     let mut terminal = None;
     let mut terminal_update = None;
+    let mut passthrough_completed_response: Option<Value> = None;
     let mut error: Option<String> = None;
 
     'relay: while let Some(mut line) = tokio::select! {
@@ -1005,6 +1009,12 @@ pub(super) async fn relay(
 
             if client == provider {
                 state.update_usage_from_value(&value);
+                if provider == Dialect::Responses
+                    && matches!(event_type, "response.completed" | "response.incomplete")
+                    && value["response"].is_object()
+                {
+                    passthrough_completed_response = Some(value["response"].clone());
+                }
                 if matches!(provider, Dialect::Anthropic | Dialect::Responses)
                     && event.event.is_empty()
                     && !event_type.is_empty()
@@ -1067,6 +1077,9 @@ pub(super) async fn relay(
     }
 
     if client == provider {
+        if let (Some(cb), Some(resp_obj)) = (on_complete, passthrough_completed_response) {
+            cb(resp_obj);
+        }
         match client {
             Dialect::OpenAi => {
                 for frame in [terminal, terminal_update].into_iter().flatten() {
@@ -1095,8 +1108,36 @@ pub(super) async fn relay(
                 return;
             }
         }
+        if let (Some(cb), Some(resp_obj)) = (on_complete, state.completed_response.take()) {
+            cb(resp_obj);
+        }
         if client == Dialect::OpenAi {
             let _ = sender.send(Bytes::from_static(DONE)).await;
+        }
+    }
+}
+
+#[allow(dead_code)]
+pub(super) async fn relay(
+    client: Dialect,
+    provider: Dialect,
+    id: String,
+    model: String,
+    request: (String, Vec<(String, String)>, Vec<u8>),
+    sender: mpsc::Sender<Bytes>,
+    on_usage: Option<Arc<dyn Fn(u64) + Send + Sync>>,
+) {
+    let (url, headers, body) = request;
+    match open_post_stream(&url, &headers, body, 180).await {
+        Ok(opened) => {
+            relay_opened(client, provider, id, model, opened, sender, on_usage, None).await;
+        }
+        Err(err) => {
+            if sender.send(stream_error(client, &err.detail)).await.is_ok()
+                && client == Dialect::OpenAi
+            {
+                let _ = sender.send(Bytes::from_static(b"data: [DONE]\n\n")).await;
+            }
         }
     }
 }

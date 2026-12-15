@@ -123,7 +123,7 @@ pub enum ReportKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expires_at_ms: Option<i64>,
     },
-    /// ③ 周期进展简报 Digest：全局健康度 + 真实推进 + 阻塞 + 成本概览（无实质变化时不刷屏）
+    /// ③ 周期进展简报 Digest：全局健康度 + 真实推进 + 阻塞 + 待晋升经验 + 成本概览（无实质变化时不刷屏）
     #[serde(rename_all = "camelCase")]
     ProgressDigest {
         window_label: String,
@@ -133,6 +133,8 @@ pub enum ReportKind {
         progress: Vec<DigestItem>,
         #[serde(default)]
         blockers: Vec<DigestItem>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        memory_graduations: Vec<DigestItem>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cost_overview: Option<CostOverview>,
         #[serde(default)]
@@ -314,6 +316,7 @@ impl ReportEnvelope {
                     })
                     .filter(|item| !item.title.is_empty())
                     .collect(),
+                memory_graduations: Vec::new(),
                 cost_overview: cost_overview.map(|c| CostOverview {
                     total_cost: sanitize_owner_copy(&c.total_cost),
                     requests: c.requests,
@@ -329,6 +332,31 @@ impl ReportEnvelope {
                     .collect(),
             },
         }
+    }
+
+    /// Attach sanitized ≥3× recurring memory graduation candidates to a `ProgressDigest`.
+    pub fn with_memory_graduations(mut self, items: Vec<DigestItem>) -> Self {
+        if let ReportKind::ProgressDigest {
+            memory_graduations, ..
+        } = &mut self.kind
+        {
+            *memory_graduations = items
+                .into_iter()
+                .map(|item| DigestItem {
+                    title: sanitize_owner_copy(&item.title),
+                    detail: item
+                        .detail
+                        .map(|d| sanitize_owner_copy(&d))
+                        .filter(|s| !s.is_empty()),
+                    project: item
+                        .project
+                        .map(|p| sanitize_owner_copy(&p))
+                        .filter(|s| !s.is_empty()),
+                })
+                .filter(|item| !item.title.is_empty())
+                .collect();
+        }
+        self
     }
 
     pub fn incident_alert(
@@ -417,12 +445,14 @@ impl ReportEnvelope {
                 health,
                 progress,
                 blockers,
+                memory_graduations,
                 silent_projects,
                 ..
             } => {
                 *health != DigestHealth::Healthy
                     || !progress.is_empty()
                     || !blockers.is_empty()
+                    || !memory_graduations.is_empty()
                     || !silent_projects.is_empty()
             }
             ReportKind::IncidentAlert { title, impact, .. } => {
@@ -440,6 +470,7 @@ impl ReportEnvelope {
                 health_summary,
                 progress,
                 blockers,
+                memory_graduations,
                 cost_overview,
                 silent_projects,
                 ..
@@ -450,6 +481,7 @@ impl ReportEnvelope {
                 "healthSummary": health_summary,
                 "progress": progress,
                 "blockers": blockers,
+                "memoryGraduations": memory_graduations,
                 "costOverview": cost_overview,
                 "silentProjects": silent_projects,
             }),

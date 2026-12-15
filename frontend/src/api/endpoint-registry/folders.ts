@@ -1,5 +1,6 @@
 /** folders endpoint facade. Owns wire paths and projections; transport/retry policy arrives through explicit ports. */
 import type { EndpointPorts, JsonObject } from './contracts';
+import { consumeBootstrapSection } from '../../core/bootstrap-hydration';
 export function createFoldersEndpoints(ports: EndpointPorts) {
   const { get, post, put, del, requiredItemsList } = ports;
   const folders = {
@@ -7,6 +8,10 @@ export function createFoldersEndpoints(ports: EndpointPorts) {
     // so the folder owner can preserve its last good projection.
     list:   async ()           => {
       const path = '/api/v4/folders';
+      const seeded = await consumeBootstrapSection('folders');
+      if (seeded !== undefined) {
+        return requiredItemsList(seeded, path);
+      }
       const data = await get(path, {
         onError: 'throw', coalesce: true
       });

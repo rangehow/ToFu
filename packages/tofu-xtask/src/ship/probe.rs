@@ -11,29 +11,39 @@ use super::planner::{ProbeOutcome, ProbeSpec, VerifyCmdOutcome};
 
 // ── Probe parsing & HTTP client ─────────────────────────────────────────────
 
-/// Parse `[METHOD:]PATH[:STATUS1,STATUS2][=dot.path:expected]`.
+fn is_valid_http_status_list(codes: &str) -> bool {
+    !codes.is_empty()
+        && codes.split(',').all(|item| {
+            !item.is_empty()
+                && item.bytes().all(|b| b.is_ascii_digit())
+                && item
+                    .parse::<u16>()
+                    .is_ok_and(|code| (100..=599).contains(&code))
+        })
+}
+
+fn has_trailing_valid_status_list(prefix: &str) -> bool {
+    prefix
+        .rsplit_once(':')
+        .is_some_and(|(path_part, codes)| !path_part.is_empty() && is_valid_http_status_list(codes))
+}
+
+/// Parse `[METHOD:]PATH_WITH_QUERY[:STATUS1,STATUS2][=dot.path:expected]`.
+///
+/// Correctly preserves `=` inside URL query strings (e.g.
+/// `GET:/api/v4/conversations/snapshot?active_only=true:200` or
+/// `GET:/api/v4/memory/search?q=worktree:200=data.count:1`) by only treating
+/// `=` as the JSON assertion delimiter when it appears outside a query string
+/// or immediately after a valid `:STATUS_LIST` suffix.
 pub(crate) fn parse_probe_spec(raw: &str) -> Result<ProbeSpec, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("empty --probe spec".into());
     }
-    let (lhs, json_expect) = match trimmed.split_once('=') {
-        Some((left, right)) => {
-            let (key, val) = right.split_once(':').ok_or_else(|| {
-                format!("--probe '{raw}': JSON expectation after '=' must be 'path:value'")
-            })?;
-            let key = key.trim();
-            if key.is_empty() {
-                return Err(format!("--probe '{raw}': empty JSON field path"));
-            }
-            (left.trim(), Some((key.to_owned(), val.trim().to_owned())))
-        }
-        None => (trimmed, None),
-    };
 
-    let (method, rest) = if lhs.starts_with('/') {
-        ("GET".to_owned(), lhs)
-    } else if let Some((m, r)) = lhs.split_once(':') {
+    let (method, after_method) = if trimmed.starts_with('/') {
+        ("GET".to_owned(), trimmed)
+    } else if let Some((m, r)) = trimmed.split_once(':') {
         let upper = m.trim().to_ascii_uppercase();
         match upper.as_str() {
             "GET" | "HEAD" | "POST" | "PUT" | "DELETE" => (upper, r.trim()),
@@ -47,6 +57,29 @@ pub(crate) fn parse_probe_spec(raw: &str) -> Result<ProbeSpec, String> {
         return Err(format!(
             "--probe '{raw}': path must start with '/' (or METHOD:/path[:statuses])"
         ));
+    };
+
+    let mut json_split: Option<(&str, &str)> = None;
+    for (idx, _) in after_method.match_indices('=') {
+        let before = &after_method[..idx];
+        if !before.contains('?') || has_trailing_valid_status_list(before) {
+            json_split = Some((before.trim(), &after_method[idx + 1..]));
+            break;
+        }
+    }
+
+    let (rest, json_expect) = match json_split {
+        Some((left, right)) => {
+            let (key, val) = right.split_once(':').ok_or_else(|| {
+                format!("--probe '{raw}': JSON expectation after '=' must be 'path:value'")
+            })?;
+            let key = key.trim();
+            if key.is_empty() {
+                return Err(format!("--probe '{raw}': empty JSON field path"));
+            }
+            (left, Some((key.to_owned(), val.trim().to_owned())))
+        }
+        None => (after_method, None),
     };
 
     let (path, expected_statuses) = match rest.rsplit_once(':') {

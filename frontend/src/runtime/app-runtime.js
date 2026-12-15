@@ -48,6 +48,7 @@ import {
 } from '../api/errors';
 import { apiTransport as requiredApiTransport } from '../api/transport';
 import { createEndpointRegistry } from '../api/endpoint-registry/index';
+import { startWorkspaceBootstrap } from '../core/bootstrap-hydration';
 import {
   CONVERSATION_SYNC_STREAM_POLICY,
   conversationSyncApi,
@@ -3420,6 +3421,12 @@ if (typeof window !== 'undefined') {
 runtimeScope.Api = createEndpointRegistry(requiredApiTransport, () =>
   typeof _i18nLang !== 'undefined' ? _i18nLang : 'zh');
 const Api = runtimeScope.Api;
+// Collapse the cold-boot waterfall (identity, language, config, routing,
+// folders, conversation catalog, pending resume) into one round-trip before
+// retained runtime sections fire their initial reads.
+if (typeof startWorkspaceBootstrap === 'function' && Api.bootstrap && typeof Api.bootstrap.get === 'function') {
+  void startWorkspaceBootstrap(() => Api.bootstrap.get({ onError: 'null', timeout: 15000 }));
+}
 /* ===== migrated source: push.js ===== */
 /* Responsibility: multiplex non-conversation events over one /api/push socket.
    Entries: pushSubscribe, pushUnsubscribe, pushOnReconnect, pushOnBuildId,
@@ -13326,17 +13333,25 @@ function _hasImageGenModel() {
   const models = (typeof _registeredModels !== 'undefined' && _registeredModels) || [];
   for (const m of models) {
     const caps = (m && m.capabilities) || [];
-    for (let i = 0; i < caps.length; i++) if (caps[i] === 'image_gen') return true;
+    for (let i = 0; i < caps.length; i++) {
+      if (caps[i] === 'image_gen' || caps[i] === 'video_gen'
+          || caps[i] === 'music_gen' || caps[i] === 'speech_gen') {
+        return true;
+      }
+    }
   }
   return false;
 }
 if (typeof window !== 'undefined') runtimeScope._hasImageGenModel = _hasImageGenModel;
 
 function _applyImageGenAvailability() {
-  const models = (typeof _registeredModels !== 'undefined' && _registeredModels) || [];
   if (!_registeredModelsLoaded) return;
   const ok = _hasImageGenModel();
-  const ids = ['imageGenToggle', 'imageGenModeBtn', 'mobileImageGenToggle', 'mobileImageGenModeBtn'];
+  // Keep #imageGenModeBtn & #mobileImageGenModeBtn (first-class 4-modality
+  // Creation Studio entry) always visible — Creation Studio renders the Asset
+  // Gallery and a 1-click subscription unlock CTA when no media route is bound.
+  // Only hide the agent-chat image-tool toggle when no media model exists.
+  const ids = ['imageGenToggle', 'mobileImageGenToggle'];
   for (const id of ids) {
     const el = document.getElementById(id);
     if (el) el.style.display = ok ? '' : 'none';

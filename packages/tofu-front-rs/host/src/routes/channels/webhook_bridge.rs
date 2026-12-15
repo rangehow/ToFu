@@ -15,11 +15,13 @@ use serde_json::{json, Map, Value};
 
 use tofu_channels_router::channels::{model, platforms, protocol_host, render};
 
+use crate::routes::http_client::validate_public_fetch_url_async;
 use crate::routes::NativeRoutes;
 
 use super::egress::{http_request as egress_http_request, EgressError};
 use super::inbound_delivery::{ingest_bot_batch, read_vault_secret, InboundMessage, SendOutcome};
-use super::store_get_with;
+use super::supervisor::parse_account_key;
+use super::{store_get_with, store_scan_keys_with};
 
 const MAX_RESPONSE_BYTES: usize = 256 * 1024;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(20);
@@ -52,18 +54,28 @@ pub async fn send_outbox_message(
         .filter(|s| !s.trim().is_empty())
         .or_else(|| account.get("appId").and_then(Value::as_str))
         .unwrap_or("");
-    let allow_loopback = target_url_override.is_some()
-        || raw_target.starts_with("http://127.0.0.1:")
-        || raw_target.starts_with("http://localhost:");
-    let target_url = match platforms::webhook_validate_target_url(raw_target, allow_loopback) {
-        Ok(url) => url,
-        Err(err) => {
+    let allow_loopback_for_test =
+        cfg!(test) && (target_url_override.is_some() || routes.test_webhook_loopback_allowed());
+    let target_url =
+        match platforms::webhook_validate_target_url(raw_target, allow_loopback_for_test) {
+            Ok(url) => url,
+            Err(err) => {
+                return SendOutcome::Failed {
+                    code: "invalid_input".to_owned(),
+                    detail: err.message,
+                };
+            }
+        };
+    if !allow_loopback_for_test {
+        if let Err(detail) =
+            validate_public_fetch_url_async(&target_url, Some("TOFU_WEBHOOK_ALLOW_HOSTS")).await
+        {
             return SendOutcome::Failed {
                 code: "invalid_input".to_owned(),
-                detail: err.message,
+                detail,
             };
         }
-    };
+    }
 
     let cred_name = account
         .get("credential")
@@ -182,36 +194,103 @@ pub async fn send_outbox_message(
     }
 }
 
-/// Verify optional HMAC-SHA256 signature and ingest an inbound webhook JSON body.
-pub async fn handle_inbound_event(
+async fn resolve_webhook_candidates(
     routes: &NativeRoutes,
-    owner: i64,
-    headers: &HeaderMap,
-    raw_body: &[u8],
-) -> Result<bool, (u16, String)> {
-    let account_key = format!("u{owner}/account/webhook");
-    let account = match store_get_with(&routes.store, &account_key).await {
-        Ok((Some(acc), _)) => acc,
-        Ok((None, _)) => return Err((409, "Webhook channel is not configured".to_owned())),
-        Err(err) => return Err((500, err.message)),
-    };
-    if let Some(cred_name) = account
-        .get("credential")
-        .and_then(Value::as_object)
-        .and_then(|c| c.get("name"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-    {
-        if let Some(secret) = read_vault_secret(routes, cred_name).await {
-            let provided = headers
-                .get("x-tofu-signature-256")
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("");
-            if !protocol_host::verify_webhook_signature(&secret, raw_body, provided) {
-                return Err((401, "Invalid X-Tofu-Signature-256 signature".to_owned()));
+    owner_hint: Option<i64>,
+) -> Result<Vec<(i64, Map<String, Value>)>, (u16, String)> {
+    let mut candidates = Vec::new();
+    if let Some(owner) = owner_hint {
+        let account_key = format!("u{owner}/account/webhook");
+        match store_get_with(&routes.store, &account_key).await {
+            Ok((Some(acc), _)) => candidates.push((owner, acc)),
+            Ok((None, _)) => {}
+            Err(err) => return Err((500, err.message)),
+        }
+    } else {
+        let keys = store_scan_keys_with(&routes.store, "u")
+            .await
+            .map_err(|err| (500, err.message))?;
+        for key in keys {
+            let Some((owner, channel)) = parse_account_key(&key) else {
+                continue;
+            };
+            if channel != "webhook" {
+                continue;
+            }
+            if let Ok((Some(acc), _)) = store_get_with(&routes.store, &key).await {
+                candidates.push((owner, acc));
             }
         }
     }
+    Ok(candidates)
+}
+
+/// Fail-closed HMAC-SHA256 verification and ingestion of an inbound generic
+/// webhook JSON body (`X-Tofu-Signature-256: sha256=<hex>`).
+///
+/// Never fails open: an unconfigured channel or missing vault secret returns
+/// HTTP 403, and a missing or invalid signature returns HTTP 401.
+pub async fn handle_inbound_event(
+    routes: &NativeRoutes,
+    owner_hint: Option<i64>,
+    headers: &HeaderMap,
+    raw_body: &[u8],
+) -> Result<bool, (u16, String)> {
+    let candidates = resolve_webhook_candidates(routes, owner_hint).await?;
+    if candidates.is_empty() {
+        return Err((
+            403,
+            "Webhook inbound callback authentication is not configured".to_owned(),
+        ));
+    }
+
+    let provided = headers
+        .get("x-tofu-signature-256")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+
+    let mut any_configured_secret = false;
+    let mut matched_owners = Vec::new();
+    for (owner, account) in &candidates {
+        let Some(cred_name) = account
+            .get("credential")
+            .and_then(Value::as_object)
+            .and_then(|c| c.get("name"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let Some(secret) = read_vault_secret(routes, cred_name).await else {
+            continue;
+        };
+        any_configured_secret = true;
+        if protocol_host::verify_webhook_signature(&secret, raw_body, provided) {
+            matched_owners.push(*owner);
+        }
+    }
+
+    if !any_configured_secret {
+        return Err((
+            403,
+            "Webhook inbound signing secret is not configured in credential vault".to_owned(),
+        ));
+    }
+    if matched_owners.is_empty() {
+        return Err((
+            401,
+            "Invalid or missing X-Tofu-Signature-256 signature".to_owned(),
+        ));
+    }
+    if matched_owners.len() > 1 {
+        return Err((
+            403,
+            "Ambiguous webhook inbound owner; specify owner_id".to_owned(),
+        ));
+    }
+
+    let owner = matched_owners[0];
     let payload: Value = serde_json::from_slice(raw_body)
         .map_err(|_| (400, "Webhook inbound payload must be valid JSON".to_owned()))?;
     let normalized = platforms::webhook_normalize_inbound(&payload);

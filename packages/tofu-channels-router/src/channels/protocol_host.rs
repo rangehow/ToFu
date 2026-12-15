@@ -831,9 +831,59 @@ pub fn sign_webhook_payload(secret: &str, body: &[u8]) -> String {
 }
 
 /// Constant-time verification of a `X-Tofu-Signature-256: sha256=<hex>` header.
+/// Fails closed if the secret or header value is empty.
 pub fn verify_webhook_signature(secret: &str, body: &[u8], header_value: &str) -> bool {
+    let trimmed_sig = header_value.trim();
+    if secret.is_empty() || trimmed_sig.is_empty() {
+        return false;
+    }
     let expected = sign_webhook_payload(secret, body);
-    constant_time_eq(expected.as_bytes(), header_value.trim().as_bytes())
+    constant_time_eq(expected.as_bytes(), trimmed_sig.as_bytes())
+}
+
+/// Compute Feishu / Lark Open Platform callback `X-Lark-Signature`:
+/// `sha256_hex(timestamp || nonce || encrypt_key || raw_body)`.
+pub fn sign_feishu_callback(
+    timestamp: &str,
+    nonce: &str,
+    encrypt_key: &str,
+    raw_body: &[u8],
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(timestamp.as_bytes());
+    hasher.update(nonce.as_bytes());
+    hasher.update(encrypt_key.as_bytes());
+    hasher.update(raw_body);
+    hex::encode(hasher.finalize())
+}
+
+/// Constant-time verification of Feishu `X-Lark-Signature`.
+/// Fails closed when any input is empty.
+pub fn verify_feishu_signature(
+    encrypt_key: &str,
+    timestamp: &str,
+    nonce: &str,
+    raw_body: &[u8],
+    provided_signature: &str,
+) -> bool {
+    let ts = timestamp.trim();
+    let nc = nonce.trim();
+    let sig = provided_signature.trim();
+    if encrypt_key.is_empty() || ts.is_empty() || nc.is_empty() || sig.is_empty() {
+        return false;
+    }
+    let expected = sign_feishu_callback(ts, nc, encrypt_key, raw_body);
+    constant_time_eq(expected.as_bytes(), sig.to_ascii_lowercase().as_bytes())
+}
+
+/// Constant-time verification of a Feishu callback verification token.
+/// Fails closed when either token is empty.
+pub fn verify_feishu_verification_token(expected_token: &str, provided_token: &str) -> bool {
+    let provided = provided_token.trim();
+    if expected_token.is_empty() || provided.is_empty() {
+        return false;
+    }
+    constant_time_eq(expected_token.as_bytes(), provided.as_bytes())
 }
 
 fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
@@ -924,5 +974,41 @@ mod tests {
             br#"{"event":"tampered"}"#,
             &sig
         ));
+        assert!(!verify_webhook_signature("", body, &sig));
+        assert!(!verify_webhook_signature(secret, body, ""));
+    }
+
+    #[test]
+    fn feishu_signature_and_token_verify_in_constant_time_and_fail_closed() {
+        let key = "feishu_encrypt_key_abc";
+        let ts = "1730000000";
+        let nonce = "nonce-42";
+        let body = br#"{"type":"url_verification","challenge":"c-1"}"#;
+        let sig = sign_feishu_callback(ts, nonce, key, body);
+        assert_eq!(sig.len(), 64);
+        assert!(verify_feishu_signature(key, ts, nonce, body, &sig));
+        assert!(verify_feishu_signature(
+            key,
+            ts,
+            nonce,
+            body,
+            &sig.to_ascii_uppercase()
+        ));
+        assert!(!verify_feishu_signature("wrong-key", ts, nonce, body, &sig));
+        assert!(!verify_feishu_signature(key, "", nonce, body, &sig));
+        assert!(!verify_feishu_signature(key, ts, "", body, &sig));
+        assert!(!verify_feishu_signature("", ts, nonce, body, &sig));
+        assert!(!verify_feishu_signature(key, ts, nonce, b"{}", &sig));
+
+        assert!(verify_feishu_verification_token(
+            "vtok-secret",
+            "vtok-secret"
+        ));
+        assert!(!verify_feishu_verification_token(
+            "vtok-secret",
+            "vtok-wrong"
+        ));
+        assert!(!verify_feishu_verification_token("", ""));
+        assert!(!verify_feishu_verification_token("vtok-secret", ""));
     }
 }

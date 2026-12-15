@@ -5,3 +5,9 @@
 runtimeScope.Api = createEndpointRegistry(requiredApiTransport, () =>
   typeof _i18nLang !== 'undefined' ? _i18nLang : 'zh');
 const Api = runtimeScope.Api;
+// Collapse the cold-boot waterfall (identity, language, config, routing,
+// folders, conversation catalog, pending resume) into one round-trip before
+// retained runtime sections fire their initial reads.
+if (typeof startWorkspaceBootstrap === 'function' && Api.bootstrap && typeof Api.bootstrap.get === 'function') {
+  void startWorkspaceBootstrap(() => Api.bootstrap.get({ onError: 'null', timeout: 15000 }));
+}

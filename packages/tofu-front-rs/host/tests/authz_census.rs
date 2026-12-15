@@ -13,12 +13,14 @@
 //! own doors and are covered by their dedicated suites; unpublished static
 //! and documentation routes are served before the auth boundary by design.
 
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use tofu_api_contracts::generated_api_v1::{Operation, Transport, OPERATIONS};
+use tofu_core_utils::catalog_bundle::{sign_bundle_value, MODEL_CATALOG_BUNDLE_SCHEMA};
+use tofu_core_utils::self_update::ReleaseSigningKeypair;
 use tofu_front_host::auth::AuthContext;
 use tofu_front_host::auth_mode::AuthMode;
 use tofu_front_host::routes::{ApiStoragePort, NativeRoutes, RouteStorageError};
@@ -123,9 +125,50 @@ fn init_isolated_git_project(root: &std::path::Path, bare_origin: &std::path::Pa
     run_git(root, &["push", "-u", "origin", "main"]);
 }
 
+fn ensure_offline_catalog_fixture() {
+    static FIXTURE_INIT: OnceLock<PathBuf> = OnceLock::new();
+    let _ = FIXTURE_INIT.get_or_init(|| {
+        let dir = std::env::temp_dir().join(format!(
+            "tofu-authz-census-catalog-fixture-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create offline catalog fixture dir");
+        let keypair = ReleaseSigningKeypair::generate().expect("generate test catalog keypair");
+        let pub_file = dir.join("catalog_pub.json");
+        keypair
+            .save_public_file(&pub_file)
+            .expect("save catalog pubkey fixture");
+        let mut bundle = json!({
+            "contract_version": MODEL_CATALOG_BUNDLE_SCHEMA,
+            "catalog_version": "2026.12.15.0",
+            "published_at": "2026-12-15T00:00:00Z",
+            "min_schema_version": 1,
+            "creators": [{"creator_id": "openai", "name": "OpenAI"}],
+            "models": [],
+            "pricing_tables": {"model_pricing": {}},
+            "wire_mappings": {}
+        });
+        sign_bundle_value(&mut bundle, &keypair).expect("sign offline catalog fixture");
+        let bundle_file = dir.join("model-catalog-bundle.json");
+        std::fs::write(
+            &bundle_file,
+            serde_json::to_vec(&bundle).expect("serialize offline catalog fixture"),
+        )
+        .expect("write offline catalog fixture");
+        std::env::set_var(
+            "TOFU_MODEL_CATALOG_URL",
+            format!("file://{}", bundle_file.display()),
+        );
+        std::env::set_var("TOFU_MODEL_CATALOG_PUBLIC_KEYS", pub_file.to_str().unwrap());
+        dir
+    });
+}
+
 async fn start_census_server(
     tag: &str,
 ) -> (SocketAddr, TempRoot, tokio::sync::oneshot::Sender<()>) {
+    ensure_offline_catalog_fixture();
     let root = temp_root(tag);
     // Keep `/api/v4/update/check` deterministic and offline: a local bare
     // `origin` answers `git ls-remote` in milliseconds instead of waiting on
@@ -140,6 +183,7 @@ async fn start_census_server(
     let mut tokens = std::collections::HashMap::new();
     tokens.insert("census-full".to_owned(), principal(&["admin"]));
     tokens.insert("census-wrong".to_owned(), principal(&[]));
+    tokens.insert("census-memory".to_owned(), principal(&["agents:memory"]));
     let gate = Arc::new(AuthGate::with_policy(
         Arc::new(MapValidator { tokens }),
         AuthMode::MultiUser,
@@ -362,4 +406,51 @@ async fn fully_scoped_credentials_are_not_denied_by_the_auth_boundary() {
         "fully scoped behavior mismatches:\n{}",
         failures.join("\n")
     );
+}
+
+#[tokio::test]
+async fn memory_search_promote_and_channel_inbound_auth_contracts_are_enforced() {
+    let (address, _root, _shutdown) = start_census_server("hardening").await;
+
+    // 1. GET /api/v4/memory/search and POST /api/v4/memory/{id}/promote require `agents:memory`.
+    for (method, path) in [
+        ("GET", "/api/v4/memory/search?q=worktree"),
+        ("POST", "/api/v4/memory/test-id-1/promote"),
+    ] {
+        assert_eq!(
+            request_status(address, method, path, None).await,
+            401,
+            "{method} {path} must reject unauthenticated requests with 401"
+        );
+        assert_eq!(
+            request_status(address, method, path, Some("census-wrong")).await,
+            403,
+            "{method} {path} must reject tokens lacking agents:memory with 403"
+        );
+        let (ok_status, ok_body) =
+            request_response(address, method, path, Some("census-memory")).await;
+        assert!(
+            ok_status != 401 && ok_status != 403 && ok_status != 0,
+            "{method} {path} must admit minimal agents:memory scope, got {ok_status}: {ok_body:.200}"
+        );
+    }
+
+    // 2. Feishu & Generic Webhook inbound callbacks are public (no Bearer PAT deadlock)
+    //    yet strictly fail-closed (403) when unconfigured.
+    for path in [
+        "/api/v4/channels/feishu/inbound",
+        "/api/v4/channels/webhook/inbound",
+    ] {
+        let (status, body) = request_response(address, "POST", path, None).await;
+        assert_eq!(
+            status, 403,
+            "public unconfigured POST {path} must fail closed with 403 (got {status}: {body:.200})"
+        );
+        assert!(
+            !body.contains("Authentication required"),
+            "public POST {path} must not be rejected by Bearer AuthGate"
+        );
+    }
+
+    drop(_shutdown);
 }

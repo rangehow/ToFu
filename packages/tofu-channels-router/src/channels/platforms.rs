@@ -1214,6 +1214,61 @@ pub fn telegram_normalize_update(update: &Value) -> Value {
 
 // ── Generic Webhook normalization & URL validation ─────────────────────────
 
+fn ip_is_public(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
+            !v4.is_loopback()
+                && !v4.is_private()
+                && !v4.is_link_local()
+                && !v4.is_broadcast()
+                && !v4.is_multicast()
+                && !v4.is_unspecified()
+                && !v4.is_documentation()
+                && !(o[0] == 100 && (o[1] & 0xc0) == 64) // CGNAT 100.64.0.0/10
+                && o[0] != 0
+                && o[0] < 240
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return ip_is_public(std::net::IpAddr::V4(mapped));
+            }
+            let seg = v6.segments();
+            if seg[0] == 0
+                && seg[1] == 0
+                && seg[2] == 0
+                && seg[3] == 0
+                && seg[4] == 0
+                && seg[5] == 0
+                && (seg[6] != 0 || seg[7] > 1)
+            {
+                let v4 = std::net::Ipv4Addr::new(
+                    (seg[6] >> 8) as u8,
+                    (seg[6] & 0xff) as u8,
+                    (seg[7] >> 8) as u8,
+                    (seg[7] & 0xff) as u8,
+                );
+                return ip_is_public(std::net::IpAddr::V4(v4));
+            }
+            !v6.is_loopback()
+                && !v6.is_unspecified()
+                && !v6.is_multicast()
+                && (seg[0] & 0xfe00) != 0xfc00 // ULA fc00::/7
+                && (seg[0] & 0xffc0) != 0xfe80 // link-local fe80::/10
+                && !(seg[0] == 0x2001 && seg[1] == 0x0db8) // documentation 2001:db8::/32
+        }
+    }
+}
+
+fn ip_is_loopback(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => v4.is_loopback(),
+        std::net::IpAddr::V6(v6) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+    }
+}
+
 pub fn webhook_validate_target_url(raw: &str, allow_loopback: bool) -> Result<String, RpcError> {
     let trimmed = raw.trim();
     let parsed = Url::parse(trimmed).map_err(|_| {
@@ -1222,15 +1277,59 @@ pub fn webhook_validate_target_url(raw: &str, allow_loopback: bool) -> Result<St
             "Webhook target URL must be a valid https:// URL",
         )
     })?;
-    let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
-    let is_loopback = matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1" | "[::1]");
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(RpcError::channel(
+            "invalid_update",
+            "Webhook target URL must not contain credentials",
+        ));
+    }
+    let host_raw = parsed.host_str().unwrap_or("");
+    let host = host_raw
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if host.is_empty() {
+        return Err(RpcError::channel(
+            "invalid_update",
+            "Webhook target URL must include a host",
+        ));
+    }
+    let parsed_ip = host.parse::<std::net::IpAddr>().ok();
+    let is_loopback = host == "localhost"
+        || host.ends_with(".localhost")
+        || parsed_ip.is_some_and(ip_is_loopback);
     let scheme_ok =
         parsed.scheme() == "https" || (allow_loopback && parsed.scheme() == "http" && is_loopback);
-    if !scheme_ok || host.is_empty() {
+    if !scheme_ok {
         return Err(RpcError::channel(
             "invalid_update",
             "Webhook target URL must use https://",
         ));
+    }
+    if host.ends_with(".local") || host.ends_with(".internal") || host.ends_with(".home.arpa") {
+        return Err(RpcError::channel(
+            "invalid_update",
+            format!("Webhook target host {host} is blocked by SSRF policy"),
+        ));
+    }
+    if is_loopback {
+        if !allow_loopback {
+            return Err(RpcError::channel(
+                "invalid_update",
+                format!("Webhook target loopback host {host} is blocked by SSRF policy"),
+            ));
+        }
+        return Ok(trimmed.to_string());
+    }
+    if let Some(ip) = parsed_ip {
+        if !ip_is_public(ip) {
+            return Err(RpcError::channel(
+                "invalid_update",
+                format!("Webhook target IP {ip} is blocked by SSRF policy"),
+            ));
+        }
     }
     Ok(trimmed.to_string())
 }
@@ -1690,5 +1789,56 @@ pub fn dispatch(op: &str, payload: &Value) -> Result<Value, RpcError> {
             Ok(json!({ "matches": bots_code_matches(&text, &code) }))
         }
         _ => Err(RpcError::unknown_op(op)),
+    }
+}
+
+#[cfg(test)]
+mod webhook_url_security_tests {
+    use super::*;
+
+    #[test]
+    fn webhook_validate_target_url_blocks_private_metadata_loopback_and_credentials() {
+        for blocked in [
+            "http://127.0.0.1:15000/hook",
+            "https://127.0.0.1/hook",
+            "https://localhost/hook",
+            "https://localhost./hook",
+            "https://[::1]/hook",
+            "https://10.0.0.1/hook",
+            "https://172.16.0.5/hook",
+            "https://192.168.1.10/hook",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://[::ffff:169.254.169.254]/latest/meta-data/",
+            "https://[fe80::1]/hook",
+            "https://[fc00::1]/hook",
+            "https://100.64.0.1/hook",
+            "https://0.0.0.0/hook",
+            "https://service.local/hook",
+            "https://metadata.google.internal/computeMetadata/v1/",
+            "https://user:pass@hooks.example.com/hook",
+            "http://hooks.example.com/hook",
+            "file:///etc/passwd",
+        ] {
+            assert!(
+                webhook_validate_target_url(blocked, false).is_err(),
+                "must reject unsafe webhook target URL (allow_loopback=false): {blocked}"
+            );
+        }
+
+        // Even when a test opts into allow_loopback=true, RFC1918 and cloud metadata MUST stay blocked.
+        for still_blocked in [
+            "https://10.0.0.1/hook",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://192.168.0.1/hook",
+            "https://metadata.google.internal/computeMetadata/v1/",
+        ] {
+            assert!(
+                webhook_validate_target_url(still_blocked, true).is_err(),
+                "must reject non-loopback private/metadata URL even with allow_loopback=true: {still_blocked}"
+            );
+        }
+
+        assert!(webhook_validate_target_url("https://hooks.example.com/tofu", false).is_ok());
+        assert!(webhook_validate_target_url("http://127.0.0.1:18080/hook", true).is_ok());
     }
 }

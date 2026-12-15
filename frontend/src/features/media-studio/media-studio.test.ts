@@ -535,10 +535,25 @@ describe('UnifiedMediaStudioController', () => {
     controller.setModality('speech');
     expect(toolbar.textContent).not.toContain('kf0.png');
 
-    // Verify Remix + Slides handoff.
+    // Verify Remix + Slides + Insert Chat + Public Share handoff.
     const card = jobToMediaCardModel(controller.getState().jobs[0] as MediaGenerationJob);
     controller.handoffToVideo(card);
     expect(focusSpy).toHaveBeenCalledWith(expect.stringContaining('/api/v4/media/assets/masset_v1'));
+
+    controller.insertIntoChat(card);
+    expect(focusSpy).toHaveBeenCalledWith(expect.stringContaining('masset_v1'));
+
+    const shareSpy = vi.fn().mockResolvedValue(undefined);
+    const shareController = new UnifiedMediaStudioController(document, {
+      api: mockApi,
+      sharePublicPage: shareSpy,
+    });
+    await shareController.shareAssetPublic(card);
+    expect(shareSpy).toHaveBeenCalledWith(expect.objectContaining({
+      media_asset_id: 'masset_v1',
+      kind: 'video',
+    }));
+    shareController.dispose();
 
     controller.dispose();
   });

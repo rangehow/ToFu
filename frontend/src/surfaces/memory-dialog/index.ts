@@ -22,12 +22,17 @@ function renderMemoryBody() {
           <button class="memory-tab active" data-scope="all" data-tofu-action="switchMemoryTab('all')" data-i18n="memory.all">全部</button>
           <button class="memory-tab" data-scope="project" data-tofu-action="switchMemoryTab('project')" data-i18n="memory.project">项目</button>
           <button class="memory-tab" data-scope="global" data-tofu-action="switchMemoryTab('global')" data-i18n="memory.global">全局</button>
+          <button class="memory-tab memory-tab-promotable" id="memoryTabPromotable" data-scope="promotable" data-tofu-action="switchMemoryTab('promotable')">
+            <span data-i18n="memory.promotable">可晋升 (≥3×)</span>
+            <span class="memory-tab-badge" id="memoryPromotableBadge" hidden></span>
+          </button>
         </div>
         <div class="memory-search-box">
           <svg class="memory-search-icon" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
           <input type="text" id="memorySearchInput" placeholder="搜索记忆…" class="memory-search-input" data-tofu-action-input="filterMemoryList(this.value)" data-i18n-placeholder="memory.searchPh">
         </div>
       </div>
+      <div class="memory-search-status" id="memorySearchStatus" aria-live="polite" hidden></div>
       <div class="memory-list" id="memoryList">
         <div class="memory-empty">
           <span class="memory-empty-icon"><svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5a3 3 0 1 0-5.997.125 4 4 0 0 0-2.526 5.77 4 4 0 0 0 .556 6.588A4 4 0 1 0 12 18Z"/><path d="M12 5a3 3 0 1 1 5.997.125 4 4 0 0 1 2.526 5.77 4 4 0 0 1-.556 6.588A4 4 0 1 1 12 18Z"/><path d="M15 13a4.5 4.5 0 0 1-3 4 4.5 4.5 0 0 1-3-4"/><path d="M12 18v4"/><path d="M8 18l-2 2"/><path d="M16 18l2 2"/></svg></span>

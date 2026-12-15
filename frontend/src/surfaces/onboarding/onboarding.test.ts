@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { getMountedSurfaces } from '../runtime';
 import {
   createOnboardingController,
+  GEMINI_OPENAI_BASE_URL,
   ONBOARD_DISMISS_KEY,
   type OnboardingPorts,
   type OnboardingProbeResponse,
@@ -18,11 +19,14 @@ describe('OnboardingSurface', () => {
     localStorage.clear();
   });
 
-  it('enforces overlay contract, dismissal/force flags, API CAS create, failure isolation, and OAuth handoff', async () => {
+  it('enforces overlay contract, dismissal/force flags, real-backend API CAS create, failure isolation, and OAuth handoff', async () => {
     let probeResult: OnboardingProbeResponse = { ok: false, error: 'network' };
     const probeProvider = vi.fn(async () => probeResult);
     const getModelRouting = vi.fn(async () => ({ revision: 7 }));
-    const createProvider = vi.fn(async (_bundle: Record<string, unknown>, _revision: number) => ({ ok: true }));
+    const createProvider = vi.fn(async (_bundle: Record<string, unknown>, _revision: number) => ({
+      provider: { provider_id: 'deepseek', name: 'DeepSeek' },
+      revision: 8,
+    }));
     const repopulateModels = vi.fn();
     const openSettings = vi.fn();
     const switchSettingsTab = vi.fn();
@@ -49,6 +53,8 @@ describe('OnboardingSurface', () => {
     expect(overlay.dataset.surface).toBe('onboarding');
     expect(overlay.dataset.surfaceOwner).toBe('frontend/src/surfaces/onboarding/index.ts');
     expect(getMountedSurfaces().some(entry => entry.id === 'onboarding')).toBe(true);
+    expect(document.getElementById('obCardGemini')).not.toBeNull();
+    expect(document.getElementById('obCardLocal')).not.toBeNull();
     expect(document.getElementById('obCardApi')).not.toBeNull();
     expect(document.getElementById('obCardOauth')).not.toBeNull();
     ctrl.maybeShow();
@@ -62,7 +68,7 @@ describe('OnboardingSurface', () => {
     expect(ctrl.maybeShow()).toBe(false);
     expect(ctrl.maybeShow({ force: true })).toBe(true);
 
-    // 3. API path: empty blocked, scheme normalized, probe -> CAS create -> apiDone + repopulate
+    // 3. API path: empty blocked, scheme normalized, real backend probe (no ok field) -> envelope secret -> CAS create -> apiDone
     document.getElementById('obCardApi')!.click();
     expect(document.getElementById('obApiUrl')).not.toBeNull();
     expect(document.getElementById('obApiKey')).not.toBeNull();
@@ -80,11 +86,12 @@ describe('OnboardingSurface', () => {
     keyEl.dispatchEvent(new Event('input', { bubbles: true }));
 
     probeResult = {
-      ok: true,
-      model_count: 2,
-      credential_id: 'deepseek-credential',
+      listed_model_count: 2,
       provider_bundle: {
         provider: { provider_id: 'deepseek', name: 'DeepSeek', scope: 'owner' },
+        credentials: [{ credential_id: 'deepseek-credential', kind: 'api_key' }],
+        connections: [{ connection_id: 'conn-1', extra_headers: {} }],
+        credential_extra_headers: { 'X-Custom': '1' },
         offerings: [{ offering_id: 'chat' }, { offering_id: 'reasoner' }],
       },
     };
@@ -95,7 +102,14 @@ describe('OnboardingSurface', () => {
     expect(createProvider).toHaveBeenCalledTimes(1);
     const [createdBundle, createdRevision] = createProvider.mock.calls[0] as [Record<string, unknown>, number];
     expect(createdRevision).toBe(7);
-    expect((createdBundle.credential_secrets as Record<string, string>)['deepseek-credential']).toBe('sk-test');
+    expect(createdBundle.credential_extra_headers).toBeUndefined();
+    const secretJson = JSON.parse((createdBundle.credential_secrets as Record<string, string>)['deepseek-credential']);
+    expect(secretJson).toEqual({
+      format: 'tofu.credential-secret/v1',
+      api_key: 'sk-test',
+      oauth: '',
+      extra_headers: {},
+    });
     expect(repopulateModels).toHaveBeenCalledTimes(1);
     expect(document.getElementById('obStart')).not.toBeNull();
     document.getElementById('obStart')!.click();
@@ -121,6 +135,7 @@ describe('OnboardingSurface', () => {
     localStorage.removeItem(ONBOARD_DISMISS_KEY);
     ctrl.maybeShow({ force: true });
     document.getElementById('obCardOauth')!.click();
+    expect(document.getElementById('obCardGeminiOauth')).not.toBeNull();
     expect(document.getElementById('obCardClaude')).not.toBeNull();
     expect(document.getElementById('obCardCodex')).not.toBeNull();
     document.getElementById('obCardClaude')!.click();
@@ -129,5 +144,142 @@ describe('OnboardingSurface', () => {
     expect(openSettings).toHaveBeenCalledTimes(1);
     expect(switchSettingsTab).toHaveBeenCalledWith('oauth');
     expect(startOAuthLogin).toHaveBeenCalledWith('claude');
+  });
+
+  it('supports Google Gemini OAuth (Antigravity) and AI Studio Free Tier key onboarding', async () => {
+    const getAntigravityStatus = vi.fn(async () => ({ state: 'missing_cli' as const }));
+    const installAntigravity = vi.fn(async () => ({ provider: 'antigravity', status: 'installed' as const }));
+    const loginAntigravity = vi.fn(async () => ({
+      state: 'ready' as const,
+      models: [{ id: 'gemini-3.1-pro', name: 'Gemini 3.1 Pro' }, { id: 'veo-3.1', name: 'Veo 3.1' }],
+    }));
+    const probeProvider = vi.fn(async () => ({
+      model_count: 5,
+      provider_bundle: {
+        provider: { provider_id: 'google', name: 'Google Gemini' },
+        credentials: [{ credential_id: 'cred-gemini', kind: 'api_key' }],
+        offerings: [{ offering_id: 'o1' }],
+      },
+    }));
+    const getModelRouting = vi.fn(async () => ({ revision: 3 }));
+    const createProvider = vi.fn(async () => ({ provider: { provider_id: 'google' }, revision: 4 }));
+    const repopulateModels = vi.fn();
+
+    const ctrl = createOnboardingController({
+      t: (k, vars) => (vars ? `${k}|${JSON.stringify(vars)}` : k),
+      probeProvider,
+      getModelRouting,
+      createProvider,
+      getAntigravityStatus,
+      installAntigravity,
+      loginAntigravity,
+      repopulateModels,
+    });
+
+    ctrl.maybeShow({ force: true });
+    document.getElementById('obCardGemini')!.click();
+    await flush();
+    expect(getAntigravityStatus).toHaveBeenCalledTimes(1);
+
+    // 1-click install + Google OAuth sign-in
+    const oauthGo = document.getElementById('obGeminiOauthGo') as HTMLButtonElement;
+    expect(oauthGo).not.toBeNull();
+    oauthGo.click();
+    await flush();
+    expect(installAntigravity).toHaveBeenCalledTimes(1);
+    expect(loginAntigravity).toHaveBeenCalledTimes(1);
+    expect(repopulateModels).toHaveBeenCalledTimes(1);
+    expect(document.getElementById('obStart')).not.toBeNull();
+
+    // Also verify Google AI Studio Free Key quick connect
+    ctrl.close();
+    ctrl.maybeShow({ force: true });
+    document.getElementById('obCardGemini')!.click();
+    await flush();
+    const geminiInput = document.getElementById('obGeminiKey') as HTMLInputElement;
+    geminiInput.value = 'AIza-free-key';
+    geminiInput.dispatchEvent(new Event('input', { bubbles: true }));
+    document.getElementById('obGeminiStudioGo')!.click();
+    await flush();
+    expect(probeProvider).toHaveBeenCalledWith(GEMINI_OPENAI_BASE_URL, 'AIza-free-key');
+    expect(createProvider).toHaveBeenCalledTimes(1);
+    expect(document.getElementById('obStart')).not.toBeNull();
+  });
+
+  it('auto-probes Local & Free pools (OpenCode Free + Ollama keyless connect)', async () => {
+    const getOpencodeStatus = vi.fn(async () => ({
+      state: 'ready' as const,
+      models: [{ id: 'opencode/free-1', name: 'Free 1', free: true }],
+    }));
+    const discoverLocalPools = vi.fn(async () => ({
+      candidates: [
+        {
+          id: 'discover-ollama',
+          category: 'compute',
+          subtype: 'local_llm_serve',
+          name: 'Ollama',
+          provider: 'ollama',
+          endpoint: 'http://127.0.0.1:11434/v1',
+          detail: 'Local Ollama runtime',
+          already_registered: false,
+        },
+        {
+          id: 'discover-docker',
+          category: 'compute',
+          subtype: 'docker_daemon',
+          name: 'Docker',
+          provider: 'docker',
+          endpoint: 'unix:///var/run/docker.sock',
+        },
+      ],
+    }));
+    const probeProvider = vi.fn(async () => ({
+      model_count: 3,
+      provider_bundle: {
+        provider: { provider_id: 'ollama', name: 'Ollama' },
+        credentials: [
+          { credential_id: 'local-id', kind: 'local_identity' },
+          { credential_id: 'placeholder-key', kind: 'api_key' },
+        ],
+        offerings: [{ offering_id: 'qwen3' }],
+      },
+    }));
+    const getModelRouting = vi.fn(async () => ({ revision: 11 }));
+    const createProvider = vi.fn(async (_b: Record<string, unknown>, _r: number) => ({
+      provider: { provider_id: 'ollama' },
+      revision: 12,
+    }));
+    const repopulateModels = vi.fn();
+
+    const ctrl = createOnboardingController({
+      t: (k, vars) => (vars ? `${k}|${JSON.stringify(vars)}` : k),
+      probeProvider,
+      getModelRouting,
+      createProvider,
+      getOpencodeStatus,
+      discoverLocalPools,
+      repopulateModels,
+    });
+
+    ctrl.maybeShow({ force: true });
+    document.getElementById('obCardLocal')!.click();
+    await flush();
+
+    // OpenCode ready button + Ollama discovered row (Docker filtered out)
+    expect(document.getElementById('obOpencodeUse')).not.toBeNull();
+    const ollamaBtn = document.querySelector('[data-connect-local="discover-ollama"]') as HTMLButtonElement;
+    expect(ollamaBtn).not.toBeNull();
+    expect(document.querySelector('[data-connect-local="discover-docker"]')).toBeNull();
+
+    // 1-click keyless connect strips placeholder api_key credential and succeeds
+    ollamaBtn.click();
+    await flush();
+    expect(probeProvider).toHaveBeenCalledWith('http://127.0.0.1:11434/v1', '');
+    expect(createProvider).toHaveBeenCalledTimes(1);
+    const [bundle] = createProvider.mock.calls[0] as [Record<string, unknown>, number];
+    expect(bundle.credential_secrets).toBeUndefined();
+    expect((bundle.credentials as Array<{ kind: string }>).map((c) => c.kind)).toEqual(['local_identity']);
+    expect(repopulateModels).toHaveBeenCalledTimes(1);
+    expect(document.getElementById('obStart')).not.toBeNull();
   });
 });

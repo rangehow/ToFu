@@ -71,8 +71,8 @@ For automated agent live verification and zero-friction local shipping, use
      `frontend-only` with `deploy_receipt.sh frontend` hash-chained attestation,
      targeted `incremental` reusing untouched published binaries, or `full`),
      uses persistent deploy scratch (`data/scratch/ship/`), runs post-restart smoke
-     + probes + verify commands with automatic rollback on failure, and emits a
-     machine-readable verdict.
+     + probes (supporting query parameters containing `=` in `METHOD:PATH?k=v:STATUS[=JSON_PATH:VALUE]` via `packages/tofu-xtask/src/ship/probe.rs`) + verify commands with automatic rollback on failure, prunes stale unreferenced hashed bundles under `static/vite/assets/` while keeping both `manifest.json` and `previous-manifest.json` for the zero-downtime rolling window (`packages/tofu-xtask/src/ship/publish.rs`, fail-closed on corrupt/missing manifests), and emits a
+     machine-readable verdict. `tofu doctor` (`packages/tofu-cli/src/doctor.rs`) reports read-only `gitWorktrees` and `frontendAssets` hygiene diagnostics without blocking health checks.
 - **Alternatives considered**: Adding more flags and heuristics to the 6,600+ lines
   of Bash deploy scripts (compounds shell quoting fragility and cannot share the
   Cargo package graph); disabling frontend bundle attestation on `/api/health`

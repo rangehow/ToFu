@@ -36,6 +36,7 @@ pub mod audio;
 pub mod auth_sources;
 pub mod automations;
 pub mod billing;
+pub mod bootstrap;
 pub mod browser;
 pub mod capabilities;
 pub mod channels;
@@ -417,6 +418,8 @@ pub struct NativeRoutes {
     qq_endpoints_override: Option<channels::qq_bridge::QQEndpoints>,
     feishu_endpoints_override: Option<channels::feishu_bridge::FeishuEndpoints>,
     telegram_endpoints_override: Option<channels::telegram_bridge::TelegramEndpoints>,
+    #[cfg(test)]
+    allow_loopback_webhook_for_test: bool,
     paper_build_instance: String,
     active_paper_builds: paper_builds_ext::ActivePaperBuilds,
     /// Wake hint for paper-build task settlement. The durable task record in
@@ -434,6 +437,7 @@ pub struct NativeRoutes {
     pub(crate) route_health: Mutex<tofu_model_routing::health::HealthTable>,
     pub(crate) rate_limiter: Arc<crate::rate_limit::ApiKeyRateLimiter>,
     webhook_dispatcher_attached: OnceLock<()>,
+    webhook_subscription_cache: crate::webhooks_engine::WebhookSubscriptionCache,
     media_generation_runtime: media_generations::MediaGenerationRuntime,
 }
 
@@ -504,6 +508,8 @@ impl NativeRoutes {
             qq_endpoints_override: None,
             feishu_endpoints_override: None,
             telegram_endpoints_override: None,
+            #[cfg(test)]
+            allow_loopback_webhook_for_test: false,
             paper_build_instance: paper_build_instance(),
             active_paper_builds: paper_builds_ext::ActivePaperBuilds::default(),
             paper_build_settlements: Arc::new(tokio::sync::Notify::new()),
@@ -522,6 +528,7 @@ impl NativeRoutes {
             route_health: Mutex::new(tofu_model_routing::health::HealthTable::new(1024, 300.0)),
             rate_limiter: Arc::new(crate::rate_limit::ApiKeyRateLimiter::new()),
             webhook_dispatcher_attached: OnceLock::new(),
+            webhook_subscription_cache: crate::webhooks_engine::WebhookSubscriptionCache::default(),
             media_generation_runtime: media_generations::MediaGenerationRuntime::default(),
         })
     }
@@ -580,6 +587,29 @@ impl NativeRoutes {
     pub fn ensure_webhook_dispatcher_with(self: &Arc<Self>, hub: &Arc<PushHub>) {
         if self.webhook_dispatcher_attached.set(()).is_ok() {
             crate::webhooks_engine::attach_webhook_dispatcher_for_routes(hub, self);
+        }
+    }
+
+    pub(crate) fn webhook_cache(&self) -> &crate::webhooks_engine::WebhookSubscriptionCache {
+        &self.webhook_subscription_cache
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_test_webhook_loopback(mut self: Arc<Self>) -> Arc<Self> {
+        Arc::get_mut(&mut self)
+            .expect("routes must be configured before sharing")
+            .allow_loopback_webhook_for_test = true;
+        self
+    }
+
+    pub(crate) fn test_webhook_loopback_allowed(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.allow_loopback_webhook_for_test
+        }
+        #[cfg(not(test))]
+        {
+            false
         }
     }
 

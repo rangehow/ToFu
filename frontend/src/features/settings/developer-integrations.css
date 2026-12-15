@@ -1,0 +1,349 @@
+/* Developer Integrations console (ToFu MCP Server Wizard + Signed Webhooks)
+ * and live Remote Access inbound callback URL strip inside channel settings.
+ * Pure semantic design tokens across Dark, Light, and Tofu themes. */
+
+.dev-int-root {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-5);
+}
+
+.dev-int-card {
+  background: var(--s-white);
+  border: 1px solid var(--s-line);
+  border-radius: var(--s-radius);
+  box-shadow: var(--s-shadow-xs);
+  padding: var(--space-4);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.dev-int-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+}
+
+.dev-int-card-title {
+  margin: var(--space-0);
+  font-size: var(--font-size-md);
+  font-weight: var(--weight-semibold);
+  color: var(--s-ink);
+}
+
+.dev-int-card-desc {
+  margin: var(--space-1) var(--space-0) var(--space-0);
+  font-size: var(--font-size-xs);
+  color: var(--s-ink-soft);
+  line-height: var(--leading-title);
+}
+
+.dev-int-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  padding: var(--space-0-5) var(--space-2);
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--s-line);
+  font-size: var(--font-size-xs);
+  font-weight: var(--weight-semibold);
+  background: var(--s-cream);
+  color: var(--s-ink-soft);
+  white-space: nowrap;
+}
+
+.dev-int-status-pill.is-live {
+  background: var(--success-bg);
+  color: var(--success-text);
+  border-color: var(--success-border);
+}
+
+.dev-int-status-pill.is-warn {
+  background: var(--warning-bg);
+  color: var(--warning-text);
+  border-color: var(--warning-border);
+}
+
+.dev-int-url-bar {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--s-line);
+  background: var(--s-cream);
+  flex-wrap: wrap;
+}
+
+.dev-int-url-code {
+  flex: 1;
+  min-width: 180px;
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  color: var(--s-ink);
+  word-break: break-all;
+}
+
+.dev-int-section-label {
+  font-size: var(--font-size-xs);
+  font-weight: var(--weight-semibold);
+  color: var(--s-ink-soft);
+  margin: var(--space-0);
+}
+
+.dev-int-profiles {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.dev-int-chip-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  padding: var(--space-1) var(--space-2);
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--s-line);
+  background: var(--surface-control);
+  color: var(--s-ink-soft);
+  font-size: var(--font-size-xs);
+  cursor: pointer;
+  transition: border-color var(--motion-fast) var(--ease-standard), background var(--motion-fast) var(--ease-standard), color var(--motion-fast) var(--ease-standard);
+}
+
+.dev-int-chip-toggle.active {
+  border-color: var(--accent);
+  background: var(--accent-subtle);
+  color: var(--accent);
+  font-weight: var(--weight-semibold);
+}
+
+.dev-int-client-tabs {
+  display: flex;
+  gap: var(--space-1);
+  border-bottom: 1px solid var(--s-line);
+  padding-bottom: var(--space-2);
+}
+
+.dev-int-client-tab {
+  padding: var(--space-1) var(--space-3);
+  border-radius: var(--radius-sm);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--s-ink-soft);
+  font-size: var(--font-size-xs);
+  font-weight: var(--weight-medium);
+  cursor: pointer;
+}
+
+.dev-int-client-tab.active {
+  background: var(--accent-subtle);
+  border-color: var(--accent);
+  color: var(--accent);
+  font-weight: var(--weight-semibold);
+}
+
+.dev-int-code-wrap {
+  position: relative;
+  border: 1px solid var(--s-line);
+  border-radius: var(--radius-sm);
+  background: var(--bg-primary);
+  padding: var(--space-3);
+}
+
+.dev-int-code-block {
+  margin: var(--space-0);
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  line-height: var(--leading-body);
+  color: var(--s-ink);
+  white-space: pre-wrap;
+  word-break: break-all;
+  overflow-x: auto;
+}
+
+.dev-int-form-row {
+  display: flex;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+  align-items: flex-end;
+}
+
+.dev-int-field {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  flex: 1;
+  min-width: 180px;
+}
+
+.dev-int-field label {
+  font-size: var(--font-size-xs);
+  font-weight: var(--weight-medium);
+  color: var(--s-ink-soft);
+}
+
+.dev-int-input {
+  width: 100%;
+  box-sizing: border-box;
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--s-line);
+  border-radius: var(--radius-sm);
+  background: var(--surface-control);
+  color: var(--s-ink);
+  font-size: var(--font-size-sm);
+  outline: none;
+}
+
+.dev-int-input:focus {
+  border-color: var(--accent);
+  box-shadow: var(--focus-ring);
+}
+
+.dev-int-secret-banner {
+  padding: var(--space-3);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--success-border);
+  background: var(--success-bg);
+  color: var(--success-text);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.dev-int-secret-value {
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  padding: var(--space-2);
+  border-radius: var(--radius-xs);
+  background: var(--bg-primary);
+  color: var(--s-ink);
+  word-break: break-all;
+  border: 1px solid var(--s-line);
+}
+
+.dev-int-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.dev-int-item {
+  border: 1px solid var(--s-line);
+  border-radius: var(--radius-sm);
+  padding: var(--space-3);
+  background: var(--s-cream);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.dev-int-item-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+
+.dev-int-item-title {
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  font-weight: var(--weight-semibold);
+  color: var(--s-ink);
+  word-break: break-all;
+}
+
+.dev-int-item-meta {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  flex-wrap: wrap;
+  font-size: var(--font-size-xs);
+  color: var(--s-ink-soft);
+}
+
+.dev-int-tag {
+  padding: var(--space-0) var(--space-2);
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--s-line);
+  background: var(--s-white);
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  color: var(--s-ink-soft);
+}
+
+.dev-int-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+
+.dev-int-deliveries {
+  border-top: 1px solid var(--s-line);
+  padding-top: var(--space-2);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+
+.dev-int-delivery-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+  font-size: var(--font-size-xs);
+  padding: var(--space-1) var(--space-2);
+  border-radius: var(--radius-xs);
+  background: var(--s-white);
+  border: 1px solid var(--s-line);
+}
+
+.dev-int-delivery-ok {
+  color: var(--success-text);
+  font-weight: var(--weight-semibold);
+  font-family: var(--font-mono);
+}
+
+.dev-int-delivery-err {
+  color: var(--error-text);
+  font-weight: var(--weight-semibold);
+  font-family: var(--font-mono);
+}
+
+.dev-int-empty {
+  font-size: var(--font-size-xs);
+  color: var(--s-ink-soft);
+  padding: var(--space-2) var(--space-0);
+}
+
+/* Live callback URL strip embedded in Feishu / Webhook channel setup card */
+.channel-callback-box {
+  margin-top: var(--space-3);
+  padding: var(--space-3);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--s-line);
+  background: var(--s-cream);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.channel-callback-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+
+.channel-callback-title {
+  font-size: var(--font-size-xs);
+  font-weight: var(--weight-semibold);
+  color: var(--s-ink);
+}

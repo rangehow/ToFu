@@ -48,6 +48,7 @@ import {
 } from '../api/errors';
 import { apiTransport as requiredApiTransport } from '../api/transport';
 import { createEndpointRegistry } from '../api/endpoint-registry/index';
+import { startWorkspaceBootstrap } from '../core/bootstrap-hydration';
 import {
   CONVERSATION_SYNC_STREAM_POLICY,
   conversationSyncApi,

@@ -158,7 +158,8 @@ pub fn projects_wire(entries: &[Value], next_cursor: Value) -> Result<Value, Rpc
             if *wk == "lastReport" && v.is_object() {
                 let mut rwire = Map::new();
                 for (rk, rv) in v.as_object().expect("checked object") {
-                    let Some((_, rwk)) = REPORT_WIRE.iter().find(|(sk, _)| *sk == rk.as_str()) else {
+                    let Some((_, rwk)) = REPORT_WIRE.iter().find(|(sk, _)| *sk == rk.as_str())
+                    else {
                         return Err(RpcError::key(rk.clone()));
                     };
                     rwire.insert((*rwk).to_string(), rv.clone());
@@ -270,7 +271,12 @@ pub fn report_quiet_end_ms(now_ms: u64) -> Result<Option<u64>, RpcError> {
         .and_then(|millis| Local.timestamp_millis_opt(millis).single())
         .ok_or_else(invalid_time)?;
     let end_str = format!("{REPORT_QUIET_END_HOUR:02}:00");
-    if !quiet_hours_active(i64::from(now.hour()), i64::from(now.minute()), "00:00", &end_str)? {
+    if !quiet_hours_active(
+        i64::from(now.hour()),
+        i64::from(now.minute()),
+        "00:00",
+        &end_str,
+    )? {
         return Ok(None);
     }
     let end = now
@@ -1274,7 +1280,10 @@ pub fn dispatch_projects_misc(sub_op: &str, payload: &Value) -> Result<Value, Rp
                 .and_then(Value::as_array)
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
-            projects_wire(entries, page.get("next_cursor").cloned().unwrap_or(Value::Null))
+            projects_wire(
+                entries,
+                page.get("next_cursor").cloned().unwrap_or(Value::Null),
+            )
         }
         "projects.proactive_view" => {
             let head = payload.get("head").and_then(Value::as_object);

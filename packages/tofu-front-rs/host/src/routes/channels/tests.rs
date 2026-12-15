@@ -1929,11 +1929,10 @@ async fn channels_registry_endpoint_returns_active_channels_and_marks_dx_retired
     let (status, body) = read_http_response(resp).await;
     assert_eq!(status, 200);
     let items = body["data"]["channels"].as_array().unwrap();
-    let names: Vec<&str> = items
-        .iter()
-        .filter_map(|c| c["channel"].as_str())
-        .collect();
-    for expected in ["feishu", "wecom", "qq", "wechat", "telegram", "webhook", "github"] {
+    let names: Vec<&str> = items.iter().filter_map(|c| c["channel"].as_str()).collect();
+    for expected in [
+        "feishu", "wecom", "qq", "wechat", "telegram", "webhook", "github",
+    ] {
         assert!(
             names.contains(&expected),
             "registry missing active channel {expected}: {names:?}"
@@ -2185,10 +2184,7 @@ async fn telegram_first_class_probe_long_poll_cursor_and_html_send_with_429_defe
                             }),
                         );
                     }
-                    return (
-                        200,
-                        json!({ "ok": true, "result": { "message_id": 888 } }),
-                    );
+                    return (200, json!({ "ok": true, "result": { "message_id": 888 } }));
                 }
                 (404, json!({}))
             },
@@ -2234,9 +2230,11 @@ async fn telegram_first_class_probe_long_poll_cursor_and_html_send_with_429_defe
         wait_until(&store.changed, Duration::from_secs(8), || {
             let acct = store.get_record(CHANNELS_NAMESPACE, "u1/account/telegram");
             let cursor_ok = acct.as_ref().is_some_and(|a| a["cursor"] == "701");
-            let paired_ok = acct
-                .as_ref()
-                .is_some_and(|a| a["commandChat"].as_str().is_some_and(|s| s.starts_with("telegram:uid:")));
+            let paired_ok = acct.as_ref().is_some_and(|a| {
+                a["commandChat"]
+                    .as_str()
+                    .is_some_and(|s| s.starts_with("telegram:uid:"))
+            });
             cursor_ok && paired_ok && send_calls.lock().unwrap().len() >= 2
         })
         .await;
@@ -2370,9 +2368,7 @@ async fn webhook_hmac_signed_outbound_and_verified_inbound() {
             .expect("outbound HMAC signature header");
         assert!(
             tofu_channels_router::channels::protocol_host::verify_webhook_signature(
-                secret,
-                &out_bytes,
-                out_sig
+                secret, &out_bytes, out_sig
             ),
             "outbound HMAC signature verification failed"
         );
@@ -2391,8 +2387,8 @@ async fn webhook_hmac_signed_outbound_and_verified_inbound() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn outbox_p4_unknown_holds_thread_without_blind_resend_until_owner_retry_and_protocol_reconcile()
-{
+async fn outbox_p4_unknown_holds_thread_without_blind_resend_until_owner_retry_and_protocol_reconcile(
+) {
     tokio::time::timeout(Duration::from_secs(20), async {
         let store = MockChannelStore::new();
         let delivered_peers = Arc::new(Mutex::new(Vec::<String>::new()));

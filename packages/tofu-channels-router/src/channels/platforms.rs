@@ -1017,7 +1017,10 @@ pub fn feishu_normalize_event(payload: &Value) -> Value {
     if sender.is_empty() || message_id.is_empty() {
         return Value::Null;
     }
-    let chat_type = msg.get("chat_type").and_then(Value::as_str).unwrap_or("p2p");
+    let chat_type = msg
+        .get("chat_type")
+        .and_then(Value::as_str)
+        .unwrap_or("p2p");
     let is_group = chat_type != "p2p";
     let chat_id = py_str_or_empty(msg.get("chat_id"));
     let peer = if is_group {
@@ -1028,7 +1031,10 @@ pub fn feishu_normalize_event(payload: &Value) -> Value {
     } else {
         sender.clone()
     };
-    let msg_type = msg.get("message_type").and_then(Value::as_str).unwrap_or("text");
+    let msg_type = msg
+        .get("message_type")
+        .and_then(Value::as_str)
+        .unwrap_or("text");
     let raw_content = msg.get("content").and_then(Value::as_str).unwrap_or("");
     let parsed_content: Value = serde_json::from_str(raw_content).unwrap_or(Value::Null);
     let text = match msg_type {
@@ -1065,12 +1071,10 @@ pub fn feishu_normalize_event(payload: &Value) -> Value {
         }
         other => format!("[{other}]"),
     };
-    let created_ms = msg
-        .get("create_time")
-        .and_then(|v| {
-            v.as_i64()
-                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
-        });
+    let created_ms = msg.get("create_time").and_then(|v| {
+        v.as_i64()
+            .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+    });
     let sent_at_s = created_ms.map(|ms| {
         if ms > 10_000_000_000 {
             ms.div_euclid(1000)
@@ -1220,7 +1224,8 @@ pub fn webhook_validate_target_url(raw: &str, allow_loopback: bool) -> Result<St
     })?;
     let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
     let is_loopback = matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1" | "[::1]");
-    let scheme_ok = parsed.scheme() == "https" || (allow_loopback && parsed.scheme() == "http" && is_loopback);
+    let scheme_ok =
+        parsed.scheme() == "https" || (allow_loopback && parsed.scheme() == "http" && is_loopback);
     if !scheme_ok || host.is_empty() {
         return Err(RpcError::channel(
             "invalid_update",
@@ -1276,13 +1281,10 @@ pub fn webhook_normalize_inbound(payload: &Value) -> Value {
     .into_iter()
     .find(|s| !s.is_empty())
     .unwrap_or_default();
-    let title = [
-        py_str_or_empty(obj.get("title")),
-        sender_name.clone(),
-    ]
-    .into_iter()
-    .find(|s| !s.is_empty())
-    .unwrap_or_default();
+    let title = [py_str_or_empty(obj.get("title")), sender_name.clone()]
+        .into_iter()
+        .find(|s| !s.is_empty())
+        .unwrap_or_default();
     let sent_at_s = obj
         .get("sentAtS")
         .or_else(|| obj.get("sent_at_s"))
@@ -1310,9 +1312,15 @@ pub fn webhook_normalize_inbound(payload: &Value) -> Value {
 pub fn bots_session_binding(account: &Value) -> Value {
     json!([
         account.get("appId").cloned().unwrap_or(Value::Null),
-        account.pointer("/credential/name").cloned().unwrap_or(Value::Null),
+        account
+            .pointer("/credential/name")
+            .cloned()
+            .unwrap_or(Value::Null),
         account.get("apiBaseUrl").cloned().unwrap_or(Value::Null),
-        account.pointer("/login/qrcode").cloned().unwrap_or(Value::Null),
+        account
+            .pointer("/login/qrcode")
+            .cloned()
+            .unwrap_or(Value::Null),
     ])
 }
 

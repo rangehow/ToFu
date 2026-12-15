@@ -65,10 +65,7 @@ impl ProtocolCallbacks for HostProtocolCallbacks {
                     .title
                     .clone()
                     .unwrap_or_else(|| ev.thread.id.clone()),
-                sent_at_ms: ev
-                    .message
-                    .time_ms
-                    .unwrap_or_else(crate::routes::now_millis),
+                sent_at_ms: ev.message.time_ms.unwrap_or_else(crate::routes::now_millis),
                 reply: json!({}),
                 mentioned_ids: Vec::new(),
                 mentions_all: false,
@@ -147,7 +144,9 @@ impl ProtocolAdapterHandle {
         });
         let host = crate::spawn_blocking(move || StdioAdapterHost::spawn(config, callbacks))
             .await
-            .map_err(|err| RpcError::protocol(-32603, format!("Adapter spawn join failed: {err}"), None))??;
+            .map_err(|err| {
+                RpcError::protocol(-32603, format!("Adapter spawn join failed: {err}"), None)
+            })??;
         Ok(Self {
             inner: Arc::new(host),
         })
@@ -157,7 +156,9 @@ impl ProtocolAdapterHandle {
         let inner = Arc::clone(&self.inner);
         crate::spawn_blocking(move || inner.start(checkpoint))
             .await
-            .map_err(|err| RpcError::protocol(-32603, format!("Adapter start join failed: {err}"), None))?
+            .map_err(|err| {
+                RpcError::protocol(-32603, format!("Adapter start join failed: {err}"), None)
+            })?
     }
 
     pub async fn send_text(
@@ -259,11 +260,8 @@ impl ProtocolAdapterHandle {
             };
             if let Ok(Ok(page)) = crate::spawn_blocking(move || hist_inner.history(&query)).await {
                 for ev in page.events {
-                    let marker_hit = ev
-                        .echo
-                        .as_ref()
-                        .and_then(|e| e.marker.as_deref())
-                        == Some(item_id);
+                    let marker_hit =
+                        ev.echo.as_ref().and_then(|e| e.marker.as_deref()) == Some(item_id);
                     let cid_hit = ev.message.client_id.as_deref() == Some(item_id);
                     if marker_hit || cid_hit {
                         return Some(ev.message.id);

@@ -190,7 +190,10 @@ impl ReportEnvelope {
                     .map(|m| ReportMetric {
                         label: sanitize_owner_copy(&m.label),
                         value: sanitize_owner_copy(&m.value),
-                        delta: m.delta.map(|d| sanitize_owner_copy(&d)).filter(|s| !s.is_empty()),
+                        delta: m
+                            .delta
+                            .map(|d| sanitize_owner_copy(&d))
+                            .filter(|s| !s.is_empty()),
                     })
                     .collect(),
                 evidence: evidence
@@ -512,8 +515,10 @@ impl ReportDeduplicator {
 fn uuid_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b")
-            .expect("valid uuid regex")
+        Regex::new(
+            r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b",
+        )
+        .expect("valid uuid regex")
     })
 }
 
@@ -769,6 +774,8 @@ mod tests {
         assert!(is_idle_heartbeat_or_noise("  [SILENT]  "));
         assert!(is_idle_heartbeat_or_noise("[heartbeat: ok]"));
         assert!(is_idle_heartbeat_or_noise("心跳正常"));
-        assert!(!is_idle_heartbeat_or_noise("构建完成，全部 42 项测试通过。"));
+        assert!(!is_idle_heartbeat_or_noise(
+            "构建完成，全部 42 项测试通过。"
+        ));
     }
 }

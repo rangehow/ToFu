@@ -671,7 +671,11 @@ pub fn build_progress_digest_envelope(
 
     Some(ReportEnvelope::progress_digest(
         lang,
-        if is_en { "Global Router" } else { "总负责人" },
+        if is_en {
+            "Global Router"
+        } else {
+            "总负责人"
+        },
         window_label,
         health,
         health_summary,

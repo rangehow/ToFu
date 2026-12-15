@@ -328,7 +328,10 @@ fn render_report_plain(env: &ReportEnvelope) -> String {
     let header = if env.source.is_empty() {
         format!("【{badge} {tag}】{headline}\n{PLAIN_DIVIDER}")
     } else {
-        format!("【{badge} {tag} · {}】{headline}\n{PLAIN_DIVIDER}", env.source)
+        format!(
+            "【{badge} {tag} · {}】{headline}\n{PLAIN_DIVIDER}",
+            env.source
+        )
     };
     sections.push(header);
 
@@ -342,7 +345,10 @@ fn render_report_plain(env: &ReportEnvelope) -> String {
         } => {
             if !conclusion.is_empty() {
                 let lbl = if zh { "结论" } else { "Conclusion" };
-                sections.push(format!("▍{lbl}\n{}", markdown_to_plain_structured(conclusion)));
+                sections.push(format!(
+                    "▍{lbl}\n{}",
+                    markdown_to_plain_structured(conclusion)
+                ));
             }
             if !metrics.is_empty() {
                 let lbl = if zh { "量化成果" } else { "Key Outcomes" };
@@ -389,7 +395,10 @@ fn render_report_plain(env: &ReportEnvelope) -> String {
                 (false, true) => "Paused pending your decision",
                 (false, false) => "Proceeding with recommended default unless you override",
             };
-            sections.push(format!("{}\n（{status_note}）", markdown_to_plain_structured(problem)));
+            sections.push(format!(
+                "{}\n（{status_note}）",
+                markdown_to_plain_structured(problem)
+            ));
 
             let rec_lbl = if zh { "推荐方案" } else { "Recommended" };
             let mut opt_lines = vec![format!("▍{rec_lbl}")];
@@ -497,7 +506,10 @@ fn render_report_plain(env: &ReportEnvelope) -> String {
                 body_lines.push(format!("• {lbl}：{subj}"));
             }
             let imp_lbl = if zh { "影响面" } else { "Impact" };
-            body_lines.push(format!("• {imp_lbl}：{}", markdown_to_plain_structured(impact)));
+            body_lines.push(format!(
+                "• {imp_lbl}：{}",
+                markdown_to_plain_structured(impact)
+            ));
             sections.push(body_lines.join("\n"));
 
             if !self_healing_actions.is_empty() {
@@ -551,7 +563,11 @@ fn render_report_markdown(env: &ReportEnvelope, gfm: bool) -> String {
     if env.source.is_empty() {
         parts.push(format!("### {badge} {tag} · {headline}"));
     } else {
-        parts.push(format!("### {badge} [{tag}] {headline}\n> {} ", env.source).trim_end().to_owned());
+        parts.push(
+            format!("### {badge} [{tag}] {headline}\n> {} ", env.source)
+                .trim_end()
+                .to_owned(),
+        );
     }
 
     match &env.kind {
@@ -590,7 +606,9 @@ fn render_report_markdown(env: &ReportEnvelope, gfm: bool) -> String {
                     let mut lines = vec![format!("**{lbl}**")];
                     for m in metrics {
                         match &m.delta {
-                            Some(d) => lines.push(format!("- **{}**：{}（{}）", m.label, m.value, d)),
+                            Some(d) => {
+                                lines.push(format!("- **{}**：{}（{}）", m.label, m.value, d))
+                            }
                             None => lines.push(format!("- **{}**：{}", m.label, m.value)),
                         }
                     }
@@ -698,7 +716,11 @@ fn render_report_markdown(env: &ReportEnvelope, gfm: bool) -> String {
                 parts.push(lines.join("\n"));
             }
             if !silent_projects.is_empty() {
-                let lbl = if zh { "活跃未汇报" } else { "Active Without Report" };
+                let lbl = if zh {
+                    "活跃未汇报"
+                } else {
+                    "Active Without Report"
+                };
                 parts.push(format!("**{lbl}**：{}", silent_projects.join(", ")));
             }
             if let Some(cost) = cost_overview {
@@ -875,10 +897,7 @@ fn build_feishu_interactive_card(env: &ReportEnvelope) -> Value {
     let template = feishu_header_template(env.severity);
     let md = render_report_markdown(env, false);
     // Drop the top markdown heading since Feishu card header carries the title cleanly.
-    let body_md = md
-        .split_once("\n\n")
-        .map(|(_, rest)| rest)
-        .unwrap_or(&md);
+    let body_md = md.split_once("\n\n").map(|(_, rest)| rest).unwrap_or(&md);
 
     let mut elements = vec![json!({
         "tag": "markdown",
@@ -1193,7 +1212,10 @@ pub fn markdown_to_telegram_html(markdown: &str) -> String {
             continue;
         }
         if let Some((_, heading)) = parse_heading(trimmed) {
-            out.push(format!("<b>{}</b>", inline_markdown_to_telegram_html(heading)));
+            out.push(format!(
+                "<b>{}</b>",
+                inline_markdown_to_telegram_html(heading)
+            ));
             continue;
         }
         if let Some(q) = trimmed.strip_prefix('>') {
@@ -1270,9 +1292,7 @@ fn parse_heading(trimmed: &str) -> Option<(usize, &str)> {
 fn is_table_separator(trimmed: &str) -> bool {
     trimmed.starts_with('|')
         && trimmed.ends_with('|')
-        && trimmed
-            .chars()
-            .all(|c| matches!(c, '|' | '-' | ':' | ' '))
+        && trimmed.chars().all(|c| matches!(c, '|' | '-' | ':' | ' '))
         && trimmed.contains('-')
 }
 
@@ -1588,8 +1608,16 @@ mod tests {
         for ch in ["wechat", "qq"] {
             let rendered = render_report_for_channel(&env, ch);
             assert_eq!(rendered.format, RenderFormat::PlainStructured);
-            assert!(!rendered.text.contains("**"), "raw ** leaked in {ch}: {}", rendered.text);
-            assert!(!rendered.text.contains("###"), "raw ### leaked in {ch}: {}", rendered.text);
+            assert!(
+                !rendered.text.contains("**"),
+                "raw ** leaked in {ch}: {}",
+                rendered.text
+            );
+            assert!(
+                !rendered.text.contains("###"),
+                "raw ### leaked in {ch}: {}",
+                rendered.text
+            );
             assert!(rendered.text.contains("【✅ 交付完成 · ToFu】"));
             assert!(rendered.text.contains("▍量化成果"));
             assert!(rendered.text.contains("▍验收证据"));
@@ -1622,7 +1650,9 @@ mod tests {
         let tg = render_report_for_channel(&env, "telegram");
         assert_eq!(tg.format, RenderFormat::TelegramHtml);
         assert!(tg.text.contains("<b>"));
-        assert!(tg.text.contains("<a href=\"https://github.com/org/tofu/pull/42\">"));
+        assert!(tg
+            .text
+            .contains("<a href=\"https://github.com/org/tofu/pull/42\">"));
 
         let gh = render_report_for_channel(&env, "github");
         assert_eq!(gh.format, RenderFormat::Gfm);
@@ -1635,14 +1665,19 @@ mod tests {
         let webhook = render_report_for_channel(&env, "webhook");
         let wh_json = webhook.card_json.expect("webhook payload");
         assert_eq!(wh_json["scenario"], "milestone_delivery");
-        assert!(wh_json["fingerprint"].as_str().is_some_and(|s| s.len() == 64));
+        assert!(wh_json["fingerprint"]
+            .as_str()
+            .is_some_and(|s| s.len() == 64));
     }
 
     #[test]
     fn telegram_html_escapes_special_characters_safely() {
         let md = "Use **x < y & z > 0** and `a < b`";
         let html = markdown_to_telegram_html(md);
-        assert_eq!(html, "Use <b>x &lt; y &amp; z &gt; 0</b> and <code>a &lt; b</code>");
+        assert_eq!(
+            html,
+            "Use <b>x &lt; y &amp; z &gt; 0</b> and <code>a &lt; b</code>"
+        );
     }
 
     #[test]

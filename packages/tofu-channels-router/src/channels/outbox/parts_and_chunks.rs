@@ -179,10 +179,7 @@ fn is_heading_line(line: &str) -> bool {
 
 fn is_divider_line(line: &str) -> bool {
     let trimmed = line_body(line).trim();
-    trimmed == "---"
-        || trimmed == "***"
-        || trimmed == "___"
-        || trimmed.starts_with("────────")
+    trimmed == "---" || trimmed == "***" || trimmed == "___" || trimmed.starts_with("────────")
 }
 
 fn is_list_item_start(line: &str) -> bool {
@@ -196,10 +193,7 @@ fn is_list_item_start(line: &str) -> bool {
     {
         return true;
     }
-    let digits = trimmed
-        .bytes()
-        .take_while(|b| b.is_ascii_digit())
-        .count();
+    let digits = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
     if digits > 0 {
         let rest = &trimmed[digits..];
         if rest.starts_with(". ") || rest.starts_with(") ") {

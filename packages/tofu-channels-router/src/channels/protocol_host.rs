@@ -613,9 +613,8 @@ impl StdioAdapterHost {
             ));
         }
         let val = self.call_raw("lookup", serde_json::to_value(query).unwrap())?;
-        serde_json::from_value(val).map_err(|err| {
-            RpcError::protocol(-32602, format!("Invalid LookupResult: {err}"), None)
-        })
+        serde_json::from_value(val)
+            .map_err(|err| RpcError::protocol(-32602, format!("Invalid LookupResult: {err}"), None))
     }
 
     pub fn history(&self, query: &HistoryQuery) -> Result<HistoryPage, RpcError> {
@@ -627,9 +626,8 @@ impl StdioAdapterHost {
             ));
         }
         let val = self.call_raw("history", serde_json::to_value(query).unwrap())?;
-        serde_json::from_value(val).map_err(|err| {
-            RpcError::protocol(-32602, format!("Invalid HistoryPage: {err}"), None)
-        })
+        serde_json::from_value(val)
+            .map_err(|err| RpcError::protocol(-32602, format!("Invalid HistoryPage: {err}"), None))
     }
 
     pub fn shutdown(&self) {
@@ -921,6 +919,10 @@ mod tests {
         assert!(sig.starts_with("sha256="));
         assert!(verify_webhook_signature(secret, body, &sig));
         assert!(!verify_webhook_signature("wrong-secret", body, &sig));
-        assert!(!verify_webhook_signature(secret, br#"{"event":"tampered"}"#, &sig));
+        assert!(!verify_webhook_signature(
+            secret,
+            br#"{"event":"tampered"}"#,
+            &sig
+        ));
     }
 }

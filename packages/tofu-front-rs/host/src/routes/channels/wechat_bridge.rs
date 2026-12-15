@@ -840,7 +840,11 @@ pub async fn send_outbox_attachment(
     }
     let external_id = value
         .get("message_id")
-        .and_then(|v| v.as_str().map(str::to_owned).or_else(|| v.as_i64().map(|n| n.to_string())))
+        .and_then(|v| {
+            v.as_str()
+                .map(str::to_owned)
+                .or_else(|| v.as_i64().map(|n| n.to_string()))
+        })
         .unwrap_or_default();
     SendOutcome::Sent {
         external_id,

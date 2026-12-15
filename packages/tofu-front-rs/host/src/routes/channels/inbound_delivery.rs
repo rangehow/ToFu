@@ -1424,26 +1424,21 @@ async fn route_claimed_events(
         } else {
             format!(
                 "channel-event-{}",
-                &sha256_hex(
-                    format!("{owner}\n{target_conv}\n{}", event_ids.join(",")).as_bytes()
-                )[..32]
+                &sha256_hex(format!("{owner}\n{target_conv}\n{}", event_ids.join(",")).as_bytes())
+                    [..32]
             )
         };
-        let origin = built
-            .projection
-            .get("origin")
-            .cloned()
-            .unwrap_or_else(|| {
-                json!({
-                    "initiator": "channel",
-                    "channel": {
-                        "channel": channel,
-                        "thread": primary_thread,
-                        "eventIds": event_ids,
-                        "title": thread_title,
-                    }
-                })
-            });
+        let origin = built.projection.get("origin").cloned().unwrap_or_else(|| {
+            json!({
+                "initiator": "channel",
+                "channel": {
+                    "channel": channel,
+                    "thread": primary_thread,
+                    "eventIds": event_ids,
+                    "title": thread_title,
+                }
+            })
+        });
         match admit_channel_turn(
             routes,
             owner,

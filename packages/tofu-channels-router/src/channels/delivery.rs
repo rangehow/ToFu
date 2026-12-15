@@ -530,7 +530,11 @@ pub fn draft_notice_envelope(
         .and_then(Value::as_array)
         .map(|arr| {
             arr.iter()
-                .filter_map(|r| r.get("name").and_then(Value::as_str).map(ToString::to_string))
+                .filter_map(|r| {
+                    r.get("name")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string)
+                })
                 .collect()
         })
         .unwrap_or_default();
@@ -542,9 +546,15 @@ pub fn draft_notice_envelope(
             format!("待发往「{title}」的草稿：{text}")
         }
     } else if is_en {
-        format!("Draft to \"{title}\": {text} (attachments: {})", names.join(", "))
+        format!(
+            "Draft to \"{title}\": {text} (attachments: {})",
+            names.join(", ")
+        )
     } else {
-        format!("待发往「{title}」的草稿：{text}（附件：{}）", names.join("、"))
+        format!(
+            "待发往「{title}」的草稿：{text}（附件：{}）",
+            names.join("、")
+        )
     };
     ReportEnvelope::decision_request(
         lang,

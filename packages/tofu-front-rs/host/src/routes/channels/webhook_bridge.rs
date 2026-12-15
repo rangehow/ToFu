@@ -18,9 +18,7 @@ use tofu_channels_router::channels::{model, platforms, protocol_host, render};
 use crate::routes::NativeRoutes;
 
 use super::egress::{http_request as egress_http_request, EgressError};
-use super::inbound_delivery::{
-    ingest_bot_batch, read_vault_secret, InboundMessage, SendOutcome,
-};
+use super::inbound_delivery::{ingest_bot_batch, read_vault_secret, InboundMessage, SendOutcome};
 use super::store_get_with;
 
 const MAX_RESPONSE_BYTES: usize = 256 * 1024;
@@ -153,7 +151,10 @@ pub async fn send_outbox_message(
     }
     if matches!(resp.status, 401 | 403) {
         return SendOutcome::AuthFailed {
-            detail: format!("Webhook endpoint refused credentials (HTTP {})", resp.status),
+            detail: format!(
+                "Webhook endpoint refused credentials (HTTP {})",
+                resp.status
+            ),
         };
     }
     if resp.status == 429 {

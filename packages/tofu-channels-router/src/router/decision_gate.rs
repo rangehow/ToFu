@@ -621,7 +621,9 @@ impl StoredRedlineDecision {
             .filter(|s| !s.is_empty())
             .unwrap_or(&self.project_path);
         let preferred_id = match &self.timeout_fallback {
-            TimeoutFallbackAction::ApplyConservativeOption { option_id } => Some(option_id.as_str()),
+            TimeoutFallbackAction::ApplyConservativeOption { option_id } => {
+                Some(option_id.as_str())
+            }
             _ => None,
         };
         let recommended_opt = preferred_id
@@ -704,7 +706,10 @@ impl OptimisticDecisionMemo {
                 self.applied_default_option
             )
         } else {
-            format!("已先按默认方案「{}」继续推进，未阻塞。", self.applied_default_option)
+            format!(
+                "已先按默认方案「{}」继续推进，未阻塞。",
+                self.applied_default_option
+            )
         };
         let reply_instruction = if is_en {
             "No action needed to keep the default; reply an alternative code to rework.".to_string()

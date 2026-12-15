@@ -731,11 +731,11 @@ async fn drain_outbox_for_channel(
 
             // Transition queued -> sending, or run P4 4-rung reconciliation for `unknown`.
             if state == "queued" {
-                let claimed = match outbox::transition_claim(&Value::Object(item.clone()), now, None)
-                {
-                    Ok(Some(rec)) => Some(rec),
-                    _ => None,
-                };
+                let claimed =
+                    match outbox::transition_claim(&Value::Object(item.clone()), now, None) {
+                        Ok(Some(rec)) => Some(rec),
+                        _ => None,
+                    };
                 let Some(mut claimed_map) = claimed else {
                     break;
                 };
@@ -752,10 +752,8 @@ async fn drain_outbox_for_channel(
             } else if state == "unknown" {
                 // P4 Rung 1 & 2: query protocol adapter `lookup` / `history` for positive proof.
                 if let Some(handle) = overrides.protocol_handles.get(&(owner, channel.to_owned())) {
-                    let attempt_at_ms = item
-                        .get("attemptAtMs")
-                        .and_then(Value::as_i64)
-                        .unwrap_or(0);
+                    let attempt_at_ms =
+                        item.get("attemptAtMs").and_then(Value::as_i64).unwrap_or(0);
                     if let Some(ext_id) = handle
                         .reconcile_unknown(&tk.kind, &peer, &item_id, attempt_at_ms)
                         .await
@@ -777,12 +775,9 @@ async fn drain_outbox_for_channel(
                             .await
                             .is_ok()
                         {
-                            let _ = remove_outbox_active_index(
-                                &routes.store,
-                                &index_key,
-                                index_ver,
-                            )
-                            .await;
+                            let _ =
+                                remove_outbox_active_index(&routes.store, &index_key, index_ver)
+                                    .await;
                         }
                         continue;
                     }
@@ -878,12 +873,9 @@ async fn drain_outbox_for_channel(
                             .await
                             .is_ok()
                         {
-                            let _ = remove_outbox_active_index(
-                                &routes.store,
-                                &index_key,
-                                index_ver,
-                            )
-                            .await;
+                            let _ =
+                                remove_outbox_active_index(&routes.store, &index_key, index_ver)
+                                    .await;
                         }
                     }
                 }
@@ -900,11 +892,9 @@ async fn drain_outbox_for_channel(
                     ) {
                         next.insert("updatedAtMs".to_owned(), json!(now_millis()));
                         if let Some(at) = next.get("notBeforeMs").and_then(Value::as_i64) {
-                            earliest_retry =
-                                Some(earliest_retry.map_or(at, |prev| prev.min(at)));
+                            earliest_retry = Some(earliest_retry.map_or(at, |prev| prev.min(at)));
                         }
-                        let _ =
-                            store_put_with(&routes.store, &outbox_key, next, item_ver).await;
+                        let _ = store_put_with(&routes.store, &outbox_key, next, item_ver).await;
                     }
                     // Hold only this thread until retry time (C5/P4).
                     break;
@@ -922,8 +912,7 @@ async fn drain_outbox_for_channel(
                         None,
                     ) {
                         next.insert("updatedAtMs".to_owned(), json!(now_millis()));
-                        let _ =
-                            store_put_with(&routes.store, &outbox_key, next, item_ver).await;
+                        let _ = store_put_with(&routes.store, &outbox_key, next, item_ver).await;
                     }
                     let account_key = format!("u{owner}/account/{channel}");
                     let binding = account_binding(account);
@@ -961,8 +950,7 @@ async fn drain_outbox_for_channel(
                         }),
                     ) {
                         next.insert("updatedAtMs".to_owned(), json!(now_millis()));
-                        let _ =
-                            store_put_with(&routes.store, &outbox_key, next, item_ver).await;
+                        let _ = store_put_with(&routes.store, &outbox_key, next, item_ver).await;
                     }
                     break;
                 }
@@ -1133,7 +1121,11 @@ async fn dispatch_single_send(
             .get(&(owner, "wecom".to_owned()))
             .and_then(|s| s.wecom_handle.as_ref())
         {
-            Some(handle) => handle.send_markdown_with_marker(kind, peer, text, marker).await,
+            Some(handle) => {
+                handle
+                    .send_markdown_with_marker(kind, peer, text, marker)
+                    .await
+            }
             None => SendOutcome::Deferred {
                 code: "not_connected".to_owned(),
                 retry_after_ms: None,

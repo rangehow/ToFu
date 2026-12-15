@@ -372,9 +372,7 @@ pub(crate) async fn handle(
             if *method != Method::POST {
                 return None;
             }
-            Some(
-                handle_feishu_inbound(routes, method, path, body, principal, request_id).await,
-            )
+            Some(handle_feishu_inbound(routes, method, path, body, principal, request_id).await)
         }
         ChannelRoute::WebhookInbound => {
             if *method != Method::POST {
@@ -663,6 +661,14 @@ async fn store_get_with(
         Value::String(CHANNELS_NAMESPACE.to_owned()),
     );
     payload.insert("key".to_owned(), Value::String(key.to_owned()));
+    if let Some(uid) = key
+        .strip_prefix('u')
+        .and_then(|rest| rest.split_once('/'))
+        .and_then(|(raw_uid, _)| raw_uid.parse::<i64>().ok())
+        .filter(|&id| id > 0)
+    {
+        payload.insert("user_id".to_owned(), Value::from(uid));
+    }
     let row = store.query("record.get", payload).await?;
     let Some(obj) = row.as_object() else {
         return Ok((None, 0));
@@ -1891,9 +1897,12 @@ async fn handle_feishu_inbound(
         }
     };
     match feishu_bridge::handle_inbound_event(routes, owner_id, &payload).await {
-        Ok(Some(challenge)) => {
-            v4_json_response(method, StatusCode::OK, &json!({"challenge": challenge}), request_id)
-        }
+        Ok(Some(challenge)) => v4_json_response(
+            method,
+            StatusCode::OK,
+            &json!({"challenge": challenge}),
+            request_id,
+        ),
         Ok(None) => v4_json_response(method, StatusCode::OK, &json!({"ok": true}), request_id),
         Err(msg) => v4_internal_error(method, &msg, path, request_id),
     }
@@ -2816,8 +2825,8 @@ async fn handle_bot_account_update(
         match validate_channel_text_field(&parsed, "appId", app_id_limit) {
             Ok(v) => {
                 if channel == "webhook" {
-                    let allow_loopback = v.starts_with("http://127.0.0.1:")
-                        || v.starts_with("http://localhost:");
+                    let allow_loopback =
+                        v.starts_with("http://127.0.0.1:") || v.starts_with("http://localhost:");
                     if let Err(err) = platforms::webhook_validate_target_url(&v, allow_loopback) {
                         return Some(channel_error(
                             method,

@@ -33,7 +33,6 @@ use tofu_channels_router::channels::reporting::{
     is_idle_heartbeat_or_noise, sanitize_owner_copy, CostOverview, ReportDeduplicator,
     ReportEnvelope, ReportEvidence, ReportMetric,
 };
-use tofu_channels_router::RpcError;
 use tofu_channels_router::router::decision_gate::{
     DecisionLifecycleState, DecisionOption, MemoStatus, OptimisticDecisionMemo, PresenterSurface,
     RedlineCategory, StoredRedlineDecision, TimeoutFallbackAction,
@@ -43,6 +42,7 @@ use tofu_channels_router::router::digest::{
 };
 use tofu_channels_router::router::relay_forwarding::owner_question_envelope;
 use tofu_channels_router::router::watchdog::signal_to_incident_envelope;
+use tofu_channels_router::RpcError;
 
 #[test]
 fn registry_promotes_feishu_telegram_webhook_and_marks_dx_retired() {
@@ -64,13 +64,31 @@ fn registry_promotes_feishu_telegram_webhook_and_marks_dx_retired() {
     assert!(active_names.contains(&"webhook".to_string()));
     assert!(active_names.contains(&"github".to_string()));
 
-    assert_eq!(render_format_for_channel("wecom"), RenderFormat::WecomMarkdown);
-    assert_eq!(render_format_for_channel("feishu"), RenderFormat::FeishuCard);
-    assert_eq!(render_format_for_channel("wechat"), RenderFormat::PlainStructured);
-    assert_eq!(render_format_for_channel("qq"), RenderFormat::PlainStructured);
+    assert_eq!(
+        render_format_for_channel("wecom"),
+        RenderFormat::WecomMarkdown
+    );
+    assert_eq!(
+        render_format_for_channel("feishu"),
+        RenderFormat::FeishuCard
+    );
+    assert_eq!(
+        render_format_for_channel("wechat"),
+        RenderFormat::PlainStructured
+    );
+    assert_eq!(
+        render_format_for_channel("qq"),
+        RenderFormat::PlainStructured
+    );
     assert_eq!(render_format_for_channel("github"), RenderFormat::Gfm);
-    assert_eq!(render_format_for_channel("telegram"), RenderFormat::TelegramHtml);
-    assert_eq!(render_format_for_channel("webhook"), RenderFormat::WebhookJson);
+    assert_eq!(
+        render_format_for_channel("telegram"),
+        RenderFormat::TelegramHtml
+    );
+    assert_eq!(
+        render_format_for_channel("webhook"),
+        RenderFormat::WebhookJson
+    );
 
     // Command-chat selection falls back across active channels, never stalling on dx.
     let accounts = json!({
@@ -119,9 +137,21 @@ fn all_four_report_scenarios_render_natively_across_all_platforms() {
         assert_eq!(rendered.format, RenderFormat::PlainStructured);
         assert!(rendered.text.contains("IM 渠道体系升级完成"));
         assert!(rendered.text.contains("──────────"));
-        assert!(!rendered.text.contains("**"), "{ch} leaked raw **: {}", rendered.text);
-        assert!(!rendered.text.contains("###"), "{ch} leaked raw ###: {}", rendered.text);
-        assert!(!rendered.text.contains("```"), "{ch} leaked raw ```: {}", rendered.text);
+        assert!(
+            !rendered.text.contains("**"),
+            "{ch} leaked raw **: {}",
+            rendered.text
+        );
+        assert!(
+            !rendered.text.contains("###"),
+            "{ch} leaked raw ###: {}",
+            rendered.text
+        );
+        assert!(
+            !rendered.text.contains("```"),
+            "{ch} leaked raw ```: {}",
+            rendered.text
+        );
         assert!(
             !rendered.text.contains("[verify-live]("),
             "{ch} leaked raw markdown link: {}",
@@ -142,7 +172,9 @@ fn all_four_report_scenarios_render_natively_across_all_platforms() {
     let fcard = feishu.card_json.expect("feishu card 2.0");
     assert_eq!(fcard["schema"], json!("2.0"));
     assert_eq!(fcard["header"]["template"], json!("green"));
-    assert!(fcard["body"]["elements"].as_array().is_some_and(|a| !a.is_empty()));
+    assert!(fcard["body"]["elements"]
+        .as_array()
+        .is_some_and(|a| !a.is_empty()));
 
     // 4. Telegram: strict HTML escaping and <b> tags.
     let xss_incident = ReportEnvelope::incident_alert(
@@ -157,9 +189,17 @@ fn all_four_report_scenarios_render_natively_across_all_platforms() {
     );
     let tg = render_report_for_channel(&xss_incident, "telegram");
     assert_eq!(tg.format, RenderFormat::TelegramHtml);
-    assert!(!tg.text.contains("<script>"), "must escape HTML: {}", tg.text);
+    assert!(
+        !tg.text.contains("<script>"),
+        "must escape HTML: {}",
+        tg.text
+    );
     assert!(tg.text.contains("&lt;script&gt;"));
-    assert!(!tg.text.contains("att-99999999"), "must scrub attemptId: {}", tg.text);
+    assert!(
+        !tg.text.contains("att-99999999"),
+        "must scrub attemptId: {}",
+        tg.text
+    );
     assert!(tg.text.contains("Bad Gateway"));
 
     // 5. GitHub GFM: table formatting preserved.
@@ -194,7 +234,10 @@ fn reporting_policy_scrubs_internal_noise_and_deduplicates_pure_state_changes() 
                  turnId=turn-12345678 attemptId=att-abcdef99 550e8400-e29b-41d4-a716-446655440000 \
                  {\"error\":{\"message\":\"Upstream rate limit exceeded\"}}";
     let clean = sanitize_owner_copy(dirty);
-    assert!(!clean.contains("550e8400-e29b-41d4-a716-446655440000"), "{clean}");
+    assert!(
+        !clean.contains("550e8400-e29b-41d4-a716-446655440000"),
+        "{clean}"
+    );
     assert!(!clean.contains("attemptId"), "{clean}");
     assert!(!clean.contains("turnId"), "{clean}");
     assert!(!clean.contains("nonhuman notice"), "{clean}");
@@ -204,7 +247,9 @@ fn reporting_policy_scrubs_internal_noise_and_deduplicates_pure_state_changes() 
     assert!(is_idle_heartbeat_or_noise("[SILENT]"));
     assert!(is_idle_heartbeat_or_noise("heartbeat ok"));
     assert!(is_idle_heartbeat_or_noise("无实质变化，继续观察。"));
-    assert!(!is_idle_heartbeat_or_noise("已完成 CI 验收，全部 42 项测试通过。"));
+    assert!(!is_idle_heartbeat_or_noise(
+        "已完成 CI 验收，全部 42 项测试通过。"
+    ));
 
     // ProgressDigest: empty returns None; identical state suppressed; changed state re-emits.
     let empty_digest = build_progress_digest_envelope("今日", &[], &[], &[], &[], &[], None, "zh");
@@ -244,10 +289,13 @@ fn reporting_policy_scrubs_internal_noise_and_deduplicates_pure_state_changes() 
     let mut dedup = ReportDeduplicator::new();
     assert!(render_digest_for_channel("digest:global", &env1, "feishu", &mut dedup).is_some());
     // Same substantive state in a later window MUST be suppressed (no spam!).
-    assert!(
-        render_digest_for_channel("digest:global", &env1_same_next_window, "feishu", &mut dedup)
-            .is_none()
-    );
+    assert!(render_digest_for_channel(
+        "digest:global",
+        &env1_same_next_window,
+        "feishu",
+        &mut dedup
+    )
+    .is_none());
 
     // Once new real progress happens, emit again.
     let env2 = build_progress_digest_envelope(
@@ -319,9 +367,11 @@ fn reporting_policy_scrubs_internal_noise_and_deduplicates_pure_state_changes() 
         created_at_ms: 1000,
         status: MemoStatus::ActiveDefaultApplied,
     };
-    assert!(render_report_for_channel(&memo.to_report_envelope("zh"), "wecom")
-        .text
-        .contains("暗色主题"));
+    assert!(
+        render_report_for_channel(&memo.to_report_envelope("zh"), "wecom")
+            .text
+            .contains("暗色主题")
+    );
 
     let wd_sig = json!({
         "signalId": "sig-42",
@@ -349,7 +399,9 @@ fn reporting_policy_scrubs_internal_noise_and_deduplicates_pure_state_changes() 
         }),
         "zh",
     );
-    assert!(render_report_for_channel(&q_env, "feishu").card_json.is_some());
+    assert!(render_report_for_channel(&q_env, "feishu")
+        .card_json
+        .is_some());
 
     let draft_env = draft_notice_envelope(
         &json!({"id": "obabcdef123456", "thread": "wecom:uid:abc", "text": "您好，已修复。"}),
@@ -381,7 +433,8 @@ fn semantic_chunking_preserves_code_blocks_lists_and_header_conclusion() {
 
     // Chunk 0 keeps header + core conclusion together!
     assert!(
-        slices[0].contains("# 里程碑完成") && slices[0].contains("核心结论：4 大目标全部验收通过。"),
+        slices[0].contains("# 里程碑完成")
+            && slices[0].contains("核心结论：4 大目标全部验收通过。"),
         "chunk 0 split header from conclusion: {:?}",
         slices[0]
     );
@@ -409,7 +462,9 @@ fn semantic_chunking_preserves_code_blocks_lists_and_header_conclusion() {
 #[test]
 fn platform_normalizers_and_retry_unknown_transition_work_cleanly() {
     // WeCom auth errcode classification.
-    let auth_frame = wecom_classify_send_frame(Some(&json!({"errcode": 40014, "errmsg": "invalid access_token"})));
+    let auth_frame = wecom_classify_send_frame(Some(
+        &json!({"errcode": 40014, "errmsg": "invalid access_token"}),
+    ));
     assert_eq!(auth_frame["error"]["code"], json!("auth_failed"));
 
     // Feishu event normalization + error classification.
@@ -429,8 +484,14 @@ fn platform_normalizers_and_retry_unknown_transition_work_cleanly() {
     assert_eq!(feishu_ev["kind"], json!("uid"));
     assert_eq!(feishu_ev["peer"], json!("ou_owner1"));
     assert_eq!(feishu_ev["text"], json!("hello feishu"));
-    assert_eq!(feishu_classify_api_error(200, 99991663, "token expired").0, "auth_failed");
-    assert_eq!(feishu_classify_api_error(429, 99991400, "too fast").0, "rate_limited");
+    assert_eq!(
+        feishu_classify_api_error(200, 99991663, "token expired").0,
+        "auth_failed"
+    );
+    assert_eq!(
+        feishu_classify_api_error(429, 99991400, "too fast").0,
+        "rate_limited"
+    );
 
     // Telegram update normalization + error classification.
     let tg_ev = telegram_normalize_update(&json!({
@@ -446,15 +507,25 @@ fn platform_normalizers_and_retry_unknown_transition_work_cleanly() {
     assert_eq!(tg_ev["kind"], json!("uid"));
     assert_eq!(tg_ev["peer"], json!("987654"));
     assert_eq!(tg_ev["text"], json!("hi telegram"));
-    assert_eq!(telegram_classify_api_error(429, "Too Many Requests").0, "rate_limited");
-    assert_eq!(telegram_classify_api_error(401, "Unauthorized").0, "auth_failed");
+    assert_eq!(
+        telegram_classify_api_error(429, "Too Many Requests").0,
+        "rate_limited"
+    );
+    assert_eq!(
+        telegram_classify_api_error(401, "Unauthorized").0,
+        "auth_failed"
+    );
 
     // Webhook URL validation, signing, and inbound normalization.
     assert!(webhook_validate_target_url("https://hooks.example.com/tofu", false).is_ok());
     assert!(webhook_validate_target_url("http://evil.example.com/hook", false).is_err());
     assert!(webhook_validate_target_url("http://127.0.0.1:8080/hook", true).is_ok());
     let sig = sign_webhook_payload("topsecret", b"{\"ok\":true}");
-    assert!(verify_webhook_signature("topsecret", b"{\"ok\":true}", &sig));
+    assert!(verify_webhook_signature(
+        "topsecret",
+        b"{\"ok\":true}",
+        &sig
+    ));
     assert!(!verify_webhook_signature("wrong", b"{\"ok\":true}", &sig));
 
     let wh_ev = webhook_normalize_inbound(&json!({
@@ -590,7 +661,10 @@ rl.on('line', (line) => {
     });
 
     let mut env = HashMap::new();
-    env.insert("TOFU_ADAPTER_SECRET".to_string(), "env-only-secret".to_string());
+    env.insert(
+        "TOFU_ADAPTER_SECRET".to_string(),
+        "env-only-secret".to_string(),
+    );
     let mut account = Map::new();
     account.insert("appId".to_string(), json!("demo-bot"));
 
@@ -628,7 +702,10 @@ rl.on('line', (line) => {
         reply_to: None,
     });
     assert_eq!(receipt.status, ReceiptStatus::Sent);
-    assert_eq!(receipt.platform_message_id.as_deref(), Some("ext-ob-stdio-1"));
+    assert_eq!(
+        receipt.platform_message_id.as_deref(),
+        Some("ext-ob-stdio-1")
+    );
 
     let looked_up = host
         .lookup(&LookupQuery {
@@ -645,7 +722,10 @@ rl.on('line', (line) => {
         })
         .expect("lookup receipt");
     assert!(looked_up.found);
-    assert_eq!(looked_up.platform_message_id.as_deref(), Some("ext-ob-stdio-1"));
+    assert_eq!(
+        looked_up.platform_message_id.as_deref(),
+        Some("ext-ob-stdio-1")
+    );
 
     // Inbound event & health callbacks were delivered asynchronously by the child adapter.
     assert!(!healths.lock().unwrap().is_empty());

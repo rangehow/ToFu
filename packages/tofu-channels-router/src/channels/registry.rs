@@ -311,6 +311,9 @@ mod tests {
 
         let active = active_channels();
         assert!(active.iter().all(|c| c.channel != "dx"));
-        assert_eq!(render_format_for_channel("slack"), RenderFormat::SlackMrkdwn);
+        assert_eq!(
+            render_format_for_channel("slack"),
+            RenderFormat::SlackMrkdwn
+        );
     }
 }

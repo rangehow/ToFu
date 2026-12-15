@@ -891,7 +891,9 @@ pub fn dispatch(op: &str, payload: &Value) -> Result<Value, RpcError> {
         }
         "channels.github.send_error_code" => {
             let status = py_int_or_zero(payload.get("status"));
-            let code = u16::try_from(status).map(send_error_code).unwrap_or("unknown");
+            let code = u16::try_from(status)
+                .map(send_error_code)
+                .unwrap_or("unknown");
             Ok(json!({ "code": code }))
         }
         _ => Err(RpcError::unknown_op(op)),

@@ -70,11 +70,8 @@ impl WeComHandle {
                 detail: "The 企业微信 connection is not up".to_owned(),
             };
         }
-        let formatted = render::format_outbox_text_for_channel(
-            text,
-            "wecom",
-            model::disclosure_label(),
-        );
+        let formatted =
+            render::format_outbox_text_for_channel(text, "wecom", model::disclosure_label());
         let (reply_tx, reply_rx) = oneshot::channel();
         if self
             .tx

@@ -3046,7 +3046,8 @@ async fn run_proactive_quiet_release_task(
         unreleased_entries.push((key, version, val));
     }
 
-    let released = tofu_channels_router::router::owner_ops::render_held_release(user_id, &render_rows);
+    let released =
+        tofu_channels_router::router::owner_ops::render_held_release(user_id, &render_rows);
     let count = released.get("count").and_then(Value::as_u64).unwrap_or(0);
     let summary = released
         .get("summary")

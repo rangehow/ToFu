@@ -78,7 +78,10 @@ pub async fn probe_credentials(
         "app_secret": secret,
     }))
     .map_err(|e| FeishuProbeError::Unavailable(e.to_string()))?;
-    let headers = vec![("Content-Type".to_owned(), "application/json; charset=utf-8".to_owned())];
+    let headers = vec![(
+        "Content-Type".to_owned(),
+        "application/json; charset=utf-8".to_owned(),
+    )];
     let resp = egress_http_request(
         "POST",
         &url,
@@ -106,7 +109,9 @@ pub async fn probe_credentials(
         .unwrap_or("")
         .trim();
 
-    if matches!(resp.status, 400 | 401 | 403) || (resp.status == 200 && (code != 0 || token.is_empty())) {
+    if matches!(resp.status, 400 | 401 | 403)
+        || (resp.status == 200 && (code != 0 || token.is_empty()))
+    {
         let detail = if msg.is_empty() {
             "飞书 refused the App ID or App Secret".to_owned()
         } else {
@@ -390,7 +395,10 @@ pub async fn send_outbox_message(
     loop {
         let headers = vec![
             ("Authorization".to_owned(), format!("Bearer {active_token}")),
-            ("Content-Type".to_owned(), "application/json; charset=utf-8".to_owned()),
+            (
+                "Content-Type".to_owned(),
+                "application/json; charset=utf-8".to_owned(),
+            ),
         ];
         let resp = match egress_http_request(
             "POST",
@@ -435,7 +443,8 @@ pub async fn send_outbox_message(
         }
 
         // Transparent single token refresh on HTTP 401 or Feishu token-expired code.
-        if !refreshed_once && (resp.status == 401 || platforms::feishu_is_token_expired_code(code)) {
+        if !refreshed_once && (resp.status == 401 || platforms::feishu_is_token_expired_code(code))
+        {
             refreshed_once = true;
             token_cache.forget().await;
             match token_cache
@@ -464,11 +473,8 @@ pub async fn send_outbox_message(
         // Graceful fallback: if Feishu rejected interactive card syntax, retry once as clean text.
         if !tried_fallback && kind_code == "invalid_input" {
             tried_fallback = true;
-            let plain = render::format_outbox_text_for_channel(
-                text,
-                "wechat",
-                model::disclosure_label(),
-            );
+            let plain =
+                render::format_outbox_text_for_channel(text, "wechat", model::disclosure_label());
             payload_bytes = build_payload("text", &json!({"text": plain}).to_string());
             continue;
         }

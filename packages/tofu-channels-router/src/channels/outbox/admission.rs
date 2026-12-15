@@ -216,7 +216,9 @@ pub fn prepare_enqueue(
 }
 
 /// Strongly-typed builder for canonical outbox records.
-pub fn build_enqueue_record(params: EnqueueRecordParams<'_>) -> Result<Map<String, Value>, RpcError> {
+pub fn build_enqueue_record(
+    params: EnqueueRecordParams<'_>,
+) -> Result<Map<String, Value>, RpcError> {
     let key = ThreadKey::parse(params.thread)?;
     let mut display_text = if params.command {
         params.text.to_string()
@@ -272,7 +274,10 @@ pub fn build_enqueue_record(params: EnqueueRecordParams<'_>) -> Result<Map<Strin
 
     if !params.attachments.is_empty() {
         if channel_trait_bool(&key.channel, "attachments") {
-            rec.insert("attachments".into(), Value::Array(params.attachments.clone()));
+            rec.insert(
+                "attachments".into(),
+                Value::Array(params.attachments.clone()),
+            );
         } else {
             let platform = channel_trait_str(&key.channel, "label");
             let notes: Vec<String> = params

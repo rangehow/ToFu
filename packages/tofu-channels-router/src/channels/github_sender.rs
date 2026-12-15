@@ -573,8 +573,9 @@ impl GitHubOutbox {
                     continue;
                 };
                 let history = [json!({"outbox_marker": item_id, "external_id": external_id})];
-                let (_, rec_opt, _) = outbox::reconcile_text(item, &account.uid, now_ms(), &history)
-                    .map_err(|_| protocol_error("GitHub outbox transition failed"))?;
+                let (_, rec_opt, _) =
+                    outbox::reconcile_text(item, &account.uid, now_ms(), &history)
+                        .map_err(|_| protocol_error("GitHub outbox transition failed"))?;
                 let mut next = rec_opt.map(Value::Object).unwrap_or(Value::Null);
                 next.as_object_mut()
                     .expect("reconciliation record")

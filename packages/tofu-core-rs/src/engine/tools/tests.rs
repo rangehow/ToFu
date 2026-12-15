@@ -1520,6 +1520,51 @@ fn run_command_uses_the_managed_scratch_and_refuses_when_it_is_unavailable() {
     let _ = fs::remove_dir_all(root_dir);
 }
 
+#[test]
+fn run_command_creates_tool_output_scratch_dir_before_exporting_tmpdir() {
+    let ws = temp_workspace("cmd-headless-scratch");
+    let scratch_dir = std::env::temp_dir().join(format!(
+        "tofu-headless-scratch-uncreated-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    assert!(!scratch_dir.exists());
+
+    let port = ProductionToolPort::new(ws.clone(), 7, "task-headless-scratch", None, None)
+        .with_tool_output_scratch_dir(scratch_dir.clone());
+    let result = port.run(
+        &ToolCall {
+            id: "call-headless-scratch".into(),
+            name: "run_command".into(),
+            arguments: json!({
+                "command": "test -d \"$TMPDIR\" && mktemp -d \"$TMPDIR/sub.XXXXXX\""
+            })
+            .to_string(),
+        },
+        &CancelToken::new(),
+    );
+    match result {
+        ToolRun::Finished { output, is_error } => {
+            assert!(
+                !is_error,
+                "run_command failed when tool_output_scratch_dir was not pre-created: {output}"
+            );
+            assert!(scratch_dir.is_dir(), "scratch_dir should exist on disk");
+            assert!(
+                output.contains(&scratch_dir.to_string_lossy().to_string()),
+                "expected mktemp output under scratch_dir, got: {output}"
+            );
+        }
+        other => panic!("expected a finished command, got {other:?}"),
+    }
+
+    let _ = fs::remove_dir_all(&ws);
+    let _ = fs::remove_dir_all(&scratch_dir);
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn run_command_sets_child_oom_score_adj_1000_scrubs_env_and_preserves_parent() {

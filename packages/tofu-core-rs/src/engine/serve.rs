@@ -469,18 +469,11 @@ pub(super) fn evaluate_and_record_boot_history(
         prev_placeholder && restart_forensics::is_shutdown_intent(&prev_last_run);
     let prev_last_run = if prev_placeholder && !prev_still_alive {
         if prev_shutting_down {
-            // The predecessor's own clean-shutdown record is missing, so this
-            // boot is the first witness of a stop that was asked for. The drain
-            // budget it ran under is what separates "the stop landed inside its
-            // window" from "the drain blew the deadline".
-            let drain_budget_ms = crate::engine::restart_drain::DrainBudget::from_env()
-                .max_wait
-                .as_millis() as u64;
-            restart_forensics::settle_shutdown_intent_run(
-                &prev_last_run,
-                now_unix_ms(),
-                drain_budget_ms,
-            )
+            // The predecessor's own clean-shutdown record is missing, so this boot
+            // is the first witness of a stop that was asked for. The one fact is
+            // that it declared the stop and is gone: the drain has no budget to
+            // compare against, because it ends on the observable quiescent state.
+            restart_forensics::settle_shutdown_intent_run(&prev_last_run, now_unix_ms())
         } else {
             restart_forensics::settle_vanished_run(&prev_last_run, now_unix_ms())
         }
@@ -621,6 +614,7 @@ pub(super) fn record_clean_shutdown_history(
     pid: u32,
     started_at_ms: u64,
     shutdown_reason: &str,
+    drain: Option<&Value>,
 ) {
     let path = data_root.join(RESTART_HISTORY_FILE);
     let existing = fs::read_to_string(&path)
@@ -643,17 +637,28 @@ pub(super) fn record_clean_shutdown_history(
         other if !other.is_empty() => other,
         _ => "signal",
     };
+    // `drain` is the drain-before-stop record this process observed before it
+    // exited (`engine::restart_drain`). Its presence is what tells a successor that
+    // the stop reached its quiescent end state instead of the process vanishing
+    // mid-drain, which is the evidence-based form of the hang signature the
+    // restart-storm guard counts — no duration decides it.
+    let mut last_run = json!({
+        "pid": pid,
+        "startedAtMs": started_at_ms,
+        "finishedAtMs": now_unix_ms(),
+        "verdict": "clean",
+        "reason": normalized_reason,
+    });
+    if let Some(drain) = drain {
+        if let Some(record) = last_run.as_object_mut() {
+            record.insert("drain".into(), drain.clone());
+        }
+    }
     let next_state = json!({
         "version": 1,
         "recentStartMs": recent_starts,
         "recentRuns": recent_runs,
-        "lastRun": {
-            "pid": pid,
-            "startedAtMs": started_at_ms,
-            "finishedAtMs": now_unix_ms(),
-            "verdict": "clean",
-            "reason": normalized_reason,
-        }
+        "lastRun": last_run,
     });
     let _ = write_control_file_atomic(&path, &next_state);
 }
@@ -854,6 +859,47 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
     };
     let transport = Arc::new(transport);
     let circuit_breaker = ProviderCircuitBreaker::new(3, Duration::from_secs(30));
+    if authority.owner_user_id > 0 {
+        // Hydrate any active exact-reset quota exhaustions persisted before restart.
+        let boot_ledger = super::tools::resource_brief::load_supply_health(
+            &authority.client,
+            authority.owner_user_id,
+        );
+        for (supply_id, rec) in &boot_ledger.entries {
+            if supply_id.starts_with("cred:")
+                && rec.status == tofu_resource_fabric::supply::SupplyHealthStatus::Exhausted
+            {
+                if let Some(until) = rec.cooled_until_ms.and_then(|ms| u64::try_from(ms).ok()) {
+                    circuit_breaker.hydrate_quota_exhausted(
+                        supply_id,
+                        until,
+                        rec.detail.as_deref().unwrap_or(""),
+                    );
+                }
+            }
+        }
+        // Persist every future quota exhaustion to the owner's durable SupplyHealthLedger.
+        let obs_client = Arc::clone(&authority.client);
+        let obs_owner = authority.owner_user_id;
+        circuit_breaker.set_quota_observer(Some(Arc::new(
+            move |target, reset_until_ms, detail| {
+                let supply_id = target.credential_scope_key();
+                if supply_id.is_empty() {
+                    return;
+                }
+                let now_ms = now_unix_ms() as i64;
+                let reset_i64 = i64::try_from(reset_until_ms).ok();
+                super::tools::resource_brief::record_supply_quota_exhausted(
+                    &obs_client,
+                    obs_owner,
+                    &supply_id,
+                    detail,
+                    reset_i64,
+                    now_ms,
+                );
+            },
+        )));
+    }
     let redactor = install_redactor(&authority.client, &config.data_root);
     let mcp_client =
         McpHostClient::discover_binary(config.mcp_host_bin.as_deref(), config.data_root.parent())
@@ -1343,6 +1389,12 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
     }
     if !shutdown.load(Ordering::SeqCst) {
         let _ = recover_orphaned_non_worker_turns(&ctx.client, ctx.owner_user_id, started_at_ms);
+        let _ = super::tools::coordination_runtime::reconcile_orphaned_delegated_workers(
+            &ctx.client,
+            ctx.owner_user_id,
+            &ctx.data_root,
+            Some(&ctx.registry),
+        );
         let _ = execute_job::sweep_idle_queues_and_dispatchables(&ctx);
     }
     let mut worker_threads: Vec<JoinHandle<()>> = Vec::new();
@@ -1560,12 +1612,13 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
     // files, close storage, then release lease fd.
     //
     // Drain-before-restart: a stop quiesces admission (the successor owns new
-    // attempts), gives in-flight attempts a bounded window to settle, then
-    // force-settles the remainder with the explicit cause of the stop it observed
-    // (`planned_restart` only when a supervisor is replacing this process), so an
-    // in-flight attempt's settlement names that stop instead of reading as an
-    // arbitrary cancellation, and the loss is countable.
-    let budget = crate::engine::restart_drain::DrainBudget::from_env();
+    // attempts) and waits for the live set to reach an observable quiescent state —
+    // empty, or every remaining attempt at a resumable boundary — with no wall-clock
+    // budget. Only what is truly left is force-settled, under the explicit cause of
+    // the stop it observed (`planned_restart` only when a supervisor is replacing
+    // this process), and by attempt id, so an in-flight attempt's settlement names
+    // that stop instead of reading as an arbitrary cancellation and nothing is lost
+    // silently.
     // Which stop this is, from the evidence this process recorded — never
     // assumed. The drain runs for every stop path, so a constant label made a
     // person's Ctrl-C and a loop that just ended read as a planned restart in the
@@ -1584,22 +1637,13 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
     // borrow the identity of a restart that did not settle it — even when the
     // supervisor's record still carries the restart it performed a moment ago.
     let restart = crate::engine::restart_drain::restart_identity_for_stop(stop, || stop_identity());
-    let drain = crate::engine::restart_drain::drain_for_stop_with(&registry, budget, stop, restart);
-    // Attempts whose loops outlived even the drain's settle grace are settled
-    // through the drain's own accounting, not by an opaque cancel: they keep the
-    // name of the stop they belong to and stay counted in `forceSettled`, and the
-    // recorded report is rewritten with what remains.
-    let drain = if drain.still_running > 0 {
-        crate::engine::restart_drain::settle_leftovers_for_stop(
-            &registry,
-            drain,
-            budget.settle_grace,
-        )
-    } else {
-        drain
-    };
+    let drain = crate::engine::restart_drain::drain_for_stop_with(&registry, stop, restart);
+    // The drain itself ended on the observable state: every attempt is either
+    // settled (it unwound) or named in `resumableAtBoundary` for the successor. What
+    // is left live is what it named as settled by this stop, so nothing here needs a
+    // second decision — no timeout decided anything, and no attempt is unnamed.
     eprintln!(
-        "tofu-engine serve: {} drain settlement={} verdict={} reason={} quiesced={} runningAtStart={} settledQuietly={} forceSettled={} stillRunning={} timedOut={} waitedMs={}",
+        "tofu-engine serve: {} drain settlement={} verdict={} reason={} quiesced={} runningAtStart={} settledQuietly={} resumableAtBoundary={:?} forceSettled={} forceSettledAttempts={:?} stillRunning={} waitedMs={}",
         drain.stop.noun(),
         drain.settlement(),
         drain.verdict(),
@@ -1607,14 +1651,15 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         drain.quiesced,
         drain.running_at_start,
         drain.settled_quietly,
+        drain.resumable,
         drain.force_settled,
+        drain.force_settled_attempts,
         drain.still_running,
-        drain.timed_out,
         drain.waited_ms
     );
     // Swarms belong to the same stop the drain served: they are cancelled with its
-    // reason instead of a constant, and after the bounded drain instead of before
-    // it.
+    // reason instead of a constant, and after the drain (which ends on the quiescent
+    // state, not on a bound) instead of before it.
     handler.swarms.cancel_all(drain.reason.as_str());
     sweeper.stop_and_join();
     for handle in worker_threads {
@@ -1667,7 +1712,14 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         .unwrap_or_else(|e| e.into_inner())
         .clone()
         .unwrap_or_else(|| "signal".to_owned());
-    record_clean_shutdown_history(&config.data_root, pid, started_at_ms, &recorded_reason);
+    let drain_record = drain.to_json();
+    record_clean_shutdown_history(
+        &config.data_root,
+        pid,
+        started_at_ms,
+        &recorded_reason,
+        Some(&drain_record),
+    );
 
     authority.client.close();
     Ok(())
@@ -2227,7 +2279,9 @@ mod restart_guard_tests {
             "the 4th boot arms the storm gate without firing it"
         );
         // SIGTERM arrives, the drain starts, and the process is gone before the
-        // successor boots (drain finished, or the stop landed inside its budget).
+        // successor boots. It left no drain record, so the successor settles it as
+        // a stop that never reached its quiescent end state — the one hang
+        // signature this record can carry — and still never as a crash.
         restart_forensics::record_shutdown_intent(&dir, gone, base + 3_000, "sigterm");
         let guard = evaluate_and_record_boot_history(&dir, 4_000_004, base + 9_000);
         assert!(
@@ -2236,15 +2290,20 @@ mod restart_guard_tests {
         );
         let settled = read_run(&dir, "previousRun");
         assert_eq!(settled["verdict"], json!("clean"), "{settled}");
-        assert_eq!(settled["reason"], json!("stopped_for_restart"), "{settled}");
+        assert_eq!(
+            settled["reason"],
+            json!(restart_forensics::DRAIN_TIMEOUT_REASON),
+            "{settled}"
+        );
         assert_eq!(settled["intent"], json!("sigterm"), "{settled}");
         assert_eq!(settled["observedBy"], json!("successor"), "{settled}");
         assert!(settled["finishedAtMs"].is_u64(), "{settled}");
         assert!(settled.get("inFlight").is_none(), "{settled}");
         assert!(settled.get("shuttingDown").is_none(), "{settled}");
 
-        // A drain that blew its deadline is still a planned stop, named as such
-        // rather than as a crash (40 s past the request is beyond every budget).
+        // The same shape however long the predecessor took (40 s past the request
+        // here): still a planned stop, and still named by the missing drain record
+        // rather than by elapsed time.
         let slow_dir = history_dir("intent-timeout");
         let slow = dead_pid();
         seed_prior_boots(
@@ -2263,17 +2322,17 @@ mod restart_guard_tests {
             serde_json::to_string(&state).unwrap(),
         )
         .unwrap();
-        let timeout_guard = evaluate_and_record_boot_history(&slow_dir, 4_000_005, base + 9_000);
+        let slow_guard = evaluate_and_record_boot_history(&slow_dir, 4_000_005, base + 9_000);
         assert!(
-            timeout_guard.is_none(),
-            "a timed-out drain is a planned stop, not a crash loop: {timeout_guard:?}"
+            slow_guard.is_none(),
+            "a long drain is a planned stop, not a crash loop: {slow_guard:?}"
         );
-        let timed_out = read_run(&slow_dir, "previousRun");
-        assert_eq!(timed_out["verdict"], json!("clean"), "{timed_out}");
+        let slow_settled = read_run(&slow_dir, "previousRun");
+        assert_eq!(slow_settled["verdict"], json!("clean"), "{slow_settled}");
         assert_eq!(
-            timed_out["reason"],
-            json!("shutdown_intent_drain_timeout"),
-            "{timed_out}"
+            slow_settled["reason"],
+            json!(restart_forensics::DRAIN_TIMEOUT_REASON),
+            "{slow_settled}"
         );
 
         let _ = fs::remove_dir_all(&dir);
@@ -2350,16 +2409,32 @@ mod restart_guard_tests {
     /// Have the run that just booted at `started_at_ms` be asked to stop without
     /// finishing the drain.
     ///
-    /// `record_shutdown_intent` stamps the request at the real clock, so the
-    /// request is then backdated past every drain budget the environment can
-    /// configure (`TOFU_RESTART_DRAIN_MAX_WAIT_S` is clamped to 30 s). No sleep
-    /// and no env seam: the successor must settle this run as
-    /// `clean` / `shutdown_intent_drain_timeout`.
+    /// The distinguishing evidence is absence, not elapsed time: the run declares
+    /// the intent and leaves no drain record, so the successor must settle it as
+    /// `clean` / `shutdown_intent_drain_timeout` whatever wall clock passed. The
+    /// request stamp is still backdated so this helper cannot accidentally encode a
+    /// duration dependency.
     fn abandon_drain(dir: &Path, pid: u32, started_at_ms: u64) {
         restart_forensics::record_shutdown_intent(dir, pid, started_at_ms, "sigterm");
         let path = dir.join(RESTART_HISTORY_FILE);
         let mut state: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         state["lastRun"]["shutdownRequestedAtMs"] = json!(now_unix_ms() - 40_000);
+        fs::write(&path, serde_json::to_string(&state).unwrap()).unwrap();
+    }
+
+    /// Record the drain a stopping engine reached the end of, the way
+    /// `record_clean_shutdown_history` writes it: the evidence a successor reads to
+    /// tell a completed stop from one that vanished mid-drain.
+    fn record_completed_drain(dir: &Path) {
+        let path = dir.join(RESTART_HISTORY_FILE);
+        let mut state: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        state["lastRun"]["drain"] = json!({
+            "verdict": "planned",
+            "resumableAtBoundary": [],
+            "forceSettledAttempts": [],
+            "forceSettled": 0,
+            "stillRunning": 0,
+        });
         fs::write(&path, serde_json::to_string(&state).unwrap()).unwrap();
     }
 
@@ -2451,8 +2526,8 @@ mod restart_guard_tests {
         let dir = history_dir("drain-complete");
 
         // The legitimate planned restart from tonight's incident: the process is
-        // asked to stop and finishes draining inside its budget, so it is a
-        // plain `clean` / `stopped_for_restart` stop.
+        // asked to stop, reaches the drain's quiescent end state (which it records),
+        // and exits — a plain `clean` / `stopped_for_restart` stop.
         for index in 0..3u64 {
             let started = base + 5_000 * index;
             let pid = dead_pid();
@@ -2462,6 +2537,7 @@ mod restart_guard_tests {
                 "boot {index} pauses nothing: {settled:?}"
             );
             restart_forensics::record_shutdown_intent(&dir, pid, started, "sigterm");
+            record_completed_drain(&dir);
         }
 
         let guard = evaluate_and_record_boot_history(&dir, dead_pid(), base + 15_000);
@@ -2479,7 +2555,8 @@ mod restart_guard_tests {
             entries
                 .iter()
                 .all(|entry| entry["reason"] == json!("stopped_for_restart")),
-            "no stop is miscounted as a blown drain budget: {outcomes}"
+            "a stop that reached the drain's end state is never the hang signature: \
+             {outcomes}"
         );
 
         let _ = fs::remove_dir_all(&dir);
@@ -2639,7 +2716,7 @@ mod restart_guard_tests {
 
         // A clean manual shutdown trips manual_shutdown on the next boot and
         // resets the crash counter so a subsequent normal boot resumes cleanly.
-        record_clean_shutdown_history(&dir, boot_4, base + 15_000, "manual");
+        record_clean_shutdown_history(&dir, boot_4, base + 15_000, "manual", None);
         let manual = evaluate_and_record_boot_history(&dir, dead_pid(), base + 20_000)
             .expect("clean manual stop must pause auto-resume");
         assert_eq!(manual["guard"], "manual_shutdown");

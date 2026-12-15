@@ -3,6 +3,7 @@
 
 pub mod candidate;
 pub mod catalog;
+pub mod catalog_overlay;
 pub mod cli_catalog;
 pub mod controls;
 pub mod creator_identity;
@@ -26,3 +27,4 @@ pub mod revocation;
 pub mod selection;
 pub mod subscriptions;
 pub mod traversal;
+pub mod upstream_metadata;

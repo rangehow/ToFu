@@ -8413,6 +8413,50 @@
       ]
     },
     {
+      "method": "GET",
+      "path": "/api/v4/model-routing/catalog/status",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Inspect active cloud model catalog hot-update status",
+      "tags": [
+        "providers"
+      ],
+      "scope": "providers",
+      "public": false,
+      "requiredScopes": [
+        "providers"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/model_catalog_sync.rs",
+      "handler": "get_model_catalog_status",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/model_routing.rs",
+        "packages/tofu-front-rs/host/src/routes/model_catalog_sync.rs"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v4/model-routing/catalog/sync",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Hot-update signed cloud model catalog and reconcile owner routing",
+      "tags": [
+        "providers"
+      ],
+      "scope": "providers",
+      "public": false,
+      "requiredScopes": [
+        "providers"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/model_catalog_sync.rs",
+      "handler": "post_model_catalog_sync",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/providers_ext.rs",
+        "packages/tofu-front-rs/host/src/routes/model_catalog_sync.rs"
+      ]
+    },
+    {
       "method": "PUT",
       "path": "/api/v4/model-routing/credentials/<credential_id>/secret",
       "transport": "http",

@@ -19,29 +19,21 @@ use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock, RwLock};
 
 pub(crate) use tofu_core_utils::cost_engine::ANTHROPIC_CACHE_WRITE_1H_MUL;
 pub(crate) use tofu_core_utils::pricing::{
-    default_pricing_data, pricing_tables, DEFAULT_USD_CNY_RATE, PRICING_TABLES_JSON,
+    default_pricing_data, effective_pricing_tables, effective_pricing_tables_digest,
+    DEFAULT_USD_CNY_RATE,
 };
 
-fn pricing_tables_digest() -> &'static [u8; 32] {
-    static DIGEST: OnceLock<[u8; 32]> = OnceLock::new();
-    DIGEST.get_or_init(|| {
-        let mut h = Sha256::new();
-        h.update(PRICING_TABLES_JSON.as_bytes());
-        h.finalize().into()
-    })
-}
-
-/// Exact SHA-256 fingerprint of the compiled-in static pricing tables combined
-/// with the active owner/global pricing overrides (`pricing_cache/pricing`).
-/// Any change to `pricing_tables.json` or persisted pricing overrides produces
-/// a distinct digest so durable cost projections invalidate immediately.
+/// Exact SHA-256 fingerprint of the active pricing tables (built-in + verified
+/// cloud overlay) combined with owner/global pricing overrides
+/// (`pricing_cache/pricing`). Any hot-reloaded pricing change produces a
+/// distinct digest so durable cost projections invalidate immediately.
 pub(crate) fn pricing_config_hash(pricing_data: &Map<String, Value>) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(pricing_tables_digest());
+    hasher.update(effective_pricing_tables_digest());
     for key in [
         "inputPrice",
         "outputPrice",
@@ -135,39 +127,9 @@ pub(crate) async fn handle(
 
 // ── Rate card & cost engine (packages/tofu-core-utils/src/pricing + packages/tofu-core-utils/src/cost_engine.rs) ──
 
-fn strip_dated_suffix(model_id: &str) -> &str {
-    if let Some((prefix, suffix)) = model_id.rsplit_once('-') {
-        if (suffix.len() == 8 || suffix.len() == 4) && suffix.bytes().all(|b| b.is_ascii_digit()) {
-            return prefix;
-        }
-    }
-    model_id
-}
-
-pub(crate) fn pricing_for_model(model_id: &str) -> Option<&'static Map<String, Value>> {
-    let canonical = if model_id == "deepseek-v4-1-flash" {
-        "deepseek-v4.1-flash"
-    } else {
-        model_id
-    };
-    let table = pricing_tables().get("model_pricing")?.as_object()?;
-    if let Some(row) = table.get(canonical).and_then(Value::as_object) {
-        return Some(row);
-    }
-    let folded = strip_dated_suffix(canonical);
-    if folded != canonical {
-        if let Some(row) = table.get(folded).and_then(Value::as_object) {
-            return Some(row);
-        }
-    }
-    None
-}
-
 fn legacy_context_tiers(model_id: &str) -> Vec<Value> {
-    let Some(qwen_table) = pricing_tables()
-        .get("qwen_pricing_cny")
-        .and_then(Value::as_object)
-    else {
+    let tables = effective_pricing_tables();
+    let Some(qwen_table) = tables.get("qwen_pricing_cny").and_then(Value::as_object) else {
         return Vec::new();
     };
     let row = qwen_table
@@ -313,15 +275,24 @@ fn normalize_pricing(model_id: &str, info: Option<&Map<String, Value>>) -> Map<S
 }
 
 /// Mirror `packages/tofu-core-utils/src/pricing`.
-/// Cached once in `OnceLock<Value>` since it derives purely from compiled-in
-/// `PRICING_TABLES_JSON`.
-pub(crate) fn build_rate_card() -> &'static Value {
-    static RATE_CARD: OnceLock<Value> = OnceLock::new();
-    RATE_CARD.get_or_init(build_rate_card_uncached)
+/// Exact-invalidation cache keyed by `effective_pricing_tables_digest()` so
+/// cloud catalog hot-updates immediately refresh billing rate cards.
+pub(crate) fn build_rate_card() -> Arc<Value> {
+    static RATE_CARD: OnceLock<RwLock<Option<([u8; 32], Arc<Value>)>>> = OnceLock::new();
+    let digest = effective_pricing_tables_digest();
+    let cell = RATE_CARD.get_or_init(|| RwLock::new(None));
+    if let Some((cached_digest, card)) = cell.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        if *cached_digest == digest {
+            return Arc::clone(card);
+        }
+    }
+    let built = Arc::new(build_rate_card_uncached());
+    *cell.write().unwrap_or_else(|e| e.into_inner()) = Some((digest, Arc::clone(&built)));
+    built
 }
 
 fn build_rate_card_uncached() -> Value {
-    let tables = pricing_tables();
+    let tables = effective_pricing_tables();
     let model_table = tables.get("model_pricing").and_then(Value::as_object);
     let qwen_table = tables.get("qwen_pricing_cny").and_then(Value::as_object);
     let provider_table = tables.get("provider_pricing").and_then(Value::as_object);
@@ -516,7 +487,6 @@ impl CompiledPeak {
 struct CompiledModelRow {
     input: f64,
     output: f64,
-    currency: String,
     is_cny: bool,
     cache_write_mul: f64,
     cache_read_mul: f64,
@@ -531,6 +501,7 @@ struct CompiledModelRow {
 
 struct CompiledPricingTable {
     models: HashMap<String, CompiledModelRow>,
+    models_lower: HashMap<String, String>,
     providers: HashMap<String, HashMap<String, CompiledModelRow>>,
     qwen_tiers: HashMap<String, Vec<CompiledTier>>,
     qwen_default_tiers: Vec<CompiledTier>,
@@ -709,7 +680,6 @@ fn compile_model_row(
     CompiledModelRow {
         input,
         output,
-        currency,
         is_cny,
         cache_write_mul,
         cache_read_mul,
@@ -720,61 +690,79 @@ fn compile_model_row(
     }
 }
 
-fn compiled_pricing_table() -> &'static CompiledPricingTable {
-    static COMPILED: OnceLock<CompiledPricingTable> = OnceLock::new();
-    COMPILED.get_or_init(|| {
-        let tables = pricing_tables();
-        let mut qwen_tiers = HashMap::new();
-        let mut qwen_default_tiers = Vec::new();
-        if let Some(qt) = tables.get("qwen_pricing_cny").and_then(Value::as_object) {
-            for (k, v) in qt {
-                if let Some(obj) = v.as_object() {
-                    let compiled = compile_qwen_row(obj);
-                    if k == "_default" {
-                        qwen_default_tiers = compiled;
-                    } else {
-                        qwen_tiers.insert(k.clone(), compiled);
+fn compiled_pricing_table() -> Arc<CompiledPricingTable> {
+    static COMPILED: OnceLock<RwLock<Option<([u8; 32], Arc<CompiledPricingTable>)>>> =
+        OnceLock::new();
+    let digest = effective_pricing_tables_digest();
+    let cell = COMPILED.get_or_init(|| RwLock::new(None));
+    if let Some((cached_digest, table)) = cell.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        if *cached_digest == digest {
+            return Arc::clone(table);
+        }
+    }
+    let built = Arc::new(build_compiled_pricing_table());
+    *cell.write().unwrap_or_else(|e| e.into_inner()) = Some((digest, Arc::clone(&built)));
+    built
+}
+
+fn build_compiled_pricing_table() -> CompiledPricingTable {
+    let tables = effective_pricing_tables();
+    let mut qwen_tiers = HashMap::new();
+    let mut qwen_default_tiers = Vec::new();
+    if let Some(qt) = tables.get("qwen_pricing_cny").and_then(Value::as_object) {
+        for (k, v) in qt {
+            if let Some(obj) = v.as_object() {
+                let compiled = compile_qwen_row(obj);
+                if k == "_default" {
+                    qwen_default_tiers = compiled;
+                } else {
+                    qwen_tiers.insert(k.clone(), compiled);
+                }
+            }
+        }
+    }
+    let mut models = HashMap::new();
+    let mut models_lower = HashMap::new();
+    if let Some(mt) = tables.get("model_pricing").and_then(Value::as_object) {
+        models.reserve(mt.len());
+        models_lower.reserve(mt.len());
+        for (mid, v) in mt {
+            if let Some(obj) = v.as_object() {
+                models.insert(
+                    mid.clone(),
+                    compile_model_row(mid, obj, &qwen_tiers, &qwen_default_tiers),
+                );
+                models_lower
+                    .entry(mid.to_ascii_lowercase())
+                    .or_insert_with(|| mid.clone());
+            }
+        }
+    }
+    let mut providers = HashMap::new();
+    if let Some(pt) = tables.get("provider_pricing").and_then(Value::as_object) {
+        providers.reserve(pt.len());
+        for (pid, rows_val) in pt {
+            if let Some(rows_map) = rows_val.as_object() {
+                let mut pmap = HashMap::with_capacity(rows_map.len());
+                for (mid, v) in rows_map {
+                    if let Some(obj) = v.as_object() {
+                        pmap.insert(
+                            mid.clone(),
+                            compile_model_row(mid, obj, &qwen_tiers, &qwen_default_tiers),
+                        );
                     }
                 }
+                providers.insert(pid.clone(), pmap);
             }
         }
-        let mut models = HashMap::new();
-        if let Some(mt) = tables.get("model_pricing").and_then(Value::as_object) {
-            models.reserve(mt.len());
-            for (mid, v) in mt {
-                if let Some(obj) = v.as_object() {
-                    models.insert(
-                        mid.clone(),
-                        compile_model_row(mid, obj, &qwen_tiers, &qwen_default_tiers),
-                    );
-                }
-            }
-        }
-        let mut providers = HashMap::new();
-        if let Some(pt) = tables.get("provider_pricing").and_then(Value::as_object) {
-            providers.reserve(pt.len());
-            for (pid, rows_val) in pt {
-                if let Some(rows_map) = rows_val.as_object() {
-                    let mut pmap = HashMap::with_capacity(rows_map.len());
-                    for (mid, v) in rows_map {
-                        if let Some(obj) = v.as_object() {
-                            pmap.insert(
-                                mid.clone(),
-                                compile_model_row(mid, obj, &qwen_tiers, &qwen_default_tiers),
-                            );
-                        }
-                    }
-                    providers.insert(pid.clone(), pmap);
-                }
-            }
-        }
-        CompiledPricingTable {
-            models,
-            providers,
-            qwen_tiers,
-            qwen_default_tiers,
-        }
-    })
+    }
+    CompiledPricingTable {
+        models,
+        models_lower,
+        providers,
+        qwen_tiers,
+        qwen_default_tiers,
+    }
 }
 
 struct ResolvedPricing<'a> {
@@ -785,7 +773,6 @@ struct ResolvedPricing<'a> {
     cw_1h_mul_explicit: Option<f64>,
     peak_mul: Option<f64>,
     pricing_source: &'static str,
-    currency: &'a str,
     is_cny: bool,
     selected_tier: Option<&'a CompiledTier>,
 }
@@ -815,18 +802,27 @@ fn lookup_compiled_pricing<'a>(
         }
     }
     if row_hit.is_none() {
-        let canonical = if model_id == "deepseek-v4-1-flash" {
-            "deepseek-v4.1-flash"
-        } else {
-            model_id
+        let try_lookup = |candidate: &str| -> Option<(&'a CompiledModelRow, bool)> {
+            for key in tofu_core_utils::pricing::model_lookup_keys(candidate) {
+                if let Some(row) = table.models.get(&key) {
+                    return Some((row, key == model_id));
+                }
+                if let Some(actual) = table.models_lower.get(&key.to_ascii_lowercase()) {
+                    if let Some(row) = table.models.get(actual) {
+                        return Some((row, actual == model_id));
+                    }
+                }
+            }
+            None
         };
-        if let Some(row) = table.models.get(canonical) {
-            row_hit = Some((row, "model_table", canonical == model_id));
-        } else {
-            let folded = strip_dated_suffix(canonical);
-            if folded != canonical {
-                if let Some(row) = table.models.get(folded) {
-                    row_hit = Some((row, "model_table", false));
+        if let Some((row, exact)) = try_lookup(model_id) {
+            row_hit = Some((row, "model_table", exact));
+        } else if !tofu_core_utils::pricing::is_free_tier_model_id(model_id) {
+            if let Some((_, suffix)) = model_id.rsplit_once('/') {
+                if !suffix.is_empty() {
+                    if let Some((row, _)) = try_lookup(suffix) {
+                        row_hit = Some((row, "model_table", false));
+                    }
                 }
             }
         }
@@ -845,14 +841,13 @@ fn lookup_compiled_pricing<'a>(
             &[]
         };
 
-        let (mut base_in, mut out_p, cw_mul, cr_mul, currency, is_cny, selected_tier) =
+        let (mut base_in, mut out_p, cw_mul, cr_mul, is_cny, selected_tier) =
             if let Some(tier) = select_tier(tiers, prompt_tokens) {
                 (
                     tier.input,
                     tier.output,
                     tier.cache_write_mul.unwrap_or(row.cache_write_mul),
                     tier.cache_read_mul.unwrap_or(row.cache_read_mul),
-                    tier.currency.as_str(),
                     tier.is_cny,
                     Some(tier),
                 )
@@ -862,7 +857,6 @@ fn lookup_compiled_pricing<'a>(
                     row.output,
                     row.cache_write_mul,
                     row.cache_read_mul,
-                    row.currency.as_str(),
                     row.is_cny,
                     None,
                 )
@@ -885,7 +879,6 @@ fn lookup_compiled_pricing<'a>(
             cw_1h_mul_explicit: row.cache_write_1h_mul,
             peak_mul,
             pricing_source: source,
-            currency,
             is_cny,
             selected_tier,
         });
@@ -911,7 +904,6 @@ fn lookup_compiled_pricing<'a>(
         cw_1h_mul_explicit: None,
         peak_mul: None,
         pricing_source: source,
-        currency: tier.currency.as_str(),
         is_cny: tier.is_cny,
         selected_tier: Some(tier),
     })
@@ -1184,7 +1176,7 @@ pub(crate) struct ComputedCost {
     pub(crate) cr_mul: f64,
     pub(crate) cw_1h_mul: Option<f64>,
     pub(crate) peak_multiplier: Option<f64>,
-    pub(crate) tier_id: Option<&'static str>,
+    pub(crate) tier_id: Option<String>,
     pub(crate) tier_max_prompt_tokens: Option<i64>,
 }
 
@@ -1223,14 +1215,9 @@ fn compute_cost_struct_at(
         .unwrap_or(DEFAULT_USD_CNY_RATE);
     let (uncached, total_input) =
         split_input_tokens_normalized(usage, inp, cache_write, cache_read);
+    let compiled_table = compiled_pricing_table();
     let mp = if !model_id.is_empty() {
-        lookup_compiled_pricing(
-            compiled_pricing_table(),
-            model_id,
-            provider_id,
-            total_input,
-            at,
-        )
+        lookup_compiled_pricing(&compiled_table, model_id, provider_id, total_input, at)
     } else {
         None
     };
@@ -1255,7 +1242,7 @@ fn compute_cost_struct_at(
             m.cw_1h_mul_explicit,
             m.peak_mul,
             m.pricing_source,
-            m.currency,
+            if m.is_cny { "CNY" } else { "USD" },
             m.is_cny,
             m.selected_tier,
         )
@@ -1367,7 +1354,7 @@ fn compute_cost_struct_at(
         cr_mul,
         cw_1h_mul,
         peak_multiplier: peak_mul,
-        tier_id: selected_tier.map(|t| t.id.as_str()),
+        tier_id: selected_tier.map(|t| t.id.clone()),
         tier_max_prompt_tokens: selected_tier.map(|t| t.max_prompt_tokens),
     })
 }
@@ -1405,7 +1392,7 @@ pub(crate) fn compute_cost(
             "source": c.pricing_source,
             "currency": c.currency,
             "selectedPromptTokens": c.total_input_tokens,
-            "tierId": c.tier_id.map(|s| Value::String(s.to_owned())).unwrap_or(Value::Null),
+            "tierId": c.tier_id.map(Value::String).unwrap_or(Value::Null),
             "maxPromptTokens": c.tier_max_prompt_tokens.map(Value::from).unwrap_or(Value::Null),
             "rates": Value::Object(rates),
         }),

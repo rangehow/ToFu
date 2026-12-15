@@ -25,6 +25,7 @@ pub mod document_attachments;
 pub mod generated_delivery_manifest;
 #[cfg(feature = "events-v1")]
 pub mod generated_events_v1;
+pub mod generated_model_catalog_bundle;
 pub mod generated_storage_operations;
 pub mod generated_storage_v2;
 pub mod headless_client_sqlite;

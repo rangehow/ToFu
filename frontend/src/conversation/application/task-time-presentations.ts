@@ -57,12 +57,12 @@ export function createTaskTimePresentations(ports: {
       }
       const wanted = new Set(attempts);
       const cached = settledByConv.get(target);
-      if (switched && cached) {
+      if (cached) {
         const now = performance.now();
         for (const id of wanted) {
-          if (cached.has(id)) {
+          if (cached.has(id) && !values.has(id)) {
             values.set(id, cached.get(id)!);
-            readAt.set(id, now);
+            if (!readAt.has(id)) readAt.set(id, now);
           }
         }
       }
@@ -70,10 +70,6 @@ export function createTaskTimePresentations(ports: {
         if (!wanted.has(id)) { state.abort.abort(); pending.delete(id); }
       }
       for (const id of values.keys()) if (!wanted.has(id)) values.delete(id);
-      for (const id of readAt.keys()) if (!wanted.has(id)) readAt.delete(id);
-      if (cached) {
-        for (const id of cached.keys()) if (!wanted.has(id)) cached.delete(id);
-      }
       for (const id of wanted) {
         const existing = pending.get(id);
         if (existing) { if (force) existing.refresh = true; continue; }

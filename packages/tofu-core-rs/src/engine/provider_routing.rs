@@ -1213,7 +1213,7 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
 
         // 2. Enumerate & score authorized candidates (matching candidate_compiler).
         struct Candidate<'a> {
-            rank: (u8, u64, u64, u64, String, String, String),
+            rank: (u8, u64, u8, u64, u64, String, String, String),
             provider_id: String,
             offering: &'a Map<String, Value>,
             deployment: &'a Map<String, Value>,
@@ -1389,21 +1389,29 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
                         }
                         AuthCheck::Denied => continue,
                     }
-                    let preferred_rank = if lookup
+                    let preferred_rank = lookup
                         .preferred_provider_id
                         .as_deref()
-                        .is_some_and(|pref| pref == provider_id)
-                    {
-                        0
-                    } else {
-                        1
-                    };
+                        .map(|pref| {
+                            tofu_model_routing::subscriptions::preferred_provider_rank_for_protocol(
+                                provider_id,
+                                pref,
+                                raw_protocol,
+                                &plan_subscription_ids,
+                            )
+                        })
+                        .unwrap_or(1);
+                    let channel_tier = tofu_model_routing::subscriptions::channel_tier(
+                        provider_id,
+                        &plan_subscription_ids,
+                    );
                     let rank = (
                         preferred_rank,
                         offering
                             .get("priority")
                             .and_then(Value::as_u64)
                             .unwrap_or(100),
+                        channel_tier,
                         connection
                             .get("priority")
                             .and_then(Value::as_u64)
@@ -1761,12 +1769,29 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
                             } else {
                                 String::new()
                             };
+                            let account_id = if !subscription_provider.is_empty() {
+                                let cred_id = candidate
+                                    .credential
+                                    .get("credential_id")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("");
+                                if cred_id.is_empty() {
+                                    String::new()
+                                } else {
+                                    tofu_oauth::accounts::account_id_for_credential(
+                                        &subscription_provider,
+                                        cred_id,
+                                    )
+                                }
+                            } else {
+                                String::new()
+                            };
                             materialized.push(MaterializedAuth {
                                 oauth_bearer: false,
                                 api_key: key,
                                 secret_headers: headers,
                                 subscription_provider,
-                                account_id: String::new(),
+                                account_id,
                                 account_label: String::new(),
                                 oauth_context: None,
                             });

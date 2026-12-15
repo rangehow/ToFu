@@ -3,6 +3,7 @@ import type {
   ModelRoutingMediaPricing,
   ModelRoutingMediaProfile,
 } from '../../api/api-v1-model-routing.generated';
+import type { MetadataProvenance } from '../../api/model-catalog-bundle.generated';
 
 /**
  * Model-routing v2 presentation types for the Settings model catalog.
@@ -33,11 +34,13 @@ export interface OfficialModel {
   display_name: string;
   capabilities: string[];
   context_window: number;
+  max_output_tokens?: number | null;
   quality_rank: number;
   /** Vendor release date (``YYYY-MM[-DD]``), stamped by public_projection when known. */
   release_date?: string | null;
   registration_state?: 'pending_metadata' | 'pending_validation' | 'ready' | 'disabled';
   registration_issues?: string[];
+  metadata_provenance?: MetadataProvenance;
   list_pricing?: ModelPricing;
   /** Official-table price stamped by public_projection while list_pricing is absent. */
   official_pricing?: ModelPricing;
@@ -108,10 +111,12 @@ export interface ModelCatalogRow {
   /** Task family from the server-projected taxonomy (``chat`` by default). */
   kind: string;
   contextWindow: number;
+  maxOutputTokens?: number | null;
   registeredQualityRank: number | null;
   releaseDate: string | null;
   registrationState?: OfficialModel['registration_state'];
   registrationIssues?: string[];
+  metadataProvenance?: MetadataProvenance;
   aa: AaScore | null;
   speed: AaSpeed | null;
   pricing: ModelPricing | null;

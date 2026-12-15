@@ -183,15 +183,31 @@ export function createTurnNavigation(ports: ExactNavigationPorts & {
     updateActive(container, inner) {
       if (disposed || !entries.length) return;
       const rect = container.getBoundingClientRect();
+      if (!(rect.height > 0)) return;
       const boundary = rect.top + rect.height * 0.3;
-      let candidate = '';
-      // Scan only mounted nodes once. Missing/windowed nodes never reset selection.
-      for (const node of inner.querySelectorAll<HTMLElement>('[data-turn-id]')) {
+      const mainLaneTurns = inner.querySelector<HTMLElement>('[data-conversation-lane="main"] > [data-conversation-part="lane-turns"]');
+      const rawNodes = mainLaneTurns
+        ? (Array.from(mainLaneTurns.children) as HTMLElement[])
+        : Array.from(inner.querySelectorAll<HTMLElement>('[data-turn-id]'));
+      const matched: Array<{ id: string; node: HTMLElement }> = [];
+      for (let i = 0; i < rawNodes.length; i += 1) {
+        const node = rawNodes[i];
         const id = node.dataset.turnId || '';
-        if (!indexById.has(id)) continue;
-        if (node.getBoundingClientRect().top <= boundary) candidate = id;
-        else break;
+        if (id && indexById.has(id)) matched.push({ id, node });
       }
+      let lo = 0;
+      let hi = matched.length - 1;
+      let best = -1;
+      while (lo <= hi) {
+        const mid = (lo + hi) >> 1;
+        if (matched[mid].node.getBoundingClientRect().top <= boundary) {
+          best = mid;
+          lo = mid + 1;
+        } else {
+          hi = mid - 1;
+        }
+      }
+      const candidate = best >= 0 ? matched[best].id : '';
       if (candidate && candidate !== activeId) { activeId = candidate; paintBar(); if (disclosure.isOpen()) paintPage(); }
     },
     destroy() {

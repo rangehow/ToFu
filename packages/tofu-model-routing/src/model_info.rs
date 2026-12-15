@@ -17,15 +17,18 @@ pub struct ModelInfoState {
 }
 
 const EXACT_CONTEXT_RULES: &[(&str, i64, &str)] = &[
+    ("gpt-6.3-astra", 1_050_000, "vendor_official"),
     ("kimi-k3.1", 1_048_576, "vendor_official"),
     ("kimi-k3", 1_000_000, "repository_verified"),
     ("gpt-5.5", 1_050_000, "vendor_official"),
     ("gpt-5.4-mini", 400_000, "vendor_official"),
     ("gpt-5.4", 1_000_000, "vendor_official"),
     ("gpt-5.3-codex-spark", 128_000, "vendor_official"),
+    ("gemini-4-neon", 1_048_576, "vendor_official"),
     ("gemini-4-argon", 1_048_576, "vendor_official"),
     ("gemini-4-carbon", 1_048_576, "vendor_official"),
     ("gemini-4-hydrogen", 1_048_576, "vendor_official"),
+    ("gemma-4-31b-it", 262_144, "vendor_official"),
     ("gemini-omni-1.2-flash", 131_072, "vendor_official"),
     ("gemini-omni-1.1-flash", 131_072, "vendor_official"),
     ("gemini-3.5-flash-lite", 1_000_000, "vendor_official"),
@@ -33,17 +36,20 @@ const EXACT_CONTEXT_RULES: &[(&str, i64, &str)] = &[
     ("gemini-3.6-flash", 1_000_000, "vendor_official"),
     ("gemini-3.7-flash", 1_000_000, "vendor_official"),
     ("gemini-3.8-flash", 1_000_000, "vendor_official"),
+    ("glm-5.4", 1_000_000, "vendor_official"),
     ("glm-5.1", 200_000, "vendor_official"),
     ("glm-5.2", 1_000_000, "vendor_official"),
     ("claude-opus-5.5", 1_000_000, "vendor_official"),
     ("claude-opus-5-5", 1_000_000, "vendor_official"),
     ("mistral-large-4-0", 1_000_000, "vendor_official"),
     ("step-5-preview", 1_000_000, "vendor_official"),
+    ("step-5", 1_000_000, "vendor_official"),
     ("grok-4.7", 500_000, "vendor_official"),
     ("grok-4.6", 500_000, "vendor_official"),
     ("glm-5.3", 1_000_000, "vendor_official"),
     ("glm-5v-turbo", 200_000, "vendor_official"),
     ("hy3-preview", 256_000, "vendor_official"),
+    ("hy4-flash", 1_048_576, "vendor_official"),
     ("hy4-preview", 1_000_000, "vendor_official"),
     ("hy4", 1_000_000, "vendor_official"),
     ("longcat-2.0", 1_000_000, "vendor_official"),
@@ -53,7 +59,10 @@ const EXACT_CONTEXT_RULES: &[(&str, i64, &str)] = &[
     ("mimo-v2.6", 1_000_000, "vendor_official"),
     ("minimax-m4", 1_000_000, "vendor_official"),
     ("muse-spark-1.3", 1_048_576, "vendor_official"),
+    ("muse-ember-1.1", 1_048_576, "vendor_official"),
     ("muse-ember-1.0", 1_048_576, "vendor_official"),
+    ("nemotron-3.5-super-vl", 1_048_576, "vendor_official"),
+    ("nemotron-3.5-lightning", 1_000_000, "vendor_official"),
     ("inkling-2-small", 1_048_576, "vendor_official"),
     ("text-embedding-3", 8_191, "vendor_official"),
     ("text-embedding-v4", 8_192, "vendor_official"),
@@ -90,6 +99,7 @@ const RELEASE_RULES: &[(&str, &str)] = &[
     ("claude-sonnet-4-6", "2026-04"),
     ("claude-haiku-4-5", "2026-02"),
     // OpenAI
+    ("gpt-6-3-astra", "2026-12-11"),
     ("gpt-6-2-astra", "2026-11-17"),
     ("gpt-6-2-sol", "2026-11-17"),
     ("gpt-6-1-sol", "2026-09-29"),
@@ -106,6 +116,8 @@ const RELEASE_RULES: &[(&str, &str)] = &[
     ("gpt-5-4", "2026-05"),
     ("gpt-5-3-codex-spark", "2026-03"),
     ("gpt-4-1", "2025-04"),
+    ("o3-2025-04-16", "2025-04-16"),
+    ("o3", "2025-04-16"),
     ("gpt-image-2-5", "2026-09-08"),
     ("gpt-image-2", "2026-04"),
     ("gpt-image-1-5", "2025-12"),
@@ -117,9 +129,11 @@ const RELEASE_RULES: &[(&str, &str)] = &[
     ("gpt-4o-transcribe", "2025-03-20"),
     ("text-embedding-3", "2024-01"),
     // Google
+    ("gemini-4-neon", "2026-11-18"),
     ("gemini-4-argon", "2026-10"),
     ("gemini-4-carbon", "2026-11-10"),
     ("gemini-4-hydrogen", "2026-11-12"),
+    ("gemma-4-31b-it", "2026-04-02"),
     ("gemini-3-8-flash-lite-tts", "2026-09-22"),
     ("gemini-3-8-flash-tts", "2026-09-22"),
     ("gemini-3-8-flash", "2026-09"),
@@ -156,6 +170,7 @@ const RELEASE_RULES: &[(&str, &str)] = &[
     ("deepseek-v4-flash", "2026-05"),
     ("deepseek-v3-2", "2025-09"),
     // Zhipu GLM
+    ("glm-5-4", "2026-11-23"),
     ("glm-5-3-flash", "2026-08"),
     ("glm-5-3", "2026-08"),
     ("glm-5-2", "2026-06"),
@@ -252,6 +267,7 @@ const RELEASE_RULES: &[(&str, &str)] = &[
     ("doubao-seed-2-1", "2026-06"),
     ("doubao-seed-2-0", "2026-02"),
     // Hunyuan
+    ("hy4-flash", "2026-11-16"),
     ("hy4-preview", "2026-08-28"),
     ("hy4", "2026-11-04"),
     ("hy3-preview", "2026-04"),
@@ -265,9 +281,14 @@ const RELEASE_RULES: &[(&str, &str)] = &[
     // Meta
     ("muse-spark-1-3", "2026-09-02"),
     ("muse-spark-1-2", "2026-08-05"),
+    ("muse-ember-1-1", "2026-12-08"),
     ("muse-ember-1-0", "2026-11-09"),
+    // NVIDIA
+    ("nemotron-3-5-super-vl", "2026-10-15"),
+    ("nemotron-3-5-lightning", "2026-08-11"),
     // StepFun / Mistral / Thinking Machines / xAI
     ("step-5-preview", "2026-09-20"),
+    ("step-5", "2026-11-30"),
     ("mistral-large-4-0", "2026-10-06"),
     ("inkling-2-small", "2026-11-05"),
     ("grok-4-7", "2026-09-21"),
@@ -428,6 +449,18 @@ pub fn op_static_context_profile(state: &ModelInfoState, payload: &Value) -> Res
     if name.is_empty() {
         return Ok(json!({"window": Value::Null, "source": "unknown", "exact": false}));
     }
+    if let Some(overlay) = crate::catalog_overlay::active_catalog_overlay() {
+        let stripped = crate::creator_identity::strip_routing_decoration(raw).to_lowercase();
+        for key in [name.as_str(), stripped.as_str()] {
+            if let Some(&win) = overlay.context_windows.get(key) {
+                if win > 0 {
+                    return Ok(
+                        json!({"window": win, "source": "cloud_catalog_overlay", "exact": true}),
+                    );
+                }
+            }
+        }
+    }
     if is_official_gpt56_model(state, &name) {
         let win = if state.gpt56_loaded {
             state.gpt56_context_window
@@ -501,11 +534,34 @@ pub fn op_static_context_profile(state: &ModelInfoState, payload: &Value) -> Res
 
 pub fn op_release_date(payload: &Value) -> Result<Value, String> {
     let model = payload.get("model").and_then(Value::as_str).unwrap_or("");
-    let folded = model.trim().to_lowercase().replace('.', "-");
-    if folded.is_empty() {
+    let trimmed = model.trim();
+    if trimmed.is_empty() {
         return Ok(Value::Null);
     }
+    if let Some(overlay) = crate::catalog_overlay::active_catalog_overlay() {
+        let lower = trimmed.to_lowercase();
+        let stripped = crate::creator_identity::strip_routing_decoration(trimmed).to_lowercase();
+        for key in [trimmed, lower.as_str(), stripped.as_str()] {
+            if let Some(Value::String(date)) = overlay.release_dates.get(key) {
+                if !date.is_empty() {
+                    return Ok(Value::String(date.clone()));
+                }
+            }
+        }
+    }
+    let folded = trimmed.to_lowercase().replace('.', "-");
     for &(needle, date) in RELEASE_RULES {
+        if needle == "o3" {
+            // Avoid matching "o3" inside unrelated words such as "foo3" or "pro3".
+            if folded == "o3"
+                || folded.starts_with("o3-")
+                || folded.ends_with("/o3")
+                || folded.contains("/o3-")
+            {
+                return Ok(Value::String(date.to_owned()));
+            }
+            continue;
+        }
         if folded.contains(needle) {
             return Ok(Value::String(date.to_owned()));
         }

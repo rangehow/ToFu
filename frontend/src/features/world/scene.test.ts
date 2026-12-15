@@ -208,6 +208,14 @@ describe('office scene', () => {
       expect(scene.scene.nextWake(40_000, false)).toBe(0);
       run(scene, 2500);
       expect(scene.scene.nextWake(43_000, false)).toBe(17_000);
+      // Static exception/decision emphasis stays on beat-locked cadence (> 0, <= 125ms) rather than 60-144Hz spinning.
+      const alarmed = officeWith(0);
+      for (const person of alarmed.people.values()) person.emphasis = 'exception';
+      scene.update(alarmed, false);
+      run(scene, 2000);
+      const alarmWake = scene.scene.nextWake(46_000, false);
+      expect(alarmWake).toBeGreaterThan(0);
+      expect(alarmWake).toBeLessThanOrEqual(125);
     } finally {
       originSpy.mockRestore();
     }

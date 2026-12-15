@@ -859,6 +859,47 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
     };
     let transport = Arc::new(transport);
     let circuit_breaker = ProviderCircuitBreaker::new(3, Duration::from_secs(30));
+    if authority.owner_user_id > 0 {
+        // Hydrate any active exact-reset quota exhaustions persisted before restart.
+        let boot_ledger = super::tools::resource_brief::load_supply_health(
+            &authority.client,
+            authority.owner_user_id,
+        );
+        for (supply_id, rec) in &boot_ledger.entries {
+            if supply_id.starts_with("cred:")
+                && rec.status == tofu_resource_fabric::supply::SupplyHealthStatus::Exhausted
+            {
+                if let Some(until) = rec.cooled_until_ms.and_then(|ms| u64::try_from(ms).ok()) {
+                    circuit_breaker.hydrate_quota_exhausted(
+                        supply_id,
+                        until,
+                        rec.detail.as_deref().unwrap_or(""),
+                    );
+                }
+            }
+        }
+        // Persist every future quota exhaustion to the owner's durable SupplyHealthLedger.
+        let obs_client = Arc::clone(&authority.client);
+        let obs_owner = authority.owner_user_id;
+        circuit_breaker.set_quota_observer(Some(Arc::new(
+            move |target, reset_until_ms, detail| {
+                let supply_id = target.credential_scope_key();
+                if supply_id.is_empty() {
+                    return;
+                }
+                let now_ms = now_unix_ms() as i64;
+                let reset_i64 = i64::try_from(reset_until_ms).ok();
+                super::tools::resource_brief::record_supply_quota_exhausted(
+                    &obs_client,
+                    obs_owner,
+                    &supply_id,
+                    detail,
+                    reset_i64,
+                    now_ms,
+                );
+            },
+        )));
+    }
     let redactor = install_redactor(&authority.client, &config.data_root);
     let mcp_client =
         McpHostClient::discover_binary(config.mcp_host_bin.as_deref(), config.data_root.parent())
@@ -1348,6 +1389,12 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
     }
     if !shutdown.load(Ordering::SeqCst) {
         let _ = recover_orphaned_non_worker_turns(&ctx.client, ctx.owner_user_id, started_at_ms);
+        let _ = super::tools::coordination_runtime::reconcile_orphaned_delegated_workers(
+            &ctx.client,
+            ctx.owner_user_id,
+            &ctx.data_root,
+            Some(&ctx.registry),
+        );
         let _ = execute_job::sweep_idle_queues_and_dispatchables(&ctx);
     }
     let mut worker_threads: Vec<JoinHandle<()>> = Vec::new();

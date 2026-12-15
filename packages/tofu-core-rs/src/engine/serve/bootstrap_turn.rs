@@ -958,6 +958,7 @@ pub(super) struct ResidentRouteContext {
     pub(super) window: Option<u64>,
     pub(super) scheduled_quote: Option<scheduled_compaction::Quote>,
     pub(super) model_routing_authority: Option<Value>,
+    pub(super) fallback_models: Vec<String>,
 }
 
 pub(super) fn build_provider_with_context_window(
@@ -1140,6 +1141,195 @@ pub(super) fn build_provider_with_routing_store(
                     .collect();
                 if !fb_targets.is_empty() {
                     routes.insert(fb.to_owned(), fb_targets);
+                    context.fallback_models.push(fb.to_owned());
+                }
+            }
+        }
+        // Hydrate durable SupplyHealthLedger quota resets into the circuit breaker
+        // and compile healthy cross-model failover candidates so an exhausted
+        // token-plan never stalls coordinators, watchdogs, workers, or turns.
+        let fallback_disabled = attempt_config
+            .get("disableModelFallback")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let supply_ledger = if ctx.owner_user_id > 0 {
+            super::super::tools::resource_brief::load_supply_health(&ctx.client, ctx.owner_user_id)
+        } else {
+            tofu_resource_fabric::supply::SupplyHealthLedger::default()
+        };
+        let now_ms = ctx.circuit_breaker.now_ms();
+        let now_s = (now_ms as f64) / 1000.0;
+        let mut routing_health = tofu_model_routing::health::HealthTable::new(1024, 3600.0);
+        for (supply_id, rec) in &supply_ledger.entries {
+            if rec.status == tofu_resource_fabric::supply::SupplyHealthStatus::Exhausted {
+                if let Some(until_ms) = rec.cooled_until_ms.and_then(|ms| u64::try_from(ms).ok()) {
+                    if until_ms > now_ms && supply_id.starts_with("cred:") {
+                        ctx.circuit_breaker.hydrate_quota_exhausted(
+                            supply_id,
+                            until_ms,
+                            rec.detail.as_deref().unwrap_or(""),
+                        );
+                        let parts: Vec<&str> = supply_id.splitn(4, ':').collect();
+                        if parts.len() >= 3 && !parts[2].is_empty() {
+                            routing_health.record_unavailable_until(
+                                tofu_model_routing::health::HealthTarget::new(
+                                    "credential",
+                                    parts[2],
+                                    "",
+                                ),
+                                rec.detail.as_deref().unwrap_or("insufficient_quota"),
+                                (until_ms as f64) / 1000.0,
+                                now_s,
+                            );
+                        }
+                        if parts.len() == 4 && !parts[3].is_empty() && !parts[1].is_empty() {
+                            routing_health.record_unavailable_until(
+                                tofu_model_routing::health::HealthTarget::new(
+                                    "subscription_account",
+                                    parts[3],
+                                    parts[1],
+                                ),
+                                rec.detail.as_deref().unwrap_or("insufficient_quota"),
+                                (until_ms as f64) / 1000.0,
+                                now_s,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        // Also reflect any in-memory exhausted targets for `model` into `routing_health`.
+        if let Some(primary_list) = routes.get(model) {
+            for target in primary_list {
+                if let Some((reset_ms, detail)) =
+                    ctx.circuit_breaker.target_quota_exhausted_until(target)
+                {
+                    if !target.credential_id.is_empty() {
+                        routing_health.record_unavailable_until(
+                            tofu_model_routing::health::HealthTarget::new(
+                                "credential",
+                                &target.credential_id,
+                                "",
+                            ),
+                            detail.as_deref().unwrap_or("insufficient_quota"),
+                            (reset_ms as f64) / 1000.0,
+                            now_s,
+                        );
+                    }
+                    if !target.account_id.is_empty() && !target.provider_id.is_empty() {
+                        routing_health.record_unavailable_until(
+                            tofu_model_routing::health::HealthTarget::new(
+                                "subscription_account",
+                                &target.account_id,
+                                &target.provider_id,
+                            ),
+                            detail.as_deref().unwrap_or("insufficient_quota"),
+                            (reset_ms as f64) / 1000.0,
+                            now_s,
+                        );
+                    }
+                }
+            }
+        }
+        if !fallback_disabled {
+            if let Some(ref authority_doc) = context.model_routing_authority {
+                if let Ok(compiled_auth) =
+                    tofu_model_routing::selection::CompiledAuthority::from_normalized(
+                        authority_doc.clone(),
+                    )
+                {
+                    let primary_ref = compiled_auth
+                        .models
+                        .keys()
+                        .find(|mref| {
+                            mref.model_id == model
+                                && primary_lookup
+                                    .creator_id
+                                    .as_deref()
+                                    .is_none_or(|c| c == mref.creator_id)
+                        })
+                        .cloned();
+                    let primary_is_cheap = primary_ref
+                        .as_ref()
+                        .and_then(|mref| compiled_auth.models.get(mref))
+                        .and_then(|m| m.get("capabilities"))
+                        .and_then(Value::as_array)
+                        .is_some_and(|caps| caps.iter().any(|c| c.as_str() == Some("cheap")))
+                        || attempt_config
+                            .get("_routerWatchdog")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false)
+                        || attempt_config
+                            .get("workClass")
+                            .or_else(|| attempt_config.get("work_class"))
+                            .and_then(Value::as_str)
+                            .is_some_and(|wc| wc.eq_ignore_ascii_case("bulk_free"));
+                    let failed_sel = tofu_model_routing::domain::NativeModelSelection {
+                        model: primary_ref.clone(),
+                        provider_offering: None,
+                        preferred_provider_id: String::new(),
+                    };
+                    let opts = tofu_model_routing::traversal::CompileOptions {
+                        required_capabilities: vec!["text".to_owned()],
+                        now: now_s,
+                        ..Default::default()
+                    };
+                    if let Ok(ranked) =
+                        tofu_model_routing::traversal::compile_cost_optimal_fallbacks(
+                            &compiled_auth,
+                            &failed_sel,
+                            &opts,
+                            Some(&mut routing_health),
+                            &[],
+                            primary_is_cheap,
+                        )
+                    {
+                        let mut seen_models: std::collections::HashSet<String> =
+                            std::collections::HashSet::new();
+                        seen_models.insert(model.to_owned());
+                        for existing in &context.fallback_models {
+                            seen_models.insert(existing.clone());
+                        }
+                        for cand in ranked {
+                            let Some(cand_model_id) = cand
+                                .model
+                                .as_ref()
+                                .and_then(|m| m.get("model_id"))
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                            else {
+                                continue;
+                            };
+                            if !seen_models.insert(cand_model_id.to_owned()) {
+                                continue;
+                            }
+                            let fb_lookup =
+                                RouteLookup::for_model(ctx.owner_user_id, cand_model_id);
+                            if let Ok(fb_list) = resolver.resolve_all(&fb_lookup) {
+                                let fb_targets: Vec<WireEndpointTarget> = fb_list
+                                    .into_iter()
+                                    .map(|fb_resolved| {
+                                        let mut target = WireEndpointTarget::from_resolved(
+                                            fb_resolved,
+                                            default_max_tokens,
+                                        );
+                                        if let Some(max_t) = config_max {
+                                            target.max_tokens = max_t;
+                                        }
+                                        target
+                                    })
+                                    .filter(|t| {
+                                        ctx.circuit_breaker.state_for_target(t)
+                                            != super::super::provider_wire::CircuitState::Open
+                                    })
+                                    .collect();
+                                if !fb_targets.is_empty() {
+                                    routes.insert(cand_model_id.to_owned(), fb_targets);
+                                    context.fallback_models.push(cand_model_id.to_owned());
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1468,22 +1658,72 @@ pub(super) fn recover_crashed_running_attempt(
         || is_attended_checkpoint_recovery(attempt, &config_map)
     {
         if !ctx.shutdown.load(Ordering::SeqCst) {
+            if let Some(worker_scope) = config_map
+                .get(super::super::tools::coordination_runtime::DELEGATED_WORKER_SCOPE_KEY)
+            {
+                let term = if worker_cancellation_requested(&closed) {
+                    "cancelled"
+                } else {
+                    "failed"
+                };
+                super::super::tools::coordination_runtime::settle_delegated_worker_attempt(
+                    &ctx.client,
+                    ctx.owner_user_id,
+                    conversation_id,
+                    Some(attempt_id),
+                    worker_scope,
+                    term,
+                    "",
+                    Some(retirement_code),
+                    &ctx.data_root,
+                    None,
+                );
+            }
             super::execute_job::drain_next_queued_turn(ctx, conversation_id, &config_map);
         }
         return;
     }
 
-    if try_dispatch_restart_successor(
+    match try_dispatch_restart_successor(
         ctx,
         &retired.conversation_id,
         &retired.turn_id,
         attempt_id,
         Some(retired.projection_revision),
         &config_map,
-    )
-    .is_none()
-    {
-        super::execute_job::drain_next_queued_turn(ctx, conversation_id, &config_map);
+    ) {
+        Some(successor_attempt_id) => {
+            if let Some(worker_scope) = config_map
+                .get(super::super::tools::coordination_runtime::DELEGATED_WORKER_SCOPE_KEY)
+            {
+                super::super::tools::coordination_runtime::record_delegated_worker_restart_handoff(
+                    &ctx.client,
+                    ctx.owner_user_id,
+                    worker_scope,
+                    attempt_id,
+                    &successor_attempt_id,
+                );
+            }
+        }
+        None => {
+            if let Some(worker_scope) = config_map
+                .get(super::super::tools::coordination_runtime::DELEGATED_WORKER_SCOPE_KEY)
+            {
+                super::super::tools::coordination_runtime::settle_delegated_worker_attempt(
+                    &ctx.client,
+                    ctx.owner_user_id,
+                    conversation_id,
+                    Some(attempt_id),
+                    worker_scope,
+                    "failed",
+                    "",
+                    Some("restarted"),
+                    &ctx.data_root,
+                    None,
+                );
+            }
+            super::execute_job::drain_next_queued_turn(ctx, conversation_id, &config_map);
+        }
     }
 }
 

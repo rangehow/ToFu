@@ -203,18 +203,19 @@ export function createWorldScene(ports: WorldScenePorts) {
       if (moving || landed.size || (tip.id && tip.alpha < 1) || (lastHover || lastFocus) !== tip.id) return 0;
       if (particles.busy) return 0;
       let anyActive = false;
-      let anySmoothSignal = false;
       for (const actor of actors.values()) {
         if (isMoving(actor)) return 0;
-        if (actor.person.emphasis === 'exception' || actor.person.emphasis === 'decision') anySmoothSignal = true;
-        if (actor.person.state === 'working' || actor.person.state === 'waiting' || actor.person.harness) anyActive = true;
+        if (actor.person.state === 'working' || actor.person.state === 'waiting'
+            || actor.person.harness
+            || actor.person.emphasis === 'exception' || actor.person.emphasis === 'decision') {
+          anyActive = true;
+        }
       }
       const nextMinute = Math.min(hour, MINUTE_MS - (epoch % MINUTE_MS));
       // Under reduced motion or when every person on the floor is idle, sleep cleanly until the next minute (0% idle CPU).
-      if (motionless || still || !anyActive && !anySmoothSignal) return nextMinute;
-      if (anySmoothSignal) return 0;
-      // Beat-locked cadence: sprite typing cells only advance on BEAT_MS (125 ms) boundaries, so waking
-      // on exact beat boundaries delivers identical animation while avoiding redundant 60–144 Hz repaints.
+      if (motionless || still || !anyActive) return nextMinute;
+      // Beat-locked cadence: sprite typing cells and static exception/decision emphasis advance cleanly
+      // on exact BEAT_MS (125 ms) boundaries without spinning 60–144 Hz repaints when nothing is in motion.
       const toBeat = BEAT_MS - (epoch % BEAT_MS) || BEAT_MS;
       return Math.min(hour, toBeat);
     },

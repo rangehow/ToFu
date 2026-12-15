@@ -8,7 +8,9 @@ use std::time::Duration;
 
 use serde_json::{json, Map, Value};
 
-use tofu_channels_router::channels::{delivery, model, outbox, platforms, policy, quotes, runtime};
+use tofu_channels_router::channels::{
+    delivery, model, outbox, platforms, policy, quotes, registry, runtime,
+};
 use tofu_conversation_sync::command_policy::ATTEMPT_DISPATCH_REQUEST_STARTED_AT_MS_CONFIG_KEY;
 use tofu_conversation_sync::execution_identity::{
     capture_execution_identity, CapabilityIssuance, IdentityContract,
@@ -229,6 +231,94 @@ impl InboundMessage {
             media: Vec::new(),
         })
     }
+
+    /// Build from any canonical bot normalizer output (`feishu`, `telegram`, `webhook`, etc.).
+    pub fn from_bot_normalized(channel: &str, val: &Value) -> Option<Self> {
+        let obj = val.as_object()?;
+        let sender = obj.get("sender").and_then(Value::as_str).unwrap_or("");
+        let peer = obj.get("peer").and_then(Value::as_str).unwrap_or("");
+        let message_id = obj.get("message_id").and_then(Value::as_str).unwrap_or("");
+        if sender.is_empty() || peer.is_empty() || message_id.is_empty() {
+            return None;
+        }
+        let sent_at_ms = obj
+            .get("sent_at_ms")
+            .and_then(Value::as_i64)
+            .or_else(|| {
+                obj.get("sent_at_s")
+                    .and_then(Value::as_i64)
+                    .map(|s| s.saturating_mul(1000))
+            })
+            .unwrap_or_else(now_millis);
+        let sender_name = obj
+            .get("sender_name")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(sender)
+            .to_owned();
+        let title = obj
+            .get("title")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(if !sender_name.is_empty() {
+                &sender_name
+            } else {
+                peer
+            })
+            .to_owned();
+        let mentioned_ids = obj
+            .get("mentioned_ids")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        Some(Self {
+            channel: channel.to_owned(),
+            kind: obj
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or("uid")
+                .to_owned(),
+            peer: peer.to_owned(),
+            sender_id: sender.to_owned(),
+            sender_name,
+            sender_kind: obj
+                .get("sender_kind")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("user")
+                .to_owned(),
+            message_id: message_id.to_owned(),
+            text: obj
+                .get("text")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned(),
+            title,
+            sent_at_ms,
+            reply: obj.get("reply").cloned().unwrap_or_else(|| json!({})),
+            mentioned_ids,
+            mentions_all: obj
+                .get("mentions_all")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            quote_message_id: obj
+                .get("quote_message_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned(),
+            quoted: obj.get("quoted").cloned().unwrap_or(Value::Null),
+            media: obj
+                .get("media")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default(),
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -302,25 +392,7 @@ pub enum SendOutcome {
 /// supervisor to restart the session cleanly (C12).
 pub fn account_binding(account: &Map<String, Value>) -> Value {
     let val = Value::Object(account.clone());
-    platforms::dispatch("channels.bots.session_binding", &json!({ "account": val }))
-        .ok()
-        .and_then(|v| v.get("binding").cloned())
-        .unwrap_or_else(|| {
-            json!([
-                account.get("appId").cloned().unwrap_or(Value::Null),
-                account
-                    .get("credential")
-                    .and_then(|c| c.get("name"))
-                    .cloned()
-                    .unwrap_or(Value::Null),
-                account.get("apiBaseUrl").cloned().unwrap_or(Value::Null),
-                account
-                    .get("login")
-                    .and_then(|l| l.get("qrcode"))
-                    .cloned()
-                    .unwrap_or(Value::Null),
-            ])
-        })
+    platforms::bots_session_binding(&val)
 }
 
 /// Read a secret from the owner's credential vault by exact entry name.
@@ -420,17 +492,42 @@ pub async fn enqueue_outbox_item(
     origin: Value,
     authority: &str,
 ) -> Result<String, String> {
+    let outbox_wake = routes.channel_outbox_wake();
+    enqueue_outbox_item_with_store(
+        &routes.store,
+        &outbox_wake,
+        owner,
+        thread_key,
+        text,
+        idempotency_key,
+        origin,
+        authority,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn enqueue_outbox_item_with_store(
+    store: &RouteStore,
+    outbox_wake: &tokio::sync::Notify,
+    owner: i64,
+    thread_key: &str,
+    text: &str,
+    idempotency_key: &str,
+    origin: Value,
+    authority: &str,
+) -> Result<String, String> {
     let tk = model::ThreadKey::parse(thread_key).map_err(|e| e.message)?;
     let canonical = tk.as_str_repr();
     let item_id = runtime::outbox_item_id(owner, &canonical, idempotency_key);
     let outbox_key = format!("u{owner}/outbox/{item_id}");
 
     // Fast-path idempotency check.
-    if let Ok((Some(_), _)) = store_get_with(&routes.store, &outbox_key).await {
+    if let Ok((Some(_), _)) = store_get_with(store, &outbox_key).await {
         return Ok(item_id);
     }
 
-    let account = store_get_with(&routes.store, &format!("u{owner}/account/{}", tk.channel))
+    let account = store_get_with(store, &format!("u{owner}/account/{}", tk.channel))
         .await
         .ok()
         .and_then(|(acc, _)| acc)
@@ -439,7 +536,7 @@ pub async fn enqueue_outbox_item(
 
     // Allocate the exact per-thread monotonic queue sequence via CAS.
     let thread_storage_key = format!("u{owner}/thread/{canonical}");
-    let queue_seq = allocate_thread_outbox_seq(&routes.store, &thread_storage_key, &tk).await?;
+    let queue_seq = allocate_thread_outbox_seq(store, &thread_storage_key, &tk).await?;
 
     let now = now_millis();
     let decided_by = if is_cmd {
@@ -447,37 +544,32 @@ pub async fn enqueue_outbox_item(
     } else {
         "owner_request"
     };
-    let built = outbox::dispatch(
-        "channels.outbox.build_enqueue_record",
-        &json!({
-            "item_id": item_id,
-            "thread": canonical,
-            "text": text,
-            "idempotency_key": idempotency_key,
-            "state": "queued",
-            "decided_by": decided_by,
-            "command": is_cmd,
-            "origin": origin,
-            "created_at_ms": now,
-            "queue_seq": queue_seq,
-            "reply_to": Value::Null,
-            "reply_external": Value::Null,
-            "authority": authority,
-            "attachments": [],
-            "account": account.unwrap_or(Value::Null),
-        }),
-    )
+    let built = outbox::build_enqueue_record(outbox::EnqueueRecordParams {
+        item_id: &item_id,
+        thread: &canonical,
+        text,
+        idempotency_key,
+        state: "queued",
+        decided_by,
+        command: is_cmd,
+        origin,
+        created_at_ms: now,
+        queue_seq: queue_seq as i64,
+        reply_to: None,
+        reply_external: Value::Null,
+        authority,
+        attachments: Vec::new(),
+        account: account.as_ref(),
+        required_binding: None,
+    })
     .map_err(|e| e.message)?;
 
-    let mut record = built["record"]
-        .as_object()
-        .cloned()
-        .ok_or_else(|| "outbox record builder returned non-object".to_owned())?;
+    let mut record = built;
     // Mark deliveryTextReady=true so the outbox drainer sends immediately
     // without blocking on an optional translation pass (C5).
     record.insert("deliveryTextReady".to_owned(), json!(true));
 
-    match store_put_with(&routes.store, &outbox_key, record, 0).await {
+    match store_put_with(store, &outbox_key, record, 0).await {
         Ok(_) => {}
         Err(err) if err.code == "database_conflict" => {
             // Concurrent writer already committed this idempotency key.
@@ -489,13 +581,13 @@ pub async fn enqueue_outbox_item(
     let active_key = format!("u{owner}/outbox-active/{canonical}/{queue_seq:020}-{item_id}");
     let mut index_val = Map::new();
     index_val.insert("itemId".to_owned(), json!(item_id));
-    match store_put_with(&routes.store, &active_key, index_val, 0).await {
+    match store_put_with(store, &active_key, index_val, 0).await {
         Ok(_) => {}
         Err(err) if err.code == "database_conflict" => {}
         Err(err) => return Err(format!("outbox active index write failed: {}", err.message)),
     }
 
-    routes.channel_outbox_wake().notify_one();
+    outbox_wake.notify_one();
     Ok(item_id)
 }
 
@@ -525,25 +617,10 @@ async fn allocate_thread_outbox_seq(
 }
 
 fn default_thread_record(tk: &model::ThreadKey) -> Map<String, Value> {
-    runtime::dispatch(
-        "channels.store.default_thread",
-        &json!({"key": tk.as_str_repr(), "kind": tk.kind}),
-    )
-    .ok()
-    .and_then(|val| val.get("thread").and_then(Value::as_object).cloned())
-    .unwrap_or_else(|| {
-        let mut m = Map::new();
-        m.insert("key".to_owned(), json!(tk.as_str_repr()));
-        m.insert("kind".to_owned(), json!(tk.kind));
-        m.insert("title".to_owned(), json!(""));
-        m.insert("mode".to_owned(), Value::Null);
-        m.insert("replyPolicy".to_owned(), Value::Null);
-        m.insert("subscribers".to_owned(), json!([]));
-        m.insert("watermark".to_owned(), Value::Null);
-        m.insert("sinceMs".to_owned(), Value::Null);
-        m.insert("lastEventAtMs".to_owned(), Value::Null);
-        m
-    })
+    runtime::default_thread_record(&tk.as_str_repr(), &tk.kind)
+        .as_object()
+        .cloned()
+        .unwrap_or_default()
 }
 
 /// Update thread metadata, `lastEventAtMs`, and per-peer reply context
@@ -640,7 +717,7 @@ pub async fn remember_thread_reply(
     }
 }
 
-/// Handle a pending pairing code for an unbound WeCom or QQ account (C12).
+/// Handle a pending pairing code for any pairing-capable bot account (C12).
 /// Returns `Ok(true)` if the message matched and bound the owner (consumed).
 async fn try_consume_pairing(
     routes: &NativeRoutes,
@@ -648,7 +725,10 @@ async fn try_consume_pairing(
     msg: &InboundMessage,
     tk: &model::ThreadKey,
 ) -> Result<bool, String> {
-    if !matches!(msg.channel.as_str(), "wecom" | "qq")
+    let supports_pairing = registry::lookup(&msg.channel).is_some_and(|spec| {
+        spec.bot_channel && !spec.retired && spec.auth_mode != registry::ChannelAuthMode::QrLogin
+    });
+    if !supports_pairing
         || msg.kind != "uid"
         || msg.sender_id != msg.peer
         || msg.text.trim().is_empty()
@@ -675,14 +755,7 @@ async fn try_consume_pairing(
         if code.is_empty() {
             return Ok(false);
         }
-        let matched = platforms::dispatch(
-            "channels.bots.code_matches",
-            &json!({"text": msg.text, "code": code}),
-        )
-        .ok()
-        .and_then(|v| v["matches"].as_bool())
-        .unwrap_or(false);
-        if !matched {
+        if !platforms::bots_code_matches(&msg.text, &code) {
             return Ok(false);
         }
         account.insert(
@@ -842,7 +915,7 @@ fn format_quote_for_reply_quotes(quoted: &Value) -> Option<String> {
 /// Ingest a batch of normalized bot-platform messages through the canonical
 /// C1/C2/C3/C4/C12 pipeline. Never blocks waiting for a Turn to settle.
 pub async fn ingest_bot_batch(
-    routes: &Arc<NativeRoutes>,
+    routes: &NativeRoutes,
     owner: i64,
     channel: &str,
     messages: &[InboundMessage],
@@ -1039,7 +1112,7 @@ struct ClaimedEvent {
 }
 
 async fn route_claimed_events(
-    routes: &Arc<NativeRoutes>,
+    routes: &NativeRoutes,
     owner: i64,
     channel: &str,
     account: &Value,
@@ -1280,7 +1353,9 @@ async fn route_claimed_events(
                             AdmitOutcome::Started { turn_id, .. }
                             | AdmitOutcome::Steered { turn_id } => {
                                 spawn_command_turn_settlement_watcher(
-                                    Arc::clone(routes),
+                                    RouteStore(Arc::clone(&routes.store.0)),
+                                    routes.wake_broker.clone(),
+                                    routes.channel_outbox_wake(),
                                     owner,
                                     target_conv.clone(),
                                     turn_id,
@@ -1323,57 +1398,47 @@ async fn route_claimed_events(
             .unwrap_or("")
             .to_owned();
 
-        let review_account = if target_conv == router_id {
-            account.clone()
-        } else {
-            Value::Null
-        };
-        let built = delivery::dispatch(
-            "channels.delivery.build_delivery",
-            &json!({
-                "events": batch_entries,
-                "threads": threads_val,
-                "owner_uid": owner_uid,
-                "conversation_id": target_conv,
-                "review_account": review_account,
-            }),
+        let review_account = (target_conv == router_id).then_some(account);
+        let built = delivery::build_delivery(
+            &batch_entries,
+            &threads_val,
+            &owner_uid,
+            &target_conv,
+            review_account,
+            &HashMap::new(),
+            &HashMap::new(),
+            8000,
         )
         .map_err(|e| e.message)?;
         let rendered_text = built
-            .pointer("/projection/content")
-            .or_else(|| built.get("text"))
+            .projection
+            .get("content")
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_owned();
         if rendered_text.trim().is_empty() {
             continue;
         }
-        let command_id = built["command_id"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(|| {
-                format!(
-                    "channel-event-{}",
-                    &sha256_hex(
-                        format!("{owner}\n{target_conv}\n{}", event_ids.join(",")).as_bytes()
-                    )[..32]
-                )
-            });
-        let origin = built
-            .pointer("/projection/origin")
-            .cloned()
-            .unwrap_or_else(|| {
-                json!({
-                    "initiator": "channel",
-                    "channel": {
-                        "channel": channel,
-                        "thread": primary_thread,
-                        "eventIds": event_ids,
-                        "title": thread_title,
-                    }
-                })
-            });
+        let command_id = if !built.command_id.is_empty() {
+            built.command_id
+        } else {
+            format!(
+                "channel-event-{}",
+                &sha256_hex(format!("{owner}\n{target_conv}\n{}", event_ids.join(",")).as_bytes())
+                    [..32]
+            )
+        };
+        let origin = built.projection.get("origin").cloned().unwrap_or_else(|| {
+            json!({
+                "initiator": "channel",
+                "channel": {
+                    "channel": channel,
+                    "thread": primary_thread,
+                    "eventIds": event_ids,
+                    "title": thread_title,
+                }
+            })
+        });
         match admit_channel_turn(
             routes,
             owner,
@@ -1498,7 +1563,7 @@ async fn route_claimed_events(
 /// written by `GitHubInbox` into Global Router / subscribers + non-waking
 /// observations, marking satisfied events `routed`.
 pub async fn drain_pending_github_events(
-    routes: &Arc<NativeRoutes>,
+    routes: &NativeRoutes,
     owner: i64,
 ) -> Result<usize, String> {
     let account_key = format!("u{owner}/account/github");
@@ -2359,8 +2424,11 @@ fn extract_turn_reply_text(turn: &Value) -> String {
 /// Never blocks the inbound poll/WebSocket loop! Uses the exact C5 canonical
 /// idempotency key (`turn_id`) so if `tofu-engine` settles and enqueues the
 /// `router_reply` first, CAS deduplicates cleanly without duplicate sends.
+#[allow(clippy::too_many_arguments)]
 fn spawn_command_turn_settlement_watcher(
-    routes: Arc<NativeRoutes>,
+    store: RouteStore,
+    wake_broker: Option<Arc<crate::routes::ConversationWakeBroker>>,
+    outbox_wake: Arc<tokio::sync::Notify>,
     owner: i64,
     conversation_id: String,
     turn_id: String,
@@ -2371,8 +2439,7 @@ fn spawn_command_turn_settlement_watcher(
         return;
     }
     crate::spawn_task(async move {
-        let wake_sub = routes
-            .wake_broker
+        let wake_sub = wake_broker
             .as_ref()
             .map(|broker| broker.subscribe(owner, &conversation_id, "", "", 0));
         loop {
@@ -2386,7 +2453,7 @@ fn spawn_command_turn_settlement_watcher(
             payload.insert("conversation_id".to_owned(), json!(conversation_id));
             payload.insert("turn_id".to_owned(), json!(turn_id));
             payload.insert("user_id".to_owned(), json!(owner));
-            let value = match routes.store.query("turn.get", payload).await {
+            let value = match store.query("turn.get", payload).await {
                 Ok(v) => v,
                 Err(_) => {
                     if let Some(sub) = &wake_sub {
@@ -2416,8 +2483,9 @@ fn spawn_command_turn_settlement_watcher(
                 } else {
                     content
                 };
-                let _ = enqueue_outbox_item(
-                    &routes,
+                let _ = enqueue_outbox_item_with_store(
+                    &store,
+                    &outbox_wake,
                     owner,
                     &thread_key,
                     &answer,

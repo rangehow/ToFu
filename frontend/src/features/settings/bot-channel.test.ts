@@ -93,6 +93,7 @@ function fakeApi(view: BotAccountView = account()) {
       })),
       approveOutbox: vi.fn(async () => outbox.items[0]),
       discardOutbox: vi.fn(async () => outbox.items[0]),
+      retryOutbox: vi.fn(async () => ({ ...outbox.items[0], state: 'queued' })),
     },
     credentials: {
       list: vi.fn(async () => ({ credentials: [{ name: 'wecom_bot' }, { name: 'channel.u7.wecom.secret' }] })),
@@ -123,11 +124,11 @@ function input(label: string): HTMLInputElement {
 
 describe('bot platform settings panels', () => {
   beforeEach(() => {
-    document.body.innerHTML = ['wecom', 'qq', 'wechat']
+    document.body.innerHTML = ['feishu', 'wecom', 'qq', 'wechat', 'telegram', 'webhook']
       .map((channel) => `<div id="settingsTab_${channel}"><div id="${channel}ChannelRoot"></div></div>`).join('');
   });
   afterEach(() => {
-    for (const channel of ['wecom', 'qq', 'wechat'] as const) destroyBotTab(channel);
+    for (const channel of ['feishu', 'wecom', 'qq', 'wechat', 'telegram', 'webhook'] as const) destroyBotTab(channel);
   });
 
   it('ships a WeChat hint that names the reply-only limit and the WeCom alternative', () => {
@@ -388,5 +389,57 @@ describe('bot platform settings panels', () => {
     answer(account());
     await settle();
     expect(root().querySelector('.channel-card')).toBeNull();
+  });
+
+  it('supports first-class feishu, telegram (optional handle), webhook (optional secret), and P4 outbox retry', async () => {
+    // Telegram can be enabled with only a bot token (appId auto-discovered from getMe).
+    const tgApi = fakeApi(account({
+      channel: 'telegram', enabled: false, appId: null, identity: null, commandChat: null,
+      credential: null, status: DISABLED,
+    }));
+    runtime.Api = tgApi;
+    populateBotTab('telegram');
+    await settle();
+    const tgSecret = root('telegram').querySelector('input[type="password"]') as HTMLInputElement;
+    tgSecret.value = '123456:tg-token';
+    button('settings.bots.saveEnable', root('telegram')).click();
+    await settle();
+    expect(tgApi.channels.updateBotAccount).toHaveBeenCalledWith('telegram', {
+      enabled: true, secret: '123456:tg-token',
+    });
+
+    // Webhook can be enabled with target URL and optional HMAC secret.
+    const whApi = fakeApi(account({
+      channel: 'webhook', enabled: false, appId: null, identity: null, commandChat: null,
+      credential: null, status: DISABLED,
+    }));
+    runtime.Api = whApi;
+    populateBotTab('webhook');
+    await settle();
+    const whInputs = [...root('webhook').querySelectorAll('input')] as HTMLInputElement[];
+    whInputs[0].value = 'https://hooks.example.com/tofu';
+    button('settings.bots.saveEnable', root('webhook')).click();
+    await settle();
+    expect(whApi.channels.updateBotAccount).toHaveBeenCalledWith('webhook', {
+      enabled: true, appId: 'https://hooks.example.com/tofu',
+    });
+
+    // Feishu renders Interactive Card setup and P4 Retry action on `unknown` outbox items.
+    const fsApi = fakeApi(account({ channel: 'feishu', appId: 'cli_fs_1', commandChat: 'feishu:uid:abc' }));
+    fsApi.channels.outbox = vi.fn(async () => ({
+      items: [{
+        id: 'ob-unknown-1', thread: 'feishu:uid:abc', threadTitle: 'Owner', text: 'Milestone done',
+        replyTo: null, state: 'unknown' as const,
+        origin: { kind: 'tool' as const, conversationId: 'router-conv', turnId: 't' },
+        createdAtMs: 1, updatedAtMs: 1, externalId: null, error: 'unknown', errorDetail: 'socket closed',
+        attachments: [], approvalCode: '', authority: 'owner' as const, decision: null,
+      }],
+    }));
+    runtime.Api = fsApi;
+    populateBotTab('feishu');
+    await settle();
+    button('settings.github.retry', root('feishu')).click();
+    await settle();
+    expect(fsApi.channels.retryOutbox).toHaveBeenCalledWith('ob-unknown-1');
   });
 });

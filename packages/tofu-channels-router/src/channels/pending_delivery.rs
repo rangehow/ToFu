@@ -270,11 +270,26 @@ pub fn plan(client: &StorageV2Client, router_home: &str) -> StorageResult<Value>
                 &subscribers,
             )
         } else {
-            delivery::dispatch("channels.delivery.build_delivery", &json!({
-                "events":events.iter().map(|event| &event["entry"]).collect::<Vec<_>>(),
-                "threads":projections, "owner_uid":github.uid, "conversation_id":destination,
-                "review_account": if destination == router { &account["value"] } else { &Value::Null },
-            })).map_err(|_| protocol_error("Cannot render pending channel event delivery"))?
+            let entries: Vec<Value> = events.iter().map(|event| event["entry"].clone()).collect();
+            let projections_val = Value::Object(projections.clone());
+            let empty_quotes = HashMap::new();
+            let empty_spilled = HashMap::new();
+            delivery::build_delivery(
+                &entries,
+                &projections_val,
+                &github.uid,
+                destination,
+                if destination == router {
+                    Some(&account["value"])
+                } else {
+                    None
+                },
+                &empty_quotes,
+                &empty_spilled,
+                8000,
+            )
+            .map_err(|_| protocol_error("Cannot render pending channel event delivery"))?
+            .to_delivery_json()
         };
         let mut thread_versions = Map::new();
         for event in &events {

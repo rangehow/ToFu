@@ -10,6 +10,7 @@ use chrono::{Duration, NaiveDateTime};
 use serde_json::{json, Map, Value};
 
 use crate::channels::model::{bot_channels, channel_trait_str};
+use crate::channels::reporting::{sanitize_owner_copy, ReportEnvelope};
 use crate::error::RpcError;
 use crate::router::relay_forwarding::json_dumps_ascii_compact;
 use crate::util::{
@@ -116,6 +117,72 @@ fn duration_hm(ms: i64) -> String {
 pub fn signal_id(owner: i64, source: &str, identity: &Value) -> String {
     let s = compact_json(&json!([owner, source, identity]));
     sha256_hex(&s)[..32].to_string()
+}
+
+/// Build a strongly-typed [`ReportEnvelope::IncidentAlert`] from a watchdog fault
+/// signal, scrubbing internal UUIDs, `attemptId`/`turnId`, and raw JSON errors
+/// from owner-facing copy.
+pub fn signal_to_incident_envelope(
+    signal: &Value,
+    self_healing_actions: Vec<String>,
+    owner_intervention_needed: bool,
+    owner_action: Option<String>,
+    lang: &str,
+) -> ReportEnvelope {
+    let kind = signal
+        .pointer("/error/kind")
+        .and_then(Value::as_str)
+        .unwrap_or("fault");
+    let raw_detail = signal
+        .pointer("/error/detail")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let detail = sanitize_owner_copy(raw_detail);
+    let subject_channel = signal
+        .pointer("/subject/channel")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    let subject_project = signal
+        .pointer("/subject/projectPath")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(|p| {
+            let trimmed = p.trim_end_matches('/');
+            trimmed.rsplit('/').next().unwrap_or(trimmed)
+        });
+    let subject = subject_channel
+        .map(|ch| {
+            let label = channel_trait_str(ch, "label");
+            if label.is_empty() {
+                ch.to_string()
+            } else {
+                label
+            }
+        })
+        .or_else(|| subject_project.map(ToString::to_string));
+
+    let is_en = crate::router::digest_messages::normalize_language(Some(lang)) == "en";
+    let title = if is_en {
+        format!("Watchdog alert: {kind}")
+    } else {
+        format!("系统监控告警：{kind}")
+    };
+    let impact = if detail.is_empty() {
+        title.clone()
+    } else {
+        detail
+    };
+    let source = if is_en { "Watchdog" } else { "系统监控" };
+    ReportEnvelope::incident_alert(
+        lang,
+        source,
+        title,
+        impact,
+        self_healing_actions,
+        owner_intervention_needed,
+        owner_action,
+        subject,
+    )
 }
 
 pub fn render_signal_notice(signal: &Value) -> String {

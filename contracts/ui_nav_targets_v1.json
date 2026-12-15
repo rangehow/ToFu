@@ -305,17 +305,6 @@
       }
     },
     {
-      "key": "dx",
-      "scheme": "setting",
-      "tab": "messaging",
-      "tabLevel": true,
-      "platform": "dx",
-      "name": {
-        "zh": "大象",
-        "en": "Daxiang"
-      }
-    },
-    {
       "key": "github",
       "scheme": "setting",
       "tab": "messaging",
@@ -357,6 +346,28 @@
       "name": {
         "zh": "微信",
         "en": "WeChat"
+      }
+    },
+    {
+      "key": "telegram",
+      "scheme": "setting",
+      "tab": "messaging",
+      "tabLevel": true,
+      "platform": "telegram",
+      "name": {
+        "zh": "Telegram",
+        "en": "Telegram"
+      }
+    },
+    {
+      "key": "webhook",
+      "scheme": "setting",
+      "tab": "messaging",
+      "tabLevel": true,
+      "platform": "webhook",
+      "name": {
+        "zh": "Webhook",
+        "en": "Webhook"
       }
     },
     {

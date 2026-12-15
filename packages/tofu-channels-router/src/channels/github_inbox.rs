@@ -385,25 +385,14 @@ impl Poll<'_> {
         };
         let mut record = row["value"].clone();
         if !record.is_object() {
-            record = runtime::dispatch(
-                "channels.store.default_thread",
-                &json!({"key":key,"kind":parsed.kind}),
-            )
-            .map_err(|_| protocol_error("Invalid GitHub thread projection"))?["thread"]
-                .clone();
+            record = runtime::default_thread_record(key, &parsed.kind);
         }
         let mode = policy::effective_mode(&parsed, Some(&record), Some(account));
         if !thread.title.is_empty() {
             record["title"] = json!(thread.title);
         }
         if mode != "ignore" {
-            let window = github::dispatch(
-                "channels.github.thread_window",
-                &json!({"record":record,"frontier":frontier,"skew":skew}),
-            )
-            .map_err(|_| protocol_error("Invalid GitHub thread cursor"))?;
-            let start = window["start"].as_i64().unwrap_or(frontier);
-            let floor = window["floor"].as_i64().unwrap_or_default();
+            let (floor, start) = github::thread_window(&record, frontier, skew);
             let path = format!("/repos/{repo}/issues/{number}");
             let mut state = record["github"]
                 .as_object()

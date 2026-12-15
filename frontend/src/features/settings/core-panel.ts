@@ -78,7 +78,6 @@ type CorePanelGlobals = Window & ModelRoutingAuthorityPorts & {
   _populateSearchTab?: (cfg: unknown) => void;
   _populateNetworkTab?: (cfg: unknown) => void;
   _populateAdvancedTab?: (cfg: unknown) => void;
-  _populateFeishuTab?: (cfg: unknown) => void;
   _populateMtProviderSection?: (cfg: unknown) => void;
   _populateMcpTab?: () => void;
   // Shared staged settings state (retained settings.js owner).
@@ -102,7 +101,7 @@ function globals(): CorePanelGlobals {
 const configSections = [
   ['preset', '_renderPresetsTab'], ['search', '_populateSearchTab'],
   ['network', '_populateNetworkTab'], ['advanced', '_populateAdvancedTab'],
-  ['feishu', '_populateFeishuTab'], ['translate', '_populateMtProviderSection'],
+  ['translate', '_populateMtProviderSection'],
 ] as const;
 
 // ══════════════════════════════════════════════════════

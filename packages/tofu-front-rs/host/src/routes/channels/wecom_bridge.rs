@@ -18,7 +18,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message;
 
 use tofu_channels_router::channels::contracts::channels_contract;
-use tofu_channels_router::channels::platforms;
+use tofu_channels_router::channels::{model, platforms, render};
 
 use crate::routes::{random_hex, NativeRoutes};
 
@@ -36,6 +36,7 @@ pub(crate) struct OutboundCmd {
     kind: String,
     peer: String,
     text: String,
+    marker: String,
     reply_tx: oneshot::Sender<SendOutcome>,
 }
 
@@ -52,6 +53,16 @@ impl WeComHandle {
     }
 
     pub async fn send_markdown(&self, kind: &str, peer: &str, text: &str) -> SendOutcome {
+        self.send_markdown_with_marker(kind, peer, text, "").await
+    }
+
+    pub async fn send_markdown_with_marker(
+        &self,
+        kind: &str,
+        peer: &str,
+        text: &str,
+        marker: &str,
+    ) -> SendOutcome {
         if !self.is_connected() {
             return SendOutcome::Deferred {
                 code: "not_connected".to_owned(),
@@ -59,13 +70,16 @@ impl WeComHandle {
                 detail: "The 企业微信 connection is not up".to_owned(),
             };
         }
+        let formatted =
+            render::format_outbox_text_for_channel(text, "wecom", model::disclosure_label());
         let (reply_tx, reply_rx) = oneshot::channel();
         if self
             .tx
             .send(OutboundCmd {
                 kind: kind.to_owned(),
                 peer: peer.to_owned(),
-                text: text.to_owned(),
+                text: formatted,
+                marker: marker.to_owned(),
                 reply_tx,
             })
             .is_err()
@@ -130,6 +144,7 @@ fn classify_frame_to_outcome(frame: Option<&Value>) -> SendOutcome {
         .unwrap_or("企业微信 send failed")
         .to_owned();
     match code {
+        "auth_failed" => SendOutcome::AuthFailed { detail },
         "rate_limited" => SendOutcome::Deferred {
             code: "rate_limited".to_owned(),
             retry_after_ms: Some(WECOM_RATE_LIMIT_RETRY_MS),
@@ -278,10 +293,13 @@ pub(crate) async fn run_session(
         heartbeat_override.unwrap_or_else(|| Duration::from_secs(configured_heartbeat_secs()));
     let mut heartbeat = tokio::time::interval(hb_dur);
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    // Skip immediate first tick so first ping happens after hb_dur.
+    // Skip immediate first tick so first ping (or subscribe timeout) fires after hb_dur.
     heartbeat.tick().await;
 
     let mut pending_answers: HashMap<String, oneshot::Sender<SendOutcome>> = HashMap::new();
+    let mut pending_ping_id: Option<String> = None;
+    let mut disconnect_reason =
+        "The platform closed the connection; reconnecting at the next tick".to_owned();
     let mut terminal_reported = false;
 
     loop {
@@ -292,38 +310,6 @@ pub(crate) async fn run_session(
                 let _ = ws.close(None).await;
                 terminal_reported = true;
                 break;
-            }
-            _ = heartbeat.tick(), if is_subscribed => {
-                let ping = json!({"cmd": "ping", "headers": {"req_id": new_req_id()}});
-                if ws.send(Message::Text(ping.to_string().into())).await.is_err() {
-                    break;
-                }
-            }
-            maybe_cmd = outbound_rx.recv(), if is_subscribed => {
-                let Some(cmd) = maybe_cmd else {
-                    break;
-                };
-                let req_id = new_req_id();
-                let chat_type = if cmd.kind == "uid" { 1 } else { 2 };
-                let frame = json!({
-                    "cmd": "aibot_send_msg",
-                    "headers": {"req_id": req_id},
-                    "body": {
-                        "chatid": cmd.peer,
-                        "chat_type": chat_type,
-                        "msgtype": "markdown",
-                        "markdown": {"content": cmd.text},
-                    }
-                });
-                pending_answers.insert(req_id.clone(), cmd.reply_tx);
-                if let Err(err) = ws.send(Message::Text(frame.to_string().into())).await {
-                    if let Some(tx) = pending_answers.remove(&req_id) {
-                        let _ = tx.send(SendOutcome::Unknown {
-                            detail: format!("WebSocket send failed: {err}"),
-                        });
-                    }
-                    break;
-                }
             }
             incoming = ws.next() => {
                 let Some(frame_res) = incoming else {
@@ -338,12 +324,14 @@ pub(crate) async fn run_session(
                         let Ok(frame) = serde_json::from_str::<Value>(&raw) else {
                             continue;
                         };
+                        // Any live server frame proves the WebSocket transport is alive.
+                        pending_ping_id = None;
                         let cmd = frame.get("cmd").and_then(Value::as_str).unwrap_or("");
                         let req_id = frame
                             .pointer("/headers/req_id")
                             .and_then(Value::as_str)
                             .unwrap_or("");
-                        if cmd.is_empty() {
+                        if cmd.is_empty() || cmd == "pong" {
                             if req_id == subscribe_id {
                                 let errcode = frame.get("errcode").and_then(Value::as_i64).unwrap_or(-1);
                                 if errcode != 0 {
@@ -366,6 +354,7 @@ pub(crate) async fn run_session(
                                     break;
                                 }
                                 handle.subscribed.store(true, Ordering::Release);
+                                heartbeat.reset();
                                 set_account_status_if_matches(
                                     &routes.store,
                                     &account_key,
@@ -412,10 +401,75 @@ pub(crate) async fn run_session(
                         }
                     }
                     Message::Ping(data) => {
+                        pending_ping_id = None;
                         let _ = ws.send(Message::Pong(data)).await;
+                    }
+                    Message::Pong(_) => {
+                        pending_ping_id = None;
                     }
                     Message::Close(_) => break,
                     _ => {}
+                }
+            }
+            maybe_cmd = outbound_rx.recv(), if is_subscribed => {
+                let Some(cmd) = maybe_cmd else {
+                    break;
+                };
+                let req_id = if !cmd.marker.is_empty() && !pending_answers.contains_key(&cmd.marker) {
+                    cmd.marker.clone()
+                } else {
+                    new_req_id()
+                };
+                let chat_type = if cmd.kind == "uid" { 1 } else { 2 };
+                let frame = json!({
+                    "cmd": "aibot_send_msg",
+                    "headers": {"req_id": req_id},
+                    "body": {
+                        "chatid": cmd.peer,
+                        "chat_type": chat_type,
+                        "msgtype": "markdown",
+                        "markdown": {"content": cmd.text},
+                    }
+                });
+                pending_answers.insert(req_id.clone(), cmd.reply_tx);
+                if let Err(err) = ws.send(Message::Text(frame.to_string().into())).await {
+                    if let Some(tx) = pending_answers.remove(&req_id) {
+                        let outcome = match err {
+                            tokio_tungstenite::tungstenite::Error::ConnectionClosed
+                            | tokio_tungstenite::tungstenite::Error::AlreadyClosed => {
+                                SendOutcome::Deferred {
+                                    code: "not_connected".to_owned(),
+                                    retry_after_ms: None,
+                                    detail: format!("WebSocket closed before write: {err}"),
+                                }
+                            }
+                            other => SendOutcome::Unknown {
+                                detail: format!("WebSocket send failed: {other}"),
+                            },
+                        };
+                        let _ = tx.send(outcome);
+                    }
+                    break;
+                }
+            }
+            _ = heartbeat.tick() => {
+                if !is_subscribed {
+                    // Subscribe handshake timed out within one platform heartbeat window.
+                    disconnect_reason = "企业微信 subscribe handshake timed out; reconnecting".to_owned();
+                    let _ = ws.close(None).await;
+                    break;
+                }
+                if pending_ping_id.is_some() {
+                    // Previous ping was never acknowledged within `heartbeatIntervalS`: zombie socket.
+                    disconnect_reason = "企业微信 heartbeat ping timed out; reconnecting".to_owned();
+                    let _ = ws.close(None).await;
+                    break;
+                }
+                let ping_id = new_req_id();
+                let ping = json!({"cmd": "ping", "headers": {"req_id": ping_id}});
+                pending_ping_id = Some(ping_id);
+                if ws.send(Message::Text(ping.to_string().into())).await.is_err() {
+                    break;
                 }
             }
         }
@@ -431,7 +485,7 @@ pub(crate) async fn run_session(
             &account_key,
             Some(&binding),
             "disconnected",
-            "The platform closed the connection; reconnecting at the next tick",
+            &disconnect_reason,
             false,
         )
         .await;

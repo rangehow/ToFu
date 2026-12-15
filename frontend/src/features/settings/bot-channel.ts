@@ -44,15 +44,27 @@ interface Lifetime {
   renders: number;
 }
 
-export const BOT_CHANNELS: readonly BotChannel[] = ['wecom', 'qq', 'wechat'];
+export const BOT_CHANNELS: readonly BotChannel[] = ['feishu', 'wecom', 'qq', 'wechat', 'telegram', 'webhook'];
 const CONFIGURABLE_MODES: ConfigurableThreadMode[] = ['watch', 'mentions', 'ignore'];
 const REPLY_POLICIES: ReplyPolicy[] = ['notify', 'draft', 'auto', 'never'];
-const PANEL_NAMES: Record<BotChannel, string> = { wecom: 'Wecom', qq: 'Qq', wechat: 'Wechat' };
-const NAME_KEYS = { wecom: 'settings.tabWecom', qq: 'settings.tabQq', wechat: 'settings.tabWechat' } as const;
+const PANEL_NAMES: Record<BotChannel, string> = {
+  feishu: 'Feishu', wecom: 'Wecom', qq: 'Qq', wechat: 'Wechat', telegram: 'Telegram', webhook: 'Webhook',
+};
+const NAME_KEYS = {
+  feishu: 'settings.tabFeishu',
+  wecom: 'settings.tabWecom',
+  qq: 'settings.tabQq',
+  wechat: 'settings.tabWechat',
+  telegram: 'settings.tabTelegram',
+  webhook: 'settings.tabWebhook',
+} as const;
 const lifetimes: Record<BotChannel, Lifetime> = {
+  feishu: { scope: null, generation: 0, renders: 0 },
   wecom: { scope: null, generation: 0, renders: 0 },
   qq: { scope: null, generation: 0, renders: 0 },
   wechat: { scope: null, generation: 0, renders: 0 },
+  telegram: { scope: null, generation: 0, renders: 0 },
+  webhook: { scope: null, generation: 0, renders: 0 },
 };
 
 const NEEDS_ACTION = new Set(['needs_login', 'kicked', 'error']);
@@ -113,10 +125,17 @@ function renderAccount(channel: BotChannel, state: BotState, view: CommandView):
     actions.appendChild(reconnect);
   }
   if (channel !== 'wechat' || credential) {
+    const canEnable = channel === 'wechat'
+      ? !!credential
+      : channel === 'telegram'
+        ? !!credential
+        : channel === 'webhook'
+          ? !!account.appId
+          : !!(credential && account.appId);
     const toggle = createButton({
       label: account.enabled ? t('settings.github.disable') : t('settings.github.enable'),
       variant: account.enabled ? 'secondary' : 'primary',
-      disabled: !account.enabled && (!credential || (channel !== 'wechat' && !account.appId)),
+      disabled: !account.enabled && !canEnable,
       onClick: () => { void runCommand(view, toggle, update(channel, { enabled: !account.enabled })); },
     });
     actions.appendChild(toggle);
@@ -125,13 +144,15 @@ function renderAccount(channel: BotChannel, state: BotState, view: CommandView):
     label: t('settings.github.refresh'), variant: 'ghost', onClick: () => { void view.reload(); },
   }));
   const footer = cardSection(actions);
-  if (channel !== 'wechat' && !credential) footer.appendChild(hint(t('settings.bots.needsCredential')));
+  if (channel !== 'wechat' && channel !== 'webhook' && !credential) footer.appendChild(hint(t('settings.bots.needsCredential')));
   if (stopped && account.status.state === 'kicked') footer.appendChild(hint(t('settings.bots.hint.kicked')));
   section.appendChild(footer);
   return section;
 }
 
-function renderCredentials(channel: 'wecom' | 'qq', state: BotState, view: CommandView): HTMLElement {
+type CredentialBotChannel = Exclude<BotChannel, 'wechat'>;
+
+function renderCredentials(channel: CredentialBotChannel, state: BotState, view: CommandView): HTMLElement {
   const { account } = state;
   const section = card(t('settings.bots.credentials'));
   const enable = account.enabled ? {} : { enabled: true };
@@ -145,6 +166,8 @@ function renderCredentials(channel: 'wecom' | 'qq', state: BotState, view: Comma
   secret.autocomplete = 'off';
   secret.spellcheck = false;
   const row = element('div', 'channel-actions');
+  const appRequired = channel !== 'telegram';
+  const secretRequired = channel !== 'webhook';
   const save = createButton({
     label: account.enabled ? t('settings.bots.save') : t('settings.bots.saveEnable'),
     variant: 'primary',
@@ -152,16 +175,16 @@ function renderCredentials(channel: 'wecom' | 'qq', state: BotState, view: Comma
       const value = secret.value.trim();
       secret.value = '';
       const appId = appInput.value.trim();
-      if (!appId) {
+      if (appRequired && !appId) {
         appInput.focus();
         return;
       }
-      if (!value && !account.credential) {
+      if (secretRequired && !value && !account.credential) {
         secret.focus();
         return;
       }
       const body: BotAccountUpdate = { ...enable };
-      if (!account.enabled && appId !== account.appId) body.appId = appId;
+      if (!account.enabled && appId && appId !== account.appId) body.appId = appId;
       if (value) body.secret = value;
       void runCommand(view, save, update(channel, body));
     },
@@ -186,7 +209,7 @@ function renderCredentials(channel: 'wecom' | 'qq', state: BotState, view: Comma
     });
     const use = createButton({
       label: account.enabled ? t('settings.github.vaultUse') : t('settings.github.vaultUseEnable'),
-      disabled: !account.appId,
+      disabled: appRequired && !account.appId,
       onClick: () => {
         const credentialName = (entry.control as HTMLSelectElement).value;
         void runCommand(view, use, update(channel, { credentialName, ...enable }));
@@ -199,7 +222,7 @@ function renderCredentials(channel: 'wecom' | 'qq', state: BotState, view: Comma
   return section;
 }
 
-function renderPairing(channel: 'wecom' | 'qq', state: BotState, view: CommandView): HTMLElement {
+function renderPairing(channel: CredentialBotChannel, state: BotState, view: CommandView): HTMLElement {
   const { account } = state;
   const section = card(t('settings.bots.pairing'));
   const actions = element('div', 'channel-actions');
@@ -216,9 +239,10 @@ function renderPairing(channel: 'wecom' | 'qq', state: BotState, view: CommandVi
     if (account.identity) {
       section.appendChild(hint(t('settings.bots.paired', { owner: account.identity.name || account.identity.uid })));
     }
+    const pairDisabled = channel === 'webhook' ? !account.appId : !account.credential;
     const pair = createButton({
       label: t('settings.bots.pairNew'), variant: account.identity ? 'secondary' : 'primary',
-      disabled: !account.credential,
+      disabled: pairDisabled,
       onClick: () => { void runCommand(view, pair, update(channel, { pair: true })); },
     });
     actions.appendChild(pair);
@@ -361,9 +385,14 @@ function render(channel: BotChannel, state: BotState, current: number): void {
   cards.push(renderSetup(channel), renderThreads(channel, state, view, current), outboxCard(state.outbox, {
     title: t('settings.github.outbox'), empty: t('settings.bots.outboxEmpty'),
     approve: t('settings.github.approve'), discard: t('settings.github.discard'),
+    retry: t('settings.github.retry'),
     state: stateLabel,
     code: (code) => t('settings.channels.approvalCode', { code }),
-  }, view, { approve: (id) => channelsApi().approveOutbox(id), discard: (id) => channelsApi().discardOutbox(id) }),
+  }, view, {
+    approve: (id) => channelsApi().approveOutbox(id),
+    discard: (id) => channelsApi().discardOutbox(id),
+    retry: (id) => channelsApi().retryOutbox(id),
+  }),
   audit.el);
   root.replaceChildren(...cards);
   if (life.scope) {

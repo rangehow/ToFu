@@ -8,6 +8,7 @@ use std::sync::OnceLock;
 use regex::Regex;
 use serde_json::{json, Map, Value};
 
+use crate::channels::reporting::{DecisionChoice, ReportEnvelope};
 use crate::error::RpcError;
 use crate::util::{canonical_json_sorted, sha256_hex};
 
@@ -316,6 +317,111 @@ request name this question and restate it, so the Project Router cannot read the
 instruction. Never answer for the owner."
     ));
     lines.join("\n")
+}
+
+/// Build a strongly-typed [`ReportEnvelope::DecisionRequest`] from a project
+/// coordinator question card for cross-platform IM delivery.
+pub fn owner_question_envelope(question: &Value, lang: &str) -> ReportEnvelope {
+    let raw_path = question
+        .get("projectPath")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let trimmed = raw_path.trim_end_matches('/');
+    let base = trimmed.rsplit('/').next().unwrap_or("");
+    let project = if base.is_empty() { raw_path } else { base };
+    let blocking = question
+        .get("blocking")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let problem = question_restatement(question);
+    let default_text = question
+        .get("default")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let raw_options: Vec<DecisionChoice> = question
+        .get("options")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .enumerate()
+                .map(|(i, opt)| DecisionChoice {
+                    code: format!("选项{}", i + 1),
+                    label: opt
+                        .get("label")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    rationale: opt
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                })
+                .filter(|c| !c.label.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let is_en = crate::router::digest_messages::normalize_language(Some(lang)) == "en";
+    let (recommended, alternatives) = if let Some((first, rest)) = raw_options.split_first() {
+        (first.clone(), rest.to_vec())
+    } else if !default_text.is_empty() {
+        (
+            DecisionChoice {
+                code: if is_en { "default" } else { "默认" }.to_string(),
+                label: default_text.to_string(),
+                rationale: String::new(),
+            },
+            Vec::new(),
+        )
+    } else {
+        (
+            DecisionChoice {
+                code: if is_en { "reply" } else { "回复" }.to_string(),
+                label: if is_en {
+                    "Reply directly with your decision".to_string()
+                } else {
+                    "直接回复你的决定".to_string()
+                },
+                rationale: String::new(),
+            },
+            Vec::new(),
+        )
+    };
+    let title = if is_en {
+        format!("{project} Lead Question")
+    } else {
+        format!("{project} 负责人待拍板")
+    };
+    let reply_instruction = if is_en {
+        "Reply directly here (your answer is forwarded verbatim to the project lead).".to_string()
+    } else {
+        "直接回复你的选择或意见（总负责人将原样转交项目负责人）。".to_string()
+    };
+    ReportEnvelope::decision_request(
+        lang,
+        project,
+        title,
+        if problem.is_empty() {
+            title_or_fallback(project, is_en)
+        } else {
+            problem
+        },
+        blocking,
+        recommended,
+        alternatives,
+        reply_instruction,
+        None,
+    )
+}
+
+fn title_or_fallback(project: &str, is_en: bool) -> String {
+    if is_en {
+        format!("Question from {project} lead")
+    } else {
+        format!("{project} 负责人需要你的决定")
+    }
 }
 
 pub fn owner_question_text(question: &Value) -> String {

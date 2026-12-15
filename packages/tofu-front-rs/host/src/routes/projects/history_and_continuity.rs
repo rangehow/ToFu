@@ -517,7 +517,7 @@ pub(in crate::routes) async fn coordinator_progress_summary(
     owner: i64,
     binding: &super::super::router::CoordinationBinding,
 ) -> Result<Option<Map<String, Value>>, ProjectRouteError> {
-    use tofu_channels_router::router::owner_ops::dispatch_projects_misc;
+    use tofu_channels_router::router::owner_ops::{projects_proactive_view, projects_wire};
 
     let Some(head) = read_progress_head(
         routes,
@@ -530,20 +530,9 @@ pub(in crate::routes) async fn coordinator_progress_summary(
     else {
         return Ok(None);
     };
-    let progress = dispatch_projects_misc(
-        "projects.proactive_view",
-        &json!({
-            "head":head,"now_ms":now_millis(),
-        }),
-    )
-    .map_err(|_| integrity_err("Invalid Coordinator progress summary"))?;
-    let mut wire = dispatch_projects_misc(
-        "projects.wire",
-        &json!({
-            "page":{"projects":[progress["view"]]},
-        }),
-    )
-    .map_err(|_| integrity_err("Invalid Coordinator progress summary"))?;
+    let view = Value::Object(projects_proactive_view(Some(&head), &[], now_millis()));
+    let mut wire = projects_wire(&[view], Value::Null)
+        .map_err(|_| integrity_err("Invalid Coordinator progress summary"))?;
     let Some(Value::Object(summary)) = wire
         .get_mut("projects")
         .and_then(Value::as_array_mut)
@@ -1718,8 +1707,8 @@ async fn load_progress_assignments(
     }
 
     // 2. Delegated worker assignments from `project.worker.assignment.v1`
-    //    (owner-prefixed paginated scan so active assignments beyond 200 are never dropped).
-    let owner_prefix = format!("{owner}:");
+    //    (owner-scoped paginated scan covering both `{owner}:*` and legacy unprefixed keys
+    //    so active assignments beyond 200 are never dropped).
     let mut worker_records: Vec<Value> = Vec::new();
     let mut after_key: Option<String> = None;
     loop {
@@ -1728,7 +1717,6 @@ async fn load_progress_assignments(
                 "namespace".to_owned(),
                 Value::String(WORKER_ASSIGNMENT_NAMESPACE.to_owned()),
             ),
-            ("prefix".to_owned(), Value::String(owner_prefix.clone())),
             ("user_id".to_owned(), Value::from(owner)),
             ("limit".to_owned(), Value::from(200)),
         ]);

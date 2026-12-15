@@ -483,12 +483,9 @@ pub(super) fn op_transition_resume_parts(payload: &Value) -> Result<Value, RpcEr
     Ok(json!({ "changed": true, "record": Value::Object(rec) }))
 }
 
-pub(super) fn op_plan_execute_pass(payload: &Value) -> Result<Value, RpcError> {
-    let items = payload
-        .get("items")
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
+/// Group active outbox items by thread in ascending `(queueSeq, id)` order,
+/// skipping `draft` and `failed` items. Returns index groups into `items`.
+pub fn plan_execute_pass(items: &[Value]) -> Vec<Vec<usize>> {
     let mut order: Vec<String> = Vec::new();
     let mut by_thread: HashMap<String, Vec<(i64, String, usize)>> = HashMap::new();
     for (idx, item) in items.iter().enumerate() {
@@ -508,7 +505,7 @@ pub(super) fn op_plan_execute_pass(payload: &Value) -> Result<Value, RpcError> {
         }
         by_thread.entry(thread).or_default().push((seq, id, idx));
     }
-    let mut groups: Vec<Value> = Vec::new();
+    let mut groups: Vec<Vec<usize>> = Vec::new();
     for thread in order {
         let mut entries = by_thread.remove(&thread).unwrap_or_default();
         entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
@@ -524,9 +521,22 @@ pub(super) fn op_plan_execute_pass(payload: &Value) -> Result<Value, RpcError> {
             .map(|(_, _, idx)| idx)
             .collect();
         if !indices.is_empty() {
-            groups.push(json!(indices));
+            groups.push(indices);
         }
     }
+    groups
+}
+
+pub(super) fn op_plan_execute_pass(payload: &Value) -> Result<Value, RpcError> {
+    let items = payload
+        .get("items")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let groups: Vec<Value> = plan_execute_pass(items)
+        .into_iter()
+        .map(|g| json!(g))
+        .collect();
     Ok(json!({ "groups": groups }))
 }
 

@@ -247,8 +247,11 @@ pub(super) async fn read_office_facts(
                     .get("board")
                     .and_then(|board| board["revision"].as_u64());
                 if let Some(revision) = revision.filter(|revision| *revision > 0) {
-                    let wire = json!({"lead": lead, "revision": revision});
-                    if let Some(key) = boards.record("office_facts.board_fact", &wire) {
+                    let fact = tofu_channels_router::router::office_facts::board_fact(
+                        &lead,
+                        &json!(revision),
+                    );
+                    if let Some(key) = boards.insert_fact(fact) {
                         board_bindings.insert(key, binding.revision);
                     }
                 } else {
@@ -262,10 +265,9 @@ pub(super) async fn read_office_facts(
             Ok(report) if !report["latest"].is_null() => {
                 let mut pointer = report["latest"].clone();
                 pointer["unread"] = report["unread"].clone();
-                reports.record(
-                    "office_facts.report_fact",
-                    &json!({"lead": lead, "pointer": pointer}),
-                );
+                reports.insert_fact(tofu_channels_router::router::office_facts::report_fact(
+                    &lead, &pointer,
+                ));
             }
             Ok(_) => {}
             Err(_) => reports.coverage = "unavailable",
@@ -333,9 +335,10 @@ pub(super) async fn read_office_facts(
                             if let Some(tid) = turn_id.filter(|s| !s.is_empty()) {
                                 doc_in.insert("turnId".to_owned(), json!(tid));
                             }
-                            documents.record(
-                                "office_facts.document_fact",
-                                &json!({ "result": Value::Object(doc_in) }),
+                            documents.insert_fact(
+                                tofu_channels_router::router::office_facts::document_fact(
+                                    &Value::Object(doc_in),
+                                ),
                             );
                         }
                     } else if !asgn["execution"].is_null()
@@ -362,9 +365,10 @@ pub(super) async fn read_office_facts(
                             if let Some(tid) = turn_id.filter(|s| !s.is_empty()) {
                                 res_in.insert("turnId".to_owned(), json!(tid));
                             }
-                            reports.record(
-                                "office_facts.result_fact",
-                                &json!({ "result": Value::Object(res_in) }),
+                            reports.insert_fact(
+                                tofu_channels_router::router::office_facts::result_fact(
+                                    &Value::Object(res_in),
+                                ),
                             );
                         }
                     }
@@ -451,10 +455,9 @@ pub(super) async fn read_office_facts(
                 {
                     doc_in.insert("turnId".to_owned(), json!(tid));
                 }
-                documents.record(
-                    "office_facts.document_fact",
-                    &json!({ "result": Value::Object(doc_in) }),
-                );
+                documents.insert_fact(tofu_channels_router::router::office_facts::document_fact(
+                    &Value::Object(doc_in),
+                ));
             }
         }
     }
@@ -584,22 +587,15 @@ pub(super) async fn read_office_facts(
                     }
                 }
             }
-            match tofu_channels_router::router::dispatch(
-                "office_facts.build_busy_facts",
-                &json!({
-                    "running": Value::Object(running),
-                    "placements": Value::Object(placements),
-                    "previous": [],
-                }),
-            ) {
-                Ok(res) => {
-                    if let Some(map) = res.get("facts").and_then(Value::as_object) {
-                        for (k, v) in map {
-                            busy.facts.insert(k.clone(), v.clone());
-                        }
-                    }
+            let res = tofu_channels_router::router::office_facts::build_busy_facts(&json!({
+                "running": Value::Object(running),
+                "placements": Value::Object(placements),
+                "previous": [],
+            }));
+            if let Some(map) = res.get("facts").and_then(Value::as_object) {
+                for (k, v) in map {
+                    busy.facts.insert(k.clone(), v.clone());
                 }
-                Err(_) => busy.coverage = "unavailable",
             }
         }
         Ok(Value::Null) => {}
@@ -674,13 +670,10 @@ pub(super) async fn read_office_facts(
                 {
                     q_fact_in.insert("turnId".to_owned(), json!(tid));
                 }
-                decisions.record(
-                    "office_facts.question_fact",
-                    &json!({
-                        "lead": Value::Object(lead),
-                        "question": Value::Object(q_fact_in),
-                    }),
-                );
+                decisions.insert_fact(tofu_channels_router::router::office_facts::question_fact(
+                    &Value::Object(lead),
+                    &Value::Object(q_fact_in),
+                ));
             }
         }
         Err(_) => decisions.coverage = "unavailable",
@@ -776,21 +769,12 @@ pub(super) async fn read_office_facts(
         Err(_) => alarms.coverage = "unavailable",
     }
     if alarms.coverage == "complete" {
-        match tofu_channels_router::router::dispatch(
-            "office_facts.build_alarm_facts",
-            &json!({
-                "alarms": alarm_inputs,
-                "fallback": watchdog_conv_id,
-            }),
-        ) {
-            Ok(res) => {
-                if let Some(map) = res.get("facts").and_then(Value::as_object) {
-                    for (k, v) in map {
-                        alarms.facts.insert(k.clone(), v.clone());
-                    }
-                }
-            }
-            Err(_) => alarms.coverage = "unavailable",
+        let map = tofu_channels_router::router::office_facts::build_alarm_facts(
+            &alarm_inputs,
+            &watchdog_conv_id,
+        );
+        for (k, v) in map {
+            alarms.facts.insert(k, v);
         }
     }
 

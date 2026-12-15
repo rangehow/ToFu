@@ -864,30 +864,26 @@
         <!-- Devices defaults + link to the Devices page (frontend/src/settings-panels/devices.html) -->
         <!-- SETTINGS_PANEL:devices -->
 
-        <!-- ═══ Feishu Tab ═══ -->
-        <!-- ═══ Feishu Tab ═══ (panel markup extracted to
-             static/settings_panels/feishu.html; spliced in at render time
-             by routes/common.py via lib/settings_panels.inject_panels) -->
+        <!-- ═══ Feishu channel Tab ═══ (source frontend/src/settings-panels/feishu.html;
+             behavior frontend/src/features/settings/bot-channel.ts) -->
         <!-- SETTINGS_PANEL:feishu -->
-
-        <!-- ═══ 大象 channel Tab ═══ (source frontend/src/settings-panels/dx.html;
-             behavior frontend/src/features/settings/dx-channel.ts) -->
-        <!-- SETTINGS_PANEL:dx -->
 
         <!-- ═══ GitHub channel Tab ═══ (source frontend/src/settings-panels/github.html;
              behavior frontend/src/features/settings/github-channel.ts) -->
         <!-- SETTINGS_PANEL:github -->
 
         <!-- ═══ 消息平台 Tab ═══ (source frontend/src/settings-panels/messaging.html; behavior
-             frontend/src/features/settings/messaging-platforms.ts, which moves the feishu, dx,
-             github and bot platform panels above and below into its collapsible sections) -->
+             frontend/src/features/settings/messaging-platforms.ts, which moves the feishu,
+             wecom, qq, wechat, telegram, webhook and github panels into its collapsible sections) -->
         <!-- SETTINGS_PANEL:messaging -->
 
-        <!-- ═══ 企业微信 / QQ / 微信 bot panels ═══ (sources frontend/src/settings-panels/{wecom,qq,wechat}.html;
+        <!-- ═══ Bot / IM channel panels ═══ (sources frontend/src/settings-panels/{wecom,qq,wechat,telegram,webhook}.html;
              behavior frontend/src/features/settings/bot-channel.ts) -->
         <!-- SETTINGS_PANEL:wecom -->
         <!-- SETTINGS_PANEL:qq -->
         <!-- SETTINGS_PANEL:wechat -->
+        <!-- SETTINGS_PANEL:telegram -->
+        <!-- SETTINGS_PANEL:webhook -->
 
         <!-- ═══ OAuth Subscription Login Tab ═══ -->
         <!-- ═══ OAuth Subscription Login Tab ═══ (panel markup extracted to

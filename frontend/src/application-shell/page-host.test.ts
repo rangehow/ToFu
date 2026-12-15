@@ -130,4 +130,10 @@ describe('workspace page host landing recovery', () => {
     expect(document.documentElement.hasAttribute('data-landing')).toBe(false);
     expect(document.body.dataset.workspace).toBe('world');
   });
+
+  it('recognizes #/knowledge as a first-class workspace', async () => {
+    const pageHost = await import('./page-host');
+    expect(pageHost.workspaceFromPath('knowledge')).toBe('knowledge');
+    expect(pageHost.workspaceFromPath('knowledge/search')).toBe('knowledge');
+  });
 });

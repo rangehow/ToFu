@@ -147,21 +147,14 @@
 .memory-list::-webkit-scrollbar-thumb{background:var(--border);border-radius:var(--radius-pill)}
 .memory-list::-webkit-scrollbar-thumb:hover{background:var(--border-light)}
 
-/* ── Loading ── */
+/* ── Loading (reuses single-source .ui-skeleton from 30-ui-kit.css) ── */
 .memory-loading{
-  padding:var(--space-8) var(--space-5);display:flex;align-items:center;justify-content:center;gap:var(--space-2);
-  color:var(--m-ink-soft);font-size:var(--font-size-sm);font-weight:var(--weight-medium);
+  padding:var(--space-4) var(--space-5);display:flex;flex-direction:column;gap:var(--space-3);
 }
-.memory-loading-dot{
-  width:6px;height:6px;border-radius:var(--radius-pill);
-  background:var(--m-gold);
-  animation:memoryDotPulse .8s ease-in-out infinite alternate;
+.memory-loading-card{
+  padding:var(--space-3);border:1px solid var(--border);border-radius:var(--radius-sm);
+  background:var(--surface-panel);
 }
-.memory-loading-dot:nth-child(2){animation-delay:.15s}
-.memory-loading-dot:nth-child(3){animation-delay:.3s}
-@keyframes memoryDotPulse{from{opacity:.3}to{opacity:1}}
-
-@keyframes skeletonShimmer{0%{background-position:200% 0}100%{background-position:-200% 0}}
 
 /* ── Empty / Error ── */
 .memory-empty{text-align:center;padding:var(--space-10) var(--space-5);color:var(--m-ink-soft)}

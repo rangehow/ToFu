@@ -313,6 +313,20 @@ body[data-workspace="devices"] .topbar > :not(.toggle-sidebar-btn) { display: no
   body[data-workspace="devices"] .topbar { display: none; }
 }
 
+/* First-class Knowledge Studio workspace (`#/knowledge`) mounts in .main
+ * beneath the topbar so users can jump seamlessly between Chat, Office,
+ * Paper, and Knowledge while preserving stacking isolation below shell modals. */
+#knowledgePageContainer { display: none; }
+body[data-workspace="knowledge"] #knowledgePageContainer {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  isolation: isolate;
+}
+body[data-workspace="knowledge"] .main > :not(#knowledgePageContainer):not(.topbar) { display: none; }
+
 @media (prefers-reduced-motion: reduce) {
   .resource-dock__bar,
   .sidebar-devices-pill,

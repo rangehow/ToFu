@@ -47,11 +47,19 @@ function _mydayGoalBoard() {
 }
 
 function openDailyReport() {
-  document.getElementById('dailyReportModal').classList.add('open');
+  if (typeof runtimeScope !== 'undefined' && typeof runtimeScope._openMyDayDialog === 'function') {
+    runtimeScope._openMyDayDialog(closeDailyReport);
+  } else {
+    document.getElementById('dailyReportModal')?.classList.add('open');
+  }
   _mydayShowToday();
 }
 function closeDailyReport() {
-  document.getElementById('dailyReportModal').classList.remove('open');
+  if (typeof runtimeScope !== 'undefined' && typeof runtimeScope._closeMyDayDialog === 'function') {
+    runtimeScope._closeMyDayDialog();
+  } else {
+    document.getElementById('dailyReportModal')?.classList.remove('open');
+  }
   if (typeof runtimeScope !== 'undefined') runtimeScope.MyDayTokenCosts?.hide();
 }
 

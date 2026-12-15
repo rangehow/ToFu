@@ -6,7 +6,7 @@
   background: var(--composer-background);
   border: 1px solid var(--border);
   border-radius: var(--conversation-process-radius);
-  box-shadow: 0 2px 12px color-mix(in srgb, var(--text-primary) 6%, transparent);
+  box-shadow: var(--shadow-card);
   margin-top: var(--space-3);
   transition: border-color var(--motion-base) ease, box-shadow var(--motion-base) ease;
   isolation: isolate;

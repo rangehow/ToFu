@@ -2238,9 +2238,7 @@ runtimeScope._handlePaperFileUpload = _handlePaperFileUpload;
 runtimeScope._setPaperDescribeDraft = _setPaperDescribeDraft;
 runtimeScope._showPaperLanding = _showPaperLanding;
 runtimeScope._showPaperLandingForNew = _showPaperLandingForNew;
-runtimeScope._togglePaperReportExportMenu = _togglePaperReportExportMenu;
 runtimeScope._togglePaperReportModelDropdown = _togglePaperReportModelDropdown;
-runtimeScope._togglePaperReviewExportMenu = _togglePaperReviewExportMenu;
 runtimeScope._togglePaperReviewModelDropdown = _togglePaperReviewModelDropdown;
 runtimeScope._toggleReviewVenueDropdown = _toggleReviewVenueDropdown;
 // END GENERATED LAZY RUNTIME ACTIONS

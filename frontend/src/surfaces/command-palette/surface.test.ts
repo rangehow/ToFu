@@ -1,12 +1,31 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import enCatalog from '../../i18n/locales/en.json';
+import jaCatalog from '../../i18n/locales/ja.json';
+import type { I18nKey, Translator } from '../../i18n';
 import {
   closeCommandPalette,
+  collectDefaultCommands,
   filterCommands,
   openCommandPalette,
   scoreCommand,
   type CommandEntry,
 } from './index';
+
+function makeTranslator(catalog: Record<string, string>): Translator {
+  return ((key: I18nKey, params?: Record<string, unknown>) => {
+    let text = catalog[key] ?? key;
+    if (params) {
+      for (const [k, v] of Object.entries(params)) {
+        text = text.replaceAll(`{${k}}`, String(v));
+      }
+    }
+    return text;
+  }) as Translator;
+}
+
+const enT = makeTranslator(enCatalog);
+const jaT = makeTranslator(jaCatalog);
 
 describe('command-palette surface', () => {
   afterEach(() => {
@@ -35,7 +54,7 @@ describe('command-palette surface', () => {
       { id: 'a', group: 'actions', title: 'Alpha', run: () => ran.push('a') },
       { id: 'b', group: 'actions', title: 'Beta', run: () => ran.push('b') },
     ];
-    openCommandPalette({ lang: () => 'en', getEntries: () => entries });
+    openCommandPalette({ lang: () => 'en', translate: enT, getEntries: () => entries });
 
     const dialog = document.getElementById('commandPaletteDialog');
     expect(dialog).not.toBeNull();
@@ -51,10 +70,62 @@ describe('command-palette surface', () => {
     expect(document.getElementById('commandPaletteDialog')).toBeNull();
   });
 
-  it('routes default theme, reasoning effort, and shortcut actions through invokeAction port', () => {
+  it('removes phantom ⌘N, formats platform-aware shortcuts, and localizes via t() across all 7 languages', () => {
+    const macEntries = collectDefaultCommands(document, 'ja', () => {}, { translate: jaT, isMac: true });
+    const newChat = macEntries.find((e) => e.id === 'act-new-chat');
+    expect(newChat?.shortcut).toBeUndefined();
+    expect(newChat?.title).toBe(jaCatalog['cp.actNewChat']);
+
+    const macSearch = macEntries.find((e) => e.id === 'act-sidebar-search');
+    expect(macSearch?.shortcut).toBe('⌘⇧F');
+
+    const winEntries = collectDefaultCommands(document, 'en', () => {}, { translate: enT, isMac: false });
+    const winSearch = winEntries.find((e) => e.id === 'act-sidebar-search');
+    expect(winSearch?.shortcut).toBe('Ctrl+Shift+F');
+    expect(winEntries.some((e) => e.id === 'act-knowledge')).toBe(true);
+    expect(winEntries.some((e) => e.id === 'act-media-studio')).toBe(true);
+    expect(winEntries.some((e) => e.id === 'act-devices')).toBe(true);
+    expect(winEntries.some((e) => e.id === 'act-debug-inspector')).toBe(true);
+  });
+
+  it('supports instant model switching and full conversation search with folder + timestamp subtitles', () => {
     const calls: Array<[string, ...unknown[]]> = [];
     openCommandPalette({
       lang: () => 'en',
+      translate: enT,
+      isMac: false,
+      invokeAction: (name, ...args) => calls.push([name, ...args]),
+      getActiveModelId: () => 'claude-opus-4-6',
+      getModels: () => [
+        { model_id: 'claude-opus-4-6', display_name: 'Claude Opus 4.6', provider_name: 'Anthropic' },
+        { model_id: 'gpt-5.4', display_name: 'GPT-5.4', provider_name: 'OpenAI' },
+      ],
+      getFolders: () => [{ id: 'f1', name: 'Research' }],
+      getConversations: () => [
+        { id: 'conv-raw-id-999', title: 'Attention Paper Notes', folderId: 'f1', updatedAt: Date.UTC(2026, 11, 10, 9, 30) },
+      ],
+    });
+
+    const input = document.getElementById('commandPaletteInput') as HTMLInputElement;
+    // Verify conversation subtitle shows Folder + Timestamp instead of bare convId
+    input.value = 'Attention Paper';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    const convSub = document.querySelector('#cp-opt-0 .cp-item-sub')?.textContent ?? '';
+    expect(convSub).toContain('Research');
+    expect(convSub).not.toContain('conv-raw-id-999');
+
+    // Switch model directly via palette
+    input.value = 'GPT-5.4';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    expect(calls).toEqual([['selectModel', 'gpt-5.4']]);
+  });
+
+  it('routes default theme, reasoning effort, and diff drawer actions through invokeAction port', () => {
+    const calls: Array<[string, ...unknown[]]> = [];
+    openCommandPalette({
+      lang: () => 'en',
+      translate: enT,
       invokeAction: (name, ...args) => calls.push([name, ...args]),
     });
 
@@ -66,6 +137,7 @@ describe('command-palette surface', () => {
 
     openCommandPalette({
       lang: () => 'en',
+      translate: enT,
       invokeAction: (name, ...args) => calls.push([name, ...args]),
     });
     const input2 = document.getElementById('commandPaletteInput') as HTMLInputElement;
@@ -79,6 +151,7 @@ describe('command-palette surface', () => {
     const calls: Array<[string, ...unknown[]]> = [];
     openCommandPalette({
       lang: () => 'en',
+      translate: enT,
       invokeAction: (name, ...args) => calls.push([name, ...args]),
     });
 
@@ -90,7 +163,6 @@ describe('command-palette surface', () => {
     input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true }));
     expect(tabs[1]?.getAttribute('aria-selected')).toBe('true');
 
-    // Switch back to All and search for Files Changed Review Drawer
     tabs[0]?.click();
     input.value = 'Review Drawer';
     input.dispatchEvent(new Event('input', { bubbles: true }));

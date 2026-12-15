@@ -10,7 +10,7 @@
   border-radius: 12px;
   background: var(--bg-secondary);
   border: 1px solid var(--border-light);
-  box-shadow: 0 2px 12px color-mix(in srgb, var(--text-primary) 15%, transparent);
+  box-shadow: var(--shadow-card);
   animation: queueSlideIn 0.25s cubic-bezier(0.22,1,0.36,1);
   transition: opacity 0.2s ease, transform 0.2s ease;
   /* ★ Bound the bar so a long queue scrolls INSIDE it instead of growing
@@ -389,7 +389,7 @@
    ═══════════════════════════════════════════════════════════ */
 
 /* ── Sidebar Backdrop (mobile overlay) ── */
-.sidebar-backdrop{display:none;position:fixed;inset:0;height:var(--vh100,100vh);background:color-mix(in srgb, var(--text-primary) 35%, transparent);z-index:25;opacity:0;transition:opacity .3s ease;-webkit-tap-highlight-color:transparent}
+.sidebar-backdrop{display:none;position:fixed;inset:0;height:var(--vh100,100vh);background:var(--backdrop);z-index:25;opacity:0;transition:opacity .3s ease;-webkit-tap-highlight-color:transparent}
 .sidebar-backdrop.visible{display:block;opacity:1}
 
 /* ═══════════════════════════════════════════════════════════
@@ -412,39 +412,20 @@
 @media(min-width:769px) and (max-width:1024px) and (pointer:coarse){
   /* Sidebar → fixed slide-over drawer (mirrors the phone drawer geometry, a
    * touch wider since a tablet has the room). */
-  .sidebar{position:fixed!important;left:0;top:0;bottom:0;width:min(360px,80vw);max-width:360px;min-width:auto!important;z-index:30;padding-top:env(safe-area-inset-top,0px);transform:translateX(-100%);transition:transform .3s cubic-bezier(.4,0,.2,1);box-shadow:none;will-change:transform}
-  /* The derived desktop has-rail width (rail + list-min) must NOT widen the
-   * fixed drawer — reset it; the icon-only rail lives INSIDE the drawer. Also
-   * neutralize the pre-paint html[data-rail] hint (JS hasn't added .has-rail
-   * yet on first paint, so match the hint too or the drawer paints too wide). */
-  .sidebar.has-rail,.sidebar.has-rail.rail-collapsed,
-  html[data-rail] .sidebar{width:min(360px,80vw)!important;min-width:auto!important}
-  .sidebar.collapsed{margin-left:0;transform:translateX(-100%)}
-  .sidebar.has-rail.collapsed,.sidebar.has-rail.rail-collapsed.collapsed{margin-left:0!important}
-  .sidebar:not(.collapsed){transform:translateX(0);box-shadow:4px 0 24px color-mix(in srgb, var(--text-primary) 25%, transparent)}
-  /* Tofu theme sets overflow:visible / position:relative on these for desktop
-   * dropdown popovers; re-assert containment at matching (0,2,0) specificity so
-   * the drawer clips correctly (same war the phone block fights). */
-  [data-theme="tofu"] .sidebar{position:fixed!important;overflow:hidden!important}
-  [data-theme="tofu"] .sidebar.collapsed{transform:translateX(-100%)!important}
-  [data-theme="tofu"] .sidebar:not(.collapsed){transform:translateX(0)!important}
-  /* Main pane takes the full width — it is no longer pushed by the (now fixed)
-   * sidebar. */
-  .main{width:100%!important;flex:1!important;min-width:0!important}
-  /* ★ ROOT-CAUSE FIX (portrait-tablet blank screen): the desktop tofu rule
-   * `[data-theme="tofu"] .chat-wrapper{overflow:visible}` (a dropdown-escape
-   * hatch, ~L13315) leaks into this drawer layout. With overflow:visible the
-   * wrapper (a `flex:1;min-height:0` item) no longer establishes a definite
-   * height context, so its child `.chat-container` (also `flex:1;min-height:0`)
-   * collapses to height:0 and the whole chat pane paints blank — even though
-   * `.chat-inner` has content. Re-assert containment at matching (0,2,0)
-   * specificity, exactly as the ≤768 phone block does. The toolbar-dropdown
-   * escape need is a desktop-hover concern; the drawer layout doesn't rely on it. */
-  [data-theme="tofu"] .chat-wrapper{overflow:hidden!important}
-  /* Sidebar-header action buttons get 44px touch targets (beats the tofu
-   * 0,3,0 selector — same insurance the phone block uses). */
+  .sidebar,[data-theme="tofu"] .sidebar{position:fixed;left:0;top:0;bottom:0;width:min(360px,80vw);max-width:360px;min-width:auto;z-index:30;padding-top:env(safe-area-inset-top,0px);transform:translateX(-100%);transition:transform .3s cubic-bezier(.4,0,.2,1);box-shadow:none;overflow:hidden;will-change:transform}
+  html[data-rail] .sidebar,
+  .sidebar.has-rail,
+  .sidebar.has-rail.rail-collapsed{width:min(360px,80vw);min-width:auto}
+  .sidebar.collapsed,
+  [data-theme="tofu"] .sidebar.collapsed,
+  .sidebar.has-rail.collapsed,
+  .sidebar.has-rail.rail-collapsed.collapsed{margin-left:0;transform:translateX(-100%)}
+  .sidebar:not(.collapsed),
+  [data-theme="tofu"] .sidebar:not(.collapsed){transform:translateX(0);box-shadow:var(--shadow-modal)}
+  .main{width:100%;flex:1;min-width:0}
+  [data-theme="tofu"] .chat-wrapper{overflow:hidden}
   .sidebar-header-actions .action-btn,
-  [data-theme="tofu"] .sidebar-header .action-btn{width:44px!important;height:44px!important}
+  [data-theme="tofu"] .sidebar-header .action-btn{width:44px;height:44px}
   /* Comfortable touch rows for the conversation list. */
   .conv-item{min-height:48px}
 
@@ -519,10 +500,10 @@
    * move the submenus + standalone actions into the "···" bottom sheet and free
    * the row width, so the model picker keeps its natural size. */
   #submenuExtras,#submenuFlow,#submenuMode,
-  #imageGenBtn,#projectBtn{display:none!important}
-  .mobile-more-btn{display:flex!important;width:40px;height:40px;align-items:center;
-    justify-content:center;flex-shrink:0;border:1.5px solid var(--border);
-    border-radius:12px;background:var(--bg-tertiary);color:var(--text-secondary);
+  #imageGenBtn,#projectBtn{display:none}
+  .mobile-more-btn{display:flex;width:40px;height:40px;align-items:center;
+    justify-content:center;flex-shrink:0;border:1px solid var(--border-control);
+    border-radius:var(--radius);background:var(--bg-tertiary);color:var(--text-secondary);
     cursor:pointer;box-sizing:border-box}
   /* Model picker must NOT shrink below a readable width now that the row has
    * room — pin a floor so it can never collapse to a sliver again. */
@@ -554,10 +535,10 @@
    frontend/src/. */
 @media (pointer:coarse) and (min-width:1025px){
   #submenuExtras,#submenuFlow,#submenuMode,
-  #imageGenBtn,#projectBtn{display:none!important}
-  .mobile-more-btn{display:flex!important;width:40px;height:40px;align-items:center;
-    justify-content:center;flex-shrink:0;border:1.5px solid var(--border);
-    border-radius:12px;background:var(--bg-tertiary);color:var(--text-secondary);
+  #imageGenBtn,#projectBtn{display:none}
+  .mobile-more-btn{display:flex;width:40px;height:40px;align-items:center;
+    justify-content:center;flex-shrink:0;border:1px solid var(--border-control);
+    border-radius:var(--radius);background:var(--bg-tertiary);color:var(--text-secondary);
     cursor:pointer;box-sizing:border-box}
   /* Model picker must NOT shrink below a readable width now that the row has
    * room — pin a floor so it can never collapse to a sliver again. */
@@ -574,18 +555,11 @@
 /* ── Mobile: max-width 768px ── */
 @media(max-width:768px){
 
-  /* ===== OVERFLOW CONTAINMENT =====
-   * Every level in the layout hierarchy must prevent horizontal overflow.
-   * Theme-specific overrides (specificity 0,2,0) are repeated here to win. */
-  html,body{overflow:hidden!important;overscroll-behavior:none}
+  /* ===== OVERFLOW CONTAINMENT ===== */
+  html,body{overflow:hidden;overscroll-behavior:none}
   .main,.chat-wrapper,.chat-container,.chat-inner,
   .message,.message-content,.message-body,.md-content,
-  .input-area,.input-inner{max-width:100%!important;overflow-x:hidden!important}
-  /* Tofu theme sets overflow:visible on many containers for desktop dropdown popovers.
-   * On mobile we MUST override all of them at matching specificity. */
-  [data-theme="tofu"] .sidebar{position:fixed!important;overflow:hidden!important}
-  [data-theme="tofu"] .sidebar.collapsed{transform:translateX(-100%)!important}
-  [data-theme="tofu"] .sidebar:not(.collapsed){transform:translateX(0)!important}
+  .input-area,.input-inner{max-width:100%;overflow-x:hidden}
   [data-theme="tofu"] .chat-wrapper,
   [data-theme="tofu"] .input-area,
   [data-theme="tofu"] .input-inner,
@@ -593,66 +567,51 @@
   [data-theme="tofu"] .input-actions-scroll,
   [data-theme="tofu"] .input-group,
   [data-theme="tofu"] .toolbar-submenu,
-  [data-theme="tofu"] .preset-toggle-wrapper{overflow:hidden!important;overflow-x:hidden!important;max-width:100%!important}
+  [data-theme="tofu"] .preset-toggle-wrapper{overflow:hidden;overflow-x:hidden;max-width:100%}
 
   /* ===== BODY & LAYOUT ===== */
-  body{position:fixed!important;width:100%!important;height:100%!important;height:100dvh!important}
-  .main{width:100%!important;flex:1!important;min-width:0!important;overflow:hidden!important}
+  body{position:fixed;width:100%;height:100%;height:100dvh}
+  .main{width:100%;flex:1;min-width:0;overflow:hidden}
 
   /* ===== SIDEBAR: slide-over drawer ===== */
-  .sidebar{position:fixed!important;left:0;top:0;bottom:0;width:82vw;max-width:320px;min-width:auto!important;z-index:30;padding-top:env(safe-area-inset-top,0px);transform:translateX(-100%);transition:transform .3s cubic-bezier(.4,0,.2,1);box-shadow:none;will-change:transform}
-  /* Derived desktop has-rail width must not widen the fixed phone drawer
-   * (incl. the pre-paint html[data-rail] hint before JS adds .has-rail). */
-  .sidebar.has-rail,.sidebar.has-rail.rail-collapsed,
-  html[data-rail] .sidebar{width:82vw!important;max-width:320px;min-width:auto!important}
-  .sidebar.collapsed{margin-left:0;transform:translateX(-100%)}
-  .sidebar.has-rail.collapsed,.sidebar.has-rail.rail-collapsed.collapsed{margin-left:0!important}
-  .sidebar:not(.collapsed){transform:translateX(0);box-shadow:4px 0 24px color-mix(in srgb, var(--text-primary) 25%, transparent)}
+  .sidebar,[data-theme="tofu"] .sidebar{position:fixed;left:0;top:0;bottom:0;width:82vw;max-width:320px;min-width:auto;z-index:30;padding-top:env(safe-area-inset-top,0px);transform:translateX(-100%);transition:transform .3s cubic-bezier(.4,0,.2,1);box-shadow:none;overflow:hidden;will-change:transform}
+  html[data-rail] .sidebar,
+  .sidebar.has-rail,
+  .sidebar.has-rail.rail-collapsed{width:82vw;max-width:320px;min-width:auto}
+  .sidebar.collapsed,
+  [data-theme="tofu"] .sidebar.collapsed,
+  .sidebar.has-rail.collapsed,
+  .sidebar.has-rail.rail-collapsed.collapsed{margin-left:0;transform:translateX(-100%)}
+  .sidebar:not(.collapsed),
+  [data-theme="tofu"] .sidebar:not(.collapsed){transform:translateX(0);box-shadow:var(--shadow-modal)}
   .sidebar-header{padding:var(--space-3-5) var(--space-4)}
   .sidebar-header h1{font-size:15px}
-  /* Sidebar-header action buttons (search / settings) — 44px touch targets.
-   * Specificity must beat `.sidebar-header-actions .action-btn` (0,2,0) and the
-   * tofu `[data-theme="tofu"] .sidebar-header .action-btn` (0,3,0), so we match
-   * the tofu selector and add !important as insurance. */
   .sidebar-header-actions .action-btn,
-  [data-theme="tofu"] .sidebar-header .action-btn{width:44px!important;height:44px!important}
+  [data-theme="tofu"] .sidebar-header .action-btn{width:44px;height:44px}
   .sidebar-header-actions{gap:var(--space-1)}
   .sidebar-action-row{padding:var(--space-2-5) var(--space-3)}
   .new-chat-btn{padding:var(--space-2-5) var(--space-3-5);font-size:var(--font-size-md)}
   .sidebar-search-wrapper{padding:0 var(--space-3) var(--space-2-5)}
 
   /* ===== CONVERSATION ITEMS: larger touch targets ===== */
-  .conv-item{padding:var(--space-3) var(--space-3-5)!important;min-height:48px}
+  .conv-item,[data-theme="tofu"] .conv-item{padding:var(--space-3) var(--space-3-5);min-height:48px}
 
-  /* ===== TOPBAR: clean mobile header =====
-   * Mobile topbar shows ONLY: hamburger | title | model badge
-   * All feature badges, action buttons, and selectors are hidden.
-   * Users access those features via sidebar or settings. */
-  .topbar{height:calc(48px + env(safe-area-inset-top,0px));padding:env(safe-area-inset-top,0px) var(--space-2-5) 0;gap:var(--space-2);overflow:hidden!important;flex-wrap:nowrap}
+  /* ===== TOPBAR: clean mobile header ===== */
+  .topbar{height:calc(48px + env(safe-area-inset-top,0px));padding:env(safe-area-inset-top,0px) var(--space-2-5) 0;gap:var(--space-2);overflow:hidden;flex-wrap:nowrap}
   .topbar-title{font-size:var(--font-size-lg);flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-  /* Hide ALL badges and action buttons — not enough room on 360px screens */
   .search-badge,.project-badge,.code-exec-badge,.browser-badge,
   .memory-badge,.scheduler-badge,.timer-trigger,
-  .topbar .action-btn{display:none!important}
-  /* Model badge: keep it, right-aligned, compact */
+  .topbar .action-btn{display:none}
   .model-badge{font-size:10px;padding:var(--space-1) var(--space-2);max-width:120px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex-shrink:0;margin-left:auto}
-  /* Coarse phones no longer inherit the (now pointer:fine) ≤1080 label hide, so
-   * strip the topbar tool labels HERE to keep the 360px header icon-only. */
   .topbar-tool-label,.update-btn-label{display:none}
 
-  /* ===== PAPER READING MODE topbar =====
-   * In reading mode the input bar (and its "···" sheet) is hidden, so the
-   * ONLY exit affordance is the Paper button, which turns into a back-arrow
-   * (#paperModeBtn.active). The .topbar-tools cluster is otherwise clipped by
-   * overflow:hidden on a 360px screen, which could strand the user with no way
-   * out. So when paper mode is active: keep ONLY the back button (44px touch
-   * target, pinned right), hide the rest of the cluster. */
+  /* ===== PAPER READING MODE topbar ===== */
   .topbar-tools:has(#paperModeBtn.active) .topbar-tool-btn:not(#paperModeBtn),
-  .topbar-tools:has(#paperModeBtn.active) .update-btn:not(#paperModeBtn){display:none!important}
-  #paperModeBtn.active{display:inline-flex!important;min-width:44px;min-height:40px;justify-content:center;flex-shrink:0}
+  .topbar-tools:has(#paperModeBtn.active) .update-btn:not(#paperModeBtn){display:none}
+  #paperModeBtn.active{display:inline-flex;min-width:44px;min-height:40px;justify-content:center;flex-shrink:0}
 
   /* ===== CHAT AREA ===== */
-  .chat-inner{padding:var(--space-4) calc(var(--space-3) + env(safe-area-inset-right,0px)) var(--chat-bottom-clearance) calc(var(--space-3) + env(safe-area-inset-left,0px));max-width:100%!important;overflow-x:hidden!important;word-break:break-word}
+  .chat-inner{padding:var(--space-4) calc(var(--space-3) + env(safe-area-inset-right,0px)) var(--chat-bottom-clearance) calc(var(--space-3) + env(safe-area-inset-left,0px));max-width:100%;overflow-x:hidden;word-break:break-word}
   .welcome-icon{width:52px;height:52px;font-size:var(--font-size-3xl);margin-bottom:var(--space-3-5)}
   .welcome h2{font-size:20px}
   .welcome p{font-size:var(--font-size-md);max-width:320px}
@@ -699,8 +658,8 @@
    * clipped by the mobile overflow:hidden containers, so they render as dead
    * space or a sliver on narrow screens. The active-conv left-border and the
    * thinking-block frame already signal state — drop the ornaments on mobile. */
-  [data-theme="tofu"] .conv-item.active::before{display:none!important}   /* pixel ▸ cursor */
-  [data-theme="tofu"] .thinking-block::after{display:none!important}      /* thought-bubble dots */
+  [data-theme="tofu"] .conv-item.active::before{display:none}
+  [data-theme="tofu"] .thinking-block::after{display:none}
   .delete-turn-popup{position:fixed;bottom:auto;top:50%;left:50%;right:auto;transform:translate(-50%,-50%);min-width:200px;max-width:calc(100vw - 32px);max-height:80dvh;max-height:calc(var(--vh100,100dvh)*0.8);overflow-y:auto}
 
   /* --- Thinking blocks --- */
@@ -719,72 +678,55 @@
    * All submenus (增强/工具/模式) and standalone action btns
    * are hidden behind a "more" (···) button that opens a bottom sheet.
    * This keeps the toolbar to ~4 items on a 360px screen. */
-  .input-area{padding:var(--space-1-5) var(--space-2) calc(var(--space-2) + env(safe-area-inset-bottom,0px));max-width:100%!important;overflow:hidden!important;border-top:1px solid var(--border)}
-  .input-inner{max-width:100%!important;overflow:hidden!important;padding-left:env(safe-area-inset-left,0px);padding-right:env(safe-area-inset-right,0px);margin-left:0;margin-right:0;min-width:0}
+  .input-area{padding:var(--space-1-5) var(--space-2) calc(var(--space-2) + env(safe-area-inset-bottom,0px));max-width:100%;overflow:hidden;border-top:1px solid var(--border)}
+  .input-inner{max-width:100%;overflow:hidden;padding-left:env(safe-area-inset-left,0px);padding-right:env(safe-area-inset-right,0px);margin-left:0;margin-right:0;min-width:0}
   .input-box{border-radius:16px;margin-top:var(--space-2)}
   textarea{font-size:var(--font-size-xl);padding:var(--space-3) var(--space-3-5) var(--space-2-5);min-height:44px;max-height:140px}
-  /* All toolbar controls share a single 40px touch-target height so the row
-   * reads as one consistent band instead of mismatched 32/36/44px pills. */
   .send-btn{width:40px;height:40px;padding:0;border-radius:12px}
 
-  /* --- Toolbar: single compact row --- */
-  .input-actions{padding:var(--space-2) var(--space-2-5) var(--space-2-5);gap:var(--space-2);overflow:hidden!important;flex-wrap:nowrap}
+  .input-actions{padding:var(--space-2) var(--space-2-5) var(--space-2-5);gap:var(--space-2);overflow:hidden;flex-wrap:nowrap}
   .input-actions::before{display:none}
   .input-actions-scroll{gap:var(--space-2);flex-shrink:1;min-width:0;overflow:visible}
   .input-actions-right{margin-left:auto;gap:var(--space-2);flex-shrink:0;align-items:center}
   .input-group{flex-shrink:1;min-width:0}
 
-  /* --- Hide submenus & standalone action btns on mobile ---
-   * These are accessible via the "more" (···) bottom sheet.
-   * Only the model picker (#modelGroup) stays in the toolbar. */
-  #submenuExtras,#submenuFlow,#submenuMode,#submenuAgentMode{display:none!important}
+  #submenuExtras,#submenuFlow,#submenuMode,#submenuAgentMode{display:none}
 
-  /* --- Model picker: compact, 40px tall to match the other controls --- */
   .preset-toggle{height:40px;padding:0 var(--space-2-5);gap:var(--space-1-5);max-width:150px;overflow:hidden;box-sizing:border-box;align-items:center}
   .preset-toggle .ps-label{font-size:var(--font-size-sm);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
   .preset-toggle .ps-arrow{display:none}
   .preset-toggle .ps-icon{flex-shrink:0}
   #modelGroup{gap:var(--space-2);flex-shrink:1;min-width:0;overflow:visible;display:flex;align-items:center;flex-wrap:nowrap}
 
-  /* --- Thinking depth: hidden in the model dropdown on mobile (both the bar
-   *     and its folded-in wrapper title) — mobile depth lives in the bottom
-   *     sheet's .mobile-depth-bar, so the dropdown copy would be redundant. --- */
-  .ps-dd-depth-wrap{display:none!important}
+  .ps-dd-depth-wrap{display:none}
 
-  /* --- Search toggle: clean icon-only pill, square 40px to match the row --- */
   .search-mode-toggle{width:40px;height:40px;padding:0;gap:0;flex-shrink:0;border-radius:12px;min-width:40px;min-height:40px;box-sizing:border-box;justify-content:center}
   .search-mode-toggle .sm-label{display:none}
   .search-mode-toggle .sm-mode-pill{display:none}
   .search-mode-toggle .sm-icon{display:flex}
   .search-mode-toggle .sm-icon svg{width:17px;height:17px}
 
-  /* --- "More" button — visible only on mobile --- */
-  .mobile-more-btn{display:flex!important;width:40px;height:40px;align-items:center;justify-content:center;
-    background:none;border:1px solid var(--border);border-radius:12px;cursor:pointer;
+  .mobile-more-btn{display:flex;width:40px;height:40px;align-items:center;justify-content:center;
+    background:none;border:1px solid var(--border-control);border-radius:12px;cursor:pointer;
     color:var(--text-secondary);flex-shrink:0;box-sizing:border-box;
     transition:background .15s,color .15s;padding:0;-webkit-tap-highlight-color:transparent}
   .mobile-more-btn svg{width:18px;height:18px}
   .mobile-more-btn:active{background:var(--bg-hover)}
   .mobile-more-btn.has-active{color:var(--accent);border-color:var(--accent)}
 
-  /* --- Attach file button — now the leftmost control in the toolbar row
-   *     (was a flex-end child of .input-row). Square 40px to match the band. --- */
-  .attach-btn{display:flex!important;width:40px;height:40px;min-width:40px;margin:0;border-radius:12px;box-sizing:border-box;align-items:center;justify-content:center;flex-shrink:0}
+  .attach-btn{display:flex;width:40px;height:40px;min-width:40px;margin:0;border-radius:12px;box-sizing:border-box;align-items:center;justify-content:center;flex-shrink:0}
   .attach-btn svg{width:20px;height:20px}
 
-  /* --- Portaled desktop timer popover as a bottom sheet ---
-   * mobile_panels.js re-parents #timerPanel to <body> and adds
-   * .mobile-panel-portaled. Its desktop absolute-position rules (anchored to the
-   * now-hidden topbar badge) must be overridden to a full-width sheet. */
-  .mobile-panel-backdrop{position:fixed;inset:0;background:color-mix(in srgb, var(--text-primary) 30%, transparent);z-index:259;
+  /* --- Portaled desktop timer popover as a bottom sheet --- */
+  .mobile-panel-backdrop{position:fixed;inset:0;background:var(--backdrop);z-index:259;
     display:none;-webkit-tap-highlight-color:transparent}
   .mobile-panel-backdrop.open{display:block}
   .timer-panel.mobile-panel-portaled{position:fixed!important;top:auto!important;left:0!important;
-    right:0!important;bottom:0!important;width:100%!important;max-width:100%!important;min-width:0!important;
-    margin:0!important;border-radius:16px 16px 0 0!important;z-index:260!important;
-    max-height:80dvh!important;max-height:calc(var(--vh100,100dvh)*0.8)!important;overflow-y:auto!important;
-    padding-bottom:calc(var(--space-3) + env(safe-area-inset-bottom,0px))!important;
-    transform:translateY(100%);transition:transform .25s cubic-bezier(.4,0,.2,1);display:block!important}
+    right:0;bottom:0;width:100%;max-width:100%;min-width:0;
+    margin:0;border-radius:16px 16px 0 0;z-index:260;
+    max-height:80dvh;max-height:calc(var(--vh100,100dvh)*0.8);overflow-y:auto;
+    padding-bottom:calc(var(--space-3) + env(safe-area-inset-bottom,0px));
+    transform:translateY(100%);transition:transform .25s cubic-bezier(.4,0,.2,1);display:block}
   .timer-panel.mobile-panel-portaled.visible{transform:translateY(0)}
 
   /* --- Preset/submenu dropdowns: bottom sheet style on mobile --- */
@@ -811,39 +753,20 @@
   .action-btn{width:44px;height:44px}
   #convRefBtn{display:none}
 
-  /* ===== TOFU THEME: strip decorations on mobile =====
-   * The mascot, grip wings, D-pad, sparkles, etc. eat too much
-   * space on a 360px screen. Keep the warm colors but ditch the ornaments. */
-  [data-theme="tofu"] .input-area{overflow:hidden!important;padding-top:var(--space-1-5)!important}
-  [data-theme="tofu"] .input-area::before,
-  [data-theme="tofu"] .input-area::after{display:none!important}  /* sparkles */
-  [data-theme="tofu"] .input-box{border-radius:var(--radius)!important;overflow:hidden!important;
-    box-shadow:var(--clay-md)!important}
-  [data-theme="tofu"] .input-box::before{display:none!important}  /* (retired) */
-  [data-theme="tofu"] .input-box::after{display:none!important}   /* (retired) */
-  [data-theme="tofu"] .input-row::before,
-  [data-theme="tofu"] .input-row::after{display:none!important}   /* D-pad + dots */
-  [data-theme="tofu"] .input-inner::before{display:none!important} /* speech bubble */
-  [data-theme="tofu"] .input-box textarea{min-height:44px!important;padding:var(--space-3) var(--space-3-5) var(--space-2-5)!important;font-size:var(--font-size-xl)}
-  [data-theme="tofu"] .input-actions{padding:var(--space-2) var(--space-2-5) var(--space-2-5)!important;gap:var(--space-2)!important}
-  /* Tofu theme sets its own padding/height on these controls (specificity
-   * 0,2,0) which beats the plain mobile rules above — re-assert the unified
-   * 40px square sizing at matching specificity so the row stays consistent. */
-  [data-theme="tofu"] .search-mode-toggle{width:40px!important;height:40px!important;min-width:40px!important;padding:0!important;justify-content:center}
-  [data-theme="tofu"] .preset-toggle{height:40px!important;padding:0 var(--space-2-5)!important;box-sizing:border-box}
-  [data-theme="tofu"] .send-btn{width:40px!important;height:40px!important}
-  [data-theme="tofu"] .input-actions::before{display:none!important}
-  [data-theme="tofu"] .input-actions-scroll .input-group:not(:last-child)::after{display:none!important}
-  [data-theme="tofu"] .mobile-more-btn{border-color:var(--border);color:var(--text-primary);border-radius:var(--radius-xs)}
+  /* ===== TOFU THEME: mobile touch parity ===== */
+  [data-theme="tofu"] .input-area{overflow:hidden;padding-top:var(--space-1-5)}
+  [data-theme="tofu"] .input-box{border-radius:var(--radius);overflow:hidden;box-shadow:var(--shadow-card)}
+  [data-theme="tofu"] .input-box textarea{min-height:44px;padding:var(--space-3) var(--space-3-5) var(--space-2-5);font-size:var(--font-size-xl)}
+  [data-theme="tofu"] .input-actions{padding:var(--space-2) var(--space-2-5) var(--space-2-5);gap:var(--space-2)}
+  [data-theme="tofu"] .search-mode-toggle{width:40px;height:40px;min-width:40px;padding:0;justify-content:center}
+  [data-theme="tofu"] .preset-toggle{height:40px;padding:0 var(--space-2-5);box-sizing:border-box}
+  [data-theme="tofu"] .send-btn{width:40px;height:40px}
+  [data-theme="tofu"] .input-actions::before,
+  [data-theme="tofu"] .input-actions-scroll .input-group:not(:last-child)::after{display:none}
+  [data-theme="tofu"] .mobile-more-btn{border-color:var(--border-control);color:var(--text-primary);border-radius:var(--radius-xs)}
   [data-theme="tofu"] .attach-btn{color:var(--text-primary);border-radius:var(--radius-xs)}
 
-  /* Input footer: hidden on mobile.
-   * The hint only describes desktop affordances (Enter/Ctrl+Enter to send,
-   * Shift+Enter newline, drag-and-drop file upload) — none of which apply on
-   * a touch device, where sending is the ⏎ button and files come via the
-   * attach (+) button. Removing it also frees vertical space, reducing the
-   * cramped feel of the composer. */
-  .input-footer{display:none!important}
+  .input-footer{display:none}
 
   /* --- Turn navigation on mobile: COMPACT, never removed. Hiding the dots
    * outright used to leave touch users with no conversation-scale navigation
@@ -968,12 +891,12 @@
    only the trigger's visibility depends on the toolbar's available space. */
   /* ── Container + backdrop + flow-sheet ── */
   .mobile-bottom-sheet{position:fixed;bottom:0;left:0;right:0;z-index:250;
-    background:var(--bg-secondary);border-radius:16px 16px 0 0;
-    box-shadow:0 -4px 24px color-mix(in srgb, var(--text-primary) 20%, transparent);padding:var(--space-3) var(--space-3) calc(var(--space-3) + env(safe-area-inset-bottom,0px));
+    background:var(--surface-elevated);border-radius:16px 16px 0 0;
+    box-shadow:var(--shadow-modal);padding:var(--space-3) var(--space-3) calc(var(--space-3) + env(safe-area-inset-bottom,0px));
     max-height:70dvh;max-height:calc(var(--vh100,100vh) * 0.7);overflow-y:auto;transform:translateY(100%);transition:transform .25s cubic-bezier(.4,0,.2,1);
     display:none}
   .mobile-bottom-sheet.open{display:block;transform:translateY(0)}
-  .mobile-bottom-sheet-backdrop{position:fixed;inset:0;background:color-mix(in srgb, var(--text-primary) 30%, transparent);z-index:249;
+  .mobile-bottom-sheet-backdrop{position:fixed;inset:0;background:var(--backdrop);z-index:249;
     display:none;-webkit-tap-highlight-color:transparent}
   .mobile-bottom-sheet-backdrop.open{display:block}
   .mobile-flow-sheet{z-index:260}

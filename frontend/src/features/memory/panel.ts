@@ -3,6 +3,8 @@ import '../../styles/application/14-memory-panel.css';
 import { featureRegistry } from '../../feature-registry';
 import { escapeHtmlText as escape } from '../../html-safety';
 import type { I18nKey } from '../../i18n';
+import { createSkeleton } from '../../ui';
+import { closeMemoryDialog, openMemoryDialog } from '../../surfaces/memory-dialog';
 import { attachMemorySkillDropZone } from './skill-package-install';
 interface MemoryItem {
   id: string;
@@ -126,7 +128,7 @@ function updateModalButton(): void {
 
 export function openMemoryModal(): void {
   ensureListener();
-  document.getElementById('memoryModal')?.classList.add('open');
+  openMemoryDialog(closeMemoryModal);
   memoryFilter = '';
   const search = input('memorySearchInput');
   if (search) search.value = '';
@@ -136,7 +138,7 @@ export function openMemoryModal(): void {
 }
 
 export function closeMemoryModal(): void {
-  document.getElementById('memoryModal')?.classList.remove('open');
+  closeMemoryDialog();
   const add = document.getElementById('memoryAddSection');
   if (add instanceof HTMLElement) add.style.display = 'none';
   requestGenerations.set('memoryList', (requestGenerations.get('memoryList') || 0) + 1);
@@ -227,7 +229,15 @@ export async function refreshMemoryList(scope?: string, targetId = 'memoryList')
   const selected = scope || document.querySelector<HTMLElement>('.memory-tab.active')?.dataset.scope || 'all';
   const generation = (requestGenerations.get(targetId) || 0) + 1;
   requestGenerations.set(targetId, generation);
-  list.innerHTML = `<div class="memory-loading"><div class="memory-loading-dot"></div><div class="memory-loading-dot"></div><div class="memory-loading-dot"></div><span>${escape(translate('memory.loading'))}</span></div>`;
+  list.replaceChildren();
+  const loadingWrap = document.createElement('div');
+  loadingWrap.className = 'memory-loading';
+  loadingWrap.setAttribute('role', 'status');
+  loadingWrap.setAttribute('aria-label', translate('memory.loading'));
+  for (let idx = 0; idx < 3; idx += 1) {
+    loadingWrap.append(createSkeleton({ lines: 2, className: 'memory-loading-card' }));
+  }
+  list.append(loadingWrap);
   try {
     const allMemories = await loadMemoryList();
     if (requestGenerations.get(targetId) !== generation) return;

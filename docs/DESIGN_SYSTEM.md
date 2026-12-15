@@ -699,6 +699,25 @@ digests to hide raw hex colors would defeat the style-token ratchet.
 
 **Alternatives rejected:** Keeping a permanent legacy allowlist or refreshing `legacyTokenSha256` digests leaves unbounded drift; eagerly bundling the Diff Review Drawer into `main.ts` would regress the startup gzip budget; synthesizing fake `tok/s` or system-prompt splits when providers omit usage fields would mislead operators.
 
+### Calm Editorial token purification, full-tree CSS gate & WCAG AA elevation (2026-12-15)
+
+**Problem:**
+1. `scripts/check_style_tokens.mjs` only audited `styles/application/` and `styles/settings/`, letting feature-colocated CSS under `frontend/src/features/`, `frontend/src/surfaces/`, and `frontend/src/conversation/ui/` bypass token enforcement. Meanwhile `00-design-tokens.css` carried 43 `--legacy-hex-*`/`--legacy-rgba-*` aliases, 15 sheets contained ~299 fractional `calc(var(--space-1) * <decimal>)` spacing bypasses, and dark mode used 31 inverted-glow shadows (`color-mix(in srgb, var(--text-primary) ...)`).
+2. Live Chromium contrast measurements caught three WCAG AA failures on Paper Reader surfaces (Tofu selection toolbar `1.54:1`, Dark primary generate button `1.66:1`, Tofu Q&A user bubble `2.39:1`) alongside sub-3:1 interactive control borders across themes.
+3. Theme overlays drifted far beyond token overrides: `04-paper-reader-themes.css` grew to 30.8 KB / 639 lines of duplicate light/tofu paint rules, `01-shell-navigation.css` kept a pixel-font brand mark, `10/11/12/13` retained RPG hard shadows, dashed stitched borders, and Neo-Brutalist/Kintsugi holdouts, and `15-queue-mobile-my-day.css` relied on 103 `!important` overrides.
+4. Feedback and overlay primitives were fragmented across two separate Toast implementations (`ui/toast.ts` vs `runtime/sections/core/toast.js`), five ad-hoc skeleton shimmers, and two separate Slides editor shells (`features/slides/` vs `cinema-director/slide-studio.ts`).
+
+**Decision:**
+- **Full-tree CSS token gate & alias purge:** Extended `scripts/check_style_tokens.mjs` and `scripts/style_token_policy.mjs` (tested in `tests/style_token_policy.test.cjs`) to audit all 221 hand-authored CSS files across the entire `frontend/src/` tree and ban fractional `calc(var(--space-1) * <decimal>)` expressions and `--legacy-hex-*`/`--legacy-rgba-*` aliases; purged all 43 legacy aliases from `00-design-tokens.css`, replaced all 299 fractional calc bypasses with scale tokens, and replaced all dark-mode inverted-glow shadows with semantic `--shadow-{card,popover,modal}` and `--backdrop` tokens.
+- **WCAG AA & 1.4.11 elevation:** Added `--border-control` across Dark, Light, and Tofu themes (≥ 3:1 non-text contrast for inputs, selects, and secondary controls) and converged `04-paper-reader-themes.css` from 639 lines (30.8 KB) to 39 lines (~1.5 KB) of pure semantic tokens, raising Paper Reader measured ratios in Chromium to Dark `12.12:1` / `9.27:1` / `11.18:1`, Light `14.76:1` / `6.29:1` / `11.21:1`, and Tofu `14.84:1` / `6.23:1` / `12.23:1`. Removed pixel-font brand typography, RPG hard shadows, dashed stitched borders, and Neo-Brutalist/Kintsugi holdouts from `01/10/11/12/13`, and reduced `!important` count in `15-queue-mobile-my-day.css` from 103 to 3.
+- **Single-source Toast, Skeleton, and Slide Dialog primitives:**
+  - Introduced `frontend/src/ui/i18n-port.ts` (`setUiTranslator` / `uiTranslate`, bound once in `application.ts`) so pure `frontend/src/ui/*` modules stay free of Vite `?url` imports and remain directly testable in plain Node (`tests/context_meter.test.cjs`).
+  - Consolidated `runtime/sections/core/toast.js` onto the accessible `frontend/src/ui/toast.ts` authority (`action`, clickable conversation-jump `onClick`, 7-language close label, `ui/toast.test.ts`), and fixed `showLanguageSyncFailure` in `application.ts` to pass `options.action` instead of appending after the close control.
+  - Migrated Paper recommendations, My Day goal board, and Memory panel skeletons onto `createSkeleton` / `.ui-skeleton` in `frontend/src/ui/feedback.ts` and deleted dead `.chat-skeleton` / orphan `@keyframes skeletonShimmer` rules.
+  - Created shared accessible native `<dialog>` shell `frontend/src/ui/slide-editor-shell.ts` (`.ui-slide-dialog`) adopted by both `features/slides/` and `cinema-director/slide-studio.ts`.
+
+**Alternatives rejected:** Keeping per-directory allowlists for `features/`/`surfaces/` CSS would let new raw paints bypass the gate; importing `frontend/src/i18n` directly inside `frontend/src/ui/` broke Node-native unit tests via Vite `?url` specifiers; maintaining two Toast implementations duplicated aria-live announcements and diverged visually across themes.
+
 
 
 

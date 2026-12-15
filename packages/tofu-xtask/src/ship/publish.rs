@@ -434,6 +434,134 @@ pub(super) fn prune_old_releases(root: &Path) {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct FrontendAssetPruneReport {
+    pub(super) removed_files: usize,
+    pub(super) removed_bytes: u64,
+    pub(super) kept_files: usize,
+}
+
+fn normalize_manifest_rel_path(raw: &str) -> Option<String> {
+    let normalized = raw.replace('\\', "/");
+    let stripped = normalized.trim_start_matches('/');
+    if stripped.is_empty() || stripped.split('/').any(|seg| seg.is_empty() || seg == "..") {
+        return None;
+    }
+    Some(stripped.to_owned())
+}
+
+fn collect_manifest_referenced_paths(manifest_path: &Path) -> Result<BTreeSet<String>, String> {
+    let text = fs::read_to_string(manifest_path)
+        .map_err(|e| format!("read {}: {e}", manifest_path.display()))?;
+    let parsed: Value = serde_json::from_str(&text)
+        .map_err(|e| format!("parse {}: {e}", manifest_path.display()))?;
+    let Some(obj) = parsed.as_object() else {
+        return Err(format!("{} is not a JSON object", manifest_path.display()));
+    };
+    let mut files = BTreeSet::new();
+    for entry in obj.values() {
+        let Some(entry_obj) = entry.as_object() else {
+            continue;
+        };
+        if let Some(file) = entry_obj
+            .get("file")
+            .and_then(Value::as_str)
+            .and_then(normalize_manifest_rel_path)
+        {
+            files.insert(file);
+        }
+        for key in ["css", "assets"] {
+            if let Some(arr) = entry_obj.get(key).and_then(Value::as_array) {
+                for item in arr {
+                    if let Some(rel) = item.as_str().and_then(normalize_manifest_rel_path) {
+                        files.insert(rel);
+                    }
+                }
+            }
+        }
+    }
+    Ok(files)
+}
+
+fn walk_asset_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.file_type().is_dir() {
+            walk_asset_files(&path, out);
+        } else if meta.file_type().is_file() {
+            out.push(path);
+        }
+    }
+}
+
+/// Remove unreferenced stale hashed assets under `static/vite/assets/` after a
+/// frontend publication, while strictly preserving every asset referenced by
+/// EITHER `static/vite/manifest.json` OR `static/vite/previous-manifest.json`
+/// (zero-downtime rolling window) and any in-flight `.publish-*` temporary files.
+///
+/// Fails closed (removes 0 files) if `manifest.json` is missing/empty/malformed
+/// or if an existing `previous-manifest.json` cannot be parsed.
+pub(super) fn prune_stale_frontend_assets(root: &Path) -> FrontendAssetPruneReport {
+    let vite_dir = root.join("static/vite");
+    let assets_dir = vite_dir.join("assets");
+    if !assets_dir.is_dir() {
+        return FrontendAssetPruneReport::default();
+    }
+
+    let primary_path = vite_dir.join("manifest.json");
+    let Ok(mut keep) = collect_manifest_referenced_paths(&primary_path) else {
+        return FrontendAssetPruneReport::default();
+    };
+    if keep.is_empty() {
+        return FrontendAssetPruneReport::default();
+    }
+
+    let previous_path = vite_dir.join("previous-manifest.json");
+    if previous_path.exists() {
+        let Ok(prev_refs) = collect_manifest_referenced_paths(&previous_path) else {
+            return FrontendAssetPruneReport::default();
+        };
+        keep.extend(prev_refs);
+    }
+
+    let mut files = Vec::new();
+    walk_asset_files(&assets_dir, &mut files);
+    let mut report = FrontendAssetPruneReport::default();
+    for file in files {
+        let name = file.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if name.contains(".publish-") {
+            report.kept_files += 1;
+            continue;
+        }
+        let Ok(rel) = file.strip_prefix(&vite_dir) else {
+            report.kept_files += 1;
+            continue;
+        };
+        let rel_posix = rel.to_string_lossy().replace('\\', "/");
+        if keep.contains(&rel_posix) {
+            report.kept_files += 1;
+            continue;
+        }
+        let size = fs::symlink_metadata(&file).map(|m| m.len()).unwrap_or(0);
+        if fs::remove_file(&file).is_ok() {
+            report.removed_files += 1;
+            report.removed_bytes = report.removed_bytes.saturating_add(size);
+        } else {
+            report.kept_files += 1;
+        }
+    }
+    report
+}
+
 pub(super) struct ActivatedRelease {
     pub(super) release_dir: PathBuf,
     pub(super) release_dir_s: String,

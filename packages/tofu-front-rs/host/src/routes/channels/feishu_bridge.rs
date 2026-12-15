@@ -16,11 +16,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use http::HeaderMap;
 use serde_json::{json, Map, Value};
 use tokio::sync::{oneshot, Mutex};
 
 use tofu_channels_router::channels::contracts::channels_contract;
-use tofu_channels_router::channels::{model, platforms, render};
+use tofu_channels_router::channels::{model, platforms, protocol_host, render};
 
 use crate::routes::{now_seconds, NativeRoutes};
 
@@ -29,7 +30,8 @@ use super::inbound_delivery::{
     account_binding, ingest_bot_batch, read_vault_secret, set_account_status_if_matches,
     InboundMessage, SendOutcome,
 };
-use super::store_get_with;
+use super::supervisor::parse_account_key;
+use super::{store_get_with, store_scan_keys_with};
 
 const MAX_RESPONSE_BYTES: usize = 1 << 20;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(20);
@@ -498,14 +500,179 @@ pub async fn send_outbox_message(
     }
 }
 
-/// Handle an inbound Feishu HTTP event payload (`url_verification` challenge or
-/// `im.message.receive_v1`). Returns `Ok(Some(challenge))` for URL verification
-/// challenges, or `Ok(None)` after ingesting normal message events.
+async fn resolve_feishu_candidates(
+    routes: &NativeRoutes,
+    owner_hint: Option<i64>,
+    payload_app_id: Option<&str>,
+) -> Result<Vec<(i64, Map<String, Value>)>, (u16, String)> {
+    let mut candidates = Vec::new();
+    if let Some(owner) = owner_hint {
+        let account_key = format!("u{owner}/account/feishu");
+        match store_get_with(&routes.store, &account_key).await {
+            Ok((Some(acc), _)) => candidates.push((owner, acc)),
+            Ok((None, _)) => {}
+            Err(err) => return Err((500, err.message)),
+        }
+    } else {
+        let keys = store_scan_keys_with(&routes.store, "u")
+            .await
+            .map_err(|err| (500, err.message))?;
+        for key in keys {
+            let Some((owner, channel)) = parse_account_key(&key) else {
+                continue;
+            };
+            if channel != "feishu" {
+                continue;
+            }
+            if let Ok((Some(acc), _)) = store_get_with(&routes.store, &key).await {
+                candidates.push((owner, acc));
+            }
+        }
+    }
+    if let Some(app_id) = payload_app_id.filter(|s| !s.is_empty()) {
+        let matched: Vec<_> = candidates
+            .into_iter()
+            .filter(|(_, acc)| acc.get("appId").and_then(Value::as_str) == Some(app_id))
+            .collect();
+        return Ok(matched);
+    }
+    Ok(candidates)
+}
+
+async fn read_account_vault_secret(
+    routes: &NativeRoutes,
+    account: &Map<String, Value>,
+    field: &str,
+) -> Option<String> {
+    let name = account
+        .get(field)
+        .and_then(Value::as_object)
+        .and_then(|c| c.get("name"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    read_vault_secret(routes, name).await
+}
+
+/// Fail-closed verification and ingestion of an inbound Feishu HTTP event
+/// callback (`url_verification` challenge or `im.message.receive_v1`).
+///
+/// Authenticates strictly in constant time against the owner's configured
+/// Feishu vault secret(s):
+/// - When `X-Lark-Signature` is present (or a dedicated `encryptKeyCredential`
+///   is configured), verifies `SHA-256(timestamp || nonce || key || raw_body)`.
+///   A forged signature header NEVER falls back to verification-token checks.
+/// - Otherwise verifies `header.token` / `token` in constant time against the
+///   configured verification token (or channel vault secret).
+/// - Fails closed with HTTP 403 when no secret is configured and HTTP 401 when
+///   authentication fails.
 pub async fn handle_inbound_event(
     routes: &NativeRoutes,
-    owner: i64,
-    payload: &Value,
-) -> Result<Option<String>, String> {
+    owner_hint: Option<i64>,
+    headers: &HeaderMap,
+    raw_body: &[u8],
+) -> Result<Option<String>, (u16, String)> {
+    let payload: Value = match serde_json::from_slice::<Value>(raw_body) {
+        Ok(val) if val.is_object() => val,
+        _ => {
+            return Err((
+                400,
+                "Feishu inbound payload must be a JSON object".to_owned(),
+            ));
+        }
+    };
+    let payload_app_id = payload
+        .pointer("/header/app_id")
+        .or_else(|| payload.get("app_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let candidates = resolve_feishu_candidates(routes, owner_hint, payload_app_id).await?;
+    if candidates.is_empty() {
+        return Err((
+            403,
+            "Feishu inbound callback authentication is not configured".to_owned(),
+        ));
+    }
+
+    let sig_header_present = headers.contains_key("x-lark-signature");
+    let provided_sig = headers
+        .get("x-lark-signature")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let provided_ts = headers
+        .get("x-lark-request-timestamp")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let provided_nonce = headers
+        .get("x-lark-request-nonce")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let provided_token = payload
+        .pointer("/header/token")
+        .or_else(|| payload.get("token"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+
+    let mut any_configured_secret = false;
+    let mut matched_owners = Vec::new();
+    for (owner, account) in &candidates {
+        let encrypt_key = read_account_vault_secret(routes, account, "encryptKeyCredential").await;
+        let verify_token =
+            read_account_vault_secret(routes, account, "verificationTokenCredential").await;
+        let primary_secret = read_account_vault_secret(routes, account, "credential").await;
+
+        let signing_key = encrypt_key.as_deref().or(primary_secret.as_deref());
+        let token_secret = verify_token.as_deref().or(primary_secret.as_deref());
+        if signing_key.is_none() && token_secret.is_none() {
+            continue;
+        }
+        any_configured_secret = true;
+
+        let authenticated = if sig_header_present || encrypt_key.is_some() {
+            // Never allow downgrade to token-only verification when a signature
+            // header was sent or a dedicated encrypt key is configured.
+            signing_key.is_some_and(|key| {
+                protocol_host::verify_feishu_signature(
+                    key,
+                    provided_ts,
+                    provided_nonce,
+                    raw_body,
+                    provided_sig,
+                )
+            })
+        } else {
+            token_secret.is_some_and(|expected| {
+                protocol_host::verify_feishu_verification_token(expected, provided_token)
+            })
+        };
+
+        if authenticated {
+            matched_owners.push(*owner);
+        }
+    }
+
+    if !any_configured_secret {
+        return Err((
+            403,
+            "Feishu inbound callback authentication secret is not configured".to_owned(),
+        ));
+    }
+    if matched_owners.is_empty() {
+        return Err((
+            401,
+            "Invalid or missing Feishu callback signature or verification token".to_owned(),
+        ));
+    }
+    if matched_owners.len() > 1 {
+        return Err((
+            403,
+            "Ambiguous Feishu inbound owner; specify owner_id or unique app_id".to_owned(),
+        ));
+    }
+
+    let owner = matched_owners[0];
     if payload.get("type").and_then(Value::as_str) == Some("url_verification") {
         let challenge = payload
             .get("challenge")
@@ -514,9 +681,11 @@ pub async fn handle_inbound_event(
             .to_owned();
         return Ok(Some(challenge));
     }
-    let normalized = platforms::feishu_normalize_event(payload);
+    let normalized = platforms::feishu_normalize_event(&payload);
     if let Some(inbound) = InboundMessage::from_bot_normalized("feishu", &normalized) {
-        let _ = ingest_bot_batch(routes, owner, "feishu", &[inbound], None).await?;
+        let _ = ingest_bot_batch(routes, owner, "feishu", &[inbound], None)
+            .await
+            .map_err(|err| (500, err))?;
     }
     Ok(None)
 }

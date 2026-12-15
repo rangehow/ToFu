@@ -33,12 +33,14 @@ use tokio::net::TcpListener;
 
 struct MockRoutingStore {
     routing_doc: Mutex<Value>,
+    records: Mutex<std::collections::BTreeMap<(String, String), (Value, i64)>>,
 }
 
 impl MockRoutingStore {
     fn new(doc: Value) -> Self {
         Self {
             routing_doc: Mutex::new(doc),
+            records: Mutex::new(std::collections::BTreeMap::new()),
         }
     }
 }
@@ -47,22 +49,122 @@ impl ApiStoragePort for MockRoutingStore {
     fn query(
         &self,
         operation: &str,
-        _payload: &Map<String, Value>,
+        payload: &Map<String, Value>,
     ) -> Result<Value, RouteStorageError> {
-        if operation == "model_routing.get" {
-            let doc = self.routing_doc.lock().unwrap().clone();
-            return Ok(json!({ "revision": 1, "document": doc }));
+        match operation {
+            "model_routing.get" => {
+                let doc = self.routing_doc.lock().unwrap().clone();
+                Ok(json!({ "revision": 1, "document": doc }))
+            }
+            "record.get" => {
+                let ns = payload
+                    .get("namespace")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let key = payload.get("key").and_then(Value::as_str).unwrap_or("");
+                Ok(self
+                    .records
+                    .lock()
+                    .unwrap()
+                    .get(&(ns.to_owned(), key.to_owned()))
+                    .map(|(val, ver)| json!({ "key": key, "value": val, "version": ver }))
+                    .unwrap_or(Value::Null))
+            }
+            "record.list" => {
+                let ns = payload
+                    .get("namespace")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let prefix = payload.get("prefix").and_then(Value::as_str).unwrap_or("");
+                let after = payload
+                    .get("after_key")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let include_value = payload
+                    .get("include_value")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                let limit = payload.get("limit").and_then(Value::as_u64).unwrap_or(1000) as usize;
+                let guard = self.records.lock().unwrap();
+                let mut rows: Vec<Value> = guard
+                    .iter()
+                    .filter(|((row_ns, key), _)| {
+                        row_ns == ns
+                            && key.starts_with(prefix)
+                            && (after.is_empty() || key.as_str() > after)
+                    })
+                    .map(|((_, key), (val, ver))| {
+                        if include_value {
+                            json!({ "key": key, "value": val, "version": ver })
+                        } else {
+                            json!({ "key": key, "version": ver })
+                        }
+                    })
+                    .collect();
+                rows.truncate(limit);
+                Ok(Value::Array(rows))
+            }
+            _ => Ok(json!({ "items": [] })),
         }
-        Ok(json!({ "items": [] }))
     }
 
     fn command(
         &self,
-        _operation: &str,
-        _payload: &Map<String, Value>,
+        operation: &str,
+        payload: &Map<String, Value>,
         _command_id: Option<&str>,
     ) -> Result<Value, RouteStorageError> {
-        Ok(json!({ "ok": true }))
+        match operation {
+            "record.put" => {
+                let ns = payload
+                    .get("namespace")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let key = payload
+                    .get("key")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let expected = payload
+                    .get("expected_version")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                let val = payload.get("value").cloned().unwrap_or(Value::Null);
+                let mut guard = self.records.lock().unwrap();
+                let cur = guard
+                    .get(&(ns.clone(), key.clone()))
+                    .map(|(_, v)| *v)
+                    .unwrap_or(0);
+                if cur != expected {
+                    return Err(RouteStorageError::new(
+                        "database_conflict",
+                        "version mismatch",
+                        false,
+                        None,
+                        None,
+                    ));
+                }
+                let next = cur + 1;
+                guard.insert((ns, key.clone()), (val.clone(), next));
+                Ok(json!({ "key": key, "value": val, "version": next }))
+            }
+            "record.delete" => {
+                let ns = payload
+                    .get("namespace")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let key = payload
+                    .get("key")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                self.records.lock().unwrap().remove(&(ns, key));
+                Ok(json!({ "deleted": true }))
+            }
+            _ => Ok(json!({ "ok": true })),
+        }
     }
 }
 

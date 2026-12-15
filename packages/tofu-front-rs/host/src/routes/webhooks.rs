@@ -9,19 +9,27 @@
 
 use crate::auth::AuthContext;
 use crate::routes::{
-    now_seconds, optional_str, parse_json_body, percent_decode_segment, query_param, random_hex,
-    require_owner_id, require_str, update_json_file_atomic, v4_bad_request,
-    v4_conditional_read_response, v4_forbidden, v4_internal_error, v4_json_response, v4_not_found,
-    v4_unauthorized, JsonFileError, NativeRoutes,
+    now_millis, now_seconds, optional_str, parse_json_body, percent_decode_segment, query_param,
+    random_hex, require_owner_id, require_str, v4_bad_request, v4_conditional_read_response,
+    v4_forbidden, v4_internal_error, v4_json_response, v4_not_found, v4_storage_problem,
+    v4_unauthorized, NativeRoutes, RouteStorageError,
 };
 use crate::webhooks_engine::deliver_single_webhook;
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use std::collections::HashSet;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Pluggable storage namespace for owner webhook subscriptions (`record.*`).
+pub(crate) const WEBHOOK_SUBS_NAMESPACE: &str = "webhooks.subscriptions.v1";
+/// Pluggable storage namespace for bounded evict-only webhook delivery receipts (`record.*`).
+pub(crate) const WEBHOOK_DELIVERIES_NAMESPACE: &str = "webhooks.deliveries.v1";
+/// Matches the `record.list` single-page storage protocol ceiling (evict-only retention bound).
+pub(crate) const WEBHOOK_RECORD_LIST_PROTOCOL_MAX_PAGE: usize = 1000;
+
+static DELIVERY_KEY_SEQ: AtomicU64 = AtomicU64::new(0);
 
 enum WebhookRoute {
     List,
@@ -84,16 +92,30 @@ pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
     )
 }
 
-pub(crate) fn store_path_for(config_dir: &Path) -> PathBuf {
+pub(crate) fn legacy_store_path_for(config_dir: &Path) -> PathBuf {
     config_dir.join("webhooks.json")
 }
 
-pub(crate) fn deliveries_path_for(config_dir: &Path) -> PathBuf {
-    config_dir.join("webhook_deliveries.json")
+pub(crate) fn sub_record_key(owner_id: i64, sub_id: &str) -> String {
+    format!("u{owner_id}/sub/{sub_id}")
 }
 
-fn store_path(routes: &NativeRoutes) -> PathBuf {
-    store_path_for(&routes.config_dir())
+pub(crate) fn sub_owner_prefix(owner_id: i64) -> String {
+    format!("u{owner_id}/sub/")
+}
+
+pub(crate) fn delivery_sub_prefix(owner_id: i64, sub_id: &str) -> String {
+    format!("u{owner_id}/sub/{sub_id}/d/")
+}
+
+pub(crate) fn delivery_record_key(
+    owner_id: i64,
+    sub_id: &str,
+    ts_ms: u64,
+    delivery_id: &str,
+) -> String {
+    let seq = DELIVERY_KEY_SEQ.fetch_add(1, Ordering::Relaxed) % 1_000_000;
+    format!("u{owner_id}/sub/{sub_id}/d/{ts_ms:020}-{seq:06}-{delivery_id}")
 }
 
 pub(crate) fn stored_subs(doc: &Value) -> Vec<Value> {
@@ -119,6 +141,14 @@ fn owner_matches(sub: &Value, owner_str: &str) -> bool {
     raw == owner_str
 }
 
+fn parse_sub_owner_id(sub: &Value) -> Option<i64> {
+    match sub.get("owner_user_id") {
+        Some(Value::Number(n)) => n.as_i64().filter(|&id| id > 0),
+        Some(Value::String(s)) => s.trim().parse::<i64>().ok().filter(|&id| id > 0),
+        _ => None,
+    }
+}
+
 fn public_sub(sub: &Value) -> Value {
     let mut map = sub.as_object().cloned().unwrap_or_default();
     map.remove("secret");
@@ -126,90 +156,366 @@ fn public_sub(sub: &Value) -> Value {
     Value::Object(map)
 }
 
-fn is_forbidden_ipv4(ip: Ipv4Addr) -> bool {
-    let oct = ip.octets();
-    ip.is_private()
-        || ip.is_loopback()
-        || ip.is_link_local()
-        || ip.is_broadcast()
-        || ip.is_documentation()
-        || ip.is_multicast()
-        || ip.is_unspecified()
-        || (oct[0] == 100 && (oct[1] & 0xc0) == 64) // 100.64.0.0/10 CGNAT
-        || oct[0] == 0
-        || oct[0] >= 240
-}
-
-fn is_forbidden_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => is_forbidden_ipv4(v4),
-        IpAddr::V6(v6) => {
-            if let Some(mapped) = v6.to_ipv4_mapped() {
-                return is_forbidden_ipv4(mapped);
-            }
-            let seg = v6.segments();
-            v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                || (seg[0] & 0xfe00) == 0xfc00 // fc00::/7 ULA
-                || (seg[0] & 0xffc0) == 0xfe80 // fe80::/10 link-local
-                || v6 == Ipv6Addr::LOCALHOST
-        }
-    }
-}
-
-pub(crate) async fn validate_public_webhook_url(raw_url: &str) -> Result<(), String> {
-    let parsed = url::Url::parse(raw_url).map_err(|_| "Invalid URL".to_owned())?;
-    let scheme = parsed.scheme();
-    if scheme != "http" && scheme != "https" {
-        return Err(format!("Unsupported URL scheme: {scheme}"));
-    }
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err("URL must not contain credentials".to_owned());
-    }
-    let host_raw = parsed
-        .host_str()
-        .ok_or_else(|| "URL must include a hostname".to_owned())?;
-    let host = host_raw
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
-    if host.is_empty() {
-        return Err("URL must include a hostname".to_owned());
-    }
-    let allowed_hosts: HashSet<String> = std::env::var("TOFU_WEBHOOK_ALLOW_HOSTS")
+fn record_list_rows(raw: Value) -> Vec<Value> {
+    raw.as_array()
+        .or_else(|| raw.get("items").and_then(Value::as_array))
+        .or_else(|| raw.get("records").and_then(Value::as_array))
+        .cloned()
         .unwrap_or_default()
-        .split(',')
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty())
-        .collect();
-    if allowed_hosts.contains(&host) {
-        return Ok(());
-    }
-    if host == "localhost" || host.ends_with(".localhost") || host.ends_with(".local") {
-        return Err(format!("Refusing private/loopback host: {host}"));
-    }
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        if is_forbidden_ip(ip) {
-            return Err(format!("Refusing non-public IP address: {ip}"));
+}
+
+pub(crate) async fn list_owner_subscriptions(
+    routes: &NativeRoutes,
+    owner_id: i64,
+) -> Result<Vec<Value>, RouteStorageError> {
+    let prefix = sub_owner_prefix(owner_id);
+    let mut after_key: Option<String> = None;
+    let mut subs = Vec::new();
+    let owner_str = owner_id.to_string();
+
+    loop {
+        let mut payload = Map::new();
+        payload.insert(
+            "namespace".to_owned(),
+            Value::String(WEBHOOK_SUBS_NAMESPACE.to_owned()),
+        );
+        payload.insert("prefix".to_owned(), Value::String(prefix.clone()));
+        payload.insert("include_value".to_owned(), Value::Bool(true));
+        payload.insert(
+            "limit".to_owned(),
+            Value::from(WEBHOOK_RECORD_LIST_PROTOCOL_MAX_PAGE as i64),
+        );
+        payload.insert("user_id".to_owned(), Value::from(owner_id));
+        if let Some(ref cursor) = after_key {
+            payload.insert("after_key".to_owned(), Value::String(cursor.clone()));
         }
-        return Ok(());
+        let raw = routes.query("record.list", payload).await?;
+        let rows = record_list_rows(raw);
+        let page_len = rows.len();
+        let mut last_key: Option<String> = None;
+        for row in rows {
+            if let Some(k) = row.get("key").and_then(Value::as_str) {
+                last_key = Some(k.to_owned());
+            }
+            if let Some(val) = row.get("value") {
+                if val.is_object() && owner_matches(val, &owner_str) {
+                    subs.push(val.clone());
+                }
+            }
+        }
+        if page_len < WEBHOOK_RECORD_LIST_PROTOCOL_MAX_PAGE {
+            break;
+        }
+        let Some(next) = last_key else {
+            break;
+        };
+        if after_key.as_deref() == Some(next.as_str()) {
+            break;
+        }
+        after_key = Some(next);
     }
-    let port = parsed.port_or_known_default().unwrap_or(443);
-    if let Ok(Ok(addrs)) = tokio::time::timeout(
-        Duration::from_secs(5),
-        tokio::net::lookup_host((host.as_str(), port)),
+    Ok(subs)
+}
+
+async fn get_owner_subscription(
+    routes: &NativeRoutes,
+    owner_id: i64,
+    sub_id: &str,
+) -> Result<Option<(Value, i64)>, RouteStorageError> {
+    let mut payload = Map::new();
+    payload.insert(
+        "namespace".to_owned(),
+        Value::String(WEBHOOK_SUBS_NAMESPACE.to_owned()),
+    );
+    payload.insert(
+        "key".to_owned(),
+        Value::String(sub_record_key(owner_id, sub_id)),
+    );
+    payload.insert("user_id".to_owned(), Value::from(owner_id));
+    let row = routes.query("record.get", payload).await?;
+    let Some(obj) = row.as_object() else {
+        return Ok(None);
+    };
+    let Some(val) = obj.get("value").filter(|v| v.is_object()) else {
+        return Ok(None);
+    };
+    if !owner_matches(val, &owner_id.to_string()) {
+        return Ok(None);
+    }
+    let ver = obj.get("version").and_then(Value::as_i64).unwrap_or(0);
+    Ok(Some((val.clone(), ver)))
+}
+
+async fn put_owner_subscription(
+    routes: &NativeRoutes,
+    owner_id: i64,
+    sub_id: &str,
+    entry: Value,
+    expected_version: i64,
+) -> Result<(), RouteStorageError> {
+    let suffix = random_hex(16).map_err(|msg| {
+        RouteStorageError::new("database_unavailable", msg, true, Some(100), None)
+    })?;
+    let mut payload = Map::new();
+    payload.insert(
+        "namespace".to_owned(),
+        Value::String(WEBHOOK_SUBS_NAMESPACE.to_owned()),
+    );
+    payload.insert(
+        "key".to_owned(),
+        Value::String(sub_record_key(owner_id, sub_id)),
+    );
+    payload.insert("value".to_owned(), entry);
+    payload.insert("expected_version".to_owned(), Value::from(expected_version));
+    payload.insert("user_id".to_owned(), Value::from(owner_id));
+    routes
+        .command("record.put", payload, Some(format!("webhook-sub:{suffix}")))
+        .await?;
+    routes.webhook_cache().invalidate_owner(owner_id);
+    Ok(())
+}
+
+async fn delete_owner_subscription(
+    routes: &NativeRoutes,
+    owner_id: i64,
+    sub_id: &str,
+    expected_version: i64,
+) -> Result<(), RouteStorageError> {
+    let suffix = random_hex(16).map_err(|msg| {
+        RouteStorageError::new("database_unavailable", msg, true, Some(100), None)
+    })?;
+    let mut payload = Map::new();
+    payload.insert(
+        "namespace".to_owned(),
+        Value::String(WEBHOOK_SUBS_NAMESPACE.to_owned()),
+    );
+    payload.insert(
+        "key".to_owned(),
+        Value::String(sub_record_key(owner_id, sub_id)),
+    );
+    payload.insert("expected_version".to_owned(), Value::from(expected_version));
+    payload.insert("user_id".to_owned(), Value::from(owner_id));
+    routes
+        .command(
+            "record.delete",
+            payload,
+            Some(format!("webhook-del:{suffix}")),
+        )
+        .await?;
+    routes.webhook_cache().invalidate_owner(owner_id);
+    // Best-effort evict delivery receipts for the deleted subscription.
+    evict_excess_deliveries(routes, owner_id, sub_id, 0).await;
+    Ok(())
+}
+
+/// Record one delivery receipt as an O(1) `record.put` in pluggable storage and
+/// evict the oldest receipts beyond `max_retained` (evict-only retention).
+pub(crate) async fn record_delivery_receipt(
+    routes: &NativeRoutes,
+    owner_id: i64,
+    sub_id: &str,
+    delivery_id: &str,
+    receipt: Value,
+    max_retained: usize,
+) {
+    if owner_id <= 0 || sub_id.is_empty() {
+        return;
+    }
+    let key = delivery_record_key(owner_id, sub_id, now_millis() as u64, delivery_id);
+    let suffix = random_hex(12).unwrap_or_else(|_| delivery_id.to_owned());
+    let mut payload = Map::new();
+    payload.insert(
+        "namespace".to_owned(),
+        Value::String(WEBHOOK_DELIVERIES_NAMESPACE.to_owned()),
+    );
+    payload.insert("key".to_owned(), Value::String(key));
+    payload.insert("value".to_owned(), receipt);
+    payload.insert("expected_version".to_owned(), Value::from(0));
+    payload.insert("user_id".to_owned(), Value::from(owner_id));
+    let _ = routes
+        .command(
+            "record.put",
+            payload,
+            Some(format!("webhook-delivery:{suffix}")),
+        )
+        .await;
+    evict_excess_deliveries(routes, owner_id, sub_id, max_retained).await;
+}
+
+/// Evict oldest delivery receipt keys exceeding `max_retained` for `(owner_id, sub_id)`.
+pub(crate) async fn evict_excess_deliveries(
+    routes: &NativeRoutes,
+    owner_id: i64,
+    sub_id: &str,
+    max_retained: usize,
+) {
+    let prefix = delivery_sub_prefix(owner_id, sub_id);
+    let mut keys: Vec<String> = Vec::new();
+    let mut after_key: Option<String> = None;
+
+    loop {
+        let mut payload = Map::new();
+        payload.insert(
+            "namespace".to_owned(),
+            Value::String(WEBHOOK_DELIVERIES_NAMESPACE.to_owned()),
+        );
+        payload.insert("prefix".to_owned(), Value::String(prefix.clone()));
+        payload.insert("include_value".to_owned(), Value::Bool(false));
+        payload.insert(
+            "limit".to_owned(),
+            Value::from(WEBHOOK_RECORD_LIST_PROTOCOL_MAX_PAGE as i64),
+        );
+        payload.insert("user_id".to_owned(), Value::from(owner_id));
+        if let Some(ref cursor) = after_key {
+            payload.insert("after_key".to_owned(), Value::String(cursor.clone()));
+        }
+        let Ok(raw) = routes.query("record.list", payload).await else {
+            return;
+        };
+        let rows = record_list_rows(raw);
+        let page_len = rows.len();
+        let mut last_key: Option<String> = None;
+        for row in rows {
+            if let Some(k) = row.get("key").and_then(Value::as_str) {
+                last_key = Some(k.to_owned());
+                keys.push(k.to_owned());
+            }
+        }
+        if page_len < WEBHOOK_RECORD_LIST_PROTOCOL_MAX_PAGE {
+            break;
+        }
+        let Some(next) = last_key else {
+            break;
+        };
+        if after_key.as_deref() == Some(next.as_str()) {
+            break;
+        }
+        after_key = Some(next);
+    }
+
+    if keys.len() <= max_retained {
+        return;
+    }
+    let evict_count = keys.len() - max_retained;
+    for stale_key in keys.into_iter().take(evict_count) {
+        let suffix = random_hex(10).unwrap_or_else(|_| "evict".to_owned());
+        let mut del = Map::new();
+        del.insert(
+            "namespace".to_owned(),
+            Value::String(WEBHOOK_DELIVERIES_NAMESPACE.to_owned()),
+        );
+        del.insert("key".to_owned(), Value::String(stale_key));
+        del.insert("user_id".to_owned(), Value::from(owner_id));
+        let _ = routes
+            .command(
+                "record.delete",
+                del,
+                Some(format!("webhook-evict:{suffix}")),
+            )
+            .await;
+    }
+}
+
+async fn list_delivery_receipts(
+    routes: &NativeRoutes,
+    owner_id: i64,
+    sub_id: &str,
+    limit: Option<usize>,
+) -> Vec<Value> {
+    let prefix = delivery_sub_prefix(owner_id, sub_id);
+    let mut payload = Map::new();
+    payload.insert(
+        "namespace".to_owned(),
+        Value::String(WEBHOOK_DELIVERIES_NAMESPACE.to_owned()),
+    );
+    payload.insert("prefix".to_owned(), Value::String(prefix));
+    payload.insert("include_value".to_owned(), Value::Bool(true));
+    payload.insert(
+        "limit".to_owned(),
+        Value::from(WEBHOOK_RECORD_LIST_PROTOCOL_MAX_PAGE as i64),
+    );
+    payload.insert("user_id".to_owned(), Value::from(owner_id));
+    let Ok(raw) = routes.query("record.list", payload).await else {
+        return Vec::new();
+    };
+    let owner_str = owner_id.to_string();
+    let mut items: Vec<Value> = record_list_rows(raw)
+        .into_iter()
+        .filter_map(|row| row.get("value").cloned())
+        .filter(|item| {
+            item.get("subscription_id").and_then(Value::as_str) == Some(sub_id)
+                && owner_matches(item, &owner_str)
+        })
+        .map(|mut item| {
+            if let Some(obj) = item.as_object_mut() {
+                obj.remove("owner_user_id");
+            }
+            item
+        })
+        .collect();
+    items.reverse();
+    if let Some(n) = limit {
+        items.truncate(n);
+    }
+    items
+}
+
+/// One-time lazy migration from legacy `<config_dir>/webhooks.json` into
+/// pluggable `record.*` storage (`webhooks.subscriptions.v1`). Runs at most
+/// once on CRUD routes and NEVER on the `PushHub` event hot path.
+async fn maybe_import_legacy_webhooks_file(routes: &NativeRoutes) {
+    if !routes.webhook_cache().claim_legacy_import_once() {
+        return;
+    }
+    let legacy_path = legacy_store_path_for(&routes.config_dir());
+    let imported_subs = crate::spawn_blocking(move || {
+        if !legacy_path.is_file() {
+            return None;
+        }
+        let text = std::fs::read_to_string(&legacy_path).ok()?;
+        let doc: Value = serde_json::from_str(&text).ok()?;
+        let subs = stored_subs(&doc);
+        let migrated_path = legacy_path.with_extension("json.migrated");
+        let _ = std::fs::rename(&legacy_path, &migrated_path);
+        Some(subs)
+    })
+    .await
+    .ok()
+    .flatten();
+
+    let Some(subs) = imported_subs else {
+        return;
+    };
+    for mut sub in subs {
+        let Some(sub_id) = sub
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+        else {
+            continue;
+        };
+        let Some(owner_id) = parse_sub_owner_id(&sub) else {
+            continue;
+        };
+        if let Some(obj) = sub.as_object_mut() {
+            obj.insert("owner_user_id".into(), Value::String(owner_id.to_string()));
+        }
+        let _ = put_owner_subscription(routes, owner_id, &sub_id, sub, 0).await;
+    }
+}
+
+/// Single-authority fail-closed SSRF guard for outbound webhook URLs.
+/// Delegates directly to `http_client::validate_public_fetch_url_async` so DNS
+/// failures/timeouts, loopback, RFC1918, link-local, cloud metadata, and URL
+/// credentials are always rejected fail-closed.
+pub(crate) async fn validate_public_webhook_url(raw_url: &str) -> Result<(), String> {
+    crate::routes::http_client::validate_public_fetch_url_async(
+        raw_url,
+        Some("TOFU_WEBHOOK_ALLOW_HOSTS"),
     )
     .await
-    {
-        for addr in addrs {
-            if is_forbidden_ip(addr.ip()) {
-                return Err(format!("Refusing host resolving to private IP: {host}"));
-            }
-        }
-    }
-    Ok(())
 }
 
 fn parse_event_types(map: &Map<String, Value>) -> Result<Vec<String>, String> {
@@ -245,22 +551,6 @@ fn parse_event_types(map: &Map<String, Value>) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
-async fn find_owned_sub(file_path: PathBuf, sub_id: String, owner_str: String) -> Option<Value> {
-    crate::spawn_blocking(move || {
-        let doc: Value = std::fs::read_to_string(&file_path)
-            .ok()
-            .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_else(|| json!({"version": 1, "subs": []}));
-        stored_subs(&doc).into_iter().find(|sub| {
-            sub.get("id").and_then(Value::as_str) == Some(sub_id.as_str())
-                && owner_matches(sub, &owner_str)
-        })
-    })
-    .await
-    .ok()
-    .flatten()
-}
-
 pub(crate) async fn handle(
     routes: &NativeRoutes,
     method: &Method,
@@ -286,25 +576,20 @@ pub(crate) async fn handle(
             request_id,
         ));
     }
+    maybe_import_legacy_webhooks_file(routes).await;
     let owner_str = owner_id.to_string();
-    let config_dir = routes.config_dir();
-    let file_path = store_path(routes);
 
     match route {
         WebhookRoute::List => {
-            let subs = crate::spawn_blocking(move || {
-                let doc: Value = std::fs::read_to_string(&file_path)
-                    .ok()
-                    .and_then(|text| serde_json::from_str(&text).ok())
-                    .unwrap_or_else(|| json!({"version": 1, "subs": []}));
-                stored_subs(&doc)
-                    .into_iter()
-                    .filter(|sub| owner_matches(sub, &owner_str))
-                    .map(|sub| public_sub(&sub))
-                    .collect::<Vec<Value>>()
-            })
-            .await
-            .unwrap_or_default();
+            let subs: Vec<Value> = match list_owner_subscriptions(routes, owner_id).await {
+                Ok(items) => {
+                    routes.webhook_cache().set_cached(owner_id, items.clone());
+                    items.iter().map(public_sub).collect()
+                }
+                Err(error) => {
+                    return Some(v4_storage_problem(method, &error, path, request_id, false));
+                }
+            };
             Some(v4_conditional_read_response(
                 method,
                 headers,
@@ -366,36 +651,14 @@ pub(crate) async fn handle(
             });
             let mut public_with_secret = stored_entry.as_object().cloned().unwrap_or_default();
             public_with_secret.remove("owner_user_id");
-            let write_entry = stored_entry.clone();
-            let write_res = crate::spawn_blocking(move || {
-                update_json_file_atomic(
-                    &file_path,
-                    json!({"version": 1, "subs": []}),
-                    false,
-                    |current| -> Result<(Option<Value>, ()), ()> {
-                        let mut subs = stored_subs(&current);
-                        subs.push(write_entry);
-                        Ok((Some(json!({"version": 1, "subs": subs})), ()))
-                    },
-                )
-            })
-            .await;
-            match write_res {
-                Ok(Ok(())) => Some(v4_json_response(
+            match put_owner_subscription(routes, owner_id, &sub_id, stored_entry, 0).await {
+                Ok(()) => Some(v4_json_response(
                     method,
                     StatusCode::CREATED,
                     &json!({"subscription": Value::Object(public_with_secret)}),
                     request_id,
                 )),
-                Ok(Err(JsonFileError::Io(msg) | JsonFileError::Corrupt(msg))) => {
-                    Some(v4_internal_error(method, &msg, path, request_id))
-                }
-                Ok(Err(JsonFileError::Mutator(()))) | Err(_) => Some(v4_internal_error(
-                    method,
-                    "Failed to save webhook subscription",
-                    path,
-                    request_id,
-                )),
+                Err(error) => Some(v4_storage_problem(method, &error, path, request_id, false)),
             }
         }
         WebhookRoute::Update(sub_id) => {
@@ -492,91 +755,70 @@ pub(crate) async fn handle(
                 None
             };
 
-            let sub_id_clone = sub_id.clone();
-            let result = crate::spawn_blocking(move || {
-                update_json_file_atomic(
-                    &file_path,
-                    json!({"version": 1, "subs": []}),
-                    false,
-                    |current| -> Result<(Option<Value>, Option<Value>), ()> {
-                        let mut subs = stored_subs(&current);
-                        let mut updated_out: Option<Value> = None;
-                        for sub in &mut subs {
-                            if sub.get("id").and_then(Value::as_str) == Some(sub_id_clone.as_str())
-                                && owner_matches(sub, &owner_str)
-                            {
-                                if let Some(obj) = sub.as_object_mut() {
-                                    if let Some(ref u) = new_url {
-                                        obj.insert("url".into(), Value::String(u.clone()));
-                                    }
-                                    if let Some(ref c) = new_channel {
-                                        obj.insert("channel".into(), Value::String(c.clone()));
-                                    }
-                                    if let Some(ref t) = new_task_id {
-                                        obj.insert("task_id".into(), Value::String(t.clone()));
-                                    }
-                                    if let Some(ref et) = new_event_types {
-                                        obj.insert("event_types".into(), json!(et));
-                                    }
-                                    if let Some(d) = new_disabled {
-                                        obj.insert("disabled".into(), Value::Bool(d));
-                                    }
-                                    if let Some(ref sec) = rotated_secret {
-                                        obj.insert("secret".into(), Value::String(sec.clone()));
-                                    }
-                                    obj.insert("updated_at".into(), json!(now_seconds()));
-                                }
-                                let mut resp_sub = sub.as_object().cloned().unwrap_or_default();
-                                resp_sub.remove("owner_user_id");
-                                if rotated_secret.is_none() {
-                                    resp_sub.remove("secret");
-                                }
-                                updated_out = Some(Value::Object(resp_sub));
-                                break;
-                            }
-                        }
-                        if updated_out.is_some() {
-                            Ok((Some(json!({"version": 1, "subs": subs})), updated_out))
-                        } else {
-                            Ok((None, None))
-                        }
-                    },
-                )
-            })
-            .await;
-
-            match result {
-                Ok(Ok(Some(sub))) => Some(v4_json_response(
+            let (mut sub, version) = match get_owner_subscription(routes, owner_id, &sub_id).await {
+                Ok(Some(pair)) => pair,
+                Ok(None) => {
+                    return Some(v4_not_found(
+                        method,
+                        "Subscription not found",
+                        path,
+                        request_id,
+                    ));
+                }
+                Err(error) => {
+                    return Some(v4_storage_problem(method, &error, path, request_id, false));
+                }
+            };
+            if let Some(obj) = sub.as_object_mut() {
+                if let Some(ref u) = new_url {
+                    obj.insert("url".into(), Value::String(u.clone()));
+                }
+                if let Some(ref c) = new_channel {
+                    obj.insert("channel".into(), Value::String(c.clone()));
+                }
+                if let Some(ref t) = new_task_id {
+                    obj.insert("task_id".into(), Value::String(t.clone()));
+                }
+                if let Some(ref et) = new_event_types {
+                    obj.insert("event_types".into(), json!(et));
+                }
+                if let Some(d) = new_disabled {
+                    obj.insert("disabled".into(), Value::Bool(d));
+                }
+                if let Some(ref sec) = rotated_secret {
+                    obj.insert("secret".into(), Value::String(sec.clone()));
+                }
+                obj.insert("updated_at".into(), json!(now_seconds()));
+            }
+            let mut resp_sub = sub.as_object().cloned().unwrap_or_default();
+            resp_sub.remove("owner_user_id");
+            if rotated_secret.is_none() {
+                resp_sub.remove("secret");
+            }
+            match put_owner_subscription(routes, owner_id, &sub_id, sub, version).await {
+                Ok(()) => Some(v4_json_response(
                     method,
                     StatusCode::OK,
-                    &json!({"subscription": sub}),
+                    &json!({"subscription": Value::Object(resp_sub)}),
                     request_id,
                 )),
-                Ok(Ok(None)) => Some(v4_not_found(
-                    method,
-                    "Subscription not found",
-                    path,
-                    request_id,
-                )),
-                Ok(Err(JsonFileError::Io(msg) | JsonFileError::Corrupt(msg))) => {
-                    Some(v4_internal_error(method, &msg, path, request_id))
-                }
-                Ok(Err(JsonFileError::Mutator(()))) | Err(_) => Some(v4_internal_error(
-                    method,
-                    "Failed to update subscription",
-                    path,
-                    request_id,
-                )),
+                Err(error) => Some(v4_storage_problem(method, &error, path, request_id, false)),
             }
         }
         WebhookRoute::Test(sub_id) => {
-            let Some(sub) = find_owned_sub(file_path, sub_id.clone(), owner_str).await else {
-                return Some(v4_not_found(
-                    method,
-                    "Subscription not found",
-                    path,
-                    request_id,
-                ));
+            let sub = match get_owner_subscription(routes, owner_id, &sub_id).await {
+                Ok(Some((sub, _))) => sub,
+                Ok(None) => {
+                    return Some(v4_not_found(
+                        method,
+                        "Subscription not found",
+                        path,
+                        request_id,
+                    ));
+                }
+                Err(error) => {
+                    return Some(v4_storage_problem(method, &error, path, request_id, false));
+                }
             };
             let channel = sub
                 .get("channel")
@@ -584,7 +826,8 @@ pub(crate) async fn handle(
                 .filter(|s| !s.is_empty() && *s != "*")
                 .unwrap_or("webhook");
             let receipt = deliver_single_webhook(
-                &config_dir,
+                routes,
+                owner_id,
                 &sub,
                 channel,
                 "test",
@@ -605,53 +848,24 @@ pub(crate) async fn handle(
             ))
         }
         WebhookRoute::Deliveries(sub_id) => {
-            if find_owned_sub(file_path, sub_id.clone(), owner_str.clone())
-                .await
-                .is_none()
-            {
-                return Some(v4_not_found(
-                    method,
-                    "Subscription not found",
-                    path,
-                    request_id,
-                ));
+            match get_owner_subscription(routes, owner_id, &sub_id).await {
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    return Some(v4_not_found(
+                        method,
+                        "Subscription not found",
+                        path,
+                        request_id,
+                    ));
+                }
+                Err(error) => {
+                    return Some(v4_storage_problem(method, &error, path, request_id, false));
+                }
             }
             let limit = query_param(query, "limit")
                 .and_then(|v| v.parse::<usize>().ok())
                 .filter(|&n| n > 0);
-            let deliveries_file = deliveries_path_for(&config_dir);
-            let sub_id_clone = sub_id.clone();
-            let deliveries = crate::spawn_blocking(move || {
-                let doc: Value = std::fs::read_to_string(&deliveries_file)
-                    .ok()
-                    .and_then(|text| serde_json::from_str(&text).ok())
-                    .unwrap_or_else(|| json!({"version": 1, "deliveries": []}));
-                let mut items: Vec<Value> = doc
-                    .get("deliveries")
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|item| {
-                        item.get("subscription_id").and_then(Value::as_str)
-                            == Some(sub_id_clone.as_str())
-                            && owner_matches(item, &owner_str)
-                    })
-                    .map(|mut item| {
-                        if let Some(obj) = item.as_object_mut() {
-                            obj.remove("owner_user_id");
-                        }
-                        item
-                    })
-                    .collect();
-                items.reverse();
-                if let Some(n) = limit {
-                    items.truncate(n);
-                }
-                items
-            })
-            .await
-            .unwrap_or_default();
+            let deliveries = list_delivery_receipts(routes, owner_id, &sub_id, limit).await;
             Some(v4_conditional_read_response(
                 method,
                 headers,
@@ -663,57 +877,58 @@ pub(crate) async fn handle(
             ))
         }
         WebhookRoute::Delete(sub_id) => {
-            let sub_id_clone = sub_id.clone();
-            let result = crate::spawn_blocking(move || {
-                update_json_file_atomic(
-                    &file_path,
-                    json!({"version": 1, "subs": []}),
-                    false,
-                    |current| -> Result<(Option<Value>, bool), ()> {
-                        let subs = stored_subs(&current);
-                        let orig_len = subs.len();
-                        let retained: Vec<Value> = subs
-                            .into_iter()
-                            .filter(|sub| {
-                                !(sub.get("id").and_then(Value::as_str)
-                                    == Some(sub_id_clone.as_str())
-                                    && owner_matches(sub, &owner_str))
-                            })
-                            .collect();
-                        let deleted = retained.len() != orig_len;
-                        if deleted {
-                            Ok((Some(json!({"version": 1, "subs": retained})), true))
-                        } else {
-                            Ok((None, false))
-                        }
-                    },
-                )
-            })
-            .await;
-
-            match result {
-                Ok(Ok(true)) => Some(v4_json_response(
+            let version = match get_owner_subscription(routes, owner_id, &sub_id).await {
+                Ok(Some((_, ver))) => ver,
+                Ok(None) => {
+                    return Some(v4_not_found(
+                        method,
+                        "Subscription not found",
+                        path,
+                        request_id,
+                    ));
+                }
+                Err(error) => {
+                    return Some(v4_storage_problem(method, &error, path, request_id, false));
+                }
+            };
+            match delete_owner_subscription(routes, owner_id, &sub_id, version).await {
+                Ok(()) => Some(v4_json_response(
                     method,
                     StatusCode::OK,
                     &json!({"deleted": sub_id}),
                     request_id,
                 )),
-                Ok(Ok(false)) => Some(v4_not_found(
-                    method,
-                    "Subscription not found",
-                    path,
-                    request_id,
-                )),
-                Ok(Err(JsonFileError::Io(msg) | JsonFileError::Corrupt(msg))) => {
-                    Some(v4_internal_error(method, &msg, path, request_id))
-                }
-                Ok(Err(JsonFileError::Mutator(()))) | Err(_) => Some(v4_internal_error(
-                    method,
-                    "Failed to delete subscription",
-                    path,
-                    request_id,
-                )),
+                Err(error) => Some(v4_storage_problem(method, &error, path, request_id, false)),
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod webhook_url_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn validate_public_webhook_url_fails_closed_on_dns_error_and_private_ips() {
+        for blocked in [
+            "https://nonexistent-tofu-ssrf-check.invalid/hook",
+            "http://127.0.0.1:15000/hook",
+            "https://127.0.0.1/hook",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://10.0.0.1/hook",
+            "https://172.16.0.1/hook",
+            "https://192.168.1.1/hook",
+            "https://[::1]/hook",
+            "https://localhost./hook",
+            "https://service.local/hook",
+            "https://metadata.google.internal/hook",
+            "https://user:pass@example.com/hook",
+            "file:///etc/passwd",
+        ] {
+            assert!(
+                validate_public_webhook_url(blocked).await.is_err(),
+                "validate_public_webhook_url must fail closed for {blocked}"
+            );
         }
     }
 }

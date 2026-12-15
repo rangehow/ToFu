@@ -330,16 +330,37 @@ pub(crate) fn ip_is_public(ip: IpAddr) -> bool {
                 return ip_is_public(IpAddr::V4(mapped));
             }
             let seg = v6.segments();
+            // Reject deprecated IPv4-compatible IPv6 (`::a.b.c.d`) unless its
+            // embedded IPv4 address is public.
+            if seg[0] == 0
+                && seg[1] == 0
+                && seg[2] == 0
+                && seg[3] == 0
+                && seg[4] == 0
+                && seg[5] == 0
+                && (seg[6] != 0 || seg[7] > 1)
+            {
+                let v4 = std::net::Ipv4Addr::new(
+                    (seg[6] >> 8) as u8,
+                    (seg[6] & 0xff) as u8,
+                    (seg[7] >> 8) as u8,
+                    (seg[7] & 0xff) as u8,
+                );
+                return ip_is_public(IpAddr::V4(v4));
+            }
             !v6.is_loopback()
                 && !v6.is_unspecified()
                 && !v6.is_multicast()
                 && (seg[0] & 0xfe00) != 0xfc00 // ULA fc00::/7
                 && (seg[0] & 0xffc0) != 0xfe80 // link-local fe80::/10
+                && !(seg[0] == 0x2001 && seg[1] == 0x0db8) // documentation 2001:db8::/32
         }
     }
 }
 
 const DNS_LOOKUP_TIMEOUT_SECS: u64 = 5;
+/// Matches `reqwest::redirect::Policy::default()` (10 redirects).
+const PUBLIC_FETCH_MAX_REDIRECTS: usize = 10;
 
 enum PublicFetchHostCheck {
     Allowed,
@@ -348,45 +369,70 @@ enum PublicFetchHostCheck {
 
 fn check_public_fetch_url_host(
     raw_url: &str,
+    https_only: bool,
     allow_hosts_env: Option<&str>,
 ) -> Result<PublicFetchHostCheck, String> {
     let parsed = url::Url::parse(raw_url).map_err(|e| format!("Invalid URL: {e}"))?;
-    if !matches!(parsed.scheme(), "http" | "https") {
-        return Err("Only http and https URLs are allowed".to_owned());
+    let scheme_ok = if https_only {
+        parsed.scheme() == "https"
+    } else {
+        matches!(parsed.scheme(), "http" | "https")
+    };
+    if !scheme_ok {
+        return Err(if https_only {
+            "Only https URLs are allowed".to_owned()
+        } else {
+            "Only http and https URLs are allowed".to_owned()
+        });
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("URL must not contain credentials".to_owned());
     }
     let Some(host) = parsed.host_str() else {
         return Err("URL missing host".to_owned());
     };
-    let host_lower = host.trim().to_ascii_lowercase();
+    let host_clean = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if host_clean.is_empty() {
+        return Err("URL missing host".to_owned());
+    }
     if let Some(env_name) = allow_hosts_env {
         if let Ok(raw) = std::env::var(env_name) {
-            if raw
-                .split(',')
-                .any(|h| h.trim().eq_ignore_ascii_case(&host_lower))
-            {
+            if raw.split(',').any(|h| {
+                let candidate = h
+                    .trim()
+                    .trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .trim_end_matches('.');
+                !candidate.is_empty() && candidate.eq_ignore_ascii_case(&host_clean)
+            }) {
                 return Ok(PublicFetchHostCheck::Allowed);
             }
         }
     }
-    if host_lower == "localhost"
-        || host_lower.ends_with(".localhost")
-        || host_lower.ends_with(".internal")
+    if host_clean == "localhost"
+        || host_clean.ends_with(".localhost")
+        || host_clean.ends_with(".local")
+        || host_clean.ends_with(".internal")
+        || host_clean.ends_with(".home.arpa")
     {
         return Err(format!("Host {host} is blocked by SSRF policy"));
     }
-    if let Ok(ip) = host_lower
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .parse::<IpAddr>()
-    {
+    if let Ok(ip) = host_clean.parse::<IpAddr>() {
         if !ip_is_public(ip) {
             return Err(format!("IP {ip} is blocked by SSRF policy"));
         }
         return Ok(PublicFetchHostCheck::Allowed);
     }
-    let port = parsed.port_or_known_default().unwrap_or(80);
+    let port = parsed
+        .port_or_known_default()
+        .unwrap_or(if https_only { 443 } else { 80 });
     Ok(PublicFetchHostCheck::ResolveDns {
-        host: host.to_owned(),
+        host: host_clean,
         port,
     })
 }
@@ -411,14 +457,13 @@ fn check_resolved_public_addrs(
     Ok(())
 }
 
-/// Async SSRF guard for user-supplied remote URLs; uses bounded
-/// `tokio::net::lookup_host` so DNS resolution never blocks Tokio workers.
-pub(crate) async fn validate_public_fetch_url_async(
+async fn validate_public_fetch_url_inner(
     raw_url: &str,
+    https_only: bool,
     allow_hosts_env: Option<&str>,
 ) -> Result<(), String> {
     let PublicFetchHostCheck::ResolveDns { host, port } =
-        check_public_fetch_url_host(raw_url, allow_hosts_env)?
+        check_public_fetch_url_host(raw_url, https_only, allow_hosts_env)?
     else {
         return Ok(());
     };
@@ -430,6 +475,135 @@ pub(crate) async fn validate_public_fetch_url_async(
     .map_err(|_| format!("DNS resolution timed out for {host}"))?
     .map_err(|e| format!("DNS resolution failed for {host}: {e}"))?;
     check_resolved_public_addrs(&host, addrs)
+}
+
+/// Async SSRF guard for user-supplied remote URLs; uses bounded
+/// `tokio::net::lookup_host` so DNS resolution never blocks Tokio workers.
+/// Fails closed on DNS failure, timeout, empty resolution, non-public IP,
+/// private host suffix, or embedded URL credentials.
+pub(crate) async fn validate_public_fetch_url_async(
+    raw_url: &str,
+    allow_hosts_env: Option<&str>,
+) -> Result<(), String> {
+    validate_public_fetch_url_inner(raw_url, false, allow_hosts_env).await
+}
+
+/// Strict HTTPS-only variant of [`validate_public_fetch_url_async`].
+pub(crate) async fn validate_public_https_fetch_url_async(
+    raw_url: &str,
+    allow_hosts_env: Option<&str>,
+) -> Result<(), String> {
+    validate_public_fetch_url_inner(raw_url, true, allow_hosts_env).await
+}
+
+/// Perform a bounded outbound request validating the initial URL AND every
+/// redirect hop (`301`/`302`/`303`/`307`/`308`) against the SSRF policy
+/// before connecting. Never follows redirects blindly.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn request_bytes_public_validated_redirects(
+    method: &str,
+    raw_url: &str,
+    headers: &[(String, String)],
+    body: Option<Vec<u8>>,
+    timeout_secs: u64,
+    max_response_bytes: usize,
+    https_only: bool,
+    allow_hosts_env: Option<&str>,
+) -> Result<OutboundResponse, OutboundError> {
+    validate_public_fetch_url_inner(raw_url, https_only, allow_hosts_env)
+        .await
+        .map_err(OutboundError::network)?;
+    request_bytes_validated_redirects_after_initial(
+        method,
+        raw_url,
+        headers,
+        body,
+        timeout_secs,
+        max_response_bytes,
+        https_only,
+        allow_hosts_env,
+    )
+    .await
+}
+
+/// Follow redirects with strict per-hop SSRF validation on every `Location`
+/// target. Split out so tests can exercise real loopback redirect servers
+/// while still asserting every redirect hop is strictly fail-closed.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn request_bytes_validated_redirects_after_initial(
+    method: &str,
+    raw_url: &str,
+    headers: &[(String, String)],
+    body: Option<Vec<u8>>,
+    timeout_secs: u64,
+    max_response_bytes: usize,
+    https_only: bool,
+    allow_hosts_env: Option<&str>,
+) -> Result<OutboundResponse, OutboundError> {
+    let mut current_url = raw_url.to_owned();
+    let mut current_method = method.to_owned();
+    let mut current_body = body;
+    let mut current_headers = headers.to_vec();
+
+    for hop in 0..=PUBLIC_FETCH_MAX_REDIRECTS {
+        let resp = request_bytes(
+            &current_method,
+            &current_url,
+            &current_headers,
+            current_body.clone(),
+            timeout_secs,
+            false,
+            max_response_bytes,
+        )
+        .await?;
+
+        if !matches!(resp.status, 301 | 302 | 303 | 307 | 308) {
+            return Ok(resp);
+        }
+        if hop == PUBLIC_FETCH_MAX_REDIRECTS {
+            return Err(OutboundError::network(format!(
+                "Redirect limit ({PUBLIC_FETCH_MAX_REDIRECTS}) exceeded"
+            )));
+        }
+        let Some(location) = resp
+            .headers
+            .get("location")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        else {
+            return Ok(resp);
+        };
+        let base = url::Url::parse(&current_url)
+            .map_err(|e| OutboundError::network(format!("Invalid base URL: {e}")))?;
+        let next = base
+            .join(location)
+            .map_err(|e| OutboundError::network(format!("Invalid redirect Location: {e}")))?;
+        let next_str = next.as_str().to_owned();
+        validate_public_fetch_url_inner(&next_str, https_only, allow_hosts_env)
+            .await
+            .map_err(|e| OutboundError::network(format!("Blocked redirect target: {e}")))?;
+
+        let same_origin = base.scheme() == next.scheme()
+            && base.host_str() == next.host_str()
+            && base.port_or_known_default() == next.port_or_known_default();
+        if !same_origin {
+            current_headers.retain(|(k, _)| {
+                !k.eq_ignore_ascii_case("authorization")
+                    && !k.eq_ignore_ascii_case("cookie")
+                    && !k.eq_ignore_ascii_case("proxy-authorization")
+            });
+        }
+        if resp.status == 303
+            || (matches!(resp.status, 301 | 302) && current_method.eq_ignore_ascii_case("POST"))
+        {
+            current_method = "GET".to_owned();
+            current_body = None;
+        }
+        current_url = next_str;
+    }
+    Err(OutboundError::network(
+        "Redirect loop terminated unexpectedly",
+    ))
 }
 
 /// Perform a bounded outbound HTTP/HTTPS request using native async `reqwest`.

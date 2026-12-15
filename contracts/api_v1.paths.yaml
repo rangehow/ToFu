@@ -4172,6 +4172,85 @@ paths:
       security:
       - bearerAuth:
         - chat
+  /v1/responses/{response_id}:
+    get:
+      operationId: compat_openai_responses_get
+      tags:
+      - compat:openai
+      summary: Retrieve a stored OpenAI-compatible Response object
+      description: Retrieve a previously stored owner-scoped /v1/responses object by ID.
+      parameters:
+      - name: response_id
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: {}
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '403':
+          description: Forbidden
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '404':
+          description: Not Found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+      security:
+      - bearerAuth:
+        - chat
+    delete:
+      operationId: compat_openai_responses_delete
+      tags:
+      - compat:openai
+      summary: Delete a stored OpenAI-compatible Response object
+      description: Delete a previously stored owner-scoped /v1/responses object by ID.
+      parameters:
+      - name: response_id
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: {}
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '403':
+          description: Forbidden
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '404':
+          description: Not Found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+      security:
+      - bearerAuth:
+        - chat
   /mcp:
     post:
       operationId: mcp_streamable_http_post
@@ -4266,6 +4345,40 @@ paths:
       security:
       - bearerAuth:
         - mcp:serve
+  /api/v4/bootstrap:
+    get:
+      operationId: api_v4_bootstrap_get
+      tags:
+      - v4
+      summary: Read-only aggregated first-screen workspace bootstrap payload
+      description: Aggregates identity, durable UI language, auth mode, server config,
+        model routing, folders, conversation catalog header, and pending resume state
+        into one conditional-GET round-trip.
+      parameters: []
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        '304':
+          description: Not Modified
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth: []
   /api/v4/boot:
     get:
       operationId: api_v4_boot_status_get
@@ -40306,7 +40419,8 @@ paths:
               schema:
                 $ref: '#/components/schemas/Problem'
       security:
-      - bearerAuth: []
+      - bearerAuth:
+        - agents:memory
       x-tofu-http-response-contract: tofu.api/v4
   /api/v4/memory/{memory_id}/promote:
     post:
@@ -40402,7 +40516,8 @@ paths:
               type: object
               additionalProperties: true
       security:
-      - bearerAuth: []
+      - bearerAuth:
+        - agents:memory
       x-tofu-http-response-contract: tofu.api/v4
   /api/v4/memory/actions/clear:
     get:
@@ -82247,7 +82362,7 @@ paths:
       operationId: api_v1_channels_v4_update_thread_feishu_v1_29_put
       tags:
       - channels
-      summary: Set a 企业微信 thread's ingress mode or reply policy (null restores the default)
+      summary: Set a 飞书 thread's ingress mode or reply policy (null restores the default)
       description: ''
       parameters:
       - name: thread_key
@@ -83009,7 +83124,7 @@ paths:
       operationId: api_v1_channels_v4_update_thread_telegram_v1_33_put
       tags:
       - channels
-      summary: Set a 企业微信 thread's ingress mode or reply policy (null restores the default)
+      summary: Set a Telegram thread's ingress mode or reply policy (null restores the default)
       description: ''
       parameters:
       - name: thread_key
@@ -83771,7 +83886,7 @@ paths:
       operationId: api_v1_channels_v4_update_thread_webhook_v1_37_put
       tags:
       - channels
-      summary: Set a 企业微信 thread's ingress mode or reply policy (null restores the default)
+      summary: Set a Webhook thread's ingress mode or reply policy (null restores the default)
       description: ''
       parameters:
       - name: thread_key
@@ -85387,9 +85502,7 @@ paths:
             schema:
               type: object
               additionalProperties: true
-      security:
-      - bearerAuth:
-        - conversations
+      security: []
       x-tofu-http-response-contract: tofu.api/v4
   /api/v4/channels/webhook/inbound:
     post:
@@ -85414,9 +85527,7 @@ paths:
             schema:
               type: object
               additionalProperties: true
-      security:
-      - bearerAuth:
-        - conversations
+      security: []
       x-tofu-http-response-contract: tofu.api/v4
   /api/v4/logs/compress:
     post:

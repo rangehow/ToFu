@@ -300,3 +300,197 @@ async fn headless_client_tool_http_round_trip() {
     authority.join().unwrap();
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn headless_agent_run_with_workspace_uses_agent_runner_and_exports_real_atif() {
+    use tofu_front_host::routes::execution::HeadlessAgentRunRequest;
+
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let ws = std::env::temp_dir().join(format!(
+        "tofu-headless-agent-ws-{}-{nonce}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&ws).unwrap();
+
+    // Minimal loopback OpenAI SSE mock: Round 1 calls `write_file`, Round 2 finishes.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let responses = [
+            format!(
+                "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+                json!({
+                    "id": "cmpl-1",
+                    "object": "chat.completion.chunk",
+                    "model": "mock-coder",
+                    "choices": [{
+                        "index": 0,
+                        "delta": {
+                            "role": "assistant",
+                            "tool_calls": [{
+                                "index": 0,
+                                "id": "call_ws_1",
+                                "type": "function",
+                                "function": {
+                                    "name": "write_file",
+                                    "arguments": json!({"path":"note.txt","content":"unified runner ok\n"}).to_string()
+                                }
+                            }]
+                        },
+                        "finish_reason": null
+                    }]
+                }),
+                json!({
+                    "id": "cmpl-1",
+                    "object": "chat.completion.chunk",
+                    "model": "mock-coder",
+                    "choices": [{ "index": 0, "delta": {}, "finish_reason": "tool_calls" }],
+                    "usage": { "prompt_tokens": 250, "completion_tokens": 30, "total_tokens": 280 }
+                })
+            ),
+            format!(
+                "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+                json!({
+                    "id": "cmpl-2",
+                    "object": "chat.completion.chunk",
+                    "model": "mock-coder",
+                    "choices": [{
+                        "index": 0,
+                        "delta": { "role": "assistant", "content": "Wrote note.txt successfully." },
+                        "finish_reason": null
+                    }]
+                }),
+                json!({
+                    "id": "cmpl-2",
+                    "object": "chat.completion.chunk",
+                    "model": "mock-coder",
+                    "choices": [{ "index": 0, "delta": {}, "finish_reason": "stop" }],
+                    "usage": { "prompt_tokens": 310, "completion_tokens": 18, "total_tokens": 328 }
+                })
+            ),
+        ];
+        for sse in responses {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            let mut header_end = None;
+            let mut content_len = 0usize;
+            loop {
+                match stream.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        raw.extend_from_slice(&buf[..n]);
+                        if header_end.is_none() {
+                            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                                header_end = Some(pos + 4);
+                                for line in String::from_utf8_lossy(&raw[..pos]).lines() {
+                                    if let Some((k, v)) = line.split_once(':') {
+                                        if k.trim().eq_ignore_ascii_case("content-length") {
+                                            content_len = v.trim().parse().unwrap_or(0);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(he) = header_end {
+                            if raw.len() >= he + content_len {
+                                break;
+                            }
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                sse.len(),
+                sse
+            );
+            stream.write_all(reply.as_bytes()).unwrap();
+        }
+    });
+
+    let host = Arc::new(NativeExecutionHost::new(Arc::new(
+        CoreSessionLauncher::new(Arc::new(NativeEnginePortsFactory::new(
+            NativeEngineConfig::default(),
+        ))),
+    )));
+    let execution = NativeExecution::new(Arc::clone(&host));
+
+    // 1. Missing workspace fails closed with 400 `invalid_workspace`.
+    let bad_req = HeadlessAgentRunRequest {
+        task_id: "task-bad".into(),
+        conversation_id: "conv-bad".into(),
+        workspace: ws.join("does-not-exist").to_string_lossy().into_owned(),
+        profile: "minimal".into(),
+        model_id: "mock-coder".into(),
+        wire_model: "mock-coder".into(),
+        provider_id: "direct".into(),
+        protocol: "openai_chat".into(),
+        base_url: format!("http://127.0.0.1:{}/v1", addr.port()),
+        api_key: "sk-test".into(),
+        extra_headers: Vec::new(),
+        system_prompt: None,
+        messages: vec![json!({"role":"user","content":"hi"})],
+        temperature: None,
+        max_tokens: Some(1024),
+        trajectory_mode: "atif".into(),
+        allowed_tool_names: None,
+    };
+    let bad_err = execution
+        .run_headless_agent(OWNER as i64, &bad_req)
+        .unwrap_err();
+    assert_eq!(bad_err.status, StatusCode::BAD_REQUEST);
+    assert_eq!(bad_err.code, "invalid_workspace");
+
+    // 2. Valid workspace runs the real built-in 4-tool AgentRunner loop and returns ATIF-v1.2.
+    let req = HeadlessAgentRunRequest {
+        task_id: "task-unified-1".into(),
+        conversation_id: "conv-unified-1".into(),
+        workspace: ws.to_string_lossy().into_owned(),
+        profile: "minimal".into(),
+        model_id: "mock-coder".into(),
+        wire_model: "mock-coder".into(),
+        provider_id: "direct".into(),
+        protocol: "openai_chat".into(),
+        base_url: format!("http://127.0.0.1:{}/v1", addr.port()),
+        api_key: "sk-test".into(),
+        extra_headers: Vec::new(),
+        system_prompt: None,
+        messages: vec![json!({"role":"user","content":"Write note.txt"})],
+        temperature: None,
+        max_tokens: Some(1024),
+        trajectory_mode: "atif".into(),
+        allowed_tool_names: None,
+    };
+    let out = execution
+        .run_headless_agent(OWNER as i64, &req)
+        .expect("unified headless agent run succeeds");
+    server.join().unwrap();
+
+    assert_eq!(out["status"], "done");
+    assert_eq!(out["content"], "Wrote note.txt successfully.");
+    assert_eq!(out["wire_tools"], 4);
+    assert!(out["tool_schema_bytes"].as_u64().unwrap() <= 2_200);
+    assert!(out["system_prompt_bytes"].as_u64().unwrap() < 3_500);
+    assert_eq!(
+        std::fs::read_to_string(ws.join("note.txt")).unwrap(),
+        "unified runner ok\n"
+    );
+    assert_eq!(out["trajectory"]["schema_version"], "ATIF-v1.2");
+    let steps = out["trajectory"]["steps"].as_array().unwrap();
+    assert!(
+        steps.iter().any(|s| s
+            .pointer("/tool_calls/0/function_name")
+            .and_then(Value::as_str)
+            == Some("write_file")),
+        "ATIF trajectory must contain the real write_file tool step: {}",
+        out["trajectory"]
+    );
+
+    host.shutdown("test completed");
+    let _ = std::fs::remove_dir_all(&ws);
+}

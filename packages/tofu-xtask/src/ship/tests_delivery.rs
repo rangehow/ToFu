@@ -660,3 +660,152 @@ fn verify_release_bytes_and_provenance_gate_honest_and_stale_artifacts() {
     )
     .unwrap();
 }
+
+#[test]
+fn parse_probe_spec_preserves_query_strings_with_and_without_json_assertions() {
+    let q1 = parse_probe_spec("GET:/api/v4/conversations/snapshot?active_only=true:200").unwrap();
+    assert_eq!(q1.method, "GET");
+    assert_eq!(q1.path, "/api/v4/conversations/snapshot?active_only=true");
+    assert_eq!(q1.expected_statuses, vec![200]);
+    assert_eq!(q1.json_expect, None);
+
+    let q2 = parse_probe_spec("GET:/api/v4/memory/search?q=worktree:200").unwrap();
+    assert_eq!(q2.method, "GET");
+    assert_eq!(q2.path, "/api/v4/memory/search?q=worktree");
+    assert_eq!(q2.expected_statuses, vec![200]);
+    assert_eq!(q2.json_expect, None);
+
+    let q3 =
+        parse_probe_spec("GET:/api/v4/memory/search?q=worktree&scope=all:200,401=data.count:1")
+            .unwrap();
+    assert_eq!(q3.method, "GET");
+    assert_eq!(q3.path, "/api/v4/memory/search?q=worktree&scope=all");
+    assert_eq!(q3.expected_statuses, vec![200, 401]);
+    assert_eq!(
+        q3.json_expect,
+        Some(("data.count".to_owned(), "1".to_owned()))
+    );
+
+    let q4 = parse_probe_spec("/api/v4/conversations/snapshot?active_only=true").unwrap();
+    assert_eq!(q4.method, "GET");
+    assert_eq!(q4.path, "/api/v4/conversations/snapshot?active_only=true");
+    assert_eq!(q4.expected_statuses, vec![200]);
+    assert_eq!(q4.json_expect, None);
+
+    // JSON expected value containing `=` after `:STATUS=` is preserved intact.
+    let q5 = parse_probe_spec("GET:/api/v4/search?a=1&b=2:200=data.expr:x=y").unwrap();
+    assert_eq!(q5.path, "/api/v4/search?a=1&b=2");
+    assert_eq!(q5.expected_statuses, vec![200]);
+    assert_eq!(
+        q5.json_expect,
+        Some(("data.expr".to_owned(), "x=y".to_owned()))
+    );
+
+    // Malformed JSON assertion after `:200=` still errors cleanly.
+    let bad =
+        parse_probe_spec("GET:/api/v4/memory/search?q=worktree:200=missing_colon").unwrap_err();
+    assert!(bad.contains("must be 'path:value'"), "{bad}");
+
+    // End-to-end live probe over loopback with query string + JSON assertion.
+    let (probe_url, srv) = spawn_loopback_http(vec![
+        (
+            "200 OK",
+            json!({"ok": true, "data": {"count": 2}}).to_string(),
+        ),
+        ("200 OK", json!({"ok": true}).to_string()),
+    ]);
+    let outcomes = run_probes(&probe_url, &[q3.clone(), q1.clone()]);
+    let seen = srv.join().unwrap();
+    assert_eq!(
+        seen,
+        vec![
+            "/api/v4/memory/search?q=worktree&scope=all",
+            "/api/v4/conversations/snapshot?active_only=true"
+        ]
+    );
+    assert!(!outcomes[0].ok && outcomes[0].detail.contains("expected '1'"));
+    assert!(outcomes[1].ok && outcomes[1].status == 200);
+}
+
+#[test]
+fn prune_stale_frontend_assets_keeps_current_and_previous_manifests_and_fails_closed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let vite_dir = root.join("static/vite");
+    let assets_dir = vite_dir.join("assets");
+    fs::create_dir_all(&assets_dir).unwrap();
+
+    // Current manifest references main-new.js, style-new.css, and logo-new.svg.
+    fs::write(
+        vite_dir.join("manifest.json"),
+        json!({
+            "frontend/src/main.ts": {
+                "file": "assets/main-new.js",
+                "isEntry": true,
+                "css": ["assets/style-new.css"],
+                "assets": ["assets/logo-new.svg"]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    // Previous manifest references main-prev.js and style-prev.css (zero-downtime window).
+    fs::write(
+        vite_dir.join("previous-manifest.json"),
+        json!({
+            "frontend/src/main.ts": {
+                "file": "assets/main-prev.js",
+                "isEntry": true,
+                "css": ["assets/style-prev.css"]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    for (name, bytes) in [
+        ("main-new.js", b"new-js".as_slice()),
+        ("style-new.css", b"new-css".as_slice()),
+        ("logo-new.svg", b"new-svg".as_slice()),
+        ("main-prev.js", b"prev-js".as_slice()),
+        ("style-prev.css", b"prev-css".as_slice()),
+        ("main-ancient-1.js", b"stale-payload-1111111111".as_slice()),
+        ("chunk-ancient-2.css", b"stale-payload-22222".as_slice()),
+        ("main-next.js.publish-123-abc", b"inflight-temp".as_slice()),
+    ] {
+        fs::write(assets_dir.join(name), bytes).unwrap();
+    }
+
+    let report = prune_stale_frontend_assets(root);
+    assert_eq!(report.removed_files, 2);
+    assert_eq!(
+        report.removed_bytes,
+        (b"stale-payload-1111111111".len() + b"stale-payload-22222".len()) as u64
+    );
+    assert_eq!(report.kept_files, 6);
+
+    // Current, previous, and in-flight files MUST remain untouched.
+    for kept in [
+        "main-new.js",
+        "style-new.css",
+        "logo-new.svg",
+        "main-prev.js",
+        "style-prev.css",
+        "main-next.js.publish-123-abc",
+    ] {
+        assert!(assets_dir.join(kept).is_file(), "must keep {kept}");
+    }
+    assert!(!assets_dir.join("main-ancient-1.js").exists());
+    assert!(!assets_dir.join("chunk-ancient-2.css").exists());
+
+    // Corrupt previous-manifest.json MUST fail closed and delete 0 files!
+    fs::write(
+        assets_dir.join("orphan-during-corrupt.js"),
+        b"do-not-delete",
+    )
+    .unwrap();
+    fs::write(vite_dir.join("previous-manifest.json"), "{broken json").unwrap();
+    let fail_closed_report = prune_stale_frontend_assets(root);
+    assert_eq!(fail_closed_report.removed_files, 0);
+    assert!(assets_dir.join("orphan-during-corrupt.js").is_file());
+}

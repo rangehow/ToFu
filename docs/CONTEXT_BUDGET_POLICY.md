@@ -1194,3 +1194,94 @@ projection. Alternatives rejected: interpreting arbitrary nested JSON as authori
 misclassifies successful documents; replacing decoded query JSON with a display
 wrapper breaks program callers. Verify artifact-failure-policy/recovery, decoded
 results, model budgets, and gateway failure recovery.
+
+## Context Cleanliness, Layer-1 Immutability, & 1M Flat-Model Unblocking (2026-12-16)
+
+**Problem.** Empirical Turn-1 cold-overhead auditing measured default coding
+Turn-1 wire overhead at **~48.8–56.3 KB (~12,200–14,300 tokens)** — ~10× higher
+than minimalist coding agents (`pi` ~1.2–1.5K tokens) — driven by five root
+causes:
+1. Unconditional injection of 60 deliverable tools (`cinema_*`, `slides_*`,
+   `paper_*`) forced `search_gateway_active = true` and pushed `search_tools`,
+   `execute` (with an eager 1,450 B JS PTC manual), plus 31 tools (21.4 KB,
+   including 3× pasted `web_search.depth` prose and duplicated `resource_brief`).
+2. Layer-1 `Role::System` embedded per-turn volatile `coordination_request_lines`
+   (`Turn {tid}`, `steer_id={sid}`), live paired-node online status, and mutable
+   `.tofu/memory/INDEX.md`, destroying cross-turn KV-cache prefix reuse (0% hit
+   rate on Router L0 / Coordinators).
+3. Layer-4 `<system_turn_context>` (`Role::User { is_meta: true }`, 3–6 KB per
+   turn, stamping a 436 B passive notice up to 5× = ~2 KB) leaked permanently
+   into `turn.ledger.append_group` because `SpanRecord` lacked `is_meta` and
+   auto-tombstoning.
+4. `run_command` head-truncated at 512 KiB (discarding tail compiler/test
+   errors), echoed `$ {command}\n`, appended noisy `[exit code: 0]` / raw JSON
+   `[outcome: {...}]`, and L1 tool-output offloading directed models to
+   `read_artifact` (absent from wire tools).
+5. `packages/tofu-core-rs/src/engine/compaction.rs` and `ledger_runtime.rs`
+   hard-clamped *every* `>272K` context window to 272K (effective ~200K safety
+   line), mis-locking flat-priced 1M models (`deepseek-v4.1-flash`, etc.).
+
+**Decision.**
+- **Explicit `ToolProfile` policy port** (`packages/tofu-core-rs/src/engine/tools/surface.rs`):
+  - `ToolProfile::MinimalCoding` (`tofu run` / headless coding default): strictly
+    4 core primitives (`read_file`, `write_file`, `edit_file`, `run_command`
+    without the 383 B `workspace_candidates` multi-node schema) = **1,689 B
+    (~422 tok)** + `659 B (~164 tok)` minimal coding prompt = **2,348 B (~587
+    tok)** total Turn-1 cold overhead.
+  - `ToolProfile::CodingWithSearch`: 6 tools (`+ glob`, `grep_search`) =
+    **2,566 B (~641 tok)** tools / **3,225 B (~806 tok)** total.
+  - `ToolProfile::Full`: stops unconditionally injecting 60 deliverable tools
+    on ordinary coding turns, defers secondary tools (`spawn_agents`,
+    `manage_agents`, `poll`, `conversations_*`, `web_search`, `web_fetch`,
+    `resource_brief`), activates `search_tools` + `execute` only when deferred/MCP
+    tools exist, discloses the JS PTC manual on demand via `search_tools`, uses
+    `BTreeMap` for deterministic wire ordering, deduplicates `web_search.depth`
+    and `resource_brief`, and reduces attended workspace Turn-1 tools from 31
+    (~21.4 KB) to 17 (**6,704 B / ~1,676 tok**).
+- **Strictly immutable Layer-1 `Role::System` & ephemeral `<system_turn_context>`**:
+  - Volatile `coordination_request_lines` move to Layer-4 `tail_notes`
+    (`compose_coordination_turn_note`).
+  - Layer-1 static context is frozen once per `(owner, conversation_id,
+    compaction_epoch, profile)` in `session_layer1_prefix_v1` (removing live
+    node online-state flapping) and consolidated into ONE canonical
+    `Role::System` message (`consolidate_system_messages`) across both ledger
+    and non-ledger paths.
+  - `Session` extracts `<system_turn_context>` as request-time-only (never
+    persisted to durable history or `turn.ledger.append_group`); defense-in-depth
+    in `tofu-compaction` adds `SpanRecord.is_meta` + `LineageKey::TurnContext`,
+    skips term indexing / passive recall, and immediately tombstones superseded
+    meta contexts to 0 compiled bytes.
+  - The 5× repeated 436 B passive disclaimer collapses to ONE outer 1-line
+    `PASSIVE_BACKGROUND_NOTICE` (162 B).
+- **Clean tool outputs, scratch `read_file` offload, parallel read-only MCP, & Gemini cache memoization**:
+  - `run_command` uses a tail-preserving `VecDeque<u8>` ring buffer (`MAX_CAPTURE_BYTES`)
+    with lazy spill-to-scratch file readable via `read_file`, drops `$ cmd` echo
+    and exit-0 footers, and emits semantic exit/timeout/guard lines instead of
+    raw JSON.
+  - L1 tool-output offloading (`ScratchArtifactOffloader` /
+    `StorageArtifactOffloader::with_scratch_dir`) spills to the session scratch
+    dir (authorized in `ProductionToolPort::read_root_for_path`) and directs the
+    model to hot `read_file`.
+  - `read_file` uses consistent 1-based line numbers + `[Showing lines X-Y of Z]`
+    footer, omits internal `call_id` from unchanged dedup receipts, and shares
+    session-scoped `read_before_edit` state across Turn 2+.
+  - `McpLiveCatalogToolPort::effect_class` honors MCP `annotations.readOnlyHint == true`
+    (fail-closed `Mutating` when absent/false) so consecutive read-only MCP calls
+    coalesce into parallel execution waves; Gemini `cachedContents` POST failures
+    are single-flight and memoized by `(endpoint, model, prefix_key)`.
+- **Exact pricing-cliff resolution in Rust**:
+  - `tofu_core_utils::pricing::first_pricing_increase_boundary(model_id, provider_id)`
+    drives `AdmissionBudget::resolve_for_model` and
+    `LedgerStorageConfig::select_for_model` directly from the authoritative
+    pricing table — unblocking flat-priced 1M models (`deepseek-v4.1-flash`,
+    etc.) to their full ~1M budget while keeping real pricing cliffs
+    (`gpt-6.1-terra` 272K, `muse-ember-1.0` 200K) guarded with zero magic
+    hyperparameters.
+
+**Alternatives rejected.** Keeping an unconditional 272K clamp penalizes flat
+1M models without economic justification; relying on `read_artifact` when it is
+absent from minimal/coding wire toolsets creates a dead pointer; leaving
+`<system_turn_context>` in L0 history causes monotonic multi-turn token bloat.
+Verified by `packages/tofu-core-rs/tests/context_cleanliness_headless.rs`,
+`packages/tofu-compaction/tests/context_ledger_behavior.rs`, and
+`packages/tofu-server/src/native_execution/headless_test.rs`.

@@ -9,6 +9,7 @@ const panels: Readonly<Record<string, {populate: string; destroy?: string; refre
   mcp: {populate: '_populateMcpTab'},
   skills: {populate: '_populateSkillsTab', destroy: '_destroySkills'},
   tools: {populate: 'populateToolsInventory', destroy: '_destroyToolsInventory'},
+  integrations: {populate: '_populateIntegrationsTab', destroy: '_destroyIntegrationsTab', refreshOnVisit: true},
   knowledge: {populate: '_populateKnowledgeTab', destroy: '_destroyKnowledgeTab', refreshOnVisit: true},
   preferences: {populate: '_populatePreferencesTab', destroy: '_destroyPreferences'},
   database: {populate: '_populateDatabaseTab', destroy: '_destroyDatabaseTab', refreshOnVisit: true},

@@ -474,6 +474,8 @@ pub(super) async fn handle_list_memories(
                     for extra in [
                         "recurrence_count",
                         "graduation_proposal",
+                        "promoted_to",
+                        "promoted_at_ms",
                         "valid_from_ms",
                         "invalidated_at_ms",
                         "superseded_by",
@@ -2023,9 +2025,20 @@ pub(super) async fn handle_search_memories(
     principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Option<Response<BoxBody>> {
+    let Some(ctx) = principal else {
+        return Some(v4_unauthorized(method, path, request_id));
+    };
     let Some(owner_id) = require_owner_id(principal) else {
         return Some(v4_unauthorized(method, path, request_id));
     };
+    if !ctx.has_scope("agents:memory") {
+        return Some(v4_forbidden(
+            method,
+            "Missing required scope: agents:memory",
+            path,
+            request_id,
+        ));
+    }
     let q = query_param(query, "q")
         .or_else(|| query_param(query, "query"))
         .unwrap_or_default()
@@ -2297,9 +2310,20 @@ pub(super) async fn handle_promote_memory(
     principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Option<Response<BoxBody>> {
+    let Some(ctx) = principal else {
+        return Some(v4_unauthorized(method, path, request_id));
+    };
     let Some(owner_id) = require_owner_id(principal) else {
         return Some(v4_unauthorized(method, path, request_id));
     };
+    if !ctx.has_scope("agents:memory") {
+        return Some(v4_forbidden(
+            method,
+            "Missing required scope: agents:memory",
+            path,
+            request_id,
+        ));
+    }
     if !validate_memory_id(memory_id) {
         return Some(v4_not_found(method, "Memory not found", path, request_id));
     }

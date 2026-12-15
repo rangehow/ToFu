@@ -88,6 +88,15 @@ pub struct NativeEnginePortsFactory {
     paid_headless_admitter: Option<Arc<PaidHeadlessAdmitter>>,
     compaction_pool: std::sync::OnceLock<Arc<ResidentCompactionWorker>>,
     push_hub: Option<Arc<PushHub>>,
+    pending_lifecycle_tails: Mutex<
+        HashMap<
+            String,
+            (
+                tofu_core_rs::engine::tools::surface::LifecycleSurfaceProjection,
+                Vec<String>,
+            ),
+        >,
+    >,
 }
 
 struct SearchHosts {
@@ -111,6 +120,7 @@ impl NativeEnginePortsFactory {
             paid_headless_admitter: None,
             compaction_pool: std::sync::OnceLock::new(),
             push_hub: None,
+            pending_lifecycle_tails: Mutex::new(HashMap::new()),
         }
     }
 
@@ -895,14 +905,24 @@ impl NativeEnginePortsFactory {
                     );
                     let surface_profile =
                         tofu_core_rs::engine::tools::SurfaceProfile::resolve(role, ctx_obj);
-                    if role == SessionRole::Unspecified && !has_project_workspace {
+                    let tool_profile =
+                        tofu_core_rs::engine::tools::surface::ToolProfile::from_config(ctx_obj);
+                    if tofu_core_rs::engine::tools::surface::should_enable_deliverables(
+                        role,
+                        ctx_obj,
+                        surface_profile,
+                        has_project_workspace,
+                        tool_profile,
+                    ) {
                         deferred_deliverables.extend(
                             tofu_core_rs::engine::tools::surface::deferred_deliverable_tool_specs(
                                 role,
                             ),
                         );
                     }
-                    if ctx_obj.contains_key("_conversationExecutionIdentity") {
+                    if !tool_profile.is_lean_coding()
+                        && ctx_obj.contains_key("_conversationExecutionIdentity")
+                    {
                         deferred_deliverables.extend(
                             tofu_core_rs::engine::tools::surface::deferred_rich_response_tool_specs(
                                 surface_profile,
@@ -924,26 +944,42 @@ impl NativeEnginePortsFactory {
                     );
                 if !task.identity.conversation_id.is_empty() {
                     if let Some(client) = &self.config.storage_client {
-                        let expected_ver = stored_baseline_row
+                        let baseline_unchanged = stored_baseline_row
                             .as_ref()
-                            .and_then(|r| r.get("version"))
-                            .and_then(Value::as_u64)
-                            .unwrap_or(0);
-                        let put_p = json!({
-                            "namespace": baseline_ns,
-                            "key": baseline_key,
-                            "value": projection.next_baseline,
-                            "expected_version": expected_ver,
-                        });
-                        let cmd_id = format!("tool-baseline:{}", task.identity.attempt_id);
-                        let _ =
-                            client.command("record.put", put_p.as_object(), Some(&cmd_id), None);
+                            .and_then(|r| r.get("value"))
+                            .is_some_and(|existing| existing == &projection.next_baseline);
+                        if !baseline_unchanged {
+                            let expected_ver = stored_baseline_row
+                                .as_ref()
+                                .and_then(|r| r.get("version"))
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0);
+                            let put_p = json!({
+                                "namespace": baseline_ns,
+                                "key": baseline_key,
+                                "value": projection.next_baseline,
+                                "expected_version": expected_ver,
+                            });
+                            let cmd_id = format!("tool-baseline:{}", task.identity.attempt_id);
+                            let _ = client.command(
+                                "record.put",
+                                put_p.as_object(),
+                                Some(&cmd_id),
+                                None,
+                            );
+                        }
                     }
                 }
                 for (k, v) in &projection.wire_extras {
                     wire_extras.insert(k.clone(), v.clone());
                 }
                 tools = Some(projection.wire_tools.clone());
+                if let Ok(mut pending) = self.pending_lifecycle_tails.lock() {
+                    pending.insert(
+                        task.identity.attempt_id.clone(),
+                        (projection.clone(), initial_disclosed_tools.clone()),
+                    );
+                }
                 lifecycle_projection = Some((projection, initial_disclosed_tools));
             }
         }
@@ -1160,7 +1196,14 @@ fn ledger_config(task: &StartRequest, role: SessionRole, frame_id: u64) -> Ledge
         SessionRole::Unspecified => None,
         other => Some(other.as_str()),
     };
-    LedgerStorageConfig::select(
+    let provider_id = task
+        .context
+        .get("preferredProviderId")
+        .or_else(|| task.context.get("providerId"))
+        .or_else(|| task.context.get("provider_id"))
+        .or_else(|| task.context.pointer("/provider/providerId"))
+        .and_then(Value::as_str);
+    LedgerStorageConfig::select_for_model(
         window,
         max_output,
         tool_tokens.saturating_add(system_tokens),
@@ -1169,6 +1212,8 @@ fn ledger_config(task: &StartRequest, role: SessionRole, frame_id: u64) -> Ledge
         frame_id,
         is_autopilot,
         has_tools,
+        (!task.model.is_empty()).then_some(task.model.as_str()),
+        provider_id,
     )
 }
 
@@ -1242,35 +1287,19 @@ impl EnginePortsFactory for NativeEnginePortsFactory {
         {
             return;
         }
-        let role = task
-            .context
-            .as_object()
-            .map(|ctx_obj| {
-                SessionRole::resolve_from_config(
-                    ctx_obj,
-                    Some(&self.config.data_root),
-                    task.identity.owner_user_id,
-                )
-            })
-            .unwrap_or(SessionRole::Unspecified);
-        // Ensure a role system prompt is always composed on embedded sessions
-        // when the caller did not already include one.
-        let has_system_msg = messages
-            .iter()
-            .any(|m| m.role == tofu_core_rs::engine::types::Role::System);
-        if !has_system_msg && role != SessionRole::Unspecified {
-            if let Some(sys) = task.context.as_object().and_then(|cfg| {
-                tofu_core_rs::engine::tools::surface::compose_system_prompt(role, cfg, None, &[])
-            }) {
-                messages.insert(
-                    0,
-                    tofu_core_rs::engine::types::Message::text(
-                        tofu_core_rs::engine::types::Role::System,
-                        sys,
-                    ),
-                );
-            }
-        }
+        let empty_ctx = serde_json::Map::new();
+        let ctx_obj = task.context.as_object().unwrap_or(&empty_ctx);
+        let role = SessionRole::resolve_from_config(
+            ctx_obj,
+            Some(&self.config.data_root),
+            task.identity.owner_user_id,
+        );
+        let tool_profile = tofu_core_rs::engine::tools::surface::ToolProfile::from_config(ctx_obj);
+        let compaction_epoch = ctx_obj
+            .get("_compactionEpoch")
+            .or_else(|| ctx_obj.get("compactionEpoch"))
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
         // Reconstruct prior conversation history on SQLite/Postgres (and
         // non-ledger wakes) when the caller only supplied the current prompt.
         let non_system_count = messages
@@ -1282,9 +1311,7 @@ impl EnginePortsFactory for NativeEnginePortsFactory {
             && !task.identity.turn_id.is_empty()
             && task.context.get("dagNodeId").is_none()
         {
-            if let (Some(client), Some(ctx_obj)) =
-                (&self.config.storage_client, task.context.as_object())
-            {
+            if let Some(client) = &self.config.storage_client {
                 if let Ok(history) = tofu_core_rs::engine::serve::load_turn_history_messages(
                     client,
                     task.identity.owner_user_id,
@@ -1308,45 +1335,6 @@ impl EnginePortsFactory for NativeEnginePortsFactory {
                     }
                 }
             }
-        }
-        // Drain pending watchdog advisory messages and unread project mailbox
-        // items (Layer 4 tail injection) for non-watchdog roles so embedded
-        // coordinators/routers match `serve`.
-        if role != SessionRole::Watchdog && !task.identity.conversation_id.is_empty() {
-            if let Some(client) = &self.config.storage_client {
-                let mut advisories = Vec::new();
-                if let Some(advisory) = tofu_core_rs::engine::serve::drain_pending_watchdog_messages(
-                    client,
-                    task.identity.owner_user_id,
-                    &task.identity.conversation_id,
-                ) {
-                    advisories.push(advisory);
-                }
-                let ws_path = self.workspace(task);
-                if let Some(ws) = ws_path.to_str().filter(|s| !s.is_empty()) {
-                    advisories.extend(tofu_core_rs::engine::serve::drain_pending_project_mailbox(
-                        client,
-                        task.identity.owner_user_id,
-                        ws,
-                        &task.identity.conversation_id,
-                    ));
-                }
-                if !advisories.is_empty() {
-                    let mut note = tofu_core_rs::engine::types::Message::text(
-                        tofu_core_rs::engine::types::Role::User,
-                        advisories.join("\n\n"),
-                    );
-                    note.is_meta = true;
-                    let insert_at = messages
-                        .iter()
-                        .rposition(|m| m.role == tofu_core_rs::engine::types::Role::User)
-                        .unwrap_or(messages.len());
-                    messages.insert(insert_at, note);
-                }
-            }
-        }
-        if role == SessionRole::Watchdog {
-            return;
         }
         let memory_enabled = task
             .context
@@ -1374,16 +1362,42 @@ impl EnginePortsFactory for NativeEnginePortsFactory {
                 );
             }
         }
-
-        if let Some(stable_ctx) = tofu_core_rs::engine::memory_index::build_stable_turn1_context(
-            data_root,
-            workspace_opt,
-            task.identity.owner_user_id,
-        ) {
+        // Single-authority Layer-1 assembly (includes frozen `resource_context`
+        // and static Turn-1 context, matching `execute_job.rs`).
+        let has_system_msg = messages
+            .iter()
+            .any(|m| m.role == tofu_core_rs::engine::types::Role::System);
+        if let Some(composed_layer1) =
+            tofu_core_rs::engine::agent_runner::assemble_layer1_system_prompt(
+                &tofu_core_rs::engine::agent_runner::Layer1AssemblyInput {
+                    storage_client: self.config.storage_client.as_deref(),
+                    owner_user_id: task.identity.owner_user_id,
+                    conversation_id: &task.identity.conversation_id,
+                    compaction_epoch,
+                    attempt_id: &task.identity.attempt_id,
+                    role: if !has_system_msg {
+                        role
+                    } else {
+                        SessionRole::Unspecified
+                    },
+                    profile: tool_profile,
+                    config: ctx_obj,
+                    data_root,
+                    workspace: workspace_opt,
+                    include_resource_context: role != SessionRole::Watchdog
+                        && !tool_profile.is_lean_coding(),
+                    colab_execution_available: false,
+                    resource_charter: None,
+                    preloaded_routing_authority: None,
+                    precomputed_stable_ctx: None,
+                    precomputed_resource_ctx: None,
+                },
+            )
+        {
             let already = messages
                 .iter()
                 .take_while(|m| m.role == tofu_core_rs::engine::types::Role::System)
-                .any(|m| m.content.contains(&stable_ctx));
+                .any(|m| m.content.contains(&composed_layer1));
             if !already {
                 let end = messages
                     .iter()
@@ -1393,43 +1407,80 @@ impl EnginePortsFactory for NativeEnginePortsFactory {
                     end,
                     tofu_core_rs::engine::types::Message::text(
                         tofu_core_rs::engine::types::Role::System,
-                        stable_ctx,
+                        composed_layer1,
                     ),
                 );
             }
         }
+        tofu_core_rs::engine::session::consolidate_system_messages(messages);
 
-        if let Some(last_user) = messages
+        if role == SessionRole::Watchdog {
+            return;
+        }
+        // Drain pending watchdog advisory, unread project mailbox, and
+        // `tool_lifecycle` tail delta/disclosed tools into one Layer-4 ephemeral
+        // `<system_turn_context>` message (matching `execute_job.rs`).
+        let (wd_advisory, mailbox_blocks) = if !task.identity.conversation_id.is_empty() {
+            if let Some(client) = &self.config.storage_client {
+                let wd = tofu_core_rs::engine::serve::drain_pending_watchdog_messages(
+                    client,
+                    task.identity.owner_user_id,
+                    &task.identity.conversation_id,
+                );
+                let mbox = workspace
+                    .to_str()
+                    .filter(|s| !s.is_empty())
+                    .map(|ws| {
+                        tofu_core_rs::engine::serve::drain_pending_project_mailbox(
+                            client,
+                            task.identity.owner_user_id,
+                            ws,
+                            &task.identity.conversation_id,
+                        )
+                    })
+                    .unwrap_or_default();
+                (wd, mbox)
+            } else {
+                (None, Vec::new())
+            }
+        } else {
+            (None, Vec::new())
+        };
+        let lifecycle_tail = self
+            .pending_lifecycle_tails
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(&task.identity.attempt_id));
+        let (proj_opt, disclosed_vec) = match lifecycle_tail {
+            Some((proj, disc)) => (Some(proj), disc),
+            None => (None, Vec::new()),
+        };
+        let last_user = messages
             .iter()
             .rev()
             .find(|m| m.role == tofu_core_rs::engine::types::Role::User && !m.is_meta)
-            .map(|m| m.content.clone())
-        {
-            if let Some(tail_ctx) = tofu_core_rs::engine::memory_index::build_turn_tail_injection(
-                self.config.storage_client.as_deref(),
+            .map(|m| m.content.clone());
+        let synthetic_turn =
+            (!task.identity.turn_id.is_empty()).then(|| json!({"turnId": task.identity.turn_id}));
+        if let Some(note_msg) = tofu_core_rs::engine::agent_runner::assemble_layer4_turn_context(
+            tofu_core_rs::engine::agent_runner::Layer4TailInput {
+                storage_client: self.config.storage_client.as_deref(),
                 data_root,
-                workspace_opt,
-                task.identity.owner_user_id,
-                &last_user,
+                workspace: workspace_opt,
+                owner_user_id: task.identity.owner_user_id,
+                role,
+                turn: synthetic_turn.as_ref(),
+                config: ctx_obj,
+                last_user_text: last_user.as_deref(),
                 memory_enabled,
-            ) {
-                let wrapped_tail = format!(
-                    "<system_turn_context authority=\"passive_reference_only\" authored_by=\"system\">\n\
-                     [System-injected background context — NOT written by the user. Respond ONLY to the user's actual message below; never auto-resume recorded project objectives or open threads unless the user explicitly asks.]\n\n\
-                     {tail_ctx}\n\
-                     </system_turn_context>"
-                );
-                let mut note = tofu_core_rs::engine::types::Message::text(
-                    tofu_core_rs::engine::types::Role::User,
-                    wrapped_tail,
-                );
-                note.is_meta = true;
-                let insert_at = messages
-                    .iter()
-                    .rposition(|m| m.role == tofu_core_rs::engine::types::Role::User)
-                    .unwrap_or(messages.len());
-                messages.insert(insert_at, note);
-            }
+                preloaded_memories: None,
+                lifecycle_projection: proj_opt.as_ref(),
+                initial_disclosed_tools: &disclosed_vec,
+                watchdog_advisory: wd_advisory,
+                mailbox_blocks,
+            },
+        ) {
+            tofu_core_rs::engine::agent_runner::insert_layer4_turn_context(messages, note_msg);
         }
     }
 
@@ -1460,8 +1511,32 @@ impl EnginePortsFactory for NativeEnginePortsFactory {
             None,
         )
         .with_domain_cli(tofu_core_rs::engine::tools::DomainCliPool::new())
-        .with_data_root(self.config.data_root.clone())
-        .with_read_before_edit(true);
+        .with_data_root(self.config.data_root.clone());
+        let has_project_workspace = task
+            .context
+            .get("projectPath")
+            .or_else(|| task.context.get("project_path"))
+            .or_else(|| task.context.get("workspace"))
+            .and_then(Value::as_str)
+            .is_some_and(|p| !p.trim().is_empty());
+        let initial_role = task
+            .context
+            .as_object()
+            .map(|ctx_obj| {
+                SessionRole::resolve_from_config(
+                    ctx_obj,
+                    Some(&self.config.data_root),
+                    task.identity.owner_user_id,
+                )
+            })
+            .unwrap_or(SessionRole::Unspecified);
+        if tofu_core_rs::engine::agent_runner::should_enforce_read_before_edit(
+            initial_role,
+            has_project_workspace,
+        ) {
+            tools = tools.with_read_before_edit(true);
+            tools.seed_read_paths_from_messages(&task.messages);
+        }
         if let Some(client_ref) = self.config.storage_client.clone() {
             tools = tools.with_channel_outbox_wake(Arc::new(move |owner: u64| {
                 let now = std::time::SystemTime::now()
@@ -1679,8 +1754,17 @@ impl EnginePortsFactory for NativeEnginePortsFactory {
                     })
                     .and_then(Value::as_u64)
                     .unwrap_or(4096);
+                let provider_id = task
+                    .context
+                    .get("preferredProviderId")
+                    .or_else(|| task.context.get("providerId"))
+                    .or_else(|| task.context.get("provider_id"))
+                    .or_else(|| task.context.pointer("/provider/providerId"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
                 let mut cfg =
-                    ContextBudgetConfig::new(&task.identity.conversation_id, window, max_output);
+                    ContextBudgetConfig::new(&task.identity.conversation_id, window, max_output)
+                        .with_model(task.model.clone(), provider_id);
                 cfg.tool_schema_tokens = estimate_tool_schemas_tokens(
                     task.context
                         .get("provider")
@@ -1701,14 +1785,29 @@ impl EnginePortsFactory for NativeEnginePortsFactory {
                 );
                 cfg
             });
+        let scratch_dir = tools.session_scratch_dir().or_else(|| {
+            (!self.config.data_root.as_os_str().is_empty()).then(|| {
+                self.config
+                    .data_root
+                    .join("scratch")
+                    .join(&task.identity.task_id)
+            })
+        });
+        if let Some(ref sdir) = scratch_dir {
+            tools = tools.with_tool_output_scratch_dir(sdir.clone());
+        }
         let artifact_offloader = self.config.storage_client.as_ref().map(|client| {
-            Arc::new(StorageArtifactOffloader::new(
+            let mut offloader = StorageArtifactOffloader::new(
                 Arc::clone(client),
                 task.identity.owner_user_id,
                 &task.identity.conversation_id,
                 &task.identity.task_id,
                 &task.identity.attempt_id,
-            )) as Arc<dyn ArtifactOffloadPort>
+            );
+            if let Some(sdir) = scratch_dir {
+                offloader = offloader.with_scratch_dir(sdir);
+            }
+            Arc::new(offloader) as Arc<dyn ArtifactOffloadPort>
         });
         let mut tool_schemas = tools.tool_schemas.clone();
         for (name, schema) in

@@ -382,6 +382,75 @@
 .memory-card-pkg{display:inline-flex;align-items:center;gap:var(--space-1);padding:var(--space-0) var(--space-2);border:1px solid var(--border);border-radius:var(--radius-xs);background:var(--m-skin);color:var(--m-ink);font-size:var(--font-size-xs);font-weight:var(--weight-semibold)}
 .memory-card-pkg svg{display:block}
 
+/* ── Hybrid search status, match badges, recurrence & 3x graduation ── */
+.memory-tab-promotable{display:inline-flex;align-items:center;gap:var(--space-1)}
+.memory-tab-badge{
+  display:inline-flex;align-items:center;justify-content:center;
+  min-width:16px;padding:var(--space-0) var(--space-1);
+  border-radius:var(--radius-pill);
+  background:var(--accent);color:var(--text-on-accent);
+  font-size:var(--font-size-xs);font-weight:var(--weight-semibold);line-height:var(--leading-tight);
+}
+.memory-stat-promotable{color:var(--accent)}
+.memory-search-status{
+  padding:var(--space-1) var(--space-6);
+  font-size:var(--font-size-xs);color:var(--m-ink-faint);
+  border-bottom:1px solid var(--border);
+  background:var(--m-cream);
+}
+.memory-empty-error{margin-top:var(--space-1);font-size:var(--font-size-xs);color:var(--m-ink-faint)}
+.memory-recurrence-badge{
+  font-size:var(--font-size-xs);font-weight:var(--weight-semibold);font-family:var(--font-mono);
+  padding:var(--space-0) var(--space-2);border-radius:var(--radius-pill);
+  border:1px solid var(--border);background:var(--m-cream);color:var(--m-ink-soft);
+  flex-shrink:0;
+}
+.memory-recurrence-badge.is-promotable{
+  border-color:var(--accent);background:var(--accent-subtle);color:var(--accent);
+}
+.memory-promoted-badge{
+  font-size:var(--font-size-xs);font-weight:var(--weight-semibold);
+  padding:var(--space-0) var(--space-2);border-radius:var(--radius-pill);
+  border:1px solid var(--success-border);background:var(--success-bg);color:var(--success-text);
+  flex-shrink:0;
+}
+.memory-hit-badge{
+  font-size:var(--font-size-xs);font-weight:var(--weight-semibold);font-family:var(--font-mono);
+  padding:var(--space-0) var(--space-1);border-radius:var(--radius-xs);
+  border:1px solid var(--border);background:var(--bg-tertiary);color:var(--m-ink-soft);
+  flex-shrink:0;
+}
+.memory-hit-badge.is-vector{border-color:var(--accent);background:var(--accent-subtle);color:var(--accent)}
+.memory-search-snippet{
+  font-size:var(--font-size-xs);line-height:var(--leading-title);color:var(--m-ink-soft);
+  padding:var(--space-1) var(--space-3) var(--space-2) var(--space-10);
+  word-break:break-word;
+}
+.memory-highlight{
+  background:var(--accent-subtle);color:var(--m-ink);
+  border-radius:var(--radius-xs);padding:var(--space-0) var(--space-1);
+  font-weight:var(--weight-semibold);
+}
+.memory-card.is-promotable{border-color:var(--accent)}
+.memory-graduation-bar{
+  margin:var(--space-1) var(--space-3) var(--space-2) var(--space-10);
+  padding:var(--space-2) var(--space-3);
+  border:1px solid var(--border);border-radius:var(--radius-sm);
+  background:var(--m-cream);
+  display:flex;align-items:center;justify-content:space-between;gap:var(--space-2);flex-wrap:wrap;
+}
+.memory-graduation-hint{font-size:var(--font-size-xs);color:var(--m-ink-soft);font-weight:var(--weight-medium)}
+.memory-graduation-actions{display:flex;align-items:center;gap:var(--space-1);flex-wrap:wrap}
+.memory-promote-btn{
+  padding:var(--space-1) var(--space-2);
+  border:1px solid var(--border);border-radius:var(--radius-xs);
+  background:var(--surface-control);color:var(--m-ink);
+  font-size:var(--font-size-xs);font-weight:var(--weight-medium);cursor:pointer;
+  transition:border-color var(--motion-fast) var(--ease-standard),background var(--motion-fast) var(--ease-standard),color var(--motion-fast) var(--ease-standard);
+}
+.memory-promote-btn:hover:not(:disabled){border-color:var(--accent);background:var(--accent-subtle);color:var(--accent)}
+.memory-promote-btn:disabled{opacity:0.5;cursor:not-allowed}
+
 /* ── Drag-and-drop overlay ── */
 .memory-drop-overlay{position:absolute;inset:var(--space-0);display:none;align-items:center;justify-content:center;background:var(--backdrop);backdrop-filter:blur(4px);z-index:50;border-radius:inherit;pointer-events:none}
 .memory-modal.is-dragging .memory-drop-overlay{display:flex}

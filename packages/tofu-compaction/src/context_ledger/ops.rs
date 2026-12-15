@@ -248,6 +248,8 @@ struct SpanMeta {
     seq_no: SeqNo,
     turn_group_id: TurnGroupId,
     role: SpanRole,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    is_meta: bool,
     lineage_key: LineageKey,
     raw_token_cost: u32,
     l1_token_cost: u32,
@@ -282,6 +284,7 @@ impl SpanMeta {
             seq_no: span.seq_no,
             turn_group_id: span.turn_group_id,
             role: span.role.clone(),
+            is_meta: span.is_meta,
             lineage_key: span.lineage_key.clone(),
             raw_token_cost: span.raw_token_cost,
             l1_token_cost: span.l1_token_cost,
@@ -333,6 +336,7 @@ impl SpanMeta {
             frame_id: owner.frame_id,
             turn_group_id: self.turn_group_id,
             role: self.role.clone(),
+            is_meta: self.is_meta,
             reasoning_blocks: Vec::new(),
             content_text: String::new(),
             content_bytes: Some(self.content_bytes),
@@ -413,6 +417,7 @@ pub struct LedgerOwner {
 #[derive(Debug, Clone)]
 pub struct IncomingSpan {
     pub role: SpanRole,
+    pub is_meta: bool,
     pub content_text: String,
     pub images: Vec<Value>,
     pub videos: Vec<Value>,
@@ -783,8 +788,13 @@ pub fn parse(
                     Some(Value::Array(items)) => items.clone(),
                     Some(_) => return Err(invalid_input("spans.videos")),
                 };
+                let is_meta = object
+                    .get("is_meta")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
                 spans.push(IncomingSpan {
                     role,
+                    is_meta,
                     content_text,
                     images,
                     videos,
@@ -1953,6 +1963,15 @@ fn build_span(
         &content_sha256,
     );
     let lineage_key = match &incoming.role {
+        SpanRole::User
+            if incoming.is_meta
+                && incoming
+                    .content_text
+                    .trim_start()
+                    .starts_with("<system_turn_context") =>
+        {
+            LineageKey::TurnContext
+        }
         SpanRole::ToolResult {
             tool_call_id,
             tool_name,
@@ -1981,6 +2000,7 @@ fn build_span(
         frame_id: owner.frame_id,
         turn_group_id: group_id,
         role: incoming.role.clone(),
+        is_meta: incoming.is_meta,
         reasoning_blocks: incoming.reasoning_blocks.clone(),
         content_text: incoming.content_text.clone(),
         content_bytes: None,
@@ -2042,6 +2062,7 @@ fn append_spans(
     for incoming in incoming_spans {
         let mut span = build_span(request_owner, seq_no, group, incoming, &group_calls, at_ms)?;
         if matches!(span.role, SpanRole::User)
+            && !span.is_meta
             && policy.enable_passive_recall
             && policy.passive_recall_max_bytes > 0
         {
@@ -2071,7 +2092,9 @@ fn append_spans(
     let seq_end = built.last().map(|span| span.seq_no).unwrap_or(0);
     for span in &built {
         store_span(store, request_owner, span, at_ms)?;
-        index_span_terms(store, request_owner, span)?;
+        if !span.is_meta {
+            index_span_terms(store, request_owner, span)?;
+        }
         if let SpanRole::SubFrameReceipt { child_frame } = span.role {
             record_subframe_receipt_index(store, request_owner, child_frame)?;
         }
@@ -2817,6 +2840,7 @@ impl LedgerOp {
                             child_frame: *child_frame_id,
                         },
                         content_text: utf8_prefix_by_bytes(&text, 1600).to_owned(),
+                        is_meta: false,
                         images: Vec::new(),
                         videos: Vec::new(),
                         reasoning_blocks: Vec::new(),

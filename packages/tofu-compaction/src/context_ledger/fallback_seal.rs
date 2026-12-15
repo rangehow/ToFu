@@ -290,6 +290,7 @@ mod tests {
             frame_id: FrameId(0),
             turn_group_id: super::super::span_ledger::TurnGroupId(1),
             role: SpanRole::Assistant,
+            is_meta: false,
             reasoning_blocks: Vec::new(),
             content_text: String::new(),
             content_bytes: None,

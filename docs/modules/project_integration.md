@@ -131,6 +131,27 @@ tofu-project-cli` when absent; the executable is under the workspace
 `target/release/` directory. `--into <checkout>` selects the target explicitly
 from another directory.
 
+### Worktree hygiene (`tofu project prune-worktrees`)
+
+Settled managed worktrees under `data/integration/worktrees/` are reclaimed
+automatically (evict-only) when their branch/checkpoint lands via
+`tofu-project-cli land` or when an owner discards a clean, merged managed
+workspace (`packages/tofu-project/src/worktree_prune.rs`). For repository-wide
+auditing and cleanup of accumulated worker worktrees, run:
+
+- `tofu project prune-worktrees --dry-run [--into <checkout>] [--json]` —
+  read-only inventory classifying every linked worktree.
+- `tofu project prune-worktrees --apply [--into <checkout>] [--json]` —
+  removes only unlocked, clean (`git status --porcelain=v1 -z --untracked-files=all`
+  empty), already-merged (`HEAD` ancestry), inactive (no live process `cwd`, no
+  in-progress Git operation, no active integration lease/intent, not a `.spare-*`
+  slot) worktrees without `--force`, and prunes metadata for disappeared
+  directories (`git worktree prune --expire=now`).
+
+`tofu doctor` (`packages/tofu-cli/src/doctor.rs`) surfaces read-only worktree
+accumulation (`gitWorktrees`) and stale `static/vite/assets/` (`frontendAssets`)
+warnings with the corresponding remediation commands.
+
 ### A landing proves it can write the target tree before it changes anything
 
 Problem. Publication changes three places in the target checkout: objects and

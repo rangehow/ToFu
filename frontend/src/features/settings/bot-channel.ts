@@ -28,6 +28,7 @@ import {
   refreshWhileConnecting, routerLink, rowField, runCommand, selectCell, statusLine, threadRow, threadTable,
   vaultEntryNames, type CommandView,
 } from './channel-settings-view';
+import { buildChannelCallbackBox } from './developer-integrations';
 
 interface BotState {
   account: BotAccountView;
@@ -300,13 +301,18 @@ function renderLogin(state: BotState, view: CommandView): HTMLElement {
   return section;
 }
 
-function renderSetup(channel: BotChannel): HTMLElement {
+function renderSetup(channel: BotChannel, scope: LifecycleScope | null): HTMLElement {
   const section = card(t('settings.bots.setup'));
   const steps = element('ol', 'channel-steps');
   for (const step of ['step1', 'step2', 'step3'] as const) {
     steps.appendChild(element('li', '', t(`settings.bots.${channel}.${step}` as const)));
   }
   section.appendChild(steps);
+  if (channel === 'feishu' || channel === 'webhook') {
+    const cb = buildChannelCallbackBox(channel, 'settings.integrations.callbackUrlLabel');
+    section.appendChild(cb.el);
+    scope?.add(cb.dispose);
+  }
   if (channel === 'wechat') section.appendChild(hint(t('settings.bots.wechat.replyOnlyHint')));
   return section;
 }
@@ -382,7 +388,7 @@ function render(channel: BotChannel, state: BotState, current: number): void {
     isCurrent: view.isCurrent,
   });
   audit.setPage(state.audit);
-  cards.push(renderSetup(channel), renderThreads(channel, state, view, current), outboxCard(state.outbox, {
+  cards.push(renderSetup(channel, life.scope), renderThreads(channel, state, view, current), outboxCard(state.outbox, {
     title: t('settings.github.outbox'), empty: t('settings.bots.outboxEmpty'),
     approve: t('settings.github.approve'), discard: t('settings.github.discard'),
     retry: t('settings.github.retry'),

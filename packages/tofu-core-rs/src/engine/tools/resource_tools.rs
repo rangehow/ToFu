@@ -571,7 +571,7 @@ impl ProductionToolPort {
             storage::specification(),
             json!({"type": "function", "function": {
                 "name": "list_files",
-                "description": "List files and folders. To browse a registered workspace, use its directory address from resource_query or list_files. Pass returned file addresses to read_files.",
+                "description": "List files and folders. To browse a registered workspace, use its directory address from resource_query or list_files. Pass returned file addresses to read_file.",
                 "parameters": super::search::list_files_schema()
             }}),
             json!({"type": "function", "function": {

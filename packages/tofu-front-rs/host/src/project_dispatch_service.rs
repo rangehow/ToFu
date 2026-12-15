@@ -2956,6 +2956,40 @@ async fn run_proactive_digest_task(
         })
         .count();
 
+    let raw_memories = record_list_all(routes, user_id, "owner_memory_v1", "").await;
+    let memory_graduations: Vec<Value> = raw_memories
+        .into_iter()
+        .filter_map(|row| row.get("value").cloned())
+        .filter(|val| {
+            let enabled = val.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+            let active = val
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("active")
+                .eq_ignore_ascii_case("active");
+            let not_promoted = val
+                .get("promoted_to")
+                .map(Value::is_null)
+                .unwrap_or(true);
+            let rec = val
+                .get("recurrence_count")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let has_proposal = val
+                .get("graduation_proposal")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+            enabled && active && not_promoted && (rec >= 3 || has_proposal)
+        })
+        .map(|val| {
+            json!({
+                "id": val.get("id").cloned().unwrap_or(Value::Null),
+                "name": val.get("name").or_else(|| val.get("id")).cloned().unwrap_or(Value::Null),
+                "recurrence_count": val.get("recurrence_count").and_then(Value::as_u64).unwrap_or(3),
+            })
+        })
+        .collect();
+
     let date = now_iso.split('T').next().unwrap_or(now_iso);
     let digest_input = json!({
         "language": "en",
@@ -2967,13 +3001,14 @@ async fn run_proactive_digest_task(
         "faults": faults,
         "deliveries": [],
         "silent": [],
+        "memory_graduations": memory_graduations,
         "error_titles": {},
     });
     let rendered = tofu_channels_router::router::digest::render_digest(&digest_input);
     let empty = rendered
         .get("empty")
         .and_then(Value::as_bool)
-        .unwrap_or(questions.is_empty() && faults.is_empty());
+        .unwrap_or(questions.is_empty() && faults.is_empty() && memory_graduations.is_empty());
     let body = rendered
         .get("body")
         .or_else(|| rendered.get("text"))
@@ -2997,6 +3032,7 @@ async fn run_proactive_digest_task(
             "questionCount": questions.len(),
             "faultCount": faults.len(),
             "opportunityCount": active_opps,
+            "memoryGraduationCount": memory_graduations.len(),
             "body": body,
         }),
     );
@@ -3009,13 +3045,14 @@ async fn run_proactive_digest_task(
         .await;
     let summary = if empty {
         format!(
-            "Proactive digest checked ({date}): 0 open questions, 0 open faults, {active_opps} opportunities"
+            "Proactive digest checked ({date}): 0 open questions, 0 open faults, {active_opps} opportunities, 0 memory graduations"
         )
     } else {
         format!(
-            "Proactive digest assembled ({date}): {} question(s), {} fault(s), {active_opps} opportunity(s)",
+            "Proactive digest assembled ({date}): {} question(s), {} fault(s), {active_opps} opportunity(s), {} memory graduation(s)",
             questions.len(),
-            faults.len()
+            faults.len(),
+            memory_graduations.len()
         )
     };
     (true, summary)

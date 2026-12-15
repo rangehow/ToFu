@@ -68,6 +68,14 @@ export interface MediaStudioRuntimePorts {
     taskId: string,
     handler: (frame: Record<string, unknown>) => void,
   ) => (() => void) | void;
+  sharePublicPage?: (payload: {
+    media_asset_id?: string;
+    title?: string;
+    kind?: string;
+    mime?: string;
+    filename?: string;
+    summary?: string;
+  }) => Promise<void> | void;
 }
 
 export interface MediaStudioStateSnapshot {
@@ -368,6 +376,53 @@ export class UnifiedMediaStudioController {
     this.ports.notify?.('已载入 Remix 参考资产与提示词', 'info');
   }
 
+  insertIntoChat(card: UnifiedMediaCardModel, asset?: UnifiedMediaAssetView): void {
+    const chosen = asset || card.assets[0];
+    const refUrl = chosen?.url || '';
+    const label = MODALITY_META[card.modality]?.label || card.modality;
+    this.closeGallery();
+    this.ports.exitCreativeMode?.();
+    const snippet = card.modality === 'image' && refUrl
+      ? `![${card.prompt || label}](${refUrl})\n\n请基于这张${label}继续：`
+      : `[${label}资产：${card.prompt || chosen?.filename || card.generationId}](${refUrl})\n\n请基于这份${label}资产继续：`;
+    this.ports.focusPromptInput?.(snippet);
+    this.ports.notify?.('已将资产插入当前对话输入框', 'success');
+  }
+
+  async shareAssetPublic(card: UnifiedMediaCardModel, asset?: UnifiedMediaAssetView): Promise<void> {
+    const chosen = asset || card.assets[0];
+    if (!chosen?.assetId) {
+      this.ports.notify?.('该资产尚未持久化到资产库，暂不支持公网分享', 'warn');
+      return;
+    }
+    const kind = card.modality === 'video'
+      ? 'video'
+      : card.modality === 'music' || card.modality === 'speech'
+        ? 'audio'
+        : 'image';
+    const title = (card.prompt || chosen.filename || `${MODALITY_META[card.modality]?.label || 'Media'} Creation`).slice(0, 80);
+    if (this.ports.sharePublicPage) {
+      await this.ports.sharePublicPage({
+        media_asset_id: chosen.assetId,
+        title,
+        kind,
+        mime: chosen.mimeType,
+        filename: chosen.filename,
+        summary: card.prompt || undefined,
+      });
+      return;
+    }
+    const mod = await import('../deliverable-public-share');
+    await mod.publishDeliverablePublicPage({
+      media_asset_id: chosen.assetId,
+      title,
+      kind,
+      mime: chosen.mimeType,
+      filename: chosen.filename,
+      summary: card.prompt || undefined,
+    });
+  }
+
   handoffToSlides(card: UnifiedMediaCardModel, asset?: UnifiedMediaAssetView): void {
     const chosen = asset || card.assets[0];
     const refUrl = chosen?.url || '';
@@ -591,11 +646,17 @@ export class UnifiedMediaStudioController {
         this.state.advancedOpen = false;
         this.renderToolbar();
       }
-      // Also catch Remix / Slides / Video actions emitted by Agent tool cards in conversation stream!
+      // Also catch Remix / Insert / Share / Slides / Video actions emitted by Agent tool cards in conversation stream!
       const actionBtn = target?.closest<HTMLElement>('[data-media-action]');
       if (actionBtn && !actionBtn.closest('#mediaStudioGalleryModal') && !actionBtn.closest('#igModeToolbar')) {
         const action = actionBtn.dataset.mediaAction;
-        if (action === 'remix' || action === 'import-slides' || action === 'import-video') {
+        if (
+          action === 'remix'
+          || action === 'insert-chat'
+          || action === 'share-public'
+          || action === 'import-slides'
+          || action === 'import-video'
+        ) {
           const genId = actionBtn.dataset.genId || '';
           const existing = this.state.jobs.find((j) => j.generation_id === genId);
           const card: UnifiedMediaCardModel = existing
@@ -610,12 +671,16 @@ export class UnifiedMediaStudioController {
                   ? [{
                       url: actionBtn.dataset.assetUrl,
                       assetId: actionBtn.dataset.assetId || undefined,
+                      mimeType: actionBtn.dataset.mime || undefined,
+                      filename: actionBtn.dataset.filename || undefined,
                       modality: (actionBtn.dataset.modality as MediaModality) || 'image',
                       ok: true,
                     }]
                   : [],
               };
           if (action === 'remix') this.remixFromCard(card);
+          else if (action === 'insert-chat') this.insertIntoChat(card);
+          else if (action === 'share-public') void this.shareAssetPublic(card);
           else if (action === 'import-slides') this.handoffToSlides(card);
           else if (action === 'import-video') this.handoffToVideo(card);
         }
@@ -919,7 +984,7 @@ export class UnifiedMediaStudioController {
         } else if (act === 'open-gallery') {
           this.openGallery('all');
         } else if (act === 'open-settings') {
-          this.ports.openSettings?.('providers');
+          this.ports.openSettings?.('models-hub');
         } else if (act === 'generate') {
           const input = this.doc.getElementById('userInput') as HTMLTextAreaElement | null;
           void this.submitFromPrompt(input?.value || '');
@@ -998,6 +1063,8 @@ export class UnifiedMediaStudioController {
           void this.submitFromPrompt(card.prompt);
         },
         onRemix: (card, asset) => this.remixFromCard(card, asset),
+        onInsertChat: (card, asset) => this.insertIntoChat(card, asset),
+        onSharePublic: (card, asset) => { void this.shareAssetPublic(card, asset); },
         onImportSlides: (card, asset) => this.handoffToSlides(card, asset),
         onImportVideo: (card, asset) => this.handoffToVideo(card, asset),
       });

@@ -6,6 +6,15 @@ Task-time reads follow visible demand and explicit invalidation: forced paints a
 `contracts/frontend_conversation_architecture_v1.json`. The one-hop map for
 conversation browser work is `frontend/src/conversation/README.md`. Update status cards use component-scoped `--space-4` sibling spacing in `02-update-shell.css`: the local-code restart notice and release verdict remain separate without global badge margins; the owning crate's test suite verifies all themes and narrow layouts.
 
+## First-screen bootstrap aggregation & Day-1 onboarding
+
+**Problem:** Cold page loads previously issued 7 chained/parallel HTTP round-trips (`users/me`, `users/me/ui-language`, `server-config`, `model-routing`, `folders`, `conversations?meta=1`, `conversations/pending-resume`), compounding latency on mobile and Remote Access tunnels. Meanwhile, the first-run onboarding wizard only exposed raw API keys and Claude/Codex OAuth, rejecting keyless local servers and omitting Google Gemini and free model pools.
+
+**Decision:**
+1. `packages/tofu-front-rs/host/src/routes/bootstrap.rs` serves read-only conditional `GET /api/v4/bootstrap`, executing the existing single-authority domain read handlers concurrently via `tokio::join!` and returning `ETag`/`304` while keeping every legacy endpoint 100% compatible.
+2. `frontend/src/core/bootstrap-hydration.ts` + `frontend/src/api/endpoint-registry/bootstrap.ts` start one single-flight bootstrap request in `frontend/src/runtime/sections/api.js`. Each cold-boot facade (`users`, `server-config`, `model-routing`, `folders`, `conversations`) consumes its section at most once during cold boot and falls back transparently to its dedicated endpoint on refreshes or errors.
+3. `frontend/src/surfaces/onboarding/` adds **Google Gemini** (official Antigravity OAuth + zero-install Google AI Studio Free Tier key unlocking chat and all 4 media modalities) and **Local & Free Pools** (one-click auto-probe for OpenCode Free, Ollama, and LM Studio via `GET /api/v4/resources/hub/discover` with keyless loopback credential handling and `tofu.credential-secret/v1` secret envelopes).
+
 ## Declarative lit-html surfaces & LLM-debuggable provenance
 
 **Problem:** Hand-assembled `innerHTML` string concatenation and imperative

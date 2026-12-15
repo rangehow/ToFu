@@ -1596,6 +1596,15 @@ fn publish_verified(
     };
     let preflight = bl_land_now_preflight_and_validate_rust(&top, branch, expected_target, env)?;
     if !ok(&preflight) {
+        if preflight["status"] == "already-merged" && !matches!(mode, PublicationMode::Prepare(_)) {
+            let _ = crate::worktree_prune::reclaim_settled_integration_worktrees_on_land(
+                Path::new(&top),
+                Some(branch),
+                preflight["source"].as_str(),
+                None,
+                env,
+            );
+        }
         return Ok(preflight);
     }
     let target = string(&preflight, "branch_ref")?;
@@ -1995,6 +2004,17 @@ fn publish_verified(
             finish_fresh(&top, &index, &record_path, &record, Some(&index_bytes), env),
             env,
         );
+        if settled.as_ref().is_ok_and(|value| {
+            matches!(value["status"].as_str(), Some("landed" | "already-merged"))
+        }) {
+            let _ = crate::worktree_prune::reclaim_settled_integration_worktrees_on_land(
+                Path::new(&top),
+                Some(branch),
+                Some(source),
+                Some(head),
+                env,
+            );
+        }
         return match (replaced, settled) {
             (Some(state), Ok(mut value)) => {
                 value["replaced_pending"] = json!(state.name());

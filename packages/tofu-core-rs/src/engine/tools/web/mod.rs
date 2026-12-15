@@ -44,20 +44,20 @@ pub const DEFAULT_MAX_REDIRECTS: usize = 5;
 pub const DEFAULT_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub(crate) fn search_parameters() -> Value {
-    let freshness = json!({"type":"string","enum":["day","week","month","year"],
-        "description":"Ask providers that support a time filter to prefer this period."});
+    let freshness_enum = json!({"type":"string","enum":["day","week","month","year"]});
     let max_results = json!({"type":"integer","minimum":1,"maximum":20});
-    let depth = json!({"type":"string","enum":["scan","standard","deep"],
-        "description":"scan returns discovery snippets only. standard also reads every returned result, reuses owner-scoped prior evidence, and returns exact supporting passages with coverage and gaps. deep additionally follows the strongest query-relevant source link from each page and routes named entities to their Wikidata-declared official website. Blocked sources may be retried through the paired browser and a public Internet Archive snapshot."});
+    let depth_enum = json!({"type":"string","enum":["scan","standard","deep"]});
     json!({"type":"object", "properties":{
         "query":{"type":"string"},
-        "queries":{"type":"array","minItems":1,"description":"Independent queries for distinct sources, facets or languages.","items":{"anyOf":[
+        "queries":{"type":"array","minItems":1,"description":"Batch independent queries.","items":{"anyOf":[
             {"type":"string"}, {"type":"object","properties":{
-                "query":{"type":"string"},"freshness":freshness,"max_results":max_results,"depth":depth
+                "query":{"type":"string"},"freshness":freshness_enum,"max_results":max_results,"depth":depth_enum
             },"required":["query"]}
         ]}},
-        "freshness":freshness,"max_results":max_results,"depth":depth,
-        "max_chars":{"type":"integer","description":"Character budget for returned source excerpts."}
+        "freshness":{"type":"string","enum":["day","week","month","year"],"description":"Preferred recency window."},
+        "max_results":max_results,
+        "depth":{"type":"string","enum":["scan","standard","deep"],"description":"scan: snippets only; standard: reads pages and returns supporting passages; deep: follows key links and official entity sites."},
+        "max_chars":{"type":"integer","description":"Character budget for returned excerpts."}
     },"anyOf":[{"required":["query"]},{"required":["queries"]}]})
 }
 
@@ -65,9 +65,9 @@ pub(crate) fn fetch_parameters() -> Value {
     json!({"type":"object", "properties":{
         "url":{"type":"string"},
         "urls":{"type":"array","minItems":1,"items":{"type":"string"}},
-        "query":{"type":"string","description":"Focus the returned original passages on this question or fact."},
-        "outline":{"type":"boolean","description":"Return a numbered section outline instead of the full text. Read a section with sections:[n]."},
-        "sections":{"type":"array","items":{"type":"integer","minimum":1},"description":"Read only these 1-based section numbers from the outline."},
+        "query":{"type":"string","description":"Focus excerpts on this question."},
+        "outline":{"type":"boolean","description":"Return numbered section outline instead of full text."},
+        "sections":{"type":"array","items":{"type":"integer","minimum":1},"description":"1-based section numbers from outline."},
         "max_chars":{"type":"integer","description":"Character budget for returned excerpts."}
     },"anyOf":[{"required":["url"]},{"required":["urls"]}]})
 }
@@ -89,7 +89,7 @@ pub fn advertise_search(specs: &mut Vec<Value>) {
     if !specs.iter().any(is_search_spec) {
         specs.push(json!({"type":"function","function":{
             "name":"web_search",
-            "description":"Research the web. standard depth reads the returned pages, reuses owner-scoped prior evidence, and gives exact supporting passages with per-facet coverage, gaps and observed value conflicts; scan returns discovery snippets only; deep also follows the strongest query-relevant link from each page and routes named entities to their Wikidata-declared official website. Blocked sources may be retried through the paired browser and a public Internet Archive snapshot, with provenance labels. Batch independent queries for distinct questions or sources. When you know an official domain or path, use site: to search that scope. Missing or partial coverage does not establish absence.",
+            "description":"Search the web and extract grounded passages (supports batch `queries`, `site:` scoping, and archive/browser fallback for blocked pages).",
             "parameters":search_parameters()
         }}));
     }
@@ -103,7 +103,7 @@ pub fn advertise_fetch(specs: &mut Vec<Value>) {
     }) {
         specs.push(json!({"type":"function","function":{
             "name":"web_fetch",
-            "description":"Read original public pages or an approved HTTP resource at its tofu://service/<id> address. Batch distinct URLs and focus query on missing evidence. For long pages use outline to map sections, then sections:[n] to read only the needed sections. Previously read pages are revalidated from the owner archive. Blocked pages may be read through the paired browser or a public Internet Archive snapshot; keep the returned Source/Archived labels. Once the requested facts have primary support and material conflicts are addressed, answer from the evidence already read. Re-read a source when a specific requested fact is still missing. Report access failures and label excerpts accurately.",
+            "description":"Read public web pages or approved `tofu://service/<id>` resources (supports batch `urls`, `query` focus, and `outline`/`sections` for long pages).",
             "parameters":fetch_parameters()
         }}));
     }

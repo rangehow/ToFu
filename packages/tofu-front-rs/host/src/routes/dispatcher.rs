@@ -327,6 +327,9 @@ fn dispatch_v4<'a>(
             routes, m, p, q, h, b, auth, rid,
         ))),
         "billing" => Some(Box::pin(billing::handle(routes, m, p, q, h, b, auth, rid))),
+        "bootstrap" => Some(Box::pin(bootstrap::handle(
+            routes, m, p, h, auth, rid, started_ms,
+        ))),
         "browser" => Some(Box::pin(browser::handle(
             routes, m, p, q, h, b, peer, auth, rid,
         ))),

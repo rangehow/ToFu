@@ -12,21 +12,29 @@ import {
   getFeatureBinding,
   readLiveRuntimeBinding,
 } from '../feature-registry';
+import { getRuntimeService, resolveRuntimeAction } from '../runtime/app-runtime.js';
+import { publishDeliverablePublicPage } from './deliverable-public-share';
 import {
   announceFeatureDomainLoaded,
   invokeFeatureEntry,
   type FeatureCallable,
 } from '../runtime-bridge';
 
-type PushSubscribeFn = (channel: string, taskId: string, cb: (ev: Record<string, unknown>) => void) => void;
-type PushUnsubscribeFn = (channel: string, taskId: string, cb?: (ev: Record<string, unknown>) => void) => void;
+function resolveCallable<T extends (...args: never[]) => unknown>(name: string): T | undefined {
+  const win = window as unknown as Record<string, unknown>;
+  const candidate = getFeatureBinding(name)
+    ?? getRuntimeService(name)
+    ?? resolveRuntimeAction(name)
+    ?? win[name];
+  return typeof candidate === 'function' ? (candidate as T) : undefined;
+}
 
 let _hooksRegistered = false;
 
 function applyCreativeMode(enabled: boolean): void {
-  const applyUi = getFeatureBinding('_applyImageGenUI') as ((flag: boolean) => void) | undefined;
+  const applyUi = resolveCallable<(flag: boolean) => void>('_applyImageGenUI');
   applyUi?.(enabled);
-  const getActiveConv = getFeatureBinding('getActiveConv') as (() => Record<string, unknown> | null) | undefined;
+  const getActiveConv = resolveCallable<() => Record<string, unknown> | null>('getActiveConv');
   const conv = getActiveConv?.();
   if (conv) conv.imageGenMode = enabled;
 }
@@ -113,15 +121,19 @@ function bindStudioController(): ReturnType<typeof getMediaStudioController> {
   const win = window as unknown as Record<string, unknown>;
   const ports: MediaStudioRuntimePorts = {
     getActiveConversationId: () => {
-      const fn = getFeatureBinding('getActiveConv') as (() => { id?: string } | null) | undefined;
+      const fn = resolveCallable<() => { id?: string } | null>('getActiveConv');
       return fn?.()?.id;
     },
     openSettings: (tab) => {
-      const fn = getFeatureBinding('openSettings') as ((tabName?: string) => void) | undefined;
-      fn?.(tab);
+      const open = resolveCallable<(tabName?: string) => void>('openSettings');
+      const switchTab = resolveCallable<(tabName: string) => void>('switchSettingsTab');
+      if (open) {
+        open(tab);
+        if (tab && switchTab) switchTab(tab);
+      }
     },
     openLightbox: (src, caption) => {
-      const fn = getFeatureBinding('_openImageFullscreen') as ((url: string, alt?: string) => void) | undefined;
+      const fn = resolveCallable<(url: string, alt?: string) => void>('_openImageFullscreen');
       if (fn) {
         fn(src, caption);
       } else {
@@ -143,27 +155,37 @@ function bindStudioController(): ReturnType<typeof getMediaStudioController> {
     enterCreativeMode: () => {
       const isActive = document.querySelector('.input-box')?.classList.contains('ig-active');
       if (!isActive) {
-        const enter = getFeatureBinding('enterImageGenMode') as (() => void) | undefined;
+        const enter = resolveCallable<() => void>('enterImageGenMode');
         enter?.();
       }
     },
     notify: (message, level) => {
-      const toast = getFeatureBinding('showToast') as ((m: string, t?: string) => void) | undefined;
+      const toast = resolveCallable<(m: string, t?: string) => void>('showToast');
       if (toast) {
         toast(message, level || 'info');
       } else {
-        const log = getFeatureBinding('debugLog') as ((m: string, t?: string) => void) | undefined;
+        const log = resolveCallable<(m: string, t?: string) => void>('debugLog');
         log?.(message, level || 'info');
       }
     },
     subscribePush: (channel, taskId, handler) => {
-      const sub = getFeatureBinding('pushSubscribe') as PushSubscribeFn | undefined;
-      const unsub = getFeatureBinding('pushUnsubscribe') as PushUnsubscribeFn | undefined;
-      if (typeof sub !== 'function') return undefined;
-      sub(channel, taskId, handler);
+      const subscribe = resolveCallable<
+        (ch: string, tid: string, cb: (ev: Record<string, unknown>) => void) => void
+      >('pushSubscribe');
+      const unsubscribe = resolveCallable<
+        (ch: string, tid: string, cb: (ev: Record<string, unknown>) => void) => void
+      >('pushUnsubscribe');
+      if (!subscribe) return undefined;
+      subscribe(channel, taskId, handler);
       return () => {
-        if (typeof unsub === 'function') unsub(channel, taskId, handler);
+        unsubscribe?.(channel, taskId, handler);
       };
+    },
+    sharePublicPage: async (payload) => {
+      const openRemoteAccess = resolveCallable<() => void>('openRemoteAccess');
+      await publishDeliverablePublicPage(payload, {
+        onOpenRemoteAccess: openRemoteAccess,
+      });
     },
   };
   const controller = getMediaStudioController(ports);

@@ -171,6 +171,141 @@ impl NativeExecution {
         Ok(())
     }
 
+    pub(super) fn run_headless_agent_impl(
+        &self,
+        owner: i64,
+        request: &tofu_front_host::routes::execution::HeadlessAgentRunRequest,
+    ) -> Result<Value, TaskExecutionFailure> {
+        use std::path::PathBuf;
+        use tofu_core_rs::engine::agent_runner::{
+            infer_protocol, AgentRunner, StandaloneRunConfig,
+        };
+        use tofu_core_rs::engine::cancel::CancelToken;
+        use tofu_core_rs::engine::jsonl_session::build_trajectory_payload;
+        use tofu_core_rs::engine::settlement::TerminalKind;
+        use tofu_core_rs::engine::tools::surface::ToolProfile;
+        use tofu_core_rs::engine::types::{Message, Role};
+
+        let owner = u64::try_from(owner)
+            .ok()
+            .filter(|owner| *owner > 0)
+            .ok_or_else(|| Self::failure(HostError::UnauthorizedOwner))?;
+        let workspace = PathBuf::from(&request.workspace);
+        if !workspace.is_dir() {
+            return Err(TaskExecutionFailure::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_workspace",
+                "Invalid workspace",
+                format!("Workspace directory does not exist: {}", request.workspace),
+            ));
+        }
+        let profile = ToolProfile::parse(&request.profile).unwrap_or(ToolProfile::MinimalCoding);
+        let protocol = infer_protocol(
+            &request.base_url,
+            &request.wire_model,
+            Some(&request.protocol),
+        );
+        let mut run_cfg = StandaloneRunConfig::new(
+            workspace.clone(),
+            request.model_id.clone(),
+            request.base_url.clone(),
+            request.api_key.clone(),
+        );
+        run_cfg.wire_model = Some(request.wire_model.clone());
+        run_cfg.provider_id = request.provider_id.clone();
+        run_cfg.protocol = protocol;
+        run_cfg.extra_headers = request.extra_headers.clone();
+        run_cfg.profile = profile;
+        run_cfg.system_prompt = request.system_prompt.clone();
+        run_cfg.temperature = request.temperature;
+        if let Some(mt) = request.max_tokens.filter(|&m| m > 0) {
+            run_cfg.max_tokens = mt;
+        }
+        run_cfg.owner_user_id = owner;
+        if !request.conversation_id.is_empty() {
+            run_cfg.conversation_id = request.conversation_id.clone();
+        }
+        run_cfg.task_id = request.task_id.clone();
+        if let Some(names) = &request.allowed_tool_names {
+            run_cfg.allowed_tool_names = Some(names.iter().cloned().collect());
+        }
+
+        let mut history: Vec<Message> = Vec::with_capacity(request.messages.len());
+        for row in &request.messages {
+            let role = match row["role"].as_str().unwrap_or("user") {
+                "system" => Role::System,
+                "assistant" => Role::Assistant,
+                "tool" => Role::Tool,
+                _ => Role::User,
+            };
+            let content = row["content"].as_str().unwrap_or("").to_owned();
+            let mut msg = Message::text(role, content);
+            if let Some(cid) = row.get("tool_call_id").and_then(Value::as_str) {
+                msg.tool_call_id = Some(cid.to_owned());
+            }
+            history.push(msg);
+        }
+
+        let runner = AgentRunner::new(run_cfg);
+        let cancel = CancelToken::new();
+        let result = runner
+            .run_turn(&history, None, None, &cancel)
+            .map_err(|e| {
+                TaskExecutionFailure::new(
+                    StatusCode::BAD_GATEWAY,
+                    "headless_agent_failed",
+                    "Headless agent execution failed",
+                    e,
+                )
+            })?;
+        let status_str = match result.outcome.kind {
+            TerminalKind::Done => "done",
+            TerminalKind::Aborted => "aborted",
+            TerminalKind::Error => "error",
+        };
+        let usage = json!({
+            "prompt_tokens": result.outcome.usage_totals.input_tokens,
+            "completion_tokens": result.outcome.usage_totals.output_tokens,
+            "total_tokens": result.outcome.usage_totals.input_tokens
+                .saturating_add(result.outcome.usage_totals.output_tokens),
+            "cache_read_tokens": result.outcome.usage_totals.cache_read_tokens,
+            "cost_usd": result.outcome.usage_totals.estimated_cost_usd,
+        });
+        let mut out = serde_json::Map::new();
+        out.insert("task_id".into(), json!(request.task_id));
+        out.insert("status".into(), json!(status_str));
+        out.insert("output".into(), json!(result.output));
+        out.insert("content".into(), json!(result.outcome.content));
+        out.insert("model".into(), json!(result.model));
+        out.insert("provider_id".into(), json!(request.provider_id));
+        out.insert(
+            "finish_reason".into(),
+            json!(result.outcome.finish_reason.as_deref().unwrap_or("stop")),
+        );
+        out.insert("usage".into(), usage);
+        out.insert("rounds".into(), json!(result.outcome.request_count));
+        out.insert("wire_tools".into(), json!(result.wire_tools.len()));
+        out.insert(
+            "system_prompt_bytes".into(),
+            json!(result.system_prompt_bytes),
+        );
+        out.insert("tool_schema_bytes".into(), json!(result.tool_schema_bytes));
+        if let Some(detail) = result.outcome.error_detail.as_deref() {
+            out.insert("error".into(), json!(detail));
+        }
+        if let Some(traj) = build_trajectory_payload(
+            &request.trajectory_mode,
+            &request.conversation_id,
+            &request.model_id,
+            profile.as_str(),
+            Some(&workspace),
+            &result.outcome,
+        ) {
+            out.insert("trajectory".into(), traj);
+        }
+        Ok(Value::Object(out))
+    }
+
     pub(super) fn answer_client_tool_impl(
         &self,
         owner: i64,

@@ -195,6 +195,11 @@ pub fn execute_program_schema() -> Value {
     })
 }
 
+/// Full JavaScript Programmatic Tool Calling (PTC) host API manual, disclosed
+/// on demand (e.g., via `search_tools` / explicit PTC disclosure) rather than
+/// eagerly pasted into every Turn's Round-0 wire `execute` tool description.
+pub const PTC_PROGRAM_MANUAL: &str = "In JavaScript, no imports/timers/files/processes/network; external effects use tools.*. Host APIs: await tools.invoke(name,args) runs NEW calls and stops on failure; await tools.call(name,args) returns a receipt: check .status, then await tools.value(receipt); tools.callMany(calls,execution) and tools.parallel(calls); Promise.all batches sibling calls; tools.result(...), tools.inputs(...), tools.keep(...), tools.observe(reason,data) (ends the program), tools.parseJSON(text), catalog.search(...). programInput is metadata, NOT a global; paste programInput.read. jsonType=type, not coverage. Return JSON, never console.log. Limits: 32 KiB source, 16 calls/reads/queries/keeps, 1 MiB inputs. This is not a shell executor.";
+
 pub fn execute_schema(include_program: bool) -> Value {
     let mut action = execute_tools_schema(false);
     let func = action["function"].as_object_mut().unwrap();
@@ -207,31 +212,18 @@ pub fn execute_schema(include_program: bool) -> Value {
             "type": "string",
             "minLength": 1,
             "description": if include_program {
-                "Raw JSON batch or async JavaScript body. Do not supply input together with calls."
+                "Raw JSON batch or async JS body (tools.invoke/call/parallel, return JSON; not a shell). Mutually exclusive with calls."
             } else {
-                "Raw JSON batch. JavaScript is disabled."
+                "Raw JSON batch {\"calls\":[...]}. Mutually exclusive with calls."
             },
         }),
     );
-    let mut description = format!(
-        "Run one execution action. Provide exactly one of input or calls. input is a raw JSON batch {{\"calls\":[...]}}{}. calls is a non-empty array (max 16) of {{name, arguments, call_id?}} entries. Prefer a direct tool for a single action; use calls for independent batch work{}. Sequential calls do not substitute prior results: inspect a prerequisite before calling a dependent tool. Use exact names and arguments; search_tools discovers hidden schemas. Permissions and approvals still apply; do not repeat completed effects.",
-        if include_program {
-            ", or an async JavaScript function body"
-        } else {
-            ""
-        },
-        if include_program {
-            " and JavaScript for data-dependent work"
-        } else {
-            ""
-        },
-    );
-    if include_program {
-        description.push_str(
-            " In JavaScript, No imports/timers/files/processes/network; external effects use tools.*. Host APIs: await tools.invoke(name,args) runs NEW calls and stops on failure; await tools.call(name,args) returns a receipt: check .status, then await tools.value(receipt); tools.callMany(calls,execution) and tools.parallel(calls); Promise.all batches sibling calls; tools.result(...), tools.inputs(...), tools.keep(...), tools.observe(reason,data) (ends the program), tools.parseJSON(text), catalog.search(...). programInput is metadata, NOT a global; paste programInput.read. jsonType=type, not coverage. Return JSON, never console.log. Limits: 32 KiB source, 16 calls/reads/queries/keeps, 1 MiB inputs. This is not a shell executor.",
-        );
-    }
-    func.insert("description".into(), Value::String(description));
+    let description = if include_program {
+        "Run discovered or batched tools via `calls` (array of {name, arguments}) or `input` (JSON batch or async JS using await tools.invoke(name, args); call search_tools(query=\"execute\") for full JS API). Permissions and approvals apply."
+    } else {
+        "Run discovered or batched tools via `calls` (array of {name, arguments}) or `input` (raw JSON batch). Use search_tools to discover hidden tool schemas. Permissions and approvals apply."
+    };
+    func.insert("description".into(), Value::String(description.to_owned()));
     action
 }
 

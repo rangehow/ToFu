@@ -987,13 +987,14 @@ fn streaming_speculation_write_barrier_prevents_stale_read_after_write() {
     let _ = std::fs::remove_dir_all(&ws);
 
     assert_eq!(outcome.finish_reason.as_deref(), Some("stop"));
-    assert_eq!(outcome.content, "observed:NEW_POST_WRITE_CONTENT");
+    let expected_read = "   1\tNEW_POST_WRITE_CONTENT\n[Showing lines 1-1 of 1]";
+    assert_eq!(outcome.content, format!("observed:{expected_read}"));
     let read_rec = outcome
         .tools
         .iter()
         .find(|t| t.call.id == "c-read")
         .expect("read record");
-    assert_eq!(read_rec.result, "NEW_POST_WRITE_CONTENT");
+    assert_eq!(read_rec.result, expected_read);
 }
 
 #[test]

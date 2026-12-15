@@ -1,9 +1,14 @@
 /** serverConfig endpoint facade. Owns wire paths and projections; transport/retry policy arrives through explicit ports. */
 import type { EndpointPorts, EndpointOptions, JsonObject } from './contracts';
+import { consumeBootstrapSection } from '../../core/bootstrap-hydration';
 export function createServerConfigEndpoints(ports: EndpointPorts) {
   const { request, get } = ports;
   const serverConfig = {
-    get:    (options?: EndpointOptions) => get('/api/v4/server-config', options),
+    get: async (options?: EndpointOptions) => {
+      const seeded = await consumeBootstrapSection('serverConfig', options?.signal);
+      if (seeded !== undefined) return seeded;
+      return get('/api/v4/server-config', options);
+    },
     update: (payload: JsonObject) =>
       request<Response | null>('/api/v4/server-config',
               { method: 'POST', json: payload, parse: 'response' }),

@@ -537,6 +537,12 @@ impl ReadFileTracker {
         self.seen_paths.contains(path)
     }
 
+    /// Mark a path as seen in the session (for session-level `read_before_edit`
+    /// continuity across turns without synthesizing a dedup hash entry).
+    pub fn mark_path_seen(&mut self, path: PathBuf) {
+        self.seen_paths.insert(path);
+    }
+
     pub fn mark_seen_and_invalidate(&mut self, path: PathBuf) {
         self.invalidate_path(&path);
         self.seen_paths.insert(path);
@@ -671,10 +677,9 @@ fn read_single_file(
                 )
                 .map(|entry| {
                     format!(
-                        "[unchanged: {rel} {}, sha256={}, already in context at call {}]",
+                        "[unchanged: {rel} {}, sha256={}, already in context]",
                         range_key.format_label(),
                         short_sha256_hex(&entry.content_sha256),
-                        entry.call_id
                     )
                 })
         })
@@ -691,61 +696,76 @@ fn read_single_file(
 
     let text = String::from_utf8_lossy(&bytes);
     let all_lines: Vec<&str> = text.lines().collect();
+    let total_lines = all_lines.len();
 
     let (result_text, enclosing_full_file) = if range_key.is_full_file() {
-        if all_lines.len() <= DEFAULT_READ_MAX_LINES && !byte_truncated {
-            (text.into_owned(), true)
+        if total_lines == 0 {
+            (format!("[Showing 0 lines of {rel}]"), !byte_truncated)
         } else {
-            let mut out: String = all_lines
-                .iter()
-                .take(DEFAULT_READ_MAX_LINES)
-                .copied()
-                .collect::<Vec<_>>()
-                .join("\n");
-            if out.len() > max_bytes {
-                let mut cut = max_bytes;
-                while cut > 0 && !out.is_char_boundary(cut) {
-                    cut -= 1;
-                }
-                out.truncate(cut);
-            }
-            out.push_str(&format!(
-                "\n[truncated: showing bounded preview of {rel} ({total_bytes} bytes total)]"
-            ));
-            (out, false)
-        }
-    } else {
-        let start_idx = start_line.unwrap_or(1).saturating_sub(1);
-        let end_idx = match (end_line, max_lines) {
-            (Some(end), _) => end.min(all_lines.len()),
-            (None, Some(lim)) => start_idx.saturating_add(lim).min(all_lines.len()),
-            (None, None) => start_idx
-                .saturating_add(DEFAULT_READ_MAX_LINES)
-                .min(all_lines.len()),
-        };
-        if start_idx >= all_lines.len() || start_idx >= end_idx {
-            (
-                format!(
-                    "File: {rel} (0 lines in requested range; {} total lines)",
-                    all_lines.len()
-                ),
-                false,
-            )
-        } else {
+            let max_end = total_lines.min(DEFAULT_READ_MAX_LINES);
             let mut out = String::new();
             let mut produced_bytes = 0usize;
+            let mut shown_lines = 0usize;
             let mut line_truncated = false;
-            for (offset, line) in all_lines[start_idx..end_idx].iter().enumerate() {
-                let formatted = format!("{:>4}\t{line}\n", start_idx + offset + 1);
+            for (idx, line) in all_lines[..max_end].iter().enumerate() {
+                let formatted = format!("{:>4}\t{line}\n", idx + 1);
                 if produced_bytes + formatted.len() > max_bytes && !out.is_empty() {
                     line_truncated = true;
                     break;
                 }
                 out.push_str(&formatted);
                 produced_bytes += formatted.len();
+                shown_lines = idx + 1;
             }
+            let complete = !byte_truncated && !line_truncated && shown_lines == total_lines;
+            if complete {
+                out.push_str(&format!("[Showing lines 1-{shown_lines} of {total_lines}]"));
+            } else {
+                out.push_str(&format!(
+                    "[Showing lines 1-{shown_lines} of {total_lines}; {total_bytes} bytes total — pass start_line/end_line to read more]"
+                ));
+            }
+            (out, complete)
+        }
+    } else {
+        let start_idx = start_line.unwrap_or(1).saturating_sub(1);
+        let end_idx = match (end_line, max_lines) {
+            (Some(end), _) => end.min(total_lines),
+            (None, Some(lim)) => start_idx.saturating_add(lim).min(total_lines),
+            (None, None) => start_idx
+                .saturating_add(DEFAULT_READ_MAX_LINES)
+                .min(total_lines),
+        };
+        if start_idx >= total_lines || start_idx >= end_idx {
+            (
+                format!("File: {rel} (0 lines in requested range; {total_lines} total lines)"),
+                false,
+            )
+        } else {
+            let mut out = String::new();
+            let mut produced_bytes = 0usize;
+            let mut shown_end = start_idx;
+            let mut line_truncated = false;
+            for (offset, line) in all_lines[start_idx..end_idx].iter().enumerate() {
+                let line_no = start_idx + offset + 1;
+                let formatted = format!("{:>4}\t{line}\n", line_no);
+                if produced_bytes + formatted.len() > max_bytes && !out.is_empty() {
+                    line_truncated = true;
+                    break;
+                }
+                out.push_str(&formatted);
+                produced_bytes += formatted.len();
+                shown_end = line_no;
+            }
+            let start_1 = start_idx + 1;
             if line_truncated || byte_truncated {
-                out.push_str(&format!("[truncated at byte limit {max_bytes}]\n"));
+                out.push_str(&format!(
+                    "[Showing lines {start_1}-{shown_end} of {total_lines}; truncated at byte limit {max_bytes}]"
+                ));
+            } else {
+                out.push_str(&format!(
+                    "[Showing lines {start_1}-{shown_end} of {total_lines}]"
+                ));
             }
             (out, false)
         }
@@ -2035,9 +2055,16 @@ mod read_dedup_tests {
         else {
             panic!("expected successful first read");
         };
-        assert_eq!(o1, body);
+        let expected_numbered = concat!(
+            "   1\t// sample.rs header documentation line for deterministic deduplication verification\n",
+            "   2\tpub fn line2_compute(input: usize) -> usize { input.saturating_mul(2).saturating_add(1) }\n",
+            "   3\tpub fn line3_combine(a: usize, b: usize) -> usize { a.saturating_add(b).saturating_mul(3) }\n",
+            "   4\tpub fn line4_finish(val: usize) -> String { format!(\"computed-result-value={val}\") }\n",
+            "[Showing lines 1-4 of 4]"
+        );
+        assert_eq!(o1, expected_numbered);
 
-        // 2. Exact unchanged repeat returns concise dedup receipt citing call-1.
+        // 2. Exact unchanged repeat returns concise dedup receipt without internal call_id.
         let r2 = port.run(
             &ToolCall {
                 id: "call-2".into(),
@@ -2055,11 +2082,12 @@ mod read_dedup_tests {
         };
         assert!(
             o2.starts_with("[unchanged: sample.rs full, sha256=")
-                && o2.contains("already in context at call call-1]"),
+                && o2.contains("already in context]")
+                && !o2.contains("call-1"),
             "unexpected dedup receipt: {o2}"
         );
 
-        // 3. Ranged read enclosed by live full read also deduplicates cleanly.
+        // 3. Ranged read enclosed by live full read also deduplicates cleanly without call_id.
         let r3 = port.run(
             &ToolCall {
                 id: "call-3".into(),
@@ -2077,7 +2105,8 @@ mod read_dedup_tests {
         };
         assert!(
             o3.starts_with("[unchanged: sample.rs L2-L3, sha256=")
-                && o3.contains("already in context at call call-1]"),
+                && o3.contains("already in context]")
+                && !o3.contains("call-1"),
             "unexpected ranged dedup receipt: {o3}"
         );
 
@@ -2098,7 +2127,7 @@ mod read_dedup_tests {
         else {
             panic!("expected full read after compaction");
         };
-        assert_eq!(o4, body);
+        assert_eq!(o4, expected_numbered);
 
         // 5. Editing the file invalidates cached read -> next read returns updated content.
         let edit_run = port.run(
@@ -2494,7 +2523,7 @@ mod behavioral_tests {
         assert!(!err, "{limited}");
         assert!(limited.contains("  10\tline-10: payload"));
         assert!(
-            limited.contains("[truncated at byte limit 40]"),
+            limited.contains("[Showing lines 10-10 of 20; truncated at byte limit 40]"),
             "{limited}"
         );
 
@@ -2517,7 +2546,8 @@ mod behavioral_tests {
         assert!(big_out.contains("row-800"));
         assert!(!big_out.contains("row-801"));
         assert!(
-            big_out.contains("[truncated: showing bounded preview"),
+            big_out.contains("[Showing lines 1-800 of 850;")
+                && big_out.contains("pass start_line/end_line to read more]"),
             "{big_out}"
         );
 
@@ -2590,7 +2620,12 @@ mod behavioral_tests {
             },
         );
         assert!(!is_err);
-        assert!(prefixed.contains("hello") && prefixed.contains("[truncated:"));
+        assert!(
+            prefixed.contains("hello")
+                && prefixed.contains("[Showing lines")
+                && prefixed.contains("20 bytes total"),
+            "{prefixed}"
+        );
 
         // `collect_read_paths` collects local paths and skips `tofu://` URIs.
         let collected = collect_read_paths(

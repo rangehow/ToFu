@@ -61,6 +61,11 @@ Pure-Rust domain owner: `packages/tofu-memory/src/project_memory/mod.rs` (with `
   - `tofu-agent-runtime` (`HandoffSummary::from_project_memory_dir`) projects `STATE.md`, `RULES.md`, and `INDEX.md` into Codex / ACP sessions automatically.
   - `tofu project-memory mcp --project <path>` exposes a local stdio MCP server (`memory_search`, `memory_get`, `memory_list`, `memory_state`, `memory_propose`) for external IDE/CLI agents.
 
+## Hybrid search, 3× graduation UI, and digest reminders
+
+- **Hybrid retrieval in Memory modal:** `frontend/src/api/endpoint-registry/memory.ts` exposes `search()` (`GET /api/v4/memory/search`) and `promote()` (`POST /api/v4/memory/{memory_id}/promote`). `frontend/src/features/memory/panel.ts` and `frontend/src/surfaces/memory-dialog/index.ts` execute live server-side BM25+HNSW+RRF search across titles and full bodies (rendering BM25/Vector badges and highlighted snippets), surface `recurrence_count` and `promoted_to` status from `packages/tofu-front-rs/host/src/routes/memory/flat_crud.rs`, add a **Promotable (≥3×)** filter tab, and provide one-click graduation to Skill, Work Rule, or Project Rule.
+- **Proactive digest flywheel:** `packages/tofu-front-rs/host/src/project_dispatch_service.rs` (`run_proactive_digest_task`) collects active unpromoted ≥3× memories and feeds them into `packages/tofu-channels-router/src/router/digest.rs` and `packages/tofu-channels-router/src/channels/reporting.rs` (`ProgressDigest::with_memory_graduations`), prompting owners on scheduled digests without repeating unchanged state.
+
 ## Verification
 
 ```sh

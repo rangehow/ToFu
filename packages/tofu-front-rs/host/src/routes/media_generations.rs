@@ -26,6 +26,7 @@
 //! - Saves owner-scoped assets to disk and records spend in `ledger.jsonl`.
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -35,6 +36,7 @@ use base64::Engine as _;
 use http::header::{HeaderName, HeaderValue, CONTENT_DISPOSITION};
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
 use tokio::sync::{oneshot, watch};
 
 use tofu_contracts::generated_media_generation::{
@@ -48,6 +50,10 @@ use tofu_media_studio::generation::adapters::{
 };
 use tofu_media_studio::generation::state_machine::{
     next_generation_id, sniff_media_mime_ext, transition_job, GenerationStore,
+};
+use tofu_media_studio::motion::cinema::{
+    resolve_binary,
+    score::{stitch_narration_segments, NarrationSegmentInput},
 };
 use tofu_model_routing::candidate::{QuotaSnapshot, QuotaWindow};
 use tofu_model_routing::health::{target_for_failure, HealthTable, HealthTarget};
@@ -692,6 +698,8 @@ fn publish_job_updated(push_hub: Option<&Arc<PushHub>>, job: &MediaGenerationJob
         return;
     };
     let frame = json!({
+        "channel": "media_generation",
+        "taskId": job.generation_id,
         "type": "media_generation.updated",
         "generationId": job.generation_id,
         "modality": job.modality.as_str(),
@@ -719,6 +727,8 @@ fn publish_job_settled(push_hub: Option<&Arc<PushHub>>, job: &MediaGenerationJob
         return;
     };
     let frame = json!({
+        "channel": "media_generation",
+        "taskId": job.generation_id,
         "type": "media_generation.settled",
         "generationId": job.generation_id,
         "modality": job.modality.as_str(),
@@ -1029,6 +1039,7 @@ async fn run_single_route_attempt(
 
                 let poll_started = tokio::time::Instant::now();
                 let mut poll_round: u32 = 0;
+                let mut expecting_followup = false;
                 loop {
                     if *cancel_rx.borrow() {
                         return AttemptOutcome::Cancelled;
@@ -1040,17 +1051,19 @@ async fn run_single_route_attempt(
                         };
                     }
                     // Wait between polls (skip sleep on follow-up fetch or very fast local test on round 0 after brief yield).
-                    let delay_ms = if poll_round == 0 && is_loopback_base(&ctx.base_url) {
-                        20
-                    } else if is_loopback_base(&ctx.base_url) {
-                        40
-                    } else {
-                        POLL_INTERVAL_MS
-                    };
-                    tokio::select! {
-                        biased;
-                        _ = cancel_rx.wait_for(|v| *v) => return AttemptOutcome::Cancelled,
-                        _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
+                    if !expecting_followup {
+                        let delay_ms = if poll_round == 0 && is_loopback_base(&ctx.base_url) {
+                            20
+                        } else if is_loopback_base(&ctx.base_url) {
+                            40
+                        } else {
+                            POLL_INTERVAL_MS
+                        };
+                        tokio::select! {
+                            biased;
+                            _ = cancel_rx.wait_for(|v| *v) => return AttemptOutcome::Cancelled,
+                            _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
+                        }
                     }
                     poll_round = poll_round.saturating_add(1);
 
@@ -1071,13 +1084,19 @@ async fn run_single_route_attempt(
                             };
                         }
                     };
-                    let outcome = match adapter.parse_poll(
-                        ctx,
-                        job.modality,
-                        &provider_task_id,
-                        poll_resp.status,
-                        &poll_resp.body,
-                    ) {
+                    let outcome = if expecting_followup {
+                        expecting_followup = false;
+                        adapter.parse_followup(ctx, job.modality, poll_resp.status, &poll_resp.body)
+                    } else {
+                        adapter.parse_poll(
+                            ctx,
+                            job.modality,
+                            &provider_task_id,
+                            poll_resp.status,
+                            &poll_resp.body,
+                        )
+                    };
+                    let outcome = match outcome {
                         Ok(o) => o,
                         Err(msg) => {
                             return AttemptOutcome::Failed {
@@ -1115,6 +1134,7 @@ async fn run_single_route_attempt(
                             stage_message,
                         } => {
                             poll_request = next_request;
+                            expecting_followup = true;
                             let _ = transition_job(
                                 job,
                                 MediaGenerationStatus::Downloading,
@@ -2088,6 +2108,611 @@ pub(crate) async fn try_execute_legacy_image_generate(
     )
 }
 
+/// Read a local workspace image file into a data URI for unified adapter input.
+fn local_image_file_to_data_uri(path: &Path) -> Result<String, String> {
+    let bytes = std::fs::read(path)
+        .map_err(|e| format!("failed to read media input '{}': {e}", path.display()))?;
+    let (mime, _) = sniff_media_mime_ext(&bytes, MediaModality::Image, None);
+    Ok(format!("data:{mime};base64,{}", STANDARD.encode(&bytes)))
+}
+
+fn push_tool_media_input_ref(
+    out: &mut Vec<MediaInputRef>,
+    role: MediaInputRole,
+    raw: &str,
+) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    if trimmed.starts_with("data:") {
+        out.push(MediaInputRef {
+            role,
+            asset_id: None,
+            url: None,
+            data_uri: Some(trimmed.to_owned()),
+            mime_type: None,
+            name: None,
+        });
+    } else if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        out.push(MediaInputRef {
+            role,
+            asset_id: None,
+            url: Some(trimmed.to_owned()),
+            data_uri: None,
+            mime_type: None,
+            name: None,
+        });
+    } else if trimmed.starts_with("masset_") {
+        out.push(MediaInputRef {
+            role,
+            asset_id: Some(trimmed.to_owned()),
+            url: None,
+            data_uri: None,
+            mime_type: None,
+            name: None,
+        });
+    } else {
+        let data_uri = local_image_file_to_data_uri(Path::new(trimmed))?;
+        out.push(MediaInputRef {
+            role,
+            asset_id: None,
+            url: None,
+            data_uri: Some(data_uri),
+            mime_type: None,
+            name: Path::new(trimmed)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(str::to_owned),
+        });
+    }
+    Ok(())
+}
+
+async fn run_unified_generation_and_wait(
+    routes: &NativeRoutes,
+    owner_user_id: i64,
+    tenant_id: &str,
+    req: CreateMediaGenerationRequest,
+) -> Result<(MediaGenerationJob, Vec<u8>), String> {
+    let (job, done_rx) = start_media_generation(routes, owner_user_id, tenant_id, None, req)
+        .await
+        .map_err(|(_, _, msg)| msg)?;
+    let settled = match done_rx {
+        Some(rx) => rx.await.unwrap_or(job),
+        None => job,
+    };
+    if settled.status != MediaGenerationStatus::Ready || settled.assets.is_empty() {
+        return Err(settled
+            .error
+            .unwrap_or_else(|| "media generation failed without output assets".to_owned()));
+    }
+    let first_asset_id = settled.assets[0].asset_id.clone();
+    let store = GenerationStore::open(&routes.data_dir());
+    let bytes = crate::spawn_blocking(move || -> Result<Vec<u8>, String> {
+        let (_, blob_path) = store
+            .read_asset(owner_user_id, &first_asset_id)
+            .map_err(|e| format!("failed to read persisted media asset '{first_asset_id}': {e}"))?
+            .ok_or_else(|| format!("persisted media asset '{first_asset_id}' missing on disk"))?;
+        std::fs::read(&blob_path)
+            .map_err(|e| format!("failed to read media blob '{}': {e}", blob_path.display()))
+    })
+    .await
+    .map_err(|e| format!("failed to join media asset read: {e}"))??;
+    Ok((settled, bytes))
+}
+
+async fn execute_tool_speech_generation(
+    routes: &NativeRoutes,
+    owner_user_id: i64,
+    tenant_id: &str,
+    args: &Value,
+) -> Result<Value, String> {
+    let requested_model = args
+        .get("model_id")
+        .or_else(|| args.get("model"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let preferred_provider = args
+        .get("provider_id")
+        .or_else(|| args.get("creator_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let conversation_id = args
+        .get("conversation_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let default_voice = args.get("voice").and_then(Value::as_str).unwrap_or("");
+    let default_speed = args.get("speed").and_then(Value::as_f64);
+    let default_instructions = args.get("instructions").and_then(Value::as_str);
+    let default_format = args.get("format").and_then(Value::as_str);
+    let default_pause = args
+        .get("pause_after_s")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.35);
+
+    struct SegReq {
+        id: String,
+        text: String,
+        voice: String,
+        speed: Option<f64>,
+        instructions: Option<String>,
+        pause_after_s: f64,
+    }
+
+    let mut seg_reqs = Vec::new();
+    if let Some(arr) = args.get("segments").and_then(Value::as_array) {
+        for (idx, item) in arr.iter().enumerate() {
+            let text = item
+                .get("text")
+                .or_else(|| item.get("input"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if text.is_empty() {
+                continue;
+            }
+            let id = item
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("seg-{:02}", idx + 1));
+            let voice = item
+                .get("voice")
+                .and_then(Value::as_str)
+                .unwrap_or(default_voice)
+                .to_owned();
+            let speed = item.get("speed").and_then(Value::as_f64).or(default_speed);
+            let instructions = item
+                .get("instructions")
+                .and_then(Value::as_str)
+                .or(default_instructions)
+                .map(str::to_owned);
+            let pause_after_s = item.get("pause_after_s").and_then(Value::as_f64).unwrap_or(
+                if idx + 1 == arr.len() {
+                    0.2
+                } else {
+                    default_pause
+                },
+            );
+            seg_reqs.push(SegReq {
+                id,
+                text: text.to_owned(),
+                voice,
+                speed,
+                instructions,
+                pause_after_s,
+            });
+        }
+    } else if let Some(text) = args
+        .get("text")
+        .or_else(|| args.get("prompt"))
+        .or_else(|| args.get("input"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        seg_reqs.push(SegReq {
+            id: "seg-01".to_owned(),
+            text: text.to_owned(),
+            voice: default_voice.to_owned(),
+            speed: default_speed,
+            instructions: default_instructions.map(str::to_owned),
+            pause_after_s: args
+                .get("pause_after_s")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.2),
+        });
+    }
+
+    if seg_reqs.is_empty() {
+        return Err("generate_speech requires non-empty 'text' or 'segments'".to_owned());
+    }
+
+    let out_str = args
+        .get("output_path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    // Single-clip speech without explicit narration output_path can return directly from the unified job.
+    if out_str.is_none() && seg_reqs.len() == 1 {
+        let seg = &seg_reqs[0];
+        let mut params = Map::new();
+        if !seg.voice.is_empty() {
+            params.insert("voice".into(), json!(seg.voice));
+        }
+        if let Some(sp) = seg.speed {
+            params.insert("speed".into(), json!(sp));
+        }
+        if let Some(inst) = seg.instructions.as_deref() {
+            params.insert("instructions".into(), json!(inst));
+        }
+        if let Some(fmt) = default_format {
+            params.insert("format".into(), json!(fmt));
+        }
+        let req = CreateMediaGenerationRequest {
+            modality: MediaModality::Speech,
+            prompt: seg.text.clone(),
+            model_id: requested_model,
+            provider_id: preferred_provider,
+            conversation_id,
+            params,
+            input_refs: Vec::new(),
+            wait: Some(true),
+        };
+        let (settled, bytes) =
+            run_unified_generation_and_wait(routes, owner_user_id, tenant_id, req).await?;
+        let first = &settled.assets[0];
+        return Ok(json!({
+            "ok": true,
+            "modality": "speech",
+            "bytes": bytes.len(),
+            "mime": first.mime_type,
+            "provider": settled.provider_id,
+            "model": settled.model_id,
+            "wire_model": settled.wire_model_id,
+            "voice": if seg.voice.is_empty() { "default" } else { seg.voice.as_str() },
+            "request_id": settled.provider_task_id,
+            "generation_id": settled.generation_id,
+            "asset_id": first.asset_id,
+            "asset_url": first.asset_url,
+            "cost_usd": settled.actual_cost_usd,
+        }));
+    }
+
+    let out_path = PathBuf::from(
+        out_str
+            .ok_or_else(|| "generate_speech with 'segments' requires 'output_path'".to_owned())?,
+    );
+    let out_dir = out_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    std::fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
+    let cache_dir = out_dir.join(".tts_cache");
+    std::fs::create_dir_all(&cache_dir).map_err(|e| e.to_string())?;
+
+    let mut stitched_inputs: Vec<NarrationSegmentInput> = Vec::with_capacity(seg_reqs.len());
+    let mut cache_hits = 0usize;
+    let mut last_job: Option<MediaGenerationJob> = None;
+    let mut total_cost = 0.0f64;
+    let mut any_cost = false;
+
+    for seg in &seg_reqs {
+        let mut h = Sha256::new();
+        h.update(preferred_provider.as_deref().unwrap_or("").as_bytes());
+        h.update(b"\0");
+        h.update(requested_model.as_deref().unwrap_or("").as_bytes());
+        h.update(b"\0");
+        h.update(seg.voice.as_bytes());
+        h.update(b"\0");
+        h.update(format!("{:.3}", seg.speed.unwrap_or(1.0)).as_bytes());
+        h.update(b"\0");
+        h.update(seg.instructions.as_deref().unwrap_or("").as_bytes());
+        h.update(b"\0");
+        h.update(seg.text.as_bytes());
+        let key = hex::encode(&h.finalize()[..12]);
+
+        let cached_wav = cache_dir.join(format!("{key}.wav"));
+        let cached_mp3 = cache_dir.join(format!("{key}.mp3"));
+        let seg_path = if cached_wav.is_file() {
+            cache_hits += 1;
+            cached_wav
+        } else if cached_mp3.is_file() {
+            cache_hits += 1;
+            cached_mp3
+        } else {
+            let mut params = Map::new();
+            if !seg.voice.is_empty() {
+                params.insert("voice".into(), json!(seg.voice));
+            }
+            if let Some(sp) = seg.speed {
+                params.insert("speed".into(), json!(sp));
+            }
+            if let Some(inst) = seg.instructions.as_deref() {
+                params.insert("instructions".into(), json!(inst));
+            }
+            if let Some(fmt) = default_format {
+                params.insert("format".into(), json!(fmt));
+            }
+            let req = CreateMediaGenerationRequest {
+                modality: MediaModality::Speech,
+                prompt: seg.text.clone(),
+                model_id: requested_model.clone(),
+                provider_id: preferred_provider.clone(),
+                conversation_id: conversation_id.clone(),
+                params,
+                input_refs: Vec::new(),
+                wait: Some(true),
+            };
+            let (settled, bytes) =
+                run_unified_generation_and_wait(routes, owner_user_id, tenant_id, req).await?;
+            if let Some(c) = settled.actual_cost_usd {
+                total_cost += c;
+                any_cost = true;
+            }
+            let (_, ext_with_dot) = sniff_media_mime_ext(
+                &bytes,
+                MediaModality::Speech,
+                settled.assets.first().map(|a| a.mime_type.as_str()),
+            );
+            let ext = ext_with_dot.trim_start_matches('.');
+            let target = cache_dir.join(format!("{key}.{ext}"));
+            std::fs::write(&target, &bytes).map_err(|e| e.to_string())?;
+            last_job = Some(settled);
+            target
+        };
+
+        stitched_inputs.push(NarrationSegmentInput {
+            id: seg.id.clone(),
+            text: seg.text.clone(),
+            audio_path: seg_path,
+            pause_after_s: seg.pause_after_s,
+        });
+    }
+
+    let srt_path = args
+        .get("srt_path")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| out_path.with_extension("srt"));
+    let vtt_path = args
+        .get("vtt_path")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| out_path.with_extension("vtt"));
+    let ffmpeg = resolve_binary(None, "TOFU_FFMPEG_PATH", "ffmpeg");
+
+    let out_path_clone = out_path.clone();
+    let mut receipt = crate::spawn_blocking(move || {
+        stitch_narration_segments(
+            &stitched_inputs,
+            &out_path_clone,
+            Some(&srt_path),
+            Some(&vtt_path),
+            ffmpeg.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| format!("failed to join narration stitching: {e}"))?
+    .map_err(|e| format!("failed to stitch synthesized narration segments: {e}"))?;
+
+    if let Some(obj) = receipt.as_object_mut() {
+        obj.insert(
+            "provider".into(),
+            json!(last_job
+                .as_ref()
+                .map(|j| j.provider_id.as_str())
+                .or(preferred_provider.as_deref())
+                .unwrap_or("cached")),
+        );
+        obj.insert(
+            "model".into(),
+            json!(last_job
+                .as_ref()
+                .map(|j| j.model_id.as_str())
+                .or(requested_model.as_deref())
+                .unwrap_or("cached")),
+        );
+        obj.insert(
+            "voice".into(),
+            json!(if default_voice.is_empty() {
+                "default"
+            } else {
+                default_voice
+            }),
+        );
+        obj.insert("cache_hits".into(), json!(cache_hits));
+        if let Some(ref job) = last_job {
+            obj.insert("request_id".into(), json!(job.provider_task_id));
+            obj.insert("generation_id".into(), json!(job.generation_id));
+            if let Some(first) = job.assets.first() {
+                obj.insert("asset_id".into(), json!(first.asset_id));
+                obj.insert("asset_url".into(), json!(first.asset_url));
+            }
+        }
+        if any_cost {
+            obj.insert("cost_usd".into(), json!(total_cost));
+        }
+    }
+    Ok(receipt)
+}
+
+/// Unified agent-tool entry point backing `NativeExecutionHost` (`composition.rs`)
+/// for all five multimodal tools: `generate_image`, `generate_video`,
+/// `generate_music`, `generate_audio_stem`, and `generate_speech`.
+///
+/// Routes every agent media creation through the single `28.0` multimodal
+/// generation engine (`start_media_generation` + `GenerationStore` + `PushHub` +
+/// multi-subscription OAuth & companion-credit overflow), so agent creations
+/// emit live PushHub progress cards and appear automatically in Creation Studio
+/// Gallery.
+pub async fn execute_tool_media_generation(
+    routes: &NativeRoutes,
+    owner_user_id: i64,
+    tenant_id: &str,
+    tool_name: &str,
+    args: &Value,
+) -> Result<Value, String> {
+    if tool_name == "generate_speech" {
+        return execute_tool_speech_generation(routes, owner_user_id, tenant_id, args).await;
+    }
+
+    let modality = match tool_name {
+        "generate_image" => MediaModality::Image,
+        "generate_video" => MediaModality::Video,
+        "generate_music" | "generate_audio_stem" => MediaModality::Music,
+        other => return Err(format!("unsupported media generation tool '{other}'")),
+    };
+
+    let prompt = args
+        .get("prompt")
+        .or_else(|| args.get("text"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("{tool_name} requires a non-empty 'prompt'"))?
+        .to_owned();
+
+    let model_id = args
+        .get("model_id")
+        .or_else(|| args.get("model"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let provider_id = args
+        .get("provider_id")
+        .or_else(|| args.get("creator_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let conversation_id = args
+        .get("conversation_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    let mut input_refs = Vec::new();
+    let has_first_frame = args
+        .get("first_frame_path")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    if let Some(ff) = args.get("first_frame_path").and_then(Value::as_str) {
+        push_tool_media_input_ref(&mut input_refs, MediaInputRole::FirstFrame, ff)?;
+    }
+    if let Some(lf) = args.get("last_frame_path").and_then(Value::as_str) {
+        push_tool_media_input_ref(&mut input_refs, MediaInputRole::LastFrame, lf)?;
+    }
+    if let Some(refs) = args.get("reference_images").and_then(Value::as_array) {
+        for r in refs {
+            if let Some(raw) = r.as_str() {
+                push_tool_media_input_ref(&mut input_refs, MediaInputRole::ReferenceImage, raw)?;
+            }
+        }
+    }
+
+    let mut params = Map::new();
+    for key in [
+        "aspect_ratio",
+        "resolution",
+        "size",
+        "quality",
+        "n",
+        "count",
+        "seed",
+        "duration_s",
+        "duration_seconds",
+        "generate_audio",
+        "lyrics",
+        "instrumental",
+        "style",
+        "format",
+    ] {
+        if let Some(v) = args.get(key) {
+            if !v.is_null() {
+                let target_key = if key == "duration_seconds" {
+                    "duration_s"
+                } else {
+                    key
+                };
+                params.insert(target_key.to_owned(), v.clone());
+            }
+        }
+    }
+    if modality == MediaModality::Music
+        && tool_name == "generate_audio_stem"
+        && !params.contains_key("instrumental")
+    {
+        params.insert("instrumental".into(), Value::Bool(true));
+    }
+
+    let req = CreateMediaGenerationRequest {
+        modality,
+        prompt: prompt.clone(),
+        model_id,
+        provider_id,
+        conversation_id,
+        params,
+        input_refs,
+        wait: Some(true),
+    };
+    let (settled, bytes) =
+        run_unified_generation_and_wait(routes, owner_user_id, tenant_id, req).await?;
+    let first = &settled.assets[0];
+
+    let output_path_str = if let Some(out_str) = args
+        .get("output_path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let out_path = PathBuf::from(out_str);
+        if let Some(parent) = out_path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create output directory for {tool_name}: {e}"))?;
+        }
+        std::fs::write(&out_path, &bytes).map_err(|e| {
+            format!(
+                "failed to write {tool_name} output '{}': {e}",
+                out_path.display()
+            )
+        })?;
+        Some(out_path.to_string_lossy().into_owned())
+    } else {
+        None
+    };
+
+    let mut receipt = Map::new();
+    receipt.insert("ok".into(), Value::Bool(true));
+    receipt.insert("modality".into(), json!(modality.as_str()));
+    receipt.insert("provider".into(), json!(settled.provider_id));
+    receipt.insert("model".into(), json!(settled.model_id));
+    receipt.insert("wire_model".into(), json!(settled.wire_model_id));
+    receipt.insert("bytes".into(), json!(bytes.len()));
+    receipt.insert("mime".into(), json!(first.mime_type));
+    receipt.insert("prompt".into(), json!(prompt));
+    receipt.insert("request_id".into(), json!(settled.provider_task_id));
+    receipt.insert("generation_id".into(), json!(settled.generation_id));
+    receipt.insert("asset_id".into(), json!(first.asset_id));
+    receipt.insert("asset_url".into(), json!(first.asset_url));
+    if let Some(out_p) = output_path_str {
+        receipt.insert("output_path".into(), json!(out_p));
+    }
+    if let Some(dur) = first.duration_s {
+        receipt.insert("duration_s".into(), json!(dur));
+    }
+    if let Some(cost) = settled.actual_cost_usd {
+        receipt.insert("cost_usd".into(), json!(cost));
+    }
+    if modality == MediaModality::Video {
+        receipt.insert(
+            "mode".into(),
+            json!(if has_first_frame { "i2v" } else { "t2v" }),
+        );
+        receipt.insert(
+            "generate_audio".into(),
+            json!(args
+                .get("generate_audio")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)),
+        );
+    }
+    Ok(Value::Object(receipt))
+}
+
 /// Ensure legacy `MediaExecutionProtocol` import stays active across build configs.
 #[allow(dead_code)]
 fn _protocol_tag(protocol: MediaExecutionProtocol) -> &'static str {
@@ -2624,5 +3249,303 @@ mod tests {
         assert_eq!(cancel_resp.status(), StatusCode::OK);
         let cancelled = read_body_json(cancel_resp).await;
         assert_eq!(cancelled["data"]["status"], "cancelled");
+    }
+
+    #[tokio::test]
+    async fn execute_tool_media_generation_routes_music_and_speech_through_unified_engine() {
+        // Minimal valid 24kHz mono 16-bit PCM WAV (1200 samples = 50ms) so stitch_narration_segments succeeds without ffmpeg.
+        let mut wav = Vec::new();
+        let data_len: u32 = 2400;
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36u32 + data_len).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+        wav.extend_from_slice(&24000u32.to_le_bytes());
+        wav.extend_from_slice(&48000u32.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_len.to_le_bytes());
+        wav.resize(44 + data_len as usize, 0u8);
+
+        let wav_b64 = STANDARD.encode(&wav);
+        // 50ms 440Hz audible sine wave (24kHz mono s16le) so audio QA passes without silence warning.
+        let mut pcm_bytes = Vec::with_capacity(2400);
+        for i in 0..1200usize {
+            let t = i as f64 / 24_000.0;
+            let sample = (0.35 * (2.0 * std::f64::consts::PI * 440.0 * t).sin() * 32767.0) as i16;
+            pcm_bytes.extend_from_slice(&sample.to_le_bytes());
+        }
+        let pcm_b64 = STANDARD.encode(&pcm_bytes);
+        let mock_url = spawn_mock_http_server(move |_method, path| {
+            if path.contains("tts") || path.contains("generateContent") {
+                // Gemini TTS / Lyria generateContent response with inline audio
+                let body = json!({
+                    "candidates": [{
+                        "content": {
+                            "parts": [{
+                                "inlineData": {
+                                    "mimeType": "audio/L16;codec=pcm;rate=24000",
+                                    "data": pcm_b64
+                                }
+                            }]
+                        }
+                    }]
+                });
+                (200, "application/json", serde_json::to_vec(&body).unwrap())
+            } else {
+                let body = json!({
+                    "predictions": [{
+                        "bytesBase64Encoded": wav_b64,
+                        "mimeType": "audio/wav"
+                    }]
+                });
+                (200, "application/json", serde_json::to_vec(&body).unwrap())
+            }
+        })
+        .await;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let push_hub = Arc::new(PushHub::new());
+        let client = Arc::new(PushClient::new(
+            "1".to_owned(),
+            "test-client-tools".to_owned(),
+            64,
+        ));
+        let sock_id = push_hub
+            .register(Arc::clone(&client), push_hub.generation())
+            .unwrap();
+        push_hub.subscribe(sock_id, "media_generation", "*");
+
+        let store = Arc::new(FakeRoutingStore {
+            doc: sample_v2_doc(&mock_url, None),
+        });
+        let routes = NativeRoutes::with_store(store)
+            .with_data_dir(tmp.path())
+            .with_push_hub(Arc::clone(&push_hub));
+
+        // 1. generate_music
+        let music_out = tmp.path().join("score.wav");
+        let music_receipt = execute_tool_media_generation(
+            &routes,
+            1,
+            "default",
+            "generate_music",
+            &json!({
+                "prompt": "Warm acoustic guitar underscore",
+                "output_path": music_out.to_string_lossy(),
+                "conversation_id": "conv-tool-1"
+            }),
+        )
+        .await
+        .expect("generate_music should succeed through unified engine");
+        assert_eq!(music_receipt["ok"], true);
+        assert_eq!(music_receipt["modality"], "music");
+        assert!(music_out.is_file());
+        let music_gen_id = music_receipt["generation_id"].as_str().unwrap();
+        assert!(music_gen_id.starts_with("mgen_"));
+        assert!(music_receipt["asset_url"]
+            .as_str()
+            .unwrap()
+            .starts_with("/api/v4/media/assets/masset_"));
+
+        // 2. generate_speech (multi-segment narration for slides_to_video)
+        let speech_out = tmp.path().join("narration.wav");
+        let speech_receipt = execute_tool_media_generation(
+            &routes,
+            1,
+            "default",
+            "generate_speech",
+            &json!({
+                "segments": [
+                    { "id": "slide-1", "text": "Welcome to ToFu." },
+                    { "id": "slide-2", "text": "All four modalities share one engine." }
+                ],
+                "output_path": speech_out.to_string_lossy(),
+                "conversation_id": "conv-tool-1"
+            }),
+        )
+        .await
+        .expect("generate_speech should succeed through unified engine");
+        assert_eq!(speech_receipt["ok"], true);
+        assert_eq!(speech_receipt["segment_count"], 2);
+        assert!(speech_out.is_file());
+        assert!(speech_out.with_extension("srt").is_file());
+        assert!(speech_receipt["generation_id"]
+            .as_str()
+            .unwrap()
+            .starts_with("mgen_"));
+
+        // 3. Verify jobs persisted in GenerationStore (appear in Media Studio Gallery)
+        let gen_store = GenerationStore::open(tmp.path());
+        let (jobs, total) = gen_store
+            .list_jobs(1, None, None, Some("conv-tool-1"), 20)
+            .unwrap();
+        assert!(
+            total >= 3 && jobs.len() >= 3,
+            "music + 2 speech segments should appear in GenerationStore gallery"
+        );
+
+        // 4. Verify PushHub frames include channel & taskId for frontend push.js routing
+        let mut saw_routed_updated = false;
+        let mut saw_routed_settled = false;
+        while let Some(outgoing) = client.try_next() {
+            if let crate::push::client::Outgoing::Text(frame) = outgoing {
+                let parsed: Value = serde_json::from_str(&frame).unwrap();
+                assert_eq!(parsed["channel"], "media_generation");
+                assert_eq!(parsed["taskId"], parsed["generationId"]);
+                if parsed["type"] == "media_generation.updated" {
+                    saw_routed_updated = true;
+                } else if parsed["type"] == "media_generation.settled" {
+                    saw_routed_settled = true;
+                }
+            }
+        }
+        assert!(saw_routed_updated && saw_routed_settled);
+    }
+
+    #[tokio::test]
+    async fn followup_fetch_parses_minimax_video_file_retrieve() {
+        let mp4_bytes: Vec<u8> = vec![
+            0x00, 0x00, 0x00, 0x18, b'f', b't', b'y', b'p', b'm', b'p', b'4', b'2', 0x00, 0x00,
+            0x00, 0x00,
+        ];
+        let mp4_clone = mp4_bytes.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mm_addr = listener.local_addr().unwrap();
+        let minimax_url = format!("http://{mm_addr}");
+        let mm_base_for_resp = minimax_url.clone();
+        crate::spawn_task(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mp4 = mp4_clone.clone();
+                let base = mm_base_for_resp.clone();
+                crate::spawn_task(async move {
+                    let mut buf = vec![0u8; 64 * 1024];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let raw = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = raw.lines().next().unwrap_or("GET / HTTP/1.1");
+                    let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+                    let (status, ct, body) = if path.contains("/v2/video_generation")
+                        || path.contains("/v1/video_generation")
+                    {
+                        (
+                            200,
+                            "application/json",
+                            serde_json::to_vec(
+                                &json!({"task_id": "mm-task-1", "base_resp": {"status_code": 0}}),
+                            )
+                            .unwrap(),
+                        )
+                    } else if path.contains("/v2/query/video_generation")
+                        || path.contains("/v1/query/video_generation")
+                    {
+                        (
+                            200,
+                            "application/json",
+                            serde_json::to_vec(&json!({
+                                "status": "Success",
+                                "file_id": "mm-file-42",
+                                "base_resp": {"status_code": 0}
+                            }))
+                            .unwrap(),
+                        )
+                    } else if path.contains("/v1/files/retrieve") {
+                        (
+                            200,
+                            "application/json",
+                            serde_json::to_vec(&json!({
+                                "file": {"download_url": format!("{base}/clip.mp4")},
+                                "base_resp": {"status_code": 0}
+                            }))
+                            .unwrap(),
+                        )
+                    } else if path.contains("/clip.mp4") {
+                        (200, "video/mp4", mp4)
+                    } else {
+                        (404, "text/plain", b"not found".to_vec())
+                    };
+                    let head = format!(
+                        "HTTP/1.1 {status} OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = socket.write_all(head.as_bytes()).await;
+                    let _ = socket.write_all(&body).await;
+                });
+            }
+        });
+
+        let doc = json!({
+            "contract_version": "tofu.model-routing/v2",
+            "providers": [{
+                "provider_id": "minimax",
+                "display_name": "MiniMax",
+                "protocol": "openai",
+                "base_url": format!("{minimax_url}/v1")
+            }],
+            "provider_accesses": [{
+                "provider_access_id": "acc_mm",
+                "provider_id": "minimax",
+                "enabled": true
+            }],
+            "connections": [{
+                "connection_id": "conn_mm",
+                "provider_access_id": "acc_mm",
+                "provider_id": "minimax",
+                "base_url": format!("{minimax_url}/v1"),
+                "protocol": "openai",
+                "enabled": true
+            }],
+            "credentials": [{
+                "credential_id": "cred_mm",
+                "provider_access_id": "acc_mm",
+                "provider_id": "minimax",
+                "kind": "api_key",
+                "enabled": true
+            }],
+            "offerings": [{
+                "offering_id": "off_hailuo_23",
+                "provider_access_id": "acc_mm",
+                "connection_id": "conn_mm",
+                "credential_id": "cred_mm",
+                "model": {
+                    "creator_id": "minimax",
+                    "model_id": "MiniMax-Hailuo-2.3"
+                },
+                "wire_model_id": "MiniMax-Hailuo-2.3",
+                "capabilities": ["video_gen"],
+                "enabled": true,
+                "priority": 1
+            }],
+            "deployments": [{
+                "deployment_id": "dep_hailuo_23",
+                "offering_id": "off_hailuo_23",
+                "connection_id": "conn_mm",
+                "credential_id": "cred_mm",
+                "wire_model_id": "MiniMax-Hailuo-2.3",
+                "enabled": true,
+                "priority": 1
+            }]
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(FakeRoutingStore { doc });
+        let routes = NativeRoutes::with_store(store).with_data_dir(tmp.path());
+        let receipt = execute_tool_media_generation(
+            &routes,
+            1,
+            "default",
+            "generate_video",
+            &json!({
+                "prompt": "Sunlit bamboo forest breeze",
+                "model_id": "MiniMax-Hailuo-2.3"
+            }),
+        )
+        .await
+        .expect("MiniMax video with FollowUpFetch should settle cleanly");
+        assert_eq!(receipt["ok"], true);
+        assert_eq!(receipt["mime"], "video/mp4");
+        assert_eq!(receipt["bytes"], mp4_bytes.len());
     }
 }

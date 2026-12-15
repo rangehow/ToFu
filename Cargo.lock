@@ -3133,6 +3133,7 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "tofu-contracts",
+ "tofu-core-rs",
  "tofu-core-utils",
  "tofu-manager",
  "tofu-memory",

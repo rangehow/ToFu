@@ -685,17 +685,25 @@ function _hasImageGenModel() {
   const models = (typeof _registeredModels !== 'undefined' && _registeredModels) || [];
   for (const m of models) {
     const caps = (m && m.capabilities) || [];
-    for (let i = 0; i < caps.length; i++) if (caps[i] === 'image_gen') return true;
+    for (let i = 0; i < caps.length; i++) {
+      if (caps[i] === 'image_gen' || caps[i] === 'video_gen'
+          || caps[i] === 'music_gen' || caps[i] === 'speech_gen') {
+        return true;
+      }
+    }
   }
   return false;
 }
 if (typeof window !== 'undefined') runtimeScope._hasImageGenModel = _hasImageGenModel;
 
 function _applyImageGenAvailability() {
-  const models = (typeof _registeredModels !== 'undefined' && _registeredModels) || [];
   if (!_registeredModelsLoaded) return;
   const ok = _hasImageGenModel();
-  const ids = ['imageGenToggle', 'imageGenModeBtn', 'mobileImageGenToggle', 'mobileImageGenModeBtn'];
+  // Keep #imageGenModeBtn & #mobileImageGenModeBtn (first-class 4-modality
+  // Creation Studio entry) always visible — Creation Studio renders the Asset
+  // Gallery and a 1-click subscription unlock CTA when no media route is bound.
+  // Only hide the agent-chat image-tool toggle when no media model exists.
+  const ids = ['imageGenToggle', 'mobileImageGenToggle'];
   for (const id of ids) {
     const el = document.getElementById(id);
     if (el) el.style.display = ok ? '' : 'none';

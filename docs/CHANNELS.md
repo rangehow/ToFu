@@ -2263,9 +2263,8 @@ it (C13).
   issues or cancels the pairing code, starts or cancels the 微信 login),
   `GET /api/v4/channels/{feishu,wecom,qq,wechat,telegram,webhook}/threads`,
   `PUT /api/v4/channels/{feishu,wecom,qq,wechat,telegram,webhook}/threads/{key}`,
-  `POST /api/v4/channels/feishu/inbound` (url_verification challenge +
-  `im.message.receive_v1` ingest),
-  `POST /api/v4/channels/webhook/inbound` (HMAC-SHA256 verified JSON ingest),
+  `POST /api/v4/channels/feishu/inbound` (public fail-closed callback: constant-time `X-Lark-Signature` / verification-token verified `url_verification` challenge + `im.message.receive_v1` ingest across configured owners in `packages/tofu-front-rs/host/src/routes/channels/feishu_bridge.rs`; returns 403 when unconfigured/ambiguous and 401 when missing or invalid, never fail-open),
+  `POST /api/v4/channels/webhook/inbound` (public fail-closed HMAC-SHA256 `X-Tofu-Signature-256` verified JSON ingest in `packages/tofu-front-rs/host/src/routes/channels/webhook_bridge.rs`; returns 403 when channel/vault secret is missing and 401 on invalid signature, never fail-open; outbound webhook targets share fail-closed public URL + DNS SSRF validation in `packages/tofu-channels-router/src/channels/platforms.rs` and `packages/tofu-front-rs/host/src/routes/http_client.rs` with no production self-granted loopback bypass),
   `GET /api/v4/channels/outbox[?channel=<channel>]` (all channels, or one),
   `GET /api/v4/channels/outbox/{id}/attachments/{index}` (an attached original image),
   `POST /api/v4/channels/outbox/{id}/approve|discard|retry`,

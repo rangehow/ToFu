@@ -231,6 +231,8 @@ tofu {BUILTIN_APP_VERSION} — unified Tofu CLI
 Usage: tofu <COMMAND> [ARGS...]
 
 Core commands:
+  run                  Run standalone headless coding agent (zero daemon/DB; JSONL + ATIF)
+  chat                 Interactive streaming terminal coding REPL (/model, /tree, /compact)
   manager              Run the Rust lifecycle manager in-process
   ctl <ACTION>         Control the lifecycle manager (start|stop|restart|status|reload|logs|health|doctor|ensure|install-recovery|login-url|support-bundle|inspect-conversation)
   conv <ACTION>        Supervise owned conversations (snapshot|list|tail|create|send|steer|answer|resume|stop|watch)
@@ -311,6 +313,8 @@ pub fn run(args: &[String]) -> i32 {
             0
         }
         "-V" | "--version" | "version" => cmd_version(rest),
+        "run" => tofu_core_rs::engine::headless_cli::run_headless_cli_code(rest),
+        "chat" => tofu_core_rs::engine::headless_cli::run_chat_cli_code(rest),
         "manager" => manager_cmd::run(args, rest),
         "ctl" => ctl::run(rest),
         "conv" => conv::run(rest),

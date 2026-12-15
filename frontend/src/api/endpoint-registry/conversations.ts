@@ -2,6 +2,7 @@
 import type { TurnReviewCommand, TurnReviewView } from '../artifact-review.generated';
 import type { EndpointPorts, EndpointOptions, JsonObject } from './contracts';
 import type { WorkingFactsView, WorkingFactOwnerDecision, WorkingFactConsumersView } from '../working-facts.generated';
+import { consumeBootstrapConversations, consumeBootstrapSection } from '../../core/bootstrap-hydration';
 export function createConversationsEndpoints(ports: EndpointPorts) {
   const { request, get, post, patch, newIdempotencyKey, _idempotentResponseWrite, _resolveAcrossWorkerRecovery, readLanguage } = ports;
   const conversations = {
@@ -124,7 +125,11 @@ export function createConversationsEndpoints(ports: EndpointPorts) {
     // Boot-scoped hint: conversations interrupted by the last server stop.
     // Consumed once by the PendingResume prompter at page load; a null result
     // (offline / 503) simply shows no prompt.
-    pendingResume: () => get('/api/v4/conversations/pending-resume', { onError: 'null' }),
+    pendingResume: async () => {
+      const seeded = await consumeBootstrapSection('pendingResume');
+      if (seeded !== undefined) return seeded;
+      return get('/api/v4/conversations/pending-resume', { onError: 'null' });
+    },
     dismissPendingResume: (conversationIds: unknown[]) => post(
       '/api/v4/conversations/pending-resume/dismiss',
       conversationIds && conversationIds.length ? { conversationIds } : {},
@@ -133,8 +138,26 @@ export function createConversationsEndpoints(ports: EndpointPorts) {
     // Sidebar metadata list (no message bodies). Returns the raw Response so
     // the caller can inspect 304 / 503 + Retry-After and pass If-None-Match /
     // an AbortSignal. opts: { prefetch, window, headers, signal }.
-    listMeta: (opts?: EndpointOptions) => {
+    listMeta: async (opts?: EndpointOptions) => {
       opts = opts || {};
+      const hdrs = (opts.headers || {}) as Record<string, string>;
+      const hasConditionalHeader = Object.keys(hdrs).some(
+        (key) => key.toLowerCase() === 'if-none-match',
+      );
+      if (!hasConditionalHeader && !opts.prefetch && !opts.window) {
+        const seeded = await consumeBootstrapConversations(opts.signal);
+        if (seeded) {
+          const responseHeaders = new Headers({ 'Content-Type': 'application/json' });
+          if (seeded.headers?.etag) responseHeaders.set('ETag', seeded.headers.etag);
+          if (seeded.headers?.totalCount) {
+            responseHeaders.set('X-Total-Count', seeded.headers.totalCount);
+          }
+          return new Response(JSON.stringify(seeded.data), {
+            status: 200,
+            headers: responseHeaders,
+          });
+        }
+      }
       const q: JsonObject = { meta: 1 };
       if (opts.prefetch) q.prefetch = opts.prefetch;
       if (opts.window) q.window = opts.window;

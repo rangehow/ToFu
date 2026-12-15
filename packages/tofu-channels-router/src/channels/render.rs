@@ -439,6 +439,7 @@ fn render_report_plain(env: &ReportEnvelope) -> String {
             health_summary,
             progress,
             blockers,
+            memory_graduations,
             cost_overview,
             silent_projects,
             ..
@@ -463,6 +464,18 @@ fn render_report_plain(env: &ReportEnvelope) -> String {
                 let lbl = if zh { "阻塞与待决" } else { "Blockers" };
                 let mut lines = vec![format!("▍{lbl} ({})", blockers.len())];
                 for item in blockers {
+                    lines.push(format_digest_item_plain(item));
+                }
+                sections.push(lines.join("\n"));
+            }
+            if !memory_graduations.is_empty() {
+                let lbl = if zh {
+                    "待晋升经验 (≥3×)"
+                } else {
+                    "Ready to Promote (≥3×)"
+                };
+                let mut lines = vec![format!("▍{lbl} ({})", memory_graduations.len())];
+                for item in memory_graduations {
                     lines.push(format_digest_item_plain(item));
                 }
                 sections.push(lines.join("\n"));
@@ -688,6 +701,7 @@ fn render_report_markdown(env: &ReportEnvelope, gfm: bool) -> String {
             health_summary,
             progress,
             blockers,
+            memory_graduations,
             cost_overview,
             silent_projects,
             ..
@@ -711,6 +725,18 @@ fn render_report_markdown(env: &ReportEnvelope, gfm: bool) -> String {
                 let lbl = if zh { "阻塞与待决" } else { "Blockers" };
                 let mut lines = vec![format!("**{lbl} ({})**", blockers.len())];
                 for item in blockers {
+                    lines.push(format_digest_item_md(item));
+                }
+                parts.push(lines.join("\n"));
+            }
+            if !memory_graduations.is_empty() {
+                let lbl = if zh {
+                    "待晋升经验 (≥3×)"
+                } else {
+                    "Ready to Promote (≥3×)"
+                };
+                let mut lines = vec![format!("**{lbl} ({})**", memory_graduations.len())];
+                for item in memory_graduations {
                     lines.push(format_digest_item_md(item));
                 }
                 parts.push(lines.join("\n"));
@@ -844,11 +870,15 @@ fn build_wecom_template_card(env: &ReportEnvelope) -> Value {
             health_summary,
             progress,
             blockers,
+            memory_graduations,
             cost_overview,
             ..
         } => {
             horizontal.push(json!({ "keyname": "推进", "value": progress.len().to_string() }));
             horizontal.push(json!({ "keyname": "阻塞", "value": blockers.len().to_string() }));
+            if !memory_graduations.is_empty() {
+                horizontal.push(json!({ "keyname": "待晋升经验", "value": memory_graduations.len().to_string() }));
+            }
             if let Some(c) = cost_overview {
                 horizontal.push(json!({ "keyname": "成本", "value": c.total_cost }));
             }

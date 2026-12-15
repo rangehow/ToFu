@@ -1,3 +1,4 @@
+#![cfg(unix)]
 //! The deploy restart gate reads the supervisor's HTTP answer, not curl's exit.
 //!
 //! `scripts/deploy_local.sh` publishes a release and then asks the supervisor to

@@ -572,6 +572,43 @@ fn is_turn_in_progress_error(err: &str) -> bool {
         || lower.contains("lane is busy")
 }
 
+/// Derive a canonical `TurnOrigin` object for backend-injected nonhuman turns
+/// so Lead/Watchdog/Worker wakes never fall back to missing origin (which the
+/// UI previously rendered as an unattributed `Autopilot` user bubble).
+pub(in crate::engine) fn canonical_nonhuman_origin(text: &str, queue_kind: &str) -> Value {
+    let trimmed = text.trim_start();
+    let initiator = if trimmed.starts_with("[Worker Settlement Notice") {
+        "brain"
+    } else if trimmed.starts_with("[Watchdog Stalled-Lead Resume]")
+        || trimmed.starts_with("[Watchdog Scheduled Recheck]")
+        || trimmed.starts_with("Scheduled Watchdog review:")
+        || trimmed.starts_with("[Coordinator commitment due]")
+        || trimmed.starts_with("[Restart outcome:")
+        || trimmed.starts_with("[Quiet-hours release:")
+        || trimmed.starts_with("Periodic Router Watchdog review")
+    {
+        "proactive"
+    } else if trimmed.starts_with("[Watchdog Notice")
+        || trimmed.starts_with("[Watchdog notice:")
+        || trimmed.starts_with("[Watchdog fault signal:")
+        || trimmed.starts_with("[Project report relay:")
+        || trimmed.starts_with("[Coordinator report relay:")
+        || trimmed.starts_with("[Project question relay:")
+        || trimmed.starts_with("[Project message wake:")
+        || trimmed.starts_with("[Conversation Watch Event:")
+    {
+        "peer"
+    } else if queue_kind == "autopilot" {
+        "autopilot"
+    } else {
+        "brain"
+    };
+    json!({
+        "blockId": "origin",
+        "initiator": initiator,
+    })
+}
+
 /// Enqueue a live durable Turn + Worker job via `turn.create_pair`.
 ///
 /// Always pairs `"dispatch_worker": true` with the contract's
@@ -630,6 +667,9 @@ pub(super) fn enqueue_live_turn(
     projection
         .entry("_msgId".to_owned())
         .or_insert_with(|| json!(cmd_id));
+    if input_actor != "human" && !projection.contains_key("origin") {
+        projection.insert("origin".to_owned(), canonical_nonhuman_origin(text, ""));
+    }
     payload.insert("input_projection".into(), Value::Object(projection));
 
     let defaults = match (conversation_defaults, require_new_conversation) {
@@ -701,6 +741,21 @@ pub(super) fn enqueue_or_steer_live_turn(
                             .cloned()
                             .unwrap_or_default();
                         let steer_cmd = format!("{cmd_id}:steer");
+                        let steer_origin = custom_input_projection
+                            .as_ref()
+                            .and_then(|p| p.get("origin"))
+                            .filter(|v| v.is_object())
+                            .cloned()
+                            .or_else(|| {
+                                (input_actor != "human")
+                                    .then(|| canonical_nonhuman_origin(text, queue_kind))
+                            });
+                        let mut author_obj = Map::new();
+                        author_obj.insert("actor".into(), json!(input_actor));
+                        author_obj.insert("text".into(), json!(text));
+                        if let Some(origin) = steer_origin {
+                            author_obj.insert("origin".into(), origin);
+                        }
                         let steer_payload = json!({
                             "conversation_id": conv_id,
                             "user_id": owner,
@@ -708,10 +763,7 @@ pub(super) fn enqueue_or_steer_live_turn(
                             "command_id": steer_cmd,
                             "text": text,
                             "images": images,
-                            "author": {
-                                "actor": input_actor,
-                                "text": text,
-                            },
+                            "author": Value::Object(author_obj),
                         });
                         if let Ok(steered) = client.command(
                             "turn.steer.commit",
@@ -771,7 +823,30 @@ pub(super) fn enqueue_or_steer_live_turn(
             msg.insert("text".into(), json!(text));
             msg.insert("input_actor".into(), json!(input_actor));
             msg.insert("timestamp".into(), json!(now_ms));
-            if let Some(proj) = custom_input_projection {
+            let queue_origin = custom_input_projection
+                .as_ref()
+                .and_then(|p| p.get("origin"))
+                .filter(|v| v.is_object())
+                .cloned()
+                .or_else(|| {
+                    (input_actor != "human").then(|| canonical_nonhuman_origin(text, valid_kind))
+                });
+            if let Some(ref origin) = queue_origin {
+                msg.insert("origin".into(), origin.clone());
+                msg.insert(
+                    "author".into(),
+                    json!({
+                        "actor": input_actor,
+                        "text": text,
+                        "origin": origin,
+                    }),
+                );
+            }
+            if let Some(mut proj) = custom_input_projection {
+                if let (Some(obj), Some(origin)) = (proj.as_object_mut(), queue_origin.as_ref()) {
+                    obj.entry("origin".to_owned())
+                        .or_insert_with(|| origin.clone());
+                }
                 msg.insert("_user_msg".into(), proj);
             }
             let queue_payload = json!({
@@ -1948,6 +2023,110 @@ pub(super) fn tool_delegate_project_work(
         }
     }
 
+    // Cost-optimal tiered supply selection via `tofu_resource_fabric::supply::plan_supply`:
+    // when delegating to native execution without an explicit model override,
+    // consult the owner's ResourceCharter + durable SupplyHealthLedger so:
+    // - BulkFree / fast inspection tasks route to healthy Free/Local/cheap supply,
+    // - DeepReasoning / StandardCoding tasks route to healthy strong primary supply,
+    // - IndependentReview enforces cross-family diversity (`exclude_family`),
+    // - Exhausted credentials (e.g. Bailian token-plan) are skipped automatically.
+    let mut worker_fallback_model: Option<String> = None;
+    if !use_opencode && external_runtime_selection.is_none() && explicit_model.is_none() {
+        let effective_wc = work_class.unwrap_or_else(|| match effective_role_label {
+            "reviewer" => tofu_resource_fabric::supply::WorkClass::IndependentReview,
+            _ if effective_tier == "fast" => tofu_resource_fabric::supply::WorkClass::BulkFree,
+            _ => tofu_resource_fabric::supply::WorkClass::StandardCoding,
+        });
+        let parent_family = matches!(
+            effective_wc,
+            tofu_resource_fabric::supply::WorkClass::IndependentReview
+        )
+        .then(|| {
+            let p_model = resolve_conversation_model(
+                cc.storage.client,
+                cc.storage.owner_user_id,
+                cc.storage.conversation_id,
+                None,
+                cc.data_root,
+            )
+            .unwrap_or_default();
+            infer_model_family(&p_model)
+        })
+        .flatten();
+        let ledger =
+            super::resource_brief::load_supply_health(cc.storage.client, cc.storage.owner_user_id);
+        let units = super::resource_brief::collect_owner_supply_units_with_authority(
+            cc.storage.client,
+            cc.data_root,
+            cc.storage.owner_user_id,
+            None,
+        );
+        let native_units: Vec<_> = units
+            .into_iter()
+            .filter(|u| !u.id.starts_with("opencode:"))
+            .collect();
+        if !native_units.is_empty() {
+            let plan = tofu_resource_fabric::supply::plan_supply(
+                &native_units,
+                effective_wc,
+                charter.strategy,
+                parent_family.as_deref(),
+                &ledger,
+                now_ms,
+            );
+            let extract_model =
+                |unit: &tofu_resource_fabric::supply::SupplyUnit| -> Option<String> {
+                    if let Some(rest) = unit.id.strip_prefix("free_api:") {
+                        rest.split_once(':').map(|(_, m)| m.to_owned())
+                    } else {
+                        unit.id
+                            .rsplit_once(':')
+                            .map(|(_, m)| m.to_owned())
+                            .filter(|m| !m.is_empty() && m != "auto")
+                    }
+                };
+            if matches!(
+                effective_wc,
+                tofu_resource_fabric::supply::WorkClass::BulkFree
+                    | tofu_resource_fabric::supply::WorkClass::LocalPrivate
+                    | tofu_resource_fabric::supply::WorkClass::IndependentReview
+            ) || worker_model == "default"
+            {
+                if let Some(primary_unit) = plan.primary.as_ref() {
+                    if let Some(chosen_model) = extract_model(primary_unit) {
+                        if chosen_model != worker_model {
+                            worker_fallback_model =
+                                (worker_model != "default").then(|| worker_model.clone());
+                            worker_model = chosen_model;
+                            supply_resolution = "supply_plan_tiered_cost_optimal";
+                        }
+                    }
+                }
+            }
+            if worker_fallback_model.is_none() {
+                worker_fallback_model = plan
+                    .fallbacks
+                    .iter()
+                    .filter_map(extract_model)
+                    .find(|m| m != &worker_model);
+            }
+        }
+    }
+    if worker_fallback_model.is_none() {
+        if let Some(root) = cc.data_root {
+            let cfg_dir = if root.join("config").is_dir() {
+                root.join("config")
+            } else {
+                root.to_path_buf()
+            };
+            let saved = tofu_core_utils::server_config::read_saved(&cfg_dir);
+            let fb = tofu_core_utils::server_config::default_fallback_model(&saved);
+            if !fb.is_empty() && fb != worker_model {
+                worker_fallback_model = Some(fb);
+            }
+        }
+    }
+
     let acceptance = args
         .get("acceptance_criteria")
         .or_else(|| args.get("acceptance"))
@@ -2112,6 +2291,9 @@ pub(super) fn tool_delegate_project_work(
 
     let mut worker_cfg = Map::new();
     worker_cfg.insert("model".into(), json!(worker_model));
+    if let Some(ref fb) = worker_fallback_model {
+        worker_cfg.insert("fallbackModel".into(), json!(fb));
+    }
     if let Some(wc) = work_class {
         worker_cfg.insert("workClass".into(), json!(wc.as_str()));
     }
@@ -3076,8 +3258,13 @@ pub fn record_delegated_worker_restart_handoff(
                 .or_insert_with(|| json!(owner));
             obj.insert("status".into(), json!("running"));
             obj.insert("attempt_id".into(), json!(successor_attempt_id));
+            obj.insert(
+                "task_id".into(),
+                json!(format!("conversation-attempt:{successor_attempt_id}")),
+            );
             obj.insert("restart_resumed_from".into(), json!(previous_attempt_id));
             obj.insert("updated_at".into(), json!(now_iso()));
+            obj.insert("updated_at_ms".into(), json!(now_unix_ms()));
         }
         let cmd = format!("worker-restart-handoff:{assignment_id}:{successor_attempt_id}");
         let _ = record_put(
@@ -3156,15 +3343,18 @@ pub fn settle_delegated_worker_attempt(
                 .map(str::to_owned);
         }
         let attempt_token = resolved_attempt_key.as_deref().unwrap_or("initial");
-        // Idempotent terminal settlement fence: if this exact terminal outcome
-        // (or a prior terminal notification for the same assignment+status) was
-        // already persisted and delivered to the parent Lead, do not re-emit a
-        // duplicate `[Worker Settlement Notice]`.
+        // Idempotent terminal settlement fence: if this assignment is already
+        // in the exact terminal status AND this attempt was already notified to
+        // the parent Lead, do not re-emit a duplicate `[Worker Settlement Notice]`.
+        // Never short-circuit when `doc["status"]` is still `"running"` (e.g.
+        // a reworked or re-dispatched assignment)!
+        let current_status = doc.get("status").and_then(Value::as_str);
         let already_notified_status = doc.get("parent_notified_status").and_then(Value::as_str);
         let already_notified_attempt = doc
             .get("parent_notified_attempt_id")
             .and_then(Value::as_str);
-        if already_notified_status == Some(mapped_status)
+        if current_status == Some(mapped_status)
+            && already_notified_status == Some(mapped_status)
             && (already_notified_attempt == Some(attempt_token)
                 || matches!(mapped_status, "completed" | "cancelled"))
         {
@@ -3246,6 +3436,33 @@ pub fn settle_delegated_worker_attempt(
 
     let mut wake_cfg = Map::new();
     wake_cfg.insert("model".into(), json!(parent_model));
+    let parent_fallback = parent_doc
+        .as_ref()
+        .and_then(|d| {
+            d.get("settings")
+                .or_else(|| d.get("metadata").and_then(|m| m.get("settings")))
+        })
+        .and_then(|s| {
+            s.get("fallbackModel")
+                .or_else(|| s.get("fallback_model"))
+                .and_then(Value::as_str)
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != parent_model)
+        .map(str::to_owned)
+        .or_else(|| {
+            let cfg_dir = if data_root.join("config").is_dir() {
+                data_root.join("config")
+            } else {
+                data_root.to_path_buf()
+            };
+            let saved = tofu_core_utils::server_config::read_saved(&cfg_dir);
+            let fb = tofu_core_utils::server_config::default_fallback_model(&saved);
+            (!fb.is_empty() && fb != parent_model).then_some(fb)
+        });
+    if let Some(fb) = parent_fallback {
+        wake_cfg.insert("fallbackModel".into(), json!(fb));
+    }
     wake_cfg.insert("sessionRole".into(), json!(role));
     if !parent_project.is_empty() {
         wake_cfg.insert("projectPath".into(), json!(parent_project));
@@ -3323,9 +3540,11 @@ pub fn settle_delegated_worker_attempt(
         ));
     }
     if role == "global_router_l0" {
-        notice.push_str("\n\nReview the Worker's evidence (`review_project_work` / `get_project_assignment`), dispatch any ready follow-up work, or reply concisely to tell the owner (non-`[SILENT]` replies on the Global Router are delivered to the owner's connected command chat; output `[SILENT]` alone when nothing needs to disturb the owner, and use `report_to_user` with kind `progress|decision|blocked|delivery` for durable Tofu deliverable cards).");
+        notice.push_str("\n\nReview the Worker's evidence (`review_project_work` / `get_project_assignment`), update board state (`update_task_progress`) so no dead worker stays marked in_progress, fan out ALL ready independent follow-up/recovery tasks in parallel in ONE turn (`ResourceClass::Unlimited`, picking cost-optimal `work_class`: `bulk_free` for inspection/search, `standard_coding`/`deep_reasoning` for complex implementation, `independent_review` for review), or reply concisely to tell the owner (non-`[SILENT]` replies on the Global Router are delivered to the owner's connected command chat; output `[SILENT]` alone when nothing needs to disturb the owner, and use `report_to_user` with kind `progress|decision|blocked|delivery` for durable Tofu deliverable cards).");
+    } else if mapped_status != "completed" {
+        notice.push_str("\n\nThis Worker ended without completing its deliverable. Immediately reconcile the task board (`update_task_progress` — never leave a dead worker masquerading as in_progress), and if live Workers = 0 while ready or orphaned tasks remain, fan out ALL independent ready/recovery tasks in parallel in ONE turn (`delegate_project_work` with explicit `board_task_keys` and cost-optimal `work_class`: `bulk_free` for simple checks/search, `standard_coding`/`deep_reasoning` for complex architecture/coding, `independent_review` for review), or report a verified blocker to the owner (`report_to_user`).");
     } else {
-        notice.push_str("\n\nReview the Worker's evidence (`review_project_work` / `get_project_assignment`), dispatch any ready follow-up work, or report verified delivery to the owner (`report_to_user` with kind `progress|decision|blocked|delivery`).");
+        notice.push_str("\n\nReview the Worker's evidence (`review_project_work` / `get_project_assignment`), update the task board (`update_task_progress`), fan out ALL remaining ready independent tasks in parallel in ONE turn (`ResourceClass::Unlimited` with explicit `board_task_keys` and cost-optimal `work_class`), or report verified delivery to the owner (`report_to_user` with kind `progress|decision|blocked|delivery`).");
     }
 
     let attempt_token = resolved_attempt_key.as_deref().unwrap_or("initial");
@@ -3344,6 +3563,285 @@ pub fn settle_delegated_worker_attempt(
         "peer_msg",
         &wake_cmd,
     );
+}
+
+fn infer_model_family(model_id: &str) -> Option<String> {
+    let lower = model_id.to_ascii_lowercase();
+    if lower.contains("claude") {
+        Some("anthropic".to_owned())
+    } else if lower.contains("gpt")
+        || lower.contains("o1")
+        || lower.contains("o3")
+        || lower.contains("o4")
+    {
+        Some("openai".to_owned())
+    } else if lower.contains("gemini") {
+        Some("google".to_owned())
+    } else if lower.contains("deepseek") {
+        Some("deepseek".to_owned())
+    } else if lower.contains("qwen") {
+        Some("alibaba".to_owned())
+    } else if lower.contains("glm") {
+        Some("zhipu".to_owned())
+    } else if lower.contains("kimi") || lower.contains("moonshot") {
+        Some("moonshot".to_owned())
+    } else {
+        None
+    }
+}
+
+/// Deterministic Board <-> Live Worker liveness reconciliation.
+///
+/// Scans all `project.worker.assignment.v1` records for `owner` whose stored
+/// status is still `"running"` or `"pending"`, cross-checks them against
+/// authoritative live execution (`worker_job.active.list` and in-process
+/// `ActiveTurnRegistry`), and immediately settles any assignment whose worker
+/// attempt terminated or has zero live execution — recording the real failure
+/// reason (`quota_exhausted`, `restarted`, `cancelled`, `completed`, or
+/// `orphaned_no_live_worker`) and event-driven waking the owning project
+/// coordinator to re-dispatch or close. Zero magic timeouts or polling caps.
+pub fn reconcile_orphaned_delegated_workers(
+    client: &StorageV2Client,
+    owner: u64,
+    data_root: &Path,
+    active_registry: Option<&ActiveTurnRegistry>,
+) -> usize {
+    if owner == 0 {
+        return 0;
+    }
+    let active_jobs = match list_active_conversation_jobs(client, owner, None) {
+        Ok(jobs) => jobs,
+        Err(_) => return 0,
+    };
+    let mut live_tasks: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut live_convs: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for job in &active_jobs {
+        if let Some(tid) = job["taskId"]
+            .as_str()
+            .or_else(|| job["task_id"].as_str())
+            .filter(|s| !s.is_empty())
+        {
+            live_tasks.insert(tid.to_owned());
+        }
+        if let Some(cid) = job["conversationId"]
+            .as_str()
+            .or_else(|| job["conversation_id"].as_str())
+            .or_else(|| job["payload"]["conversationId"].as_str())
+            .filter(|s| !s.is_empty())
+        {
+            live_convs.insert(cid.to_owned());
+        }
+    }
+
+    if let Some(reg) = active_registry {
+        for active in reg.list_owned(owner) {
+            if let Some(tid) = active["taskId"]
+                .as_str()
+                .or_else(|| active["task_id"].as_str())
+                .filter(|s| !s.is_empty())
+            {
+                live_tasks.insert(tid.to_owned());
+            }
+            if let Some(cid) = active["conversationId"]
+                .as_str()
+                .or_else(|| active["conversation_id"].as_str())
+                .filter(|s| !s.is_empty())
+            {
+                live_convs.insert(cid.to_owned());
+            }
+        }
+    }
+
+    let prefix = format!("{owner}:");
+    let mut records: Vec<Value> = Vec::new();
+    let mut after_key: Option<String> = None;
+    loop {
+        let mut q = Map::from_iter([
+            ("namespace".into(), json!(WORKER_ASSIGNMENT_NAMESPACE)),
+            ("prefix".into(), json!(prefix)),
+            ("user_id".into(), json!(owner)),
+            ("limit".into(), json!(200)),
+        ]);
+        if let Some(ref cur) = after_key {
+            q.insert("after_key".into(), json!(cur));
+        }
+        let Ok(Value::Array(page)) = client.query("record.list", Some(&q), None, None) else {
+            break;
+        };
+        let n = page.len();
+        let last_k = page
+            .last()
+            .and_then(|r| r.get("key").and_then(Value::as_str))
+            .map(str::to_owned);
+        records.extend(page);
+        if n < 200 {
+            break;
+        }
+        match last_k {
+            Some(k) if after_key.as_deref() != Some(k.as_str()) => after_key = Some(k),
+            _ => break,
+        }
+    }
+
+    let mut reconciled = 0usize;
+    for row in records {
+        let Some(doc) = row.get("value").filter(|v| v.is_object()) else {
+            continue;
+        };
+        let status = doc["status"].as_str().unwrap_or("");
+        if !matches!(status, "running" | "pending") {
+            continue;
+        }
+        let Some(assignment_id) = doc["assignment_id"].as_str().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let Some(parent_conv_id) = doc["parent_conversation_id"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let worker_conv_id = doc["worker_conversation_id"].as_str().unwrap_or("");
+        let attempt_id = doc["attempt_id"].as_str().unwrap_or("");
+        let task_id = doc["task_id"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                if attempt_id.is_empty() {
+                    String::new()
+                } else {
+                    format!("conversation-attempt:{attempt_id}")
+                }
+            });
+
+        // Authoritative live check: active worker job OR active in-process turn.
+        let job_live = (!task_id.is_empty() && live_tasks.contains(&task_id))
+            || (!worker_conv_id.is_empty() && live_convs.contains(worker_conv_id));
+        if job_live {
+            continue;
+        }
+
+        // If `attempt_id` is empty (mid-creation before enqueue), skip unless no queued turn exists.
+        if attempt_id.is_empty() && worker_conv_id.is_empty() {
+            continue;
+        }
+
+        // Check if worker conversation has a queued turn waiting to drain.
+        if !worker_conv_id.is_empty() {
+            let has_queued = client
+                .query(
+                    "queue.list",
+                    json!({"user_id": owner, "conv_id": worker_conv_id}).as_object(),
+                    None,
+                    None,
+                )
+                .ok()
+                .and_then(|v| v.as_array().map(|a| !a.is_empty()))
+                .unwrap_or(false);
+            if has_queued {
+                continue;
+            }
+        }
+
+        // Inspect actual attempt terminal status/error when available.
+        let (terminal_status, reason, final_content) = if !attempt_id.is_empty() {
+            match client.query(
+                "turn.attempt.get",
+                json!({
+                    "user_id": owner,
+                    "attempt_id": attempt_id,
+                    "include_execution_config": false,
+                })
+                .as_object(),
+                None,
+                None,
+            ) {
+                Ok(att) if att.is_object() => {
+                    let att_st = att["status"].as_str().unwrap_or("");
+                    let err_detail = att
+                        .pointer("/error/detail")
+                        .or_else(|| att.pointer("/error/message"))
+                        .or_else(|| att.pointer("/error/code"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let err_code = att
+                        .pointer("/error/code")
+                        .or_else(|| att.pointer("/error/kind"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let lower_err = format!(
+                        "{} {}",
+                        err_code.to_ascii_lowercase(),
+                        err_detail.to_ascii_lowercase()
+                    );
+                    let classified_reason = if lower_err.contains("insufficient_quota")
+                        || lower_err.contains("quota")
+                    {
+                        "quota_exhausted".to_owned()
+                    } else if lower_err.contains("server_restart")
+                        || lower_err.contains("planned_restart")
+                    {
+                        "restarted".to_owned()
+                    } else if !err_code.is_empty() {
+                        err_code.to_owned()
+                    } else {
+                        "orphaned_no_live_worker".to_owned()
+                    };
+                    match att_st {
+                        "completed" => ("completed", None, String::new()),
+                        "interrupted" | "cancelled" => {
+                            ("cancelled", Some(classified_reason), String::new())
+                        }
+                        "failed" | "truncated" => {
+                            ("failed", Some(classified_reason), String::new())
+                        }
+                        // Stored attempt still says pending/running yet 0 live worker jobs exist:
+                        _ => (
+                            "failed",
+                            Some("orphaned_no_live_worker".to_owned()),
+                            String::new(),
+                        ),
+                    }
+                }
+                _ => (
+                    "failed",
+                    Some("orphaned_no_live_worker".to_owned()),
+                    String::new(),
+                ),
+            }
+        } else {
+            (
+                "failed",
+                Some("orphaned_no_live_worker".to_owned()),
+                String::new(),
+            )
+        };
+
+        let scope = json!({
+            "assignmentId": assignment_id,
+            "parentConversationId": parent_conv_id,
+            "projectPath": doc["project_path"].as_str().unwrap_or(""),
+            "workspace": doc["workspace"].as_str().unwrap_or(""),
+            "branch": doc["branch"],
+            "baseCommit": doc["base_commit"],
+            "title": doc["title"].as_str().unwrap_or(assignment_id),
+        });
+        settle_delegated_worker_attempt(
+            client,
+            owner,
+            worker_conv_id,
+            (!attempt_id.is_empty()).then_some(attempt_id),
+            &scope,
+            terminal_status,
+            &final_content,
+            reason.as_deref(),
+            data_root,
+            None,
+        );
+        reconciled += 1;
+    }
+    reconciled
 }
 
 /// The cancellation a Coordinator settlement reads: the stop that ended the
@@ -3720,6 +4218,26 @@ pub(super) fn tool_dispatch_project_assignment(
         Ok(res) => {
             doc["status"] = json!("running");
             doc["updated_at"] = json!(now_iso());
+            doc["updated_at_ms"] = json!(now_unix_ms());
+            if let Some(new_att) = res["attempt"]["attemptId"]
+                .as_str()
+                .or_else(|| res["attempt_id"].as_str())
+                .filter(|s| !s.is_empty())
+            {
+                doc["attempt_id"] = json!(new_att);
+                doc["task_id"] = json!(format!("conversation-attempt:{new_att}"));
+            }
+            if let Some(new_turn) = res["turn"]["turnId"]
+                .as_str()
+                .or_else(|| res["turn_id"].as_str())
+                .filter(|s| !s.is_empty())
+            {
+                doc["turn_id"] = json!(new_turn);
+            }
+            if let Some(obj) = doc.as_object_mut() {
+                obj.remove("parent_notified_status");
+                obj.remove("parent_notified_attempt_id");
+            }
             let _ = record_put(
                 cc.storage.client,
                 cc.storage.owner_user_id,
@@ -6729,8 +7247,21 @@ fn spawn_review_loop_reviewer(
         "createdAtMs": now_ms,
     });
 
+    let worker_fallback_model = data_root.and_then(|root| {
+        let cfg_dir = if root.join("config").is_dir() {
+            root.join("config")
+        } else {
+            root.to_path_buf()
+        };
+        let saved = tofu_core_utils::server_config::read_saved(&cfg_dir);
+        let fb = tofu_core_utils::server_config::default_fallback_model(&saved);
+        (!fb.is_empty() && fb != worker_model).then_some(fb)
+    });
     let mut worker_cfg = Map::new();
     worker_cfg.insert("model".into(), json!(worker_model));
+    if let Some(ref fb) = worker_fallback_model {
+        worker_cfg.insert("fallbackModel".into(), json!(fb));
+    }
     worker_cfg.insert("sessionRole".into(), json!("task_worker_l2"));
     worker_cfg.insert("projectPath".into(), json!(project_path));
     worker_cfg.insert("workspace".into(), json!(project_path));
@@ -6918,8 +7449,11 @@ fn dispatch_review_loop_rework(
     }
     if let Some(obj) = doc.as_object_mut() {
         obj.remove("settled_attempt_id");
+        obj.remove("parent_notified_status");
+        obj.remove("parent_notified_attempt_id");
     }
     doc["updated_at"] = json!(now_iso());
+    doc["updated_at_ms"] = json!(now_unix_ms());
     let _ = record_put(
         client,
         owner,
@@ -7864,6 +8398,55 @@ mod dispatch_pairing_tests {
         assert_eq!(
             tofu_contracts::conversation_dispatch::resolved_dispatch_mode("", true),
             tofu_conversation_sync::dispatch_contract::CONVERSATION_EXECUTOR_DISPATCH_MODE,
+        );
+    }
+
+    #[test]
+    fn canonical_nonhuman_origin_classifies_every_internal_wake() {
+        use super::canonical_nonhuman_origin;
+
+        assert_eq!(
+            canonical_nonhuman_origin(
+                "[Worker Settlement Notice · assignment_id=asgn-1 · status=completed]\nTitle: Fix",
+                "peer_msg"
+            ),
+            serde_json::json!({"blockId": "origin", "initiator": "brain"})
+        );
+        assert_eq!(
+            canonical_nonhuman_origin(
+                "[Watchdog Notice · severity=warning]\nSubject: Stalled",
+                "peer_msg"
+            ),
+            serde_json::json!({"blockId": "origin", "initiator": "peer"})
+        );
+        assert_eq!(
+            canonical_nonhuman_origin(
+                "[Watchdog Stalled-Lead Resume]\nReason: Stalled",
+                "peer_msg"
+            ),
+            serde_json::json!({"blockId": "origin", "initiator": "proactive"})
+        );
+        assert_eq!(
+            canonical_nonhuman_origin(
+                "[Conversation Watch Event: completed]\nDetails: {}",
+                "peer_msg"
+            ),
+            serde_json::json!({"blockId": "origin", "initiator": "peer"})
+        );
+        assert_eq!(
+            canonical_nonhuman_origin(
+                "Scheduled Watchdog review: 12 open fault signal(s) detected.",
+                "peer_msg"
+            ),
+            serde_json::json!({"blockId": "origin", "initiator": "proactive"})
+        );
+        assert_eq!(
+            canonical_nonhuman_origin("Continue the request.", "peer_msg"),
+            serde_json::json!({"blockId": "origin", "initiator": "brain"})
+        );
+        assert_eq!(
+            canonical_nonhuman_origin("Keep advancing.", "autopilot"),
+            serde_json::json!({"blockId": "origin", "initiator": "autopilot"})
         );
     }
 }

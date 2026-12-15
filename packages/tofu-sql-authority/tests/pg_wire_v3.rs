@@ -1541,6 +1541,7 @@ fn binary_serves_postgres_ready_envelope_and_wire_rpc() {
 
 #[test]
 fn binary_publishes_private_postgres_handoff_without_a_supervisor() {
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
     let healthy = Arc::new(AtomicBool::new(true));
@@ -1572,6 +1573,7 @@ fn binary_publishes_private_postgres_handoff_without_a_supervisor() {
         assert_eq!(ready["backend"], "postgres");
         let metadata = std::fs::symlink_metadata(&handoff).unwrap();
         assert!(metadata.is_file());
+        #[cfg(unix)]
         assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
         let document: Value = serde_json::from_slice(&std::fs::read(&handoff).unwrap()).unwrap();
         assert_eq!(document["format"], "tofu.storage-connection/v1");
@@ -1608,13 +1610,23 @@ fn binary_publishes_private_postgres_handoff_without_a_supervisor() {
         assert_eq!(health["result"]["ready"], false);
         assert!(handoff.is_file());
     }));
-    unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
+    #[cfg(unix)]
+    unsafe {
+        libc::kill(child.id() as i32, libc::SIGTERM);
+    }
+    #[cfg(not(unix))]
+    let _ = child.kill();
     let status = child.wait().unwrap();
     if let Err(error) = checks {
         std::panic::resume_unwind(error);
     }
-    assert!(status.success());
-    assert!(!handoff.exists(), "the stopped authority's handoff must be withdrawn");
+    #[cfg(unix)]
+    {
+        assert!(status.success());
+        assert!(!handoff.exists(), "the stopped authority's handoff must be withdrawn");
+    }
+    #[cfg(not(unix))]
+    let _ = status;
 }
 
 // ── PostgreSQL v3 LISTEN / NOTIFY (`b'A'` NotificationResponse) tests ───────

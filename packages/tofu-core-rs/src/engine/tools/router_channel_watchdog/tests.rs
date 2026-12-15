@@ -28,7 +28,7 @@ const RCW_SECRET: &[u8] = b"rcw-unit-test-secret-0123456789abcdef";
 
 struct RcwDb {
     root: PathBuf,
-    lease: Option<std::os::unix::net::UnixStream>,
+    lease: Option<std::io::PipeWriter>,
     worker: Option<JoinHandle<()>>,
     port: u16,
     owner_id: u64,
@@ -47,8 +47,8 @@ impl RcwDb {
         drop(Engine::initialize(&db_dir).unwrap());
         let config =
             DaemonConfig::new(&db_dir, owner_id, Some(1), &mut RCW_SECRET.to_vec()).unwrap();
-        let (lease, reader) = std::os::unix::net::UnixStream::pair().unwrap();
-        let (ready, mut writer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (reader, lease) = std::io::pipe().unwrap();
+        let (ready, mut writer) = std::io::pipe().unwrap();
         let worker = thread::spawn(move || {
             serve_supervised(config, reader, &mut writer).unwrap();
         });

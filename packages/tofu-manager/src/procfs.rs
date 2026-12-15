@@ -1,9 +1,12 @@
 //! Linux process identity from `/proc`, as `server_manager` and
 //! `runtime_guards` read it. Start ticks disambiguate PID reuse.
 
+#[cfg(unix)]
 use std::fs;
+use std::path::PathBuf;
 
 /// Fields after `comm`; index 0 is field 3 (state), 1 the parent PID, 19 start ticks.
+#[cfg(unix)]
 pub fn stat_fields(pid: i64) -> Option<Vec<String>> {
     if pid <= 0 {
         return None;
@@ -15,13 +18,35 @@ pub fn stat_fields(pid: i64) -> Option<Vec<String>> {
     (fields.len() > 19).then_some(fields)
 }
 
+#[cfg(not(unix))]
+pub fn stat_fields(_pid: i64) -> Option<Vec<String>> {
+    None
+}
+
 pub fn start_ticks(pid: i64) -> Option<i64> {
-    stat_fields(pid)?.get(19)?.parse().ok()
+    #[cfg(unix)]
+    {
+        stat_fields(pid)?.get(19)?.parse().ok()
+    }
+    #[cfg(windows)]
+    {
+        u32::try_from(pid)
+            .ok()
+            .and_then(crate::win32::process_start_ticks)
+    }
 }
 
 /// The parent process id from `/proc/<pid>/stat`.
 pub fn parent_pid(pid: i64) -> Option<i64> {
-    stat_fields(pid)?.get(3)?.parse().ok()
+    #[cfg(unix)]
+    {
+        stat_fields(pid)?.get(3)?.parse().ok()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        None
+    }
 }
 
 /// `runtime_guards.pid_is_alive`: a zombie whose last thread is gone is dead.
@@ -29,21 +54,57 @@ pub fn pid_is_alive(pid: i64) -> bool {
     if pid <= 0 || pid > i32::MAX as i64 {
         return false;
     }
-    let result = unsafe { libc::kill(pid as libc::pid_t, 0) };
-    if result != 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::EPERM) {
-        return false;
-    }
-    match stat_fields(pid) {
-        Some(fields) if fields[0] == "Z" || fields[0] == "X" => {
-            !matches!(fields[17].parse::<i64>(), Ok(threads) if threads <= 1)
+    #[cfg(unix)]
+    {
+        let result = unsafe { libc::kill(pid as libc::pid_t, 0) };
+        if result != 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::EPERM) {
+            return false;
         }
-        _ => true,
+        match stat_fields(pid) {
+            Some(fields) if fields[0] == "Z" || fields[0] == "X" => {
+                !matches!(fields[17].parse::<i64>(), Ok(threads) if threads <= 1)
+            }
+            _ => true,
+        }
+    }
+    #[cfg(windows)]
+    {
+        crate::win32::pid_is_alive(pid as u32)
+    }
+}
+
+/// Executable image path for `pid` (`/proc/<pid>/exe` on Linux,
+/// `QueryFullProcessImageNameW` on Windows).
+pub fn executable_path(pid: i64) -> Option<PathBuf> {
+    if pid <= 0 {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        Some(PathBuf::from(format!("/proc/{pid}/exe")))
+    }
+    #[cfg(windows)]
+    {
+        u32::try_from(pid)
+            .ok()
+            .and_then(crate::win32::process_image_path)
+            .map(PathBuf::from)
     }
 }
 
 pub fn cmdline_args(pid: i64) -> Option<Vec<Vec<u8>>> {
-    let raw = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
-    Some(raw.split(|byte| *byte == 0).map(<[u8]>::to_vec).collect())
+    #[cfg(unix)]
+    {
+        let raw = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+        Some(raw.split(|byte| *byte == 0).map(<[u8]>::to_vec).collect())
+    }
+    #[cfg(windows)]
+    {
+        let image = u32::try_from(pid)
+            .ok()
+            .and_then(crate::win32::process_image_path)?;
+        Some(vec![image.into_bytes()])
+    }
 }
 
 /// `proc_cmdline`: NUL-joined arguments as one space-separated string.
@@ -51,38 +112,64 @@ pub fn cmdline(pid: i64) -> Option<String> {
     if pid <= 0 {
         return None;
     }
-    let raw = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
-    let text: Vec<u8> = raw
-        .iter()
-        .map(|byte| if *byte == 0 { b' ' } else { *byte })
-        .collect();
-    Some(String::from_utf8_lossy(&text).trim().to_owned())
+    #[cfg(unix)]
+    {
+        let raw = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+        let text: Vec<u8> = raw
+            .iter()
+            .map(|byte| if *byte == 0 { b' ' } else { *byte })
+            .collect();
+        Some(String::from_utf8_lossy(&text).trim().to_owned())
+    }
+    #[cfg(windows)]
+    {
+        u32::try_from(pid)
+            .ok()
+            .and_then(crate::win32::process_image_path)
+    }
 }
 
 pub fn cwd(pid: i64) -> Option<String> {
     if pid <= 0 {
         return None;
     }
-    let link = fs::read_link(format!("/proc/{pid}/cwd")).ok()?;
-    Some(
-        fs::canonicalize(&link)
-            .unwrap_or(link)
-            .to_string_lossy()
-            .into_owned(),
-    )
+    #[cfg(unix)]
+    {
+        let link = fs::read_link(format!("/proc/{pid}/cwd")).ok()?;
+        Some(
+            fs::canonicalize(&link)
+                .unwrap_or(link)
+                .to_string_lossy()
+                .into_owned(),
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        None
+    }
 }
 
 pub fn env_value(pid: i64, name: &str) -> Option<String> {
     if pid <= 0 {
         return None;
     }
-    let raw = fs::read(format!("/proc/{pid}/environ")).ok()?;
-    let prefix = format!("{name}=");
-    raw.split(|byte| *byte == 0)
-        .find(|entry| entry.starts_with(prefix.as_bytes()))
-        .map(|entry| String::from_utf8_lossy(&entry[prefix.len()..]).into_owned())
+    #[cfg(unix)]
+    {
+        let raw = fs::read(format!("/proc/{pid}/environ")).ok()?;
+        let prefix = format!("{name}=");
+        raw.split(|byte| *byte == 0)
+            .find(|entry| entry.starts_with(prefix.as_bytes()))
+            .map(|entry| String::from_utf8_lossy(&entry[prefix.len()..]).into_owned())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (pid, name);
+        None
+    }
 }
 
+#[cfg(unix)]
 fn clock_ticks() -> f64 {
     let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
     if ticks > 0 {
@@ -94,29 +181,47 @@ fn clock_ticks() -> f64 {
 
 /// Wall-clock start of `pid`, from boot time plus its start ticks.
 pub fn start_epoch(pid: i64) -> Option<f64> {
-    let ticks = start_ticks(pid)? as f64;
-    let stat = fs::read_to_string("/proc/stat").ok()?;
-    let boot: f64 = stat
-        .lines()
-        .find_map(|line| line.strip_prefix("btime "))?
-        .trim()
-        .parse()
-        .ok()?;
-    Some(boot + ticks / clock_ticks())
+    #[cfg(unix)]
+    {
+        let ticks = start_ticks(pid)? as f64;
+        let stat = fs::read_to_string("/proc/stat").ok()?;
+        let boot: f64 = stat
+            .lines()
+            .find_map(|line| line.strip_prefix("btime "))?
+            .trim()
+            .parse()
+            .ok()?;
+        Some(boot + ticks / clock_ticks())
+    }
+    #[cfg(windows)]
+    {
+        u32::try_from(pid)
+            .ok()
+            .and_then(crate::win32::process_start_epoch)
+    }
 }
 
 pub fn hostname() -> String {
-    let mut buffer = [0u8; 256];
-    let result =
-        unsafe { libc::gethostname(buffer.as_mut_ptr() as *mut libc::c_char, buffer.len()) };
-    if result != 0 {
-        return String::new();
+    #[cfg(unix)]
+    {
+        let mut buffer = [0u8; 256];
+        let result =
+            unsafe { libc::gethostname(buffer.as_mut_ptr() as *mut libc::c_char, buffer.len()) };
+        if result != 0 {
+            return String::new();
+        }
+        let end = buffer
+            .iter()
+            .position(|byte| *byte == 0)
+            .unwrap_or(buffer.len());
+        String::from_utf8_lossy(&buffer[..end]).into_owned()
     }
-    let end = buffer
-        .iter()
-        .position(|byte| *byte == 0)
-        .unwrap_or(buffer.len());
-    String::from_utf8_lossy(&buffer[..end]).into_owned()
+    #[cfg(windows)]
+    {
+        std::env::var("COMPUTERNAME")
+            .or_else(|_| std::env::var("HOSTNAME"))
+            .unwrap_or_else(|_| "localhost".to_owned())
+    }
 }
 
 pub fn signal_name(signum: i32) -> String {
@@ -142,6 +247,7 @@ pub fn signal_name(signum: i32) -> String {
 }
 
 /// `proc_exit_observation`: an identity-verified zombie's wait status, unreaped.
+#[cfg(unix)]
 pub fn exit_observation(
     pid: i64,
     expected_ticks: i64,
@@ -190,7 +296,16 @@ pub fn exit_observation(
     out
 }
 
+#[cfg(not(unix))]
+pub fn exit_observation(
+    _pid: i64,
+    _expected_ticks: i64,
+) -> serde_json::Map<String, serde_json::Value> {
+    serde_json::Map::new()
+}
+
 /// `reap_exited_child`: wait only for this process's identity-verified zombie.
+#[cfg(unix)]
 pub fn reap_exited_child(pid: i64, ticks: i64) -> Option<i32> {
     let fields = stat_fields(pid)?;
     if fields[0] != "Z"
@@ -204,8 +319,14 @@ pub fn reap_exited_child(pid: i64, ticks: i64) -> Option<i32> {
     (reaped == pid as libc::pid_t).then_some(status)
 }
 
+#[cfg(not(unix))]
+pub fn reap_exited_child(_pid: i64, _ticks: i64) -> Option<i32> {
+    None
+}
+
 /// Reap every exited child (`reap_children_of_previous_image`): a re-exec'd
 /// manager inherits children it never spawned and no other owner waits for.
+#[cfg(unix)]
 pub fn reap_zombie_children() {
     let me = std::process::id().to_string();
     let Ok(entries) = fs::read_dir("/proc") else {
@@ -226,6 +347,9 @@ pub fn reap_zombie_children() {
     }
 }
 
+#[cfg(not(unix))]
+pub fn reap_zombie_children() {}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -240,6 +364,7 @@ mod tests {
         assert!(!pid_is_alive(0));
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_zombie_child_is_dead_and_its_exit_is_observed_unreaped() {
         let mut child = std::process::Command::new("sh")

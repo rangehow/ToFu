@@ -42,6 +42,10 @@ function ensureScrollTracker(doc: Document): Set<HTMLElement> {
       const el = target as HTMLElement;
       if (el.scrollTop !== 0 || el.scrollLeft !== 0) set.add(el);
       else set.delete(el);
+      // Opportunistically drop detached nodes so scroll tracking never pins evicted DOM subtrees.
+      for (const candidate of set) {
+        if (!candidate.isConnected) set.delete(candidate);
+      }
     }, { capture: true, passive: true });
     SCROLL_TRACKED_DOCS.set(doc, tracked);
   }

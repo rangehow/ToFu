@@ -3,19 +3,27 @@
 use super::{lane_err, lanes_git, project_identity};
 use crate::error::ProjectResult;
 use crate::managed_repo_core::validate_manifest;
+#[cfg(unix)]
 use rustix::fs::{openat, Mode, OFlags, CWD};
 use serde_json::Value;
 use std::collections::HashMap;
+#[cfg(not(unix))]
+use std::fs;
+#[cfg(unix)]
 use std::fs::File;
 use std::io;
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 pub struct ManagedReferences {
     root: PathBuf,
     // Keep the original directory alive so its inode cannot be reused.
+    #[cfg(unix)]
     _directory: File,
+    #[cfg(unix)]
     device: u64,
+    #[cfg(unix)]
     inode: u64,
     shared: Vec<PathBuf>,
 }
@@ -37,7 +45,12 @@ impl ManagedReferences {
 
     pub fn verify_root(&self) -> io::Result<()> {
         let metadata = self.root.symlink_metadata()?;
+        #[cfg(unix)]
         if !metadata.is_dir() || (metadata.dev(), metadata.ino()) != (self.device, self.inode) {
+            return Err(io::Error::other("The managed reference root changed"));
+        }
+        #[cfg(not(unix))]
+        if !metadata.is_dir() || fs::canonicalize(&self.root)? != self.root {
             return Err(io::Error::other("The managed reference root changed"));
         }
         Ok(())
@@ -70,23 +83,51 @@ pub fn managed_references(root: &Path) -> ProjectResult<Option<ManagedReferences
         (0, "false") | (1, "") if policy.stderr.is_empty() => return Ok(None),
         _ => return Err(lane_err("Invalid managed reference policy")),
     }
-    let directory = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let root_fd = openat(CWD, root, directory, Mode::empty())
+    #[cfg(unix)]
+    let (root_fd, file) = {
+        let directory = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let root_fd = openat(CWD, root, directory, Mode::empty())
+            .map(File::from)
+            .map_err(|error| lane_err(format!("Cannot open managed reference root: {error}")))?;
+        let admin = openat(&root_fd, ".git", directory, Mode::empty()).map_err(|error| {
+            lane_err(format!(
+                "Cannot open managed reference policy directory: {error}"
+            ))
+        })?;
+        let file = openat(
+            &admin,
+            "tofu-managed.json",
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+            Mode::empty(),
+        )
         .map(File::from)
-        .map_err(|error| lane_err(format!("Cannot open managed reference root: {error}")))?;
-    let admin = openat(&root_fd, ".git", directory, Mode::empty()).map_err(|error| {
-        lane_err(format!(
-            "Cannot open managed reference policy directory: {error}"
-        ))
-    })?;
-    let file = openat(
-        &admin,
-        "tofu-managed.json",
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
-        Mode::empty(),
-    )
-    .map(File::from)
-    .map_err(|error| lane_err(format!("Cannot open managed reference policy: {error}")))?;
+        .map_err(|error| lane_err(format!("Cannot open managed reference policy: {error}")))?;
+        (root_fd, file)
+    };
+    #[cfg(not(unix))]
+    let file = {
+        let root_meta = root
+            .symlink_metadata()
+            .map_err(|error| lane_err(format!("Cannot open managed reference root: {error}")))?;
+        if !root_meta.is_dir() || root_meta.file_type().is_symlink() {
+            return Err(lane_err(
+                "Cannot open managed reference root: not a directory",
+            ));
+        }
+        let git_dir = root.join(".git");
+        let admin_meta = git_dir.symlink_metadata().map_err(|error| {
+            lane_err(format!(
+                "Cannot open managed reference policy directory: {error}"
+            ))
+        })?;
+        if !admin_meta.is_dir() || admin_meta.file_type().is_symlink() {
+            return Err(lane_err(
+                "Cannot open managed reference policy directory: not a directory",
+            ));
+        }
+        crate::fs_compat::open_regular_nofollow(&git_dir.join("tofu-managed.json"))
+            .map_err(|error| lane_err(format!("Cannot open managed reference policy: {error}")))?
+    };
     if !file.metadata()?.is_file() {
         return Err(lane_err("Managed reference policy must be a regular file"));
     }
@@ -101,12 +142,20 @@ pub fn managed_references(root: &Path) -> ProjectResult<Option<ManagedReferences
         .iter()
         .map(|path| PathBuf::from(path.as_str().expect("validated shared path")))
         .collect();
-    let metadata = root_fd.metadata()?;
+    #[cfg(unix)]
+    let references = {
+        let metadata = root_fd.metadata()?;
+        ManagedReferences {
+            root: canonical,
+            _directory: root_fd,
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            shared,
+        }
+    };
+    #[cfg(not(unix))]
     let references = ManagedReferences {
         root: canonical,
-        _directory: root_fd,
-        device: metadata.dev(),
-        inode: metadata.ino(),
         shared,
     };
     references.verify_root()?;

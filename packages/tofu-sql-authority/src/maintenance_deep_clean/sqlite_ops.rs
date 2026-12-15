@@ -1,8 +1,6 @@
 use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::Read;
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -151,14 +149,7 @@ pub(super) fn now_unix_ms() -> i64 {
 }
 
 pub(super) fn free_disk_bytes(path: &Path) -> Result<u64, StorageError> {
-    let cstr = std::ffi::CString::new(path.as_os_str().as_bytes())
-        .map_err(|e| StorageError::new("database_internal", e.to_string()))?;
-    let mut stats = std::mem::MaybeUninit::<libc::statvfs>::uninit();
-    if unsafe { libc::statvfs(cstr.as_ptr(), stats.as_mut_ptr()) } != 0 {
-        return Err(io_err(std::io::Error::last_os_error()));
-    }
-    let stats = unsafe { stats.assume_init() };
-    Ok(stats.f_bavail * stats.f_frsize)
+    crate::platform::volume_space(path).map(|space| space.available_bytes).map_err(io_err)
 }
 
 pub(super) fn copy_capacity_requirement(source_bytes: u64, minimum_free_bytes: u64) -> (u64, u64, u64) {
@@ -302,12 +293,7 @@ pub(super) fn sql_bytes(val: rusqlite::types::ValueRef<'_>) -> Result<Vec<u8>, S
 }
 
 pub(super) fn allocated_bytes(meta: &fs::Metadata) -> u64 {
-    let blocks = meta.blocks() * 512;
-    if blocks > 0 {
-        blocks
-    } else {
-        meta.len()
-    }
+    crate::platform::allocated_bytes(meta)
 }
 
 pub(super) fn bounded_payload_batch(

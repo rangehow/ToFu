@@ -3022,6 +3022,7 @@ mod tests {
         witness
     }
 
+    #[cfg(unix)]
     fn set_tree_writable(root: &Path, writable: bool) {
         use std::os::unix::fs::PermissionsExt;
         let mut pending = vec![root.to_path_buf()];
@@ -3041,6 +3042,23 @@ mod tests {
         for directory in directories {
             let mode = if writable { 0o700 } else { 0o500 };
             fs::set_permissions(&directory, fs::Permissions::from_mode(mode)).unwrap();
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn set_tree_writable(root: &Path, writable: bool) {
+        let mut pending = vec![root.to_path_buf()];
+        while let Some(directory) = pending.pop() {
+            for entry in fs::read_dir(&directory).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    pending.push(path);
+                } else if let Ok(meta) = fs::metadata(&path) {
+                    let mut perms = meta.permissions();
+                    perms.set_readonly(!writable);
+                    let _ = fs::set_permissions(&path, perms);
+                }
+            }
         }
     }
 

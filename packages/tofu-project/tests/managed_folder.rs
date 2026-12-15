@@ -2,6 +2,7 @@
 
 use serde_json::Value;
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -266,22 +267,25 @@ fn preview_and_apply_preserve_files_and_record_only_the_declared_baseline() {
     let references = managed_references(&root).unwrap().unwrap();
     assert!(references.contains(Path::new("reference/input.bin")));
     assert!(!references.contains(Path::new("reference-copy/input.bin")));
-    let manifest = root.join(".git/tofu-managed.json");
-    let outside = fixture.0.join("other-manifest.json");
-    fs::rename(&manifest, &outside).unwrap();
-    std::os::unix::fs::symlink(&outside, &manifest).unwrap();
-    let symlink_err = match managed_references(&root) {
-        Ok(_) => panic!("symlinked managed manifest must be refused"),
-        Err(err) => err,
-    };
-    assert!(
-        matches!(
-            symlink_err,
-            ProjectError::Runtime(ref msg)
-                if msg.contains("managed reference policy") && msg.contains("symbolic links")
-        ),
-        "unexpected error for symlinked manifest: {symlink_err:?}"
-    );
+    #[cfg(unix)]
+    {
+        let manifest = root.join(".git/tofu-managed.json");
+        let outside = fixture.0.join("other-manifest.json");
+        fs::rename(&manifest, &outside).unwrap();
+        std::os::unix::fs::symlink(&outside, &manifest).unwrap();
+        let symlink_err = match managed_references(&root) {
+            Ok(_) => panic!("symlinked managed manifest must be refused"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(
+                symlink_err,
+                ProjectError::Runtime(ref msg)
+                    if msg.contains("managed reference policy") && msg.contains("symbolic links")
+            ),
+            "unexpected error for symlinked manifest: {symlink_err:?}"
+        );
+    }
 }
 
 #[test]
@@ -453,6 +457,7 @@ fn adopts_unborn_git_in_place_and_preserves_branch_configuration_and_ignores() {
         fs::write(root.join("notes.txt"), b"version this\r\n").unwrap();
         fs::write(root.join("private.txt"), b"shared owner input\n").unwrap();
         fs::write(root.join("custom-hidden.txt"), b"configured shared file\n").unwrap();
+        #[cfg(unix)]
         let git_directory = fs::metadata(root.join(".git")).unwrap().ino();
         let original = fs::read(root.join(".git/config")).unwrap();
 
@@ -486,6 +491,7 @@ fn adopts_unborn_git_in_place_and_preserves_branch_configuration_and_ignores() {
             git(root, &["rev-parse", "--show-object-format"]).trim(),
             format
         );
+        #[cfg(unix)]
         assert_eq!(
             fs::metadata(root.join(".git")).unwrap().ino(),
             git_directory

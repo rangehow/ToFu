@@ -128,13 +128,16 @@ fn create(tray: &Arc<Tray>) -> Result<(), String> {
 pub fn run(tray: Arc<Tray>) -> Result<(), String> {
     use windows_sys::Win32::System::Threading::GetCurrentThreadId;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        DispatchMessageW, GetMessageW, PostThreadMessageW, TranslateMessage, MSG, WM_APP,
+        DispatchMessageW, GetMessageW, PostThreadMessageW, TranslateMessage, MSG, WM_APP, WM_QUIT,
     };
     create(&tray)?;
     // SAFETY: plain Win32 calls on this thread's own message queue.
     let thread = unsafe { GetCurrentThreadId() };
     tray.set_refresh(Box::new(move || unsafe {
         PostThreadMessageW(thread, WM_APP, 0, 0);
+    }));
+    tray.set_quit(Box::new(move || unsafe {
+        PostThreadMessageW(thread, WM_QUIT, 0, 0);
     }));
     log::info("Tray running (notification area)");
     let mut message: MSG = unsafe { std::mem::zeroed() };
@@ -148,6 +151,11 @@ pub fn run(tray: Arc<Tray>) -> Result<(), String> {
             DispatchMessageW(&message);
         }
     }
+    // Drop the Win32 notification icon cleanly before returning so Windows does
+    // not leave a stale ghost icon in the taskbar overflow tray.
+    ICON.with(|slot| {
+        let _ = slot.borrow_mut().take();
+    });
     Ok(())
 }
 

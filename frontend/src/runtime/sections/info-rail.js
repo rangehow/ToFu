@@ -166,7 +166,10 @@
       const name = (typeof _flowDisplayName === 'function') ? _flowDisplayName(flow) : 'Flow';
       out.push({ label: name, tone: 'mode' });
     } else {
-      if (typeof autopilotEnabled !== 'undefined' && autopilotEnabled) out.push({ label: 'Autopilot', tone: 'mode' });
+      if (typeof autopilotEnabled !== 'undefined' && autopilotEnabled) {
+        const autoLabel = (typeof t === 'function') ? t('toolbar.autopilot') : 'Autonomous';
+        out.push({ label: autoLabel && autoLabel !== 'toolbar.autopilot' ? autoLabel : 'Autonomous', tone: 'mode' });
+      }
     }
     return out;
   }
@@ -368,12 +371,13 @@
     const plan = [];
     for (const cont of containers) {
       const paneClientH = cont.clientHeight;
+      if (paneClientH <= 0) continue;
       const paneHeight = paneClientH + 'px';
       const writePaneH = cont.style.getPropertyValue('--tctx-pane-h') !== paneHeight;
       const hidden = [];
       const live = [];
       for (const rail of cont.querySelectorAll('.turn-ctx')) {
-        if (rail.offsetParent === null || rail.hidden) hidden.push(rail);
+        if (rail.hidden || rail.offsetParent === null) hidden.push(rail);
         else live.push(rail);
       }
       if (live.length) anyLive = true;
@@ -482,11 +486,7 @@
     // Short-circuit immediately during streaming growth (.chat-inner resize)
     // when zero visible .turn-ctx rails exist in the viewport.
     if (!containerResized && !_railTracksHadVisible) return;
-    const hadVisible = _railTracksHadVisible;
-    _measureRailTracks();
-    if (containerResized && (hadVisible || _railTracksHadVisible)) {
-      _scheduleRailTracks();
-    }
+    _scheduleRailTracks();
   }
 
   function _onRailTrackMutations(mutations) {

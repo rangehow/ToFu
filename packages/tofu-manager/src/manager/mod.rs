@@ -231,6 +231,10 @@ pub struct LifecycleManager {
     pub failure_window: f64,
     pub max_failures: i64,
     inner: Mutex<Inner>,
+    /// On Windows, the write end of the worker's stdin pipe; closing it delivers
+    /// a clean graceful-shutdown signal to `tofu-server` even under `CREATE_NO_WINDOW`.
+    #[cfg(windows)]
+    worker_control: Mutex<Option<(i64, std::process::ChildStdin)>>,
     /// Lock order across lifecycle preparation:
     /// `restart_preparation` -> `prewarm_gate` -> `inner`.
     restart_preparation: Mutex<()>,
@@ -244,8 +248,9 @@ pub struct LifecycleManager {
 
 impl LifecycleManager {
     pub fn new(project: &Path, source_root: PathBuf) -> Result<Arc<Self>, String> {
-        let project =
-            std::fs::canonicalize(project).map_err(|e| format!("{}: {e}", project.display()))?;
+        let project = std::fs::canonicalize(project)
+            .map(crate::win32::normalize_path)
+            .map_err(|e| format!("{}: {e}", project.display()))?;
         let monitor_interval = env_float("TOFU_MANAGER_INTERVAL")
             .unwrap_or(DEFAULT_MONITOR_INTERVAL)
             .max(0.2);
@@ -269,14 +274,18 @@ impl LifecycleManager {
         } else {
             project.clone()
         };
+        let data_dir = runtime_base.join("data");
+        let logs_dir = runtime_base.join("logs");
         let manager = LifecycleManager {
-            data_dir: runtime_base.join("data"),
-            logs_dir: runtime_base.join("logs"),
-            state_path: runtime_base.join("data").join(MANAGER_STATE_FILE),
-            worker_log: runtime_base.join("logs/server-console.log"),
-            storage: ResidentService::new(Kind::Storage, &project),
+            state_path: data_dir.join(MANAGER_STATE_FILE),
+            worker_log: logs_dir.join("server-console.log"),
+            storage: ResidentService::new(Kind::Storage, &project)
+                .with_runtime_dirs(data_dir.clone(), logs_dir.clone()),
             execution: ResidentService::new(Kind::Execution, &project)
+                .with_runtime_dirs(data_dir.clone(), logs_dir.clone())
                 .with_source_root(source_root.clone()),
+            data_dir,
+            logs_dir,
             source_root,
             server_env_keys: resource_policy::server_env_keys(),
             resource_budget_keys: resource_policy::resource_budget_keys(),
@@ -299,6 +308,8 @@ impl LifecycleManager {
                 last_log_maintenance: None,
                 last_scratch_maintenance: None,
             }),
+            #[cfg(windows)]
+            worker_control: Mutex::new(None),
             closed: AtomicBool::new(false),
             restart_preparation: Mutex::new(()),
             prewarm_gate: Mutex::new(prewarm::PrewarmGate::default()),

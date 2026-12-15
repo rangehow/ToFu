@@ -23,12 +23,17 @@ use crate::toml_lite;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(unix)]
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
+#[cfg(unix)]
 use std::os::fd::{AsRawFd, OwnedFd};
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -330,6 +335,29 @@ pub fn external_source_inputs(root: &Path) -> Result<Vec<(String, PathBuf)>, Str
     Ok(entries)
 }
 
+#[cfg(unix)]
+fn file_change_stamp(meta: &fs::Metadata) -> (u64, i64, i64, i64, i64) {
+    use std::os::unix::fs::MetadataExt;
+    (
+        meta.size(),
+        meta.mtime(),
+        meta.mtime_nsec(),
+        meta.ctime(),
+        meta.ctime_nsec(),
+    )
+}
+
+#[cfg(not(unix))]
+fn file_change_stamp(
+    meta: &fs::Metadata,
+) -> (
+    u64,
+    Option<std::time::SystemTime>,
+    Option<std::time::SystemTime>,
+) {
+    (meta.len(), meta.modified().ok(), meta.created().ok())
+}
+
 fn update_source_digest(digest: &mut Sha256, key: &str, path: &Path) -> Result<(), String> {
     let mut file = File::open(path).map_err(|err| {
         if err.kind() == std::io::ErrorKind::NotFound {
@@ -341,7 +369,7 @@ fn update_source_digest(digest: &mut Sha256, key: &str, path: &Path) -> Result<(
     let before = file
         .metadata()
         .map_err(|err| format!("Cannot stat {key}: {err}"))?;
-    let mut remaining = before.size();
+    let mut remaining = before.len();
     digest.update(key.as_bytes());
     digest.update([0u8]);
     digest.update(remaining.to_le_bytes());
@@ -367,21 +395,7 @@ fn update_source_digest(digest: &mut Sha256, key: &str, path: &Path) -> Result<(
     let after = file
         .metadata()
         .map_err(|err| format!("Cannot stat {key}: {err}"))?;
-    if extra_read > 0
-        || (
-            before.size(),
-            before.mtime(),
-            before.mtime_nsec(),
-            before.ctime(),
-            before.ctime_nsec(),
-        ) != (
-            after.size(),
-            after.mtime(),
-            after.mtime_nsec(),
-            after.ctime(),
-            after.ctime_nsec(),
-        )
-    {
+    if extra_read > 0 || file_change_stamp(&before) != file_change_stamp(&after) {
         return Err(format!(
             "Storage source changed while fingerprinting {key}."
         ));
@@ -662,45 +676,34 @@ pub fn retain_known_good(project: &Path, storage_record: &Object) -> Result<Obje
 }
 
 fn utc_iso8601(epoch: f64, with_micros: bool) -> String {
-    let seconds = epoch.floor() as libc::time_t;
+    let seconds = epoch.floor() as i64;
     let micros = (((epoch - epoch.floor()) * 1_000_000.0).floor() as u32).min(999_999);
-    // SAFETY: zeroed tm is valid out-parameter for gmtime_r.
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    // SAFETY: valid pointers.
-    unsafe {
-        libc::gmtime_r(&seconds, &mut tm);
-    }
+    let Some(civil) = crate::timing::utc_civil(seconds) else {
+        return "1970-01-01T00:00:00+00:00".to_owned();
+    };
     if with_micros {
         format!(
             "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:06}+00:00",
-            tm.tm_year + 1900,
-            tm.tm_mon + 1,
-            tm.tm_mday,
-            tm.tm_hour,
-            tm.tm_min,
-            tm.tm_sec,
-            micros
+            civil.year, civil.month, civil.day, civil.hour, civil.minute, civil.second, micros
         )
     } else {
         format!(
             "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}+00:00",
-            tm.tm_year + 1900,
-            tm.tm_mon + 1,
-            tm.tm_mday,
-            tm.tm_hour,
-            tm.tm_min,
-            tm.tm_sec,
+            civil.year, civil.month, civil.day, civil.hour, civil.minute, civil.second,
         )
     }
 }
 
 fn fsync_dir(directory: &Path) {
+    #[cfg(unix)]
     if let Ok(file) = File::open(directory) {
         let _ = file.sync_all();
     }
+    #[cfg(not(unix))]
+    let _ = directory;
 }
 
-fn atomic_write_bytes(path: &Path, content: &[u8], mode: Option<u32>) -> Result<(), String> {
+fn atomic_write_bytes(path: &Path, content: &[u8], _mode: Option<u32>) -> Result<(), String> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -715,16 +718,17 @@ fn atomic_write_bytes(path: &Path, content: &[u8], mode: Option<u32>) -> Result<
         (now() * 1e6) as u64
     ));
     let res = (|| -> std::io::Result<()> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&temporary)?;
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        let mut file = options.open(&temporary)?;
         file.write_all(content)?;
         file.flush()?;
         file.sync_all()?;
         drop(file);
-        if let Some(m) = mode {
+        #[cfg(unix)]
+        if let Some(m) = _mode {
             fs::set_permissions(&temporary, fs::Permissions::from_mode(m))?;
         }
         fs::rename(&temporary, path)
@@ -737,7 +741,7 @@ fn atomic_write_bytes(path: &Path, content: &[u8], mode: Option<u32>) -> Result<
     Ok(())
 }
 
-fn atomic_install_file(source: &Path, dest: &Path, mode: u32) -> Result<(), String> {
+fn atomic_install_file(source: &Path, dest: &Path, _mode: u32) -> Result<(), String> {
     let parent = dest
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -753,11 +757,11 @@ fn atomic_install_file(source: &Path, dest: &Path, mode: u32) -> Result<(), Stri
     ));
     let res = (|| -> std::io::Result<()> {
         let mut reader = File::open(source)?;
-        let mut writer = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&temporary)?;
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        let mut writer = options.open(&temporary)?;
         let mut buf = vec![0u8; 1024 * 1024];
         loop {
             let n = reader.read(&mut buf)?;
@@ -769,7 +773,8 @@ fn atomic_install_file(source: &Path, dest: &Path, mode: u32) -> Result<(), Stri
         writer.flush()?;
         writer.sync_all()?;
         drop(writer);
-        fs::set_permissions(&temporary, fs::Permissions::from_mode(mode))?;
+        #[cfg(unix)]
+        fs::set_permissions(&temporary, fs::Permissions::from_mode(_mode))?;
         fs::rename(&temporary, dest)
     })();
     if res.is_err() {
@@ -867,6 +872,8 @@ fn smoke_check_candidate(candidate: &Path) -> Result<(), String> {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    crate::win32::configure_background_command(&mut command);
+    #[cfg(unix)]
     // SAFETY: setsid is async-signal-safe in pre_exec.
     unsafe {
         command.pre_exec(|| {
@@ -883,9 +890,16 @@ fn smoke_check_candidate(candidate: &Path) -> Result<(), String> {
             Ok(Some(st)) => break st,
             Ok(None) => {
                 if deadline.expired() {
-                    let pid = child.id() as libc::pid_t;
-                    unsafe {
-                        libc::killpg(pid, libc::SIGKILL);
+                    #[cfg(unix)]
+                    {
+                        let pid = child.id() as libc::pid_t;
+                        unsafe {
+                            libc::killpg(pid, libc::SIGKILL);
+                        }
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        let _ = child.kill();
                     }
                     let _ = child.wait();
                     return Err(format!(
@@ -1114,13 +1128,16 @@ pub fn deploy_engine(
     if !candidate.is_file() {
         return Err(format!("candidate {} is not a file", candidate.display()));
     }
-    let cand_c = CString::new(candidate.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
-    // SAFETY: valid NUL-terminated path.
-    if unsafe { libc::access(cand_c.as_ptr(), libc::X_OK) } != 0 {
-        return Err(format!(
-            "candidate {} is not executable",
-            candidate.display()
-        ));
+    #[cfg(unix)]
+    {
+        let cand_c = CString::new(candidate.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
+        // SAFETY: valid NUL-terminated path.
+        if unsafe { libc::access(cand_c.as_ptr(), libc::X_OK) } != 0 {
+            return Err(format!(
+                "candidate {} is not executable",
+                candidate.display()
+            ));
+        }
     }
     let size = fs::metadata(&candidate).map_err(|e| e.to_string())?.len();
     if size > MAX_ENGINE_BYTES {
@@ -1300,14 +1317,15 @@ pub fn managed_engine_destination(root: &Path, environment: &Env) -> PathBuf {
     let path = match raw {
         Some(custom) => expanduser(custom),
         None => {
-            let slotted = root.join("current/bin/tofu-db");
-            let flat_bin = root.join("bin/tofu-db");
+            let bin = crate::win32::exe_name("tofu-db");
+            let slotted = root.join("current/bin").join(&bin);
+            let flat_bin = root.join("bin").join(&bin);
             if slotted.is_file() {
                 slotted
             } else if flat_bin.is_file() {
                 flat_bin
             } else {
-                root.join("target/release/tofu-db")
+                root.join("target/release").join(&bin)
             }
         }
     };
@@ -1326,16 +1344,33 @@ fn try_gate_lock_nonblocking(root: &Path) -> Result<Option<FlockLease>, String> 
         .truncate(false)
         .open(&lock_path)
         .map_err(|e| e.to_string())?;
-    // SAFETY: file descriptor is open.
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        let err = std::io::Error::last_os_error();
-        if err.raw_os_error() == Some(libc::EWOULDBLOCK) || err.raw_os_error() == Some(libc::EAGAIN)
-        {
-            return Ok(None);
+    #[cfg(unix)]
+    {
+        // SAFETY: file descriptor is open.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EWOULDBLOCK)
+                || err.raw_os_error() == Some(libc::EAGAIN)
+            {
+                return Ok(None);
+            }
+            return Err(err.to_string());
         }
-        return Err(err.to_string());
+        Ok(Some(FlockLease::from_owned(OwnedFd::from(file))))
     }
-    Ok(Some(FlockLease::from_owned(OwnedFd::from(file))))
+    #[cfg(windows)]
+    {
+        match crate::win32::lock_file(&file, true, true) {
+            Ok(()) => Ok(Some(FlockLease::from_file(file))),
+            Err(err)
+                if err.kind() == std::io::ErrorKind::WouldBlock
+                    || err.raw_os_error() == Some(33) =>
+            {
+                Ok(None)
+            }
+            Err(err) => Err(err.to_string()),
+        }
+    }
 }
 
 fn uncertified_engine_override(
@@ -1544,7 +1579,7 @@ pub fn prepare_managed_engine(
     }))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

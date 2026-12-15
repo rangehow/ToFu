@@ -12,7 +12,10 @@ use crate::envpolicy::process_environment;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::FileExt;
+#[cfg(windows)]
+use std::os::windows::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 pub const RECORD_FORMAT: &str = "tofu.engine-certification.v1";
@@ -106,7 +109,10 @@ pub fn sha256_descriptor(file: &fs::File) -> std::io::Result<String> {
     let mut buffer = vec![0u8; 1024 * 1024];
     let mut offset: u64 = 0;
     loop {
+        #[cfg(unix)]
         let read = file.read_at(&mut buffer, offset)?;
+        #[cfg(windows)]
+        let read = file.seek_read(&mut buffer, offset)?;
         if read == 0 {
             break;
         }
@@ -368,7 +374,7 @@ pub fn parse_engine_override(payload: &Value) -> Result<Value, String> {
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use serde_json::json;

@@ -29,21 +29,21 @@ export function renderAutopilotRunNoticeBlock(
   }
   const labels: Record<Exclude<typeof block.value.reason, 'worker_lost'>, readonly [string, string]> = {
     yielded_to_human: ['autopilot.endedYielded',
-      'Autopilot stood down — you sent a message, so it stopped here'],
+      'Autonomous mode stood down — you sent a message, so it handed back control'],
     aborted_mid_vu: ['autopilot.endedAborted',
-      'Autopilot stopped — the turn was cancelled while it was working'],
+      'Autonomous mode stopped — the turn was cancelled while it was working'],
     superseded: ['autopilot.endedSuperseded',
-      'Autopilot stood down — a newer turn took over this conversation'],
+      'Autonomous mode stood down — a newer turn took over this conversation'],
     budget_exhausted: ['autopilot.endedBudget',
-      'Autopilot stopped early — it hit its turn budget (needs review)'],
+      'Autonomous mode paused — reached its step budget (needs review)'],
     no_progress: ['autopilot.endedNoProgress',
-      'Autopilot stopped early — it stopped making progress (needs review)'],
+      'Autonomous mode paused — no further measurable progress (needs review)'],
     stuck: ['autopilot.endedStuck',
-      'Autopilot stopped early — it was repeating itself (needs review)'],
+      'Autonomous mode paused — detected repeated steps (needs review)'],
     stalled: ['autopilot.endedStalled',
-      'Goal mode stopped — a full budget window passed with zero verified progress (needs review)'],
+      'Autonomous mode paused — no verified progress across a full budget window (needs review)'],
     vu_blocked: ['autopilot.endedBlocked',
-      'Goal mode blocked — the verifier declared a genuine impasse (needs review)'],
+      'Autonomous mode paused — hit a blocker that needs your decision'],
   };
   const document = node.ownerDocument;
   const notice = document.createElement('div');

@@ -10,14 +10,28 @@ use crate::envpolicy::Env;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
-const DATA_ROOT_ENV_KEYS: [&str; 4] = [
+const DATA_ROOT_ENV_KEYS: [&str; 6] = [
     "TOFU_DATA_DIR",
     "TOFU_DATA_LAYOUT",
     "XDG_DATA_HOME",
     "LOCALAPPDATA",
+    "USERPROFILE",
+    "HOME",
 ];
+#[cfg(unix)]
 const DEFAULT_HEARTBEAT_ROOT: &str = "/tmp/tofu/heartbeat";
 const HEARTBEAT_FILE_NAME: &str = "server.heartbeat";
+
+fn default_heartbeat_root() -> PathBuf {
+    #[cfg(unix)]
+    {
+        PathBuf::from(DEFAULT_HEARTBEAT_ROOT)
+    }
+    #[cfg(not(unix))]
+    {
+        std::env::temp_dir().join("tofu").join("heartbeat")
+    }
+}
 
 fn populated(path: &Path) -> bool {
     std::fs::read_dir(path)
@@ -45,15 +59,55 @@ fn absolute(raw: &str) -> PathBuf {
     out
 }
 
-fn per_user_base(environment: &Env) -> PathBuf {
+fn per_user_base_for(environment: &Env, is_windows: bool) -> PathBuf {
+    if is_windows {
+        let base = environment
+            .get("LOCALAPPDATA")
+            .map(|value| value.trim())
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var("LOCALAPPDATA")
+                    .ok()
+                    .map(|value| value.trim().to_owned())
+                    .filter(|value| !value.is_empty())
+                    .map(PathBuf::from)
+            })
+            .or_else(|| {
+                environment
+                    .get("USERPROFILE")
+                    .map(|value| value.trim())
+                    .filter(|value| !value.is_empty())
+                    .map(|home| PathBuf::from(home).join("AppData").join("Local"))
+            })
+            .or_else(|| {
+                std::env::var("USERPROFILE")
+                    .ok()
+                    .map(|value| value.trim().to_owned())
+                    .filter(|value| !value.is_empty())
+                    .map(|home| PathBuf::from(home).join("AppData").join("Local"))
+            })
+            .unwrap_or_else(|| std::env::temp_dir().join("TofuLocalAppData"));
+        return base.join("Tofu");
+    }
     let base = environment
         .get("XDG_DATA_HOME")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| {
-            PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".local/share")
+            let home = environment
+                .get("HOME")
+                .filter(|value| !value.is_empty())
+                .cloned()
+                .or_else(|| std::env::var("HOME").ok())
+                .unwrap_or_default();
+            PathBuf::from(home).join(".local/share")
         });
     base.join("Tofu")
+}
+
+fn per_user_base(environment: &Env) -> PathBuf {
+    per_user_base_for(environment, cfg!(windows))
 }
 
 /// `resolve_runtime_base(environment, repository_root=project, allow_probe=False)`.
@@ -141,13 +195,12 @@ pub fn instance_heartbeat_path(data_directory: &Path, heartbeat_directory: &str)
     if !heartbeat_directory.trim().is_empty() {
         return PathBuf::from(heartbeat_directory).join(HEARTBEAT_FILE_NAME);
     }
-    let real =
-        std::fs::canonicalize(data_directory).unwrap_or_else(|_| data_directory.to_path_buf());
+    let real = crate::win32::canonical_path(data_directory);
     let identity: String = Sha256::digest(real.to_string_lossy().as_bytes())
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect();
-    PathBuf::from(DEFAULT_HEARTBEAT_ROOT)
+    default_heartbeat_root()
         .join(identity)
         .join(HEARTBEAT_FILE_NAME)
 }
@@ -179,5 +232,28 @@ mod tests {
             PathBuf::from("/hb/server.heartbeat")
         );
         let _ = std::fs::remove_dir_all(&project);
+    }
+
+    #[test]
+    fn windows_per_user_base_prefers_localappdata_then_userprofile() {
+        let mut env = Env::new();
+        env.insert(
+            "LOCALAPPDATA".into(),
+            r"C:\Users\Alice\AppData\Local".into(),
+        );
+        env.insert("USERPROFILE".into(), r"C:\Users\Alice".into());
+        assert_eq!(
+            per_user_base_for(&env, true),
+            PathBuf::from(r"C:\Users\Alice\AppData\Local").join("Tofu")
+        );
+
+        env.remove("LOCALAPPDATA");
+        assert_eq!(
+            per_user_base_for(&env, true),
+            PathBuf::from(r"C:\Users\Alice")
+                .join("AppData")
+                .join("Local")
+                .join("Tofu")
+        );
     }
 }

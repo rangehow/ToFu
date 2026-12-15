@@ -7,7 +7,6 @@ use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -438,12 +437,12 @@ pub fn mq_paths_fingerprint(root: &str, paths: &[String]) -> String {
             Ok(info) => {
                 entries.push(json!([
                     p,
-                    info.mode(),
-                    info.size(),
-                    info.mtime() * 1_000_000_000 + info.mtime_nsec(),
-                    info.ctime() * 1_000_000_000 + info.ctime_nsec(),
-                    info.ino(),
-                    info.dev(),
+                    crate::fs_compat::meta_mode(&info),
+                    info.len(),
+                    crate::fs_compat::meta_mtime_ns(&info),
+                    crate::fs_compat::meta_ctime_ns(&info),
+                    crate::fs_compat::meta_ino(&info),
+                    crate::fs_compat::meta_dev(&info),
                 ]));
             }
             Err(_) => {

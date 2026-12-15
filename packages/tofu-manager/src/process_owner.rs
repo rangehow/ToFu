@@ -15,7 +15,9 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, Write};
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+#[cfg(unix)]
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -89,36 +91,35 @@ fn read_process_stat(pid: i64) -> Result<(String, String, i64), io::Error> {
 }
 
 fn current_hostname() -> Option<String> {
-    let mut buffer = [0u8; 256];
-    let result =
-        unsafe { libc::gethostname(buffer.as_mut_ptr() as *mut libc::c_char, buffer.len()) };
-    if result != 0 {
-        return None;
-    }
-    let end = buffer
-        .iter()
-        .position(|byte| *byte == 0)
-        .unwrap_or(buffer.len());
-    Some(String::from_utf8_lossy(&buffer[..end]).into_owned())
+    let host = crate::procfs::hostname();
+    (!host.is_empty()).then_some(host)
 }
 
 /// Exact port of `lib.process_owner.process_owner`.
 pub fn current_process_owner() -> Option<Object> {
-    let host = current_hostname()?;
-    let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id")
-        .ok()?
-        .trim()
-        .to_owned();
-    let pid_namespace = fs::metadata("/proc/self/ns/pid").ok()?.ino().to_string();
-    let pid = std::process::id() as i64;
-    let (started, _, _) = read_process_stat(pid).ok()?;
-    let mut map = Object::new();
-    map.insert("host".into(), Value::String(host));
-    map.insert("boot".into(), Value::String(boot));
-    map.insert("pid_namespace".into(), Value::String(pid_namespace));
-    map.insert("pid".into(), json!(pid));
-    map.insert("started".into(), Value::String(started));
-    Some(map)
+    #[cfg(unix)]
+    {
+        let host = current_hostname()?;
+        let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id")
+            .ok()?
+            .trim()
+            .to_owned();
+        let pid_namespace = fs::metadata("/proc/self/ns/pid").ok()?.ino().to_string();
+        let pid = std::process::id() as i64;
+        let (started, _, _) = read_process_stat(pid).ok()?;
+        let mut map = Object::new();
+        map.insert("host".into(), Value::String(host));
+        map.insert("boot".into(), Value::String(boot));
+        map.insert("pid_namespace".into(), Value::String(pid_namespace));
+        map.insert("pid".into(), json!(pid));
+        map.insert("started".into(), Value::String(started));
+        Some(map)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = current_hostname();
+        None
+    }
 }
 
 /// Exact port of `lib.process_owner._well_formed`.
@@ -261,19 +262,20 @@ fn write_private_json_atomic(path: &Path, payload: &Value) -> io::Result<()> {
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     let mut builder = DirBuilder::new();
-    builder.recursive(true).mode(0o700);
+    builder.recursive(true);
+    #[cfg(unix)]
+    builder.mode(0o700);
     builder.create(parent)?;
 
     let pid = std::process::id();
     let (mut file, temporary) = loop {
         let seq = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let candidate = parent.join(format!(".process-exit-{pid}-{seq}.tmp"));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&candidate)
-        {
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        match options.open(&candidate) {
             Ok(file) => break (file, candidate),
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(err) => return Err(err),
@@ -281,17 +283,20 @@ fn write_private_json_atomic(path: &Path, payload: &Value) -> io::Result<()> {
     };
 
     let result = (|| {
-        let fd = file.as_raw_fd();
-        loop {
-            let rc = unsafe { libc::fchmod(fd, 0o600) };
-            if rc == 0 {
-                break;
+        #[cfg(unix)]
+        {
+            let fd = file.as_raw_fd();
+            loop {
+                let rc = unsafe { libc::fchmod(fd, 0o600) };
+                if rc == 0 {
+                    break;
+                }
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
             }
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(err);
         }
         let mut text = crate::json::python_pretty(payload);
         text.push('\n');
@@ -331,7 +336,7 @@ pub fn record_exit(owner: &Value, directory: &Path) -> Result<PathBuf, RecordExi
     Ok(path)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;

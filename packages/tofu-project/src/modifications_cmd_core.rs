@@ -11,7 +11,6 @@ use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use crate::error::{ProjectError, ProjectResult};
@@ -225,11 +224,11 @@ pub fn mc_parse_log_records(raw_b64: &str) -> ProjectResult<Vec<Value>> {
 
 fn stat_identity_vec(m: &fs::Metadata) -> Value {
     json!([
-        m.dev(),
-        m.ino(),
+        crate::fs_compat::meta_dev(m),
+        crate::fs_compat::meta_ino(m),
         m.len(),
-        m.mtime() * 1_000_000_000 + m.mtime_nsec(),
-        m.ctime() * 1_000_000_000 + m.ctime_nsec(),
+        crate::fs_compat::meta_mtime_ns(m),
+        crate::fs_compat::meta_ctime_ns(m),
     ])
 }
 
@@ -249,7 +248,7 @@ pub fn mc_clean_stale_tmp(session_dir: &str, records_dir: &str, now_s: f64, min_
             let Ok(meta) = fs::metadata(&p) else {
                 continue;
             };
-            let mtime = meta.mtime() as f64 + (meta.mtime_nsec() as f64 / 1_000_000_000.0);
+            let mtime = crate::fs_compat::meta_mtime_secs_f64(&meta);
             if now_s - mtime < min_age_s {
                 continue;
             }
@@ -969,44 +968,52 @@ pub fn rc_is_child_reading_stdin(
     stdin_pipe_ino: u64,
     non_interactive: &[String],
 ) -> Value {
-    let non_int: HashSet<&str> = non_interactive.iter().map(String::as_str).collect();
-    let mut found_non_interactive = false;
-    for &pid in pids {
-        let Ok(meta) = fs::metadata(format!("/proc/{pid}/fd/0")) else {
-            continue;
-        };
-        if meta.ino() != stdin_pipe_ino {
-            continue;
-        }
-        let Ok(sc) = fs::read_to_string(format!("/proc/{pid}/syscall")) else {
-            continue;
-        };
-        let parts: Vec<&str> = sc.split_whitespace().collect();
-        if parts.len() < 2 || parts[0] == "running" {
-            continue;
-        }
-        let Ok(syscall_nr) = parts[0].parse::<i64>() else {
-            continue;
-        };
-        let arg0_str = parts[1].strip_prefix("0x").unwrap_or(parts[1]);
-        let Ok(arg0) = u64::from_str_radix(arg0_str, 16) else {
-            continue;
-        };
-        if syscall_nr == 0 && arg0 == 0 {
-            let comm = fs::read_to_string(format!("/proc/{pid}/comm"))
-                .map(|s| s.trim().to_owned())
-                .unwrap_or_else(|_| "?".to_owned());
-            if non_int.contains(comm.as_str()) {
-                found_non_interactive = true;
+    #[cfg(not(unix))]
+    {
+        let _ = (pids, stdin_pipe_ino, non_interactive);
+        json!({"kind": "none"})
+    }
+    #[cfg(unix)]
+    {
+        let non_int: HashSet<&str> = non_interactive.iter().map(String::as_str).collect();
+        let mut found_non_interactive = false;
+        for &pid in pids {
+            let Ok(meta) = fs::metadata(format!("/proc/{pid}/fd/0")) else {
+                continue;
+            };
+            if crate::fs_compat::meta_ino(&meta) != stdin_pipe_ino {
                 continue;
             }
-            return json!({"kind": "interactive", "pid": pid, "comm": comm});
+            let Ok(sc) = fs::read_to_string(format!("/proc/{pid}/syscall")) else {
+                continue;
+            };
+            let parts: Vec<&str> = sc.split_whitespace().collect();
+            if parts.len() < 2 || parts[0] == "running" {
+                continue;
+            }
+            let Ok(syscall_nr) = parts[0].parse::<i64>() else {
+                continue;
+            };
+            let arg0_str = parts[1].strip_prefix("0x").unwrap_or(parts[1]);
+            let Ok(arg0) = u64::from_str_radix(arg0_str, 16) else {
+                continue;
+            };
+            if syscall_nr == 0 && arg0 == 0 {
+                let comm = fs::read_to_string(format!("/proc/{pid}/comm"))
+                    .map(|s| s.trim().to_owned())
+                    .unwrap_or_else(|_| "?".to_owned());
+                if non_int.contains(comm.as_str()) {
+                    found_non_interactive = true;
+                    continue;
+                }
+                return json!({"kind": "interactive", "pid": pid, "comm": comm});
+            }
         }
-    }
-    if found_non_interactive {
-        json!({"kind": "non_interactive"})
-    } else {
-        json!({"kind": "none"})
+        if found_non_interactive {
+            json!({"kind": "non_interactive"})
+        } else {
+            json!({"kind": "none"})
+        }
     }
 }
 
@@ -1172,9 +1179,25 @@ pub fn rc_find_project_venv(
     }
     loop {
         let venv = current.join(".venv");
-        let venv_bin = venv.join("bin");
         if venv.join("pyvenv.cfg").is_file() {
-            let python = venv_bin.join("python");
+            #[cfg(unix)]
+            let (venv_bin, python) = {
+                let bin = venv.join("bin");
+                let py = bin.join("python");
+                (bin, py)
+            };
+            #[cfg(not(unix))]
+            let (venv_bin, python) = {
+                let scripts = venv.join("Scripts");
+                let py_exe = scripts.join("python.exe");
+                if crate::fs_compat::is_executable_file(&py_exe) {
+                    (scripts, py_exe)
+                } else {
+                    let bin = venv.join("bin");
+                    let py = bin.join("python");
+                    (bin, py)
+                }
+            };
             if restricted {
                 let real_venv = fs::canonicalize(&venv).unwrap_or_else(|_| venv.clone());
                 if !real_venv.starts_with(&root_p) {
@@ -1183,9 +1206,7 @@ pub fn rc_find_project_venv(
                     ));
                 }
             }
-            let py_exec = fs::metadata(&python)
-                .map(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
-                .unwrap_or(false);
+            let py_exec = crate::fs_compat::is_executable_file(&python);
             if !py_exec {
                 return Ok(json!({"status": "unavailable"}));
             }

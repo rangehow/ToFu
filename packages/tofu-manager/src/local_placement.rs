@@ -7,10 +7,13 @@
 use crate::envpolicy::Env;
 use crate::json::Object;
 use serde_json::{json, Value};
+#[cfg(unix)]
 use std::ffi::CString;
 use std::fs::{self, File};
 use std::io::{self, Read};
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::time::Instant;
@@ -171,25 +174,37 @@ impl Placement {
 }
 
 pub fn user_id() -> u32 {
-    // SAFETY: getuid has no preconditions.
-    unsafe { libc::getuid() }
+    #[cfg(unix)]
+    {
+        // SAFETY: getuid has no preconditions.
+        unsafe { libc::getuid() }
+    }
+    #[cfg(not(unix))]
+    {
+        0
+    }
 }
 
-/// Process HOME from `HOME` env or `/etc/passwd` (`Path.home()`).
+/// Process HOME from `HOME`/`USERPROFILE` env or `/etc/passwd` (`Path.home()`).
 pub fn process_home() -> Option<PathBuf> {
-    if let Ok(home) = std::env::var("HOME") {
-        if !home.is_empty() {
-            return Some(PathBuf::from(home));
+    for key in ["HOME", "USERPROFILE"] {
+        if let Ok(home) = std::env::var(key) {
+            if !home.is_empty() {
+                return Some(PathBuf::from(home));
+            }
         }
     }
-    // SAFETY: getpwuid returns a pointer into static memory or null; we only copy pw_dir.
-    unsafe {
-        let pw = libc::getpwuid(libc::getuid());
-        if !pw.is_null() && !(*pw).pw_dir.is_null() {
-            let dir = std::ffi::CStr::from_ptr((*pw).pw_dir);
-            if let Ok(text) = dir.to_str() {
-                if !text.is_empty() {
-                    return Some(PathBuf::from(text));
+    #[cfg(unix)]
+    {
+        // SAFETY: getpwuid returns a pointer into static memory or null; we only copy pw_dir.
+        unsafe {
+            let pw = libc::getpwuid(libc::getuid());
+            if !pw.is_null() && !(*pw).pw_dir.is_null() {
+                let dir = std::ffi::CStr::from_ptr((*pw).pw_dir);
+                if let Ok(text) = dir.to_str() {
+                    if !text.is_empty() {
+                        return Some(PathBuf::from(text));
+                    }
                 }
             }
         }
@@ -609,12 +624,23 @@ pub fn nearest_existing(path: &Path) -> PathBuf {
 }
 
 pub fn ensure_private_directory(path: &Path) -> io::Result<()> {
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(path)?;
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    builder.mode(0o700);
+    builder.create(path)?;
     let meta = fs::symlink_metadata(path)?;
-    if !meta.file_type().is_dir() || meta.uid() != user_id() || (meta.mode() & 0o077) != 0 {
+    if !meta.file_type().is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "placement root is not a private directory: {}",
+                path.display()
+            ),
+        ));
+    }
+    #[cfg(unix)]
+    if meta.uid() != user_id() || (meta.mode() & 0o077) != 0 {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             format!(
@@ -635,42 +661,58 @@ pub fn reserve_bytes(total_bytes: u64) -> u64 {
 }
 
 pub fn statvfs_usage(path: &Path) -> Option<(u64, u64)> {
-    let target = nearest_existing(path);
-    let raw = CString::new(target.as_os_str().as_bytes()).ok()?;
-    // SAFETY: zeroed statvfs is valid out-parameter.
-    let mut info: libc::statvfs = unsafe { std::mem::zeroed() };
-    // SAFETY: raw is NUL-terminated path; info is valid out-parameter.
-    if unsafe { libc::statvfs(raw.as_ptr(), &mut info) } != 0 {
-        return None;
+    #[cfg(unix)]
+    {
+        let target = nearest_existing(path);
+        let raw = CString::new(target.as_os_str().as_bytes()).ok()?;
+        // SAFETY: zeroed statvfs is valid out-parameter.
+        let mut info: libc::statvfs = unsafe { std::mem::zeroed() };
+        // SAFETY: raw is NUL-terminated path; info is valid out-parameter.
+        if unsafe { libc::statvfs(raw.as_ptr(), &mut info) } != 0 {
+            return None;
+        }
+        let frsize = if info.f_frsize > 0 {
+            info.f_frsize as u128
+        } else {
+            info.f_bsize as u128
+        };
+        let total = u64::try_from((info.f_blocks as u128).saturating_mul(frsize)).ok()?;
+        let free = u64::try_from((info.f_bavail as u128).saturating_mul(frsize)).ok()?;
+        Some((total, free))
     }
-    let frsize = if info.f_frsize > 0 {
-        info.f_frsize as u128
-    } else {
-        info.f_bsize as u128
-    };
-    let total = u64::try_from((info.f_blocks as u128).saturating_mul(frsize)).ok()?;
-    let free = u64::try_from((info.f_bavail as u128).saturating_mul(frsize)).ok()?;
-    Some((total, free))
+    #[cfg(windows)]
+    {
+        let (total, free) = crate::win32::disk_capacity_bytes(path);
+        Some((total?, free?))
+    }
 }
 
 pub fn has_free_inodes(path: &Path, required: u64) -> bool {
-    let target = nearest_existing(path);
-    let Ok(raw) = CString::new(target.as_os_str().as_bytes()) else {
-        return false;
-    };
-    // SAFETY: zeroed statvfs is valid out-parameter.
-    let mut info: libc::statvfs = unsafe { std::mem::zeroed() };
-    // SAFETY: raw is NUL-terminated path; info is valid out-parameter.
-    if unsafe { libc::statvfs(raw.as_ptr(), &mut info) } != 0 {
-        return false;
+    #[cfg(unix)]
+    {
+        let target = nearest_existing(path);
+        let Ok(raw) = CString::new(target.as_os_str().as_bytes()) else {
+            return false;
+        };
+        // SAFETY: zeroed statvfs is valid out-parameter.
+        let mut info: libc::statvfs = unsafe { std::mem::zeroed() };
+        // SAFETY: raw is NUL-terminated path; info is valid out-parameter.
+        if unsafe { libc::statvfs(raw.as_ptr(), &mut info) } != 0 {
+            return false;
+        }
+        let total = info.f_files as u64;
+        if total == 0 {
+            return true;
+        }
+        let reserve = (total / 4).min(128u64.max(8192u64.min(total / 100)));
+        let avail = info.f_favail as u64;
+        avail > 0 && avail >= required.saturating_add(reserve)
     }
-    let total = info.f_files as u64;
-    if total == 0 {
-        return true;
+    #[cfg(not(unix))]
+    {
+        let _ = (path, required);
+        true
     }
-    let reserve = (total / 4).min(128u64.max(8192u64.min(total / 100)));
-    let avail = info.f_favail as u64;
-    avail > 0 && avail >= required.saturating_add(reserve)
 }
 
 pub fn has_free_space(path: &Path, required_bytes: u64, required_inodes: u64) -> bool {
@@ -846,16 +888,12 @@ fn conventionally_age_cleaned(path: &str) -> bool {
 }
 
 fn which_on_path(binary: &str) -> bool {
+    let name = crate::win32::exe_name(binary);
     let path_var = std::env::var_os("PATH").unwrap_or_default();
     for dir in std::env::split_paths(&path_var) {
-        let candidate = dir.join(binary);
-        if candidate.is_file() {
-            if let Ok(raw) = CString::new(candidate.as_os_str().as_bytes()) {
-                // SAFETY: raw is NUL-terminated path.
-                if unsafe { libc::access(raw.as_ptr(), libc::X_OK) } == 0 {
-                    return true;
-                }
-            }
+        let candidate = dir.join(&name);
+        if crate::server_binary::is_executable_file(&candidate) {
+            return true;
         }
     }
     false
@@ -927,18 +965,32 @@ fn same_volume(source: &Volume, target: &Volume, source_path: &Path, target_path
     if !source.device.is_empty() && !target.device.is_empty() {
         return source.device == target.device;
     }
-    match (fs::metadata(source_path), fs::metadata(target_path)) {
-        (Ok(a), Ok(b)) => a.dev() == b.dev(),
-        _ => false,
+    #[cfg(unix)]
+    {
+        match (fs::metadata(source_path), fs::metadata(target_path)) {
+            (Ok(a), Ok(b)) => a.dev() == b.dev(),
+            _ => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        source_path.components().next() == target_path.components().next()
     }
 }
 
 fn access_wx(path: &Path) -> bool {
-    let Ok(raw) = CString::new(path.as_os_str().as_bytes()) else {
-        return false;
-    };
-    // SAFETY: raw is a valid NUL-terminated path.
-    unsafe { libc::access(raw.as_ptr(), libc::W_OK | libc::X_OK) == 0 }
+    #[cfg(unix)]
+    {
+        let Ok(raw) = CString::new(path.as_os_str().as_bytes()) else {
+            return false;
+        };
+        // SAFETY: raw is a valid NUL-terminated path.
+        unsafe { libc::access(raw.as_ptr(), libc::W_OK | libc::X_OK) == 0 }
+    }
+    #[cfg(not(unix))]
+    {
+        path.is_dir()
+    }
 }
 
 pub fn choose_local_root(
@@ -1097,9 +1149,16 @@ pub fn choose_local_root(
         let ok = if create {
             ensure_private_directory(&candidate).is_ok()
         } else if let Ok(meta) = fs::symlink_metadata(&candidate) {
-            meta.file_type().is_dir()
-                && meta.uid() == user_id()
-                && (meta.permissions().mode() & 0o077) == 0
+            #[cfg(unix)]
+            {
+                meta.file_type().is_dir()
+                    && meta.uid() == user_id()
+                    && (meta.permissions().mode() & 0o077) == 0
+            }
+            #[cfg(not(unix))]
+            {
+                meta.file_type().is_dir()
+            }
         } else {
             true
         };
@@ -1194,6 +1253,7 @@ mod tests {
         assert_eq!(reserve_bytes(4 * GIB), GIB);
     }
 
+    #[cfg(unix)]
     #[test]
     fn realpath_non_strict_resolves_symlinks_and_nonexistent_tails() {
         let base = std::env::temp_dir().join(format!("tofu-lp-rp-{}", std::process::id()));

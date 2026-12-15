@@ -37,6 +37,7 @@ import {
   renderTurnActions,
   renderTurnFooter,
 } from './renderers/turn-chrome';
+import { classifyInternalWakeTurn } from '../presentation/lead-signal-classification';
 
 type ToolBlocksModule = typeof import('./renderers/tool-blocks');
 type LazyToolResultModule = typeof import('./lazy-tool-result');
@@ -85,10 +86,6 @@ const goalRecoveryLoader = createLazyLoader<GoalRecoveryModule>(() => import('./
 const planBlocksLoader = createLazyLoader<PlanBlocksModule>(() => import('./renderers/plan-blocks'));
 const coordinatorReportLoader = createLazyLoader<CoordinatorReportModule>(() => import('./renderers/coordinator-report-block'));
 const machineBriefLoader = createLazyLoader<MachineBriefModule>(() => import('./renderers/machine-brief-block'));
-
-function isMachineBriefTurn(turn: { actor?: string; metadata?: { origin?: { initiator?: string } } } | undefined): boolean {
-  return turn?.actor === 'virtual_user' && turn.metadata?.origin?.initiator === 'brain';
-}
 
 export function createLazyClassicConversationRenderers(
   ports: ClassicConversationRendererPorts,
@@ -152,7 +149,7 @@ export function createLazyClassicConversationRenderers(
       }
       if (block.kind !== 'thinking') disposeThinkingBody(node);
 
-      if (block.kind === 'text' && isMachineBriefTurn(context.turn)) {
+      if (block.kind === 'text' && classifyInternalWakeTurn(context.turn) !== null) {
         runLazy(node, machineBriefLoader, (mod) => mod.renderMachineBriefBlock(node, block, ports, context.turn));
       } else if (block.kind === 'text') {
         renderTextBlock(node, block, ports, context.turn);

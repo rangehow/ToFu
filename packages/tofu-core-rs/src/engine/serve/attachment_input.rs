@@ -1305,381 +1305,391 @@ mod hydration_tests {
         assert_eq!(history.content, "look at these images");
     }
 
-    /// The on-disk split itself: an unopenable file is stale, a file whose bytes
-    /// disagree with the retained size/digest is corrupt (and says how).
-    #[test]
-    fn byte_verification_separates_a_short_file_from_a_wrong_digest() {
-        let path = std::env::temp_dir().join(format!(
-            "tofu-attachment-verify-{}-{:?}.bin",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        std::fs::write(&path, b"not-the-retained-bytes")
-            .expect("a scratch file under the test temp dir");
-        let file = std::fs::File::open(&path).expect("the scratch file reopens");
+    #[cfg(unix)]
+    mod unix_retained_tests {
+        use super::*;
 
-        let resolution = verify_source_file(file, 4, &"b".repeat(64));
-        std::fs::remove_file(&path).ok();
+        /// The on-disk split itself: an unopenable file is stale, a file whose bytes
+        /// disagree with the retained size/digest is corrupt (and says how).
+        #[test]
+        fn byte_verification_separates_a_short_file_from_a_wrong_digest() {
+            let path = std::env::temp_dir().join(format!(
+                "tofu-attachment-verify-{}-{:?}.bin",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            std::fs::write(&path, b"not-the-retained-bytes")
+                .expect("a scratch file under the test temp dir");
+            let file = std::fs::File::open(&path).expect("the scratch file reopens");
 
-        let Resolution::Corrupt {
-            cause:
-                Corrupt::DigestMismatch {
-                    expected_size,
-                    actual_size,
-                    actual_digest,
-                    hashed_bytes,
-                    ..
-                },
-        } = resolution
-        else {
-            panic!("changed bytes must be corrupt, not absent");
-        };
-        assert_eq!(expected_size, 4);
-        assert_eq!(actual_size, b"not-the-retained-bytes".len() as u64);
-        assert_eq!(hashed_bytes, 5, "one byte past the retained size");
-        assert_eq!(actual_digest, format!("{:x}", Sha256::digest(b"not-t")));
-    }
+            let resolution = verify_source_file(file, 4, &"b".repeat(64));
+            std::fs::remove_file(&path).ok();
 
-    /// The skip type maps back to the resolution it came from, so a resolver can
-    /// be scripted with the same vocabulary the loop reports.
-    #[test]
-    fn a_scripted_skip_survives_the_resolution_boundary() {
-        assert!(matches!(
-            skip(Skip::Stale(Stale::ReferenceDrift)),
-            Resolution::Stale {
-                cause: Stale::ReferenceDrift
-            }
-        ));
-        assert!(matches!(
-            skip(Skip::Corrupt(Corrupt::ContentMismatch)),
-            Resolution::Corrupt {
-                cause: Corrupt::ContentMismatch
-            }
-        ));
-    }
-
-    // ---- the classifier itself: authority answer -> fatal / skip -------------
-
-    fn image_record(id: &str) -> Value {
-        json!({
-            "id": id,
-            "scope": "attachment",
-            "stored_name": "stored-image.png",
-            "size_bytes": PNG.len(),
-            "name": "shot.png",
-            "sha256": "b".repeat(64),
-            "media_metadata_json": json!({
-                "media_kind":"image","status":"ready","mime_type":"image/png"
-            })
-            .to_string(),
-        })
-    }
-
-    fn video_record(id: &str) -> Value {
-        json!({
-            "id": id,
-            "scope": "attachment",
-            "stored_name": "stored-clip.mp4",
-            "size_bytes": VIDEO.len(),
-            "name": "clip.mp4",
-            "sha256": "c".repeat(64),
-            "media_metadata_json": json!({
-                "media_kind":"video","status":"ready","mime_type":"video/mp4"
-            })
-            .to_string(),
-        })
-    }
-
-    /// Drive the real classifier through the real resolver and the real loop, so
-    /// a mutation anywhere on that path fails here.
-    fn settle_image(
-        messages: &mut [Arc<Message>],
-        retained: RetainedRecord,
-    ) -> Result<Vec<DroppedAttachment>, ProviderOutcome> {
-        hydrate_with(
-            messages,
-            |reference| {
-                resolve_image_reference(
-                    reference,
-                    |_id| retained.clone(),
-                    |_record, _size, _digest| unreachable!("no read before the row is classified"),
-                )
-            },
-            |_reference, _budget| unreachable!("no videos"),
-        )
-    }
-
-    /// The owner-identity invariant outranks whatever the authority answered: it
-    /// must abort, and it must never surface as an absent attachment.
-    #[test]
-    fn a_foreign_owner_outranks_a_readable_row() {
-        assert_eq!(
-            classify_retained_record(7, 1, Ok(image_record("image-1"))),
-            RetainedRecord::ForeignOwner
-        );
-        assert_eq!(
-            classify_retained_record(7, 1, Err(())),
-            RetainedRecord::ForeignOwner
-        );
-    }
-
-    /// An unanswered query is a transport fault, not an absent row; only a row
-    /// outside the retained scopes is absent.
-    #[test]
-    fn an_unanswered_query_is_not_an_absent_row() {
-        assert_eq!(
-            classify_retained_record(1, 1, Err(())),
-            RetainedRecord::Unavailable
-        );
-        let mut draft = image_record("image-1");
-        draft["scope"] = json!("draft");
-        assert_eq!(
-            classify_retained_record(1, 1, Ok(draft)),
-            RetainedRecord::Gone
-        );
-        assert_eq!(
-            classify_retained_record(1, 1, Ok(image_record("image-1"))),
-            RetainedRecord::Ready(image_record("image-1"))
-        );
-    }
-
-    /// The adapter that binds the pure classifier to the live client: the owner
-    /// check must happen before any request leaves, and a request the authority
-    /// cannot answer must stay `Unavailable` rather than becoming absence.
-    #[test]
-    fn the_client_adapter_checks_the_owner_before_it_asks() {
-        let client = |owner: u64| {
-            let mut config = ClientConfig::new("127.0.0.1", 1, &[7; 32], owner, Some(1));
-            config.timeout = std::time::Duration::from_millis(200);
-            config.read_attempts = 1;
-            StorageV2Client::new(config).expect("a configured storage client")
-        };
-        assert_eq!(
-            retained_record(&client(7), 1, "image-1"),
-            RetainedRecord::ForeignOwner,
-            "a client bound to another owner must never answer for this attempt"
-        );
-        assert_eq!(
-            retained_record(&client(1), 1, "image-1"),
-            RetainedRecord::Unavailable,
-            "a client that cannot answer is not an absent row"
-        );
-    }
-
-    /// Classifier -> resolver -> loop -> settlement: a foreign owner still aborts
-    /// the Turn with the detail operators have always seen.
-    #[test]
-    fn a_foreign_owner_settles_the_turn_end_to_end() {
-        let mut messages = message_with_images(vec![image_reference("image-1")]);
-        let outcome = settle_image(&mut messages, RetainedRecord::ForeignOwner)
-            .expect_err("a foreign owner must settle the Turn");
-        assert_eq!(
-            outcome,
-            ProviderOutcome::Internal {
-                detail: "A submitted image is no longer available in the owner's Knowledge sources"
-                    .into(),
-            }
-        );
-        assert!(
-            messages[0].images.len() == 1 && messages[0].content == "look at these images",
-            "a settlement must not leave a hydration marker behind"
-        );
-    }
-
-    /// Same chain for the unanswerable query: a settlement, never a silent drop.
-    #[test]
-    fn an_unanswered_query_settles_the_turn_end_to_end() {
-        let mut messages = message_with_images(vec![image_reference("image-1")]);
-        let outcome = settle_image(&mut messages, RetainedRecord::Unavailable)
-            .expect_err("an unanswerable query must settle the Turn");
-        assert_eq!(
-            outcome,
-            ProviderOutcome::Internal {
-                detail: "A submitted image is no longer available in the owner's Knowledge sources"
-                    .into(),
-            }
-        );
-    }
-
-    /// Only the `Gone` row may become a skip on the same chain.
-    #[test]
-    fn a_gone_row_is_skipped_end_to_end() {
-        let mut messages = message_with_images(vec![image_reference("image-1")]);
-        let dropped = settle_image(&mut messages, RetainedRecord::Gone)
-            .expect("a gone row must not settle the Turn");
-        assert_eq!(dropped.len(), 1);
-        assert_eq!(dropped[0].cause, Skip::Stale(Stale::NotRetained));
-    }
-
-    /// A row that is still retained and still matches reaches the wire, so the
-    /// fatal arms above are not the whole story.
-    #[test]
-    fn a_retained_matching_image_reaches_the_wire() {
-        let reference = image_reference("image-1");
-        let resolution = resolve_image_reference(
-            &reference,
-            |_id| RetainedRecord::Ready(image_record("image-1")),
-            |_record, size, digest| {
-                assert_eq!(size, PNG.len() as u64);
-                assert_eq!(digest, reference.digest());
-                Resolution::Ready(PNG.to_vec())
-            },
-        );
-        let Resolution::Ready(image) = resolution else {
-            panic!("a retained, matching, verified image must be sent");
-        };
-        assert!(image.data_uri().is_some());
-    }
-
-    /// A row rewritten under the same id is drift, and drift is a skip.
-    #[test]
-    fn a_row_matching_another_digest_is_drift() {
-        let reference = ImageReference::from_projection(&json!({
-            "kind":"image", "attachmentId":"image-1", "imageDigest":"e".repeat(64),
-        }))
-        .expect("a well formed retained image reference");
-        assert!(matches!(
-            resolve_image_reference(
-                &reference,
-                |_id| RetainedRecord::Ready(image_record("image-1")),
-                |_record, _size, _digest| unreachable!("no read for a drifted reference"),
-            ),
-            Resolution::Stale {
-                cause: Stale::ReferenceDrift
-            }
-        ));
-    }
-
-    /// A row that is no longer ready has no projection: absence, not a verdict on
-    /// its bytes.
-    #[test]
-    fn a_row_that_is_no_longer_ready_is_absent() {
-        let mut record = image_record("image-1");
-        record["media_metadata_json"] = Value::String(
-            json!({"media_kind":"image","status":"pending","mime_type":"image/png"}).to_string(),
-        );
-        assert!(matches!(
-            resolve_image_reference(
-                &image_reference("image-1"),
-                |_id| RetainedRecord::Ready(record),
-                |_record, _size, _digest| unreachable!("no read without a projection"),
-            ),
-            Resolution::Stale {
-                cause: Stale::NotRetained
-            }
-        ));
-    }
-
-    /// Whatever the read decides travels through unchanged: the resolver must not
-    /// relabel a fault as absence on its way out.
-    #[test]
-    fn a_read_fault_keeps_its_own_classification() {
-        let reference = image_reference("image-1");
-        let cases = [
-            Resolution::Stale {
-                cause: Stale::SourceMissing,
-            },
-            Resolution::Corrupt {
-                cause: digest_mismatch(),
-            },
-            Resolution::Fatal {
-                reason: Fatal::HostCannotRead,
-            },
-        ];
-        for case in cases {
-            let expected = match &case {
-                Resolution::Stale { cause } => Resolution::Stale { cause: *cause },
-                Resolution::Corrupt { cause } => Resolution::Corrupt {
-                    cause: cause.clone(),
-                },
-                Resolution::Fatal { reason } => Resolution::Fatal { reason: *reason },
-                Resolution::Ready(_) => unreachable!("only faults are scripted here"),
+            let Resolution::Corrupt {
+                cause:
+                    Corrupt::DigestMismatch {
+                        expected_size,
+                        actual_size,
+                        actual_digest,
+                        hashed_bytes,
+                        ..
+                    },
+            } = resolution
+            else {
+                panic!("changed bytes must be corrupt, not absent");
             };
-            let actual = resolve_image_reference(
-                &reference,
-                |_id| RetainedRecord::Ready(image_record("image-1")),
-                move |_record, _size, _digest| case,
-            );
-            assert_eq!(actual, expected, "a read fault must keep its class");
+            assert_eq!(expected_size, 4);
+            assert_eq!(actual_size, b"not-the-retained-bytes".len() as u64);
+            assert_eq!(hashed_bytes, 5, "one byte past the retained size");
+            assert_eq!(actual_digest, format!("{:x}", Sha256::digest(b"not-t")));
         }
-    }
 
-    /// Bytes that disagree with the declared type are an integrity fault, not
-    /// absence, even though the row and the digest both looked right.
-    #[test]
-    fn bytes_of_another_type_are_corrupt() {
-        assert_eq!(
-            resolve_image_reference(
-                &image_reference("image-1"),
+        /// The skip type maps back to the resolution it came from, so a resolver can
+        /// be scripted with the same vocabulary the loop reports.
+        #[test]
+        fn a_scripted_skip_survives_the_resolution_boundary() {
+            assert!(matches!(
+                skip(Skip::Stale(Stale::ReferenceDrift)),
+                Resolution::Stale {
+                    cause: Stale::ReferenceDrift
+                }
+            ));
+            assert!(matches!(
+                skip(Skip::Corrupt(Corrupt::ContentMismatch)),
+                Resolution::Corrupt {
+                    cause: Corrupt::ContentMismatch
+                }
+            ));
+        }
+
+        // ---- the classifier itself: authority answer -> fatal / skip -------------
+
+        fn image_record(id: &str) -> Value {
+            json!({
+                "id": id,
+                "scope": "attachment",
+                "stored_name": "stored-image.png",
+                "size_bytes": PNG.len(),
+                "name": "shot.png",
+                "sha256": "b".repeat(64),
+                "media_metadata_json": json!({
+                    "media_kind":"image","status":"ready","mime_type":"image/png"
+                })
+                .to_string(),
+            })
+        }
+
+        fn video_record(id: &str) -> Value {
+            json!({
+                "id": id,
+                "scope": "attachment",
+                "stored_name": "stored-clip.mp4",
+                "size_bytes": VIDEO.len(),
+                "name": "clip.mp4",
+                "sha256": "c".repeat(64),
+                "media_metadata_json": json!({
+                    "media_kind":"video","status":"ready","mime_type":"video/mp4"
+                })
+                .to_string(),
+            })
+        }
+
+        /// Drive the real classifier through the real resolver and the real loop, so
+        /// a mutation anywhere on that path fails here.
+        fn settle_image(
+            messages: &mut [Arc<Message>],
+            retained: RetainedRecord,
+        ) -> Result<Vec<DroppedAttachment>, ProviderOutcome> {
+            hydrate_with(
+                messages,
+                |reference| {
+                    resolve_image_reference(
+                        reference,
+                        |_id| retained.clone(),
+                        |_record, _size, _digest| {
+                            unreachable!("no read before the row is classified")
+                        },
+                    )
+                },
+                |_reference, _budget| unreachable!("no videos"),
+            )
+        }
+
+        /// The owner-identity invariant outranks whatever the authority answered: it
+        /// must abort, and it must never surface as an absent attachment.
+        #[test]
+        fn a_foreign_owner_outranks_a_readable_row() {
+            assert_eq!(
+                classify_retained_record(7, 1, Ok(image_record("image-1"))),
+                RetainedRecord::ForeignOwner
+            );
+            assert_eq!(
+                classify_retained_record(7, 1, Err(())),
+                RetainedRecord::ForeignOwner
+            );
+        }
+
+        /// An unanswered query is a transport fault, not an absent row; only a row
+        /// outside the retained scopes is absent.
+        #[test]
+        fn an_unanswered_query_is_not_an_absent_row() {
+            assert_eq!(
+                classify_retained_record(1, 1, Err(())),
+                RetainedRecord::Unavailable
+            );
+            let mut draft = image_record("image-1");
+            draft["scope"] = json!("draft");
+            assert_eq!(
+                classify_retained_record(1, 1, Ok(draft)),
+                RetainedRecord::Gone
+            );
+            assert_eq!(
+                classify_retained_record(1, 1, Ok(image_record("image-1"))),
+                RetainedRecord::Ready(image_record("image-1"))
+            );
+        }
+
+        /// The adapter that binds the pure classifier to the live client: the owner
+        /// check must happen before any request leaves, and a request the authority
+        /// cannot answer must stay `Unavailable` rather than becoming absence.
+        #[test]
+        fn the_client_adapter_checks_the_owner_before_it_asks() {
+            let client = |owner: u64| {
+                let mut config = ClientConfig::new("127.0.0.1", 1, &[7; 32], owner, Some(1));
+                config.timeout = std::time::Duration::from_millis(200);
+                config.read_attempts = 1;
+                StorageV2Client::new(config).expect("a configured storage client")
+            };
+            assert_eq!(
+                retained_record(&client(7), 1, "image-1"),
+                RetainedRecord::ForeignOwner,
+                "a client bound to another owner must never answer for this attempt"
+            );
+            assert_eq!(
+                retained_record(&client(1), 1, "image-1"),
+                RetainedRecord::Unavailable,
+                "a client that cannot answer is not an absent row"
+            );
+        }
+
+        /// Classifier -> resolver -> loop -> settlement: a foreign owner still aborts
+        /// the Turn with the detail operators have always seen.
+        #[test]
+        fn a_foreign_owner_settles_the_turn_end_to_end() {
+            let mut messages = message_with_images(vec![image_reference("image-1")]);
+            let outcome = settle_image(&mut messages, RetainedRecord::ForeignOwner)
+                .expect_err("a foreign owner must settle the Turn");
+            assert_eq!(
+                outcome,
+                ProviderOutcome::Internal {
+                    detail:
+                        "A submitted image is no longer available in the owner's Knowledge sources"
+                            .into(),
+                }
+            );
+            assert!(
+                messages[0].images.len() == 1 && messages[0].content == "look at these images",
+                "a settlement must not leave a hydration marker behind"
+            );
+        }
+
+        /// Same chain for the unanswerable query: a settlement, never a silent drop.
+        #[test]
+        fn an_unanswered_query_settles_the_turn_end_to_end() {
+            let mut messages = message_with_images(vec![image_reference("image-1")]);
+            let outcome = settle_image(&mut messages, RetainedRecord::Unavailable)
+                .expect_err("an unanswerable query must settle the Turn");
+            assert_eq!(
+                outcome,
+                ProviderOutcome::Internal {
+                    detail:
+                        "A submitted image is no longer available in the owner's Knowledge sources"
+                            .into(),
+                }
+            );
+        }
+
+        /// Only the `Gone` row may become a skip on the same chain.
+        #[test]
+        fn a_gone_row_is_skipped_end_to_end() {
+            let mut messages = message_with_images(vec![image_reference("image-1")]);
+            let dropped = settle_image(&mut messages, RetainedRecord::Gone)
+                .expect("a gone row must not settle the Turn");
+            assert_eq!(dropped.len(), 1);
+            assert_eq!(dropped[0].cause, Skip::Stale(Stale::NotRetained));
+        }
+
+        /// A row that is still retained and still matches reaches the wire, so the
+        /// fatal arms above are not the whole story.
+        #[test]
+        fn a_retained_matching_image_reaches_the_wire() {
+            let reference = image_reference("image-1");
+            let resolution = resolve_image_reference(
+                &reference,
                 |_id| RetainedRecord::Ready(image_record("image-1")),
-                |_record, _size, _digest| Resolution::Ready(b"not an image at all".to_vec()),
-            ),
-            Resolution::Corrupt {
-                cause: Corrupt::ContentMismatch
-            }
-        );
-    }
+                |_record, size, digest| {
+                    assert_eq!(size, PNG.len() as u64);
+                    assert_eq!(digest, reference.digest());
+                    Resolution::Ready(PNG.to_vec())
+                },
+            );
+            let Resolution::Ready(image) = resolution else {
+                panic!("a retained, matching, verified image must be sent");
+            };
+            assert!(image.data_uri().is_some());
+        }
 
-    /// The video path carries the same classification, and a video that is sent
-    /// charges its own budget while a skipped one charges nothing.
-    #[test]
-    fn the_video_path_classifies_like_the_image_path() {
-        let reference = video_reference("video-1");
-        let mut budget = GEMINI_INLINE_VIDEO_REQUEST_BYTES;
-        assert_eq!(
-            resolve_video_reference(
-                &reference,
-                |_id| RetainedRecord::ForeignOwner,
-                |_record, _size, _digest| unreachable!("no read for a foreign owner"),
-                &mut budget,
-            ),
-            Resolution::Fatal {
-                reason: Fatal::ForeignOwner
-            }
-        );
-        assert_eq!(budget, GEMINI_INLINE_VIDEO_REQUEST_BYTES);
-        assert_eq!(
-            resolve_video_reference(
-                &reference,
-                |_id| RetainedRecord::Gone,
-                |_record, _size, _digest| unreachable!("no read for a gone row"),
-                &mut budget,
-            ),
-            Resolution::Stale {
-                cause: Stale::NotRetained
-            }
-        );
-        let Resolution::Ready(video) = resolve_video_reference(
-            &reference,
-            |_id| RetainedRecord::Ready(video_record("video-1")),
-            |_record, _size, _digest| Resolution::Ready(VIDEO.to_vec()),
-            &mut budget,
-        ) else {
-            panic!("a retained, matching, verified video must be sent");
-        };
-        assert!(video.inline_data().is_some());
-        assert!(
-            budget < GEMINI_INLINE_VIDEO_REQUEST_BYTES,
-            "a sent video must charge the inline budget"
-        );
-    }
+        /// A row rewritten under the same id is drift, and drift is a skip.
+        #[test]
+        fn a_row_matching_another_digest_is_drift() {
+            let reference = ImageReference::from_projection(&json!({
+                "kind":"image", "attachmentId":"image-1", "imageDigest":"e".repeat(64),
+            }))
+            .expect("a well formed retained image reference");
+            assert!(matches!(
+                resolve_image_reference(
+                    &reference,
+                    |_id| RetainedRecord::Ready(image_record("image-1")),
+                    |_record, _size, _digest| unreachable!("no read for a drifted reference"),
+                ),
+                Resolution::Stale {
+                    cause: Stale::ReferenceDrift
+                }
+            ));
+        }
 
-    /// The documented budget refusal is still a refusal on the same path.
-    #[test]
-    fn a_video_over_the_remaining_budget_is_refused_by_the_resolver() {
-        let reference = video_reference("video-1");
-        let mut budget = 1;
-        assert_eq!(
-            resolve_video_reference(
+        /// A row that is no longer ready has no projection: absence, not a verdict on
+        /// its bytes.
+        #[test]
+        fn a_row_that_is_no_longer_ready_is_absent() {
+            let mut record = image_record("image-1");
+            record["media_metadata_json"] = Value::String(
+                json!({"media_kind":"image","status":"pending","mime_type":"image/png"})
+                    .to_string(),
+            );
+            assert!(matches!(
+                resolve_image_reference(
+                    &image_reference("image-1"),
+                    |_id| RetainedRecord::Ready(record),
+                    |_record, _size, _digest| unreachable!("no read without a projection"),
+                ),
+                Resolution::Stale {
+                    cause: Stale::NotRetained
+                }
+            ));
+        }
+
+        /// Whatever the read decides travels through unchanged: the resolver must not
+        /// relabel a fault as absence on its way out.
+        #[test]
+        fn a_read_fault_keeps_its_own_classification() {
+            let reference = image_reference("image-1");
+            let cases = [
+                Resolution::Stale {
+                    cause: Stale::SourceMissing,
+                },
+                Resolution::Corrupt {
+                    cause: digest_mismatch(),
+                },
+                Resolution::Fatal {
+                    reason: Fatal::HostCannotRead,
+                },
+            ];
+            for case in cases {
+                let expected = match &case {
+                    Resolution::Stale { cause } => Resolution::Stale { cause: *cause },
+                    Resolution::Corrupt { cause } => Resolution::Corrupt {
+                        cause: cause.clone(),
+                    },
+                    Resolution::Fatal { reason } => Resolution::Fatal { reason: *reason },
+                    Resolution::Ready(_) => unreachable!("only faults are scripted here"),
+                };
+                let actual = resolve_image_reference(
+                    &reference,
+                    |_id| RetainedRecord::Ready(image_record("image-1")),
+                    move |_record, _size, _digest| case,
+                );
+                assert_eq!(actual, expected, "a read fault must keep its class");
+            }
+        }
+
+        /// Bytes that disagree with the declared type are an integrity fault, not
+        /// absence, even though the row and the digest both looked right.
+        #[test]
+        fn bytes_of_another_type_are_corrupt() {
+            assert_eq!(
+                resolve_image_reference(
+                    &image_reference("image-1"),
+                    |_id| RetainedRecord::Ready(image_record("image-1")),
+                    |_record, _size, _digest| Resolution::Ready(b"not an image at all".to_vec()),
+                ),
+                Resolution::Corrupt {
+                    cause: Corrupt::ContentMismatch
+                }
+            );
+        }
+
+        /// The video path carries the same classification, and a video that is sent
+        /// charges its own budget while a skipped one charges nothing.
+        #[test]
+        fn the_video_path_classifies_like_the_image_path() {
+            let reference = video_reference("video-1");
+            let mut budget = GEMINI_INLINE_VIDEO_REQUEST_BYTES;
+            assert_eq!(
+                resolve_video_reference(
+                    &reference,
+                    |_id| RetainedRecord::ForeignOwner,
+                    |_record, _size, _digest| unreachable!("no read for a foreign owner"),
+                    &mut budget,
+                ),
+                Resolution::Fatal {
+                    reason: Fatal::ForeignOwner
+                }
+            );
+            assert_eq!(budget, GEMINI_INLINE_VIDEO_REQUEST_BYTES);
+            assert_eq!(
+                resolve_video_reference(
+                    &reference,
+                    |_id| RetainedRecord::Gone,
+                    |_record, _size, _digest| unreachable!("no read for a gone row"),
+                    &mut budget,
+                ),
+                Resolution::Stale {
+                    cause: Stale::NotRetained
+                }
+            );
+            let Resolution::Ready(video) = resolve_video_reference(
                 &reference,
                 |_id| RetainedRecord::Ready(video_record("video-1")),
                 |_record, _size, _digest| Resolution::Ready(VIDEO.to_vec()),
                 &mut budget,
-            ),
-            Resolution::Fatal {
-                reason: Fatal::InlineBudget
-            }
-        );
-        assert_eq!(budget, 1, "a refusal must not consume budget");
+            ) else {
+                panic!("a retained, matching, verified video must be sent");
+            };
+            assert!(video.inline_data().is_some());
+            assert!(
+                budget < GEMINI_INLINE_VIDEO_REQUEST_BYTES,
+                "a sent video must charge the inline budget"
+            );
+        }
+
+        /// The documented budget refusal is still a refusal on the same path.
+        #[test]
+        fn a_video_over_the_remaining_budget_is_refused_by_the_resolver() {
+            let reference = video_reference("video-1");
+            let mut budget = 1;
+            assert_eq!(
+                resolve_video_reference(
+                    &reference,
+                    |_id| RetainedRecord::Ready(video_record("video-1")),
+                    |_record, _size, _digest| Resolution::Ready(VIDEO.to_vec()),
+                    &mut budget,
+                ),
+                Resolution::Fatal {
+                    reason: Fatal::InlineBudget
+                }
+            );
+            assert_eq!(budget, 1, "a refusal must not consume budget");
+        }
     }
 }

@@ -1,8 +1,6 @@
 //! Filesystem-only recovery-copy capacity, publication retention and stale jobs.
 use std::fs::{self, File};
 use std::io::Read;
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -10,6 +8,7 @@ use serde_json::{json, Value};
 
 use super::{appended, io, unlink};
 use crate::error::{OpResult, StorageError};
+use crate::platform;
 
 fn setting(name: &str, default: u64, minimum: u64) -> u64 {
     std::env::var(name)
@@ -28,12 +27,7 @@ fn regular(path: &Path) -> Option<fs::Metadata> {
 }
 
 fn allocated(metadata: &fs::Metadata) -> u64 {
-    let blocks = metadata.blocks() * 512;
-    if blocks > 0 {
-        blocks
-    } else {
-        metadata.len()
-    }
+    platform::allocated_bytes(metadata)
 }
 
 fn publication_valid(path: &Path, bytes: u64) -> bool {
@@ -82,7 +76,7 @@ fn inventory(backups: &Path) -> OpResult<Vec<Artifact>> {
         };
         artifacts.push(Artifact {
             bytes: allocated(&metadata),
-            modified: ((metadata.mtime() as f64 + metadata.mtime_nsec() as f64 / 1e9) * 1000.0).round() / 1000.0,
+            modified: (platform::mtime_secs_f64(&metadata) * 1000.0).round() / 1000.0,
             valid: publication_valid(&path, metadata.len()),
             path,
         });
@@ -132,7 +126,8 @@ pub(crate) fn retained_rollback_artifacts(data_dir: &Path) -> Vec<PathBuf> {
         let Some(meta) = regular(&path) else {
             continue;
         };
-        let mtime_ns = (meta.mtime() as i128) * 1_000_000_000 + (meta.mtime_nsec() as i128);
+        let (mtime_s, mtime_ns_part) = platform::mtime_secs_nanos(&meta);
+        let mtime_ns = (mtime_s as i128) * 1_000_000_000 + (mtime_ns_part as i128);
         candidates.push((mtime_ns, name, path));
     }
     candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
@@ -150,7 +145,7 @@ pub(crate) fn rollback_artifact_inventory(data_dir: &Path) -> Value {
         };
         let logical = meta.len();
         let alloc = allocated(&meta);
-        let mtime = meta.mtime() as f64 + meta.mtime_nsec() as f64 / 1e9;
+        let mtime = platform::mtime_secs_f64(&meta);
         let age_s = ((now - mtime).max(0.0)) as u64;
         total_logical += logical;
         total_allocated += alloc;
@@ -189,7 +184,7 @@ pub(crate) fn verified_backup_inventory(backups: &Path) -> Value {
             };
             let logical = meta.len();
             let alloc = allocated(&meta);
-            let mtime = meta.mtime() as f64 + meta.mtime_nsec() as f64 / 1e9;
+            let mtime = platform::mtime_secs_f64(&meta);
             let rounded_mtime = (mtime * 1000.0).round() / 1000.0;
             let manifest = appended(&path, ".manifest.json");
             let manifest_present = regular(&manifest).is_some();
@@ -277,8 +272,7 @@ fn capacity_with_rotation(backups: &Path, estimate: u64, allow_rotation: bool) -
     let artifacts = inventory(backups)?;
     let retained: u64 = artifacts.iter().map(|a| a.bytes).sum();
     let data = backups.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
-    let same_volume =
-        fs::metadata(backups).and_then(|b| fs::metadata(data).map(|d| b.dev() == d.dev())).unwrap_or(true);
+    let same_volume = platform::same_volume(backups, data);
     let mut rollback = 0;
     if same_volume {
         for entry in fs::read_dir(data).map_err(io)? {
@@ -317,15 +311,7 @@ fn capacity_with_rotation(backups: &Path, estimate: u64, allow_rotation: bool) -
         return Err(StorageError::new("database_unavailable", format!("SQLite recovery-copy budget exceeded ({peak_projected} > {budget} bytes); use an independent backup volume or raise the explicit bounded budget")).into());
     }
     let reserve = setting("TOFU_STORAGE_SQLITE_BACKUP_RESERVE_BYTES", (64 * 1024 * 1024).max(estimate / 20), 0);
-    let path = std::ffi::CString::new(backups.as_os_str().as_bytes())
-        .map_err(|e| crate::error::Failure::Internal(e.to_string()))?;
-    let mut stats = std::mem::MaybeUninit::<libc::statvfs>::uninit();
-    let status = unsafe { libc::statvfs(path.as_ptr(), stats.as_mut_ptr()) };
-    if status != 0 {
-        return Err(io(std::io::Error::last_os_error()));
-    }
-    let stats = unsafe { stats.assume_init() };
-    let free = stats.f_bavail * stats.f_frsize;
+    let free = platform::volume_space(backups).map_err(io)?.available_bytes;
     if free < estimate + reserve {
         return Err(
             StorageError::new("database_unavailable", "Insufficient capacity for a verified SQLite backup").into()
@@ -350,15 +336,10 @@ fn recovery_budget_mib(data: &Path) -> u64 {
         if std::env::var("TOFU_DEPLOYMENT_MODE").unwrap_or_default().trim().eq_ignore_ascii_case("distributed") {
             return 1048576;
         }
-        let Ok(path) = std::ffi::CString::new(data.as_os_str().as_bytes()) else {
+        let Ok(space) = platform::volume_space(data) else {
             return 65536;
         };
-        let mut stats = std::mem::MaybeUninit::<libc::statvfs>::uninit();
-        if unsafe { libc::statvfs(path.as_ptr(), stats.as_mut_ptr()) } != 0 {
-            return 65536;
-        }
-        let stats = unsafe { stats.assume_init() };
-        let total_mib = stats.f_blocks * stats.f_frsize / (1024 * 1024);
+        let total_mib = space.total_bytes / (1024 * 1024);
         (total_mib / 2).clamp(4096, 512 * 1024)
     };
     override_value.unwrap_or_else(default).clamp(4096, 8 * 1024 * 1024)
@@ -399,15 +380,12 @@ fn alive(value: &Value) -> bool {
     if pid < 1 || pid > i32::MAX as i64 {
         return false;
     }
-    if pid == std::process::id() as i64 {
-        return true;
-    }
-    unsafe { libc::kill(pid as i32, 0) == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM) }
+    platform::pid_is_alive(pid as u32)
 }
 
 fn age(metadata: &fs::Metadata) -> f64 {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).expect("wall clock").as_secs_f64();
-    now - (metadata.mtime() as f64 + metadata.mtime_nsec() as f64 / 1e9)
+    now - platform::mtime_secs_f64(metadata)
 }
 
 pub(crate) fn reclaim(backups: &Path) -> OpResult<u64> {
@@ -493,6 +471,9 @@ fn reclaim_legacy(backups: &Path, ttl: f64) -> OpResult<u64> {
         let Some(initial) = regular(&path) else {
             continue;
         };
+        let Ok(initial_id) = platform::symlink_file_identity(&path) else {
+            continue;
+        };
         if age(&initial) <= ttl || alive(&json!(captures["pid"].to_string())) {
             continue;
         }
@@ -530,8 +511,11 @@ fn reclaim_legacy(backups: &Path, ttl: f64) -> OpResult<u64> {
         let Some(current) = regular(&path) else {
             continue;
         };
-        if (initial.dev(), initial.ino(), initial.len(), initial.mtime(), initial.mtime_nsec())
-            != (current.dev(), current.ino(), current.len(), current.mtime(), current.mtime_nsec())
+        let Ok(current_id) = platform::symlink_file_identity(&path) else {
+            continue;
+        };
+        if (initial_id, initial.len(), platform::mtime_secs_nanos(&initial))
+            != (current_id, current.len(), platform::mtime_secs_nanos(&current))
         {
             continue;
         }

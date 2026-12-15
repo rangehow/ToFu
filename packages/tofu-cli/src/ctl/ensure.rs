@@ -2,7 +2,9 @@ use crate::dispatch;
 use crate::http_client::{self};
 use serde_json::{json, Value};
 use std::fs::OpenOptions;
+#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -202,12 +204,11 @@ pub(super) fn ensure_manager_ready(
     let log_dir = project.join("logs");
     let _ = log_retention::ensure_private_log_directory(&log_dir);
     let log_path = log_dir.join("server-manager.log");
-    let (stdout_cfg, stderr_cfg) = match OpenOptions::new()
-        .create(true)
-        .append(true)
-        .mode(log_retention::LOG_FILE_MODE)
-        .open(&log_path)
-    {
+    let mut log_opts = OpenOptions::new();
+    log_opts.create(true).append(true);
+    #[cfg(unix)]
+    log_opts.mode(log_retention::LOG_FILE_MODE);
+    let (stdout_cfg, stderr_cfg) = match log_opts.open(&log_path) {
         Ok(file) => match file.try_clone() {
             Ok(err_file) => (Stdio::from(file), Stdio::from(err_file)),
             Err(_) => (Stdio::from(file), Stdio::null()),
@@ -230,11 +231,14 @@ pub(super) fn ensure_manager_ready(
         .filter(|v| !v.is_empty())
         .is_none()
     {
-        let published_server = project.join("data/releases/current/tofu-server");
+        let published_server = project
+            .join("data/releases/current")
+            .join(tofu_manager::win32::exe_name("tofu-server"));
         if dispatch::is_executable_file(&published_server) {
             cmd.env("TOFU_SERVER_BINARY", &published_server);
         }
     }
+    #[cfg(unix)]
     // SAFETY: setsid is async-signal-safe and detaches the manager daemon into
     // its own session so terminal SIGHUP cannot terminate it.
     unsafe {
@@ -244,6 +248,13 @@ pub(super) fn ensure_manager_ready(
             }
             Ok(())
         });
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP: detach from parent
+        // console Ctrl-C delivery without flashing a console window.
+        cmd.creation_flags(tofu_manager::win32::CREATE_NO_WINDOW | 0x0000_0200);
     }
     let mut child = cmd.spawn().map_err(|err| {
         EnsureError::Unavailable(format!(
@@ -294,7 +305,9 @@ pub(super) fn resolve_manager_launcher(project: &Path) -> Result<PathBuf, Ensure
             explicit.display()
         )));
     }
-    let published = project.join("data/releases/manager-current/tofu-manager");
+    let published = project
+        .join("data/releases/manager-current")
+        .join(tofu_manager::win32::exe_name("tofu-manager"));
     if dispatch::is_executable_file(&published) {
         return Ok(published);
     }

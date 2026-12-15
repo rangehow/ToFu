@@ -14,6 +14,8 @@
 //! itself confined; both denials are the same `open(..., O_CREAT)` refusal that
 //! landing has to recognise instead of reporting a raw errno mid-flight.
 
+#![cfg(unix)]
+
 use std::collections::HashMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;

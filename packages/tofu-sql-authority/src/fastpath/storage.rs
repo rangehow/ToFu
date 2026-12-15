@@ -3,7 +3,6 @@ use crate::error::{Failure, OpResult, StorageError};
 use serde_json::Value;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -22,7 +21,7 @@ pub(super) fn deadline(at: Instant) -> OpResult<()> {
     Ok(())
 }
 pub(super) fn sync_dir(path: &Path) -> OpResult<()> {
-    File::open(path).map_err(io)?.sync_all().map_err(io)
+    crate::platform::sync_directory(path).map_err(io)
 }
 pub(super) fn size(path: &Path) -> OpResult<u64> {
     match fs::metadata(path) {
@@ -59,6 +58,7 @@ pub(super) fn write_json(path: &Path, value: &Value) -> OpResult<()> {
         output.write_all(&crate::json::dumps_sorted(value)).map_err(io)?;
         output.write_all(b"\n").map_err(io)?;
         output.sync_all().map_err(io)?;
+        drop(output);
         #[cfg(test)]
         super::fault::check("manifest_replace")?;
         fs::rename(&temporary, path).map_err(io)?;
@@ -85,7 +85,12 @@ pub(super) fn header(path: &Path) -> OpResult<Option<[u8; 32]>> {
 }
 pub(super) fn manifest_path(shadow: &Path, value: &Value, key: &str, default: &str) -> OpResult<PathBuf> {
     let name = value[key].as_str().unwrap_or(default);
-    if Path::new(name).components().count() != 1 || name == "." || name == ".." || name.contains('/') {
+    if Path::new(name).components().count() != 1
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+    {
         return Err(StorageError::new("database_integrity", "Invalid fastpath shadow artifact name").into());
     }
     Ok(shadow.join(name))
@@ -115,13 +120,7 @@ pub(super) fn link_replace(source: &Path, destination: &Path) -> OpResult<()> {
     fs::rename(temporary, destination).map_err(io)
 }
 pub(super) fn free_bytes(path: &Path) -> OpResult<u64> {
-    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|e| Failure::Internal(e.to_string()))?;
-    let mut stats = std::mem::MaybeUninit::<libc::statvfs>::uninit();
-    if unsafe { libc::statvfs(path.as_ptr(), stats.as_mut_ptr()) } != 0 {
-        return Err(io(std::io::Error::last_os_error()));
-    }
-    let stats = unsafe { stats.assume_init() };
-    Ok(stats.f_bavail * stats.f_frsize)
+    crate::platform::volume_space(path).map(|space| space.available_bytes).map_err(io)
 }
 pub(super) fn require_capacity(path: &Path, bytes: u64) -> OpResult<()> {
     let reserve = (bytes / 20).clamp(1024 * 1024 * 1024, 8 * 1024 * 1024 * 1024);

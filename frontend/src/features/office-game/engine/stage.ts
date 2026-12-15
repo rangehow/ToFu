@@ -1,21 +1,27 @@
 /** Game stage: one canvas, one fixed-step loop, one camera and one gesture
- * layer hosting the active scene. Owns device-pixel backing storage, resize,
- * hidden/offscreen sleep, inset transitions, camera follow, held movement keys,
- * an accessible button layer mirrored over scene targets, and teardown.
+ * layer hosting the active scene. Owns device-pixel backing storage (including
+ * live DPR change tracking), resize, hidden/offscreen sleep, inset transitions,
+ * camera follow, held movement keys, spatial target focus, marquee selection,
+ * accessible button layer mirrored over scene targets, and teardown.
  * Entry: mountStage. Scenes own world state; the stage owns no task state.
  */
 import { createGameLoop } from './loop';
-import { createCamera, resizeCamera, setInsets, worldToScreen, screenToWorld, zoomAt, panBy,
-  resetCamera, cameraScale, clampCamera, overflows, type Camera, type Insets, type Vec } from './camera';
-import { attachPointer } from './pointer';
+import {
+  createCamera, resizeCamera, setInsets, worldToScreen, worldToScreenInto, screenToWorld,
+  screenRectToWorld, zoomAt, panBy, resetCamera, cameraScale, clampCamera, overflows,
+  type Camera, type Insets, type Vec,
+} from './camera';
+import { attachPointer, type ScreenRect } from './pointer';
 import { createPainter, type Painter } from './paint';
 import { nearestInDirection, type NavDirection } from './targets';
 
-export type StageTarget = {id:string;label:string;x:number;y:number;width:number;height:number;
+export type StageTarget = {
+  id:string;label:string;x:number;y:number;width:number;height:number;
   pressed?:boolean;
   /** The target stands for the page the user is on (aria-current="page"). */
   current?:boolean;
-  data?:Record<string,string>};
+  data?:Record<string,string>;
+};
 export interface SceneFrame {
   ctx:CanvasRenderingContext2D;camera:Camera;painter:Painter;now:number;
   /** World units per CSS pixel at the current zoom. */
@@ -24,7 +30,7 @@ export interface SceneFrame {
 }
 export interface Scene {
   readonly width:number;readonly height:number;
-  /** True when the scene paints every pixel of the view at every camera position: the stage skips its backdrop. */
+  /** True when the scene paints every pixel of the view at every camera position: the stage skips its backdrop and clearRect. */
   readonly opaque?:boolean;
   backdrop():CanvasImageSource|undefined;
   step(dtMs:number,input:{axis:Vec}):void;
@@ -35,6 +41,10 @@ export interface Scene {
   targets():StageTarget[];
   activate(id:string,source:'pointer'|'keyboard'):void;
   tapFloor?(point:Vec):void;
+  doubleTapFloor?(point:Vec):void;
+  selectRect?(worldRect:{x:number;y:number;width:number;height:number},commit:boolean):void;
+  shortcut?(key:string):boolean;
+  onViewChange?(zoom:number):void;
   interact?():void;
   follow?():Vec|undefined;
   setStill?(still:boolean):void;
@@ -69,15 +79,47 @@ export function mountStage(host:HTMLElement,options:StageOptions) {
   const camera=createCamera(960,720);
   let scene:Scene|undefined,disposed=false,intersecting=true,motionPaused=false,dpr=1;
   let hover='',focus='',dragging=false,userCamera=false,signature='';
-  // A scene that returns the same targets array under the same mapping skips the signature entirely.
+  let marqueeMode=false,marqueeRect:ScreenRect|null=null;
+  let lastNotifiedZoom=NaN;
+  // A scene that returns the same targets array under the same mapping skips DOM diffing entirely.
   let lastTargets:StageTarget[]|undefined,lastOriginX=NaN,lastOriginY=NaN,lastScale=NaN;
   let lastSnapshot:StageTarget[]|undefined;
+  let lastById=new Map<string,StageTarget>();
   let insets:Insets={top:0,right:0,bottom:0,left:0},targetInsets:Insets={...insets};
   const held=new Map<string,Vec>();
   const buttons=new Map<string,HTMLButtonElement>();
+  const buttonDataKeys=new Map<string,string[]>();
   const metrics={paints:0,resizes:0};
+  // Cached backdrop radial vignette keyed by viewport size (zero per-frame gradient allocation).
+  let vignetteCache:{w:number;h:number;grad:CanvasGradient}|null=null;
+  let dprQuery:MediaQueryList|null=null;
   const still=()=>motionPaused||!!reduced?.matches;
   const visible=()=>!disposed&&!host.hidden&&!document.hidden&&intersecting;
+
+  // Pre-allocated SceneFrame reused across frames to eliminate per-frame object & closure churn.
+  let frameScale=1;
+  const frameOrigin:Vec={x:0,y:0};
+  const reusableFrame:SceneFrame={
+    ctx:ctx!,
+    camera,
+    painter,
+    now:0,
+    pixel:1,
+    hover:'',
+    focus:'',
+    still:false,
+    world(){ctx!.setTransform(dpr*frameScale,0,0,dpr*frameScale,dpr*frameOrigin.x,dpr*frameOrigin.y);},
+    screen(){ctx!.setTransform(dpr,0,0,dpr,0,0);},
+    project:point=>worldToScreen(camera,point),
+  };
+
+  function notifyZoom(){
+    if(camera.zoom!==lastNotifiedZoom){
+      lastNotifiedZoom=camera.zoom;
+      scene?.onViewChange?.(camera.zoom);
+    }
+  }
+
   const loop=createGameLoop({
     visible,
     step(dt){
@@ -114,32 +156,54 @@ export function mountStage(host:HTMLElement,options:StageOptions) {
     if(!insetsMoving())insets={...targetInsets};
     setInsets(camera,insets);
   }
+  function watchDpr(){
+    dprQuery?.removeEventListener('change',onDprChange);
+    dprQuery=null;
+    if(disposed||typeof window.matchMedia!=='function')return;
+    dprQuery=window.matchMedia(`(resolution: ${dpr}dppx)`);
+    dprQuery.addEventListener('change',onDprChange,{once:true});
+  }
+  function onDprChange(){resize();watchDpr();}
   function resize(entries?: ResizeObserverEntry[]){
     if(disposed)return;
     const rect=entries?.[0]?.contentRect;
     const width=(rect&&rect.width)||(host.isConnected?host.clientWidth:0)||960;
     const height=(rect&&rect.height)||(host.isConnected?host.clientHeight:0)||720;
-    dpr=window.devicePixelRatio||1;
+    const nextDpr=window.devicePixelRatio||1;
+    const dprChanged=nextDpr!==dpr;
+    dpr=nextDpr;
     const w=Math.round(width*dpr),h=Math.round(height*dpr);
     if(canvas.width!==w||canvas.height!==h){canvas.width=w;canvas.height=h;metrics.resizes++;}
-    resizeCamera(camera,width,height);loop.wake();
+    if(dprChanged)watchDpr();
+    resizeCamera(camera,width,height);notifyZoom();loop.wake();
   }
-  function frame(now:number):SceneFrame {
-    const scale=cameraScale(camera),origin=worldToScreen(camera,{x:0,y:0});
-    return {ctx:ctx!,camera,painter,now,pixel:1/scale,hover,focus,still:still(),
-      world(){ctx!.setTransform(dpr*scale,0,0,dpr*scale,dpr*origin.x,dpr*origin.y);},
-      screen(){ctx!.setTransform(dpr,0,0,dpr,0,0);},
-      project:point=>worldToScreen(camera,point)};
+  function prepareFrame(now:number):SceneFrame {
+    frameScale=cameraScale(camera);
+    worldToScreenInto(camera,0,0,frameOrigin);
+    reusableFrame.now=now;
+    reusableFrame.pixel=1/frameScale;
+    reusableFrame.hover=hover;
+    reusableFrame.focus=focus;
+    reusableFrame.still=still();
+    return reusableFrame;
   }
   function render(now:number){
     if(!scene)return;
     syncTargets();
     if(!ctx)return;
     metrics.paints++;
-    ctx.setTransform(1,0,0,1,0,0);ctx.clearRect(0,0,canvas.width,canvas.height);
-    ctx.setTransform(dpr,0,0,dpr,0,0);
-    if(!scene.opaque)drawBackdrop(scene);
-    scene.draw(frame(now));
+    if(!scene.opaque){
+      ctx.setTransform(1,0,0,1,0,0);ctx.clearRect(0,0,canvas.width,canvas.height);
+      ctx.setTransform(dpr,0,0,dpr,0,0);
+      drawBackdrop(scene);
+    } else {
+      ctx.setTransform(dpr,0,0,dpr,0,0);
+    }
+    scene.draw(prepareFrame(now));
+    if(marqueeRect){
+      ctx.setTransform(dpr,0,0,dpr,0,0);
+      painter.marquee(ctx,marqueeRect);
+    }
     ctx.setTransform(1,0,0,1,0,0);
   }
   function drawBackdrop(scene:Scene){
@@ -151,9 +215,12 @@ export function mountStage(host:HTMLElement,options:StageOptions) {
       ctx!.imageSmoothingEnabled=true;ctx!.globalAlpha=.55;
       ctx!.drawImage(backdrop,(w-bw*cover)/2,(h-bh*cover)/2,bw*cover,bh*cover);ctx!.globalAlpha=1;
     }
-    const vignette=ctx!.createRadialGradient(w/2,h/2,Math.min(w,h)*.2,w/2,h/2,Math.max(w,h)*.75);
-    vignette.addColorStop(0,'rgba(20,13,8,0.25)');vignette.addColorStop(1,'rgba(20,13,8,0.8)');
-    ctx!.fillStyle=vignette;ctx!.fillRect(0,0,w,h);
+    if(!vignetteCache||vignetteCache.w!==w||vignetteCache.h!==h){
+      const grad=ctx!.createRadialGradient(w/2,h/2,Math.min(w,h)*.2,w/2,h/2,Math.max(w,h)*.75);
+      grad.addColorStop(0,'rgba(20,13,8,0.25)');grad.addColorStop(1,'rgba(20,13,8,0.8)');
+      vignetteCache={w,h,grad};
+    }
+    ctx!.fillStyle=vignetteCache.grad;ctx!.fillRect(0,0,w,h);
   }
   function sameData(a?:Record<string,string>,b?:Record<string,string>):boolean {
     if(a===b)return true;
@@ -175,44 +242,72 @@ export function mountStage(host:HTMLElement,options:StageOptions) {
   }
   function syncTargets(){
     if(!scene)return;
-    const scale=cameraScale(camera),origin=worldToScreen(camera,{x:0,y:0});
-    if(origin.x!==lastOriginX||origin.y!==lastOriginY||scale!==lastScale){
-      lastOriginX=origin.x;lastOriginY=origin.y;lastScale=scale;
-      layer.style.transform=`translate3d(${origin.x}px, ${origin.y}px, 0) scale(${scale})`;
+    const scale=cameraScale(camera);
+    worldToScreenInto(camera,0,0,frameOrigin);
+    if(frameOrigin.x!==lastOriginX||frameOrigin.y!==lastOriginY||scale!==lastScale){
+      lastOriginX=frameOrigin.x;lastOriginY=frameOrigin.y;lastScale=scale;
+      layer.style.transform=`translate3d(${frameOrigin.x}px, ${frameOrigin.y}px, 0) scale(${scale})`;
     }
     const targets=scene.targets();
     if(signature&&(targets===lastTargets||sameTargets(lastSnapshot,targets)))return;
+    const nextSnapshot=targets.map(t=>({...t,data:t.data?{...t.data}:undefined}));
+    const nextById=new Map<string,StageTarget>();
+    for(const item of nextSnapshot)nextById.set(item.id,item);
+    const prevById=lastById;
     lastTargets=targets;
-    lastSnapshot=targets.map(t=>({...t,data:t.data?{...t.data}:undefined}));
+    lastSnapshot=nextSnapshot;
+    lastById=nextById;
     signature='synced';
     const keep=new Set<string>();
-    targets.forEach((target,index)=>{
+    for(let index=0;index<targets.length;index++){
+      const target=targets[index];
       keep.add(target.id);
+      const prev=prevById.get(target.id);
       let button=buttons.get(target.id);
+      const created=!button;
       if(!button){
         button=document.createElement('button');button.type='button';button.className='evo-target';button.dataset.target=target.id;
         button.addEventListener('click',()=>{if(!disposed&&button!.dataset.target)scene?.activate(button!.dataset.target,'keyboard');});
         button.addEventListener('focus',()=>{focus=target.id;loop.wake();});
         button.addEventListener('blur',()=>{if(focus===target.id){focus='';loop.wake();}});
         buttons.set(target.id,button);
+        buttonDataKeys.set(target.id,[]);
       }
       if(layer.children[index]!==button)layer.insertBefore(button,layer.children[index]||null);
-      const left=`${target.x}px`,top=`${target.y}px`,width=`${target.width}px`,height=`${target.height}px`;
-      if(button.style.left!==left)button.style.left=left;
-      if(button.style.top!==top)button.style.top=top;
-      if(button.style.width!==width)button.style.width=width;
-      if(button.style.height!==height)button.style.height=height;
-      if(button.getAttribute('aria-label')!==target.label)button.setAttribute('aria-label',target.label);
-      if(target.pressed===undefined)button.removeAttribute('aria-pressed');else button.setAttribute('aria-pressed',String(target.pressed));
-      if(target.current)button.setAttribute('aria-current','page');else button.removeAttribute('aria-current');
-      for(const [key,value] of Object.entries(target.data||{}))if(button.dataset[key]!==value)button.dataset[key]=value;
-    });
-    for(const [id,button] of buttons)if(!keep.has(id)){button.remove();buttons.delete(id);}
+      if(created||!prev||prev.x!==target.x||prev.y!==target.y||prev.width!==target.width||prev.height!==target.height){
+        button.style.cssText=`left:${target.x}px;top:${target.y}px;width:${target.width}px;height:${target.height}px;`;
+      }
+      if(created||!prev||prev.label!==target.label)button.setAttribute('aria-label',target.label);
+      if(created||!prev||prev.pressed!==target.pressed){
+        if(target.pressed===undefined)button.removeAttribute('aria-pressed');
+        else button.setAttribute('aria-pressed',String(target.pressed));
+      }
+      if(created||!prev||prev.current!==target.current){
+        if(target.current)button.setAttribute('aria-current','page');
+        else button.removeAttribute('aria-current');
+      }
+      if(created||!prev||!sameData(prev.data,target.data)){
+        const prevKeys=buttonDataKeys.get(target.id)||[];
+        const nextData=target.data;
+        if(prevKeys.length){
+          for(const oldKey of prevKeys)if(!nextData||!(oldKey in nextData))delete button.dataset[oldKey];
+        }
+        if(nextData){
+          const nextKeys=Object.keys(nextData);
+          for(const key of nextKeys)if(button.dataset[key]!==nextData[key])button.dataset[key]=nextData[key];
+          buttonDataKeys.set(target.id,nextKeys);
+        } else if(prevKeys.length){
+          buttonDataKeys.set(target.id,[]);
+        }
+      }
+    }
+    for(const [id,button] of buttons)if(!keep.has(id)){button.remove();buttons.delete(id);buttonDataKeys.delete(id);}
   }
   const detachPointer=attachPointer(canvas,{
     hover(point){
       const id=point&&scene?scene.hit(screenToWorld(camera,point)):'';
-      canvas.style.cursor=id?'pointer':camera.zoom>1?'grab':'default';
+      const nextCursor=marqueeMode?'crosshair':id?'pointer':camera.zoom>1?'grab':'default';
+      if(canvas.style.cursor!==nextCursor)canvas.style.cursor=nextCursor;
       if(id!==hover){hover=id;loop.wake();}
     },
     tap(point){
@@ -222,12 +317,40 @@ export function mountStage(host:HTMLElement,options:StageOptions) {
       if(id)scene.activate(id,'pointer');else scene.tapFloor?.(world);
       loop.wake();
     },
+    doubleTap(point){
+      if(!scene)return;
+      host.focus({preventScroll:true});
+      const world=screenToWorld(camera,point),id=scene.hit(world);
+      if(id){
+        // Keep person double-tap activation flow intact.
+        scene.activate(id,'pointer');
+      } else if(scene.doubleTapFloor){
+        scene.doubleTapFloor(world);
+      } else if(options.gestures!=='tap'){
+        if(camera.zoom>1.15){resetCamera(camera);userCamera=false;}
+        else {userCamera=true;zoomAt(camera,1.65,point);}
+        notifyZoom();
+      }
+      loop.wake();
+    },
     pan(dx,dy){userCamera=true;panBy(camera,dx,dy);loop.wake();},
-    zoom(factor,point){userCamera=!(factor<1&&camera.zoom*factor<=1);zoomAt(camera,factor,point);loop.wake();},
-    dragging(active){dragging=active;canvas.dataset.dragging=String(active);},
+    zoom(factor,point){userCamera=!(factor<1&&camera.zoom*factor<=1);zoomAt(camera,factor,point);notifyZoom();loop.wake();},
+    dragging(active){
+      dragging=active;
+      canvas.dataset.dragging=String(active);
+      layer.style.willChange=active?'transform':'';
+    },
+    marqueeActive:()=>marqueeMode,
+    marquee(rect,commit){
+      marqueeRect=commit?null:rect;
+      if(rect&&scene?.selectRect)scene.selectRect(screenRectToWorld(camera,rect),commit);
+      else if(!rect&&scene?.selectRect)scene.selectRect({x:0,y:0,width:0,height:0},false);
+      loop.wake();
+    },
   },{gestures:options.gestures});
   function movementTarget(event:KeyboardEvent){
     const target=event.target as Element|null;
+    if(target?.closest?.('input, textarea, select, [contenteditable="true"]'))return false;
     return target===host||target===document.body||!!target?.closest?.('.evo-stage-targets');
   }
   /** Focus the target nearest to the focused one (or to the frame centre) in a direction. */
@@ -253,14 +376,15 @@ export function mountStage(host:HTMLElement,options:StageOptions) {
     const move=options.navigation==='targets'?undefined:MOVE_KEYS[event.code];
     if(move){event.preventDefault();if(!held.has(event.code)){held.set(event.code,move);userCamera=false;loop.wake();}return;}
     if(event.target===host&&(event.code==='KeyE'||event.code==='Enter'||event.code==='Space')){event.preventDefault();scene?.interact?.();loop.wake();return;}
-    if(event.key==='+'||event.key==='='){zoomAt(camera,1.25,center());loop.wake();}
-    else if(event.key==='-'){zoomAt(camera,.8,center());loop.wake();}
-    else if(event.key==='0'){resetCamera(camera);userCamera=false;loop.wake();}
+    if(event.key==='+'||event.key==='='){zoomAt(camera,1.25,center());notifyZoom();loop.wake();return;}
+    if(event.key==='-'){zoomAt(camera,.8,center());notifyZoom();loop.wake();return;}
+    if(event.key==='0'||event.key==='r'||event.key==='R'){resetCamera(camera);userCamera=false;notifyZoom();loop.wake();return;}
+    if(scene?.shortcut?.(event.key)){event.preventDefault();loop.wake();}
   }
   function keyup(event:KeyboardEvent){if(held.delete(event.code))loop.wake();}
   function center():Vec{return {x:camera.insets.left+(camera.viewWidth-camera.insets.left-camera.insets.right)/2,y:camera.insets.top+(camera.viewHeight-camera.insets.top-camera.insets.bottom)/2};}
-  function blurWindow(){if(held.size){held.clear();loop.wake();}}
-  function visibility(){if(visible()){signature='';loop.wake();}else{held.clear();loop.stop();}}
+  function blurWindow(){if(held.size){held.clear();loop.wake();}if(marqueeRect){marqueeRect=null;loop.wake();}}
+  function visibility(){if(visible()){signature='';loop.wake();}else{held.clear();marqueeRect=null;loop.stop();}}
   function motionPreference(){scene?.setStill?.(still());loop.wake();}
   const resizeObserver=typeof ResizeObserver!=='undefined'?new ResizeObserver(resize):undefined;
   resizeObserver?.observe(host);
@@ -268,15 +392,15 @@ export function mountStage(host:HTMLElement,options:StageOptions) {
   intersection?.observe(host);
   document.addEventListener('visibilitychange',visibility);document.addEventListener('keydown',keydown);document.addEventListener('keyup',keyup);
   window.addEventListener('blur',blurWindow);reduced?.addEventListener('change',motionPreference);
-  resize();
+  resize();watchDpr();
   return {
     camera,
     setScene(next:Scene){
       if(disposed)return;
       scene=next;camera.worldWidth=next.width;camera.worldHeight=next.height;resetCamera(camera);
-      userCamera=false;hover='';focus='';signature='';lastTargets=undefined;lastSnapshot=undefined;lastOriginX=NaN;lastOriginY=NaN;lastScale=NaN;
-      buttons.forEach(button=>button.remove());buttons.clear();
-      next.setStill?.(still());loop.wake();
+      userCamera=false;hover='';focus='';signature='';marqueeRect=null;lastTargets=undefined;lastSnapshot=undefined;lastById=new Map();lastOriginX=NaN;lastOriginY=NaN;lastScale=NaN;lastNotifiedZoom=NaN;
+      buttons.forEach(button=>button.remove());buttons.clear();buttonDataKeys.clear();
+      next.setStill?.(still());notifyZoom();loop.wake();
     },
     setInsets(next:Insets){
       if(next.top===targetInsets.top&&next.right===targetInsets.right&&next.bottom===targetInsets.bottom&&next.left===targetInsets.left)return;
@@ -285,19 +409,27 @@ export function mountStage(host:HTMLElement,options:StageOptions) {
       loop.wake();
     },
     setMotionPaused(paused:boolean){motionPaused=paused;host.dataset.motion=paused?'paused':'live';scene?.setStill?.(still());loop.wake();},
+    setMarqueeMode(active:boolean){
+      marqueeMode=active;
+      host.dataset.marquee=active?'on':'off';
+      if(!active&&marqueeRect){marqueeRect=null;loop.wake();}
+      canvas.style.cursor=active?'crosshair':hover?'pointer':camera.zoom>1?'grab':'default';
+    },
+    isMarqueeMode:()=>marqueeMode,
     still,
     wake(){loop.wake();},
-    resetView(){resetCamera(camera);userCamera=false;loop.wake();},
+    resetView(){resetCamera(camera);userCamera=false;notifyZoom();loop.wake();},
     /** The camera follows the scene's focus again after the human panned or zoomed. */
     resumeFollow(){userCamera=false;loop.wake();},
     focusTarget(id:string){buttons.get(id)?.focus({preventScroll:true});},
     metrics(){return {...loop.metrics(),...metrics,pending:loop.pending(),backingPixels:canvas.width*canvas.height};},
     dispose(){
       if(disposed)return;disposed=true;loop.dispose();detachPointer();
+      dprQuery?.removeEventListener('change',onDprChange);dprQuery=null;
       resizeObserver?.disconnect();intersection?.disconnect();
       document.removeEventListener('visibilitychange',visibility);document.removeEventListener('keydown',keydown);document.removeEventListener('keyup',keyup);
       window.removeEventListener('blur',blurWindow);reduced?.removeEventListener('change',motionPreference);
-      buttons.clear();held.clear();canvas.width=canvas.height=0;host.replaceChildren();host.classList.remove('evo-stage');
+      buttons.clear();buttonDataKeys.clear();lastById.clear();held.clear();vignetteCache=null;canvas.width=canvas.height=0;host.replaceChildren();host.classList.remove('evo-stage');
     },
   };
 }

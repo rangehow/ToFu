@@ -51,16 +51,38 @@ with resident capacity can produce permanent 413 failures. See the bounded
 
 ## Native desktop bundle
 
-`scripts/build_desktop_bundle.sh` stages the same native runtime tree as a
-server release and adds `Tofu`, the `tofu` binary under its desktop name. That
-entry starts the project's `tofu-manager`, asks it to start the worker, opens
-the browser when the worker is ready, and runs `tofu-node --tray
+`scripts/build_desktop_bundle.sh` stages the same lean native runtime tree as a
+server release (`scripts/stage_native_bundle.sh`), asserts the built Vite
+frontend digest before and after staging (`scripts/frontend_bundle_digest.mjs`),
+and adds `Tofu` (`Tofu.exe` on Windows) — the `tofu` binary under its desktop
+name. That entry starts the project's `tofu-manager`, asks it to start the
+worker, opens the browser when the worker is ready, and runs `tofu-node --tray
 --local-server`. The launcher mints one process capability, passes it through
 the manager environment to the worker, and hands the same value to the local
-node; only the desktop poll boundary accepts it. Quitting the tray stops the worker
-and the manager. Linux and macOS artifacts plus the unsigned Windows portable
-ZIP are built by this script; Windows has no NSIS installer or code-signing
-step.
+node; only the desktop poll boundary accepts it. Quitting the tray stops the
+worker and the manager.
+
+On Windows, the launcher and lifecycle manager use native Win32 primitives:
+- Background processes spawn with `CREATE_NO_WINDOW` and attach to Win32 Job
+  Objects (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) to prevent orphan process trees.
+- A per-runtime-root launcher lock prevents duplicate instances and opens the
+  running browser URL on a second double-click.
+- Supervised worker (`tofu-server.exe`), execution engine (`tofu-engine.exe`),
+  and storage authority (`tofu-db.exe` / `tofu-sql-authority.exe`) drain cleanly
+  on supervised stdin EOF before forced termination; the tray posts `WM_QUIT`
+  and drops its notification icon before exit.
+- Read-only installs (such as `C:\Program Files\Tofu`) automatically fall back
+  to `%LOCALAPPDATA%\Tofu` (`data/` and `logs/`), and `Create-Tofu-Shortcut.ps1`
+  creates Desktop/Start Menu shortcuts and optional `HKCU\...\Run` autostart.
+- The desktop download index (`packages/tofu-front-rs/host/src/routes/devices/distribution.rs`)
+  serves both portable `.zip` archives and legacy `.exe` artifacts and normalizes
+  `aarch64` manifests to `arm64`.
+
+Linux and macOS artifacts plus the unsigned Windows portable ZIP are built by
+`scripts/build_desktop_bundle.sh` and verified by `.github/workflows/desktop.yml`
+(which builds `tofu-manager` alongside the multicall binaries and runs a
+post-archive binary + frontend digest smoke check). Windows has no NSIS
+installer or Authenticode code-signing step.
 
 ## Linux bundle integration and login startup
 

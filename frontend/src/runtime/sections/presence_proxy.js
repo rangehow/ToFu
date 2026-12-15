@@ -23,6 +23,9 @@ function _ensurePresenceRuntime() {
 
 if (!runtimeScope.__presenceWired) {
   runtimeScope.isCoordinatorConversation = () => false;
+  runtimeScope.coordinatorRoleForConversation = (id) => (
+    typeof id === 'string' && id.startsWith('coordinator-') ? 'lead' : null
+  );
   runtimeScope.routerConversationIds = () => [];
   runtimeScope.presenceRefresh = () => {
     void _ensurePresenceRuntime();

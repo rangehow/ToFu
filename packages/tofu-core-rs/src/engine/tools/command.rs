@@ -1863,7 +1863,7 @@ fn execute_prepared_command_with_background(
         })
         .map(|_| spawned_at);
     #[cfg(not(target_os = "linux"))]
-    let mut auto_handoff_from = None;
+    let mut auto_handoff_from: Option<Instant> = None;
     let mut timed_out = false;
     let mut cancelled = false;
     let final_status: Option<std::process::ExitStatus>;

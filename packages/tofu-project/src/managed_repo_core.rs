@@ -3,14 +3,16 @@
 //!
 //! Zero `unsafe`, zero new crates.
 
+#[cfg(unix)]
 use rustix::fd::OwnedFd;
+#[cfg(unix)]
 use rustix::fs::{fstat, open, openat, statat, AtFlags, Mode, OFlags};
+#[cfg(unix)]
 use rustix::io::Errno;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::{symlink, MetadataExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -405,20 +407,22 @@ pub fn plan_content(
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return FileOutcome::Missing,
             Err(_) => return FileOutcome::Skipped(path),
         };
-        let mode = info.mode();
+        let mode = crate::fs_compat::meta_mode(&info);
         let is_lnk = (mode & 0o170000) == 0o120000;
         let is_reg = (mode & 0o170000) == 0o100000;
+        let size = info.len();
         if is_lnk {
-            FileOutcome::Versioned(path, info.size())
+            FileOutcome::Versioned(path, size)
         } else if !is_reg || File::open(&target).is_err() {
             FileOutcome::Skipped(path)
-        } else if info.size() >= large_file_bytes && anchored_pattern(path).is_some() {
-            FileOutcome::SharedLarge(path, info.size())
+        } else if size >= large_file_bytes && anchored_pattern(path).is_some() {
+            FileOutcome::SharedLarge(path, size)
         } else {
-            FileOutcome::Versioned(path, info.size())
+            FileOutcome::Versioned(path, size)
         }
     }
 
+    #[cfg(unix)]
     fn inspect_at<'a>(
         dir_fd: &OwnedFd,
         rel: &str,
@@ -462,18 +466,21 @@ pub fn plan_content(
         }
     }
 
+    #[cfg(unix)]
     let root_fd = open(
         root_p,
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
         Mode::empty(),
     )
     .ok();
+    #[cfg(unix)]
     let mut last_dir: Option<(&str, OwnedFd)> = None;
     let mut skipped: Vec<String> = Vec::new();
     let mut versioned: Vec<String> = Vec::with_capacity(uncovered.len());
     let mut versioned_bytes: u64 = 0;
 
     for path in uncovered {
+        #[cfg(unix)]
         let outcome = if let Some(ref rfd) = root_fd {
             if let Some((parent, base)) = path.rsplit_once('/') {
                 if !parent.is_empty() && !base.is_empty() && base != "." && base != ".." {
@@ -504,6 +511,8 @@ pub fn plan_content(
         } else {
             inspect_file_fallback(root_p, large_file_bytes, path)
         };
+        #[cfg(not(unix))]
+        let outcome = inspect_file_fallback(root_p, large_file_bytes, path);
         match outcome {
             FileOutcome::Missing => {}
             FileOutcome::Skipped(p) => {
@@ -761,7 +770,7 @@ pub fn hidden_finalize(
         }
         let full = root_p.join(path);
         let is_real_dir = fs::symlink_metadata(&full)
-            .map(|m| (m.mode() & 0o170000) == 0o040000)
+            .map(|m| (crate::fs_compat::meta_mode(&m) & 0o170000) == 0o040000)
             .unwrap_or(false);
         if is_real_dir
             && !holds_managed_path(
@@ -956,7 +965,7 @@ pub fn link_shared_paths(
                 continue;
             }
         }
-        if let Err(err) = symlink(&source, &dest) {
+        if let Err(err) = crate::fs_compat::symlink_auto(&source, &dest) {
             warnings.push(format!("{relative}: {err}"));
             continue;
         }

@@ -382,7 +382,7 @@ export function collectDefaultCommands(
     ['agentModeStandard', tr('cp.modeStandard'), tr('cp.modeStandardSub'), 'standard chat 常规'],
     ['delegateModeToggle', tr('cp.modeDelegate'), tr('cp.modeDelegateSub'), 'delegate swarm 委派 子智能体'],
     ['planModeToggle', tr('cp.modePlan'), tr('cp.modePlanSub'), 'plan readonly 计划 只读'],
-    ['autopilotToggle', tr('cp.modeAutopilot'), tr('cp.modeAutopilotSub'), 'autopilot goal 目标 自动'],
+    ['autopilotToggle', tr('cp.modeAutopilot'), tr('cp.modeAutopilotSub'), 'autopilot autonomous goal 目标 自主 推进 自动'],
   ];
   for (const [id, title, subtitle, keywords] of modeSelectors) {
     const btn = doc.getElementById(id);

@@ -92,6 +92,7 @@ fn retention_never_deletes_ambiguous_artifacts() {
     assert_eq!(files.len(), 5);
 }
 
+#[cfg(unix)]
 #[test]
 fn symlinked_manifests_do_not_displace_recovery_points() {
     let root = tempfile::tempdir().unwrap();
@@ -127,7 +128,6 @@ fn source_path_api_copies_a_caller_owned_snapshot() {
 
 #[test]
 fn capacity_accounts_for_ambiguous_copies_and_same_volume_rollbacks() {
-    use std::os::unix::fs::MetadataExt;
     let root = tempfile::tempdir().unwrap();
     let data = root.path().join("data");
     let backups = data.join("backups");
@@ -138,7 +138,7 @@ fn capacity_accounts_for_ambiguous_copies_and_same_volume_rollbacks() {
     fs::write(&rollback, [b'x'; 4096]).unwrap();
     let allocated = |path: &Path| {
         let m = fs::metadata(path).unwrap();
-        (m.blocks() * 512).max(m.len())
+        crate::platform::allocated_bytes(&m)
     };
     let result = policy::capacity(&backups, 1024).unwrap();
     assert_eq!(result["retained_recovery_bytes"], allocated(&copy) + allocated(&rollback));
@@ -164,6 +164,7 @@ fn stale_reclamation_preserves_live_jobs_and_cleans_dead_orphans() {
     assert!(appended(&live, ".job.json").exists());
 }
 
+#[cfg(unix)]
 #[test]
 fn stale_legacy_reclamation_keeps_published_and_unsafe_artifacts() {
     let root = tempfile::tempdir().unwrap();

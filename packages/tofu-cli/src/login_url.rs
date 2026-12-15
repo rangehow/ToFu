@@ -9,6 +9,7 @@ use crate::http_client::percent_encode;
 use serde_json::{json, Value};
 use std::fs;
 use std::net::IpAddr;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use tofu_manager::datapaths;
@@ -252,6 +253,7 @@ pub fn read_first_run_token(worker_data_dir: &Path) -> Result<(String, PathBuf),
             path.display()
         )));
     }
+    #[cfg(unix)]
     if meta.permissions().mode() & 0o077 != 0 {
         return Err(TokenReadError::Permission(format!(
             "bootstrap token permissions are too broad: {}; run chmod 600",
@@ -427,8 +429,10 @@ pub fn cmd_login_url(config: &CtlConfig, args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::sync::atomic::{AtomicU64, Ordering};
 
+    #[cfg(unix)]
     fn scratch(label: &str) -> PathBuf {
         static N: AtomicU64 = AtomicU64::new(0);
         let dir = std::env::temp_dir().join(format!(
@@ -491,6 +495,7 @@ mod tests {
         assert!(!origin_is_loopback("https://app.example.com:15000"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn first_run_token_refuses_broad_permissions() {
         let dir = scratch("perms");

@@ -16,10 +16,10 @@
 .ptool-cmd-header {
   display: flex;
   align-items: center;
-  gap: calc(var(--space-1) * 1.75);
+  gap: var(--space-2);
   /* Same horizontal inset as .ptool-line so the icon column aligns with
    * plain tool rows in the same card. */
-  padding: calc(var(--space-1) * 0.5) var(--space-3) var(--space-1) var(--space-4);
+  padding: var(--space-0-5) var(--space-3) var(--space-1) var(--space-4);
   border-bottom: none;
   background: none;
 }
@@ -39,7 +39,7 @@
   margin-left: auto;
   font-size: 10.5px;
   font-weight: 600;
-  padding: calc(var(--space-1) * 0.25) calc(var(--space-1) * 1.75);
+  padding: var(--control-edge-inset) var(--space-2);
   border-radius: 4px;
 }
 /* ── Two-axis verdict chips: "finished" (completion) sits beside the exit-
@@ -50,7 +50,7 @@
   margin-left: auto;
   display: inline-flex;
   align-items: center;
-  gap: calc(var(--space-1) * 1.5);
+  gap: var(--space-1-5);
 }
 .ptool-cmd-chips .ptool-cmd-status {
   margin-left: 0;
@@ -58,7 +58,7 @@
 .ptool-cmd-finish {
   font-size: 10.5px;
   font-weight: 600;
-  padding: calc(var(--space-1) * 0.25) calc(var(--space-1) * 1.75);
+  padding: var(--control-edge-inset) var(--space-2);
   border-radius: 4px;
   color: var(--text-secondary);
   background: var(--bg-secondary);
@@ -83,7 +83,7 @@
   background: var(--warning-bg);
 }
 .ptool-cmd-reason {
-  padding: var(--space-2) var(--space-4) calc(var(--space-1) * 2.5) var(--space-4);
+  padding: var(--space-2) var(--space-4) var(--space-2-5) var(--space-4);
   font-size: 11.5px;
   line-height: 1.5;
   color: var(--warning-text);

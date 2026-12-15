@@ -89,3 +89,16 @@ test('ghost-token gate admits dynamic runtime prefixes and cross-file definition
   ];
   assert.deepEqual(ghostTokenViolations(sources, { allowedDynamicPrefixes: ['--bar-'] }), []);
 });
+
+test('fractional space-1 calcs and inverted --text-primary box-shadows are rejected', async () => {
+  const { styleTokenViolations } = await load();
+  const css = [
+    '.a { padding: calc(var(--space-1) * 1.5); gap: calc(var(--space-1) / 2); }',
+    '.b { box-shadow: 0 4px 12px color-mix(in srgb, var(--text-primary) 25%, transparent); }',
+    '.ok { padding: var(--space-1-5); box-shadow: var(--shadow-card); }',
+  ].join('\n');
+  const violations = styleTokenViolations(css, 'panel.css');
+  assert.equal(violations.length, 3);
+  assert.ok(violations.some(v => v.includes('fractional calc(var(--space-1)')));
+  assert.ok(violations.some(v => v.includes('inverted dark-mode box-shadow')));
+});

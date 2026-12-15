@@ -253,7 +253,12 @@ function _getModelPickerUi(list = document.getElementById('presetDropdownList') 
       const id = conv?.id || '';
       return Boolean(id && (runtimeScope.isCoordinatorConversation?.(id) || conv?._coordinatorSource || String(id).startsWith('coordinator-')));
     },
-    openSettings: () => { if (typeof runtimeScope.openSettings === 'function') runtimeScope.openSettings(); if (typeof runtimeScope.switchSettingsTab === 'function') runtimeScope.switchSettingsTab('preset'); },
+    openSettings: target => {
+      if (typeof runtimeScope.openSettings === 'function') runtimeScope.openSettings();
+      if (typeof runtimeScope.switchSettingsTab === 'function') {
+        runtimeScope.switchSettingsTab(target === 'providers' ? 'api' : 'preset');
+      }
+    },
   });
   if (typeof retainedCompositionLifecycle !== 'undefined') retainedCompositionLifecycle.add(() => _modelPickerUi?.destroy());
   return _modelPickerUi;
@@ -290,7 +295,7 @@ function _populateModelDropdown(models, authoritative = true) {
   if (!dropdown || !Array.isArray(models)) return;
   _registeredModels = models;
   if (authoritative) _registeredModelsLoaded = true;
-  _getModelPickerUi(dropdown).populate(models);
+  _getModelPickerUi(dropdown).populate(models, { loading: !authoritative });
   if (typeof _applyImageGenAvailability === 'function') _applyImageGenAvailability();
 }
 
@@ -421,14 +426,7 @@ const _modelPickerStartup = createModelPickerStartup({
           routingDocument);
         /* A successful empty authority is authoritative too: never fabricate
          * a selectable model from the provisional server default. */
-        _populateModelDropdown(v2Models);
-        if (!v2Models.length) {
-          const row = document.querySelector('#presetDropdownList .ps-dd-loading');
-          if (row) {
-            row.dataset.i18n = 'toolbar.noModelsAvailable';
-            row.textContent = t('toolbar.noModelsAvailable');
-          }
-        }
+        _populateModelDropdown(v2Models, true);
         if (v2Models.length) {
           const selectedRef = config.modelRef;
           const selected = v2Models.find(row => {

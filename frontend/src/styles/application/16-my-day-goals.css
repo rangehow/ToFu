@@ -254,7 +254,7 @@
 .myday-modal .myday-goal-edit {
   flex: 1;
   min-width: 0;
-  border-bottom: 2px solid var(--tf-ink);
+  border-bottom: 1px solid var(--accent);
 }
 .myday-modal .myday-goal-pct {
   display: flex;
@@ -326,8 +326,8 @@
 .myday-modal .myday-goal-item .myday-todo-text { min-width: 0; overflow-wrap: anywhere; }
 .myday-modal .myday-goal-item.s-in_progress { border-left: 4px solid var(--tf-progress); }
 .myday-modal .myday-goal-item.suggested {
-  border-style: dashed;
-  background: transparent;
+  border: 1px solid var(--border);
+  background: var(--surface-panel);
   box-shadow: none;
 }
 .myday-modal .myday-goal-item.cancelled { opacity: 0.45; }
@@ -337,7 +337,8 @@
   width: 18px;
   height: 18px;
   flex-shrink: 0;
-  border: 2px dashed var(--tf-ink-soft);
+  border: 1px solid var(--border-control);
+  border-radius: var(--radius-xs);
 }
 
 .myday-modal .myday-goal-badge {
@@ -360,38 +361,39 @@
 .myday-modal .myday-goal-badge.worker.r-rejected,
 .myday-modal .myday-goal-badge.worker.r-rework { color: var(--tf-blocked); border-color: var(--tf-blocked); }
 
-/* ── Small tofu buttons and the in-progress chip ── */
+/* ── Calm goal buttons and in-progress chip ── */
 .myday-modal .myday-goal-btn,
 .myday-modal .myday-goal-chip {
   flex-shrink: 0;
-  height: 24px;
+  height: 26px;
   padding: 0 var(--space-2);
   font-family: inherit;
   font-size: var(--font-size-xs);
-  font-weight: 800;
-  letter-spacing: 0.04em;
-  color: var(--tf-ink);
-  background: var(--tf-white);
-  border: var(--tf-border-sm);
-  box-shadow: 2px 2px 0 var(--tf-ink);
+  font-weight: var(--weight-semibold);
+  letter-spacing: 0.02em;
+  color: var(--text-primary);
+  background: var(--surface-control);
+  border: 1px solid var(--border-control);
+  border-radius: var(--radius-xs);
+  box-shadow: none;
   cursor: pointer;
-  transition: transform 0.1s, box-shadow 0.1s, background 0.1s;
+  transition: background var(--motion-fast), border-color var(--motion-fast), color var(--motion-fast);
 }
 .myday-modal .myday-goal-btn:hover,
 .myday-modal .myday-goal-chip:hover {
-  background: var(--tf-gold);
-  transform: translate(-1px, -1px);
-  box-shadow: 3px 3px 0 var(--tf-ink);
+  background: var(--accent-subtle);
+  border-color: var(--accent);
+  color: var(--accent);
 }
 .myday-modal .myday-goal-btn:active,
 .myday-modal .myday-goal-chip:active {
-  transform: translate(2px, 2px);
-  box-shadow: 0 0 0 var(--tf-ink);
+  background: var(--bg-active);
 }
 .myday-modal .myday-goal-btn.ghost {
-  border: 1px dashed var(--tf-ink-soft);
+  border: 1px solid var(--border);
+  background: transparent;
   box-shadow: none;
-  color: var(--tf-ink-soft);
+  color: var(--text-secondary);
 }
 .myday-modal .myday-goal-chip { border-width: 1px; box-shadow: none; }
 .myday-modal .myday-goal-chip.on { background: var(--tf-progress); }

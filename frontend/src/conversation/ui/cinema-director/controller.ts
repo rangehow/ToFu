@@ -8,6 +8,7 @@
  */
 import '../../../styles/application/09-cinema-studio.css';
 import { escapeHtml } from "../../../html-safety";
+import { t, type I18nKey } from "../../../i18n";
 import type { SlideStudioApi } from "./studio-types";
 
 export interface CinemaApiFacade extends SlideStudioApi {
@@ -15,15 +16,6 @@ export interface CinemaApiFacade extends SlideStudioApi {
   cinemaWorkspace(convId: string, projectDir?: string): Promise<unknown>;
   cinemaApproveQuote(body: Record<string, unknown>): Promise<unknown>;
   cinemaSubmitTaste(body: Record<string, unknown>): Promise<unknown>;
-}
-
-function closeSlideStudioModal(doc: Document): void {
-  const existing = doc.getElementById("cinemaSlideStudioModal");
-  if (existing) {
-    const cleanup = (existing as HTMLElement & { __slideStudioCleanup?: () => void }).__slideStudioCleanup;
-    cleanup?.();
-    existing.remove();
-  }
 }
 
 function closeMediaLightboxModal(doc: Document): void {
@@ -83,13 +75,13 @@ interface WorkspaceSnapshot {
   artifacts?: WorkspaceArtifact[];
 }
 
-const STAGE_LABELS: Readonly<Record<string, string>> = {
-  forensics: "① 拉片",
-  plates: "② 选图",
-  lock: "③ 锁锚",
-  motion: "④ 动态",
-  score: "⑤ 配乐",
-  final: "⑥ 成片",
+const STAGE_LABEL_KEYS: Readonly<Record<string, I18nKey>> = {
+  forensics: "deliverable.stageForensics",
+  plates: "deliverable.stagePlates",
+  lock: "deliverable.stageLock",
+  motion: "deliverable.stageMotion",
+  score: "deliverable.stageScore",
+  final: "deliverable.stageFinal",
 };
 
 const STARTER_PROMPTS: Readonly<Record<string, string>> = {
@@ -214,12 +206,13 @@ export function createCinemaDirectorController(ports: CinemaDirectorPorts) {
       if (hasCinema) {
         const stages = Array.isArray(snap?.stages) && snap.stages.length
           ? snap.stages
-          : Object.keys(STAGE_LABELS).map((id, idx) => ({ id, status: idx === 0 ? "active" : "pending" }));
+          : Object.keys(STAGE_LABEL_KEYS).map((id, idx) => ({ id, status: idx === 0 ? "active" : "pending" }));
         stepper.innerHTML = stages
           .map((st) => {
             const id = String(st.id || "");
             const status = String(st.status || "pending");
-            const label = STAGE_LABELS[id] || id;
+            const key = STAGE_LABEL_KEYS[id];
+            const label = key ? t(key, {} as never) : id;
             return `<span class="cinema-stage-pill cinema-stage-${escapeHtml(status)}" data-stage="${escapeHtml(id)}">${escapeHtml(label)}</span>`;
           })
           .join("");
@@ -690,7 +683,6 @@ export function createCinemaDirectorController(ports: CinemaDirectorPorts) {
     doc.addEventListener("keydown", (ev) => {
       if (ev.key === "Escape") {
         closeLightbox(doc);
-        closeSlideStudioModal(doc);
       }
     });
   }

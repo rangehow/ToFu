@@ -83,15 +83,13 @@ export function createSlidesEditor(ports: EditorPorts) {
     const api = ports.getApi();
     if (!taskId || !api || !Number.isFinite(page) || !Number.isFinite(total)) return;
     close();
-    const view = createEditorView(ports.document, ports.translate), scope = createLifecycleScope();
-    const origin = ports.document.activeElement as HTMLElement | null;
+    const view = createEditorView(ports.document, ports.translate, close), scope = createLifecycleScope();
     const canvas = createCanvasBinding(view, id => {
       if (!session || session.view !== view) return;
       session.selected = id; canvas.mark(id); render();
     }, close);
     session = { taskId, total, api, view, scope, canvas, visit: null, elements: [], selected: '' };
-    scope.add(() => { if (origin?.isConnected) origin.focus(); });
-    scope.add(() => view.overlay.remove()); scope.add(canvas.dispose);
+    scope.add(() => view.closeDialog()); scope.add(canvas.dispose);
     scope.listen(view.overlay, 'click', event => {
       const target = event.target as Element | null;
       const pageButton = target?.closest<HTMLElement>('[data-sled-page]');
@@ -128,7 +126,7 @@ export function createSlidesEditor(ports: EditorPorts) {
       }
     });
     if (ports.document.defaultView) scope.listen(ports.document.defaultView, 'pagehide', close);
-    ports.document.body.append(view.overlay); loadPage(page); view.close.focus();
+    view.openDialog(); loadPage(page); view.close.focus();
   }
   return { open, close };
 }

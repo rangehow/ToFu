@@ -100,7 +100,7 @@
 }
 .pref-section-count {
   min-width: 24px;
-  padding: 2px var(--space-2);
+  padding: var(--space-0-5) var(--space-2);
   border-radius: var(--radius-pill);
   background: var(--s-cream);
   color: var(--s-ink-soft);
@@ -245,8 +245,8 @@
 .settings-panel .skills-scope-tabs {
   display: inline-flex;
   align-items: center;
-  gap: 2px;
-  padding: 3px;
+  gap: var(--space-0-5);
+  padding: var(--space-1);
   background: var(--s-cream);
   border: 1px solid var(--s-line);
   border-radius: var(--radius-sm);

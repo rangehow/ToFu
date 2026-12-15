@@ -4,26 +4,26 @@ import { t } from '../i18n';
 import { launchStudioCard } from './studio-launchpad';
 
 describe('studio-launchpad', () => {
-  it('routes office, paper, subscriptions, and prefills deliverables prompt', () => {
+  it('routes project, paper, knowledge, and prefills deliverables prompt', () => {
     const goToWorkspace = vi.fn();
-    const jumpToSetting = vi.fn();
+    const openProjectModal = vi.fn();
     const textarea = document.createElement('textarea');
     const onInput = vi.fn();
     textarea.addEventListener('input', onInput);
 
-    expect(launchStudioCard('office', { goToWorkspace, jumpToSetting })).toBe(true);
-    expect(goToWorkspace).toHaveBeenCalledWith('world');
+    expect(launchStudioCard('project', { goToWorkspace, openProjectModal })).toBe(true);
+    expect(openProjectModal).toHaveBeenCalledTimes(1);
 
-    expect(launchStudioCard('paper', { goToWorkspace, jumpToSetting })).toBe(true);
+    expect(launchStudioCard('paper', { goToWorkspace, openProjectModal })).toBe(true);
     expect(goToWorkspace).toHaveBeenCalledWith('paper');
 
-    expect(launchStudioCard('subscriptions', { goToWorkspace, jumpToSetting })).toBe(true);
-    expect(jumpToSetting).toHaveBeenCalledWith('oauth');
+    expect(launchStudioCard('knowledge', { goToWorkspace, openProjectModal })).toBe(true);
+    expect(goToWorkspace).toHaveBeenCalledWith('knowledge');
 
     expect(
       launchStudioCard('deliverables', {
         goToWorkspace,
-        jumpToSetting,
+        openProjectModal,
         getComposer: () => textarea,
         translate: t,
       }),
@@ -36,6 +36,6 @@ describe('studio-launchpad', () => {
     expect(textarea.value).toBe('Existing draft');
     expect(onInput).toHaveBeenCalledTimes(1);
 
-    expect(launchStudioCard('unknown', { goToWorkspace, jumpToSetting })).toBe(false);
+    expect(launchStudioCard('unknown', { goToWorkspace, openProjectModal })).toBe(false);
   });
 });

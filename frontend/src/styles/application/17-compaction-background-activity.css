@@ -259,7 +259,7 @@ details.compact-card:not([open]) > .compact-card-body { display: none; }
   background: var(--bg-elevated, var(--bg-secondary));
   border: 1px solid var(--border);
   border-radius: 8px;
-  box-shadow: 0 6px 24px color-mix(in srgb, var(--text-primary) 28%, transparent);
+  box-shadow: var(--shadow-popover);
 }
 .ctx-live-summary-head {
   display: flex;
@@ -309,7 +309,7 @@ details.compact-card:not([open]) > .compact-card-body { display: none; }
 .compaction-drawer-backdrop {
   position: absolute;
   inset: 0;
-  background: color-mix(in srgb, var(--text-primary) 38%, transparent);
+  background: var(--backdrop);
   backdrop-filter: blur(1px);
   cursor: pointer;
 }
@@ -321,7 +321,7 @@ details.compact-card:not([open]) > .compact-card-body { display: none; }
   width: min(780px, 94vw);
   background: var(--bg-primary);
   border-left: 1px solid var(--border-subtle);
-  box-shadow: -20px 0 60px color-mix(in srgb, var(--text-primary) 45%, transparent);
+  box-shadow: var(--shadow-modal);
   display: flex;
   flex-direction: column;
   transform: translateX(30px);
@@ -818,7 +818,7 @@ details.compact-card:not([open]) > .compact-card-body { display: none; }
   border-radius:12px;
   background:var(--bg-primary);
   border:1px solid var(--border-color);
-  box-shadow:0 8px 30px color-mix(in srgb, var(--text-primary) 18%, transparent);
+  box-shadow:var(--shadow-popover);
   padding:var(--space-2-5) var(--space-3) var(--space-3);
   font-size:var(--font-size-sm);
   color:var(--text-primary);

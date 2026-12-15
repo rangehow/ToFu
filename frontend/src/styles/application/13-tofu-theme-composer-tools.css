@@ -78,13 +78,13 @@
    00-design-tokens.css (--bg-code, --syntax-*) and 39-shell-polish.css across
    Tofu, Dark and Light themes. */
 
-/* ── Table — pixel borders ── */
-[data-theme="tofu"] .md-table-wrapper{border-radius:0;border:1px solid var(--border)}
-[data-theme="tofu"] .table-header{background:var(--bg-secondary);border-bottom:1px solid var(--border);border-radius:0;color:var(--text-secondary)}
+/* ── Table — calm editorial borders ── */
+[data-theme="tofu"] .md-table-wrapper{border-radius:var(--radius-sm);border:1px solid var(--border);overflow:hidden}
+[data-theme="tofu"] .table-header{background:var(--bg-secondary);border-bottom:1px solid var(--border);color:var(--text-secondary)}
 [data-theme="tofu"] .table-header .copy-btn{color:var(--text-secondary)}
-[data-theme="tofu"] .table-header .copy-btn:hover{color:var(--text-primary);background:color-mix(in srgb, var(--accent) 12%, transparent)}
+[data-theme="tofu"] .table-header .copy-btn:hover{color:var(--text-primary);background:var(--accent-subtle)}
 [data-theme="tofu"] .md-content table{
-  border-radius:0;overflow:hidden;
+  border-radius:var(--radius-sm);overflow:hidden;
   border:none;
   box-shadow:none;
   border-collapse:separate;border-spacing:0
@@ -245,10 +245,7 @@
 [data-theme="tofu"] .preset-dropdown{
   border-radius:var(--radius);
   border:1px solid var(--border);
-  box-shadow:
-    inset 0 1px 0 var(--text-primary),
-    0 18px 42px -18px color-mix(in srgb, var(--text-primary) 32%, transparent),
-    0 3px 10px color-mix(in srgb, var(--text-primary) 7%, transparent);
+  box-shadow:var(--shadow-popover);
   background:var(--surface-elevated);
   padding:var(--space-1-5);
   overflow-y:auto;
@@ -294,8 +291,8 @@
 [data-theme="tofu"] .ps-dd-provider-menu{
   background:var(--surface-elevated);
   border:1px solid var(--border);
-  border-radius:11px;
-  box-shadow:0 18px 40px -18px color-mix(in srgb, var(--text-primary) 30%, transparent),0 3px 10px color-mix(in srgb, var(--text-primary) 7%, transparent)
+  border-radius:var(--radius-sm);
+  box-shadow:var(--shadow-popover)
 }
 [data-theme="tofu"] .ps-dd-provider-menu-item{color:var(--text-secondary);font-weight:600;letter-spacing:0.01em}
 [data-theme="tofu"] .ps-dd-provider-menu-item:hover{background:var(--bg-primary);color:var(--text-primary)}
@@ -308,7 +305,7 @@
 [data-theme="tofu"] .ps-dd-provider-tag{border-color:var(--border);color:var(--text-tertiary)}
 [data-theme="tofu"] .ps-dd-search{background:var(--surface-elevated);border-bottom-color:var(--border-light);color:var(--text-tertiary);margin:calc(var(--space-1-5) * -1) calc(var(--space-1-5) * -1) var(--space-1-5);top:calc(var(--space-1-5) * -1)}
 [data-theme="tofu"] .ps-dd-section-label{color:var(--text-tertiary);opacity:1;font-size:10px;font-weight:700;letter-spacing:0.08em;text-transform:uppercase;padding:var(--space-2) var(--space-3) var(--space-1)}
-[data-theme="tofu"] .img-preview{border-radius:8px;border:1px solid color-mix(in srgb, var(--border) 30%, transparent);box-shadow:0 2px 8px color-mix(in srgb, var(--text-primary) 10%, transparent)}
+[data-theme="tofu"] .img-preview{border-radius:var(--radius-sm);border:1px solid var(--border);box-shadow:var(--shadow-card)}
 
 /* Search toggle now uses the unified token-driven base layer (05-paper-report-media.css). */
 
@@ -328,10 +325,9 @@
    (clears _pendingQueued) the fingerprint fold re-renders it into the normal
    bubble — the muted style simply drops. */
 .message.user-msg.pending-queued .message-content{
-  opacity:0.72;
-}
-.message.user-msg.pending-queued .message-content{
-  border-style:dashed !important;
+  opacity:0.78;
+  border-style:solid;
+  border-color:var(--border-control);
 }
 .queued-indicator{
   display:inline-flex;
@@ -409,13 +405,7 @@
   border: 1px solid var(--border);
   border-radius:var(--radius-sm);
   background: var(--surface-elevated);
-  /* Enclosing depth, not a right/bottom bevel: an even 1px ring wraps all
-     four sides equally (the "fully wrapped" feel), then two soft warm drops
-     ground the card and deepen the separation so a long panel reads calmly. */
-  box-shadow:
-    0 0 0 1px color-mix(in srgb, var(--accent) 5%, transparent),
-    0 2px 6px color-mix(in srgb, var(--text-primary) 9%, transparent),
-    0 5px 16px color-mix(in srgb, var(--text-primary) 6%, transparent);
+  box-shadow: var(--shadow-card);
 }
 
 /* ── Tool lines (individual tool call rows) ── */
@@ -588,13 +578,12 @@
   opacity: 1;
 }
 
-/* ── Pending approval — pixel breathing border ── */
+/* ── Pending approval — calm editorial warning frame ── */
 [data-theme="tofu"] .ptool-pending-wrap{
-  border: 2px solid color-mix(in srgb, var(--warning-text) 30%, transparent);
-  background: color-mix(in srgb, var(--accent) 3%, transparent);
+  border: 1px solid var(--warning-border);
+  background: var(--warning-bg);
   border-radius:var(--radius-sm);
-  box-shadow:var(--clay-sm);
-  animation: tofuPendingBreath 2.5s ease-in-out infinite;
+  box-shadow:var(--shadow-card);
 }
 [data-theme="tofu"] .ptool-pending-wrap .ptool-line.ptool-pending{
   color: var(--accent-hover);
@@ -748,11 +737,10 @@
   opacity: 0.85;
 }
 [data-theme="tofu"] .ptool-cmd-err .ptool-cmd-status{
-  color: var(--text-tertiary);
-  background: linear-gradient(135deg, var(--error-text) 0%, var(--error-text) 100%);
-  border: none;
-  box-shadow: 0 1px 3px color-mix(in srgb, var(--error-text) 18%, transparent);
-  animation: tofuStamp 0.45s cubic-bezier(0.34,1.56,0.64,1) both;
+  color: var(--error-text);
+  background: var(--error-bg);
+  border: 1px solid var(--error-border);
+  box-shadow: none;
 }
 
 /* ═══ STATE: Timeout ═══ */
@@ -768,8 +756,8 @@
 }
 [data-theme="tofu"] .ptool-cmd-reason{
   color: var(--text-secondary);
-  background: color-mix(in srgb, var(--warning-text) 7%, transparent);
-  border-top: 1px dashed color-mix(in srgb, var(--border) 30%, transparent);
+  background: var(--warning-bg);
+  border-top: 1px solid var(--border);
 }
 [data-theme="tofu"] .ptool-cmd-timeout .ptool-cmd-label{
   color: var(--warning-text);
@@ -835,7 +823,7 @@
 
 /* ── Output area — warm paper with top fold line ── */
 [data-theme="tofu"] .ptool-cmd-output-wrap{
-  border-top: 1px dashed color-mix(in srgb, var(--border) 30%, transparent);
+  border-top: 1px solid var(--border);
   z-index: 1;
   position: relative;
 }

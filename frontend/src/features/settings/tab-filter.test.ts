@@ -54,4 +54,26 @@ describe('settings tab filter', () => {
     expect(input.value).toBe('');
     dispose();
   });
+
+  it('syncs the mobile destination picker when filtering consolidated hubs', () => {
+    document.body.innerHTML = `
+      <nav class="settings-tabs">
+        <div class="settings-tab-search-wrap">
+          <input id="settingsTabSearch" type="search" />
+        </div>
+        <select id="settingsTabSelect"></select>
+        <button class="settings-tab" data-tab="general">General</button>
+        <button class="settings-tab" data-tab="models-hub">Models &amp; Access</button>
+        <button class="settings-tab" data-tab="system">System &amp; Storage</button>
+      </nav>
+    `;
+    const nav = document.querySelector('.settings-tabs') as HTMLElement;
+    const select = document.getElementById('settingsTabSelect') as HTMLSelectElement;
+    const first = filterSettingsTabs(nav, 'oauth');
+    expect(first?.dataset.tab).toBe('models-hub');
+    expect(Array.from(select.options).map((o) => o.value)).toEqual(['models-hub']);
+
+    filterSettingsTabs(nav, '');
+    expect(Array.from(select.options).map((o) => o.value)).toEqual(['general', 'models-hub', 'system']);
+  });
 });

@@ -2610,10 +2610,21 @@ impl ProductionToolPort {
                     };
                     let scratch_env = match self.scratch_environment() {
                         Ok(Some(env)) => Some(env),
-                        Ok(None) => self.tool_output_scratch_dir.as_ref().map(|dir| {
-                            let s = dir.to_string_lossy().into_owned();
-                            [("TMPDIR", s.clone()), ("TMP", s.clone()), ("TEMP", s)]
-                        }),
+                        Ok(None) => match self.tool_output_scratch_dir.as_ref() {
+                            Some(dir) => {
+                                if let Err(err) = std::fs::create_dir_all(dir) {
+                                    return ToolRun::RefusedBeforeEntry {
+                                        reason: format!(
+                                            "failed to prepare scratch dir {}: {err}",
+                                            dir.display()
+                                        ),
+                                    };
+                                }
+                                let s = dir.to_string_lossy().into_owned();
+                                Some([("TMPDIR", s.clone()), ("TMP", s.clone()), ("TEMP", s)])
+                            }
+                            None => None,
+                        },
                         Err(reason) => return ToolRun::RefusedBeforeEntry { reason },
                     };
                     command::tool_run_command_with_background(

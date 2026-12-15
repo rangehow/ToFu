@@ -133,6 +133,7 @@
 # the audited one, and this is the one implementation of that measurement.
 !/scripts/frontend_bundle_digest.mjs
 !/scripts/gen_vite_conflict_outputs.mjs
+!/scripts/bench_headless_vs_pi.mjs
 !/scripts/frontend_vendor_assets.mjs
 !/scripts/rootless_egress_bridge.c
 !/scripts/build_frontend.mjs

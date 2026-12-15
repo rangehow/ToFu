@@ -625,6 +625,7 @@
     "docs/MEDIA_SOURCE_ADMISSION.md",
     "docs/SLIDE_MOTION.md",
     "docs/SLIDES_BENCHMARK.md",
+    "docs/BENCHMARKS_TERMINAL_BENCH.md",
     "docs/CRATE_STRUCTURE.md",
     "docs/WORKSPACE_HYGIENE.md",
     "docs/DECISION_MODEL_EVALUATION.md",

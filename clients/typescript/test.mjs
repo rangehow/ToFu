@@ -326,3 +326,139 @@ await assert.rejects(rejectedSdk.capabilities(), error => {
   assert.deepEqual(error.body, errorBody);
   return true;
 });
+
+// ── New ecosystem domain facades: conversations, knowledge, research, office,
+//    skills, mcp (Streamable HTTP + client), modelRouting (/v1/models & /v1/responses),
+//    and webhook PATCH / test / deliveries ───────────────────────────────
+const ecoCalls = [];
+const ecoClient = new Tofu({
+  baseUrl: 'https://tofu.example',
+  apiKey: 'tofu_live_eco_test',
+  fetchImpl: async (url, init = {}) => {
+    const parsed = new URL(url);
+    const headers = new Headers(init.headers);
+    const bodyText = typeof init.body === 'string' ? init.body : null;
+    ecoCalls.push({
+      method: init.method || 'GET',
+      path: parsed.pathname,
+      search: parsed.search,
+      headers,
+      body: bodyText ? JSON.parse(bodyText) : null,
+    });
+    if (parsed.pathname === '/mcp' && init.method === 'POST') {
+      const rpc = JSON.parse(bodyText);
+      const h = new Headers({ 'Content-Type': 'application/json', 'Mcp-Session-Id': 'mcp_sess_1' });
+      if (rpc.method === 'initialize') {
+        return new Response(JSON.stringify({ jsonrpc: '2.0', id: rpc.id, result: { protocolVersion: '2025-03-26', serverInfo: { name: 'tofu-mcp' } } }), { headers: h });
+      }
+      if (rpc.method === 'tools/list') {
+        return new Response(JSON.stringify({ jsonrpc: '2.0', id: rpc.id, result: { tools: [{ name: 'web_search' }] } }), { headers: h });
+      }
+      if (rpc.method === 'tools/call') {
+        return new Response(JSON.stringify({ jsonrpc: '2.0', id: rpc.id, result: { content: [{ type: 'text', text: 'ok' }] } }), { headers: h });
+      }
+      return new Response(JSON.stringify({ jsonrpc: '2.0', id: rpc.id, result: { resources: [] } }), { headers: h });
+    }
+    if (parsed.pathname === '/mcp' && init.method === 'DELETE') {
+      return new Response(null, { status: 204 });
+    }
+    if (parsed.pathname === '/v1/responses' && JSON.parse(bodyText || '{}').stream) {
+      return new Response(
+        'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"hi"}\n\nevent: response.completed\ndata: {"type":"response.completed","response":{"id":"resp_1","status":"completed"}}\n\n',
+        { headers: { 'Content-Type': 'text/event-stream' } },
+      );
+    }
+    if (parsed.pathname === '/v1/responses') {
+      return new Response(JSON.stringify({ id: 'resp_1', object: 'response', status: 'completed', output_text: 'hello' }), { headers: { 'Content-Type': 'application/json' } });
+    }
+    if (parsed.pathname === '/v1/models') {
+      return new Response(JSON.stringify({ object: 'list', data: [{ id: 'gpt-4o', object: 'model' }] }), { headers: { 'Content-Type': 'application/json' } });
+    }
+    if (parsed.pathname === '/api/v4/conversations/watch-events') {
+      return new Response(
+        'id: 1\ndata: {"type":"done","conv_id":"c1"}\n\n',
+        { headers: { 'Content-Type': 'text/event-stream' } },
+      );
+    }
+    return new Response(JSON.stringify({ data: { ok: true, path: parsed.pathname }, meta: { requestId: 'eco' } }), {
+      headers: { 'Content-Type': 'application/json' },
+    });
+  },
+});
+
+// Conversations & 5 conv-supervision primitives
+await ecoClient.conversations.snapshot({ status: 'running', limit: 10 });
+assert.equal(ecoCalls.at(-1).path, '/api/v4/conversations/snapshot');
+assert.equal(ecoCalls.at(-1).search, '?status=running&limit=10');
+
+await ecoClient.conversations.tail('conv-1', { limit: 5 });
+assert.equal(ecoCalls.at(-1).path, '/api/v4/conversations/conv-1/tail');
+
+await ecoClient.conversations.create({ title: 'New', message: 'hello' });
+assert.equal(ecoCalls.at(-1).method, 'POST');
+assert.equal(ecoCalls.at(-1).path, '/api/v4/conversations');
+
+await ecoClient.conversations.intervene('conv-1', { action: 'steer', message: 'focus' });
+assert.equal(ecoCalls.at(-1).path, '/api/v4/conversations/conv-1/intervene');
+assert.equal(ecoCalls.at(-1).body.action, 'steer');
+
+await ecoClient.conversations.createWatch({ conv_ids: ['conv-1'] });
+assert.equal(ecoCalls.at(-1).path, '/api/v4/conversations/watches');
+const watched = [];
+for await (const ev of ecoClient.conversations.watchEvents()) watched.push(ev);
+assert.equal(watched[0].conv_id, 'c1');
+
+// Knowledge, Research, Office, Skills
+await ecoClient.knowledge.search('transformer', { limit: 4 });
+assert.equal(ecoCalls.at(-1).path, '/api/v4/knowledge/search');
+assert.equal(ecoCalls.at(-1).body.query, 'transformer');
+
+await ecoClient.research.records();
+assert.equal(ecoCalls.at(-1).path, '/api/v4/research/records');
+await ecoClient.research.searchArxiv('attention', { max_results: 3 });
+assert.equal(ecoCalls.at(-1).path, '/api/v4/paper/search-arxiv');
+
+await ecoClient.office.board();
+assert.equal(ecoCalls.at(-1).path, '/api/v4/router/office');
+await ecoClient.office.goals();
+assert.equal(ecoCalls.at(-1).path, '/api/v4/myday/goals');
+
+await ecoClient.skills.list({ project_path: '/repo' });
+assert.equal(ecoCalls.at(-1).path, '/api/v4/skills');
+await ecoClient.skills.toggle('my-skill', true);
+assert.equal(ecoCalls.at(-1).path, '/api/v4/skills/my-skill/toggle');
+
+// Webhooks PATCH / test / deliveries & Keys PATCH
+await ecoClient.webhooks.update('wh_1', { disabled: true });
+assert.equal(ecoCalls.at(-1).method, 'PATCH');
+assert.equal(ecoCalls.at(-1).path, '/api/v4/webhooks/wh_1');
+await ecoClient.webhooks.test('wh_1');
+assert.equal(ecoCalls.at(-1).path, '/api/v4/webhooks/wh_1/test');
+await ecoClient.webhooks.deliveries('wh_1', { limit: 5 });
+assert.equal(ecoCalls.at(-1).path, '/api/v4/webhooks/wh_1/deliveries');
+assert.equal(ecoCalls.at(-1).search, '?limit=5');
+await ecoClient.keys.update('key_1', { rate_limit_rpm: 120 });
+assert.equal(ecoCalls.at(-1).method, 'PATCH');
+
+// MCP Streamable HTTP session lifecycle
+const initRes = await ecoClient.mcp.initialize({ profile: 'search' });
+assert.equal(initRes.protocolVersion, '2025-03-26');
+const toolsRes = await ecoClient.mcp.listRemoteTools();
+assert.equal(ecoCalls.at(-1).headers.get('Mcp-Session-Id'), 'mcp_sess_1');
+assert.equal(toolsRes.tools[0].name, 'web_search');
+await ecoClient.mcp.callRemoteTool('web_search', { query: 'rust' });
+await ecoClient.mcp.closeSession();
+assert.equal(ecoCalls.at(-1).method, 'DELETE');
+assert.equal(ecoCalls.at(-1).path, '/mcp');
+
+// Model routing + /v1/models + /v1/responses (blocking & SSE)
+const v1Models = await ecoClient.modelRouting.models();
+assert.equal(v1Models.data[0].id, 'gpt-4o');
+const respObj = await ecoClient.modelRouting.responses({ model: 'gpt-4o', input: 'hi' });
+assert.equal(respObj.output_text, 'hello');
+const respEvents = [];
+for await (const ev of ecoClient.modelRouting.responsesStream({ model: 'gpt-4o', input: 'hi' })) {
+  respEvents.push(ev);
+}
+assert.deepEqual(respEvents.map(e => e.type), ['response.output_text.delta', 'response.completed']);
+console.log('TypeScript SDK ecosystem extensions: ok');

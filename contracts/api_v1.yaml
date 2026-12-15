@@ -4107,6 +4107,165 @@ paths:
       security:
       - bearerAuth:
         - chat
+  /v1/responses:
+    post:
+      operationId: compat_openai_responses_post
+      tags:
+      - compat:openai
+      summary: OpenAI-compatible Responses API
+      description: Drop-in /v1/responses endpoint supporting OpenAI Responses items, tools, reasoning,
+        and SSE streaming for Codex CLI and OpenAI Agents SDK.
+      parameters: []
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: {}
+            text/event-stream:
+              schema:
+                type: string
+        '400':
+          description: Bad Request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '403':
+          description: Forbidden
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '429':
+          description: Too Many Requests
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+            X-RateLimit-Remaining-Requests:
+              schema:
+                type: integer
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '500':
+          description: Internal Server Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      security:
+      - bearerAuth:
+        - chat
+  /mcp:
+    post:
+      operationId: mcp_streamable_http_post
+      tags:
+      - mcp
+      summary: MCP Streamable HTTP JSON-RPC endpoint
+      description: Unified ToFu Model Context Protocol (MCP) Streamable HTTP endpoint for JSON-RPC
+        requests and tool/resource invocation. Supports `?profile=all|memory|knowledge|research|office|search|conv`.
+      parameters:
+      - name: profile
+        in: query
+        required: false
+        schema:
+          type: string
+          default: all
+      responses:
+        '200':
+          description: JSON-RPC response or SSE stream
+          content:
+            application/json:
+              schema: {}
+            text/event-stream:
+              schema:
+                type: string
+        '202':
+          description: Notification accepted
+        '400':
+          description: Bad Request
+        '401':
+          description: Unauthorized
+        '403':
+          description: Forbidden
+        '404':
+          description: Session Not Found
+        '429':
+          description: Too Many Requests
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      security:
+      - bearerAuth:
+        - mcp:serve
+    get:
+      operationId: mcp_streamable_http_get
+      tags:
+      - mcp
+      summary: MCP Streamable HTTP SSE event stream
+      description: 'Opens a server-to-client SSE notification stream for an MCP session when `Accept: text/event-stream` is supplied.'
+      parameters:
+      - name: profile
+        in: query
+        required: false
+        schema:
+          type: string
+          default: all
+      responses:
+        '200':
+          description: SSE event stream
+          content:
+            text/event-stream:
+              schema:
+                type: string
+        '401':
+          description: Unauthorized
+        '403':
+          description: Forbidden
+        '406':
+          description: Not Acceptable
+      security:
+      - bearerAuth:
+        - mcp:serve
+    delete:
+      operationId: mcp_streamable_http_delete
+      tags:
+      - mcp
+      summary: Terminate an MCP Streamable HTTP session
+      description: Closes an active MCP session identified by the `Mcp-Session-Id` header.
+      parameters: []
+      responses:
+        '204':
+          description: Session terminated
+        '401':
+          description: Unauthorized
+        '403':
+          description: Forbidden
+        '404':
+          description: Session Not Found
+      security:
+      - bearerAuth:
+        - mcp:serve
   /api/v4/boot:
     get:
       operationId: api_v4_boot_status_get
@@ -86458,6 +86617,171 @@ paths:
                 $ref: '#/components/schemas/Problem'
         '500':
           description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth:
+        - webhooks
+      x-tofu-http-response-contract: tofu.api/v4
+    patch:
+      operationId: api_v1_webhooks_v4_update_sub_3_patch
+      tags:
+      - webhooks
+      summary: Update a webhook subscription
+      description: Update url, channel, task_id, event_types, disabled state, or rotate signing secret.
+      parameters:
+      - name: sub_id
+        in: path
+        required: true
+        schema:
+          type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                url:
+                  type: string
+                channel:
+                  type: string
+                task_id:
+                  type: string
+                event_types:
+                  type: array
+                  items:
+                    type: string
+                disabled:
+                  type: boolean
+                rotate_secret:
+                  type: boolean
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not Found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth:
+        - webhooks
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/webhooks/{sub_id}/test:
+    post:
+      operationId: api_v1_webhooks_v4_test_sub_4_post
+      tags:
+      - webhooks
+      summary: Deliver a signed test event to a webhook subscription
+      description: Synchronously signs and delivers a webhook.test probe payload and records the receipt.
+      parameters:
+      - name: sub_id
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not Found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth:
+        - webhooks
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/webhooks/{sub_id}/deliveries:
+    get:
+      operationId: api_v1_webhooks_v4_list_deliveries_5_get
+      tags:
+      - webhooks
+      summary: List recorded webhook delivery attempts
+      description: Returns recent signed webhook delivery receipts for a subscription.
+      parameters:
+      - name: sub_id
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: limit
+        in: query
+        required: false
+        schema:
+          type: integer
+          minimum: 1
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not Found
           content:
             application/problem+json:
               schema:

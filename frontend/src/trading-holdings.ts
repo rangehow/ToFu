@@ -6,9 +6,9 @@ import { ApiError } from './api/errors';
 import { readBrowserStorage, removeBrowserStorage, writeBrowserStorage } from './core/browser-storage';
 import { t } from './i18n';
 import { mountTradingAssetSearch } from './trading-asset-search';
-import type { PluginApiHostV1 } from './plugins/ports';
+import type { TradingPluginApiHostV1 } from './trading-plugin-host';
 
-export function mountTradingHoldings(root: HTMLElement, host: PluginApiHostV1, refreshJournal?: () => Promise<void>): void {
+export function mountTradingHoldings(root: HTMLElement, host: TradingPluginApiHostV1, refreshJournal?: () => Promise<void>): void {
   const details = root.querySelector<HTMLDetailsElement>('#tradingPortfolio');
   const status = root.querySelector<HTMLElement>('#tradingPortfolioStatus');
   const content = root.querySelector<HTMLElement>('#tradingPortfolioContent');

@@ -7,6 +7,15 @@ import { TasksAPI } from './tasks.js';
 import { AgentsAPI } from './agents.js';
 import { KeysAPI, WebhooksAPI } from './accounts.js';
 import { ProjectDispatchAPI } from './project-dispatch.js';
+import {
+  ConversationsAPI,
+  KnowledgeAPI,
+  McpAPI,
+  ModelRoutingAPI,
+  OfficeAPI,
+  ResearchAPI,
+  SkillsAPI,
+} from './domains.js';
 
 export class Tofu extends FetchTransport {
 
@@ -15,6 +24,13 @@ export class Tofu extends FetchTransport {
   readonly keys: KeysAPI;
   readonly webhooks: WebhooksAPI;
   readonly projectDispatch: ProjectDispatchAPI;
+  readonly conversations: ConversationsAPI;
+  readonly knowledge: KnowledgeAPI;
+  readonly research: ResearchAPI;
+  readonly office: OfficeAPI;
+  readonly skills: SkillsAPI;
+  readonly mcp: McpAPI;
+  readonly modelRouting: ModelRoutingAPI;
 
   constructor(opts: TofuOptions) {
     super(opts);
@@ -23,6 +39,13 @@ export class Tofu extends FetchTransport {
     this.keys = new KeysAPI(this);
     this.webhooks = new WebhooksAPI(this);
     this.projectDispatch = new ProjectDispatchAPI(this);
+    this.conversations = new ConversationsAPI(this);
+    this.knowledge = new KnowledgeAPI(this);
+    this.research = new ResearchAPI(this);
+    this.office = new OfficeAPI(this);
+    this.skills = new SkillsAPI(this);
+    this.mcp = new McpAPI(this);
+    this.modelRouting = new ModelRoutingAPI(this);
   }
 
 

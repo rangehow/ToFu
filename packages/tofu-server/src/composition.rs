@@ -499,6 +499,46 @@ pub fn compose_with_resident(
         execution
             .host()
             .observe_settlements(Arc::new(move |task, report| {
+                let owner_str = task.identity.owner_user_id.to_string();
+                let task_kind = task
+                    .context
+                    .get("kind")
+                    .or_else(|| task.context.get("taskKind"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("task");
+                let is_deliverable = matches!(
+                    task_kind,
+                    "longform-report" | "slides-deck" | "research" | "research-action"
+                );
+                let event_name = if is_deliverable {
+                    if report.terminal == "done" {
+                        "deliverable.completed"
+                    } else {
+                        "deliverable.failed"
+                    }
+                } else {
+                    match report.terminal {
+                        "done" => "task.completed",
+                        "aborted" => "task.aborted",
+                        _ => "task.failed",
+                    }
+                };
+                let frame = serde_json::json!({
+                    "type": event_name,
+                    "task_id": task.identity.task_id,
+                    "conversation_id": task.identity.conversation_id,
+                    "kind": task_kind,
+                    "terminal": report.terminal,
+                    "finish_reason": report.finish_reason,
+                })
+                .to_string();
+                settle_push.deliver(
+                    if is_deliverable { "deliverable" } else { "task" },
+                    &task.identity.task_id,
+                    &owner_str,
+                    None,
+                    Arc::from(frame),
+                );
                 if let Some(swarm_id) = task
                     .context
                     .get("swarmId")

@@ -2,7 +2,7 @@
 
 import { afterEach, expect, it, vi } from 'vitest';
 import shell from './application-shell/trading-replays.html?raw';
-import { createPluginApiHost } from './plugins/ports';
+import { createTradingPluginHost } from './trading-plugin-host';
 import { mountTradingHoldings } from './trading-holdings';
 
 const page = '/proxy/15000/trading.html';
@@ -20,7 +20,7 @@ function mount(refresh: () => Promise<void>): HTMLButtonElement {
   const markup = new DOMParser().parseFromString(shell, 'text/html');
   document.body.replaceChildren(...markup.body.childNodes);
   const root = document.getElementById('tradingReplay')!;
-  mountTradingHoldings(root, createPluginApiHost(document), refresh);
+  mountTradingHoldings(root, createTradingPluginHost(document), refresh);
   root.querySelector<HTMLDetailsElement>('#tradingPortfolio')!.open = true;
   return root.querySelector<HTMLButtonElement>('#tradingClearHoldings')!;
 }

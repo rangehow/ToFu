@@ -2,12 +2,12 @@
 
 import type { TradingAssetMatch } from './api/endpoint-registry/trading';
 import { t } from './i18n';
-import type { PluginApiHostV1 } from './plugins/ports';
+import type { TradingPluginApiHostV1 } from './trading-plugin-host';
 import { createButton } from './ui/button';
 
 export function mountTradingAssetSearch(
   editor: HTMLElement,
-  host: PluginApiHostV1,
+  host: TradingPluginApiHostV1,
   select: (asset: TradingAssetMatch) => void,
 ): (enabled: boolean) => void {
   const panel = editor.querySelector<HTMLDetailsElement>('#tradingAssetSearch');

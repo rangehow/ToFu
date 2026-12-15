@@ -1,9 +1,9 @@
 /** Owner-scoped journal display. Transaction notes are plain text. */
 
 import { t } from './i18n';
-import type { PluginApiHostV1 } from './plugins/ports';
+import type { TradingPluginApiHostV1 } from './trading-plugin-host';
 
-export function mountTradingTransactions(root: HTMLElement, host: PluginApiHostV1): (() => Promise<void>) | undefined {
+export function mountTradingTransactions(root: HTMLElement, host: TradingPluginApiHostV1): (() => Promise<void>) | undefined {
   const details = root.querySelector<HTMLDetailsElement>('#tradingTransactions');
   const status = root.querySelector<HTMLElement>('#tradingTransactionsStatus');
   const content = root.querySelector<HTMLElement>('#tradingTransactionsContent');

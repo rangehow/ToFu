@@ -331,6 +331,7 @@ fn summary_provider(
         sleep_fn: None,
         circuit_breaker: None,
         wire_extras: None,
+        oauth_manager: None,
     }
 }
 
@@ -822,7 +823,6 @@ pub(crate) fn compact(
     result
 }
 
-#[allow(clippy::too_many_arguments)]
 fn publish_response(
     client: &StorageV2Client,
     owner: i64,

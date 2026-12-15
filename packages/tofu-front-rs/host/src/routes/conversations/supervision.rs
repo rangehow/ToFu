@@ -26,10 +26,11 @@ use tokio::sync::{mpsc, Notify};
 use tofu_contracts::conversation_supervision::{
     audit_record_key, check_supervision_dag, classify_run_state, compute_snapshot_sig,
     compute_state_sig, compute_transition_sig, excerpt_text, extract_decision_pending_question,
-    extract_turn_pending_questions, hex_prefix_16, parse_state_filters, parse_watch_events,
-    summarize_turn_tools, supervision_edge_key, turn_ended_awaiting_human, turn_has_awaiting_stdin,
-    watch_record_key, InterventionAction, PendingQuestion, RunState, RunStateInputs,
-    SupervisionEdge, SupervisionGuardError, WatchEvent, AUDIT_NAMESPACE, EDGES_NAMESPACE,
+    extract_turn_pending_questions, extract_turn_settlement_cause, has_blocking_pending_question,
+    hex_prefix_16, parse_state_filters, parse_watch_events, summarize_turn_tools,
+    supervision_edge_key, turn_ended_awaiting_human, turn_has_awaiting_stdin, watch_record_key,
+    InterventionAction, PendingQuestion, RunState, RunStateInputs, SupervisionEdge,
+    SupervisionGuardError, WatchEvent, AUDIT_NAMESPACE, EDGES_NAMESPACE,
     ERR_AMBIGUOUS_PENDING_QUESTION, ERR_NO_PENDING_QUESTION, PUSH_SUPERVISION_TASK_ID,
     WATCH_NAMESPACE, WATCH_WILDCARD,
 };
@@ -385,15 +386,114 @@ async fn list_queued_conversations(
     set
 }
 
-async fn read_turns(store: &Arc<dyn ApiStoragePort>, owner_id: i64, conv_id: &str) -> Vec<Value> {
+async fn read_tail_turns(
+    store: &Arc<dyn ApiStoragePort>,
+    owner_id: i64,
+    conv_id: &str,
+    tail_turns: usize,
+) -> (Vec<Value>, Option<usize>) {
+    // 1. Bounded reverse-tail snapshot (`turn.sync.snapshot`), halving on
+    //    `database_resource_exhausted` so long-lived Coordinator conversations
+    //    never materialize full history (>64 MiB).
+    let mut cur_limit = tail_turns.clamp(1, 256);
+    let mut snapshot_exhausted = false;
+    loop {
+        let mut payload = Map::new();
+        payload.insert("conversation_id".into(), json!(conv_id));
+        payload.insert("user_id".into(), json!(owner_id));
+        payload.insert("turn_limit".into(), json!(cur_limit));
+        match port_query_async(store, "turn.sync.snapshot", payload).await {
+            Ok(Value::Object(obj)) => {
+                let turns = obj
+                    .get("turns")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let total = obj
+                    .get("turnWindow")
+                    .and_then(|w| w.get("totalTurns"))
+                    .and_then(Value::as_u64)
+                    .map(|n| n as usize);
+                if !turns.is_empty() || total == Some(0) {
+                    return (turns, total);
+                }
+                break;
+            }
+            Ok(Value::Null) => return (Vec::new(), Some(0)),
+            Err(err) if err.is_resource_bound_refusal() => {
+                if cur_limit > 1 {
+                    cur_limit = (cur_limit / 2).max(1);
+                    continue;
+                }
+                snapshot_exhausted = true;
+                break;
+            }
+            _ => break,
+        }
+    }
+
+    // 2. Bounded main-lane page (`turn.sync.page`) works even for branched
+    //    non-linear Coordinator conversations where `turn.sync.snapshot` fell
+    //    back to full scan.
+    let mut page_limit = tail_turns.clamp(1, 96);
+    let mut expected_seq = 0_u64;
+    let mut stale_retries = 0_u8;
+    loop {
+        let mut payload = Map::new();
+        payload.insert("conversation_id".into(), json!(conv_id));
+        payload.insert("user_id".into(), json!(owner_id));
+        payload.insert("lane_id".into(), json!("main"));
+        payload.insert("before_ordinal".into(), json!(i64::MAX));
+        payload.insert("limit".into(), json!(page_limit));
+        payload.insert("sync_sequence".into(), json!(expected_seq));
+        match port_query_async(store, "turn.sync.page", payload).await {
+            Ok(Value::Object(obj)) => {
+                if obj.get("stale").and_then(Value::as_bool) == Some(true) {
+                    if let Some(head) = obj.get("syncSequence").and_then(Value::as_u64) {
+                        if head != expected_seq && stale_retries < 3 {
+                            expected_seq = head;
+                            stale_retries += 1;
+                            continue;
+                        }
+                    }
+                    break;
+                }
+                let turns = obj
+                    .get("turns")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let total = obj
+                    .get("totalTurns")
+                    .or_else(|| obj.get("turnWindow").and_then(|w| w.get("totalTurns")))
+                    .and_then(Value::as_u64)
+                    .map(|n| n as usize);
+                if !turns.is_empty() || snapshot_exhausted {
+                    return (turns, total);
+                }
+                break;
+            }
+            Err(err) if err.is_resource_bound_refusal() && page_limit > 1 => {
+                page_limit = (page_limit / 2).max(1);
+                continue;
+            }
+            _ => break,
+        }
+    }
+
+    if snapshot_exhausted {
+        return (Vec::new(), None);
+    }
+
+    // 3. Fallback for minimal/legacy test stores that implement only `turn.list`.
     let mut payload = Map::new();
     payload.insert("conversation_id".into(), json!(conv_id));
     payload.insert("user_id".into(), json!(owner_id));
     payload.insert("include_projection".into(), json!(true));
     let Ok(raw) = port_query_async(store, "turn.list", payload).await else {
-        return Vec::new();
+        return (Vec::new(), None);
     };
-    match raw {
+    let turns = match raw {
         Value::Array(items) => items,
         Value::Object(obj) => obj
             .get("items")
@@ -402,7 +502,15 @@ async fn read_turns(store: &Arc<dyn ApiStoragePort>, owner_id: i64, conv_id: &st
             .cloned()
             .unwrap_or_default(),
         _ => Vec::new(),
-    }
+    };
+    let total = Some(turns.len());
+    (turns, total)
+}
+
+async fn read_turns(store: &Arc<dyn ApiStoragePort>, owner_id: i64, conv_id: &str) -> Vec<Value> {
+    read_tail_turns(store, owner_id, conv_id, DEFAULT_TAIL_TURNS)
+        .await
+        .0
 }
 
 async fn read_conv_doc(
@@ -414,7 +522,7 @@ async fn read_conv_doc(
     let mut payload = Map::new();
     payload.insert("conv_id".into(), json!(conv_id));
     payload.insert("user_id".into(), json!(owner_id));
-    payload.insert("include_messages".into(), json!(include_messages));
+    payload.insert("derive_messages".into(), json!(include_messages));
     let val = port_query_async(store, "conversation.get", payload).await?;
     Ok((!val.is_null()).then_some(val))
 }
@@ -677,6 +785,7 @@ fn extract_last_assistant_summary(turns: &[Value]) -> Option<String> {
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn build_single_snapshot_item(
     store: &Arc<dyn ApiStoragePort>,
     owner_id: i64,
@@ -687,7 +796,8 @@ async fn build_single_snapshot_item(
     decision_questions: &[PendingQuestion],
     has_undrained_queue: bool,
     now_ms: u64,
-) -> Option<(Value, Vec<Value>)> {
+    tail_turns: usize,
+) -> Option<(Value, Vec<Value>, Option<usize>)> {
     let meta = meta_row.get("metadata").unwrap_or(meta_row);
     let conv_id = meta
         .get("id")
@@ -700,10 +810,21 @@ async fn build_single_snapshot_item(
         .to_owned();
     let settings = meta.get("settings").or_else(|| meta_row.get("settings"));
     let project_path = settings
-        .and_then(|s| s.get("projectPath"))
+        .and_then(|s| {
+            s.get("canonicalProjectPath")
+                .or_else(|| s.get("projectPath"))
+        })
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_owned();
+    let parent_conversation_id = settings
+        .and_then(|s| {
+            s.get("parentConversationId")
+                .or_else(|| s.get("_coordinatorSource"))
+        })
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
     let model = settings
         .and_then(|s| s.get("model").or_else(|| s.get("modelOverride")))
         .and_then(Value::as_str)
@@ -715,7 +836,7 @@ async fn build_single_snapshot_item(
         .or_else(|| meta.get("updatedAt"))
         .and_then(Value::as_u64);
 
-    let turns = read_turns(store, owner_id, conv_id).await;
+    let (turns, total_turns_opt) = read_tail_turns(store, owner_id, conv_id, tail_turns).await;
     let latest_reply_turn = turns
         .iter()
         .rev()
@@ -743,6 +864,7 @@ async fn build_single_snapshot_item(
         .or_else(|| active_jobs.iter().find_map(job_attempt_id));
     let latest_turn_status =
         latest_reply_turn.and_then(|t| t.get("status").and_then(Value::as_str));
+    let latest_turn_settlement_cause = latest_reply_turn.and_then(extract_turn_settlement_cause);
 
     let mut pending_questions = Vec::new();
     let mut seen_gids = HashSet::new();
@@ -765,13 +887,14 @@ async fn build_single_snapshot_item(
         !active_jobs.is_empty() && active_jobs.iter().all(|j| is_job_expired(j, now_ms));
 
     let run_state = classify_run_state(&RunStateInputs {
-        has_pending_question: !pending_questions.is_empty(),
+        has_pending_question: has_blocking_pending_question(&pending_questions),
         has_awaiting_stdin,
         has_active_job: !active_jobs.is_empty(),
         has_active_bg_command: !active_bg.is_empty(),
         has_active_subtask: false,
         has_undrained_queue,
         latest_turn_status,
+        latest_turn_settlement_cause,
         latest_turn_ended_awaiting_human,
         latest_job_expired,
     });
@@ -834,6 +957,7 @@ async fn build_single_snapshot_item(
         "conv_id": conv_id,
         "title": title,
         "project_path": project_path,
+        "parent_conversation_id": parent_conversation_id,
         "model": model,
         "run_state": run_state.as_str(),
         "rev": rev,
@@ -848,7 +972,7 @@ async fn build_single_snapshot_item(
         "is_self": caller_conv_id == Some(conv_id),
         "state_sig": state_sig,
     });
-    Some((item, turns))
+    Some((item, turns, total_turns_opt))
 }
 
 async fn collect_bg_commands(routes: &NativeRoutes, owner_id: i64) -> HashMap<String, Vec<Value>> {
@@ -941,22 +1065,199 @@ async fn build_snapshot_data(
         None => HashMap::new(),
     };
 
-    let mut meta_rows: Vec<Value> = Vec::new();
-    if !conv_ids.is_empty() {
-        let mut seen = HashSet::new();
-        for cid in conv_ids {
-            let trimmed = cid.trim();
-            if trimmed.is_empty() || !seen.insert(trimmed.to_owned()) {
+    let row_matches_filters = |row: &Value| -> Option<String> {
+        let meta = row.get("metadata").unwrap_or(row);
+        let id = meta
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())?;
+        if prefix.is_some_and(|p| !p.is_empty() && !id.starts_with(p)) {
+            return None;
+        }
+        let settings = meta.get("settings").or_else(|| row.get("settings"));
+        let proj = settings
+            .and_then(|s| {
+                s.get("canonicalProjectPath")
+                    .or_else(|| s.get("projectPath"))
+            })
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if norm_proj
+            .as_deref()
+            .is_some_and(|f| normalize_project_path(proj) != f)
+        {
+            return None;
+        }
+        Some(id.to_owned())
+    };
+
+    let mut items = Vec::new();
+    let mut counts: BTreeMap<&'static str, usize> = BTreeMap::from([
+        ("running", 0),
+        ("waiting_bg", 0),
+        ("waiting_for_user", 0),
+        ("stalled", 0),
+        ("failed", 0),
+        ("idle", 0),
+    ]);
+    let mut sig_pairs = Vec::new();
+    let mut evaluated_ids: HashSet<String> = HashSet::new();
+
+    // Helper closure to evaluate a batch of metadata rows concurrently using
+    // bounded 2-turn tail reads instead of sequential full-history `turn.list`.
+    let evaluate_batch = |batch: Vec<Value>| {
+        let store = Arc::clone(store);
+        let jobs_by_conv = &jobs_by_conv;
+        let bg_by_conv = &bg_by_conv;
+        let decision_qs_map = &decision_qs_map;
+        let queued_convs = &queued_convs;
+        async move {
+            let futs = batch.into_iter().map(|row| {
+                let store = Arc::clone(&store);
+                let cid = row
+                    .get("metadata")
+                    .unwrap_or(&row)
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let jobs = jobs_by_conv.get(&cid).cloned().unwrap_or_default();
+                let bg = bg_by_conv.get(&cid).cloned().unwrap_or_default();
+                let dec_qs: Vec<PendingQuestion> = decision_qs_map
+                    .get(&cid)
+                    .map(|list| list.iter().map(|(q, _, _, _)| q.clone()).collect())
+                    .unwrap_or_default();
+                let queued = queued_convs.contains(&cid);
+                async move {
+                    let built = build_single_snapshot_item(
+                        &store,
+                        owner_id,
+                        caller_conv_id,
+                        &row,
+                        &jobs,
+                        &bg,
+                        &dec_qs,
+                        queued,
+                        now_ms,
+                        2,
+                    )
+                    .await;
+                    (cid, built.map(|(item, _, _)| item))
+                }
+            });
+            futures_util::future::join_all(futs).await
+        }
+    };
+
+    let accept_results = |results: Vec<(String, Option<Value>)>,
+                          items: &mut Vec<Value>,
+                          counts: &mut BTreeMap<&'static str, usize>,
+                          sig_pairs: &mut Vec<(String, String)>| {
+        for (cid, item_opt) in results {
+            if items.len() >= limit {
+                break;
+            }
+            let Some(item) = item_opt else {
+                continue;
+            };
+            let parsed_state = item["run_state"]
+                .as_str()
+                .and_then(RunState::parse)
+                .unwrap_or(RunState::Idle);
+            if active_only && parsed_state == RunState::Idle {
                 continue;
             }
-            if let Ok(Some(doc)) = read_conv_doc(store, owner_id, trimmed, false).await {
-                meta_rows.push(doc);
+            if !states.is_empty() && !states.contains(&parsed_state) {
+                continue;
+            }
+            *counts.entry(parsed_state.as_str()).or_insert(0) += 1;
+            sig_pairs.push((cid, item["state_sig"].as_str().unwrap_or("").to_owned()));
+            items.push(item);
+        }
+    };
+
+    if !conv_ids.is_empty() {
+        let mut unique_ids = Vec::new();
+        for cid in conv_ids {
+            let trimmed = cid.trim();
+            if !trimmed.is_empty() && evaluated_ids.insert(trimmed.to_owned()) {
+                unique_ids.push(trimmed.to_owned());
             }
         }
+        let doc_futs = unique_ids.into_iter().map(|cid| {
+            let store = Arc::clone(store);
+            async move {
+                read_conv_doc(&store, owner_id, &cid, false)
+                    .await
+                    .ok()
+                    .flatten()
+            }
+        });
+        let batch: Vec<Value> = futures_util::future::join_all(doc_futs)
+            .await
+            .into_iter()
+            .flatten()
+            .collect();
+        let results = evaluate_batch(batch).await;
+        accept_results(results, &mut items, &mut counts, &mut sig_pairs);
     } else {
+        // Fast path for `active_only` / non-idle queries: evaluate known active
+        // candidates (active jobs, active background commands, queued turns,
+        // blocking pending questions) concurrently before paging the catalog.
+        let needs_active_priority =
+            active_only || (!states.is_empty() && !states.contains(&RunState::Idle));
+        if needs_active_priority {
+            let mut priority_ids: Vec<String> = Vec::new();
+            for cid in jobs_by_conv
+                .keys()
+                .chain(bg_by_conv.keys())
+                .chain(queued_convs.iter())
+            {
+                if prefix.is_some_and(|p| !p.is_empty() && !cid.starts_with(p)) {
+                    continue;
+                }
+                if evaluated_ids.insert(cid.clone()) {
+                    priority_ids.push(cid.clone());
+                }
+            }
+            for (cid, list) in &decision_qs_map {
+                let has_blocking = list.iter().any(|(q, _, _, _)| q.blocking);
+                if !has_blocking {
+                    continue;
+                }
+                if prefix.is_some_and(|p| !p.is_empty() && !cid.starts_with(p)) {
+                    continue;
+                }
+                if evaluated_ids.insert(cid.clone()) {
+                    priority_ids.push(cid.clone());
+                }
+            }
+            if !priority_ids.is_empty() {
+                let doc_futs = priority_ids.into_iter().map(|cid| {
+                    let store = Arc::clone(store);
+                    async move {
+                        read_conv_doc(&store, owner_id, &cid, false)
+                            .await
+                            .ok()
+                            .flatten()
+                    }
+                });
+                let batch: Vec<Value> = futures_util::future::join_all(doc_futs)
+                    .await
+                    .into_iter()
+                    .flatten()
+                    .filter(|row| row_matches_filters(row).is_some())
+                    .collect();
+                if !batch.is_empty() {
+                    let results = evaluate_batch(batch).await;
+                    accept_results(results, &mut items, &mut counts, &mut sig_pairs);
+                }
+            }
+        }
+
         let page_limit = limit.min(MAX_CATALOG_PAGE);
         let mut cursor: Option<(u64, String)> = None;
-        loop {
+        while items.len() < limit {
             let mut payload = Map::new();
             payload.insert("user_id".into(), json!(owner_id));
             payload.insert("catalog_page".into(), json!(true));
@@ -965,7 +1266,15 @@ async fn build_snapshot_data(
             payload.insert("limit".into(), json!(page_limit));
             payload.insert(
                 "settings_keys".into(),
-                json!(["projectPath", "model", "modelOverride", "sessionRole"]),
+                json!([
+                    "projectPath",
+                    "canonicalProjectPath",
+                    "parentConversationId",
+                    "_coordinatorSource",
+                    "model",
+                    "modelOverride",
+                    "sessionRole"
+                ]),
             );
             if let Some((ts, id)) = &cursor {
                 payload.insert("before_updated_at".into(), json!(ts));
@@ -988,36 +1297,21 @@ async fn build_snapshot_data(
             if rows.is_empty() {
                 break;
             }
+            let mut batch = Vec::new();
             for row in &rows {
-                let meta = row.get("metadata").unwrap_or(row);
-                let Some(id) = meta
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                else {
+                let Some(id) = row_matches_filters(row) else {
                     continue;
                 };
-                if prefix.is_some_and(|p| !p.is_empty() && !id.starts_with(p)) {
+                if !evaluated_ids.insert(id) {
                     continue;
                 }
-                let proj = meta
-                    .get("settings")
-                    .or_else(|| row.get("settings"))
-                    .and_then(|s| s.get("projectPath"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                if norm_proj
-                    .as_deref()
-                    .is_some_and(|f| normalize_project_path(proj) != f)
-                {
-                    continue;
-                }
-                meta_rows.push(row.clone());
-                if meta_rows.len() >= limit && states.is_empty() && !active_only {
-                    break;
-                }
+                batch.push(row.clone());
             }
-            if (meta_rows.len() >= limit && states.is_empty() && !active_only) || !has_more {
+            if !batch.is_empty() {
+                let results = evaluate_batch(batch).await;
+                accept_results(results, &mut items, &mut counts, &mut sig_pairs);
+            }
+            if items.len() >= limit || !has_more {
                 break;
             }
             let next_cursor = rows.last().and_then(|last| {
@@ -1033,65 +1327,6 @@ async fn build_snapshot_data(
                 Some(next) if cursor.as_ref() != Some(&next) => cursor = Some(next),
                 _ => break,
             }
-        }
-    }
-
-    let mut items = Vec::new();
-    let mut counts: BTreeMap<&'static str, usize> = BTreeMap::from([
-        ("running", 0),
-        ("waiting_bg", 0),
-        ("waiting_for_user", 0),
-        ("stalled", 0),
-        ("failed", 0),
-        ("idle", 0),
-    ]);
-    let mut sig_pairs = Vec::new();
-
-    for row in &meta_rows {
-        let meta = row.get("metadata").unwrap_or(row);
-        let Some(cid) = meta.get("id").and_then(Value::as_str) else {
-            continue;
-        };
-        let jobs = jobs_by_conv.get(cid).map(Vec::as_slice).unwrap_or(&[]);
-        let bg = bg_by_conv.get(cid).map(Vec::as_slice).unwrap_or(&[]);
-        let dec_qs: Vec<PendingQuestion> = decision_qs_map
-            .get(cid)
-            .map(|list| list.iter().map(|(q, _, _, _)| q.clone()).collect())
-            .unwrap_or_default();
-        let queued = queued_convs.contains(cid);
-        let Some((item, _)) = build_single_snapshot_item(
-            store,
-            owner_id,
-            caller_conv_id,
-            row,
-            jobs,
-            bg,
-            &dec_qs,
-            queued,
-            now_ms,
-        )
-        .await
-        else {
-            continue;
-        };
-        let parsed_state = item["run_state"]
-            .as_str()
-            .and_then(RunState::parse)
-            .unwrap_or(RunState::Idle);
-        if active_only && parsed_state == RunState::Idle {
-            continue;
-        }
-        if !states.is_empty() && !states.contains(&parsed_state) {
-            continue;
-        }
-        *counts.entry(parsed_state.as_str()).or_insert(0) += 1;
-        sig_pairs.push((
-            cid.to_owned(),
-            item["state_sig"].as_str().unwrap_or("").to_owned(),
-        ));
-        items.push(item);
-        if items.len() >= limit {
-            break;
         }
     }
 
@@ -1186,7 +1421,7 @@ pub(super) async fn handle_conversation_tail(
         return v4_unauthorized(method, path, request_id);
     };
     let store = routes.store_arc();
-    let doc = match read_conv_doc(&store, owner_id, conv_id, true).await {
+    let doc = match read_conv_doc(&store, owner_id, conv_id, false).await {
         Ok(Some(doc)) => doc,
         Ok(None) => return v4_not_found(method, "conversation_not_found", path, request_id),
         Err(err) => return v4_storage_problem(method, &err, path, request_id, false),
@@ -1214,7 +1449,7 @@ pub(super) async fn handle_conversation_tail(
         .remove(conv_id)
         .unwrap_or_default();
 
-    let (snap, turns) = build_single_snapshot_item(
+    let (snap, turns, total_turns_opt) = build_single_snapshot_item(
         &store,
         owner_id,
         caller_conv_id,
@@ -1224,12 +1459,14 @@ pub(super) async fn handle_conversation_tail(
         &dec_qs,
         queued,
         now_u64(),
+        tail_turns,
     )
     .await
     .unwrap_or_else(|| {
         (
             json!({"conv_id": conv_id, "run_state": "idle", "state_sig": ""}),
             Vec::new(),
+            None,
         )
     });
 
@@ -1283,10 +1520,11 @@ pub(super) async fn handle_conversation_tail(
             .unwrap_or_default()
     };
 
-    let blocking_point = if let Some(first_q) = snap["pending_questions"]
-        .as_array()
-        .and_then(|arr| arr.first())
-    {
+    let blocking_point = if let Some(first_q) =
+        snap["pending_questions"].as_array().and_then(|arr| {
+            arr.iter()
+                .find(|q| q.get("blocking").and_then(Value::as_bool).unwrap_or(true))
+        }) {
         json!({
             "kind": "waiting_for_user",
             "guidance_id": first_q["guidance_id"],
@@ -1333,7 +1571,7 @@ pub(super) async fn handle_conversation_tail(
         "active_bg_commands": snap["active_bg_commands"],
         "pending_questions": snap["pending_questions"],
         "blocking_point": blocking_point,
-        "total_turns": turns.len(),
+        "total_turns": total_turns_opt.unwrap_or(turns.len()),
         "turns": projected_turns,
     });
     v4_conditional_read_response(method, headers, &data, request_id)
@@ -2738,4 +2976,87 @@ pub(super) async fn handle_watch_events_sse(
     });
 
     sse_channel_response(rx, request_id, &[])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct BoundedFallbackStore {
+        turn_list_calls: AtomicUsize,
+        page_calls: AtomicUsize,
+    }
+
+    impl ApiStoragePort for BoundedFallbackStore {
+        fn query(
+            &self,
+            operation: &str,
+            payload: &Map<String, Value>,
+        ) -> Result<Value, RouteStorageError> {
+            match operation {
+                "turn.sync.snapshot" => Err(RouteStorageError::new(
+                    "database_resource_exhausted",
+                    "turn list exceeds its bounded streamed payload",
+                    false,
+                    None,
+                    Some("turn.sync.snapshot".to_owned()),
+                )),
+                "turn.sync.page" => {
+                    self.page_calls.fetch_add(1, Ordering::SeqCst);
+                    let seq = payload
+                        .get("sync_sequence")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    if seq == 0 {
+                        Ok(json!({ "stale": true, "syncSequence": 77 }))
+                    } else {
+                        assert_eq!(seq, 77);
+                        assert_eq!(payload.get("lane_id").and_then(Value::as_str), Some("main"));
+                        Ok(json!({
+                            "turns": [{
+                                "turnId": "t-77",
+                                "actor": "assistant",
+                                "kind": "reply",
+                                "status": "completed",
+                                "projection": { "role": "assistant", "content": "bounded tail ok" }
+                            }],
+                            "totalTurns": 412,
+                            "syncSequence": 77,
+                            "hasMore": true,
+                        }))
+                    }
+                }
+                "turn.list" => {
+                    self.turn_list_calls.fetch_add(1, Ordering::SeqCst);
+                    panic!("unbounded turn.list must never be called after snapshot resource exhaustion");
+                }
+                _ => Ok(Value::Null),
+            }
+        }
+
+        fn command(
+            &self,
+            _operation: &str,
+            _payload: &Map<String, Value>,
+            _idempotency_key: Option<&str>,
+        ) -> Result<Value, RouteStorageError> {
+            Ok(Value::Null)
+        }
+    }
+
+    #[tokio::test]
+    async fn read_tail_turns_uses_bounded_sync_page_handshake_and_skips_unbounded_turn_list() {
+        let store = Arc::new(BoundedFallbackStore {
+            turn_list_calls: AtomicUsize::new(0),
+            page_calls: AtomicUsize::new(0),
+        });
+        let port: Arc<dyn ApiStoragePort> = store.clone();
+        let (turns, total) = read_tail_turns(&port, 1, "coordinator-huge", 4).await;
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0]["turnId"], "t-77");
+        assert_eq!(total, Some(412));
+        assert_eq!(store.page_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(store.turn_list_calls.load(Ordering::SeqCst), 0);
+    }
 }

@@ -195,7 +195,7 @@ fn run_landing_queue(args: &[String]) -> Result<(), String> {
                 .and_then(|value| value.parse::<i64>().ok())
                 .filter(|id| *id > 0)
                 .ok_or("queue-landing requires a positive --user-id")?;
-            let record = queue
+            let mut record = queue
                 .submit(
                     branch.expect("submission branch"),
                     owner
@@ -204,11 +204,19 @@ fn run_landing_queue(args: &[String]) -> Result<(), String> {
                     user_id,
                 )
                 .map_err(|error| error.to_json_string())?;
+            // A plain enqueue leaves the intent for a driver this process does
+            // not run, so the record reports who would process it or that
+            // nobody does.
+            queue
+                .annotate_submission(&mut record)
+                .map_err(|error| error.to_json_string())?;
             println!("{record}");
         }
         "landing-queue-status" => println!(
             "{}",
-            queue.status().map_err(|error| error.to_json_string())?
+            queue
+                .status_report()
+                .map_err(|error| error.to_json_string())?
         ),
         "drain-landing-queue" => queue.drain().map_err(|error| error.to_json_string())?,
         "serve-landing-queue" => {

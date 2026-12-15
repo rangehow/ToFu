@@ -227,8 +227,10 @@ fn assert_reclaim_contract(payload: &Value) {
             "statistics_complete",
             "epochs_completed",
             "epoch_in_progress",
+            "held",
         ])
     );
+    assert!(payload["held"].is_boolean());
     assert!(payload["reclaimed"].is_u64());
     assert!(payload["reclaimed_bytes"].is_u64());
     assert_eq!(payload["backend"], json!("tofu-db"));
@@ -356,7 +358,7 @@ fn online_collector_reclaims_across_expedited_epochs_while_foreground_traffic_co
     assert_eq!(health["ready"], json!(true));
     assert_eq!(
         health["components"]["onlineGarbageCollector"],
-        json!({"configured": true, "healthy": true})
+        json!({"configured": true, "healthy": true, "held": false})
     );
 
     // Metrics endpoint: the collector section is present with the full
@@ -450,7 +452,7 @@ fn online_collector_reclaims_across_expedited_epochs_while_foreground_traffic_co
     assert_eq!(health["ready"], json!(true));
     assert_eq!(
         health["components"]["onlineGarbageCollector"],
-        json!({"configured": true, "healthy": true})
+        json!({"configured": true, "healthy": true, "held": false})
     );
 
     daemon.stop_gracefully();

@@ -7,8 +7,14 @@ HTTP transport/auth/native routes/SSE from `tofu-front-host`, one loopback
 storage.v2 client from `tofu-storage-client`, the in-process push wake hub from
 the front host push module, monotonic process lifecycle, and explicit manager/engine/
 execution ports. Entry points: `compose` (`src/composition.rs`),
-`run_serve`/`run_check` (`src/server.rs`). The binary is
-`src/bin/tofu_server.rs`.
+`run_serve`/`run_check` (`src/server.rs`), `src/execution_host/` (11 modules:
+`mod`, `host`, `engine`, `task`, `ops`, `storage.rs` + `storage/headless.rs`,
+`push_sink`, `compaction_worker`, `dag_pulse`, `direct_billing`, `error`), and
+decomposed `src/native_execution/` (15 modules: `mod`, `execution_port`,
+`task_port`, `start_request`, `task_control`, `task_abort_snapshot`,
+`resident_control`, `mcp_and_workers`, `paper_build`, `personal_timer`,
+`codex_oauth`, `headless_test`, `tests`, `tests_deliverables_and_swarm`,
+`tests_resident_and_paper`). The binary is `src/bin/tofu_server.rs`.
 
 `docs/ARCHITECTURE.md`, "Process boundaries & server composition
 (`tofu-server`)", owns the composition decision. Do not duplicate route

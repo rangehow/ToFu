@@ -315,6 +315,55 @@ const projectFrame = { channel: 'project', taskId: '0123456789abcdef', type: 'pr
 /** The shipped push.js over a scripted socket: each delivered frame is one message task. */
 function pushTransport() {
   const sockets: Socket[] = [];
+  const timeouts = new Set<ReturnType<typeof setTimeout>>();
+  const intervals = new Set<ReturnType<typeof setInterval>>();
+  const docListeners: Array<[string, EventListenerOrEventListenerObject]> = [];
+  const winListeners: Array<[string, EventListenerOrEventListenerObject]> = [];
+  const trackedSetTimeout = ((fn: TimerHandler, ms?: number, ...args: unknown[]) => {
+    const id = setTimeout(() => {
+      timeouts.delete(id);
+      if (typeof fn === 'function') fn(...args);
+    }, ms);
+    timeouts.add(id);
+    return id;
+  }) as typeof setTimeout;
+  const trackedClearTimeout = ((id?: ReturnType<typeof setTimeout>) => {
+    if (id !== undefined) timeouts.delete(id);
+    clearTimeout(id);
+  }) as typeof clearTimeout;
+  const trackedSetInterval = ((fn: TimerHandler, ms?: number, ...args: unknown[]) => {
+    const id = setInterval(fn, ms, ...args);
+    intervals.add(id);
+    return id;
+  }) as typeof setInterval;
+  const trackedClearInterval = ((id?: ReturnType<typeof setInterval>) => {
+    if (id !== undefined) intervals.delete(id);
+    clearInterval(id);
+  }) as typeof clearInterval;
+  const trackedDoc = new Proxy(document, {
+    get(target, prop, receiver) {
+      if (prop === 'addEventListener') {
+        return (type: string, fn: EventListenerOrEventListenerObject, opts?: boolean | AddEventListenerOptions) => {
+          docListeners.push([type, fn]);
+          target.addEventListener(type, fn, opts);
+        };
+      }
+      const value = Reflect.get(target, prop, target);
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
+  const trackedWin = new Proxy(window, {
+    get(target, prop, receiver) {
+      if (prop === 'addEventListener') {
+        return (type: string, fn: EventListenerOrEventListenerObject, opts?: boolean | AddEventListenerOptions) => {
+          winListeners.push([type, fn]);
+          target.addEventListener(type, fn, opts);
+        };
+      }
+      const value = Reflect.get(target, prop, target);
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
   class Socket {
     static CONNECTING = 0; static OPEN = 1; static CLOSING = 2; static CLOSED = 3;
     readyState = Socket.CONNECTING;
@@ -325,14 +374,27 @@ function pushTransport() {
     send() {}
     close() { this.readyState = Socket.CLOSED; }
   }
-  const push = new Function('runtimeScope', 'WebSocket', 'apiUrl',
-    `${pushSource}\nreturn { pushSubscribe, pushUnsubscribe, pushOnReconnect };`)({}, Socket, (path: string) => path);
+  const push = new Function(
+    'runtimeScope', 'WebSocket', 'apiUrl', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'document', 'window',
+    `${pushSource}\nreturn { pushSubscribe, pushUnsubscribe, pushOnReconnect };`,
+  )({}, Socket, (path: string) => path, trackedSetTimeout, trackedClearTimeout, trackedSetInterval, trackedClearInterval, trackedDoc, trackedWin);
   const socket = () => sockets[sockets.length - 1];
   return { ...push,
     open() { socket().readyState = Socket.OPEN; socket().onopen!(); },
     reconnect() { socket().readyState = Socket.OPEN; socket().onopen!(); },
     deliver() { socket().onmessage!({ data: JSON.stringify(projectFrame) }); },
-    close() { socket().onclose!({ code: 1000 }); } };
+    close() {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      try { socket()?.onclose?.({ code: 1008 }); } finally { warn.mockRestore(); }
+      for (const id of timeouts) clearTimeout(id);
+      timeouts.clear();
+      for (const id of intervals) clearInterval(id);
+      intervals.clear();
+      for (const [type, fn] of docListeners) document.removeEventListener(type, fn);
+      docListeners.length = 0;
+      for (const [type, fn] of winListeners) window.removeEventListener(type, fn);
+      winListeners.length = 0;
+    } };
 }
 
 /** Canvas and sidebar both open on the bound Coordinator, wired to the real push transport. */

@@ -92,15 +92,51 @@ fn temp_root(tag: &str) -> TempRoot {
     TempRoot(dir)
 }
 
+fn init_isolated_git_project(root: &std::path::Path, bare_origin: &std::path::Path) {
+    let run_git = |cwd: &std::path::Path, args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(cwd)
+            .args([
+                "-c",
+                "user.name=Authz Census Fixture",
+                "-c",
+                "user.email=census@example.test",
+            ])
+            .args(args)
+            .output()
+            .expect("spawn git fixture");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    std::fs::create_dir_all(bare_origin).unwrap();
+    run_git(bare_origin, &["init", "--bare"]);
+    std::fs::create_dir_all(root).unwrap();
+    run_git(root, &["init", "-b", "main"]);
+    std::fs::write(root.join("VERSION"), "0.0.0-census\n").unwrap();
+    run_git(root, &["add", "."]);
+    run_git(root, &["commit", "-m", "fixture"]);
+    let origin_str = bare_origin.to_string_lossy().into_owned();
+    run_git(root, &["remote", "add", "origin", &origin_str]);
+    run_git(root, &["push", "-u", "origin", "main"]);
+}
+
 async fn start_census_server(
     tag: &str,
 ) -> (SocketAddr, TempRoot, tokio::sync::oneshot::Sender<()>) {
     let root = temp_root(tag);
+    // Keep `/api/v4/update/check` deterministic and offline: a local bare
+    // `origin` answers `git ls-remote` in milliseconds instead of waiting on
+    // GitHub's network timeout.
+    let project_root = root.0.join("project");
+    init_isolated_git_project(&project_root, &root.0.join("census-origin.git"));
     let routes = NativeRoutes::with_store(Arc::new(PermissiveStore))
         .with_data_dir(root.0.join("data"))
         .with_logs_dir(root.0.join("logs"))
         .with_uploads_dir(root.0.join("uploads"))
-        .with_project_root(root.0.join("project"));
+        .with_project_root(project_root);
     let mut tokens = std::collections::HashMap::new();
     tokens.insert("census-full".to_owned(), principal(&["admin"]));
     tokens.insert("census-wrong".to_owned(), principal(&[]));

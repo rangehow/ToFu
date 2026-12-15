@@ -1008,7 +1008,6 @@ pub(crate) fn v4_payload_too_large(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn v4_problem_with_headers(
     method: &Method,
     status: StatusCode,

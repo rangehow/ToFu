@@ -716,7 +716,6 @@ pub(crate) async fn reuse_local_codex_login(
 
 /// Complete an OAuth authorization callback by exchanging the code for tokens
 /// and persisting both the host token record and owner `model_routing` supply.
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn complete_callback(
     routes: &NativeRoutes,
     owner: i64,
@@ -969,7 +968,6 @@ pub(crate) async fn complete_callback(
 
 /// Normalize, persist, and provision a token response from either server-side
 /// code exchange or browser-side token relay (`/api/oauth/store-token`).
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn persist_exchanged_token(
     routes: &NativeRoutes,
     owner: i64,
@@ -1167,7 +1165,6 @@ pub(crate) async fn delete_legacy_oauth_secret(
 /// Ensure `oauth_<provider>` has an enabled provider, connection, credential with
 /// a sealed OAuth envelope (or `local_codex` marker), offerings/deployments, and
 /// `subscription_accounts` row in the owner's `model_routing` document.
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn sync_oauth_provider_in_routing(
     routes: &NativeRoutes,
     owner: i64,
@@ -1195,7 +1192,6 @@ pub(crate) async fn sync_oauth_provider_in_routing(
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn sync_oauth_provider_with_store(
     store: &RouteStore,
     config_dir: &Path,
@@ -1389,21 +1385,9 @@ pub(crate) async fn sync_oauth_provider_with_store(
         })
         .unwrap_or(0);
     if existing_offerings_count == 0 {
-        let model_list: Vec<(String, Vec<String>)> = if provider == "codex" {
+        let model_list: Vec<ProvisionedModelSpec> = if provider == "codex" {
             let plan = token_data["plan_type"].as_str().unwrap_or("pro");
-            codex_tier_models(plan)
-                .into_iter()
-                .map(|m| {
-                    (
-                        m.to_owned(),
-                        vec![
-                            "text".to_owned(),
-                            "vision".to_owned(),
-                            "thinking".to_owned(),
-                        ],
-                    )
-                })
-                .collect()
+            load_codex_provision_models(config_dir, plan)
         } else {
             spec["models"]
                 .as_array()
@@ -1411,6 +1395,12 @@ pub(crate) async fn sync_oauth_provider_with_store(
                 .flatten()
                 .filter_map(|m| {
                     let id = m.get("model_id")?.as_str()?.to_owned();
+                    let display_name = m
+                        .get("display_name")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&id)
+                        .to_owned();
                     let caps = m
                         .get("capabilities")
                         .and_then(Value::as_array)
@@ -1420,30 +1410,48 @@ pub(crate) async fn sync_oauth_provider_with_store(
                                 .collect()
                         })
                         .unwrap_or_else(|| vec!["text".to_owned()]);
-                    Some((id, caps))
+                    let context_window = m
+                        .get("context_window")
+                        .and_then(Value::as_u64)
+                        .filter(|&w| w > 0)
+                        .unwrap_or(200_000);
+                    Some(ProvisionedModelSpec {
+                        model_id: id,
+                        display_name,
+                        capabilities: caps,
+                        context_window,
+                        inference_profile: None,
+                    })
                 })
                 .collect()
         };
-        for (idx, (mid, caps)) in model_list.into_iter().enumerate() {
+        for (idx, item) in model_list.into_iter().enumerate() {
+            let mid = item.model_id;
+            let caps = item.capabilities;
+            let ctx_window = item.context_window;
             if let Some(models) = doc_obj.get_mut("models").and_then(Value::as_array_mut) {
                 if !models.iter().any(|m| {
                     m.get("creator_id").and_then(Value::as_str) == Some(creator_id)
                         && m.get("model_id").and_then(Value::as_str) == Some(mid.as_str())
                 }) {
-                    models.push(json!({
+                    let mut model_row = json!({
                         "creator_id": creator_id,
                         "model_id": mid,
-                        "display_name": mid,
+                        "display_name": item.display_name,
                         "capabilities": caps,
-                        "context_window": 200_000,
+                        "context_window": ctx_window,
                         "quality_rank": 1.0,
                         "registration_state": "ready",
-                    }));
+                    });
+                    if let Some(ref profile) = item.inference_profile {
+                        model_row["inference_profile"] = profile.clone();
+                    }
+                    models.push(model_row);
                 }
             }
             let offering_id = format!("off_{provider_id}_{idx}");
             let deployment_id = format!("dep_{provider_id}_{idx}");
-            doc_obj["offerings"].as_array_mut().unwrap().push(json!({
+            let mut offering = json!({
                 "offering_id": offering_id,
                 "provider_access_id": access_id,
                 "identity_state": "confirmed",
@@ -1451,9 +1459,13 @@ pub(crate) async fn sync_oauth_provider_with_store(
                 "enabled": true,
                 "stale": false,
                 "capabilities": caps,
-                "context_window": 200_000,
+                "context_window": ctx_window,
                 "priority": 100,
-            }));
+            });
+            if let Some(ref profile) = item.inference_profile {
+                offering["inference_profile"] = profile.clone();
+            }
+            doc_obj["offerings"].as_array_mut().unwrap().push(offering);
             doc_obj["deployments"].as_array_mut().unwrap().push(json!({
                 "deployment_id": deployment_id,
                 "offering_id": offering_id,
@@ -1646,7 +1658,7 @@ pub(crate) async fn sync_oauth_provider_with_store(
                     ),
                 )
             };
-            let account_secret_ref = format!("oauth_account_{aid}");
+            let account_secret_ref = derive_oauth_account_secret_ref(existing_for_subject, &aid);
             let account_secret_ok = seal_and_put_secret_with_store(
                 store,
                 config_dir,
@@ -1735,4 +1747,269 @@ pub(crate) async fn sync_oauth_provider_with_store(
     }
 
     (ready, model_ids)
+}
+
+#[derive(Debug, Clone)]
+struct ProvisionedModelSpec {
+    model_id: String,
+    display_name: String,
+    capabilities: Vec<String>,
+    context_window: u64,
+    inference_profile: Option<Value>,
+}
+
+fn is_valid_oauth_account_secret_ref(s: &str) -> bool {
+    s.len() == 38
+        && s.starts_with("oauth_")
+        && s[6..]
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Produce a `subscription_accounts[].secret_reference` matching
+/// `tofu-model-routing`'s `^oauth_[0-9a-f]{32}$` contract, reusing the
+/// existing reference on reauth or deriving from `oa_<32hex>`.
+fn derive_oauth_account_secret_ref(existing_row: Option<&Value>, account_id: &str) -> String {
+    if let Some(existing) = existing_row
+        .and_then(|r| r.get("secret_reference"))
+        .and_then(Value::as_str)
+        .filter(|s| is_valid_oauth_account_secret_ref(s))
+    {
+        return existing.to_owned();
+    }
+    if let Some(hex_part) = account_id.strip_prefix("oa_") {
+        if hex_part.len() == 32
+            && hex_part
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return format!("oauth_{hex_part}");
+        }
+    }
+    format!(
+        "oauth_{}",
+        random_hex(16).unwrap_or_else(|_| "00000000000000000000000000000001".to_owned())
+    )
+}
+
+/// Load real Codex model metadata (`context_window`, `display_name`,
+/// `supported_reasoning_levels`, `default_reasoning_level`, `input_modalities`)
+/// from `config_dir/oauth/codex_models_cache.json` when available, falling back
+/// cleanly to `codex_tier_models(plan)`.
+fn load_codex_provision_models(config_dir: &Path, plan: &str) -> Vec<ProvisionedModelSpec> {
+    let cache_path = config_dir.join("oauth").join("codex_models_cache.json");
+    if let Ok(bytes) = std::fs::read(&cache_path) {
+        if let Ok(parsed) = serde_json::from_slice::<Value>(&bytes) {
+            if let Some(raw_models) = parsed.get("models").and_then(Value::as_array) {
+                let mut rows: Vec<(i64, ProvisionedModelSpec)> = Vec::new();
+                for entry in raw_models {
+                    let Some(slug) = entry
+                        .get("slug")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        continue;
+                    };
+                    if entry.get("supported_in_api").and_then(Value::as_bool) == Some(false) {
+                        continue;
+                    }
+                    if entry.get("visibility").and_then(Value::as_str) == Some("hide") {
+                        continue;
+                    }
+                    let display_name = entry
+                        .get("display_name")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(slug)
+                        .to_owned();
+                    let context_window = entry
+                        .get("context_window")
+                        .and_then(Value::as_u64)
+                        .filter(|&w| w > 0)
+                        .unwrap_or(272_000);
+                    let efforts: Vec<String> = entry
+                        .get("supported_reasoning_levels")
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|lvl| {
+                                    lvl.get("effort")
+                                        .and_then(Value::as_str)
+                                        .or_else(|| lvl.as_str())
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .map(str::to_owned)
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let default_effort = entry
+                        .get("default_reasoning_level")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .or_else(|| efforts.first().cloned());
+                    let mut capabilities = vec!["text".to_owned()];
+                    let has_image = entry
+                        .get("input_modalities")
+                        .and_then(Value::as_array)
+                        .is_some_and(|mods| mods.iter().any(|m| m.as_str() == Some("image")));
+                    if has_image {
+                        capabilities.push("vision".to_owned());
+                    }
+                    if !efforts.is_empty() {
+                        capabilities.push("thinking".to_owned());
+                    }
+                    let inference_profile = if !efforts.is_empty() {
+                        let can_disable = efforts.iter().any(|e| e == "none");
+                        let mut reasoning = json!({
+                            "support": "supported",
+                            "wire_format": "reasoning_effort",
+                            "can_disable": can_disable,
+                            "supported_efforts": efforts,
+                        });
+                        if let Some(def) = default_effort {
+                            reasoning["default_effort"] = json!(def);
+                        }
+                        if can_disable {
+                            reasoning["disabled_effort"] = json!("none");
+                        }
+                        Some(json!({
+                            "reasoning": reasoning,
+                            "responses": {"feature_profile": "codex"},
+                            "source": "configured",
+                        }))
+                    } else {
+                        Some(json!({
+                            "responses": {"feature_profile": "codex"},
+                            "source": "configured",
+                        }))
+                    };
+                    let prio = entry.get("priority").and_then(Value::as_i64).unwrap_or(100);
+                    rows.push((
+                        prio,
+                        ProvisionedModelSpec {
+                            model_id: slug.to_owned(),
+                            display_name,
+                            capabilities,
+                            context_window,
+                            inference_profile,
+                        },
+                    ));
+                }
+                if !rows.is_empty() {
+                    rows.sort_by_key(|(prio, _)| *prio);
+                    return rows.into_iter().map(|(_, spec)| spec).collect();
+                }
+            }
+        }
+    }
+    codex_tier_models(plan)
+        .into_iter()
+        .map(|m| ProvisionedModelSpec {
+            model_id: m.to_owned(),
+            display_name: m.to_owned(),
+            capabilities: vec![
+                "text".to_owned(),
+                "vision".to_owned(),
+                "thinking".to_owned(),
+            ],
+            context_window: 272_000,
+            inference_profile: Some(json!({
+                "responses": {"feature_profile": "codex"},
+                "source": "configured",
+            })),
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod oauth_flow_unit_tests {
+    use super::*;
+
+    #[test]
+    fn derive_oauth_account_secret_ref_matches_routing_contract() {
+        let aid = "oa_0123456789abcdef0123456789abcdef";
+        let secret_ref = derive_oauth_account_secret_ref(None, aid);
+        assert_eq!(secret_ref, "oauth_0123456789abcdef0123456789abcdef");
+        assert!(is_valid_oauth_account_secret_ref(&secret_ref));
+
+        let existing = json!({
+            "secret_reference": "oauth_fedcba9876543210fedcba9876543210"
+        });
+        assert_eq!(
+            derive_oauth_account_secret_ref(Some(&existing), aid),
+            "oauth_fedcba9876543210fedcba9876543210"
+        );
+    }
+
+    #[test]
+    fn load_codex_provision_models_reads_real_cache_context_and_efforts() {
+        let tmp = std::env::temp_dir().join(format!(
+            "tofu-codex-models-test-{}",
+            random_hex(8).unwrap_or_else(|_| "1".into())
+        ));
+        let oauth_dir = tmp.join("oauth");
+        std::fs::create_dir_all(&oauth_dir).unwrap();
+        std::fs::write(
+            oauth_dir.join("codex_models_cache.json"),
+            serde_json::to_vec(&json!({
+                "models": [
+                    {
+                        "slug": "gpt-6.2-sol",
+                        "display_name": "GPT-6.2-Sol",
+                        "visibility": "list",
+                        "priority": 1,
+                        "supported_in_api": true,
+                        "default_reasoning_level": "low",
+                        "supported_reasoning_levels": [
+                            {"effort": "low"},
+                            {"effort": "medium"},
+                            {"effort": "high"},
+                            {"effort": "xhigh"},
+                            {"effort": "max"},
+                            {"effort": "ultra"}
+                        ],
+                        "input_modalities": ["text", "image"],
+                        "context_window": 500000
+                    },
+                    {
+                        "slug": "codex-auto-review",
+                        "display_name": "codex-auto-review",
+                        "visibility": "hide",
+                        "priority": 99,
+                        "supported_in_api": true,
+                        "context_window": 272000
+                    }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let models = load_codex_provision_models(&tmp, "pro");
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].model_id, "gpt-6.2-sol");
+        assert_eq!(models[0].display_name, "GPT-6.2-Sol");
+        assert_eq!(models[0].context_window, 500_000);
+        assert_eq!(
+            models[0].capabilities,
+            vec![
+                "text".to_owned(),
+                "vision".to_owned(),
+                "thinking".to_owned()
+            ]
+        );
+        let prof = models[0].inference_profile.as_ref().unwrap();
+        assert_eq!(prof["reasoning"]["default_effort"], "low");
+        assert_eq!(
+            prof["reasoning"]["supported_efforts"],
+            json!(["low", "medium", "high", "xhigh", "max", "ultra"])
+        );
+        assert_eq!(prof["responses"]["feature_profile"], "codex");
+    }
 }

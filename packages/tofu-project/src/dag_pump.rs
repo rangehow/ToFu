@@ -691,7 +691,6 @@ fn stale_worker_report_refusal(node_id: &str, state: &TaskNodeState) -> Option<S
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn on_worker_verified_success(
     project_path: &str,
     dag_revision: u64,
@@ -728,7 +727,6 @@ pub fn on_worker_verified_success(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn on_worker_verification_failed(
     project_path: &str,
     dag_revision: u64,

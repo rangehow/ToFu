@@ -200,7 +200,6 @@ fn proxy_pool_view(saved: &Map<String, Value>) -> Value {
     Value::Array(view)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle(
     routes: &NativeRoutes,
     method: &Method,
@@ -519,7 +518,8 @@ async fn handle_get_server_config(
     let mut per_model_ctx = Map::new();
     if let Some(owner_id) = require_owner_id(principal) {
         let mut mr_payload = Map::new();
-        mr_payload.insert("user_id".to_owned(), Value::from(owner_id));
+        mr_payload.insert("owner_user_id".to_owned(), Value::from(owner_id));
+        mr_payload.insert("tenant_id".to_owned(), Value::String(String::new()));
         if let Ok(mr_val) = routes.query("model_routing.get", mr_payload).await {
             if let Some(offerings) = mr_val
                 .pointer("/document/offerings")
@@ -698,7 +698,7 @@ async fn handle_post_server_config(
                 Some("proxy pool credential"),
             ) {
                 let detail = match error {
-                    crate::routes::fernet::VaultError::BadInput(detail, _) => detail,
+                    crate::routes::fernet::VaultError::BadInput(detail) => detail,
                     crate::routes::fernet::VaultError::Internal(detail) => detail,
                 };
                 return Some(v4_bad_request(
@@ -761,7 +761,7 @@ async fn handle_post_server_config(
                     Some("search gateway api key"),
                 ) {
                     let detail = match error {
-                        crate::routes::fernet::VaultError::BadInput(detail, _) => detail,
+                        crate::routes::fernet::VaultError::BadInput(detail) => detail,
                         crate::routes::fernet::VaultError::Internal(detail) => detail,
                     };
                     return Some(v4_bad_request(

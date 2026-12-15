@@ -514,6 +514,18 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+function isSubscriptionProvider(providerId: string, subProvider: string): boolean {
+  if (subProvider.trim().length > 0) return true;
+  const pid = providerId.trim().toLowerCase();
+  if (!pid) return false;
+  if (pid.startsWith('oauth_') || pid.startsWith('local_cli:')) return true;
+  return [
+    'ark_coding_plan', 'bailian_coding_plan', 'bailian_token_plan',
+    'baidu_token_plan', 'glm_coding_plan', 'tencent_coding_plan',
+    'minimax_mplan', 'opencode_go', 'command_code', 'opendesign', 'kimi_code',
+  ].includes(pid);
+}
+
 /** Pure projection from authoritative runtime snapshots into the Conversation Dock model. */
 export function projectConversationDock(input: DockProjectionInput): ConversationDockModel {
   const turns = Array.isArray(input.turns) ? input.turns : [];
@@ -533,6 +545,8 @@ export function projectConversationDock(input: DockProjectionInput): Conversatio
   let assistantTurns = 0;
   let latestModel = '';
   let latestProvider = '';
+  let latestSubProvider = '';
+  let latestAccountLabel = '';
   let latestDepth = '';
   let latestDurationMs: number | null = null;
   let isStreaming = Boolean(input.isStreaming);
@@ -553,6 +567,16 @@ export function projectConversationDock(input: DockProjectionInput): Conversatio
   let hasCostUsd = false;
   let sumCostCny = 0;
   let hasCostCny = false;
+  let sumSubCostUsd = 0;
+  let hasSubCostUsd = false;
+  let sumSubCostCny = 0;
+  let hasSubCostCny = false;
+  let sumCashCostUsd = 0;
+  let hasCashCostUsd = false;
+  let sumCashCostCny = 0;
+  let hasCashCostCny = false;
+  let subCostTurns = 0;
+  let cashCostTurns = 0;
   let sumCacheSavingsCny = 0;
   let hasCacheSavings = false;
   let hasCacheBreak = false;
@@ -581,6 +605,22 @@ export function projectConversationDock(input: DockProjectionInput): Conversatio
     const settledCost = asRec(proj.cost);
     const costObj = settledCost || (usage && input.fallbackCost ? input.fallbackCost(usage, model, provider) : null);
 
+    const apiRounds = Array.isArray(proj.apiRounds) ? proj.apiRounds : [];
+    let turnSubProvider = asStr(asRec(usage?._dispatch)?.subscription_provider);
+    let turnAccountLabel = asStr(asRec(usage?._dispatch)?.account_label || asRec(usage?._dispatch)?.account_id);
+    for (const rawRound of apiRounds) {
+      const roundObj = asRec(rawRound);
+      if (!roundObj) continue;
+      const rDisp = asRec(asRec(roundObj.usage)?._dispatch);
+      const rSub = asStr(roundObj.subscriptionProvider || rDisp?.subscription_provider);
+      const rAcct = asStr(rDisp?.account_label || roundObj.accountId || rDisp?.account_id);
+      if (rSub) turnSubProvider = rSub;
+      if (rAcct) turnAccountLabel = rAcct;
+    }
+    if (turnSubProvider) latestSubProvider = turnSubProvider;
+    if (turnAccountLabel) latestAccountLabel = turnAccountLabel;
+    const turnIsSubscription = isSubscriptionProvider(provider, turnSubProvider);
+
     if (usage || settledCost) {
       const tok = normalizeTokenUsage(usage, settledCost);
       if (tok.inputTokens !== null) { sumInput += tok.inputTokens; hasInput = true; hasUsage = true; }
@@ -594,11 +634,24 @@ export function projectConversationDock(input: DockProjectionInput): Conversatio
       const usd = asNum(costObj.costUsd ?? costObj.cost_usd);
       const cny = asNum(costObj.costCny ?? costObj.cost_cny);
       const savings = asNum(costObj.cacheSavingsCny ?? costObj.cache_savings_cny);
-      if (usd !== null && usd > 0) { sumCostUsd += usd; hasCostUsd = true; }
-      if (cny !== null && cny > 0) { sumCostCny += cny; hasCostCny = true; }
+      if (usd !== null && usd > 0) {
+        sumCostUsd += usd;
+        hasCostUsd = true;
+        if (turnIsSubscription) { sumSubCostUsd += usd; hasSubCostUsd = true; }
+        else { sumCashCostUsd += usd; hasCashCostUsd = true; }
+      }
+      if (cny !== null && cny > 0) {
+        sumCostCny += cny;
+        hasCostCny = true;
+        if (turnIsSubscription) { sumSubCostCny += cny; hasSubCostCny = true; }
+        else { sumCashCostCny += cny; hasCashCostCny = true; }
+      }
+      if ((usd !== null && usd > 0) || (cny !== null && cny > 0)) {
+        if (turnIsSubscription) subCostTurns += 1;
+        else cashCostTurns += 1;
+      }
       if (savings !== null && savings > 0) { sumCacheSavingsCny += savings; hasCacheSavings = true; }
     }
-    const apiRounds = Array.isArray(proj.apiRounds) ? proj.apiRounds : [];
     if (apiRounds.some((r) => Boolean(asRec(r)?.cacheBreak))) {
       hasCacheBreak = true;
     }
@@ -631,6 +684,10 @@ export function projectConversationDock(input: DockProjectionInput): Conversatio
     depth: resolvedDepth,
     modes: resolvedModes,
     providerLabel,
+    subscriptionProvider: latestSubProvider,
+    accountLabel: latestAccountLabel.length > 18
+      ? `${latestAccountLabel.slice(0, 8)}…${latestAccountLabel.slice(-6)}`
+      : latestAccountLabel,
     turnCount: turns.length,
     assistantTurns,
     latestDurationMs,
@@ -646,6 +703,11 @@ export function projectConversationDock(input: DockProjectionInput): Conversatio
     hasCost: hasCostUsd || hasCostCny,
     costUsd: hasCostUsd ? sumCostUsd : null,
     costCny: hasCostCny ? sumCostCny : null,
+    subscriptionCostUsd: hasSubCostUsd ? sumSubCostUsd : null,
+    subscriptionCostCny: hasSubCostCny ? sumSubCostCny : null,
+    apiCashCostUsd: hasCashCostUsd ? sumCashCostUsd : null,
+    apiCashCostCny: hasCashCostCny ? sumCashCostCny : null,
+    isSubscriptionOnly: subCostTurns > 0 && cashCostTurns === 0,
     cacheSavingsCny: hasCacheSavings ? sumCacheSavingsCny : null,
     hasCacheBreak,
     contextUsed: Math.max(0, Number(meter?.used) || 0),

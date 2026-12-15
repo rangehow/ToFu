@@ -368,7 +368,6 @@ pub(super) struct AppliedProviderBundle {
 /// offerings/deployments + catalog entities), staging any plaintext credential
 /// secrets under fresh references. The caller commits the aggregate and
 /// reclaims the staged references when it refuses.
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn apply_provider_bundle(
     routes: &NativeRoutes,
     method: &Method,

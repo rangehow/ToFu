@@ -16,8 +16,10 @@
 //!   `spawn_agents` / `spawn_subagent`, `manage_agents` / `terminate_subagent`,
 //!   and `store_artifact`.
 
+pub mod ast_parser;
 pub(crate) mod autonomy_dag_tools;
 pub mod browser;
+pub mod checkpoint_git;
 pub mod command;
 pub(super) mod command_background;
 #[cfg(target_os = "linux")]
@@ -228,6 +230,19 @@ impl ProductionToolPort {
         registry: Option<Arc<ActiveTurnRegistry>>,
         mcp_client: Option<Arc<McpHostClient>>,
     ) -> Self {
+        let mut tool_schemas = builtin_tool_schemas();
+        tool_schemas.insert(
+            "workspace_checkpoint".into(),
+            checkpoint_git::workspace_checkpoint_schema(),
+        );
+        tool_schemas.insert(
+            "workspace_diff".into(),
+            checkpoint_git::workspace_diff_schema(),
+        );
+        tool_schemas.insert(
+            "workspace_rewind".into(),
+            checkpoint_git::workspace_rewind_schema(),
+        );
         Self {
             workspace,
             owner_user_id,
@@ -269,7 +284,7 @@ impl ProductionToolPort {
             browser: None,
             checklist: Arc::new(Mutex::new(Vec::new())),
             coordinator_board_observed: Mutex::new(None),
-            tool_schemas: builtin_tool_schemas(),
+            tool_schemas,
             default_command_timeout: None,
             session_role: SessionRole::Unspecified,
             dag_pulse: None,
@@ -1274,6 +1289,12 @@ impl ToolPort for ProductionToolPort {
                 EffectClass::Mutating
             };
         }
+        if name == "workspace_diff" {
+            return EffectClass::ReadOnly;
+        }
+        if matches!(name, "workspace_checkpoint" | "workspace_rewind") {
+            return EffectClass::Mutating;
+        }
         effect_class_for_tool(name)
     }
 
@@ -1728,7 +1749,10 @@ impl ProductionToolPort {
                 ),
             });
         }
-        if self.dag_read_only && !self::tool_role_policy::dag_worker_tool(&call.name, false) {
+        if self.dag_read_only
+            && call.name != "workspace_diff"
+            && !self::tool_role_policy::dag_worker_tool(&call.name, false)
+        {
             return Some(ToolRun::RefusedBeforeEntry {
                 reason: "Read-only project worker tool scope".into(),
             });
@@ -1871,6 +1895,43 @@ impl ProductionToolPort {
             return self.run_storage_tool(call, |ctx| {
                 storage_tools::tool_read_tool_artifact_shim(ctx, args, cancel)
             });
+        }
+
+        match call.name.as_str() {
+            "workspace_checkpoint" => {
+                let (output, is_error) = checkpoint_git::tool_workspace_checkpoint(
+                    &self.workspace,
+                    self.data_root.as_deref(),
+                    Some(&self.task_id),
+                    args,
+                );
+                return ToolRun::Finished { output, is_error };
+            }
+            "workspace_diff" => {
+                let (output, is_error) = checkpoint_git::tool_workspace_diff(
+                    &self.workspace,
+                    self.data_root.as_deref(),
+                    args,
+                );
+                return ToolRun::Finished { output, is_error };
+            }
+            "workspace_rewind" => {
+                let (mut output, is_error, touched) =
+                    checkpoint_git::tool_workspace_rewind_with_touched(
+                        &self.workspace,
+                        self.data_root.as_deref(),
+                        &self.file_mutex,
+                        args,
+                    );
+                if !is_error && !touched.is_empty() {
+                    if let Ok(mut seen) = self.read_files_seen.lock() {
+                        seen.invalidate_all();
+                    }
+                    self.after_file_mutation(&mut output, &touched);
+                }
+                return ToolRun::Finished { output, is_error };
+            }
+            _ => {}
         }
 
         let Some(route) = route_for_tool(&call.name) else {
@@ -2342,7 +2403,14 @@ impl ProductionToolPort {
                             &self.workspace,
                             env,
                         )
-                        .and_then(|queue| queue.submit(explicit_branch, &self.conversation_id, owner))
+                        .and_then(|queue| {
+                            let mut record =
+                                queue.submit(explicit_branch, &self.conversation_id, owner)?;
+                            // This path only enqueues: nothing here drives the
+                            // queue, so the receipt names who would.
+                            queue.annotate_submission(&mut record)?;
+                            Ok(record)
+                        })
                     } else {
                         tofu_project::git_landing_engine::queue::LandingQueue::checkpoint(
                             &self.workspace,
@@ -2399,8 +2467,29 @@ impl ProductionToolPort {
                     ToolRun::Finished { output, is_error }
                 }
                 "code_symbols" => {
+                    if lsp::is_mutating_code_symbols_args(args) {
+                        if self.dag_read_only {
+                            return ToolRun::RefusedBeforeEntry {
+                                reason: "Read-only project worker cannot run mutating code_symbols refactoring".into(),
+                            };
+                        }
+                        if self.plan_mode_soft_revoked.contains("edit_file") {
+                            return ToolRun::RefusedBeforeEntry {
+                                reason: "Plan Mode blocks mutating code_symbols refactoring; pass apply=false to preview".into(),
+                            };
+                        }
+                        if let Some(refusal) =
+                            self.read_only_write_refusal(args.get("path").and_then(Value::as_str))
+                        {
+                            return ToolRun::RefusedBeforeEntry { reason: refusal };
+                        }
+                    }
                     let root = self.read_root_for_path(args.get("path").and_then(Value::as_str));
-                    let (output, is_error) = lsp::tool_code_symbols(root, args);
+                    let (mut output, is_error, touched) =
+                        lsp::tool_code_symbols_with_edits(root, &self.file_mutex, args);
+                    if !is_error && !touched.is_empty() {
+                        self.after_file_mutation(&mut output, &touched);
+                    }
                     ToolRun::Finished { output, is_error }
                 }
                 "search_tools" => self.run_search_tools(args),

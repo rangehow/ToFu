@@ -142,7 +142,6 @@ pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle(
     routes: &NativeRoutes,
     method: &Method,
@@ -517,7 +516,6 @@ async fn handle_catalog(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_files(
     routes: &NativeRoutes,
     method: &Method,
@@ -599,7 +597,6 @@ async fn handle_files(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_toggle(
     routes: &NativeRoutes,
     method: &Method,
@@ -688,7 +685,6 @@ async fn handle_toggle(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_delete(
     routes: &NativeRoutes,
     method: &Method,
@@ -783,7 +779,6 @@ async fn handle_delete(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_scope(
     routes: &NativeRoutes,
     method: &Method,
@@ -961,7 +956,6 @@ async fn handle_scope(
 
 const INSTALL_MAX_BYTES: usize = 25 * 1024 * 1024;
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_install(
     routes: &NativeRoutes,
     method: &Method,

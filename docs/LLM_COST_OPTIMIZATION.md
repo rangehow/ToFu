@@ -1206,4 +1206,27 @@ Total input volume reached 13.35B tokens across 53,654 rounds ($711.27 API-equiv
 
 **Alternatives rejected:** Keeping ambient `CACHE_EXTENDED_TTL` polling or adding tunable TTL/dedup-size thresholds (violates AGENTS.md Principle 5); duplicating pricing tables across crates or spawning a separate sub-agent loop instead of reusing `session::run_with_runtime` (violates Principle 4).
 
+## Round 2 Wave R2-A: Round-0 Tool & Prompt De-Bloat + Gemini Explicit `cachedContents` (2026-12-14)
+
+**Problem:**
+1. Round-0 provider payloads on `packages/tofu-core-rs/src/engine/tools/surface.rs` and `packages/tofu-core-rs/src/engine/serve/execute_job.rs` eagerly transmitted heavy non-core injected suites (`browser_*`, `resource_change`/`resource_query`/`resource_storage`/`resource_execute`/`download_file`, `produce_research`/`research_*`, `timer_*`, `await_device`, `inspect_tool_effect`, `get_agent_result`, `publish_response_file`, `working_facts`, and secondary workspace/artifact/knowledge/memory/admin/mailbox/DAG-recovery tools) plus verbose deliverable and role prose (`59.3–72.0 KB` on attended workspace chat; `43.6–49.1 KB` on Coordinator/Router), inflating cold Round-0 prompt tokens even though `search_tools` + `execute` already provide on-demand discovery and execution.
+2. Official Gemini API routes (`generativelanguage.googleapis.com`) relied solely on implicit prefix caching (`packages/tofu-core-rs/src/wire.rs`, `packages/tofu-core-rs/src/engine/provider_wire.rs`), re-transmitting full `systemInstruction`, `tools`, and stable archived message prefixes on every round instead of referencing an explicit `cachedContents` resource.
+
+**Decision (zero tuning hyperparameters; 100% capability preserved via `search_tools` + `execute`):**
+1. **Round-0 tool surface & prompt de-bloat (`packages/tofu-core-rs/src/engine/tools/surface.rs`, `packages/tofu-core-rs/src/engine/serve/execute_job.rs`):** Routed non-core dynamically injected suites (`should_defer_injected_tool`) and secondary role tools (`deferred_role_tool_specs`) into `deferred_searchable_specs` whenever the Tool Search gateway is active while keeping 100% of tools present in `_executable_tool_catalog`, discoverable via `search_tools`, and executable via `execute` or direct call. Replaced eager `WORKER_DELIVERABLES_NOTE` and `COORDINATOR_DELIVERABLES_NOTE` prose with concise discovery pointers and tightened role/resource/presentation guidance without dropping behavioral invariants or modifying golden-pinned `tool_wire::PROGRAM_DESCRIPTION`.
+2. **Gemini explicit `cachedContents` (`packages/tofu-core-rs/src/wire.rs`, `packages/tofu-core-rs/src/engine/provider_wire.rs`):** Added explicit `cachedContents` resource creation, in-process SHA-256 prefix-keyed reuse (`(model, systemInstruction, tools, archived_prefix)`), exact RFC 3339 expiration validation, and transparent eviction + uncached retry on HTTP 400/404 for official `generativelanguage.googleapis.com` routes. Eligibility uses strictly Google's documented API minimum token floors (`gemini-2.5-flash`: 1,024; `gemini-2.5-pro` / `gemini-2.0`: 2,048; `gemini-3`: 4,096; `gemini-1.5`: 32,768; unknown/future families: skipped). Warm rounds emit `"cachedContent": "<resource_name>"` and omit cached `systemInstruction`, `tools`, and prefix `contents`.
+
+**Alternatives rejected:** Truncating or deleting tool parameters/capabilities (loses functionality and breaks golden schemas); inventing local token thresholds or TTL tuning env vars for Gemini caching (violates Principle #5; only provider-documented API floors and server-returned `expireTime` are used).
+
+**Reproducible before/after measurements** (`engine::tools::surface::tests::measure_round0_wire_and_prose_bytes_report` and `packages/tofu-core-rs/tests/engine_provider_wire.rs::gemini_explicit_cached_contents_creates_reuses_and_falls_back_on_404`):
+
+| Surface / Route | Metric | Before (`0676ebdb8`) | After (Wave R2-A) | Delta |
+|---|---|---:|---:|---:|
+| Attended workspace chat (no browser) | Wire tools / total bytes (tools + prose) | 61 tools / 59,348 B (58,519 + 829) | **29 tools / 17,427 B** (16,926 + 501; 13,387 B w/o web) | **-70.6%** (-41,921 B) |
+| Attended workspace chat (with browser) | Wire tools / total bytes (tools + prose) | 85 tools / 72,023 B (71,194 + 829) | **29 tools / 17,427 B** (16,926 + 501) | **-75.8%** (-54,596 B) |
+| `TaskWorkerL2` (writable git worker) | Wire tools / total bytes (tools + prose) | 34 tools / 28,773 B (26,411 + 2,362) | **23 tools / 12,103 B** (11,432 + 671) | **-57.9%** (-16,670 B) |
+| `ProjectCoordinatorL1` | Wire tools / total bytes (tools + prose) | 46 tools / 43,551 B (29,849 + 13,702) | **23 tools / 17,871 B** (14,200 + 3,671) | **-59.0%** (-25,680 B) |
+| `GlobalRouterL0` | Wire tools / total bytes (tools + prose) | 63 tools / 49,103 B (35,236 + 13,867) | **23 tools / 18,357 B** (14,112 + 4,245) | **-62.6%** (-30,746 B) |
+| Gemini explicit `cachedContents` (warm round) | `generateContent` HTTP request body bytes | 19,081 B (uncached) | **196 B (r1) / 194 B (r2)** | **-99.0%** (-18,887 B) |
+
 <!-- Evidence note: former docs/evidence/ artifact snapshots cited here were retired from the tree; cited JSON artifacts remain recoverable from git history. -->

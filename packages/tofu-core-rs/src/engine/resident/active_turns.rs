@@ -272,6 +272,8 @@ impl ActiveTurnRegistry {
     pub fn begin_quiesce(&self) {
         self.quiescing
             .store(true, std::sync::atomic::Ordering::SeqCst);
+        #[cfg(target_os = "linux")]
+        self.background_poll_events.notify_all();
     }
 
     /// True once a planned restart's drain closed admission.

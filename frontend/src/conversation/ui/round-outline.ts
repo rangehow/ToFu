@@ -67,12 +67,12 @@ export class RoundOutline {
   private readonly programBatches = new Map<string, ProgramBatchControls>();
   private readonly programMembers = new Map<string, ProgramBatchControls>();
   private readonly beforeBlocks = new Map<string, HTMLElement[]>();
-  private readonly completedBlocks = new WeakMap<HTMLElement, {
-    block: ConversationBlockViewModel;
+  private completedBlocks = new WeakMap<HTMLElement, {
+    block: WeakRef<ConversationBlockViewModel>;
     state: ActionActivityState;
     batched: boolean;
     label: string;
-    firstChild: ChildNode | null;
+    firstChild: WeakRef<ChildNode> | null;
     childCount: number;
   }>();
   private lastUpdateTurn?: ConversationTurnViewModel;
@@ -91,6 +91,7 @@ export class RoundOutline {
     this.actions.clear(); this.processEdges.clear(); this.rounds.clear();
     this.programBatches.clear(); this.programMembers.clear();
     this.beforeBlocks.clear();
+    this.completedBlocks = new WeakMap();
     this.lastUpdateTurn = undefined;
     this.lastUpdateBlocks = undefined;
   }
@@ -332,11 +333,11 @@ export class RoundOutline {
     const prev = this.completedBlocks.get(node);
     if (item.initialized && !(item.revealed && batched)
         && prev
-        && prev.block === block
+        && prev.block.deref() === block
         && prev.state === item.state
         && prev.batched === batched
         && prev.label === nextStateText
-        && prev.firstChild === node.firstChild
+        && (prev.firstChild ? prev.firstChild.deref() : null) === node.firstChild
         && prev.childCount === node.childNodes.length) {
       return;
     }
@@ -368,11 +369,11 @@ export class RoundOutline {
       '.ptool-badge:not([hidden]), .ptool-cmd-status, .ptc-status, .hg-badge, .sw-status-pill, .conversation-tool-card__chip:not([hidden])')) {
       prior?.remove();
       this.completedBlocks.set(node, {
-        block,
+        block: new WeakRef(block),
         state: item.state,
         batched,
         label: nextStateText,
-        firstChild: node.firstChild,
+        firstChild: node.firstChild ? new WeakRef(node.firstChild) : null,
         childCount: node.childNodes.length,
       });
       return;
@@ -388,11 +389,11 @@ export class RoundOutline {
     }
     if (!prior) summary.append(state);
     this.completedBlocks.set(node, {
-      block,
+      block: new WeakRef(block),
       state: item.state,
       batched,
       label: nextStateText,
-      firstChild: node.firstChild,
+      firstChild: node.firstChild ? new WeakRef(node.firstChild) : null,
       childCount: node.childNodes.length,
     });
   }

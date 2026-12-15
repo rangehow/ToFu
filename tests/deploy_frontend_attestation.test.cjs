@@ -58,6 +58,8 @@ test("deploy_receipt.sh frontend updates expected manifest digest while preservi
       headAtStart: "b".repeat(40),
       headAtFinish: "b".repeat(40),
       sourceMovedDuringBuild: false,
+      verified: true,
+      literalsChecked: 1,
       reused: false,
       artifacts: [
         { role: "server", path: "target/release/tofu-server", kind: "file", sha256: slotSha, size: 100 },

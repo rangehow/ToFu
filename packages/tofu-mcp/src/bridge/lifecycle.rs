@@ -11,7 +11,7 @@
 //! maintenance pass now, and [`Bridge::run_maintenance`] is the production
 //! task on the oracle's cadence.
 
-use super::{disabled_tools, Bridge, Session};
+use super::{disabled_tools, Bridge, ServerEvent, Session};
 use crate::errors::CallError;
 use crate::rmcp_session::MCP_CONNECT_TIMEOUT;
 use serde_json::{json, Map, Value};
@@ -40,6 +40,10 @@ pub const MCP_DISCONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 use super::MCP_CURRENT_PROTOCOL_VERSION;
 
 const LIST_CHANGED: &str = "notifications/tools/list_changed";
+const RESOURCES_LIST_CHANGED: &str = "notifications/resources/list_changed";
+const RESOURCES_UPDATED: &str = "notifications/resources/updated";
+const PROMPTS_LIST_CHANGED: &str = "notifications/prompts/list_changed";
+const PROGRESS_NOTIFICATION: &str = "notifications/progress";
 
 enum ConnectError {
     Handshake(String),
@@ -93,6 +97,7 @@ pub fn maintenance_interval_seconds() -> f64 {
 pub(super) struct ServerMessage {
     server: String,
     method: String,
+    params: Value,
     session: Weak<dyn Session>,
 }
 
@@ -375,6 +380,10 @@ impl Bridge {
             );
         }
         self.forward_server_messages(name, &session);
+        let bound_roots = self.roots();
+        if !bound_roots.is_empty() {
+            let _ = session.set_roots(bound_roots, false).await;
+        }
         self.credential_after_connect(name);
         Ok(tools)
     }
@@ -618,6 +627,7 @@ impl Bridge {
                 state.parked.remove(name);
                 state.last_activity.remove(name);
                 state.active_calls.remove(name);
+                state.subscribed_resources.remove(name);
                 session
             };
             if forget {
@@ -659,6 +669,7 @@ impl Bridge {
             state.parked.clear();
             state.last_activity.clear();
             state.active_calls.clear();
+            state.subscribed_resources.clear();
             state.started = false;
         }
         self.credential_clear();
@@ -1056,20 +1067,37 @@ impl Bridge {
         })
     }
 
-    // ── tools/list_changed ───────────────────────────────────────────────────
+    // ── server notifications & tools/list_changed ────────────────────────────
 
     fn forward_server_messages(&self, name: &str, session: &Arc<dyn Session>) {
-        let Some(mut receiver) = session.take_notifications() else {
-            return;
-        };
         let sender = self.lifecycle.messages.clone();
         let server = name.to_string();
         let weak = Arc::downgrade(session);
+        if let Some(mut receiver) = session.take_server_events() {
+            tokio::spawn(async move {
+                while let Some(ServerEvent { method, params }) = receiver.recv().await {
+                    let message = ServerMessage {
+                        server: server.clone(),
+                        method,
+                        params,
+                        session: weak.clone(),
+                    };
+                    if sender.send(message).is_err() {
+                        return;
+                    }
+                }
+            });
+            return;
+        }
+        let Some(mut receiver) = session.take_notifications() else {
+            return;
+        };
         tokio::spawn(async move {
             while let Some(method) = receiver.recv().await {
                 let message = ServerMessage {
                     server: server.clone(),
                     method,
+                    params: Value::Null,
                     session: weak.clone(),
                 };
                 if sender.send(message).is_err() {
@@ -1079,12 +1107,10 @@ impl Bridge {
         });
     }
 
-    /// `_handle_server_message`: a `tools/list_changed` from the live session
-    /// re-lists and replaces that server's catalog (generation bump on change).
+    /// `_handle_server_message`: dispatches `tools/list_changed` (live catalog
+    /// refresh + generation bump + delta notification), `notifications/progress`,
+    /// `resources/list_changed`, `resources/updated`, and `prompts/list_changed`.
     async fn handle_server_message(&self, message: ServerMessage) {
-        if message.method != LIST_CHANGED {
-            return;
-        }
         let Some(session) = message.session.upgrade() else {
             return;
         };
@@ -1102,17 +1128,31 @@ impl Bridge {
                 _ => return,
             }
         };
-        if !declared {
-            self.hooks.log(
-                "warning",
-                &format!("[MCP] {name} sent tools/list_changed without declaring tools.listChanged=true; refreshing defensively"),
-            );
-        }
-        if let Err(error) = self.refresh_tool_catalog(&name, &session).await {
-            self.hooks.log(
-                "warning",
-                &format!("[MCP] tools/list_changed refresh failed for {name}: {error}"),
-            );
+        match message.method.as_str() {
+            PROGRESS_NOTIFICATION => {
+                self.hooks.on_progress(&name, message.params);
+            }
+            RESOURCES_LIST_CHANGED | RESOURCES_UPDATED | PROMPTS_LIST_CHANGED => {
+                self.hooks
+                    .on_notification(&name, &message.method, message.params);
+            }
+            LIST_CHANGED => {
+                if !declared {
+                    self.hooks.log(
+                        "warning",
+                        &format!("[MCP] {name} sent tools/list_changed without declaring tools.listChanged=true; refreshing defensively"),
+                    );
+                }
+                if let Err(error) = self.refresh_tool_catalog(&name, &session).await {
+                    self.hooks.log(
+                        "warning",
+                        &format!("[MCP] tools/list_changed refresh failed for {name}: {error}"),
+                    );
+                }
+            }
+            other => {
+                self.hooks.on_notification(&name, other, message.params);
+            }
         }
     }
 
@@ -1140,17 +1180,36 @@ impl Bridge {
         self.audit_and_quarantine_catalog_drift(name, &tools, declared_list_changed, strict_pin);
         let mut reviewed = self.hooks.reviewed_read_only(name, &config);
         reviewed.extend(self.registry_reviewed(name));
-        let changed =
+        let diff =
             Self::replace_catalog_locked(&mut self.lock(), name, &tools, &version, &reviewed);
         self.hooks.log(
             "info",
             &format!(
                 "[MCP] Server {name} tools/list_changed: {} ({} tools)",
-                if changed { "catalog rebuilt" } else { "no-op" },
+                if diff.changed {
+                    "catalog rebuilt"
+                } else {
+                    "no-op"
+                },
                 tools.len()
             ),
         );
-        Ok(changed)
+        if diff.changed {
+            let openai_tool_defs = self.get_openai_tool_defs();
+            let tool_safety = self.get_tool_safety();
+            let delta = json!({
+                "server": name,
+                "generation": diff.generation,
+                "server_generation": diff.server_generation,
+                "added": diff.added,
+                "removed": diff.removed,
+                "changed": diff.modified,
+                "openai_tool_defs": openai_tool_defs,
+                "tool_safety": tool_safety,
+            });
+            self.hooks.on_catalog_changed(name, diff.generation, delta);
+        }
+        Ok(diff.changed)
     }
 
     /// Lifecycle facts of one server, for the host and the parity tests.

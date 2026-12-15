@@ -13,7 +13,8 @@ use crate::engine::provider_routing::ModelRoutingStore;
 use crate::engine::settlement::{self, TerminalCandidate, TurnSettlement};
 use std::collections::BTreeMap;
 use std::sync::{Mutex, OnceLock};
-use tofu_agent_runtime::acp::AcpRuntime;
+use std::time::Instant;
+use tofu_agent_runtime::acp::{AcpRuntime, ACP_CONNECT_LIVENESS_DEADLINE};
 use tofu_agent_runtime::claude::ClaudeRuntime;
 use tofu_agent_runtime::codex::CodexRuntime;
 use tofu_agent_runtime::context::{render_handoff, HandoffSummary};
@@ -440,7 +441,12 @@ impl ExternalSessionCoordinator {
                     BTreeMap::new()
                 };
                 let session = runtime
-                    .open_session(req.conversation_id, req.cwd, &metadata)
+                    .open_session_until(
+                        Instant::now() + ACP_CONNECT_LIVENESS_DEADLINE,
+                        req.conversation_id,
+                        req.cwd,
+                        &metadata,
+                    )
                     .map_err(err)?;
                 require_runtime_for_purpose(&runtime.capabilities(), ExecutionPurpose::AgentTurn)
                     .map_err(err)?;

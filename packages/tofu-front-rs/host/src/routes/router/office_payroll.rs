@@ -44,7 +44,7 @@ pub(in crate::routes) const PAYROLL_DAY_PROJECTION_NAMESPACE: &str =
 /// Existing storage protocol document limit (`MAX_LEGACY_DOCUMENT_BYTES` in
 /// `contracts/tofudb_ir_v1.json`: 8 MiB).
 const MAX_PERSISTED_PROJECTION_BYTES: usize = 8 * 1024 * 1024;
-const PROJECTION_SCHEMA_VERSION: u32 = 1;
+const PROJECTION_SCHEMA_VERSION: u32 = 3;
 
 fn is_zero_i64(v: &i64) -> bool {
     *v == 0
@@ -112,6 +112,18 @@ pub(in crate::routes) struct ConvDayTotals {
     pub(in crate::routes) cache_write_cost_cny: f64,
     #[serde(rename = "fb", default, skip_serializing_if = "is_false")]
     pub(in crate::routes) used_fallback_rates: bool,
+    #[serde(rename = "scc", default, skip_serializing_if = "is_zero_f64")]
+    pub(in crate::routes) subscription_cost_cny: f64,
+    #[serde(rename = "scu", default, skip_serializing_if = "is_zero_f64")]
+    pub(in crate::routes) subscription_cost_usd: f64,
+    #[serde(rename = "acc", default, skip_serializing_if = "is_zero_f64")]
+    pub(in crate::routes) api_cash_cost_cny: f64,
+    #[serde(rename = "acu", default, skip_serializing_if = "is_zero_f64")]
+    pub(in crate::routes) api_cash_cost_usd: f64,
+    #[serde(rename = "sr", default, skip_serializing_if = "is_zero_i64")]
+    pub(in crate::routes) subscription_rounds: i64,
+    #[serde(rename = "acr", default, skip_serializing_if = "is_zero_i64")]
+    pub(in crate::routes) api_cash_rounds: i64,
     #[serde(rename = "m", default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(in crate::routes) models: BTreeMap<String, ModelTotals>,
 }
@@ -640,6 +652,71 @@ pub(in crate::routes) fn add_fallback_recorded_cost(
     true
 }
 
+fn is_subscription_billing_round(
+    round_or_turn: &Map<String, Value>,
+    provider: Option<&str>,
+    plan_ids: &std::collections::BTreeSet<String>,
+) -> bool {
+    if non_empty_str(
+        round_or_turn,
+        &["subscriptionProvider", "subscription_provider"],
+    )
+    .is_some()
+    {
+        return true;
+    }
+    if let Some(disp) = round_or_turn
+        .get("usage")
+        .and_then(|u| u.get("_dispatch"))
+        .and_then(Value::as_object)
+    {
+        if non_empty_str(disp, &["subscription_provider", "subscriptionProvider"]).is_some() {
+            return true;
+        }
+    }
+    if let Some(pid) = provider {
+        let (role, _) = tofu_model_routing::subscriptions::classify_provider(pid, plan_ids);
+        if matches!(
+            role,
+            tofu_model_routing::subscriptions::ProviderRole::SubscriptionPrimary
+        ) {
+            return true;
+        }
+        let lower = pid.trim().to_ascii_lowercase();
+        if lower.starts_with("oauth_") || lower.starts_with("local_cli:") {
+            return true;
+        }
+    }
+    false
+}
+
+fn record_billing_channel(
+    totals: &mut ConvDayTotals,
+    is_subscription: bool,
+    cost_cny: f64,
+    cost_usd: f64,
+) {
+    let cny = if cost_cny.is_finite() && cost_cny > 0.0 {
+        cost_cny
+    } else {
+        0.0
+    };
+    let usd = if cost_usd.is_finite() && cost_usd > 0.0 {
+        cost_usd
+    } else {
+        0.0
+    };
+    if is_subscription {
+        totals.subscription_cost_cny += cny;
+        totals.subscription_cost_usd += usd;
+        totals.subscription_rounds = totals.subscription_rounds.saturating_add(1);
+    } else {
+        totals.api_cash_cost_cny += cny;
+        totals.api_cash_cost_usd += usd;
+        totals.api_cash_rounds = totals.api_cash_rounds.saturating_add(1);
+    }
+}
+
 /// Price one conversation's `conversation.turn_usage` rows for a single local day
 /// without double-counting turns that carry per-round `apiRounds` receipts.
 fn compile_turns_day_cost(
@@ -649,6 +726,7 @@ fn compile_turns_day_cost(
     usd_to_cny: f64,
 ) -> ConvDayTotals {
     let mut totals = ConvDayTotals::default();
+    let plan_ids = tofu_model_routing::subscriptions::known_plan_subscription_ids();
     for turn in turns {
         let Some(turn_obj) = turn.as_object() else {
             continue;
@@ -669,6 +747,7 @@ fn compile_turns_day_cost(
                 );
                 let provider =
                     non_empty_str(round_obj, &["providerId", "provider_id"]).or(turn_provider);
+                let is_sub = is_subscription_billing_round(round_obj, provider, &plan_ids);
                 let priced = round_obj
                     .get("usage")
                     .and_then(Value::as_object)
@@ -678,9 +757,15 @@ fn compile_turns_day_cost(
                     });
                 if let Some(cost) = priced {
                     add_priced_cost_struct(&mut totals, model, &cost);
+                    record_billing_channel(&mut totals, is_sub, cost.cost_cny, cost.cost_usd);
                     turn_counted = true;
                 } else if let Some(recorded) = round_obj.get("cost").and_then(Value::as_object) {
+                    let prev_cny = totals.cost_cny;
+                    let prev_usd = totals.cost_usd;
                     if add_fallback_recorded_cost(&mut totals, model, recorded, usd_to_cny) {
+                        let delta_cny = totals.cost_cny - prev_cny;
+                        let delta_usd = totals.cost_usd - prev_usd;
+                        record_billing_channel(&mut totals, is_sub, delta_cny, delta_usd);
                         turn_counted = true;
                     }
                 }
@@ -693,10 +778,12 @@ fn compile_turns_day_cost(
                 .and_then(Value::as_object)
                 .filter(|u| !u.is_empty())
             {
+                let is_sub = is_subscription_billing_round(turn_obj, turn_provider, &plan_ids);
                 if let Some(cost) =
                     pricing::compute_cost_struct(usage, turn_model, turn_provider, pricing_data)
                 {
                     add_priced_cost_struct(&mut totals, turn_model, &cost);
+                    record_billing_channel(&mut totals, is_sub, cost.cost_cny, cost.cost_usd);
                     turn_counted = true;
                 }
             }
@@ -804,17 +891,27 @@ fn attribute_conversation(row: &Value, bindings: &BindingDirectory) -> Option<Co
         .and_then(Value::as_object)
         .or_else(|| row.get("settings").and_then(Value::as_object));
     let coord_id = settings
-        .and_then(|s| s.get("coordinatorId"))
+        .and_then(|s| {
+            s.get("coordinatorId")
+                .or_else(|| s.get("_coordinatorSource"))
+                .or_else(|| s.get("parentConversationId"))
+        })
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("");
     let raw_project = settings
         .and_then(|s| {
-            s.get("projectPath")
+            s.get("canonicalProjectPath")
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|p| !p.is_empty())
+                .or_else(|| {
+                    s.get("projectPath")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|p| !p.is_empty())
+                })
                 .or_else(|| {
                     s.get("projectPaths")
                         .and_then(Value::as_array)
@@ -979,9 +1076,12 @@ async fn read_office_payroll(
         (
             "settings_keys".to_owned(),
             json!([
+                "canonicalProjectPath",
                 "projectPath",
                 "projectPaths",
                 "coordinatorId",
+                "_coordinatorSource",
+                "parentConversationId",
                 "folderId",
                 "model",
                 "preset"
@@ -1255,6 +1355,16 @@ async fn read_office_payroll(
             .saturating_add(totals.thinking_tokens);
         company.turns = company.turns.saturating_add(totals.turns);
         company.api_rounds = company.api_rounds.saturating_add(totals.api_rounds);
+        company.subscription_cost_cny += totals.subscription_cost_cny;
+        company.subscription_cost_usd += totals.subscription_cost_usd;
+        company.api_cash_cost_cny += totals.api_cash_cost_cny;
+        company.api_cash_cost_usd += totals.api_cash_cost_usd;
+        company.subscription_rounds = company
+            .subscription_rounds
+            .saturating_add(totals.subscription_rounds);
+        company.api_cash_rounds = company
+            .api_cash_rounds
+            .saturating_add(totals.api_cash_rounds);
 
         let dept = departments_map
             .entry(attr.dept_key.clone())
@@ -1288,6 +1398,18 @@ async fn read_office_payroll(
             .saturating_add(totals.thinking_tokens);
         dept.totals.turns = dept.totals.turns.saturating_add(totals.turns);
         dept.totals.api_rounds = dept.totals.api_rounds.saturating_add(totals.api_rounds);
+        dept.totals.subscription_cost_cny += totals.subscription_cost_cny;
+        dept.totals.subscription_cost_usd += totals.subscription_cost_usd;
+        dept.totals.api_cash_cost_cny += totals.api_cash_cost_cny;
+        dept.totals.api_cash_cost_usd += totals.api_cash_cost_usd;
+        dept.totals.subscription_rounds = dept
+            .totals
+            .subscription_rounds
+            .saturating_add(totals.subscription_rounds);
+        dept.totals.api_cash_rounds = dept
+            .totals
+            .api_cash_rounds
+            .saturating_add(totals.api_cash_rounds);
         for (model, m_totals) in &totals.models {
             let entry = dept.totals.models.entry(model.clone()).or_default();
             entry.cost_cny += m_totals.cost_cny;
@@ -1302,6 +1424,12 @@ async fn read_office_payroll(
             "isLead": attr.is_lead,
             "costCny": round4(totals.cost_cny),
             "costUsd": round4(totals.cost_usd),
+            "subscriptionCostCny": round4(totals.subscription_cost_cny),
+            "subscriptionCostUsd": round4(totals.subscription_cost_usd),
+            "apiCashCostCny": round4(totals.api_cash_cost_cny),
+            "apiCashCostUsd": round4(totals.api_cash_cost_usd),
+            "subscriptionRounds": totals.subscription_rounds,
+            "apiCashRounds": totals.api_cash_rounds,
             "cacheSavingsCny": round4(totals.cache_savings_cny),
             "inputTokens": totals.input_tokens,
             "outputTokens": totals.output_tokens,
@@ -1375,6 +1503,12 @@ async fn read_office_payroll(
                 "coordinatorId": dept.coordinator_id,
                 "costCny": round4(dept.totals.cost_cny),
                 "costUsd": round4(dept.totals.cost_usd),
+                "subscriptionCostCny": round4(dept.totals.subscription_cost_cny),
+                "subscriptionCostUsd": round4(dept.totals.subscription_cost_usd),
+                "apiCashCostCny": round4(dept.totals.api_cash_cost_cny),
+                "apiCashCostUsd": round4(dept.totals.api_cash_cost_usd),
+                "subscriptionRounds": dept.totals.subscription_rounds,
+                "apiCashRounds": dept.totals.api_cash_rounds,
                 "cacheSavingsCny": round4(dept.totals.cache_savings_cny),
                 "cacheSavingsUsd": round4(dept.totals.cache_savings_usd),
                 "inputTokens": dept.totals.input_tokens,
@@ -1402,6 +1536,12 @@ async fn read_office_payroll(
         "company": {
             "costCny": round4(company.cost_cny),
             "costUsd": round4(company.cost_usd),
+            "subscriptionCostCny": round4(company.subscription_cost_cny),
+            "subscriptionCostUsd": round4(company.subscription_cost_usd),
+            "apiCashCostCny": round4(company.api_cash_cost_cny),
+            "apiCashCostUsd": round4(company.api_cash_cost_usd),
+            "subscriptionRounds": company.subscription_rounds,
+            "apiCashRounds": company.api_cash_rounds,
             "cacheSavingsCny": round4(company.cache_savings_cny),
             "cacheSavingsUsd": round4(company.cache_savings_usd),
             "inputTokens": company.input_tokens,
@@ -1831,6 +1971,98 @@ mod tests {
         println!(
             "BENCH_P2_PAYROLL cold_fresh: turn_usage={} rpcs={} wall_ms={:.3} | cold_after_restart: turn_usage={} rpcs={} wall_ms={:.3} | single_conv_change: turn_usage={} rpcs={} wall_ms={:.3}",
             cold_tu, cold_rpcs, cold_ms, restart_tu, restart_rpcs, restart_ms, single_tu, single_rpcs, single_ms
+        );
+    }
+
+    #[test]
+    fn attribute_conversation_rolls_worktree_workers_and_children_into_owning_project() {
+        let mut bindings = BindingDirectory {
+            router_path: "/data/router/1".to_owned(),
+            router_conv: "coordinator-router".to_owned(),
+            watchdog_path: "/data/router/1/.tofu-watchdog".to_owned(),
+            watchdog_conv: "coordinator-watchdog".to_owned(),
+            by_project: HashMap::new(),
+            by_coordinator: HashMap::new(),
+        };
+        bindings
+            .by_project
+            .insert("/repo/tofu".to_owned(), "coordinator-tofu".to_owned());
+        bindings
+            .by_coordinator
+            .insert("coordinator-tofu".to_owned(), "/repo/tofu".to_owned());
+
+        // Worktree worker with `projectPath` inside `data/worktrees/asgn-1` and `canonicalProjectPath` = `/repo/tofu`.
+        let worktree_worker = json!({
+            "id": "worker-wt-1",
+            "settings": {
+                "projectPath": "/repo/tofu/data/worktrees/asgn-1",
+                "canonicalProjectPath": "/repo/tofu",
+                "_coordinatorSource": "coordinator-tofu",
+            }
+        });
+        let attr = attribute_conversation(&worktree_worker, &bindings)
+            .expect("worktree worker attributed");
+        assert_eq!(attr.dept_key, "/repo/tofu");
+        assert_eq!(attr.dept_kind, "project");
+        assert_eq!(attr.coordinator_id.as_deref(), Some("coordinator-tofu"));
+        assert!(!attr.is_lead);
+
+        // Child conversation created via `conversation_create` with `parentConversationId` = Lead ID and no `canonicalProjectPath`.
+        let child_conv = json!({
+            "id": "conv-child-1",
+            "settings": {
+                "projectPath": "/repo/tofu/data/worktrees/asgn-2",
+                "parentConversationId": "coordinator-tofu",
+            }
+        });
+        let child_attr =
+            attribute_conversation(&child_conv, &bindings).expect("child conv attributed");
+        assert_eq!(child_attr.dept_key, "/repo/tofu");
+        assert_eq!(child_attr.dept_kind, "project");
+        assert_eq!(
+            child_attr.coordinator_id.as_deref(),
+            Some("coordinator-tofu")
+        );
+        assert!(!child_attr.is_lead);
+    }
+
+    #[test]
+    fn compile_turns_day_cost_separates_subscription_equivalent_from_api_cash_spend() {
+        let pricing_data = default_pricing();
+        let turns = vec![json!({
+            "model": "gpt-6.2-sol",
+            "apiRounds": [
+                {
+                    "model": "gpt-6.2-sol",
+                    "providerId": "oauth_codex",
+                    "subscriptionProvider": "codex",
+                    "accountId": "oa_acct_1",
+                    "usage": {
+                        "prompt_tokens": 10_000,
+                        "completion_tokens": 1_000,
+                        "cache_read_tokens": 6_000
+                    }
+                },
+                {
+                    "model": "claude-sonnet-4-6",
+                    "providerId": "anthropic",
+                    "usage": {
+                        "prompt_tokens": 5_000,
+                        "completion_tokens": 500
+                    }
+                }
+            ]
+        })];
+        let totals = compile_turns_day_cost(&turns, "", &pricing_data, 7.25);
+        assert_eq!(totals.api_rounds, 2);
+        assert_eq!(totals.subscription_rounds, 1);
+        assert_eq!(totals.api_cash_rounds, 1);
+        assert!(totals.subscription_cost_cny > 0.0);
+        assert!(totals.api_cash_cost_cny > 0.0);
+        assert!(
+            ((totals.subscription_cost_cny + totals.api_cash_cost_cny) - totals.cost_cny).abs()
+                < 1e-6,
+            "subscription + cash must sum exactly to total equivalent cost"
         );
     }
 }

@@ -17,7 +17,7 @@ const EMPTY_BOARD: &str = "Your board has no open task. The owner's request this
 const QUESTIONS_HEADING: &str = "Your questions the owner has not answered:";
 const WORKERS_HEADING: &str =
     "Worker states that need you (settled, cancelled and delivered ones are omitted):";
-const REVIEW_LOOPS_HEADING: &str = "Pending independent reviews (visible after a restart; poll each loop_id separately to advance it; do not review its Workers yourself):";
+const REVIEW_LOOPS_HEADING: &str = "Pending independent reviews (visible after a restart; pass all pending loop_ids together in one poll or let settlement wake you; do not review its Workers yourself):";
 const UNKNOWN_HEADING: &str =
     "Open board outcomes with unknown ownership (no verified active link; do not assume unowned):";
 const ACTIVE_HEADING: &str =
@@ -468,7 +468,6 @@ fn task_key_suffix(task: &Value) -> String {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn board_task_line(
     task: &Value,
     dispatched: Option<&HashMap<String, Vec<(String, String)>>>,
@@ -622,7 +621,6 @@ pub fn board_task_line(
     format!("{line} ({facts}){}", task_key_suffix(task))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn stale_in_progress_lines(
     tasks: &[Value],
     active: &Map<String, Value>,

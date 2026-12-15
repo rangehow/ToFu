@@ -229,8 +229,50 @@ pub struct RunStateInputs<'a> {
     pub has_active_subtask: bool,
     pub has_undrained_queue: bool,
     pub latest_turn_status: Option<&'a str>,
+    pub latest_turn_settlement_cause: Option<&'a str>,
     pub latest_turn_ended_awaiting_human: bool,
     pub latest_job_expired: bool,
+}
+
+/// True when at least one open pending question actually blocks execution
+/// (`blocking == true`). Non-blocking advisory `request_user_decision` prompts
+/// stay visible in `pending_questions` without falsely trapping Leads in
+/// `waiting_for_user`.
+pub fn has_blocking_pending_question(questions: &[PendingQuestion]) -> bool {
+    questions.iter().any(|q| q.blocking)
+}
+
+/// Extract the durable `settlement.cause` (or fallback `settlement.reason`) from
+/// a Turn document, if present and non-blank.
+pub fn extract_turn_settlement_cause(turn: &Value) -> Option<&str> {
+    turn.pointer("/settlement/cause")
+        .or_else(|| turn.pointer("/settlement/reason"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+/// True when an `"interrupted"` Turn settlement cause names an intentional
+/// terminal stop (owner stop, lead hold, explicit cancellation, preemption)
+/// rather than an unexpected crash, lease loss, or server restart.
+pub fn is_deliberate_terminal_interrupt_cause(cause: &str) -> bool {
+    matches!(
+        cause.trim().to_ascii_lowercase().as_str(),
+        "user_abort"
+            | "attempt_stopped_by_user"
+            | "send_abort_race"
+            | "conversation_deleted"
+            | "human_stop"
+            | "superseded_by_human"
+            | "superseded_by_new_task"
+            | "real_message_preempts_vu"
+            | "lead_hold"
+            | "cancelled"
+            | "canceled"
+            | "control_conversation_stop"
+            | "operator_stop"
+            | "aborted"
+    )
 }
 
 /// Classify a conversation's high-SNR `RunState` with deterministic precedence:
@@ -254,7 +296,12 @@ pub fn classify_run_state(inputs: &RunStateInputs<'_>) -> RunState {
         }
         return RunState::Running;
     }
-    if matches!(turn_status.as_str(), "running" | "interrupted" | "pending")
+    let deliberate_interrupt = turn_status == "interrupted"
+        && inputs
+            .latest_turn_settlement_cause
+            .is_some_and(is_deliberate_terminal_interrupt_cause);
+    if matches!(turn_status.as_str(), "running" | "pending")
+        || (turn_status == "interrupted" && !deliberate_interrupt)
         || inputs.has_undrained_queue
     {
         return RunState::Stalled;
@@ -875,6 +922,60 @@ mod tests {
                 ..Default::default()
             }),
             RunState::Idle
+        );
+    }
+
+    #[test]
+    fn non_blocking_questions_and_deliberate_user_cancels_do_not_misclassify_state() {
+        let non_blocking_q = extract_decision_pending_question(&json!({
+            "guidanceId": "hg_nb_1",
+            "status": "open",
+            "blocking": false,
+            "question": "Advisory question while work continues",
+            "options": [{"id": "a", "label": "A"}],
+        }))
+        .expect("open decision question");
+        assert!(!non_blocking_q.blocking);
+        assert!(!has_blocking_pending_question(std::slice::from_ref(
+            &non_blocking_q
+        )));
+        assert_eq!(
+            classify_run_state(&RunStateInputs {
+                has_pending_question: has_blocking_pending_question(&[non_blocking_q]),
+                has_active_job: false,
+                latest_turn_status: Some("done"),
+                ..Default::default()
+            }),
+            RunState::Idle
+        );
+
+        // Deliberate user/lead cancellation is terminal (Idle), whereas server_restart is Stalled.
+        assert_eq!(
+            classify_run_state(&RunStateInputs {
+                has_active_job: false,
+                latest_turn_status: Some("interrupted"),
+                latest_turn_settlement_cause: Some("user_abort"),
+                ..Default::default()
+            }),
+            RunState::Idle
+        );
+        assert_eq!(
+            classify_run_state(&RunStateInputs {
+                has_active_job: false,
+                latest_turn_status: Some("interrupted"),
+                latest_turn_settlement_cause: Some("lead_hold"),
+                ..Default::default()
+            }),
+            RunState::Idle
+        );
+        assert_eq!(
+            classify_run_state(&RunStateInputs {
+                has_active_job: false,
+                latest_turn_status: Some("interrupted"),
+                latest_turn_settlement_cause: Some("server_restart"),
+                ..Default::default()
+            }),
+            RunState::Stalled
         );
     }
 

@@ -613,3 +613,190 @@ fn bench_control_rpc_roundtrip() {
     });
     println!("TOFU_BENCH_JSON:{report}");
 }
+
+#[test]
+fn bench_r2a_streaming_tool_args_and_run_command() {
+    use std::collections::BTreeMap;
+    use tofu_core_rs::engine::cancel::CancelToken;
+    use tofu_core_rs::engine::tools::command::{execute_command, CommandSpec};
+    use tofu_core_rs::stream::{FeedResult, IncrementalDelta, StreamParser};
+    use tofu_core_rs::wire::Protocol;
+
+    // 1. Stream a 32 KiB `write_file` JSON tool call across 1,500 SSE deltas (OpenAI + Anthropic).
+    let content_body = "let line = 42; // rust benchmark line padding!\n".repeat(700);
+    let full_args = json!({
+        "path": "src/generated_module.rs",
+        "content": content_body,
+    })
+    .to_string();
+    assert!(full_args.len() >= 32 * 1024, "args len {}", full_args.len());
+    let n_deltas = 1500usize;
+    let step = full_args.len().div_ceil(n_deltas);
+
+    let mut openai_frames: Vec<Vec<u8>> = Vec::with_capacity(n_deltas + 3);
+    openai_frames.push(
+        format!(
+            "data: {}\n\n",
+            json!({"id":"chatcmpl-bench","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_big_1","type":"function","function":{"name":"write_file","arguments":""}}]}}]})
+        )
+        .into_bytes(),
+    );
+    for chunk in full_args.as_bytes().chunks(step) {
+        let s = std::str::from_utf8(chunk).unwrap();
+        openai_frames.push(
+            format!(
+                "data: {}\n\n",
+                json!({"id":"chatcmpl-bench","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":s}}]}}]})
+            )
+            .into_bytes(),
+        );
+    }
+    openai_frames.push(
+        format!(
+            "data: {}\n\n",
+            json!({"id":"chatcmpl-bench","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]})
+        )
+        .into_bytes(),
+    );
+    openai_frames.push(b"data: [DONE]\n\n".to_vec());
+
+    let mut anthropic_frames: Vec<Vec<u8>> = Vec::with_capacity(n_deltas + 5);
+    anthropic_frames.push(
+        format!(
+            "event: message_start\ndata: {}\n\n",
+            json!({"type":"message_start","message":{"id":"msg_bench","role":"assistant","model":"claude-sonnet-4-5","usage":{"input_tokens":100,"output_tokens":1}}})
+        )
+        .into_bytes(),
+    );
+    anthropic_frames.push(
+        format!(
+            "event: content_block_start\ndata: {}\n\n",
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_big_1","name":"write_file","input":{}}})
+        )
+        .into_bytes(),
+    );
+    for chunk in full_args.as_bytes().chunks(step) {
+        let s = std::str::from_utf8(chunk).unwrap();
+        anthropic_frames.push(
+            format!(
+                "event: content_block_delta\ndata: {}\n\n",
+                json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":s}})
+            )
+            .into_bytes(),
+        );
+    }
+    anthropic_frames.push(
+        b"event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n"
+            .to_vec(),
+    );
+    anthropic_frames.push(
+        format!(
+            "event: message_delta\ndata: {}\n\n",
+            json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":800}})
+        )
+        .into_bytes(),
+    );
+    anthropic_frames.push(b"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n".to_vec());
+
+    let n_stream_runs = 15usize;
+    let mut openai_ns = Vec::with_capacity(n_stream_runs);
+    for _ in 0..n_stream_runs {
+        let t0 = Instant::now();
+        let mut parser = StreamParser::new(Protocol::OpenAi, "gpt-4.1", Some(4096), "bench-oa");
+        let mut tool_calls = 0usize;
+        for f in &openai_frames {
+            let res = parser
+                .feed(f, &mut |d| {
+                    if matches!(d, IncrementalDelta::ToolCall { .. }) {
+                        tool_calls += 1;
+                    }
+                })
+                .unwrap();
+            if matches!(res, FeedResult::Done) {
+                break;
+            }
+        }
+        let _ = parser
+            .finish(&mut |d| {
+                if matches!(d, IncrementalDelta::ToolCall { .. }) {
+                    tool_calls += 1;
+                }
+            })
+            .unwrap();
+        openai_ns.push(t0.elapsed().as_nanos());
+        assert_eq!(tool_calls, 1);
+    }
+    openai_ns.sort_unstable();
+
+    let mut anthropic_ns = Vec::with_capacity(n_stream_runs);
+    for _ in 0..n_stream_runs {
+        let t0 = Instant::now();
+        let mut parser = StreamParser::new(
+            Protocol::Anthropic,
+            "claude-sonnet-4-5",
+            Some(4096),
+            "bench-an",
+        );
+        let mut tool_calls = 0usize;
+        for f in &anthropic_frames {
+            let res = parser
+                .feed(f, &mut |d| {
+                    if matches!(d, IncrementalDelta::ToolCall { .. }) {
+                        tool_calls += 1;
+                    }
+                })
+                .unwrap();
+            if matches!(res, FeedResult::Done) {
+                break;
+            }
+        }
+        let _ = parser
+            .finish(&mut |d| {
+                if matches!(d, IncrementalDelta::ToolCall { .. }) {
+                    tool_calls += 1;
+                }
+            })
+            .unwrap();
+        anthropic_ns.push(t0.elapsed().as_nanos());
+        assert_eq!(tool_calls, 1);
+    }
+    anthropic_ns.sort_unstable();
+
+    // 2. Foreground `run_command` executing `true`.
+    let n_cmd_runs = 25usize;
+    let mut cmd_ns = Vec::with_capacity(n_cmd_runs);
+    let cancel = CancelToken::new();
+    let cwd = std::env::temp_dir();
+    for i in 0..n_cmd_runs {
+        let spec = CommandSpec {
+            command: "true".into(),
+            cwd: cwd.clone(),
+            timeout: Some(Duration::from_secs(5)),
+            extra_env: BTreeMap::new(),
+            owner_user_id: 1,
+            task_id: format!("bench-task-{i}"),
+            tool_call_id: format!("bench-call-{i}"),
+            registry: None,
+        };
+        let t0 = Instant::now();
+        let out = execute_command(&spec, &cancel);
+        cmd_ns.push(t0.elapsed().as_nanos());
+        assert_eq!(out.exit_code, Some(0));
+    }
+    cmd_ns.sort_unstable();
+
+    let report = json!({
+        "suite": "tofu-core-rs",
+        "bench": "r2a_stream_32kb_and_run_command_true",
+        "args_bytes": full_args.len(),
+        "deltas": openai_frames.len() - 3,
+        "openai_32kb_stream_p50_us": (percentile_us(&openai_ns, 0.50) * 100.0).round() / 100.0,
+        "openai_32kb_stream_p99_us": (percentile_us(&openai_ns, 0.99) * 100.0).round() / 100.0,
+        "anthropic_32kb_stream_p50_us": (percentile_us(&anthropic_ns, 0.50) * 100.0).round() / 100.0,
+        "anthropic_32kb_stream_p99_us": (percentile_us(&anthropic_ns, 0.99) * 100.0).round() / 100.0,
+        "run_command_true_runs": n_cmd_runs,
+        "run_command_true_p50_ms": ((percentile_us(&cmd_ns, 0.50) / 1000.0) * 100.0).round() / 100.0,
+        "run_command_true_p99_ms": ((percentile_us(&cmd_ns, 0.99) / 1000.0) * 100.0).round() / 100.0,
+    });
+    println!("TOFU_BENCH_JSON:{report}");
+}

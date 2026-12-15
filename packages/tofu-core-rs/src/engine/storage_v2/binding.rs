@@ -464,7 +464,7 @@ pub fn create_successor_attempt(
             "Storage client owner does not match successor attempt owner",
         ));
     }
-    let payload = json!({
+    let mut payload = json!({
         "conversation_id": conversation_id,
         "turn_id": turn_id,
         "user_id": owner_user_id,
@@ -474,6 +474,12 @@ pub fn create_successor_attempt(
         "expected_projection_revision": expected_projection_revision,
         "config": config,
     });
+    if operation == "regenerate" {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("target_actor".into(), json!("assistant"));
+            obj.insert("target_kind".into(), json!("reply"));
+        }
+    }
     client
         .command(
             "turn.attempt.create",

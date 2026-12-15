@@ -15,6 +15,11 @@ pub const WORKER_FORMAT: &str = "tofu.worker-control/v1";
 pub const WORKER_WATCH_OPERATION: &str = "worker_control.watch";
 pub const CONVERSATION_FORMAT: &str = "tofu.conversation-control/v1";
 pub const CONVERSATION_WATCH_OPERATION: &str = "conversation_control.watch";
+/// PostgreSQL `LISTEN/NOTIFY` channel used for cross-replica authority wakeups.
+pub const PG_NOTIFY_CHANNEL: &str = "tofu_authority_wake_v1";
+/// External PostgreSQL protocol limit (`NOTIFY_PAYLOAD_MAX_LENGTH = 8000`)
+/// minus framing headroom so every encoded wake payload fits safely.
+pub const PG_MAX_NOTIFY_PAYLOAD_BYTES: usize = 7500;
 
 /// A waiter-observed hint: a cancelled task id or an (owner, conversation).
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -122,6 +127,20 @@ impl CommitWatch {
 
     pub fn close(&self) {
         lock_unpoisoned(&self.state).closed = true;
+        self.condition.notify_all();
+    }
+
+    /// Advance the epoch and reset generations so every parked watcher
+    /// (including scoped watchers) wakes immediately and re-reads durable state.
+    pub fn bump_epoch(&self) {
+        let mut state = lock_unpoisoned(&self.state);
+        if state.closed {
+            return;
+        }
+        state.epoch = uuid::Uuid::new_v4().to_string();
+        for entry in &mut state.generations {
+            entry.1 = 0;
+        }
         self.condition.notify_all();
     }
 
@@ -251,6 +270,216 @@ impl WorkerControl {
             self.swarms.publish_changes(&["change"], &scopes.into_iter().map(Hint::Swarm).collect());
         }
     }
+
+    /// Fan a decoded cross-replica PostgreSQL `NOTIFY` wake into local watch
+    /// channels, suppressing self-echoes from the same authority instance.
+    pub fn apply_remote_wake(&self, wake: &PgWakePayload, local_origin: &str) -> bool {
+        if !local_origin.is_empty() && wake.origin == local_origin {
+            return false;
+        }
+        self.publish(wake.queue_changed, &wake.cancelled_tasks, &wake.conversation_changes);
+        if wake.conversation_broadcast {
+            self.conversations.bump_epoch();
+        }
+        self.publish_swarm_results(wake.swarm_result_changes.clone());
+        if wake.swarm_broadcast {
+            self.swarms.bump_epoch();
+        }
+        true
+    }
+}
+
+/// Compact cross-replica wakeup payload carried over PostgreSQL `LISTEN/NOTIFY`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PgWakePayload {
+    pub origin: String,
+    pub queue_changed: bool,
+    pub cancelled_tasks: BTreeSet<(i64, String)>,
+    pub conversation_changes: BTreeSet<(i64, String)>,
+    pub swarm_result_changes: BTreeSet<swarm_result_watch::Scope>,
+    pub conversation_broadcast: bool,
+    pub swarm_broadcast: bool,
+}
+
+impl PgWakePayload {
+    pub fn is_empty(&self) -> bool {
+        !self.queue_changed
+            && self.cancelled_tasks.is_empty()
+            && self.conversation_changes.is_empty()
+            && self.swarm_result_changes.is_empty()
+            && !self.conversation_broadcast
+            && !self.swarm_broadcast
+    }
+
+    fn to_compact_json(&self) -> String {
+        let mut map = Map::new();
+        map.insert("o".into(), Value::String(self.origin.clone()));
+        if self.queue_changed {
+            map.insert("q".into(), Value::Bool(true));
+        }
+        if !self.cancelled_tasks.is_empty() {
+            map.insert(
+                "c".into(),
+                Value::Array(
+                    self.cancelled_tasks.iter().map(|(owner, task)| serde_json::json!([owner, task])).collect(),
+                ),
+            );
+        }
+        if !self.conversation_changes.is_empty() {
+            map.insert(
+                "v".into(),
+                Value::Array(
+                    self.conversation_changes.iter().map(|(owner, conv)| serde_json::json!([owner, conv])).collect(),
+                ),
+            );
+        }
+        if !self.swarm_result_changes.is_empty() {
+            map.insert(
+                "s".into(),
+                Value::Array(self.swarm_result_changes.iter().map(|scope| serde_json::json!(scope)).collect()),
+            );
+        }
+        if self.conversation_broadcast {
+            map.insert("vb".into(), Value::Bool(true));
+        }
+        if self.swarm_broadcast {
+            map.insert("sb".into(), Value::Bool(true));
+        }
+        Value::Object(map).to_string()
+    }
+}
+
+/// Encode wakeable transaction hints into one or more PostgreSQL `NOTIFY`
+/// payloads, each strictly bounded by [`PG_MAX_NOTIFY_PAYLOAD_BYTES`].
+pub fn encode_pg_wake_payloads(
+    origin: &str,
+    queue_changed: bool,
+    cancelled_tasks: &BTreeSet<(i64, String)>,
+    conversation_changes: &BTreeSet<(i64, String)>,
+    swarm_result_changes: &BTreeSet<swarm_result_watch::Scope>,
+) -> Vec<String> {
+    let full = PgWakePayload {
+        origin: origin.to_owned(),
+        queue_changed,
+        cancelled_tasks: cancelled_tasks.clone(),
+        conversation_changes: conversation_changes.clone(),
+        swarm_result_changes: swarm_result_changes.clone(),
+        conversation_broadcast: false,
+        swarm_broadcast: false,
+    };
+    if full.is_empty() {
+        return Vec::new();
+    }
+    let encoded = full.to_compact_json();
+    if encoded.len() <= PG_MAX_NOTIFY_PAYLOAD_BYTES {
+        return vec![encoded];
+    }
+
+    // Split large commit hint sets across multiple frames respecting the
+    // PostgreSQL 8000-byte protocol limit, falling back to an epoch broadcast
+    // only if a single hint alone exceeds the wire limit.
+    let mut frames = Vec::new();
+    let mut current = PgWakePayload { origin: origin.to_owned(), queue_changed, ..Default::default() };
+
+    let flush = |frames: &mut Vec<String>, current: &mut PgWakePayload| {
+        if !current.is_empty() {
+            frames.push(current.to_compact_json());
+            *current = PgWakePayload { origin: origin.to_owned(), ..Default::default() };
+        }
+    };
+
+    for item in cancelled_tasks {
+        current.cancelled_tasks.insert(item.clone());
+        if current.to_compact_json().len() > PG_MAX_NOTIFY_PAYLOAD_BYTES {
+            current.cancelled_tasks.remove(item);
+            flush(&mut frames, &mut current);
+            current.cancelled_tasks.insert(item.clone());
+            if current.to_compact_json().len() > PG_MAX_NOTIFY_PAYLOAD_BYTES {
+                current.cancelled_tasks.remove(item);
+                current.queue_changed = true;
+            }
+        }
+    }
+    for item in conversation_changes {
+        current.conversation_changes.insert(item.clone());
+        if current.to_compact_json().len() > PG_MAX_NOTIFY_PAYLOAD_BYTES {
+            current.conversation_changes.remove(item);
+            flush(&mut frames, &mut current);
+            current.conversation_changes.insert(item.clone());
+            if current.to_compact_json().len() > PG_MAX_NOTIFY_PAYLOAD_BYTES {
+                current.conversation_changes.remove(item);
+                current.conversation_broadcast = true;
+            }
+        }
+    }
+    for scope in swarm_result_changes {
+        current.swarm_result_changes.insert(scope.clone());
+        if current.to_compact_json().len() > PG_MAX_NOTIFY_PAYLOAD_BYTES {
+            current.swarm_result_changes.remove(scope);
+            flush(&mut frames, &mut current);
+            current.swarm_result_changes.insert(scope.clone());
+            if current.to_compact_json().len() > PG_MAX_NOTIFY_PAYLOAD_BYTES {
+                current.swarm_result_changes.remove(scope);
+                current.swarm_broadcast = true;
+            }
+        }
+    }
+    flush(&mut frames, &mut current);
+    frames
+}
+
+/// Decode one PostgreSQL `NOTIFY` payload emitted by [`encode_pg_wake_payloads`].
+pub fn decode_pg_wake_payload(raw: &str) -> Option<PgWakePayload> {
+    let Value::Object(map) = serde_json::from_str::<Value>(raw).ok()? else {
+        return None;
+    };
+    let origin = map.get("o").and_then(Value::as_str).unwrap_or_default().to_owned();
+    let queue_changed = map.get("q").and_then(Value::as_bool).unwrap_or(false);
+    let conversation_broadcast = map.get("vb").and_then(Value::as_bool).unwrap_or(false);
+    let swarm_broadcast = map.get("sb").and_then(Value::as_bool).unwrap_or(false);
+    let mut cancelled_tasks = BTreeSet::new();
+    if let Some(items) = map.get("c").and_then(Value::as_array) {
+        for item in items {
+            if let Some(pair) = item.as_array() {
+                if pair.len() == 2 {
+                    if let (Some(owner), Some(task)) = (pair[0].as_i64(), pair[1].as_str()) {
+                        cancelled_tasks.insert((owner, task.to_owned()));
+                    }
+                }
+            }
+        }
+    }
+    let mut conversation_changes = BTreeSet::new();
+    if let Some(items) = map.get("v").and_then(Value::as_array) {
+        for item in items {
+            if let Some(pair) = item.as_array() {
+                if pair.len() == 2 {
+                    if let (Some(owner), Some(conv)) = (pair[0].as_i64(), pair[1].as_str()) {
+                        conversation_changes.insert((owner, conv.to_owned()));
+                    }
+                }
+            }
+        }
+    }
+    let mut swarm_result_changes = BTreeSet::new();
+    if let Some(items) = map.get("s").and_then(Value::as_array) {
+        for item in items {
+            if let Ok(scope) = serde_json::from_value::<swarm_result_watch::Scope>(item.clone()) {
+                if scope.validated() {
+                    swarm_result_changes.insert(scope);
+                }
+            }
+        }
+    }
+    Some(PgWakePayload {
+        origin,
+        queue_changed,
+        cancelled_tasks,
+        conversation_changes,
+        swarm_result_changes,
+        conversation_broadcast,
+        swarm_broadcast,
+    })
 }
 
 /// `WorkerLeaseClock`: advancing lease time owned by one backend lifecycle.
@@ -334,5 +563,53 @@ mod tests {
             control.publish_swarm_results(BTreeSet::from([scope.clone()]));
             assert_eq!(waiting.join().unwrap()["results"], json!([scope]));
         });
+    }
+
+    #[test]
+    fn pg_wake_payload_roundtrip_self_echo_suppression_and_chunking() {
+        let run = format!("swarm-run:{}", "c".repeat(64));
+        let scope = swarm_result_watch::Scope::new(7, "conv-pg", &run).unwrap();
+        let cancelled = BTreeSet::from([(7, "task-cancel-1".into())]);
+        let conversations = BTreeSet::from([(7, "conv-pg".into())]);
+        let swarms = BTreeSet::from([scope.clone()]);
+
+        let payloads = encode_pg_wake_payloads("replica-a", true, &cancelled, &conversations, &swarms);
+        assert_eq!(payloads.len(), 1);
+        assert!(payloads[0].len() <= PG_MAX_NOTIFY_PAYLOAD_BYTES);
+
+        let decoded = decode_pg_wake_payload(&payloads[0]).expect("valid wake payload");
+        assert_eq!(decoded.origin, "replica-a");
+        assert!(decoded.queue_changed);
+        assert_eq!(decoded.cancelled_tasks, cancelled);
+        assert_eq!(decoded.conversation_changes, conversations);
+        assert_eq!(decoded.swarm_result_changes, swarms);
+
+        // Self-echo is suppressed on replica-a, delivered immediately on replica-b.
+        let control_a = WorkerControl::default();
+        let cursor_a_before =
+            control_a.workers.watch(&json!({"cursor": null}), Instant::now()).unwrap()["cursor"].clone();
+        assert!(!control_a.apply_remote_wake(&decoded, "replica-a"));
+        let cursor_a_after =
+            control_a.workers.watch(&json!({"cursor": null}), Instant::now()).unwrap()["cursor"].clone();
+        assert_eq!(cursor_a_before, cursor_a_after);
+
+        let control_b = WorkerControl::default();
+        let initial_b = control_b.conversations.watch(&json!({"cursor": null}), Instant::now()).unwrap();
+        assert!(control_b.apply_remote_wake(&decoded, "replica-b"));
+        let after_b = control_b.conversations.watch(&json!({"cursor": null}), Instant::now()).unwrap();
+        assert_ne!(initial_b["cursor"], after_b["cursor"]);
+
+        // Large fanout chunks cleanly within PostgreSQL's 8000-byte NOTIFY protocol limit.
+        let many_convs: BTreeSet<(i64, String)> =
+            (0..400).map(|i| (7, format!("conversation-long-id-{i:04}"))).collect();
+        let chunked = encode_pg_wake_payloads("replica-a", false, &BTreeSet::new(), &many_convs, &BTreeSet::new());
+        assert!(chunked.len() > 1);
+        let mut reconstructed = BTreeSet::new();
+        for frame in &chunked {
+            assert!(frame.len() <= PG_MAX_NOTIFY_PAYLOAD_BYTES);
+            let part = decode_pg_wake_payload(frame).unwrap();
+            reconstructed.extend(part.conversation_changes);
+        }
+        assert_eq!(reconstructed, many_convs);
     }
 }

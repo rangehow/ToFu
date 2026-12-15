@@ -14,13 +14,31 @@ a reconciliation of upstream usage.
 `packages/tofu-oauth/` owns the projection. It reads the persisted
 per-request `apiRounds` ledger through `conversation.turn_usage`; a round is in
 scope only when its stored `subscriptionProvider` marker names the provider.
-The marker and `accountId` are stamped at dispatch from the slot's issued
-subscription binding (`Slot.subscription_attribution`). A round is attributed
+The marker and `accountId` are stamped at dispatch from the native engine route
+binding (`packages/tofu-core-rs/src/engine/provider_routing.rs`,
+`packages/tofu-core-rs/src/engine/provider_wire.rs`, and
+`packages/tofu-core-rs/src/engine/cost.rs`), and forwarded to browser
+projections via `BROWSER_API_ROUND_DISPATCH_FIELDS` in
+`packages/tofu-core-utils/src/turn_projection.rs`. Responses carrying upstream
+quota headers (`x-codex-*`, `anthropic-ratelimit-*`) also stamp live
+`_subscription_quota` snapshots (`used_percent`, `remaining_percent`,
+`observed_delta_percent`, `reset_at`) onto turn usage so the conversation footer
+and dock display real per-account quota consumption alongside subscription
+equivalent value without counting it as API cash spend. A round is attributed
 to a configured account only when that stored id names one of the account ids
 in the current inventory. Missing, malformed, removed or otherwise unresolved
 accounts are counted as `unknown`; route names, model names, provider ids and
 ordering never infer an account. Renaming keeps the opaque `oa_...` identity,
 and removing an account moves only its own old rows to `unknown`.
+
+Multi-account live quota reads (`packages/tofu-front-rs/host/src/routes/oauth_live_quota.rs`
+and `packages/tofu-front-rs/host/src/routes/oauth_accounts/quota.rs`) key their
+cache by `(owner_user_id, provider, account_key)` and fetch each linked OAuth
+account independently in parallel rather than sharing a single provider-wide
+cache slot. Codex model provisioning (`packages/tofu-front-rs/host/src/routes/oauth_flow.rs`)
+reads real `context_window`, `display_name`, `default_reasoning_level`, and
+`supported_reasoning_levels` directly from `config/oauth/codex_models_cache.json`
+when present, preserving upstream capability metadata without invented values.
 
 `GET /api/v4/oauth/accounts?provider=codex` returns this projection under
 `usage` (with `status: unavailable` instead of counts when the local record

@@ -16,6 +16,7 @@ struct PendingInput {
     sender: mpsc::Sender<StdinInput>,
     turn_cancel: CancelToken,
     interrupt: CancelToken,
+    on_wake: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 #[derive(Default)]
@@ -30,6 +31,7 @@ impl CommandStdinRegistry {
         id: String,
         turn_cancel: &CancelToken,
         interrupt: &CancelToken,
+        on_wake: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Option<StdinWaiter> {
         let (sender, receiver) = mpsc::channel();
         let key = (owner, id);
@@ -43,6 +45,7 @@ impl CommandStdinRegistry {
             sender,
             turn_cancel: turn_cancel.clone(),
             interrupt: interrupt.clone(),
+            on_wake,
         });
         Some(StdinWaiter {
             registry: Arc::clone(self),
@@ -57,9 +60,16 @@ impl CommandStdinRegistry {
         let Some(request) = live.remove(&(owner, id.to_owned())) else {
             return false;
         };
-        !request.turn_cancel.is_cancelled()
+        drop(live);
+        let delivered = !request.turn_cancel.is_cancelled()
             && !request.interrupt.is_cancelled()
-            && request.sender.send(input).is_ok()
+            && request.sender.send(input).is_ok();
+        if delivered {
+            if let Some(wake) = request.on_wake {
+                wake();
+            }
+        }
+        delivered
     }
 }
 
@@ -231,15 +241,20 @@ mod linux {
     }
 
     impl Probe {
-        fn start(pid: u32, pipe: u64) -> Option<Self> {
+        fn start(pid: u32, pipe: u64, on_wake: Arc<dyn Fn() + Send + Sync>) -> Option<Self> {
             let (request, requests) = mpsc::channel();
             let (results, samples) = mpsc::channel();
             thread::Builder::new()
                 .name("command-stdin-probe".into())
                 .spawn(move || {
                     while requests.recv().is_ok() {
-                        if results.send(scan_readers(pid, pipe)).is_err() {
+                        let sample = scan_readers(pid, pipe);
+                        let notify = !matches!(sample, Reader::None);
+                        if results.send(sample).is_err() {
                             break;
+                        }
+                        if notify {
+                            on_wake();
                         }
                     }
                 })
@@ -271,7 +286,10 @@ mod linux {
 
     pub(in crate::engine::tools) struct CommandInput {
         pipe: ChildStdin,
-        probe: Probe,
+        pid: u32,
+        ino: u64,
+        on_wake: Arc<dyn Fn() + Send + Sync>,
+        probe: Option<Probe>,
         next_id: u64,
         waiting: Option<StdinWaiter>,
         confirmation: Option<mpsc::Receiver<bool>>,
@@ -280,7 +298,11 @@ mod linux {
     }
 
     impl CommandInput {
-        pub(in crate::engine::tools) fn start(pipe: ChildStdin, pid: u32) -> io::Result<Self> {
+        pub(in crate::engine::tools) fn start(
+            pipe: ChildStdin,
+            pid: u32,
+            on_wake: Arc<dyn Fn() + Send + Sync>,
+        ) -> io::Result<Self> {
             let fd = pipe.as_raw_fd();
             // SAFETY: both calls use the live descriptor owned by ChildStdin.
             let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
@@ -290,11 +312,12 @@ mod linux {
                 return Err(io::Error::last_os_error());
             }
             let ino = fs::metadata(format!("/proc/self/fd/{fd}"))?.ino();
-            let probe = Probe::start(pid, ino)
-                .ok_or_else(|| io::Error::other("stdin probe could not start"))?;
             Ok(Self {
                 pipe,
-                probe,
+                pid,
+                ino,
+                on_wake,
+                probe: None,
                 next_id: 0,
                 waiting: None,
                 confirmation: None,
@@ -305,6 +328,14 @@ mod linux {
 
         pub(in crate::engine::tools) fn is_waiting(&self) -> bool {
             self.waiting.is_some() || !self.bytes.is_empty()
+        }
+
+        /// True when blocked exclusively on a human stdin response (no pending
+        /// confirmation or buffered write), so the foreground loop can park on
+        /// its condvar with zero polling until `CommandStdinRegistry::respond`
+        /// fires `on_wake`.
+        pub(in crate::engine::tools) fn is_awaiting_human(&self) -> bool {
+            self.waiting.is_some() && self.confirmation.is_none() && self.bytes.is_empty()
         }
 
         fn pipe_empty(&self) -> bool {
@@ -375,18 +406,30 @@ mod linux {
             if !self.pipe_empty() {
                 return true;
             }
-            match self.probe.sample() {
+            let probe = match self.probe.as_mut() {
+                Some(probe) => probe,
+                None => {
+                    let Some(started) = Probe::start(self.pid, self.ino, Arc::clone(&self.on_wake))
+                    else {
+                        return false;
+                    };
+                    self.probe.insert(started)
+                }
+            };
+            match probe.sample() {
                 Ok(Some(Reader::StreamConsumer | Reader::Unavailable)) | Err(_) => false,
                 Ok(Some(Reader::Interactive)) if self.pipe_empty() => {
                     self.next_id += 1;
                     let digest =
                         Sha256::digest(format!("{}:{}", events.operation_id, self.next_id));
                     let id = format!("stdin_{digest:x}");
-                    let Some(waiter) =
-                        events
-                            .registry
-                            .open(events.owner, id.clone(), cancel, interrupt)
-                    else {
+                    let Some(waiter) = events.registry.open(
+                        events.owner,
+                        id.clone(),
+                        cancel,
+                        interrupt,
+                        Some(Arc::clone(&self.on_wake)),
+                    ) else {
                         return false;
                     };
                     let Some(confirmation) =
@@ -394,7 +437,11 @@ mod linux {
                     else {
                         return false;
                     };
-                    self.confirmation = Some(confirmation);
+                    match confirmation.try_recv() {
+                        Ok(true) => self.confirmation = None,
+                        Err(mpsc::TryRecvError::Empty) => self.confirmation = Some(confirmation),
+                        Ok(false) | Err(mpsc::TryRecvError::Disconnected) => return false,
+                    }
                     self.waiting = Some(waiter);
                     true
                 }

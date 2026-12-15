@@ -242,6 +242,12 @@ impl BindingCalls for NativeNetworkBinding {
                 )
             })
     }
+
+    fn supports_elicitation(&self) -> bool {
+        self.other_callbacks
+            .as_ref()
+            .is_some_and(|binding| binding.supports_elicitation())
+    }
 }
 
 fn native_backoff_jitter(delay: std::time::Duration) -> std::time::Duration {

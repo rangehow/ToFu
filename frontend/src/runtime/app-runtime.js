@@ -5526,6 +5526,28 @@ function _convStatusFlags(c) {
   };
 }
 
+runtimeScope.conversationLiveActivity = function (convId) {
+  if (!convId || !Array.isArray(conversations)) return null;
+  const conv = conversations.find((item) => item && item.id === convId);
+  if (!conv) return null;
+  const flags = _convStatusFlags(conv);
+  if (flags.streaming) {
+    return {
+      label: flags.liveActivity?.label || t('sidebar.answering'),
+      title: flags.liveActivity?.title || flags.liveActivity?.label || t('sidebar.answering'),
+      streaming: true,
+    };
+  }
+  if (flags.background?.label) {
+    return {
+      label: flags.background.label,
+      title: flags.background.title || flags.background.label,
+      streaming: !flags.background.queuedOnly,
+    };
+  }
+  return null;
+};
+
 /**
  * Build the dot + status-tag HTML for a row given its status flags.
  * Priority: awaiting-human > translating > memory-prefetch > streaming.
@@ -5562,11 +5584,13 @@ function _convStatusHtml(f) {
   } else if (f.memoryPrefetching) {
     statusTag = `<span class="conv-status-tag conv-status-memprefetch">${t('sidebar.memoryPrefetchTag')}</span>`;
   } else if (f.streaming) {
+    const liveLabel = f.liveActivity?.label;
+    const liveTitle = f.liveActivity?.title || liveLabel || t('sidebar.answering');
     statusTag = f.unconfirmed
-      ? `<span class="conv-status-tag conv-state-unconfirmed" title="${t('sidebar.stateUnconfirmed')}">${t('sidebar.syncingTag')}</span>`
+      ? `<span class="conv-status-tag conv-state-unconfirmed" title="${escapeHtml(liveTitle || t('sidebar.stateUnconfirmed'))}">${t('sidebar.syncingTag')}</span>`
       : f.rateLimited
-        ? `<span class="conv-status-tag conv-status-ratelimit" title="${t('sidebar.rateLimited')}">${t('sidebar.rateLimitedTag')}</span>`
-        : `<span class="conv-status-tag conv-status-streaming">${t('sidebar.answering')}</span>`;
+        ? `<span class="conv-status-tag conv-status-ratelimit" title="${escapeHtml(liveTitle || t('sidebar.rateLimited'))}">${t('sidebar.rateLimitedTag')}</span>`
+        : `<span class="conv-status-tag conv-status-streaming" title="${escapeHtml(liveTitle)}">${escapeHtml(liveLabel || t('sidebar.answering'))}</span>`;
   } else if (f.errored) {
     statusTag = `<span class="conv-status-tag conv-status-error" title="${t('sidebar.errorState')}">${t('sidebar.errorTag')}</span>`;
   } else if (f.waiting && !f.background) {
@@ -6365,6 +6389,49 @@ if (typeof document !== 'undefined' && document.addEventListener) document.addEv
   else _stopWaitingBlockPoll(details);
 }, true);
 
+function _isSubscriptionRouteProvider(providerId, subProvider) {
+  if (typeof subProvider === 'string' && subProvider.trim()) return true;
+  const pid = String(providerId || '').trim().toLowerCase();
+  if (!pid) return false;
+  if (pid.startsWith('oauth_') || pid.startsWith('local_cli:')) return true;
+  return [
+    'ark_coding_plan', 'bailian_coding_plan', 'bailian_token_plan',
+    'baidu_token_plan', 'glm_coding_plan', 'tencent_coding_plan',
+    'minimax_mplan', 'opencode_go', 'command_code', 'opendesign', 'kimi_code',
+  ].includes(pid);
+}
+
+function _turnSubscriptionMeta(msg, providerId) {
+  const rounds = Array.isArray(msg?.apiRounds) ? msg.apiRounds : [];
+  let subProvider = '';
+  let accountLabel = '';
+  let subRounds = 0;
+  let totalRounds = 0;
+  for (const rd of rounds) {
+    if (!rd || typeof rd !== 'object') continue;
+    totalRounds += 1;
+    const disp = (rd.usage && typeof rd.usage === 'object' && rd.usage._dispatch) || {};
+    const rdSub = String(rd.subscriptionProvider || disp.subscription_provider || '').trim();
+    const rdPid = String(rd.providerId || rd.provider_id || disp.provider_id || providerId || '').trim();
+    if (_isSubscriptionRouteProvider(rdPid, rdSub)) {
+      subRounds += 1;
+      if (rdSub) subProvider = rdSub;
+    }
+    const acct = String(disp.account_label || rd.accountId || disp.account_id || '').trim();
+    if (acct) accountLabel = acct;
+  }
+  const uDisp = (msg?.usage && typeof msg.usage === 'object' && msg.usage._dispatch) || {};
+  if (!subProvider) subProvider = String(uDisp.subscription_provider || '').trim();
+  if (!accountLabel) accountLabel = String(uDisp.account_label || uDisp.account_id || '').trim();
+  const isSubscription = totalRounds > 0
+    ? subRounds === totalRounds
+    : _isSubscriptionRouteProvider(providerId, subProvider);
+  const shortAccount = accountLabel.length > 18
+    ? `${accountLabel.slice(0, 8)}…${accountLabel.slice(-6)}`
+    : accountLabel;
+  return { subProvider, accountLabel: shortAccount, fullAccount: accountLabel, isSubscription };
+}
+
 function renderFinishInfo(msg, turnId) {
   // A recovery command is pending locally but the authoritative ACK has not
   // arrived yet. Keep the same bubble visibly active and never flash its old
@@ -6380,7 +6447,11 @@ function renderFinishInfo(msg, turnId) {
   const u = msg.usage || {};
   const _settledCost = msg.cost || null;
   const _tokens = normalizeTokenUsage(u, _settledCost);
-  const fmt = (n) => (n >= 1000000 ? (n / 1000000).toFixed(1) + "m" : n >= 1000 ? (n / 1000).toFixed(1) + "k" : n.toString());
+  const fmt = (n) => {
+    const v = Number(n);
+    if (!Number.isFinite(v)) return '0';
+    return v >= 1000000 ? (v / 1000000).toFixed(1) + "m" : v >= 1000 ? (v / 1000).toFixed(1) + "k" : v.toString();
+  };
   const thk = _tokens.thinkingTokens ?? 0;
 
   // Model tag — auto-detect brand from model_id
@@ -6392,10 +6463,13 @@ function renderFinishInfo(msg, turnId) {
     : { model: _mid, providerId: _pid, keyName: '', keyTail: '' };
   const _realModel = _route.model || _mid;
   const _realProvider = _route.providerId || _pid;
+  const _subMeta = typeof _turnSubscriptionMeta === 'function'
+    ? _turnSubscriptionMeta(msg, _realProvider)
+    : { subProvider: '', accountLabel: '', fullAccount: '', isSubscription: false };
   // Friendly key display: prefer the last 4 chars of the real API key
-  //   (rendered as ••1234), else fall back to the raw slot name.
+  //   (rendered as ••1234), else account identifier for OAuth, else raw slot name.
   const _keyTail = _route.keyTail;
-  const _keyDisplay = _keyTail ? ('••' + _keyTail) : _route.keyName || "";
+  const _keyDisplay = _keyTail ? ('••' + _keyTail) : (_subMeta.accountLabel || _route.keyName || "");
 
   if (_realModel) {
     const _brandModel = _route.brandModel || _realModel;
@@ -6643,7 +6717,7 @@ function renderFinishInfo(msg, turnId) {
     const _costModel = _realModel || _mid || msg._conversationModel || "";
     const _costProvider = _realProvider || _pid || msg._conversationProviderId || "";
     const costInfo = _settledCost || calcCostCny(u, _costModel, _costProvider);
-    if (costInfo && costInfo.costCny > 0) {
+    if (costInfo && Number.isFinite(Number(costInfo.costCny)) && costInfo.costCny > 0) {
       /* Epic-E sub-8: the popover builds LAZILY on first open — the
        * builder lives in ui/finish_info_rich.js and the feature bridge
        * prepares its lazy ESM domain before dispatching _toggleCostPopover.
@@ -6652,9 +6726,12 @@ function renderFinishInfo(msg, turnId) {
         costInfo, rounds, numRounds, u, inp, out, cw, cr, thk,
         mid: _costModel, pid: _costProvider, taskId: msg._taskId || '',
         toolRounds: msg.toolRounds || [],
+        isSubscription: _subMeta.isSubscription,
+        subscriptionProvider: _subMeta.subProvider,
+        accountLabel: _subMeta.accountLabel,
       });
       let savingsHtml = "";
-      if (costInfo.cacheSavingsCny > 0)
+      if (Number.isFinite(Number(costInfo.cacheSavingsCny)) && costInfo.cacheSavingsCny > 0)
         savingsHtml = ` <span class="cost-savings">↓${(costInfo.cacheSavingsCny >= 0.01 ? "¥" + costInfo.cacheSavingsCny.toFixed(3) : "¥" + costInfo.cacheSavingsCny.toFixed(4))}</span>`;
       // At-a-glance cache-miss marker: if any round had a cache break,
       //   surface a small warning glyph on the COLLAPSED tag so the user
@@ -6675,10 +6752,13 @@ function renderFinishInfo(msg, turnId) {
           : t('finishInfo.cacheBreakSummaryPlain', { n: _brokenRounds.length });
         breakHtml = ` <span class="cost-cache-warn" title="${escapeHtml(_tip)}">${_CP_WARN_SVG}</span>`;
       }
+      const _subPrefixHtml = _subMeta.isSubscription
+        ? `<span class="cost-sub-badge">${escapeHtml(t('finishInfo.quotaPrefix'))} · ≈</span>`
+        : '';
       parts.push(
-        `<span class="cost-tag cost-tag-detail${_brokenRounds.length ? ' cost-tag-warn' : ''}" tabindex="0" role="button" ` +
+        `<span class="cost-tag cost-tag-detail${_brokenRounds.length ? ' cost-tag-warn' : ''}${_subMeta.isSubscription ? ' cost-tag-subscription' : ''}" tabindex="0" role="button" ` +
         `data-tofu-action="_toggleCostPopover(event,this)">` +
-        `${formatCny(costInfo.costCny)}${savingsHtml}${breakHtml}` +
+        `${_subPrefixHtml}${formatCny(costInfo.costCny)}${savingsHtml}${breakHtml}` +
         `<span class="cost-popover-data" hidden></span>` +
         `</span>`,
       );
@@ -9924,6 +10004,10 @@ const _conversationSurfaceController = createConversationSurfaceController({
       return;
     }
     if (!intent.turnId) return;
+    if (intent.type === 'open-diff-drawer') {
+      runtimeScope.openDiffReviewDrawer?.({ turnId: intent.turnId });
+      return;
+    }
     if (intent.type === 'resume-file-undo' || intent.type === 'resume-file-redo') {
       if (intent.fileChangesRequest) {
         void _mutateNativeTurnFiles(
@@ -16035,6 +16119,7 @@ function _startBuildWatch() {
       toggleSearch: toggleSidebarSearch, closeSearch: closeSidebarSearch,
       openCommandPalette: () => runtimeScope.openCommandPalette?.(),
       openShortcutsHelp: () => runtimeScope.openShortcutsHelp?.(),
+      openDiffReviewDrawer: () => runtimeScope.openDiffReviewDrawer?.(),
       openSettings: () => runtimeScope.openSettings?.(),
       toggleSidebar: () => toggleSidebar(),
       toggleConversationDock: () => runtimeScope.toggleConversationDock?.(),
@@ -16935,6 +17020,129 @@ function loadCompactionHistory(conversationId) {
     if (archiveId != null) updateContextBar();
   }
 
+  /* Read real prompt-segment breakdown, throughput, and cumulative session cost
+   * strictly from durable turn projections & live round telemetry (zero invented values). */
+  function _contextTelemetrySummary(conv, used, limit) {
+    const empty = {
+      systemTokens: null,
+      cachedTokens: null,
+      historyTokens: null,
+      headroomTokens: Number(limit) > 0 && used > 0 ? Math.max(0, limit - used) : null,
+      tokensPerSec: null,
+      sessionCostUsd: null,
+    };
+    if (!conv) return empty;
+    const state = runtimeScope.ConversationTurnRead?.state?.(conv);
+    const turns = runtimeScope.ConversationTurnRead?.ordered?.(conv) || [];
+    if (!turns.length) return empty;
+
+    let systemTokens = null;
+    let cachedTokens = null;
+    let tokensPerSec = null;
+    let totalCostUsd = 0;
+    let hasCost = false;
+
+    const positiveNumber = (v) => {
+      const n = Number(v);
+      return Number.isFinite(n) && n > 0 ? n : null;
+    };
+
+    const readCached = (u) => {
+      if (!u || typeof u !== 'object') return null;
+      return positiveNumber(
+        u.cacheReadTokens ?? u.cache_read_tokens ?? u.cache_read_input_tokens ?? u.cachedTokens ?? u.cached_tokens,
+      );
+    };
+    const readSystem = (u) => {
+      if (!u || typeof u !== 'object') return null;
+      return positiveNumber(u.systemTokens ?? u.system_tokens ?? u.systemPromptTokens ?? u.system_prompt_tokens);
+    };
+
+    // Accumulate real session cost across assistant turns.
+    for (let i = 0; i < turns.length; i++) {
+      const turn = turns[i];
+      if (turn.actor !== 'assistant') continue;
+      const proj = turn.projection || {};
+      const costObj = proj.cost && typeof proj.cost === 'object' ? proj.cost : null;
+      const usageObj = proj.usage && typeof proj.usage === 'object' ? proj.usage : null;
+      const usd = positiveNumber(
+        costObj?.costUsd ?? costObj?.cost_usd ?? usageObj?.costUsd ?? usageObj?.cost_usd,
+      );
+      if (usd !== null) {
+        totalCostUsd += usd;
+        hasCost = true;
+      }
+    }
+
+    // Walk newest assistant turn first for latest prompt breakdown & throughput.
+    for (let i = turns.length - 1; i >= 0; i--) {
+      const turn = turns[i];
+      if (turn.actor !== 'assistant') continue;
+      const proj = turn.projection || {};
+      const liveUsage = state?.liveRoundUsageByTurn?.[turn.turnId];
+      const latestApiUsage = Array.isArray(proj.apiRounds) && proj.apiRounds.length
+        ? (typeof latestAgentApiRoundUsage === 'function'
+          ? latestAgentApiRoundUsage(proj.apiRounds)
+          : (proj.apiRounds[proj.apiRounds.length - 1]?.usage || null))
+        : null;
+      const sources = [liveUsage, proj.lastRoundUsage, latestApiUsage, proj.usage];
+
+      if (cachedTokens === null) {
+        for (const src of sources) {
+          const val = readCached(src);
+          if (val !== null) { cachedTokens = val; break; }
+        }
+      }
+      if (systemTokens === null) {
+        for (const src of sources) {
+          const val = readSystem(src);
+          if (val !== null) { systemTokens = val; break; }
+        }
+      }
+      if (tokensPerSec === null) {
+        for (const src of sources) {
+          const explicit = positiveNumber(src?.tokensPerSec ?? src?.tokens_per_sec);
+          if (explicit !== null) { tokensPerSec = explicit; break; }
+        }
+        if (tokensPerSec === null) {
+          const outTok = positiveNumber(
+            liveUsage?.tokensOut ?? liveUsage?.outputTokens ?? proj.lastRoundUsage?.tokensOut
+            ?? latestApiUsage?.completion_tokens ?? latestApiUsage?.output_tokens ?? latestApiUsage?.outputTokens
+            ?? proj.usage?.completion_tokens ?? proj.usage?.output_tokens ?? proj.usage?.outputTokens,
+          );
+          const durMs = positiveNumber(
+            proj.durationMs ?? proj.elapsedMs
+            ?? (turn.updatedAt && turn.createdAt && turn.updatedAt > turn.createdAt
+              ? (turn.updatedAt - turn.createdAt)
+              : null),
+          );
+          if (outTok !== null && durMs !== null) {
+            const sec = durMs > 1000 ? durMs / 1000 : durMs;
+            if (sec > 0) tokensPerSec = outTok / sec;
+          }
+        }
+      }
+      if (cachedTokens !== null && systemTokens !== null && tokensPerSec !== null) break;
+    }
+
+    const boundedSys = systemTokens !== null && used > 0 ? Math.min(used, systemTokens) : systemTokens;
+    const boundedCache = cachedTokens !== null && used > 0
+      ? Math.min(Math.max(0, used - (boundedSys || 0)), cachedTokens)
+      : cachedTokens;
+    const historyTokens = (used > 0 && (boundedSys !== null || boundedCache !== null))
+      ? Math.max(0, used - (boundedSys || 0) - (boundedCache || 0))
+      : null;
+
+    return {
+      systemTokens: boundedSys,
+      cachedTokens: boundedCache,
+      historyTokens,
+      headroomTokens: Number(limit) > 0 && used > 0 ? Math.max(0, limit - used) : null,
+      tokensPerSec,
+      sessionCostUsd: hasCost ? totalCostUsd : null,
+    };
+  }
+
   /* Read-only accounting snapshot shared with other conversation surfaces. */
   function contextUsageSummary() {
     const conv  = _activeConv();
@@ -16948,6 +17156,7 @@ function loadCompactionHistory(conversationId) {
     if (known && pctRaw >= _CRIT_THRESHOLD)          zone = 'crit';
     else if (known && pctRaw >= _compactThreshold(limit)) zone = 'hot';
     else if (known && pctRaw >= 0.60)                     zone = 'warn';
+    const telemetry = _contextTelemetrySummary(conv, used, limit);
     return {
       used, limit, zone, pctRaw,
       pct: known ? Math.round(pctRaw * 100) : null,
@@ -16956,6 +17165,7 @@ function loadCompactionHistory(conversationId) {
       known,
       hasUsage: used > 0,
       compactions: _countCompactions(conv),
+      ...telemetry,
     };
   }
 

@@ -52,11 +52,88 @@ fn install_signal_pipe(server: std::sync::Arc<Server>) {
 }
 
 fn usage() -> ! {
-    eprintln!("usage: tofu-manager manager [--source-root PATH] [--stop-source-on-exit]");
+    eprintln!(
+        "usage: tofu-manager manager [--source-root PATH] [--stop-source-on-exit]\n       \
+         tofu-manager source-fingerprint [--project PATH]"
+    );
     std::process::exit(2);
 }
 
+/// `source-fingerprint --project <dir>`: report the fingerprint this BINARY
+/// embedded at compile time next to the one `<dir>` hashes to, and whether they
+/// agree. Both numbers come from this crate's own implementation
+/// (`fingerprint::installed_source_fingerprint` is `build.rs`'s reading of the
+/// sources; `source_identity::fingerprint` is the same hash over the tree as it
+/// is NOW), so a build script or a deploy can ask the bytes themselves which
+/// tree they are the compilation of without re-implementing the algorithm in
+/// shell — the drift that would make the answer worth nothing.
+///
+/// Exit 0 when they agree, 3 when they do not, 4 when the tree cannot be read
+/// (there is no manager checkout there), so a caller branches instead of
+/// parsing prose.
+fn source_fingerprint_report(arguments: &[String]) -> ! {
+    use serde_json::json;
+    use std::path::PathBuf;
+
+    let mut project: Option<PathBuf> = None;
+    let mut rest = arguments.iter();
+    while let Some(argument) = rest.next() {
+        match argument.as_str() {
+            "--project" => project = Some(PathBuf::from(rest.next().unwrap_or_else(|| usage()))),
+            _ => usage(),
+        }
+    }
+    let Some(project) = project else { usage() };
+    let embedded = tofu_manager::fingerprint::installed_source_fingerprint();
+    let (document, exit_code) = match tofu_manager::fingerprint::checkout_source_fingerprint(
+        &project,
+    ) {
+        Ok(Some(checkout)) => {
+            let matched = checkout == embedded;
+            (
+                json!({
+                    "schema": "tofu.manager.source-fingerprint/v1",
+                    "project": project.to_string_lossy(),
+                    "embedded": embedded,
+                    "checkout": checkout,
+                    "match": matched,
+                }),
+                if matched { 0 } else { 3 },
+            )
+        }
+        Ok(None) => (
+            json!({
+                "schema": "tofu.manager.source-fingerprint/v1",
+                "project": project.to_string_lossy(),
+                "embedded": embedded,
+                "checkout": serde_json::Value::Null,
+                "match": false,
+                "error": "no manager checkout in that project: nothing to compare the embedded fingerprint with",
+            }),
+            4,
+        ),
+        Err(error) => (
+            json!({
+                "schema": "tofu.manager.source-fingerprint/v1",
+                "project": project.to_string_lossy(),
+                "embedded": embedded,
+                "checkout": serde_json::Value::Null,
+                "match": false,
+                "error": error.to_string(),
+            }),
+            4,
+        ),
+    };
+    println!("{document}");
+    std::process::exit(exit_code);
+}
+
 fn main() {
+    // Retain the descriptor on this process's own image before anything else
+    // runs, so every later answer to "what am I executing" — digest and
+    // `fstat` — is read from the inode `exec` mapped, never from whatever the
+    // path holds by the time somebody asks (`tofu_manager::self_image`).
+    tofu_manager::self_image::retain_running_handle();
     let args: Vec<String> = std::env::args().collect();
     if args.len() == 2 && args[1] == "source-fingerprint" {
         println!(
@@ -64,6 +141,9 @@ fn main() {
             tofu_manager::fingerprint::installed_source_fingerprint()
         );
         return;
+    }
+    if args.get(1).map(String::as_str) == Some("source-fingerprint") {
+        source_fingerprint_report(&args[2..]);
     }
     if args.get(1).map(String::as_str) != Some("manager") {
         usage();

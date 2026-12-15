@@ -151,7 +151,6 @@ pub fn quality_verdict(
 }
 
 /// Verify a persisted narration manifest against scenes, request contract, and bounded WAV SHA-256s.
-#[allow(clippy::too_many_arguments)]
 pub fn verify_reusable_manifest(
     audio_dir: &str,
     manifest: &Value,

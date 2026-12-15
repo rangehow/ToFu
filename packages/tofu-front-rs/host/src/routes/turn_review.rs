@@ -124,7 +124,6 @@ pub(crate) async fn read_review_record(
     Ok((value, version))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn put_review_record(
     routes: &NativeRoutes,
     namespace: &'static str,
@@ -486,30 +485,7 @@ fn py_eq(left: &Value, right: &Value) -> bool {
     }
 }
 
-fn py_float_repr(f: f64) -> String {
-    if !f.is_finite() {
-        return if f.is_nan() {
-            "nan".to_owned()
-        } else if f.is_sign_negative() {
-            "-inf".to_owned()
-        } else {
-            "inf".to_owned()
-        };
-    }
-    if f == 0.0 {
-        return if f.is_sign_negative() {
-            "-0.0".to_owned()
-        } else {
-            "0.0".to_owned()
-        };
-    }
-    let s = format!("{f}");
-    if !s.contains('.') && !s.contains('e') && !s.contains('E') {
-        format!("{s}.0")
-    } else {
-        s
-    }
-}
+use tofu_bytes_util::python_float_repr as py_float_repr;
 
 fn py_str_repr(s: &str) -> String {
     let use_double = s.contains('\'') && !s.contains('"');
@@ -1107,7 +1083,6 @@ pub fn claims_mutation(method: &Method, path: &str) -> bool {
     *method == Method::POST && match_turn_review_path(path).is_some()
 }
 
-#[allow(clippy::too_many_arguments)]
 pub async fn handle(
     routes: &NativeRoutes,
     method: &Method,

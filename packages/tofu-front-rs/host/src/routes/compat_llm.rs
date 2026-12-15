@@ -89,7 +89,6 @@ fn estimate_tokens_from_value(v: &Value) -> u64 {
     ((text as u64) / 4).max(1)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle(
     routes: &NativeRoutes,
     method: &Method,

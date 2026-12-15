@@ -2,7 +2,6 @@
 
 use super::*;
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_document_source(
     routes: &NativeRoutes,
     method: &Method,
@@ -142,7 +141,6 @@ pub(super) async fn handle_document_source(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_document_select(
     routes: &NativeRoutes,
     method: &Method,
@@ -486,7 +484,6 @@ async fn select_retained_overleaf_document(
     Ok(selected)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_document_open(
     routes: &NativeRoutes,
     method: &Method,
@@ -825,7 +822,6 @@ fn stale_paper_selection_diagnostic() -> Value {
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_document_discover(
     routes: &NativeRoutes,
     method: &Method,

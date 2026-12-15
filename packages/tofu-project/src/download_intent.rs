@@ -340,7 +340,6 @@ fn malformed_download_intent(
     })
 }
 
-#[allow(clippy::type_complexity)]
 fn execution_source_view(
     raw_source: &str,
     heredoc_expansion: bool,

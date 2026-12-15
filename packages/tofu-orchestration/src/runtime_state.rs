@@ -386,7 +386,6 @@ pub fn normalize_orchestration_agent_result(value: &Value, raw_type_name: Option
 
 // ── Transcript & context projection (transcript) ─────────────────────
 
-#[allow(clippy::too_many_arguments)]
 pub fn build_transcript_entry(
     node_id: &Value,
     role: &Value,

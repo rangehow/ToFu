@@ -23,8 +23,12 @@ add Python scripts.
   `check_note_presentation_parity.mjs`, `frontend_bundle_canary.mjs`.
 - **Release, lifecycle & sandbox helpers**: `release_open_gates.sh`,
   `release_server.sh`, `build_release_binaries.sh` (the audited build: artifacts
-  plus the receipt that names the source revision, the cargo argv, `--locked`
-  and every artifact sha256), `deploy_receipt.sh` (the durable receipt: `begin`,
+  plus the receipt that names the source revision, the cargo argv, `--locked`,
+  every artifact sha256 and the byte binding under `verification`),
+  `release_build_verify.cjs` (the ONE measurement of "are these bytes the
+  compilation of this tree": distinctive prose literals from the binary's own
+  package history plus the manager's embedded source fingerprint; `verify` exits
+  `7`, `coverage` exits `33`, `derive` prints the literals), `deploy_receipt.sh` (the durable receipt: `begin`,
   `stage`, `restarted`, `smoke`, `confirm`, `fail`, plus `show`, `retry`,
   `verify-chain` and `reverify` as read-only/measurement verbs), `deploy_local.sh`
   (publishes, restarts, smoke-gates and confirms; every step runs in a named

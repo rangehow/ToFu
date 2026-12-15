@@ -197,6 +197,12 @@ pub struct AcceptedRecoveryLineage {
     pub source_task_id: String,
     pub source_status: String,
     pub source_cause: String,
+    /// True when the source Attempt was itself a successor (its own
+    /// `_resumeSource` receipt is present). It then resumed with the messages and
+    /// presentation its predecessor committed, so its working view holds tool
+    /// rounds and prose that its own task log never recorded: the view is a
+    /// superset of the log, and the log's rounds are that view's tail.
+    pub source_inherits_working_view: bool,
 }
 
 /// Settled tool evidence reconstructed from the authoritative source task log.
@@ -734,6 +740,36 @@ pub fn parse_checkpoint_messages(raw: &Value) -> Result<Vec<Message>, RecoveryEr
         } else {
             Vec::new()
         };
+        let reasoning_blocks = obj
+            .get("reasoning_blocks")
+            .and_then(Value::as_array)
+            .map(|blocks| {
+                blocks
+                    .iter()
+                    .filter_map(|block| {
+                        let block_obj = block.as_object()?;
+                        Some(super::types::ReasoningBlock {
+                            text: block_obj
+                                .get("text")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned),
+                            signature: block_obj
+                                .get("signature")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned),
+                            redacted_data: block_obj
+                                .get("redacted_data")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned),
+                            provider_hint: block_obj
+                                .get("provider_hint")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         messages.push(Message {
             retained_user_history,
             images,
@@ -742,6 +778,7 @@ pub fn parse_checkpoint_messages(raw: &Value) -> Result<Vec<Message>, RecoveryEr
             content,
             tool_calls,
             tool_call_id,
+            reasoning_blocks,
             ..Message::default()
         });
     }
@@ -911,6 +948,10 @@ pub fn validate_accepted_successor_lineage(
         source_task_id: receipt_task_id.to_owned(),
         source_status: source_status.to_owned(),
         source_cause: receipt_cause.to_owned(),
+        source_inherits_working_view: src
+            .get("config")
+            .and_then(Value::as_object)
+            .is_some_and(|config| config.get("_resumeSource").is_some_and(Value::is_object)),
     })
 }
 
@@ -1351,7 +1392,15 @@ fn validate_checkpoint_view_for_recovery(
             ),
         ));
     }
-    if tool_round_count > source_summary.settled_tools.len() {
+    // `toolRoundCount` counts every tool round in the whole working view, while
+    // the source log settles only the rounds this Attempt itself ran. A source
+    // that resumed from a checkpoint therefore witnesses rounds it inherited and
+    // never settled, so the view's rounds beyond the committed settlements can
+    // only be its predecessor's prefix — and only when the source actually
+    // inherited a view. Both domains then meet again at `inherited_tool_rounds`:
+    // the view's rounds from there on are exactly the source's own settlements.
+    let inherited_tool_rounds = tool_round_count.saturating_sub(source_summary.settled_tools.len());
+    if inherited_tool_rounds > 0 && !lineage.source_inherits_working_view {
         return Err(RecoveryError::new(
             RecoveryRefusalCode::CheckpointToolPrefixMismatch,
             format!(
@@ -1360,8 +1409,22 @@ fn validate_checkpoint_view_for_recovery(
             ),
         ));
     }
-    for (idx, (call_id, tool_name, result_text)) in post_pairs.iter().enumerate() {
-        let committed = &source_summary.settled_tools[idx];
+    if rewound && inherited_tool_rounds > 0 {
+        return Err(RecoveryError::new(
+            RecoveryRefusalCode::CheckpointToolPrefixMismatch,
+            format!(
+                "rewound checkpoint claims {tool_round_count} tool rounds but source only committed {} and its inherited prefix cannot be re-verified",
+                source_summary.settled_tools.len()
+            ),
+        ));
+    }
+    // Tool rounds the view owes to this Attempt itself: the domain every
+    // attempt-scoped fact (round-boundary presentation, empty boundaries) uses.
+    let attempt_tool_rounds = tool_round_count - inherited_tool_rounds;
+    for (idx, (call_id, tool_name, result_text)) in
+        post_pairs.iter().enumerate().skip(inherited_tool_rounds)
+    {
+        let committed = &source_summary.settled_tools[idx - inherited_tool_rounds];
         if committed.call_id != *call_id
             || committed.tool_name != *tool_name
             || committed.result != *result_text
@@ -1369,8 +1432,14 @@ fn validate_checkpoint_view_for_recovery(
             return Err(RecoveryError::new(
                 RecoveryRefusalCode::CheckpointToolPrefixMismatch,
                 format!(
-                    "checkpoint tool pair {idx} ({call_id}/{tool_name}) disagrees with committed source tool prefix ({}/{})",
-                    committed.call_id, committed.tool_name
+                    "checkpoint tool pair {idx} ({call_id}/{tool_name}) disagrees with committed source tool prefix ({}/{}){}",
+                    committed.call_id,
+                    committed.tool_name,
+                    if inherited_tool_rounds == 0 {
+                        String::new()
+                    } else {
+                        format!(" after {inherited_tool_rounds} rounds inherited from its predecessor")
+                    }
                 ),
             ));
         }
@@ -1409,27 +1478,34 @@ fn validate_checkpoint_view_for_recovery(
                 "checkpoint resumeWitness missing valid 64-hex executionDigest",
             )
         })?;
+    // The durable Turn projection is the whole-view presentation authority; the
+    // delta log is attempt-scoped. A source that inherited a view resumed with
+    // its predecessor's committed prose, so the deltas it acknowledged are that
+    // projection's tail and the inherited prose is the prefix in front of them.
+    let (mut inherited_content, mut inherited_thinking) = ("", "");
     let (committed_content, committed_thinking) = if let Some(proj) = turn_projection {
         let proj_content = str_field(proj, "content").unwrap_or("");
         let proj_thinking = str_field(proj, "thinking").unwrap_or("");
-        if source_summary.saw_deltas && proj_content != source_summary.committed_content {
-            return Err(RecoveryError::new(
-                RecoveryRefusalCode::CheckpointPresentationMismatch,
-                "durable turn projection content disagrees with acknowledged delta log",
-            ));
+        if source_summary.saw_deltas {
+            let inherited = if lineage.source_inherits_working_view {
+                proj_content
+                    .strip_suffix(source_summary.committed_content.as_str())
+                    .zip(proj_thinking.strip_suffix(source_summary.committed_thinking.as_str()))
+            } else {
+                (proj_content == source_summary.committed_content
+                    && proj_thinking == source_summary.committed_thinking)
+                    .then_some(("", ""))
+            };
+            let Some((content_prefix, thinking_prefix)) = inherited else {
+                return Err(RecoveryError::new(
+                    RecoveryRefusalCode::CheckpointPresentationMismatch,
+                    "durable turn projection content disagrees with acknowledged delta log",
+                ));
+            };
+            inherited_content = content_prefix;
+            inherited_thinking = thinking_prefix;
         }
-        (
-            if source_summary.saw_deltas {
-                source_summary.committed_content.clone()
-            } else {
-                proj_content.to_owned()
-            },
-            if source_summary.saw_deltas {
-                source_summary.committed_thinking.clone()
-            } else {
-                proj_thinking.to_owned()
-            },
-        )
+        (proj_content.to_owned(), proj_thinking.to_owned())
     } else {
         (
             source_summary.committed_content.clone(),
@@ -1438,18 +1514,24 @@ fn validate_checkpoint_view_for_recovery(
     };
 
     let frontier_digest = resume_execution_digest(&committed_content, &committed_thinking);
+    // A checkpoint saved at a settled tool-round boundary claims the presentation
+    // of that boundary, which for a resumed source sits behind the inherited
+    // prefix exactly as the inherited rounds do.
     let boundary_matches = source_summary.saw_deltas
         && source_summary
             .presentation_at_tool_round
-            .get(&tool_round_count)
+            .get(&attempt_tool_rounds)
             .is_some_and(|(boundary_content, boundary_thinking)| {
-                resume_execution_digest(boundary_content, boundary_thinking) == execution_digest
+                resume_execution_digest(
+                    &format!("{inherited_content}{boundary_content}"),
+                    &format!("{inherited_thinking}{boundary_thinking}"),
+                ) == execution_digest
             });
     let matches_rewind_boundary = rewound
         && execution_digest == resume_execution_digest("", "")
         && source_summary
             .empty_checkpoint_boundaries
-            .contains(&tool_round_count);
+            .contains(&attempt_tool_rounds);
     if (rewound && !matches_rewind_boundary)
         || (!rewound && execution_digest != frontier_digest && !boundary_matches)
     {
@@ -2149,6 +2231,90 @@ mod tests {
             source_task_id: "task-1".into(),
             source_status: "interrupted".into(),
             source_cause: "server_restart".into(),
+            source_inherits_working_view: false,
+        }
+    }
+
+    /// The same source Attempt, but one that itself resumed from a checkpoint
+    /// (`_resumeSource` present): its view began with its predecessor's rounds
+    /// and prose, which its own task log never recorded.
+    fn resumed_lineage() -> AcceptedRecoveryLineage {
+        AcceptedRecoveryLineage {
+            source_inherits_working_view: true,
+            ..sample_lineage()
+        }
+    }
+
+    /// Task log of a resumed source: two tool rounds of its own plus the prose it
+    /// streamed itself. `trailing` adds prose streamed after its last boundary.
+    fn resumed_source_events(trailing: bool) -> Vec<Value> {
+        let mut rows = vec![
+            json!({"sequence": 1, "event": {"type": "round_start", "roundNum": 1}}),
+            json!({"sequence": 2, "event": {"type": "delta", "content": "Own prose. "}}),
+            json!({"sequence": 3, "event": {"type": "tool_complete", "roundNum": 1, "toolCallId": "c21", "toolName": "write_file", "toolContent": "OWN-21", "isError": false}}),
+            json!({"sequence": 4, "event": {"type": "round_end", "roundNum": 1, "reason": "tool_calls"}}),
+            json!({"sequence": 5, "event": {"type": "round_start", "roundNum": 2}}),
+            json!({"sequence": 6, "event": {"type": "tool_complete", "roundNum": 2, "toolCallId": "c22", "toolName": "read_file", "toolContent": "OWN-22", "isError": false}}),
+            json!({"sequence": 7, "event": {"type": "round_end", "roundNum": 2, "reason": "tool_calls"}}),
+        ];
+        if trailing {
+            rows.push(
+                json!({"sequence": 8, "event": {"type": "delta", "content": "Trailing prose. "}}),
+            );
+        }
+        rows
+    }
+
+    /// Checkpoint view of [`resumed_source_events`]: the two rounds its
+    /// predecessor committed, then the two rounds the source settled itself.
+    /// `own_tail` is the view's claim about those own rounds.
+    fn resumed_source_archive(execution_content: &str, own_tail: [(&str, &str, &str); 2]) -> Value {
+        let assistant_call = |id: &str, name: &str| {
+            let mut assistant = Message::text(Role::Assistant, "");
+            assistant.tool_calls.push(ToolCall {
+                id: id.into(),
+                name: name.into(),
+                arguments: "{}".into(),
+            });
+            assistant
+        };
+        json!({
+            "archive": {
+                "id": "arch-1",
+                "convId": "conv-1",
+                "resultStatus": "completed",
+                "receipt": {
+                    "status": "completed",
+                    "implementation": CHECKPOINT_IMPLEMENTATION,
+                    "trigger": "checkpoint",
+                    "turnId": "turn-1",
+                    "attemptId": "att-1",
+                    "resumeWitness": {
+                        "version": 1,
+                        "turnId": "turn-1",
+                        "toolRoundCount": 4,
+                        "executionDigest": resume_execution_digest(execution_content, ""),
+                    }
+                }
+            },
+            "postMessages": [
+                message_json(&Message::text(Role::User, "write")),
+                message_json(&assistant_call("c11", "write_file")),
+                message_json(&Message::tool_result("c11", "INHERITED-11")),
+                message_json(&assistant_call("c12", "read_file")),
+                message_json(&Message::tool_result("c12", "INHERITED-12")),
+                message_json(&assistant_call(own_tail[0].0, own_tail[0].1)),
+                message_json(&Message::tool_result(own_tail[0].0, own_tail[0].2)),
+                message_json(&assistant_call(own_tail[1].0, own_tail[1].1)),
+                message_json(&Message::tool_result(own_tail[1].0, own_tail[1].2)),
+            ]
+        })
+    }
+
+    fn strict_expectations() -> CheckpointPolicyExpectations {
+        CheckpointPolicyExpectations {
+            forbid_uncertain_effects: true,
+            ..Default::default()
         }
     }
 
@@ -2853,6 +3019,129 @@ mod tests {
         assert_eq!(
             cut_summary.unsettled_entered_effects[0].arguments,
             "{\"path\":\"a.txt\"}"
+        );
+    }
+
+    #[test]
+    fn resumed_source_adopts_the_checkpoint_that_carries_its_inherited_rounds() {
+        let summary = summarize_source_task_log(&resumed_source_events(false)).unwrap();
+        assert_eq!(summary.settled_tools.len(), 2);
+        assert_eq!(summary.committed_content, "Own prose. ");
+        let projection = json!({"content": "Inherited prose. Own prose. ", "thinking": ""});
+        let validated = validate_checkpoint_view(
+            &resumed_lineage(),
+            "arch-1",
+            &resumed_source_archive(
+                "Inherited prose. Own prose. ",
+                [
+                    ("c21", "write_file", "OWN-21"),
+                    ("c22", "read_file", "OWN-22"),
+                ],
+            ),
+            &summary,
+            projection.as_object(),
+            &strict_expectations(),
+        )
+        .expect("a resumed Attempt must be adoptable once its own rounds match its own log");
+
+        // The view keeps every inherited round; the settlements stay attempt-scoped.
+        assert_eq!(validated.tool_round_count, 4);
+        assert_eq!(validated.messages.len(), 9);
+        assert_eq!(validated.settled_tools.len(), 2);
+        // The successor continues with the whole committed prose, not just its tail.
+        assert_eq!(validated.committed_content, "Inherited prose. Own prose. ");
+        assert_eq!(validated.committed_thinking, "");
+    }
+
+    #[test]
+    fn resumed_source_adopts_the_presentation_of_its_own_round_boundary() {
+        let summary = summarize_source_task_log(&resumed_source_events(true)).unwrap();
+        // The source streamed more prose after its last settled boundary, so the
+        // checkpoint claims that boundary's presentation and not the cut's.
+        assert_eq!(summary.committed_content, "Own prose. Trailing prose. ");
+        let projection =
+            json!({"content": "Inherited prose. Own prose. Trailing prose. ", "thinking": ""});
+        let validated = validate_checkpoint_view(
+            &resumed_lineage(),
+            "arch-1",
+            &resumed_source_archive(
+                "Inherited prose. Own prose. ",
+                [
+                    ("c21", "write_file", "OWN-21"),
+                    ("c22", "read_file", "OWN-22"),
+                ],
+            ),
+            &summary,
+            projection.as_object(),
+            &strict_expectations(),
+        )
+        .expect("the boundary of the source's own rounds is a valid checkpoint");
+
+        assert_eq!(
+            validated.committed_content,
+            "Inherited prose. Own prose. Trailing prose. "
+        );
+    }
+
+    #[test]
+    fn fresh_source_still_refuses_a_checkpoint_claiming_rounds_it_never_settled() {
+        let summary = summarize_source_task_log(&resumed_source_events(false)).unwrap();
+        let projection = json!({"content": "Inherited prose. Own prose. ", "thinking": ""});
+        // A source that never resumed cannot have inherited those two rounds, so
+        // the same view is a real inconsistency and must still refuse.
+        let err = validate_checkpoint_view(
+            &sample_lineage(),
+            "arch-1",
+            &resumed_source_archive(
+                "Inherited prose. Own prose. ",
+                [
+                    ("c21", "write_file", "OWN-21"),
+                    ("c22", "read_file", "OWN-22"),
+                ],
+            ),
+            &summary,
+            projection.as_object(),
+            &strict_expectations(),
+        )
+        .unwrap_err();
+
+        assert_eq!(err.code, RecoveryRefusalCode::CheckpointToolPrefixMismatch);
+        assert!(
+            err.detail
+                .contains("checkpoint claims 4 settled tool rounds but source only committed 2"),
+            "{:?}",
+            err.detail
+        );
+    }
+
+    #[test]
+    fn resumed_source_still_refuses_a_round_it_never_settled() {
+        let summary = summarize_source_task_log(&resumed_source_events(false)).unwrap();
+        let projection = json!({"content": "Inherited prose. Own prose. ", "thinking": ""});
+        // Inheriting the prefix is legitimate; claiming a further round the source
+        // never settled is not.
+        let err = validate_checkpoint_view(
+            &resumed_lineage(),
+            "arch-1",
+            &resumed_source_archive(
+                "Inherited prose. Own prose. ",
+                [
+                    ("c21", "write_file", "OWN-21"),
+                    ("c99", "read_file", "FORGED-99"),
+                ],
+            ),
+            &summary,
+            projection.as_object(),
+            &strict_expectations(),
+        )
+        .unwrap_err();
+
+        assert_eq!(err.code, RecoveryRefusalCode::CheckpointToolPrefixMismatch);
+        assert!(
+            err.detail
+                .contains("checkpoint tool pair 3 (c99/read_file)"),
+            "{:?}",
+            err.detail
         );
     }
 }

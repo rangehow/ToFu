@@ -1,0 +1,369 @@
+use super::*;
+use crate::engine::abort::{post_loop_stop, stop_verdict, TurnStatus};
+use crate::engine::cancel::CancelToken;
+use crate::engine::resident::{ActiveTurnRegistration, REFUSED_BY_PLANNED_RESTART};
+use crate::engine::stop_attribution::RestartIdentity;
+use serde_json::json;
+use std::time::Duration;
+
+fn registration(task: &str, cancel: &CancelToken) -> ActiveTurnRegistration {
+    ActiveTurnRegistration {
+        owner_user_id: 7,
+        task_id: task.to_owned(),
+        conversation_id: "conv-1".to_owned(),
+        turn_id: format!("turn-{task}"),
+        attempt_id: format!("attempt-{task}"),
+        status: "running".to_owned(),
+        cancel: cancel.clone(),
+        pid: None,
+    }
+}
+
+/// The settlement record a stopped Turn is published with, read through the
+/// one abort table (the same call the finalizer makes).
+fn settlement_record(reason: &str) -> Value {
+    let verdict = stop_verdict(reason);
+    let stop = post_loop_stop(reason, "tool_calls", "");
+    json!({
+        "status": verdict.status.as_str(),
+        "cause": verdict.cause,
+        "evidence": verdict.evidence,
+        "reason": reason,
+        "finishReason": stop.finish_reason,
+    })
+}
+
+/// A real in-flight attempt: an admitted Turn that honours its CancelToken
+/// and unregisters (drops its guard) only after the token fires.
+fn spawn_running_attempt(
+    registry: &Arc<ActiveTurnRegistry>,
+    task: &str,
+) -> (CancelToken, std::thread::JoinHandle<Option<String>>) {
+    let cancel = CancelToken::new();
+    let guard = registry.register(registration(task, &cancel)).unwrap();
+    let (cancelled_tx, cancelled_rx) = std::sync::mpsc::channel();
+    let hook_guard = cancel.on_cancel(move || {
+        let _ = cancelled_tx.send(());
+    });
+    let token = cancel.clone();
+    let handle = std::thread::spawn(move || {
+        let _hook_guard = hook_guard;
+        let honoured = cancelled_rx.recv_timeout(Duration::from_secs(30)).is_ok();
+        let reason = token.reason();
+        drop(guard);
+        honoured.then_some(reason).flatten()
+    });
+    (cancel, handle)
+}
+
+/// An attempt that reported a resumable boundary is the state the drain ends on:
+/// the stop never settles it and never fires its token, and the record names it
+/// so the successor resumes it from there.
+#[test]
+fn a_live_attempt_at_a_resumable_boundary_is_drained_not_force_settled() {
+    let registry = ActiveTurnRegistry::new();
+    let (cancel, attempt) = spawn_running_attempt(&registry, "task-long-turn");
+    // The attempt committed its latest step and said so.
+    assert!(registry.mark_resumable_boundary("task-long-turn", "attempt-task-long-turn"));
+
+    let report = drain_for_planned_restart(&registry);
+
+    assert_eq!(report.running_at_start, 1, "{report:?}");
+    assert_eq!(
+        report.resumable,
+        vec!["attempt-task-long-turn".to_owned()],
+        "the successor resumes this attempt from its boundary: {report:?}"
+    );
+    assert_eq!(report.force_settled, 0, "nothing was lost: {report:?}");
+    assert_eq!(report.verdict(), "resumable", "{report:?}");
+    assert_eq!(report.still_running, 1, "{report:?}");
+    assert!(
+        cancel.reason().is_none(),
+        "the stop must not cancel work it can resume: {:?}",
+        cancel.reason()
+    );
+    // The attempt is still live, exactly as the record says; the process is
+    // about to exit, so the test lets it settle the same way the successor does.
+    let settle = StopAttribution::new(PLANNED_RESTART_STOP, RestartLookup::RecordMissing, true)
+        .expect("a planned stop is nameable");
+    registry.cancel_all_for_stop(&settle);
+    assert_eq!(
+        attempt.join().unwrap().as_deref(),
+        Some(PLANNED_RESTART_STOP)
+    );
+    assert_eq!(registry.active_count(), 0);
+}
+
+/// A stop names every attempt it settles: an attempt that has reported no
+/// boundary is settled with the stop's own cause and appears by attempt id in
+/// the record — never as a bare count, and never silently.
+#[test]
+fn a_stop_names_every_attempt_it_settles_and_never_silently_kills_one() {
+    let registry = ActiveTurnRegistry::new();
+    let (cancel, attempt) = spawn_running_attempt(&registry, "task-live");
+
+    let report = drain_for_planned_restart(&registry);
+
+    assert!(report.resumable.is_empty(), "{report:?}");
+    assert_eq!(
+        report.force_settled_attempts,
+        vec!["attempt-task-live".to_owned()],
+        "the loss is named by attempt id: {report:?}"
+    );
+    assert_eq!(report.force_settled, 1, "{report:?}");
+    assert_eq!(report.still_running, 0, "{report:?}");
+    assert_eq!(report.verdict(), "forced", "{report:?}");
+    assert_eq!(report.reason, PLANNED_RESTART);
+    assert_eq!(cancel.reason().as_deref(), Some(PLANNED_RESTART));
+    assert_eq!(attempt.join().unwrap().as_deref(), Some(PLANNED_RESTART));
+
+    // The settlement the attempt is published with names the planned restart.
+    let settlement = settlement_record(PLANNED_RESTART);
+    assert_eq!(settlement["cause"], json!("server_restart"));
+    assert_eq!(settlement["evidence"], json!("system_recovery"));
+    assert_eq!(
+        settlement["status"],
+        json!(TurnStatus::Interrupted.as_str())
+    );
+
+    // Its own stamp says the stop settled it.
+    let stamped = registry
+        .stop_attribution_for("task-live", PLANNED_RESTART)
+        .expect("the stop stamped this attempt");
+    assert!(stamped.forced, "{stamped:?}");
+
+    // The durable record names it, and states what did not have to be settled.
+    let durable = registry.last_drain_report().unwrap();
+    assert_eq!(durable["verdict"], json!("forced"));
+    assert_eq!(
+        durable["forceSettledAttempts"],
+        json!(["attempt-task-live"])
+    );
+    assert_eq!(durable["resumableAtBoundary"], json!([]));
+    assert_eq!(durable["stillRunning"], json!(0));
+    assert_eq!(registry.active_count(), 0);
+}
+
+/// Nothing in the drain waits for a clock: the stop settles an attempt that is
+/// inside a call immediately (its cause names the stop, so the successor resumes
+/// it from its last committed step), instead of holding the process open — or
+/// killing it later — on a duration.
+#[test]
+fn a_stop_settles_a_mid_call_attempt_without_waiting_for_a_clock() {
+    let registry = ActiveTurnRegistry::new();
+    let (cancel, attempt) = spawn_running_attempt(&registry, "task-mid-call");
+    let started = Instant::now();
+    let report = drain_for_planned_restart(&registry);
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "the stop settled on the state of the live set, not after {elapsed:?}"
+    );
+    assert_eq!(
+        report.force_settled_attempts,
+        vec!["attempt-task-mid-call"],
+        "{report:?}"
+    );
+    assert_eq!(cancel.reason().as_deref(), Some(PLANNED_RESTART));
+    let _ = attempt.join();
+    assert_eq!(registry.active_count(), 0);
+}
+
+/// A stop quiesces the registry first: an attempt arriving after the stop began
+/// is refused under the planned-restart name instead of joining work that is
+/// already being settled.
+#[test]
+fn quiesce_refuses_new_attempt_admissions() {
+    let registry = ActiveTurnRegistry::new();
+    let (cancel, attempt) = spawn_running_attempt(&registry, "task-before");
+    let report = drain_for_planned_restart(&registry);
+    assert_eq!(report.force_settled, 1, "{report:?}");
+    assert_eq!(cancel.reason().as_deref(), Some(PLANNED_RESTART));
+    let _ = attempt.join();
+
+    let late = CancelToken::new();
+    let refused = registry
+        .register(registration("task-after", &late))
+        .err()
+        .expect("a quiesced registry admits nothing");
+    assert_eq!(refused, REFUSED_BY_PLANNED_RESTART);
+    assert!(report.quiesced, "{report:?}");
+    assert_eq!(registry.active_count(), 0);
+}
+
+/// An idle restart has nothing to settle and says so; the record is written.
+#[test]
+fn an_idle_restart_drains_without_force_settling() {
+    let registry = Arc::new(ActiveTurnRegistry::new());
+    let report = drain_for_planned_restart(&registry);
+    assert_eq!(report.running_at_start, 0, "{report:?}");
+    assert_eq!(report.force_settled, 0, "{report:?}");
+    assert_eq!(report.resumable, Vec::<String>::new(), "{report:?}");
+    assert_eq!(report.still_running, 0, "{report:?}");
+    assert_eq!(report.waited_ms, 0, "{report:?}");
+    assert_eq!(report.verdict(), "planned", "{report:?}");
+    let durable = registry.last_drain_report().unwrap();
+    assert_eq!(durable["verdict"], json!("planned"));
+    assert_eq!(durable["forceSettled"], json!(0));
+    assert_eq!(durable["cause"], json!(PLANNED_RESTART));
+}
+
+/// Only the planned-restart stop is settled by the drain: an operator's stop and
+/// an unobserved stop keep their own name, and neither borrows a restart.
+#[test]
+fn only_the_planned_restart_stop_is_settled_by_the_drain() {
+    assert!(settles_through_the_drain(PLANNED_RESTART_STOP));
+    assert!(!settles_through_the_drain("manual"));
+    assert!(!settles_through_the_drain("loop_ended"));
+    let registry = Arc::new(ActiveTurnRegistry::new());
+    let report = drain_for_stop(&registry, StopKind::OperatorStop);
+    assert_eq!(report.stop, StopKind::OperatorStop);
+    assert_eq!(report.reason, PLANNED_RESTART_STOP);
+    assert_eq!(
+        restart_identity_for_stop(report.stop, || RestartLookup::RecordMissing),
+        RestartLookup::NoRestart,
+        "a person's stop never borrows a restart, whatever the supervisor recorded"
+    );
+    assert_eq!(report.settlement(), "server_shutdown");
+}
+
+/// The stop decides whether a restart is named from evidence, never from the
+/// assumption that every stop is a restart.
+#[test]
+fn the_stop_is_derived_from_the_evidence_not_assumed() {
+    let identity = RestartIdentity {
+        restart_id: "restart-9".to_owned(),
+        actor: "restart".to_owned(),
+        cause: "restart".to_owned(),
+        passed_by: "supervisor_record",
+    };
+    let planned = StopKind::classify(some_signal(), Some(PLANNED_RESTART_STOP), true);
+    assert_eq!(planned, StopKind::PlannedRestart);
+    assert_eq!(planned.reason(), PLANNED_RESTART);
+    assert_eq!(
+        restart_identity_for_stop(planned, || RestartLookup::Named(identity)),
+        RestartLookup::Named(RestartIdentity {
+            restart_id: "restart-9".to_owned(),
+            actor: "restart".to_owned(),
+            cause: "restart".to_owned(),
+            passed_by: "supervisor_record",
+        })
+    );
+    // A person's stop is never a restart, whatever the supervisor recorded.
+    let operator = StopKind::classify(some_signal(), Some("manual"), true);
+    assert_eq!(operator, StopKind::OperatorStop);
+    assert_eq!(
+        restart_identity_for_stop(operator, || RestartLookup::Named(RestartIdentity {
+            restart_id: "restart-9".to_owned(),
+            actor: "restart".to_owned(),
+            cause: "restart".to_owned(),
+            passed_by: "supervisor_record",
+        })),
+        RestartLookup::NoRestart
+    );
+    // No stop evidence at all is not a stop: it is a loop that ended.
+    let none = StopKind::classify(None, None, true);
+    assert_eq!(none, StopKind::Unobserved);
+    assert_eq!(none.settlement(), "crash");
+    assert_eq!(none.noun(), "unobserved stop");
+}
+
+/// The restart identity a supervisor passed down reaches the attempt the stop
+/// settles: its own stamp carries the stop's cause, the restart that asked for
+/// it, and `forced: true`.
+#[test]
+fn the_restart_identity_reaches_the_attempt_the_stop_force_settles() {
+    let supervisor_record = json!({
+        "managerPid": 4242u64,
+        "lastRestart": {
+            "restartId": "restart-7",
+            "source": "restart",
+            "cause": "restart",
+        },
+    });
+    let identity = RestartIdentity::from_supervisor_record(&supervisor_record, Some(4242))
+        .expect("the supervising manager named this restart");
+    let registry = ActiveTurnRegistry::new();
+    let (cancel, attempt) = spawn_running_attempt(&registry, "task-stamped");
+    let report = drain_for_stop_with(
+        &registry,
+        StopKind::PlannedRestart,
+        RestartLookup::Named(identity.clone()),
+    );
+    let forced_render = report.to_json();
+    assert_eq!(
+        report.force_settled_attempts,
+        vec!["attempt-task-stamped".to_owned()],
+        "{report:?}"
+    );
+    let attributed = report.attribution().expect("the stop is nameable");
+    assert!(attributed.forced, "{attributed:?}");
+    assert_eq!(attributed.cause, PLANNED_RESTART);
+    assert_eq!(
+        attributed.restart,
+        RestartLookup::Named(identity.clone()),
+        "the attempt's stamp carries the restart that asked for it"
+    );
+    assert_eq!(report.restart, RestartLookup::Named(identity));
+    assert_eq!(forced_render["verdict"], json!("forced"));
+
+    let settlement_line = settlement_record(PLANNED_RESTART).to_string();
+    assert!(settlement_line.contains("interrupted"), "{settlement_line}");
+    let _ = attempt.join();
+    assert!(cancel.reason().is_some());
+}
+
+/// A stop no record named a restart for says so: the cause is kept, the restart
+/// is never invented.
+#[test]
+fn an_unobserved_stop_is_never_labelled_a_planned_restart() {
+    let registry = ActiveTurnRegistry::new();
+    let (_, attempt) = spawn_running_attempt(&registry, "task-unnamed");
+    let report = drain_for_planned_restart(&registry);
+    let rendered = report.to_json();
+    assert_eq!(report.restart, RestartLookup::RecordMissing);
+    assert_eq!(
+        rendered["restart"],
+        json!({"missing": "record-missing"}),
+        "the record says no restart was named, and why"
+    );
+    assert!(
+        rendered["attribution"]
+            .as_str()
+            .is_some_and(|line| line.contains("restart=record-missing")),
+        "the attempt's stamp names the stop and says no restart named it: {rendered}"
+    );
+    assert_eq!(rendered["cause"], json!(PLANNED_RESTART));
+    let _ = attempt.join();
+    assert_eq!(registry.active_count(), 0);
+}
+
+/// Nothing left to unwind is a completed stop of its own kind: an unobserved
+/// stop with no live attempt settles as `signal`, not as a planned restart.
+#[test]
+fn an_unobserved_stop_with_no_live_attempt_still_names_itself() {
+    let registry = ActiveTurnRegistry::new();
+    let report = drain_for_stop(&registry, StopKind::Unobserved);
+    assert_eq!(report.settlement(), "crash");
+    assert_eq!(report.reason, PLANNED_RESTART_STOP);
+    assert_eq!(report.verdict(), "unclear");
+    assert_eq!(report.force_settled, 0);
+    assert_eq!(report.waited_ms, 0);
+}
+
+/// The report states what it measured, never a budget it obeyed.
+#[test]
+fn the_drain_records_what_it_measured_not_a_budget_it_obeyed() {
+    let registry = ActiveTurnRegistry::new();
+    let report = drain_for_planned_restart(&registry);
+    assert_eq!(report.verdict(), "planned");
+    assert_eq!(report.waited_ms, 0, "{report:?}");
+    let durable = registry.last_drain_report().unwrap();
+    assert_eq!(durable["waitedMs"], json!(0));
+    assert!(durable.get("maxWait").is_none(), "{durable}");
+    assert!(durable.get("timedOut").is_none(), "{durable}");
+}
+
+fn some_signal() -> Option<i32> {
+    Some(15)
+}

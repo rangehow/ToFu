@@ -4,7 +4,6 @@ use super::*;
 
 // ── Conversation metadata, settings, delete, restore, clone mutations ─
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_rename_conversation(
     routes: &NativeRoutes,
     conv_id: &str,
@@ -39,7 +38,6 @@ pub(super) async fn handle_rename_conversation(
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(in crate::routes) async fn persist_title(
     routes: &NativeRoutes,
     owner_id: i64,
@@ -79,7 +77,6 @@ pub(in crate::routes) async fn persist_title(
     v4_json_response(method, StatusCode::OK, &json!({"title": title}), request_id)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_patch_settings(
     routes: &NativeRoutes,
     conv_id: &str,
@@ -363,7 +360,6 @@ fn conversation_lifecycle_payload(
     payload
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_delete_conversation(
     routes: &NativeRoutes,
     conv_id: &str,
@@ -412,6 +408,7 @@ pub(super) async fn handle_delete_conversation(
     }
     routes.notify_conv_changed(owner_id, conv_id, None, true);
     cancel_conversation_device_waits(routes, owner_id, conv_id).await;
+    resolve_deleted_conversation_watchdog_signals(routes, owner_id, conv_id).await;
     let deleted_at = obj.get("deletedAt").cloned().unwrap_or(Value::Null);
     Some(v4_json_response(
         method,
@@ -424,7 +421,88 @@ pub(super) async fn handle_delete_conversation(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Auto-resolve open watchdog fault signals belonging to a deleted conversation
+/// so deleted chats and throwaway probe conversations do not leave stale alarms
+/// in Office or keep waking the Watchdog LLM.
+async fn resolve_deleted_conversation_watchdog_signals(
+    routes: &NativeRoutes,
+    owner_id: i64,
+    conv_id: &str,
+) {
+    let now_s = crate::routes::now_seconds();
+    for (namespace, prefix) in [
+        ("watchdog.signals.v1", "sig:".to_owned()),
+        ("router.watchdog.open.v1", format!("{owner_id}:")),
+    ] {
+        let mut cursor = String::new();
+        loop {
+            let mut q = Map::new();
+            q.insert("namespace".to_owned(), Value::String(namespace.to_owned()));
+            q.insert("user_id".to_owned(), Value::from(owner_id));
+            q.insert("prefix".to_owned(), Value::String(prefix.clone()));
+            q.insert("after_key".to_owned(), Value::String(cursor.clone()));
+            q.insert("limit".to_owned(), Value::from(200));
+            let Ok(raw) = routes.query("record.list", q).await else {
+                break;
+            };
+            let items = raw
+                .get("items")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let count = items.len();
+            for row in &items {
+                let Some(key) = row.get("key").and_then(Value::as_str) else {
+                    continue;
+                };
+                cursor = key.to_owned();
+                let Some(mut val) = row.get("value").and_then(Value::as_object).cloned() else {
+                    continue;
+                };
+                if val.get("status").and_then(Value::as_str) == Some("resolved") {
+                    continue;
+                }
+                let sig_conv = val
+                    .get("conversation_id")
+                    .or_else(|| val.get("conversationId"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if sig_conv != conv_id {
+                    continue;
+                }
+                val.insert("status".to_owned(), Value::String("resolved".to_owned()));
+                val.insert(
+                    "resolution".to_owned(),
+                    Value::String("conversation_deleted".to_owned()),
+                );
+                val.insert("resolved_at".to_owned(), Value::from(now_s));
+                let mut put = Map::new();
+                put.insert("namespace".to_owned(), Value::String(namespace.to_owned()));
+                put.insert("user_id".to_owned(), Value::from(owner_id));
+                put.insert("key".to_owned(), Value::String(key.to_owned()));
+                put.insert("value".to_owned(), Value::Object(val));
+                if let Some(ver) = row.get("version").and_then(Value::as_i64) {
+                    put.insert("expected_version".to_owned(), Value::from(ver));
+                }
+                let _ = routes
+                    .command(
+                        "record.put",
+                        put,
+                        Some(format!("del-sig-resolve:{namespace}:{key}:{now_s}")),
+                    )
+                    .await;
+            }
+            let has_more = raw
+                .get("has_more")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if !has_more || count == 0 {
+                break;
+            }
+        }
+    }
+}
+
 pub(super) async fn handle_restore_conversation(
     routes: &NativeRoutes,
     conv_id: &str,
@@ -478,7 +556,6 @@ pub(super) async fn handle_restore_conversation(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_clone_conversation(
     routes: &NativeRoutes,
     conv_id: &str,

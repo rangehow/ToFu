@@ -4,7 +4,6 @@ use super::*;
 
 // ── Wave 6 Paper Poll/Abort/Lookup, PDF Translate Status & SyncTeX/Layout ──
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn handle_paper_poll_idle(
     require_task_id: bool,
     not_found_msg: &str,

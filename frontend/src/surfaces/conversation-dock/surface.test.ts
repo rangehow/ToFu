@@ -217,6 +217,62 @@ describe('projectConversationDock', () => {
     expect(model.context.roots[0]?.path).toBe('/repo/ToFu');
     expect(model.context.tools.length).toBe(1);
   });
+
+  it('attributes OAuth subscription equivalent value separately from API cash spend with account label and zero NaN', () => {
+    const model = projectConversationDock(baseInput({
+      convId: 'conv-oauth-codex',
+      turns: [
+        {
+          turnId: 't-codex-1',
+          actor: 'assistant',
+          status: 'completed',
+          projection: {
+            model: 'gpt-6.2-sol',
+            providerId: 'oauth_codex',
+            usage: {
+              prompt_tokens: 10000,
+              completion_tokens: 1200,
+              cache_read_tokens: 8000,
+              reasoning_tokens: 450,
+              _dispatch: {
+                provider_id: 'oauth_codex',
+                subscription_provider: 'codex',
+                account_id: 'oa_11223344',
+                account_label: 'Work Pro',
+              },
+            },
+            cost: { costUsd: 0.08, costCny: 0.58, cacheSavingsCny: 0.22 },
+            apiRounds: [
+              {
+                round: 1,
+                providerId: 'oauth_codex',
+                subscriptionProvider: 'codex',
+                accountId: 'oa_11223344',
+                usage: {
+                  prompt_tokens: 10000,
+                  completion_tokens: 1200,
+                  cache_read_tokens: 8000,
+                  reasoning_tokens: 450,
+                  _dispatch: {
+                    subscription_provider: 'codex',
+                    account_label: 'Work Pro',
+                  },
+                },
+              },
+            ],
+          },
+        },
+      ],
+    }));
+
+    expect(model.telemetry.subscriptionProvider).toBe('codex');
+    expect(model.telemetry.accountLabel).toBe('Work Pro');
+    expect(model.telemetry.isSubscriptionOnly).toBe(true);
+    expect(model.telemetry.subscriptionCostCny).toBeCloseTo(0.58, 4);
+    expect(model.telemetry.apiCashCostCny).toBeNull();
+    expect(model.telemetry.cacheHitPct).toBe(80);
+    expect(model.telemetry.thinkingTokens).toBe(450);
+  });
 });
 
 describe('mountConversationDock surface', () => {

@@ -7198,9 +7198,10 @@ impl EntityDatabase {
         // and waiting to reacquire authority do not justify starving a fast
         // publisher with single-entry slices.
         let next = if prepared.prepublished_in_segments
-            || self
-                .writer_engine()
-                .is_ok_and(|engine| engine.can_adopt_external_segments())
+            || (prepared.capture.allow_segment_publication
+                && self
+                    .writer_engine()
+                    .is_ok_and(|engine| engine.can_adopt_external_segments()))
         {
             // Segment publication handles slices past `MAX_CARRIED_PAYLOAD_BYTES`
             // off-lock with an identifier-only WAL commit, so growth follows

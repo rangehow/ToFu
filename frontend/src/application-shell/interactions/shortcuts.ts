@@ -12,6 +12,7 @@ export interface ShellShortcutPorts {
   closeDailyReport(): void;
   openCommandPalette?(): void;
   openShortcutsHelp?(): void;
+  openDiffReviewDrawer?(): void;
   openSettings?(): void;
   toggleSidebar?(): void;
   toggleConversationDock?(): void;
@@ -53,6 +54,11 @@ export function installShellShortcuts(scope: LifecycleScope, document: Document,
     if (mod && e.shiftKey && key === 'f') {
       e.preventDefault();
       ports.toggleSearch();
+      return;
+    }
+    if (mod && e.shiftKey && key === 'd' && ports.openDiffReviewDrawer) {
+      e.preventDefault();
+      ports.openDiffReviewDrawer();
       return;
     }
     if (mod && !e.shiftKey && e.key === ',' && ports.openSettings) {

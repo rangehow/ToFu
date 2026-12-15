@@ -159,6 +159,64 @@ export function presentLivePhaseLabel(value: TransientTurnPresentation, text: Li
   return label;
 }
 
+export interface CompactLiveActivity {
+  label: string;
+  title: string;
+}
+
+function clipCompact(text: string, maxChars: number): string {
+  const clean = text.replace(/\s+/g, ' ').trim();
+  if (clean.length <= maxChars) return clean;
+  return `${clean.slice(0, Math.max(1, maxChars - 1))}…`;
+}
+
+/** Compact sidebar-friendly live activity summary from backend-authored livePhase,
+ * so Leads and Workers show what tool/phase/model they are actually running
+ * instead of an opaque static "Answering" badge. */
+export function presentCompactLiveActivity(phase: unknown): CompactLiveActivity | null {
+  if (!phase || typeof phase !== 'object' || Array.isArray(phase)) return null;
+  const value = phase as UnknownRecord;
+  const phaseName = typeof value.phase === 'string' ? value.phase.trim() : '';
+  const tools = Array.isArray(value.tools)
+    ? value.tools.filter((item): item is string => typeof item === 'string' && item.trim().length > 0).map(s => s.trim())
+    : [];
+  const detail = typeof value.detail === 'string' ? value.detail.trim() : '';
+  const rawLabel = typeof value.label === 'string' ? value.label.trim() : '';
+  const model = typeof value.model === 'string' ? value.model.trim() : '';
+  const attempt = Number(value.attempt || 0);
+
+  let label = '';
+  if (tools.length > 0) {
+    label = tools.length > 1
+      ? `${clipCompact(tools[0], 18)} +${tools.length - 1}`
+      : clipCompact(tools[0], 24);
+  } else if (phaseName === 'storage_wedged') {
+    label = 'Storage retry';
+  } else if (phaseName === 'retrying') {
+    label = Number.isFinite(attempt) && attempt > 0
+      ? `Retry #${attempt}`
+      : clipCompact(detail || rawLabel || 'Retrying', 24);
+  } else if (phaseName === 'waiting_model') {
+    label = model ? clipCompact(model, 22) : clipCompact(detail || rawLabel, 24);
+  } else if (phaseName === 'thinking_active' || phaseName === 'llm_thinking') {
+    label = model ? `Thinking · ${clipCompact(model, 14)}` : 'Thinking';
+  } else if (detail || rawLabel) {
+    label = clipCompact(detail || rawLabel, 24);
+  }
+  if (!label) return null;
+
+  const titleParts: string[] = [];
+  if (tools.length > 0) titleParts.push(tools.join(', '));
+  if (detail && detail !== tools.join(', ')) titleParts.push(detail);
+  else if (!tools.length && rawLabel) titleParts.push(rawLabel);
+  if (model) titleParts.push(model);
+  if (phaseName === 'retrying' && Number.isFinite(attempt) && attempt > 0) {
+    titleParts.push(`#${attempt}`);
+  }
+  const title = titleParts.join(' · ') || label;
+  return { label, title };
+}
+
 /** Choose a joined Goal worker phase only for a waiting root, not warnings. */
 export function liveStatusPhase(value: TransientTurnPresentation): TransientTurnPresentation {
   return value.goalProgress?.rootSummary && value.phase === 'waiting'

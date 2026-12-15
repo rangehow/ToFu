@@ -312,7 +312,6 @@ pub fn read_grant(row: &Value) -> Result<Option<Value>, RpcError> {
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn row_scope_with_config(
     row: &Value,
     project_wake_type: &str,

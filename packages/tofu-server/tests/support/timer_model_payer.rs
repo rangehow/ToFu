@@ -1269,6 +1269,7 @@ fn read_provider_response(
         sleep_fn: None,
         circuit_breaker: None,
         wire_extras: None,
+        oauth_manager: None,
     };
     let (outcome, attempts) = provider.stream_metered_chat_with_stats(
         &ProviderRequest::new(
@@ -1290,7 +1291,14 @@ fn read_provider_response(
             reasoning_blocks: _,
         } => {
             assert!(tool_calls.is_empty());
-            json!({"text":text,"finish_reason":finish_reason,"usage":usage})
+            // Mirror production `timer_model_check::check`: strip non-billable
+            // transport diagnostics (`_dispatch`, `stream_elapsed_ms`, etc.)
+            // before handing usage evidence to `TimerModelObservation`.
+            json!({
+                "text": text,
+                "finish_reason": finish_reason,
+                "usage": tofu_core_utils::cost_engine::billable_usage_evidence(&usage),
+            })
         }
         outcome => panic!("Unexpected timer fixture outcome: {outcome:?}"),
     }

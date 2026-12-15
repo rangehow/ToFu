@@ -1719,7 +1719,6 @@ pub fn collect_raw_families(deck: &Value) -> Vec<String> {
     out
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn render_page_html(
     deck_width: i64,
     deck_height: i64,

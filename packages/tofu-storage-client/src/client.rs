@@ -181,11 +181,13 @@ impl StorageBackend {
         }
     }
 
+    /// Declarative capabilities derived once for this backend.
+    pub fn capabilities(self) -> crate::semantics::StorageCapabilities {
+        crate::semantics::StorageCapabilities::for_backend(self)
+    }
+
     fn protocol(self) -> &'static str {
-        match self {
-            Self::TofuDb => "storage.v2",
-            Self::Sqlite | Self::Postgres => crate::sql_session::protocol(),
-        }
+        self.capabilities().wire_protocol
     }
 }
 
@@ -228,6 +230,10 @@ impl ClientConfig {
             session_pool_size: None,
             unix_socket: None,
         }
+    }
+
+    pub fn capabilities(&self) -> crate::semantics::StorageCapabilities {
+        self.backend.capabilities()
     }
 }
 
@@ -354,6 +360,8 @@ fn decode_response(response: WireResponse, operation: &str) -> Decoded<Value> {
 
 pub struct StorageV2Client {
     backend: StorageBackend,
+    capabilities: crate::semantics::StorageCapabilities,
+    source_config: Option<ClientConfig>,
     host: String,
     port: u16,
     owner_id: u64,
@@ -391,21 +399,22 @@ pub(crate) fn validate_config(config: &ClientConfig) -> StorageResult<()> {
 impl StorageV2Client {
     pub fn new(config: ClientConfig) -> StorageResult<Self> {
         validate_config(&config)?;
-        let connector: Arc<dyn SessionConnector> = match config.backend {
-            StorageBackend::TofuDb => Arc::new(TcpConnector {
+        let capabilities = config.capabilities();
+        let source_config = config.clone();
+        let connector: Arc<dyn SessionConnector> = if capabilities.uses_sql_sidecar_transport {
+            Arc::new(crate::sql_session::SqlConnector::new(&config)?)
+        } else {
+            Arc::new(TcpConnector {
                 host: config.host.clone(),
                 port: config.port,
                 unix_socket: config.unix_socket.clone(),
                 secret: config.secret.clone(),
                 owner_id: config.owner_id,
                 tenant_id: config.tenant_id,
-            }),
-            StorageBackend::Sqlite | StorageBackend::Postgres => {
-                Arc::new(crate::sql_session::SqlConnector::new(&config)?)
-            }
+            })
         };
         #[cfg(feature = "async")]
-        let mux = (config.backend == StorageBackend::TofuDb).then(|| {
+        let mux = capabilities.supports_async_mux.then(|| {
             crate::async_mux::AsyncMuxClient::new(crate::async_mux::AsyncMuxConfig {
                 host: config.host.clone(),
                 port: config.port,
@@ -415,10 +424,8 @@ impl StorageV2Client {
                 tenant_id: config.tenant_id,
             })
         });
-        #[cfg(feature = "async")]
         let mut client = Self::with_connector(config, connector);
-        #[cfg(not(feature = "async"))]
-        let client = Self::with_connector(config, connector);
+        client.source_config = Some(source_config);
         #[cfg(feature = "async")]
         {
             client.mux = mux;
@@ -436,8 +443,11 @@ impl StorageV2Client {
             .session_pool_size
             .unwrap_or(POOL_SIZE_LEAN_FALLBACK)
             .max(1);
+        let capabilities = config.capabilities();
         Self {
             backend: config.backend,
+            capabilities,
+            source_config: None,
             host: config.host,
             port: config.port,
             owner_id: config.owner_id,
@@ -461,6 +471,52 @@ impl StorageV2Client {
 
     pub fn backend(&self) -> StorageBackend {
         self.backend
+    }
+
+    /// Declarative backend capabilities for this storage client.
+    pub fn capabilities(&self) -> crate::semantics::StorageCapabilities {
+        self.capabilities
+    }
+
+    /// Derive an owner-scoped client targeting the same authority with an
+    /// explicit `owner_id`. Reuses `Arc::clone(self)` with zero overhead when
+    /// `owner_id` already matches this client's bound owner.
+    pub fn for_owner(self: &Arc<Self>, owner_id: u64) -> StorageResult<Arc<Self>> {
+        if owner_id == 0 {
+            return Err(StorageError::new(
+                "database_protocol_error",
+                "storage.v2 owner/tenant IDs must be positive",
+            ));
+        }
+        if owner_id == self.owner_id {
+            return Ok(Arc::clone(self));
+        }
+        let mut config = self.source_config.clone().ok_or_else(|| {
+            StorageError::new(
+                "database_unsupported",
+                "Cannot derive secondary owner client from custom connector",
+            )
+        })?;
+        config.owner_id = owner_id;
+        let derived = Self::new(config)?;
+        if let Some(redactor) = self
+            .redactor
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+        {
+            derived.set_write_redactor(redactor);
+        }
+        derived.set_observer(self.observer());
+        if let Some(recovery) = self
+            .recovery
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+        {
+            derived.bind_runtime_recovery(recovery);
+        }
+        Ok(Arc::new(derived))
     }
 
     pub fn endpoint(&self) -> (&str, u16) {
@@ -1574,7 +1630,7 @@ impl StorageV2Client {
             cursor,
             deadline_unix_ms,
             Some(cancellation),
-            self.backend != StorageBackend::TofuDb,
+            self.capabilities.uses_sidecar_timer_watch_flag,
         )
         .and_then(|reply| {
             reply["cursor"]
@@ -2183,7 +2239,7 @@ impl StorageV2Client {
             cursor,
             deadline_unix_ms,
             Some(cancellation),
-            self.backend != StorageBackend::TofuDb,
+            self.capabilities.uses_sidecar_timer_watch_flag,
         )
         .await
         .and_then(|reply| {

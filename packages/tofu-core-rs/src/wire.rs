@@ -9,6 +9,7 @@
 //! the raw archive itself.
 
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
 
 use crate::canonical::{normalize_text_blocks, Error, Result, Unsupported};
 use crate::pyjson::{compact, compact_string, py_blank, py_lstrip, truthy};
@@ -731,6 +732,36 @@ fn to_responses(mut body: Msg, route: &RouteSpec<'_>, owned_images: bool) -> Res
     }
     let effort = responses_effort(&body, route)?;
     let retention = responses_prompt_cache_retention(&body, route).map(str::to_owned);
+    let reasoning_summary =
+        body.shift_remove("_responses_reasoning_summary")
+            .and_then(|v| match v {
+                Value::String(s) if matches!(s.as_str(), "auto" | "concise" | "detailed") => {
+                    Some(s)
+                }
+                _ => None,
+            });
+    let text_verbosity = body
+        .shift_remove("_responses_text_verbosity")
+        .and_then(|v| match v {
+            Value::String(s) if matches!(s.as_str(), "low" | "medium" | "high") => Some(s),
+            _ => None,
+        });
+    let service_tier = body
+        .shift_remove("_service_tier")
+        .and_then(|v| match v {
+            Value::String(s) if matches!(s.as_str(), "auto" | "default" | "flex" | "priority") => {
+                Some(s)
+            }
+            _ => None,
+        })
+        .or_else(|| {
+            route
+                .inference_profile
+                .and_then(|p| p.pointer("/responses/service_tier"))
+                .and_then(Value::as_str)
+                .filter(|s| matches!(*s, "auto" | "default" | "flex" | "priority"))
+                .map(str::to_owned)
+        });
     let messages = match body.shift_remove("messages") {
         Some(Value::Array(messages)) => messages,
         _ => panic!("canonical messages"),
@@ -776,10 +807,22 @@ fn to_responses(mut body: Msg, route: &RouteSpec<'_>, owned_images: bool) -> Res
         }
     }
     // A selected route declares no `responses_reasoning_summary` binding the
-    // port accepts, and without one the generic face keeps omission.
+    // port accepts, and without one the generic face keeps omission. For Codex
+    // routes, enable `summary: "auto"` when reasoning is active and request
+    // `include: ["reasoning.encrypted_content"]` so `store: false` preserves
+    // lossless cross-round reasoning state.
     let mut reasoning = Msg::new();
-    if let Some(effort) = effort.filter(|effort| !effort.is_empty()) {
+    let active_effort = effort.filter(|effort| !effort.is_empty());
+    let effort_enabled = active_effort
+        .as_deref()
+        .is_some_and(|e| !matches!(e, "none" | "off"));
+    if let Some(effort) = active_effort {
         reasoning.insert("effort".to_owned(), Value::String(effort));
+    }
+    if let Some(summary) = reasoning_summary {
+        reasoning.insert("summary".to_owned(), Value::String(summary));
+    } else if is_codex && effort_enabled {
+        reasoning.insert("summary".to_owned(), json!("auto"));
     }
     if replay {
         reasoning.insert("context".to_owned(), json!("all_turns"));
@@ -787,8 +830,14 @@ fn to_responses(mut body: Msg, route: &RouteSpec<'_>, owned_images: bool) -> Res
     if !reasoning.is_empty() || replay {
         out.insert("reasoning".to_owned(), Value::Object(reasoning));
     }
-    if replay {
+    if replay || is_codex {
         out.insert("include".to_owned(), json!(["reasoning.encrypted_content"]));
+    }
+    if let Some(verbosity) = text_verbosity {
+        out.insert("text".to_owned(), json!({"verbosity": verbosity}));
+    }
+    if let Some(tier) = service_tier {
+        out.insert("service_tier".to_owned(), Value::String(tier));
     }
     let mut input: Vec<Value> = Vec::with_capacity(messages.len());
     let mut codex_instructions: Vec<String> = Vec::new();
@@ -820,7 +869,42 @@ fn to_responses(mut body: Msg, route: &RouteSpec<'_>, owned_images: bool) -> Res
             continue;
         }
         let mut calls = Vec::new();
+        let mut reasoning_items = Vec::new();
         if role == "assistant" {
+            if let Some(Value::Array(items)) = msg_map.shift_remove("_responses_reasoning_items") {
+                for item in items {
+                    let Value::Object(mut item_map) = item else {
+                        continue;
+                    };
+                    let encrypted =
+                        item_map
+                            .shift_remove("encrypted_content")
+                            .and_then(|v| match v {
+                                Value::String(s) if !s.is_empty() => Some(s),
+                                _ => None,
+                            });
+                    let Some(encrypted_content) = encrypted else {
+                        continue;
+                    };
+                    let mut out_item = Msg::new();
+                    out_item.insert("type".to_owned(), json!("reasoning"));
+                    if let Some(Value::String(id)) = item_map.shift_remove("id") {
+                        if !id.is_empty() {
+                            out_item.insert("id".to_owned(), Value::String(id));
+                        }
+                    }
+                    let summary = match item_map.shift_remove("summary") {
+                        Some(Value::Array(s)) => Value::Array(s),
+                        _ => Value::Array(Vec::new()),
+                    };
+                    out_item.insert("summary".to_owned(), summary);
+                    out_item.insert(
+                        "encrypted_content".to_owned(),
+                        Value::String(encrypted_content),
+                    );
+                    reasoning_items.push(Value::Object(out_item));
+                }
+            }
             if let Some(Value::Array(tool_calls)) = msg_map.shift_remove("tool_calls") {
                 for call in tool_calls {
                     let Value::Object(mut call_map) = call else {
@@ -921,16 +1005,19 @@ fn to_responses(mut body: Msg, route: &RouteSpec<'_>, owned_images: bool) -> Res
             }
             _ => {}
         }
+        input.extend(reasoning_items);
         if role != "assistant" || !parts.is_empty() {
             input.push(json!({"type": "message", "role": api_role, "content": parts}));
         }
         input.extend(calls);
     }
     if is_codex {
-        out.insert(
-            "instructions".to_owned(),
-            Value::String(codex_instructions.join("\n\n")),
-        );
+        let instructions = if codex_instructions.is_empty() {
+            "You are a helpful coding assistant.".to_owned()
+        } else {
+            codex_instructions.join("\n\n")
+        };
+        out.insert("instructions".to_owned(), Value::String(instructions));
     }
     out.insert("input".to_owned(), Value::Array(input));
     if let Some(Value::Array(tools)) = body
@@ -1171,36 +1258,58 @@ fn to_gemini(body: &Msg, owned_media: bool) -> Result<Msg> {
         }
     }
 
-    if !system_parts.is_empty() {
-        out.insert(
-            "systemInstruction".to_owned(),
-            json!({"parts": system_parts}),
-        );
-    }
-    out.insert("contents".to_owned(), Value::Array(contents));
+    let cached_content_name = body
+        .get("_gemini_cached_content")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned);
+    let cached_prefix_contents = body
+        .get("_gemini_cached_prefix_contents")
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize;
+    let apply_cached = cached_content_name
+        .as_ref()
+        .is_some_and(|_| cached_prefix_contents < contents.len());
 
-    if let Some(Value::Array(tools)) = body.get("tools").filter(|t| truthy(Some(t))) {
-        let mut decls = Vec::new();
-        for tool in tools {
-            let Some(function) = tool.get("function").filter(|f| truthy(Some(f))) else {
-                continue;
-            };
-            let name = function.get("name").and_then(Value::as_str).unwrap_or("");
-            if name.is_empty() {
-                continue;
-            }
-            let mut decl = Map::new();
-            decl.insert("name".to_owned(), json!(name));
-            if let Some(desc) = function.get("description").and_then(Value::as_str) {
-                decl.insert("description".to_owned(), json!(desc));
-            }
-            if let Some(params) = function.get("parameters") {
-                decl.insert("parameters".to_owned(), sanitize_gemini_schema(params));
-            }
-            decls.push(Value::Object(decl));
+    if let Some(cache_name) = cached_content_name.filter(|_| apply_cached) {
+        if cached_prefix_contents > 0 {
+            contents.drain(..cached_prefix_contents);
         }
-        if !decls.is_empty() {
-            out.insert("tools".to_owned(), json!([{"functionDeclarations": decls}]));
+        out.insert("cachedContent".to_owned(), json!(cache_name));
+        out.insert("contents".to_owned(), Value::Array(contents));
+    } else {
+        if !system_parts.is_empty() {
+            out.insert(
+                "systemInstruction".to_owned(),
+                json!({"parts": system_parts}),
+            );
+        }
+        out.insert("contents".to_owned(), Value::Array(contents));
+
+        if let Some(Value::Array(tools)) = body.get("tools").filter(|t| truthy(Some(t))) {
+            let mut decls = Vec::new();
+            for tool in tools {
+                let Some(function) = tool.get("function").filter(|f| truthy(Some(f))) else {
+                    continue;
+                };
+                let name = function.get("name").and_then(Value::as_str).unwrap_or("");
+                if name.is_empty() {
+                    continue;
+                }
+                let mut decl = Map::new();
+                decl.insert("name".to_owned(), json!(name));
+                if let Some(desc) = function.get("description").and_then(Value::as_str) {
+                    decl.insert("description".to_owned(), json!(desc));
+                }
+                if let Some(params) = function.get("parameters") {
+                    decl.insert("parameters".to_owned(), sanitize_gemini_schema(params));
+                }
+                decls.push(Value::Object(decl));
+            }
+            if !decls.is_empty() {
+                out.insert("tools".to_owned(), json!([{"functionDeclarations": decls}]));
+            }
         }
     }
 
@@ -1275,6 +1384,119 @@ fn gemini_stream_url(base: &str, model: &str) -> String {
             format!("{trimmed}/v1beta/models/{model_path}:streamGenerateContent?alt=sse")
         }
     }
+}
+
+/// Official Gemini REST `cachedContents` creation endpoint corresponding to `base`.
+pub fn gemini_cached_contents_url(base: &str) -> String {
+    let no_query = base.split('?').next().unwrap_or(base).trim_end_matches('/');
+    let root = match no_query.find("/models/") {
+        Some(idx) => &no_query[..idx],
+        None => no_query,
+    };
+    if root.ends_with("/v1beta") || root.ends_with("/v1") || root.ends_with("/v1alpha") {
+        format!("{root}/cachedContents")
+    } else {
+        format!("{root}/v1beta/cachedContents")
+    }
+}
+
+/// Cacheable prefix extracted from a finalized Gemini `generateContent` body
+/// for explicit `POST .../v1beta/cachedContents` creation & reuse.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GeminiCacheablePrefix {
+    /// Exact SHA-256 hex digest over `(model, systemInstruction, tools, archived_prefix)`.
+    pub cache_key: String,
+    /// Exact compact JSON payload for `POST .../v1beta/cachedContents`.
+    pub create_body: Vec<u8>,
+    /// Number of leading `contents` entries included in the cached prefix.
+    pub prefix_contents_count: usize,
+    /// Byte length of the cacheable prefix material (`systemInstruction`, `tools`,
+    /// and leading archived `contents`) before wrapping with model metadata.
+    pub prefix_bytes: usize,
+}
+
+/// Extract a deterministic cacheable prefix from a finalized Gemini
+/// `generateContent` JSON payload. Guarantees at least one live tail entry
+/// remains in `contents` so the subsequent `generateContent` call is always valid.
+pub fn gemini_extract_cacheable_prefix_from_payload(
+    model: &str,
+    payload: &[u8],
+    requested_prefix_contents: usize,
+) -> Option<GeminiCacheablePrefix> {
+    let root: Value = serde_json::from_slice(payload).ok()?;
+    let obj = root.as_object()?;
+    if obj.contains_key("cachedContent") {
+        return None;
+    }
+    let contents = obj.get("contents").and_then(Value::as_array)?;
+    if contents.is_empty() {
+        return None;
+    }
+    let prefix_contents_count = requested_prefix_contents.min(contents.len().saturating_sub(1));
+    let system = obj.get("systemInstruction").cloned();
+    let tools = obj.get("tools").cloned();
+    if system.is_none() && tools.is_none() && prefix_contents_count == 0 {
+        return None;
+    }
+    let model_resource = if model.starts_with("models/") {
+        model.to_owned()
+    } else {
+        format!("models/{model}")
+    };
+    let mut create_obj = Map::new();
+    create_obj.insert("model".to_owned(), Value::String(model_resource));
+    let mut prefix_bytes = 0usize;
+    if let Some(sys) = system {
+        prefix_bytes += compact(&sys).len();
+        create_obj.insert("systemInstruction".to_owned(), sys);
+    }
+    if let Some(tools_val) = tools {
+        prefix_bytes += compact(&tools_val).len();
+        create_obj.insert("tools".to_owned(), tools_val);
+    }
+    if prefix_contents_count > 0 {
+        let prefix_slice = Value::Array(contents[..prefix_contents_count].to_vec());
+        prefix_bytes += compact(&prefix_slice).len();
+        create_obj.insert("contents".to_owned(), prefix_slice);
+    }
+    let create_body = compact(&Value::Object(create_obj));
+    let digest = Sha256::digest(&create_body);
+    let cache_key = hex::encode(digest);
+    Some(GeminiCacheablePrefix {
+        cache_key,
+        create_body,
+        prefix_contents_count,
+        prefix_bytes,
+    })
+}
+
+/// Rewrite a finalized Gemini `generateContent` JSON payload to reference an
+/// active `cachedContent` resource, omitting `systemInstruction`, `tools`, and
+/// the first `prefix_contents_count` entries of `contents`.
+pub fn gemini_apply_cached_content_to_payload(
+    payload: &[u8],
+    cache_name: &str,
+    prefix_contents_count: usize,
+) -> Option<Vec<u8>> {
+    if cache_name.trim().is_empty() {
+        return None;
+    }
+    let mut root: Value = serde_json::from_slice(payload).ok()?;
+    let obj = root.as_object_mut()?;
+    let contents = obj.get_mut("contents")?.as_array_mut()?;
+    if prefix_contents_count >= contents.len() {
+        return None;
+    }
+    if prefix_contents_count > 0 {
+        contents.drain(..prefix_contents_count);
+    }
+    obj.remove("systemInstruction");
+    obj.remove("tools");
+    obj.insert(
+        "cachedContent".to_owned(),
+        Value::String(cache_name.to_owned()),
+    );
+    Some(compact(&root))
 }
 
 // ── prepare + seal ─────────────────────────────────────────────────────────
@@ -1597,6 +1819,64 @@ mod tests {
             .headers
             .iter()
             .any(|(k, v)| k.eq_ignore_ascii_case("x-codex-routing-hint") && v == "model=gpt-5.5"));
+        assert_eq!(wire["include"], json!(["reasoning.encrypted_content"]));
+    }
+
+    #[test]
+    fn codex_responses_replays_encrypted_reasoning_and_optional_controls() {
+        let body: Msg = serde_json::from_value(json!({
+            "model": "gpt-6.2-sol",
+            "reasoning_effort": "high",
+            "stream": true,
+            "_prompt_cache_key": "tofu:stable-cache-key",
+            "_responses_text_verbosity": "medium",
+            "_service_tier": "priority",
+            "messages": [
+                {"role": "system", "content": "Be exact"},
+                {"role": "user", "content": "check file"},
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "_responses_reasoning_items": [
+                        {
+                            "type": "reasoning",
+                            "id": "rs_123",
+                            "summary": [{"type": "summary_text", "text": "inspecting file"}],
+                            "encrypted_content": "gAAAAA_encrypted_blob"
+                        }
+                    ],
+                    "tool_calls": [
+                        {"id": "call_1", "type": "function", "function": {"name": "read_file", "arguments": "{\"path\":\"a.rs\"}"}}
+                    ]
+                },
+                {"role": "tool", "tool_call_id": "call_1", "content": "ok"}
+            ]
+        }))
+        .unwrap();
+        let sealed = prepare(
+            body,
+            Protocol::Responses,
+            &RouteSpec::plain("https://chatgpt.com/backend-api/codex", "tok"),
+        )
+        .unwrap();
+        let wire: Value = serde_json::from_slice(&sealed.payload).unwrap();
+        assert_eq!(wire["store"], false);
+        assert_eq!(wire["stream"], true);
+        assert_eq!(wire["parallel_tool_calls"], true);
+        assert_eq!(wire["include"], json!(["reasoning.encrypted_content"]));
+        assert_eq!(wire["reasoning"]["effort"], "high");
+        assert_eq!(wire["reasoning"]["summary"], "auto");
+        assert_eq!(wire["prompt_cache_key"], "tofu:stable-cache-key");
+        assert_eq!(wire["text"]["verbosity"], "medium");
+        assert_eq!(wire["service_tier"], "priority");
+        let input = wire["input"].as_array().unwrap();
+        assert_eq!(input[0]["role"], "user");
+        assert_eq!(input[1]["type"], "reasoning");
+        assert_eq!(input[1]["id"], "rs_123");
+        assert_eq!(input[1]["encrypted_content"], "gAAAAA_encrypted_blob");
+        assert_eq!(input[2]["type"], "function_call");
+        assert_eq!(input[2]["call_id"], "call_1");
+        assert_eq!(input[3]["type"], "function_call_output");
     }
 
     #[test]

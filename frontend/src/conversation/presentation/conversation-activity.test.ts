@@ -63,4 +63,22 @@ describe('shared conversation activity', () => {
     assistant.projection.waitingOn = { kind: 'dependency' };
     expect(presentConversationActivity({ turns: [assistant], streaming: false })).toMatchObject({ waiting: true, incomplete: false });
   });
+  it('surfaces compact live activity while streaming and clears it once settled', () => {
+    const running = presentConversationActivity({
+      turns: [turn('a', 'assistant', 'running')],
+      streaming: true,
+      syncHealth: 'live',
+      livePhase: { phase: 'tool_exec', tools: ['delegate_project_work', 'conversation_tail'], model: 'deepseek-v4.1-flash' },
+    });
+    expect(running.liveActivity).toEqual({
+      label: 'delegate_project_… +1',
+      title: 'delegate_project_work, conversation_tail · deepseek-v4.1-flash',
+    });
+    const settled = presentConversationActivity({
+      turns: [turn('a', 'assistant', 'completed')],
+      streaming: false,
+      livePhase: { phase: 'tool_exec', tools: ['delegate_project_work'] },
+    });
+    expect(settled.liveActivity).toBeNull();
+  });
 });

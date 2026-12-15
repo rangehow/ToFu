@@ -1390,7 +1390,6 @@ fn convolve_stereo_reverb(send_stereo: &[f32], sr: u32, decay_s: f32) -> Vec<f32
     out
 }
 
-#[allow(clippy::too_many_arguments)]
 fn mix_slice_into_bus(
     bus: &mut [f32],
     sr: u32,
@@ -2081,7 +2080,6 @@ pub fn compute_audio_qa(
 
 /// Pure-Rust broadcast mixer for a voiceover narration track and/or looping background music
 /// track with smooth sidechain ducking and EBU R128 loudness normalization.
-#[allow(clippy::too_many_arguments)]
 pub fn mix_narration_with_bgm(
     narration_path: Option<&Path>,
     bgm_path: Option<&Path>,

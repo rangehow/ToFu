@@ -22,11 +22,12 @@ use serde_json::{json, Map, Value};
 use tofu_contracts::conversation_supervision::{
     audit_record_key, check_supervision_dag, classify_run_state, compute_snapshot_sig,
     compute_state_sig, compute_transition_sig, excerpt_text, extract_decision_pending_question,
-    extract_turn_pending_questions, parse_state_filters, parse_watch_events, summarize_turn_tools,
-    supervision_edge_key, turn_ended_awaiting_human, turn_has_awaiting_stdin, watch_record_key,
-    InterventionAction, PendingQuestion, RunState, RunStateInputs, SupervisionEdge,
-    SupervisionGuardError, WatchEvent, AUDIT_NAMESPACE, EDGES_NAMESPACE,
-    ERR_AMBIGUOUS_PENDING_QUESTION, ERR_NO_PENDING_QUESTION, WATCH_NAMESPACE, WATCH_WILDCARD,
+    extract_turn_pending_questions, extract_turn_settlement_cause, has_blocking_pending_question,
+    parse_state_filters, parse_watch_events, summarize_turn_tools, supervision_edge_key,
+    turn_ended_awaiting_human, turn_has_awaiting_stdin, watch_record_key, InterventionAction,
+    PendingQuestion, RunState, RunStateInputs, SupervisionEdge, SupervisionGuardError, WatchEvent,
+    AUDIT_NAMESPACE, EDGES_NAMESPACE, ERR_AMBIGUOUS_PENDING_QUESTION, ERR_NO_PENDING_QUESTION,
+    WATCH_NAMESPACE, WATCH_WILDCARD,
 };
 use tofu_storage_client::StorageV2Client;
 
@@ -269,16 +270,116 @@ fn write_idempotency_receipt(
     );
 }
 
-fn read_conversation_turns(client: &StorageV2Client, owner: u64, conv_id: &str) -> Vec<Value> {
+fn read_conversation_tail_turns(
+    client: &StorageV2Client,
+    owner: u64,
+    conv_id: &str,
+    tail_turns: usize,
+) -> (Vec<Value>, Option<usize>) {
+    // 1. Bounded reverse-tail snapshot (`turn.sync.snapshot`), halving on
+    //    `database_resource_exhausted` so long-lived Coordinator conversations
+    //    never materialize full history (>64 MiB).
+    let mut cur_limit = tail_turns.clamp(1, 256);
+    let mut snapshot_exhausted = false;
+    loop {
+        let payload = json!({
+            "conversation_id": conv_id,
+            "user_id": owner,
+            "turn_limit": cur_limit,
+        });
+        match client.query("turn.sync.snapshot", payload.as_object(), None, None) {
+            Ok(Value::Object(obj)) => {
+                let turns = obj
+                    .get("turns")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let total = obj
+                    .get("turnWindow")
+                    .and_then(|w| w.get("totalTurns"))
+                    .and_then(Value::as_u64)
+                    .map(|n| n as usize);
+                if !turns.is_empty() || total == Some(0) {
+                    return (turns, total);
+                }
+                break;
+            }
+            Ok(Value::Null) => return (Vec::new(), Some(0)),
+            Err(err) if err.code == "database_resource_exhausted" => {
+                if cur_limit > 1 {
+                    cur_limit = (cur_limit / 2).max(1);
+                    continue;
+                }
+                snapshot_exhausted = true;
+                break;
+            }
+            _ => break,
+        }
+    }
+
+    // 2. Bounded main-lane page (`turn.sync.page`) works even when the
+    //    conversation is non-linear (branched/regenerated long Coordinator).
+    let mut page_limit = tail_turns.clamp(1, 96);
+    let mut expected_seq = 0_u64;
+    let mut stale_retries = 0_u8;
+    loop {
+        let payload = json!({
+            "conversation_id": conv_id,
+            "user_id": owner,
+            "lane_id": "main",
+            "before_ordinal": i64::MAX,
+            "limit": page_limit,
+            "sync_sequence": expected_seq,
+        });
+        match client.query("turn.sync.page", payload.as_object(), None, None) {
+            Ok(Value::Object(obj)) => {
+                if obj.get("stale").and_then(Value::as_bool) == Some(true) {
+                    if let Some(head) = obj.get("syncSequence").and_then(Value::as_u64) {
+                        if head != expected_seq && stale_retries < 3 {
+                            expected_seq = head;
+                            stale_retries += 1;
+                            continue;
+                        }
+                    }
+                    break;
+                }
+                let turns = obj
+                    .get("turns")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let total = obj
+                    .get("totalTurns")
+                    .or_else(|| obj.get("turnWindow").and_then(|w| w.get("totalTurns")))
+                    .and_then(Value::as_u64)
+                    .map(|n| n as usize);
+                if !turns.is_empty() || snapshot_exhausted {
+                    return (turns, total);
+                }
+                break;
+            }
+            Err(err) if err.code == "database_resource_exhausted" && page_limit > 1 => {
+                page_limit = (page_limit / 2).max(1);
+                continue;
+            }
+            _ => break,
+        }
+    }
+
+    if snapshot_exhausted {
+        return (Vec::new(), None);
+    }
+
+    // 3. Fallback for minimal/legacy test stores that implement only `turn.list`.
     let payload = json!({
         "conversation_id": conv_id,
         "user_id": owner,
         "include_projection": true,
     });
     let Ok(raw) = client.query("turn.list", payload.as_object(), None, None) else {
-        return Vec::new();
+        return (Vec::new(), None);
     };
-    match raw {
+    let turns = match raw {
         Value::Array(items) => items,
         Value::Object(obj) => obj
             .get("items")
@@ -287,7 +388,13 @@ fn read_conversation_turns(client: &StorageV2Client, owner: u64, conv_id: &str) 
             .cloned()
             .unwrap_or_default(),
         _ => Vec::new(),
-    }
+    };
+    let total = Some(turns.len());
+    (turns, total)
+}
+
+fn read_conversation_turns(client: &StorageV2Client, owner: u64, conv_id: &str) -> Vec<Value> {
+    read_conversation_tail_turns(client, owner, conv_id, DEFAULT_TAIL_TURNS).0
 }
 
 fn list_owner_queued_conversations(client: &StorageV2Client, owner: u64) -> HashSet<String> {
@@ -470,6 +577,36 @@ fn build_single_conversation_snapshot(
         .get("id")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())?;
+
+    let turns = read_conversation_tail_turns(client, owner, conv_id, 2).0;
+    build_single_conversation_snapshot_from_turns(
+        caller_conv_id,
+        meta_row,
+        &turns,
+        active_jobs,
+        active_bg,
+        decision_questions,
+        has_undrained_queue,
+        now_ms,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_single_conversation_snapshot_from_turns(
+    caller_conv_id: Option<&str>,
+    meta_row: &Value,
+    turns: &[Value],
+    active_jobs: &[Value],
+    active_bg: &[Value],
+    decision_questions: &[PendingQuestion],
+    has_undrained_queue: bool,
+    now_ms: u64,
+) -> Option<Value> {
+    let meta = meta_row.get("metadata").unwrap_or(meta_row);
+    let conv_id = meta
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())?;
     let title = meta
         .get("title")
         .and_then(Value::as_str)
@@ -477,7 +614,10 @@ fn build_single_conversation_snapshot(
         .to_owned();
     let settings = meta.get("settings").or_else(|| meta_row.get("settings"));
     let project_path = settings
-        .and_then(|s| s.get("projectPath"))
+        .and_then(|s| {
+            s.get("canonicalProjectPath")
+                .or_else(|| s.get("projectPath"))
+        })
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_owned();
@@ -492,7 +632,6 @@ fn build_single_conversation_snapshot(
         .or_else(|| meta.get("updatedAt"))
         .and_then(Value::as_u64);
 
-    let turns = read_conversation_turns(client, owner, conv_id);
     let latest_reply_turn = turns
         .iter()
         .rev()
@@ -520,6 +659,7 @@ fn build_single_conversation_snapshot(
         .or_else(|| active_jobs.iter().find_map(job_attempt_id));
     let latest_turn_status =
         latest_reply_turn.and_then(|t| t.get("status").and_then(Value::as_str));
+    let latest_turn_settlement_cause = latest_reply_turn.and_then(extract_turn_settlement_cause);
 
     let mut pending_questions = Vec::new();
     let mut seen_gids = HashSet::new();
@@ -542,18 +682,19 @@ fn build_single_conversation_snapshot(
         !active_jobs.is_empty() && active_jobs.iter().all(|job| is_job_expired(job, now_ms));
 
     let run_state = classify_run_state(&RunStateInputs {
-        has_pending_question: !pending_questions.is_empty(),
+        has_pending_question: has_blocking_pending_question(&pending_questions),
         has_awaiting_stdin,
         has_active_job: !active_jobs.is_empty(),
         has_active_bg_command: !active_bg.is_empty(),
         has_active_subtask: false,
         has_undrained_queue,
         latest_turn_status,
+        latest_turn_settlement_cause,
         latest_turn_ended_awaiting_human,
         latest_job_expired,
     });
 
-    let last_assistant_summary = extract_last_assistant_summary(&turns);
+    let last_assistant_summary = extract_last_assistant_summary(turns);
     let last_error = latest_reply_turn.and_then(extract_turn_error);
     let last_error_code = last_error
         .as_ref()
@@ -1017,12 +1158,12 @@ pub(super) fn tool_conversation_tail(cc: &CoordinationContext<'_>, args: &Value)
         })
         .unwrap_or_default();
 
-    let turns = read_conversation_turns(cc.storage.client, owner, conv_id);
-    let snap = build_single_conversation_snapshot(
-        cc.storage.client,
-        owner,
+    let (turns, total_turns_opt) =
+        read_conversation_tail_turns(cc.storage.client, owner, conv_id, tail_turns);
+    let snap = build_single_conversation_snapshot_from_turns(
         Some(cc.storage.conversation_id),
         &doc,
+        &turns,
         &active_jobs,
         &active_bg,
         &dec_qs,
@@ -1098,7 +1239,7 @@ pub(super) fn tool_conversation_tail(cc: &CoordinationContext<'_>, args: &Value)
         "active_bg_commands": snap["active_bg_commands"],
         "pending_questions": snap["pending_questions"],
         "blocking_point": blocking_point,
-        "total_turns": turns.len(),
+        "total_turns": total_turns_opt.unwrap_or(turns.len()),
         "turns": projected_turns,
     });
     ToolRun::Finished {
@@ -1109,10 +1250,10 @@ pub(super) fn tool_conversation_tail(cc: &CoordinationContext<'_>, args: &Value)
 
 fn build_blocking_point(snap: &Value, queued: bool) -> Value {
     let state = snap["run_state"].as_str().unwrap_or("idle");
-    if let Some(first_q) = snap["pending_questions"]
-        .as_array()
-        .and_then(|arr| arr.first())
-    {
+    if let Some(first_q) = snap["pending_questions"].as_array().and_then(|arr| {
+        arr.iter()
+            .find(|q| q.get("blocking").and_then(Value::as_bool).unwrap_or(true))
+    }) {
         return json!({
             "kind": "waiting_for_user",
             "guidance_id": first_q["guidance_id"],
@@ -1224,12 +1365,39 @@ pub(super) fn tool_conversation_create(cc: &CoordinationContext<'_>, args: &Valu
         .filter(|s| !s.is_empty());
 
     let now_ms = now_unix_ms();
+    let parent_folder_id =
+        read_conversation_doc(cc.storage.client, owner, cc.storage.conversation_id, false)
+            .ok()
+            .and_then(|doc| {
+                doc.get("settings")
+                    .or_else(|| doc.pointer("/metadata/settings"))
+                    .and_then(|s| s.get("folderId"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            });
     let mut settings = Map::new();
     if let Some(ref p) = project_path {
         settings.insert("projectPath".into(), json!(p));
     }
     if let Some(ref m) = model {
         settings.insert("model".into(), json!(m));
+    }
+    if !cc.storage.conversation_id.is_empty() {
+        settings.insert(
+            "parentConversationId".into(),
+            json!(cc.storage.conversation_id),
+        );
+        if cc.role.is_coordination_role() {
+            settings.insert(
+                "_coordinatorSource".into(),
+                json!(cc.storage.conversation_id),
+            );
+        }
+    }
+    if let Some(ref fid) = parent_folder_id {
+        settings.insert("folderId".into(), json!(fid));
     }
 
     let cmd_id = idempotency_key
@@ -1451,6 +1619,26 @@ fn build_target_turn_config(
             .filter(|s| !s.is_empty())
         {
             cfg.insert("sessionRole".into(), json!(role));
+        } else if settings.get("_globalRouter") == Some(&Value::Bool(true)) {
+            cfg.insert("sessionRole".into(), json!("global_router_l0"));
+        } else if settings.get("_routerWatchdog") == Some(&Value::Bool(true)) {
+            cfg.insert("sessionRole".into(), json!("watchdog"));
+        } else if settings
+            .get("_coordinatorProvision")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            cfg.insert("sessionRole".into(), json!("project_coordinator_l1"));
+        } else if let (Some(root), Some(proj)) = (
+            data_root,
+            settings.get("projectPath").and_then(Value::as_str),
+        ) {
+            let norm = normalize_project_path(proj);
+            if norm == super::coordination_runtime::router_home_path(root, owner) {
+                cfg.insert("sessionRole".into(), json!("global_router_l0"));
+            } else if norm == super::coordination_runtime::watchdog_home_path(root, owner) {
+                cfg.insert("sessionRole".into(), json!("watchdog"));
+            }
         }
     }
     cfg

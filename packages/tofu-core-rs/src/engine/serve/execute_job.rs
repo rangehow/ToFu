@@ -1316,7 +1316,7 @@ fn execute_conversation_attempt(
     };
 
     let mut client_tools = HashMap::new();
-    let session_role = super::super::tools::SessionRole::resolve_from_config(
+    let mut session_role = super::super::tools::SessionRole::resolve_from_config(
         &attempt_config,
         Some(&ctx.data_root),
         ctx.owner_user_id,
@@ -1529,6 +1529,50 @@ fn execute_conversation_attempt(
         ));
         None
     };
+    // Structural authority preservation: if this Turn is proved by storage to be
+    // the live bound Coordinator for a project/router/watchdog home, never let
+    // an unattributed wake (Watchdog, Global Router, control_conversation,
+    // conversation_intervene, or queued steer) downgrade `session_role` to
+    // `Unspecified` and strip Coordinator dispatch/review tools.
+    if session_role == super::super::tools::SessionRole::Unspecified
+        && !attempt_config
+            .contains_key(super::super::tools::coordination_runtime::DELEGATED_WORKER_SCOPE_KEY)
+        && attempt_config.get("dagNodeId").is_none()
+        && attempt_config.get("dag_node_id").is_none()
+    {
+        if let Some(binding) = coordinator_report.as_ref() {
+            let bound_path = binding.scope.project_path.trim().trim_end_matches('/');
+            let router_home = ctx
+                .data_root
+                .join("router")
+                .join(ctx.owner_user_id.to_string());
+            let watchdog_home = router_home.join(".tofu-watchdog");
+            let router_norm = router_home
+                .canonicalize()
+                .unwrap_or(router_home)
+                .to_string_lossy()
+                .trim_end_matches('/')
+                .to_owned();
+            let watchdog_norm = watchdog_home
+                .canonicalize()
+                .unwrap_or(watchdog_home)
+                .to_string_lossy()
+                .trim_end_matches('/')
+                .to_owned();
+            let upgraded = if !bound_path.is_empty() && bound_path == watchdog_norm {
+                super::super::tools::SessionRole::Watchdog
+            } else if !bound_path.is_empty() && bound_path == router_norm {
+                super::super::tools::SessionRole::GlobalRouterL0
+            } else if attempt_config.contains_key(tofu_contracts::coordinator_report::ATTEMPT_SCOPE)
+            {
+                super::super::tools::SessionRole::AttendedCoordinator
+            } else {
+                super::super::tools::SessionRole::ProjectCoordinatorL1
+            };
+            session_role = upgraded;
+            attempt_config.insert("sessionRole".into(), json!(upgraded.as_str()));
+        }
+    }
     if let Some(specs) = attempt_config
         .get_mut("tools")
         .and_then(Value::as_array_mut)
@@ -1986,11 +2030,24 @@ fn execute_conversation_attempt(
             attempt["operation"].as_str(),
             Some("checkpoint_resume" | "continue")
         );
+    let explicit_ledger_policy =
+        attempt_config.contains_key("ledgerPolicy") || attempt_config.contains_key("ledger_policy");
+    let working_view_candidate = consultation.is_none()
+        && file_worker.is_none()
+        && session_role == super::super::tools::SessionRole::Unspecified
+        && !has_project_workspace
+        && !explicit_ledger_policy
+        && !crate::pyjson::truthy(attempt_config.get("transient"))
+        && !crate::pyjson::truthy(attempt_config.get("autopilot"))
+        && !crate::pyjson::truthy(attempt_config.get("goalRunId"))
+        && !crate::pyjson::truthy(attempt_config.get("systemPrompt"))
+        && !crate::pyjson::truthy(attempt_config.get("system_prompt"));
     let ledger_operation_eligible = !matches!(
         attempt["operation"].as_str(),
         Some("regenerate" | "answer_guidance")
     );
     let ledger_will_be_active = ledger_operation_eligible
+        && !working_view_candidate
         && !conversation_id.is_empty()
         && consultation.is_none()
         && file_worker.is_none()
@@ -2014,67 +2071,84 @@ fn execute_conversation_attempt(
     let mut initial_disclosed_tools: Vec<String> = Vec::new();
 
     if should_advertise_role_surface {
-        let owner_mcp_tools = if prefetch_surface_state {
+        let owner_mcp_tools = if session_role != super::super::tools::SessionRole::Unspecified {
+            Vec::new()
+        } else if prefetch_surface_state {
             prefetched_mcp_tools
-        } else if session_role == super::super::tools::SessionRole::Unspecified {
+        } else {
             ctx.mcp_client
                 .as_ref()
                 .map(|client| client.openai_tool_defs(ctx.owner_user_id))
                 .unwrap_or_default()
-        } else {
-            Vec::new()
         };
         let mut specs = attempt_config
             .remove("tools")
             .and_then(|v| v.as_array().cloned())
             .unwrap_or_default();
-        super::super::tools::surface::advertise_role_tools(
-            &mut specs,
-            &super::super::tools::surface::ToolSurfaceOptions {
-                role: session_role,
-                config: &attempt_config,
-                ledger_active: ledger_will_be_active,
-                can_write_worker: !worker_read_only,
-                has_git_workspace,
-                conversation_input_allowed,
-                has_project_workspace,
-                mcp_tools: &owner_mcp_tools,
-            },
-        );
-        let stored_baseline_row = if prefetch_surface_state {
-            prefetched_baseline_row
+        let surface_opts = super::super::tools::surface::ToolSurfaceOptions {
+            role: session_role,
+            config: &attempt_config,
+            ledger_active: ledger_will_be_active,
+            can_write_worker: !worker_read_only,
+            has_git_workspace,
+            conversation_input_allowed,
+            has_project_workspace,
+            mcp_tools: &owner_mcp_tools,
+        };
+        super::super::tools::surface::advertise_role_tools(&mut specs, &surface_opts);
+        // Never advertise coordinator reporting/board tools on attempts where
+        // the Coordinator report binding was refused (e.g., attended Continue /
+        // checkpoint_resume recovery turns, which never own the board).
+        if coordinator_report.is_none() {
+            specs.retain(|spec| {
+                !matches!(
+                    spec["function"]["name"].as_str(),
+                    Some(
+                        super::super::tools::coordinator_report::NAME
+                            | super::super::tools::coordinator_board::NAME
+                    )
+                )
+            });
+        }
+        let (stored_baseline_row, stored_disclosure_row) = if prefetch_surface_state {
+            (prefetched_baseline_row, prefetched_disclosure_row)
         } else if !conversation_id.is_empty() {
-            let get_p = json!({"namespace": baseline_ns, "key": baseline_key});
-            ctx.client
-                .query("record.get", get_p.as_object(), None, None)
-                .ok()
-                .filter(|v| !v.is_null())
+            let baseline_req = (
+                "record.get".to_owned(),
+                json!({"namespace": baseline_ns, "key": baseline_key})
+                    .as_object()
+                    .cloned(),
+            );
+            let disclosure_req = (
+                "record.get".to_owned(),
+                json!({"namespace": disclosure_ns, "key": baseline_key})
+                    .as_object()
+                    .cloned(),
+            );
+            let mut results = ctx
+                .client
+                .query_many(&[baseline_req, disclosure_req], None)
+                .into_iter();
+            let baseline_row = results.next().and_then(Result::ok).filter(|v| !v.is_null());
+            let disclosure_row = results.next().and_then(Result::ok).filter(|v| !v.is_null());
+            (baseline_row, disclosure_row)
         } else {
-            None
+            (None, None)
         };
         let prev_baseline = stored_baseline_row
             .as_ref()
             .and_then(|row| row.get("value"))
             .or_else(|| attempt_config.get("_toolWireBaseline"));
-        if !conversation_id.is_empty() {
-            let disclosure_row = if prefetch_surface_state {
-                prefetched_disclosure_row
-            } else {
-                let disc_p = json!({"namespace": disclosure_ns, "key": baseline_key});
-                ctx.client
-                    .query("record.get", disc_p.as_object(), None, None)
-                    .ok()
-                    .filter(|v| !v.is_null())
-            };
-            if let Some(row) = disclosure_row {
-                if let Some(arr) = row.pointer("/value/names").and_then(Value::as_array) {
-                    initial_disclosed_tools = arr
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_owned)
-                        .collect();
-                }
-            }
+        if let Some(arr) = stored_disclosure_row
+            .as_ref()
+            .and_then(|row| row.pointer("/value/names"))
+            .and_then(Value::as_array)
+        {
+            initial_disclosed_tools = arr
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect();
         }
         let compaction_epoch = attempt_config
             .get("_compactionEpoch")
@@ -2083,12 +2157,15 @@ fn execute_conversation_attempt(
             .unwrap_or(0);
         let surface_profile =
             super::super::tools::SurfaceProfile::resolve(session_role, &attempt_config);
-        let mut deferred_deliverables =
+        let mut deferred_searchable =
+            super::super::tools::surface::deferred_role_tool_specs(&surface_opts);
+        deferred_searchable.extend(
             super::super::tools::surface::deferred_deliverable_tool_specs_for(
                 session_role,
                 !worker_read_only,
-            );
-        deferred_deliverables.extend(
+            ),
+        );
+        deferred_searchable.extend(
             super::super::tools::surface::deferred_rich_response_tool_specs(
                 surface_profile,
                 response_publication.is_some(),
@@ -2096,7 +2173,7 @@ fn execute_conversation_attempt(
         );
         let projection = super::super::tools::surface::reconcile_turn_tool_surface_with_deferred(
             specs,
-            &deferred_deliverables,
+            &deferred_searchable,
             &attempt_config,
             ctx.owner_user_id,
             conversation_id,
@@ -2509,6 +2586,45 @@ fn execute_conversation_attempt(
     if deadline_notice {
         attempt_config.insert("tools".into(), json!([]));
     }
+    let _mcp_elicitation_guard = ctx.mcp_client.as_ref().and_then(|mcp_client| {
+        if !mcp_client.is_unspawned_without_enabled_servers(ctx.owner_user_id) {
+            let mut roots = vec![tools.workspace.clone()];
+            for extra in &tools.extra_workspace_roots {
+                if !roots.contains(extra) {
+                    roots.push(extra.clone());
+                }
+            }
+            let _ = mcp_client.set_workspace_roots(ctx.owner_user_id, &roots);
+        }
+        (conversation_input_allowed && !conversation_id.is_empty()).then(|| {
+            let gates = Arc::clone(&ctx.human_gates);
+            let owner = ctx.owner_user_id;
+            let conv_id = conversation_id.to_owned();
+            let turn = turn_id.to_owned();
+            let storage = Arc::clone(&ctx.client);
+            let data_root = ctx.data_root.clone();
+            let elicit_cancel = cancel.clone();
+            mcp_client.bind_elicitation_handler(Arc::new(move |params| {
+                ProductionToolPort::relay_mcp_elicitation_via_gate(
+                    &gates,
+                    owner,
+                    Some(&storage),
+                    Some(&conv_id),
+                    Some(&turn),
+                    Some(data_root.as_path()),
+                    &params,
+                    &elicit_cancel,
+                )
+            }))
+        })
+    });
+    let mcp_live_tools = ctx.mcp_client.as_ref().map(|mcp_client| {
+        super::super::tools::mcp::McpLiveCatalogToolPort::new(
+            &tools,
+            Arc::clone(mcp_client),
+            ctx.owner_user_id,
+        )
+    });
     let no_tools = project_consultation::NoTools { planner };
     let tool_port: &dyn ToolPort = match (&file_worker, &automation_mcp) {
         _ if planner => &no_tools,
@@ -2517,7 +2633,10 @@ fn execute_conversation_attempt(
         (None, None) if consultation.is_some() || staged_automation_agent || deadline_notice => {
             &no_tools
         }
-        (None, None) => &tools,
+        (None, None) => match &mcp_live_tools {
+            Some(live) => live,
+            None => &tools,
+        },
     };
     let file_schemas = file_worker.as_ref().map(|worker| {
         worker
@@ -2927,19 +3046,26 @@ fn execute_conversation_attempt(
                     mailbox_blocks,
                 ) = std::thread::scope(|scope| {
                     let msg_h = scope.spawn(|| {
-                        let working_view =
-                            if !ledger_eligible && consultation.is_none() && file_worker.is_none() {
-                                working_view::WorkingView::read(
-                                    &ctx.client,
-                                    &identity,
-                                    &attempt,
-                                    &turn,
-                                    &attempt_config,
-                                    &model,
-                                )
-                            } else {
-                                None
-                            };
+                        // Plain text-only non-project conversations (and non-ledger
+                        // backends/fallbacks) attempt `WorkingView::read` so scheduled
+                        // compaction and compressed working-view continuations stay
+                        // live; when `WorkingView::read` declines, `use_ledger` below
+                        // activates the unified `turn.ledger.*` context ledger.
+                        let working_view = if (working_view_candidate || !ledger_eligible)
+                            && consultation.is_none()
+                            && file_worker.is_none()
+                        {
+                            working_view::WorkingView::read(
+                                &ctx.client,
+                                &identity,
+                                &attempt,
+                                &turn,
+                                &attempt_config,
+                                &model,
+                            )
+                        } else {
+                            None
+                        };
                         if let Some((view_scope, view)) = working_view {
                             (Some(view_scope), Ok(view))
                         } else if let Some(admission) = &consultation {
@@ -3356,6 +3482,7 @@ fn execute_conversation_attempt(
                                             sleep_fn: None,
                                             circuit_breaker: provider.circuit_breaker.clone(),
                                             wire_extras: None,
+                                            oauth_manager: provider.oauth_manager.clone(),
                                         })
                                     });
                                 let scheduled_scope = working_view.as_ref().and_then(|view| {
@@ -3611,10 +3738,11 @@ fn execute_conversation_attempt(
                     }
                 }
             }
-            if cancel.reason().as_deref() == Some(attended_deadline::EXCEEDED)
+            let closed_job = if cancel.reason().as_deref() == Some(attended_deadline::EXCEEDED)
                 || session_outcome.error_kind.as_deref() == Some("budget_exceeded")
             {
                 finish_budget_worker_job(ctx, task_id, &claim, terminal_status, error_obj.clone());
+                None
             } else {
                 finish_worker_job(
                     &ctx.client,
@@ -3622,34 +3750,71 @@ fn execute_conversation_attempt(
                     &claim,
                     terminal_status,
                     error_obj.clone(),
-                );
-            }
+                )
+            };
             if let Some(marker) = scheduled_retirement {
                 marker.retire(&ctx.client);
             }
+            // Planned-restart seamless continuation (`docs/PROJECT_COORDINATION.md`
+            // "Restart-paused Worker continuation"): when a supervisor replaces this
+            // quiesced process, hand off eligible in-flight Workers / non-attended
+            // Turns via a storage-issued successor attempt so the replacement
+            // `tofu-engine` resumes them automatically from checkpoint instead of
+            // stranding them in `stalled` and falsely notifying parent Leads with
+            // `status=cancelled`.
+            let planned_restart_successor = if cancel.reason().as_deref()
+                == Some(crate::engine::abort::PLANNED_RESTART)
+                && closed_job
+                    .as_ref()
+                    .is_none_or(|closed| !worker_cancellation_requested(closed))
+                && !super::bootstrap_turn::is_attended_checkpoint_recovery(
+                    &attempt,
+                    &attempt_config,
+                ) {
+                super::bootstrap_turn::try_dispatch_restart_successor(
+                    ctx,
+                    conversation_id,
+                    turn_id,
+                    attempt_id,
+                    None,
+                    &attempt_config,
+                )
+            } else {
+                None
+            };
             if let Some(worker_scope) = attempt_config
                 .get(super::super::tools::coordination_runtime::DELEGATED_WORKER_SCOPE_KEY)
             {
-                let worker_terminal = match terminal_status {
-                    "succeeded" => "completed",
-                    "cancelled" => "cancelled",
-                    _ => "failed",
-                };
-                super::super::tools::coordination_runtime::settle_delegated_worker_attempt(
-                    &ctx.client,
-                    ctx.owner_user_id,
-                    conversation_id,
-                    Some(attempt_id),
-                    worker_scope,
-                    worker_terminal,
-                    &session_outcome.content,
-                    session_outcome.error_kind.as_deref(),
-                    &ctx.data_root,
-                    cancel
-                        .reason()
-                        .and_then(|reason| ctx.registry.stop_attribution_for(task_id, &reason))
-                        .as_ref(),
-                );
+                if let Some(ref successor_attempt_id) = planned_restart_successor {
+                    super::super::tools::coordination_runtime::record_delegated_worker_restart_handoff(
+                        &ctx.client,
+                        ctx.owner_user_id,
+                        worker_scope,
+                        attempt_id,
+                        successor_attempt_id,
+                    );
+                } else {
+                    let worker_terminal = match terminal_status {
+                        "succeeded" => "completed",
+                        "cancelled" => "cancelled",
+                        _ => "failed",
+                    };
+                    super::super::tools::coordination_runtime::settle_delegated_worker_attempt(
+                        &ctx.client,
+                        ctx.owner_user_id,
+                        conversation_id,
+                        Some(attempt_id),
+                        worker_scope,
+                        worker_terminal,
+                        &session_outcome.content,
+                        session_outcome.error_kind.as_deref(),
+                        &ctx.data_root,
+                        cancel
+                            .reason()
+                            .and_then(|reason| ctx.registry.stop_attribution_for(task_id, &reason))
+                            .as_ref(),
+                    );
+                }
             }
             let cancel_reason = cancel.reason();
             settle_channel_outbox_delivery(
@@ -4743,6 +4908,7 @@ fn hydrate_queued_turn_config(
         "externalRuntime",
         tofu_oauth::antigravity::ATTEMPT_ACCOUNT,
         "thinkingDepth",
+        "sessionRole",
         "projectPath",
         "projectPaths",
         "readOnlyPaths",
@@ -4753,7 +4919,6 @@ fn hydrate_queued_turn_config(
         "browserEnabled",
         "codeExecEnabled",
         "memoryEnabled",
-        "planMode",
         "uiLang",
     ] {
         let should_fill = match next_config.get(key) {
@@ -4810,6 +4975,28 @@ fn hydrate_queued_turn_config(
             .is_some_and(|s| !s.trim().is_empty())
         {
             next_config.insert("sessionRole".into(), json!("project_coordinator_l1"));
+        } else if !project.is_empty()
+            && !next_config
+                .contains_key(super::super::tools::coordination_runtime::DELEGATED_WORKER_SCOPE_KEY)
+            && settings.get("workerAssignmentId").is_none()
+        {
+            let mut hasher = sha2::Sha256::new();
+            hasher.update(project.as_bytes());
+            let bkey = format!("{}:{:x}", ctx.owner_user_id, hasher.finalize());
+            let query = json!({
+                "namespace": tofu_contracts::project_dispatch::COORDINATION_BINDING_NAMESPACE,
+                "key": bkey,
+            });
+            if let Ok(row) = ctx
+                .client
+                .query("record.get", query.as_object(), None, None)
+            {
+                if row.pointer("/value/conversationId").and_then(Value::as_str)
+                    == Some(conversation_id)
+                {
+                    next_config.insert("sessionRole".into(), json!("project_coordinator_l1"));
+                }
+            }
         }
     }
 }
@@ -4818,14 +5005,18 @@ fn hydrate_queued_turn_config(
 /// before `queue.enqueue` or `turn.create_pair`.
 ///
 /// `turn.create_pair` refuses `_coordinatorReportScope` whenever `input_actor`
-/// is not `"human"` or `dispatch_principal` is absent, and rejects stale
-/// non-null `_conversationExecutionIdentity.capabilityBinding` pinned to a
-/// previous `(turnId, attemptId)`. Calling this both at steer-requeue time and
-/// at queue-drain time keeps fresh requeues clean and self-heals already-queued
+/// is not `"human"` or `dispatch_principal` is absent, refuses
+/// `_automationAgentAttemptBinding` without `automation_agent`, refuses
+/// `planMode: true` on `reply` turns, and rejects stale non-null
+/// `_conversationExecutionIdentity.capabilityBinding` pinned to a previous
+/// `(turnId, attemptId)`. Calling this both at steer-requeue time and at
+/// queue-drain time keeps fresh requeues clean and self-heals already-queued
 /// items persisted by earlier builds.
 pub(super) fn sanitize_queued_turn_config(config: &mut Map<String, Value>, is_human: bool) {
     config.remove("_resumeSource");
     config.remove("_dispatchRequestStartedAtMs");
+    config.remove("_automationAgentAttemptBinding");
+    config.remove("planMode");
     if !is_human {
         config.remove(tofu_contracts::coordinator_report::ATTEMPT_SCOPE);
         config.remove("_conversationExecutionIdentity");
@@ -5063,17 +5254,27 @@ pub(super) fn drain_next_queued_turn(
     pair_payload.insert("require_lane_idle".into(), json!(true));
     pair_payload.insert("reject_if_human_queued".into(), json!(false));
     if is_human {
-        if let Some(principal) = next_config
+        let valid_principal = next_config
             .get("_conversationExecutionIdentity")
+            .filter(|id| {
+                id.get("version").and_then(Value::as_u64) == Some(1)
+                    && id.get("attended") == Some(&Value::Bool(true))
+            })
             .and_then(|id| id.get("principal"))
-            .filter(|p| p.is_object())
-        {
-            pair_payload.insert("dispatch_principal".into(), principal.clone());
+            .filter(|p| {
+                p.is_object()
+                    && p.get("kind").and_then(Value::as_str) == Some("user")
+                    && p.get("owner_user_id").and_then(Value::as_u64) == Some(ctx.owner_user_id)
+            })
+            .cloned();
+        if let Some(principal) = valid_principal {
+            pair_payload.insert("dispatch_principal".into(), principal);
         } else {
-            // `turn.create_pair` requires `dispatch_principal` whenever
-            // `_coordinatorReportScope` is carried; strip any inherited scope
-            // if the queued human item has no attended principal.
+            // `turn.create_pair` requires a valid `dispatch_principal` whenever
+            // `_coordinatorReportScope` or `_conversationExecutionIdentity` is
+            // carried; strip stale/malformed attended keys so activation succeeds.
             next_config.remove(tofu_contracts::coordinator_report::ATTEMPT_SCOPE);
+            next_config.remove("_conversationExecutionIdentity");
         }
     }
     pair_payload.insert("config".into(), Value::Object(next_config));
@@ -5110,6 +5311,27 @@ pub(super) fn drain_next_queued_turn(
                 None,
             );
             QueueDrainOutcome::LaneBusy
+        }
+        Err(err) if err.code == "database_protocol_error" => {
+            // A non-retryable protocol error (e.g. a legacy malformed queue item)
+            // will never succeed on future lease replays. Finalize it out of the
+            // head of the queue so it cannot wedge the Coordinator forever.
+            eprintln!(
+                "tofu-engine serve: retiring unactivatable queued item {queue_id} on {conversation_id}: {}: {}",
+                err.code, err.message
+            );
+            let _ = ctx.client.command(
+                "queue.finalize",
+                json!({
+                    "user_id": ctx.owner_user_id,
+                    "conv_id": conversation_id,
+                    "queue_id": queue_id,
+                })
+                .as_object(),
+                Some(&format!("queue-finalize-poison:{queue_id}")),
+                None,
+            );
+            QueueDrainOutcome::Failed
         }
         Err(err) => {
             eprintln!(
@@ -7379,5 +7601,40 @@ mod settlement_and_queue_tests {
         drop(lease);
         worker.join().unwrap();
         let _ = std::fs::remove_dir_all(&root_path);
+    }
+
+    #[test]
+    fn sanitize_queued_turn_config_strips_plan_mode_and_automation_binding_for_nonhuman() {
+        let mut cfg = serde_json::Map::new();
+        cfg.insert("sessionRole".into(), json!("project_coordinator_l1"));
+        cfg.insert("planMode".into(), json!(true));
+        cfg.insert(
+            "_automationAgentAttemptBinding".into(),
+            json!({"attempt": "a1"}),
+        );
+        cfg.insert(
+            "_coordinatorReportScope".into(),
+            json!({"projectPath": "/repo"}),
+        );
+        cfg.insert("model".into(), json!("deepseek-v4.1-flash"));
+
+        sanitize_queued_turn_config(&mut cfg, false);
+        assert_eq!(
+            cfg.get("sessionRole").and_then(Value::as_str),
+            Some("project_coordinator_l1"),
+            "nonhuman wake must preserve explicit sessionRole so Lead dispatch tools are never stripped"
+        );
+        assert!(
+            !cfg.contains_key("planMode"),
+            "planMode must be stripped on queued nonhuman wakes"
+        );
+        assert!(
+            !cfg.contains_key("_automationAgentAttemptBinding"),
+            "_automationAgentAttemptBinding must be stripped on queued nonhuman wakes"
+        );
+        assert!(
+            !cfg.contains_key("_coordinatorReportScope"),
+            "attended _coordinatorReportScope must be stripped on nonhuman wakes"
+        );
     }
 }

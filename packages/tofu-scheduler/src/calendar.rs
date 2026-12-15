@@ -289,7 +289,6 @@ fn parts(value: DateTime<Utc>) -> Option<UtcParts> {
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn next_after(
     expression: &str,
     timezone: &str,

@@ -1246,7 +1246,6 @@ fn missing_account_err() -> OAuthError {
 }
 
 /// Complete an OAuth account flow (`SubscriptionAccounts.complete`).
-#[allow(clippy::too_many_arguments)]
 pub fn accounts_complete_oauth(
     rows: &[Value],
     namespace: &str,
@@ -1399,7 +1398,6 @@ pub fn accounts_check_duplicate_subject(
 }
 
 /// Attach a newly staged plan or companion API-credit credential & account row.
-#[allow(clippy::too_many_arguments)]
 pub fn accounts_apply_plan_add(
     document: &Value,
     rows: &[Value],
@@ -1461,7 +1459,6 @@ pub fn accounts_apply_plan_add(
 }
 
 /// Apply rekey mutation for a plan or companion API-credit credential & row.
-#[allow(clippy::too_many_arguments)]
 pub fn accounts_apply_plan_rekey(
     document: &Value,
     rows: &[Value],
@@ -1545,7 +1542,6 @@ pub fn accounts_apply_plan_rekey(
 }
 
 /// Apply rename/default/remove across credit, plan, and OAuth account branches.
-#[allow(clippy::too_many_arguments)]
 pub fn accounts_apply_update(
     document: &Value,
     rows: &[Value],

@@ -184,6 +184,14 @@
 .coordination-graph-edges [data-edge-kind="dispatch"] { stroke-dasharray: 4 4; }
 .coordination-graph-edges [data-edge-kind="dependency"] { stroke: var(--accent); stroke-width: 2; }
 .coordination-graph-edges [data-edge-kind="rework"] { stroke: var(--warning-text); stroke-dasharray: 2 3; }
+.coordination-graph-edges path[data-edge-active="true"] {
+  stroke: var(--accent);
+  stroke-width: 2.5;
+  opacity: 1;
+}
+.coordination-graph-edges path[data-edge-dim="true"] {
+  opacity: 0.28;
+}
 .coordination-graph-node {
   --graph-x: var(--graph-x-3); --graph-y: var(--graph-y-3);
   position: absolute; left: calc(var(--graph-x) * var(--space-4)); top: calc(var(--graph-y) * var(--space-4));
@@ -195,8 +203,64 @@
 .coordination-graph-node[data-node-kind="coordinator"] { border-color: var(--accent); background: var(--accent-subtle); }
 .coordination-graph-node[data-node-kind="reference"] { border-style: dashed; }
 .coordination-graph-node[data-selected="true"] { outline: var(--control-edge-inset) solid var(--accent); }
-.coordination-graph-node button { min-width: 0; max-height: calc(4 * var(--space-4)); overflow: hidden; justify-content: flex-start; text-align: start; }
-.coordination-node-title { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; line-height: var(--leading-tight); }
+.coordination-graph-node[data-connected="true"] { border-color: var(--accent); }
+.coordination-graph-node button { min-width: 0; max-height: calc(3 * var(--space-4)); overflow: hidden; justify-content: flex-start; text-align: start; }
+.coordination-node-title { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; line-height: var(--leading-tight); }
+.coordination-node-meta {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1);
+  min-width: 0;
+}
+.coordination-node-state-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: var(--space-0) var(--space-1-5);
+  border-radius: var(--radius-full);
+  border: var(--control-edge-inset) solid var(--border-light);
+  background: var(--surface-panel);
+  color: var(--text-secondary);
+  font-size: var(--font-size-xs);
+  font-weight: var(--weight-medium);
+  line-height: 1.3;
+  white-space: nowrap;
+}
+.coordination-node-state-pill[data-status="running"] {
+  background: var(--accent-subtle);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.coordination-node-state-pill[data-status="completed"] {
+  background: var(--success-bg);
+  border-color: var(--success-border);
+  color: var(--success-text);
+}
+.coordination-node-state-pill[data-status="failed"] {
+  background: var(--error-bg);
+  border-color: var(--error-border);
+  color: var(--error-text);
+}
+.coordination-node-state-pill[data-status="blocked"] {
+  background: var(--warning-bg);
+  border-color: var(--warning-border);
+  color: var(--warning-text);
+}
+.coordination-node-elapsed,
+.coordination-node-deps {
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  font-variant-numeric: tabular-nums;
+  color: var(--text-tertiary);
+  white-space: nowrap;
+}
+.coordination-inspector-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
 .coordination-node-signal { display: inline-flex; align-items: center; justify-content: center; min-height: var(--space-6); font-size: var(--font-size-lg); color: var(--text-secondary); }
 .coordination-graph-node[data-status="running"] .coordination-node-signal { color: var(--accent); }
 .coordination-graph-node[data-status="completed"] .coordination-node-signal { color: var(--success-text); }

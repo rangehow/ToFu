@@ -71,6 +71,9 @@ pub(crate) struct ResponsesTranslator {
     hidden_text_output_indices: HashSet<i64>,
     emitted_text: String,
     reasoning: ReasoningReconciler,
+    encrypted_reasoning_items: Vec<Value>,
+    encrypted_reasoning_keys: HashSet<String>,
+    pub response_id: Option<String>,
 }
 
 fn protocol_error(message: &str) -> Vec<Translated> {
@@ -138,6 +141,50 @@ impl ResponsesTranslator {
         self.completed_slots.contains(&slot)
     }
 
+    pub(crate) fn take_encrypted_reasoning_items(&mut self) -> Vec<Value> {
+        std::mem::take(&mut self.encrypted_reasoning_items)
+    }
+
+    fn record_encrypted_reasoning_item(&mut self, item: &Map<String, Value>) {
+        let Some(encrypted) = item
+            .get("encrypted_content")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return;
+        };
+        let id = item
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let dedup_key = match &id {
+            Some(item_id) => format!("id:{item_id}"),
+            None => format!("enc:{encrypted}"),
+        };
+        if !self.encrypted_reasoning_keys.insert(dedup_key) {
+            return;
+        }
+        let summary = item
+            .get("summary")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let mut obj = Map::new();
+        obj.insert("type".to_owned(), json!("reasoning"));
+        if let Some(item_id) = id {
+            obj.insert("id".to_owned(), Value::String(item_id));
+        }
+        obj.insert("summary".to_owned(), Value::Array(summary));
+        obj.insert(
+            "encrypted_content".to_owned(),
+            Value::String(encrypted.to_owned()),
+        );
+        self.encrypted_reasoning_items.push(Value::Object(obj));
+    }
+
     fn chunk(
         &mut self,
         delta: Value,
@@ -162,7 +209,8 @@ impl ResponsesTranslator {
         match texts {
             Ok(texts) => texts
                 .into_iter()
-                .map(|text| self.chunk(json!({ "reasoning_content": text }), None, None))
+                .filter(|text| !text.is_empty())
+                .map(Translated::ThinkingDelta)
                 .collect(),
             Err(error) => protocol_error(&error),
         }
@@ -609,6 +657,11 @@ impl ResponsesTranslator {
             Ok(texts) => out.extend(self.reasoning_chunks(Ok(texts))),
             Err(error) => return Ok(protocol_error(&error)),
         }
+        for item in &output {
+            if item.get("type").and_then(Value::as_str) == Some("reasoning") {
+                self.record_encrypted_reasoning_item(item);
+            }
+        }
         let raw_usage = response
             .get("usage")
             .filter(|u| truthy(Some(u)))
@@ -624,6 +677,17 @@ impl ResponsesTranslator {
     }
 
     pub(crate) fn translate(&mut self, event: &Map<String, Value>) -> Flow<Vec<Translated>> {
+        if self.response_id.is_none() {
+            if let Some(id) = event
+                .get("response")
+                .and_then(Value::as_object)
+                .and_then(|r| r.get("id"))
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+            {
+                self.response_id = Some(id.to_owned());
+            }
+        }
         let etype = match event.get("type") {
             None => "",
             Some(Value::String(text)) => text.as_str(),
@@ -668,13 +732,23 @@ impl ResponsesTranslator {
                 if hidden_index || hidden_by_agent {
                     return Ok(Vec::new());
                 }
-                Ok(vec![self.chunk(json!({ "content": delta }), None, None)])
+                self.emitted_text.push_str(&delta);
+                if delta.is_empty() {
+                    Ok(Vec::new())
+                } else {
+                    Ok(vec![Translated::TextDelta(delta)])
+                }
             }
             "response.refusal.delta" => {
                 let Some(delta) = text_or_null(event.get("delta")) else {
                     return Ok(protocol_error("refusal.delta delta must be text or null"));
                 };
-                Ok(vec![self.chunk(json!({ "content": delta }), None, None)])
+                self.emitted_text.push_str(&delta);
+                if delta.is_empty() {
+                    Ok(Vec::new())
+                } else {
+                    Ok(vec![Translated::TextDelta(delta)])
+                }
             }
             "response.output_item.added" => {
                 let Some(item) = event.get("item").and_then(Value::as_object) else {
@@ -733,11 +807,10 @@ impl ResponsesTranslator {
                     .entry(slot)
                     .or_default()
                     .push_str(&delta);
-                Ok(vec![self.chunk(
-                    json!({"tool_calls": [{"index": slot, "function": {"arguments": delta}}]}),
-                    None,
-                    None,
-                )])
+                Ok(vec![Translated::ToolArgDelta {
+                    index: slot as usize,
+                    arguments: delta,
+                }])
             }
             "response.function_call_arguments.done" => {
                 let slot = match self.slot_for(event.get("item_id"), event.get("output_index"))? {
@@ -754,8 +827,9 @@ impl ResponsesTranslator {
                     Ok(Some(slot)) => slot,
                 };
                 match self.complete_arguments(slot, event.get("arguments"), etype) {
-                    Ok(chunks) => {
+                    Ok(mut chunks) => {
                         self.completed_slots.insert(slot);
+                        chunks.push(Translated::BlockClosed(slot as usize));
                         Ok(chunks)
                     }
                     Err(error) => Ok(protocol_error(&error)),
@@ -769,11 +843,12 @@ impl ResponsesTranslator {
                     Some("function_call") => {
                         let indices = [event.get("output_index")];
                         match self.reconcile_function_calls(&[item], etype, Some(&indices))? {
-                            Ok(chunks) => {
+                            Ok(mut chunks) => {
                                 if let Ok(Ok(Some(slot))) =
                                     self.slot_for(item.get("id"), event.get("output_index"))
                                 {
                                     self.completed_slots.insert(slot);
+                                    chunks.push(Translated::BlockClosed(slot as usize));
                                 }
                                 Ok(chunks)
                             }
@@ -781,6 +856,7 @@ impl ResponsesTranslator {
                         }
                     }
                     Some("reasoning") => {
+                        self.record_encrypted_reasoning_item(item);
                         let texts = self.reasoning.item(item, event.get("output_index"), false);
                         Ok(self.reasoning_chunks(texts))
                     }

@@ -85,6 +85,15 @@
 #                                 so its bytes belong to no single tree
 #                                 (no answer, no status, or an empty body). Not a
 #                                 mismatch: a mismatch is a measurement.
+#    artifact-unreceipted    33  a binary about to be published has no VERIFIED
+#                                 receipt covering its sha256 (the 2026-12-13
+#                                 audit: engine on disk 555a43d7, receipts naming
+#                                 three other digests)
+#    build-literals-unverified 34  the receipt's byte binding did not verify: a
+#                                 literal the tree's own commits introduce is not
+#                                 in the bytes, or the manager's embedded source
+#                                 fingerprint is not this tree's. The refusal names
+#                                 the literal and the file that introduced it.
 #
 #  A fifth property: A PUBLISH THAT ALREADY RESTARTED IS NEVER REPORTED AS A
 #  PLAIN FAILURE. The 2026-12-13 `--reuse-build` deploy published, restarted the
@@ -637,6 +646,9 @@ BUILD_FRONTEND_SOURCE="checkout"
 BUILD_FRONTEND_PATH="static/vite"
 BUILD_FRONTEND_MANIFEST="static/vite/manifest.json"
 FRONTEND_DIGEST_TOOL="$PROJECT/scripts/frontend_bundle_digest.mjs"
+# The one implementation of "are these bytes the compilation of that tree?": the
+# builder writes its measurement into the receipt and the publish gate re-runs it.
+VERIFY_TOOL="$PROJECT/scripts/release_build_verify.cjs"
 # Tracked paths a build or a deploy legitimately rewrites. The source gate
 # refuses tracked modifications OUTSIDE these: a build from a modified tree is
 # not a build of the revision its receipt names. This list is code, and a receipt
@@ -769,6 +781,14 @@ const GATE_EXIT = {
   // and HEAD agreed while the bytes came from the older tree. The receipt now
   // records both readings, and a pair that differs refuses by name.
   "build-source-moved": 32,
+  // The bytes themselves. Every other gate above compares DOCUMENTS (a revision,
+  // a sha256, a command line) and the 2026-12-13 audit produced a receipt that
+  // agreed with itself while `target/release` held binaries from two tree states.
+  // So the receipt now carries the measurement that ties bytes to tree — the
+  // literals those commits introduce — and these two refusals are what happens
+  // when it is absent (33: no receipt covers this sha) or false (34).
+  "artifact-unreceipted": 33,
+  "build-literals-unverified": 34,
 };
 
 const plan = JSON.parse(process.env.DEPLOY_BUILD_PLAN || "{}");
@@ -1182,6 +1202,90 @@ const artifacts = plan.artifacts.map((planned) => {
 });
 
 const receiptSha256 = crypto.createHash("sha256").update(raw).digest("hex");
+
+// 6. THE BINDING. Every check above compares DOCUMENTS: a revision, a sha256, a
+//    command line, a digest of a receipt. All of them can agree while the bytes
+//    on disk are the compilation of a different tree — that is exactly what the
+//    2026-12-13 audit found (`target/release/tofu-engine` on disk 555a43d7 while
+//    the receipts named three other digests, and the binaries came from at least
+//    two tree states). So the receipt must now carry the measurement that binds
+//    bytes to tree, and this gate re-runs it against the bytes it is about to
+//    publish:
+//      * absent  → the receipt was written by a builder that did not measure it
+//                  (or by an older one), so it proves nothing about these bytes:
+//                  refuse by name, because publishing it repeats the audit;
+//      * false   → the audited build already recorded a failure, name it;
+//      * literals → every literal the named commits introduced must still be in
+//                  the bytes. A stale or mixed binary cannot contain a literal
+//                  from a commit that landed after its object code was compiled.
+//                  The refusal names the literal and the file, so the operator
+//                  can see WHAT is not this tree's.
+const verification = (document.verification && typeof document.verification === "object" && !Array.isArray(document.verification))
+  ? document.verification
+  : null;
+if (!verification) {
+  refuse(
+    "build-literals-unverified",
+    `the build receipt carries no byte-binding measurement ('verification'), so nothing in it shows these bytes are the compilation of ${short(recordedRevision)}; rebuild with ./scripts/build_release_binaries.sh, which writes the measurement`,
+  );
+}
+if (document.verified !== true) {
+  const first = Array.isArray(verification.failures) ? verification.failures.find((entry) => entry && typeof entry === "object") : null;
+  refuse(
+    "build-literals-unverified",
+    first
+      ? `the audited build recorded verified=${JSON.stringify(document.verified)}: ${text(first.reason)} — ${text(first.detail)}`
+      : `the audited build recorded verified=${JSON.stringify(document.verified)} without naming a failed check, so its bytes are unverified`,
+  );
+}
+const recordedBinaries = Array.isArray(verification.binaries) ? verification.binaries : [];
+let literalsChecked = 0;
+for (const measured of artifacts) {
+  if (text(measured.kind) === "tree") continue;
+  const record = recordedBinaries.find((entry) => entry && text(entry.role) === text(measured.role));
+  if (!record) {
+    refuse(
+      "build-literals-unverified",
+      `the build receipt's verification says nothing about the '${measured.role}' binary, so ${measured.path} (sha256 ${short(measured.sha256)}) is not bound to ${short(recordedRevision)}`,
+    );
+  }
+  const literals = Array.isArray(record.literals) ? record.literals : [];
+  if (literals.length === 0) {
+    // "Nothing to check" is a different answer from "checked and passed". It is
+    // acceptable only when the checkout the receipt describes contains no
+    // workspace sources at all (a fixture project): a receipt whose
+    // `workspacePresent` is true must name literals for every binary, because
+    // otherwise a mapping hole would read as a pass.
+    if (text(record.literalStatus) === "not-applicable" && verification.workspacePresent === false) {
+      continue;
+    }
+    refuse(
+      "build-literals-unverified",
+      `the build receipt records no distinctive literal for the '${measured.role}' binary (status '${text(record.literalStatus)}'), so ${short(measured.sha256)} is not bound to ${short(recordedRevision)}`,
+    );
+  }
+  let bytes = null;
+  try {
+    bytes = fs.readFileSync(path.join(project, measured.path));
+  } catch (error) {
+    refuse(
+      "build-artifact-mismatch",
+      `cannot read ${measured.path} to re-run the receipt's literal check (${error.message}), so its bytes cannot be bound to a tree`,
+    );
+  }
+  for (const entry of literals) {
+    const literal = text(entry && entry.literal);
+    if (!literal) continue;
+    literalsChecked += 1;
+    if (!bytes.includes(Buffer.from(literal, "utf8"))) {
+      refuse(
+        "build-literals-unverified",
+        `"${literal}" is not in ${measured.path} (sha256 ${short(measured.sha256)}), but ${short(text(entry.revision))} introduced it in ${text(entry.file)}: these bytes are not the compilation of ${short(recordedRevision)}`,
+      );
+    }
+  }
+}
+
 process.stdout.write("ok\n");
 process.stdout.write(`receipt-path\t${receiptPath}\n`);
 process.stdout.write(`receipt-sha256\t${receiptSha256}\n`);
@@ -1203,6 +1307,11 @@ emit({
   reused: true,
   receipt: receiptPath,
   receiptSha256,
+  // The byte binding travels with the deploy receipt: whoever reads the slot later
+  // can see how many literals tied these bytes to that tree, and that the check ran.
+  verified: true,
+  literalsChecked,
+  verificationScope: text(recordedBinaries[0] && recordedBinaries[0].literalScope) || "own",
   artifacts: artifacts.map(artifactRecord),
 }, artifacts);
 process.exit(0);
@@ -1214,9 +1323,17 @@ NODE
 refuse_build() { # gate detail exit-code
     local gate="$1" detail="$2" code="$3"
     say "REFUSED (${gate}) — exit ${code}"
-    say "  build receipt: ${BUILD_REUSE_RECEIPT}"
+    if [ -n "${BUILD_REUSE_RECEIPT:-}" ]; then
+        say "  build receipt: ${BUILD_REUSE_RECEIPT}"
+    elif [ -n "${BUILD_ATTESTATION_RECEIPT:-}" ]; then
+        say "  build receipt: ${BUILD_ATTESTATION_RECEIPT}"
+    fi
     say "  reason: ${detail}"
-    say "  nothing was compiled and nothing was published: the audited bytes are not these bytes."
+    if [ -n "${BUILD_REUSE_RECEIPT:-}" ]; then
+        say "  nothing was compiled and nothing was published: the audited bytes are not these bytes."
+    else
+        say "  nothing was published: these bytes are not proved to be the compilation of this tree."
+    fi
     case "$gate" in
         frontend-*)
             say "  the audited build's frontend bundle is not the bundle this checkout would serve, and a deploy never"
@@ -1289,13 +1406,117 @@ measure_local_artifacts() { # inline|prebuilt
         fi
         say "warning: could not measure the artifacts this deploy built (exit $rc); the receipt will not name build provenance"
         BUILD_PROVENANCE_JSON=""
-        return 0
+    else
+        while IFS=$'\t' read -r kind a b c4; do
+            case "$kind" in
+                build-json) BUILD_PROVENANCE_JSON="$a" ;;
+            esac
+        done <<<"$out"
     fi
-    while IFS=$'\t' read -r kind a b c4; do
-        case "$kind" in
-            build-json) BUILD_PROVENANCE_JSON="$a" ;;
-        esac
-    done <<<"$out"
+    # Whatever else happened, the bytes about to be published must be bound to
+    # this tree by a verified receipt — or this deploy refuses (33/34).
+    attest_release_bytes "$mode"
+}
+
+# ── Are the bytes about to be published the compilation of THIS tree? ────────
+# Everything above measures documents. This step publishes nothing until a
+# VERIFIED receipt covers the sha256 of every binary in the tuple:
+#
+#   * the deploy's OWN compile  → the same builder that writes an audited receipt
+#     runs in `--no-build` mode against the files it just wrote, pinned to the
+#     revision read BEFORE cargo started, so it binds those bytes to that tree and
+#     writes the receipt (exit 7 = the bytes are not that tree's);
+#   * `--no-build` (publish whatever is on disk) → a verified receipt covering
+#     these exact digests must already exist; if it does not, the deploy refuses
+#     with the sha and the reason instead of publishing unaccountable bytes.
+#
+# The 2026-12-13 audit is why this is not advisory: `target/release/tofu-engine`
+# held 555a43d7 while the receipts named three other digests, and the binaries on
+# disk came from at least two tree states. A deploy that published "whatever was
+# in target/release" was publishing a mixture no receipt described.
+attest_release_bytes() { # inline|prebuilt
+    local mode="${1:-prebuilt}" revision="" rc=0 out="" err="" gate="" detail="" receipt_path="" literals=0 coverage=""
+    BUILD_ATTESTATION_RECEIPT=""
+    BUILD_ATTESTATION_LITERALS=0
+    phase build-attest
+    if [ "$mode" = "inline" ]; then
+        revision="${LOCAL_BUILD_HEAD_AT_START:-}"
+        if ! printf '%s' "$revision" | grep -Eqx '[0-9a-f]{40}'; then
+            refuse_build "build-stale-source" \
+                "this deploy compiled but did not record the revision it started from ('$revision'), so nothing can bind the bytes it produced to a tree" \
+                23
+        fi
+        err="$RUN_DIR/build-attest.log"
+        out="$(bash "$PROJECT/scripts/build_release_binaries.sh" --no-build --quiet \
+            --project "$PROJECT" --release-root "$PROJECT/data/releases" \
+            --source-revision "$revision" 2>"$err")" || rc=$?
+        receipt_path="$(printf '%s' "$out" | tail -1)"
+        if [ "$rc" -ne 0 ]; then
+            detail="$(grep -m1 'VERIFICATION FAILED' "$err" 2>/dev/null || true)"
+            case "$rc" in
+                7) gate="build-literals-unverified" ;;
+                4) gate="build-artifact-mismatch" ;;
+                *) gate="build-gate-unavailable" ;;
+            esac
+            [ -s "$err" ] && sed -n '1,6p' "$err" >&2
+            refuse_build "$gate" \
+                "${detail:-the byte-binding measurement of the compiled artifacts exited $rc}" \
+                "$( [ "$gate" = "build-literals-unverified" ] && printf '34' || printf '%s' "$rc" )"
+        fi
+        say "Attested the compiled bytes against ${revision:0:12}: $(basename "${receipt_path:-no receipt}") records verified=true"
+    else
+        revision="$(git -C "$PROJECT" rev-parse HEAD 2>/dev/null || true)"
+        say "PREBUILT (--no-build): looking for a verified receipt that covers the digests in target/release/ ..."
+    fi
+    # Coverage, for both modes: a verified receipt must describe every binary in
+    # the tuple at exactly the digest that is on disk. `--write-receipt` is never
+    # passed here — the publish gate may CONSULT a receipt, never mint one.
+    rc=0
+    coverage="$(node "$VERIFY_TOOL" coverage --project "$PROJECT" --plan-json "$(build_plan)" \
+        --revision "$revision" --receipts "$PROJECT/data/releases" 2>"$RUN_DIR/build-coverage.log")" || rc=$?
+    literals="$(printf '%s' "$coverage" | node -e '
+let raw = "";
+process.stdin.on("data", (chunk) => { raw += chunk; }).on("end", () => {
+  try {
+    const doc = JSON.parse(raw);
+    process.stdout.write(String(doc.literalsChecked || 0));
+  } catch { process.stdout.write("0"); }
+});
+' 2>/dev/null || printf '0')"
+    if [ "$rc" -ne 0 ]; then
+        detail="$(printf '%s' "$coverage" | node -e '
+let raw = "";
+process.stdin.on("data", (chunk) => { raw += chunk; }).on("end", () => {
+  try {
+    const doc = JSON.parse(raw);
+    process.stdout.write(String(doc.detail || ""));
+  } catch { process.stdout.write(""); }
+});
+' 2>/dev/null || true)"
+        refuse_build "artifact-unreceipted" \
+            "${detail:-no verified build receipt covers the binaries this deploy is about to publish; build them with ./scripts/build_release_binaries.sh or run a deploy that compiles}" \
+            33
+    fi
+    BUILD_ATTESTATION_RECEIPT="$receipt_path"
+    BUILD_ATTESTATION_LITERALS="${literals:-0}"
+    # Carry it into the provenance block, which becomes the slot receipt's `build`
+    # section: a reader can then see that these bytes were bound to that tree and
+    # how many literals did the binding.
+    if [ -n "$BUILD_PROVENANCE_JSON" ]; then
+        BUILD_PROVENANCE_JSON="$(node -e '
+const [doc, receipt, literals] = process.argv.slice(1);
+try {
+  const parsed = JSON.parse(doc);
+  parsed.verified = true;
+  parsed.literalsChecked = Number(literals) || 0;
+  if (receipt) parsed.buildReceipt = receipt;
+  process.stdout.write(JSON.stringify(parsed));
+} catch {
+  process.stdout.write(doc);
+}
+' "$BUILD_PROVENANCE_JSON" "$receipt_path" "${literals:-0}")"
+    fi
+    say "Byte binding verified: ${literals:-0} literal(s) from this tree's own commits are in the binaries, and a verified receipt covers $(basename "$SERVER_BIN") at digest ${EXPECTED_SHA:-?}."
 }
 
 # ── Scratch root: chosen by measurement, never inherited ────────────────────

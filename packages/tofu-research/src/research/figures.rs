@@ -114,7 +114,10 @@ pub fn tex_escape_math_aware(text: &str) -> String {
                 cmd.as_str(),
                 "ref" | "eqref" | "autoref" | "cref" | "Cref" | "cite" | "citep" | "citet"
             );
-            let is_style_cmd = matches!(cmd.as_str(), "textsc" | "emph" | "textbf" | "textit");
+            let is_style_cmd = matches!(
+                cmd.as_str(),
+                "textsc" | "emph" | "textbf" | "textit" | "underline" | "texttt"
+            );
             if (is_ident_cmd || is_style_cmd) && k < n && chars[k] == '{' {
                 let mut depth = 0usize;
                 let mut m = k;
@@ -281,7 +284,7 @@ pub fn fmt_num(v: f64, decimals: usize) -> String {
     }
 }
 
-/// Curated, colorblind-safe CCF-A visual palette preset.
+/// Curated, colorblind-safe CCF-A / ACL publication visual palette preset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PalettePreset {
@@ -291,12 +294,18 @@ pub enum PalettePreset {
     Editorial,
     /// Strict Okabe-Ito colorblind-safe scientific palette.
     OkabeIto,
+    /// Nature Publishing Group (NPG) colorblind-tested editorial palette.
+    Nature,
+    /// ACL / Computational Linguistics classic publication palette harmonizing with ACL darkblue.
+    Acl,
 }
 
 impl PalettePreset {
     pub fn from_name(name: Option<&str>) -> Self {
         match name.map(|s| s.trim().to_lowercase()).as_deref() {
             Some("okabe_ito" | "okabe-ito" | "colorblind") => Self::OkabeIto,
+            Some("nature" | "npg" | "nature_npg") => Self::Nature,
+            Some("acl" | "acl_classic" | "acl-classic" | "acl_main") => Self::Acl,
             _ => Self::Editorial,
         }
     }
@@ -320,6 +329,22 @@ impl PalettePreset {
                 ("tofuAmber", "E69F00"),
                 ("tofuSlate", "56B4E9"),
             ],
+            Self::Nature => [
+                ("tofuPrimary", "3C5488"), // NPG deep navy
+                ("tofuAccent", "E64B35"),  // NPG vermilion
+                ("tofuTeal", "00A087"),    // NPG emerald teal
+                ("tofuPlum", "8491B4"),    // NPG periwinkle
+                ("tofuAmber", "F39B7F"),   // NPG salmon
+                ("tofuSlate", "4DBBD5"),   // NPG cyan
+            ],
+            Self::Acl => [
+                ("tofuPrimary", "003B73"), // ACL deep sapphire
+                ("tofuAccent", "B83A2D"),  // scholarly crimson
+                ("tofuTeal", "1F7A68"),    // forest teal
+                ("tofuPlum", "5B4B8A"),    // indigo plum
+                ("tofuAmber", "C77D1A"),   // ochre gold
+                ("tofuSlate", "5A6572"),   // neutral slate
+            ],
         }
     }
 
@@ -328,6 +353,8 @@ impl PalettePreset {
         match self {
             Self::Editorial => (31.0, 90.0, 150.0),
             Self::OkabeIto => (0.0, 114.0, 178.0),
+            Self::Nature => (60.0, 84.0, 136.0),
+            Self::Acl => (0.0, 59.0, 115.0),
         }
     }
 
@@ -337,19 +364,26 @@ impl PalettePreset {
         for (name, hex) in self.series_colors() {
             lines.push(format!("\\definecolor{{{name}}}{{HTML}}{{{hex}}}"));
         }
+        let (tint_blue, tint_coral, tint_teal, tint_amber, tint_plum, cite_blue) = match self {
+            Self::Nature => ("EDF1F8", "FDEEEB", "E8F6F4", "FEF3EE", "F1F3F8", "3C5488"),
+            Self::Acl => ("EBF1F8", "FBECEB", "EAF5F2", "FCF4E8", "F1EFF7", "003B73"),
+            Self::Editorial | Self::OkabeIto => {
+                ("EBF2FA", "FCF0EB", "EBF6F2", "FDF6E7", "F4EEF7", "0071BC")
+            }
+        };
         for (name, hex) in [
-            ("tofuTintBlue", "EBF2FA"),
-            ("tofuTintCoral", "FCF0EB"),
-            ("tofuTintTeal", "EBF6F2"),
-            ("tofuTintAmber", "FDF6E7"),
-            ("tofuTintPlum", "F4EEF7"),
+            ("tofuTintBlue", tint_blue),
+            ("tofuTintCoral", tint_coral),
+            ("tofuTintTeal", tint_teal),
+            ("tofuTintAmber", tint_amber),
+            ("tofuTintPlum", tint_plum),
             ("tofuTintGray", "F4F5F7"),
             ("tofuBorder", "CBD3DC"),
             ("tofuInk", "1F2933"),
             ("tofuMuted", "64748B"),
             ("tofuGain", "217346"),
             ("tofuLoss", "B83B3B"),
-            ("tofuCiteBlue", "0071BC"),
+            ("tofuCiteBlue", cite_blue),
             ("tofuGold", "D49B1A"),
         ] {
             lines.push(format!("\\definecolor{{{name}}}{{HTML}}{{{hex}}}"));
@@ -371,8 +405,10 @@ fn relative_luminance(r: f64, g: f64, b: f64) -> f64 {
     0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)
 }
 
-/// Choose `"white"` or `"tofuInk"` for optimal WCAG contrast on a blended
-/// `tofuPrimary!pct!tofuTintGray` heatmap cell.
+/// Choose `"white"` or `"tofuInk"` for optimal WCAG 2.1 AA contrast on a blended
+/// `tofuPrimary!pct!tofuTintGray` heatmap cell. Prefers dark ink until white attains
+/// WCAG 2.1 AA normal-text contrast (>= 4.5:1) and beats dark ink, avoiding washed-out
+/// white numerals on mid-tone blues.
 fn heatmap_text_color(palette: PalettePreset, pct: f64) -> &'static str {
     let (pr, pg, pb) = palette.primary_rgb();
     let (gr, gg, gb) = (244.0, 245.0, 247.0); // tofuTintGray #F4F5F7
@@ -385,10 +421,94 @@ fn heatmap_text_color(palette: PalettePreset, pct: f64) -> &'static str {
     let ink_l = relative_luminance(31.0, 41.0, 51.0); // tofuInk #1F2933
     let contrast_white = (1.0 + 0.05) / (bg_l + 0.05);
     let contrast_ink = (bg_l + 0.05) / (ink_l + 0.05);
-    if contrast_white >= contrast_ink {
+    if contrast_white >= 4.5 && contrast_white >= contrast_ink {
         "white"
     } else {
         "tofuInk"
+    }
+}
+
+/// Deterministic 32-bit FNV-1a hash for collision-free TeX legend/node identifiers.
+fn fnv1a_32(bytes: &[u8]) -> u32 {
+    let mut h: u32 = 0x811c_9dc5;
+    for &b in bytes {
+        h ^= u32::from(b);
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    h
+}
+
+/// Collect exact distinct positive x-coordinates for crisp logarithmic ticks (e.g., `8,16,32,64,128`)
+/// instead of scientific-notation powers (`10^1, 10^2`) whenever 2..=7 exact data points exist.
+fn exact_log_ticks(series: &[LineSeries]) -> Option<Vec<f64>> {
+    let mut xs: Vec<f64> = series
+        .iter()
+        .flat_map(|s| s.points.iter())
+        .map(|p| p.x)
+        .filter(|x| x.is_finite() && *x > 0.0)
+        .collect();
+    xs.sort_by(f64::total_cmp);
+    xs.dedup_by(|a, b| (*a - *b).abs() <= (*a).abs().max(1.0) * 1e-6);
+    if (2..=7).contains(&xs.len()) {
+        Some(xs)
+    } else {
+        None
+    }
+}
+
+/// Wrap a vertical bar category label cleanly across 2 horizontal lines at a word boundary
+/// when it exceeds the single-bar slot width, avoiding awkward angled tick labels.
+fn wrap_category_label_two_line(raw: &str, max_line_chars: usize) -> String {
+    let trimmed = raw.trim();
+    if trimmed.chars().count() <= max_line_chars || !trimmed.contains(' ') {
+        return tex_escape_math_aware(trimmed);
+    }
+    // Split near the horizontal midpoint on whitespace without breaking inline `$...$` math.
+    let chars: Vec<char> = trimmed.chars().collect();
+    let mid = chars.len() / 2;
+    let mut in_math = false;
+    let mut best_split: Option<usize> = None;
+    let mut best_dist = usize::MAX;
+    for (idx, &ch) in chars.iter().enumerate() {
+        if ch == '$' {
+            in_math = !in_math;
+        } else if ch == ' ' && !in_math && idx > 0 && idx + 1 < chars.len() {
+            let dist = idx.abs_diff(mid);
+            if dist < best_dist {
+                best_dist = dist;
+                best_split = Some(idx);
+            }
+        }
+    }
+    if let Some(sp) = best_split {
+        let left: String = chars[..sp].iter().collect();
+        let right: String = chars[sp + 1..].iter().collect();
+        format!(
+            "{}\\\\{}",
+            tex_escape_math_aware(left.trim()),
+            tex_escape_math_aware(right.trim())
+        )
+    } else {
+        tex_escape_math_aware(trimmed)
+    }
+}
+
+/// Choose a balanced legend column count that avoids ragged single-entry orphan rows.
+fn balanced_legend_cols(total_entries: usize, width_cm: f64) -> usize {
+    if total_entries <= 3 {
+        total_entries.max(1)
+    } else if total_entries == 4 {
+        if width_cm >= 8.2 {
+            4
+        } else {
+            2
+        }
+    } else if total_entries <= 6 {
+        3
+    } else if width_cm >= 9.0 {
+        4
+    } else {
+        3
     }
 }
 
@@ -639,8 +759,10 @@ const SERIES_MARKS: [&str; 6] = ["*", "square*", "triangle*", "diamond*", "penta
 pub fn render_line_chart_tex(spec: &LineChartSpec) -> String {
     let palette = PalettePreset::from_name(spec.palette.as_deref());
     let colors = palette.series_colors();
-    let width = spec.width_cm.unwrap_or(6.4);
-    let height = spec.height_cm.unwrap_or(4.5);
+    // 5.75cm axis width + y-axis ticks/label (~1.6cm) = ~7.35cm, fitting official ACL 7.7cm
+    // single column natively at 1.0x optical scale without downscaling or overfull hbox!
+    let width = spec.width_cm.unwrap_or(5.75);
+    let height = spec.height_cm.unwrap_or(4.20);
 
     let mut ordered: Vec<(usize, &LineSeries)> = spec.series.iter().enumerate().collect();
     ordered.sort_by_key(|(idx, s)| (!s.is_ours, *idx));
@@ -670,36 +792,42 @@ pub fn render_line_chart_tex(spec: &LineChartSpec) -> String {
         "axis line style={tofuInk!85, line width=0.7pt}".to_string(),
         "tick align=outside".to_string(),
         "tick style={tofuInk!75, line width=0.6pt}".to_string(),
-        "tick label style={font=\\footnotesize, color=tofuInk}".to_string(),
-        "label style={font=\\small, color=tofuInk}".to_string(),
-        "title style={font=\\small\\bfseries, color=tofuInk, yshift=2pt}".to_string(),
+        "tick label style={font=\\sffamily\\footnotesize, color=tofuInk}".to_string(),
+        "label style={font=\\sffamily\\small, color=tofuInk}".to_string(),
+        "title style={font=\\sffamily\\small\\bfseries, color=tofuInk, yshift=2pt}".to_string(),
         "grid=major".to_string(),
         "grid style={dashed, tofuBorder!80, line width=0.45pt}".to_string(),
         format!("xlabel={{{}}}", tex_escape_math_aware(&spec.xlabel)),
         format!("ylabel={{{}}}", tex_escape_math_aware(&spec.ylabel)),
-        "enlarge x limits=0.05".to_string(),
-        "enlarge y limits=0.12".to_string(),
+        "enlarge x limits=0.06".to_string(),
+        "enlarge y limits=0.14".to_string(),
     ];
     if let Some(title) = spec.title.as_deref().filter(|s| !s.trim().is_empty()) {
         axis_opts.push(format!("title={{{}}}", tex_escape_math_aware(title)));
     }
     if spec.log_x {
         axis_opts.push("xmode=log".to_string());
+        if let Some(ticks) = exact_log_ticks(&spec.series) {
+            let tick_str: Vec<String> = ticks.iter().map(|v| fmt_num(*v, 3)).collect();
+            let joined = tick_str.join(",");
+            axis_opts.push(format!("xtick={{{joined}}}"));
+            axis_opts.push(format!("xticklabels={{{joined}}}"));
+            axis_opts.push("minor x tick num=0".to_string());
+        }
     }
     let show_legend = ordered.len() > 1 || spec.reference_line.is_some();
     if show_legend {
         let total_entries = ordered.len() + usize::from(spec.reference_line.is_some());
-        let cols = if width <= 7.8 {
-            if total_entries <= 3 {
-                total_entries
-            } else {
-                2
-            }
+        let cols = balanced_legend_cols(total_entries, width);
+        let (leg_x, col_sep_pt) = if width <= 6.2 && cols >= 3 {
+            // Center wider 3-column legends over the full figure (including left y-axis label)
+            // so the legend fits cleanly inside ACL's 7.7cm single column with 0pt overfull.
+            ("0.42", "3.5pt")
         } else {
-            total_entries.min(4)
+            ("0.5", "6pt")
         };
         axis_opts.push(format!(
-            "legend style={{draw=none, fill=none, at={{(0.5,{})}}, anchor=south, legend columns={cols}, font=\\scriptsize, /tikz/every even column/.append style={{column sep=6pt}}}}",
+            "legend style={{draw=none, fill=none, at={{({leg_x},{})}}, anchor=south, legend columns={cols}, font=\\sffamily\\scriptsize, row sep=1pt, /tikz/every even column/.append style={{column sep={col_sep_pt}}}}}",
             if spec.title.as_deref().is_some_and(|s| !s.trim().is_empty()) {
                 "1.16"
             } else {
@@ -713,8 +841,8 @@ pub fn render_line_chart_tex(spec: &LineChartSpec) -> String {
     for (rank, (_, s)) in ordered.iter().enumerate() {
         let color = colors[rank % colors.len()].0;
         let mark = SERIES_MARKS[rank % SERIES_MARKS.len()];
-        let lw = if s.is_ours { "1.85pt" } else { "1.15pt" };
-        let ms = if s.is_ours { "2.3pt" } else { "1.8pt" };
+        let lw = if s.is_ours { "1.95pt" } else { "1.15pt" };
+        let ms = if s.is_ours { "2.5pt" } else { "1.9pt" };
         let style_extra = if s.dashed {
             ", densely dashed"
         } else if !s.is_ours && rank >= 3 {
@@ -768,7 +896,7 @@ pub fn render_line_chart_tex(spec: &LineChartSpec) -> String {
             tex_escape_math_aware(&s.name)
         };
         plots.push(format!(
-            "\\addplot[color={color}, line width={lw}{style_extra}, mark={mark}, mark size={ms}, mark options={{solid, fill={color}}}] coordinates {{{}}};\n\
+            "\\addplot[color={color}, line width={lw}{style_extra}, mark={mark}, mark size={ms}, mark options={{solid, fill={color}, draw=white, line width=0.45pt}}] coordinates {{{}}};\n\
              {}",
             coords.join(" "),
             if show_legend {
@@ -781,8 +909,10 @@ pub fn render_line_chart_tex(spec: &LineChartSpec) -> String {
 
     if let Some((ref_label, ref_y)) = &spec.reference_line {
         if x_min.is_finite() && x_max.is_finite() && ref_y.is_finite() {
+            y_min = y_min.min(*ref_y);
+            y_max = y_max.max(*ref_y);
             plots.push(format!(
-                "\\addplot[color=tofuMuted, dashed, line width=1.1pt, no markers] coordinates {{({},{}) ({},{})}};\n\
+                "\\addplot[color=tofuMuted, dashed, line width=1.05pt, no markers] coordinates {{({},{}) ({},{})}};\n\
                  \\addlegendentry{{{}}}",
                 fmt_num(x_min, 4),
                 fmt_num(*ref_y, 4),
@@ -793,10 +923,68 @@ pub fn render_line_chart_tex(spec: &LineChartSpec) -> String {
         }
     }
 
+    // Normalized coordinate projection for 2D collision avoidance (vertical marker + annotations).
+    let to_x = |v: f64| if spec.log_x { v.max(1e-9).ln() } else { v };
+    let x_lo_raw = if x_min.is_finite() { to_x(x_min) } else { 0.0 };
+    let x_hi_raw = if x_max.is_finite() { to_x(x_max) } else { 1.0 };
+    let x_span = (x_hi_raw - x_lo_raw).max(1e-6);
+    let y_lo_raw = if y_min.is_finite() { y_min } else { 0.0 };
+    let y_hi_raw = if y_max.is_finite() { y_max } else { 1.0 };
+    let y_span = (y_hi_raw - y_lo_raw).max(1e-6);
+    let ax_x0 = x_lo_raw - 0.06 * x_span;
+    let ax_x1 = x_hi_raw + 0.06 * x_span;
+    let ax_y0 = y_lo_raw - 0.14 * y_span;
+    let ax_y1 = y_hi_raw + 0.14 * y_span;
+    let norm_x = |v: f64| (to_x(v) - ax_x0) / (ax_x1 - ax_x0);
+    let norm_y = |v: f64| (v - ax_y0) / (ax_y1 - ax_y0);
+
+    let mut obstacle_segs: Vec<((f64, f64), (f64, f64), f64)> = Vec::new();
+    let mut occupied_boxes: Vec<(f64, f64, f64, f64)> = Vec::new();
+    for (_, s) in &ordered {
+        let pts: Vec<(f64, f64)> = s
+            .points
+            .iter()
+            .filter(|p| p.x.is_finite() && p.y.is_finite())
+            .map(|p| (norm_x(p.x), norm_y(p.y)))
+            .collect();
+        for &(px, py) in &pts {
+            occupied_boxes.push((px - 0.028, py - 0.036, px + 0.028, py + 0.036));
+        }
+        for w in pts.windows(2) {
+            obstacle_segs.push((w[0], w[1], 5.5));
+        }
+    }
+    if let Some((_, ref_y)) = &spec.reference_line {
+        if ref_y.is_finite() {
+            let ry = norm_y(*ref_y);
+            obstacle_segs.push(((0.0, ry), (1.0, ry), 5.0));
+        }
+    }
+
     if let Some((v_label, vx)) = &spec.vertical_marker {
         if vx.is_finite() && y_min.is_finite() && y_max.is_finite() {
+            let vxf = norm_x(*vx);
+            let on_right = vxf < 0.28;
+            let (side_opt, bx0, bx1) = if on_right {
+                let lw = ((v_label.chars().count() as f64) * 0.13 + 0.16) / width;
+                (
+                    "right, xshift=2.5pt",
+                    vxf + 0.01,
+                    (vxf + lw + 0.02).min(1.0),
+                )
+            } else {
+                let lw = ((v_label.chars().count() as f64) * 0.13 + 0.16) / width;
+                (
+                    "left, xshift=-2.5pt",
+                    (vxf - lw - 0.02).max(0.0),
+                    vxf - 0.01,
+                )
+            };
+            // Vertical marker line is a strict obstacle so annotation badges never get sliced by it.
+            obstacle_segs.push(((vxf, 0.0), (vxf, 1.0), 14.0));
+            occupied_boxes.push((bx0, 0.86, bx1, 1.00));
             plots.push(format!(
-                "\\draw[tofuAccent!80, densely dotted, line width=0.95pt] ({{axis cs:{},0}} |- {{rel axis cs:0,0}}) -- ({{axis cs:{},0}} |- {{rel axis cs:0,1}}) node[pos=0.96, left, font=\\scriptsize\\bfseries, color=tofuAccent, fill=white, fill opacity=0.85, text opacity=1, inner sep=1.2pt, rounded corners=1pt] {{{}}};",
+                "\\draw[tofuAccent!80, densely dotted, line width=0.95pt] ({{axis cs:{},0}} |- {{rel axis cs:0,0}}) -- ({{axis cs:{},0}} |- {{rel axis cs:0,1}}) node[pos=0.96, {side_opt}, font=\\sffamily\\scriptsize\\bfseries, color=tofuAccent, fill=white, fill opacity=0.90, text opacity=1, inner sep=1.4pt, rounded corners=1.5pt] {{{}}};",
                 fmt_num(*vx, 4),
                 fmt_num(*vx, 4),
                 tex_escape_math_aware(v_label)
@@ -807,45 +995,103 @@ pub fn render_line_chart_tex(spec: &LineChartSpec) -> String {
     if !spec.annotations.is_empty() || spec.vertical_marker.is_some() {
         axis_opts.push("clip=false".to_string());
     }
-    for ann in &spec.annotations {
+    let boxes_overlap = |a: (f64, f64, f64, f64), b: (f64, f64, f64, f64)| -> f64 {
+        let ix = (a.2.min(b.2) - a.0.max(b.0)).max(0.0);
+        let iy = (a.3.min(b.3) - a.1.max(b.1)).max(0.0);
+        ix * iy
+    };
+    // Candidate placements for line annotations: (anchor, xshift_pt, yshift_pt, dx_dir, dy_dir, needs_leader)
+    let ann_cands: &[(&str, f64, f64, i8, i8, bool)] = &[
+        ("north", 0.0, -7.5, 0, -1, false),
+        ("south", 0.0, 7.5, 0, 1, false),
+        ("north east", -3.0, -7.5, -1, -1, false),
+        ("south east", -3.0, 7.5, -1, 1, false),
+        ("north west", 3.0, -7.5, 1, -1, false),
+        ("south west", 3.0, 7.5, 1, 1, false),
+        ("east", -7.5, 0.0, -1, 0, false),
+        ("west", 7.5, 0.0, 1, 0, false),
+        ("north east", -2.0, -15.0, -1, -1, true),
+        ("north", 0.0, -16.0, 0, -1, true),
+        ("south east", -2.0, 14.0, -1, 1, true),
+        ("north west", 2.0, -15.0, 1, -1, true),
+    ];
+    for (aidx, ann) in spec.annotations.iter().enumerate() {
         if ann.x.is_finite() && ann.y.is_finite() && !ann.text.trim().is_empty() {
-            let x_frac = if spec.log_x && x_min > 0.0 && x_max > x_min && ann.x > 0.0 {
-                (ann.x.ln() - x_min.ln()) / (x_max.ln() - x_min.ln())
-            } else if x_max > x_min {
-                (ann.x - x_min) / (x_max - x_min)
-            } else {
-                0.5
-            };
-            let base_anc = ann.anchor.as_deref().unwrap_or("south").trim();
-            let resolved_anc = match base_anc {
-                "north" if x_frac > 0.75 => "north east",
-                "south" if x_frac > 0.75 => "south east",
-                "north" if x_frac < 0.25 => "north west",
-                "south" if x_frac < 0.25 => "south west",
-                other => other,
-            };
-            let shift = match resolved_anc {
-                "north" => "yshift=-6.5pt",
-                "north east" => "xshift=-3pt, yshift=-6.5pt",
-                "north west" => "xshift=3pt, yshift=-6.5pt",
-                "south" => "yshift=6.5pt",
-                "south east" => "xshift=-3pt, yshift=6.5pt",
-                "south west" => "xshift=3pt, yshift=6.5pt",
-                "east" => "xshift=-6.5pt",
-                "west" => "xshift=6.5pt",
-                _ => "yshift=6pt",
-            };
+            let px = norm_x(ann.x);
+            let py = norm_y(ann.y);
+            let lw = ((ann.text.chars().count() as f64) * 0.145 + 0.28) / width;
+            let lh = 0.44 / height;
+            let req_anc = ann.anchor.as_deref().unwrap_or("south").trim();
+
+            let mut best = ann_cands[0];
+            let mut best_box = (px - 0.5 * lw, py, px + 0.5 * lw, py + lh);
+            let mut best_score = f64::INFINITY;
+
+            for (rank, &cand) in ann_cands.iter().enumerate() {
+                let (anc, xs_pt, ys_pt, dx_dir, dy_dir, leader) = cand;
+                let cx = px + (xs_pt * 0.03528) / width;
+                let cy = py + (ys_pt * 0.03528) / height;
+                let (bx0, bx1) = match dx_dir {
+                    1 => (cx, cx + lw),
+                    -1 => (cx - lw, cx),
+                    _ => (cx - 0.5 * lw, cx + 0.5 * lw),
+                };
+                let (by0, by1) = match dy_dir {
+                    1 => (cy, cy + lh),
+                    -1 => (cy - lh, cy),
+                    _ => (cy - 0.5 * lh, cy + 0.5 * lh),
+                };
+                let cbox = (bx0 - 0.012, by0 - 0.014, bx1 + 0.012, by1 + 0.014);
+                let mut pen = (rank as f64) * 0.002 + if leader { 0.08 } else { 0.0 };
+                // Prefer requested anchor direction gently when collision-free.
+                if !anc.starts_with(req_anc) {
+                    pen += 0.04;
+                }
+                for &occ in &occupied_boxes {
+                    pen += 35.0 * boxes_overlap(cbox, occ);
+                }
+                for &(sa, sb, weight) in &obstacle_segs {
+                    pen += weight * segment_intersects_box(sa, sb, cbox);
+                }
+                if bx0 < 0.02 {
+                    pen += (0.02 - bx0) * 10.0;
+                }
+                if bx1 > 0.99 {
+                    pen += (bx1 - 0.99) * 10.0;
+                }
+                if by0 < 0.03 {
+                    pen += (0.03 - by0) * 10.0;
+                }
+                if by1 > 0.97 {
+                    pen += (by1 - 0.97) * 10.0;
+                }
+                if pen < best_score {
+                    best_score = pen;
+                    best = cand;
+                    best_box = cbox;
+                }
+            }
+            occupied_boxes.push(best_box);
+            let (resolved_anc, xs_pt, ys_pt, _, _, leader) = best;
+            let nid = format!("lann{aidx}");
             plots.push(format!(
-                "\\node[anchor={resolved_anc}, {shift}, font=\\scriptsize\\bfseries, color=tofuPrimary, fill=tofuTintBlue, draw=tofuPrimary!45, rounded corners=2pt, inner sep=1.8pt] at (axis cs:{},{}) {{{}}};",
+                "\\node[anchor={resolved_anc}, xshift={xs_pt:.1}pt, yshift={ys_pt:.1}pt, font=\\sffamily\\scriptsize\\bfseries, color=tofuPrimary, fill=tofuTintBlue, draw=tofuPrimary!55, rounded corners=2pt, inner sep=1.9pt] ({nid}) at (axis cs:{},{}) {{{}}};",
                 fmt_num(ann.x, 4),
                 fmt_num(ann.y, 4),
                 tex_escape_math_aware(&ann.text)
             ));
+            if leader {
+                plots.push(format!(
+                    "\\draw[tofuPrimary!70, line width=0.55pt] (axis cs:{},{}) -- ({nid});",
+                    fmt_num(ann.x, 4),
+                    fmt_num(ann.y, 4)
+                ));
+            }
         }
     }
 
     format!(
-        "\\begin{{tikzpicture}}\n\
+        "\\begin{{tikzpicture}}[font=\\sffamily]\n\
          \\begin{{axis}}[\n  {}\n]\n\
          {}\n\
          \\end{{axis}}\n\
@@ -948,24 +1194,23 @@ pub fn render_bar_chart_tex(spec: &BarChartSpec) -> String {
     let colors = palette.series_colors();
     let n_cats = spec.categories.len().max(1);
     let n_series = spec.series.len().max(1);
-    let width = spec.width_cm.unwrap_or(6.4);
+    let width = spec.width_cm.unwrap_or(5.75);
     let height = spec.height_cm.unwrap_or(if spec.horizontal {
-        4.2_f64.max(n_cats as f64 * 0.92)
+        4.0_f64.max(n_cats as f64 * 0.88)
     } else {
-        4.6
+        4.25
     });
 
-    // Compute data range + max error bar height so value labels clear error-bar caps cleanly.
-    let mut data_min = spec.ymin.unwrap_or(f64::INFINITY);
+    // Compute exact data bounds so per-bar value labels clear individual error bars
+    // AND avoid colliding with any horizontal/vertical reference line.
+    let mut data_min = f64::INFINITY;
     let mut data_max = f64::NEG_INFINITY;
-    let mut max_err = 0.0_f64;
     for s in &spec.series {
         for d in &s.values {
             if d.y.is_finite() {
                 let e = d.err.filter(|v| v.is_finite() && *v > 0.0).unwrap_or(0.0);
                 data_min = data_min.min(d.y - e);
                 data_max = data_max.max(d.y + e);
-                max_err = max_err.max(e);
             }
         }
     }
@@ -974,31 +1219,50 @@ pub fn render_bar_chart_tex(spec: &BarChartSpec) -> String {
             data_max = data_max.max(*ref_y);
         }
     }
-    let span = (data_max - data_min.min(0.0)).max(1e-6);
-    // Error-bar height in points along the value axis (1 cm = 28.3465 pt).
+    let resolved_ymin = if let Some(ymin) = spec.ymin {
+        Some(ymin)
+    } else if !spec.horizontal && data_min.is_finite() && data_max.is_finite() && data_min > 0.0 {
+        let pad = ((data_max - data_min).max(4.0) * 0.16).max(2.0);
+        Some((data_min - pad).max(0.0).floor())
+    } else {
+        None
+    };
+    let eff_min = resolved_ymin.unwrap_or_else(|| data_min.min(0.0));
+    let upper_pad_frac = if spec.show_values && spec.reference_line.is_some() {
+        0.26_f64
+    } else if spec.show_values {
+        0.22_f64
+    } else {
+        0.14_f64
+    };
+    let eff_span = ((data_max - eff_min).max(1e-6)) * (1.0 + upper_pad_frac);
     let axis_cm = if spec.horizontal { width } else { height };
-    let err_pt = (max_err / span) * (axis_cm * 28.3465);
-    let label_shift_pt = if max_err > 0.0 {
-        (err_pt + 4.0).clamp(6.5, 16.0)
-    } else {
-        3.0
-    };
+    let pt_per_unit = (axis_cm * 28.3465) / eff_span;
 
+    let bar_sep_pt = if n_series > 1 { 2.0 } else { 0.0 };
     let bar_w_pt = if n_series == 1 {
-        (140.0 / (n_cats as f64)).clamp(10.0, 20.0)
+        (140.0 / (n_cats as f64)).clamp(11.0, 20.0)
     } else {
-        (125.0 / ((n_cats * n_series) as f64)).clamp(7.0, 12.5)
+        (125.0 / ((n_cats * n_series) as f64)).clamp(7.5, 13.0)
     };
 
+    let mut axis_opts = Vec::new();
+    let use_wrapped_x = !spec.horizontal && n_cats <= 5;
+    let slot_chars = ((width / (n_cats as f64)) * 6.4).round() as usize;
     let sym_coords: Vec<String> = spec
         .categories
         .iter()
-        .map(|c| tex_escape_math_aware(c))
+        .map(|c| {
+            if use_wrapped_x {
+                wrap_category_label_two_line(c, slot_chars.max(8))
+            } else {
+                tex_escape_math_aware(c)
+            }
+        })
         .collect();
-    let mut axis_opts = Vec::new();
 
     if spec.horizontal {
-        axis_opts.push(format!("xbar={}pt", if n_series > 1 { "2" } else { "0" }));
+        axis_opts.push(format!("xbar={bar_sep_pt:.0}pt"));
         axis_opts.push(format!("bar width={bar_w_pt:.1}pt"));
         axis_opts.push("scale only axis".to_string());
         axis_opts.push(format!("width={width:.2}cm"));
@@ -1008,8 +1272,7 @@ pub fn render_bar_chart_tex(spec: &BarChartSpec) -> String {
             if n_cats <= 3 { 0.30 } else { 0.18 }
         ));
         axis_opts.push(format!(
-            "enlarge x limits={{upper, value={}}}",
-            if spec.show_values { "0.24" } else { "0.14" }
+            "enlarge x limits={{upper, value={upper_pad_frac:.2}}}"
         ));
         axis_opts.push("axis x line*=bottom".to_string());
         axis_opts.push("axis y line*=left".to_string());
@@ -1018,11 +1281,13 @@ pub fn render_bar_chart_tex(spec: &BarChartSpec) -> String {
         axis_opts.push("grid style={dashed, tofuBorder!80, line width=0.45pt}".to_string());
         axis_opts.push("tick align=outside".to_string());
         axis_opts.push("major y tick style=transparent".to_string());
-        axis_opts.push("x tick label style={font=\\footnotesize, color=tofuInk}".to_string());
-        axis_opts.push("y tick label style={font=\\footnotesize, color=tofuInk}".to_string());
+        axis_opts
+            .push("x tick label style={font=\\sffamily\\footnotesize, color=tofuInk}".to_string());
+        axis_opts
+            .push("y tick label style={font=\\sffamily\\footnotesize, color=tofuInk}".to_string());
         let tick_idx: Vec<String> = (0..n_cats).map(|i| i.to_string()).collect();
         let tick_lbls: Vec<String> = sym_coords.iter().map(|s| format!("{{{s}}}")).collect();
-        axis_opts.push("label style={font=\\small, color=tofuInk}".to_string());
+        axis_opts.push("label style={font=\\sffamily\\small, color=tofuInk}".to_string());
         axis_opts.push(format!(
             "xlabel={{{}}}",
             tex_escape_math_aware(&spec.ylabel)
@@ -1033,27 +1298,14 @@ pub fn render_bar_chart_tex(spec: &BarChartSpec) -> String {
         if let Some(ymin) = spec.ymin {
             axis_opts.push(format!("xmin={}", fmt_num(ymin, 3)));
         }
-        if spec.show_values {
-            axis_opts.push("nodes near coords".to_string());
-            axis_opts.push("nodes near coords align={horizontal}".to_string());
-            axis_opts.push(format!(
-                "every node near coord/.append style={{font=\\scriptsize, color=tofuInk, xshift={label_shift_pt:.1}pt, fill=white, fill opacity=0.84, text opacity=1, inner sep=0.8pt, rounded corners=1pt}}"
-            ));
-        }
     } else {
-        let rotate = if spec.categories.iter().any(|c| c.len() > 11) {
-            ", rotate=16, anchor=east"
+        let needs_rotate = !use_wrapped_x && spec.categories.iter().any(|c| c.len() > 10);
+        let x_tick_extra = if needs_rotate {
+            ", rotate=24, anchor=east"
         } else {
-            ""
+            ", align=center"
         };
-        let upper_pad = if spec.show_values && spec.reference_line.is_some() {
-            "0.30"
-        } else if spec.show_values {
-            "0.24"
-        } else {
-            "0.14"
-        };
-        axis_opts.push(format!("ybar={}pt", if n_series > 1 { "2" } else { "0" }));
+        axis_opts.push(format!("ybar={bar_sep_pt:.0}pt"));
         axis_opts.push(format!("bar width={bar_w_pt:.1}pt"));
         axis_opts.push("scale only axis".to_string());
         axis_opts.push(format!("width={width:.2}cm"));
@@ -1062,7 +1314,9 @@ pub fn render_bar_chart_tex(spec: &BarChartSpec) -> String {
             "enlarge x limits={:.2}",
             if n_cats <= 3 { 0.28 } else { 0.16 }
         ));
-        axis_opts.push(format!("enlarge y limits={{upper, value={upper_pad}}}"));
+        axis_opts.push(format!(
+            "enlarge y limits={{upper, value={upper_pad_frac:.2}}}"
+        ));
         axis_opts.push("axis x line*=bottom".to_string());
         axis_opts.push("axis y line*=left".to_string());
         axis_opts.push("axis line style={tofuInk!85, line width=0.7pt}".to_string());
@@ -1070,60 +1324,45 @@ pub fn render_bar_chart_tex(spec: &BarChartSpec) -> String {
         axis_opts.push("grid style={dashed, tofuBorder!80, line width=0.45pt}".to_string());
         axis_opts.push("tick align=outside".to_string());
         axis_opts.push("major x tick style=transparent".to_string());
+        let x_tick_font = if use_wrapped_x && n_cats >= 4 && width <= 6.2 {
+            "\\sffamily\\scriptsize"
+        } else {
+            "\\sffamily\\footnotesize"
+        };
         axis_opts.push(format!(
-            "x tick label style={{font=\\footnotesize, color=tofuInk{rotate}}}"
+            "x tick label style={{font={x_tick_font}, color=tofuInk{x_tick_extra}}}"
         ));
-        axis_opts.push("y tick label style={font=\\footnotesize, color=tofuInk}".to_string());
+        axis_opts
+            .push("y tick label style={font=\\sffamily\\footnotesize, color=tofuInk}".to_string());
         let tick_idx: Vec<String> = (0..n_cats).map(|i| i.to_string()).collect();
         let tick_lbls: Vec<String> = sym_coords.iter().map(|s| format!("{{{s}}}")).collect();
-        axis_opts.push("label style={font=\\small, color=tofuInk}".to_string());
+        axis_opts.push("label style={font=\\sffamily\\small, color=tofuInk}".to_string());
         axis_opts.push(format!(
             "ylabel={{{}}}",
             tex_escape_math_aware(&spec.ylabel)
         ));
         axis_opts.push(format!("xtick={{{}}}", tick_idx.join(",")));
         axis_opts.push(format!("xticklabels={{{}}}", tick_lbls.join(",")));
-        if let Some(ymin) = spec.ymin {
+        if let Some(ymin) = resolved_ymin {
             axis_opts.push(format!("ymin={}", fmt_num(ymin, 3)));
-        } else {
-            // Protect lower error bars from clipping the x-axis spine when ymin is omitted!
-            let mut low = f64::INFINITY;
-            let mut high = f64::NEG_INFINITY;
-            for s in &spec.series {
-                for d in &s.values {
-                    if d.y.is_finite() {
-                        let e = d.err.filter(|v| v.is_finite() && *v > 0.0).unwrap_or(0.0);
-                        low = low.min(d.y - e);
-                        high = high.max(d.y + e);
-                    }
-                }
-            }
-            if low.is_finite() && high.is_finite() && low > 0.0 {
-                let pad = ((high - low).max(4.0) * 0.16).max(2.0);
-                let auto_ymin = (low - pad).max(0.0).floor();
-                axis_opts.push(format!("ymin={}", fmt_num(auto_ymin, 1)));
-            }
         }
-        if spec.show_values {
-            axis_opts.push("nodes near coords".to_string());
-            axis_opts.push("nodes near coords align={vertical}".to_string());
-            axis_opts.push(format!(
-                "every node near coord/.append style={{font=\\scriptsize, color=tofuInk, yshift={label_shift_pt:.1}pt, fill=white, fill opacity=0.86, text opacity=1, inner sep=0.8pt, rounded corners=1pt}}"
-            ));
-        }
+    }
+    if spec.show_values || spec.reference_line.is_some() {
+        axis_opts.push("clip=false".to_string());
     }
 
     if let Some(title) = spec.title.as_deref().filter(|s| !s.trim().is_empty()) {
         axis_opts.push(format!("title={{{}}}", tex_escape_math_aware(title)));
-        axis_opts
-            .push("title style={font=\\small\\bfseries, color=tofuInk, yshift=4pt}".to_string());
+        axis_opts.push(
+            "title style={font=\\sffamily\\small\\bfseries, color=tofuInk, yshift=4pt}".to_string(),
+        );
     }
 
     let show_legend = spec.series.len() > 1;
     if show_legend {
-        let cols = spec.series.len().min(4);
+        let cols = balanced_legend_cols(spec.series.len(), width);
         axis_opts.push(format!(
-            "legend style={{draw=none, fill=none, at={{(0.5,{})}}, anchor=south, legend columns={cols}, font=\\footnotesize, /tikz/every even column/.append style={{column sep=7pt}}}}",
+            "legend style={{draw=none, fill=none, at={{(0.5,{})}}, anchor=south, legend columns={cols}, font=\\sffamily\\footnotesize, /tikz/every even column/.append style={{column sep=7pt}}}}",
             if spec.title.as_deref().is_some_and(|s| !s.trim().is_empty()) {
                 "1.14"
             } else {
@@ -1135,9 +1374,19 @@ pub fn render_bar_chart_tex(spec: &BarChartSpec) -> String {
 
     let mut plots = Vec::new();
     let mut non_ours_idx = 1usize;
-    for s in &spec.series {
+    let mut value_label_nodes = Vec::new();
+    let ref_val = spec
+        .reference_line
+        .as_ref()
+        .map(|(_, v)| *v)
+        .filter(|v| v.is_finite());
+    // Track placed vertical bar-label heights per category `(bar_shift_pt, eff_pt)` so adjacent
+    // bars in the same category never horizontally collide at identical label height.
+    let mut placed_cat_labels: Vec<Vec<(f64, f64)>> = vec![Vec::new(); n_cats];
+
+    for (s_idx, s) in spec.series.iter().enumerate() {
         let (color, fill_pct, border_lw) = if s.is_ours {
-            (colors[0].0, 88, "0.85pt")
+            (colors[0].0, 86, "0.85pt")
         } else {
             let c = colors[non_ours_idx % colors.len()].0;
             non_ours_idx += 1;
@@ -1147,6 +1396,7 @@ pub fn render_bar_chart_tex(spec: &BarChartSpec) -> String {
             .values
             .iter()
             .any(|d| d.err.is_some_and(|e| e.is_finite() && e > 0.0));
+        let bar_shift_pt = (s_idx as f64 - (n_series as f64 - 1.0) * 0.5) * (bar_w_pt + bar_sep_pt);
         let coords: Vec<String> = s
             .values
             .iter()
@@ -1156,6 +1406,57 @@ pub fn render_bar_chart_tex(spec: &BarChartSpec) -> String {
             .map(|(cidx, d)| {
                 let yv = fmt_num(d.y, 3);
                 let e = d.err.filter(|v| v.is_finite() && *v > 0.0).unwrap_or(0.0);
+                if spec.show_values {
+                    let top_val = d.y + e;
+                    let val_txt = fmt_num(d.y, 1);
+                    if spec.horizontal {
+                        // Avoid intersecting a vertical reference line on horizontal bars.
+                        let mut anchor_val = top_val;
+                        let mut xshift_pt = 2.4_f64;
+                        if let Some(ry) = ref_val {
+                            let gap_pt = (ry - top_val) * pt_per_unit;
+                            if gap_pt > -2.0 && gap_pt < 18.0 {
+                                anchor_val = top_val.max(ry);
+                                xshift_pt = 3.0;
+                            }
+                        }
+                        value_label_nodes.push(format!(
+                            "\\node[anchor=west, xshift={xshift_pt:.1}pt, yshift={:.2}pt, font=\\sffamily\\scriptsize, color=tofuInk, fill=white, fill opacity=0.92, text opacity=1, inner sep=0.9pt, rounded corners=1pt] at (axis cs:{},{cidx}) {{{val_txt}}};",
+                            -bar_shift_pt,
+                            fmt_num(anchor_val, 3)
+                        ));
+                    } else {
+                        // Place each bar's label strictly above THAT bar's error cap,
+                        // stepping cleanly above the horizontal reference line ONLY when the
+                        // ~6.6pt `\scriptsize` digit box would actually intersect `ref_y`.
+                        let mut anchor_y = top_val;
+                        let mut yshift_pt = 1.4_f64;
+                        if let Some(ry) = ref_val {
+                            let gap_pt = (ry - top_val) * pt_per_unit;
+                            if gap_pt > -1.0 && gap_pt < 6.8 {
+                                anchor_y = top_val.max(ry);
+                                yshift_pt = 2.0;
+                            }
+                        }
+                        // Prevent horizontal collision between adjacent narrow bars in the same group.
+                        let mut eff_pt = (anchor_y - eff_min) * pt_per_unit + yshift_pt;
+                        let label_w_pt = (val_txt.len() as f64) * 3.9 + 2.0;
+                        for &(prev_x, prev_y) in &placed_cat_labels[cidx] {
+                            if (bar_shift_pt - prev_x).abs() < label_w_pt
+                                && (eff_pt - prev_y).abs() < 6.8
+                            {
+                                let bump = (prev_y + 7.0) - eff_pt;
+                                yshift_pt += bump.max(0.0);
+                                eff_pt += bump.max(0.0);
+                            }
+                        }
+                        placed_cat_labels[cidx].push((bar_shift_pt, eff_pt));
+                        value_label_nodes.push(format!(
+                            "\\node[anchor=south, xshift={bar_shift_pt:.2}pt, yshift={yshift_pt:.1}pt, font=\\sffamily\\scriptsize, color=tofuInk, fill=white, fill opacity=0.92, text opacity=1, inner sep=0.8pt, rounded corners=1pt] at (axis cs:{cidx},{}) {{{val_txt}}};",
+                            fmt_num(anchor_y, 3)
+                        ));
+                    }
+                }
                 if spec.horizontal {
                     if has_err {
                         format!("({yv},{cidx}) +- ({},0)", fmt_num(e, 3))
@@ -1197,17 +1498,34 @@ pub fn render_bar_chart_tex(spec: &BarChartSpec) -> String {
         let last_idx = n_cats.saturating_sub(1);
         if spec.horizontal {
             plots.push(format!(
-                "\\draw[tofuMuted, dashed, line width=1.0pt] ({{axis cs:{},0}} |- {{rel axis cs:0,0}}) -- ({{axis cs:{},{last_idx}}} |- {{rel axis cs:0,1}}) node[pos=0.04, below right, font=\\scriptsize\\bfseries, color=tofuMuted, fill=white, fill opacity=0.88, text opacity=1, inner sep=1.2pt, rounded corners=1pt] {{{}}};",
+                "\\draw[tofuMuted, dashed, line width=1.0pt] ({{axis cs:{},0}} |- {{rel axis cs:0,0}}) -- ({{axis cs:{},{last_idx}}} |- {{rel axis cs:0,1}}) node[pos=0.04, below right, font=\\sffamily\\scriptsize\\bfseries, color=tofuMuted, fill=white, fill opacity=0.90, text opacity=1, inner sep=1.2pt, rounded corners=1pt] {{{}}};",
                 fmt_num(*ref_y, 3),
                 fmt_num(*ref_y, 3),
                 tex_escape_math_aware(ref_lbl)
             ));
         } else {
-            // Draw reference line behind bars with label badge cleanly on the right margin.
+            // Place reference badge on the edge (left or right) with more open sky above the edge bar.
+            let left_max = spec
+                .series
+                .iter()
+                .filter_map(|s| s.values.first())
+                .map(|d| d.y + d.err.unwrap_or(0.0))
+                .fold(f64::NEG_INFINITY, f64::max);
+            let right_max = spec
+                .series
+                .iter()
+                .filter_map(|s| s.values.get(last_idx))
+                .map(|d| d.y + d.err.unwrap_or(0.0))
+                .fold(f64::NEG_INFINITY, f64::max);
+            let (pos_str, anc_str) = if right_max <= left_max {
+                ("0.99", "above left")
+            } else {
+                ("0.01", "above right")
+            };
             plots.insert(
                 0,
                 format!(
-                    "\\draw[tofuMuted, dashed, line width=0.95pt] ({{rel axis cs:0,0}} |- {{axis cs:0,{}}}) -- ({{rel axis cs:1,0}} |- {{axis cs:{last_idx},{}}}) node[pos=0.99, above left, yshift=1pt, font=\\scriptsize\\bfseries, color=tofuMuted, fill=white, fill opacity=0.88, text opacity=1, inner sep=1.2pt, rounded corners=1pt] {{{}}};",
+                    "\\draw[tofuMuted, dashed, line width=0.95pt] ({{rel axis cs:0,0}} |- {{axis cs:0,{}}}) -- ({{rel axis cs:1,0}} |- {{axis cs:{last_idx},{}}}) node[pos={pos_str}, {anc_str}, yshift=1.2pt, font=\\sffamily\\scriptsize\\bfseries, color=tofuMuted, fill=white, fill opacity=0.92, text opacity=1, inner sep=1.4pt, rounded corners=1.5pt] {{{}}};",
                     fmt_num(*ref_y, 3),
                     fmt_num(*ref_y, 3),
                     tex_escape_math_aware(ref_lbl)
@@ -1215,9 +1533,10 @@ pub fn render_bar_chart_tex(spec: &BarChartSpec) -> String {
             );
         }
     }
+    plots.extend(value_label_nodes);
 
     format!(
-        "\\begin{{tikzpicture}}\n\
+        "\\begin{{tikzpicture}}[font=\\sffamily]\n\
          \\begin{{axis}}[\n  {}\n]\n\
          {}\n\
          \\end{{axis}}\n\
@@ -1264,17 +1583,25 @@ pub fn render_stacked_bar_tex(spec: &StackedBarSpec) -> String {
     let palette = PalettePreset::from_name(spec.palette.as_deref());
     let colors = palette.series_colors();
     let n_cats = spec.categories.len();
-    let width = spec.width_cm.unwrap_or(6.4);
+    let width = spec.width_cm.unwrap_or(5.75);
     let height = spec.height_cm.unwrap_or(if spec.horizontal {
-        3.8_f64.max(n_cats as f64 * 0.85)
+        3.7_f64.max(n_cats as f64 * 0.84)
     } else {
-        4.5
+        4.20
     });
     let bar_w_pt = (130.0 / (n_cats as f64)).clamp(11.0, 20.0);
+    let use_wrapped_x = !spec.horizontal && n_cats <= 5;
+    let slot_chars = ((width / (n_cats as f64)) * 6.4).round() as usize;
     let sym_coords: Vec<String> = spec
         .categories
         .iter()
-        .map(|c| tex_escape_math_aware(c))
+        .map(|c| {
+            if use_wrapped_x {
+                wrap_category_label_two_line(c, slot_chars.max(8))
+            } else {
+                tex_escape_math_aware(c)
+            }
+        })
         .collect();
 
     let mut axis_opts = Vec::new();
@@ -1289,7 +1616,7 @@ pub fn render_stacked_bar_tex(spec: &StackedBarSpec) -> String {
             "enlarge y limits={:.2}",
             if n_cats <= 3 { 0.30 } else { 0.18 }
         ));
-        axis_opts.push("enlarge x limits={upper, value=0.20}".to_string());
+        axis_opts.push("enlarge x limits={upper, value=0.22}".to_string());
         axis_opts.push("axis x line*=bottom".to_string());
         axis_opts.push("axis y line*=left".to_string());
         axis_opts.push("axis line style={tofuInk!85, line width=0.7pt}".to_string());
@@ -1297,10 +1624,11 @@ pub fn render_stacked_bar_tex(spec: &StackedBarSpec) -> String {
         axis_opts.push("grid style={dashed, tofuBorder!80, line width=0.45pt}".to_string());
         axis_opts.push("tick align=outside".to_string());
         axis_opts.push("major y tick style=transparent".to_string());
-        axis_opts.push("tick label style={font=\\footnotesize, color=tofuInk}".to_string());
+        axis_opts
+            .push("tick label style={font=\\sffamily\\footnotesize, color=tofuInk}".to_string());
         let tick_idx: Vec<String> = (0..n_cats).map(|i| i.to_string()).collect();
         let tick_lbls: Vec<String> = sym_coords.iter().map(|s| format!("{{{s}}}")).collect();
-        axis_opts.push("label style={font=\\small, color=tofuInk}".to_string());
+        axis_opts.push("label style={font=\\sffamily\\small, color=tofuInk}".to_string());
         axis_opts.push(format!(
             "xlabel={{{}}}",
             tex_escape_math_aware(&spec.ylabel)
@@ -1309,10 +1637,11 @@ pub fn render_stacked_bar_tex(spec: &StackedBarSpec) -> String {
         axis_opts.push(format!("yticklabels={{{}}}", tick_lbls.join(",")));
         axis_opts.push("y dir=reverse".to_string());
     } else {
-        let rotate = if spec.categories.iter().any(|c| c.len() > 11) {
-            ", rotate=16, anchor=east"
+        let needs_rotate = !use_wrapped_x && spec.categories.iter().any(|c| c.len() > 10);
+        let x_tick_extra = if needs_rotate {
+            ", rotate=24, anchor=east"
         } else {
-            ""
+            ", align=center"
         };
         axis_opts.push("ybar stacked".to_string());
         axis_opts.push(format!("bar width={bar_w_pt:.1}pt"));
@@ -1324,7 +1653,7 @@ pub fn render_stacked_bar_tex(spec: &StackedBarSpec) -> String {
             "enlarge x limits={:.2}",
             if n_cats <= 3 { 0.28 } else { 0.18 }
         ));
-        axis_opts.push("enlarge y limits={upper, value=0.20}".to_string());
+        axis_opts.push("enlarge y limits={upper, value=0.22}".to_string());
         axis_opts.push("axis x line*=bottom".to_string());
         axis_opts.push("axis y line*=left".to_string());
         axis_opts.push("axis line style={tofuInk!85, line width=0.7pt}".to_string());
@@ -1332,13 +1661,19 @@ pub fn render_stacked_bar_tex(spec: &StackedBarSpec) -> String {
         axis_opts.push("grid style={dashed, tofuBorder!80, line width=0.45pt}".to_string());
         axis_opts.push("tick align=outside".to_string());
         axis_opts.push("major x tick style=transparent".to_string());
+        let x_tick_font = if use_wrapped_x && n_cats >= 4 && width <= 6.2 {
+            "\\sffamily\\scriptsize"
+        } else {
+            "\\sffamily\\footnotesize"
+        };
         axis_opts.push(format!(
-            "x tick label style={{font=\\footnotesize, color=tofuInk{rotate}}}"
+            "x tick label style={{font={x_tick_font}, color=tofuInk{x_tick_extra}}}"
         ));
-        axis_opts.push("y tick label style={font=\\footnotesize, color=tofuInk}".to_string());
+        axis_opts
+            .push("y tick label style={font=\\sffamily\\footnotesize, color=tofuInk}".to_string());
         let tick_idx: Vec<String> = (0..n_cats).map(|i| i.to_string()).collect();
         let tick_lbls: Vec<String> = sym_coords.iter().map(|s| format!("{{{s}}}")).collect();
-        axis_opts.push("label style={font=\\small, color=tofuInk}".to_string());
+        axis_opts.push("label style={font=\\sffamily\\small, color=tofuInk}".to_string());
         axis_opts.push(format!(
             "ylabel={{{}}}",
             tex_escape_math_aware(&spec.ylabel)
@@ -1346,14 +1681,18 @@ pub fn render_stacked_bar_tex(spec: &StackedBarSpec) -> String {
         axis_opts.push(format!("xtick={{{}}}", tick_idx.join(",")));
         axis_opts.push(format!("xticklabels={{{}}}", tick_lbls.join(",")));
     }
+    if spec.show_totals {
+        axis_opts.push("clip=false".to_string());
+    }
     if let Some(title) = spec.title.as_deref().filter(|s| !s.trim().is_empty()) {
         axis_opts.push(format!("title={{{}}}", tex_escape_math_aware(title)));
-        axis_opts
-            .push("title style={font=\\small\\bfseries, color=tofuInk, yshift=4pt}".to_string());
+        axis_opts.push(
+            "title style={font=\\sffamily\\small\\bfseries, color=tofuInk, yshift=4pt}".to_string(),
+        );
     }
-    let cols = spec.components.len().min(4);
+    let cols = balanced_legend_cols(spec.components.len(), width);
     axis_opts.push(format!(
-        "legend style={{draw=none, fill=none, at={{(0.5,{})}}, anchor=south, legend columns={cols}, font=\\scriptsize, /tikz/every even column/.append style={{column sep=6pt}}}}",
+        "legend style={{draw=none, fill=none, at={{(0.5,{})}}, anchor=south, legend columns={cols}, font=\\sffamily\\scriptsize, /tikz/every even column/.append style={{column sep=6pt}}}}",
         if spec.title.as_deref().is_some_and(|s| !s.trim().is_empty()) {
             "1.14"
         } else {
@@ -1366,7 +1705,7 @@ pub fn render_stacked_bar_tex(spec: &StackedBarSpec) -> String {
     let mut totals = vec![0.0_f64; n_cats];
     for (idx, comp) in spec.components.iter().enumerate() {
         let color = colors[idx % colors.len()].0;
-        let fill_pct = if idx == 0 { 85 } else { 72 };
+        let fill_pct = if idx == 0 { 86 } else { 72 };
         let coords: Vec<String> = (0..n_cats)
             .map(|cidx| {
                 let v = comp
@@ -1384,7 +1723,7 @@ pub fn render_stacked_bar_tex(spec: &StackedBarSpec) -> String {
             })
             .collect();
         plots.push(format!(
-            "\\addplot[fill={color}!{fill_pct}, draw=white, line width=0.6pt] coordinates {{{}}};\n\\addlegendentry{{{}}}",
+            "\\addplot[fill={color}!{fill_pct}, draw=white, line width=0.7pt] coordinates {{{}}};\n\\addlegendentry{{{}}}",
             coords.join(" "),
             tex_escape_math_aware(&comp.name)
         ));
@@ -1395,18 +1734,18 @@ pub fn render_stacked_bar_tex(spec: &StackedBarSpec) -> String {
             let tot = fmt_num(total_val, 1);
             if spec.horizontal {
                 plots.push(format!(
-                    "\\node[anchor=west, xshift=3pt, font=\\scriptsize\\bfseries, color=tofuInk] at (axis cs:{tot},{cidx}) {{{tot}}};"
+                    "\\node[anchor=west, xshift=3pt, font=\\sffamily\\scriptsize\\bfseries, color=tofuInk] at (axis cs:{tot},{cidx}) {{{tot}}};"
                 ));
             } else {
                 plots.push(format!(
-                    "\\node[anchor=south, yshift=2pt, font=\\scriptsize\\bfseries, color=tofuInk] at (axis cs:{cidx},{tot}) {{{tot}}};"
+                    "\\node[anchor=south, yshift=2pt, font=\\sffamily\\scriptsize\\bfseries, color=tofuInk] at (axis cs:{cidx},{tot}) {{{tot}}};"
                 ));
             }
         }
     }
 
     format!(
-        "\\begin{{tikzpicture}}\n\
+        "\\begin{{tikzpicture}}[font=\\sffamily]\n\
          \\begin{{axis}}[\n  {}\n]\n\
          {}\n\
          \\end{{axis}}\n\
@@ -1478,8 +1817,8 @@ fn segment_intersects_box(a: (f64, f64), b: (f64, f64), box_rect: (f64, f64, f64
 pub fn render_pareto_plot_tex(spec: &ParetoPlotSpec) -> String {
     let palette = PalettePreset::from_name(spec.palette.as_deref());
     let colors = palette.series_colors();
-    let width = spec.width_cm.unwrap_or(6.4);
-    let height = spec.height_cm.unwrap_or(4.7);
+    let width = spec.width_cm.unwrap_or(5.75);
+    let height = spec.height_cm.unwrap_or(4.35);
 
     let lower_x = spec.lower_cost_better;
     let higher_y = spec.higher_score_better;
@@ -1527,22 +1866,35 @@ pub fn render_pareto_plot_tex(spec: &ParetoPlotSpec) -> String {
         "axis y line*=left".to_string(),
         "axis line style={tofuInk!85, line width=0.7pt}".to_string(),
         "tick align=outside".to_string(),
-        "tick label style={font=\\footnotesize, color=tofuInk}".to_string(),
-        "label style={font=\\small, color=tofuInk}".to_string(),
+        "tick label style={font=\\sffamily\\footnotesize, color=tofuInk}".to_string(),
+        "label style={font=\\sffamily\\small, color=tofuInk}".to_string(),
         "grid=major".to_string(),
         "grid style={dashed, tofuBorder!80, line width=0.45pt}".to_string(),
         "enlarge x limits=0.14".to_string(),
-        "enlarge y limits=0.18".to_string(),
+        "enlarge y limits=0.22".to_string(),
         "clip=false".to_string(),
         format!("xlabel={{{}}}", tex_escape_math_aware(&spec.xlabel)),
         format!("ylabel={{{}}}", tex_escape_math_aware(&spec.ylabel)),
     ];
     if spec.log_x {
         axis_opts.push("xmode=log".to_string());
+        let mut xs: Vec<f64> = valid.iter().map(|p| p.cost).filter(|x| *x > 0.0).collect();
+        xs.sort_by(f64::total_cmp);
+        xs.dedup_by(|a, b| (*a - *b).abs() <= (*a).abs().max(1.0) * 1e-6);
+        if (2..=7).contains(&xs.len()) {
+            let joined: String = xs
+                .iter()
+                .map(|v| fmt_num(*v, 2))
+                .collect::<Vec<_>>()
+                .join(",");
+            axis_opts.push(format!("xtick={{{joined}}}"));
+            axis_opts.push(format!("xticklabels={{{joined}}}"));
+            axis_opts.push("minor x tick num=0".to_string());
+        }
     }
     if let Some(title) = spec.title.as_deref().filter(|s| !s.trim().is_empty()) {
         axis_opts.push(format!("title={{{}}}", tex_escape_math_aware(title)));
-        axis_opts.push("title style={font=\\small\\bfseries, color=tofuInk}".to_string());
+        axis_opts.push("title style={font=\\sffamily\\small\\bfseries, color=tofuInk}".to_string());
     }
 
     let mut body = Vec::new();
@@ -1552,7 +1904,7 @@ pub fn render_pareto_plot_tex(spec: &ParetoPlotSpec) -> String {
             .map(|p| format!("({},{})", fmt_num(p.cost, 4), fmt_num(p.score, 4)))
             .collect();
         body.push(format!(
-            "\\addplot[color=tofuPrimary!55, dashed, line width=1.0pt, no markers] coordinates {{{}}};",
+            "\\addplot[color=tofuPrimary!60, dashed, line width=1.05pt, no markers] coordinates {{{}}};",
             fcoords.join(" ")
         ));
     }
@@ -1575,8 +1927,8 @@ pub fn render_pareto_plot_tex(spec: &ParetoPlotSpec) -> String {
     let y_span = (ymax_raw - ymin_raw).max(1e-6);
     let x_lo = xmin_raw - 0.14 * x_span;
     let x_hi = xmax_raw + 0.14 * x_span;
-    let y_lo = ymin_raw - 0.18 * y_span;
-    let y_hi = ymax_raw + 0.18 * y_span;
+    let y_lo = ymin_raw - 0.22 * y_span;
+    let y_hi = ymax_raw + 0.22 * y_span;
     let norm_x = |c: f64| (to_x(c) - x_lo) / (x_hi - x_lo);
     let norm_y = |s: f64| (s - y_lo) / (y_hi - y_lo);
 
@@ -1646,27 +1998,27 @@ pub fn render_pareto_plot_tex(spec: &ParetoPlotSpec) -> String {
 
     // Candidate placements: (anchor, xshift_pt, yshift_pt, dx_dir, dy_dir, needs_leader)
     let candidates: &[(&str, f64, f64, i8, i8, bool)] = &[
-        ("west", 6.0, 0.0, 1, 0, false),
-        ("east", -6.0, 0.0, -1, 0, false),
-        ("south", 0.0, 6.0, 0, 1, false),
-        ("north", 0.0, -6.0, 0, -1, false),
-        ("south west", 5.0, 5.0, 1, 1, false),
-        ("north west", 5.0, -5.0, 1, -1, false),
-        ("south east", -5.0, 5.0, -1, 1, false),
-        ("north east", -5.0, -5.0, -1, -1, false),
-        ("south", 0.0, 13.0, 0, 1, true),
-        ("north", 0.0, -13.0, 0, -1, true),
-        ("west", 14.0, 6.0, 1, 0, true),
-        ("west", 14.0, -8.0, 1, 0, true),
-        ("north west", 9.0, -12.0, 1, -1, true),
-        ("south west", 9.0, 12.0, 1, 1, true),
-        ("north east", -9.0, -12.0, -1, -1, true),
-        ("south east", -9.0, 12.0, -1, 1, true),
+        ("west", 6.5, 0.0, 1, 0, false),
+        ("east", -6.5, 0.0, -1, 0, false),
+        ("south", 0.0, 6.5, 0, 1, false),
+        ("north", 0.0, -6.5, 0, -1, false),
+        ("south west", 5.5, 5.5, 1, 1, false),
+        ("north west", 5.5, -5.5, 1, -1, false),
+        ("south east", -5.5, 5.5, -1, 1, false),
+        ("north east", -5.5, -5.5, -1, -1, false),
+        ("west", 12.0, 4.0, 1, 0, true),
+        ("west", 12.0, -7.0, 1, 0, true),
+        ("south", 0.0, 12.0, 0, 1, true),
+        ("north", 0.0, -12.0, 0, -1, true),
+        ("north west", 9.0, -11.0, 1, -1, true),
+        ("south west", 9.0, 11.0, 1, 1, true),
+        ("north east", -9.0, -11.0, -1, -1, true),
+        ("south east", -9.0, 11.0, -1, 1, true),
     ];
 
     for (idx, p) in ordered_pts.iter().enumerate() {
         let (color, mark, scale) = if p.is_ours {
-            (colors[0].0, "pentagon*", "1.50")
+            (colors[0].0, "pentagon*", "1.55")
         } else {
             let fam_key = p.family.clone().unwrap_or_else(|| p.label.clone());
             let cidx = *family_map.entry(fam_key).or_insert_with(|| {
@@ -1674,10 +2026,10 @@ pub fn render_pareto_plot_tex(spec: &ParetoPlotSpec) -> String {
                 next_fam += 1;
                 c
             });
-            (colors[cidx % colors.len()].0, "*", "1.15")
+            (colors[cidx % colors.len()].0, "*", "1.20")
         };
         body.push(format!(
-            "\\addplot[only marks, mark={mark}, mark options={{draw={color}, fill={color}, scale={scale}}}] coordinates {{({},{})}};",
+            "\\addplot[only marks, mark={mark}, mark options={{draw=white, line width=0.55pt, fill={color}, scale={scale}}}] coordinates {{({},{})}};",
             fmt_num(p.cost, 4),
             fmt_num(p.score, 4)
         ));
@@ -1685,8 +2037,8 @@ pub fn render_pareto_plot_tex(spec: &ParetoPlotSpec) -> String {
         let px = norm_x(p.cost);
         let py = norm_y(p.score);
         let char_w_cm = if p.is_ours { 0.148 } else { 0.135 };
-        let lw = ((p.label.chars().count() as f64) * char_w_cm + 0.20) / width;
-        let lh = 0.44 / height;
+        let lw = ((p.label.chars().count() as f64) * char_w_cm + 0.24) / width;
+        let lh = 0.45 / height;
 
         let mut best_cand = candidates[0];
         let mut best_box = (px, py, px + lw, py + lh);
@@ -1707,25 +2059,28 @@ pub fn render_pareto_plot_tex(spec: &ParetoPlotSpec) -> String {
                 _ => (cy - 0.5 * lh, cy + 0.5 * lh),
             };
             let cand_box = (bx0 - 0.012, by0 - 0.014, bx1 + 0.012, by1 + 0.014);
-            let mut penalty = (c_rank as f64) * 0.0004 + if leader { 0.015 } else { 0.0 };
+            let mut penalty = (c_rank as f64) * 0.0005 + if leader { 0.035 } else { 0.0 };
             for &occ in &occupied {
-                penalty += 30.0 * boxes_overlap(cand_box, occ);
+                penalty += 32.0 * boxes_overlap(cand_box, occ);
+                if leader {
+                    let lmid = (0.5 * (bx0 + bx1), 0.5 * (by0 + by1));
+                    penalty += 5.0 * segment_intersects_box((px, py), lmid, occ);
+                }
             }
-            // Strongly penalize crossing or resting on the dashed Pareto frontier polyline!
             for &(sa, sb) in &frontier_segs {
                 penalty += 4.5 * segment_intersects_box(sa, sb, cand_box);
             }
-            if bx0 < 0.01 {
-                penalty += (0.01 - bx0) * 6.5;
+            if bx0 < 0.02 {
+                penalty += (0.02 - bx0) * 7.5;
             }
-            if bx1 > 0.99 {
-                penalty += (bx1 - 0.99) * 6.5;
+            if bx1 > 0.98 {
+                penalty += (bx1 - 0.98) * 7.5;
             }
-            if by0 < 0.01 {
-                penalty += (0.01 - by0) * 6.5;
+            if by0 < 0.02 {
+                penalty += (0.02 - by0) * 7.5;
             }
-            if by1 > 0.99 {
-                penalty += (by1 - 0.99) * 6.5;
+            if by1 > 0.96 {
+                penalty += (by1 - 0.96) * 8.5;
             }
             if penalty < best_penalty {
                 best_penalty = penalty;
@@ -1741,16 +2096,20 @@ pub fn render_pareto_plot_tex(spec: &ParetoPlotSpec) -> String {
         } else {
             tex_escape_math_aware(&p.label)
         };
-        let text_color = if p.is_ours { "tofuPrimary" } else { "tofuInk" };
+        let pill_style = if p.is_ours {
+            "color=tofuPrimary, fill=tofuTintBlue!92, draw=tofuPrimary!45, inner sep=1.6pt, rounded corners=2pt"
+        } else {
+            "color=tofuInk, fill=white, fill opacity=0.88, text opacity=1, inner sep=1.2pt, rounded corners=1pt"
+        };
         let node_id = format!("plbl{idx}");
         body.push(format!(
-            "\\node[anchor={anc}, xshift={xs_pt:.1}pt, yshift={ys_pt:.1}pt, font=\\scriptsize, color={text_color}, fill=white, fill opacity=0.84, text opacity=1, inner sep=1.2pt, rounded corners=1pt] ({node_id}) at (axis cs:{},{}) {{{text}}};",
+            "\\node[anchor={anc}, xshift={xs_pt:.1}pt, yshift={ys_pt:.1}pt, font=\\sffamily\\scriptsize, {pill_style}] ({node_id}) at (axis cs:{},{}) {{{text}}};",
             fmt_num(p.cost, 4),
             fmt_num(p.score, 4)
         ));
         if leader {
             body.push(format!(
-                "\\draw[tofuMuted!75, line width=0.5pt] (axis cs:{},{}) -- ({node_id});",
+                "\\draw[tofuMuted!75, line width=0.55pt] (axis cs:{},{}) -- ({node_id});",
                 fmt_num(p.cost, 4),
                 fmt_num(p.score, 4)
             ));
@@ -1758,11 +2117,11 @@ pub fn render_pareto_plot_tex(spec: &ParetoPlotSpec) -> String {
     }
 
     body.push(format!(
-        "\\node[anchor={badge_anchor}, font=\\scriptsize\\bfseries, color=tofuPrimary, fill=tofuTintBlue, draw=tofuPrimary!35, rounded corners=2pt, inner sep=2.5pt] at (rel axis cs:{corner_x},{corner_y}) {{{arrow}}};"
+        "\\node[anchor={badge_anchor}, font=\\sffamily\\scriptsize\\bfseries, color=tofuPrimary, fill=tofuTintBlue, draw=tofuPrimary!40, rounded corners=2pt, inner sep=2.5pt] at (rel axis cs:{corner_x},{corner_y}) {{{arrow}}};"
     ));
 
     format!(
-        "\\begin{{tikzpicture}}\n\
+        "\\begin{{tikzpicture}}[font=\\sffamily]\n\
          \\begin{{axis}}[\n  {}\n]\n\
          {}\n\
          \\end{{axis}}\n\
@@ -1785,9 +2144,10 @@ pub struct MultiPanelSpec {
     pub panel_height_cm: Option<f64>,
 }
 
-/// Render 2–3 aligned side-by-side scaling/comparison plots sharing a single clean
-/// top-centered horizontal legend, with full CI band (`fill between`) and reference-line
-/// support per panel.
+/// Render 2–6 aligned multi-panel scaling/comparison plots (1×2, 1×3, 2×2, or 3×2 grid)
+/// sharing a single deterministic, scoped top-centered horizontal legend (`tofuLeg<hash>`),
+/// with `(a)/(b)/(c)/(d)` auto-prefixes, CI bands, exact `log_x` ticks, vertical markers,
+/// reference lines, and annotations per panel.
 pub fn render_multipanel_line_tex(spec: &MultiPanelSpec) -> String {
     if spec.panels.is_empty() {
         return String::new();
@@ -1797,44 +2157,70 @@ pub fn render_multipanel_line_tex(spec: &MultiPanelSpec) -> String {
     }
     let palette = PalettePreset::from_name(spec.palette.as_deref());
     let colors = palette.series_colors();
-    let n = spec.panels.len().min(3);
+    let n = spec.panels.len().clamp(2, 6);
+    let (grid_cols, grid_rows) = match n {
+        2 => (2usize, 1usize),
+        3 => (3, 1),
+        4 => (2, 2),
+        _ => (3, 2),
+    };
     let pw = spec
         .panel_width_cm
-        .unwrap_or(if n == 2 { 6.3 } else { 4.1 });
-    let ph = spec.panel_height_cm.unwrap_or(3.9);
-    let has_any_title = spec
-        .panels
-        .iter()
-        .take(n)
-        .any(|p| p.title.as_deref().is_some_and(|s| !s.trim().is_empty()));
+        .unwrap_or(if grid_cols == 2 { 5.95 } else { 3.65 });
+    let ph = spec
+        .panel_height_cm
+        .unwrap_or(if grid_rows == 1 { 3.75 } else { 3.35 });
+    let h_sep = if grid_cols == 2 { 1.35 } else { 1.45 };
+    let v_sep = if grid_rows > 1 { 1.98 } else { 1.50 };
 
-    let mut series_meta: Vec<(String, bool)> = Vec::new();
+    // Collect union of all series across ALL panels (including dashed preference) and optional ref line.
+    let mut series_meta: Vec<(String, bool, bool)> = Vec::new();
+    let mut any_ref_label: Option<String> = None;
+    let mut hash_seed = String::new();
     for panel in spec.panels.iter().take(n) {
+        hash_seed.push_str(panel.title.as_deref().unwrap_or(""));
+        hash_seed.push('|');
+        hash_seed.push_str(&panel.xlabel);
+        hash_seed.push('|');
+        hash_seed.push_str(&panel.ylabel);
+        hash_seed.push(';');
+        if any_ref_label.is_none() {
+            if let Some((rl, _)) = &panel.reference_line {
+                any_ref_label = Some(rl.clone());
+            }
+        }
         for s in &panel.series {
-            if !series_meta.iter().any(|(name, _)| name == &s.name) {
-                series_meta.push((s.name.clone(), s.is_ours));
+            hash_seed.push_str(&s.name);
+            hash_seed.push(',');
+            if let Some(existing) = series_meta.iter_mut().find(|(name, _, _)| name == &s.name) {
+                existing.1 |= s.is_ours;
+                existing.2 |= s.dashed;
+            } else {
+                series_meta.push((s.name.clone(), s.is_ours, s.dashed));
             }
         }
     }
-    series_meta.sort_by_key(|(_, is_ours)| !*is_ours);
-    let legend_cols = series_meta.len().clamp(1, 4);
+    series_meta.sort_by_key(|(_, is_ours, _)| !*is_ours);
+    let total_leg_entries = series_meta.len() + usize::from(any_ref_label.is_some());
+    let legend_cols = balanced_legend_cols(total_leg_entries, pw * grid_cols as f64);
+    let legend_name = format!("tofuLeg{:08x}", fnv1a_32(hash_seed.as_bytes()));
 
     let mut out = String::new();
-    out.push_str("\\begin{tikzpicture}\n");
+    out.push_str("\\begin{tikzpicture}[font=\\sffamily]\n");
     out.push_str(&format!(
         "\\begin{{groupplot}}[\n\
-           group style={{group size={n} by 1, horizontal sep=1.45cm}},\n\
+           group style={{group size={grid_cols} by {grid_rows}, horizontal sep={h_sep:.2}cm, vertical sep={v_sep:.2}cm}},\n\
            scale only axis,\n\
            width={pw:.2}cm, height={ph:.2}cm,\n\
            axis x line*=bottom, axis y line*=left,\n\
            axis line style={{tofuInk!85, line width=0.65pt}},\n\
            tick align=outside,\n\
-           tick label style={{font=\\scriptsize, color=tofuInk}},\n\
-           label style={{font=\\footnotesize, color=tofuInk}},\n\
-           title style={{font=\\footnotesize\\bfseries, color=tofuInk, yshift=2pt}},\n\
+           tick label style={{font=\\sffamily\\scriptsize, color=tofuInk}},\n\
+           label style={{font=\\sffamily\\footnotesize, color=tofuInk}},\n\
+           title style={{font=\\sffamily\\footnotesize\\bfseries, color=tofuInk, yshift=2pt}},\n\
            grid=major,\n\
            grid style={{dashed, tofuBorder!80, line width=0.4pt}},\n\
-           enlarge x limits=0.06, enlarge y limits=0.12,\n\
+           enlarge x limits=0.06, enlarge y limits=0.14,\n\
          ]\n"
     ));
 
@@ -1843,28 +2229,91 @@ pub fn render_multipanel_line_tex(spec: &MultiPanelSpec) -> String {
             format!("xlabel={{{}}}", tex_escape_math_aware(&panel.xlabel)),
             format!("ylabel={{{}}}", tex_escape_math_aware(&panel.ylabel)),
         ];
-        if let Some(title) = panel.title.as_deref().filter(|s| !s.trim().is_empty()) {
-            opts.push(format!("title={{{}}}", tex_escape_math_aware(title)));
-        }
+        let sub_letter = (b'a' + (pidx as u8)) as char;
+        let panel_title = match panel
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(t) if t.starts_with('(') => tex_escape_math_aware(t),
+            Some(t) => format!("({sub_letter}) {}", tex_escape_math_aware(t)),
+            None => format!("({sub_letter})"),
+        };
+        opts.push(format!("title={{{panel_title}}}"));
         if panel.log_x {
             opts.push("xmode=log".to_string());
+            if let Some(ticks) = exact_log_ticks(&panel.series) {
+                let joined: String = ticks
+                    .iter()
+                    .map(|v| fmt_num(*v, 3))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                opts.push(format!("xtick={{{joined}}}"));
+                opts.push(format!("xticklabels={{{joined}}}"));
+                opts.push("minor x tick num=0".to_string());
+            }
         }
-        if pidx == 0 && !series_meta.is_empty() {
+        if !panel.annotations.is_empty() || panel.vertical_marker.is_some() {
+            opts.push("clip=false".to_string());
+        }
+        if pidx == 0 && total_leg_entries > 0 {
             opts.push(format!(
-                "legend to name=tofuSharedLegend,\n  legend style={{draw=none, fill=none, legend columns={legend_cols}, font=\\footnotesize, /tikz/every even column/.append style={{column sep=8pt}}}}"
+                "legend to name={legend_name},\n  legend style={{draw=none, fill=none, legend columns={legend_cols}, font=\\sffamily\\footnotesize, row sep=1pt, /tikz/every even column/.append style={{column sep=8pt}}}}"
             ));
         }
         out.push_str(&format!("\\nextgroupplot[\n  {}\n]\n", opts.join(",\n  ")));
+
+        // Emit complete union legend deterministically on panel 0 via `\addlegendimage`.
+        if pidx == 0 && total_leg_entries > 0 {
+            for (rank, (sname, is_ours, is_dashed)) in series_meta.iter().enumerate() {
+                let color = colors[rank % colors.len()].0;
+                let mark = SERIES_MARKS[rank % SERIES_MARKS.len()];
+                let lw = if *is_ours { "1.8pt" } else { "1.15pt" };
+                let ms = if *is_ours { "2.2pt" } else { "1.7pt" };
+                let dash_opt = if *is_dashed {
+                    ", densely dashed"
+                } else if !*is_ours && rank >= 3 {
+                    ", densely dotted"
+                } else {
+                    ""
+                };
+                let lbl = if *is_ours {
+                    format!("\\textbf{{{}}}", tex_escape_math_aware(sname))
+                } else {
+                    tex_escape_math_aware(sname)
+                };
+                out.push_str(&format!(
+                    "\\addlegendimage{{color={color}, line width={lw}{dash_opt}, mark={mark}, mark size={ms}, mark options={{solid, fill={color}, draw=white, line width=0.4pt}}}}\n\
+                     \\addlegendentry{{{lbl}}}\n"
+                ));
+            }
+            if let Some(ref rl) = any_ref_label {
+                out.push_str(&format!(
+                    "\\addlegendimage{{color=tofuMuted, dashed, line width=1.0pt, no markers}}\n\
+                     \\addlegendentry{{{}}}\n",
+                    tex_escape_math_aware(rl)
+                ));
+            }
+        }
+
         let mut x_min = f64::INFINITY;
         let mut x_max = f64::NEG_INFINITY;
-        for (rank, (sname, is_ours)) in series_meta.iter().enumerate() {
+        for (rank, (sname, is_ours, _)) in series_meta.iter().enumerate() {
             let Some(s) = panel.series.iter().find(|cand| &cand.name == sname) else {
                 continue;
             };
             let color = colors[rank % colors.len()].0;
             let mark = SERIES_MARKS[rank % SERIES_MARKS.len()];
-            let lw = if *is_ours { "1.7pt" } else { "1.1pt" };
-            let ms = if *is_ours { "2.1pt" } else { "1.6pt" };
+            let lw = if *is_ours { "1.8pt" } else { "1.15pt" };
+            let ms = if *is_ours { "2.2pt" } else { "1.7pt" };
+            let dash_opt = if s.dashed {
+                ", densely dashed"
+            } else if !*is_ours && rank >= 3 {
+                ", densely dotted"
+            } else {
+                ""
+            };
             let has_err = s
                 .points
                 .iter()
@@ -1910,17 +2359,9 @@ pub fn render_multipanel_line_tex(spec: &MultiPanelSpec) -> String {
                 continue;
             }
             out.push_str(&format!(
-                "\\addplot[color={color}, line width={lw}, mark={mark}, mark size={ms}, mark options={{solid, fill={color}}}] coordinates {{{}}};\n",
+                "\\addplot[color={color}, line width={lw}{dash_opt}, mark={mark}, mark size={ms}, mark options={{solid, fill={color}, draw=white, line width=0.4pt}}, forget plot] coordinates {{{}}};\n",
                 coords.join(" ")
             ));
-            if pidx == 0 {
-                let lbl = if *is_ours {
-                    format!("\\textbf{{{}}}", tex_escape_math_aware(sname))
-                } else {
-                    tex_escape_math_aware(sname)
-                };
-                out.push_str(&format!("\\addlegendentry{{{lbl}}}\n"));
-            }
         }
         if let Some((_, ref_y)) = &panel.reference_line {
             if x_min.is_finite() && x_max.is_finite() && ref_y.is_finite() {
@@ -1933,12 +2374,32 @@ pub fn render_multipanel_line_tex(spec: &MultiPanelSpec) -> String {
                 ));
             }
         }
+        if let Some((v_label, vx)) = &panel.vertical_marker {
+            if vx.is_finite() {
+                out.push_str(&format!(
+                    "\\draw[tofuAccent!80, densely dotted, line width=0.85pt] ({{axis cs:{},0}} |- {{rel axis cs:0,0}}) -- ({{axis cs:{},0}} |- {{rel axis cs:0,1}}) node[pos=0.95, left, xshift=-1.5pt, font=\\sffamily\\scriptsize\\bfseries, color=tofuAccent, fill=white, fill opacity=0.88, text opacity=1, inner sep=1pt] {{{}}};\n",
+                    fmt_num(*vx, 4),
+                    fmt_num(*vx, 4),
+                    tex_escape_math_aware(v_label)
+                ));
+            }
+        }
+        for ann in &panel.annotations {
+            if ann.x.is_finite() && ann.y.is_finite() && !ann.text.trim().is_empty() {
+                let anc = ann.anchor.as_deref().unwrap_or("south").trim();
+                out.push_str(&format!(
+                    "\\node[anchor={anc}, yshift=4pt, font=\\sffamily\\scriptsize\\bfseries, color=tofuPrimary, fill=tofuTintBlue, draw=tofuPrimary!45, rounded corners=1.5pt, inner sep=1.4pt] at (axis cs:{},{}) {{{}}};\n",
+                    fmt_num(ann.x, 4),
+                    fmt_num(ann.y, 4),
+                    tex_escape_math_aware(&ann.text)
+                ));
+            }
+        }
     }
     out.push_str("\\end{groupplot}\n");
-    if !series_meta.is_empty() {
-        let leg_yshift = if has_any_title { "24pt" } else { "8pt" };
+    if total_leg_entries > 0 {
         out.push_str(&format!(
-            "\\node[anchor=south, yshift={leg_yshift}] at ($(group c1r1.north west)!0.5!(group c{n}r1.north east)$) {{\\pgfplotslegendfromname{{tofuSharedLegend}}}};\n"
+            "\\node[anchor=south, yshift=22pt] at ($(group c1r1.north west)!0.5!(group c{grid_cols}r1.north east)$) {{\\pgfplotslegendfromname{{{legend_name}}}}};\n"
         ));
     }
     out.push_str("\\end{tikzpicture}");
@@ -1971,8 +2432,8 @@ fn default_true() -> bool {
 }
 
 /// Render a crisp pure-TikZ sensitivity/pairwise heatmap matrix with perceptual tint
-/// scaling, WCAG 2.1 optimal text contrast, highlighted global optimum cell border,
-/// optional compact vertical colorbar, and full-width centered title.
+/// scaling, WCAG 2.1 AA optimal text contrast, inset gold highlight on the global optimum,
+/// compact vertical colorbar (with top/mid/bottom ticks), and clean top-aligned title.
 pub fn render_heatmap_tex(spec: &HeatmapSpec) -> String {
     let palette = PalettePreset::from_name(spec.palette.as_deref());
     let decimals = spec.decimals.unwrap_or(1);
@@ -2005,8 +2466,16 @@ pub fn render_heatmap_tex(spec: &HeatmapSpec) -> String {
         return String::new();
     }
     let span = (vmax - vmin).max(1e-9);
-    let cell_w = 1.32_f64;
+    let longest_col = spec
+        .col_labels
+        .iter()
+        .map(|s| s.chars().count())
+        .max()
+        .unwrap_or(4);
+    let cell_w = ((longest_col as f64) * 0.145 + 0.42).clamp(1.32, 2.15);
+    let inner_cell_w = cell_w - 0.06;
     let cell_h = 0.68_f64;
+    let inner_cell_h = cell_h - 0.04;
     let n_cols = spec
         .col_labels
         .len()
@@ -2014,16 +2483,19 @@ pub fn render_heatmap_tex(spec: &HeatmapSpec) -> String {
     let n_rows = spec.values.len();
 
     let mut out = String::new();
-    out.push_str("\\begin{tikzpicture}[\n  cell/.style={rectangle, minimum width=1.26cm, minimum height=0.64cm, draw=white, line width=0.8pt, inner sep=0pt, font=\\footnotesize}\n]\n");
+    out.push_str(&format!(
+        "\\begin{{tikzpicture}}[\n  font=\\sffamily,\n  cell/.style={{rectangle, minimum width={inner_cell_w:.2}cm, minimum height={inner_cell_h:.2}cm, draw=white, line width=0.8pt, inner sep=0pt, font=\\sffamily\\footnotesize}}\n]\n"
+    ));
 
     for (cidx, col) in spec.col_labels.iter().enumerate() {
         let x = (cidx as f64) * cell_w;
         out.push_str(&format!(
-            "\\node[font=\\footnotesize\\bfseries, color=tofuInk, anchor=south] at ({x:.2}, 0.42) {{{}}};\n",
+            "\\node[font=\\sffamily\\footnotesize\\bfseries, color=tofuInk, anchor=south] at ({x:.2}, 0.40) {{{}}};\n",
             tex_escape_math_aware(col)
         ));
     }
 
+    let row_lbl_x = -(cell_w * 0.5) - 0.14;
     for (ridx, row) in spec.values.iter().enumerate() {
         let y = -(ridx as f64) * cell_h;
         let is_hl = spec.highlight_row == Some(ridx);
@@ -2035,12 +2507,13 @@ pub fn render_heatmap_tex(spec: &HeatmapSpec) -> String {
             };
             let rcol = if is_hl { "tofuPrimary" } else { "tofuInk" };
             out.push_str(&format!(
-                "\\node[font=\\footnotesize, color={rcol}, anchor=east] at (-0.76, {y:.2}) {{{lbl}}};\n"
+                "\\node[font=\\sffamily\\footnotesize, color={rcol}, anchor=east] at ({row_lbl_x:.2}, {y:.2}) {{{lbl}}};\n"
             ));
         }
         for (cidx, &v) in row.iter().enumerate() {
             let x = (cidx as f64) * cell_w;
-            let norm = ((v - vmin) / span).clamp(0.0, 1.0);
+            let raw_norm = ((v - vmin) / span).clamp(0.0, 1.0);
+            let norm = if higher { raw_norm } else { 1.0 - raw_norm };
             let pct_f = 10.0 + norm * 84.0;
             let pct = pct_f.round() as i64;
             let text_col = heatmap_text_color(palette, pct_f);
@@ -2050,37 +2523,46 @@ pub fn render_heatmap_tex(spec: &HeatmapSpec) -> String {
             } else {
                 fmt_num(v, decimals)
             };
-            let extra_border = if is_best {
-                ", draw=tofuGold, line width=1.25pt"
-            } else {
-                ""
-            };
             out.push_str(&format!(
-                "\\node[cell, fill=tofuPrimary!{pct}!tofuTintGray, text={text_col}{extra_border}] at ({x:.2}, {y:.2}) {{{txt}}};\n"
+                "\\node[cell, fill=tofuPrimary!{pct}!tofuTintGray, text={text_col}] (hm_{ridx}_{cidx}) at ({x:.2}, {y:.2}) {{{txt}}};\n"
             ));
+            if is_best {
+                // Draw an inset gold frame strictly inside the cell so adjacent white gutters stay crisp.
+                out.push_str(&format!(
+                    "\\draw[tofuGold, line width=1.25pt, rounded corners=1pt] ([xshift=1.2pt, yshift=-1.2pt]hm_{ridx}_{cidx}.north west) rectangle ([xshift=-1.2pt, yshift=1.2pt]hm_{ridx}_{cidx}.south east);\n"
+                ));
+            }
         }
     }
 
-    // Optional compact vertical scale bar on the right of the matrix.
+    // Optional compact vertical scale bar on the right of the matrix with top/mid/bottom ticks.
     if spec.show_colorbar && n_rows >= 2 && n_cols >= 1 {
-        let bar_x = ((n_cols - 1) as f64) * cell_w + 0.96;
+        let bar_x = ((n_cols - 1) as f64) * cell_w + cell_w * 0.5 + 0.34;
         let top_y = 0.30_f64;
         let bot_y = -((n_rows - 1) as f64) * cell_h - 0.30;
+        let mid_y = 0.5 * (top_y + bot_y);
+        let top_val = if higher { vmax } else { vmin };
+        let bot_val = if higher { vmin } else { vmax };
+        let mid_val = 0.5 * (vmin + vmax);
         out.push_str(&format!(
             "\\shade[top color=tofuPrimary!94!tofuTintGray, bottom color=tofuPrimary!10!tofuTintGray, draw=tofuBorder, line width=0.5pt] ({bar_x:.2}, {bot_y:.2}) rectangle ({:.2}, {top_y:.2});\n\
-             \\node[anchor=west, font=\\scriptsize, color=tofuInk] at ({:.2}, {top_y:.2}) {{{}}};\n\
-             \\node[anchor=west, font=\\scriptsize, color=tofuInk] at ({:.2}, {bot_y:.2}) {{{}}};\n",
+             \\node[anchor=west, font=\\sffamily\\scriptsize, color=tofuInk] at ({:.2}, {top_y:.2}) {{{}}};\n\
+             \\node[anchor=west, font=\\sffamily\\scriptsize, color=tofuMuted] at ({:.2}, {mid_y:.2}) {{{}}};\n\
+             \\node[anchor=west, font=\\sffamily\\scriptsize, color=tofuInk] at ({:.2}, {bot_y:.2}) {{{}}};\n",
             bar_x + 0.24,
             bar_x + 0.30,
-            fmt_num(vmax, decimals),
+            fmt_num(top_val, decimals),
             bar_x + 0.30,
-            fmt_num(vmin, decimals),
+            fmt_num(mid_val, decimals),
+            bar_x + 0.30,
+            fmt_num(bot_val, decimals),
         ));
     }
 
     if let Some(title) = spec.title.as_deref().filter(|s| !s.trim().is_empty()) {
+        // Place title cleanly at the TOP above column headers so it never duplicates the LaTeX caption below.
         out.push_str(&format!(
-            "\\node[font=\\small\\bfseries, color=tofuInk, anchor=north, yshift=-6pt] at (current bounding box.south) {{{}}};\n",
+            "\\node[font=\\sffamily\\small\\bfseries, color=tofuInk, anchor=south, yshift=5pt] at (current bounding box.north) {{{}}};\n",
             tex_escape_math_aware(title)
         ));
     }
@@ -2144,34 +2626,36 @@ pub fn render_radar_chart_tex(spec: &RadarChartSpec) -> String {
     ordered.sort_by_key(|(idx, s)| (!s.is_ours, *idx));
 
     let angle_deg = |idx: usize| -> f64 { 90.0 - (idx as f64) * 360.0 / (k as f64) };
+    // Bisector angle halfway between spoke 0 and spoke 1 so ring scale ticks NEVER collide with spokes/vertices.
+    let ring_tick_ang = 90.0 - 180.0 / (k as f64);
 
     let mut out = String::new();
     out.push_str("\\begin{tikzpicture}[font=\\sffamily\\scriptsize]\n");
 
-    // Concentric polygon webs (4 rings)
-    for ring in 1..=4 {
+    // Concentric polygon webs (4 rings, drawn outer-to-inner with subtle alternating fills)
+    for ring in (1..=4).rev() {
         let frac = (ring as f64) / 4.0;
         let r = radius * frac;
         let pts: Vec<String> = (0..k)
             .map(|i| format!("({:.1}:{r:.3}cm)", angle_deg(i)))
             .collect();
-        let style = if ring == 4 {
-            "tofuBorder, line width=0.65pt"
+        let fill_opt = if ring % 2 == 0 {
+            "fill=tofuTintGray!45, "
         } else {
-            "tofuBorder!75, densely dashed, line width=0.45pt"
+            "fill=white, "
+        };
+        let style = if ring == 4 {
+            "draw=tofuBorder, line width=0.65pt"
+        } else {
+            "draw=tofuBorder!75, densely dashed, line width=0.45pt"
         };
         out.push_str(&format!(
-            "  \\draw[{style}] {} -- cycle;\n",
+            "  \\filldraw[{fill_opt}{style}] {} -- cycle;\n",
             pts.join(" -- ")
-        ));
-        let ring_val = vmin + frac * span;
-        out.push_str(&format!(
-            "  \\node[font=\\scriptsize, color=tofuMuted, anchor=south west, inner sep=1pt] at (90:{r:.3}cm) {{{}}};\n",
-            fmt_num(ring_val, 0)
         ));
     }
 
-    // Radial spokes & non-overlapping axis labels
+    // Radial spokes & non-overlapping sans-serif axis labels
     for (i, axis_lbl) in spec.axes.iter().enumerate() {
         let ang = angle_deg(i);
         let rad = ang.to_radians();
@@ -2203,7 +2687,7 @@ pub fn render_radar_chart_tex(spec: &RadarChartSpec) -> String {
             "east"
         };
         out.push_str(&format!(
-            "  \\node[anchor={anchor}, font=\\footnotesize\\bfseries, color=tofuInk] at ({ang:.1}:{lbl_r:.3}cm) {{{}}};\n",
+            "  \\node[anchor={anchor}, font=\\sffamily\\footnotesize\\bfseries, color=tofuInk] at ({ang:.1}:{lbl_r:.3}cm) {{{}}};\n",
             tex_escape_math_aware(axis_lbl)
         ));
     }
@@ -2219,21 +2703,35 @@ pub fn render_radar_chart_tex(spec: &RadarChartSpec) -> String {
             })
             .collect();
         let (lw, fill_op, dash) = if s.is_ours {
-            ("1.65pt", "0.18", "")
+            ("1.75pt", "0.18", "")
         } else {
-            ("1.05pt", "0.06", ", densely dashed")
+            ("1.10pt", "0.06", ", densely dashed")
         };
         out.push_str(&format!(
             "  \\filldraw[draw={color}, fill={color}, fill opacity={fill_op}, line width={lw}{dash}] {} -- cycle;\n",
             pts.join(" -- ")
         ));
         for pt in &pts {
-            let dot_r = if s.is_ours { "2.1pt" } else { "1.5pt" };
-            out.push_str(&format!("  \\fill[{color}] {pt} circle ({dot_r});\n"));
+            let dot_r = if s.is_ours { "2.3pt" } else { "1.65pt" };
+            out.push_str(&format!(
+                "  \\filldraw[fill={color}, draw=white, line width=0.45pt] {pt} circle ({dot_r});\n"
+            ));
         }
     }
 
-    // Clean top legend centered above the radar web
+    // Ring numeric tick labels placed cleanly on the intermediate bisector angle with white pills
+    for ring in 1..=4 {
+        let frac = (ring as f64) / 4.0;
+        // Distance to polygon edge midpoint along the bisector is r * cos(pi/k).
+        let r_edge = radius * frac * (std::f64::consts::PI / (k as f64)).cos();
+        let ring_val = vmin + frac * span;
+        out.push_str(&format!(
+            "  \\node[font=\\sffamily\\scriptsize, color=tofuMuted, fill=white, fill opacity=0.84, text opacity=1, inner sep=0.9pt, rounded corners=1pt] at ({ring_tick_ang:.1}:{r_edge:.3}cm) {{{}}};\n",
+            fmt_num(ring_val, 0)
+        ));
+    }
+
+    // Clean top legend dynamically anchored above the radar bounding box
     let mut leg_items = Vec::new();
     for (rank, (_, s)) in ordered.iter().enumerate() {
         let color = colors[rank % colors.len()].0;
@@ -2244,12 +2742,11 @@ pub fn render_radar_chart_tex(spec: &RadarChartSpec) -> String {
         };
         let dash = if s.is_ours { "" } else { ", densely dashed" };
         leg_items.push(format!(
-            "\\tikz[baseline=-0.5ex]\\draw[{color}, line width=1.4pt{dash}] (0,0) -- (0.38,0);\\,{lbl}"
+            "\\tikz[baseline=-0.5ex]\\draw[{color}, line width=1.45pt{dash}] (0,0) -- (0.38,0);\\,{lbl}"
         ));
     }
-    let leg_y = radius + 0.92;
     out.push_str(&format!(
-        "  \\node[anchor=south, font=\\footnotesize, color=tofuInk] at (0, {leg_y:.2}cm) {{{}}};\n",
+        "  \\node[anchor=south, yshift=7pt, font=\\sffamily\\footnotesize, color=tofuInk] at (current bounding box.north) {{{}}};\n",
         leg_items.join(" \\quad ")
     ));
 
@@ -2324,6 +2821,13 @@ pub struct ParadigmContrastSpec {
     pub invariant_callout: String,
     #[serde(default)]
     pub palette: Option<String>,
+    /// Compact horizontal geometry (~8cm native width) used when nested inside a composite teaser
+    /// so Panel (a) and Panel (b) render with harmonious optical font sizes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub compact: bool,
+    /// Suppress auto-added `(a)`/`(b)` row prefixes when nested inside an outer composite panel.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub suppress_sublabels: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2523,29 +3027,48 @@ fn diagram_tikz_styles() -> &'static str {
        badgeInv/.style={rectangle, rounded corners=3pt, fill=tofuTintTeal, draw=tofuTeal!85, text=tofuTeal, font=\\sffamily\\scriptsize\\bfseries, inner xsep=6pt, inner ysep=3pt}"
 }
 
-/// Render a crisp semantic legend strip (using sharp-corner swatches so dashed borders
-/// never fragment at small sizes).
-fn render_diagram_legend(mid_x: f64, ly: f64) -> String {
-    format!(
-        "  \\node[anchor=north, font=\\sffamily\\scriptsize, color=tofuInk] at ({mid_x:.2}, {ly:.2}) {{\
-         \\tikz[baseline=0.1ex]\\draw[fill=tofuTintGray, draw=tofuSlate!80, line width=0.6pt] (0,0) rectangle (0.30,0.17);\\hspace{{0.45em}}Input/Output \\quad \
-         \\tikz[baseline=0.1ex]\\draw[fill=white, draw=tofuSlate!85, densely dashed, line width=0.6pt] (0,0) rectangle (0.30,0.17);\\hspace{{0.45em}}Frozen/Baseline \\quad \
-         \\tikz[baseline=0.1ex]\\draw[fill=tofuTintBlue, draw=tofuPrimary, line width=0.7pt] (0,0) rectangle (0.30,0.17);\\hspace{{0.45em}}Proposed Module \\quad \
-         \\tikz[baseline=0.1ex]\\draw[fill=tofuTintTeal, draw=tofuTeal, line width=0.7pt] (0,0) rectangle (0.30,0.17);\\hspace{{0.45em}}Invariant/Guarantee}};\n"
-    )
+/// Render a crisp semantic legend strip anchored cleanly below `(current bounding box.south)`.
+fn render_diagram_legend_anchored() -> String {
+    "  \\node[anchor=north, yshift=-8pt, font=\\sffamily\\scriptsize, color=tofuInk] at (current bounding box.south) {\
+     \\tikz[baseline=0.1ex]\\draw[fill=tofuTintGray, draw=tofuSlate!80, line width=0.6pt] (0,0) rectangle (0.30,0.17);\\hspace{0.45em}Input/Output \\quad \
+     \\tikz[baseline=0.1ex]\\draw[fill=white, draw=tofuSlate!85, densely dashed, line width=0.6pt] (0,0) rectangle (0.30,0.17);\\hspace{0.45em}Frozen/Baseline \\quad \
+     \\tikz[baseline=0.1ex]\\draw[fill=tofuTintBlue, draw=tofuPrimary, line width=0.7pt] (0,0) rectangle (0.30,0.17);\\hspace{0.45em}Proposed Module \\quad \
+     \\tikz[baseline=0.1ex]\\draw[fill=tofuTintTeal, draw=tofuTeal, line width=0.7pt] (0,0) rectangle (0.30,0.17);\\hspace{0.45em}Invariant/Guarantee};\n".to_string()
+}
+
+/// Strip a redundant leading `(a) ` / `(b) ` / `(c) ` / `(d) ` sublabel prefix.
+fn strip_leading_sublabel(s: &str) -> &str {
+    let t = s.trim();
+    let bytes = t.as_bytes();
+    if bytes.len() >= 3 && bytes[0] == b'(' && bytes[1].is_ascii_lowercase() && bytes[2] == b')' {
+        t[3..].trim_start()
+    } else {
+        t
+    }
 }
 
 /// Render a guaranteed-collision-free two-row Figure 1 Paradigm-Contrast TikZ diagram
-/// with equal-height boxes per row and math-aware labels.
+/// with symmetric container widths, inset left vertical accent stripes, equal-height boxes
+/// per row, optional compact teaser mode, and math-aware labels.
 pub fn render_paradigm_contrast_tex(spec: &ParadigmContrastSpec) -> String {
     let n_prior = spec.prior_steps.len().clamp(2, 5);
     let n_ours = spec.ours_steps.len().clamp(2, 5);
     let n_cols = n_prior.max(n_ours);
-    let base_box_w = match n_cols {
-        2 => 4.2,
-        3 => 3.6,
-        4 => 2.95,
-        _ => 2.45,
+    let compact = spec.compact;
+    let base_box_w = if compact {
+        match n_cols {
+            2 => 2.85,
+            3 => 2.25,
+            4 => 1.82,
+            _ => 1.55,
+        }
+    } else {
+        match n_cols {
+            2 => 4.2,
+            3 => 3.55,
+            4 => 2.90,
+            _ => 2.40,
+        }
     };
     let all_pc_blocks: Vec<DiagramBlock> = spec
         .prior_steps
@@ -2554,29 +3077,71 @@ pub fn render_paradigm_contrast_tex(spec: &ParadigmContrastSpec) -> String {
         .chain(spec.ours_steps.iter().take(n_ours))
         .cloned()
         .collect();
-    let text_w = min_block_text_width_cm(&all_pc_blocks, base_box_w - 0.35);
-    let box_w = text_w + 0.35;
-    let step_x = box_w + 0.95;
-    let p_h = uniform_row_height_cm(
-        &spec.prior_steps[..n_prior.min(spec.prior_steps.len())],
-        text_w,
-    );
-    let o_h = uniform_row_height_cm(
-        &spec.ours_steps[..n_ours.min(spec.ours_steps.len())],
-        text_w,
-    );
-    let p_title_y = p_h * 0.5 + 0.45;
-    let p_badge_y = -(p_h * 0.5 + 0.56);
-    let y_ours = p_badge_y - 1.45 - o_h * 0.5 - 0.55;
-    let o_title_y = y_ours + o_h * 0.5 + 0.45;
-    let o_badge_y = y_ours - (o_h * 0.5 + 0.56);
+    let pad_w = if compact { 0.24 } else { 0.35 };
+    let text_w = if compact {
+        min_block_text_width_cm(&all_pc_blocks, base_box_w - pad_w).min(2.45)
+    } else {
+        min_block_text_width_cm(&all_pc_blocks, base_box_w - pad_w)
+    };
+    let box_w = text_w + pad_w;
+    let step_x = box_w + if compact { 0.56 } else { 0.92 };
+    let half_span_x = ((n_cols - 1) as f64) * step_x * 0.5 + box_w * 0.5;
+    let p_h = if compact {
+        (uniform_row_height_cm(
+            &spec.prior_steps[..n_prior.min(spec.prior_steps.len())],
+            text_w,
+        ) * 0.86)
+            .clamp(1.12, 1.95)
+    } else {
+        uniform_row_height_cm(
+            &spec.prior_steps[..n_prior.min(spec.prior_steps.len())],
+            text_w,
+        )
+    };
+    let o_h = if compact {
+        (uniform_row_height_cm(
+            &spec.ours_steps[..n_ours.min(spec.ours_steps.len())],
+            text_w,
+        ) * 0.86)
+            .clamp(1.12, 1.95)
+    } else {
+        uniform_row_height_cm(
+            &spec.ours_steps[..n_ours.min(spec.ours_steps.len())],
+            text_w,
+        )
+    };
+    let has_fail_badge = !spec.failure_callout.trim().is_empty();
+    let has_inv_badge = !spec.invariant_callout.trim().is_empty();
+
+    let title_gap = if compact { 0.38 } else { 0.46 };
+    let badge_gap = if compact { 0.46 } else { 0.56 };
+    let row_sep = if compact { 1.15 } else { 1.45 };
+    let p_title_y = p_h * 0.5 + title_gap;
+    let p_bottom_y = if has_fail_badge {
+        -(p_h * 0.5 + badge_gap)
+    } else {
+        -(p_h * 0.5)
+    };
+    let y_ours = p_bottom_y - row_sep - o_h * 0.5 - title_gap;
+    let o_title_y = y_ours + o_h * 0.5 + title_gap;
+    let o_badge_y = y_ours - (o_h * 0.5 + badge_gap);
 
     let mut out = String::new();
     out.push_str("\\begin{tikzpicture}[\n");
     out.push_str(diagram_tikz_styles());
+    if compact {
+        out.push_str(
+            ",\n  font=\\sffamily\\scriptsize,\n  baseNode/.append style={inner xsep=4.5pt, inner ysep=4.5pt, minimum height=1.10cm}",
+        );
+    }
     out.push_str("\n]\n");
 
-    // Center both rows symmetrically around x = 0 even when prior_steps.len() != ours_steps.len().
+    // Invisible symmetric horizontal width anchors so top and bottom containers align flush left & right.
+    out.push_str(&format!(
+        "  \\coordinate (p_left_ref) at ({:.2}, 0);\n  \\coordinate (p_right_ref) at ({:.2}, 0);\n  \\coordinate (o_left_ref) at ({:.2}, {y_ours:.2});\n  \\coordinate (o_right_ref) at ({:.2}, {y_ours:.2});\n",
+        -half_span_x, half_span_x, -half_span_x, half_span_x
+    ));
+
     let p_x0 = -((n_prior - 1) as f64) * step_x * 0.5;
     let mut prior_names = Vec::new();
     for (i, b) in spec.prior_steps.iter().take(n_prior).enumerate() {
@@ -2601,18 +3166,27 @@ pub fn render_paradigm_contrast_tex(spec: &ParadigmContrastSpec) -> String {
             pair[0], pair[1]
         ));
     }
-    let prior_heading = if spec.prior_title.trim_start().starts_with('(') {
+    let prior_heading = if spec.suppress_sublabels {
+        tex_escape_math_aware(strip_leading_sublabel(&spec.prior_title))
+    } else if spec.prior_title.trim_start().starts_with('(') {
         tex_escape_math_aware(&spec.prior_title)
     } else {
         format!("(a) {}", tex_escape_math_aware(&spec.prior_title))
     };
+    let heading_font = if compact {
+        "\\sffamily\\footnotesize\\bfseries"
+    } else {
+        "\\sffamily\\small\\bfseries"
+    };
+    if has_fail_badge {
+        out.push_str(&format!(
+            "  \\node[badgeFail] (pbadge) at (0.00, {p_bottom_y:.2}) {{$\\times$\\; {}}};\n",
+            tex_escape_math_aware(&spec.failure_callout)
+        ));
+    }
     out.push_str(&format!(
-        "  \\node[badgeFail] (pbadge) at (0.00, {p_badge_y:.2}) {{{}}};\n",
-        tex_escape_math_aware(&spec.failure_callout)
-    ));
-    out.push_str(&format!(
-        "  \\node[font=\\sffamily\\small\\bfseries, color=tofuAccent, anchor=west] (ptitle) at ({:.2}, {p_title_y:.2}) {{{prior_heading}}};\n",
-        p_x0 - box_w * 0.5
+        "  \\node[font={heading_font}, color=tofuAccent, anchor=west] (ptitle) at ({:.2}, {p_title_y:.2}) {{{prior_heading}}};\n",
+        -half_span_x
     ));
 
     let o_x0 = -((n_ours - 1) as f64) * step_x * 0.5;
@@ -2641,43 +3215,55 @@ pub fn render_paradigm_contrast_tex(spec: &ParadigmContrastSpec) -> String {
             pair[0], pair[1]
         ));
     }
-    let ours_heading = if spec.ours_title.trim_start().starts_with('(') {
+    let ours_heading = if spec.suppress_sublabels {
+        tex_escape_math_aware(strip_leading_sublabel(&spec.ours_title))
+    } else if spec.ours_title.trim_start().starts_with('(') {
         tex_escape_math_aware(&spec.ours_title)
     } else {
         format!("(b) {}", tex_escape_math_aware(&spec.ours_title))
     };
+    if has_inv_badge {
+        out.push_str(&format!(
+            "  \\node[badgeInv] (obadge) at (0.00, {o_badge_y:.2}) {{$\\checkmark$\\; {}}};\n",
+            tex_escape_math_aware(&spec.invariant_callout)
+        ));
+    }
     out.push_str(&format!(
-        "  \\node[badgeInv] (obadge) at (0.00, {o_badge_y:.2}) {{{}}};\n",
-        tex_escape_math_aware(&spec.invariant_callout)
-    ));
-    out.push_str(&format!(
-        "  \\node[font=\\sffamily\\small\\bfseries, color=tofuPrimary, anchor=west] (otitle) at ({:.2}, {o_title_y:.2}) {{{ours_heading}}};\n",
-        o_x0 - box_w * 0.5
+        "  \\node[font={heading_font}, color=tofuPrimary, anchor=west] (otitle) at ({:.2}, {o_title_y:.2}) {{{ours_heading}}};\n",
+        -half_span_x
     ));
 
-    let p_fit: String = prior_names
-        .iter()
-        .map(|n| format!("({n})"))
-        .collect::<Vec<_>>()
-        .join(" ");
-    let o_fit: String = ours_names
-        .iter()
-        .map(|n| format!("({n})"))
-        .collect::<Vec<_>>()
-        .join(" ");
+    let mut p_fit_parts: Vec<String> = prior_names.iter().map(|n| format!("({n})")).collect();
+    p_fit_parts.push("(ptitle)".to_string());
+    p_fit_parts.push("(p_left_ref)".to_string());
+    p_fit_parts.push("(p_right_ref)".to_string());
+    if has_fail_badge {
+        p_fit_parts.push("(pbadge)".to_string());
+    }
+    let mut o_fit_parts: Vec<String> = ours_names.iter().map(|n| format!("({n})")).collect();
+    o_fit_parts.push("(otitle)".to_string());
+    o_fit_parts.push("(o_left_ref)".to_string());
+    o_fit_parts.push("(o_right_ref)".to_string());
+    if has_inv_badge {
+        o_fit_parts.push("(obadge)".to_string());
+    }
+    let container_pad = if compact { "7pt" } else { "9pt" };
     out.push_str(&format!(
         "  \\begin{{scope}}[on background layer]\n\
-           \\node[rectangle, rounded corners=6pt, fill=tofuTintCoral!45, draw=tofuAccent!45, dashed, line width=0.75pt, inner sep=9pt, fit=(ptitle) {p_fit} (pbadge)] {{}};\n\
-           \\node[rectangle, rounded corners=6pt, fill=tofuTintBlue!55, draw=tofuPrimary!55, line width=0.85pt, inner sep=9pt, fit=(otitle) {o_fit} (obadge)] {{}};\n\
+           \\node[rectangle, rounded corners=6pt, fill=tofuTintCoral!45, draw=tofuAccent!45, dashed, line width=0.75pt, inner sep={container_pad}, path picture={{\\fill[tofuAccent!80] (path picture bounding box.south west) rectangle ([xshift=3.2pt]path picture bounding box.north west);}}, fit={}] (pbox) {{}};\n\
+           \\node[rectangle, rounded corners=6pt, fill=tofuTintBlue!55, draw=tofuPrimary!55, line width=0.85pt, inner sep={container_pad}, path picture={{\\fill[tofuPrimary] (path picture bounding box.south west) rectangle ([xshift=3.2pt]path picture bounding box.north west);}}, fit={}] (obox) {{}};\n\
          \\end{{scope}}\n\
-         \\end{{tikzpicture}}"
+         \\end{{tikzpicture}}",
+        p_fit_parts.join(" "),
+        o_fit_parts.join(" ")
     ));
     out
 }
 
 /// Render a guaranteed-collision-free multi-stage horizontal architecture diagram
-/// with grouped tinted stage containers, aligned stacked sub-modules, labeled arrows,
-/// optional overhead residual skip arc, and crisp semantic legend.
+/// with grouped tinted stage containers, tinted stage header pills, aligned stacked
+/// sub-modules, dynamically spaced labeled arrows, smooth rounded overhead skip arc,
+/// and bounding-box-anchored semantic legend.
 pub fn render_staged_pipeline_tex(spec: &StagedPipelineSpec) -> String {
     let n_stages = spec.stages.len().clamp(1, 5);
     let base_col_w = match n_stages {
@@ -2693,7 +3279,16 @@ pub fn render_staged_pipeline_tex(spec: &StagedPipelineSpec) -> String {
         .collect();
     let text_w = min_block_text_width_cm(&all_blocks, base_col_w - 0.35);
     let col_w = text_w + 0.35;
-    let step_x = col_w + 2.25;
+    let longest_edge_chars = spec
+        .stages
+        .iter()
+        .take(n_stages.saturating_sub(1))
+        .filter_map(|s| s.edge_label.as_deref())
+        .map(|s| s.trim().chars().count())
+        .max()
+        .unwrap_or(0);
+    let edge_gap_cm = ((longest_edge_chars as f64) * 0.145 + 1.15).clamp(2.20, 3.60);
+    let step_x = col_w + edge_gap_cm;
     let box_h = uniform_row_height_cm(&all_blocks, text_w);
     let row_gap = box_h + 0.58;
 
@@ -2704,7 +3299,6 @@ pub fn render_staged_pipeline_tex(spec: &StagedPipelineSpec) -> String {
 
     let mut stage_fit_lists: Vec<(String, String)> = Vec::new();
     let mut stage_anchors: Vec<String> = Vec::new();
-    let mut min_y = 0.0_f64;
     let mut max_top_y = f64::NEG_INFINITY;
 
     for (sidx, stage) in spec.stages.iter().take(n_stages).enumerate() {
@@ -2713,7 +3307,6 @@ pub fn render_staged_pipeline_tex(spec: &StagedPipelineSpec) -> String {
         let n_blocks = stage.blocks.len().max(1);
         for (bidx, b) in stage.blocks.iter().enumerate() {
             let y = ((n_blocks as f64 - 1.0) * 0.5 - (bidx as f64)) * row_gap;
-            min_y = min_y.min(y);
             let nid = format!("s{sidx}b{bidx}");
             let style = role_style(b.role.as_deref());
             out.push_str(&format!(
@@ -2728,11 +3321,11 @@ pub fn render_staged_pipeline_tex(spec: &StagedPipelineSpec) -> String {
                 ));
             }
         }
-        let top_y = ((n_blocks as f64 - 1.0) * 0.5) * row_gap + box_h * 0.5 + 0.48;
+        let top_y = ((n_blocks as f64 - 1.0) * 0.5) * row_gap + box_h * 0.5 + 0.50;
         max_top_y = max_top_y.max(top_y);
         let hdr = format!("sh{sidx}");
         out.push_str(&format!(
-            "  \\node[font=\\sffamily\\scriptsize\\bfseries, color=tofuPrimary, anchor=center] ({hdr}) at ({x:.2}, {top_y:.2}) {{{}}};\n",
+            "  \\node[rectangle, rounded corners=2.5pt, fill=tofuTintBlue!75, draw=tofuPrimary!30, line width=0.5pt, font=\\sffamily\\scriptsize\\bfseries, text=tofuPrimary, inner xsep=5.5pt, inner ysep=2.2pt, anchor=center] ({hdr}) at ({x:.2}, {top_y:.2}) {{{}}};\n",
             tex_escape_math_aware(&stage.stage_name)
         ));
         node_refs.push(format!("({hdr})"));
@@ -2762,7 +3355,7 @@ pub fn render_staged_pipeline_tex(spec: &StagedPipelineSpec) -> String {
             .filter(|s| !s.is_empty());
         if let Some(el) = lbl {
             out.push_str(&format!(
-                "  \\draw[flowArrow, line width=1.1pt, color=tofuPrimary] ({}.east) -- node[above=3pt, font=\\sffamily\\scriptsize, color=tofuInk, fill=white, fill opacity=0.90, text opacity=1, inner sep=1.5pt, rounded corners=2pt] {{{}}} ({}.west);\n",
+                "  \\draw[flowArrow, line width=1.1pt, color=tofuPrimary] ({}.east) -- node[above=3pt, font=\\sffamily\\scriptsize, color=tofuInk, fill=white, fill opacity=0.92, text opacity=1, inner sep=1.6pt, rounded corners=2pt] {{{}}} ({}.west);\n",
                 stage_anchors[sidx],
                 tex_escape_math_aware(el),
                 stage_anchors[sidx + 1]
@@ -2781,24 +3374,20 @@ pub fn render_staged_pipeline_tex(spec: &StagedPipelineSpec) -> String {
         if from_idx < stage_anchors.len() && to_idx < stage_anchors.len() && from_idx != to_idx {
             let from_box = &stage_anchors[from_idx];
             let to_box = &stage_anchors[to_idx];
-            // Route overhead skip strictly above the tallest stage container so tall middle stages
-            // (e.g. a 3-block stage between 2-block stages) are never intersected by the skip line!
             let skip_y = if max_top_y.is_finite() {
-                max_top_y + 0.92
+                max_top_y + 0.98
             } else {
                 2.50
             };
             out.push_str(&format!(
-                "  \\draw[skipArrow] ({from_box}.north) -- ({from_box}.north |- 0,{skip_y:.2}) -- node[midway, above=2pt, font=\\sffamily\\scriptsize\\bfseries, color=tofuPrimary] {{{}}} ({to_box}.north |- 0,{skip_y:.2}) -- ({to_box}.north);\n",
+                "  \\draw[skipArrow, rounded corners=6pt] ({from_box}.north) -- ({from_box}.north |- 0,{skip_y:.2}) -- node[midway, fill=white, fill opacity=0.95, text opacity=1, inner xsep=4.5pt, inner ysep=1.5pt, rounded corners=2pt, font=\\sffamily\\scriptsize\\bfseries, text=tofuPrimary] {{{}}} ({to_box}.north |- 0,{skip_y:.2}) -- ({to_box}.north);\n",
                 tex_escape_math_aware(skip_label)
             ));
         }
     }
 
     if spec.show_legend {
-        let mid_x = ((n_stages.saturating_sub(1)) as f64) * step_x * 0.5;
-        let ly = min_y - box_h * 0.5 - 0.85;
-        out.push_str(&render_diagram_legend(mid_x, ly));
+        out.push_str(&render_diagram_legend_anchored());
     }
 
     out.push_str("\\end{tikzpicture}");
@@ -2807,8 +3396,9 @@ pub fn render_staged_pipeline_tex(spec: &StagedPipelineSpec) -> String {
 
 /// Render a guaranteed-collision-free multi-branch neural / system architecture diagram
 /// (inspired by ACL 2025 Best Paper NSA Fig. 2 & CVPR 2025 Best Paper VGGT Fig. 2):
-/// Input → parallel branches (in subtle frames) → circular math fusion operator →
-/// post-fusion layers → Output, with optional overhead residual skip arc.
+/// Input -> parallel branches (dynamically spaced by wrapped block height!) ->
+/// smooth rounded bus -> circular math fusion operator -> post-fusion layers -> Output,
+/// with optional overhead residual skip arc and bounding-box-anchored legend.
 pub fn render_architecture_flow_tex(spec: &ArchitectureFlowSpec) -> String {
     let n_branches = spec.branches.len().clamp(1, 3);
     let max_branch_len = spec
@@ -2832,8 +3422,11 @@ pub fn render_architecture_flow_tex(spec: &ArchitectureFlowSpec) -> String {
         .collect();
     let text_w = min_block_text_width_cm(&all_arch_blocks, 2.35);
     let box_w = text_w + 0.35;
+    let box_h = uniform_row_height_cm(&all_arch_blocks, text_w);
     let step_x = box_w + 0.92;
-    let branch_gap_y = 2.20_f64;
+    // Guarantee generous vertical separation between adjacent dashed branch containers
+    // regardless of multi-line titles or subtitles!
+    let branch_gap_y = box_h + 1.38;
 
     let mut out = String::new();
     out.push_str("\\begin{tikzpicture}[\n");
@@ -2843,21 +3436,19 @@ pub fn render_architecture_flow_tex(spec: &ArchitectureFlowSpec) -> String {
     // Input node at x = 0, y = 0
     let in_style = role_style(spec.input.role.as_deref().or(Some("input")));
     out.push_str(&format!(
-        "  \\node[{in_style}, text width={text_w:.2}cm] (arch_in) at (0, 0) {{{}}};\n",
+        "  \\node[{in_style}, text width={text_w:.2}cm, minimum height={box_h:.2}cm] (arch_in) at (0, 0) {{{}}};\n",
         format_block_label(&spec.input)
     ));
 
     // Parallel branches centered vertically around y = 0
-    let branch_start_x = step_x + 0.35;
+    let branch_start_x = step_x + 0.42;
     let mut branch_first_nodes = Vec::new();
     let mut branch_last_nodes = Vec::new();
     let mut branch_fits = Vec::new();
-    let mut min_y = 0.0_f64;
     let mut max_y = 0.0_f64;
 
     for (bidx, branch) in spec.branches.iter().take(n_branches).enumerate() {
         let y = ((n_branches as f64 - 1.0) * 0.5 - (bidx as f64)) * branch_gap_y;
-        min_y = min_y.min(y);
         max_y = max_y.max(y);
         let n_blk = branch.blocks.len().clamp(1, 3);
         let mut refs = Vec::new();
@@ -2866,7 +3457,7 @@ pub fn render_architecture_flow_tex(spec: &ArchitectureFlowSpec) -> String {
             let nid = format!("br{bidx}n{i}");
             let style = role_style(blk.role.as_deref());
             out.push_str(&format!(
-                "  \\node[{style}, text width={text_w:.2}cm] ({nid}) at ({x:.2}, {y:.2}) {{{}}};\n",
+                "  \\node[{style}, text width={text_w:.2}cm, minimum height={box_h:.2}cm] ({nid}) at ({x:.2}, {y:.2}) {{{}}};\n",
                 format_block_label(blk)
             ));
             refs.push(format!("({nid})"));
@@ -2884,9 +3475,9 @@ pub fn render_architecture_flow_tex(spec: &ArchitectureFlowSpec) -> String {
         }
         let lbl_id = format!("brlbl{bidx}");
         let lbl_x = branch_start_x + ((n_blk - 1) as f64) * step_x * 0.5;
+        let lbl_y = y + box_h * 0.5 + 0.24;
         out.push_str(&format!(
-            "  \\node[font=\\sffamily\\scriptsize\\bfseries, color=tofuMuted, anchor=south] ({lbl_id}) at ({lbl_x:.2}, {:.2}) {{{}}};\n",
-            y + 0.72,
+            "  \\node[font=\\sffamily\\scriptsize\\bfseries, color=tofuMuted, anchor=south] ({lbl_id}) at ({lbl_x:.2}, {lbl_y:.2}) {{{}}};\n",
             tex_escape_math_aware(&branch.name)
         ));
         refs.push(format!("({lbl_id})"));
@@ -2904,15 +3495,25 @@ pub fn render_architecture_flow_tex(spec: &ArchitectureFlowSpec) -> String {
     }
     out.push_str("  \\end{scope}\n");
 
-    // Fan-out arrows from Input to each branch start
+    // Smooth rounded fan-out arrows from Input to each branch start
     for first in &branch_first_nodes {
         out.push_str(&format!(
-            "  \\draw[flowArrow, color=tofuPrimary] (arch_in.east) -- ++(0.38, 0) |- ({first}.west);\n"
+            "  \\draw[flowArrow, color=tofuPrimary, rounded corners=5pt] (arch_in.east) -- ++(0.42, 0) |- ({first}.west);\n"
         ));
     }
 
-    // Fusion operator circle (generous clearance beyond dashed branch frames)
-    let fusion_x = branch_start_x + ((max_branch_len - 1) as f64) * step_x + box_w * 0.5 + 1.95;
+    // Fusion operator circle with dynamic clearance for fan-in branch edge labels
+    let longest_br_edge = spec
+        .branches
+        .iter()
+        .take(n_branches)
+        .filter_map(|b| b.edge_label.as_deref())
+        .map(|s| s.trim().chars().count())
+        .max()
+        .unwrap_or(0);
+    let fanin_clearance = ((longest_br_edge as f64) * 0.14 + 1.50).clamp(2.15, 3.10);
+    let fusion_x =
+        branch_start_x + ((max_branch_len - 1) as f64) * step_x + box_w * 0.5 + fanin_clearance;
     let op_txt = spec
         .fusion_op
         .as_deref()
@@ -2929,34 +3530,34 @@ pub fn render_architecture_flow_tex(spec: &ArchitectureFlowSpec) -> String {
         .filter(|s| !s.is_empty())
     {
         out.push_str(&format!(
-            "  \\node[font=\\sffamily\\scriptsize\\bfseries, color=tofuPrimary, anchor=north] at (arch_fuse.south) {{{}}};\n",
+            "  \\node[font=\\sffamily\\scriptsize\\bfseries, color=tofuPrimary, anchor=north, yshift=-3.5pt] at (arch_fuse.south) {{{}}};\n",
             tex_escape_math_aware(fl)
         ));
     }
 
-    // Fan-in arrows from each branch tail to fusion circle (symmetric orthogonal bus)
-    let bus_x = fusion_x - 0.75;
+    // Smooth rounded fan-in arrows from each branch tail to fusion circle
+    let bus_x = fusion_x - 0.78;
     for (last, edge_lbl) in &branch_last_nodes {
         if let Some(el) = edge_lbl.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             out.push_str(&format!(
-                "  \\draw[flowArrow, color=tofuPrimary] ({last}.east) -- node[pos=0.66, above=1.5pt, font=\\sffamily\\scriptsize, color=tofuInk, fill=white, fill opacity=0.92, text opacity=1, inner sep=1pt] {{{}}} ({bus_x:.2}, 0 |- {last}.east) |- (arch_fuse.west);\n",
+                "  \\draw[flowArrow, color=tofuPrimary, rounded corners=5pt] ({last}.east) -- node[pos=0.58, above=1.8pt, font=\\sffamily\\scriptsize, color=tofuInk, fill=white, fill opacity=0.92, text opacity=1, inner sep=1.2pt, rounded corners=1.5pt] {{{}}} ({bus_x:.2}, 0 |- {last}.east) |- (arch_fuse.west);\n",
                 tex_escape_math_aware(el)
             ));
         } else {
             out.push_str(&format!(
-                "  \\draw[flowArrow, color=tofuPrimary] ({last}.east) -- ({bus_x:.2}, 0 |- {last}.east) |- (arch_fuse.west);\n"
+                "  \\draw[flowArrow, color=tofuPrimary, rounded corners=5pt] ({last}.east) -- ({bus_x:.2}, 0 |- {last}.east) |- (arch_fuse.west);\n"
             ));
         }
     }
 
     // Optional post-fusion blocks
     let mut prev_anchor = "arch_fuse".to_string();
-    let mut cur_x = fusion_x + 1.15 + box_w * 0.5;
+    let mut cur_x = fusion_x + 1.18 + box_w * 0.5;
     for (pidx, pb) in spec.post_blocks.iter().take(2).enumerate() {
         let nid = format!("post{pidx}");
         let style = role_style(pb.role.as_deref());
         out.push_str(&format!(
-            "  \\node[{style}, text width={text_w:.2}cm] ({nid}) at ({cur_x:.2}, 0) {{{}}};\n",
+            "  \\node[{style}, text width={text_w:.2}cm, minimum height={box_h:.2}cm] ({nid}) at ({cur_x:.2}, 0) {{{}}};\n",
             format_block_label(pb)
         ));
         out.push_str(&format!(
@@ -2969,31 +3570,29 @@ pub fn render_architecture_flow_tex(spec: &ArchitectureFlowSpec) -> String {
     // Output block
     let out_style = role_style(spec.output.role.as_deref().or(Some("output")));
     out.push_str(&format!(
-        "  \\node[{out_style}, text width={text_w:.2}cm] (arch_out) at ({cur_x:.2}, 0) {{{}}};\n",
+        "  \\node[{out_style}, text width={text_w:.2}cm, minimum height={box_h:.2}cm] (arch_out) at ({cur_x:.2}, 0) {{{}}};\n",
         format_block_label(&spec.output)
     ));
     out.push_str(&format!(
         "  \\draw[flowArrow, color=tofuPrimary] ({prev_anchor}.east) -- (arch_out.west);\n"
     ));
 
-    // Optional overhead residual skip connection from input to fusion operator
+    // Optional smooth overhead residual skip connection from input to fusion operator
     if let Some(res_lbl) = spec
         .residual_label
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        let top_arc_y = max_y + 1.55;
+        let top_arc_y = max_y + box_h * 0.5 + 1.18;
         out.push_str(&format!(
-            "  \\draw[skipArrow] (arch_in.north) -- (0, {top_arc_y:.2}) -- node[above=2pt, font=\\sffamily\\scriptsize\\bfseries, color=tofuPrimary] {{{}}} ({fusion_x:.2}, {top_arc_y:.2}) -- (arch_fuse.north);\n",
+            "  \\draw[skipArrow, rounded corners=6pt] (arch_in.north) -- (0, {top_arc_y:.2}) -- node[midway, fill=white, fill opacity=0.95, text opacity=1, inner xsep=4.5pt, inner ysep=1.5pt, rounded corners=2pt, font=\\sffamily\\scriptsize\\bfseries, text=tofuPrimary] {{{}}} ({fusion_x:.2}, {top_arc_y:.2}) -- (arch_fuse.north);\n",
             tex_escape_math_aware(res_lbl)
         ));
     }
 
     if spec.show_legend {
-        let mid_x = cur_x * 0.5;
-        let ly = min_y - 1.35;
-        out.push_str(&render_diagram_legend(mid_x, ly));
+        out.push_str(&render_diagram_legend_anchored());
     }
 
     out.push_str("\\end{tikzpicture}");
@@ -3019,19 +3618,38 @@ pub struct QualitativeCaseSpec {
 }
 
 /// Render a publication-grade side-by-side qualitative case study / error analysis box
-/// (14.8% of body figures across 30 real 2023–2026 CCF-A Best/Oral papers) using pure TikZ
-/// (zero `tcolorbox` dependency, guaranteed clean compilation in every venue template).
+/// with equalized left/right card heights, inset vertical accent stripes, crisp verdict
+/// dividers with `×`/`✓` icons, and pure-TikZ portability across every venue template.
 pub fn render_qualitative_case_tex(spec: &QualitativeCaseSpec) -> String {
     let total_w = spec.width_cm.unwrap_or(14.8);
-    let col_w = (total_w - 0.50) * 0.5;
-    let inner_w = total_w - 0.60;
-    let col_inner_w = col_w - 0.55;
+    let col_w = (total_w - 0.48) * 0.5;
+    let inner_w = total_w - 0.62;
+    let col_inner_w = col_w - 0.68;
+
+    // Equalize both comparison card heights so side-by-side bottom edges align cleanly.
+    let chars_per_line = ((col_inner_w * 7.2).round() as usize).max(24);
+    let est_lines = |title: &str, body: &str, verdict: &str| -> usize {
+        title.chars().count().div_ceil(chars_per_line).max(1)
+            + body.chars().count().div_ceil(chars_per_line).max(1)
+            + verdict.chars().count().div_ceil(chars_per_line + 4).max(1)
+    };
+    let max_lines = est_lines(
+        &spec.baseline_title,
+        &spec.baseline_body,
+        &spec.baseline_verdict,
+    )
+    .max(est_lines(
+        &spec.ours_title,
+        &spec.ours_body,
+        &spec.ours_verdict,
+    ));
+    let inner_card_h = (0.70 + (max_lines as f64) * 0.36).clamp(1.90, 4.80);
 
     format!(
         "\\begin{{tikzpicture}}[font=\\sffamily\\footnotesize]\n\
-           \\node[rectangle, rounded corners=4pt, fill=tofuTintGray, draw=tofuBorder, line width=0.75pt, text width={inner_w:.2}cm, align=left, inner sep=7pt] (qprompt) at (0, 0) {{\\textbf{{\\color{{tofuInk}}{}:}} {}}};\n\
-           \\node[rectangle, rounded corners=4pt, fill=tofuTintCoral!45, draw=tofuAccent!70, line width=0.8pt, text width={col_inner_w:.2}cm, align=left, inner sep=7pt, anchor=north west] (qbase) at ([yshift=-0.32cm]qprompt.south west) {{\\textbf{{\\color{{tofuAccent}}{}}}\\\\[3pt]{}\\\\[4pt]{{\\scriptsize\\bfseries\\color{{tofuLoss}}{}}}}};\n\
-           \\node[rectangle, rounded corners=4pt, fill=tofuTintBlue!50, draw=tofuPrimary!80, line width=0.85pt, text width={col_inner_w:.2}cm, align=left, inner sep=7pt, anchor=north east] (qours) at ([yshift=-0.32cm]qprompt.south east) {{\\textbf{{\\color{{tofuPrimary}}{}}}\\\\[3pt]{}\\\\[4pt]{{\\scriptsize\\bfseries\\color{{tofuGain}}{}}}}};\n\
+           \\node[rectangle, rounded corners=4pt, fill=tofuTintGray, draw=tofuBorder, line width=0.75pt, text width={inner_w:.2}cm, align=left, inner xsep=8pt, inner ysep=6.5pt] (qprompt) at (0, 0) {{\\textbf{{\\color{{tofuInk}}{}:}} {}}};\n\
+           \\node[rectangle, rounded corners=4pt, fill=tofuTintCoral!42, draw=tofuAccent!65, line width=0.8pt, text width={col_inner_w:.2}cm, align=left, inner xsep=9pt, inner ysep=7pt, path picture={{\\fill[tofuAccent] (path picture bounding box.south west) rectangle ([xshift=3.0pt]path picture bounding box.north west);}}, anchor=north west] (qbase) at ([yshift=-0.30cm]qprompt.south west) {{\\parbox[t][{inner_card_h:.2}cm][s]{{\\linewidth}}{{\\raggedright\\textbf{{\\color{{tofuAccent}}{}}}\\\\[3.5pt]{}\\par\\vfill\\noindent{{\\color{{tofuAccent!35}}\\rule{{\\linewidth}}{{0.4pt}}}}\\\\[3pt]{{\\scriptsize\\bfseries\\color{{tofuLoss}}$\\times$\\; {}}}}}}};\n\
+           \\node[rectangle, rounded corners=4pt, fill=tofuTintBlue!48, draw=tofuPrimary!75, line width=0.85pt, text width={col_inner_w:.2}cm, align=left, inner xsep=9pt, inner ysep=7pt, path picture={{\\fill[tofuPrimary] (path picture bounding box.south west) rectangle ([xshift=3.0pt]path picture bounding box.north west);}}, anchor=north east] (qours) at ([yshift=-0.30cm]qprompt.south east) {{\\parbox[t][{inner_card_h:.2}cm][s]{{\\linewidth}}{{\\raggedright\\textbf{{\\color{{tofuPrimary}}{}}}\\\\[3.5pt]{}\\par\\vfill\\noindent{{\\color{{tofuPrimary!35}}\\rule{{\\linewidth}}{{0.4pt}}}}\\\\[3pt]{{\\scriptsize\\bfseries\\color{{tofuGain}}$\\checkmark$\\; {}}}}}}};\n\
          \\end{{tikzpicture}}",
         tex_escape_math_aware(&spec.prompt_header),
         tex_escape_math_aware(&spec.prompt_body),
@@ -3044,7 +3662,7 @@ pub fn render_qualitative_case_tex(spec: &QualitativeCaseSpec) -> String {
     )
 }
 
-// ── 6c. Composite Multi-Panel Best-Paper Figure (Any 2 Archetypes Side-by-Side) ──
+// ── 6c. Composite Multi-Panel Best-Paper Figure (2, 3, or 4 Panels) ──────
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CompositePanelSpec {
@@ -3059,40 +3677,105 @@ pub struct CompositeFigureSpec {
     pub panels: Vec<CompositePanelSpec>,
 }
 
-/// Compose 2 sub-figures (e.g., `(a) Paradigm Contrast` + `(b) Headline Scaling Curve`)
-/// side-by-side inside a single clean `tikzpicture` with balanced visual alignment and
-/// `(a)` / `(b)` sublabels (the dominant 2024–2026 CCF-A Best Paper Figure 1 idiom).
+/// Harmonize a nested sub-panel spec inside a `composite` figure so optical font sizes
+/// match across diagrams and charts (auto-enabling `compact` on `paradigm_contrast` and
+/// proportional default widths on pgfplots charts).
+fn harmonize_composite_panel_spec(raw: &Value, frac: f64) -> Value {
+    let mut spec = raw.clone();
+    if let Some(obj) = spec.as_object_mut() {
+        let kind = obj.get("kind").and_then(Value::as_str).unwrap_or("");
+        if matches!(kind, "paradigm_contrast" | "contrast") && frac <= 0.62 {
+            obj.entry("compact").or_insert(Value::Bool(true));
+            obj.entry("suppress_sublabels").or_insert(Value::Bool(true));
+        } else if matches!(
+            kind,
+            "line"
+                | "scaling"
+                | "curve"
+                | "bar"
+                | "ablation"
+                | "stacked_bar"
+                | "breakdown"
+                | "pareto"
+                | "tradeoff"
+        ) && !obj.contains_key("width_cm")
+        {
+            // Target ~15.8cm full two-column text width minus axis labels (~1.6cm).
+            let target_w = (15.8 * frac - 1.55).clamp(3.9, 7.6);
+            obj.insert("width_cm".to_string(), serde_json::json!(target_w));
+        }
+    }
+    spec
+}
+
+/// Compose 2, 3 (horizontal row), or 4 (2×2 grid) heterogeneous sub-figures (e.g.,
+/// `(a) Paradigm Contrast` + `(b) Headline Scaling Curve`) with harmonized optical font
+/// scale and clean deduplicated `(a)`/`(b)`/`(c)`/`(d)` subcaptions.
 pub fn render_composite_tex(spec: &CompositeFigureSpec) -> Result<String, String> {
     if spec.panels.len() < 2 {
         return Err("composite figure requires at least 2 panels".to_string());
     }
-    let left_tex = render_figure_spec_json(&spec.panels[0].spec)?;
-    let right_tex = render_figure_spec_json(&spec.panels[1].spec)?;
-    let lw = spec.panels[0]
-        .width_fraction
-        .unwrap_or(0.50)
-        .clamp(0.28, 0.68);
-    let rw = spec.panels[1]
-        .width_fraction
-        .unwrap_or((0.96 - lw).clamp(0.28, 0.68));
-    let lcap = tex_escape_math_aware(&spec.panels[0].subcaption);
-    let rcap = tex_escape_math_aware(&spec.panels[1].subcaption);
-    Ok(format!(
-        "\\begin{{minipage}}[b]{{{lw:.2}\\linewidth}}\n\
-         \\centering\n\
-         \\begin{{adjustbox}}{{max width=\\linewidth}}\n\
-         {left_tex}\n\
-         \\end{{adjustbox}}\\\\[4pt]\n\
-         {{\\footnotesize\\textbf{{(a)}} {lcap}}}\n\
-         \\end{{minipage}}\\hspace{{0.03\\linewidth}}\n\
-         \\begin{{minipage}}[b]{{{rw:.2}\\linewidth}}\n\
-         \\centering\n\
-         \\begin{{adjustbox}}{{max width=\\linewidth}}\n\
-         {right_tex}\n\
-         \\end{{adjustbox}}\\\\[4pt]\n\
-         {{\\footnotesize\\textbf{{(b)}} {rcap}}}\n\
-         \\end{{minipage}}"
-    ))
+    let n = spec.panels.len().min(4);
+    let render_panel = |idx: usize, frac: f64| -> Result<String, String> {
+        let panel = &spec.panels[idx];
+        let harmonized = harmonize_composite_panel_spec(&panel.spec, frac);
+        let tex = render_figure_spec_json(&harmonized)?;
+        let letter = (b'a' + (idx as u8)) as char;
+        let clean_cap = tex_escape_math_aware(strip_leading_sublabel(&panel.subcaption));
+        Ok(format!(
+            "\\begin{{minipage}}[b]{{{frac:.2}\\linewidth}}\n\
+             \\centering\n\
+             \\begin{{adjustbox}}{{max width=\\linewidth}}\n\
+             {tex}\n\
+             \\end{{adjustbox}}\\\\[4pt]\n\
+             {{\\footnotesize\\textbf{{({letter})}} {clean_cap}}}\n\
+             \\end{{minipage}}"
+        ))
+    };
+
+    if n == 2 {
+        let lw = spec.panels[0]
+            .width_fraction
+            .unwrap_or(0.50)
+            .clamp(0.28, 0.68);
+        let rw = spec.panels[1]
+            .width_fraction
+            .unwrap_or((0.96 - lw).clamp(0.28, 0.68));
+        Ok(format!(
+            "{}\\hspace{{0.03\\linewidth}}\n{}",
+            render_panel(0, lw)?,
+            render_panel(1, rw)?
+        ))
+    } else if n == 3 {
+        let default_w = 0.31_f64;
+        let w0 = spec.panels[0]
+            .width_fraction
+            .unwrap_or(default_w)
+            .clamp(0.22, 0.46);
+        let w1 = spec.panels[1]
+            .width_fraction
+            .unwrap_or(default_w)
+            .clamp(0.22, 0.46);
+        let w2 = spec.panels[2]
+            .width_fraction
+            .unwrap_or((0.95 - w0 - w1).clamp(0.22, 0.46));
+        Ok(format!(
+            "{}\\hspace{{0.02\\linewidth}}\n{}\\hspace{{0.02\\linewidth}}\n{}",
+            render_panel(0, w0)?,
+            render_panel(1, w1)?,
+            render_panel(2, w2)?
+        ))
+    } else {
+        // 4 panels -> balanced 2×2 publication grid.
+        let w = 0.48_f64;
+        Ok(format!(
+            "{}\\hspace{{0.03\\linewidth}}\n{}\\\\[8pt]\n{}\\hspace{{0.03\\linewidth}}\n{}",
+            render_panel(0, w)?,
+            render_panel(1, w)?,
+            render_panel(2, w)?,
+            render_panel(3, w)?
+        ))
+    }
 }
 
 // ── 6d. Deterministic Algorithm Pseudocode & Takeaway Callout Box ────────
@@ -3178,6 +3861,9 @@ pub struct AlgorithmSpec {
     pub steps: Vec<AlgorithmStep>,
     #[serde(default)]
     pub complexity: Option<String>,
+    /// Emit full two-column `algorithm*` when true; single-column `algorithm` when false.
+    #[serde(default)]
+    pub wide: bool,
 }
 
 fn default_alg_title() -> String {
@@ -3188,20 +3874,29 @@ fn default_alg_label() -> String {
     "alg:method".to_string()
 }
 
-/// Render a guaranteed-compiling, balanced `algorithm` + `algorithmic` pseudocode block
-/// with math-aware expressions, muted inline comments, and automatic closing of any
-/// accidentally unclosed control blocks (bulletproof for weak models!).
+/// Render a guaranteed-compiling, balanced `algorithm`/`algorithm*` + `algorithmic` pseudocode
+/// block with crisp `Input:`/`Output:` headers, muted `▷` right-aligned comments, column-aware
+/// sizing (`\footnotesize` in 1-col, `\small` in wide), complexity footer rule, and automatic
+/// closing of any accidentally unclosed control blocks.
 pub fn render_algorithm_tex(spec: &AlgorithmSpec) -> String {
+    let env = if spec.wide { "algorithm*" } else { "algorithm" };
+    let font_size = if spec.wide {
+        "\\small"
+    } else {
+        "\\footnotesize"
+    };
     let mut lines = Vec::new();
-    lines.push("\\begin{algorithm}[t]".to_string());
+    lines.push(format!("\\begin{{{env}}}[t]"));
     lines.push(format!(
         "\\caption{{{}}}",
         tex_escape_math_aware(&spec.title)
     ));
     lines.push(format!("\\label{{{}}}", spec.label.trim()));
-    lines.push("\\small".to_string());
+    lines.push(font_size.to_string());
+    lines.push("\\renewcommand{\\algorithmicrequire}{\\textbf{Input:}}".to_string());
+    lines.push("\\renewcommand{\\algorithmicensure}{\\textbf{Output:}}".to_string());
     lines.push(
-        "\\renewcommand{\\algorithmiccomment}[1]{\\hfill {\\scriptsize\\color{tofuMuted}// #1}}"
+        "\\renewcommand{\\algorithmiccomment}[1]{\\hfill {\\scriptsize\\color{tofuMuted}$\\triangleright$ #1}}"
             .to_string(),
     );
     lines.push("\\begin{algorithmic}[1]".to_string());
@@ -3294,6 +3989,7 @@ pub fn render_algorithm_tex(spec: &AlgorithmSpec) -> String {
     while let Some(closer) = stack.pop() {
         lines.push(closer.to_string());
     }
+    lines.push("\\end{algorithmic}".to_string());
     if let Some(comp) = spec
         .complexity
         .as_deref()
@@ -3301,12 +3997,11 @@ pub fn render_algorithm_tex(spec: &AlgorithmSpec) -> String {
         .filter(|s| !s.is_empty())
     {
         lines.push(format!(
-            "\\STATE \\textit{{Complexity:}} {}",
+            "\\vspace{{2pt}}\\noindent{{\\color{{tofuBorder}}\\rule{{\\linewidth}}{{0.4pt}}}}\\par\\vspace{{1.5pt}}\\noindent{{\\scriptsize\\color{{tofuMuted}}\\textit{{Complexity:}} {}}}",
             tex_escape_math_aware(comp)
         ));
     }
-    lines.push("\\end{algorithmic}".to_string());
-    lines.push("\\end{algorithm}".to_string());
+    lines.push(format!("\\end{{{env}}}"));
     lines.join("\n")
 }
 
@@ -3319,8 +4014,9 @@ pub struct TakeawayBoxSpec {
     pub tone: Option<String>,
 }
 
-/// Render a crisp, left-accented pure-TikZ CCF-A Key Insight / Empirical Takeaway callout
-/// box (zero `tcolorbox` dependency — works inside every conference style file).
+/// Render a crisp, left-accented pure-TikZ CCF-A/ACL Key Insight / Empirical Takeaway
+/// callout box with rounded corners, clipped flush left accent stripe, and uniform left
+/// padding across wrapped lines (zero `tcolorbox` dependency).
 pub fn render_takeaway_box_tex(spec: &TakeawayBoxSpec) -> String {
     let (accent, tint) = match spec.tone.as_deref().map(str::trim) {
         Some("finding" | "teal" | "green") => ("tofuTeal", "tofuTintTeal"),
@@ -3330,8 +4026,10 @@ pub fn render_takeaway_box_tex(spec: &TakeawayBoxSpec) -> String {
     format!(
         "\\par\\vspace{{4pt}}\\noindent\n\
          \\begin{{tikzpicture}}\n\
-           \\node[rectangle, rounded corners=2pt, fill={tint}!75, draw=tofuBorder!60, line width=0.5pt, inner xsep=9pt, inner ysep=6pt, text width=\\dimexpr\\linewidth-20pt\\relax, align=left, font=\\small] (tbox) {{\\textbf{{\\color{{{accent}}}{}:}} {}}};\n\
-           \\fill[{accent}] (tbox.north west) rectangle ([xshift=2.6pt]tbox.south west);\n\
+           \\node[rectangle, inner sep=0pt, text width=\\dimexpr\\linewidth-26pt\\relax, align=left, font=\\small] (tbody) {{\\textbf{{\\color{{{accent}}}{}:}} {}}};\n\
+           \\begin{{scope}}[on background layer]\n\
+             \\node[rectangle, rounded corners=3pt, fill={tint}!75, draw=tofuBorder!65, line width=0.55pt, inner sep=0pt, path picture={{\\fill[{accent}] (path picture bounding box.south west) rectangle ([xshift=3.2pt]path picture bounding box.north west);}}, fit={{([xshift=-12pt, yshift=6.5pt]tbody.north west) ([xshift=9pt, yshift=-6.5pt]tbody.south east)}}] (tbox) {{}};\n\
+           \\end{{scope}}\n\
          \\end{{tikzpicture}}\\par\\vspace{{4pt}}\n",
         tex_escape_math_aware(&spec.title),
         tex_escape_math_aware(&spec.body)
@@ -3511,6 +4209,12 @@ pub struct TableSpec {
     pub label: String,
     #[serde(default)]
     pub wide: bool,
+    /// Place caption below the table (ACL/ARR convention) instead of above (NeurIPS/ICML default).
+    #[serde(default)]
+    pub caption_below: bool,
+    /// Optional concise footnote rendered flush below the bottom rule.
+    #[serde(default)]
+    pub footnote: Option<String>,
     #[serde(default)]
     pub column_groups: Vec<ColumnGroup>,
     pub columns: Vec<TableColumn>,
@@ -3521,22 +4225,20 @@ fn default_table_label() -> String {
     "tab:main".to_string()
 }
 
-/// Render a publication-grade CCF-A `booktabs` table:
+/// Render a publication-grade CCF-A/ACL `booktabs` table:
 /// - Zero vertical lines, crisp `\toprule`/`\cmidrule(lr)`/`\midrule`/`\bottomrule`
+/// - Zero white rule slits above/below `\rowcolor` (`\aboverulesep=0pt`, `\belowrulesep=0pt`, `\extrarowheight=1.8pt`)
 /// - Automatic bold-best (`\textbf{}`) & underline-second (`\underline{}`) per column
 ///   (excluding oracle reference rows)
-/// - Compact `$\pm$` uncertainty & optional colored delta tags
-/// - Zero-overhang `\rowcolor{tofuTintBlue}[0pt][0pt]` highlight on `Ours` rows
-/// - Shrink-only `\begin{adjustbox}{max width=\linewidth}` wrapper (NEVER scales small
-///   tables UP to oversized fonts, and NEVER overflows column/text margins!)
+/// - Crisp thin-spaced `\,$\pm$` uncertainty & direction-aware colored delta tags
+/// - Optional ACL-style `caption_below` and compact footnote
+/// - Shrink-only `\begin{adjustbox}{max width=\linewidth}` wrapper (never upscales small tables!)
 pub fn render_booktabs_table_tex(spec: &TableSpec) -> String {
     let n_cols = spec.columns.len();
     if n_cols == 0 || spec.rows.is_empty() {
         return String::new();
     }
 
-    // Determine effective optimization direction per column: explicit `higher_is_better`,
-    // or declared in the column name / enclosing column group header (`higher is better` / `↑` vs `lower is better` / `↓`).
     let mut group_title_for_col: Vec<&str> = vec![""; n_cols];
     {
         let mut cur = 0usize;
@@ -3567,10 +4269,17 @@ pub fn render_booktabs_table_tex(spec: &TableSpec) -> String {
         }
     };
 
+    let eff_dirs: Vec<Option<bool>> = spec
+        .columns
+        .iter()
+        .enumerate()
+        .map(|(cidx, col)| infer_direction(col, group_title_for_col[cidx]))
+        .collect();
+
     // Determine best & second-best numeric values per column (excluding oracle rows).
     let mut best_second: Vec<Option<(f64, Option<f64>)>> = Vec::with_capacity(n_cols);
-    for (cidx, col) in spec.columns.iter().enumerate() {
-        let Some(higher) = infer_direction(col, group_title_for_col[cidx]) else {
+    for (cidx, _) in spec.columns.iter().enumerate() {
+        let Some(higher) = eff_dirs[cidx] else {
             best_second.push(None);
             continue;
         };
@@ -3597,17 +4306,21 @@ pub fn render_booktabs_table_tex(spec: &TableSpec) -> String {
     }
 
     let env = if spec.wide { "table*" } else { "table" };
-    // Use standard `\tabcolsep` outer margins (`lccc`) with standard `\rowcolor{...}`:
-    // gives 100% solid continuous row tinting across ALL columns with ZERO white inter-column gaps
-    // AND terminates flush with `\toprule`/`\bottomrule` (zero overhang!).
     let col_spec = format!("l{}", "c".repeat(n_cols));
+    let caption_esc = tex_escape_math_aware(spec.caption.trim());
     let mut lines = Vec::new();
     lines.push(format!("\\begin{{{env}}}[t]"));
     lines.push("\\centering".to_string());
     lines.push("\\small".to_string());
     lines.push("\\setlength{\\tabcolsep}{5.5pt}".to_string());
-    lines.push(format!("\\caption{{{}}}", spec.caption.trim()));
-    lines.push(format!("\\label{{{}}}", spec.label.trim()));
+    lines.push("\\setlength{\\aboverulesep}{0pt}".to_string());
+    lines.push("\\setlength{\\belowrulesep}{0pt}".to_string());
+    lines.push("\\setlength{\\extrarowheight}{1.8pt}".to_string());
+    lines.push("\\renewcommand{\\arraystretch}{1.12}".to_string());
+    if !spec.caption_below {
+        lines.push(format!("\\caption{{{caption_esc}}}"));
+        lines.push(format!("\\label{{{}}}", spec.label.trim()));
+    }
     lines.push("\\begin{adjustbox}{max width=\\linewidth}".to_string());
     lines.push(format!("\\begin{{tabular}}{{{col_spec}}}"));
     lines.push("\\toprule".to_string());
@@ -3632,10 +4345,18 @@ pub fn render_booktabs_table_tex(spec: &TableSpec) -> String {
 
     let mut hdr_cells = vec!["\\textbf{Method}".to_string()];
     for col in &spec.columns {
-        let arrow = match col.higher_is_better {
-            Some(true) => " $\\uparrow$",
-            Some(false) => " $\\downarrow$",
-            None => "",
+        let has_arrow = col.name.contains('↑')
+            || col.name.contains('↓')
+            || col.name.contains("\\uparrow")
+            || col.name.contains("\\downarrow");
+        let arrow = if has_arrow {
+            ""
+        } else {
+            match col.higher_is_better {
+                Some(true) => " $\\uparrow$",
+                Some(false) => " $\\downarrow$",
+                None => "",
+            }
         };
         hdr_cells.push(format!(
             "\\textbf{{{}}}{arrow}",
@@ -3683,8 +4404,6 @@ pub fn render_booktabs_table_tex(spec: &TableSpec) -> String {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            // Only emit `\citep{...}` for real BibTeX key tokens (no spaces); render prose notes
-            // like `"dense baseline"` safely as muted parenthetical text so BibTeX never errors!
             Some(cite) if !cite.chars().any(char::is_whitespace) => {
                 format!("{method_text} \\citep{{{cite}}}")
             }
@@ -3702,6 +4421,7 @@ pub fn render_booktabs_table_tex(spec: &TableSpec) -> String {
             } else {
                 best_second[cidx]
             };
+            let dir = eff_dirs[cidx];
             let formatted = match row.cells.get(cidx) {
                 Some(TableCell::Text(s)) => {
                     let esc = tex_escape_math_aware(s);
@@ -3712,7 +4432,7 @@ pub fn render_booktabs_table_tex(spec: &TableSpec) -> String {
                     }
                 }
                 Some(TableCell::Number(v)) => {
-                    let s = format_ranked_cell(*v, None, None, dec, rank, col.higher_is_better);
+                    let s = format_ranked_cell(*v, None, None, dec, rank, dir);
                     if row.is_oracle {
                         format!("\\textcolor{{tofuMuted}}{{{s}}}")
                     } else {
@@ -3720,8 +4440,7 @@ pub fn render_booktabs_table_tex(spec: &TableSpec) -> String {
                     }
                 }
                 Some(TableCell::Metric { value, std, delta }) => {
-                    let s =
-                        format_ranked_cell(*value, *std, *delta, dec, rank, col.higher_is_better);
+                    let s = format_ranked_cell(*value, *std, *delta, dec, rank, dir);
                     if row.is_oracle {
                         format!("\\textcolor{{tofuMuted}}{{{s}}}")
                     } else {
@@ -3738,6 +4457,21 @@ pub fn render_booktabs_table_tex(spec: &TableSpec) -> String {
     lines.push("\\bottomrule".to_string());
     lines.push("\\end{tabular}".to_string());
     lines.push("\\end{adjustbox}".to_string());
+    if let Some(note) = spec
+        .footnote
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        lines.push(format!(
+            "\\par\\vspace{{2.5pt}}{{\\scriptsize\\color{{tofuMuted}}{}}}",
+            tex_escape_math_aware(note)
+        ));
+    }
+    if spec.caption_below {
+        lines.push(format!("\\caption{{{caption_esc}}}"));
+        lines.push(format!("\\label{{{}}}", spec.label.trim()));
+    }
     lines.push(format!("\\end{{{env}}}"));
     lines.join("\n")
 }
@@ -3762,7 +4496,7 @@ fn format_ranked_cell(
     let mut out = styled;
     if let Some(s) = std.filter(|v| v.is_finite() && *v >= 0.0) {
         out.push_str(&format!(
-            "{{\\scriptsize\\color{{tofuMuted}}$\\pm${s:.decimals$}}}"
+            "\\,{{\\scriptsize\\color{{tofuMuted}}$\\pm${s:.decimals$}}}"
         ));
     }
     if let Some(d) = delta.filter(|v| v.is_finite() && v.abs() > 1e-9) {
@@ -4149,6 +4883,8 @@ mod tests {
             caption: "Main comparison on benchmarks.".into(),
             label: "tab:main".into(),
             wide: true,
+            caption_below: false,
+            footnote: None,
             column_groups: vec![ColumnGroup {
                 title: "Reasoning".into(),
                 span: 2,
@@ -4319,6 +5055,7 @@ mod tests {
                 },
             ],
             complexity: Some("$\\mathcal{O}(d r)$ per token".into()),
+            wide: false,
         });
         assert!(
             (algo.contains("\\FOR{") || algo.contains("\\FOR[")) && algo.contains("\\ENDFOR"),
@@ -4533,5 +5270,243 @@ mod tests {
         assert!(render_figure_spec_json(&json!({"kind": "pie"}))
             .unwrap_err()
             .starts_with("unsupported figure kind: pie"));
+    }
+
+    #[test]
+    fn nature_and_acl_palettes_support_wcag_contrast_and_distinct_primary_hues() {
+        assert_eq!(
+            PalettePreset::from_name(Some("nature")),
+            PalettePreset::Nature
+        );
+        assert_eq!(PalettePreset::from_name(Some("npg")), PalettePreset::Nature);
+        assert_eq!(PalettePreset::from_name(Some("acl")), PalettePreset::Acl);
+        assert_eq!(
+            PalettePreset::from_name(Some("acl_classic")),
+            PalettePreset::Acl
+        );
+
+        let nat_pre = PalettePreset::Nature.preamble_colors();
+        let acl_pre = PalettePreset::Acl.preamble_colors();
+        assert!(
+            nat_pre.contains("3C5488") && nat_pre.contains("E64B35"),
+            "{nat_pre}"
+        );
+        assert!(
+            acl_pre.contains("003B73") && acl_pre.contains("B83A2D"),
+            "{acl_pre}"
+        );
+
+        // WCAG contrast switches cleanly for Nature and ACL palettes too
+        assert_eq!(heatmap_text_color(PalettePreset::Nature, 20.0), "tofuInk");
+        assert_eq!(heatmap_text_color(PalettePreset::Nature, 85.0), "white");
+        assert_eq!(heatmap_text_color(PalettePreset::Acl, 20.0), "tofuInk");
+        assert_eq!(heatmap_text_color(PalettePreset::Acl, 85.0), "white");
+    }
+
+    #[test]
+    fn multipanel_generates_unique_legend_names_and_supports_2x2_grid() {
+        let mk_panel = |title: &str| LineChartSpec {
+            xlabel: "Budget".into(),
+            ylabel: "F1".into(),
+            title: Some(title.into()),
+            log_x: false,
+            reference_line: None,
+            vertical_marker: None,
+            annotations: vec![],
+            series: vec![LineSeries {
+                name: "Ours".into(),
+                is_ours: true,
+                dashed: false,
+                points: vec![
+                    LinePoint {
+                        x: 10.0,
+                        y: 80.0,
+                        err: None,
+                    },
+                    LinePoint {
+                        x: 50.0,
+                        y: 85.0,
+                        err: None,
+                    },
+                ],
+            }],
+            width_cm: None,
+            height_cm: None,
+            palette: None,
+        };
+        let mp1 = render_multipanel_line_tex(&MultiPanelSpec {
+            panels: vec![mk_panel("QA"), mk_panel("Code")],
+            palette: None,
+            panel_width_cm: None,
+            panel_height_cm: None,
+        });
+        let mp2 = render_multipanel_line_tex(&MultiPanelSpec {
+            panels: vec![
+                mk_panel("NIAH"),
+                mk_panel("RULER"),
+                mk_panel("Math"),
+                mk_panel("Summ"),
+            ],
+            palette: None,
+            panel_width_cm: None,
+            panel_height_cm: None,
+        });
+        assert!(
+            mp1.contains("legend to name=tofuLeg") && mp2.contains("legend to name=tofuLeg"),
+            "must use scoped legend names"
+        );
+        let extract_leg = |s: &str| {
+            let start = s.find("legend to name=").unwrap() + "legend to name=".len();
+            let end = s[start..].find([',', '\n']).unwrap();
+            s[start..start + end].to_string()
+        };
+        assert_ne!(
+            extract_leg(&mp1),
+            extract_leg(&mp2),
+            "distinct multipanel figures MUST NOT clobber each other's legend name"
+        );
+        assert!(
+            mp2.contains("group size=2 by 2"),
+            "4-panel multipanel must arrange in a 2 by 2 grid: {mp2}"
+        );
+        assert!(mp1.contains("(a) QA") && mp1.contains("(b) Code"), "{mp1}");
+    }
+
+    #[test]
+    fn publication_upgrades_prevent_radar_spoke_collision_arch_overlap_and_table_rule_slits() {
+        // 1. Radar ring labels must sit off the 90-degree spoke so they never hit top vertices!
+        let radar = render_radar_chart_tex(&RadarChartSpec {
+            axes: vec![
+                "QA".into(),
+                "Code".into(),
+                "NIAH".into(),
+                "Math".into(),
+                "Speed".into(),
+                "Mem".into(),
+            ],
+            min_val: Some(0.0),
+            max_val: Some(100.0),
+            series: vec![RadarSeries {
+                name: "Ours".into(),
+                values: vec![82.0, 77.0, 98.0, 80.0, 91.0, 88.0],
+                is_ours: true,
+            }],
+            radius_cm: None,
+            palette: None,
+        });
+        assert!(
+            !radar.contains("at (90:"),
+            "radar ring labels must not sit on the 90-degree vertical spoke: {radar}"
+        );
+        assert!(
+            radar.contains("\\sffamily\\footnotesize\\bfseries"),
+            "radar axis labels must stay sans-serif: {radar}"
+        );
+
+        // 2. Architecture flow must dynamically space branches based on wrapped block height.
+        let arch = render_architecture_flow_tex(&ArchitectureFlowSpec {
+            input: DiagramBlock {
+                title: "Long Input Token Representation".into(),
+                subtitle: Some("Streaming sequence $\\mathbb{R}^{L\\times d}$".into()),
+                role: Some("input".into()),
+            },
+            branches: vec![
+                ArchitectureBranch {
+                    name: "Branch A".into(),
+                    blocks: vec![DiagramBlock {
+                        title: "Multi-Line Spectral Projection Operator".into(),
+                        subtitle: Some("Rank-$r$ orthogonal Gram basis update".into()),
+                        role: Some("novel".into()),
+                    }],
+                    edge_label: Some("global".into()),
+                },
+                ArchitectureBranch {
+                    name: "Branch B".into(),
+                    blocks: vec![DiagramBlock {
+                        title: "Local Window".into(),
+                        subtitle: Some("Exact cache".into()),
+                        role: Some("frozen".into()),
+                    }],
+                    edge_label: Some("local".into()),
+                },
+            ],
+            fusion_op: Some("$\\oplus$".into()),
+            fusion_label: Some("Merge".into()),
+            post_blocks: vec![],
+            output: DiagramBlock {
+                title: "Logits".into(),
+                subtitle: None,
+                role: Some("output".into()),
+            },
+            residual_label: Some("Skip".into()),
+            show_legend: true,
+            palette: None,
+        });
+        assert!(
+            arch.contains("minimum height=") && arch.contains("current bounding box.south"),
+            "architecture_flow must compute dynamic box heights and anchor legend to bounding box: {arch}"
+        );
+
+        // 3. Booktabs table eliminates rowcolor white rule slits, adds thin space before ±, and respects inferred direction for delta!
+        let tab: TableSpec = serde_json::from_value(json!({
+            "caption": "Latency comparison (lower is better).",
+            "label": "tab:lat",
+            "caption_below": true,
+            "footnote": "Lower is better across 3 seeds.",
+            "column_groups": [{"title": "Efficiency (lower is better)", "span": 1}],
+            "columns": [{"name": "Latency $\\downarrow$", "decimals": 1}],
+            "rows": [
+                {"method": "Base", "cells": [21.4]},
+                {"method": "Ours", "is_ours": true, "cells": [{"value": 14.2, "std": 0.3, "delta": -7.2}]}
+            ]
+        }))
+        .unwrap();
+        let tab_tex = render_booktabs_table_tex(&tab);
+        assert!(
+            tab_tex.contains("\\aboverulesep}{0pt}"),
+            "must prevent white rowcolor slits: {tab_tex}"
+        );
+        assert!(
+            tab_tex.contains("\\,{\\scriptsize"),
+            "must insert thin space before +/-: {tab_tex}"
+        );
+        assert!(
+            tab_tex.contains("\\color{tofuGain}(-7.2)"),
+            "negative latency delta must be green tofuGain: {tab_tex}"
+        );
+        assert!(
+            !tab_tex.contains("$\\downarrow$ $\\downarrow$"),
+            "must not duplicate direction arrow: {tab_tex}"
+        );
+        assert!(
+            tab_tex.find("\\end{tabular}").unwrap() < tab_tex.find("\\caption{").unwrap(),
+            "caption_below must place caption after tabular: {tab_tex}"
+        );
+        assert!(
+            tab_tex.contains("Lower is better across 3 seeds."),
+            "{tab_tex}"
+        );
+
+        // 4. Composite supports 3 panels and compact nested paradigm contrast!
+        let comp3 = render_figure_spec_json(&json!({
+            "kind": "composite",
+            "panels": [
+                {"subcaption": "(a) Overview.", "spec": {"kind": "paradigm_contrast", "prior_title": "Prior", "prior_steps": ["A", "B"], "ours_title": "Ours", "ours_steps": ["A", "C"]}},
+                {"subcaption": "Scaling.", "spec": {"kind": "line", "xlabel": "X", "ylabel": "Y", "log_x": true, "series": [{"name": "Ours", "is_ours": true, "points": [[8, 80], [16, 82], [32, 84]]}]}},
+                {"subcaption": "Ablation.", "spec": {"kind": "bar", "categories": ["Full", "Base"], "ylabel": "Acc", "series": [{"name": "Acc", "values": [84, 72]}]}}
+            ]
+        })).unwrap();
+        assert!(
+            comp3.contains("\\textbf{(c)}"),
+            "composite must support 3 panels: {comp3}"
+        );
+        assert!(
+            !comp3.contains("\\textbf{(a)} (a)"),
+            "must not duplicate (a) prefix: {comp3}"
+        );
+        assert!(
+            comp3.contains("xtick={8,16,32}"),
+            "log_x must emit exact clean data ticks: {comp3}"
+        );
     }
 }

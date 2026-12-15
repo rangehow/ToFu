@@ -282,6 +282,28 @@ read `max_bytes + 1` bytes so an oversized response raises an explicit
 streaming partial JSON (loses late `Match` rules) or removing the cap entirely
 (unbounded memory on a misbehaving loopback service).
 
+Problem (2026-12-15): Automatic background hooks (`tofu-mcp` route exhaustion,
+`tofu-engine` exhaustion/geo-block hooks, and `channels/egress.rs`) called
+`mihomo_healer::heal_origin(..., |_| true)` directly, which (a) silently mutated
+the host-wide Mihomo `Selector` behind the user's back on transient failures,
+(b) truncated candidate probing to the first 12 list entries without excluding
+download-only/free/low-multiplier/subscription-info nodes (rotating the whole
+host onto broken `下载专用 | x0.01` nodes), (c) skipped probing the current node
+first, and (d) sent repeated `PUT /configs?force=true` full reloads every 60s
+when `openws.work.weixin.qq.com` hit a `DIRECT` timeout even while
+`tofu-egress` (`127.0.0.1:17895`) was already listening. Decision: enforce
+`SelectorMutationPolicy::ReadOnlySelector` across all automatic background
+hooks (`heal_discovered_controller_for_url`,
+`heal_geo_blocked_controller_for_url`, and `channels/egress.rs`), make
+`tofu-egress` injection idempotent by checking whether the loopback listener is
+already active before calling `PUT /configs?force=true`, and harden explicit
+controller-bound rotation (`heal_origin` / `heal_geo_blocked_origin`) to probe
+the current node first, filter unsuitable download/free/low-multiplier/info
+node labels, and concurrently probe all eligible candidates without an
+arbitrary prefix cap. Alternatives rejected: throttling selector mutation with
+a cooldown knob (still hijacks the host proxy and violates Principle 5);
+hardcoding vendor-specific node allowlists (fragile across subscriptions).
+
 Verification: the owning crate's test suite (rule/group explanation,
 runtime-payload provisioning, file immutability, selection restore, opaque-rule
 safety, exhaustion coalescing, route-plan membership),

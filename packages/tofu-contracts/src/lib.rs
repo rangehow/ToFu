@@ -25,6 +25,7 @@ pub mod document_attachments;
 pub mod generated_delivery_manifest;
 #[cfg(feature = "events-v1")]
 pub mod generated_events_v1;
+pub mod generated_media_generation;
 pub mod generated_model_catalog_bundle;
 pub mod generated_storage_operations;
 pub mod generated_storage_v2;
@@ -45,6 +46,7 @@ pub mod paper_build_viewer;
 pub mod paper_library;
 pub mod password_session;
 pub mod pending_guidance;
+pub mod plugin_manifest;
 pub mod project_dispatch;
 pub mod project_dispatch_cutover;
 pub mod project_file_completion;

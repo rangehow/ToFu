@@ -938,7 +938,7 @@ function captureActiveConversationSettings() {
    * conversations accurately record which model was actually used, without
    * polluting the chat model field (which _applyModelUI reads on restore). */
   if (imageGenMode) {
-    conv.imageGenModel = _igSelectedModel || 'gemini-3.1-flash-image-preview';
+    conv.imageGenModel = _igSelectedModel || '';
     conv.imageGenProviderId = _igSelectedProviderId || '';
     conv.imageGenCount = _igSelectedCount || 1;
     conv.imageGenAspect = _igSelectedAspect || '1:1';

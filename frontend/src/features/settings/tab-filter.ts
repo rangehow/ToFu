@@ -1,12 +1,23 @@
 /**
- * Live fuzzy filter for the 20-tab Settings navigation rail (#settingsTabSearch).
+ * Live fuzzy filter for the consolidated Settings navigation rail (#settingsTabSearch)
+ * and mobile destination picker (#settingsTabSelect).
  *
- * Responsibility: narrows `.settings-tab` entries and hides empty
- * `.settings-tab-group` headers without mutating tab order or losing active state.
+ * Responsibility: narrows `.settings-tab` entries, hides empty `.settings-tab-group`
+ * headers, and keeps the mobile `<select>` picker synchronized without mutating tab
+ * order or losing active state.
  */
 
 const TAB_ALIASES: Readonly<Record<string, string>> = {
   general: 'theme language shortcut font system prompt appearance 通用 主题 语言 快捷键 提示词',
+  'models-hub': 'model picker default visibility provider key base url openai anthropic deepseek gemini catalog routing pricing reasoning oauth subscription claude chatgpt login account 模型 模型选择 默认模型 服务商 密钥 接口 目录 路由 价格 推理 订阅 登录 账号',
+  capabilities: 'web google brave exa tavily search bilingual translation language voice stt tts audio whisper 能力 搜索 联网 翻译 双语 语音 朗读 听写',
+  extensions: 'mcp model context protocol server plugin skill package zip workflow builtin command browser shell 工具 扩展 插件 技能 内置',
+  connections: 'network proxy http socks bypass mirror remote tunnel cloudflare tailscale frp mobile qr phone public device node ssh relay desktop 网络 资源 代理 镜像 公网 穿透 隧道 手机 扫码 二维码 设备 远程 节点',
+  messaging: 'feishu wecom wechat qq github dx bot channel 消息 飞书 企微 微信 机器人',
+  preferences: 'context memory profile preference 我的上下文 记忆 偏好',
+  system: 'database tofudb sqlite storage backup wal advanced debug trace logs experimental flags edition license commercial pro version 系统 数据库 存储 备份 高级 调试 日志 追踪 版本 授权 许可',
+  experiments: 'ab experiment maintainer 实验',
+  // Legacy tab aliases retained for direct unit tests and flat nav fixtures.
   edition: 'license commercial pro version 版本 授权 许可',
   preset: 'model picker default visibility 模型选择 默认模型',
   api: 'provider key base url openai anthropic deepseek gemini 服务商 密钥 接口',
@@ -18,13 +29,32 @@ const TAB_ALIASES: Readonly<Record<string, string>> = {
   speech: 'voice stt tts audio whisper 语音 朗读 听写',
   network: 'proxy http socks bypass mirror remote tunnel cloudflare tailscale frp mobile qr phone public 网络 代理 镜像 公网 穿透 隧道 手机 扫码 二维码',
   devices: 'node remote ssh relay desktop 设备 远程 节点',
-  messaging: 'feishu wecom wechat qq github dx bot channel 消息 飞书 企微 微信 机器人',
   mcp: 'model context protocol server plugin 插件 工具服务',
   skills: 'skill package zip workflow 技能 包',
   tools: 'builtin command browser shell 工具 内置',
   database: 'tofudb sqlite storage backup wal 数据库 存储 备份',
-  advanced: 'debug logs experimental flags 高级 调试 日志',
+  advanced: 'debug logs experimental flags trace 高级 调试 日志 追踪',
 };
+
+function syncFilteredMobilePicker(nav: HTMLElement): void {
+  const picker = nav.querySelector<HTMLSelectElement>('#settingsTabSelect');
+  if (!picker) return;
+  const previous = picker.value;
+  const frag = nav.ownerDocument.createDocumentFragment();
+  let hasPrevious = false;
+  let firstTab = '';
+  for (const btn of nav.querySelectorAll<HTMLButtonElement>('.settings-tab[data-tab]')) {
+    const tab = btn.dataset.tab;
+    if (!tab || btn.hidden) continue;
+    const label = btn.textContent?.trim() ?? tab;
+    frag.append(new Option(label, tab));
+    if (!firstTab) firstTab = tab;
+    if (tab === previous) hasPrevious = true;
+  }
+  picker.replaceChildren(frag);
+  if (hasPrevious) picker.value = previous;
+  else if (firstTab) picker.value = firstTab;
+}
 
 export function filterSettingsTabs(nav: HTMLElement, rawQuery: string): HTMLButtonElement | null {
   const q = rawQuery.trim().toLowerCase();
@@ -59,6 +89,7 @@ export function filterSettingsTabs(nav: HTMLElement, rawQuery: string): HTMLButt
     }
   }
   flushGroup();
+  syncFilteredMobilePicker(nav);
   return firstMatch;
 }
 

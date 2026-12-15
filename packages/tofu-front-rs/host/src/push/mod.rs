@@ -25,6 +25,7 @@ pub mod socket;
 
 use bytes::Bytes;
 use http_body_util::{combinators::BoxBody, BodyExt, Empty};
+pub use hub::PushEventEnvelope;
 use hub::PushHub;
 use hyper::body::Incoming;
 use hyper::header::{

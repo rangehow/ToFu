@@ -519,6 +519,69 @@
   .kb-primary-btn { padding: 0 var(--space-3); }
   .kb-dropzone { padding: var(--space-3) var(--space-4); }
 }
+/* ── Top-level Knowledge Studio workspace (`#/knowledge`) ── */
+#knowledgePageContainer {
+  padding: var(--space-5) var(--space-6);
+  background: var(--bg-primary);
+}
+#knowledgePageContainer .kb-overlay {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  justify-content: center;
+  padding: var(--space-0);
+}
+#knowledgePageContainer .kb-workbench,
+#knowledgePageContainer .kb-workbench[data-has-docs="false"] {
+  width: min(1240px, 100%);
+  height: 100%;
+  min-height: min(680px, calc(var(--vh100, 100vh) - 112px));
+  max-height: none;
+  background: var(--surface-panel);
+  border: 1px solid var(--border);
+  border-radius: var(--s-radius-lg);
+  box-shadow: var(--shadow-card);
+}
+#knowledgePageContainer .kb-header {
+  gap: var(--space-4);
+}
+.kb-back-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1-5);
+  height: var(--control-h-sm);
+  padding: var(--space-0) var(--space-3);
+  border: 1px solid var(--border-control);
+  border-radius: var(--radius-sm);
+  background: var(--surface-control);
+  color: var(--text-primary);
+  font: var(--weight-medium) var(--font-size-sm)/1 var(--font-ui);
+  cursor: pointer;
+  flex: 0 0 auto;
+  transition: background var(--motion-fast) var(--ease-standard), border-color var(--motion-fast) var(--ease-standard), color var(--motion-fast) var(--ease-standard);
+}
+.kb-back-btn:hover {
+  background: var(--surface-control-hover);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.kb-back-btn:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+@media (max-width: 768px) {
+  #knowledgePageContainer {
+    padding: var(--space-0);
+  }
+  #knowledgePageContainer .kb-workbench,
+  #knowledgePageContainer .kb-workbench[data-has-docs="false"] {
+    min-height: 100%;
+    border: 0;
+    border-radius: 0;
+    box-shadow: none;
+  }
+}
+
 #settingsTab_knowledge .kb-workbench,
 #settingsTab_knowledge .kb-workbench[data-has-docs="false"] {
   width: 100%;

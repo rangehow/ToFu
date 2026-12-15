@@ -18,10 +18,17 @@ use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
 use base64::Engine as _;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
+use tofu_contracts::generated_media_generation::MediaModality;
+use tofu_media_studio::generation::adapters::{
+    adapter_for, AdapterContext, AdapterPollOutcome, AdapterSubmitOutcome, GenerationSubmitInput,
+    PreparedHttpRequest, ResolvedMediaInputs,
+};
+use tofu_media_studio::generation::state_machine::sniff_media_mime_ext;
 use tofu_media_studio::motion::cinema::{
     resolve_binary,
     score::{stitch_narration_segments, NarrationSegmentInput},
 };
+use tofu_model_routing::media_capabilities::detect_provider_adapter;
 use tofu_storage_client::StorageV2Client;
 
 use crate::engine::cancel::CancelToken;
@@ -1313,6 +1320,250 @@ fn generate_speech_sync(
     Ok(receipt)
 }
 
+/// Execute any multimodal generation modality (`image`, `video`, `music`,
+/// `speech`) through the single-authority `tofu-media-studio::generation::adapters`
+/// engine over `web::http_fetch`, unlocking all 12 provider protocols (OpenAI,
+/// Google Gemini/Imagen/Veo/Lyria/TTS, MiniMax, DashScope, Volcengine Ark,
+/// Kling, Runway, PixVerse, xAI, Suno, OpenRouter).
+fn execute_unified_adapter_sync(
+    web_cfg: &WebToolConfig,
+    route: &ResolvedProviderRoute,
+    modality: MediaModality,
+    prompt: &str,
+    params: Map<String, Value>,
+    inputs: ResolvedMediaInputs,
+    max_download_bytes: usize,
+) -> Result<(Vec<u8>, String, Option<f64>, Option<f64>, Option<String>), String> {
+    let adapter_kind = detect_provider_adapter(
+        &route.base_url,
+        &route.wire_model_id,
+        &route.provider_id,
+        &route.creator_id,
+    );
+    let adapter = adapter_for(adapter_kind);
+    let ctx = AdapterContext {
+        base_url: route.base_url.clone(),
+        wire_model_id: route.wire_model_id.clone(),
+        provider_id: route.provider_id.clone(),
+        api_key: route.api_key.clone(),
+        use_oauth_bearer: route.oauth_bearer,
+        extra_headers: route.extra_headers.clone(),
+    };
+    let input = GenerationSubmitInput {
+        modality,
+        prompt: prompt.to_owned(),
+        params,
+        inputs,
+    };
+    let send_req = |req: &PreparedHttpRequest,
+                    timeout_s: u64,
+                    max_bytes: usize|
+     -> Result<(u16, Vec<u8>), String> {
+        let cfg = cfg_for_media(web_cfg, timeout_s, max_bytes);
+        let cancel = CancelToken::new();
+        let resp = http_fetch(
+            &cfg,
+            req.method,
+            &req.url,
+            &req.headers,
+            req.body.as_deref(),
+            false,
+            &cancel,
+        )
+        .map_err(|e| format!("media provider {} failed: {e:?}", req.method))?;
+        Ok((resp.status, resp.body))
+    };
+
+    let submit_req = adapter.prepare_submit(&ctx, &input)?;
+    let (status, body) = send_req(&submit_req, 180, max_download_bytes)?;
+    let outcome = adapter.parse_submit(&ctx, &input, status, &body)?;
+
+    let (raw_bytes, mime_hint, duration_s, cost_usd, task_id) = match outcome {
+        AdapterSubmitOutcome::ImmediateAssets {
+            assets,
+            provider_task_id,
+            cost_usd,
+        } => {
+            let first = assets
+                .into_iter()
+                .next()
+                .ok_or_else(|| "provider returned no media asset".to_owned())?;
+            (
+                first.bytes,
+                first.mime_hint,
+                first.duration_s,
+                cost_usd,
+                provider_task_id,
+            )
+        }
+        AdapterSubmitOutcome::ImmediateUrls {
+            urls,
+            provider_task_id,
+            cost_usd,
+        } => {
+            let first = urls
+                .into_iter()
+                .next()
+                .ok_or_else(|| "provider returned no media URL".to_owned())?;
+            let bytes =
+                get_bytes_sync(web_cfg, &first.url, &first.headers, 180, max_download_bytes)?;
+            (
+                bytes,
+                first.mime_hint,
+                first.duration_s,
+                cost_usd,
+                provider_task_id,
+            )
+        }
+        AdapterSubmitOutcome::AsyncJob {
+            provider_task_id,
+            mut poll_request,
+            ..
+        } => {
+            let started = Instant::now();
+            loop {
+                if started.elapsed() > Duration::from_secs(30 * 60) {
+                    return Err(format!(
+                        "async media task '{provider_task_id}' timed out before settling"
+                    ));
+                }
+                thread::sleep(Duration::from_secs(2));
+                let (p_status, p_body) = send_req(&poll_request, 60, TASK_RESPONSE_BYTES)?;
+                match adapter.parse_poll(&ctx, modality, &provider_task_id, p_status, &p_body)? {
+                    AdapterPollOutcome::Pending { next_poll, .. } => {
+                        if let Some(np) = next_poll {
+                            poll_request = np;
+                        }
+                    }
+                    AdapterPollOutcome::FollowUpFetch { next_request, .. } => {
+                        poll_request = next_request;
+                    }
+                    AdapterPollOutcome::ReadyAssets { assets, cost_usd } => {
+                        let first = assets
+                            .into_iter()
+                            .next()
+                            .ok_or_else(|| "async media task produced no assets".to_owned())?;
+                        break (
+                            first.bytes,
+                            first.mime_hint,
+                            first.duration_s,
+                            cost_usd,
+                            Some(provider_task_id),
+                        );
+                    }
+                    AdapterPollOutcome::ReadyUrls { urls, cost_usd } => {
+                        let first = urls
+                            .into_iter()
+                            .next()
+                            .ok_or_else(|| "async media task produced no URLs".to_owned())?;
+                        let bytes = get_bytes_sync(
+                            web_cfg,
+                            &first.url,
+                            &first.headers,
+                            180,
+                            max_download_bytes,
+                        )?;
+                        break (
+                            bytes,
+                            first.mime_hint,
+                            first.duration_s,
+                            cost_usd,
+                            Some(provider_task_id),
+                        );
+                    }
+                    AdapterPollOutcome::Failed { message, .. } => {
+                        return Err(message);
+                    }
+                }
+            }
+        }
+    };
+
+    let (mime, _) = sniff_media_mime_ext(&raw_bytes, modality, mime_hint.as_deref());
+    Ok((raw_bytes, mime.to_owned(), duration_s, cost_usd, task_id))
+}
+
+fn generate_music_sync(
+    resolver: &StorageProviderResolver,
+    web_cfg: &WebToolConfig,
+    owner_user_id: u64,
+    tenant_id: &str,
+    args: &Value,
+) -> Result<Value, String> {
+    let prompt = args
+        .get("prompt")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "generate_music requires a non-empty 'prompt'".to_string())?;
+    let requested_model = args.get("model_id").and_then(Value::as_str);
+    let preferred_provider = args.get("creator_id").and_then(Value::as_str);
+    let route = resolver
+        .resolve_media_capability(
+            owner_user_id,
+            tenant_id,
+            "audio_gen",
+            requested_model,
+            preferred_provider,
+        )
+        .map_err(|e| format!("no music/audio_gen provider configured for owner: {e}"))?;
+
+    let mut params = Map::new();
+    for key in [
+        "lyrics",
+        "instrumental",
+        "style",
+        "duration_s",
+        "format",
+        "seed",
+    ] {
+        if let Some(v) = args.get(key) {
+            if !v.is_null() {
+                params.insert(key.to_owned(), v.clone());
+            }
+        }
+    }
+    let inputs = ResolvedMediaInputs {
+        reference_image_uris: Vec::new(),
+        first_frame_uri: None,
+        last_frame_uri: None,
+    };
+    let (bytes, mime, duration_s, cost_usd, task_id) = execute_unified_adapter_sync(
+        web_cfg,
+        &route,
+        MediaModality::Music,
+        prompt,
+        params,
+        inputs,
+        AUDIO_RESPONSE_BYTES,
+    )?;
+    let out_path = PathBuf::from(
+        args.get("output_path")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| "generate_music requires 'output_path'".to_string())?,
+    );
+    if let Some(parent) = out_path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create music output dir: {e}"))?;
+    }
+    std::fs::write(&out_path, &bytes).map_err(|e| format!("failed to write music file: {e}"))?;
+    Ok(json!({
+        "ok": true,
+        "modality": "music",
+        "output_path": out_path.to_string_lossy(),
+        "bytes": bytes.len(),
+        "mime": mime,
+        "duration_s": duration_s,
+        "provider": route.provider_id,
+        "model": route.logical_model_id,
+        "wire_model": route.wire_model_id,
+        "prompt": prompt,
+        "cost_usd": cost_usd,
+        "request_id": task_id,
+    }))
+}
+
 /// Build an owner-scoped `MediaGenTool` backed directly by `StorageProviderResolver`
 /// and `web::http_fetch` for `tofu-engine serve`.
 pub fn build_storage_media_provider(
@@ -1334,6 +1585,9 @@ pub fn build_storage_media_provider(
             }
             "generate_video" => {
                 generate_video_sync(&resolver, &web_cfg, owner_user_id, &tenant_id, args)
+            }
+            "generate_music" => {
+                generate_music_sync(&resolver, &web_cfg, owner_user_id, &tenant_id, args)
             }
             "generate_audio_stem" => {
                 generate_audio_stem_sync(&resolver, &web_cfg, owner_user_id, &tenant_id, args)

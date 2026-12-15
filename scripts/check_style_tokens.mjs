@@ -70,9 +70,9 @@ const RUNTIME_WRITTEN_CUSTOM_PROPERTIES = new Set([
 ]);
 
 /** The token layer defines colors; everyone else consumes them. */
-const COLOR_DEFINITION_FILES = new Set(['application/00-design-tokens.css']);
+const COLOR_DEFINITION_FILES = new Set(['styles/application/00-design-tokens.css']);
 /** The kit must stay theme-agnostic (rule 4 applies only to it). */
-const THEME_AGNOSTIC_FILES = new Set(['application/30-ui-kit.css']);
+const THEME_AGNOSTIC_FILES = new Set(['styles/application/30-ui-kit.css']);
 
 /** Composed-sheet budgets in bytes (docs/DESIGN_SYSTEM.md#budgets). */
 const SHEET_BUDGETS = new Map([
@@ -105,10 +105,9 @@ async function listAllAuthoredCss(dir, relPrefix = '') {
 }
 
 async function main() {
-  const files = [
-    ...(await listCssFiles('frontend/src/styles/application', 'application')),
-    ...(await listCssFiles('frontend/src/styles/settings', 'settings')),
-  ];
+  // Gate EVERY hand-authored CSS file under frontend/src/ (including styles/,
+  // features/, surfaces/, conversation/ui/) — zero loopholes.
+  const allCssPaths = (await listAllAuthoredCss('frontend/src')).sort();
 
   // Manifest hashes admit unchanged byte copies from a retired giant sheet.
   // A changed owner automatically returns to strict tokens; hashes never grant
@@ -119,8 +118,8 @@ async function main() {
       'frontend/src/styles', domain, 'manifest.json'), 'utf8'));
     for (const row of [...manifest.sections, ...(manifest.deferredSections ?? [])]) {
       if (row.legacyTokenSha256 === undefined) continue;
-      const rel = `${domain}/${row.path}`;
-      if (!files.includes(rel) || frozen.has(rel)) throw new Error(`invalid frozen stylesheet owner: ${rel}`);
+      const rel = `styles/${domain}/${row.path}`;
+      if (!allCssPaths.includes(rel) || frozen.has(rel)) throw new Error(`invalid frozen stylesheet owner: ${rel}`);
       // Validate the digest even when the file itself already passes tokens.
       unchangedLegacyTokenCopy('', row.legacyTokenSha256);
       frozen.set(rel, row.legacyTokenSha256);
@@ -128,21 +127,18 @@ async function main() {
   }
   const violations = [];
   let unchangedCopies = 0;
-  for (const rel of files) {
+  const allCssSources = [];
+  for (const rel of allCssPaths) {
+    const text = await fs.readFile(path.join(root, 'frontend/src', rel), 'utf8');
+    allCssSources.push({ path: `frontend/src/${rel}`, text });
     if (LEGACY_ALLOWLIST.has(rel)) continue;
-    const text = await fs.readFile(path.join(root, 'frontend/src/styles', rel), 'utf8');
     if (unchangedLegacyTokenCopy(text, frozen.get(rel))) { unchangedCopies++; continue; }
-    violations.push(...styleTokenViolations(text, rel, {
+    violations.push(...styleTokenViolations(text, `frontend/src/${rel}`, {
       allowColor: COLOR_DEFINITION_FILES.has(rel), themeAgnostic: THEME_AGNOSTIC_FILES.has(rel),
     }));
   }
 
   // Cross-file zero-ghost-token gate across all authored CSS under frontend/src/.
-  const allCssPaths = await listAllAuthoredCss('frontend/src');
-  const allCssSources = await Promise.all(allCssPaths.map(async rel => ({
-    path: `frontend/src/${rel}`,
-    text: await fs.readFile(path.join(root, 'frontend/src', rel), 'utf8'),
-  })));
   violations.push(...ghostTokenViolations(allCssSources, {
     allowedDynamic: RUNTIME_WRITTEN_CUSTOM_PROPERTIES,
   }));
@@ -162,7 +158,7 @@ async function main() {
     process.exit(1);
   }
   console.log(
-    `style-token gate: clean (${files.length - LEGACY_ALLOWLIST.size - unchangedCopies} gated files, `
+    `style-token gate: clean (${allCssPaths.length - LEGACY_ALLOWLIST.size - unchangedCopies} gated files, `
     + `${LEGACY_ALLOWLIST.size} legacy allow-listed, ${unchangedCopies} unchanged legacy copies, `
     + `${allCssSources.length} ghost-checked sheets, ${budgetNotes.join(', ')})`);
 }

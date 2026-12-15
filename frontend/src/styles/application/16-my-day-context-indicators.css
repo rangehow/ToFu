@@ -8,19 +8,19 @@
   padding: var(--space-3) var(--space-3-5);
   margin-bottom: var(--space-2);
   background: var(--tf-white);
-  border: var(--tf-border-sm);
-  box-shadow: var(--tf-shadow-sm);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  box-shadow: var(--shadow-card);
   cursor: default;
-  transition: transform 0.1s, box-shadow 0.1s;
+  transition: border-color var(--motion-fast) var(--ease-standard), box-shadow var(--motion-fast) var(--ease-standard);
   animation: cardEnter 0.2s ease both;
 }
 .myday-stream:hover {
-  transform: translate(-1px, -1px);
-  box-shadow: 7px 7px 0 var(--tf-ink);
+  border-color: var(--border-control);
+  box-shadow: var(--shadow-popover);
 }
 .myday-stream:active {
-  transform: translate(2px, 2px);
-  box-shadow: 2px 2px 0 var(--tf-ink);
+  box-shadow: var(--shadow-card);
 }
 .myday-stream.enter { animation: cardEnter 0.25s ease both; }
 
@@ -29,24 +29,23 @@
   to   { opacity: 1; transform: translateY(0); }
 }
 
-/* ── Status dot — square tofu piece ── */
+/* ── Status dot — calm editorial checkbox ── */
 .myday-dot {
   width: 18px;
   height: 18px;
   flex-shrink: 0;
-  border: var(--tf-border-sm);
+  border: 1px solid var(--border-control);
+  border-radius: var(--radius-xs);
   cursor: pointer;
   margin-top: var(--space-0-5);
-  transition: transform 0.1s, box-shadow 0.1s, background 0.1s;
-  box-shadow: 2px 2px 0 var(--tf-ink);
+  transition: border-color var(--motion-fast) var(--ease-standard), background var(--motion-fast) var(--ease-standard);
+  box-shadow: none;
 }
 .myday-dot:hover {
-  transform: translate(1px, 1px);
-  box-shadow: 1px 1px 0 var(--tf-ink);
+  border-color: var(--accent);
 }
 .myday-dot:active {
-  transform: translate(2px, 2px);
-  box-shadow: 0 0 0 var(--tf-ink);
+  background: var(--bg-active);
 }
 .myday-dot.s-done       { background: var(--tf-done); }
 .myday-dot.s-incomplete  { background: transparent; }
@@ -99,14 +98,15 @@
   padding: var(--space-2) var(--space-3);
   margin-bottom: var(--space-1);
   background: var(--tf-white);
-  border: 1px solid var(--tf-ink);
-  box-shadow: 2px 2px 0 var(--tf-ink);
-  transition: transform 0.1s, box-shadow 0.1s;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  box-shadow: var(--shadow-card);
+  transition: border-color var(--motion-fast) var(--ease-standard), background var(--motion-fast) var(--ease-standard);
   animation: cardEnter 0.2s ease both;
 }
 .myday-todo-item:hover {
-  transform: translate(-1px, -1px);
-  box-shadow: 3px 3px 0 var(--tf-ink);
+  border-color: var(--border-control);
+  background: var(--surface-control-hover);
 }
 .myday-todo-item.done {
   opacity: 0.5;
@@ -156,15 +156,13 @@
 }
 .myday-todo-item:hover .myday-todo-del { opacity: 0.6; }
 .myday-todo-del:hover {
-  opacity: 1 !important;
+  opacity: 1;
   background: var(--error-bg);
   color: var(--error-text);
-  transform: translate(-1px, -1px);
-  box-shadow: 2px 2px 0 var(--tf-ink);
+  border-color: var(--error-border);
 }
 .myday-todo-del:active {
-  transform: translate(1px, 1px);
-  box-shadow: 0 0 0 var(--tf-ink);
+  background: var(--error-bg);
 }
 /* Launch conversation button */
 .myday-todo-launch {
@@ -175,72 +173,67 @@
   align-items: center;
   justify-content: center;
   background: var(--tf-white);
-  border: var(--tf-border-sm);
+  border: 1px solid var(--border-control);
+  border-radius: var(--radius-xs);
   cursor: pointer;
   padding: 0;
   color: var(--accent);
   opacity: 0;
-  transition: opacity 0.15s, background 0.15s, transform 0.1s, box-shadow 0.1s, color 0.15s;
+  transition: opacity var(--motion-fast), background var(--motion-fast), color var(--motion-fast), border-color var(--motion-fast);
 }
 .myday-todo-item:hover .myday-todo-launch { opacity: 0.7; }
 .myday-todo-launch:hover {
-  opacity: 1 !important;
-  background: var(--surface-elevated);
-  color: var(--info-text);
-  transform: translate(-1px, -1px);
-  box-shadow: 2px 2px 0 var(--tf-ink);
+  opacity: 1;
+  background: var(--accent-subtle);
+  color: var(--accent);
+  border-color: var(--accent);
 }
 .myday-todo-launch:active {
-  transform: translate(1px, 1px);
-  box-shadow: 0 0 0 var(--tf-ink);
+  background: var(--accent-subtle);
 }
 
-/* ══════════════════════════════════════
-   Add TODO — dashed slot with tofu-block ＋ button
-   ══════════════════════════════════════ */
+/* ── Add TODO — calm inline slot ── */
 .myday-add-todo {
   display: flex;
   align-items: center;
   gap: var(--space-2-5);
   padding: var(--space-2-5) var(--space-3);
   margin-top: var(--space-3);
-  border: 2px dashed var(--tf-ink-soft);
-  background: transparent;
-  opacity: 0.45;
-  transition: opacity 0.2s, border-color 0.2s, background 0.2s, box-shadow 0.2s;
+  border: 1px solid var(--border-control);
+  border-radius: var(--radius-sm);
+  background: var(--surface-panel);
+  transition: border-color var(--motion-fast), background var(--motion-fast), box-shadow var(--motion-fast);
 }
 .myday-add-todo:focus-within {
-  opacity: 1;
-  border-color: var(--tf-ink);
-  background: var(--tf-white);
-  box-shadow: var(--tf-shadow-xs);
+  border-color: var(--accent);
+  background: var(--surface-elevated);
+  box-shadow: var(--focus-ring);
 }
 .myday-add-btn {
-  width: 22px;
-  height: 22px;
+  width: 24px;
+  height: 24px;
   flex-shrink: 0;
   display: flex;
   align-items: center;
   justify-content: center;
-  background: var(--tf-white);
-  border: var(--tf-border-sm);
-  box-shadow: 2px 2px 0 var(--tf-ink);
+  background: var(--surface-control);
+  border: 1px solid var(--border-control);
+  border-radius: var(--radius-xs);
   cursor: pointer;
   padding: 0;
-  font-size: var(--font-size-xl);
-  font-weight: 900;
+  font-size: var(--font-size-lg);
+  font-weight: var(--weight-semibold);
   line-height: 1;
-  color: var(--tf-ink);
-  transition: transform 0.1s, box-shadow 0.1s, background 0.1s;
+  color: var(--text-primary);
+  transition: background var(--motion-fast), border-color var(--motion-fast), color var(--motion-fast);
 }
 .myday-add-btn:hover {
-  background: var(--tf-gold);
-  transform: translate(-1px, -1px);
-  box-shadow: 3px 3px 0 var(--tf-ink);
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--text-on-accent);
 }
 .myday-add-btn:active {
-  transform: translate(2px, 2px);
-  box-shadow: 0 0 0 var(--tf-ink);
+  background: var(--accent-hover);
 }
 .myday-todo-input {
   flex: 1;
@@ -297,96 +290,57 @@
    ══════════════════════════════════════ */
 .myday-stats-bar {
   padding: var(--space-2) var(--space-6);
-  border-top: var(--tf-border);
-  background: var(--tf-cream);
+  border-top: 1px solid var(--border);
+  background: var(--surface-panel);
   min-height: 0;
   position: relative;
 }
 .myday-stats-bar:empty { display: none; }
-/* Gold kintsugi line above footer */
-.myday-stats-bar::before {
-  content: '';
-  position: absolute;
-  top: calc(var(--space-0-5) * -1);
-  left: var(--space-5);
-  right: var(--space-5);
-  height: 2px;
-  background: var(--tf-gold);
-  opacity: 0.4;
-}
 .myday-stat {
   font-size: var(--font-size-xs);
-  font-weight: 700;
+  font-weight: var(--weight-semibold);
   color: var(--tf-ink-soft);
   letter-spacing: 0.04em;
   text-transform: uppercase;
 }
 
-/* ══════════════════════════════════════
-   Skeleton loading — tofu slabs shimmer
-   ══════════════════════════════════════ */
+/* Skeleton loading — unified .ui-skeleton card wrapper */
 .myday-task-skel {
   display: flex;
   gap: var(--space-3);
   align-items: flex-start;
   padding: var(--space-3) var(--space-3-5);
   margin-bottom: var(--space-2);
-  border: var(--tf-border-sm);
-  box-shadow: var(--tf-shadow-sm);
-  background: var(--tf-white);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-elevated);
 }
-.skel-check {
-  width: 18px;
-  height: 18px;
-  flex-shrink: 0;
-  border: var(--tf-border-sm);
-  background: var(--tf-skin);
-  animation: skelPulse 1s ease infinite alternate;
-}
-.skel-body { flex: 1; }
-.skel-line {
-  height: 12px;
-  margin-bottom: var(--space-2);
-  background: var(--tf-skin);
-  border: 1px solid var(--tf-ink-soft);
-  animation: skelPulse 1s ease infinite alternate;
-}
-.skel-line:last-child { margin-bottom: 0; }
-.skel-line.w75 { width: 75%; }
-.skel-line.w45 { width: 45%; }
-@keyframes skelPulse {
-  from { opacity: 0.4; }
-  to   { opacity: 0.8; }
-}
+.skel-body { flex: 1; display: flex; flex-direction: column; gap: var(--space-1-5); }
 
-/* ══════════════════════════════════════
-   Generate button — big tofu block CTA
-   ══════════════════════════════════════ */
+/* Generate button — calm editorial primary CTA */
 .myday-generate-btn {
   display: inline-flex;
   align-items: center;
   gap: var(--space-2);
   margin-top: var(--space-3-5);
-  padding: var(--space-3) var(--control-h-sm);
-  font-size: var(--font-size-lg);
-  font-weight: 900;
-  text-transform: uppercase;
-  letter-spacing: 0.06em;
-  color: var(--tf-ink);
-  background: var(--tf-gold);
-  border: var(--tf-border);
-  box-shadow: var(--tf-shadow);
+  padding: var(--space-2-5) var(--space-5);
+  font-size: var(--font-size-md);
+  font-weight: var(--weight-semibold);
+  color: var(--text-on-accent);
+  background: var(--accent);
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  box-shadow: var(--shadow-card);
   cursor: pointer;
-  transition: transform 0.1s, box-shadow 0.1s;
+  transition: background var(--motion-fast) var(--ease-standard), box-shadow var(--motion-fast) var(--ease-standard);
   font-family: inherit;
 }
 .myday-generate-btn:hover {
-  transform: translate(-2px, -2px);
-  box-shadow: 8px 8px 0 var(--tf-ink);
+  background: var(--accent-hover);
+  box-shadow: var(--shadow-popover);
 }
 .myday-generate-btn:active {
-  transform: translate(4px, 4px);
-  box-shadow: 2px 2px 0 var(--tf-ink);
+  box-shadow: var(--shadow-card);
 }
 .myday-generate-btn.loading {
   pointer-events: none;
@@ -401,10 +355,11 @@
   gap: var(--space-2-5);
   margin: var(--space-2-5) 0 var(--space-1-5);
   padding: var(--space-2-5) var(--space-3-5);
-  border: 2px dashed var(--border);
-  background: var(--tf-cream);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-panel);
   font-size: var(--font-size-md);
-  font-weight: 700;
+  font-weight: var(--weight-semibold);
   color: var(--tf-ink);
 }
 .myday-inherited-prompt .myday-generate-btn {
@@ -568,24 +523,22 @@
   align-items: center;
   justify-content: center;
   background: var(--tf-board-lit);
-  border: 2px solid var(--tf-gold-dim);
+  border: 1px solid var(--tf-gold-dim);
+  border-radius: var(--radius-xs);
   color: var(--tf-gold);
   cursor: pointer;
-  font-size: var(--font-size-xl);
-  font-weight: 900;
+  font-size: var(--font-size-lg);
+  font-weight: var(--weight-semibold);
   padding: 0;
-  transition: transform 0.1s, box-shadow 0.1s;
-  box-shadow: 2px 2px 0 color-mix(in srgb, var(--text-primary) 50%, transparent);
+  transition: background var(--motion-fast), color var(--motion-fast);
+  box-shadow: none;
 }
 .mcal-nav:hover {
-  transform: translate(1px, 1px);
-  box-shadow: 1px 1px 0 color-mix(in srgb, var(--text-primary) 50%, transparent);
   background: var(--tf-gold-dim);
-  color: var(--tf-ink);
+  color: var(--text-on-accent);
 }
 .mcal-nav:active {
-  transform: translate(2px, 2px);
-  box-shadow: 0 0 0 transparent;
+  opacity: 0.9;
 }
 .mcal-title {
   font-size: var(--font-size-md);
@@ -629,17 +582,19 @@
 }
 .mcal-d.empty { cursor: default; }
 .mcal-d.today {
-  color: var(--tf-ink);
-  background: var(--tf-gold);
-  border: 2px solid var(--tf-ink);
-  box-shadow: 2px 2px 0 color-mix(in srgb, var(--text-primary) 50%, transparent);
-  font-weight: 900;
+  color: var(--text-on-accent);
+  background: var(--accent);
+  border: 1px solid var(--accent);
+  border-radius: var(--radius-xs);
+  box-shadow: none;
+  font-weight: var(--weight-bold);
 }
 .mcal-d.sel {
-  color: var(--tf-ink);
-  background: var(--tf-cream);
-  border: 2px solid var(--tf-ink);
-  box-shadow: 2px 2px 0 color-mix(in srgb, var(--text-primary) 50%, transparent);
+  color: var(--text-primary);
+  background: var(--surface-elevated);
+  border: 1px solid var(--accent);
+  border-radius: var(--radius-xs);
+  box-shadow: none;
 }
 .mcal-d.future { opacity: 0.3; cursor: default; }
 .mcal-d.quiet { opacity: 0.45; }
@@ -716,15 +671,13 @@
     flex-direction: column;
     max-height: 92vh;
     max-height: calc(var(--vh100,100vh)*0.92);
-    box-shadow: 6px 6px 0 var(--tf-ink);
+    box-shadow: var(--shadow-modal);
   }
-  /* A column flex item keeps its content height by default: without this the
-     task list grows past the modal, which clips it, and never scrolls. */
   .myday-main { min-height: 0; }
   .myday-sidebar {
     width: 100%;
     border-left: none;
-    border-top: 4px solid var(--tf-ink);
+    border-top: 1px solid var(--border);
     flex-direction: row;
     flex-wrap: wrap;
     gap: var(--space-2-5);
@@ -1183,11 +1136,9 @@
 /* ── Memory list items (expanded details) ── */
 [data-theme="tofu"] .mem-prefetch-chip .mp-mem-list li{
   background:var(--surface-elevated);
-  border:1.5px solid var(--border);
-  border-top-color:var(--border);border-left-color:var(--border);
-  border-right-color:var(--border);border-bottom-color:var(--border);
-  border-radius:6px;
-  box-shadow:0 1px 0 var(--text-primary);
+  border:1px solid var(--border);
+  border-radius:var(--radius-xs);
+  box-shadow:var(--shadow-card);
   color:var(--text-primary);
 }
 [data-theme="tofu"] .mem-prefetch-chip .mp-mem-name{

@@ -5,6 +5,10 @@
  */
 import type { MotionCardPorts, MotionPayload } from "./contracts";
 import { detailRow, escapeValue, list, section } from "./markup";
+import {
+  renderUnifiedMediaCardHtml,
+  type UnifiedMediaCardModel,
+} from "../../../features/media-studio/media-card";
 
 export interface CinemaToolDisplayMeta {
   title: string;
@@ -30,6 +34,7 @@ const CINEMA_META_ROWS: Readonly<Record<string, readonly [string, string, string
   cinema_blender_render: ["Rendered headless Blender 3D frames", "Runs headless Blender to output deterministic PNG sequences.", "3D"],
   generate_image: ["Generated image plate (budget-gated)", "Generates T2I/I2I plates after verifying spend approval.", "Media"],
   generate_video: ["Generated video clip (budget-gated)", "Generates I2V/T2V clips after verifying spend approval.", "Media"],
+  generate_music: ["Generated music soundtrack (budget-gated)", "Generates full tracks or instrumental scores via any unlocked subscription.", "Music"],
   generate_audio_stem: ["Generated solo audio stem (budget-gated)", "Generates a solo music stem after verifying spend approval.", "Audio"],
   generate_speech: ["Synthesized narration voiceover & subtitles", "Cached multi-segment TTS WAV with synced SRT/VTT captions.", "Voiceover"],
   slides_to_video: ["Rendered narrated slide video", "One-step PPTX-to-MP4 with cached frames/TTS, vector captions, ducked BGM, and -14 LUFS.", "Video"],
@@ -503,7 +508,26 @@ export function renderCinemaReceipt(
       const cap = ledger.budget_cap_usd != null ? ` / $${numStr(ledger.budget_cap_usd, 2)}` : "";
       rows.push(detailRow("Spend ledger", `$${numStr(ledger.cumulative_usd, 4)}${cap} USD`, true));
     }
-    const audio = renderMediaPreview(ports, raw.output_path, `旁白配音: ${baseName(strVal(raw.output_path))}`, "audio");
+    const speechUrl = cinemaFileUrl(ports, raw.output_path);
+    const speechCard = speechUrl
+      ? renderUnifiedMediaCardHtml({
+          generationId: strVal(raw.request_id) || `tool-speech-${baseName(strVal(raw.output_path))}`,
+          modality: "speech",
+          status: "ready",
+          prompt: strVal(raw.prompt) || `旁白配音 · ${baseName(strVal(raw.output_path))}`,
+          modelId: strVal(raw.model),
+          providerId: strVal(raw.provider),
+          actualCostUsd: typeof raw.cost_usd === "number" ? raw.cost_usd : undefined,
+          assets: [{
+            url: speechUrl,
+            downloadUrl: speechUrl,
+            modality: "speech",
+            filename: baseName(strVal(raw.output_path)),
+            durationSeconds: typeof raw.total_duration_s === "number" ? raw.total_duration_s : undefined,
+            ok: true,
+          }],
+        })
+      : renderMediaPreview(ports, raw.output_path, `旁白配音: ${baseName(strVal(raw.output_path))}`, "audio");
     const qaStrip = renderAvQaStrip(raw);
 
     const cues = Array.isArray(raw.timeline_cues) ? raw.timeline_cues : [];
@@ -544,10 +568,10 @@ export function renderCinemaReceipt(
         prompt: `请为旁白 ${narrPath} 搭配轻柔背景音乐，并在 cinema_score_render / cinema_mux_av 中启用人声侧链闪避（duck_bgm_db=-10）使人声清晰突出。`,
       },
     ]);
-    return audio + qaStrip + cuesHtml + rows.join("") + dlBar + actions;
+    return speechCard + qaStrip + cuesHtml + rows.join("") + dlBar + actions;
   }
 
-  // Budget-gated media generation (`generate_image`, `generate_video`, `generate_audio_stem`) & Blender
+  // Budget-gated media generation (`generate_image`, `generate_video`, `generate_music`, `generate_audio_stem`) & Blender
   if (raw.provider || raw.model) rows.push(detailRow("Provider / Model", `${raw.provider ?? ""} · ${raw.model ?? ""}`, true));
   if (raw.mode) rows.push(detailRow("Mode", raw.mode, true));
   if (toolName === "generate_video") {
@@ -560,13 +584,34 @@ export function renderCinemaReceipt(
     const cap = ledger.budget_cap_usd != null ? ` / $${numStr(ledger.budget_cap_usd, 2)}` : "";
     rows.push(detailRow("Spend ledger", `$${numStr(ledger.cumulative_usd, 4)}${cap} USD`, true));
   }
-  const preview = toolName === "generate_image"
-    ? renderMediaPreview(ports, raw.output_path, `Generated Plate: ${baseName(strVal(raw.output_path))}`, "image")
+  const unifiedModality = toolName === "generate_image"
+    ? "image"
     : toolName === "generate_video"
-      ? renderMediaPreview(ports, raw.output_path, `Generated Clip: ${baseName(strVal(raw.output_path))}`, "video")
-      : toolName === "generate_audio_stem"
-        ? renderMediaPreview(ports, raw.output_path, `Generated Stem: ${baseName(strVal(raw.output_path))}`, "audio")
-        : "";
+      ? "video"
+      : (toolName === "generate_music" || toolName === "generate_audio_stem")
+        ? "music"
+        : null;
+  const mediaFileUrl = unifiedModality ? cinemaFileUrl(ports, raw.output_path) : "";
+  const preview = unifiedModality && mediaFileUrl
+    ? renderUnifiedMediaCardHtml({
+        generationId: strVal(raw.request_id) || `tool-${unifiedModality}-${baseName(strVal(raw.output_path))}`,
+        modality: unifiedModality,
+        status: "ready",
+        prompt: strVal(raw.prompt) || baseName(strVal(raw.output_path)),
+        modelId: strVal(raw.model),
+        providerId: strVal(raw.provider),
+        actualCostUsd: typeof raw.cost_usd === "number" ? raw.cost_usd : undefined,
+        assets: [{
+          url: mediaFileUrl,
+          downloadUrl: mediaFileUrl,
+          modality: unifiedModality,
+          filename: baseName(strVal(raw.output_path)),
+          sizeBytes: typeof raw.bytes === "number" ? raw.bytes : undefined,
+          durationSeconds: typeof raw.duration_s === "number" ? raw.duration_s : undefined,
+          ok: true,
+        }],
+      } satisfies UnifiedMediaCardModel)
+    : "";
   const actions: { label: string; prompt: string }[] = [];
   if (toolName === "generate_video" && strVal(raw.output_path)) {
     actions.push({

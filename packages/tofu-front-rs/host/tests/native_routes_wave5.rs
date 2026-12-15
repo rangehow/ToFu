@@ -2797,12 +2797,27 @@ async fn wave5_meta_openapi_users_logout_credentials_and_browser_reads() {
     let store = Wave5MockStore::new();
     let (server, _data_dir, _uploads_dir) = start_wave5_server(Arc::clone(&store)).await;
 
-    // 1. meta: public GET /api/v4/openapi.json
+    // 1. meta: public GET /api/v4/openapi.json (unified complete OpenAPI 3.1 + v4 metadata)
     let r = send(server.addr, "GET", "/api/v4/openapi.json", &[]).await;
     assert_eq!(r.status, 200);
     let source: Value = serde_yaml::from_str(include_str!("../../../../contracts/api_v4.yaml"))
         .expect("valid v4 bootstrap contract");
-    assert_eq!(r.json(), source);
+    let served = r.json();
+    assert_eq!(served["openapi"], "3.1.0");
+    assert_eq!(served["x-tofu-contract"], source["x-tofu-contract"]);
+    assert_eq!(served["x-tofu-api-major"], source["x-tofu-api-major"]);
+    let served_paths = served["paths"].as_object().expect("paths object");
+    assert!(
+        served_paths.len() >= 700,
+        "expected unified v4 OpenAPI to expose 700+ paths, got {}",
+        served_paths.len()
+    );
+    for (v4_path, _) in source["paths"].as_object().expect("v4 paths") {
+        assert!(
+            served_paths.contains_key(v4_path),
+            "unified /api/v4/openapi.json missing v4 bootstrap path {v4_path}"
+        );
+    }
 
     // 2. users: POST /api/v4/users/logout
     let r = send_body(

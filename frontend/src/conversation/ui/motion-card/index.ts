@@ -1,6 +1,7 @@
 /** Multimedia receipt composition: one shell, explicit text and WorkUnit demand ports.
  * Content owners never import this facade. No DOM, listener, cache or network work.
  */
+import '../../../styles/application/02-image-results.css';
 import '../../../styles/application/09-cinema-studio.css';
 import '../../../styles/application/09-tool-project.css';
 import type { MotionRound, MotionPayload, MotionText, MotionCardPorts } from './contracts';
@@ -21,6 +22,7 @@ import {
 } from './production';
 import { CINEMA_TOOL_META, renderCinemaReceipt } from './cinema';
 import { renderWorkUnitShell } from '../work-unit/shell';
+import { ensureDocumentMediaCardDelegation } from '../../../features/media-studio/media-card';
 
 type MotionBodyRenderer = (
   payload: MotionPayload,
@@ -55,6 +57,7 @@ const BODY_RENDERERS: Readonly<Record<string, MotionBodyRenderer>> = {
 };
 
 export function renderMotionCard(round: MotionRound, svg: string, badgeHtml: string, ports: MotionCardPorts): string {
+  if (typeof document !== 'undefined') ensureDocumentMediaCardDelegation(document);
   const meta = (round.results || [])[0] || {};
   const text = ports.text;
   const tn = round.toolName || "";

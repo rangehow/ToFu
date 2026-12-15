@@ -7,7 +7,8 @@ import { createDayTokenCostDisclosure } from './myday/token-costs';
 import { featureRegistry } from '../feature-registry';
 import { t } from '../i18n';
 import { invokeFeatureEntry, type FeatureCallable } from '../runtime-bridge';
-import { getRuntimeService } from '../runtime/app-runtime.js';
+import { getRuntimeService, setRuntimeService } from '../runtime/app-runtime.js';
+import { closeMyDayDialog, openMyDayDialog } from '../surfaces/myday-dialog';
 import { attachLazyEndpoints } from '../api/endpoint-registry/attach';
 import { createDailyEndpoints } from '../api/endpoint-registry/daily';
 import {
@@ -88,6 +89,9 @@ bindings().MyDayGoalBoard = createMyDayGoalBoard({
 bindings().MyDayTokenCosts = createDayTokenCostDisclosure(
   () => document.getElementById('mydayTokenCosts'),
 );
+
+setRuntimeService('_openMyDayDialog', openMyDayDialog);
+setRuntimeService('_closeMyDayDialog', closeMyDayDialog);
 
 export async function invoke(
   name: string,

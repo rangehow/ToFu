@@ -2,7 +2,7 @@
  * Entry points: showWorkspace, releaseWorkspace, installWorkspaceNavigation.
  * Dependencies: injected navigation loader and existing shell DOM; no feature imports.
  */
-export type Workspace = 'chat' | 'paper' | 'world' | 'devices';
+export type Workspace = 'chat' | 'paper' | 'world' | 'devices' | 'knowledge';
 let active: Workspace = 'chat';
 let disposePage: (() => void) | undefined;
 let routePage: ((path: string) => void) | undefined;
@@ -18,7 +18,7 @@ export function workspacePath(): string {
 export function workspaceFromPath(path: string): Workspace | null {
   const segment = path.split('/')[0] || 'chat';
   if (segment === 'resources' || segment === 'devices') return 'devices';
-  if (segment === 'chat' || segment === 'paper' || segment === 'world') return segment;
+  if (segment === 'chat' || segment === 'paper' || segment === 'world' || segment === 'knowledge') return segment;
   return null;
 }
 

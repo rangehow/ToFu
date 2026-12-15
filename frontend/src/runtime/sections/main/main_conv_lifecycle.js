@@ -97,7 +97,7 @@ function newChat() {
     prevConv.imageGenEnabled = !!imageGenEnabled;
     prevConv.imageGenMode = !!imageGenMode;
     if (imageGenMode) {
-      prevConv.imageGenModel = _igSelectedModel || 'gemini-3.1-flash-image-preview';
+      prevConv.imageGenModel = _igSelectedModel || '';
       prevConv.imageGenProviderId = _igSelectedProviderId || '';
       prevConv.imageGenCount = _igSelectedCount || 1;
       prevConv.imageGenAspect = _igSelectedAspect || '1:1';
@@ -148,7 +148,7 @@ function newChat() {
   const chatInnerEl = document.getElementById("chatInner");
   if (chatInnerEl) {
     chatInnerEl.innerHTML =
-      `<div class="welcome" id="welcome"><div class="welcome-icon" aria-hidden="true"><img ${brandLogoImgAttrs(64)}></div><h2 class="tofu-brand"><span class="tofu-brand-t">T</span><span class="tofu-brand-o1">o</span><span class="tofu-brand-f">f</span><span class="tofu-brand-u">u</span><small>豆腐</small></h2><div id="welcomeStudioLaunchpadHost"></div></div>`;
+      `<div class="welcome" id="welcome"><div class="welcome-icon" aria-hidden="true"><img ${brandLogoImgAttrs(64)}></div><h2 class="tofu-brand"><span class="tofu-brand-t">T</span><span class="tofu-brand-o1">o</span><span class="tofu-brand-f">f</span><span class="tofu-brand-u">u</span><small>豆腐</small></h2></div>`;
   }
   runtimeScope.mountStudioLaunchpad?.(document.getElementById('welcomeStudioLaunchpadHost'));
   paintNewChatFolderBadges(document, _newChatFolder || null);
@@ -214,7 +214,7 @@ function loadConversation(id, options = {}) {
       disabledTools: typeof _normalizeDisabledToolRules === 'function' ? _normalizeDisabledToolRules(disabledTools) : [],
     };
     if (imageGenMode) {
-      outgoingSettings.imageGenModel = _igSelectedModel || 'gemini-3.1-flash-image-preview';
+      outgoingSettings.imageGenModel = _igSelectedModel || '';
       outgoingSettings.imageGenProviderId = _igSelectedProviderId || '';
       outgoingSettings.imageGenCount = _igSelectedCount || 1;
       outgoingSettings.imageGenAspect = _igSelectedAspect || '1:1';

@@ -92,7 +92,7 @@
 .settings-tabs {
   display: flex;
   flex-direction: column;
-  gap: calc(var(--space-1) / 2);
+  gap: var(--space-0-5);
   padding: var(--space-3) var(--space-3) var(--space-4);
   width: 212px;
   min-width: 212px;
@@ -415,14 +415,14 @@ input.settings-mono {
 .settings-toggle-desc {
   font-size: var(--font-size-xs);
   color: var(--s-ink-soft);
-  margin-top: calc(var(--space-1) / 2);
+  margin-top: var(--space-0-5);
   font-weight: var(--weight-regular);
   line-height: 1.5;
 }
 .sysprompt-summary {
   font-size: var(--font-size-xs);
   color: var(--s-ink-soft);
-  margin-top: calc(var(--space-1) / 2);
+  margin-top: var(--space-0-5);
 }
 
 /* ── Hint / status banner — calm semantic notice card ── */
@@ -484,7 +484,7 @@ input.settings-mono {
 .stg-update-text { min-width: 0; }
 .stg-update-version {
   display: block;
-  margin-top: calc(var(--space-1) / 2);
+  margin-top: var(--space-0-5);
   font-family: var(--font-mono);
   font-size: var(--font-size-xs);
   font-weight: var(--weight-semibold);
@@ -520,7 +520,7 @@ input.settings-mono {
 .stg-update-pill {
   display: inline-flex;
   align-items: center;
-  padding: calc(var(--space-1) / 2) var(--space-2);
+  padding: var(--space-0-5) var(--space-2);
   border-radius: var(--radius-pill);
   background: var(--s-white);
   color: var(--accent);
@@ -617,7 +617,7 @@ input.settings-mono {
 .stg-mobile-soon {
   margin-left: auto;
   flex-shrink: 0;
-  padding: calc(var(--space-1) / 2) var(--space-2);
+  padding: var(--space-0-5) var(--space-2);
   border-radius: var(--radius-pill);
   background: var(--s-white);
   border: 1px solid var(--s-line);
@@ -649,7 +649,7 @@ input.settings-mono {
 }
 .stg-desktop-details {
   display: grid;
-  gap: calc(var(--space-1) / 2);
+  gap: var(--space-0-5);
   overflow-wrap: anywhere;
 }
 .stg-desktop-meta {
@@ -970,7 +970,7 @@ input.settings-mono {
 .stg-template-info {
   display: flex;
   flex-direction: column;
-  gap: calc(var(--space-1) / 2);
+  gap: var(--space-0-5);
   min-width: 0;
   flex: 1;
 }
@@ -1035,7 +1035,7 @@ input.settings-mono {
 .stg-provider-url {
   font-size: var(--font-size-xs);
   color: var(--s-ink-soft);
-  margin-top: calc(var(--space-1) / 2);
+  margin-top: var(--space-0-5);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1053,7 +1053,7 @@ input.settings-mono {
   display: inline-flex;
   align-items: center;
   font-size: var(--font-size-xs);
-  padding: calc(var(--space-1) / 2) var(--space-2);
+  padding: var(--space-0-5) var(--space-2);
   font-weight: var(--weight-semibold);
   letter-spacing: 0.01em;
   border: 1px solid var(--info-border);
@@ -1433,7 +1433,7 @@ input.settings-mono {
   padding: var(--space-2);
   margin-bottom: var(--space-2);
 }
-.stg-ep-item { display: flex; flex-direction: column; gap: calc(var(--space-1) / 2); }
+.stg-ep-item { display: flex; flex-direction: column; gap: var(--space-0-5); }
 .stg-ep-row { display: flex; align-items: center; gap: var(--space-2); }
 .stg-ep-status {
   margin-left: var(--space-5);
@@ -1801,7 +1801,7 @@ input.settings-mono {
   font-weight: var(--weight-bold);
   font-variant-numeric: tabular-nums;
   font-size: var(--font-size-xs);
-  padding: calc(var(--space-1) / 2) var(--space-2);
+  padding: var(--space-0-5) var(--space-2);
   background: var(--warning-bg);
   border: 1px solid var(--warning-border);
   border-radius: var(--radius-pill);
@@ -1811,7 +1811,7 @@ input.settings-mono {
   font-weight: var(--weight-bold);
   font-variant-numeric: tabular-nums;
   font-size: var(--font-size-xs);
-  padding: calc(var(--space-1) / 2) var(--space-2);
+  padding: var(--space-0-5) var(--space-2);
   background: var(--info-bg);
   border: 1px solid var(--info-border);
   border-radius: var(--radius-pill);
@@ -1825,7 +1825,7 @@ input.settings-mono {
 }
 .stg-keystat-badge {
   display: inline-block;
-  padding: calc(var(--space-1) / 2) var(--space-2);
+  padding: var(--space-0-5) var(--space-2);
   border-radius: var(--radius-pill);
   border: 1px solid transparent;
   font-size: var(--font-size-xs);
@@ -1856,7 +1856,7 @@ input.settings-mono {
   font-size: var(--font-size-xs);
   font-weight: var(--weight-semibold);
   cursor: pointer;
-  padding: calc(var(--space-1) / 2);
+  padding: var(--space-0-5);
   text-decoration: underline;
 }
 .stg-btn-link:hover { color: var(--accent-hover); }

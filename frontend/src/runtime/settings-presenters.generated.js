@@ -6583,7 +6583,7 @@ function _mcpSaveServer() { return _mcpCommands.saveServer(); }
 
 function _applyDebugModeVisibility() {
   const visible = Boolean(runtimeScope._featureFlags?.debug_mode);
-  for (const id of ['studioTopbarBtn', 'mobileStudio',
+  for (const id of ['debugToggle', 'studioTopbarBtn', 'mobileStudio',
     'agentWorkflowSection', 'mobileWorkflowSection']) {
     const element = document.getElementById(id);
     if (element) element.style.display = visible ? '' : 'none';

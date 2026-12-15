@@ -234,7 +234,7 @@ summary.stg-provider-head-v2:focus-visible{outline:3px solid var(--s-gold);outli
   --s-gold-dim:var(--text-primary);--s-gold-glow:var(--accent-subtle);
   --s-shadow-lg:var(--shadow-modal);
 }
-.stg-provider-catalog-overlay{position:fixed;inset:0;z-index:1200;background:color-mix(in srgb, var(--text-primary) 35%, transparent);display:flex;align-items:center;justify-content:center;padding:var(--space-6)}
+.stg-provider-catalog-overlay{position:fixed;inset:0;z-index:1200;background:var(--backdrop);display:flex;align-items:center;justify-content:center;padding:var(--space-6)}
 .stg-provider-catalog{box-sizing:border-box;width:min(900px,100%);max-height:calc(100dvh - 48px);overflow:auto;overscroll-behavior:contain;padding:var(--space-6);border:1px solid var(--s-line-strong);border-radius:16px;background:var(--s-white);color:var(--s-ink);box-shadow:var(--s-shadow-lg)}
 .stg-provider-catalog-header{display:flex;align-items:center;justify-content:space-between;gap:var(--space-2)}
 .stg-provider-catalog h2{margin:0;font-size:var(--font-size-2xl);font-weight:700;letter-spacing:-.01em}

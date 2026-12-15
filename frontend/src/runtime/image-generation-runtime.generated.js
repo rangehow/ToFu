@@ -53,18 +53,11 @@ let _igGenerating = false;
 let _igAbortController = null;       // AbortController for single request
 let _igAbortControllers = [];        // AbortControllers for batch requests
 
-// Owner-scoped model/provider routes loaded from model-routing v2.  Static
-// markup is presentation-only and must never become a routing fallback.
+// Owner-scoped model/provider routes loaded dynamically from `/api/v4/media/capabilities`.
+// Zero hardcoded model lists or gacha strings.
 const _IG_ALL_MODELS = [];
 const _IG_ALL_ROUTES = [];
-var _IG_MODEL_SHORT = {
-  'gemini-3.1-flash-image-preview': 'Gemini 3.1 Flash',
-  'gemini-3-pro-image-preview': 'Gemini 3 Pro',
-  'gemini-2.5-flash-image': 'Gemini 2.5 Flash',
-  'gpt-image-2.5-sunburst': 'GPT Image 2.5',
-  'gpt-image-1.5': 'GPT Image 1.5',
-  'gpt-image-2': 'GPT Image 2',
-};
+var _IG_MODEL_SHORT = {};
 
 // ═══════════════════════════════════════════════════
 // Unified history collection for multi-turn editing
@@ -255,10 +248,17 @@ function enterImageGenMode() {
   _applyImageGenUI(true);
   captureActiveConversationSettings();
   if (typeof updateSubmenuCounts === 'function') updateSubmenuCounts();
-  if (!_igModelsLoaded) void _loadIgModels();
-  else _igApplyModelOptions();
-  debugLog('Image Gen Mode: ENTER', 'success');
-  // Focus the textarea
+  const studio = window.__TOFU_MEDIA_STUDIO__;
+  if (studio) {
+    studio.mountToolbar(document.getElementById('igModeToolbar'));
+    void studio.refreshCapabilities();
+    void studio.refreshJobs();
+  } else if (!_igModelsLoaded) {
+    void _loadIgModels();
+  } else {
+    _igApplyModelOptions();
+  }
+  debugLog('Multimodal Creation Mode: ENTER', 'success');
   document.getElementById('userInput')?.focus();
   return true;
 }
@@ -309,7 +309,7 @@ function selectIgModel(el) {
         b.classList.toggle('active', b.dataset.count === '4');
       });
       const genText = document.querySelector('.ig-gen-text');
-      if (genText) genText.textContent = '4连抽!';
+      if (genText) genText.textContent = '生成 4 张';
     }
   } else {
     const name = el.querySelector('.ig-model-name')?.textContent || ImageGenerationComposerState.selectedModel;
@@ -367,15 +367,106 @@ function selectIgCount(el) {
   ImageGenerationComposerState.selectedCount = parseInt(el.dataset.count, 10) || 1;
   document.querySelectorAll('#igCountBar .ig-pill').forEach(b => b.classList.remove('active'));
   el.classList.add('active');
-  // Update generate button label — gacha style
   const genText = document.querySelector('.ig-gen-text');
   if (genText) genText.textContent = ImageGenerationComposerState.selectedCount > 1
-    ? `${ImageGenerationComposerState.selectedCount}连抽!` : '生成';
+    ? `生成 ${ImageGenerationComposerState.selectedCount} 张` : '生成';
 }
 
 // Outside-click is now handled inside toggleIgModelDropdown() (same pattern as preset toggle).
 
 async function generateImageDirect() {
+  const studio = window.__TOFU_MEDIA_STUDIO__;
+  if (studio) {
+    const textarea = document.getElementById('userInput');
+    const prompt = (textarea?.value || '').trim();
+    if (!prompt) {
+      debugLog('请输入多模态创作描述词', 'warning');
+      textarea?.focus();
+      return;
+    }
+    const studioState = studio.getState();
+    const pending = [...(ImageGenerationComposerState.pendingImages || [])].filter(im => im && (im.base64 || im.url));
+    for (const img of pending) {
+      studio.addInputRef({
+        role: studioState.modality === 'video' ? 'first_frame' : 'reference_image',
+        data_uri: img.base64 ? `data:${img.mediaType || 'image/png'};base64,${img.base64}` : undefined,
+        url: img.base64 ? undefined : img.url,
+        mime_type: img.mediaType || 'image/png',
+        name: img.name || '参考图',
+      });
+    }
+    if (pending.length) {
+      ImageGenerationComposerState.pendingImages = [];
+      if (typeof renderImagePreviews === 'function') renderImagePreviews();
+    }
+    if (textarea) {
+      textarea.value = '';
+      textarea.style.height = 'auto';
+    }
+    const job = await studio.submitFromPrompt(prompt);
+    if (job && job.modality === 'image' && job.status === 'ready' && Array.isArray(job.assets) && job.assets.length > 0) {
+      let conv = getActiveConv();
+      if (!conv) {
+        const now = Date.now();
+        conv = {
+          id: 'conv-' + now + '-' + Math.random().toString(36).slice(2, 8),
+          title: prompt.slice(0, 60),
+          createdAt: now,
+          updatedAt: now,
+          _localOnly: true,
+        };
+        ImageGenerationComposerState.conversations.unshift(conv);
+        ImageGenerationComposerState.activeConversationId = conv.id;
+        sessionStorage.setItem('tofu_activeConvId', conv.id);
+        captureActiveConversationSettings();
+      }
+      conv.imageGenMode = true;
+      const createdAt = job.created_at_ms || Date.now();
+      await _igAppendSettledTurn(conv, 'human', {
+        content: prompt,
+        timestamp: createdAt,
+      }, {
+        kind: 'image_generation_prompt',
+        createdAt,
+        commandId: `media-gen:${job.generation_id}:input`,
+      });
+      const results = job.assets.map((asset) => ({
+        ok: true,
+        prompt: job.prompt,
+        model: job.model_id,
+        providerId: job.provider_id,
+        aspectRatio: String(job.params?.aspect_ratio || ''),
+        resolution: String(job.params?.resolution || ''),
+        imageUrl: asset.asset_url,
+        remoteImageUrl: asset.asset_url,
+        fileSize: asset.size_bytes || 0,
+        elapsedSeconds: job.finished_at_ms && job.created_at_ms
+          ? Math.max(0, (job.finished_at_ms - job.created_at_ms) / 1000) : 0,
+        responseText: job.response_text || '',
+      }));
+      await _igAppendSettledTurn(conv, 'assistant', {
+        content: '',
+        segments: [],
+        timestamp: job.finished_at_ms || Date.now(),
+        imageGeneration: {
+          blockId: job.generation_id,
+          mode: results.length > 1 ? 'batch' : 'generate',
+          status: 'completed',
+          results,
+        },
+      }, {
+        kind: 'image_generation',
+        status: 'completed',
+        createdAt: job.finished_at_ms || Date.now(),
+        commandId: `media-gen:${job.generation_id}:output`,
+      });
+      if (typeof renderConversationList === 'function') renderConversationList();
+      if (typeof scrollToBottom === 'function') scrollToBottom();
+    } else if (job && job.status === 'ready') {
+      studio.openGallery(job.modality);
+    }
+    return;
+  }
   if (_igGenerating) return;
   const textarea = document.getElementById('userInput');
   const prompt = (textarea?.value || '').trim();
@@ -778,10 +869,9 @@ async function _requestIgModels() {
       });
     }
 
-    // ── Always start with "All Models" option ──
     const isAllActive = ImageGenerationComposerState.selectedModel === '__all__';
     let html = `<div class="ig-model-option ${isAllActive ? 'active' : ''}" data-model="__all__" data-tofu-action="selectIgModel(this)">
-      <span class="ig-model-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="#f472b6"><rect x="2" y="2" width="9" height="9" rx="2"/><rect x="13" y="2" width="9" height="9" rx="2"/><rect x="2" y="13" width="9" height="9" rx="2"/><rect x="13" y="13" width="9" height="9" rx="2"/></svg></span>
+      <span class="ig-model-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><rect x="2" y="2" width="9" height="9" rx="2"/><rect x="13" y="2" width="9" height="9" rx="2"/><rect x="2" y="13" width="9" height="9" rx="2"/><rect x="13" y="13" width="9" height="9" rx="2"/></svg></span>
       <span class="ig-model-info"><span class="ig-model-name">All Models</span></span>
       <span class="ig-model-check">${Icon('check', 14)}</span>
     </div><div class="ig-model-divider"></div>`;
@@ -1053,6 +1143,12 @@ async function _igGenerateBatch(prompt, count) {
 }
 
 // BEGIN GENERATED LAZY RUNTIME PORTS — image-generation
+runtimeScope.exitImageGenMode = exitImageGenMode;
+runtimeScope.generateImageDirect = generateImageDirect;
+runtimeScope.selectIgAspect = selectIgAspect;
+runtimeScope.selectIgCount = selectIgCount;
+runtimeScope.selectIgResolution = selectIgResolution;
+runtimeScope.toggleIgModelDropdown = toggleIgModelDropdown;
 runtimeScope._igCancelGeneration = _igCancelGeneration;
 runtimeScope._igRetryGenerationTurn = _igRetryGenerationTurn;
 runtimeScope._igUpdateGenButton = _igUpdateGenButton;
@@ -1060,11 +1156,5 @@ runtimeScope._loadIgModels = _loadIgModels;
 // END GENERATED LAZY RUNTIME PORTS
 // BEGIN GENERATED LAZY RUNTIME ACTIONS — image-generation
 runtimeScope.enterImageGenMode = enterImageGenMode;
-runtimeScope.exitImageGenMode = exitImageGenMode;
-runtimeScope.generateImageDirect = generateImageDirect;
-runtimeScope.selectIgAspect = selectIgAspect;
-runtimeScope.selectIgCount = selectIgCount;
 runtimeScope.selectIgModel = selectIgModel;
-runtimeScope.selectIgResolution = selectIgResolution;
-runtimeScope.toggleIgModelDropdown = toggleIgModelDropdown;
 // END GENERATED LAZY RUNTIME ACTIONS

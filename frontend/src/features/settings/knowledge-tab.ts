@@ -4,7 +4,7 @@ import '../../styles/application/21-local-knowledge.css';
 import {featureRegistry} from '../../feature-registry';
 import {currentSettingsReadSession, type SettingsReadSession} from './panel-read-session';
 import {t} from '../../i18n';
-import {jumpToSetting} from './setting-jump';
+import {goToWorkspace} from '../../application-shell/page-host';
 import type {FeatureCallable} from '../../runtime-bridge';
 
 let generation = 0;
@@ -38,7 +38,12 @@ export function deactivateKnowledgeSettingsTab(tabId: string): void {
 }
 
 export function openKnowledgeSettings(): void {
-  jumpToSetting('knowledge');
+  const modal = document.getElementById('settingsModal');
+  if (modal?.classList.contains('open')) {
+    const closeSettings = featureRegistry.closeSettings as FeatureCallable | undefined;
+    if (typeof closeSettings === 'function') closeSettings();
+  }
+  goToWorkspace('knowledge');
 }
 
 export async function populateKnowledgeSettingsTab(): Promise<void> {

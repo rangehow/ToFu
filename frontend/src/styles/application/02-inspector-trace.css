@@ -1,7 +1,7 @@
 /* Trace evidence geometry and semantic colors; demand-loaded with diagnostics.
  * Each row is a represented server depth, with explicit gaps and source notices. */
 .tr-wrap{display:flex;flex-direction:column;gap:var(--space-2);font-size:var(--font-size-sm);line-height:var(--leading-tight)}
-.tr-chips{display:flex;flex-wrap:wrap;gap:calc(var(--space-1) * 1.5)}
+.tr-chips{display:flex;flex-wrap:wrap;gap:var(--space-1-5)}
 .tr-chip{display:inline-flex;align-items:center;gap:var(--space-1);padding:var(--space-1) var(--space-2);border:1px solid var(--border);border-radius:var(--radius-pill);font-size:var(--font-size-sm);color:var(--text-secondary)}
 .tr-chip b{color:var(--text-primary);font-weight:var(--weight-semibold)}
 .tr-chip i{font-style:normal;color:var(--text-secondary)}
@@ -18,11 +18,11 @@
 .tr-note{font-size:var(--font-size-sm);color:var(--text-secondary);overflow-wrap:anywhere;line-height:var(--leading-body)}
 .tr-note-warn{color:var(--warning-text)}
 .tr-note-over{color:var(--error-text)}
-.tr-flame{display:flex;flex-direction:column;gap:var(--space-1);margin-top:calc(var(--space-1) * 0.5)}
-.tr-row{display:flex;align-items:center;gap:calc(var(--space-1) * 1.5);height:var(--space-6)}
+.tr-flame{display:flex;flex-direction:column;gap:var(--space-1);margin-top:var(--space-0-5)}
+.tr-row{display:flex;align-items:center;gap:var(--space-1-5);height:var(--space-6)}
 .tr-row-label{width:var(--space-16);flex-shrink:0;font-size:var(--font-size-xs);color:var(--text-secondary);text-align:right;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
 .tr-track{position:relative;flex:1;min-width:0;height:var(--space-6);background:color-mix(in srgb,var(--text-secondary) 5%,transparent);border-radius:3px}
-.tr-bar{position:absolute;z-index:1;top:calc(var(--space-1) * 0.25);bottom:calc(var(--space-1) * 0.25);border-radius:3px;overflow:hidden;white-space:nowrap;cursor:default;min-width:1px;background:color-mix(in srgb,var(--trace-color,var(--text-secondary)) 20%,transparent)}
+.tr-bar{position:absolute;z-index:1;top:var(--control-edge-inset);bottom:var(--control-edge-inset);border-radius:3px;overflow:hidden;white-space:nowrap;cursor:default;min-width:1px;background:color-mix(in srgb,var(--trace-color,var(--text-secondary)) 20%,transparent)}
 .tr-bar-txt{display:block;font-size:var(--font-size-xs);line-height:calc(var(--space-6) - var(--space-1) * 0.5);padding:0 var(--space-1);color:var(--text-primary);overflow:hidden;text-overflow:ellipsis}
 .tr-k-turn{border:1px solid var(--border)}
 .tr-k-round{--trace-color:var(--accent);border:1px solid var(--border)}

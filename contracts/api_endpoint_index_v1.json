@@ -8079,6 +8079,26 @@
       ]
     },
     {
+      "method": "GET",
+      "path": "/api/v4/media/assets/<asset_id>",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "rawSuccess": true,
+      "summary": "Stream or download an owner-scoped generated media asset",
+      "tags": [
+        "media"
+      ],
+      "scope": "",
+      "public": false,
+      "requiredScopes": null,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/media_generations.rs",
+      "handler": "get_media_asset_v1",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/media_generations.rs"
+      ]
+    },
+    {
       "method": "POST",
       "path": "/api/v4/media/attachments",
       "transport": "http",
@@ -8177,6 +8197,101 @@
       "nativeOwner": [
         "packages/tofu-front-rs/host/src/routes/media.rs",
         "packages/tofu-front-rs/host/src/routes/media_document_upload.rs"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v4/media/capabilities",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "List owner-scoped multimodal generation capabilities unlocked by bound subscriptions and credentials",
+      "tags": [
+        "media"
+      ],
+      "scope": "",
+      "public": false,
+      "requiredScopes": null,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/media_generations.rs",
+      "handler": "media_capabilities_v1",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/media_generations.rs"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v4/media/generations",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "List owner-scoped multimodal generation jobs and persisted assets",
+      "tags": [
+        "media"
+      ],
+      "scope": "",
+      "public": false,
+      "requiredScopes": null,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/media_generations.rs",
+      "handler": "list_media_generations_v1",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/media_generations.rs"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v4/media/generations",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Create a unified multimodal generation job (image, video, music, or speech)",
+      "tags": [
+        "media"
+      ],
+      "scope": "",
+      "public": false,
+      "requiredScopes": null,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/media_generations.rs",
+      "handler": "create_media_generation_v1",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/media_generations.rs"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v4/media/generations/<generation_id>",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Get a persisted multimodal generation job and its assets",
+      "tags": [
+        "media"
+      ],
+      "scope": "",
+      "public": false,
+      "requiredScopes": null,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/media_generations.rs",
+      "handler": "get_media_generation_v1",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/media_generations.rs"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v4/media/generations/<generation_id>/cancel",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Cancel an active multimodal generation job",
+      "tags": [
+        "media"
+      ],
+      "scope": "",
+      "public": false,
+      "requiredScopes": null,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/media_generations.rs",
+      "handler": "cancel_media_generation_v1",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/media_generations.rs"
       ]
     },
     {
@@ -18750,6 +18865,69 @@
       ]
     },
     {
+      "method": "PATCH",
+      "path": "/api/v4/webhooks/<sub_id>",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Update a webhook subscription",
+      "tags": [
+        "webhooks"
+      ],
+      "scope": "webhooks",
+      "public": false,
+      "requiredScopes": [
+        "webhooks"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/webhooks.rs",
+      "handler": "update_sub",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/webhooks.rs"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v4/webhooks/<sub_id>/deliveries",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "List recorded webhook delivery attempts",
+      "tags": [
+        "webhooks"
+      ],
+      "scope": "webhooks",
+      "public": false,
+      "requiredScopes": [
+        "webhooks"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/webhooks.rs",
+      "handler": "list_deliveries",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/webhooks.rs"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v4/webhooks/<sub_id>/test",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Deliver a signed test event to a webhook subscription",
+      "tags": [
+        "webhooks"
+      ],
+      "scope": "webhooks",
+      "public": false,
+      "requiredScopes": [
+        "webhooks"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/webhooks.rs",
+      "handler": "test_sub",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/webhooks.rs"
+      ]
+    },
+    {
       "method": "GET",
       "path": "/api/videos/<filename>",
       "transport": "http",
@@ -18984,6 +19162,72 @@
       ]
     },
     {
+      "method": "DELETE",
+      "path": "/mcp",
+      "transport": "http",
+      "responseContract": null,
+      "rawSuccess": true,
+      "summary": "Terminate an MCP Streamable HTTP session",
+      "tags": [
+        "mcp"
+      ],
+      "scope": "mcp:serve",
+      "public": false,
+      "requiredScopes": [
+        "mcp:serve"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/mcp_server.rs",
+      "handler": "mcp_streamable_delete",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/mcp_server.rs"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/mcp",
+      "transport": "http",
+      "responseContract": null,
+      "rawSuccess": true,
+      "summary": "MCP Streamable HTTP SSE event stream",
+      "tags": [
+        "mcp"
+      ],
+      "scope": "mcp:serve",
+      "public": false,
+      "requiredScopes": [
+        "mcp:serve"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/mcp_server.rs",
+      "handler": "mcp_streamable_get",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/mcp_server.rs"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/mcp",
+      "transport": "http",
+      "responseContract": null,
+      "rawSuccess": true,
+      "summary": "MCP Streamable HTTP JSON-RPC endpoint",
+      "tags": [
+        "mcp"
+      ],
+      "scope": "mcp:serve",
+      "public": false,
+      "requiredScopes": [
+        "mcp:serve"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/mcp_server.rs",
+      "handler": "mcp_streamable_post",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/mcp_server.rs"
+      ]
+    },
+    {
       "method": "GET",
       "path": "/metrics",
       "transport": "http",
@@ -19152,6 +19396,28 @@
       "documented": true,
       "owner": "packages/tofu-front-rs/host/src/routes/compat_llm.rs",
       "handler": "models",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/compat_llm.rs",
+        "packages/tofu-front-rs/host/src/routes/compat_llm/sse.rs"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/v1/responses",
+      "transport": "http",
+      "responseContract": null,
+      "summary": "OpenAI-compatible Responses API",
+      "tags": [
+        "compat:openai"
+      ],
+      "scope": "chat",
+      "public": false,
+      "requiredScopes": [
+        "chat"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/compat_llm.rs",
+      "handler": "responses",
       "nativeOwner": [
         "packages/tofu-front-rs/host/src/routes/compat_llm.rs",
         "packages/tofu-front-rs/host/src/routes/compat_llm/sse.rs"

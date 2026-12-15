@@ -45,7 +45,7 @@ export interface ModelPickerPorts {
   recentIds(): readonly string[]; shortName(id: string): string;
   brand(model: PickerModel): string; icon(brand: string, size: number): string;
   text(key: string, params?: Record<string, unknown>): string;
-  select(model: PickerModel): unknown; openSettings(): void;
+  select(model: PickerModel): unknown; openSettings(target?: 'providers' | 'selection'): void;
   restartRuntime?: () => void;
   isCoordinatorConversation?: () => boolean;
 }

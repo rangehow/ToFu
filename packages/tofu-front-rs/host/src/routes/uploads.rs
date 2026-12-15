@@ -13,7 +13,7 @@ use crate::routes::{
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -165,52 +165,68 @@ pub(crate) async fn handle(
         let Some(owner_user_id) = require_owner_id(principal) else {
             return Some(v4_unauthorized(method, path, request_id));
         };
-        let mut payload = Map::new();
-        payload.insert("owner_user_id".to_owned(), Value::from(owner_user_id));
-        payload.insert(
-            "tenant_id".to_owned(),
-            Value::String(tenant_id_str(principal)),
-        );
+        let tenant = tenant_id_str(principal);
         let mut models = Vec::new();
-        if let Ok(Value::Object(row)) = routes.query("model_routing.get", payload).await {
-            if let Some(offerings) = row
-                .get("document")
-                .and_then(Value::as_object)
-                .and_then(|doc| doc.get("offerings"))
-                .and_then(Value::as_array)
-            {
-                for item in offerings.iter().filter_map(Value::as_object) {
-                    if item.get("enabled").and_then(Value::as_bool) == Some(false) {
-                        continue;
-                    }
-                    let is_img = item
-                        .get("capabilities")
-                        .and_then(Value::as_array)
-                        .is_some_and(|a| a.iter().any(|c| c.as_str() == Some("image_gen")))
-                        || item
+        if let Ok((catalog, _, doc)) =
+            super::media_generations::compile_owner_capabilities(routes, owner_user_id, &tenant)
+                .await
+        {
+            for cap in catalog.models.into_iter().filter(|m| {
+                m.modality == tofu_contracts::generated_media_generation::MediaModality::Image
+            }) {
+                models.push(json!({
+                    "id": cap.model_id,
+                    "model": cap.model_id,
+                    "creator_id": cap.creator_id,
+                    "provider_id": cap.provider_id,
+                    "provider_name": cap.provider_name,
+                    "name": cap.display_name,
+                    "modality": "image",
+                    "execution_protocol": cap.execution_protocol,
+                    "supports_edit": cap.supports_edit,
+                    "parameters": cap.parameters,
+                    "media_profile": cap.media_profile,
+                    "media_pricing": cap.media_pricing,
+                    "subscription_source": cap.subscription_source,
+                    "pricing_estimate": cap.pricing_estimate,
+                }));
+            }
+            // Compatibility fallback for legacy flat non-v2 test fixtures.
+            if models.is_empty() && !doc.contains_key("contract_version") {
+                if let Some(offerings) = doc.get("offerings").and_then(Value::as_array) {
+                    for item in offerings.iter().filter_map(Value::as_object) {
+                        if item.get("enabled").and_then(Value::as_bool) == Some(false) {
+                            continue;
+                        }
+                        let is_img = item
                             .get("capabilities")
-                            .and_then(Value::as_object)
-                            .is_some_and(|m| {
-                                m.get("image_gen").and_then(Value::as_bool) == Some(true)
-                            })
-                        || item.get("kind").and_then(Value::as_str) == Some("image_gen");
-                    if is_img {
-                        let id = item
-                            .get("model_id")
-                            .or_else(|| item.get("wire_model"))
-                            .and_then(Value::as_str)
-                            .unwrap_or("");
-                        let provider_id = item
-                            .get("provider_id")
-                            .and_then(Value::as_str)
-                            .unwrap_or("");
-                        if !id.is_empty() {
-                            models.push(json!({
-                                "id": id,
-                                "model": id,
-                                "provider_id": provider_id,
-                                "name": item.get("display_name").and_then(Value::as_str).unwrap_or(id),
-                            }));
+                            .and_then(Value::as_array)
+                            .is_some_and(|a| a.iter().any(|c| c.as_str() == Some("image_gen")))
+                            || item
+                                .get("capabilities")
+                                .and_then(Value::as_object)
+                                .is_some_and(|m| {
+                                    m.get("image_gen").and_then(Value::as_bool) == Some(true)
+                                })
+                            || item.get("kind").and_then(Value::as_str) == Some("image_gen");
+                        if is_img {
+                            let id = item
+                                .get("model_id")
+                                .or_else(|| item.get("wire_model"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            let provider_id = item
+                                .get("provider_id")
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            if !id.is_empty() {
+                                models.push(json!({
+                                    "id": id,
+                                    "model": id,
+                                    "provider_id": provider_id,
+                                    "name": item.get("display_name").and_then(Value::as_str).unwrap_or(id),
+                                }));
+                            }
                         }
                     }
                 }
@@ -329,6 +345,7 @@ mod tests {
     use crate::routes::{ApiStoragePort, RouteStorageError};
     use http::header::CONTENT_TYPE;
     use http_body_util::BodyExt;
+    use serde_json::Map;
     use std::collections::BTreeSet;
     use std::sync::Arc;
 

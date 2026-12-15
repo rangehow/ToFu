@@ -4164,6 +4164,48 @@ export interface PaperSettledPushFrame {
   error?: string;
 }
 
+/** Live state and progress update emitted whenever a unified multimodal generation job advances through queued/submitting/rendering/downloading (routes/media_generations.rs). (push channel `media_generation`, task `generation-id`) */
+export interface MediaGenerationUpdatedPushFrame {
+  type: 'media_generation.updated';
+  /** Durable multimodal generation job identifier. */
+  generationId: string;
+  /** Generation modality ('image', 'video', 'music', or 'speech'). */
+  modality: string;
+  /** Current persistent state-machine status. */
+  status: string;
+  /** Optional completion percentage in [0, 100]. */
+  progressPercent?: number;
+  /** Optional human-readable stage detail. */
+  stageMessage?: string;
+  /** Selected provider identifier. */
+  providerId?: string;
+  /** Selected model identifier. */
+  modelId?: string;
+  /** Monotonic server update timestamp in milliseconds. */
+  updatedAtMs: number;
+}
+
+/** Terminal completion frame emitted when a unified multimodal generation job reaches ready, failed, or cancelled (routes/media_generations.rs). (push channel `media_generation`, task `generation-id`) */
+export interface MediaGenerationSettledPushFrame {
+  type: 'media_generation.settled';
+  /** Durable multimodal generation job identifier. */
+  generationId: string;
+  /** Generation modality ('image', 'video', 'music', or 'speech'). */
+  modality: string;
+  /** Terminal status ('ready', 'failed', or 'cancelled'). */
+  status: string;
+  /** Optional list of persisted MediaAsset summaries when status is 'ready'. */
+  assets?: unknown[];
+  /** Optional settled cost in USD. */
+  actualCostUsd?: number;
+  /** Optional failure diagnostic message when status is 'failed'. */
+  error?: string;
+  /** Optional machine-readable failure code. */
+  errorCode?: string;
+  /** Terminal timestamp in milliseconds. */
+  finishedAtMs: number;
+}
+
 /** Declared owner-scoped push-hub frames. */
 export type ContractedPushFrame =
   ConvChangedPushFrame |
@@ -4202,7 +4244,9 @@ export type ContractedPushFrame =
   FinalPushFrame |
   MotionSettledPushFrame |
   ProgressPushFrame |
-  PaperSettledPushFrame;
+  PaperSettledPushFrame |
+  MediaGenerationUpdatedPushFrame |
+  MediaGenerationSettledPushFrame;
 
 /** Wire `type` tags of every declared push frame. */
 export const CONTRACTED_PUSH_FRAME_TYPES = [
@@ -4243,4 +4287,6 @@ export const CONTRACTED_PUSH_FRAME_TYPES = [
   'motion.settled',
   'progress',
   'paper.settled',
+  'media_generation.updated',
+  'media_generation.settled',
 ] as const satisfies readonly ContractedPushFrame['type'][];

@@ -3446,6 +3446,7 @@ dependencies = [
 name = "tofu-media-studio"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "crc32fast",
  "flate2",
  "fs2",
@@ -3457,6 +3458,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tofu-bytes-util",
+ "tofu-contracts",
  "url",
 ]
 
@@ -3484,6 +3486,7 @@ dependencies = [
  "regex",
  "serde_json",
  "tofu-bytes-util",
+ "tofu-contracts",
  "url",
 ]
 

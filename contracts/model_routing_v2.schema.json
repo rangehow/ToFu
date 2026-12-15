@@ -384,7 +384,17 @@
         "audio_formats": {"description": "Synthesized output formats, or accepted input formats for recognition.", "type": "array", "minItems": 1, "maxItems": 32, "uniqueItems": true,
           "items": {"type": "string", "pattern": "^[a-z0-9]{1,16}$"}},
         "max_input_chars": {"type": "integer", "minimum": 1},
-        "max_audio_bytes": {"description": "Largest accepted input audio upload.", "type": "integer", "minimum": 1}
+        "max_audio_bytes": {"description": "Largest accepted input audio upload.", "type": "integer", "minimum": 1},
+        "generation_modality": {"description": "Unified generation modality (image, video, music, speech) for media generation models.", "enum": ["image", "video", "music", "speech"]},
+        "fps_options": {"description": "Selectable output frame rates in frames per second.", "type": "array", "minItems": 1, "maxItems": 16, "uniqueItems": true,
+          "items": {"type": "integer", "minimum": 1, "maximum": 240}},
+        "supports_first_last_frame": {"description": "Video model supports first-frame and/or last-frame image conditioning.", "type": "boolean"},
+        "supports_edit": {"description": "Image model supports reference-image editing or remixing.", "type": "boolean"},
+        "supports_lyrics": {"description": "Music model accepts custom lyrics input.", "type": "boolean"},
+        "supports_instrumental": {"description": "Music model supports pure instrumental mode.", "type": "boolean"},
+        "styles": {"description": "Named generation styles or musical genres.", "type": "array", "minItems": 1, "maxItems": 64, "uniqueItems": true,
+          "items": {"type": "string", "minLength": 1, "maxLength": 64}},
+        "execution_protocol": {"description": "Provider execution protocol for generation requests.", "enum": ["sync", "async_poll", "sse_stream"]}
       }
     },
     "creator": {

@@ -2471,6 +2471,17 @@ pub(crate) async fn generate_image_for_owner(
     let preferred_provider = obj.get("provider_id").and_then(Value::as_str);
     let save = obj.get("save").and_then(Value::as_bool).unwrap_or(true);
 
+    // Delegate v2 owners through the unified multimodal generation engine so
+    // OpenAI, Google Gemini/Imagen, MiniMax, DashScope, and Volcengine Ark
+    // all share one adapter/ledger/asset pipeline.
+    if let Some(resp) = super::media_generations::try_execute_legacy_image_generate(
+        routes, owner_id, tenant, None, obj, method, path, request_id,
+    )
+    .await
+    {
+        return resp;
+    }
+
     let target = match resolve_owner_provider_target(
         routes,
         owner_id,

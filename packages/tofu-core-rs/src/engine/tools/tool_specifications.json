@@ -1622,7 +1622,7 @@
     "type": "function",
     "function": {
       "name": "generate_audio_stem",
-      "description": "Budget-gated solo-instrument music/stem generation (Google Lyria / OpenRouter Lyria). Requires quote_hash from cinema_cost_quote approved via UI button (or inline approval_token).",
+      "description": "Budget-gated solo-instrument music/stem generation (Google Lyria / OpenRouter Lyria / MiniMax Music / Suno). Requires quote_hash from cinema_cost_quote approved via UI button (or inline approval_token).",
       "parameters": {
         "type": "object",
         "required": [
@@ -1642,6 +1642,69 @@
             "type": "integer"
           },
           "format": {
+            "type": "string"
+          },
+          "creator_id": {
+            "type": "string"
+          },
+          "model_id": {
+            "type": "string"
+          },
+          "quote_hash": {
+            "type": "string"
+          },
+          "approval_token": {
+            "type": "object"
+          },
+          "estimated_cost_usd": {
+            "type": "number"
+          },
+          "budget_cap_usd": {
+            "type": "number"
+          },
+          "project_dir": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  },
+  "generate_music": {
+    "type": "function",
+    "function": {
+      "name": "generate_music",
+      "description": "Budget-gated unified music & soundtrack generation via any unlocked subscription (Google Lyria, MiniMax Music 2.5, Suno, OpenRouter). Supports instrumental tracks, lyrics, style tags, and duration. Requires quote_hash from cinema_cost_quote.",
+      "parameters": {
+        "type": "object",
+        "required": [
+          "prompt",
+          "output_path",
+          "quote_hash",
+          "estimated_cost_usd"
+        ],
+        "properties": {
+          "prompt": {
+            "type": "string"
+          },
+          "lyrics": {
+            "type": "string"
+          },
+          "instrumental": {
+            "type": "boolean"
+          },
+          "style": {
+            "type": "string"
+          },
+          "duration_s": {
+            "type": "number"
+          },
+          "format": {
+            "type": "string"
+          },
+          "seed": {
+            "type": "integer"
+          },
+          "output_path": {
             "type": "string"
           },
           "creator_id": {

@@ -228,7 +228,7 @@ pub const CINEMA_WORKFLOW_GUIDE: &str = "\
 1. Reference & env check: if a reference video is given, run `cinema_analyze_reference` (`derived_rules.json` + `lines_sheet.jpg`). Otherwise check `motion_video_env_check` and outline the shot & narration script.
 2. Zero-cost vs Paid-API budget gate:
    - Zero-cost local paths (`slides_to_video` with `tts_backend=\"local\"` or cached audio, `cinema_render_cutlist`, `cinema_mux_av`, `cinema_score_render`, procedural ambient BGM) require ZERO budget approval — run immediately.
-   - Paid external APIs (`generate_image`, `generate_video`, `generate_audio_stem`, `generate_speech`, or `slides_to_video` with `tts_backend=\"provider\"`) REQUIRE ONE pre-spend `cinema_cost_quote` (`project_dir: \".tofu_cinema\"`) approved by the owner (or escalated to Coordinator if you are `TaskWorkerL2`), then pass `quote_hash` + `estimated_cost_usd`.
+   - Paid external APIs (`generate_image`, `generate_video`, `generate_music`, `generate_audio_stem`, `generate_speech`, or `slides_to_video` with `tts_backend=\"provider\"`) REQUIRE ONE pre-spend `cinema_cost_quote` (`project_dir: \".tofu_cinema\"`) approved by the owner (or escalated to Coordinator if you are `TaskWorkerL2`), then pass `quote_hash` + `estimated_cost_usd`.
 3. PPT-to-Narrated-Video (1-STEP): when converting an editable `.pptx`/`.pptd.json` deck into a narrated video, prefer `slides_to_video` directly — it hashes & caches per-page Chromium frames and per-page TTS segments, locks exact shot durations with Ken Burns & transitions, burns crisp CJK+Latin vector lower-thirds & subtitles (plus WebVTT/SRT), mixes sidechain-ducked BGM at `-14 LUFS`, and outputs a contact sheet + `.narrated.json` for Video Theater single-segment re-dubbing.
 4. Custom film audio-first narration: for bespoke non-PPT films, call `generate_speech` with per-scene `segments` FIRST for exact `timeline_cues` & `recommended_frames_24fps`/`30fps`, then lock hero plates (`cinema_lock_anchor` + `cinema_prepare_first_frame`) before `generate_video` I2V, verify cadence (`cinema_check_clip` / `cinema_retime_clip`), and composite via `cinema_render_cutlist` / `cinema_mux_av`.
 5. Mandatory visual & A/V acceptance: inspect `av_qa` (`has_audio: true`, `av_drift_s`), `audio_qa` (`integrated_lufs`, `ducked_buses`), and the visual contact sheet (`inspect_video` / `contact_sheet`) before delivering. Save under `plates/`, `clips/`, `audio/`, `renders/`.";
@@ -610,6 +610,7 @@ const DELIVERABLE_TOOL_NAMES: &[&str] = &[
     "revert_video",
     "generate_image",
     "generate_video",
+    "generate_music",
     "generate_audio_stem",
     "generate_speech",
     "slides_plan",
@@ -1260,6 +1261,7 @@ pub fn tool_namespace_for_name(name: &str) -> String {
             name,
             "generate_image"
                 | "generate_video"
+                | "generate_music"
                 | "generate_audio_stem"
                 | "generate_speech"
                 | "inspect_image"
@@ -1741,6 +1743,7 @@ pub fn is_direct_execution_tool(name: &str) -> bool {
             | "produce_paper"
             | "generate_image"
             | "generate_video"
+            | "generate_music"
             | "generate_audio_stem"
             | "generate_speech"
             | "cinema_lock_anchor"
@@ -2090,6 +2093,7 @@ mod tests {
                 "restyle_slides",
                 "generate_image",
                 "generate_video",
+                "generate_music",
                 "generate_audio_stem",
                 "generate_speech",
                 "cinema_render_cutlist",

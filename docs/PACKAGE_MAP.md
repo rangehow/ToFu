@@ -82,7 +82,7 @@ Up to the first eight `pub mod` declarations from the crate's `lib.rs`.
 | `tofu-knowledge-studio` | `daily_report`, `error`, `knowledge`, `skills`, `util`, `zip_util` |
 | `tofu-manager` | `certification`, `child`, `datapaths`, `deploy_receipt`, `engine_control`, `envpolicy`, `execution_plan`, `fingerprint`, … |
 | `tofu-mcp` | `bridge`, `browser_credentials`, `callback`, `coerce`, `connector_guidance`, `errors`, `health_probe`, `host`, … |
-| `tofu-media-studio` | `common`, `motion`, `slides` |
+| `tofu-media-studio` | `common`, `generation`, `motion`, `slides` |
 | `tofu-memory` | `contracts`, `frontmatter`, `fs_util`, `project_memory`, `redact`, `storage`, `working_facts` |
 | `tofu-model-routing` | `candidate`, `catalog`, `catalog_overlay`, `cli_catalog`, `controls`, `creator_identity`, `display_names`, `domain`, … |
 | `tofu-node` | `autostart`, `cli`, `commands`, `config`, `contract`, `host_identity`, `http`, `inventory`, … |

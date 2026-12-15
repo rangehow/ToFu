@@ -72,6 +72,7 @@ pub mod mcp_media_ext;
 pub mod mcp_server;
 pub mod media;
 mod media_document_upload;
+pub mod media_generations;
 pub mod memory;
 pub mod meta;
 pub mod mobile;
@@ -428,6 +429,7 @@ pub struct NativeRoutes {
     pub(crate) route_health: Mutex<tofu_model_routing::health::HealthTable>,
     pub(crate) rate_limiter: Arc<crate::rate_limit::ApiKeyRateLimiter>,
     webhook_dispatcher_attached: OnceLock<()>,
+    media_generation_runtime: media_generations::MediaGenerationRuntime,
 }
 
 impl NativeRoutes {
@@ -513,6 +515,7 @@ impl NativeRoutes {
             route_health: Mutex::new(tofu_model_routing::health::HealthTable::new(1024, 300.0)),
             rate_limiter: Arc::new(crate::rate_limit::ApiKeyRateLimiter::new()),
             webhook_dispatcher_attached: OnceLock::new(),
+            media_generation_runtime: media_generations::MediaGenerationRuntime::default(),
         })
     }
 
@@ -1047,6 +1050,10 @@ impl NativeRoutes {
 
     pub(crate) fn push_hub(&self) -> Option<&Arc<PushHub>> {
         self.push_hub.as_ref()
+    }
+
+    pub(crate) fn media_generation_runtime(&self) -> &media_generations::MediaGenerationRuntime {
+        &self.media_generation_runtime
     }
 
     pub(crate) fn browser_bridge(&self) -> Option<&Arc<dyn tofu_browser::bridge::BridgePort>> {

@@ -146,4 +146,22 @@ describe('shared live phase presentation', () => {
       title: 'gemini-3.8-flash',
     });
   });
+  it('humanizes internal coordinator tool names in runningTools phases while keeping generic tools exact', () => {
+    const coord = liveAttemptPresentation({
+      phase: 'tool_exec',
+      detailKey: 'stream.phase.runningTools',
+      detailArgs: { tools: 'review_project_work, project_memory, poll' },
+    }, 'running');
+    expect(presentLivePhaseLabel(coord, text)).toBe(
+      'localized:stream.phase.runningTools{"tools":"localized:leadTool.reviewWork, localized:leadTool.projectMemory, localized:leadTool.pollWorkers"}',
+    );
+    const generic = liveAttemptPresentation({
+      phase: 'tool_exec',
+      detailKey: 'stream.phase.runningTools',
+      detailArgs: { tools: 'read_file, run_command' },
+    }, 'running');
+    expect(presentLivePhaseLabel(generic, text)).toBe(
+      'localized:stream.phase.runningTools{"tools":"read_file, run_command"}',
+    );
+  });
 });

@@ -9528,27 +9528,43 @@ const _nativeTurnRenderers = createLazyClassicConversationRenderers({
       runId: String(result.runId || ''), error: String(result.error || '') };
   },
   roleLabel(turn) {
+    const translate = (key, fallback) => {
+      const translated = typeof t === 'function' ? t(key) : '';
+      return translated && translated !== key ? translated : fallback;
+    };
     const initiator = turn?.metadata?.origin?.initiator;
     const originLabels = {
-      autopilot: ['initiator.autopilot', 'Autopilot'],
-      proactive: ['initiator.proactive', 'Proactive Agent'],
+      autopilot: ['initiator.autopilot', 'Autonomous'],
+      proactive: ['initiator.proactive', 'Scheduled check'],
       timer: ['initiator.timer', 'Timer'],
-      brain: ['initiator.brain', 'Project Brain'],
-      peer: ['peer.senderLabel', 'Peer'],
+      brain: ['initiator.brain', 'Lead dispatch'],
+      peer: ['peer.senderLabel', 'Coordination'],
       operator: ['peer.operatorLabel', 'Operator'],
       swarm: ['initiator.swarm', 'Auto-continued'],
     };
     if (originLabels[initiator]) {
       const [key, fallback] = originLabels[initiator];
-      const translated = typeof t === 'function' ? t(key) : '';
-      return translated && translated !== key ? translated : fallback;
+      return translate(key, fallback);
     }
     if (turn.actor === 'human') {
-      return typeof t === 'function' ? t('role.you') : 'You';
+      return translate('role.you', 'You');
+    }
+    if (turn.actor === 'virtual_user') {
+      return translate('initiator.leadSchedule', 'System sync');
+    }
+    if (turn.actor === 'assistant') {
+      const convId = turn?.source?.conversationId || '';
+      const coordRole = typeof runtimeScope !== 'undefined'
+        ? runtimeScope.coordinatorRoleForConversation?.(convId) : null;
+      if (coordRole === 'router') return translate('world.role.router', 'Global Router');
+      if (coordRole === 'watchdog') return translate('world.role.watchdog', 'Watchdog');
+      if (coordRole === 'lead' || convId.startsWith('coordinator-')) {
+        return translate('coordinator.roleLead', 'Project Lead');
+      }
+      return 'Agent';
     }
     return {
-      assistant: 'Agent', planner: 'Planner', critic: 'Critic',
-      virtual_user: 'Autopilot',
+      planner: 'Planner', critic: 'Critic',
     }[turn.actor] || turn.actor;
   },
   actionLabel(action, turn, actionView) {
@@ -12686,9 +12702,9 @@ function renderPendingQueueUI(convId) {
   }
   container.classList.remove('queue-removing');
   /* Cancel on the sentinel row = DISARM (not just queue-remove). */
-  const apLabel = (typeof t === 'function') ? t('autopilot.pendingTakeover') : 'Autopilot will take over';
-  const apCancelTitle = (typeof t === 'function') ? t('autopilot.cancelTakeover') : 'Cancel autopilot';
-  const headerLabel = (typeof t === 'function') ? t('autopilot.armedShort') : 'Autopilot armed';
+  const apLabel = (typeof t === 'function') ? t('autopilot.pendingTakeover') : 'Autonomous continuation queued';
+  const apCancelTitle = (typeof t === 'function') ? t('autopilot.cancelTakeover') : 'Cancel autonomous continuation';
+  const headerLabel = (typeof t === 'function') ? t('autopilot.armedShort') : 'Autonomous mode armed';
   const rows = sentinels.map(() => `<div class="pending-queue-item pending-queue-autopilot">
     <span class="queue-item-number queue-item-autopilot-icon">${_QUEUE_ICON_AUTOPILOT}</span>
     <span class="queue-item-text">${escapeHtml(apLabel)}</span>
@@ -17283,6 +17299,9 @@ function _ensurePresenceRuntime() {
 
 if (!runtimeScope.__presenceWired) {
   runtimeScope.isCoordinatorConversation = () => false;
+  runtimeScope.coordinatorRoleForConversation = (id) => (
+    typeof id === 'string' && id.startsWith('coordinator-') ? 'lead' : null
+  );
   runtimeScope.routerConversationIds = () => [];
   runtimeScope.presenceRefresh = () => {
     void _ensurePresenceRuntime();
@@ -17471,7 +17490,10 @@ if (!runtimeScope.__presenceWired) {
       const name = (typeof _flowDisplayName === 'function') ? _flowDisplayName(flow) : 'Flow';
       out.push({ label: name, tone: 'mode' });
     } else {
-      if (typeof autopilotEnabled !== 'undefined' && autopilotEnabled) out.push({ label: 'Autopilot', tone: 'mode' });
+      if (typeof autopilotEnabled !== 'undefined' && autopilotEnabled) {
+        const autoLabel = (typeof t === 'function') ? t('toolbar.autopilot') : 'Autonomous';
+        out.push({ label: autoLabel && autoLabel !== 'toolbar.autopilot' ? autoLabel : 'Autonomous', tone: 'mode' });
+      }
     }
     return out;
   }

@@ -265,7 +265,7 @@ export function collectDefaultCommands(
     ['agentModeStandard', isZh ? '常规模式' : 'Standard Mode', isZh ? '直接回复与工具调用' : 'Direct response and tools', 'standard chat 常规'],
     ['delegateModeToggle', isZh ? '委派模式 (Delegate)' : 'Delegate Mode', isZh ? '主智能体规划调度，子智能体执行' : 'Lead plans, sub-agents execute', 'delegate swarm 委派 子智能体'],
     ['planModeToggle', isZh ? '计划模式 (Plan)' : 'Plan Mode', isZh ? '只读探索，确认后再修改' : 'Read-only exploration before editing', 'plan readonly 计划 只读'],
-    ['autopilotToggle', isZh ? '目标模式 (Autopilot)' : 'Autopilot Goal Mode', isZh ? '围绕目标持续自主推进' : 'Autonomous multi-step goal execution', 'autopilot goal 目标 自动'],
+    ['autopilotToggle', isZh ? '自主推进模式' : 'Autonomous Mode', isZh ? '围绕目标持续自主推进，直到完成或需你确认' : 'Autonomous multi-step goal execution', 'autopilot autonomous goal 目标 自主 推进 自动'],
   ];
   for (const [id, title, subtitle, keywords] of modeSelectors) {
     const btn = doc.getElementById(id);

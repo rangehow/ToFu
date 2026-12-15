@@ -135,7 +135,7 @@ function presentation(
   return {
     kind: 'autopilot-virtual-user',
     phase,
-    label: values.label || 'Autopilot is starting…',
+    label: values.label || 'Autonomous mode is starting…',
     detail: values.detail || '',
     ...(values.detailKey ? { detailKey: values.detailKey } : {}),
     ...(values.detailArgs ? { detailArgs: values.detailArgs } : {}),
@@ -453,7 +453,7 @@ export function reduceAutopilotVuTransientTurn(
       contentDelta ? 'responding' : 'thinking_active',
       {
         ...nextPresentation,
-        label: contentDelta ? 'Autopilot is responding…' : 'Autopilot is reasoning…',
+        label: contentDelta ? 'Autonomous mode is responding…' : 'Autonomous mode is reasoning…',
         thinkingLength,
       },
     );
@@ -483,7 +483,7 @@ export function reduceAutopilotVuTransientTurn(
       : [...rounds, candidate];
     nextPresentation = presentation('tool_exec', {
       ...nextPresentation,
-      label: text(inner.query) || text(inner.toolName) || 'Autopilot is using a tool…',
+      label: text(inner.query) || text(inner.toolName) || 'Autonomous mode is using a tool…',
       detail: text(inner.query) || text(inner.toolName),
       tools: text(inner.toolName) ? [text(inner.toolName)] : [],
     });

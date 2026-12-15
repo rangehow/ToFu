@@ -298,13 +298,37 @@ export function createExactTurnNavigation(ports: ExactNavigationPorts): {
     },
     updateActive(container, inner) {
       if (disposed) return;
-      const rect = container.getBoundingClientRect(); const boundary = rect.top + rect.height * 0.3;
-      let candidate = '';
-      for (const node of inner.querySelectorAll<HTMLElement>('[data-turn-id]')) {
+      const rect = container.getBoundingClientRect();
+      if (!(rect.height > 0)) return;
+      const boundary = rect.top + rect.height * 0.3;
+      const mainLaneTurns = inner.querySelector<HTMLElement>('[data-conversation-lane="main"] > [data-conversation-part="lane-turns"]');
+      const rawNodes = mainLaneTurns
+        ? (Array.from(mainLaneTurns.children) as HTMLElement[])
+        : Array.from(inner.querySelectorAll<HTMLElement>('[data-turn-id]'));
+      const inputNodes: Array<{ id: string; node: HTMLElement }> = [];
+      for (let i = 0; i < rawNodes.length; i += 1) {
+        const node = rawNodes[i];
         const id = node.dataset.turnId || '';
-        if (!['human', 'critic', 'virtual_user'].includes(state?.turnsById[id]?.actor ?? '')) continue;
-        if (node.getBoundingClientRect().top <= boundary) candidate = id; else break;
+        if (!id) continue;
+        const actor = state?.turnsById[id]?.actor ?? '';
+        if (actor === 'human' || actor === 'critic' || actor === 'virtual_user') {
+          inputNodes.push({ id, node });
+        }
       }
+      // Binary search for the last mounted input turn at or above the boundary (O(log N) layout reads).
+      let lo = 0;
+      let hi = inputNodes.length - 1;
+      let best = -1;
+      while (lo <= hi) {
+        const mid = (lo + hi) >> 1;
+        if (inputNodes[mid].node.getBoundingClientRect().top <= boundary) {
+          best = mid;
+          lo = mid + 1;
+        } else {
+          hi = mid - 1;
+        }
+      }
+      const candidate = best >= 0 ? inputNodes[best].id : '';
       if (candidate && candidate !== activeId) {
         activeId = candidate; activeRound = ranks.get(candidate) ?? null; paint();
         if (activeRound === null) void readPage(page, candidate);

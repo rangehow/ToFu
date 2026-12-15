@@ -28,12 +28,14 @@
 use serde_json::{json, Value};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+#[cfg(unix)]
 use std::os::unix::io::AsRawFd;
 use std::path::{Component, Path, PathBuf};
 #[cfg(test)]
 use std::sync::atomic::AtomicU64;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const ENGINE_MARKER: &str = ".tofu-scratch.json";
@@ -54,20 +56,20 @@ fn create_private_dir(path: &Path) -> io::Result<()> {
     if path.is_dir() {
         return Ok(());
     }
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(path)
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    builder.mode(0o700);
+    builder.create(path)
 }
 
 fn write_private_json(path: &Path, value: &Value) -> io::Result<()> {
     let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
-    let mut file = OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .mode(0o600)
-        .open(&tmp)?;
+    let mut opts = OpenOptions::new();
+    opts.create(true).truncate(true).write(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+    let mut file = opts.open(&tmp)?;
     serde_json::to_writer(&mut file, value).map_err(io::Error::other)?;
     file.write_all(b"\n")?;
     file.sync_all()?;
@@ -92,8 +94,29 @@ fn task_digest(owner_user_id: u64, task_id: &str, workspace: &Path) -> String {
 }
 
 fn try_lock(file: &File) -> bool {
-    // SAFETY: flock only needs a valid descriptor and integer operation.
-    unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 }
+    #[cfg(unix)]
+    {
+        // SAFETY: flock only needs a valid descriptor and integer operation.
+        unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 }
+    }
+    #[cfg(not(unix))]
+    {
+        file.try_lock().is_ok()
+    }
+}
+
+fn unlock_file(file: &File) {
+    #[cfg(unix)]
+    {
+        // SAFETY: releasing an advisory flock we hold; failure changes nothing.
+        unsafe {
+            libc::flock(file.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = file.unlock();
+    }
 }
 
 fn is_locked(path: &Path) -> bool {
@@ -103,11 +126,55 @@ fn is_locked(path: &Path) -> bool {
     if !try_lock(&file) {
         return true;
     }
-    // SAFETY: releasing a lock we just acquired; failure changes nothing.
-    unsafe {
-        libc::flock(file.as_raw_fd(), libc::LOCK_UN);
-    }
+    unlock_file(&file);
     false
+}
+
+fn capture_engine_identity() -> io::Result<Value> {
+    #[cfg(windows)]
+    {
+        let pid = std::process::id();
+        let start = crate::engine::win32::process_start_ticks(pid)
+            .ok_or_else(|| io::Error::other("kernel process identity unavailable"))?;
+        Ok(json!({
+            "platform": "windows",
+            "pid": pid,
+            "start_ticks": start,
+        }))
+    }
+    #[cfg(not(windows))]
+    {
+        tofu_process_identity::checkpoint_writer::capture()
+            .ok_or_else(|| io::Error::other("kernel process identity unavailable"))
+    }
+}
+
+fn engine_identity_quiescent(marker: &Value) -> bool {
+    #[cfg(windows)]
+    {
+        if marker.get("platform").and_then(Value::as_str) != Some("windows") {
+            return false;
+        }
+        let Some(pid) = marker
+            .get("pid")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+        else {
+            return false;
+        };
+        let Some(expected_start) = marker.get("start_ticks").and_then(Value::as_u64) else {
+            return false;
+        };
+        if !crate::engine::win32::pid_is_alive(pid) {
+            return true;
+        }
+        crate::engine::win32::process_start_ticks(pid)
+            .is_some_and(|current| current != expected_start)
+    }
+    #[cfg(not(windows))]
+    {
+        tofu_process_identity::checkpoint_writer::quiescent(marker).unwrap_or(false)
+    }
 }
 
 fn is_or_under(candidate: &Path, root: &Path) -> bool {
@@ -139,7 +206,7 @@ pub struct ScratchRoot {
 #[derive(Debug)]
 pub struct ScratchLease {
     path: PathBuf,
-    lock: File,
+    lock: Mutex<Option<File>>,
 }
 
 impl ScratchRoot {
@@ -156,8 +223,7 @@ impl ScratchRoot {
     /// Test/operator entry point with an explicit root; no environment knob.
     pub fn open_at(root: PathBuf) -> io::Result<Self> {
         create_private_dir(&root)?;
-        let identity = tofu_process_identity::checkpoint_writer::capture()
-            .ok_or_else(|| io::Error::other("kernel process identity unavailable"))?;
+        let identity = capture_engine_identity()?;
         let pid = identity["pid"].as_u64().unwrap_or(0);
         let start = identity["start_ticks"].as_u64().unwrap_or(0);
         if pid == 0 || start == 0 {
@@ -216,13 +282,15 @@ impl ScratchRoot {
             };
             let path = self.engine_dir.join(name);
             create_private_dir(&path)?;
-            let lock = OpenOptions::new()
+            let mut lock_opts = OpenOptions::new();
+            lock_opts
                 .create(true)
                 .truncate(false)
                 .read(true)
-                .write(true)
-                .mode(0o600)
-                .open(path.join(LEASE_LOCK))?;
+                .write(true);
+            #[cfg(unix)]
+            lock_opts.mode(0o600);
+            let lock = lock_opts.open(path.join(LEASE_LOCK))?;
             if !try_lock(&lock) {
                 continue;
             }
@@ -237,7 +305,10 @@ impl ScratchRoot {
                     "created_unix": now_unix(),
                 }),
             )?;
-            return Ok(ScratchLease { path, lock });
+            return Ok(ScratchLease {
+                path,
+                lock: Mutex::new(Some(lock)),
+            });
         }
         Err(io::Error::new(
             io::ErrorKind::WouldBlock,
@@ -265,7 +336,7 @@ impl ScratchRoot {
             else {
                 continue;
             };
-            if tofu_process_identity::checkpoint_writer::quiescent(marker).unwrap_or(false)
+            if engine_identity_quiescent(marker)
                 && !tofu_process_identity::path_reference::references(&entry.path())
             {
                 let _ = fs::remove_dir_all(entry.path());
@@ -326,10 +397,30 @@ impl ScratchLease {
         if live_commands {
             return;
         }
-        let _ = fs::remove_dir_all(&self.path);
-        // SAFETY: unlocking before close; the file is still open.
-        unsafe {
-            libc::flock(self.lock.as_raw_fd(), libc::LOCK_UN);
+        #[cfg(unix)]
+        {
+            let _ = fs::remove_dir_all(&self.path);
+            if let Some(file) = self
+                .lock
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .take()
+            {
+                unlock_file(&file);
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            if let Some(file) = self
+                .lock
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .take()
+            {
+                unlock_file(&file);
+                drop(file);
+            }
+            let _ = fs::remove_dir_all(&self.path);
         }
     }
 }
@@ -345,6 +436,7 @@ pub fn is_within(root: &Path, candidate: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
     fn temp_root(label: &str) -> PathBuf {
@@ -374,8 +466,11 @@ mod tests {
             scratch.engine_dir().components().count() + 1
         );
         assert_eq!(path.file_name().unwrap().to_string_lossy().len(), 12);
-        let mode = fs::metadata(path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o700);
+        #[cfg(unix)]
+        {
+            let mode = fs::metadata(path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700);
+        }
         fs::write(path.join("fixture"), b"bytes").unwrap();
         lease.release_if_idle(false);
         assert!(!path.exists());
@@ -398,6 +493,7 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_task_directory_referenced_by_a_child_tmpdir_is_kept_until_exit() {
         let root = temp_root("live");

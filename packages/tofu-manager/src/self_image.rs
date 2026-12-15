@@ -79,6 +79,7 @@
 
 use serde_json::{json, Value};
 use std::fs::File;
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
@@ -173,7 +174,20 @@ pub fn classify_path(path: &str) -> &'static str {
 /// inherits it across `/reload`'s re-exec or a resident spawn.
 fn running_handle() -> Option<&'static File> {
     static HANDLE: OnceLock<Option<File>> = OnceLock::new();
-    HANDLE.get_or_init(|| File::open(EXE_LINK).ok()).as_ref()
+    HANDLE
+        .get_or_init(|| {
+            #[cfg(unix)]
+            {
+                File::open(EXE_LINK).ok()
+            }
+            #[cfg(not(unix))]
+            {
+                std::env::current_exe()
+                    .ok()
+                    .and_then(|p| File::open(p).ok())
+            }
+        })
+        .as_ref()
 }
 
 /// Retain the descriptor the running image is always measurable through.
@@ -189,16 +203,29 @@ pub fn retain_running_handle() -> bool {
 
 /// What `fstat` says about the image: (mtime_ns, size, dev, ino, nlink).
 fn stat_of(metadata: &std::fs::Metadata) -> (i64, i64, u64, u64, u64) {
-    (
-        metadata
-            .mtime()
-            .saturating_mul(1_000_000_000)
-            .saturating_add(metadata.mtime_nsec()),
-        metadata.len() as i64,
-        metadata.dev(),
-        metadata.ino(),
-        metadata.nlink(),
-    )
+    #[cfg(unix)]
+    {
+        (
+            metadata
+                .mtime()
+                .saturating_mul(1_000_000_000)
+                .saturating_add(metadata.mtime_nsec()),
+            metadata.len() as i64,
+            metadata.dev(),
+            metadata.ino(),
+            metadata.nlink(),
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        let mtime_ns = metadata
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .and_then(|d| i64::try_from(d.as_nanos()).ok())
+            .unwrap_or(0);
+        (mtime_ns, metadata.len() as i64, 0, 0, 1)
+    }
 }
 
 /// One process's own image, as it answers for itself.
@@ -240,22 +267,20 @@ pub struct SelfImage {
 /// A local-time ISO-8601 stamp with the numeric offset the receipts use
 /// (`2026-12-13T19:09:27+0800`).
 fn local_iso(seconds: i64) -> String {
-    let mut tm = unsafe { std::mem::zeroed::<libc::tm>() };
-    let time = seconds as libc::time_t;
-    if unsafe { libc::localtime_r(&time, &mut tm) }.is_null() {
+    let Some(civil) = crate::timing::local_civil(seconds) else {
         return String::new();
-    }
-    let offset = tm.tm_gmtoff;
+    };
+    let offset = civil.utc_offset_seconds;
     let sign = if offset < 0 { '-' } else { '+' };
     let offset = offset.abs();
     format!(
         "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}{}{:02}{:02}",
-        tm.tm_year + 1900,
-        tm.tm_mon + 1,
-        tm.tm_mday,
-        tm.tm_hour,
-        tm.tm_min,
-        tm.tm_sec,
+        civil.year,
+        civil.month,
+        civil.day,
+        civil.hour,
+        civil.minute,
+        civil.second,
         sign,
         offset / 3600,
         (offset % 3600) / 60,
@@ -352,7 +377,13 @@ impl SelfImage {
     /// (a sandbox that refuses the link), the digest falls back to the path and
     /// says so instead of claiming the mapped inode.
     pub fn from_proc_exe() -> SelfImage {
+        #[cfg(unix)]
         let exe_link = std::fs::read_link(EXE_LINK)
+            .map(|target| target.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        #[cfg(not(unix))]
+        let exe_link = std::env::current_exe()
+            .map(crate::win32::normalize_path)
             .map(|target| target.to_string_lossy().into_owned())
             .unwrap_or_default();
         let named = exe_link
@@ -1010,9 +1041,12 @@ mod tests {
         let mut file = fs::File::create(path).unwrap();
         file.write_all(body).unwrap();
         file.flush().unwrap();
-        let mut permissions = fs::metadata(path).unwrap().permissions();
-        std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
-        fs::set_permissions(path, permissions).unwrap();
+        #[cfg(unix)]
+        {
+            let mut permissions = fs::metadata(path).unwrap().permissions();
+            std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
+            fs::set_permissions(path, permissions).unwrap();
+        }
     }
 
     /// GREEN case 1: nothing has happened to the path — one inode, one digest.

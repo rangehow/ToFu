@@ -82,6 +82,17 @@ interface WordLanguage {
   tripleQuotes?: readonly string[];
 }
 
+const STICKY_NUMBER_RE = /-?\d(?:[\d_]*\d)?(?:\.\d+)?(?:[eE][+-]?\d+)?\b/y;
+const STICKY_WORD_RE = /[A-Za-z_$][\w$]*/y;
+
+function isAsciiDigit(code: number): boolean {
+  return code >= 48 && code <= 57;
+}
+
+function isIdentStart(code: number): boolean {
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 95 || code === 36;
+}
+
 function tokenizeWords(text: string, language: WordLanguage): Token[] {
   const tokens: Token[] = [];
   let index = 0;
@@ -89,16 +100,16 @@ function tokenizeWords(text: string, language: WordLanguage): Token[] {
   const push = (kind: TokenKind | '', value: string) => {
     if (value) tokens.push({ kind, text: value });
   };
+  const triples = language.tripleQuotes ?? [];
   while (index < length) {
-    const rest = text.slice(index);
-    if (language.lineComment && rest.startsWith(language.lineComment)) {
+    if (language.lineComment && text.startsWith(language.lineComment, index)) {
       const end = text.indexOf('\n', index);
       const stop = end < 0 ? length : end;
       push('comment', text.slice(index, stop));
       index = stop;
       continue;
     }
-    if (language.blockComment && rest.startsWith(language.blockComment[0])) {
+    if (language.blockComment && text.startsWith(language.blockComment[0], index)) {
       const close = text.indexOf(language.blockComment[1],
         index + language.blockComment[0].length);
       const stop = close < 0 ? length : close + language.blockComment[1].length;
@@ -106,9 +117,10 @@ function tokenizeWords(text: string, language: WordLanguage): Token[] {
       index = stop;
       continue;
     }
-    const triple = (language.tripleQuotes ?? []).find((quote) => (
-      rest.startsWith(quote)
-    ));
+    let triple = '';
+    for (let t = 0; t < triples.length; t += 1) {
+      if (text.startsWith(triples[t], index)) { triple = triples[t]; break; }
+    }
     if (triple) {
       const close = text.indexOf(triple, index + triple.length);
       const stop = close < 0 ? length : close + triple.length;
@@ -116,7 +128,10 @@ function tokenizeWords(text: string, language: WordLanguage): Token[] {
       index = stop;
       continue;
     }
-    const quote = language.stringQuotes.find((mark) => rest.startsWith(mark));
+    let quote = '';
+    for (let q = 0; q < language.stringQuotes.length; q += 1) {
+      if (text.startsWith(language.stringQuotes[q], index)) { quote = language.stringQuotes[q]; break; }
+    }
     if (quote) {
       let cursor = index + quote.length;
       while (cursor < length) {
@@ -135,18 +150,19 @@ function tokenizeWords(text: string, language: WordLanguage): Token[] {
       index = Math.min(cursor, length);
       continue;
     }
-    const char = text[index];
-    if (/[0-9]/.test(char) && !/[A-Za-z_$]/.test(text[index - 1] ?? '')) {
-      const numMatch = /^-?\d(?:[\d_]*\d)?(?:\.\d+)?(?:[eE][+-]?\d+)?\b/
-        .exec(rest);
+    const code = text.charCodeAt(index);
+    if (isAsciiDigit(code) && (index === 0 || !isIdentStart(text.charCodeAt(index - 1)))) {
+      STICKY_NUMBER_RE.lastIndex = index;
+      const numMatch = STICKY_NUMBER_RE.exec(text);
       if (numMatch) {
         push('number', numMatch[0]);
         index += numMatch[0].length;
         continue;
       }
     }
-    if (/[A-Za-z_$]/.test(char)) {
-      const wordMatch = /^[A-Za-z_$][\w$]*/.exec(rest);
+    if (isIdentStart(code)) {
+      STICKY_WORD_RE.lastIndex = index;
+      const wordMatch = STICKY_WORD_RE.exec(text);
       if (wordMatch) {
         const word = wordMatch[0];
         push(language.keywords.has(word) ? 'keyword' : '', word);
@@ -154,7 +170,7 @@ function tokenizeWords(text: string, language: WordLanguage): Token[] {
         continue;
       }
     }
-    push('', char);
+    push('', text[index]);
     index += 1;
   }
   return tokens;

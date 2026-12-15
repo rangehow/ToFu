@@ -7,8 +7,12 @@
 
 use serde_json::{json, Map, Value};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufRead, Read, Write};
+#[cfg(unix)]
+use std::io::Read;
+use std::io::{self, BufRead, IsTerminal, Write};
+#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
+#[cfg(unix)]
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use tofu_manager::envpolicy::Env;
@@ -63,30 +67,46 @@ pub enum ApprovalDecision {
 }
 
 pub fn stdin_is_tty() -> bool {
-    unsafe { libc::isatty(libc::STDIN_FILENO) != 0 }
+    io::stdin().is_terminal()
 }
 
 fn stdin_tty_name() -> String {
-    let mut buf = [0u8; 256];
-    let rc = unsafe {
-        libc::ttyname_r(
-            libc::STDIN_FILENO,
-            buf.as_mut_ptr() as *mut libc::c_char,
-            buf.len(),
-        )
-    };
-    if rc != 0 {
-        return String::new();
+    #[cfg(unix)]
+    {
+        let mut buf = [0u8; 256];
+        let rc = unsafe {
+            libc::ttyname_r(
+                libc::STDIN_FILENO,
+                buf.as_mut_ptr() as *mut libc::c_char,
+                buf.len(),
+            )
+        };
+        if rc != 0 {
+            return String::new();
+        }
+        let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        String::from_utf8_lossy(&buf[..len]).into_owned()
     }
-    let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-    String::from_utf8_lossy(&buf[..len]).into_owned()
+    #[cfg(not(unix))]
+    {
+        if stdin_is_tty() {
+            "console".to_owned()
+        } else {
+            String::new()
+        }
+    }
 }
 
 fn random_token_id() -> String {
     let mut bytes = [0u8; 16];
+    #[cfg(unix)]
     let filled = File::open("/dev/urandom")
         .and_then(|mut f| f.read_exact(&mut bytes))
         .is_ok();
+    #[cfg(windows)]
+    let filled = tofu_manager::win32::fill_random_bytes(&mut bytes).is_ok();
+    #[cfg(not(any(unix, windows)))]
+    let filled = false;
     if !filled {
         let nanos = (timing::now() * 1e9) as u128;
         let pid = std::process::id() as u128;
@@ -131,19 +151,19 @@ impl FileLock {
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);
         }
-        let Ok(file) = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o644)
-            .open(lock_file_for(path))
-        else {
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        opts.mode(0o644);
+        let Ok(file) = opts.open(lock_file_for(path)) else {
             return Self { _file: None };
         };
+        #[cfg(unix)]
         unsafe {
             libc::flock(file.as_raw_fd(), libc::LOCK_EX);
         }
+        #[cfg(windows)]
+        let _ = tofu_manager::win32::lock_file(&file, true, false);
         Self { _file: Some(file) }
     }
 }
@@ -189,14 +209,15 @@ fn save_document_atomic(path: &Path, doc: &Map<String, Value>) -> Result<(), Str
     let mut encoded = python_pretty(&Value::Object(doc.clone()));
     encoded.push('\n');
     let res = (|| -> io::Result<()> {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)?;
-        f.write_all(encoded.as_bytes())?;
-        f.sync_all()?;
+        let mut opts = OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
+        {
+            let mut f = opts.open(&tmp)?;
+            f.write_all(encoded.as_bytes())?;
+            f.sync_all()?;
+        }
         fs::rename(&tmp, path)
     })();
     if res.is_err() {
@@ -234,7 +255,10 @@ fn prune_records(records: &mut Vec<Value>) {
 }
 
 fn operator_provenance(kind: &str, source: &str, env: &Env, extra: Map<String, Value>) -> Value {
+    #[cfg(unix)]
     let ppid = unsafe { libc::getppid() } as i64;
+    #[cfg(not(unix))]
+    let ppid = 0i64;
     let parent_command: String = procfs::cmdline(ppid)
         .unwrap_or_default()
         .trim()
@@ -245,6 +269,7 @@ fn operator_provenance(kind: &str, source: &str, env: &Env, extra: Map<String, V
         .get("USER")
         .filter(|s| !s.is_empty())
         .or_else(|| env.get("LOGNAME").filter(|s| !s.is_empty()))
+        .or_else(|| env.get("USERNAME").filter(|s| !s.is_empty()))
         .cloned()
         .unwrap_or_default();
     let mut map = Map::new();
@@ -568,19 +593,12 @@ pub fn append_restart_outcome_log(
 }
 
 pub fn format_local_timestamp() -> String {
-    let secs = timing::now() as libc::time_t;
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    unsafe {
-        libc::localtime_r(&secs, &mut tm);
-    }
+    let Some(c) = timing::local_civil(timing::now() as i64) else {
+        return "1970-01-01 00:00:00".to_owned();
+    };
     format!(
         "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
-        tm.tm_year + 1900,
-        tm.tm_mon + 1,
-        tm.tm_mday,
-        tm.tm_hour,
-        tm.tm_min,
-        tm.tm_sec
+        c.year, c.month, c.day, c.hour, c.minute, c.second
     )
 }
 

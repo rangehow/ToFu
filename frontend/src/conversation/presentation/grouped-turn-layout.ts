@@ -26,6 +26,7 @@ import type {
 import { mergeThinkingBlocks } from './view-model/block-coalescing';
 import { hasAcceptedWorkUnit, toolRoundAttention } from './tool-execution-groups';
 import { roundIdentityOf, toolBlockActivityState } from './round-outline';
+import { isSilentBackgroundTurn } from './lead-signal-classification';
 
 export type TurnLayoutZone = 'lead' | 'thinking' | 'process' | 'content' | 'trail';
 
@@ -173,19 +174,21 @@ function processErrorCount(block: ConversationBlockViewModel): number {
   return 0;
 }
 
-/* A completed agent Turn with its own explicit answer and no pending command
- * or approval: its process folds by default. Without an explicit answer the
- * process is the Turn's content, so it stays in view. */
+/* A completed agent Turn with its own explicit answer (or a settled silent
+ * background turn) and no pending command or approval: its process folds by
+ * default. Without an explicit answer on a non-silent turn, the process is the
+ * Turn's content, so it stays in view. */
 function agentTurnSettled(turn: ConversationTurnViewModel): boolean {
   const answered = turn.blocks.some((block) => block.kind === 'text'
     && (block.terminal || block.deliverable) && Boolean(block.markdown.trim()));
-  return turn.status === 'completed' && answered
+  return turn.status === 'completed' && (answered || isSilentBackgroundTurn(turn))
     && !turn.commandPending && !turn.metadata.waitingOn;
 }
 
 function summarizePanel(
   process: ReadonlyArray<ConversationBlockViewModel>,
   settled: boolean,
+  silentBackground: boolean,
 ): ToolPanelSummary | null {
   const tools = process.filter(
     (block): block is ToolLikeBlock => block.kind === 'tool' || block.kind === 'program',
@@ -204,13 +207,15 @@ function summarizePanel(
     return attention === 'active' || attention === 'interactive'
       || states[index] === 'active' || states[index] === 'background';
   });
+  const errorCount = process.reduce((total, block) => total + processErrorCount(block), 0);
   return {
     toolCount: tools.length,
     roundCount: identified ? rounds.size : tools.length,
-    errorCount: process.reduce((total, block) => total + processErrorCount(block), 0),
+    errorCount,
     active: states.includes('active'),
-    // Unresolved work keeps the calls in view even after the reply settles.
-    defaultOpen: !settled || unresolved,
+    // Unresolved work — or an error inside an otherwise silent background turn —
+    // keeps the calls in view even after the reply settles.
+    defaultOpen: !settled || unresolved || (silentBackground && errorCount > 0),
   };
 }
 
@@ -237,6 +242,7 @@ export function groupedTurnLayout(turn: ConversationTurnViewModel): GroupedTurnL
       zones.content = [...zones.content.filter((block) => block.kind !== 'coordinator-report'), ...reports];
     }
     const thinking = zones.thinking as ThinkingBlockViewModel[];
+    const silentBackground = isSilentBackgroundTurn(turn);
     const settled = agentTurnSettled(turn);
     layout = {
       lead: zones.lead,
@@ -244,7 +250,7 @@ export function groupedTurnLayout(turn: ConversationTurnViewModel): GroupedTurnL
       process: zones.process,
       content: zones.content,
       trail: zones.trail,
-      panel: summarizePanel(zones.process, settled),
+      panel: summarizePanel(zones.process, settled, silentBackground),
       narrationDefaultOpen: !settled,
     };
   }

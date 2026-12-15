@@ -14,6 +14,7 @@ use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{json, Map, Value};
 use std::fmt;
 use std::io::Read;
+#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::sync::OnceLock;
 
@@ -265,10 +266,22 @@ pub fn validated(document: &Value) -> Result<Vec<Map<String, Value>>, String> {
 }
 
 fn read(path: &str) -> Result<Vec<Map<String, Value>>, String> {
+    #[cfg(unix)]
     let file = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(path);
+    #[cfg(not(unix))]
+    let file = match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(
+                "is unreadable: PermissionError: symbolic link refused (a link is never followed)"
+                    .into(),
+            );
+        }
+        Ok(_) => std::fs::OpenOptions::new().read(true).open(path),
+        Err(error) => Err(error),
+    };
     let file = match file {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {

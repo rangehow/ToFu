@@ -172,21 +172,39 @@ pub fn classify_supply_failure(
     detail: &str,
     http_status: Option<u16>,
 ) -> SupplyFailureClass {
+    let combined = format!(
+        "{} {}",
+        code.to_ascii_lowercase(),
+        detail.to_ascii_lowercase()
+    );
+    // Check explicit upstream quota exhaustion before blanket HTTP 429
+    // rate-limit classification: providers such as Bailian Token Plan return
+    // HTTP 429 with `insufficient_quota` and a multi-day reset timestamp.
+    if http_status == Some(402)
+        || combined.contains("insufficient_quota")
+        || combined.contains("quota_exhausted")
+        || combined.contains("quota has been exhausted")
+        || combined.contains("quota exceeded")
+        || combined.contains("exceeded your current quota")
+        || combined.contains("billing_hard_limit")
+        || (combined.contains("token-plan") && combined.contains("exhaust"))
+        || (combined.contains("credit") && combined.contains("exhaust"))
+        || combined.contains("credit balance is too low")
+        || combined.contains("payment_required")
+        || combined.contains("daily limit")
+        || combined.contains("usage limit")
+    {
+        return SupplyFailureClass::QuotaExhausted;
+    }
     if let Some(status) = http_status {
         match status {
             429 => return SupplyFailureClass::RateLimited,
-            402 => return SupplyFailureClass::QuotaExhausted,
             401 | 403 => return SupplyFailureClass::AuthOrPolicy,
             404 | 410 => return SupplyFailureClass::ModelRemoved,
             500..=599 => return SupplyFailureClass::TransportOrProcess,
             _ => {}
         }
     }
-    let combined = format!(
-        "{} {}",
-        code.to_ascii_lowercase(),
-        detail.to_ascii_lowercase()
-    );
     if combined.contains("admission_required")
         || combined.contains("policy_denied")
         || combined.contains("data_residency_denied")
@@ -195,15 +213,6 @@ pub fn classify_supply_failure(
         || combined.contains("not_connected")
     {
         return SupplyFailureClass::AuthOrPolicy;
-    }
-    if combined.contains("insufficient_quota")
-        || combined.contains("quota_exhausted")
-        || combined.contains("credit") && combined.contains("exhaust")
-        || combined.contains("payment_required")
-        || combined.contains("daily limit")
-        || combined.contains("usage limit")
-    {
-        return SupplyFailureClass::QuotaExhausted;
     }
     if combined.contains("ratelimit")
         || combined.contains("rate_limit")
@@ -458,6 +467,52 @@ pub struct SupplyHealthLedger {
 impl SupplyHealthLedger {
     pub fn storage_key(owner: u64) -> String {
         format!("{owner}:ledger")
+    }
+
+    /// Canonical supply health identifier for one provider credential/account
+    /// shared across native HTTP execution, route compilation, and health views.
+    pub fn credential_supply_id(
+        provider_id: &str,
+        credential_id: &str,
+        account_id: &str,
+    ) -> String {
+        format!(
+            "cred:{}:{}:{}",
+            provider_id.trim(),
+            credential_id.trim(),
+            account_id.trim()
+        )
+    }
+
+    /// Record an upstream-declared quota exhaustion until the exact upstream
+    /// reset timestamp (`exact_reset_at_ms`), preserving multi-day/monthly reset
+    /// horizons without client-invented backoff caps. Falls back to the
+    /// existing UTC-midnight contract only when upstream omits a reset time.
+    pub fn record_quota_exhausted_until(
+        &mut self,
+        supply_id: impl Into<String>,
+        detail: impl Into<String>,
+        exact_reset_at_ms: Option<i64>,
+        now_ms: i64,
+    ) -> SupplyHealthRecord {
+        let id = supply_id.into();
+        let prev_until = self
+            .entries
+            .get(&id)
+            .and_then(|e| e.cooled_until_ms)
+            .filter(|&ms| ms > now_ms);
+        let target_until = exact_reset_at_ms
+            .filter(|&ms| ms > now_ms)
+            .unwrap_or_else(|| next_utc_midnight_ms(now_ms));
+        let merged_until = prev_until.map_or(target_until, |p| p.max(target_until));
+        let delta_ms = merged_until.saturating_sub(now_ms).max(1);
+        self.record_failure(
+            id,
+            SupplyFailureClass::QuotaExhausted,
+            detail,
+            Some(delta_ms),
+            now_ms,
+        )
     }
 
     pub fn is_admissible(&self, supply_id: &str, now_ms: i64) -> bool {
@@ -1103,5 +1158,36 @@ mod tests {
         );
         assert!(!SupplyFailureClass::AuthOrPolicy.allows_automatic_failover());
         assert!(SupplyFailureClass::RateLimited.allows_automatic_failover());
+    }
+
+    #[test]
+    fn http_429_with_insufficient_quota_classifies_as_quota_exhausted_not_rate_limited() {
+        let bailian_body = r#"{"error":{"message":"Your token-plan 1-month quota has been exhausted. The quota will reset at 12-24 16:00:00 UTC.","type":"insufficient_quota","code":"insufficient_quota"}}"#;
+        assert_eq!(
+            classify_supply_failure("insufficient_quota", bailian_body, Some(429)),
+            SupplyFailureClass::QuotaExhausted
+        );
+        assert_eq!(
+            classify_supply_failure("ratelimit", bailian_body, Some(429)),
+            SupplyFailureClass::QuotaExhausted
+        );
+    }
+
+    #[test]
+    fn quota_exhausted_exact_reset_timestamp_circuits_until_exact_reset_time() {
+        let mut ledger = SupplyHealthLedger::default();
+        let now_ms: i64 = 1_797_316_800_000; // 2026-12-15T06:40:00Z
+        let reset_at_ms: i64 = 1_798_128_000_000; // 2026-12-24T16:00:00Z
+        let rec = ledger.record_quota_exhausted_until(
+            "cred:bailian_token_plan:cred-1",
+            "token-plan 1-month quota exhausted",
+            Some(reset_at_ms),
+            now_ms,
+        );
+        assert_eq!(rec.status, SupplyHealthStatus::Exhausted);
+        assert_eq!(rec.cooled_until_ms, Some(reset_at_ms));
+        assert!(!ledger.is_admissible("cred:bailian_token_plan:cred-1", now_ms + 3_600_000));
+        assert!(!ledger.is_admissible("cred:bailian_token_plan:cred-1", reset_at_ms - 1));
+        assert!(ledger.is_admissible("cred:bailian_token_plan:cred-1", reset_at_ms));
     }
 }

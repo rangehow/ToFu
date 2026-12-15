@@ -10,7 +10,6 @@ use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::{symlink, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -30,25 +29,21 @@ fn b64_dec(s: &str) -> ProjectResult<Vec<u8>> {
 }
 
 fn stat_mtime_ns(meta: &fs::Metadata) -> i64 {
-    meta.mtime()
-        .saturating_mul(1_000_000_000)
-        .saturating_add(meta.mtime_nsec())
+    crate::fs_compat::meta_mtime_ns(meta)
 }
 
 fn stat_ctime_ns(meta: &fs::Metadata) -> i64 {
-    meta.ctime()
-        .saturating_mul(1_000_000_000)
-        .saturating_add(meta.ctime_nsec())
+    crate::fs_compat::meta_ctime_ns(meta)
 }
 
 fn stat_key_json(meta: &fs::Metadata) -> Value {
     json!([
-        meta.mode() as i64,
-        meta.size() as i64,
+        crate::fs_compat::meta_mode(meta) as i64,
+        meta.len() as i64,
         stat_mtime_ns(meta),
         stat_ctime_ns(meta),
-        meta.ino() as i64,
-        meta.dev() as i64,
+        crate::fs_compat::meta_ino(meta) as i64,
+        crate::fs_compat::meta_dev(meta) as i64,
     ])
 }
 
@@ -121,7 +116,7 @@ pub fn cl_read_current(top: &str, path: &str, read: bool) -> ProjectResult<Value
         let prefix = parts[..depth].join("/");
         match fs::symlink_metadata(top_p.join(&prefix)) {
             Ok(info) => {
-                if (info.mode() & 0o170000) != 0o040000 {
+                if (crate::fs_compat::meta_mode(&info) & 0o170000) != 0o040000 {
                     return Ok(json!({
                         "kind": "blocked",
                         "fingerprint": ["blocked", prefix, stat_key_json(&info)],
@@ -158,7 +153,8 @@ pub fn cl_read_current(top: &str, path: &str, read: bool) -> ProjectResult<Value
         Err(e) => return Err(ProjectError::os(format!("lstat {path}: {e}"))),
     };
     let key = stat_key_json(&info);
-    let ft = info.mode() & 0o170000;
+    let mode = crate::fs_compat::meta_mode(&info);
+    let ft = mode & 0o170000;
     if ft == 0o100000 {
         let data_b64 = if read {
             let bytes =
@@ -171,15 +167,22 @@ pub fn cl_read_current(top: &str, path: &str, read: bool) -> ProjectResult<Value
             "kind": "file",
             "fingerprint": key,
             "data_b64": data_b64,
-            "executable": (info.mode() & 0o100) != 0,
+            "executable": (mode & 0o100) != 0,
             "blocker": "",
         }))
     } else if ft == 0o120000 {
         let data_b64 = if read {
             let target = fs::read_link(&full)
                 .map_err(|e| ProjectError::os(format!("readlink {path}: {e}")))?;
-            use std::os::unix::ffi::OsStrExt;
-            b64_enc(target.as_os_str().as_bytes())
+            #[cfg(unix)]
+            {
+                use std::os::unix::ffi::OsStrExt;
+                b64_enc(target.as_os_str().as_bytes())
+            }
+            #[cfg(not(unix))]
+            {
+                b64_enc(target.to_string_lossy().as_bytes())
+            }
         } else {
             String::new()
         };
@@ -301,10 +304,13 @@ fn write_denial_at(dir: &Path, error: String) -> TargetWriteDenial {
     TargetWriteDenial {
         dir: dir.to_path_buf(),
         error,
-        mode: fs::metadata(dir).map(|meta| meta.mode()).unwrap_or(0),
+        mode: fs::metadata(dir)
+            .map(|meta| crate::fs_compat::meta_mode(&meta))
+            .unwrap_or(0),
     }
 }
 
+#[cfg(target_os = "linux")]
 fn errno_text(errno: rustix::io::Errno) -> String {
     std::io::Error::from_raw_os_error(errno.raw_os_error()).to_string()
 }
@@ -344,12 +350,10 @@ fn named_dir_probe(dir: &Path) -> Option<TargetWriteDenial> {
     for _ in 0..64 {
         let seq = WRITE_PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
         let probe = dir.join(format!(".tofu-write-probe-{}-{seq}", std::process::id()));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&probe)
-        {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        crate::fs_compat::set_open_mode(&mut opts, 0o600);
+        match opts.open(&probe) {
             Ok(_) => {
                 let _ = fs::remove_file(&probe);
                 return None;
@@ -441,20 +445,31 @@ pub fn cl_apply_steps(top: &str, steps: &[Value], pid: u32) -> ProjectResult<()>
                 .and_then(Value::as_str)
         });
         if new_mode == Some("120000") {
-            use std::ffi::OsStr;
-            use std::os::unix::ffi::OsStrExt;
-            symlink(OsStr::from_bytes(&data), &tmp)
-                .map_err(|e| ProjectError::os(format!("symlink {}: {e}", tmp.display())))?;
+            #[cfg(unix)]
+            {
+                use std::ffi::OsStr;
+                use std::os::unix::ffi::OsStrExt;
+                std::os::unix::fs::symlink(OsStr::from_bytes(&data), &tmp)
+                    .map_err(|e| ProjectError::os(format!("symlink {}: {e}", tmp.display())))?;
+            }
+            #[cfg(not(unix))]
+            {
+                let target = std::str::from_utf8(&data).map_err(|e| {
+                    ProjectError::os(format!("symlink target utf8 {}: {e}", tmp.display()))
+                })?;
+                crate::fs_compat::symlink_auto(Path::new(target), &tmp)
+                    .map_err(|e| ProjectError::os(format!("symlink {}: {e}", tmp.display())))?;
+            }
         } else {
             let executable = step
                 .get("executable")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             let mode = if executable { 0o777 } else { 0o666 };
-            let mut f = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(mode)
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            crate::fs_compat::set_open_mode(&mut opts, mode);
+            let mut f = opts
                 .open(&tmp)
                 .map_err(|e| ProjectError::os(format!("open {}: {e}", tmp.display())))?;
             f.write_all(&data)
@@ -711,9 +726,9 @@ pub fn bl_busy_lock_decision(
         (Some(i), Some(ns), Some(s)) => (i, ns, s),
         _ => match fs::metadata(lp) {
             Ok(m) => (
-                m.ino(),
+                crate::fs_compat::meta_ino(&m),
                 stat_mtime_ns(&m),
-                m.mtime() as f64 + (m.mtime_nsec() as f64 / 1_000_000_000.0),
+                crate::fs_compat::meta_mtime_secs_f64(&m),
             ),
             Err(_) => return json!({"action": "replan"}),
         },
@@ -727,7 +742,7 @@ pub fn bl_busy_lock_decision(
         match fs::metadata(lp) {
             Err(_) => return json!({"action": "replan"}),
             Ok(again) => {
-                if (again.ino(), stat_mtime_ns(&again)) != (ino, mtime_ns) {
+                if (crate::fs_compat::meta_ino(&again), stat_mtime_ns(&again)) != (ino, mtime_ns) {
                     return json!({"action": "replan"});
                 }
             }
@@ -1300,7 +1315,7 @@ pub fn ln_free_path(root: &str, slug: &str) -> String {
     let mut number = 1usize;
     while fs::symlink_metadata(&candidate).is_ok() {
         if let Ok(meta) = fs::symlink_metadata(&candidate) {
-            if (meta.mode() & 0o170000) == 0o120000
+            if (crate::fs_compat::meta_mode(&meta) & 0o170000) == 0o120000
                 && !candidate.exists()
                 && fs::remove_file(&candidate).is_ok()
             {
@@ -1396,11 +1411,10 @@ pub fn sr_replace_file(
     let tmp = target_p.with_file_name(format!(".{fname}.discard-{pid}"));
     let data = b64_dec(data_b64)?;
     let mode = if executable { 0o777 } else { 0o666 };
-    let mut f = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(mode)
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    crate::fs_compat::set_open_mode(&mut opts, mode);
+    let mut f = opts
         .open(&tmp)
         .map_err(|e| ProjectError::os(format!("open {}: {e}", tmp.display())))?;
     f.write_all(&data)

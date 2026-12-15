@@ -144,8 +144,35 @@
   padding: var(--space-1) 0 var(--space-2);
 }
 
+.conversation-surface .conversation-coordinator-report[data-report-kind="delivery"] {
+  border-inline-start-color: var(--success-text);
+}
 .conversation-surface .conversation-coordinator-report[data-report-kind="delivery"] .conversation-coordinator-report__label {
-  color: var(--accent);
+  color: var(--success-text);
+  background: var(--success-bg);
+  border: var(--control-edge-inset) solid var(--success-border);
+  border-radius: var(--radius-pill);
+  padding: var(--space-0) var(--space-2);
+}
+.conversation-surface .conversation-coordinator-report[data-report-kind="decision"] {
+  border-inline-start-color: var(--warning-text);
+}
+.conversation-surface .conversation-coordinator-report[data-report-kind="decision"] .conversation-coordinator-report__label {
+  color: var(--warning-text);
+  background: var(--warning-bg);
+  border: var(--control-edge-inset) solid var(--warning-border);
+  border-radius: var(--radius-pill);
+  padding: var(--space-0) var(--space-2);
+}
+.conversation-surface .conversation-coordinator-report[data-report-kind="blocked"] {
+  border-inline-start-color: var(--error-text);
+}
+.conversation-surface .conversation-coordinator-report[data-report-kind="blocked"] .conversation-coordinator-report__label {
+  color: var(--error-text);
+  background: var(--error-bg);
+  border: var(--control-edge-inset) solid var(--error-border);
+  border-radius: var(--radius-pill);
+  padding: var(--space-0) var(--space-2);
 }
 
 .conversation-surface .conversation-coordinator-report__files {
@@ -195,10 +222,55 @@
   white-space: nowrap;
 }
 
-/* ---- Machine brief -------------------------------------------------------
- * A project-brain instruction to the agent (automatic continuation, delegated
- * brief) in an input Turn: one folded row, so it never buries what the owner
- * reads. Opened, the brief reads as ordinary prose. */
+/* ---- Machine brief & internal coordination wakes -------------------------
+ * Internal coordination notices (worker settlements, watchdog alerts, project
+ * relays, watch events, machine briefs) read as compact, scannable one-row
+ * timeline cards with a semantic pill and an on-demand "Technical details"
+ * disclosure, never burying the Lead's human-facing reports and decisions. */
+.conversation-surface .conversation-turn--internal-wake.message {
+  margin-bottom: var(--space-2);
+}
+
+.conversation-surface .conversation-turn--internal-wake .conversation-turn-header.message-header {
+  min-height: auto;
+  margin-bottom: var(--space-1);
+  opacity: .72;
+}
+
+.conversation-surface .conversation-turn--internal-wake .message-role {
+  font-size: var(--conversation-font-size-caption);
+  font-weight: var(--weight-medium);
+  color: var(--text-tertiary);
+}
+
+.conversation-surface .conversation-turn--internal-wake .conversation-block--origin:not(:has(.forwarded-msg-banner)) {
+  display: none;
+}
+
+.conversation-surface .conversation-machine-brief {
+  border: var(--control-edge-inset) solid var(--turn-rule);
+  border-inline-start: calc(2 * var(--control-edge-inset)) solid var(--turn-rule);
+  border-radius: var(--radius-sm);
+  background: var(--turn-process-panel);
+  padding: var(--space-1) var(--space-3);
+}
+
+.conversation-surface .conversation-machine-brief[data-wake-tone="success"] {
+  border-inline-start-color: var(--success-text);
+}
+
+.conversation-surface .conversation-machine-brief[data-wake-tone="warning"] {
+  border-inline-start-color: var(--warning-text);
+}
+
+.conversation-surface .conversation-machine-brief[data-wake-tone="danger"] {
+  border-inline-start-color: var(--error-text);
+}
+
+.conversation-surface .conversation-machine-brief[data-wake-tone="info"] {
+  border-inline-start-color: var(--accent);
+}
+
 .conversation-surface .conversation-machine-brief__head {
   display: flex;
   align-items: center;
@@ -222,17 +294,60 @@
 
 .conversation-surface .conversation-machine-brief__label {
   flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  padding: var(--space-0) var(--space-2);
+  border: var(--control-edge-inset) solid var(--turn-rule);
+  border-radius: var(--radius-pill);
+  background: var(--bg-tertiary);
+  color: var(--text-secondary);
+  font-size: var(--conversation-font-size-caption);
   font-weight: var(--weight-medium);
   white-space: nowrap;
+}
+
+.conversation-surface .conversation-machine-brief[data-wake-tone="success"] .conversation-machine-brief__label {
+  border-color: var(--success-border);
+  background: var(--success-bg);
+  color: var(--success-text);
+}
+
+.conversation-surface .conversation-machine-brief[data-wake-tone="warning"] .conversation-machine-brief__label {
+  border-color: var(--warning-border);
+  background: var(--warning-bg);
+  color: var(--warning-text);
+}
+
+.conversation-surface .conversation-machine-brief[data-wake-tone="danger"] .conversation-machine-brief__label {
+  border-color: var(--error-border);
+  background: var(--error-bg);
+  color: var(--error-text);
+}
+
+.conversation-surface .conversation-machine-brief[data-wake-tone="info"] .conversation-machine-brief__label {
+  border-color: var(--accent);
+  background: var(--accent-subtle);
+  color: var(--accent);
 }
 
 .conversation-surface .conversation-machine-brief__preview {
   flex: 1 1 auto;
   min-width: 0;
   overflow: hidden;
-  color: var(--text-tertiary);
+  color: var(--text-primary);
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.conversation-surface .conversation-machine-brief__details-hint {
+  flex: 0 0 auto;
+  color: var(--text-tertiary);
+  font-size: var(--conversation-font-size-caption);
+  white-space: nowrap;
+}
+
+.conversation-surface .conversation-machine-brief__head:hover .conversation-machine-brief__details-hint {
+  color: var(--text-secondary);
 }
 
 .conversation-surface .conversation-machine-brief__chevron.conversation-disclosure-chevron {
@@ -245,7 +360,47 @@
 }
 
 .conversation-surface .conversation-machine-brief__body {
+  margin-block-start: var(--space-2);
   padding-block-start: var(--space-2);
+  border-block-start: var(--control-edge-inset) dashed var(--turn-rule);
+}
+
+/* ---- Silent background & idle-wait turns ---------------------------------
+ * Routine Lead checks that produced no user-facing report collapse to one
+ * quiet status line with an expandable execution log below. */
+.conversation-surface .conversation-turn--silent-activity.message,
+.conversation-surface .conversation-turn--idle-wait.message {
+  margin-bottom: var(--space-3);
+}
+
+.conversation-surface .conversation-turn--silent-activity .message-role,
+.conversation-surface .conversation-turn--idle-wait .message-role {
+  color: var(--text-secondary);
+  font-weight: var(--weight-medium);
+}
+
+.conversation-surface .conversation-silent-summary {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: var(--space-0) var(--space-2);
+  border: var(--control-edge-inset) solid var(--turn-rule);
+  border-radius: var(--radius-pill);
+  background: var(--turn-process-panel);
+  color: var(--text-secondary);
+  font-size: var(--conversation-font-size-caption);
+  font-weight: var(--weight-regular);
+}
+
+.conversation-surface .conversation-coordinator-idle-wait {
+  margin: var(--space-0);
+  color: var(--text-tertiary);
+  font-size: var(--conversation-process-font-size);
+  line-height: var(--leading-title);
 }
 
 /* The rubric is a reading toolbar. Text starts on the exact prose baseline;

@@ -85,6 +85,7 @@ const WORKER_LABEL = {
   delivered: 'projectCoordination.graph.deliveryConfirmed',
   held: 'projectCoordination.graph.status.blocked',
   ended: 'projectCoordination.graph.status.ended',
+  orphaned: 'coordinatorProgress.status.orphaned',
   unknown: 'projectCoordination.graph.status.unknown',
 } as const satisfies Record<WorkerPhase, string>;
 
@@ -94,8 +95,18 @@ const LIVE_IN_PROGRESS_PHASES: ReadonlySet<string> = new Set([
 
 const WORKER_PHASES: ReadonlySet<string> = new Set(Object.keys(WORKER_LABEL));
 const WORKER_ORDER: Readonly<Record<WorkerPhase, number>> = {
-  active: 0, queued: 1, awaiting_review: 2, awaiting_delivery: 3, held: 4, delivered: 5, ended: 6, unknown: 7,
+  active: 0, queued: 1, awaiting_review: 2, awaiting_delivery: 3, held: 4, delivered: 5, orphaned: 6, ended: 7, unknown: 8,
 };
+
+function orphanReasonText(reason?: string): string | undefined {
+  if (!reason) return undefined;
+  if (reason === 'quota_exhausted') return t('coordinatorProgress.orphanReason.quota_exhausted');
+  if (reason === 'restarted' || reason === 'server_restarted') return t('coordinatorProgress.orphanReason.restarted');
+  if (reason === 'orphaned_no_live_worker' || reason === 'assignment_not_found' || reason === 'no_live_worker') {
+    return t('coordinatorProgress.orphanReason.no_live_worker');
+  }
+  return reason;
+}
 
 function workerPhase(value: string): WorkerPhase {
   return WORKER_PHASES.has(value) ? value as WorkerPhase : 'unknown';
@@ -196,12 +207,24 @@ const STATUS_LABEL = {
 const OPEN: ReadonlySet<RowStatus> = new Set(['in_progress', 'pending', 'waiting', 'limited', 'dropped', 'unknown']);
 const SVG_NS = 'http://www.w3.org/2000/svg';
 
+const dateFormatCache = new Map<string, Intl.DateTimeFormat>();
+
+function cachedDateFormat(lang: string | undefined, sameDay: boolean): Intl.DateTimeFormat {
+  const key = `${lang ?? ''}|${sameDay ? 't' : 'd'}`;
+  let fmt = dateFormatCache.get(key);
+  if (!fmt) {
+    fmt = new Intl.DateTimeFormat(lang || undefined, sameDay
+      ? { hour: '2-digit', minute: '2-digit' }
+      : { year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+    dateFormatCache.set(key, fmt);
+  }
+  return fmt;
+}
+
 function updatedLabel(updatedAt: number, now: number): string {
   const when = new Date(updatedAt);
   const sameDay = when.toDateString() === new Date(now).toDateString();
-  const time = new Intl.DateTimeFormat(document.documentElement.lang || undefined, sameDay
-    ? { hour: '2-digit', minute: '2-digit' }
-    : { year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }).format(when);
+  const time = cachedDateFormat(document.documentElement.lang, sameDay).format(when);
   const age = deliverableAge(updatedAt, now, document.documentElement.lang);
   return t('coordinatorProgress.updated', { time: age ? `${time} · ${age}` : time });
 }
@@ -320,15 +343,17 @@ export function coordinatorTaskExplanation(status: RowStatus, reason?: string, p
 }
 
 function taskRow(title: string, status: RowStatus | undefined, deliverables: TaskDeliverables | null,
-  { key, progress, reason, blocker, written, hasDeliveryReport, stalled, workers }: {
+  { key, progress, reason, blocker, written, hasDeliveryReport, stalled, orphaned, orphanReason, live, workers }: {
     key?: string; progress?: string; reason?: string; blocker?: Blocker; written?: string; hasDeliveryReport?: boolean;
-    stalled?: boolean; workers?: HTMLElement;
+    stalled?: boolean; orphaned?: boolean; orphanReason?: string; live?: boolean; workers?: HTMLElement;
   } = {},
 ): HTMLLIElement {
   const row = document.createElement('li');
   row.className = 'coordinator-progress-task';
   row.dataset.status = status ?? 'other';
   if (stalled) row.dataset.stalled = 'true';
+  if (orphaned) row.dataset.orphaned = 'true';
+  if (live) row.dataset.live = 'true';
   if (key) row.dataset.taskKey = key;
   const text = document.createElement('span');
   text.className = 'coordinator-progress-text';
@@ -344,9 +369,19 @@ function taskRow(title: string, status: RowStatus | undefined, deliverables: Tas
     const badge = document.createElement('span');
     badge.className = 'coordinator-progress-task-status';
     badge.textContent = t(STATUS_LABEL[status]);
+    if (live) badge.title = t('coordinatorProgress.status.liveWorker');
     qualifiers.push(badge.textContent);
     heading.append(badge);
-    if (stalled) {
+    if (orphaned) {
+      const orphanedBadge = document.createElement('span');
+      orphanedBadge.className = 'coordinator-progress-task-orphaned';
+      const detail = orphanReasonText(orphanReason);
+      orphanedBadge.textContent = detail
+        ? `${t('coordinatorProgress.status.orphaned')} · ${detail}`
+        : t('coordinatorProgress.status.orphaned');
+      qualifiers.push(orphanedBadge.textContent);
+      heading.append(orphanedBadge);
+    } else if (stalled) {
       const stalledBadge = document.createElement('span');
       stalledBadge.className = 'coordinator-progress-task-stalled';
       stalledBadge.textContent = t('coordinatorProgress.status.stalled');
@@ -392,13 +427,23 @@ function taskList(rows: HTMLLIElement[]): HTMLOListElement {
   return list;
 }
 
-function taskGroup(className: string, label: string, rows: HTMLLIElement[], open: boolean,
+function taskGroup(className: string, label: string, buildRows: () => HTMLLIElement[], open: boolean,
   remember: (open: boolean) => void): HTMLDetailsElement {
   const fold = document.createElement('details');
   fold.className = `coordinator-progress-group ${className}`;
   fold.open = open;
-  fold.addEventListener('toggle', () => remember(fold.open));
-  fold.append(createDisclosureSummary(document, label), taskList(rows));
+  let mounted = false;
+  const mount = () => {
+    if (mounted) return;
+    mounted = true;
+    fold.append(taskList(buildRows()));
+  };
+  fold.append(createDisclosureSummary(document, label));
+  if (open) mount();
+  fold.addEventListener('toggle', () => {
+    if (fold.open) mount();
+    remember(fold.open);
+  });
   return fold;
 }
 
@@ -493,53 +538,81 @@ export function createCoordinatorProgress(ports: CoordinatorProgressPorts): Coor
     evidenceByKey?: Map<string, ProgressEvidenceRow>) {
     const current = new Set(keys);
     const earlier = deliverables?.tasks().filter(task => !current.has(task.key)) ?? [];
-    const rows: Record<RowStatus, HTMLLIElement[]> = {
-      in_progress: [], pending: [], waiting: [], limited: [], completed: [], cancelled: [], dropped: [], unknown: [],
-    };
+    const reportByKey = new Map(deliverables?.tasks().map(task => [task.key, task.hasDeliveryReport]));
     const inProgressLive: HTMLLIElement[] = [];
     const inProgressNeutral: HTMLLIElement[] = [];
     const inProgressStalled: HTMLLIElement[] = [];
-    const reportByKey = new Map(deliverables?.tasks().map(task => [task.key, task.hasDeliveryReport]));
+    const waitingRows: HTMLLIElement[] = [];
+    const limitedRows: HTMLLIElement[] = [];
+    const pendingRows: HTMLLIElement[] = [];
+    const completedBuilders: Array<() => HTMLLIElement> = [];
+    const cancelledBuilders: Array<() => HTMLLIElement> = [];
+    const droppedBuilders: Array<() => HTMLLIElement> = [];
+    const unknownBuilders: Array<() => HTMLLIElement> = [];
+
     tasks.forEach((task, index) => {
       const key = keys[index];
       const status = coordinatorTaskStatus(task.status, task.reason, task.blocker);
       const linked = key ? workersByKey.get(key) ?? [] : [];
       const evidence = key ? evidenceByKey?.get(key) : undefined;
-      const stalled = status === 'in_progress' && !!evidence && STALLED_IN_PROGRESS_PHASES.has(evidence.phase);
-      const item = taskRow(say(task.title), status, deliverables, {
+      const orphaned = status === 'in_progress' && !!evidence
+        && (evidence.phase === 'orphaned' || evidence.live === false);
+      const stalled = orphaned || (status === 'in_progress' && !!evidence
+        && STALLED_IN_PROGRESS_PHASES.has(evidence.phase));
+      const live = status === 'in_progress' && !stalled && !!evidence
+        && LIVE_IN_PROGRESS_PHASES.has(evidence.phase) && evidence.live !== false;
+      const build = () => taskRow(say(task.title), status, deliverables, {
         key, progress: task.progress ? say(task.progress) : undefined, reason: task.reason ? say(task.reason) : undefined,
-        blocker: task.blocker, hasDeliveryReport: reportByKey.get(key), stalled,
+        blocker: task.blocker, hasDeliveryReport: reportByKey.get(key), stalled, orphaned,
+        orphanReason: evidence?.failureReason, live,
         workers: key && linked.length ? workerDetails(key, linked, openWorker) : undefined,
       });
       if (status === 'in_progress') {
+        const item = build();
         if (stalled) inProgressStalled.push(item);
-        else if (evidence && LIVE_IN_PROGRESS_PHASES.has(evidence.phase)) inProgressLive.push(item);
+        else if (live) inProgressLive.push(item);
         else inProgressNeutral.push(item);
-      } else {
-        rows[status].push(item);
+      } else if (status === 'waiting') {
+        waitingRows.push(build());
+      } else if (status === 'limited') {
+        limitedRows.push(build());
+      } else if (status === 'pending') {
+        pendingRows.push(build());
+      } else if (status === 'completed') {
+        completedBuilders.push(build);
+      } else if (status === 'cancelled') {
+        cancelledBuilders.push(build);
       }
     });
-    rows.in_progress = [...inProgressLive, ...inProgressNeutral, ...inProgressStalled];
     const archived = (task: TaskDeliverableSummary) => {
       const status = task.archivedGroup ?? 'unknown';
-      rows[status].push(taskRow(original ? task.title : task.translation?.title ?? task.title, status, deliverables, {
+      const build = () => taskRow(original ? task.title : task.translation?.title ?? task.title, status, deliverables, {
         key: task.key, written: task.title, hasDeliveryReport: task.hasDeliveryReport,
         reason: original ? task.reason : task.translation?.reason ?? task.reason,
-      }));
+      });
+      if (status === 'dropped') droppedBuilders.push(build);
+      else if (status === 'completed') completedBuilders.push(build);
+      else if (status === 'cancelled') cancelledBuilders.push(build);
+      else unknownBuilders.push(build);
     };
     earlier.forEach(archived);
     const nodes: Node[] = [];
-    const open = [...rows.in_progress, ...rows.waiting, ...rows.limited, ...rows.pending];
+    const open = [...inProgressLive, ...inProgressNeutral, ...inProgressStalled, ...waitingRows, ...limitedRows, ...pendingRows];
     if (open.length) nodes.push(taskList(open));
-    if (rows.dropped.length) {
-      const label = t('coordinatorHistory.chip', { label: t(STATUS_LABEL.dropped), n: rows.dropped.length });
-      nodes.push(taskGroup('coordinator-progress-dropped', label, rows.dropped, droppedOpen, open => { droppedOpen = open; }));
+    if (droppedBuilders.length) {
+      const label = t('coordinatorHistory.chip', { label: t(STATUS_LABEL.dropped), n: droppedBuilders.length });
+      nodes.push(taskGroup('coordinator-progress-dropped', label, () => droppedBuilders.map(fn => fn()), droppedOpen,
+        open => { droppedOpen = open; }));
     }
-    const finished = [...rows.completed, ...rows.cancelled];
-    if (finished.length) nodes.push(taskGroup('coordinator-progress-finished', t('coordinatorProgress.finished', { count: finished.length }),
-      finished, finishedOpen, open => { finishedOpen = open; ports.toggleFinished(open); }));
-    if (rows.unknown.length) nodes.push(taskGroup('coordinator-progress-earlier', t('coordinatorProgress.earlier', { count: rows.unknown.length }),
-      rows.unknown, earlierOpen, open => { earlierOpen = open; }));
+    const finishedBuilders = [...completedBuilders, ...cancelledBuilders];
+    if (finishedBuilders.length) {
+      nodes.push(taskGroup('coordinator-progress-finished', t('coordinatorProgress.finished', { count: finishedBuilders.length }),
+        () => finishedBuilders.map(fn => fn()), finishedOpen, open => { finishedOpen = open; ports.toggleFinished(open); }));
+    }
+    if (unknownBuilders.length) {
+      nodes.push(taskGroup('coordinator-progress-earlier', t('coordinatorProgress.earlier', { count: unknownBuilders.length }),
+        () => unknownBuilders.map(fn => fn()), earlierOpen, open => { earlierOpen = open; }));
+    }
     if (deliverables?.count(OTHER_TASKS)) {
       const list = taskList([taskRow(t('coordinatorProgress.other'), undefined, deliverables, { key: OTHER_TASKS })]);
       list.classList.add('coordinator-progress-other');
@@ -578,11 +651,12 @@ export function createCoordinatorProgress(ports: CoordinatorProgressPorts): Coor
       const shown = translated && !original && translation
         ? new Map(translation.texts.map(entry => [entry.source, entry.text])) : null;
       const say = (text: string) => shown?.get(text) ?? text;
-      const state = coordinatorProgressHeadline(board, view.progressEvidence);
+      const keys = view.taskKeys?.length === board.tasks.length ? view.taskKeys : [];
+      const state = coordinatorProgressHeadline(board, view.progressEvidence, keys.length ? keys : undefined);
       if (state) {
         const tally = document.createElement('span');
         tally.className = 'coordinator-progress-tally';
-        const { active, stalled = 0, pending, waiting } = coordinatorProgressTally(board, view.progressEvidence);
+        const { active, stalled = 0, pending, waiting } = coordinatorProgressTally(board, view.progressEvidence, keys.length ? keys : undefined);
         const openHead = active + stalled;
         tally.textContent = [state,
           ...(openHead && waiting ? [t('coordinatorProgress.sidebar.waiting', { count: waiting })] : []),
@@ -597,7 +671,6 @@ export function createCoordinatorProgress(ports: CoordinatorProgressPorts): Coor
       updated.textContent = updatedLabel(board.updatedAt, ports.now?.() ?? Date.now());
       headNodes.push(updated);
 
-      const keys = view.taskKeys?.length === board.tasks.length ? view.taskKeys : [];
       const evidenceByKey = view.progressEvidence
         ? new Map(view.progressEvidence.map(row => [row.taskKey, row])) : undefined;
       const groups = taskGroups(board.tasks, keys, say, collectTaskWorkers(view), actionPorts.openWorker, evidenceByKey);
@@ -660,9 +733,11 @@ export function createCoordinatorProgress(ports: CoordinatorProgressPorts): Coor
       if (!view.workEvidence && !view.progressEvidence) return false;
       last = [{ ...view, workEvidence: undefined, progressEvidence: undefined }, last[1]];
       for (const workers of content.querySelectorAll('.coordinator-progress-workers')) workers.remove();
-      for (const badge of content.querySelectorAll('.coordinator-progress-task-stalled')) badge.remove();
-      for (const row of content.querySelectorAll<HTMLElement>('.coordinator-progress-task[data-stalled]')) {
+      for (const badge of content.querySelectorAll('.coordinator-progress-task-stalled, .coordinator-progress-task-orphaned')) badge.remove();
+      for (const row of content.querySelectorAll<HTMLElement>('.coordinator-progress-task[data-stalled], .coordinator-progress-task[data-orphaned], .coordinator-progress-task[data-live]')) {
         delete row.dataset.stalled;
+        delete row.dataset.orphaned;
+        delete row.dataset.live;
       }
       const coverage = content.querySelector('.coordinator-progress-evidence-scope');
       if (coverage) coverage.textContent = t('projectCoordination.graph.assignmentsUnavailable');

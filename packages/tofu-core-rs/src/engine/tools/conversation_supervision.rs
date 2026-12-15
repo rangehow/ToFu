@@ -2789,6 +2789,11 @@ pub fn dispatch_conversation_watch_transition(
             Some(json!({
                 "role": "user",
                 "content": wake_text,
+                "origin": {
+                    "blockId": "origin",
+                    "initiator": "peer",
+                    "sourceConversationId": target_conv_id,
+                },
                 "_watchEvent": event_payload,
             })),
             false,

@@ -476,8 +476,16 @@ pub fn turn_has_awaiting_stdin(turn: &Value) -> bool {
         })
 }
 
-/// Detect whether a settled Turn explicitly ended with `[END_TURN: awaiting_human]`.
+/// Detect whether a settled Turn explicitly ended with `[END_TURN: awaiting_human]`
+/// (via structured `settlement.endTurnReason` or legacy inline token).
 pub fn turn_ended_awaiting_human(turn: &Value) -> bool {
+    if turn
+        .pointer("/settlement/endTurnReason")
+        .and_then(Value::as_str)
+        == Some("awaiting_human")
+    {
+        return true;
+    }
     let text = turn
         .pointer("/projection/content")
         .or_else(|| turn.get("content"))
@@ -1131,5 +1139,21 @@ mod tests {
             "status": "answered"
         }))
         .is_none());
+    }
+
+    #[test]
+    fn turn_ended_awaiting_human_recognizes_structured_settlement_and_legacy_token() {
+        assert!(turn_ended_awaiting_human(&json!({
+            "settlement": {"outcome": "completed", "endTurnReason": "awaiting_human"},
+            "projection": {"content": "Please pick option A or B."}
+        })));
+        assert!(!turn_ended_awaiting_human(&json!({
+            "settlement": {"outcome": "completed", "endTurnReason": "done"},
+            "projection": {"content": "Finished."}
+        })));
+        assert!(turn_ended_awaiting_human(&json!({
+            "settlement": {"outcome": "completed"},
+            "projection": {"content": "Waiting.\n\n[END_TURN: awaiting_human]"}
+        })));
     }
 }

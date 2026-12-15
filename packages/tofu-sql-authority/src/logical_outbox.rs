@@ -118,16 +118,10 @@ fn log_budget_mib(data_dir: &std::path::Path) -> u64 {
     if mode == "distributed" {
         return fallback;
     }
-    use std::os::unix::ffi::OsStrExt;
-    let Ok(path) = std::ffi::CString::new(data_dir.as_os_str().as_bytes()) else {
+    let Ok(space) = crate::platform::volume_space(data_dir) else {
         return fallback;
     };
-    let mut stats = std::mem::MaybeUninit::<libc::statvfs>::uninit();
-    if unsafe { libc::statvfs(path.as_ptr(), stats.as_mut_ptr()) } != 0 {
-        return fallback;
-    }
-    let stats = unsafe { stats.assume_init() };
-    let free_mib = (stats.f_bavail as u128 * stats.f_frsize as u128) / (1024 * 1024);
+    let free_mib = space.available_bytes / (1024 * 1024);
     if free_mib < 4096 {
         64
     } else if free_mib < 16 * 1024 {

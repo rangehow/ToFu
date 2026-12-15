@@ -11,11 +11,324 @@ use tofu_project::dispatch_core::{
     scope_file_plan, scope_file_target_check, scope_relative_allowed,
 };
 use tofu_project::git_lanes_engine::ManagedReferences;
-use tofu_resource_fabric::{
-    migration::{FileAccess, FileDurabilityError, ScopedFilesystem},
-    workspace_file::FileRead,
-    workspace_mutation::FileMutation,
-};
+#[cfg(unix)]
+use tofu_resource_fabric::migration::{FileAccess, FileDurabilityError, ScopedFilesystem};
+use tofu_resource_fabric::{workspace_file::FileRead, workspace_mutation::FileMutation};
+
+#[cfg(not(unix))]
+use portable_scoped::{FileAccess, FileDurabilityError, ScopedFilesystem};
+
+#[cfg(not(unix))]
+mod portable_scoped {
+    use std::fs::{self, File, OpenOptions};
+    use std::io::{self, Read, Write};
+    #[cfg(windows)]
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use tofu_resource_fabric::workspace_file::{FilePrefix, FileRead, HARD_READ_MAX_BYTES};
+    use tofu_resource_fabric::workspace_mutation::FileMutation;
+
+    static TEMP_NONCE: AtomicU64 = AtomicU64::new(0);
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub(super) enum FileAccess<'a> {
+        Read(&'a str),
+        Write(&'a str),
+        CreateDirectory(&'a str),
+    }
+
+    #[derive(Debug)]
+    pub(super) struct FileDurabilityError(io::Error);
+
+    impl std::fmt::Display for FileDurabilityError {
+        fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(
+                formatter,
+                "The file was published but its directory could not be synced: {}",
+                self.0
+            )
+        }
+    }
+
+    impl std::error::Error for FileDurabilityError {}
+
+    pub(super) struct ScopedFilesystem<'a> {
+        root: PathBuf,
+        authorize: &'a dyn Fn(FileAccess<'_>) -> io::Result<()>,
+    }
+
+    struct TempStageGuard {
+        path: PathBuf,
+        published: bool,
+    }
+
+    impl Drop for TempStageGuard {
+        fn drop(&mut self) {
+            if !self.published {
+                let _ = fs::remove_file(&self.path);
+            }
+        }
+    }
+
+    fn invalid(message: &str) -> io::Error {
+        io::Error::new(io::ErrorKind::InvalidInput, message)
+    }
+
+    fn changed() -> io::Error {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "The file changed during the edit. Read it again before retrying.",
+        )
+    }
+
+    fn reject_link_or_reparse(meta: &fs::Metadata) -> io::Result<()> {
+        if meta.file_type().is_symlink() {
+            return Err(invalid(
+                "Symlinks are not permitted inside scoped file grants",
+            ));
+        }
+        #[cfg(windows)]
+        if (meta.file_attributes() & crate::engine::win32::FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(invalid(
+                "Reparse points are not permitted inside scoped file grants",
+            ));
+        }
+        Ok(())
+    }
+
+    fn normalize_relative_segments(raw: &str) -> io::Result<(String, Vec<String>)> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.contains('\0') {
+            return Err(invalid("A workspace file path is required."));
+        }
+        if trimmed.starts_with('/') || trimmed.starts_with('\\') {
+            return Err(invalid("Scoped file paths must be relative."));
+        }
+        let mut segments = Vec::new();
+        for part in trimmed.split(['/', '\\']) {
+            if part.is_empty() || part == "." {
+                continue;
+            }
+            if part == ".." || part.contains(':') {
+                return Err(invalid("Scoped file path escapes the workspace."));
+            }
+            segments.push(part.to_owned());
+        }
+        if segments.is_empty() {
+            return Err(invalid("A workspace file path is required."));
+        }
+        let normalized = segments.join("/");
+        Ok((normalized, segments))
+    }
+
+    fn open_regular_read(target: &Path) -> io::Result<File> {
+        let meta = fs::symlink_metadata(target)?;
+        reject_link_or_reparse(&meta)?;
+        if !meta.file_type().is_file() {
+            return Err(invalid("The workspace path must name a regular file."));
+        }
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        #[cfg(windows)]
+        opts.custom_flags(crate::engine::win32::FILE_FLAG_OPEN_REPARSE_POINT);
+        let file = opts.open(target)?;
+        let handle_meta = file.metadata()?;
+        reject_link_or_reparse(&handle_meta)?;
+        if !handle_meta.is_file() {
+            return Err(invalid("The workspace path must name a regular file."));
+        }
+        Ok(file)
+    }
+
+    fn stage_temp_file(parent: &Path, filename: &str) -> io::Result<(File, TempStageGuard)> {
+        loop {
+            let name = format!(
+                ".tofu-workspace-file.{}.{}",
+                std::process::id(),
+                TEMP_NONCE.fetch_add(1, Ordering::Relaxed)
+            );
+            if name == filename {
+                continue;
+            }
+            let path = parent.join(&name);
+            match OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(file) => {
+                    return Ok((
+                        file,
+                        TempStageGuard {
+                            path,
+                            published: false,
+                        },
+                    ));
+                }
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    impl<'a> ScopedFilesystem<'a> {
+        pub(super) fn open(
+            root: &'a Path,
+            authorize: &'a dyn Fn(FileAccess<'_>) -> io::Result<()>,
+        ) -> io::Result<Self> {
+            let canonical = root.canonicalize()?;
+            let meta = fs::metadata(&canonical)?;
+            if !meta.is_dir() {
+                return Err(invalid("The scoped workspace root is not a directory."));
+            }
+            Ok(Self {
+                root: canonical,
+                authorize,
+            })
+        }
+
+        fn resolve_parent(&self, dirs: &[String], create: bool) -> io::Result<PathBuf> {
+            let mut current = self.root.clone();
+            let mut rel = String::new();
+            for segment in dirs {
+                if !rel.is_empty() {
+                    rel.push('/');
+                }
+                rel.push_str(segment);
+                current.push(segment);
+                match fs::symlink_metadata(&current) {
+                    Ok(meta) => {
+                        reject_link_or_reparse(&meta)?;
+                        if !meta.file_type().is_dir() {
+                            return Err(invalid("A scoped path component is not a directory."));
+                        }
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::NotFound && create => {
+                        (self.authorize)(FileAccess::CreateDirectory(&rel))?;
+                        fs::create_dir(&current)?;
+                        let meta = fs::symlink_metadata(&current)?;
+                        reject_link_or_reparse(&meta)?;
+                        if !meta.file_type().is_dir() {
+                            return Err(invalid("Created path component is not a directory."));
+                        }
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+            Ok(current)
+        }
+
+        pub(super) fn read_file(&self, request: &FileRead) -> io::Result<FilePrefix> {
+            if !(1..=HARD_READ_MAX_BYTES).contains(&request.max_bytes) {
+                return Err(invalid("Invalid workspace file read limit."));
+            }
+            let (rel, segments) = normalize_relative_segments(&request.relative)?;
+            (self.authorize)(FileAccess::Read(&rel))?;
+            let (dirs, leaf) = segments.split_at(segments.len() - 1);
+            let parent = self.resolve_parent(dirs, false)?;
+            let file = open_regular_read(&parent.join(&leaf[0]))?;
+            let total_bytes = file.metadata()?.len();
+            let mut bytes = Vec::new();
+            file.take(request.max_bytes as u64)
+                .read_to_end(&mut bytes)?;
+            (self.authorize)(FileAccess::Read(&rel))?;
+            Ok(FilePrefix { total_bytes, bytes })
+        }
+
+        pub(super) fn mutate_file(
+            &self,
+            relative: &str,
+            mutation: FileMutation,
+        ) -> io::Result<String> {
+            let FileMutation::Write {
+                content,
+                append,
+                overwrite,
+            } = mutation
+            else {
+                return Err(invalid("Unsupported scoped file mutation."));
+            };
+            let (rel, segments) = normalize_relative_segments(relative)?;
+            (self.authorize)(FileAccess::Write(&rel))?;
+            let (dirs, leaf) = segments.split_at(segments.len() - 1);
+            let parent = self.resolve_parent(dirs, true)?;
+            let target = parent.join(&leaf[0]);
+            let exists = match fs::symlink_metadata(&target) {
+                Ok(meta) => {
+                    reject_link_or_reparse(&meta)?;
+                    if !meta.file_type().is_file() {
+                        return Err(invalid("The workspace path must name a regular file."));
+                    }
+                    if !overwrite && !append {
+                        return Err(io::Error::new(
+                            io::ErrorKind::AlreadyExists,
+                            "file already exists and overwrite is false",
+                        ));
+                    }
+                    true
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+                Err(err) => return Err(err),
+            };
+            let (mut staged, mut guard) = stage_temp_file(&parent, &leaf[0])?;
+            if append && exists {
+                let mut existing = open_regular_read(&target)?;
+                io::copy(&mut existing, &mut staged)?;
+            }
+            staged.write_all(content.as_bytes())?;
+            staged.sync_all()?;
+            drop(staged);
+            (self.authorize)(FileAccess::Write(&rel))?;
+            if let Ok(meta) = fs::symlink_metadata(&target) {
+                reject_link_or_reparse(&meta)?;
+                if !meta.file_type().is_file() {
+                    return Err(invalid("The workspace path must name a regular file."));
+                }
+            }
+            fs::rename(&guard.path, &target)?;
+            guard.published = true;
+            Ok(format!("wrote {} bytes", content.len()))
+        }
+
+        pub(super) fn read_edit_preimage(&self, relative: &str) -> io::Result<Vec<u8>> {
+            let (rel, segments) = normalize_relative_segments(relative)?;
+            (self.authorize)(FileAccess::Write(&rel))?;
+            let (dirs, leaf) = segments.split_at(segments.len() - 1);
+            let parent = self.resolve_parent(dirs, false)?;
+            let mut file = open_regular_read(&parent.join(&leaf[0]))?;
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes)?;
+            (self.authorize)(FileAccess::Write(&rel))?;
+            Ok(bytes)
+        }
+
+        pub(super) fn replace_edit(
+            &self,
+            relative: &str,
+            previous: &[u8],
+            content: &[u8],
+        ) -> io::Result<String> {
+            let (rel, segments) = normalize_relative_segments(relative)?;
+            (self.authorize)(FileAccess::Write(&rel))?;
+            let (dirs, leaf) = segments.split_at(segments.len() - 1);
+            let parent = self.resolve_parent(dirs, false)?;
+            let target = parent.join(&leaf[0]);
+            {
+                let mut current = open_regular_read(&target)?;
+                let mut current_bytes = Vec::new();
+                current.read_to_end(&mut current_bytes)?;
+                if current_bytes != previous {
+                    return Err(changed());
+                }
+            }
+            let (mut staged, mut guard) = stage_temp_file(&parent, &leaf[0])?;
+            staged.write_all(content)?;
+            staged.sync_all()?;
+            drop(staged);
+            (self.authorize)(FileAccess::Write(&rel))?;
+            fs::rename(&guard.path, &target)?;
+            guard.published = true;
+            Ok(format!("wrote {} bytes", content.len()))
+        }
+    }
+}
 
 pub(crate) fn specification(name: &str) -> Value {
     let file = json!({"type":"object","properties":{"path":{"type":"string"},
@@ -297,6 +610,7 @@ mod tests {
     use super::*;
     use std::fs;
 
+    #[cfg(unix)]
     #[test]
     fn managed_references_use_live_scoped_reads_and_refuse_writes() {
         use tofu_project::git_lanes_engine::{prepare_managed_folder, ManagedFolderOptions};

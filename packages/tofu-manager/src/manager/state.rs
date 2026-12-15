@@ -631,6 +631,7 @@ mod restart_preparation_state_tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn save_logged_skips_disk_rewrite_when_no_structural_field_changed() {
         use std::os::unix::fs::MetadataExt;

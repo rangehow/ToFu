@@ -95,25 +95,12 @@ Two paths:
 - **Interactive CCF-A Paper Studio (modeless pure-Rust tools)** — works for any
   model (including fast/lightweight models) without hand-writing LaTeX preambles
   or raw TikZ:
-  1. `paper_frame` — scaffolds `main.tex` (venue-matched 2-col/1-col CCF-A frame +
-     TikZ/pgfplots/booktabs palette preamble), `refs.bib`, `sections/`, `figures/`,
-     `tables/`, and per-section Best-Paper writing blueprints.
-  2. `paper_figure` — renders any of the 12 pure-vector archetypes
-     (`paradigm_contrast`, `staged_pipeline`, `architecture_flow`, `composite`,
-     `line`, `bar`, `stacked_bar`, `pareto`, `multipanel`, `heatmap`, `radar`,
-     `qualitative_case`) or CSV, compiles standalone `pdflatex`, and **auto-attaches
-     a 200-DPI PNG preview to vision**.
-  3. `paper_table` — renders zero-overhang `booktabs` + `adjustbox` ranked tables
-     (oracle exclusion, `±` std, colored deltas, bold-best/underline-second) with
-     auto-attached PNG preview.
-  4. `paper_algorithm` — renders balanced `algorithm`/`algorithmic` pseudocode or
-     left-accented pure-TikZ Key Insight/Takeaway callout boxes.
-  5. `paper_compile` — auto-sanitizes `sections/*.tex`, compiles locally via
-     multi-pass `pdflatex`/`bibtex`, audits overfull boxes/refs/fonts/true `body_pages`,
-     and **auto-attaches a labeled multi-page contact sheet (`pages_sheet.jpg`) to vision**.
-  6. `paper_audit` — runs the complete CCF-A readiness suite (syntax, tabular
-     columns, smart provenance vs. `source_files`, citations, ablation arms,
-     figure QA, anti-AI-slop & transition stuffing, empirical depth & orphan floats).
+  1. `paper_frame` — scaffolds `main.tex` (authentic ACL/ARR/CCF-A layout + float-hygiene preamble + TikZ/pgfplots/booktabs palette preamble supporting `editorial`|`okabe_ito`|`nature`|`acl`; for ACL/ARR places unnumbered exempt `\section*{Limitations}` & `\section*{Ethics Statement}` after `\label{tofu-pipeline-body-end}`), `refs.bib`, `sections/`, `figures/`, `tables/`, and per-section writing blueprints.
+  2. `paper_figure` — renders any of the 12 pure-vector archetypes (`paradigm_contrast`, `staged_pipeline`, `architecture_flow`, `composite` 2/3/4-panel, `line`, `bar`, `stacked_bar`, `pareto`, `multipanel` 2–6 panels, `heatmap`, `radar`, `qualitative_case`) or CSV, compiles standalone `pdflatex`, runs PDF text-overlap/font-floor & PNG edge-clipping audits, and **auto-attaches a 200-DPI PNG preview to vision**.
+  3. `paper_table` — renders slit-free `booktabs` + `adjustbox` ranked tables (oracle exclusion, thin-spaced `±` std, direction-aware colored deltas, bold-best/underline-second, optional ACL `caption_below`/`footnote`) with `booktabs_table_quality_audit` and auto-attached PNG preview.
+  4. `paper_algorithm` — renders balanced `algorithm`/`algorithm*` pseudocode (`Input:`/`Output:`, `▷` comments, complexity footer) or clipped-accent pure-TikZ Key Insight/Takeaway callout boxes (optional standalone PNG preview).
+  5. `paper_compile` — auto-sanitizes `sections/*.tex`, compiles locally via multi-pass `pdflatex`/`bibtex`, audits overfull boxes/refs/fonts/true `body_pages`, runs `pdftotext -bbox-layout` text-overlap/margin-overflow geometry audit + per-page pixel whitespace/column-balance audit + `venue::audit_venue_conformance`, and **auto-attaches a labeled multi-page contact sheet (`pages_sheet.jpg`) to vision**.
+  6. `paper_audit` — runs the complete ACL/CCF-A submission readiness suite (syntax, tabular columns, `booktabs` table QA, strict `.bib`-year-only provenance vs. `source_files`, citations, ablation arms, figure QA, venue conformance, compiled PDF geometry audit, expanded anti-AI-slop & transition stuffing lint, empirical depth & orphan floats).
   7. For Overleaf remote compilation, `paper_build` / `paper_check` / `paper_review`
      remain available alongside `research_workspace` (`get` / `save_draft`) for
      frozen Foundry protocols.

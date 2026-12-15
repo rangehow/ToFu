@@ -1,12 +1,11 @@
 //! Private, atomically published loopback attachment for an independent SQL authority.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read};
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::io;
 use std::path::{Path, PathBuf};
 
 use serde_json::json;
+use tofu_sql_authority::platform;
 use tofu_sql_authority::server::PROTOCOL_VERSION;
 
 pub(super) struct ConnectionHandoff {
@@ -25,20 +24,23 @@ impl ConnectionHandoff {
         let parent = path.parent().expect("absolute file path").canonicalize()?;
         let mut lock_name = name.to_os_string();
         lock_name.push(".lock");
-        let lock = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(parent.join(lock_name))?;
+        let lock_path = parent.join(lock_name);
+        if fs::symlink_metadata(&lock_path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            return Err(io::Error::other("Storage connection handoff lock must be a regular file"));
+        }
+        let mut lock_options = OpenOptions::new();
+        lock_options.write(true).create(true);
+        platform::set_open_mode(&mut lock_options, 0o600);
+        platform::set_open_nofollow(&mut lock_options, true);
+        let lock = lock_options.open(&lock_path)?;
         if !lock.metadata()?.is_file() {
             return Err(io::Error::other("Storage connection handoff lock must be a regular file"));
         }
-        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        if platform::try_lock_exclusive(&lock).is_err() {
             return Err(io::Error::other("Storage connection file is already owned or cannot be locked"));
         }
         let mut secret = [0_u8; 32];
-        File::open("/dev/urandom")?.read_exact(&mut secret)?;
+        platform::fill_os_random(&mut secret)?;
         Ok(Self {
             path: parent.join(name),
             _lock: lock,
@@ -55,9 +57,12 @@ impl ConnectionHandoff {
     pub(super) fn publish(&mut self, port: u16, backend: &str) -> io::Result<()> {
         let parent = self.path.parent().expect("validated handoff path");
         let temporary = parent.join(format!(".storage-connection-{}.tmp", uuid::Uuid::new_v4()));
-        let file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&temporary)?;
+        let mut temp_options = OpenOptions::new();
+        temp_options.write(true).create_new(true);
+        platform::set_open_mode(&mut temp_options, 0o600);
+        let file = temp_options.open(&temporary)?;
         let result = (|| {
-            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+            platform::set_file_mode(&file, 0o600)?;
             serde_json::to_writer(
                 &file,
                 &json!({
@@ -71,10 +76,11 @@ impl ConnectionHandoff {
                 }),
             )?;
             file.sync_all()?;
-            let metadata = file.metadata()?;
+            let identity = platform::file_identity_from_file(&file)?;
+            drop(file);
             fs::rename(&temporary, &self.path)?;
-            self.published_identity = Some((metadata.dev(), metadata.ino()));
-            File::open(parent)?.sync_all()
+            self.published_identity = Some(identity);
+            platform::sync_directory(parent)
         })();
         if result.is_err() {
             let _ = fs::remove_file(temporary);
@@ -86,7 +92,7 @@ impl ConnectionHandoff {
 impl Drop for ConnectionHandoff {
     fn drop(&mut self) {
         let Some(published) = self.published_identity else { return };
-        if fs::symlink_metadata(&self.path).is_ok_and(|current| (current.dev(), current.ino()) == published) {
+        if platform::symlink_file_identity(&self.path).is_ok_and(|current| current == published) {
             let _ = fs::remove_file(&self.path);
         }
     }

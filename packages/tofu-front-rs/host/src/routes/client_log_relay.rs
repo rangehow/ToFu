@@ -1,15 +1,20 @@
 //! Format a bounded browser relay burst and acknowledge its durable append.
 
 use crate::routes::{local_now, memory::value_as_py_str};
+#[cfg(unix)]
 use rustix::fs::{open, openat, Mode, OFlags};
 use serde_json::Value;
 use std::fmt::Write as _;
-use std::fs::{DirBuilder, File};
+use std::fs::DirBuilder;
+#[cfg(unix)]
+use std::fs::File;
 use std::io::{self, Write};
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::Path;
 use tofu_browser::network_evidence::redact_text;
 
+#[cfg(unix)]
 const LOG_FILE_MODE: u32 = 0o600;
 const MAX_ENTRIES: usize = 200;
 const MAX_MESSAGE_CHARS: usize = 1_000;
@@ -106,6 +111,12 @@ pub(super) fn append(
         return Ok((relayed, dropped));
     }
 
+    append_log_bytes(log_dir, output.as_bytes())?;
+    Ok((relayed, dropped))
+}
+
+#[cfg(unix)]
+fn append_log_bytes(log_dir: &Path, bytes: &[u8]) -> io::Result<()> {
     match DirBuilder::new().mode(0o700).create(log_dir) {
         Ok(()) => {}
         Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
@@ -129,15 +140,65 @@ pub(super) fn append(
     )?);
     secure_private_log_file(&file)?;
     fs2::FileExt::lock_exclusive(&file)?;
-    file.write_all(output.as_bytes())?;
+    file.write_all(bytes)?;
     file.sync_all()?;
     directory.sync_all()?;
     if let Ok(parent) = log_dir_parent(log_dir) {
         let _ = File::open(parent).and_then(|d| d.sync_all());
     }
-    Ok((relayed, dropped))
+    Ok(())
 }
 
+#[cfg(not(unix))]
+fn append_log_bytes(log_dir: &Path, bytes: &[u8]) -> io::Result<()> {
+    match DirBuilder::new().create(log_dir) {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(err) => return Err(err),
+    }
+    let dir_meta = std::fs::symlink_metadata(log_dir)?;
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return Err(io::Error::other(
+            "Diagnostic log directory is not a regular directory",
+        ));
+    }
+    let log_path = log_dir.join("frontend.log");
+    let mut file = match std::fs::symlink_metadata(&log_path) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            match std::fs::OpenOptions::new()
+                .append(true)
+                .create_new(true)
+                .open(&log_path)
+            {
+                Ok(file) => file,
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                    let meta = std::fs::symlink_metadata(&log_path)?;
+                    if meta.file_type().is_symlink() || !meta.is_file() {
+                        return Err(io::Error::other("Diagnostic target is not a regular file"));
+                    }
+                    std::fs::OpenOptions::new().append(true).open(&log_path)?
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(io::Error::other("Diagnostic target is not a regular file"));
+            }
+            std::fs::OpenOptions::new().append(true).open(&log_path)?
+        }
+        Err(err) => return Err(err),
+    };
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("Diagnostic target is not a regular file"));
+    }
+    fs2::FileExt::lock_exclusive(&file)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    Ok(())
+}
+
+#[cfg(any(unix, test))]
 fn log_dir_parent(log_dir: &Path) -> io::Result<&Path> {
     match log_dir.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => Ok(parent),

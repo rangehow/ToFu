@@ -52,6 +52,7 @@ pub(super) fn repository_free_scratch_gap(root: &std::path::Path) -> Option<Stri
 ///
 /// Without an `O_PATH` ancestor pin the walk opened each component for reading
 /// and this fixture refused the workspace with `Permission denied (os error 13)`.
+#[cfg(unix)]
 #[test]
 fn workspace_walk_needs_only_search_permission_on_ancestors() {
     use std::os::unix::fs::PermissionsExt;

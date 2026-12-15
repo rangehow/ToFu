@@ -246,14 +246,14 @@ pub const SLIDES_WORKFLOW_GUIDE: &str = "\
 /// Concise, model-agnostic CCF-A Academic Paper Studio workflow guide returned automatically
 /// when `search_tools` discloses paper tools (and referenced by delegated Workers).
 pub const PAPER_WORKFLOW_GUIDE: &str = "\
-# CCF-A Academic Paper Studio Workflow (Modeless Pure-Rust LaTeX & Vector Figure Pipeline)
-1. Scaffold first (NEVER hand-write a LaTeX preamble from scratch): call `paper_frame` with `project_dir` (e.g. `paper`), `venue` (e.g. `ICML 2026`, `NeurIPS 2026`, `ICLR 2026`, `ACL 2026`, `CVPR 2026`), `title`, and `bib_path` (if a `.bib` file exists in the workspace). It generates publication-grade `main.tex`, `refs.bib`, `sections/`, `figures/`, `tables/`, and per-section CCF-A word/structure blueprints.
-2. Build pure-vector figures FIRST via `paper_figure` (NEVER hand-code raw TikZ or matplotlib PNGs): generate at least 3–5 figures covering (a) Figure 1 paradigm/teaser (`paradigm_contrast` or `composite`), (b) Method architecture (`architecture_flow` or `staged_pipeline`), and (c) empirical charts (`line`, `bar`, `stacked_bar`, `pareto`, `multipanel`, `heatmap`, `radar`, `qualitative_case`, or `csv_text`). Each call compiles standalone `pdflatex` and auto-attaches a 200-DPI PNG preview — visually inspect it for label clarity before moving on!
-3. Build ranked `booktabs` tables via `paper_table` (`column_groups`, `columns`, `rows` with `is_ours`, `is_oracle`, `std`, `delta`, `citation` — auto bold-best/underline-second, zero-overhang tint, shrink-only `adjustbox`) and pseudocode / key-insight boxes via `paper_algorithm`.
-4. Draft sections via `write_file` into `paper/sections/<id>.tex` in SCIENTIST ORDER: `method.tex` (with numbered `\\begin{equation}` — in two-column venues split long equations across 2 lines via `\\begin{aligned}...\\end{aligned}` so zero overfull boxes occur — and Theorem/Proposition) -> `experiments.tex` (paste figure/table `include_snippet`s at top-level paragraph scope, lead with analytical takeaways + causal explanations, NEVER passive cell recitations) -> `introduction.tex` -> `related_work.tex` -> `limitations.tex` -> `conclusion.tex` -> `abstract.tex` (LAST, 150–210 words, opening directly with the technical problem — NEVER 'In recent years').
-5. Every empirical number MUST trace verbatim to workspace result files; NEVER overwrite `refs.bib` with invented references — cite ONLY keys listed in `bib_keys`; reference EVERY generated figure/table/algorithm via `Figure~\\ref{...}` / `Table~\\ref{...}` / `Algorithm~\\ref{...}`.
-6. Compile & visually inspect via `paper_compile` (`project_dir: \"paper\"`): it auto-sanitizes stray `%`/`_`/`&`/Unicode/markdown mistakes, runs multi-pass `pdflatex` + `bibtex`, checks 0 overfull boxes / embedded fonts / true `body_pages`, and auto-attaches a labeled multi-page contact sheet (`previews/pages_sheet.jpg`) to your vision context. Inspect it (and use `inspect_image` on any page PNG for close-ups)!
-7. Run `paper_audit` (`project_dir: \"paper\"`, `source_files: [...]`) and resolve EVERY error and warning before delivering the compiled PDF (`paper/main.pdf`).";
+# ACL / CCF-A Academic Paper Studio Workflow (Modeless Pure-Rust LaTeX & Vector Figure Pipeline)
+1. Scaffold first (NEVER hand-write a LaTeX preamble from scratch): call `paper_frame` with `project_dir` (e.g. `paper`), `venue` (e.g. `ACL 2027`, `EMNLP 2026`, `ARR`, `ICML 2026`, `NeurIPS 2026`, `ICLR 2026`, `CVPR 2026`), `title`, `palette` (`editorial`|`okabe_ito`|`nature`|`acl`), and `bib_path` (if a `.bib` file exists). For ACL/ARR venues, it automatically emits A4 11pt two-column geometry, float hygiene, and unnumbered exempt `\\section*{Limitations}` + `\\section*{Ethics Statement}` after `\\label{tofu-pipeline-body-end}`.
+2. Build pure-vector figures FIRST via `paper_figure` (NEVER hand-code raw TikZ or matplotlib PNGs): generate 3–5 figures covering (a) Figure 1 paradigm/teaser (`paradigm_contrast` or `composite` 2/3/4-panel), (b) Method architecture (`architecture_flow` or `staged_pipeline`), and (c) empirical charts (`line`, `bar`, `stacked_bar`, `pareto`, `multipanel` 2–6 panels, `heatmap`, `radar`, `qualitative_case`, or `csv_text`). Each call compiles standalone `pdflatex`, runs exact PDF text-overlap + pixel edge-clipping audits, and auto-attaches a 200-DPI PNG preview — inspect it before moving on!
+3. Build ranked `booktabs` tables via `paper_table` (`column_groups`, `columns`, `rows` with `is_ours`, `is_oracle`, `std`, `delta`, `citation`, optional ACL `caption_below`/`footnote` — auto bold-best/underline-second, zero rule-slit tint, shrink-only `adjustbox`) and pseudocode / key-insight boxes via `paper_algorithm` (optional `compile_preview: true`).
+4. Draft sections via `write_file` into `paper/sections/<id>.tex` in SCIENTIST ORDER: `method.tex` -> `experiments.tex` -> `introduction.tex` -> `related_work.tex` -> `conclusion.tex` -> `limitations.tex` (+ `ethics.tex` for ACL) -> `abstract.tex` (LAST, 150–210 words, opening directly with the technical problem — NEVER 'In recent years').
+5. Every empirical number MUST trace verbatim to workspace result files (`.bib` volume/pages never count as sources); NEVER overwrite `refs.bib` with invented references; reference EVERY generated figure/table/algorithm via `Figure~\\ref{...}` / `Table~\\ref{...}` / `Algorithm~\\ref{...}`.
+6. Compile & visually inspect via `paper_compile` (`project_dir: \"paper\"`): auto-sanitizes sections, runs multi-pass `pdflatex` + `bibtex`, audits overfull boxes, embedded fonts, true `body_pages`, PDF word-box overlaps, margin overflows, page whitespace/column balance, venue conformance, and auto-attaches a labeled multi-page contact sheet (`previews/pages_sheet.jpg`).
+7. Run `paper_audit` (`project_dir: \"paper\"`, `source_files: [...]`) and resolve EVERY error and warning before delivering `paper/main.pdf`.";
 
 /// Lean, deduplicated Coordinator role charter preserving every authority,
 /// delegation, polling, board, escalation, and project-memory invariant without
@@ -2468,6 +2468,7 @@ mod tests {
                 tofu_contracts::timer_management::create_specification(),
                 super::super::device_wait::specification().clone(),
             ];
+            #[cfg(unix)]
             super::super::working_facts::project_specifications(&mut specs);
             specs.push(super::super::response_documents::specification());
             specs.push(super::super::file_effect_inspection::specification());
@@ -2672,6 +2673,7 @@ mod tests {
             tofu_contracts::timer_management::create_specification(),
             super::super::device_wait::specification().clone(),
         ];
+        #[cfg(unix)]
         super::super::working_facts::project_specifications(&mut specs);
         specs.push(super::super::response_documents::specification());
         specs.push(super::super::file_effect_inspection::specification());

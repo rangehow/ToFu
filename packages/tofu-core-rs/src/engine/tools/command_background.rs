@@ -185,27 +185,22 @@ pub(super) fn poll(
                 .min(BACKGROUND_POLL_WAIT_CAP_S);
             let mode = args.get("mode").and_then(Value::as_str).unwrap_or("any");
             let deadline = Instant::now() + Duration::from_secs(wait_s);
+            #[cfg(target_os = "linux")]
             let subscription = (wait_s > 0)
                 .then(|| {
-                    #[cfg(target_os = "linux")]
-                    {
-                        let scope =
-                            crate::engine::resident::BackgroundCommandScope::from_storage(client)?;
-                        port.registry.as_ref().map(|registry| {
-                            registry.background_poll_events.subscribe(
-                                port.owner_user_id,
-                                &port.conversation_id,
-                                scope,
-                                &port.task_id,
-                            )
-                        })
-                    }
-                    #[cfg(not(target_os = "linux"))]
-                    {
-                        None
-                    }
+                    let scope =
+                        crate::engine::resident::BackgroundCommandScope::from_storage(client)?;
+                    port.registry.as_ref().map(|registry| {
+                        registry.background_poll_events.subscribe(
+                            port.owner_user_id,
+                            &port.conversation_id,
+                            scope,
+                            &port.task_id,
+                        )
+                    })
                 })
                 .flatten();
+            #[cfg(target_os = "linux")]
             let _cancel_wake = subscription
                 .as_ref()
                 .map(|waiter| cancel.on_cancel(waiter.cancel_waker()));
@@ -355,11 +350,14 @@ pub(super) fn poll(
                 let remaining = deadline
                     .saturating_duration_since(Instant::now())
                     .min(Duration::from_secs(1));
+                #[cfg(target_os = "linux")]
                 if let Some(ref waiter) = subscription {
                     waiter.wait(remaining);
                 } else {
                     thread::sleep(remaining);
                 }
+                #[cfg(not(target_os = "linux"))]
+                thread::sleep(remaining);
             }
         }
     }
@@ -434,30 +432,26 @@ fn poll_swarm_only(
     let wait_s = background::coerce_wait_s(args, BACKGROUND_POLL_WAIT_CAP_S as f64);
     let deadline = Instant::now() + std::time::Duration::from_secs_f64(wait_s);
     let wait_all = args["mode"] == "all";
+    #[cfg(target_os = "linux")]
     let subscription = (wait_s > 0.0)
         .then(|| {
-            #[cfg(target_os = "linux")]
-            {
-                let scope = crate::engine::resident::BackgroundCommandScope::from_storage(storage)?;
-                port.registry.as_ref().map(|registry| {
-                    registry.background_poll_events.subscribe(
-                        port.owner_user_id,
-                        conversation,
-                        scope,
-                        &port.task_id,
-                    )
-                })
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                None
-            }
+            let scope = crate::engine::resident::BackgroundCommandScope::from_storage(storage)?;
+            port.registry.as_ref().map(|registry| {
+                registry.background_poll_events.subscribe(
+                    port.owner_user_id,
+                    conversation,
+                    scope,
+                    &port.task_id,
+                )
+            })
         })
         .flatten();
+    #[cfg(target_os = "linux")]
     let _cancel_wake = subscription
         .as_ref()
         .map(|waiter| cancel.on_cancel(waiter.cancel_waker()));
     let mut rechecked_after_owner_exit = false;
+    #[cfg(target_os = "linux")]
     let mut bound_keys: std::collections::HashSet<(String, String)> =
         std::collections::HashSet::new();
 
@@ -530,6 +524,7 @@ fn poll_swarm_only(
                 }
             }
         }
+        #[cfg(target_os = "linux")]
         let mut newly_bound = false;
         let mut missing_owner = false;
         for ((key, run_id), members) in &pending_by_swarm {
@@ -554,6 +549,7 @@ fn poll_swarm_only(
             }
             break (snapshots, false, true, swarm_error);
         }
+        #[cfg(target_os = "linux")]
         if newly_bound {
             continue;
         }
@@ -563,11 +559,14 @@ fn poll_swarm_only(
             break (snapshots, true, false, swarm_error);
         }
         let wait_dur = deadline.saturating_duration_since(Instant::now());
+        #[cfg(target_os = "linux")]
         if let Some(ref waiter) = subscription {
             waiter.wait(wait_dur);
         } else {
             thread::sleep(wait_dur.min(Duration::from_millis(100)));
         }
+        #[cfg(not(target_os = "linux"))]
+        thread::sleep(wait_dur.min(Duration::from_millis(100)));
     };
     if cancel.is_cancelled() {
         return ToolRun::Cancelled { entered: true };

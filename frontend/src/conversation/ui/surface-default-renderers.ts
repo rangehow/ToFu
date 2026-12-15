@@ -158,7 +158,7 @@ export function renderDefaultBlock(
     return;
   }
   if (block.kind === 'autopilot-run-notice') {
-    node.textContent = `Autopilot ended: ${block.value.reason}`;
+    node.textContent = `Autonomous mode ended: ${block.value.reason}`;
     return;
   }
   if (block.kind === 'activity-event') {

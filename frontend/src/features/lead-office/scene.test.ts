@@ -193,4 +193,24 @@ describe('lead office scene', () => {
     expect(office.scene.targets()).toEqual([]);
     expect(office.person('desk:b')).toBeNull();
   });
+
+  it('is opaque, differentiates active monitor screens by department model, and never returns 0 on beat boundaries', () => {
+    const { office, show } = scene();
+    expect(office.scene.opaque).toBe(true);
+    show(view([
+      { ...desk('eng', 'working'), model: 'engineer' },
+      { ...desk('ana', 'working'), model: 'analyst' },
+      { ...desk('wri', 'working'), model: 'writer' },
+      { ...desk('res', 'working'), model: 'researcher' },
+      { ...desk('rev', 'working'), model: 'reviewer' },
+    ]));
+    expect(office.person('desk:eng')!.rest.screen).toBe('code');
+    expect(office.person('desk:ana')!.rest.screen).toBe('chart');
+    expect(office.person('desk:wri')!.rest.screen).toBe('doc');
+    expect(office.person('desk:res')!.rest.screen).toBe('search');
+    expect(office.person('desk:rev')!.rest.screen).toBe('test');
+    // At exact beat boundaries (now % BEAT === 0), nextWake must return BEAT (125ms), never 0.
+    vi.spyOn(performance, 'timeOrigin', 'get').mockReturnValue(Date.UTC(2024, 0, 1, 0, 0, 0));
+    expect(office.scene.nextWake(BEAT * 4, false)).toBe(BEAT);
+  });
 });

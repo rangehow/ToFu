@@ -100,7 +100,7 @@ impl Config {
             "" => {
                 let canonical = std::fs::canonicalize(&data_dir).unwrap_or_else(|_| data_dir.clone());
                 let digest = hex::encode(Sha256::digest(canonical.to_string_lossy().as_bytes()));
-                let uid = unsafe { libc::getuid() };
+                let uid = crate::platform::current_user_tag();
                 crate::search::resolve_directory(
                     &std::env::temp_dir().join(format!("tofu-projections-{uid}")).join(&digest[..16]),
                 )

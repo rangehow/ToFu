@@ -753,16 +753,10 @@ fn evaluate_hardware(hw: &HardwareSnapshot, purpose: &str) -> (Vec<Value>, Optio
     (candidates, cloud_alt)
 }
 
-fn deployment_log_tail(root: &Path, id: &str) -> Option<String> {
+#[cfg(unix)]
+fn open_deployment_log_file(root: &Path, id: &str) -> Option<File> {
     use rustix::fs::{open, openat, Mode, OFlags};
 
-    if !id.starts_with("ls_")
-        || !id
-            .chars()
-            .all(|ch| ch.is_alphanumeric() || matches!(ch, '-' | '_'))
-    {
-        return None;
-    }
     let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let serve = open(root.join("local_serve"), dir_flags, Mode::empty()).ok()?;
     let logs = openat(&serve, "logs", dir_flags, Mode::empty()).ok()?;
@@ -773,7 +767,38 @@ fn deployment_log_tail(root: &Path, id: &str) -> Option<String> {
         Mode::empty(),
     )
     .ok()?;
-    let mut file = File::from(file);
+    Some(File::from(file))
+}
+
+#[cfg(not(unix))]
+fn open_deployment_log_file(root: &Path, id: &str) -> Option<File> {
+    let serve = root.join("local_serve");
+    let serve_meta = std::fs::symlink_metadata(&serve).ok()?;
+    if serve_meta.file_type().is_symlink() || !serve_meta.is_dir() {
+        return None;
+    }
+    let logs = serve.join("logs");
+    let logs_meta = std::fs::symlink_metadata(&logs).ok()?;
+    if logs_meta.file_type().is_symlink() || !logs_meta.is_dir() {
+        return None;
+    }
+    let log_path = logs.join(format!("{id}.log"));
+    let log_meta = std::fs::symlink_metadata(&log_path).ok()?;
+    if log_meta.file_type().is_symlink() || !log_meta.is_file() {
+        return None;
+    }
+    File::open(log_path).ok()
+}
+
+fn deployment_log_tail(root: &Path, id: &str) -> Option<String> {
+    if !id.starts_with("ls_")
+        || !id
+            .chars()
+            .all(|ch| ch.is_alphanumeric() || matches!(ch, '-' | '_'))
+    {
+        return None;
+    }
+    let mut file = open_deployment_log_file(root, id)?;
     let metadata = file.metadata().ok()?;
     if !metadata.is_file() {
         return None;

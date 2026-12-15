@@ -72,6 +72,7 @@ fn process_stat(pid: i64) -> Option<(String, String, i64)> {
 }
 
 /// `process_owner()` for this authority process: `(boot, pid_namespace)`.
+#[cfg(target_os = "linux")]
 fn current_owner() -> Option<(String, String)> {
     use std::os::unix::fs::MetadataExt;
     let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
@@ -80,12 +81,18 @@ fn current_owner() -> Option<(String, String)> {
     Some((crate::ops::timers::py::py_strip(&boot).to_owned(), namespace))
 }
 
+#[cfg(not(target_os = "linux"))]
+fn current_owner() -> Option<(String, String)> {
+    None
+}
+
 enum Probe {
     Dead,
     Unknown,
     Alive,
 }
 
+#[cfg(unix)]
 fn errno() -> i32 {
     std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
 }
@@ -130,7 +137,16 @@ fn probe_pid(pid: i32) -> Probe {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn probe_pid(pid: i32) -> Probe {
+    match crate::platform::probe_pid_liveness(pid) {
+        crate::platform::PidProbe::Dead => Probe::Dead,
+        crate::platform::PidProbe::Unknown => Probe::Unknown,
+        crate::platform::PidProbe::Alive => Probe::Alive,
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
 fn probe_pid(_pid: i32) -> Probe {
     Probe::Unknown
 }

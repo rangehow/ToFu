@@ -1,5 +1,6 @@
 use super::*;
 use flate2::{write::GzEncoder, Compression};
+use std::os::unix::fs::PermissionsExt;
 use tokio::net::TcpListener;
 
 const PAYLOAD_URL: &str =

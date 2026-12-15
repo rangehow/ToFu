@@ -10,6 +10,7 @@ use serde_json::{json, Map, Value};
 use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
+#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -502,19 +503,12 @@ pub fn sanitize_value(value: Value, key: &str) -> Value {
 }
 
 fn utc_iso_now() -> String {
-    let secs = timing::now() as libc::time_t;
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    unsafe {
-        libc::gmtime_r(&secs, &mut tm);
-    }
+    let Some(c) = timing::utc_civil(timing::now() as i64) else {
+        return "1970-01-01T00:00:00+00:00".to_owned();
+    };
     format!(
         "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}+00:00",
-        tm.tm_year + 1900,
-        tm.tm_mon + 1,
-        tm.tm_mday,
-        tm.tm_hour,
-        tm.tm_min,
-        tm.tm_sec
+        c.year, c.month, c.day, c.hour, c.minute, c.second
     )
 }
 
@@ -954,11 +948,11 @@ pub fn write_support_bundle(path: &Path, bundle: &Value) -> std::io::Result<Path
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent)?;
     }
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&target)?;
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+    let mut file = opts.open(&target)?;
     let mut encoded = python_pretty(bundle);
     encoded.push('\n');
     if let Err(err) = file
@@ -1076,6 +1070,7 @@ pub fn cmd_support_bundle(config: &CtlConfig, args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -1115,8 +1110,11 @@ mod tests {
         let target = dir.join("bundle.json");
         let bundle = json!({"schema": SCHEMA, "ok": true});
         write_support_bundle(&target, &bundle).unwrap();
-        let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
+        #[cfg(unix)]
+        {
+            let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
         let err = write_support_bundle(&target, &bundle).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
         let _ = fs::remove_dir_all(&dir);

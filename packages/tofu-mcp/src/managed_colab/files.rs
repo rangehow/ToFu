@@ -5,6 +5,9 @@ use super::unavailable;
 use crate::{errors::CallError, network::NetworkClient};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use reqwest::{header::HeaderValue, Method, StatusCode, Url};
+#[cfg(not(unix))]
+use rustix as _;
+#[cfg(unix)]
 use rustix::{
     fs::{fstat, linkat, mkdirat, openat, unlinkat, AtFlags, FileType, Mode, OFlags},
     io::Errno,
@@ -12,7 +15,11 @@ use rustix::{
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeSet, fs::File, os::fd::OwnedFd, path::Path};
+#[cfg(unix)]
+use std::os::fd::OwnedFd;
+#[cfg(not(unix))]
+use std::path::PathBuf;
+use std::{collections::BTreeSet, fs::File, path::Path};
 use tofu_resource_fabric::{
     colab::get_runtime,
     colab_execution::{file_path, shared_directory, FileReceipt, InputFile},
@@ -22,6 +29,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 const PROXY_TOKEN: &str = "X-Colab-Runtime-Proxy-Token";
 // Google accepts strictly less than 50 MB of raw file data per request.
 const GOOGLE_CHUNK_BYTES: usize = 50_000_000 - 1;
+#[cfg(unix)]
 const DIRECTORY: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
     .union(OFlags::NOFOLLOW)
@@ -267,14 +275,7 @@ impl<'a> Connection<'a> {
             }
             output.sync_all().await.map_err(|_| home_output())?;
             drop(output);
-            match linkat(&dir, &temporary.name, &dir, name, AtFlags::empty()) {
-                Ok(()) => {}
-                Err(Errno::EXIST) if destination_matches(&dir, name, expected).await? => {}
-                Err(_) => return Err(home_output()),
-            }
-            File::from(dir.try_clone().map_err(|_| home_output())?)
-                .sync_all()
-                .map_err(|_| home_output())?;
+            publish_pending(&dir, &temporary, name, expected).await?;
         }
         Ok(FileReceipt {
             path: destination,
@@ -338,6 +339,7 @@ fn checksum_error() -> CallError {
     )
 }
 
+#[cfg(unix)]
 fn workspace_dir(workspace: &str) -> Result<OwnedFd, CallError> {
     // Traverse from a pinned root so a parent replacement cannot redirect the transfer.
     let mut dir = rustix::fs::open("/", DIRECTORY, Mode::empty()).map_err(|_| home_output())?;
@@ -356,6 +358,7 @@ fn workspace_dir(workspace: &str) -> Result<OwnedFd, CallError> {
     Ok(dir)
 }
 
+#[cfg(unix)]
 fn parent<'a>(
     workspace: &OwnedFd,
     path: &'a str,
@@ -381,6 +384,7 @@ fn parent<'a>(
     Ok((dir, name))
 }
 
+#[cfg(unix)]
 fn read_file(dir: &OwnedFd, name: &str) -> Result<File, Errno> {
     let file = File::from(openat(
         dir,
@@ -394,6 +398,24 @@ fn read_file(dir: &OwnedFd, name: &str) -> Result<File, Errno> {
     Ok(file)
 }
 
+#[cfg(unix)]
+async fn publish_pending(
+    dir: &OwnedFd,
+    temporary: &PendingFile<'_>,
+    name: &str,
+    expected: &FileReceipt,
+) -> Result<(), CallError> {
+    match linkat(dir, &temporary.name, dir, name, AtFlags::empty()) {
+        Ok(()) => {}
+        Err(Errno::EXIST) if destination_matches(dir, name, expected).await? => {}
+        Err(_) => return Err(home_output()),
+    }
+    File::from(dir.try_clone().map_err(|_| home_output())?)
+        .sync_all()
+        .map_err(|_| home_output())
+}
+
+#[cfg(unix)]
 async fn destination_matches(
     dir: &OwnedFd,
     name: &str,
@@ -404,6 +426,193 @@ async fn destination_matches(
         Err(Errno::NOENT) => return Ok(false),
         Err(_) => return Err(home_output()),
     };
+    file_matches_receipt(source, expected).await
+}
+
+#[cfg(unix)]
+struct PendingFile<'a> {
+    dir: &'a OwnedFd,
+    name: String,
+}
+
+#[cfg(unix)]
+impl<'a> PendingFile<'a> {
+    fn new(dir: &'a OwnedFd) -> Result<(Self, File), Errno> {
+        let nonce = getrandom::u64().map_err(|_| Errno::IO)?;
+        let name = format!(".tofu-colab-{nonce:016x}");
+        let output = File::from(openat(
+            dir,
+            &name,
+            OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        )?);
+        Ok((Self { dir, name }, output))
+    }
+}
+
+#[cfg(unix)]
+impl Drop for PendingFile<'_> {
+    fn drop(&mut self) {
+        let _ = unlinkat(self.dir, &self.name, AtFlags::empty());
+    }
+}
+
+#[cfg(not(unix))]
+fn workspace_dir(workspace: &str) -> Result<PathBuf, CallError> {
+    let path = Path::new(workspace);
+    if !path.is_absolute() {
+        return Err(home_output());
+    }
+    let mut current = PathBuf::new();
+    let mut saw_normal = false;
+    for component in path.components() {
+        match component {
+            std::path::Component::Prefix(prefix) => current.push(prefix.as_os_str()),
+            std::path::Component::RootDir => current.push(component.as_os_str()),
+            std::path::Component::Normal(part) => {
+                saw_normal = true;
+                current.push(part);
+                let metadata = std::fs::symlink_metadata(&current).map_err(|_| home_output())?;
+                if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                    return Err(home_output());
+                }
+            }
+            std::path::Component::CurDir | std::path::Component::ParentDir => {
+                return Err(home_output());
+            }
+        }
+    }
+    if !saw_normal {
+        return Err(home_output());
+    }
+    Ok(current)
+}
+
+#[cfg(not(unix))]
+fn parent<'a>(
+    workspace: &Path,
+    path: &'a str,
+    create: bool,
+) -> Result<(PathBuf, &'a str), std::io::Error> {
+    if file_path(path).as_deref().ok() != Some(path) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid relative path",
+        ));
+    }
+    let mut dir = workspace.to_path_buf();
+    let (parents, name) = path.rsplit_once('/').unwrap_or(("", path));
+    for part in parents.split('/').filter(|part| !part.is_empty()) {
+        dir.push(part);
+        match std::fs::symlink_metadata(&dir) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound && create => {
+                match std::fs::create_dir(&dir) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(error) => return Err(error),
+                }
+                let metadata = std::fs::symlink_metadata(&dir)?;
+                if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "non-directory or symlink component",
+                    ));
+                }
+            }
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "non-directory or symlink component",
+                    ));
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok((dir, name))
+}
+
+#[cfg(not(unix))]
+fn read_file(dir: &Path, name: &str) -> Result<File, std::io::Error> {
+    let target = dir.join(name);
+    let metadata = std::fs::symlink_metadata(&target)?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    let file = std::fs::OpenOptions::new().read(true).open(&target)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    Ok(file)
+}
+
+#[cfg(not(unix))]
+async fn publish_pending(
+    dir: &Path,
+    temporary: &PendingFile,
+    name: &str,
+    expected: &FileReceipt,
+) -> Result<(), CallError> {
+    let destination = dir.join(name);
+    match std::fs::hard_link(&temporary.path, &destination) {
+        Ok(()) => Ok(()),
+        Err(error)
+            if error.kind() == std::io::ErrorKind::AlreadyExists
+                && destination_matches(dir, name, expected).await? =>
+        {
+            Ok(())
+        }
+        Err(_) => Err(home_output()),
+    }
+}
+
+#[cfg(not(unix))]
+async fn destination_matches(
+    dir: &Path,
+    name: &str,
+    expected: &FileReceipt,
+) -> Result<bool, CallError> {
+    let source = match read_file(dir, name) {
+        Ok(source) => source,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(_) => return Err(home_output()),
+    };
+    file_matches_receipt(source, expected).await
+}
+
+#[cfg(not(unix))]
+struct PendingFile {
+    path: PathBuf,
+}
+
+#[cfg(not(unix))]
+impl PendingFile {
+    fn new(dir: &Path) -> Result<(Self, File), std::io::Error> {
+        let nonce = getrandom::u64().map_err(|_| std::io::Error::other("random failed"))?;
+        let path = dir.join(format!(".tofu-colab-{nonce:016x}"));
+        let output = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)?;
+        Ok((Self { path }, output))
+    }
+}
+
+#[cfg(not(unix))]
+impl Drop for PendingFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+async fn file_matches_receipt(source: File, expected: &FileReceipt) -> Result<bool, CallError> {
     if source.metadata().map_err(|_| home_output())?.len() != expected.bytes {
         return Err(home_output());
     }
@@ -430,39 +639,15 @@ async fn destination_matches(
     }
 }
 
-struct PendingFile<'a> {
-    dir: &'a OwnedFd,
-    name: String,
-}
-
-impl<'a> PendingFile<'a> {
-    fn new(dir: &'a OwnedFd) -> Result<(Self, File), Errno> {
-        let nonce = getrandom::u64().map_err(|_| Errno::IO)?;
-        let name = format!(".tofu-colab-{nonce:016x}");
-        let output = File::from(openat(
-            dir,
-            &name,
-            OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
-            Mode::RUSR | Mode::WUSR,
-        )?);
-        Ok((Self { dir, name }, output))
-    }
-}
-
-impl Drop for PendingFile<'_> {
-    fn drop(&mut self) {
-        let _ = unlinkat(self.dir, &self.name, AtFlags::empty());
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::network::native::NativeNetworkBinding;
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink;
     use std::{
         io::{BufRead, BufReader, Read, Write},
         net::TcpListener,
-        os::unix::fs::symlink,
         time::Duration,
     };
 
@@ -621,28 +806,31 @@ mod tests {
             }
         }
 
-        symlink(config.path(), home.path().join("outside")).unwrap();
-        symlink(
-            config.path().join("server_config.json"),
-            home.path().join("external-input"),
-        )
-        .unwrap();
-        assert!(connection
-            .download(workspace, "outside/escape.bin".into(), output(&binary))
-            .await
-            .is_err());
-        assert!(!config.path().join("escape.bin").exists());
-        assert!(connection
-            .upload(
-                workspace,
-                RUN,
-                vec![InputFile {
-                    path: "external-input".into(),
-                    name: Some("input".into())
-                },]
+        #[cfg(unix)]
+        {
+            symlink(config.path(), home.path().join("outside")).unwrap();
+            symlink(
+                config.path().join("server_config.json"),
+                home.path().join("external-input"),
             )
-            .await
-            .is_err());
+            .unwrap();
+            assert!(connection
+                .download(workspace, "outside/escape.bin".into(), output(&binary))
+                .await
+                .is_err());
+            assert!(!config.path().join("escape.bin").exists());
+            assert!(connection
+                .upload(
+                    workspace,
+                    RUN,
+                    vec![InputFile {
+                        path: "external-input".into(),
+                        name: Some("input".into())
+                    },]
+                )
+                .await
+                .is_err());
+        }
         assert!(std::fs::read_dir(home.path()).unwrap().all(|entry| {
             !entry
                 .unwrap()

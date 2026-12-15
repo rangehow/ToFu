@@ -54,6 +54,10 @@ import {
   insertCoordinatorReports,
   placeCoordinatorReports,
 } from './view-model/report-placement';
+import {
+  classifyInternalWakeTurn,
+  isSilentBackgroundTurn,
+} from './lead-signal-classification';
 
 export type {
   ConversationBlockKind,
@@ -528,7 +532,7 @@ function composeSelection(
           costSignatureForMetadata,
         );
         if (taskTimePresentations?.length) metadata.taskTimePresentations = taskTimePresentations;
-        const turnVm: ConversationTurnViewModel = {
+        const baseTurnVm: ConversationTurnViewModel = {
           turnId: turn.turnId,
           presentationId: turn.presentationId || turn.turnId,
           laneId: laneIdUsed,
@@ -543,16 +547,23 @@ function composeSelection(
           projectionRevision: Number(turn.projectionRevision || 0),
           commandPending,
           finish,
+          actions: [],
+          blocks,
+          branches,
+          metadata,
+          source: turn,
+        };
+        const internalCoordinationTurn = classifyInternalWakeTurn(baseTurnVm) !== null
+          || isSilentBackgroundTurn(baseTurnVm);
+        const turnVm: ConversationTurnViewModel = {
+          ...baseTurnVm,
           actions: actionsFor(
             turn.actor, laneIdUsed, commandPending, finish,
             metadata.translation, turn.status, taskId,
             inspectorEnabled,
             Boolean(turn.projection.backgroundCommand),
+            internalCoordinationTurn,
           ),
-          blocks,
-          branches,
-          metadata,
-          source: turn,
         };
         if (plain) {
           turnVmMemo.set(turn, {

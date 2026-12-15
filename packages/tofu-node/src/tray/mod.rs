@@ -378,11 +378,22 @@ pub fn save_computer_control(enabled: bool, permissions: &Permissions) -> Result
     )
 }
 
+#[cfg(windows)]
+fn hide_console(command: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    command.creation_flags(CREATE_NO_WINDOW);
+}
+
+#[cfg(not(windows))]
+fn hide_console(_command: &mut Command) {}
+
 /// Open a URL with the platform's default handler.
 pub fn open_url(url: &str) {
     let mut command = if cfg!(windows) {
         let mut c = Command::new("rundll32");
         c.args(["url.dll,FileProtocolHandler", url]);
+        hide_console(&mut c);
         c
     } else if cfg!(target_os = "macos") {
         let mut c = Command::new("open");
@@ -430,12 +441,12 @@ pub fn prompt(title: &str, text: &str) -> Option<String> {
             [Console]::OutputEncoding = [Text.Encoding]::UTF8; \
             $r = [Microsoft.VisualBasic.Interaction]::InputBox($env:TOFU_DIALOG_TEXT, $env:TOFU_DIALOG_TITLE, ''); \
             if ($r -eq '') { exit 1 } else { Write-Output $r }";
-        return answered(
-            Command::new("powershell")
-                .args(["-NoProfile", "-NonInteractive", "-Command", script])
-                .env("TOFU_DIALOG_TEXT", text)
-                .env("TOFU_DIALOG_TITLE", title),
-        );
+        let mut c = Command::new("powershell");
+        c.args(["-NoProfile", "-NonInteractive", "-Command", script])
+            .env("TOFU_DIALOG_TEXT", text)
+            .env("TOFU_DIALOG_TITLE", title);
+        hide_console(&mut c);
+        return answered(&mut c);
     }
     if cfg!(target_os = "macos") {
         return answered(Command::new("osascript").args([
@@ -472,6 +483,7 @@ pub fn alert(title: &str, text: &str) {
                 "Add-Type -AssemblyName PresentationFramework; [System.Windows.MessageBox]::Show($env:TOFU_DIALOG_TEXT, $env:TOFU_DIALOG_TITLE) | Out-Null"])
             .env("TOFU_DIALOG_TEXT", text)
             .env("TOFU_DIALOG_TITLE", title);
+        hide_console(&mut c);
         c
     } else if cfg!(target_os = "macos") {
         let mut c = Command::new("osascript");
@@ -517,6 +529,7 @@ pub struct Tray {
     computer_control: AtomicBool,
     local: Option<(String, String)>,
     refresh: Refresh,
+    on_quit: Refresh,
 }
 
 impl Tray {
@@ -546,11 +559,17 @@ impl Tray {
             computer_control: AtomicBool::new(false),
             local,
             refresh,
+            on_quit: Arc::new(Mutex::new(None)),
         })
     }
 
     pub fn set_refresh(&self, refresh: Box<dyn Fn() + Send + Sync>) {
         *self.refresh.lock().unwrap_or_else(|e| e.into_inner()) = Some(refresh);
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn set_quit(&self, quit: Box<dyn Fn() + Send + Sync>) {
+        *self.on_quit.lock().unwrap_or_else(|e| e.into_inner()) = Some(quit);
     }
 
     fn refresh(&self) {
@@ -630,6 +649,15 @@ impl Tray {
     pub fn activate(self: &Arc<Self>, action: Action) {
         if action == Action::Quit {
             self.links.stop();
+            if let Some(quit) = self
+                .on_quit
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+            {
+                quit();
+                return;
+            }
             std::process::exit(0);
         }
         let tray = self.clone();

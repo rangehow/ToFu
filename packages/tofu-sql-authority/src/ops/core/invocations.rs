@@ -381,6 +381,7 @@ pub fn require_conversation_publication_claim(
 
 // ── private port of packages/tofu-storage-client/src + packages/tofu-process-identity/src; shared owner: worker_jobs ──
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 struct WorkerProcess {
     boot: String,
     pid_namespace: String,
@@ -429,6 +430,7 @@ fn parse_worker_process(worker_id: &str) -> Option<WorkerProcess> {
 
 /// `_process_stat(pid)` -> (started, state, threads); `Err(true)` is a
 /// missing file (`FileNotFoundError`), `Err(false)` any other failure.
+#[cfg(target_os = "linux")]
 fn process_stat(pid: i32) -> Result<(String, String, i64), bool> {
     let text = std::fs::read_to_string(format!("/proc/{pid}/stat"))
         .map_err(|error| error.kind() == std::io::ErrorKind::NotFound)?;
@@ -450,6 +452,7 @@ fn process_stat(pid: i32) -> Result<(String, String, i64), bool> {
     Ok((started.to_owned(), state.to_owned(), threads))
 }
 
+#[cfg(target_os = "linux")]
 fn process_owner() -> Option<(String, String)> {
     use std::os::unix::fs::MetadataExt;
     let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?.trim().to_owned();

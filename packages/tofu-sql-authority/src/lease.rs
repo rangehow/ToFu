@@ -6,14 +6,13 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Map, Value};
 
 use crate::error::StorageError;
+use crate::platform;
 use crate::server::PROTOCOL_VERSION;
 
 pub(crate) const PROJECT_LOCK_FILE: &str = ".storage-sidecar.lock";
@@ -23,15 +22,10 @@ fn now_ms() -> i64 {
 }
 
 pub fn hostname() -> String {
-    let mut buffer = [0u8; 256];
-    let status = unsafe { libc::gethostname(buffer.as_mut_ptr().cast::<libc::c_char>(), buffer.len()) };
-    if status != 0 {
-        return String::new();
-    }
-    let length = buffer.iter().position(|byte| *byte == 0).unwrap_or(buffer.len());
-    String::from_utf8_lossy(&buffer[..length]).into_owned()
+    platform::hostname()
 }
 
+#[cfg(unix)]
 fn proc_start_ticks(pid: i64) -> Option<i64> {
     if pid <= 0 {
         return None;
@@ -41,6 +35,7 @@ fn proc_start_ticks(pid: i64) -> Option<i64> {
     after_comm.split_whitespace().nth(19)?.parse::<i64>().ok()
 }
 
+#[cfg(unix)]
 fn process_matches(pid: Option<i64>, ticks: Option<i64>) -> bool {
     let (Some(pid), Some(ticks)) = (pid, ticks) else {
         return false;
@@ -48,13 +43,15 @@ fn process_matches(pid: Option<i64>, ticks: Option<i64>) -> bool {
     if pid <= 0 || ticks <= 0 {
         return false;
     }
-    if unsafe { libc::kill(pid as libc::pid_t, 0) } != 0 {
+    if !platform::pid_signalable_alive(pid as i32) {
         return false;
     }
     proc_start_ticks(pid) == Some(ticks)
 }
 
+#[cfg(unix)]
 fn serves_web_owner(state_path: &Path, service_id: &str, host_pid: i32, web_pid: i32) -> bool {
+    use std::os::unix::fs::MetadataExt;
     let Ok(meta) = std::fs::symlink_metadata(state_path) else {
         return false;
     };
@@ -118,6 +115,11 @@ fn serves_web_owner(state_path: &Path, service_id: &str, host_pid: i32, web_pid:
     found_connection && found_project
 }
 
+#[cfg(not(unix))]
+fn serves_web_owner(_state_path: &Path, _service_id: &str, _host_pid: i32, _web_pid: i32) -> bool {
+    false
+}
+
 fn assert_server_owner_is_parent(data_dir: &Path, expected_parent_pid: Option<i32>) -> Result<(), StorageError> {
     let server_lock = data_dir.join(".server.lock");
     if !server_lock.exists() {
@@ -149,10 +151,10 @@ fn assert_server_owner_is_parent(data_dir: &Path, expected_parent_pid: Option<i3
             return Ok(());
         }
     }
-    if unsafe { libc::flock(handle.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+    if platform::try_lock_exclusive(&handle).is_err() {
         return Err(StorageError::new("database_unavailable", "A Web process still owns project storage"));
     }
-    unsafe { libc::flock(handle.as_raw_fd(), libc::LOCK_UN) };
+    platform::unlock_file(&handle);
     Ok(())
 }
 
@@ -189,12 +191,10 @@ impl ProjectLease {
         owner_label: &str,
     ) -> Result<Self, StorageError> {
         assert_server_owner_is_parent(data_dir, expected_parent_pid)?;
-        let mut lock = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .mode(0o600)
+        let mut lock_options = OpenOptions::new();
+        lock_options.create(true).truncate(false).read(true).write(true);
+        platform::set_open_mode(&mut lock_options, 0o600);
+        let mut lock = lock_options
             .open(data_dir.join(PROJECT_LOCK_FILE))
             .map_err(|_| StorageError::new("database_unavailable", "storage project lease is unavailable"))?;
         if lock.seek(SeekFrom::End(0)).unwrap_or(0) == 0 {
@@ -202,7 +202,7 @@ impl ProjectLease {
             let _ = lock.flush();
         }
         let _ = lock.seek(SeekFrom::Start(0));
-        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        if platform::try_lock_exclusive(&lock).is_err() {
             return Err(StorageError::new("database_unavailable", "Another storage sidecar holds the project lease"));
         }
         let lease_path = data_dir.join(".storage-sidecar-lease.json");
@@ -242,7 +242,7 @@ impl ProjectLease {
         if let Err(error) = Self::write_stamp(&self.lease_path, &self.stamp) {
             eprintln!("storage lease stop stamp failed: {error}");
         }
-        unsafe { libc::flock(self.lock.as_raw_fd(), libc::LOCK_UN) };
+        platform::unlock_file(&self.lock);
     }
 }
 
@@ -306,13 +306,13 @@ mod tests {
         let server_lock = data_dir.join(".server.lock");
         std::fs::write(&server_lock, format!("{}@test-host\n", std::process::id())).unwrap();
         let web_lock = OpenOptions::new().read(true).write(true).open(&server_lock).unwrap();
-        assert_eq!(unsafe { libc::flock(web_lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0);
+        assert!(platform::try_lock_exclusive(&web_lock).is_ok());
 
         let rejected = ProjectLease::acquire(&data_dir, None);
         assert!(rejected.is_err());
 
         let mut admitted = ProjectLease::acquire(&data_dir, Some(std::process::id() as i32)).expect("parent admitted");
         admitted.release();
-        unsafe { libc::flock(web_lock.as_raw_fd(), libc::LOCK_UN) };
+        platform::unlock_file(&web_lock);
     }
 }

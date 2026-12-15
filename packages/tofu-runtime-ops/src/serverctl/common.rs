@@ -290,7 +290,7 @@ pub fn to_sorted_json_string(v: &Value, pretty_indent: Option<usize>) -> OpsResu
 pub fn atomic_write_bytes(
     path: &Path,
     bytes: &[u8],
-    mode: Option<u32>,
+    _mode: Option<u32>,
     do_fsync: bool,
 ) -> OpsResult<()> {
     let parent = path
@@ -311,7 +311,7 @@ pub fn atomic_write_bytes(
         opts.write(true).create(true).truncate(true);
         #[cfg(unix)]
         {
-            if let Some(m) = mode {
+            if let Some(m) = _mode {
                 opts.mode(m);
             }
         }
@@ -322,7 +322,7 @@ pub fn atomic_write_bytes(
             file.sync_all()?;
         }
         #[cfg(unix)]
-        if let Some(m) = mode {
+        if let Some(m) = _mode {
             fs::set_permissions(&tmp, fs::Permissions::from_mode(m))?;
         }
         fs::rename(&tmp, path)?;

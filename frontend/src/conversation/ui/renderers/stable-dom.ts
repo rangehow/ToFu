@@ -933,7 +933,11 @@ export function endAnchoredScroller(scroller: HTMLElement, content: HTMLElement)
   if (existing) return existing;
   let pinned = true;
   const follow = (): void => {
-    if (pinned) scroller.scrollTop = scroller.scrollHeight;
+    // A hidden or detached scroller has no visible scroll range; skipping
+    // scrollHeight avoids forcing a synchronous Blink style recalc + layout
+    // inside commit() for every folded narration well.
+    if (!pinned || scroller.hidden || !scroller.isConnected) return;
+    scroller.scrollTop = scroller.scrollHeight;
   };
   // A closed or detached scroller has no layout and records no intent.
   const onScroll = (): void => {

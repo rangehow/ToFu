@@ -13,11 +13,17 @@ import type { Office, Person } from './model';
 import { createWorldScene, type OpenTarget, type WalkPlan } from './scene';
 import { watchTheme, worldTheme } from './skin';
 
-export interface OfficePorts { open(target: OpenTarget): void }
+export interface OfficePorts {
+  open(target: OpenTarget): void;
+  onViewChange?(zoom: number): void;
+  onMarqueeChange?(ids: string[], commit: boolean): void;
+  shortcut?(key: string): boolean;
+}
 
 function stateLabel(person: Person, waiting: boolean): string {
   if (person.emphasis === 'decision') return t(waiting ? 'world.state.atDoor' : 'world.state.asking');
   if (person.emphasis === 'exception') return t('world.state.exception');
+  if (person.state === 'waiting' && person.assignment?.status === 'blocked') return t('world.state.blocked');
   return t(person.state === 'working' ? 'world.state.working' : person.state === 'waiting' ? 'world.state.waiting' : 'world.state.idle');
 }
 
@@ -40,6 +46,9 @@ export function createOffice(ports: OfficePorts) {
     camera: stage.camera,
     fontFamily,
     art,
+    onViewChange: zoom => ports.onViewChange?.(zoom),
+    onMarqueeChange: (ids, commit) => ports.onMarqueeChange?.(ids, commit),
+    shortcut: key => ports.shortcut?.(key) ?? false,
     text: {
       get ownerPlate() { return t('world.office.owner'); },
       get watchdogPlate() { return t('world.role.watchdog'); },
@@ -50,6 +59,7 @@ export function createOffice(ports: OfficePorts) {
       document: kind => t(kind === 'deliverable' ? 'world.doc.deliverable' : 'world.doc.report'),
       pile: count => t('world.doc.pile', { count }),
       board: (done, total) => t('world.board.title', { done, total }),
+      roomBoardLabel: (team, done, total) => t('world.board.roomTitle', { team, done, total }),
       trophy: title => t('world.trophy.label', { title }),
       get trophyDetail() { return t('world.trophy.detail'); },
       trophyMore: count => t('world.trophy.more', { count }),
@@ -107,9 +117,13 @@ export function createOffice(ports: OfficePorts) {
     restoreFocus() { const id = lastFocused || lastSelected; if (id) stage.focusTarget(id); },
     /** Screen space a docked panel covers: the camera keeps the scale and pans within what stays visible. */
     setInsets(insets: Insets) { stage.setInsets(insets); },
-    zoomIn() { zoomAt(stage.camera, 1.25, viewCenter()); stage.wake(); },
-    zoomOut() { zoomAt(stage.camera, 0.8, viewCenter()); stage.wake(); },
+    zoomIn() { zoomAt(stage.camera, 1.25, viewCenter()); ports.onViewChange?.(stage.camera.zoom); stage.wake(); },
+    zoomOut() { zoomAt(stage.camera, 0.8, viewCenter()); ports.onViewChange?.(stage.camera.zoom); stage.wake(); },
     resetView() { stage.resetView(); },
+    setMarqueeMode(active: boolean) { stage.setMarqueeMode(active); },
+    isMarqueeMode: () => stage.isMarqueeMode(),
+    clearMarquee() { scene.clearMarquee(); },
+    marqueeIds: () => scene.marqueeIds(),
     setMotionPaused(paused: boolean) { stage.setMotionPaused(paused); },
     isMotionPaused: () => stage.still(),
     layout: () => scene.layout(),

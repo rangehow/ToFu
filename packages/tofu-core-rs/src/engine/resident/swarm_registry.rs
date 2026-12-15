@@ -423,7 +423,6 @@ impl SwarmSessionRegistry {
         })
     }
 
-    #[cfg(target_os = "linux")]
     pub(in crate::engine) fn observes_native_members(
         &self,
         owner: u64,

@@ -2041,6 +2041,103 @@ async fn desktop_status_offers_the_latest_downloadable_windows_installer() {
 }
 
 #[tokio::test]
+async fn desktop_status_and_download_support_windows_zip_and_aarch64_normalization() {
+    let dir = unique_scratch_dir("desktop_download_win_zip");
+    let dist = dir.join("desktop_dist");
+    std::fs::create_dir(&dist).unwrap();
+    let x64_zip = "Tofu-0.20.0-windows-x86_64.zip";
+    let arm_zip = "Tofu-0.20.0-windows-aarch64.zip";
+    let legacy_exe = "Tofu-Setup-0.19.10-win64.exe";
+    std::fs::write(
+        dist.join("manifest.json"),
+        json!({"artifacts": {
+            x64_zip: {
+                "filename": x64_zip,
+                "os": "windows",
+                "arch": "x86_64",
+                "label": "Windows (x64) portable ZIP",
+                "version": "0.20.0",
+                "source": "built",
+                "kind": "full"
+            },
+            arm_zip: {
+                "filename": arm_zip,
+                "os": "windows",
+                "arch": "aarch64",
+                "label": "Windows (ARM64) portable ZIP",
+                "version": "0.20.0",
+                "source": "built",
+                "kind": "full"
+            },
+            legacy_exe: {
+                "filename": legacy_exe,
+                "os": "windows",
+                "arch": "x86_64",
+                "label": "Windows installer",
+                "version": "0.19.10",
+                "source": "mirrored",
+                "kind": "full"
+            }
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(dist.join(x64_zip), b"PK\x03\x04x64").unwrap();
+    std::fs::write(dist.join(arm_zip), b"PK\x03\x04arm64").unwrap();
+    std::fs::write(dist.join(legacy_exe), b"MZlegacy").unwrap();
+
+    let srv = spawn_host(
+        Wave6MockStore::new(),
+        AuthMode::Private,
+        default_tokens(),
+        dir,
+    )
+    .await;
+
+    let arm_headers = [
+        ("Authorization", "Bearer tofu_admin_1"),
+        ("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"),
+        ("Sec-CH-UA-Arch", "\"arm\""),
+    ];
+    let arm_status = send(srv.addr, "GET", "/api/v4/desktop/status", &arm_headers).await;
+    assert_eq!(arm_status.status, 200);
+    let arm_body = arm_status.json();
+    let arm_downloads = arm_body["data"]["downloads"].as_array().unwrap();
+    assert_eq!(arm_downloads.len(), 1, "{arm_body}");
+    assert_eq!(arm_downloads[0]["arch"], "arm64");
+    assert_eq!(arm_downloads[0]["filename"], arm_zip);
+
+    let zip_resp = send(
+        srv.addr,
+        "GET",
+        &format!("/api/v4/desktop/download/{arm_zip}"),
+        &arm_headers,
+    )
+    .await;
+    assert_eq!(zip_resp.status, 200);
+    assert_eq!(
+        zip_resp.headers.get("content-type").map(String::as_str),
+        Some("application/zip")
+    );
+    assert_eq!(zip_resp.body, b"PK\x03\x04arm64");
+
+    let x64_headers = [
+        ("Authorization", "Bearer tofu_admin_1"),
+        ("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"),
+    ];
+    let x64_status = send(srv.addr, "GET", "/api/v4/desktop/status", &x64_headers).await;
+    assert_eq!(x64_status.status, 200);
+    let x64_body = x64_status.json();
+    let x64_downloads = x64_body["data"]["downloads"].as_array().unwrap();
+    assert_eq!(x64_downloads.len(), 2, "{x64_body}");
+    let names: Vec<&str> = x64_downloads
+        .iter()
+        .filter_map(|row| row["filename"].as_str())
+        .collect();
+    assert_eq!(names, vec![legacy_exe, x64_zip]);
+}
+
+#[tokio::test]
 async fn wave6_automations_skill_source_roundtrip_redaction_and_isolation() {
     let store = Wave6MockStore::new();
     let dir = unique_scratch_dir("auto_skill_source");

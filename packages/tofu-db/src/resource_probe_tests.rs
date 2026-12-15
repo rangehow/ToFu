@@ -309,6 +309,7 @@ fn explicit_overrides_win_with_their_historical_clamps() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn parsing_rejects_overflow_and_path_traversal() {
     assert_eq!(

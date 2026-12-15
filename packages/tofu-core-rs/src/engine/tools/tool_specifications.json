@@ -2810,6 +2810,21 @@
           },
           "spec": {
             "type": "object"
+          },
+          "palette": {
+            "type": "string",
+            "enum": [
+              "editorial",
+              "okabe_ito",
+              "nature",
+              "acl"
+            ]
+          },
+          "compile_preview": {
+            "type": "boolean"
+          },
+          "attach_preview": {
+            "type": "boolean"
           }
         }
       }
@@ -2819,13 +2834,31 @@
     "type": "function",
     "function": {
       "name": "paper_audit",
-      "description": "Run the full CCF-A readiness audit across the paper project: LaTeX syntax, tabular column counts, smart numeric provenance against workspace source_files, citation key integrity vs refs.bib, required ablation arms, vector figure QA, anti-AI-slop & transition-stuffing lint, and empirical Best-Paper depth/equation/orphan-float checks.",
+      "description": "Run the full ACL/CCF-A readiness audit across the paper project: LaTeX syntax, tabular column counts, booktabs table QA, strict numeric provenance against workspace source_files (blocking .bib volume/pages leaks), citation key integrity vs refs.bib, required ablation arms, vector figure QA, ACL/venue conformance (anonymity, page limit, mandatory unnumbered Limitations, Ethics), compiled PDF text-overlap & margin-overflow geometry audit, anti-AI-slop lint, and empirical Best-Paper depth checks.",
       "parameters": {
         "type": "object",
         "properties": {
           "project_dir": {
             "type": "string",
             "description": "Workspace-relative paper directory (default 'paper')."
+          },
+          "venue": {
+            "type": "string",
+            "description": "Target venue override (defaults to venue recorded by paper_frame)."
+          },
+          "stage": {
+            "type": "string",
+            "enum": [
+              "submission",
+              "camera_ready"
+            ]
+          },
+          "paper_type": {
+            "type": "string",
+            "enum": [
+              "long",
+              "short"
+            ]
           },
           "source_files": {
             "type": "array",
@@ -3104,7 +3137,9 @@
             "type": "string",
             "enum": [
               "editorial",
-              "okabe_ito"
+              "okabe_ito",
+              "nature",
+              "acl"
             ]
           },
           "compile_preview": {
@@ -3121,7 +3156,7 @@
     "type": "function",
     "function": {
       "name": "paper_frame",
-      "description": "Scaffold a publication-grade CCF-A LaTeX paper project (main.tex with venue layout, pure-vector TikZ/pgfplots/booktabs palette preamble, refs.bib, sections/*.tex, figures/, tables/) and return per-section CCF-A writing blueprints. Always call this first instead of hand-writing a LaTeX preamble.",
+      "description": "Scaffold a publication-grade ACL/CCF-A LaTeX paper project (main.tex with authentic venue layout, float-hygiene preamble, pure-vector TikZ/pgfplots/booktabs colorblind-safe palette preamble, refs.bib, sections/*.tex, figures/, tables/) and return per-section writing blueprints. For ACL/ARR venues, emits Conclusion before unnumbered exempt Limitations & Ethics Statement so body_pages excludes them cleanly.",
       "parameters": {
         "type": "object",
         "required": [
@@ -3134,7 +3169,24 @@
           },
           "venue": {
             "type": "string",
-            "description": "Target venue label (e.g. 'ICML 2026', 'NeurIPS 2026', 'ICLR 2026', 'ACL 2026', 'CVPR 2026', 'AAAI 2026')."
+            "description": "Target venue label (e.g. 'ACL 2027', 'EMNLP 2026', 'ARR', 'ICML 2026', 'NeurIPS 2026', 'ICLR 2026', 'CVPR 2026')."
+          },
+          "stage": {
+            "type": "string",
+            "enum": [
+              "submission",
+              "camera_ready"
+            ]
+          },
+          "paper_type": {
+            "type": "string",
+            "enum": [
+              "long",
+              "short"
+            ]
+          },
+          "page_limit": {
+            "type": "integer"
           },
           "title": {
             "type": "string"
@@ -3157,7 +3209,9 @@
             "type": "string",
             "enum": [
               "editorial",
-              "okabe_ito"
+              "okabe_ito",
+              "nature",
+              "acl"
             ]
           },
           "two_column": {
@@ -3366,6 +3420,12 @@
               "wide": {
                 "type": "boolean"
               },
+              "caption_below": {
+                "type": "boolean"
+              },
+              "footnote": {
+                "type": "string"
+              },
               "column_groups": {
                 "type": "array",
                 "items": {
@@ -3390,7 +3450,9 @@
             "type": "string",
             "enum": [
               "editorial",
-              "okabe_ito"
+              "okabe_ito",
+              "nature",
+              "acl"
             ]
           },
           "compile_preview": {

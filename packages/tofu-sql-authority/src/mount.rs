@@ -67,45 +67,56 @@ pub fn classify(filesystem_type: &str) -> &'static str {
     }
 }
 
+#[cfg(not(windows))]
 fn decode(value: &str) -> String {
     value.replace("\\040", " ").replace("\\011", "\t").replace("\\012", "\n").replace("\\134", "\\")
 }
 
 pub fn describe(path: &Path) -> Mount {
-    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let resolved = resolved.to_string_lossy().into_owned();
-    let text = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
-    let mut best_mount = String::new();
-    let mut best_type = String::new();
-    for line in text.lines() {
-        let Some((before, after)) = line.split_once(" - ") else { continue };
-        let fields: Vec<&str> = before.split_whitespace().collect();
-        let Some(filesystem) = after.split_whitespace().next() else { continue };
-        if fields.len() < 5 {
-            continue;
+    #[cfg(windows)]
+    {
+        if let Some((mount_point, filesystem_type, storage_class)) = crate::platform::windows_volume_info(path) {
+            return Mount { filesystem_type, mount_point, storage_class };
         }
-        let mount_point = decode(fields[4]);
-        let normalized = {
-            let trimmed = mount_point.trim_end_matches('/');
-            if trimmed.is_empty() {
-                "/".to_owned()
-            } else {
-                trimmed.to_owned()
-            }
-        };
-        let prefix = format!("{}/", normalized.trim_end_matches('/'));
-        if !(resolved == normalized || resolved.starts_with(&prefix)) {
-            continue;
-        }
-        if normalized.len() >= best_mount.len() {
-            best_mount = normalized;
-            best_type = filesystem.to_owned();
-        }
+        Mount { filesystem_type: "unknown".into(), mount_point: String::new(), storage_class: "unknown" }
     }
-    Mount {
-        storage_class: classify(&best_type),
-        filesystem_type: if best_type.is_empty() { "unknown".into() } else { best_type },
-        mount_point: best_mount,
+    #[cfg(not(windows))]
+    {
+        let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let resolved = resolved.to_string_lossy().into_owned();
+        let text = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+        let mut best_mount = String::new();
+        let mut best_type = String::new();
+        for line in text.lines() {
+            let Some((before, after)) = line.split_once(" - ") else { continue };
+            let fields: Vec<&str> = before.split_whitespace().collect();
+            let Some(filesystem) = after.split_whitespace().next() else { continue };
+            if fields.len() < 5 {
+                continue;
+            }
+            let mount_point = decode(fields[4]);
+            let normalized = {
+                let trimmed = mount_point.trim_end_matches('/');
+                if trimmed.is_empty() {
+                    "/".to_owned()
+                } else {
+                    trimmed.to_owned()
+                }
+            };
+            let prefix = format!("{}/", normalized.trim_end_matches('/'));
+            if !(resolved == normalized || resolved.starts_with(&prefix)) {
+                continue;
+            }
+            if normalized.len() >= best_mount.len() {
+                best_mount = normalized;
+                best_type = filesystem.to_owned();
+            }
+        }
+        Mount {
+            storage_class: classify(&best_type),
+            filesystem_type: if best_type.is_empty() { "unknown".into() } else { best_type },
+            mount_point: best_mount,
+        }
     }
 }
 
@@ -137,7 +148,6 @@ fn persistence(path: &Path, storage_class: &str) -> &'static str {
 /// (never refuse on) its latency.
 pub fn filesystem_preflight(data_dir: &Path) -> Result<Value, crate::error::StorageError> {
     use std::io::Write;
-    use std::os::fd::AsRawFd;
 
     let unavailable = || {
         crate::error::StorageError::new(
@@ -146,14 +156,7 @@ pub fn filesystem_preflight(data_dir: &Path) -> Result<Value, crate::error::Stor
         )
     };
     std::fs::create_dir_all(data_dir).map_err(|_| unavailable())?;
-    let free_bytes = {
-        let path = std::ffi::CString::new(data_dir.as_os_str().as_encoded_bytes()).map_err(|_| unavailable())?;
-        let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
-        if unsafe { libc::statvfs(path.as_ptr(), &mut stat) } != 0 {
-            return Err(unavailable());
-        }
-        stat.f_bavail as u64 * stat.f_frsize as u64
-    };
+    let free_bytes = crate::platform::volume_space(data_dir).map_err(|_| unavailable())?.available_bytes;
     let minimum: u64 = match std::env::var("TOFU_STORAGE_MIN_FREE_BYTES").ok().filter(|raw| !raw.is_empty()) {
         Some(raw) => raw.trim().parse().map_err(|_| unavailable())?,
         None => 256 * 1024 * 1024,
@@ -177,17 +180,15 @@ pub fn filesystem_preflight(data_dir: &Path) -> Result<Value, crate::error::Stor
         if std::fs::read(&target)? != payload {
             return Err(std::io::Error::other("atomic replacement content mismatch"));
         }
-        std::fs::File::open(data_dir)?.sync_all()?;
+        crate::platform::sync_directory(data_dir)?;
         let lock = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&lock_path)?;
-        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            return Err(std::io::Error::last_os_error());
-        }
+        crate::platform::try_lock_exclusive(&lock)?;
         let contender = std::fs::OpenOptions::new().read(true).write(true).open(&lock_path)?;
-        let excluded = unsafe { libc::flock(contender.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0;
+        let excluded = crate::platform::try_lock_exclusive(&contender).is_err();
         if !excluded {
-            unsafe { libc::flock(contender.as_raw_fd(), libc::LOCK_UN) };
+            crate::platform::unlock_file(&contender);
         }
-        unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_UN) };
+        crate::platform::unlock_file(&lock);
         Ok(excluded)
     };
     let outcome = probe();

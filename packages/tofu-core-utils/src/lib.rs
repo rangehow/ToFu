@@ -16,7 +16,6 @@ pub mod git_checkpoint;
 pub mod json_store;
 pub mod key_stats;
 pub mod llm_sanitize;
-#[cfg(unix)]
 pub mod mcp_settings;
 pub mod network_auth;
 pub mod pricing;

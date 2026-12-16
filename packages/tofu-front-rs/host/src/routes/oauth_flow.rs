@@ -1479,16 +1479,21 @@ pub(crate) async fn sync_oauth_provider_with_store(
             if let Some(ref profile) = item.inference_profile {
                 offering["inference_profile"] = profile.clone();
             }
-            doc_obj["offerings"].as_array_mut().unwrap().push(offering);
-            doc_obj["deployments"].as_array_mut().unwrap().push(json!({
-                "deployment_id": deployment_id,
-                "offering_id": offering_id,
-                "connection_id": connection_id,
-                "wire_model_id": mid,
-                "identity_confidence": "high",
-                "probe_status": "unprobed",
-                "priority": 100,
-            }));
+            if let Some(offerings) = doc_obj.get_mut("offerings").and_then(Value::as_array_mut) {
+                offerings.push(offering);
+            }
+            if let Some(deployments) = doc_obj.get_mut("deployments").and_then(Value::as_array_mut)
+            {
+                deployments.push(json!({
+                    "deployment_id": deployment_id,
+                    "offering_id": offering_id,
+                    "connection_id": connection_id,
+                    "wire_model_id": mid,
+                    "identity_confidence": "high",
+                    "probe_status": "unprobed",
+                    "priority": 100,
+                }));
+            }
         }
     }
 

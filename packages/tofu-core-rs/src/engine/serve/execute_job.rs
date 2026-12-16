@@ -1131,14 +1131,13 @@ fn execute_conversation_attempt(
             );
             return;
         };
-        attempt_config = json!({
-            "model":attempt["config"]["model"],
-            "maxTokens":admission.output_cap().max(1),
-            "tools":[],"autoTurnRetryMax":0,"streamingToolExec":false,
-        })
-        .as_object()
-        .unwrap()
-        .clone();
+        attempt_config = serde_json::Map::from_iter([
+            ("model".to_owned(), attempt["config"]["model"].clone()),
+            ("maxTokens".to_owned(), json!(admission.output_cap().max(1))),
+            ("tools".to_owned(), json!([])),
+            ("autoTurnRetryMax".to_owned(), json!(0)),
+            ("streamingToolExec".to_owned(), json!(false)),
+        ]);
         Some(admission)
     } else {
         None

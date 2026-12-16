@@ -38,6 +38,10 @@ export interface CompactionHistoryRow {
   readonly hasReceipt: boolean;
   readonly resultStatus: string;
   readonly resultStrategy: string;
+  readonly reasonCode: string;
+  readonly resultLayer: string;
+  readonly resultPhase: string;
+  readonly resultImplementation: string;
   readonly ts: number;
   readonly status: 'done';
 }
@@ -148,6 +152,10 @@ function projectHistory(
       hasReceipt: Boolean(archive.hasReceipt),
       resultStatus: textValue(archive.resultStatus, 'legacy'),
       resultStrategy: textValue(archive.resultStrategy),
+      reasonCode: textValue(archive.reasonCode),
+      resultLayer: textValue(archive.resultLayer),
+      resultPhase: textValue(archive.resultPhase),
+      resultImplementation: textValue(archive.resultImplementation),
       ts: numberValue(archive.createdAt),
       status: 'done' as const,
     });

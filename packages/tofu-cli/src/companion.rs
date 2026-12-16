@@ -536,25 +536,24 @@ impl CompanionHttp for UreqCompanionHttp {
         body: Option<&Value>,
         timeout: Duration,
     ) -> Result<HttpJsonResponse, String> {
-        let agent = tofu_core_utils::network_auth::sync_http::SyncHttpClient::new()
+        let client = tofu_core_utils::network_auth::sync_http::SyncHttpClient::new()
             .connect_timeout(timeout.min(Duration::from_secs(5)))
             .read_timeout(timeout);
-        let mut req = agent
+        let mut req = client
             .request(method, url)
             .header("Accept", "application/json");
         for (name, val) in headers {
-            req = req.header(*name, val.clone());
+            req = req.header(*name, val.as_str());
         }
         let resp = if let Some(payload) = body {
+            req = req.header("Content-Type", "application/json");
             let encoded = serde_json::to_string(payload)
                 .map_err(|e| format!("failed encoding JSON request body: {e}"))?;
-            req.header("Content-Type", "application/json")
-                .send_bytes_raw(encoded.as_bytes())
-                .map_err(|err| format!("transport error ({url}): {err}"))?
+            req.send_bytes_raw(encoded.as_bytes())
         } else {
             req.call_raw()
-                .map_err(|err| format!("transport error ({url}): {err}"))?
-        };
+        }
+        .map_err(|err| format!("transport error ({url}): {err}"))?;
         let status = resp.status();
         let mut raw = Vec::new();
         resp.into_reader()

@@ -655,9 +655,9 @@ fn run_runtime_mode(args: &HealthcheckArgs) -> i32 {
 
     // 2. Storage authority snapshot (strict contract: storage.ready == true)
     let storage = health.get("storage").and_then(Value::as_object);
-    let storage_ok = storage.is_some_and(|s| s.get("ready") == Some(&Value::Bool(true)));
-    let storage_msg = if storage_ok {
-        let s = storage.unwrap();
+    let storage_ready = storage.filter(|s| s.get("ready") == Some(&Value::Bool(true)));
+    let storage_ok = storage_ready.is_some();
+    let storage_msg = if let Some(s) = storage_ready {
         let backend = s.get("backend").and_then(Value::as_str).unwrap_or("?");
         let pid = s
             .get("pid")

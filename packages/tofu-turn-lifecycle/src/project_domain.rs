@@ -756,16 +756,12 @@ pub fn normalize_and_validate_head(
         })
     } else {
         let messages = raw.get("messages").cloned().unwrap_or(Value::Null);
-        let (sealed, unlocated) = if raw.get("sealed").is_none() && messages.is_array() {
-            (
-                Value::from(0),
-                Value::from(messages.as_array().unwrap().len() as i64),
-            )
-        } else {
-            (
-                raw.get("sealed").cloned().unwrap_or(Value::Null),
+        let (sealed, unlocated) = match (raw.get("sealed"), messages.as_array()) {
+            (None, Some(ms)) => (Value::from(0), Value::from(ms.len() as i64)),
+            (sealed_opt, _) => (
+                sealed_opt.cloned().unwrap_or(Value::Null),
                 raw.get("unlocated").cloned().unwrap_or(Value::Null),
-            )
+            ),
         };
         let tickets = raw.get("tickets").cloned().unwrap_or(Value::from(0));
         let voided = raw.get("voided").cloned().unwrap_or(json!([]));
@@ -944,25 +940,23 @@ pub fn prepare_submit_message(
     max_chars: usize,
     max_bytes: usize,
 ) -> Result<Value, RpcError> {
-    let text = args.get("content").and_then(Value::as_str);
-    let key = args.get("idempotency_key").and_then(Value::as_str);
     let kind = args
         .get("kind")
         .and_then(Value::as_str)
         .unwrap_or("reference");
-    let valid = text.is_some_and(|t| {
-        !t.trim().is_empty() && t.chars().count() <= max_chars && t.len() <= max_bytes
-    }) && key.is_some_and(|k| {
-        let l = k.chars().count();
-        (1..=256).contains(&l)
-    }) && MESSAGE_KINDS.contains(&kind);
-    if !valid {
+    let text = args
+        .get("content")
+        .and_then(Value::as_str)
+        .filter(|t| !t.trim().is_empty() && t.chars().count() <= max_chars && t.len() <= max_bytes);
+    let key = args
+        .get("idempotency_key")
+        .and_then(Value::as_str)
+        .filter(|k| (1..=256).contains(&k.chars().count()));
+    let (Some(text), Some(key), true) = (text, key, MESSAGE_KINDS.contains(&kind)) else {
         return Err(crate::error::project_message(
             "Invalid message content, kind or idempotency identity",
         ));
-    }
-    let text = text.unwrap();
-    let key = key.unwrap();
+    };
     let uuid_input = format!("{mailbox_key}:{sender}:{key}");
     let message_id = Uuid::new_v5(&Uuid::NAMESPACE_URL, uuid_input.as_bytes())
         .hyphenated()

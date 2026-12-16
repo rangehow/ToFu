@@ -857,12 +857,15 @@ pub fn routing_join_buckets(
                 || (req_scoped && pin.is_empty())
                 || !caps.contains("text")
                 || has_non_chat
-                || matches.map(Vec::len) != Some(1)
             {
                 valid = false;
                 break;
             }
-            let pidx = matches.unwrap()[0];
+            let Some([pidx]) = matches.map(Vec::as_slice) else {
+                valid = false;
+                break;
+            };
+            let pidx = *pidx;
             let access = profiles[pidx]
                 .as_object()
                 .and_then(|o| o.get("provenance"))
@@ -891,13 +894,14 @@ pub fn routing_join_buckets(
         }
         let pairs: Vec<Value> = joined.into_iter().map(|(s, p)| json!([s, p])).collect();
         if scopes.len() == 1 {
-            let (ap, acc, bil) = scopes.into_iter().next().unwrap();
-            out.push(json!({
-                "key": [key0, key1],
-                "pairs": pairs,
-                "scope": [ap, acc, bil],
-                "nativeOnly": false,
-            }));
+            if let Some((ap, acc, bil)) = scopes.into_iter().next() {
+                out.push(json!({
+                    "key": [key0, key1],
+                    "pairs": pairs,
+                    "scope": [ap, acc, bil],
+                    "nativeOnly": false,
+                }));
+            }
         } else if allow_mixed_scope {
             out.push(json!({
                 "key": [key0, key1],

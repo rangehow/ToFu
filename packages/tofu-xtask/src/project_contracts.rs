@@ -353,7 +353,17 @@ const COORDINATION_EXPORTS: &[(&str, &str)] = &[
     ("CoordinatorProgressTask", "progressTask"),
     ("CoordinatorProgressBoard", "progressBoard"),
     ("CoordinatorProgressTranslation", "progressTranslation"),
+    ("CoordinatorProgressWaitKind", "progressWaitKind"),
+    (
+        "CoordinatorProgressWaitDiagnostics",
+        "progressWaitDiagnostics",
+    ),
     ("CoordinatorProgressState", "progressState"),
+    ("CoordinatorProgressReviveRequest", "progressReviveRequest"),
+    (
+        "CoordinatorProgressReviveResponse",
+        "progressReviveResponse",
+    ),
     ("CoordinatorProgressHistoryGroup", "progressHistoryGroup"),
     ("CoordinatorProgressHistoryTask", "progressHistoryTask"),
     ("CoordinatorProgressHistoryPage", "progressHistoryPage"),

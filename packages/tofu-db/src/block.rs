@@ -513,21 +513,34 @@ impl BlockPayloadCache {
         if let Some(removed) = self.entries.remove(&id) {
             self.resident_bytes -= removed.charge;
             if self.entries.is_empty() {
-                self.clock.clear();
-            } else if self.clock.len() > self.entries.len().saturating_mul(2) {
-                let entries = &self.entries;
-                self.clock.retain(|(candidate, generation)| {
-                    entries
-                        .get(candidate)
-                        .is_some_and(|entry| entry.generation == *generation)
-                });
+                self.entries = HashMap::new();
+                self.clock = VecDeque::new();
+            } else {
+                if self.clock.len() > self.entries.len().saturating_mul(2) {
+                    let entries = &self.entries;
+                    self.clock.retain(|(candidate, generation)| {
+                        entries
+                            .get(candidate)
+                            .is_some_and(|entry| entry.generation == *generation)
+                    });
+                    if self.clock.capacity() > self.clock.len().saturating_mul(2) {
+                        self.clock.shrink_to_fit();
+                    }
+                }
+                if self.entries.capacity() > self.entries.len().saturating_mul(4) {
+                    self.entries.shrink_to_fit();
+                }
             }
         }
     }
 
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
     fn clear(&mut self) {
-        self.entries.clear();
-        self.clock.clear();
+        self.entries = HashMap::new();
+        self.clock = VecDeque::new();
         self.resident_bytes = 0;
     }
 
@@ -975,10 +988,6 @@ pub struct BlockStore {
     /// builds, and the maintenance worker derives each later publication's
     /// table off the authority mutex.
     catalog_locations: RwLock<Option<PublishedCatalogLocations>>,
-    /// The table the published one replaced. The next derivation writes into
-    /// it once no reader holds it, so the published table and this spare
-    /// alternate as the two allocations every derivation reuses.
-    retired_catalog_locations: Mutex<Option<Arc<CatalogLocationTable>>>,
     /// Event-driven wakeup callback registered by the maintenance drain driver
     /// so catalog updates trigger location derivation without idle polling.
     catalog_location_wake: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
@@ -1563,6 +1572,12 @@ impl TraversalReader<'_> {
         })
     }
 
+    pub(crate) fn location_table(&self) -> Option<&CatalogLocationTable> {
+        self.locations
+            .as_ref()
+            .map(|(_, locations)| locations.as_ref())
+    }
+
     #[cfg(test)]
     pub(crate) fn location_table_mut_for_test(&mut self) -> Option<&mut CatalogLocationTable> {
         // A private copy: the published table stays intact.
@@ -1910,7 +1925,6 @@ impl BlockStore {
             next_payload_catalog_publication: AtomicU64::new(0),
             installed_payload_catalog_publication: AtomicU64::new(0),
             catalog_locations: RwLock::new(None),
-            retired_catalog_locations: Mutex::new(None),
             catalog_location_wake: Mutex::new(None),
             pending: Mutex::new(PendingBlocks::default()),
             pending_count: AtomicUsize::new(0),
@@ -2016,7 +2030,6 @@ impl BlockStore {
             next_payload_catalog_publication: AtomicU64::new(0),
             installed_payload_catalog_publication: AtomicU64::new(0),
             catalog_locations: RwLock::new(None),
-            retired_catalog_locations: Mutex::new(None),
             catalog_location_wake: Mutex::new(None),
             pending: Mutex::new(PendingBlocks::default()),
             pending_count: AtomicUsize::new(0),
@@ -5033,6 +5046,14 @@ impl BlockStore {
             .load(Ordering::Acquire)
     }
 
+    #[cfg(test)]
+    pub(crate) fn payload_routing_resident_bytes_for_test(&self) -> usize {
+        self.payload_routing
+            .read()
+            .map(|routing| routing.resident_bytes())
+            .unwrap_or(0)
+    }
+
     /// (built, negative answers cover the installed catalog).
     #[cfg(test)]
     pub(crate) fn packed_filter_state_for_test(&self) -> (bool, bool) {
@@ -5113,12 +5134,12 @@ impl BlockStore {
         });
         drop(published);
         // Drop the replaced location table immediately outside the catalog
-        // lock instead of permanently parking a second ~1.9 GiB copy in RAM:
-        // COW tombstoned `CatalogLocationTable` derivations share untouched
-        // runs zero-copy via `Arc` and never need a parked spare copy.
+        // lock and return freed arena pages to the OS instead of leaving a
+        // superseded table parked in RAM.
+        let had_replaced = replaced.is_some();
         drop(replaced);
-        if let Ok(mut retired) = self.retired_catalog_locations.lock() {
-            *retired = None;
+        if had_replaced {
+            crate::reclaim_allocator_memory();
         }
         if publication != installed {
             self.notify_catalog_location_wake();
@@ -5190,15 +5211,7 @@ impl BlockStore {
         let catalog = manifest
             .as_ref()
             .map_or(&[][..], |manifest| manifest.segments.as_slice());
-        // A spare a reader still holds is left to that reader, which frees
-        // it; this derivation then allocates.
-        let spare = self
-            .retired_catalog_locations
-            .lock()
-            .ok()
-            .and_then(|mut retired| retired.take())
-            .and_then(|table| Arc::try_unwrap(table).ok());
-        let derived = Arc::new(store.derive_location_table(&previous, catalog, spare)?);
+        let derived = Arc::new(store.derive_location_table(&previous, catalog, None)?);
         drop(previous);
         self.publish_catalog_locations(captured, &derived, "derive", started);
         Ok(true)
@@ -5566,18 +5579,25 @@ impl BlockStore {
                 .read()
                 .map_err(|_| io::Error::other("payload manifest lock was poisoned"))?;
             if let Some(manifest) = manifest.as_ref() {
+                let routing_budget = store.routing_budget_bytes();
                 let mut routing = self
                     .payload_routing
                     .write()
                     .map_err(|_| io::Error::other("payload routing lock was poisoned"))?;
-                *routing = crate::payload_routing::PayloadRouting::build(
-                    manifest,
-                    Some(store),
-                    &routing,
-                    &Default::default(),
-                    store.routing_budget_bytes(),
-                    false,
-                );
+                // With `read_indexes = false`, no fallback segment can be
+                // promoted; if every catalog segment is already accounted for
+                // and the current routes fit inside the new budget, rebuilding
+                // would allocate an identical duplicate table for nothing.
+                if !routing.covers_manifest(manifest) || routing.routed_bytes() > routing_budget {
+                    *routing = crate::payload_routing::PayloadRouting::build(
+                        manifest,
+                        Some(store),
+                        &routing,
+                        &Default::default(),
+                        routing_budget,
+                        false,
+                    );
+                }
             }
         }
         Ok(())
@@ -6514,30 +6534,44 @@ impl BlockStore {
     }
 
     /// Evicts every cached payload of the dropped segments that is absent from
-    /// all added segments. Both sides use verified indexes and exact
-    /// membership; dropped files are still present because retirement parks
-    /// them only after installation.
+    /// all added segments. Both sides use verified indexes without admitting
+    /// segments into `OpenSegmentCache` or building throwaway Bloom filters;
+    /// dropped files are still present because retirement parks them only
+    /// after installation.
     fn evict_payloads_of_dropped_segments(
         &self,
         dropped: &[PayloadSegmentReference],
         added: &[PayloadSegmentReference],
     ) -> io::Result<()> {
+        if self
+            .cache
+            .read()
+            .map_err(|_| io::Error::other("block cache lock was poisoned"))?
+            .is_empty()
+        {
+            return Ok(());
+        }
         let store = self.payload_segment_store()?;
-        let mut survivors = Vec::with_capacity(added.len());
+        let survivor_capacity: usize = added
+            .iter()
+            .map(|reference| reference.block_count as usize)
+            .sum();
+        let mut survivors = HashSet::with_capacity(survivor_capacity);
         for reference in added {
-            let segment = store.open_segment_cached(reference.segment_id)?;
-            validate_open_segment(&segment, reference)?;
-            survivors.push(segment);
+            store.visit_verified_index_block_ids(reference, |block_id| {
+                survivors.insert(block_id);
+            })?;
         }
         let mut evicted = Vec::new();
         for reference in dropped {
-            let segment = store.open_segment(reference.segment_id)?;
-            validate_open_segment(&segment, reference)?;
-            evicted.extend(
-                segment
-                    .block_ids()
-                    .filter(|id| !survivors.iter().any(|survivor| survivor.contains(*id))),
-            );
+            store.visit_verified_index_block_ids(reference, |block_id| {
+                if !survivors.contains(&block_id) {
+                    evicted.push(block_id);
+                }
+            })?;
+        }
+        if evicted.is_empty() {
+            return Ok(());
         }
         let mut cache = self
             .cache

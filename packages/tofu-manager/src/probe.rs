@@ -557,14 +557,19 @@ pub fn probe_application_readiness(
     preferred_scheme: &str,
     timeout: f64,
 ) -> Object {
-    let mut result = json!({
-        "health": false, "liveness": false, "ready": false, "scheme": null, "url": null,
-        "liveUrl": null, "payloadPid": null, "pidMatches": false, "livenessError": "",
-        "readinessError": "", "readinessState": null, "storageState": null,
-    })
-    .as_object()
-    .unwrap()
-    .clone();
+    let mut result = Object::new();
+    result.insert("health".into(), Value::Bool(false));
+    result.insert("liveness".into(), Value::Bool(false));
+    result.insert("ready".into(), Value::Bool(false));
+    result.insert("scheme".into(), Value::Null);
+    result.insert("url".into(), Value::Null);
+    result.insert("liveUrl".into(), Value::Null);
+    result.insert("payloadPid".into(), Value::Null);
+    result.insert("pidMatches".into(), Value::Bool(false));
+    result.insert("livenessError".into(), Value::String(String::new()));
+    result.insert("readinessError".into(), Value::String(String::new()));
+    result.insert("readinessState".into(), Value::Null);
+    result.insert("storageState".into(), Value::Null);
     let Some(expected_pid) = expected_pid else {
         result.insert(
             "livenessError".into(),

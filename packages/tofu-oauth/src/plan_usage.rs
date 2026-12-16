@@ -591,11 +591,12 @@ pub fn op_summarize_plan_usage(payload: &Value) -> PlanUsageResult {
             "reason": "credential_unavailable",
         }));
     }
-    if accounts.len() == 1 {
-        let only = accounts.values().next().unwrap();
-        if only.get("status").and_then(Value::as_str) != Some("ok") {
-            return Ok(only.clone());
-        }
+    if let Some(only) = (accounts.len() == 1)
+        .then(|| accounts.values().next())
+        .flatten()
+        .filter(|only| only.get("status").and_then(Value::as_str) != Some("ok"))
+    {
+        return Ok(only.clone());
     }
     let mut summary = Map::new();
     summary.insert(

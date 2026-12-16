@@ -81,15 +81,13 @@ impl NativeExecution {
             "main_file": request.main_file.clone(),
             "label": if request.label.is_empty() { "Local paper" } else { &request.label },
         });
+        let mut register_payload = serde_json::Map::new();
+        register_payload.insert("user_id".to_owned(), Value::from(request.owner_user_id));
+        register_payload.insert("source".to_owned(), source);
         let registered = client
             .command(
                 "paper.document.register",
-                Some(
-                    &json!({"user_id": request.owner_user_id, "source": source})
-                        .as_object()
-                        .cloned()
-                        .unwrap(),
-                ),
+                Some(&register_payload),
                 None,
                 None,
             )
@@ -115,23 +113,16 @@ impl NativeExecution {
                 .as_bytes()
             )
         );
+        let mut request_payload = serde_json::Map::new();
+        request_payload.insert("user_id".to_owned(), Value::from(request.owner_user_id));
+        request_payload.insert("document_id".to_owned(), Value::String(document_id.clone()));
+        request_payload.insert(
+            "conversation_id".to_owned(),
+            Value::String(request.conversation_id.clone()),
+        );
+        request_payload.insert("request_key".to_owned(), Value::String(request_key));
         let requested = client
-            .command(
-                "paper.document.request",
-                Some(
-                    &json!({
-                        "user_id": request.owner_user_id,
-                        "document_id": document_id,
-                        "conversation_id": request.conversation_id,
-                        "request_key": request_key,
-                    })
-                    .as_object()
-                    .cloned()
-                    .unwrap(),
-                ),
-                None,
-                None,
-            )
+            .command("paper.document.request", Some(&request_payload), None, None)
             .map_err(|error| {
                 TaskExecutionFailure::new(
                     StatusCode::BAD_GATEWAY,

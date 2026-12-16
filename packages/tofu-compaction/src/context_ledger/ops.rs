@@ -1800,6 +1800,12 @@ fn mirror_episode_archive(
         ))
     );
     let mut messages = Vec::new();
+    let mut raw_tokens_before: u64 = 0;
+    let mut l1_tokens_before: u64 = 0;
+    let mut span_count: u64 = 0;
+    let mut user_span_count: u64 = 0;
+    let mut assistant_span_count: u64 = 0;
+    let mut tool_span_count: u64 = 0;
     let metas = read_span_metas_range(
         store,
         owner,
@@ -1807,12 +1813,30 @@ fn mirror_episode_archive(
         episode.covered_seq_range.1,
     )?;
     for span_meta in metas {
+        span_count = span_count.saturating_add(1);
+        raw_tokens_before = raw_tokens_before.saturating_add(u64::from(span_meta.raw_token_cost));
+        l1_tokens_before = l1_tokens_before.saturating_add(u64::from(span_meta.l1_token_cost));
         let role = match span_meta.role {
-            SpanRole::User => "user",
-            SpanRole::Assistant => "assistant",
-            SpanRole::SubFrameReceipt { .. } => "user",
-            SpanRole::ToolResult { .. } => "tool",
+            SpanRole::User => {
+                user_span_count = user_span_count.saturating_add(1);
+                "user"
+            }
+            SpanRole::Assistant => {
+                assistant_span_count = assistant_span_count.saturating_add(1);
+                "assistant"
+            }
+            SpanRole::SubFrameReceipt { .. } => {
+                user_span_count = user_span_count.saturating_add(1);
+                "user"
+            }
+            SpanRole::ToolResult { .. } => {
+                tool_span_count = tool_span_count.saturating_add(1);
+                "tool"
+            }
         };
+        if messages.len() >= 256 {
+            continue;
+        }
         let stub = if let Some(preview) = &span_meta.l1_preview {
             preview.l1_stub_text.clone()
         } else if let Some(span) = read_span(store, owner, span_meta.seq_no)? {
@@ -1824,23 +1848,107 @@ fn mirror_episode_archive(
             "role": role,
             "content": utf8_prefix_by_bytes(&stub, 4096),
         }));
-        if messages.len() >= 256 {
-            break;
-        }
     }
     let messages_json = serde_json::to_vec(&Value::Array(messages))
         .map_err(|_| invalid_data("archive mirror messages cannot be encoded"))?;
     if messages_json.len() > MAX_COMPACTION_ARCHIVE_DOCUMENT_BYTES {
         return Ok(());
     }
+    let (origin_str, strategy_str, impl_str, reason_code_str, summary_generated) =
+        match episode.origin {
+            ArchiveOrigin::AsyncModelSummary => (
+                "async_model_summary",
+                "l2_summary",
+                "async_model_summary",
+                "episode_seal",
+                true,
+            ),
+            ArchiveOrigin::DeterministicFallback => (
+                "deterministic_fallback",
+                "fallback_seal",
+                "deterministic_fallback",
+                "fallback_seal",
+                false,
+            ),
+        };
+    let tokens_after = u64::from(episode.token_cost);
+    let tokens_before_i64 = i64::try_from(raw_tokens_before).unwrap_or(i64::MAX);
+    let tokens_after_i64 = i64::try_from(tokens_after).unwrap_or(i64::MAX);
+    let saved_tokens = raw_tokens_before.saturating_sub(tokens_after);
+    let red_pct = crate::common::reduction_pct(tokens_before_i64, tokens_after_i64);
+    let recent_files: Vec<String> = episode
+        .touched_files_and_symbols
+        .iter()
+        .take(crate::receipt::MAX_RECEIPT_RECENT_FILES)
+        .cloned()
+        .collect();
     let receipt_json = serde_json::to_vec(&json!({
+        // Legacy episode-seal keys preserved verbatim for backwards compatibility.
         "schema_version": "tofu.episode-seal/v1",
         "episode_id": episode.episode_id,
-        "origin": match episode.origin {
-            ArchiveOrigin::AsyncModelSummary => "async_model_summary",
-            ArchiveOrigin::DeterministicFallback => "deterministic_fallback",
-        },
+        "origin": origin_str,
         "covered_seq_range": [episode.covered_seq_range.0, episode.covered_seq_range.1],
+        // Canonical structured compaction receipt fields (tofu.compaction-receipt/v1).
+        "schemaVersion": crate::receipt::COMPACTION_RECEIPT_SCHEMA_VERSION,
+        "status": "completed",
+        "trigger": "episode_seal",
+        "reasonCode": reason_code_str,
+        "phase": "background",
+        "layer": "L2",
+        "strategy": strategy_str,
+        "implementation": impl_str,
+        "mode": "unified_ledger",
+        "continuation": {
+            "format": "episode_block",
+            "phase": "background",
+        },
+        "summary": {
+            "generated": summary_generated,
+            "accepted": true,
+            "complete": true,
+            "chars": episode.objective_narrative.chars().count(),
+        },
+        "tokenBreakdown": {
+            "before": raw_tokens_before,
+            "l1Before": l1_tokens_before,
+            "after": tokens_after,
+            "saved": saved_tokens,
+            "reductionPct": red_pct,
+            "countKind": "estimated",
+        },
+        "retention": {
+            "summarizedMessages": span_count,
+            "preservedTurns": 0,
+            "foldedToolRounds": tool_span_count,
+            "objectiveAnchored": false,
+            "durableObjectiveApplied": !episode.objective_narrative.trim().is_empty(),
+            "retainedUserMessages": user_span_count,
+            "recentFiles": recent_files,
+            "turnDiffIncluded": false,
+        },
+        "itemCounts": {
+            "summarizedMessages": span_count,
+            "archivedSpans": span_count,
+            "userSpans": user_span_count,
+            "assistantSpans": assistant_span_count,
+            "foldedToolRounds": tool_span_count,
+            "preservedTurns": 0,
+            "retainedUserMessages": user_span_count,
+            "droppedMessages": 0,
+            "recentFilesCount": recent_files.len(),
+            "evidenceRetained": episode.pinned_decisions.len() + episode.touched_files_and_symbols.len(),
+            "evidenceLost": 0,
+        },
+        "ledgerEpisode": {
+            "episodeId": episode.episode_id,
+            "frameId": owner.frame_id.0,
+            "coveredSeqRange": [episode.covered_seq_range.0, episode.covered_seq_range.1],
+            "origin": origin_str,
+            "pinnedDecisions": episode.pinned_decisions,
+            "rejectedAlternatives": episode.rejected_alternatives,
+            "touchedFiles": episode.touched_files_and_symbols,
+            "unresolvedThreads": episode.unresolved_threads,
+        },
     }))
     .map_err(|_| invalid_data("archive mirror receipt cannot be encoded"))?;
     store.mirror_episode_archive(LegacyArchiveMirror {

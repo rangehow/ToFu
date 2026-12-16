@@ -173,10 +173,15 @@ impl Binding<'_> {
     }
 
     async fn read(&self, routes: &NativeRoutes) -> io::Result<Option<(WriteStream, i64)>> {
-        let query =
-            json!({"namespace": WRITE_STREAM_NAMESPACE, "key": self.key(), "user_id": self.owner});
+        let mut query = Map::new();
+        query.insert(
+            "namespace".to_owned(),
+            Value::String(WRITE_STREAM_NAMESPACE.to_owned()),
+        );
+        query.insert("key".to_owned(), Value::String(self.key()));
+        query.insert("user_id".to_owned(), Value::from(self.owner));
         let row = routes
-            .query("record.get", query.as_object().unwrap().clone())
+            .query("record.get", query)
             .await
             .map_err(storage_error)?;
         if row.is_null() {
@@ -200,12 +205,20 @@ impl Binding<'_> {
         stream: &WriteStream,
         expected: i64,
     ) -> io::Result<i64> {
-        let request = json!({
-            "namespace": WRITE_STREAM_NAMESPACE, "key": self.key(), "user_id": self.owner,
-            "value": stream, "expected_version": expected,
-        });
+        let mut request = Map::new();
+        request.insert(
+            "namespace".to_owned(),
+            Value::String(WRITE_STREAM_NAMESPACE.to_owned()),
+        );
+        request.insert("key".to_owned(), Value::String(self.key()));
+        request.insert("user_id".to_owned(), Value::from(self.owner));
+        request.insert(
+            "value".to_owned(),
+            serde_json::to_value(stream).map_err(io::Error::other)?,
+        );
+        request.insert("expected_version".to_owned(), Value::from(expected));
         let receipt = routes
-            .command("record.put", request.as_object().unwrap().clone(), None)
+            .command("record.put", request, None)
             .await
             .map_err(storage_error)?;
         receipt["version"]

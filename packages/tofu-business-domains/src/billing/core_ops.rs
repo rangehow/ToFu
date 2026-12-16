@@ -50,7 +50,9 @@ const USER_STATUSES: &[&str] = &["active", "suspended", "deleted"];
 
 fn email_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^[^@\s]+@[^@\s]+\.[^@\s]+$").unwrap())
+    RE.get_or_init(|| {
+        Regex::new(r"^[^@\s]+@[^@\s]+\.[^@\s]+$").expect("valid static regex: email_re")
+    })
 }
 
 /// Deterministic `_stable_id(prefix, *parts)` identical to `sha256('\0'.join(parts))[:32]`.

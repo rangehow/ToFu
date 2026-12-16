@@ -504,17 +504,16 @@ fn message_item(item: &Map<String, Value>) -> Result<Value, RpcError> {
         let Some(pobj) = part.as_object() else {
             return Err(replay_err("native_replay_unrepresentable"));
         };
-        let kind = pobj.get("type").and_then(Value::as_str);
-        let field = match kind {
-            Some("output_text") => "text",
-            Some("refusal") => "refusal",
+        let (kind, field) = match pobj.get("type").and_then(Value::as_str) {
+            Some(k @ "output_text") => (k, "text"),
+            Some(k @ "refusal") => (k, "refusal"),
             _ => return Err(replay_err("native_replay_unrepresentable")),
         };
         let Some(text) = pobj.get(field).and_then(Value::as_str) else {
             return Err(replay_err("native_replay_unrepresentable"));
         };
         let mut sp = Map::new();
-        sp.insert("type".into(), Value::String(kind.unwrap().to_owned()));
+        sp.insert("type".into(), Value::String(kind.to_owned()));
         sp.insert(field.to_owned(), Value::String(text.to_owned()));
         saved_parts.push(Value::Object(sp));
     }

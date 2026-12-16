@@ -9,8 +9,8 @@ use crate::test_behavior::load_workspace_graph;
 
 use super::inspect::{
     build_frontend_bundle, git_changed_files_since, git_head, inspect_live,
-    measure_frontend_bundle, run_smoke_gate, sha256_file, TempDirDrop, DEFAULT_SERVER_PORT,
-    DEFAULT_SUPERVISOR_PORT,
+    measure_frontend_bundle, run_smoke_gate, sha256_file, short_hash, TempDirDrop,
+    DEFAULT_SERVER_PORT, DEFAULT_SUPERVISOR_PORT,
 };
 use super::planner::{compute_ship_plan, ProbeOutcome, ShipMode, ShipPlan, VerifyCmdOutcome};
 use super::probe::{parse_probe_spec, run_probes, run_verify_cmds};
@@ -123,6 +123,9 @@ pub(crate) fn run_ship(args: &[String], root: &Path) -> Result<ExitCode, String>
             "managerUp": live.manager_up,
             "releaseSlotVerified": live.release_slot_verified,
             "liveFrontendDegraded": live.live_frontend_degraded,
+            "hasTofuDb": live.has_tofu_db,
+            "tofuDbSha256": live.tofu_db_sha,
+            "multicallEngine": plan.build.uses_multicall_engine(),
             "build": plan.build.built_roles(),
             "reuse": plan.build.reused_roles(),
             "activateManager": plan.activate_manager,
@@ -138,10 +141,10 @@ pub(crate) fn run_ship(args: &[String], root: &Path) -> Result<ExitCode, String>
             println!("Ship plan: mode={}", plan.mode.as_str());
             println!(
                 "  HEAD={}  running={}",
-                &head_at_start[..12],
+                short_hash(&head_at_start),
                 live.running_revision
                     .as_deref()
-                    .map(|s| &s[..s.len().min(12)])
+                    .map(short_hash)
                     .unwrap_or("(unknown)")
             );
             println!("  Build:   [{}]", plan.build.built_roles().join(", "));
@@ -177,6 +180,7 @@ pub(crate) fn run_ship(args: &[String], root: &Path) -> Result<ExitCode, String>
                 &head_at_start,
                 &server_url,
                 live.running_binary_sha.as_deref().unwrap_or(""),
+                live.tofu_db_sha.as_deref().unwrap_or(""),
                 "",
                 0,
                 "",
@@ -210,8 +214,8 @@ pub(crate) fn run_ship(args: &[String], root: &Path) -> Result<ExitCode, String>
             if live_manifest_sha != manifest_sha {
                 return Err(format!(
                     "frontend-bundle-mismatch: live manifest {} != built {}",
-                    &live_manifest_sha[..12],
-                    &manifest_sha[..12]
+                    short_hash(&live_manifest_sha),
+                    short_hash(&manifest_sha)
                 ));
             }
             let (smoke_ok, _smoke_rc, _smoke_ms, smoke_tail) =
@@ -236,7 +240,7 @@ pub(crate) fn run_ship(args: &[String], root: &Path) -> Result<ExitCode, String>
                             "--detail".to_owned(),
                             format!(
                                 "tofu-xtask ship zero-downtime frontend refresh ({}); smoke passed",
-                                &manifest_sha[..12]
+                                short_hash(&manifest_sha)
                             ),
                         ],
                         &[("DEPLOY_RECEIPT_FRONTEND", &fe_json)],
@@ -257,6 +261,7 @@ pub(crate) fn run_ship(args: &[String], root: &Path) -> Result<ExitCode, String>
                 &head_at_start,
                 &server_url,
                 live.running_binary_sha.as_deref().unwrap_or(""),
+                live.tofu_db_sha.as_deref().unwrap_or(""),
                 &manifest_sha,
                 0,
                 "",
@@ -338,6 +343,7 @@ pub(crate) fn run_ship(args: &[String], root: &Path) -> Result<ExitCode, String>
                 &head_at_start,
                 &server_url,
                 live.running_binary_sha.as_deref().unwrap_or(""),
+                live.tofu_db_sha.as_deref().unwrap_or(""),
                 &manifest_sha,
                 0,
                 "",
@@ -365,6 +371,7 @@ pub(crate) fn run_ship(args: &[String], root: &Path) -> Result<ExitCode, String>
         release_dir_s,
         prev_slot,
         expected_server_sha,
+        tofu_db_sha,
         expected_manifest_sha,
         live_pid,
         live_boot_id,
@@ -396,8 +403,8 @@ pub(crate) fn run_ship(args: &[String], root: &Path) -> Result<ExitCode, String>
             0,
             format!(
                 "live manifest {} != published {}",
-                &live_manifest_sha[..12],
-                &expected_manifest_sha[..12]
+                short_hash(&live_manifest_sha),
+                short_hash(&expected_manifest_sha)
             ),
         )
     };
@@ -468,6 +475,7 @@ pub(crate) fn run_ship(args: &[String], root: &Path) -> Result<ExitCode, String>
             &head_at_start,
             &server_url,
             &expected_server_sha,
+            &tofu_db_sha,
             &expected_manifest_sha,
             live_pid,
             &live_boot_id,
@@ -553,6 +561,7 @@ pub(crate) fn run_ship(args: &[String], root: &Path) -> Result<ExitCode, String>
         &head_at_start,
         &server_url,
         &expected_server_sha,
+        &tofu_db_sha,
         &live_manifest_sha,
         live_pid,
         &live_boot_id,
@@ -568,6 +577,7 @@ pub(crate) fn run_ship(args: &[String], root: &Path) -> Result<ExitCode, String>
     Ok(ExitCode::FAILURE)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn emit_ship_verdict(
     json_output: bool,
     ok: bool,
@@ -576,6 +586,7 @@ pub(super) fn emit_ship_verdict(
     revision: &str,
     server_url: &str,
     binary_sha: &str,
+    tofu_db_sha: &str,
     manifest_sha: &str,
     pid: u32,
     boot_id: &str,
@@ -606,6 +617,7 @@ pub(super) fn emit_ship_verdict(
             "pid": pid,
             "bootId": boot_id,
             "binarySha256": binary_sha,
+            "tofuDbSha256": tofu_db_sha,
             "frontendManifestSha256": manifest_sha,
         },
         "checks": {
@@ -635,14 +647,26 @@ pub(super) fn emit_ship_verdict(
             plan.build.reused_roles().join(","),
         );
         if !binary_sha.is_empty() {
-            println!(
-                "  live: {} pid={} bootId={} bin={} frontend={}",
-                server_url,
-                pid,
-                &boot_id[..boot_id.len().min(12)],
-                &binary_sha[..binary_sha.len().min(12)],
-                &manifest_sha[..manifest_sha.len().min(12)],
-            );
+            if tofu_db_sha.is_empty() {
+                println!(
+                    "  live: {} pid={} bootId={} bin={} frontend={}",
+                    server_url,
+                    pid,
+                    short_hash(boot_id),
+                    short_hash(binary_sha),
+                    short_hash(manifest_sha),
+                );
+            } else {
+                println!(
+                    "  live: {} pid={} bootId={} bin={} tofudb={} frontend={}",
+                    server_url,
+                    pid,
+                    short_hash(boot_id),
+                    short_hash(binary_sha),
+                    short_hash(tofu_db_sha),
+                    short_hash(manifest_sha),
+                );
+            }
         }
         for p in probes {
             println!(

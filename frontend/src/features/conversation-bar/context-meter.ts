@@ -4,6 +4,26 @@ import { scheduledCompactionState, type ScheduledCompactionApplies } from './sch
 import { createAlert, createButton } from '../../ui';
 import type { WorkingFactsPorts } from '../working-facts/ports';
 import { setStableAttribute, setStableHidden } from '../../conversation/ui/renderers/stable-dom';
+import {
+  adaptFallbackTranslator,
+  computeCompactionTokenImpact,
+  describeCompactionReason,
+  describeCompactionStatus,
+  formatTokenCompact,
+} from '../compaction-snapshot';
+
+export interface ContextMeterLatestCompaction {
+  readonly archiveId?: string;
+  readonly trigger?: string;
+  readonly reason?: string;
+  readonly reasonCode?: string;
+  readonly resultStatus?: string;
+  readonly resultStrategy?: string;
+  readonly tokensBefore?: number;
+  readonly tokensAfter?: number;
+  readonly tokenCountKind?: string;
+  readonly ts?: number;
+}
 
 export interface ContextMeterSnapshot {
   used: number;
@@ -34,10 +54,14 @@ export interface ContextMeterSnapshot {
   headroomTokens?: number | null;
   tokensPerSec?: number | null;
   sessionCostUsd?: number | null;
+  /** Latest settled compaction archive summary for this conversation, if any. */
+  latestCompaction?: ContextMeterLatestCompaction | null;
+  /** Recorded working-facts count; button stays hidden when absent or zero so ordinary chats stay uncluttered. */
+  workingFactsCount?: number | null;
 }
 export interface ContextMeterOptions {
   host: HTMLElement;
-  translate: (key: string, fallback: string) => string;
+  translate: (key: string, fallback: string, vars?: Readonly<Record<string, string | number>>) => string;
   read: () => ContextMeterSnapshot;
   /** Compact now when idle; while a task runs the server schedules it instead. */
   onCompact: (convId: string) => void;
@@ -123,6 +147,22 @@ export function createContextMeter(options: ContextMeterOptions) {
   segLegend.className = 'ctx-seg-legend';
   segLegend.hidden = true;
   panel.append(segLegend);
+  const latestBox = doc.createElement('div');
+  latestBox.className = 'ctx-pop-latest';
+  latestBox.hidden = true;
+  const latestHead = doc.createElement('div');
+  latestHead.className = 'ctx-pop-latest-head';
+  const latestHeading = doc.createElement('span');
+  latestHeading.className = 'ctx-pop-latest-k';
+  const latestStatus = doc.createElement('span');
+  latestStatus.className = 'cd-status-pill';
+  latestHead.append(latestHeading, latestStatus);
+  const latestTitle = doc.createElement('div');
+  latestTitle.className = 'ctx-pop-latest-title';
+  const latestDelta = doc.createElement('div');
+  latestDelta.className = 'ctx-pop-latest-delta';
+  latestBox.append(latestHead, latestTitle, latestDelta);
+  panel.append(latestBox);
   const button = (className: string) => {
     const node = doc.createElement('button');
     node.type = 'button';
@@ -181,7 +221,9 @@ export function createContextMeter(options: ContextMeterOptions) {
     if (current && current.convId !== snapshot.convId) { disclosure.close(false); closeLiveSummary(); retireFacts(); }
     current = snapshot;
     text(facts, tt('workingFacts.title', 'Current basis'));
-    setStableHidden(facts, !options.workingFacts); facts.disabled = !snapshot.convId;
+    const hasWorkingFacts = typeof snapshot.workingFactsCount === 'number' && snapshot.workingFactsCount > 0;
+    setStableHidden(facts, !options.workingFacts || !hasWorkingFacts);
+    facts.disabled = !snapshot.convId || !hasWorkingFacts;
     const context = tt('conversationBar.context', 'Context');
     const unknown = tt('conversationBar.unknown', 'Unknown');
     const estimated = tt('conversationBar.estimated', 'Estimated');
@@ -280,6 +322,24 @@ export function createContextMeter(options: ContextMeterOptions) {
         chip.append(dot, doc.createTextNode(caption));
         return chip;
       }));
+    }
+    const latest = snapshot.latestCompaction ?? null;
+    setStableHidden(latestBox, !latest);
+    if (latest) {
+      const translate = adaptFallbackTranslator(tt);
+      const reason = describeCompactionReason(latest, translate);
+      const status = describeCompactionStatus(latest, translate);
+      const impact = computeCompactionTokenImpact(latest);
+      text(latestHeading, tt('compaction.meter.latestTitle', 'Latest compaction'));
+      latestStatus.className = `cd-status-pill cd-status-${status.tone}`;
+      text(latestStatus, status.label);
+      text(latestTitle, reason.title);
+      const prefix = impact.estimated ? '≈' : '';
+      const deltaText = impact.before > 0 && impact.after > 0
+        ? `${prefix}${formatTokenCompact(impact.before)} → ${prefix}${formatTokenCompact(impact.after)}${impact.reductionPct != null ? ` (-${impact.reductionPct}%)` : ''}`
+        : '';
+      text(latestDelta, deltaText);
+      setStableHidden(latestDelta, !deltaText);
     }
     text(scheduledStatus, scheduled ? scheduledLabel : '');
     setStableHidden(scheduledStatus, !scheduled);

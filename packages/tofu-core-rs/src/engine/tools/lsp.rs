@@ -2774,13 +2774,12 @@ fn dispatch_ast_fallback(
                 if !seen_sites.insert((occ.name.clone(), occ.line, occ.col)) {
                     continue;
                 }
-                if let Some(defs) = defs_by_name.get(occ.name.as_str()) {
-                    let chosen = defs
-                        .iter()
+                if let Some(chosen) = defs_by_name.get(occ.name.as_str()).and_then(|defs| {
+                    defs.iter()
                         .find(|(r, _)| *r == target_rel)
                         .or_else(|| defs.first())
                         .copied()
-                        .unwrap();
+                }) {
                     outgoing.push(format!(
                         "{}:{}:{} {} (called at {target_rel}:L{}:{})",
                         chosen.0,

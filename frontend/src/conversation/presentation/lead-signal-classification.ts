@@ -159,15 +159,87 @@ export function classifyInternalWakeTurn(
       summary: typeof wake.summary === 'string' ? wake.summary : '',
     };
   }
-  // Structural origin-only fallback for synthetic brain briefs without wakeEvent.
-  if (turn.actor === 'virtual_user' && origin?.initiator === 'brain') {
-    return {
-      kind: 'machine_brief',
-      tone: 'muted',
-      labelKey: 'conversation.machineBrief.label',
-      labelFallback: 'Automatic instruction',
-      summary: '',
-    };
+  // Structural fallback for synthetic virtual_user wakes lacking a server wakeEvent
+  // (e.g. optimistic live turns prior to settlement or legacy transcripts).
+  if (turn.actor === 'virtual_user') {
+    const initiator = origin?.initiator;
+    if (initiator === 'brain') {
+      return {
+        kind: 'machine_brief',
+        tone: 'muted',
+        labelKey: 'conversation.machineBrief.label',
+        labelFallback: 'Automatic instruction',
+        summary: '',
+      };
+    }
+    if (initiator === 'proactive' || initiator === 'timer') {
+      return {
+        kind: 'watchdog_check',
+        tone: 'muted',
+        labelKey: 'conversation.wake.watchdogCheck',
+        labelFallback: 'Scheduled check',
+        summary: '',
+      };
+    }
+    const raw = (typeof _fallbackText === 'string' && _fallbackText.trim())
+      || (typeof turn.source?.projection?.content === 'string' ? turn.source.projection.content.trim() : '');
+    if (raw) {
+      if (raw.startsWith('[Worker Settlement Notice') || raw.startsWith('<worker_settlement')) {
+        const failed = /\bstatus=(?:failed|failed_to_start)\b/i.test(raw);
+        const cancelled = /\bstatus=cancelled\b/i.test(raw);
+        const interrupted = /\bstatus=interrupted\b/i.test(raw);
+        return {
+          kind: 'worker_settlement',
+          tone: failed ? 'danger' : interrupted ? 'warning' : cancelled ? 'muted' : 'success',
+          labelKey: failed ? 'conversation.wake.workerFailed'
+            : cancelled ? 'conversation.wake.workerCancelled'
+            : interrupted ? 'conversation.wake.workerInterrupted'
+            : 'conversation.wake.workerCompleted',
+          labelFallback: failed ? 'Task failed'
+            : cancelled ? 'Task cancelled'
+            : interrupted ? 'Task interrupted'
+            : 'Task completed',
+          summary: '',
+        };
+      }
+      if (raw.startsWith('[Conversation Watch Event')) {
+        return {
+          kind: 'watch_event',
+          tone: 'info',
+          labelKey: 'conversation.wake.watchEvent',
+          labelFallback: 'Session update',
+          summary: '',
+        };
+      }
+      if (raw.startsWith('[Watchdog Notice') || raw.startsWith('[Watchdog fault signal')) {
+        return {
+          kind: 'watchdog_alert',
+          tone: 'warning',
+          labelKey: 'conversation.wake.watchdogAlert',
+          labelFallback: 'Health alert',
+          summary: '',
+        };
+      }
+      if (raw.startsWith('[Project report relay') || raw.startsWith('[Coordinator report relay')) {
+        return {
+          kind: 'project_report',
+          tone: 'info',
+          labelKey: 'conversation.wake.projectReport',
+          labelFallback: 'Project report',
+          summary: '',
+        };
+      }
+      if (initiator === 'peer' || initiator === 'swarm'
+          || /^<(?:project_wake|settlement_envelope|coordinator_wake|system_event)\b/i.test(raw)) {
+        return {
+          kind: 'system_event',
+          tone: 'muted',
+          labelKey: 'conversation.wake.systemEvent',
+          labelFallback: 'System notice',
+          summary: '',
+        };
+      }
+    }
   }
   return null;
 }

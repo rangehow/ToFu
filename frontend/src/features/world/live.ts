@@ -114,6 +114,8 @@ export interface WorldLive {
   cancelFacts(): void; retryFacts(): void;
   /** Hydrate any deferred per-team sources on demand (e.g. when opening a person's brief). */
   ensureTeamDetails?(teamKey: string): void;
+  /** Re-read one team's progress board and open questions after an explicit owner action (revive / archive limits). */
+  refreshTeamProgress?(teamKey: string): void;
   /** Refresh daily payroll for `date` (YYYY-MM-DD) or local today when omitted. */
   readPayroll?(date?: string): void;
   /** Refresh live background swarms & shell commands. */
@@ -266,6 +268,7 @@ function seedTeamFromSummary(team: LiveTeam, item: CoordinationProjectSummary): 
     team.assignments = seeded(summaryAssignmentsOf(item), at);
   }
   if (SOURCES[team.kind].includes('progress')) {
+    const diag = item.progress?.waitDiagnostics ?? item.waitDiagnostics ?? undefined;
     team.progress = seeded<CoordinatorProgressState>(
       {
         projectPath: item.projectPath,
@@ -274,6 +277,10 @@ function seedTeamFromSummary(team: LiveTeam, item: CoordinationProjectSummary): 
         board: item.progress?.board ?? null,
         ...(item.progress?.commitments ? { commitments: item.progress.commitments } : {}),
         ...(item.progress?.translation ? { translation: item.progress.translation } : {}),
+        ...(item.progress?.taskKeys ? { taskKeys: [...item.progress.taskKeys] } : {}),
+        ...(item.progress?.progressEvidence ? { progressEvidence: item.progress.progressEvidence } : {}),
+        ...(diag ? { waitDiagnostics: diag } : {}),
+        ...(item.openQuestions?.length ? { openQuestions: item.openQuestions } : {}),
       },
       at,
     );
@@ -519,6 +526,14 @@ export function createWorldLive(onChange: () => void, push: PushPort | null): Wo
       const slot = team[name] as SourceState<unknown>;
       if ((slot.status === 'idle' || slot.summaryOnly) && !slot.inFlight) refresh(team, name);
     }
+  }
+
+  function refreshTeamProgress(teamKey: string) {
+    const normalized = trimPath(teamKey);
+    const team = state.teams.find(each => trimPath(each.key) === normalized);
+    if (!team) return;
+    if (SOURCES[team.kind].includes('progress')) refresh(team, 'progress');
+    if (SOURCES[team.kind].includes('questions')) refresh(team, 'questions');
   }
 
   function hint(team: LiveTeam, lead: boolean) {
@@ -1166,6 +1181,7 @@ export function createWorldLive(onChange: () => void, push: PushPort | null): Wo
     refreshAll: () => { for (const team of state.teams) refreshTeam(team); readPayroll(); readActivity(); if (conversationsLoaded) readConversations(); },
     retryDiscovery: () => { if (!discoveryRunning) void discover(true); },
     ensureTeamDetails,
+    refreshTeamProgress,
     readPayroll,
     readActivity,
     readConversations,

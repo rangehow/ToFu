@@ -984,7 +984,7 @@ pub fn tool_orchestration_run(
     let layout = prepared
         .as_ref()
         .map(tofu_orchestration::graph::project_definition_layout);
-    if !valid || prepared.is_none() {
+    let Some(prepared_defn) = prepared.as_ref().filter(|_| valid) else {
         let errors = verdict.get("errors").cloned().unwrap_or_else(|| json!([]));
         return ToolRun::Finished {
             output: format!(
@@ -992,9 +992,7 @@ pub fn tool_orchestration_run(
             ),
             is_error: true,
         };
-    }
-
-    let prepared_defn = prepared.as_ref().unwrap();
+    };
     let initial_phase = tofu_orchestration::validation::initial_phase_for_flow(prepared_defn);
     let first_role = tofu_orchestration::validation::first_executed_role(prepared_defn);
     let chat_projection = tofu_orchestration::validation::chat_projection_for_flow(prepared_defn);

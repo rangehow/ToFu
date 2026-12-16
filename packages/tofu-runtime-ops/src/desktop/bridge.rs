@@ -499,8 +499,8 @@ fn format_desktop_result(cmd_type: &str, result: &Value) -> Value {
                         } else {
                             format!("  {name}")
                         };
-                        if matches!(entry_type, Some("symlink") | Some("special")) {
-                            rendered.push_str(&format!(" [{}]", entry_type.unwrap()));
+                        if let Some(et @ ("symlink" | "special")) = entry_type {
+                            rendered.push_str(&format!(" [{et}]"));
                         } else if !is_dir {
                             if let Some(sz) = eobj.get("size").and_then(Value::as_i64) {
                                 rendered.push_str(&format!(" ({sz} bytes)"));
@@ -691,10 +691,11 @@ fn format_desktop_result(cmd_type: &str, result: &Value) -> Value {
                     let is_dir = is_truthy(iobj.get("is_dir"));
                     let size_val = iobj.get("size");
                     let prefix = if is_dir { "[DIR] " } else { "[FILE] " };
-                    let suffix = if is_truthy(size_val) && !is_dir {
-                        format!("  ({} bytes)", py_str_val(size_val.unwrap()))
-                    } else {
-                        String::new()
+                    let suffix = match size_val {
+                        Some(v) if !is_dir && is_truthy(Some(v)) => {
+                            format!("  ({} bytes)", py_str_val(v))
+                        }
+                        _ => String::new(),
                     };
                     lines.push(format!("{prefix}{name}{suffix}"));
                 } else {
@@ -1287,12 +1288,14 @@ fn resolve_streams_plan(payload: &Value) -> OpsResult<Value> {
             Some(Value::Bool(b)) => i64::from(*b),
             _ => continue,
         };
-        let cmd = commands.get(cmd_id).and_then(Value::as_object);
-        if !command_owned_by_poller(cmd, agent_id, user_id) {
+        let Some(cmd) = commands.get(cmd_id).and_then(Value::as_object) else {
+            unowned_ids.push(cmd_id.to_string());
+            continue;
+        };
+        if !command_owned_by_poller(Some(cmd), agent_id, user_id) {
             unowned_ids.push(cmd_id.to_string());
             continue;
         }
-        let cmd = cmd.unwrap();
         let bounds = cmd.get("stream_limits").and_then(Value::as_object);
         if bounds.is_some() && cmd_stream_errors.contains(cmd_id) {
             continue;

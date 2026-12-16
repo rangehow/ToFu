@@ -1178,9 +1178,9 @@ pub fn dispatch(op: &str, payload: &Value) -> RpcResult<Value> {
                 prev_idx = Some(*i);
                 parts.extend(prose_message_lines(*i, msg, inc));
             }
-            if omitted > 0 && !kept.is_empty() {
-                let last_idx = kept.last().unwrap().0 as i64;
-                let oldest_shown = last_idx + 1 - (kept.len() as i64) + (transcript_head as i64);
+            if let Some((last_idx, _)) = kept.last().filter(|_| omitted > 0) {
+                let oldest_shown =
+                    (*last_idx as i64) + 1 - (kept.len() as i64) + (transcript_head as i64);
                 parts.push(String::new());
                 parts.push(format!(
                     "[{omitted} earlier message(s) not shown. Re-read with before={} to page backwards.]",

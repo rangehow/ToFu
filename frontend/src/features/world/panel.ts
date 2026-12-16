@@ -14,11 +14,18 @@
  * sprites. */
 import { t, type I18nKey } from '../../i18n';
 import { iconHtml } from '../../icons';
-import { createButton, createDisclosureSummary, createIconButton } from '../../ui';
+import { createButton, createDisclosureSummary, createIconButton, toast } from '../../ui';
 import type { ChoiceInteraction, ChoicePorts } from '../../rich-response/choices';
 import { mountGuidanceAnswerFor, type GuidanceAnswerMount } from '../../rich-response/guidance-answer';
 import { deliverableDayLabel, type DeliverableVisual, type LeadDeliverable } from '../lead-deliverables/model';
-import type { Brief, BriefCheck, BriefDecision, BriefEntry, BriefFile, TurnRef, Verdict, WorkerStep } from './brief';
+import type {
+  CoordinatorProgressReviveRequest,
+  CoordinatorProgressReviveResponse,
+  CoordinatorProgressWaitKind,
+} from '../../api/project-coordination.generated';
+import type { CoordinatorProgressPruneResponse } from '../../api/endpoint-registry/project';
+import { isRevivableWaitKind, reviveModeForWaitKind } from '../coordinator-progress-summary';
+import type { Brief, BriefBoardTask, BriefCheck, BriefDecision, BriefEntry, BriefFile, TurnRef, Verdict, WorkerStep } from './brief';
 import type { PersonHarness } from './model';
 import { formatWageCny } from './payroll';
 import { renderText } from './text';
@@ -47,6 +54,10 @@ export interface PanelPorts {
   cancel(): void;
   /** Settles a non-blocking question on its stated default without sending the lead anything; rejects on failure. */
   confirmDefault(decision: BriefDecision): Promise<void>;
+  /** 1-click revive / readiness-probe wake for actionable or recheckable pending board rows. */
+  reviveBoard?(request: CoordinatorProgressReviveRequest): Promise<CoordinatorProgressReviveResponse | void>;
+  /** 1-click archive of terminal external-boundary (`unavailable: true`) rows into Task history. */
+  archiveLimits?(projectPath: string): Promise<CoordinatorProgressPruneResponse | void>;
   /** Switch the docked person view between calm Brief and live in-office Session chat. */
   setViewMode?(mode: 'brief' | 'chat'): void;
   /** Open the Company Payroll Ledger drawer. */
@@ -81,6 +92,23 @@ export interface CustomHeaderSpec {
   wageCny?: number;
   kind: 'chat' | 'payroll' | 'desk';
   showProjectBrain?: boolean;
+}
+
+const DELIVERY_STATE_KEYS = {
+  delivered: 'toolCard.delivery.delivered',
+  published: 'toolCard.report.published',
+  pending: 'toolCard.delivery.pending',
+  working: 'toolCard.delivery.working',
+  blocked: 'toolCard.delivery.blocked',
+  held: 'toolCard.delivery.held',
+} as const satisfies Record<string, I18nKey>;
+
+function localizedDeliveryState(state: string): string {
+  const clean = state.trim().toLowerCase();
+  if (Object.prototype.hasOwnProperty.call(DELIVERY_STATE_KEYS, clean)) {
+    return t(DELIVERY_STATE_KEYS[clean as keyof typeof DELIVERY_STATE_KEYS]);
+  }
+  return state;
 }
 
 const VERDICT_ICON: Record<Verdict, string> = { met: '✓', unmet: '✕', unknown: '?', unreviewed: '○' };
@@ -253,9 +281,11 @@ export function createPanel(ports: PanelPorts) {
   let lastRender: { brief: Brief; identity: PanelIdentity; now: number } | null = null;
   let resultOpen = false;
   let tasksOpen = false;
+  let boardActionPending = false;
   function resetPerson() {
     resultOpen = false;
     tasksOpen = false;
+    boardActionPending = false;
     for (const mount of answers.values()) mount.dispose();
     answers.clear();
     answeredHere.clear();
@@ -397,6 +427,133 @@ export function createPanel(ports: PanelPorts) {
     if (item.evidence) renderText(item.evidence, el('div', 'w-check-evidence', text));
   }
 
+  const WAIT_KIND_KEYS = {
+    ready_to_dispatch: 'coordinatorProgress.waitKind.ready_to_dispatch',
+    owner_decision: 'coordinatorProgress.waitKind.owner_decision',
+    dangling_decision: 'coordinatorProgress.waitKind.dangling_decision',
+    external_resource: 'coordinatorProgress.waitKind.external_resource',
+    terminal_limit: 'coordinatorProgress.waitKind.terminal_limit',
+    orphaned_dispatch: 'coordinatorProgress.waitKind.orphaned_dispatch',
+    dependency: 'coordinatorProgress.waitKind.dependency',
+  } as const;
+  type WorldDisplayWaitKind = keyof typeof WAIT_KIND_KEYS;
+  function worldWaitKindKey(kind?: CoordinatorProgressWaitKind): (typeof WAIT_KIND_KEYS)[WorldDisplayWaitKind] | undefined {
+    return kind && kind in WAIT_KIND_KEYS ? WAIT_KIND_KEYS[kind as WorldDisplayWaitKind] : undefined;
+  }
+
+  function worldReviveRowLabel(waitKind: CoordinatorProgressWaitKind): string {
+    if (waitKind === 'dangling_decision') return t('coordinatorProgress.reviveRow.dangling');
+    if (waitKind === 'external_resource') return t('coordinatorProgress.reviveRow.external');
+    return t('coordinatorProgress.reviveRow.ready');
+  }
+
+  async function runWorldRevive(req: CoordinatorProgressReviveRequest, trigger: HTMLButtonElement) {
+    if (!ports.reviveBoard || boardActionPending) return;
+    boardActionPending = true;
+    trigger.disabled = true;
+    trigger.setAttribute('aria-busy', 'true');
+    try {
+      const result = await ports.reviveBoard(req);
+      if (result && typeof result.disposition === 'string') {
+        if (result.disposition === 'woken') {
+          toast(t('coordinatorProgress.revivedToast', { count: result.targetedCount ?? 0 }), { variant: 'success' });
+        } else if (result.disposition === 'already_running') {
+          toast(t('coordinatorProgress.reviveAlreadyRunning'), { variant: 'info' });
+        } else {
+          toast(t('coordinatorProgress.reviveNothing'), { variant: 'info' });
+        }
+      }
+    } catch (error) {
+      toast(error instanceof Error && error.message ? error.message : t('coordinatorProgress.reviveFailed'), { variant: 'warning' });
+    } finally {
+      boardActionPending = false;
+      trigger.disabled = false;
+      trigger.removeAttribute('aria-busy');
+    }
+  }
+
+  async function runWorldArchiveLimits(projectPath: string, trigger: HTMLButtonElement) {
+    if (!ports.archiveLimits || boardActionPending) return;
+    boardActionPending = true;
+    trigger.disabled = true;
+    trigger.setAttribute('aria-busy', 'true');
+    try {
+      const result = await ports.archiveLimits(projectPath);
+      if (result && typeof result.pruned_count === 'number') {
+        toast(
+          result.pruned_count > 0
+            ? t('coordinatorProgress.prunedToast', { count: result.pruned_count, remaining: result.remaining_count })
+            : t('coordinatorProgress.pruneNone'),
+          { variant: result.pruned_count > 0 ? 'success' : 'info' },
+        );
+      }
+    } catch (error) {
+      toast(error instanceof Error && error.message ? error.message : t('coordinatorProgress.pruneFailed'), { variant: 'warning' });
+    } finally {
+      boardActionPending = false;
+      trigger.disabled = false;
+      trigger.removeAttribute('aria-busy');
+    }
+  }
+
+  function renderBoardTaskRow(list: HTMLElement, task: BriefBoardTask, projectPath: string) {
+    const row = el('li', 'w-task', list);
+    row.dataset.status = task.status;
+    if (task.waitKind) row.dataset.waitKind = task.waitKind;
+    el('span', 'w-task-dot', row).setAttribute('aria-hidden', 'true');
+    const text = el('div', 'w-task-text', row);
+    const headRow = el('div', 'w-task-head', text);
+    el('b', '', headRow).textContent = task.title;
+    const badgeKey = worldWaitKindKey(task.waitKind);
+    if (badgeKey) {
+      const badge = el('span', 'w-task-wait-kind', headRow);
+      badge.dataset.waitKind = task.waitKind;
+      badge.textContent = t(badgeKey);
+    }
+    const detailText = task.waitDetail || task.progress;
+    if (detailText) {
+      const note = el('span', 'w-task-detail', text);
+      note.textContent = detailText;
+      note.title = detailText;
+    }
+    if (task.waitKind === 'dangling_decision') {
+      const notice = el('span', 'w-task-dangling-note', text);
+      notice.textContent = t('coordinatorProgress.danglingNotice');
+    }
+    if (task.waitKind === 'owner_decision' && task.linkedDecision) {
+      const decision = task.linkedDecision;
+      const btn = createButton({
+        label: t('coordinatorProgress.answerQuestion'),
+        size: 'sm',
+        variant: 'ghost',
+        onClick: () => ports.answerInChat(decision),
+      });
+      btn.classList.add('w-task-action');
+      btn.dataset.action = 'world-answer-question';
+      btn.dataset.guidanceId = decision.guidanceId;
+      text.append(btn);
+    } else if (task.waitKind && isRevivableWaitKind(task.waitKind) && ports.reviveBoard && projectPath) {
+      const kind = task.waitKind;
+      const btn = createButton({
+        label: worldReviveRowLabel(kind),
+        size: 'sm',
+        variant: 'ghost',
+        onClick: () => {
+          void runWorldRevive({
+            path: projectPath,
+            ...(task.key ? { task_keys: [task.key] } : {}),
+            mode: reviveModeForWaitKind(kind),
+          }, btn);
+        },
+      });
+      btn.classList.add('w-task-action');
+      btn.dataset.action = 'world-revive-task';
+      btn.dataset.waitKind = kind;
+      btn.disabled = boardActionPending;
+      text.append(btn);
+    }
+  }
+
   function leadNow(parent: HTMLElement, brief: Brief, now: number) {
     const board = brief.board;
     if (!board) return;
@@ -412,26 +569,79 @@ export function createPanel(ports: PanelPorts) {
     const label = t('world.team.board', { done: board.done, total: board.total });
     bar.setAttribute('aria-label', label);
     el('span', 'w-meta', meter).textContent = label;
-    if (!board.tasks.length) return;
-    // The open tasks fold under the summary, so the timeline stays in view however long the board is.
-    const fold = el('details', 'w-tasks-fold', card);
-    const summary = createDisclosureSummary(document, t('world.brief.openTasks', { count: board.tasks.length }));
-    summary.classList.add('w-tasks-summary');
-    fold.append(summary);
-    fold.open = tasksOpen;
-    fold.addEventListener('toggle', () => { tasksOpen = fold.open; });
-    const list = el('ul', 'w-tasks', fold);
-    for (const task of board.tasks) {
-      const row = el('li', 'w-task', list);
-      row.dataset.status = task.status;
-      el('span', 'w-task-dot', row).setAttribute('aria-hidden', 'true');
-      const text = el('div', 'w-task-text', row);
-      el('b', '', text).textContent = task.title;
-      if (task.progress) {
-        const note = el('span', '', text);
-        note.textContent = task.progress;
-        note.title = task.progress;
+    const activeCount = board.tasks.filter(task => task.status === 'in_progress').length;
+    const pendingCount = board.tasks.length - activeCount;
+    if (activeCount > 0 || pendingCount > 0 || board.done > 0 || board.limits.length > 0) {
+      const chips = el('div', 'w-now-chips', card);
+      if (activeCount > 0) {
+        const chip = el('span', 'w-now-chip', chips);
+        chip.dataset.tone = 'active';
+        chip.textContent = t('coordinatorProgress.sidebar.active', { count: activeCount });
       }
+      if (pendingCount > 0) {
+        const chip = el('span', 'w-now-chip', chips);
+        chip.dataset.tone = 'pending';
+        chip.textContent = t('coordinatorProgress.sidebar.pending', { count: pendingCount });
+      }
+      if (board.danglingCount > 0) {
+        const chip = el('span', 'w-now-chip', chips);
+        chip.dataset.tone = 'dangling';
+        chip.textContent = `${t('coordinatorProgress.waitKind.dangling_decision')} ${board.danglingCount}`;
+      }
+      if (board.externalWaitCount > 0) {
+        const chip = el('span', 'w-now-chip', chips);
+        chip.dataset.tone = 'external';
+        chip.textContent = `${t('coordinatorProgress.waitKind.external_resource')} ${board.externalWaitCount}`;
+      }
+      if (board.done > 0) {
+        const chip = el('span', 'w-now-chip', chips);
+        chip.dataset.tone = 'done';
+        chip.textContent = t('coordinatorProgress.pruneCount.completed', { count: board.done });
+      }
+      if (board.revivableCount > 0 && ports.reviveBoard && board.projectPath) {
+        const reviveAll = createButton({
+          label: t('coordinatorProgress.reviveAction'),
+          size: 'sm',
+          variant: 'ghost',
+          onClick: () => {
+            void runWorldRevive({ path: board.projectPath, mode: 'all' }, reviveAll);
+          },
+        });
+        reviveAll.classList.add('w-now-revive');
+        reviveAll.dataset.action = 'world-revive-board';
+        reviveAll.disabled = boardActionPending;
+        chips.append(reviveAll);
+      }
+    }
+    if (board.tasks.length) {
+      // The open tasks fold under the summary, so the timeline stays in view however long the board is.
+      const fold = el('details', 'w-tasks-fold', card);
+      const summary = createDisclosureSummary(document, t('world.brief.openTasks', { count: board.tasks.length }));
+      summary.classList.add('w-tasks-summary');
+      fold.append(summary);
+      fold.open = tasksOpen;
+      fold.addEventListener('toggle', () => { tasksOpen = fold.open; });
+      const list = el('ul', 'w-tasks', fold);
+      for (const task of board.tasks) renderBoardTaskRow(list, task, board.projectPath);
+    }
+    if (board.limits.length) {
+      const limitsBox = el('section', 'w-limits', card);
+      limitsBox.dataset.section = 'limits';
+      const limitsHead = el('div', 'w-limits-head', limitsBox);
+      el('span', 'w-limits-title', limitsHead).textContent = t('coordinatorProgress.limitsHeading', { count: board.limits.length });
+      if (ports.archiveLimits && board.projectPath) {
+        const archiveBtn = createButton({
+          label: t('coordinatorProgress.archiveLimitsAction'),
+          size: 'sm',
+          variant: 'ghost',
+          onClick: () => { void runWorldArchiveLimits(board.projectPath, archiveBtn); },
+        });
+        archiveBtn.dataset.action = 'world-archive-limits';
+        archiveBtn.disabled = boardActionPending;
+        limitsHead.append(archiveBtn);
+      }
+      const limitsList = el('ul', 'w-tasks w-limits-list', limitsBox);
+      for (const item of board.limits) renderBoardTaskRow(limitsList, item, board.projectPath);
     }
   }
 
@@ -460,9 +670,11 @@ export function createPanel(ports: PanelPorts) {
           meta.dataset.delivery = brief.delivery.status;
           if (facts.length) meta.append(' · ');
           meta.append(brief.delivery.status === 'blocked'
-            ? t('world.brief.deliveryBlocked', { reason: brief.delivery.reason || brief.delivery.status })
-            : t('world.brief.deliveryState', { state: brief.delivery.status }), ' ');
-          el('code', '', meta).textContent = brief.delivery.checkpoint.slice(0, 10);
+            ? t('world.brief.deliveryBlocked', { reason: brief.delivery.reason || localizedDeliveryState(brief.delivery.status) })
+            : t('world.brief.deliveryState', { state: localizedDeliveryState(brief.delivery.status) }), ' ');
+          const sha = el('code', '', meta);
+          sha.textContent = brief.delivery.checkpoint.slice(0, 10);
+          sha.title = brief.delivery.checkpoint;
         }
       }
     }

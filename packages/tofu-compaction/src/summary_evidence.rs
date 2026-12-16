@@ -330,11 +330,9 @@ pub fn render_tool_evidence(
         body.push_str(&preview(&args_val, 600, 0));
     }
     if result.is_some() {
-        let env_nonempty = envelope.as_ref().is_some_and(|e| !e.is_empty());
-        let src = if env_nonempty {
-            Value::Object(envelope.unwrap())
-        } else {
-            content
+        let src = match envelope {
+            Some(env) if !env.is_empty() => Value::Object(env),
+            _ => content,
         };
         body.push_str("\nObserved result (receipt is not itself success): ");
         body.push_str(&preview(&src, TOOL_EVIDENCE_PREVIEW_BYTES, 0));

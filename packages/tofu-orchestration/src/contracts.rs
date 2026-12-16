@@ -4,6 +4,7 @@
 //! request contracts, and HTTP/browser endpoint registry validation.
 
 use std::collections::{BTreeSet, HashSet};
+use std::sync::OnceLock;
 
 use regex::Regex;
 use serde_json::{json, Map, Value};
@@ -16,11 +17,12 @@ use crate::lifecycle::{
     RUN_STATUS_ORDER, TERMINAL_RUN_STATUSES,
 };
 use crate::specs::{
-    all_control_node_params, control_kinds_map, control_param_schema_map, execution_option_order,
-    field_spec_list_schema, field_spec_registry_schema, field_value_contract,
-    node_authoring_params, node_runtime_defaults, py_str_repr, resolve_emits, role_param_schema,
-    CONTROL_KIND_ORDER, DEFAULT_ROLE_TIER, KNOWN_ROLES, MAX_COMPOSE_HISTORY_CONTENT_LENGTH,
-    MAX_COMPOSE_HISTORY_ITEMS, MAX_COMPOSE_REQUIREMENT_LENGTH, MAX_HUMAN_GATE_REQUEST_ID_LENGTH,
+    all_control_node_params, control_authoring_params, control_kinds_map, control_param_schema_map,
+    execution_option_order, field_spec_list_schema, field_spec_registry_schema,
+    field_value_contract, node_runtime_defaults, py_str_repr, resolve_emits, role_authoring_params,
+    role_param_schema, subflow_authoring_params, ControlKind, CONTROL_KIND_ORDER,
+    DEFAULT_ROLE_TIER, KNOWN_ROLES, MAX_COMPOSE_HISTORY_CONTENT_LENGTH, MAX_COMPOSE_HISTORY_ITEMS,
+    MAX_COMPOSE_REQUIREMENT_LENGTH, MAX_HUMAN_GATE_REQUEST_ID_LENGTH,
     MAX_HUMAN_GATE_RESPONSE_LENGTH, MAX_NAME_LEN, MAX_NODES, MAX_RUN_INPUT_LENGTH,
     MAX_SUBFLOW_DEPTH, NODE_TYPE_ORDER, SCHEMA_ID, VALID_EMITS, VALID_PARAM_KINDS,
 };
@@ -696,10 +698,10 @@ pub fn definition_write_conflict(
             py_str_repr(operation)
         ));
     }
-    let expected =
-        require_definition_version(expected_updated_at, "expectedUpdatedAt", false)?.unwrap();
-    let current =
-        require_definition_version(current_updated_at, "currentUpdatedAt", false)?.unwrap();
+    let expected = require_definition_version(expected_updated_at, "expectedUpdatedAt", false)?
+        .ok_or_else(|| "expectedUpdatedAt must be a safe non-negative int".to_string())?;
+    let current = require_definition_version(current_updated_at, "currentUpdatedAt", false)?
+        .ok_or_else(|| "currentUpdatedAt must be a safe non-negative int".to_string())?;
     Ok(json!({
         "conflict": "stale_definition",
         "write": {
@@ -788,10 +790,9 @@ pub fn durable_run_schema(detail: bool) -> Value {
         "input": {"type": "string"},
         "outcome": outcome_payload_schema(),
     });
-    let all_map = all_props.as_object().unwrap();
     let mut properties = Map::new();
     for &field in fields.iter().chain(DURABLE_RUN_OPTIONAL_FIELDS.iter()) {
-        if let Some(schema) = all_map.get(field) {
+        if let Some(schema) = all_props.get(field) {
             properties.insert(field.into(), schema.clone());
         }
     }
@@ -856,25 +857,44 @@ pub fn runtime_start_contract_schema() -> Value {
     contract_snapshot_schema(&runtime_start_contract(), &[])
 }
 
-pub fn runtime_start_identity_schema(kind: &str) -> Result<Value, String> {
-    if !RUNTIME_START_KINDS.contains(&kind) {
-        return Err(format!("unknown runtime start kind {}", py_str_repr(kind)));
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RuntimeStartKind {
+    Ephemeral,
+    Durable,
+}
+
+impl RuntimeStartKind {
+    fn parse(kind: &str) -> Option<Self> {
+        match kind {
+            "ephemeral" => Some(Self::Ephemeral),
+            "durable" => Some(Self::Durable),
+            _ => None,
+        }
     }
-    Ok(json!({
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Ephemeral => "ephemeral",
+            Self::Durable => "durable",
+        }
+    }
+}
+
+fn runtime_start_identity_schema_for(kind: RuntimeStartKind) -> Value {
+    json!({
         "type": "object",
         "additionalProperties": false,
         "required": ["id", "kind", "format"],
         "properties": {
             "format": {"type": "string", "enum": [RUNTIME_START_FORMAT]},
-            "kind": {"type": "string", "enum": [kind]},
+            "kind": {"type": "string", "enum": [kind.as_str()]},
             "id": {"type": "string", "minLength": 1},
         },
-    }))
+    })
 }
 
-pub fn run_start_response_schema(kind: &str) -> Result<Value, String> {
-    let start_schema = runtime_start_identity_schema(kind)?;
-    Ok(json!({
+fn run_start_response_schema_for(kind: RuntimeStartKind) -> Value {
+    json!({
         "type": "object",
         "required": [
             "ok", "start", "definitionSource", "inspection", "warnings", "contract",
@@ -882,13 +902,27 @@ pub fn run_start_response_schema(kind: &str) -> Result<Value, String> {
         "properties": {
             "ok": {"type": "boolean", "const": true},
             "request_id": {"type": "string"},
-            "start": start_schema,
+            "start": runtime_start_identity_schema_for(kind),
             "definitionSource": {"type": "string"},
             "inspection": inspection_response_schema(),
             "warnings": {"type": "array", "items": {"type": "string"}},
             "contract": {"type": ["object", "null"]},
         },
-    }))
+    })
+}
+
+pub fn runtime_start_identity_schema(kind: &str) -> Result<Value, String> {
+    let Some(start_kind) = RuntimeStartKind::parse(kind) else {
+        return Err(format!("unknown runtime start kind {}", py_str_repr(kind)));
+    };
+    Ok(runtime_start_identity_schema_for(start_kind))
+}
+
+pub fn run_start_response_schema(kind: &str) -> Result<Value, String> {
+    let Some(start_kind) = RuntimeStartKind::parse(kind) else {
+        return Err(format!("unknown runtime start kind {}", py_str_repr(kind)));
+    };
+    Ok(run_start_response_schema_for(start_kind))
 }
 
 pub fn project_runtime_start(runtime_id: &str, kind: &str) -> Result<Value, String> {
@@ -1209,7 +1243,7 @@ pub fn node_authoring_defaults(personas: &Map<String, Value>) -> Value {
             .unwrap_or(DEFAULT_ROLE_TIER);
         let mut ov = Map::new();
         ov.insert("tier".into(), json!(tier));
-        node_authoring_params("role", "", &ov).unwrap()
+        role_authoring_params(&ov)
     };
     let generic_role = role_defaults("general");
     let empty = Map::new();
@@ -1219,7 +1253,7 @@ pub fn node_authoring_defaults(personas: &Map<String, Value>) -> Value {
         "nodes": [
             {
                 "id": "gstart", "type": "control", "kind": "start",
-                "params": node_authoring_params("control", "start", &empty).unwrap(),
+                "params": control_authoring_params(ControlKind::Start, &empty),
             },
             {
                 "id": "gagent", "type": "role", "role": "general",
@@ -1227,7 +1261,7 @@ pub fn node_authoring_defaults(personas: &Map<String, Value>) -> Value {
             },
             {
                 "id": "gstop", "type": "control", "kind": "stop",
-                "params": node_authoring_params("control", "stop", &empty).unwrap(),
+                "params": control_authoring_params(ControlKind::Stop, &empty),
             },
         ],
         "edges": [
@@ -1243,7 +1277,7 @@ pub fn node_authoring_defaults(personas: &Map<String, Value>) -> Value {
         "roles": Value::Object(roles_map),
         "genericRole": generic_role,
         "controls": all_control_node_params(),
-        "subflow": node_authoring_params("subflow", "", &empty).unwrap(),
+        "subflow": subflow_authoring_params(&empty),
         "blankSubflow": blank_subflow,
     })
 }
@@ -1508,9 +1542,23 @@ pub fn authoring_contract_full(
 
 // ── HTTP endpoint & browser endpoint validation ─────────────────────────
 
+fn response_contract_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"^[a-z][a-z0-9-]*$").expect("valid static regex: response_contract_re")
+    })
+}
+
+fn route_placeholder_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"<(?:[^:<>]+:)?([^<>]+)>").expect("valid static regex: route_placeholder_re")
+    })
+}
+
 pub fn validate_http_endpoints(endpoints: &Map<String, Value>) -> Result<(), String> {
-    let resp_re = Regex::new(r"^[a-z][a-z0-9-]*$").unwrap();
-    let placeholder_re = Regex::new(r"<(?:[^:<>]+:)?([^<>]+)>").unwrap();
+    let resp_re = response_contract_re();
+    let placeholder_re = route_placeholder_re();
     let mut identities: HashSet<(String, String)> = HashSet::new();
 
     for (name, contract_val) in endpoints {
@@ -1816,12 +1864,12 @@ pub fn response_required_fields_map(
         "layout": req_of(definition_action_response_schema(false, true, true)),
         "authoring-contract": authoring_contract_required,
         "plan": req_of(plan_response_schema()),
-        "run-start": req_of(run_start_response_schema("ephemeral").unwrap()),
+        "run-start": req_of(run_start_response_schema_for(RuntimeStartKind::Ephemeral)),
         "run-poll": run_poll_required,
         "mutation": mutation_required_fields(),
         "task-list": req_of(durable_run_list_response_schema()),
         "task-read": req_of(durable_run_read_response_schema()),
-        "task-create": req_of(run_start_response_schema("durable").unwrap()),
+        "task-create": req_of(run_start_response_schema_for(RuntimeStartKind::Durable)),
         "task-events": task_events_required,
     })
 }

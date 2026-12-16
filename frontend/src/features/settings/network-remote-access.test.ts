@@ -25,6 +25,7 @@ vi.mock('../devices/shell', () => ({
 
 import {
   mountNetworkRemoteAccessCard,
+  resetNetworkOwnerAuthCacheForTest,
   syncNetworkOwnerAuthCard,
   syncNetworkRemoteAccessCard,
 } from './network-remote-access';
@@ -36,6 +37,7 @@ async function settle() {
 describe('Settings → Network Remote Access summary card & owner credentials', () => {
   afterEach(() => {
     document.body.innerHTML = '';
+    resetNetworkOwnerAuthCacheForTest();
     mockRequest.mockReset();
     vi.restoreAllMocks();
   });
@@ -224,5 +226,27 @@ describe('Settings → Network Remote Access summary card & owner credentials', 
     );
     expect(form.hidden).toBe(true);
     expect(document.getElementById('settingsNetworkOwnerAuthSummary')!.textContent).toContain('new@tofu.local');
+  });
+
+  it('surfaces a clean recoverable error state when /api/v4/auth/mode fails instead of hanging on loading', async () => {
+    mockRequest.mockRejectedValueOnce(new Error('network offline'));
+    document.documentElement.lang = 'en';
+    document.body.innerHTML =
+      '<div id="settingsNetworkRemoteAccessCard" data-active="false">' +
+      '<div id="settingsNetworkRemoteUrlRow" hidden><code id="settingsNetworkRemoteUrl"></code></div>' +
+      '</div>' +
+      '<div id="settingsNetworkOwnerAuthCard">' +
+      '<p id="settingsNetworkOwnerAuthSummary"></p>' +
+      '<button id="settingsNetworkOwnerAuthToggleBtn" type="button"></button>' +
+      '<form id="settingsNetworkOwnerAuthForm" hidden></form>' +
+      '</div>';
+
+    mountNetworkRemoteAccessCard(document);
+    await settle();
+
+    const card = document.getElementById('settingsNetworkOwnerAuthCard')!;
+    expect(card.dataset.authState).toBe('error');
+    expect(document.getElementById('settingsNetworkOwnerAuthSummary')!.textContent)
+      .toContain('Could not check public login account status');
   });
 });

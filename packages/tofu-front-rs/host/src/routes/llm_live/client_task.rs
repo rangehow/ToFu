@@ -36,13 +36,11 @@ pub(super) async fn replay(
     path: &str,
     request_id: &str,
 ) -> Option<Response<BoxBody>> {
-    let payload = json!({"key":task_id,"user_id":owner,"include_metadata":true});
-    let result = routes
-        .query(
-            "task_results.replay_get",
-            payload.as_object().unwrap().clone(),
-        )
-        .await;
+    let mut payload = serde_json::Map::new();
+    payload.insert("key".to_owned(), Value::String(task_id.to_owned()));
+    payload.insert("user_id".to_owned(), Value::from(owner));
+    payload.insert("include_metadata".to_owned(), Value::Bool(true));
+    let result = routes.query("task_results.replay_get", payload).await;
     match result {
         Ok(record) if record.is_null() => None,
         Ok(record)

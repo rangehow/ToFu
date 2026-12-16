@@ -684,6 +684,9 @@ input.settings-mono {
   text-decoration: underline;
 }
 .stg-desktop-older {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
   margin: var(--space-3) var(--space-0) var(--space-0);
   padding: var(--space-2) var(--space-3);
   border-radius: var(--radius-xs);
@@ -692,6 +695,138 @@ input.settings-mono {
   font-size: var(--font-size-xs);
   line-height: 1.5;
   color: var(--warning-text);
+}
+.stg-desktop-older > svg {
+  flex-shrink: 0;
+  margin-top: var(--space-0-5);
+}
+.stg-desktop-tip {
+  margin: var(--space-2) var(--space-0) var(--space-0);
+  color: var(--text-secondary);
+  font-size: var(--font-size-xs);
+  line-height: 1.5;
+}
+.stg-desktop-status-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--warning-border);
+  border-inline-start: calc(3 * var(--control-edge-inset)) solid var(--warning-text);
+  background: var(--warning-bg);
+  color: var(--text-primary);
+}
+.stg-desktop-status-card--info {
+  border-color: var(--info-border);
+  border-inline-start-color: var(--accent);
+  background: var(--info-bg);
+}
+.stg-desktop-status-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+.stg-desktop-status-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  color: var(--warning-text);
+}
+.stg-desktop-status-card--info .stg-desktop-status-icon {
+  color: var(--accent);
+}
+.stg-desktop-status-title {
+  font-size: var(--font-size-sm);
+  font-weight: var(--weight-semibold);
+  color: var(--text-primary);
+  line-height: 1.3;
+}
+.stg-desktop-status-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: var(--space-0) var(--space-2);
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--warning-border);
+  background: var(--bg-primary);
+  color: var(--warning-text);
+  font-size: var(--font-size-xs);
+  font-weight: var(--weight-semibold);
+  line-height: 1.55;
+  white-space: nowrap;
+}
+.stg-desktop-status-card--info .stg-desktop-status-badge {
+  border-color: var(--accent-border);
+  color: var(--accent);
+}
+.stg-desktop-status-body {
+  margin: var(--space-0);
+  font-size: var(--font-size-xs);
+  line-height: 1.55;
+  color: var(--text-secondary);
+}
+.stg-desktop-quarantined-list {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1-5);
+}
+.stg-desktop-quarantined-label {
+  font-size: var(--font-size-xs);
+  color: var(--text-secondary);
+  font-weight: var(--weight-medium);
+}
+.stg-desktop-quarantined-file {
+  padding: var(--space-0) var(--space-1-5);
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border);
+  background: var(--bg-primary);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  text-decoration: line-through;
+  overflow-wrap: anywhere;
+}
+.stg-desktop-status-footer {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-1-5);
+  padding-top: var(--space-1);
+}
+.stg-desktop-cta {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-1-5);
+  min-height: var(--control-h-sm);
+  padding: var(--space-1) var(--space-3);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--accent);
+  background: var(--accent);
+  color: var(--text-on-accent);
+  font-size: var(--font-size-xs);
+  font-weight: var(--weight-semibold);
+  line-height: 1;
+  text-decoration: none;
+  transition: background var(--motion-fast) var(--ease-standard), border-color var(--motion-fast) var(--ease-standard);
+}
+.stg-desktop-cta:hover {
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
+  text-decoration: none;
+}
+.stg-desktop-cta:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.stg-desktop-companion-note {
+  margin: var(--space-0);
+  font-size: var(--font-size-xs);
+  line-height: 1.45;
+  color: var(--text-tertiary);
 }
 
 /* ══════════════════════════════════════

@@ -598,10 +598,12 @@ pub fn seg_validate_head(
     format_str: &str,
 ) -> ProjectResult<bool> {
     let value = row.get("value").unwrap_or(&Value::Null);
+    let Some(state) = value.get("state").and_then(Value::as_object) else {
+        return Err(ProjectError::value("Invalid owned dispatch head"));
+    };
     if value.get("format").and_then(Value::as_str) != Some(spec_format)
         || value.get("owner").and_then(is_strict_int) != Some(owner)
         || value.get("projectPath").and_then(Value::as_str) != Some(project)
-        || !value.get("state").is_some_and(Value::is_object)
         || row
             .get("version")
             .and_then(is_strict_int)
@@ -609,7 +611,6 @@ pub fn seg_validate_head(
     {
         return Err(ProjectError::value("Invalid owned dispatch head"));
     }
-    let state = value.get("state").unwrap();
     let expected_fields: HashSet<&str> = SEG_FIELDS.iter().map(|(f, _)| *f).collect();
     let counts_ok = state
         .get("counts")

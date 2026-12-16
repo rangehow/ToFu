@@ -3,19 +3,19 @@
             <div class="stg-remote-access-copy">
               <div class="stg-remote-access-title-row">
                 <span class="stg-remote-access-dot" id="settingsNetworkRemoteDot" aria-hidden="true"></span>
-                <span class="settings-section-title" style="margin:0" data-i18n="devicesPage.remote.title">公网穿透与手机扫码连接</span>
+                <span class="settings-section-title stg-remote-access-heading" data-i18n="devicesPage.remote.title">公网穿透与手机扫码连接</span>
               </div>
               <p class="settings-desc stg-remote-access-desc" id="settingsNetworkRemoteStatus" data-i18n="devicesPage.remote.introLead">即使服务器位于校园网、实验室或家用路由器内网，也无需申请公网 IP：通过加密出站隧道自动生成 HTTPS 公网地址，手机扫码即可直接登录。</p>
               <div class="stg-remote-access-url" id="settingsNetworkRemoteUrlRow" hidden>
-                <div style="display:flex;flex-wrap:wrap;gap:var(--space-2);align-items:center;width:100%">
+                <div class="stg-remote-access-url-actions">
                   <button type="button" class="auth-src-btn sm" id="settingsNetworkRemoteMagicBtn">复制免密登录链接（推荐，打开即进）</button>
                   <button type="button" class="auth-src-btn ghost sm" id="settingsNetworkRemoteQrBtn" data-tofu-action="openRemoteAccess()">扫码免密登录</button>
                 </div>
-                <div style="display:flex;flex-wrap:wrap;gap:var(--space-2);align-items:center;width:100%">
+                <div class="stg-remote-access-url-line">
                   <code id="settingsNetworkRemoteUrl" title="直接访问裸公网地址需要输入 ToFu 登录账号密码；推荐使用上方免密登录链接"></code>
                   <button type="button" class="auth-src-btn ghost sm" id="settingsNetworkRemoteCopyBtn" title="直接访问裸公网地址需要输入 ToFu 账号密码登录" data-i18n="devicesPage.wizard.copy">复制</button>
                 </div>
-                <small class="settings-desc" id="settingsNetworkRemoteBareHint" style="margin:0;font-size:var(--font-size-xs)">提示：直接打开上方公网地址需要输入账号密码；点「复制免密登录链接」或「扫码免密登录」可直接免密进入。</small>
+                <small class="settings-desc stg-remote-access-bare-hint" id="settingsNetworkRemoteBareHint">提示：直接打开上方公网地址需要输入账号密码；点「复制免密登录链接」或「扫码免密登录」可直接免密进入。</small>
               </div>
             </div>
             <div class="stg-remote-access-actions">
@@ -23,29 +23,30 @@
             </div>
           </div>
 
-          <div class="stg-remote-access-card" id="settingsNetworkOwnerAuthCard" style="margin-top:var(--space-3);flex-direction:column;align-items:stretch">
-            <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:var(--space-3);flex-wrap:wrap">
+          <div class="stg-remote-access-card stg-owner-auth-card" id="settingsNetworkOwnerAuthCard">
+            <div class="stg-owner-auth-head">
               <div class="stg-remote-access-copy">
                 <div class="stg-remote-access-title-row">
-                  <span class="settings-section-title" id="settingsNetworkOwnerAuthTitle" style="margin:0">公网访问账号与密码</span>
+                  <span class="stg-remote-access-dot stg-owner-auth-dot" aria-hidden="true"></span>
+                  <span class="settings-section-title stg-remote-access-heading" id="settingsNetworkOwnerAuthTitle">公网访问账号与密码</span>
                 </div>
                 <p class="settings-desc stg-remote-access-desc" id="settingsNetworkOwnerAuthSummary">正在检查当前公网登录账号状态…</p>
-                <p class="settings-desc stg-remote-access-desc" id="settingsNetworkOwnerAuthHint" style="font-size:var(--font-size-xs)">本地 localhost 默认免密；通过 Cloudflare 等公网地址访问时需使用此账号密码，或直接用上方「免密登录链接 / 扫码」进入。</p>
+                <p class="settings-desc stg-remote-access-desc stg-owner-auth-hint" id="settingsNetworkOwnerAuthHint">本地 localhost 默认免密；通过 Cloudflare 等公网地址访问时需使用此账号密码，或直接用上方「免密登录链接 / 扫码」进入。</p>
               </div>
               <div class="stg-remote-access-actions">
                 <button type="button" class="auth-src-btn sm" id="settingsNetworkOwnerAuthToggleBtn">设置 / 重置密码</button>
               </div>
             </div>
-            <form id="settingsNetworkOwnerAuthForm" hidden style="display:flex;flex-direction:column;gap:var(--space-2);margin-top:var(--space-2);padding-top:var(--space-2);border-top:1px solid var(--border-light)">
-              <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:var(--space-2)">
+            <form id="settingsNetworkOwnerAuthForm" class="stg-owner-auth-form" hidden>
+              <div class="stg-owner-auth-fields">
                 <input type="email" id="settingsNetworkOwnerEmail" class="settings-input" autocomplete="username" placeholder="登录邮箱（如 you@example.com）" required>
                 <input type="password" id="settingsNetworkOwnerPassword" class="settings-input" autocomplete="new-password" minlength="8" placeholder="新密码（至少 8 位）" required>
                 <input type="password" id="settingsNetworkOwnerConfirm" class="settings-input" autocomplete="new-password" minlength="8" placeholder="再次确认新密码" required>
               </div>
-              <div style="display:flex;align-items:center;gap:var(--space-2);flex-wrap:wrap">
+              <div class="stg-owner-auth-submit-row">
                 <button type="submit" class="auth-src-btn sm" id="settingsNetworkOwnerAuthSaveBtn">保存登录凭据</button>
                 <button type="button" class="auth-src-btn ghost sm" id="settingsNetworkOwnerAuthCancelBtn">取消</button>
-                <span class="settings-desc" id="settingsNetworkOwnerAuthMsg" role="status" style="margin:0;font-size:var(--font-size-xs)"></span>
+                <span class="settings-desc stg-owner-auth-msg" id="settingsNetworkOwnerAuthMsg" role="status"></span>
               </div>
             </form>
           </div>

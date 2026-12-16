@@ -69,13 +69,20 @@ pub fn parse_zone(name: &str) -> Result<Tz, String> {
 
 fn month_days(year: i32, month: u32) -> u32 {
     let (next_year, next_month) = if month == 12 {
-        (year + 1, 1)
+        let Some(next_year) = year.checked_add(1) else {
+            return 0;
+        };
+        (next_year, 1)
     } else {
-        (year, month + 1)
+        (year, month.saturating_add(1))
     };
-    let first = NaiveDate::from_ymd_opt(year, month, 1).unwrap();
-    let next = NaiveDate::from_ymd_opt(next_year, next_month, 1).unwrap();
-    (next - first).num_days() as u32
+    let (Some(first), Some(next)) = (
+        NaiveDate::from_ymd_opt(year, month, 1),
+        NaiveDate::from_ymd_opt(next_year, next_month, 1),
+    ) else {
+        return 0;
+    };
+    u32::try_from((next - first).num_days()).unwrap_or(0)
 }
 
 impl CalendarFields {
@@ -168,9 +175,9 @@ impl CalendarFields {
         } else {
             boundary_date.succ_opt().unwrap_or(boundary_date)
         };
-        let start = start
-            .max(NaiveDate::from_ymd_opt(MIN_YEAR, 1, 1).unwrap())
-            .min(NaiveDate::from_ymd_opt(MAX_YEAR, 12, 31).unwrap());
+        let min_date = NaiveDate::from_ymd_opt(MIN_YEAR, 1, 1)?;
+        let max_date = NaiveDate::from_ymd_opt(MAX_YEAR, 12, 31)?;
+        let start = start.max(min_date).min(max_date);
         let mut best: Option<DateTime<Utc>> = None;
         self.visit_dates(start, forward, |day| {
             if let Some(best) = best {

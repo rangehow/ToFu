@@ -118,8 +118,8 @@ pub fn merge_file_changes_settlement(
     if let Some(eff) = effect.filter(|v| !v.is_null()) {
         block.insert("effect".to_owned(), eff.clone());
     }
-    if is_truthy(error) {
-        block.insert("error".to_owned(), error.unwrap().clone());
+    if let Some(err_val) = error.filter(|v| is_truthy(Some(*v))) {
+        block.insert("error".to_owned(), err_val.clone());
     } else {
         block.remove("error");
     }

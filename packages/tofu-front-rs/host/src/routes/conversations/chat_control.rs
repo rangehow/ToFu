@@ -1730,7 +1730,7 @@ pub(super) async fn handle_usage_recovery_post_v3(
                     .and_then(is_strict_int)
                     .is_some_and(|v| (1..=86_400).contains(&v))
         });
-    if !cmd_ok || expected_rev.is_none() || !confirmed_ok || !budget_ok {
+    let Some(expected_rev) = expected_rev.filter(|_| cmd_ok && confirmed_ok && budget_ok) else {
         return Some(native_error_response(
             method,
             StatusCode::BAD_REQUEST,
@@ -1738,8 +1738,7 @@ pub(super) async fn handle_usage_recovery_post_v3(
             None,
             request_id,
         ));
-    }
-    let expected_rev = expected_rev.unwrap();
+    };
 
     let (source, attempt) =
         match load_usage_recovery_source_and_attempt(routes, conv_id, turn_id, owner_id).await {

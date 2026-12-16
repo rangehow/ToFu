@@ -1,7 +1,7 @@
 //! Selected-authority Research workspace and immutable observation history reads.
 
 use super::{NativeRoutes, RouteStorageError};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use tofu_research::json_util::{canonical_digest, is_hex64};
 use tofu_research::research::{
     program::{
@@ -45,13 +45,14 @@ pub(crate) async fn query_workspace(
     paper_hash: &str,
     lang: &str,
 ) -> Result<Value, RouteStorageError> {
-    let payload = json!({"user_id":owner,"paper_hash":paper_hash,"lang":lang});
-    routes
-        .query(
-            "research.workspace.get",
-            payload.as_object().unwrap().clone(),
-        )
-        .await
+    let mut payload = Map::new();
+    payload.insert("user_id".to_owned(), Value::from(owner));
+    payload.insert(
+        "paper_hash".to_owned(),
+        Value::String(paper_hash.to_owned()),
+    );
+    payload.insert("lang".to_owned(), Value::String(lang.to_owned()));
+    routes.query("research.workspace.get", payload).await
 }
 
 pub(crate) async fn load_workspace(
@@ -195,9 +196,11 @@ async fn scoped_page(
     prefix: &str,
     hash: &str,
 ) -> Result<Value, Error> {
-    let payload = json!({"namespace":namespace,"key":format!("{prefix}:{hash}")});
+    let mut payload = Map::new();
+    payload.insert("namespace".to_owned(), Value::String(namespace.to_owned()));
+    payload.insert("key".to_owned(), Value::String(format!("{prefix}:{hash}")));
     routes
-        .query("record.get", payload.as_object().unwrap().clone())
+        .query("record.get", payload)
         .await
         .map_err(Error::Storage)
 }

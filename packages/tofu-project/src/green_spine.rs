@@ -382,7 +382,7 @@ pub fn verify_and_bisect_green_spine(
         .rev()
         .collect();
 
-    if window.is_empty() {
+    let Some(tip) = window.last() else {
         return GreenSpineReport {
             repo_root: repo_str,
             check_command: config.check_command.clone(),
@@ -398,7 +398,7 @@ pub fn verify_and_bisect_green_spine(
             revert_commit_sha: None,
             error: None,
         };
-    }
+    };
 
     let probe_dir = std::env::temp_dir().join(format!(
         "tofu-green-spine-{}-{}",
@@ -406,7 +406,6 @@ pub fn verify_and_bisect_green_spine(
         now_unix_ms()
     ));
     let probe_str = probe_dir.to_string_lossy().into_owned();
-    let tip = window.last().unwrap();
     let added = Command::new("git")
         .args(["worktree", "add", "--detach", &probe_str, tip])
         .current_dir(repo_root)

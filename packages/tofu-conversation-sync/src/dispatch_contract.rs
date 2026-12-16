@@ -70,8 +70,8 @@ pub fn parse_resume_source_snapshot(
         return Err(err());
     };
     let status = obj.get("status").and_then(Value::as_str);
-    if obj.len() == 1 && matches!(status, Some("source_unavailable" | "stale_source")) {
-        return Ok(json!({"kind": "status", "status": status.unwrap()}));
+    if let (1, Some(st @ ("source_unavailable" | "stale_source"))) = (obj.len(), status) {
+        return Ok(json!({"kind": "status", "status": st}));
     }
     let rev_ok = match obj.get("projectionRevision") {
         Some(Value::Number(n)) if !n.is_f64() => n.as_i64() == Some(projection_revision),

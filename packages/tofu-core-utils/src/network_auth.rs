@@ -926,14 +926,13 @@ fn latency_contest(
             }
         }
     }
-    if candidates.is_empty() {
-        return cur.map(ToOwned::to_owned);
-    }
-    let best = candidates
+    let Some(best) = candidates
         .iter()
         .copied()
         .min_by(|a, b| a.1.total_cmp(&b.1))
-        .unwrap();
+    else {
+        return cur.map(ToOwned::to_owned);
+    };
     match cur {
         None => Some(best.0.to_owned()),
         Some(c) if best.0 != c && best.2 >= NETPATH_MIN_SAMPLES => {
@@ -992,70 +991,79 @@ pub fn netpath_record_outcome(
 
     let mut wake_prober = false;
     if let Some(Value::Object(paths)) = st.get_mut("paths") {
-        let ps = paths
+        let mut wake_other: Option<&str> = None;
+        let entry = paths
             .entry(path_name.to_owned())
-            .or_insert_with(|| Value::Object(netpath_new_path()))
-            .as_object_mut()
-            .unwrap();
-        if ok {
-            ps.insert("fails".into(), Value::from(0));
-            ps.insert("last_ok".into(), json!(now));
-            if let Some(lat) = latency_ms {
-                if lat > 0.0 && lat <= NETPATH_MAX_LAT_MS {
-                    let s = ps.get("samples").and_then(Value::as_i64).unwrap_or(0) + 1;
-                    ps.insert("samples".into(), Value::from(s));
-                    let next_ewma = match ps.get("ewma_ms").and_then(Value::as_f64) {
-                        None => lat,
-                        Some(prev) => NETPATH_EWMA_ALPHA * lat + (1.0 - NETPATH_EWMA_ALPHA) * prev,
-                    };
-                    ps.insert("ewma_ms".into(), json!(next_ewma));
-                }
-            }
-        } else {
-            let f = ps.get("fails").and_then(Value::as_i64).unwrap_or(0) + 1;
-            ps.insert("fails".into(), Value::from(f));
-            ps.insert("last_fail".into(), json!(now));
+            .or_insert_with(|| Value::Object(netpath_new_path()));
+        if !entry.is_object() {
+            *entry = Value::Object(netpath_new_path());
         }
-
-        if let Some(p_int) = probe_interval {
-            ps.insert("last_probe".into(), json!(now));
+        if let Some(ps) = entry.as_object_mut() {
             if ok {
-                ps.insert("probe_failures".into(), Value::from(0));
-                ps.insert("next_probe".into(), json!(now + stable_delay(p_int)));
-            } else {
-                let pf = (ps
-                    .get("probe_failures")
-                    .and_then(Value::as_i64)
-                    .unwrap_or(0)
-                    + 1)
-                .min(NETPATH_MAX_PROBE_FAILURES);
-                ps.insert("probe_failures".into(), Value::from(pf));
-                ps.insert("next_probe".into(), json!(now + failed_delay(p_int, pf)));
-            }
-        } else if ok {
-            ps.insert("probe_failures".into(), Value::from(0));
-            let cur_due = ps.get("next_probe").and_then(Value::as_f64).unwrap_or(0.0);
-            ps.insert(
-                "next_probe".into(),
-                json!(cur_due.max(now + stable_delay(base_probe_interval))),
-            );
-        } else {
-            let failed_retry_at = now + base_probe_interval;
-            let cur_due = ps.get("next_probe").and_then(Value::as_f64).unwrap_or(0.0);
-            if cur_due <= now || failed_retry_at < cur_due {
-                ps.insert("next_probe".into(), json!(failed_retry_at));
-            }
-            let other_name = if path_name == "direct" {
-                "proxy"
-            } else {
-                "direct"
-            };
-            if other_name == "direct" || have_proxy {
-                if let Some(Value::Object(other)) = paths.get_mut(other_name) {
-                    other.insert("next_probe".into(), json!(now));
+                ps.insert("fails".into(), Value::from(0));
+                ps.insert("last_ok".into(), json!(now));
+                if let Some(lat) = latency_ms {
+                    if lat > 0.0 && lat <= NETPATH_MAX_LAT_MS {
+                        let s = ps.get("samples").and_then(Value::as_i64).unwrap_or(0) + 1;
+                        ps.insert("samples".into(), Value::from(s));
+                        let next_ewma = match ps.get("ewma_ms").and_then(Value::as_f64) {
+                            None => lat,
+                            Some(prev) => {
+                                NETPATH_EWMA_ALPHA * lat + (1.0 - NETPATH_EWMA_ALPHA) * prev
+                            }
+                        };
+                        ps.insert("ewma_ms".into(), json!(next_ewma));
+                    }
                 }
-                wake_prober = true;
+            } else {
+                let f = ps.get("fails").and_then(Value::as_i64).unwrap_or(0) + 1;
+                ps.insert("fails".into(), Value::from(f));
+                ps.insert("last_fail".into(), json!(now));
             }
+
+            if let Some(p_int) = probe_interval {
+                ps.insert("last_probe".into(), json!(now));
+                if ok {
+                    ps.insert("probe_failures".into(), Value::from(0));
+                    ps.insert("next_probe".into(), json!(now + stable_delay(p_int)));
+                } else {
+                    let pf = (ps
+                        .get("probe_failures")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0)
+                        + 1)
+                    .min(NETPATH_MAX_PROBE_FAILURES);
+                    ps.insert("probe_failures".into(), Value::from(pf));
+                    ps.insert("next_probe".into(), json!(now + failed_delay(p_int, pf)));
+                }
+            } else if ok {
+                ps.insert("probe_failures".into(), Value::from(0));
+                let cur_due = ps.get("next_probe").and_then(Value::as_f64).unwrap_or(0.0);
+                ps.insert(
+                    "next_probe".into(),
+                    json!(cur_due.max(now + stable_delay(base_probe_interval))),
+                );
+            } else {
+                let failed_retry_at = now + base_probe_interval;
+                let cur_due = ps.get("next_probe").and_then(Value::as_f64).unwrap_or(0.0);
+                if cur_due <= now || failed_retry_at < cur_due {
+                    ps.insert("next_probe".into(), json!(failed_retry_at));
+                }
+                let other_name = if path_name == "direct" {
+                    "proxy"
+                } else {
+                    "direct"
+                };
+                if other_name == "direct" || have_proxy {
+                    wake_other = Some(other_name);
+                }
+            }
+        }
+        if let Some(other_name) = wake_other {
+            if let Some(Value::Object(other)) = paths.get_mut(other_name) {
+                other.insert("next_probe".into(), json!(now));
+            }
+            wake_prober = true;
         }
     }
 

@@ -17097,6 +17097,8 @@ function loadCompactionHistory(conversationId) {
     const convId = conv ? conv.id : null;
     const scheduled = _scheduledCompactions.pending(convId, { busy, turns: _turnCount(conv) });
     const request = scheduled ? _scheduledCompactions.current(convId) : null;
+    const historyRows = _collectCompactions(conv);
+    const latestCompaction = historyRows.length ? historyRows[historyRows.length - 1] : null;
     return Object.assign({}, contextUsageSummary(), {
       convId,
       busy,
@@ -17106,7 +17108,8 @@ function loadCompactionHistory(conversationId) {
 
       compacting: !!_manualCompactionId && _manualCompactionId === conv?.id,
       compactionPending: !!_manualCompactionId,
-      hasHistory: _collectCompactions(conv).length > 0,
+      hasHistory: historyRows.length > 0,
+      latestCompaction,
     });
   }
 
@@ -17849,8 +17852,24 @@ if (!runtimeScope.__presenceWired) {
    * grant the track. Keep them separate: spliced as one string, the fold
    * auto-placed into the zero-width rail track and painted nothing.
    */
+  function _humanizeSnapshotModes(snap) {
+    if (!snap || typeof snap !== 'object' || !Array.isArray(snap.modes) || !snap.modes.length) {
+      return snap;
+    }
+    const autoLabel = (typeof t === 'function') ? t('toolbar.autopilot') : 'Autonomous';
+    const localizedAuto = autoLabel && autoLabel !== 'toolbar.autopilot' ? autoLabel : 'Autonomous';
+    let changed = false;
+    const nextModes = snap.modes.map((m) => {
+      const raw = typeof m === 'string' ? m.trim() : (m && typeof m.label === 'string' ? m.label.trim() : '');
+      if (!/^(?:autopilot|builtin:autopilot)$/i.test(raw)) return m;
+      changed = true;
+      return typeof m === 'string' ? localizedAuto : { ...m, label: localizedAuto };
+    });
+    return changed ? { ...snap, modes: nextModes } : snap;
+  }
+
   function renderTurnCtxNote(snap) {
-    return renderTurnContextRailHtml(snap, _railHost) || '';
+    return renderTurnContextRailHtml(_humanizeSnapshotModes(snap), _railHost) || '';
   }
 
   /* "+N" toggle + rail click guard. Delegated at document level so it
@@ -18258,10 +18277,17 @@ if (!runtimeScope.__presenceWired) {
     if (Array.isArray(fact.actualModes)) {
       // Full replacement so a mode that was live at send-time but not
       // actually on the run (or vice versa) reflects truth. Preserve the
-      // {label, tone:'mode'} shape the renderer expects.
+      // {label, tone:'mode'} shape the renderer expects, and humanize any
+      // legacy raw "Autopilot" label into the active localized product term.
+      const autoLabel = (typeof t === 'function') ? t('toolbar.autopilot') : 'Autonomous';
+      const localizedAuto = autoLabel && autoLabel !== 'toolbar.autopilot' ? autoLabel : 'Autonomous';
       const _newModes = fact.actualModes
         .filter((m) => m && typeof m.label === 'string' && m.label)
-        .map((m) => ({ label: m.label, tone: 'mode' }));
+        .map((m) => {
+          const raw = m.label.trim();
+          const label = /^(?:autopilot|builtin:autopilot)$/i.test(raw) ? localizedAuto : raw;
+          return { label, tone: 'mode' };
+        });
       const _sameLen = _newModes.length === modes.length;
       const _sameLabels = _sameLen && _newModes.every(
         (m, i) => modes[i] && modes[i].label === m.label);

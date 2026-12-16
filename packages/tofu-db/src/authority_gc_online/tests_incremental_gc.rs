@@ -981,8 +981,7 @@ fn segment_sweep_scales_with_dirty_work_not_full_archive_size() {
             guard.compact_payload_blocks_for_test(&dead_ids).unwrap();
         }
         assert!(
-            database.lock().unwrap().payload_segment_count_for_test()
-                >= (clean_segments as usize) + 1
+            database.lock().unwrap().payload_segment_count_for_test() > (clean_segments as usize)
         );
 
         // Epoch A: observe the 1 dirty segment (all `clean_segments` hit cache).
@@ -1049,4 +1048,438 @@ fn segment_sweep_scales_with_dirty_work_not_full_archive_size() {
             && large_retire_reads <= small_retire_reads + 8,
         "8x larger clean archive must NOT grow dirty-segment sweep reads (8-seg observe={small_observe_reads} retire={small_retire_reads}; 64-seg observe={large_observe_reads} retire={large_retire_reads})"
     );
+}
+
+#[test]
+fn repeated_consolidation_epochs_do_not_grow_catalog_locations_or_pollute_caches() {
+    let (_vfs, database) = authority();
+    let mut live_ids = Vec::new();
+    {
+        let mut guard = database.lock().unwrap();
+        // Pack 20 segments of 16 live blocks each (320 located blocks).
+        for seg in 0..20_u32 {
+            let mut payloads = Vec::with_capacity(16);
+            for b in 0..16_u32 {
+                payloads.push(
+                    format!("steady-live-seg-{seg:02}-blk-{b:02}-{}", "k".repeat(96)).into_bytes(),
+                );
+            }
+            let ids = guard.commit_block_payloads_for_test(&payloads).unwrap();
+            guard.compact_payload_blocks_for_test(&ids).unwrap();
+            live_ids.push((ids[0], payloads[0].clone()));
+        }
+    }
+
+    let blocks = database.lock().unwrap().block_store_shared();
+    drop(blocks.traversal_reader(|| Ok(())).unwrap());
+    let (_, initial_table) = blocks.published_catalog_locations_for_test().unwrap();
+    let initial_located = initial_table.located_blocks();
+    let initial_resident = initial_table.resident_bytes();
+    drop(initial_table);
+
+    let mut collector = OnlineGarbageCollector::new(test_budget());
+    collector.set_catalog_pressure_floor_for_test(4);
+    collector.set_catalog_expedite_floor_for_test(10);
+
+    // Pre-populate `OpenSegmentCache` with one segment that consolidation will
+    // retire, verifying manifest installation evicts dropped segments instead
+    // of retaining retired indexes or admitting newly consolidated ones.
+    let seg_store = blocks.payload_segment_store().unwrap();
+    let initial_first_seg = blocks
+        .installed_payload_manifest()
+        .unwrap()
+        .unwrap()
+        .segments[0]
+        .segment_id;
+    let _ = seg_store.open_segment_cached(initial_first_seg).unwrap();
+    assert_eq!(seg_store.open_segment_cache_len(), 1);
+
+    // Run 6 consecutive churn + consolidation/reclaim rounds: add a segment of
+    // dead blocks, run GC epochs to consolidate/reclaim, derive the catalog
+    // location table, and assert `resident_bytes` never grows monotonically
+    // above its initial bound when `located_blocks <= initial_located`.
+    for round in 0..6_u32 {
+        {
+            let mut guard = database.lock().unwrap();
+            let mut dead_ids = Vec::with_capacity(16);
+            for b in 0..16_u32 {
+                let payload =
+                    format!("churn-dead-round-{round}-blk-{b:02}-{}", "x".repeat(96)).into_bytes();
+                dead_ids.push(guard.write_orphan_block_for_test(&payload).unwrap());
+            }
+            guard.compact_payload_blocks_for_test(&dead_ids).unwrap();
+        }
+        for _ in 0..3 {
+            run_epoch(&mut collector, &database);
+        }
+        let _ = blocks.advance_catalog_locations().unwrap();
+        let (_, table) = blocks.published_catalog_locations_for_test().unwrap();
+        if table.located_blocks() <= initial_located {
+            assert!(
+                table.resident_bytes() <= initial_resident,
+                "round {round}: catalog_locations resident_bytes must not leak tombstones when located_blocks <= initial (located={} vs {}, resident={} vs {})",
+                table.located_blocks(),
+                initial_located,
+                table.resident_bytes(),
+                initial_resident,
+            );
+        }
+        assert_eq!(
+            seg_store.open_segment_cache_len(),
+            0,
+            "round {round}: consolidation/reclaim must evict dropped segments and must not pollute OpenSegmentCache with newly added segments"
+        );
+    }
+    // Every live block consolidated across the 6 rounds must remain intact.
+    {
+        let guard = database.lock().unwrap();
+        for (id, payload) in &live_ids {
+            assert_eq!(guard.read_block_for_test(*id).unwrap(), *payload);
+        }
+    }
+
+    // Verify dead entity pages and dead blob chunks are actively evicted from
+    // DecodedPageCache, DecodedChunkCache, and WholeBlobCache when GC deletes
+    // their blocks (while a live entity key survives history compaction).
+    let live_key = EntityKey::new(7, 11, "evict", b"live-doc").unwrap();
+    let page_bytes_before;
+    let dead_key = EntityKey::new(7, 11, "evict", b"dead-doc").unwrap();
+    let blob_text: String = (0..16 * 1024_usize)
+        .map(|i| char::from(b'a' + ((i * 7 + 3) % 26) as u8))
+        .collect();
+    {
+        let mut guard = database.lock().unwrap();
+        guard
+            .configure_hot_data_caches(8 * 1024 * 1024, 8 * 1024 * 1024)
+            .unwrap();
+        let mut tx = guard.begin(7, 11).unwrap();
+        guard
+            .entity_put(&mut tx, live_key.clone(), b"still-live".to_vec())
+            .unwrap();
+        crate::versioned_document::put(
+            &guard,
+            &mut tx,
+            crate::versioned_document::PutRequest {
+                key: dead_key.clone(),
+                namespace: "evict".into(),
+                logical_key: "dead-doc".into(),
+                value_json: serde_json::to_vec(&blob_text).unwrap(),
+                expected_version: None,
+                updated_at_ms: 1,
+            },
+        )
+        .unwrap();
+        guard.commit(tx).unwrap();
+        guard.merge_entity_overlay_fully().unwrap();
+        guard.checkpoint_wal_window().unwrap();
+        // Read document back so DecodedPageCache, DecodedChunkCache, and
+        // WholeBlobCache all populate.
+        let mut tx = guard.begin(7, 11).unwrap();
+        let _ = crate::versioned_document::get(&guard, &mut tx, &dead_key, "evict", "dead-doc")
+            .unwrap();
+        drop(tx);
+        page_bytes_before = guard.decoded_page_cache_resident_bytes_for_test();
+        assert!(page_bytes_before > 0);
+        assert!(
+            guard.decoded_chunk_cache_observer().metrics().entries > 0,
+            "reading zstd-compressed blob document must populate DecodedChunkCache"
+        );
+        // Delete the document, checkpoint the deletion into a newer history
+        // segment, and retire the older history segment so both the old entity
+        // page and old blob chunks become genuinely unreachable.
+        let mut tx = guard.begin(7, 11).unwrap();
+        guard.entity_delete(&mut tx, dead_key.clone()).unwrap();
+        guard.commit(tx).unwrap();
+        guard.merge_entity_overlay_fully().unwrap();
+        guard.checkpoint_wal_window().unwrap();
+        guard.compact_history(1).unwrap();
+    }
+    for _ in 0..4 {
+        run_epoch(&mut collector, &database);
+    }
+    let guard = database.lock().unwrap();
+    assert!(
+        guard.decoded_page_cache_resident_bytes_for_test() < page_bytes_before,
+        "GC deletion must evict confirmed-dead entity pages from DecodedPageCache"
+    );
+    let chunk_metrics = guard.decoded_chunk_cache_observer().metrics();
+    assert_eq!(
+        chunk_metrics.entries, 0,
+        "GC deletion must evict confirmed-dead blob chunks from DecodedChunkCache"
+    );
+    assert_eq!(
+        chunk_metrics.whole_blob.entries, 0,
+        "GC deletion must evict confirmed-dead blob manifests from WholeBlobCache"
+    );
+    let mut tx = guard.begin(7, 11).unwrap();
+    assert_eq!(
+        guard.entity_get(&mut tx, &live_key).unwrap(),
+        Some(b"still-live".to_vec())
+    );
+}
+
+#[test]
+fn localized_write_invalidates_only_dirty_segments_in_sweep_and_handles_shared_dedup_blocks() {
+    let vfs = MeasuringVfs::new();
+    let mut db = AuthorityDatabase::initialize_with_vfs(Path::new("/data"), vfs.clone()).unwrap();
+    populate_multilevel_tree(&mut db, 1_200);
+
+    // Write a shared deduplicated 16 KiB blob under two distant keys so
+    // deleting one key mutates `mark_fingerprint` and evicts one subtree while
+    // the shared blob remains live via the second key.
+    let shared_text: String = (0..16 * 1024_usize)
+        .map(|i| char::from(b'a' + ((i * 19 + 7) % 26) as u8))
+        .collect();
+    let key_a = EntityKey::new(7, 11, "dirty", b"\x00\x00\x00\x00-shared-a").unwrap();
+    let key_b = EntityKey::new(7, 11, "dirty", b"\xff\xff\xff\xff-shared-b").unwrap();
+    for (key, logical_key) in [(&key_a, "shared-a"), (&key_b, "shared-b")] {
+        let mut tx = db.begin(7, 11).unwrap();
+        crate::versioned_document::put(
+            &db,
+            &mut tx,
+            crate::versioned_document::PutRequest {
+                key: key.clone(),
+                namespace: "dirty".into(),
+                logical_key: logical_key.into(),
+                value_json: serde_json::to_vec(&shared_text).unwrap(),
+                expected_version: None,
+                updated_at_ms: 1,
+            },
+        )
+        .unwrap();
+        db.commit(tx).unwrap();
+    }
+    db.merge_entity_overlay_fully().unwrap();
+    db.checkpoint_wal_window().unwrap();
+
+    // Pack 48 untouched clean segments alongside the entity tree.
+    let mut clean_probes = Vec::new();
+    for seg_idx in 0..48_u32 {
+        let mut payloads = Vec::with_capacity(8);
+        for b in 0..8_u32 {
+            payloads
+                .push(format!("clean-seg-{seg_idx:03}-blk-{b}-{}", "q".repeat(180)).into_bytes());
+        }
+        let ids = db.commit_block_payloads_for_test(&payloads).unwrap();
+        db.compact_payload_blocks_for_test(&ids).unwrap();
+        if seg_idx == 0 || seg_idx == 47 {
+            clean_probes.push((ids[0], payloads[0].clone()));
+        }
+    }
+
+    let database = Arc::new(Mutex::new(db));
+    let mut collector = OnlineGarbageCollector::new(test_budget());
+    database
+        .lock()
+        .unwrap()
+        .set_online_garbage_collection(collector.handle());
+
+    // Cold epoch + settle so `segment_scan_cache`, `subtree_store`, and
+    // `previous.delta_marks` are all populated.
+    vfs.reset();
+    run_epoch(&mut collector, &database);
+    let (cold_reads, _, _) = vfs.snapshot();
+    for _ in 0..4 {
+        run_epoch(&mut collector, &database);
+        if collector.settled_state.is_some() {
+            break;
+        }
+    }
+    assert!(collector.settled_state.is_some());
+    let fp_before_write = collector.previous.mark_fingerprint;
+
+    // Localized write: delete `key_a` (changes `mark_fingerprint`!), while
+    // `key_b` still references the exact same deduplicated blob chunks and all
+    // 48 clean segments are untouched.
+    {
+        let mut guard = database.lock().unwrap();
+        let mut tx = guard.begin(7, 11).unwrap();
+        guard.entity_delete(&mut tx, key_a.clone()).unwrap();
+        guard.commit(tx).unwrap();
+        guard.merge_entity_overlay_fully().unwrap();
+        guard.checkpoint_wal_window().unwrap();
+    }
+
+    vfs.reset();
+    run_epoch(&mut collector, &database);
+    let (dirty_write_reads, _, _) = vfs.snapshot();
+    assert_ne!(
+        collector.previous.mark_fingerprint, fp_before_write,
+        "localized write must change mark_fingerprint so this test exercises exact dirty-segment invalidation (not identical-fingerprint reuse)"
+    );
+    assert!(
+        dirty_write_reads < cold_reads / 2,
+        "localized write with changed mark_fingerprint must skip untouched clean segments (dirty_write_reads={dirty_write_reads}, cold_reads={cold_reads})"
+    );
+
+    // Run a confirmation epoch and prove the shared dedup blob under `key_b`
+    // survived completely intact!
+    run_epoch(&mut collector, &database);
+    {
+        let guard = database.lock().unwrap();
+        let mut tx = guard.begin(7, 11).unwrap();
+        let doc = crate::versioned_document::get(&guard, &mut tx, &key_b, "dirty", "shared-b")
+            .unwrap()
+            .expect("key_b holding shared dedup blob must remain intact");
+        let envelope: serde_json::Value = serde_json::from_slice(&doc).unwrap();
+        assert_eq!(envelope["value"].as_str(), Some(shared_text.as_str()));
+        drop(tx);
+        for (id, payload) in clean_probes {
+            assert_eq!(guard.read_block_for_test(id).unwrap(), payload);
+        }
+    }
+
+    // Now also delete `key_b`: the shared blob becomes truly unreachable and
+    // must be reclaimed after two confirmation epochs.
+    {
+        let mut guard = database.lock().unwrap();
+        let mut tx = guard.begin(7, 11).unwrap();
+        guard.entity_delete(&mut tx, key_b.clone()).unwrap();
+        guard.commit(tx).unwrap();
+        guard.merge_entity_overlay_fully().unwrap();
+        guard.checkpoint_wal_window().unwrap();
+    }
+    let reclaimed_before = metrics(&collector).total_reclaimed_bytes;
+    for _ in 0..3 {
+        run_epoch(&mut collector, &database);
+    }
+    assert!(
+        metrics(&collector).total_reclaimed_bytes > reclaimed_before,
+        "shared blob must be reclaimed once its final reference is deleted"
+    );
+}
+
+#[test]
+fn multi_group_consolidation_packs_multiple_groups_per_epoch_and_preserves_s10_after_settle() {
+    let (_vfs, database) = authority();
+    let mut live_ids = Vec::new();
+    {
+        let mut guard = database.lock().unwrap();
+        // Create 12 live segments (~16 KiB payload each) and configure
+        // `maximum_temporary_bytes = 256 KiB` so:
+        // - each segment is <= budget / 4 = 64 KiB (eligible for pressure consolidation),
+        // - at most ~3-4 segments fit inside one `maximum_temporary_bytes` group,
+        //   requiring MULTIPLE disjoint consolidation groups in one epoch!
+        for seg in 0..12_u32 {
+            let mut payloads = Vec::with_capacity(4);
+            for b in 0..4_u32 {
+                let mut buf = vec![0_u8; 4096];
+                let tag = format!("mg-{seg:02}-{b:02}-");
+                buf[..tag.len()].copy_from_slice(tag.as_bytes());
+                // Fill with non-compressible pseudo-random bytes so segment file_bytes ~ 16 KiB.
+                let mut state = 0x9e37_79b9_7f4a_7c15_u64 ^ ((seg as u64) << 16) ^ (b as u64);
+                for chunk in buf[tag.len()..].as_chunks_mut::<8>().0 {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    chunk.copy_from_slice(&state.to_le_bytes());
+                }
+                payloads.push(buf);
+            }
+            let ids = guard.commit_block_payloads_for_test(&payloads).unwrap();
+            guard.compact_payload_blocks_for_test(&ids).unwrap();
+            live_ids.push((ids[0], payloads[0].clone()));
+        }
+        assert_eq!(guard.payload_segment_count_for_test(), 12);
+    }
+
+    let mut budget = test_budget();
+    budget.maximum_temporary_bytes = 128 * 1024;
+    let mut collector = OnlineGarbageCollector::new(budget);
+    // Pressure floor = 5: draining 12 segments (~16 KiB each) under a 128 KiB
+    // byte_limit (with budget/4 = 32 KiB per candidate) can pack at most ~7-8
+    // segments in group 1 (wait: 128 KiB / 16 KiB = 8 -> 12 - 8 + 1 = 5, still
+    // >= pressure floor 5!), forcing group 2 in the SAME epoch to drop below 5!
+    collector.set_catalog_pressure_floor_for_test(5);
+    collector.set_catalog_expedite_floor_for_test(10);
+
+    // One consolidation epoch must pack MULTIPLE disjoint consolidation groups
+    // in a single epoch and drop the catalog strictly below the pressure floor!
+    run_epoch(&mut collector, &database);
+    let m = metrics(&collector);
+    assert!(
+        m.total_consolidations >= 2,
+        "catalog-pressure consolidation must pack multiple disjoint format-bounded groups in one epoch (metrics={m:?})"
+    );
+    let segs_after = database.lock().unwrap().payload_segment_count_for_test();
+    assert!(
+        segs_after < 5,
+        "single multi-group consolidation epoch must drain below pressure floor 5 (got {segs_after})"
+    );
+    {
+        let guard = database.lock().unwrap();
+        for (id, payload) in &live_ids {
+            assert_eq!(guard.read_block_for_test(*id).unwrap(), *payload);
+        }
+    }
+
+    // Settle cleanly, then verify an epoch that unlinks a confirmed dead loose
+    // block (`reclaimed_blocks >= 1`, `previous.unlinked_loose` non-empty)
+    // STILL settles immediately WITHOUT a spurious extra epoch AND preserves
+    // rule S10 if that exact content-addressed loose block is recreated later.
+    for _ in 0..3 {
+        run_epoch(&mut collector, &database);
+        if collector.settled_state.is_some() {
+            break;
+        }
+    }
+    assert!(collector.settled_state.is_some());
+
+    let reborn_payload = b"s10-reborn-after-settle-payload".to_vec();
+    let reborn_id = database
+        .lock()
+        .unwrap()
+        .write_orphan_block_for_test(&reborn_payload)
+        .unwrap();
+    // Epoch 1 observes `reborn_id`; Epoch 2 confirms and unlinks it.
+    run_epoch(&mut collector, &database);
+    let reclaimed_before_unlink = metrics(&collector).total_reclaimed_blocks;
+    run_epoch(&mut collector, &database);
+    assert!(metrics(&collector).total_reclaimed_blocks > reclaimed_before_unlink);
+    assert!(
+        !collector.previous.unlinked_loose.is_empty(),
+        "unlinked_loose must record the just-unlinked block for S10"
+    );
+
+    // Recreate the EXACT same loose block while `unlinked_loose` protects it:
+    // the next epoch must treat it as a fresh first-observation suspect (rule
+    // S10: must NOT unlink on the first epoch after rebirth!).
+    let recreated = database
+        .lock()
+        .unwrap()
+        .write_orphan_block_for_test(&reborn_payload)
+        .unwrap();
+    assert_eq!(recreated, reborn_id);
+    run_epoch(&mut collector, &database);
+    assert_eq!(
+        database
+            .lock()
+            .unwrap()
+            .read_block_for_test(reborn_id)
+            .unwrap(),
+        reborn_payload,
+        "rule S10: recreated loose block must survive its first observation epoch after rebirth"
+    );
+    // Only on the SECOND fresh observation epoch may the recreated orphan go.
+    run_epoch(&mut collector, &database);
+    assert_eq!(
+        database
+            .lock()
+            .unwrap()
+            .read_block_for_test(reborn_id)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::NotFound,
+        "recreated orphan must be reclaimed after two fresh observations"
+    );
+    // One clean follow-up epoch drains `unlinked_loose` and settles permanently
+    // with zero further mark builds on subsequent idle epochs.
+    run_epoch(&mut collector, &database);
+    assert!(
+        collector.settled_state.is_some(),
+        "authority must settle cleanly once the S10 rebirth guard drains"
+    );
+    let marks_at_settle = metrics(&collector).marks_built;
+    run_epoch(&mut collector, &database);
+    assert_eq!(metrics(&collector).marks_built, marks_at_settle);
 }

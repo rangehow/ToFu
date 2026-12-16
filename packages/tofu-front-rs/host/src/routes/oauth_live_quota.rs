@@ -222,7 +222,20 @@ pub(crate) async fn resolve_codex_bearer(
     document: Option<&Map<String, Value>>,
 ) -> Option<ResolvedOAuthBearer> {
     let tenant = tenant_id_str(Some(ctx));
-    if super::oauth::can_use_host_oauth_files(routes, ctx) {
+    let allow_host_files = super::oauth::can_use_host_oauth_files(routes, ctx);
+    resolve_codex_bearer_for_owner(routes, owner, &tenant, allow_host_files, document).await
+}
+
+/// Owner/tenant-scoped Codex OAuth bearer resolution shared by live quota
+/// probing and background/on-demand model catalog discovery.
+pub(crate) async fn resolve_codex_bearer_for_owner(
+    routes: &NativeRoutes,
+    owner: i64,
+    tenant: &str,
+    allow_host_files: bool,
+    document: Option<&Map<String, Value>>,
+) -> Option<ResolvedOAuthBearer> {
+    if allow_host_files {
         let config = routes.config_dir();
         let now = now_seconds();
         let snap = crate::spawn_blocking(move || {
@@ -266,8 +279,7 @@ pub(crate) async fn resolve_codex_bearer(
     }
     refs.push(super::oauth_ext::oauth_token_secret_reference("codex"));
     for reference in refs {
-        if let Some(secret) =
-            read_stored_oauth_secret_json(routes, owner, &tenant, &reference).await
+        if let Some(secret) = read_stored_oauth_secret_json(routes, owner, tenant, &reference).await
         {
             let Some(token) = secret
                 .get("access_token")

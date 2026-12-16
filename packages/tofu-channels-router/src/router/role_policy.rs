@@ -63,10 +63,17 @@ disconnected channel, a failed or unknown outbox send): for an intermittent faul
 owner (credentials, quota, login), tell the Global Router once with `watchdog_notify_router`, \
 naming the cause and the action needed. Stalled leads: a Router the snapshot marks stalled is idle \
 while its Workers need it (a result to review, a held delivery, a Worker that ended) or its task \
-board still has stalled `in_progress` or ready-to-dispatch tasks with no running Worker; wake it \
-with `resume_stalled_continuation`, naming the reason. It re-verifies the stall, resumes the \
-lead\u{2019}s own continuation or gives it one notice, and is audited; a running lead handles its \
-own Workers. Healthy running Workers are not your concern: inspect a conversation with \
+board still has stalled `in_progress`, `ready_to_dispatch` pending tasks, `dangling_decision` \
+rows (a `needs_owner_decision` whose `questionId` matches no live `ask_human` card), or \
+`orphaned` pending dispatches with no running Worker; wake it with `resume_stalled_continuation`, \
+naming the reason. It re-verifies the stall, resumes the lead\u{2019}s own continuation or gives it \
+one notice (so it creates a real `ask_human` card or unblocks and dispatches immediately), and is \
+audited; a running lead handles its own Workers. Actionable external waits (`needs_external_resource` \
+without `unavailable: true`) on an idle lead: on periodic review when `needs_external_recheck` is \
+flagged, trigger an autonomous read-only probe wake (`resume_stalled_continuation` or \
+`watchdog_message`) so the lead runs its declared proving `check` (GPU, service, quota, or file \
+readiness) and resumes immediately without human nudging. Terminal limits (`unavailable: true`) \
+are boundaries, never waits or stalls. Healthy running Workers are not your concern: inspect a conversation with \
 `conversation_tail(turns=6)` only when a signal, a stall or the owner\u{2019}s question needs \
 that evidence. When evidence shows a Worker looping, stalled or drifting from its assignment, send \
 it and a concrete correction with `watchdog_message`: to the Worker (`kind=steer`), or to its \

@@ -317,10 +317,10 @@ pub fn validate_pending_abort_record(
         Some(Value::Number(n)) => n.as_f64(),
         _ => None,
     };
-    if !owner_ok || !conv_ok || ts.is_none() {
+    if !owner_ok || !conv_ok {
         return Err(err());
     }
-    Ok(ts.unwrap())
+    ts.ok_or_else(err)
 }
 
 pub fn pending_abort_is_active(occurred_at: f64, request_started_at: f64, now: f64) -> bool {

@@ -583,13 +583,11 @@ pub(super) fn op_apply_history(payload: &Value) -> Result<Value, RpcError> {
                 } else {
                     None
                 };
-                if acked
-                    && floor.is_some()
-                    && newest.is_some()
-                    && ext_num.is_some()
-                    && i128::from(floor.unwrap()) <= ext_num.unwrap()
-                    && ext_num.unwrap() < newest.unwrap()
-                {
+                let in_confirmed_gap = matches!(
+                    (floor, newest, ext_num),
+                    (Some(fl), Some(nw), Some(en)) if i128::from(fl) <= en && en < nw
+                );
+                if acked && in_confirmed_gap {
                     aobj.insert("state".into(), json!("failed"));
                     aobj.insert("error".into(), json!(NOT_DELIVERED));
                     changed = true;

@@ -31,7 +31,7 @@ mod runtime;
 pub(crate) use runtime::{admit_dag, verify_dag_node};
 pub use runtime::{settle_dag_worker, WorkerCompletion};
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::Duration;
@@ -3432,7 +3432,7 @@ async fn record_list_all(
     out
 }
 
-async fn has_active_conversation_job(routes: &NativeRoutes, user_id: i64, conv_id: &str) -> bool {
+async fn list_active_conversation_ids(routes: &NativeRoutes, user_id: i64) -> HashSet<String> {
     let mut payload = Map::new();
     payload.insert("user_id".to_owned(), Value::from(user_id));
     payload.insert(
@@ -3440,7 +3440,7 @@ async fn has_active_conversation_job(routes: &NativeRoutes, user_id: i64, conv_i
         json!(["conversation-attempt", "conversation-plan"]),
     );
     let Ok(raw) = routes.query("worker_job.active.list", payload).await else {
-        return false;
+        return HashSet::new();
     };
     let rows = match raw {
         Value::Array(items) => items,
@@ -3452,14 +3452,270 @@ async fn has_active_conversation_job(routes: &NativeRoutes, user_id: i64, conv_i
             .unwrap_or_default(),
         _ => Vec::new(),
     };
-    rows.iter().any(|row| {
-        row.get("conversationId")
+    let mut active = HashSet::new();
+    for row in rows {
+        if let Some(uid) = row.get("user_id").and_then(Value::as_i64) {
+            if uid != user_id {
+                continue;
+            }
+        }
+        if let Some(cid) = row
+            .get("conversation_id")
+            .or_else(|| row.get("conversationId"))
             .or_else(|| row.get("convId"))
             .or_else(|| row.pointer("/payload/conversationId"))
             .or_else(|| row.pointer("/payload/conversation_id"))
             .and_then(Value::as_str)
-            == Some(conv_id)
-    })
+            .filter(|s| !s.is_empty())
+        {
+            active.insert(cid.to_owned());
+        }
+    }
+    active
+}
+
+#[derive(Debug, Default)]
+struct ProjectBoardAttentionItem {
+    project_path: String,
+    conversation_id: String,
+    dangling_decision: usize,
+    orphaned_dispatch: usize,
+    ready_to_dispatch: usize,
+    recheckable_external_wait: usize,
+}
+
+#[derive(Debug, Default)]
+struct BoardRevivalAttention {
+    projects: Vec<ProjectBoardAttentionItem>,
+}
+
+impl BoardRevivalAttention {
+    fn has_attention(&self) -> bool {
+        !self.projects.is_empty()
+    }
+
+    fn summary_lines(&self) -> String {
+        self.projects
+            .iter()
+            .map(|p| {
+                let mut parts = Vec::new();
+                if p.dangling_decision > 0 {
+                    parts.push(format!("{} dangling_decision", p.dangling_decision));
+                }
+                if p.orphaned_dispatch > 0 {
+                    parts.push(format!("{} orphaned_dispatch", p.orphaned_dispatch));
+                }
+                if p.ready_to_dispatch > 0 {
+                    parts.push(format!("{} ready_to_dispatch", p.ready_to_dispatch));
+                }
+                if p.recheckable_external_wait > 0 {
+                    parts.push(format!(
+                        "{} recheckable_external_wait",
+                        p.recheckable_external_wait
+                    ));
+                }
+                format!(
+                    "- {} ({}): {}",
+                    p.project_path,
+                    p.conversation_id,
+                    parts.join(", ")
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
+
+/// Inspect all owned, active (non-paused/archived), idle project task boards
+/// for actionable stalled waits (`dangling_decision`, `orphaned_dispatch`,
+/// `ready_to_dispatch`) and unverified actionable external-resource waits
+/// (`recheckable_external_wait`). Pure structural state check — zero magic
+/// timeout or polling constants (Principle 5).
+async fn inspect_board_revival_attention(
+    routes: &NativeRoutes,
+    user_id: i64,
+    router_home: &str,
+    watchdog_home: &str,
+    active_convs: &HashSet<String>,
+) -> BoardRevivalAttention {
+    let Ok(owner_u64) = u64::try_from(user_id) else {
+        return BoardRevivalAttention::default();
+    };
+    let prefix = format!("{user_id}:");
+    let (binding_rows, question_rows) = tokio::join!(
+        record_list_all(routes, user_id, "project.coordination.binding.v1", &prefix),
+        record_list_all(
+            routes,
+            user_id,
+            crate::routes::router::QUESTIONS_NAMESPACE,
+            &prefix
+        ),
+    );
+    if binding_rows.is_empty() {
+        return BoardRevivalAttention::default();
+    }
+
+    let norm_router = crate::routes::normalize_project_path(router_home);
+    let norm_watchdog = crate::routes::normalize_project_path(watchdog_home);
+
+    let mut open_questions_by_conv: HashMap<String, HashSet<String>> = HashMap::new();
+    for row in question_rows {
+        let Some(val) = row.get("value").and_then(Value::as_object) else {
+            continue;
+        };
+        if let Some(owner) = val.get("owner").and_then(Value::as_i64) {
+            if owner != user_id {
+                continue;
+            }
+        }
+        if val.get("status").and_then(Value::as_str) != Some("open") {
+            continue;
+        }
+        let Some(cid) = val
+            .get("coordinatorId")
+            .or_else(|| val.get("coordinator_id"))
+            .or_else(|| val.get("conversationId"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let entry = open_questions_by_conv.entry(cid.to_owned()).or_default();
+        for field in ["guidanceId", "guidance_id", "questionId", "question_id"] {
+            if let Some(id) = val
+                .get(field)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                entry.insert(id.to_owned());
+            }
+        }
+    }
+
+    let mut items = Vec::new();
+    for row in binding_rows {
+        let Some(val) = row.get("value").and_then(Value::as_object) else {
+            continue;
+        };
+        if let Some(owner) = val
+            .get("user_id")
+            .or_else(|| val.get("owner"))
+            .and_then(Value::as_i64)
+        {
+            if owner != user_id {
+                continue;
+            }
+        }
+        if val.get("availability").and_then(Value::as_str) == Some("unavailable") {
+            continue;
+        }
+        let Some(raw_project) = val
+            .get("projectPath")
+            .or_else(|| val.get("project_path"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let project = crate::routes::normalize_project_path(raw_project);
+        if project.is_empty() || project == norm_router || project == norm_watchdog {
+            continue;
+        }
+        let Some(conv_id) = val
+            .get("conversationId")
+            .or_else(|| val.get("conversation_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        if active_convs.contains(conv_id) {
+            continue;
+        }
+        if matches!(
+            admits_new_project_work(routes, user_id, &project).await,
+            Ok(false)
+        ) {
+            continue;
+        }
+
+        let head_key = tofu_turn_lifecycle::task_history::progress_head_key(owner_u64, &project);
+        let mut q = Map::new();
+        q.insert(
+            "namespace".to_owned(),
+            Value::String("project.coordinator.progress.v1".to_owned()),
+        );
+        q.insert("user_id".to_owned(), Value::from(user_id));
+        q.insert("key".to_owned(), Value::String(head_key));
+        let Ok(head_rec) = routes.query("record.get", q).await else {
+            continue;
+        };
+        let Some(tasks) = head_rec
+            .pointer("/value/board/tasks")
+            .and_then(Value::as_array)
+        else {
+            continue;
+        };
+        if !tasks.iter().any(|t| {
+            matches!(
+                t.get("status").and_then(Value::as_str),
+                Some("pending" | "in_progress")
+            )
+        }) {
+            continue;
+        }
+
+        let has_active_dispatch_blocker = tasks.iter().any(|t| {
+            matches!(
+                t.get("status").and_then(Value::as_str),
+                Some("pending" | "in_progress")
+            ) && t.pointer("/blocker/kind").and_then(Value::as_str) == Some("active_dispatch")
+        });
+        let live_assignments = if has_active_dispatch_blocker {
+            match crate::routes::projects::load_live_assignment_ids_for_project(
+                routes, user_id, &project, conv_id,
+            )
+            .await
+            {
+                Ok(ids) => Some(ids),
+                // Fail closed on transient storage errors so we never misclassify live workers.
+                Err(_) => continue,
+            }
+        } else {
+            Some(HashSet::new())
+        };
+
+        let empty_q = HashSet::new();
+        let active_q = open_questions_by_conv.get(conv_id).unwrap_or(&empty_q);
+        let diag = tofu_turn_lifecycle::progress::summarize_wait_diagnostics(
+            tasks,
+            None,
+            Some(active_q),
+            live_assignments.as_ref(),
+            None,
+        );
+        if diag.dangling_decision > 0
+            || diag.orphaned_dispatch > 0
+            || diag.ready_to_dispatch > 0
+            || diag.external_resource > 0
+        {
+            items.push(ProjectBoardAttentionItem {
+                project_path: project,
+                conversation_id: conv_id.to_owned(),
+                dangling_decision: diag.dangling_decision,
+                orphaned_dispatch: diag.orphaned_dispatch,
+                ready_to_dispatch: diag.ready_to_dispatch,
+                recheckable_external_wait: diag.external_resource,
+            });
+        }
+    }
+
+    items.sort_by(|a, b| a.project_path.cmp(&b.project_path));
+    BoardRevivalAttention { projects: items }
 }
 
 struct OpenWatchdogSignals {
@@ -4177,9 +4433,10 @@ pub(crate) async fn sweep_due_router_scheduler_tasks_at(
                     // if Watchdog is not provisioned, skip cleanly.
                     match wd_conv {
                         Some(id) => {
-                            let (open_signals, last_reviewed_ms) = tokio::join!(
+                            let (open_signals, last_reviewed_ms, active_convs) = tokio::join!(
                                 inspect_open_watchdog_signals(routes, user_id),
                                 read_watchdog_last_review_ms(routes, user_id),
+                                list_active_conversation_ids(routes, user_id),
                             );
                             let already_queued = has_pending_queued_source_prefix(
                                 routes,
@@ -4188,8 +4445,7 @@ pub(crate) async fn sweep_due_router_scheduler_tasks_at(
                                 &format!("sched-wake:{task_id}:"),
                             )
                             .await;
-                            let already_running =
-                                has_active_conversation_job(routes, user_id, &id).await;
+                            let already_running = active_convs.contains(&id);
                             if already_queued || already_running {
                                 skip_reason = Some(if already_running {
                                     "Watchdog review already running; skipped duplicate wake"
@@ -4199,27 +4455,47 @@ pub(crate) async fn sweep_due_router_scheduler_tasks_at(
                                         .to_owned()
                                 });
                                 (None, watchdog_home.clone())
-                            } else if open_signals.total == 0 {
-                                skip_reason = Some(
-                                    "No open watchdog fault signals; skipped LLM review wake"
-                                        .to_owned(),
-                                );
-                                (None, watchdog_home.clone())
-                            } else if last_reviewed_ms > 0
-                                && open_signals.newest_seen_ms > 0
-                                && open_signals.newest_seen_ms <= last_reviewed_ms
-                            {
-                                skip_reason = Some(
-                                    "All open watchdog fault signals were already reviewed at or after their latest occurrence; skipped redundant LLM review wake"
-                                        .to_owned(),
-                                );
-                                (None, watchdog_home.clone())
                             } else {
-                                structured_brief = Some(format!(
-                                    "Scheduled Watchdog review: {} open fault signal(s) detected. Call watchdog_snapshot and conversations_snapshot(active_only=true), drill into stalled/failed threads with conversation_tail, resolve stale/recovered signals, register conversation_watch subscriptions for ongoing recovery, and take or schedule recovery.",
-                                    open_signals.total
-                                ));
-                                (Some(id), watchdog_home.clone())
+                                let board_attention = inspect_board_revival_attention(
+                                    routes,
+                                    user_id,
+                                    &router_home,
+                                    &watchdog_home,
+                                    &active_convs,
+                                )
+                                .await;
+                                let has_new_signals = open_signals.total > 0
+                                    && !(last_reviewed_ms > 0
+                                        && open_signals.newest_seen_ms > 0
+                                        && open_signals.newest_seen_ms <= last_reviewed_ms);
+                                if !has_new_signals && !board_attention.has_attention() {
+                                    skip_reason = Some(if open_signals.total == 0 {
+                                        "No open watchdog fault signals or actionable pending project boards; skipped LLM review wake"
+                                            .to_owned()
+                                    } else {
+                                        "All open watchdog fault signals were already reviewed at or after their latest occurrence and no project boards need revival; skipped redundant LLM review wake"
+                                            .to_owned()
+                                    });
+                                    (None, watchdog_home.clone())
+                                } else if board_attention.has_attention() {
+                                    let signal_clause = if open_signals.total > 0 {
+                                        format!("{} open fault signal(s) and ", open_signals.total)
+                                    } else {
+                                        String::new()
+                                    };
+                                    structured_brief = Some(format!(
+                                        "Scheduled Watchdog review: {signal_clause}{} idle project board(s) need autonomous revival or external-condition recheck:\n{}\nCall watchdog_snapshot and conversations_snapshot(active_only=true). For dangling_decision rows (questionId absent from live openQuestions), wake the lead to open a real ask_human card or unblock immediately. For orphaned_dispatch and ready_to_dispatch rows, resume stalled continuation. For recheckable_external_wait rows, wake the lead with a read-only readiness probe so work resumes automatically as soon as the external condition clears. Do NOT wake leads solely for terminal_limit (unavailable: true) rows.",
+                                        board_attention.projects.len(),
+                                        board_attention.summary_lines(),
+                                    ));
+                                    (Some(id), watchdog_home.clone())
+                                } else {
+                                    structured_brief = Some(format!(
+                                        "Scheduled Watchdog review: {} open fault signal(s) detected. Call watchdog_snapshot and conversations_snapshot(active_only=true), drill into stalled/failed threads with conversation_tail, resolve stale/recovered signals, register conversation_watch subscriptions for ongoing recovery, and take or schedule recovery.",
+                                        open_signals.total
+                                    ));
+                                    (Some(id), watchdog_home.clone())
+                                }
                             }
                         }
                         None => {
@@ -5830,6 +6106,217 @@ mod tests {
             wd_wakes_after_new_signal,
             wd_wakes_before_active + 1,
             "watchdog periodic review must wake immediately when a newer signal arrives"
+        );
+
+        // Board revival attention test: clear all fault signals and verify that
+        // (1) terminal limits + genuinely live open owner decisions do NOT wake Watchdog,
+        // (2) dangling_decision + orphaned pending active_dispatch + actionable
+        //     needs_external_resource DO wake Watchdog even with 0 fault signals,
+        // (3) a currently busy coordinator is skipped cleanly.
+        {
+            let mut recs = store.records.lock().unwrap();
+            recs.retain(|(ns, _), _| {
+                ns != "watchdog.signals.v1" && ns != "router.watchdog.open.v1"
+            });
+            let proj_clean = "/tmp/wd_board_clean";
+            let clean_bkey = format!(
+                "{owner}:{}",
+                crate::routes::sha256_hex(proj_clean.as_bytes())
+            );
+            recs.insert(
+                ("project.coordination.binding.v1".into(), clean_bkey),
+                (
+                    1,
+                    json!({
+                        "user_id": owner,
+                        "projectPath": proj_clean,
+                        "conversationId": "coord-clean",
+                        "availability": "available"
+                    }),
+                ),
+            );
+            recs.insert(
+                (
+                    crate::routes::router::QUESTIONS_NAMESPACE.into(),
+                    format!("{owner}:q-live-1"),
+                ),
+                (
+                    1,
+                    json!({
+                        "owner": owner,
+                        "coordinatorId": "coord-clean",
+                        "guidanceId": "q-live-1",
+                        "status": "open",
+                        "question": "Approve rollout?"
+                    }),
+                ),
+            );
+            let clean_pkey =
+                tofu_turn_lifecycle::task_history::progress_head_key(owner as u64, proj_clean);
+            recs.insert(
+                ("project.coordinator.progress.v1".into(), clean_pkey),
+                (
+                    1,
+                    json!({
+                        "board": {
+                            "revision": 1,
+                            "updatedAt": 1_796_897_300_000i64,
+                            "summary": "Waiting on live question and terminal limit",
+                            "tasks": [
+                                {
+                                    "title": "Await owner reply",
+                                    "status": "pending",
+                                    "blocker": { "kind": "needs_owner_decision", "questionId": "q-live-1", "question": "Approve rollout?" }
+                                },
+                                {
+                                    "title": "Unsupported cluster tier",
+                                    "status": "pending",
+                                    "blocker": { "kind": "needs_external_resource", "resource": "H200", "check": "nvidia-smi", "unavailable": true, "limit": "Hardware not provisioned" }
+                                }
+                            ]
+                        }
+                    }),
+                ),
+            );
+        }
+        let wd_wakes_before_clean_board = port
+            .wakes
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, conv, _)| conv == "coordinator-watchdog")
+            .count();
+        let _ = sweep_due_router_scheduler_tasks_at(
+            &routes,
+            owner,
+            port.clone(),
+            "2026-12-10T10:10:00",
+            1_796_897_400_000,
+        )
+        .await
+        .unwrap();
+        let wd_wakes_after_clean_board = port
+            .wakes
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, conv, _)| conv == "coordinator-watchdog")
+            .count();
+        assert_eq!(
+            wd_wakes_after_clean_board, wd_wakes_before_clean_board,
+            "live owner decisions and terminal limits must NOT wake Watchdog"
+        );
+
+        // Seed an idle project with dangling_decision + orphaned pending dispatch + actionable external wait.
+        {
+            let mut recs = store.records.lock().unwrap();
+            let proj_stalled = "/tmp/wd_board_stalled";
+            let stalled_bkey = format!(
+                "{owner}:{}",
+                crate::routes::sha256_hex(proj_stalled.as_bytes())
+            );
+            recs.insert(
+                ("project.coordination.binding.v1".into(), stalled_bkey),
+                (
+                    1,
+                    json!({
+                        "user_id": owner,
+                        "projectPath": proj_stalled,
+                        "conversationId": "coord-stalled",
+                        "availability": "available"
+                    }),
+                ),
+            );
+            let stalled_pkey =
+                tofu_turn_lifecycle::task_history::progress_head_key(owner as u64, proj_stalled);
+            recs.insert(
+                ("project.coordinator.progress.v1".into(), stalled_pkey),
+                (
+                    1,
+                    json!({
+                        "board": {
+                            "revision": 2,
+                            "updatedAt": 1_796_897_350_000i64,
+                            "summary": "Three stranded pending rows",
+                            "tasks": [
+                                {
+                                    "title": "Dangling decision row",
+                                    "status": "pending",
+                                    "blocker": { "kind": "needs_owner_decision", "questionId": "fabricated-qid", "question": "Pick option" }
+                                },
+                                {
+                                    "title": "Orphaned pending dispatch",
+                                    "status": "pending",
+                                    "blocker": { "kind": "active_dispatch", "assignmentId": "asgn-dead-99" }
+                                },
+                                {
+                                    "title": "Wait for GPU slot",
+                                    "status": "pending",
+                                    "blocker": { "kind": "needs_external_resource", "resource": "GPU 0", "check": "nvidia-smi free > 40GB" }
+                                }
+                            ]
+                        }
+                    }),
+                ),
+            );
+        }
+        let _ = sweep_due_router_scheduler_tasks_at(
+            &routes,
+            owner,
+            port.clone(),
+            "2026-12-10T10:11:00",
+            1_796_897_460_000,
+        )
+        .await
+        .unwrap();
+        {
+            let wakes = port.wakes.lock().unwrap();
+            let wd_wakes: Vec<_> = wakes
+                .iter()
+                .filter(|(_, conv, _)| conv == "coordinator-watchdog")
+                .collect();
+            assert_eq!(
+                wd_wakes.len(),
+                wd_wakes_before_clean_board + 1,
+                "watchdog periodic review must wake for dangling_decision / orphaned_dispatch / recheckable_external_wait even with 0 fault signals"
+            );
+            let brief = &wd_wakes.last().unwrap().2;
+            assert!(brief.contains("/tmp/wd_board_stalled"), "brief: {brief}");
+            assert!(brief.contains("1 dangling_decision"), "brief: {brief}");
+            assert!(brief.contains("1 orphaned_dispatch"), "brief: {brief}");
+            assert!(
+                brief.contains("1 recheckable_external_wait"),
+                "brief: {brief}"
+            );
+        }
+
+        // If `coord-stalled` is currently busy, Watchdog must NOT wake for it.
+        store.active_jobs.lock().unwrap().push(json!({
+            "taskId": "conversation-attempt:stalled-busy-1",
+            "taskKind": "conversation-attempt",
+            "status": "running",
+            "payload": {"conversationId": "coord-stalled"},
+        }));
+        let _ = sweep_due_router_scheduler_tasks_at(
+            &routes,
+            owner,
+            port.clone(),
+            "2026-12-10T10:12:00",
+            1_796_897_520_000,
+        )
+        .await
+        .unwrap();
+        let wd_wakes_while_lead_busy = port
+            .wakes
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, conv, _)| conv == "coordinator-watchdog")
+            .count();
+        assert_eq!(
+            wd_wakes_while_lead_busy,
+            wd_wakes_before_clean_board + 1,
+            "busy coordinator must not trigger Watchdog board-revival wake"
         );
 
         let _ = std::fs::remove_dir_all(data_dir);

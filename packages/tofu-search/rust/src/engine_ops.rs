@@ -415,8 +415,10 @@ pub fn parse_gateway_payload(
         status,
         None | Some(JsonValue::Null) | Some(JsonValue::Int(0))
     );
-    let data = payload.get("data");
-    if !status_ok || data.and_then(JsonValue::as_object).is_none() {
+    let Some(data) = payload
+        .get("data")
+        .filter(|d| status_ok && d.as_object().is_some())
+    else {
         let st_str = match status {
             None | Some(JsonValue::Null) => "None".to_string(),
             Some(JsonValue::Int(n)) => n.to_string(),
@@ -428,8 +430,7 @@ pub fn parse_gateway_payload(
             "gateway status {st_str}: {}",
             gateway_safe_message(msg, api_key, 160)
         ));
-    }
-    let data = data.unwrap();
+    };
     let code = data.get("code");
     if matches!(code, Some(JsonValue::Int(1029))) {
         return Ok(None);

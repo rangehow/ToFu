@@ -27,7 +27,10 @@ pub const MAX_PROPOSED_PLAN_UTF8_BYTES: usize = 4 * MAX_PROPOSED_PLAN_CHARS;
 
 fn proposed_plan_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?is)<proposed_plan>\s*\n?(.*?)\n?\s*</proposed_plan>").unwrap())
+    RE.get_or_init(|| {
+        Regex::new(r"(?is)<proposed_plan>\s*\n?(.*?)\n?\s*</proposed_plan>")
+            .expect("valid static regex: proposed_plan_re")
+    })
 }
 
 fn normalized_plan_text(value: Option<&Value>) -> Option<String> {
@@ -178,13 +181,17 @@ pub const BG_RESULT_PREVIEW_MAX_LEN: usize = 2000;
 
 fn exit_code_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\n\[exit code: (-?[0-9]{1,10})\]\s*$").unwrap())
+    RE.get_or_init(|| {
+        Regex::new(r"\n\[exit code: (-?[0-9]{1,10})\]\s*$")
+            .expect("valid static regex: exit_code_re")
+    })
 }
 
 fn interrupted_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"\n\[Command (?:interrupted by [^\n]+|aborted by user)\]$").unwrap()
+        Regex::new(r"\n\[Command (?:interrupted by [^\n]+|aborted by user)\]$")
+            .expect("valid static regex: interrupted_re")
     })
 }
 
@@ -194,7 +201,7 @@ fn handoff_re() -> &'static Regex {
         Regex::new(
             r"\n\[Command moved to background: (bg_[a-f0-9]{12})\. The command is still running;[^\n]*\]\s*$",
         )
-        .unwrap()
+        .expect("valid static regex: handoff_re")
     })
 }
 
@@ -309,7 +316,9 @@ pub fn command_result_status(result: &str) -> Map<String, Value> {
     let Some(caps) = exit_code_re().captures(result) else {
         return Map::new();
     };
-    let full = caps.get(0).unwrap();
+    let Some(full) = caps.get(0) else {
+        return Map::new();
+    };
     let trailer = &result[..full.start()];
     let exit_code: i64 = caps
         .get(1)

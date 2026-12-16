@@ -2,10 +2,11 @@ use std::collections::BTreeSet;
 
 use crate::test_behavior::WorkspaceGraph;
 
-pub(super) const RUNTIME_CRATES: [(&str, &str, &str); 4] = [
+pub(super) const RUNTIME_CRATES: [(&str, &str, &str); 5] = [
     ("server", "tofu-server", "tofu-server"),
     ("engine", "tofu-core-rs", "tofu-engine"),
     ("sql_authority", "tofu-sql-authority", "tofu-sql-authority"),
+    ("tofu_db", "tofu-db", "tofu-db"),
     ("manager", "tofu-manager", "tofu-manager"),
 ];
 
@@ -36,16 +37,17 @@ pub(crate) struct BuildSelection {
     pub server: bool,
     pub engine: bool,
     pub sql_authority: bool,
+    pub tofu_db: bool,
     pub manager: bool,
 }
 
 impl BuildSelection {
     pub(super) fn any_rust(&self) -> bool {
-        self.server || self.engine || self.sql_authority || self.manager
+        self.server || self.engine || self.sql_authority || self.tofu_db || self.manager
     }
 
     pub(super) fn all_rust(&self) -> bool {
-        self.server && self.engine && self.sql_authority && self.manager
+        self.server && self.engine && self.sql_authority && self.tofu_db && self.manager
     }
 
     pub(super) fn cargo_build_args(&self) -> Vec<String> {
@@ -56,8 +58,8 @@ impl BuildSelection {
             "--release".to_owned(),
         ];
         // `tofu-server` embeds `tofu-engine` via argv[0] multicall dispatch
-        // (`packages/tofu-server/src/bin/tofu_server.rs`), so when both are
-        // selected we link `tofu-server` once and hardlink `tofu-engine` to it.
+        // (`packages/tofu-server/src/bin/tofu_server.rs`), so whenever `server`
+        // is selected we link `tofu-server` once and hardlink `tofu-engine` to it.
         let need_standalone_engine = self.engine && !self.server;
         let flags = [
             (self.server, "tofu-server", "tofu-server"),
@@ -67,6 +69,7 @@ impl BuildSelection {
                 "tofu-sql-authority",
                 "tofu-sql-authority",
             ),
+            (self.tofu_db, "tofu-db", "tofu-db"),
             (self.manager, "tofu-manager", "tofu-manager"),
         ];
         for (selected, pkg, bin) in flags {
@@ -80,8 +83,12 @@ impl BuildSelection {
         args
     }
 
+    /// `tofu-server` embeds `tofu-engine` (and `tofu-mcp-host`) via argv[0]
+    /// multicall dispatch at zero extra build/link cost. Whenever `server` is
+    /// built, `engine` MUST be refreshed via hardlink to the newly compiled
+    /// `tofu-server` so a split stale `tofu-engine` is never left behind.
     pub(super) fn uses_multicall_engine(&self) -> bool {
-        self.server && self.engine
+        self.server
     }
 
     pub(super) fn built_roles(&self) -> Vec<&'static str> {
@@ -92,11 +99,14 @@ impl BuildSelection {
         if self.server {
             out.push("server");
         }
-        if self.engine {
+        if self.engine || self.uses_multicall_engine() {
             out.push("engine");
         }
         if self.sql_authority {
             out.push("sql_authority");
+        }
+        if self.tofu_db {
+            out.push("tofu_db");
         }
         if self.manager {
             out.push("manager");
@@ -112,11 +122,14 @@ impl BuildSelection {
         if !self.server {
             out.push("server");
         }
-        if !self.engine {
+        if !(self.engine || self.uses_multicall_engine()) {
             out.push("engine");
         }
         if !self.sql_authority {
             out.push("sql_authority");
+        }
+        if !self.tofu_db {
+            out.push("tofu_db");
         }
         if !self.manager {
             out.push("manager");
@@ -142,6 +155,8 @@ pub(crate) struct LiveSnapshot {
     pub has_slot_engine: bool,
     pub has_slot_sql_authority: bool,
     pub has_slot_manager: bool,
+    pub has_tofu_db: bool,
+    pub tofu_db_sha: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -241,6 +256,7 @@ pub(crate) fn compute_ship_plan(
             server: true,
             engine: true,
             sql_authority: true,
+            tofu_db: true,
             manager: true,
         };
         reasons.push("explicit --full build requested".into());
@@ -250,6 +266,7 @@ pub(crate) fn compute_ship_plan(
             server: true,
             engine: true,
             sql_authority: true,
+            tofu_db: true,
             manager: true,
         };
         reasons.push("no complete published release slot to reuse unchanged binaries from".into());
@@ -260,9 +277,10 @@ pub(crate) fn compute_ship_plan(
                 build.server = true;
                 build.engine = true;
                 build.sql_authority = true;
+                build.tofu_db = true;
                 build.manager = true;
                 reasons.push(format!(
-                    "workspace root change '{rel}' -> rebuild all 4 runtime binaries"
+                    "workspace root change '{rel}' -> rebuild all 5 runtime binaries"
                 ));
                 continue;
             }
@@ -290,11 +308,19 @@ pub(crate) fn compute_ship_plan(
                         "server" => build.server = true,
                         "engine" => build.engine = true,
                         "sql_authority" => build.sql_authority = true,
+                        "tofu_db" => build.tofu_db = true,
                         "manager" => build.manager = true,
                         _ => {}
                     }
                 }
             }
+        }
+        if build.server && !build.engine {
+            build.engine = true;
+            reasons.push(
+                "tofu-server embeds tofu-engine via argv[0] multicall -> refresh engine hardlink at zero extra build cost"
+                    .into(),
+            );
         }
         if !touched_crates.is_empty() {
             reasons.push(format!(
@@ -311,6 +337,10 @@ pub(crate) fn compute_ship_plan(
         if !live.has_slot_manager && build.any_rust() {
             build.manager = true;
             reasons.push("no published manager-current slot -> build manager".into());
+        }
+        if !live.has_tofu_db && build.any_rust() && !build.tofu_db {
+            build.tofu_db = true;
+            reasons.push("target/release/tofu-db missing on disk -> build tofu_db".into());
         }
     }
 
@@ -345,6 +375,9 @@ pub(crate) fn compute_ship_plan(
     } else if !slot_matches_live {
         // Live server is down or serving a different binary than current slot -> republish/restart.
         build.server = !live.has_slot_server;
+        if build.server {
+            build.engine = true;
+        }
         reasons.push("live server does not match current release slot".into());
         if build.any_rust() {
             ShipMode::Incremental

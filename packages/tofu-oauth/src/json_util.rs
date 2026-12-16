@@ -142,20 +142,23 @@ pub fn redact_oauth_secrets(input: &str) -> String {
     static JWT_RE: OnceLock<Regex> = OnceLock::new();
     static FIELD_RE: OnceLock<Regex> = OnceLock::new();
 
-    let bearer_re =
-        BEARER_RE.get_or_init(|| Regex::new(r"(?i)\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}").unwrap());
+    let bearer_re = BEARER_RE.get_or_init(|| {
+        Regex::new(r"(?i)\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}")
+            .expect("valid static regex: bearer_re")
+    });
     let key_re = KEY_RE.get_or_init(|| {
         Regex::new(r"\b(sk-ant-[A-Za-z0-9_-]{8,}|sk-[A-Za-z0-9_-]{16,}|oauth_[0-9a-f]{32})\b")
-            .unwrap()
+            .expect("valid static regex: key_re")
     });
     let jwt_re = JWT_RE.get_or_init(|| {
-        Regex::new(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\b").unwrap()
+        Regex::new(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\b")
+            .expect("valid static regex: jwt_re")
     });
     let field_re = FIELD_RE.get_or_init(|| {
         Regex::new(
             r#"(?i)(["']?(?:access_token|refresh_token|id_token|code_verifier|api_key)["']?\s*[:=]\s*["']?)[^"',\s&}]+(["']?)"#,
         )
-        .unwrap()
+        .expect("valid static regex: field_re")
     });
 
     let step1 = bearer_re.replace_all(input, "${1}[REDACTED]");

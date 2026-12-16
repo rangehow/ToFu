@@ -353,12 +353,15 @@ pub fn enrich_upstream_metadata(
             out.display_name = Some(dn.clone());
         }
     }
-    let primary_is_bare_text =
-        out.capabilities.is_empty() || (out.capabilities.len() == 1 && out.capabilities[0] == "text");
+    let primary_is_bare_text = out.capabilities.is_empty()
+        || (out.capabilities.len() == 1 && out.capabilities[0] == "text");
     let primary_is_non_chat = is_chat_picker_excluded(&out.raw_id, &out.capabilities);
     if primary_is_bare_text && !primary_is_non_chat && fallback.capabilities.len() > 1 {
         let mut merged: BTreeSet<String> = fallback.capabilities.iter().cloned().collect();
-        if !merged.iter().any(|c| NON_CHAT_TASK_CAPABILITIES.contains(&c.as_str())) {
+        if !merged
+            .iter()
+            .any(|c| NON_CHAT_TASK_CAPABILITIES.contains(&c.as_str()))
+        {
             merged.insert("text".to_owned());
         }
         out.capabilities = merged.into_iter().collect();
@@ -549,9 +552,7 @@ pub fn build_builtin_catalog_snapshot(
     let mut pricing_lower: BTreeMap<String, &Map<String, Value>> = BTreeMap::new();
     for (k, v) in official_pricing_rows {
         if let Some(obj) = as_plain_object(v) {
-            pricing_lower
-                .entry(k.to_ascii_lowercase())
-                .or_insert(obj);
+            pricing_lower.entry(k.to_ascii_lowercase()).or_insert(obj);
         }
     }
 
@@ -675,7 +676,13 @@ pub fn build_builtin_catalog_snapshot(
         let is_curated = obj.get("catalog_mode").and_then(Value::as_str) == Some("curated")
             || matches!(
                 key.as_str(),
-                "openai" | "deepseek" | "anthropic" | "gemini" | "opencode_go" | "kimi" | "kimi_code"
+                "openai"
+                    | "deepseek"
+                    | "anthropic"
+                    | "gemini"
+                    | "opencode_go"
+                    | "kimi"
+                    | "kimi_code"
             );
         let mut template_specs: Vec<CuratedOfferingSpec> = Vec::new();
         if let Some(recipes) = obj.get("offering_recipes").and_then(Value::as_array) {
@@ -697,18 +704,20 @@ pub fn build_builtin_catalog_snapshot(
                 // canonical `qwen3.8-27b` in `model_inference_defaults.json`) so the
                 // built-in catalog never emits duplicate alias rows while still mapping
                 // the provider's wire ID cleanly to the canonical model.
-                let canonical_mid: String =
-                    if defaults.exact.contains_key(&(cid.to_owned(), bare.to_owned())) {
-                        bare.to_owned()
-                    } else if let Some(twins) = defaults.spelling.get(&spelling_identity(cid, bare)) {
-                        if twins.len() == 1 {
-                            twins[0].1.clone()
-                        } else {
-                            bare.to_owned()
-                        }
+                let canonical_mid: String = if defaults
+                    .exact
+                    .contains_key(&(cid.to_owned(), bare.to_owned()))
+                {
+                    bare.to_owned()
+                } else if let Some(twins) = defaults.spelling.get(&spelling_identity(cid, bare)) {
+                    if twins.len() == 1 {
+                        twins[0].1.clone()
                     } else {
                         bare.to_owned()
-                    };
+                    }
+                } else {
+                    bare.to_owned()
+                };
                 if !raw_mid.eq_ignore_ascii_case(&canonical_mid) {
                     wire_mappings.insert(
                         raw_mid.to_ascii_lowercase(),
@@ -752,7 +761,10 @@ pub fn build_builtin_catalog_snapshot(
                     .filter(|c| c.as_str() != "cheap")
                     .cloned()
                     .collect();
-                let recipe_ctx = recipe.get("context_window").and_then(as_exact_i64).filter(|&v| v > 0);
+                let recipe_ctx = recipe
+                    .get("context_window")
+                    .and_then(as_exact_i64)
+                    .filter(|&v| v > 0);
                 let recipe_mot = recipe
                     .get("max_output_tokens")
                     .and_then(as_exact_i64)
@@ -780,13 +792,15 @@ pub fn build_builtin_catalog_snapshot(
                         );
                         m.insert(
                             "capabilities".into(),
-                            Value::Array(
-                                if clean_model_caps.is_empty() {
-                                    vec![Value::String("text".into())]
-                                } else {
-                                    clean_model_caps.iter().cloned().map(Value::String).collect()
-                                },
-                            ),
+                            Value::Array(if clean_model_caps.is_empty() {
+                                vec![Value::String("text".into())]
+                            } else {
+                                clean_model_caps
+                                    .iter()
+                                    .cloned()
+                                    .map(Value::String)
+                                    .collect()
+                            }),
                         );
                         m.insert(
                             "context_window".into(),
@@ -807,7 +821,13 @@ pub fn build_builtin_catalog_snapshot(
                     if clean_model_caps.len() > cur_len {
                         entry.insert(
                             "capabilities".into(),
-                            Value::Array(clean_model_caps.iter().cloned().map(Value::String).collect()),
+                            Value::Array(
+                                clean_model_caps
+                                    .iter()
+                                    .cloned()
+                                    .map(Value::String)
+                                    .collect(),
+                            ),
                         );
                     }
                 }
@@ -857,36 +877,34 @@ pub fn build_builtin_catalog_snapshot(
     let info_state = ModelInfoState::default();
     for ((cid, mid), def_entry) in &defaults.exact {
         ensure_creator(&mut creators, cid);
-        let entry = models
-            .entry((cid.clone(), mid.clone()))
-            .or_insert_with(|| {
-                let mut m = Map::new();
-                m.insert("creator_id".into(), Value::String(cid.clone()));
-                m.insert("model_id".into(), Value::String(mid.clone()));
-                let dn = lookup_pricing_ci(&pricing_lower, mid)
-                    .and_then(|p| p.get("name").and_then(Value::as_str))
-                    .filter(|s| !s.trim().is_empty())
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| canonical_display_name(mid));
-                m.insert("display_name".into(), Value::String(dn));
-                let mut caps = vec!["text".to_owned()];
-                if def_entry
-                    .profile
-                    .get("reasoning")
-                    .and_then(|r| r.get("support"))
-                    .and_then(Value::as_str)
-                    == Some("supported")
-                {
-                    caps.push("thinking".to_owned());
-                }
-                m.insert(
-                    "capabilities".into(),
-                    Value::Array(caps.into_iter().map(Value::String).collect()),
-                );
-                m.insert("context_window".into(), Value::from(128_000));
-                m.insert("quality_rank".into(), json!(50.0));
-                m
-            });
+        let entry = models.entry((cid.clone(), mid.clone())).or_insert_with(|| {
+            let mut m = Map::new();
+            m.insert("creator_id".into(), Value::String(cid.clone()));
+            m.insert("model_id".into(), Value::String(mid.clone()));
+            let dn = lookup_pricing_ci(&pricing_lower, mid)
+                .and_then(|p| p.get("name").and_then(Value::as_str))
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| canonical_display_name(mid));
+            m.insert("display_name".into(), Value::String(dn));
+            let mut caps = vec!["text".to_owned()];
+            if def_entry
+                .profile
+                .get("reasoning")
+                .and_then(|r| r.get("support"))
+                .and_then(Value::as_str)
+                == Some("supported")
+            {
+                caps.push("thinking".to_owned());
+            }
+            m.insert(
+                "capabilities".into(),
+                Value::Array(caps.into_iter().map(Value::String).collect()),
+            );
+            m.insert("context_window".into(), Value::from(128_000));
+            m.insert("quality_rank".into(), json!(50.0));
+            m
+        });
         entry.insert("inference_profile".into(), def_entry.profile.clone());
         if def_entry
             .profile
@@ -923,21 +941,19 @@ pub fn build_builtin_catalog_snapshot(
             _ => continue,
         };
         ensure_creator(&mut creators, cid);
-        let entry = models
-            .entry((cid.clone(), mid.clone()))
-            .or_insert_with(|| {
-                let mut m = Map::new();
-                m.insert("creator_id".into(), Value::String(cid.clone()));
-                m.insert("model_id".into(), Value::String(mid.clone()));
-                m.insert(
-                    "display_name".into(),
-                    Value::String(canonical_display_name(mid)),
-                );
-                m.insert("capabilities".into(), json!([cap]));
-                m.insert("context_window".into(), Value::from(128_000));
-                m.insert("quality_rank".into(), json!(50.0));
-                m
-            });
+        let entry = models.entry((cid.clone(), mid.clone())).or_insert_with(|| {
+            let mut m = Map::new();
+            m.insert("creator_id".into(), Value::String(cid.clone()));
+            m.insert("model_id".into(), Value::String(mid.clone()));
+            m.insert(
+                "display_name".into(),
+                Value::String(canonical_display_name(mid)),
+            );
+            m.insert("capabilities".into(), json!([cap]));
+            m.insert("context_window".into(), Value::from(128_000));
+            m.insert("quality_rank".into(), json!(50.0));
+            m
+        });
         if let Some(mp) = fobj.get("media_pricing") {
             entry.insert("media_pricing".into(), mp.clone());
         }
@@ -1126,10 +1142,7 @@ pub fn build_builtin_catalog_snapshot(
 
 fn collect_revoked_models(document: &Value) -> BTreeSet<(String, String, String)> {
     let mut out = BTreeSet::new();
-    let Some(revs) = document
-        .get("revocation_history")
-        .and_then(Value::as_array)
-    else {
+    let Some(revs) = document.get("revocation_history").and_then(Value::as_array) else {
         return out;
     };
     for row in revs.iter().filter_map(as_plain_object) {
@@ -1147,10 +1160,7 @@ fn collect_revoked_models(document: &Value) -> BTreeSet<(String, String, String)
 
 fn collect_revoked_wires(document: &Value) -> BTreeSet<(String, String, String, String)> {
     let mut out = BTreeSet::new();
-    let Some(revs) = document
-        .get("revocation_history")
-        .and_then(Value::as_array)
-    else {
+    let Some(revs) = document.get("revocation_history").and_then(Value::as_array) else {
         return out;
     };
     for row in revs.iter().filter_map(as_plain_object) {
@@ -1160,10 +1170,7 @@ fn collect_revoked_wires(document: &Value) -> BTreeSet<(String, String, String, 
         if cid.is_empty() || creator.is_empty() || model.is_empty() {
             continue;
         }
-        if let Some(wires) = row
-            .get("excluded_wire_model_ids")
-            .and_then(Value::as_array)
-        {
+        if let Some(wires) = row.get("excluded_wire_model_ids").and_then(Value::as_array) {
             for w in wires.iter().filter_map(Value::as_str) {
                 let wt = w.trim();
                 if !wt.is_empty() {
@@ -1295,7 +1302,11 @@ fn build_targeted_overlay(
             }
             for raw in candidates {
                 if let Some((c, m)) = snapshot.overlay.resolve_mapped_identity(&raw, pid) {
-                    if snapshot.overlay.models.contains_key(&(c.clone(), m.clone())) {
+                    if snapshot
+                        .overlay
+                        .models
+                        .contains_key(&(c.clone(), m.clone()))
+                    {
                         needed_keys.insert((c, m));
                         continue;
                     }
@@ -1553,8 +1564,13 @@ pub fn reconcile_document_with_builtin_and_curated_scoped(
     }
 
     // Track existing offerings and deployments per access (including disabled ones
-    // so an owner-disabled offering is NEVER duplicated or resurrected).
+    // so an owner-disabled offering is NEVER duplicated or resurrected), plus
+    // enabled confirmed offerings so missing non-revoked credential grants (for
+    // example newly surfaced Codex models on credentials with `codex_account_grants`)
+    // can be repaired cleanly.
     let mut existing_models_by_access: BTreeMap<String, BTreeSet<(String, String)>> =
+        BTreeMap::new();
+    let mut enabled_confirmed_models_by_access: BTreeMap<String, BTreeSet<(String, String)>> =
         BTreeMap::new();
     let mut existing_pending_by_access: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut offering_access_map: BTreeMap<String, String> = BTreeMap::new();
@@ -1572,7 +1588,15 @@ pub fn reconcile_document_with_builtin_and_curated_scoped(
                     existing_models_by_access
                         .entry(aid.clone())
                         .or_default()
-                        .insert((cid, mid));
+                        .insert((cid.clone(), mid.clone()));
+                    if o.get("enabled").and_then(Value::as_bool) == Some(true)
+                        && o.get("identity_state").and_then(Value::as_str) == Some("confirmed")
+                    {
+                        enabled_confirmed_models_by_access
+                            .entry(aid.clone())
+                            .or_default()
+                            .insert((cid, mid));
+                    }
                 }
             }
             if let Some(pm) = o.get("pending_model_id").and_then(Value::as_str) {
@@ -1660,15 +1684,14 @@ pub fn reconcile_document_with_builtin_and_curated_scoped(
                 continue;
             }
             // Resolve canonical (creator_id, model_id) from doc["models"].
-            let canonical_pair = if models_by_key
-                .contains_key(&(spec.creator_id.clone(), spec.model_id.clone()))
-            {
-                Some((spec.creator_id.clone(), spec.model_id.clone()))
-            } else {
-                models_by_lower
-                    .get(&spec.model_id.to_ascii_lowercase())
-                    .cloned()
-            };
+            let canonical_pair =
+                if models_by_key.contains_key(&(spec.creator_id.clone(), spec.model_id.clone())) {
+                    Some((spec.creator_id.clone(), spec.model_id.clone()))
+                } else {
+                    models_by_lower
+                        .get(&spec.model_id.to_ascii_lowercase())
+                        .cloned()
+                };
             let Some((cid, mid)) = canonical_pair else {
                 continue;
             };
@@ -1680,21 +1703,17 @@ pub fn reconcile_document_with_builtin_and_curated_scoped(
             }
             let pair_lower = (cid.to_ascii_lowercase(), mid.to_ascii_lowercase());
             let wire_lower = spec.wire_model_id.to_ascii_lowercase();
-            if existing_models.contains(&pair_lower)
-                || existing_wires.contains(&wire_lower)
-                || existing_pending.contains(&wire_lower)
-                || existing_pending.contains(&mid.to_ascii_lowercase())
-            {
-                continue;
-            }
 
             // Respect revocation tombstones: if every reachable enabled credential
-            // explicitly revoked this model or wire, never resurrect it.
+            // explicitly revoked this model or wire, never resurrect or grant it.
+            // Note: credentials carrying `codex_account_grants` still authorize
+            // models listed in `authorization.models` (checked first by traversal
+            // and provider_routing), so non-revoked curated/live Codex models must
+            // be granted there rather than left as uncallable orphan offerings.
             let eligible_creds: Vec<&str> = access_creds
                 .iter()
-                .filter(|(cred_id, conn_ids, has_scoped)| {
-                    !has_scoped
-                        && (conn_ids.is_empty() || conn_ids.contains(&conn_id))
+                .filter(|(cred_id, conn_ids, _has_scoped)| {
+                    (conn_ids.is_empty() || conn_ids.contains(&conn_id))
                         && !revoked_models.contains(&(cred_id.clone(), cid.clone(), mid.clone()))
                         && !revoked_wires.contains(&(
                             cred_id.clone(),
@@ -1705,6 +1724,26 @@ pub fn reconcile_document_with_builtin_and_curated_scoped(
                 })
                 .map(|(cred_id, _, _)| cred_id.as_str())
                 .collect();
+
+            if existing_models.contains(&pair_lower)
+                || existing_wires.contains(&wire_lower)
+                || existing_pending.contains(&wire_lower)
+                || existing_pending.contains(&mid.to_ascii_lowercase())
+            {
+                // Repair orphaned enabled confirmed offerings (e.g., surfaced on
+                // `oauth_codex` before scoped-credential grant support) without
+                // ever touching disabled or revoked offerings.
+                if enabled_confirmed_models_by_access
+                    .get(&access_id)
+                    .is_some_and(|set| set.contains(&pair_lower))
+                {
+                    for cred_id in eligible_creds {
+                        new_grants.push((cred_id.to_owned(), cid.clone(), mid.clone()));
+                    }
+                }
+                continue;
+            }
+
             let all_revoked = access_creds.iter().all(|(cred_id, _, _)| {
                 revoked_models.contains(&(cred_id.clone(), cid.clone(), mid.clone()))
                     || revoked_wires.contains(&(
@@ -1762,14 +1801,8 @@ pub fn reconcile_document_with_builtin_and_curated_scoped(
                     .unwrap_or("upstream_reported")
             };
 
-            let offering_id = stable_id(
-                "off_cur",
-                &[&access_id, &cid, &mid, &spec.wire_model_id],
-            );
-            let deployment_id = stable_id(
-                "dep_cur",
-                &[&access_id, &conn_id, &spec.wire_model_id],
-            );
+            let offering_id = stable_id("off_cur", &[&access_id, &cid, &mid, &spec.wire_model_id]);
+            let deployment_id = stable_id("dep_cur", &[&access_id, &conn_id, &spec.wire_model_id]);
 
             let mut off = json!({
                 "offering_id": offering_id,
@@ -1810,22 +1843,25 @@ pub fn reconcile_document_with_builtin_and_curated_scoped(
         }
     }
 
-    if !new_offerings.is_empty() {
+    if !new_offerings.is_empty() || !new_grants.is_empty() {
         let surfaced = new_offerings.len();
+        let mut grants_added = false;
         if let Some(doc_obj) = document.as_object_mut() {
-            if let Some(arr) = doc_obj
-                .entry("offerings".to_owned())
-                .or_insert_with(|| Value::Array(Vec::new()))
-                .as_array_mut()
-            {
-                arr.extend(new_offerings);
-            }
-            if let Some(arr) = doc_obj
-                .entry("deployments".to_owned())
-                .or_insert_with(|| Value::Array(Vec::new()))
-                .as_array_mut()
-            {
-                arr.extend(new_deployments);
+            if !new_offerings.is_empty() {
+                if let Some(arr) = doc_obj
+                    .entry("offerings".to_owned())
+                    .or_insert_with(|| Value::Array(Vec::new()))
+                    .as_array_mut()
+                {
+                    arr.extend(new_offerings);
+                }
+                if let Some(arr) = doc_obj
+                    .entry("deployments".to_owned())
+                    .or_insert_with(|| Value::Array(Vec::new()))
+                    .as_array_mut()
+                {
+                    arr.extend(new_deployments);
+                }
             }
             if let Some(creds) = doc_obj.get_mut("credentials").and_then(Value::as_array_mut) {
                 for (target_cred, cid, mid) in new_grants {
@@ -1848,14 +1884,19 @@ pub fn reconcile_document_with_builtin_and_curated_scoped(
                             });
                             if !already {
                                 models_arr.push(json!({"creator_id": cid, "model_id": mid}));
+                                grants_added = true;
                             }
                         }
                     }
                 }
             }
         }
-        report.surfaced_curated_offerings = surfaced;
-        report.changed = true;
+        if surfaced > 0 {
+            report.surfaced_curated_offerings = surfaced;
+            report.changed = true;
+        } else if grants_added {
+            report.changed = true;
+        }
     }
 
     Ok(report)
@@ -1921,21 +1962,31 @@ pub fn apply_live_discovered_models(
     // Existing offerings/wires for this access (NEVER resurrect disabled offerings).
     let mut offering_ids: BTreeSet<String> = BTreeSet::new();
     let mut existing_models: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut enabled_confirmed_by_offering: BTreeMap<String, (String, String)> = BTreeMap::new();
     if let Some(offs) = document.get("offerings").and_then(Value::as_array) {
         for o in offs.iter().filter_map(as_plain_object) {
             if py_text_or_empty(o.get("provider_access_id")) != provider_access_id {
                 continue;
             }
-            offering_ids.insert(py_text_or_empty(o.get("offering_id")));
+            let oid = py_text_or_empty(o.get("offering_id"));
+            offering_ids.insert(oid.clone());
             if let Some(m) = o.get("model").and_then(as_plain_object) {
-                existing_models.insert((
-                    py_text_or_empty(m.get("creator_id")).to_ascii_lowercase(),
-                    py_text_or_empty(m.get("model_id")).to_ascii_lowercase(),
-                ));
+                let cid = py_text_or_empty(m.get("creator_id"));
+                let mid = py_text_or_empty(m.get("model_id"));
+                existing_models.insert((cid.to_ascii_lowercase(), mid.to_ascii_lowercase()));
+                if !oid.is_empty()
+                    && !cid.is_empty()
+                    && !mid.is_empty()
+                    && o.get("enabled").and_then(Value::as_bool) == Some(true)
+                    && o.get("identity_state").and_then(Value::as_str) == Some("confirmed")
+                {
+                    enabled_confirmed_by_offering.insert(oid, (cid, mid));
+                }
             }
         }
     }
     let mut existing_wires: BTreeSet<String> = BTreeSet::new();
+    let mut enabled_confirmed_by_wire: BTreeMap<String, (String, String)> = BTreeMap::new();
     if let Some(deps) = document.get("deployments").and_then(Value::as_array) {
         for d in deps.iter().filter_map(as_plain_object) {
             let oid = py_text_or_empty(d.get("offering_id"));
@@ -1945,7 +1996,12 @@ pub fn apply_live_discovered_models(
                     .trim()
                     .to_ascii_lowercase();
                 if !w.is_empty() {
-                    existing_wires.insert(w);
+                    existing_wires.insert(w.clone());
+                    if let Some(pair) = enabled_confirmed_by_offering.get(&oid) {
+                        enabled_confirmed_by_wire
+                            .entry(w)
+                            .or_insert_with(|| pair.clone());
+                    }
                 }
             }
         }
@@ -2032,6 +2088,28 @@ pub fn apply_live_discovered_models(
 
         let wire_lower = raw_wire.to_ascii_lowercase();
         if existing_wires.contains(&wire_lower) {
+            // Backfill missing non-revoked credential grants for live-confirmed
+            // enabled offerings (e.g., `oauth_codex` credentials with
+            // `codex_account_grants` whose active `/models` listing includes a
+            // newly launched model such as `gpt-6.3-astra`).
+            if let Some((cid, mid)) = enabled_confirmed_by_wire.get(&wire_lower) {
+                for (cred_id, conns, _scoped) in &access_creds {
+                    if !conns.is_empty() && !conns.contains(connection_id) {
+                        continue;
+                    }
+                    if revoked_models.contains(&(cred_id.clone(), cid.clone(), mid.clone()))
+                        || revoked_wires.contains(&(
+                            cred_id.clone(),
+                            cid.clone(),
+                            mid.clone(),
+                            wire_lower.clone(),
+                        ))
+                    {
+                        continue;
+                    }
+                    new_grants.push((cred_id.clone(), cid.clone(), mid.clone()));
+                }
+            }
             continue;
         }
 
@@ -2095,11 +2173,8 @@ pub fn apply_live_discovered_models(
             continue;
         }
 
-        let enriched = enrich_upstream_metadata(
-            &base_meta,
-            Some(&inferred_creator),
-            public_registry,
-        );
+        let enriched =
+            enrich_upstream_metadata(&base_meta, Some(&inferred_creator), public_registry);
 
         let (
             creator_id,
@@ -2138,8 +2213,7 @@ pub fn apply_live_discovered_models(
                 .get("max_output_tokens")
                 .and_then(as_exact_i64)
                 .or(enriched.max_output_tokens);
-            let ready =
-                existing.get("registration_state").and_then(Value::as_str) == Some("ready");
+            let ready = existing.get("registration_state").and_then(Value::as_str) == Some("ready");
             let prov = if ready {
                 "official_catalog"
             } else {
@@ -2282,15 +2356,7 @@ pub fn apply_live_discovered_models(
                 report.enriched_upstream += 1;
             }
             report.discovered_new_models += 1;
-            (
-                cid,
-                mid,
-                caps,
-                ctx,
-                enriched.max_output_tokens,
-                prov,
-                false,
-            )
+            (cid, mid, caps, ctx, enriched.max_output_tokens, prov, false)
         };
 
         // Re-check chat exclusion using resolved capabilities (so official
@@ -2301,7 +2367,10 @@ pub fn apply_live_discovered_models(
             report.skipped_non_chat += 1;
         }
 
-        let pair_lower = (creator_id.to_ascii_lowercase(), model_id.to_ascii_lowercase());
+        let pair_lower = (
+            creator_id.to_ascii_lowercase(),
+            model_id.to_ascii_lowercase(),
+        );
         if existing_models.contains(&pair_lower) {
             existing_wires.insert(wire_lower);
             continue;
@@ -2310,16 +2379,13 @@ pub fn apply_live_discovered_models(
         // Respect revocation tombstones strictly.
         let all_revoked = !access_creds.is_empty()
             && access_creds.iter().all(|(cred_id, _, _)| {
-                revoked_models.contains(&(
-                    cred_id.clone(),
-                    creator_id.clone(),
-                    model_id.clone(),
-                )) || revoked_wires.contains(&(
-                    cred_id.clone(),
-                    creator_id.clone(),
-                    model_id.clone(),
-                    wire_lower.clone(),
-                ))
+                revoked_models.contains(&(cred_id.clone(), creator_id.clone(), model_id.clone()))
+                    || revoked_wires.contains(&(
+                        cred_id.clone(),
+                        creator_id.clone(),
+                        model_id.clone(),
+                        wire_lower.clone(),
+                    ))
             });
         if all_revoked {
             existing_wires.insert(wire_lower);
@@ -2338,10 +2404,7 @@ pub fn apply_live_discovered_models(
             "off_disc",
             &[provider_access_id, &creator_id, &model_id, &raw_wire],
         );
-        let deployment_id = stable_id(
-            "dep_disc",
-            &[provider_access_id, connection_id, &raw_wire],
-        );
+        let deployment_id = stable_id("dep_disc", &[provider_access_id, connection_id, &raw_wire]);
 
         let mut offering = json!({
             "offering_id": offering_id,
@@ -2390,23 +2453,18 @@ pub fn apply_live_discovered_models(
         new_offerings.push(offering);
         new_deployments.push(dep);
         if offering_enabled {
-            for (cred_id, conns, scoped) in &access_creds {
-                if *scoped {
-                    continue;
-                }
+            for (cred_id, conns, _scoped) in &access_creds {
                 if !conns.is_empty() && !conns.contains(connection_id) {
                     continue;
                 }
-                if revoked_models.contains(&(
-                    cred_id.clone(),
-                    creator_id.clone(),
-                    model_id.clone(),
-                )) || revoked_wires.contains(&(
-                    cred_id.clone(),
-                    creator_id.clone(),
-                    model_id.clone(),
-                    wire_lower.clone(),
-                )) {
+                if revoked_models.contains(&(cred_id.clone(), creator_id.clone(), model_id.clone()))
+                    || revoked_wires.contains(&(
+                        cred_id.clone(),
+                        creator_id.clone(),
+                        model_id.clone(),
+                        wire_lower.clone(),
+                    ))
+                {
                     continue;
                 }
                 new_grants.push((cred_id.clone(), creator_id.clone(), model_id.clone()));
@@ -2427,22 +2485,25 @@ pub fn apply_live_discovered_models(
         report.changed = true;
     }
 
-    if !new_offerings.is_empty() {
+    if !new_offerings.is_empty() || !new_grants.is_empty() {
         report.admitted_offerings = new_offerings.len();
+        let mut grants_added = false;
         if let Some(doc_obj) = document.as_object_mut() {
-            if let Some(arr) = doc_obj
-                .entry("offerings".to_owned())
-                .or_insert_with(|| Value::Array(Vec::new()))
-                .as_array_mut()
-            {
-                arr.extend(new_offerings);
-            }
-            if let Some(arr) = doc_obj
-                .entry("deployments".to_owned())
-                .or_insert_with(|| Value::Array(Vec::new()))
-                .as_array_mut()
-            {
-                arr.extend(new_deployments);
+            if !new_offerings.is_empty() {
+                if let Some(arr) = doc_obj
+                    .entry("offerings".to_owned())
+                    .or_insert_with(|| Value::Array(Vec::new()))
+                    .as_array_mut()
+                {
+                    arr.extend(new_offerings);
+                }
+                if let Some(arr) = doc_obj
+                    .entry("deployments".to_owned())
+                    .or_insert_with(|| Value::Array(Vec::new()))
+                    .as_array_mut()
+                {
+                    arr.extend(new_deployments);
+                }
             }
             if let Some(creds) = doc_obj.get_mut("credentials").and_then(Value::as_array_mut) {
                 for (target_cred, cid, mid) in new_grants {
@@ -2465,13 +2526,16 @@ pub fn apply_live_discovered_models(
                             });
                             if !already {
                                 models_arr.push(json!({"creator_id": cid, "model_id": mid}));
+                                grants_added = true;
                             }
                         }
                     }
                 }
             }
         }
-        report.changed = true;
+        if report.admitted_offerings > 0 || grants_added {
+            report.changed = true;
+        }
     }
 
     // Reconcile any remaining pending offerings that now match newly added models.
@@ -2707,7 +2771,11 @@ mod tests {
                 .iter()
                 .find(|m| m["creator_id"] == cid && m["model_id"] == mid)
                 .unwrap_or_else(|| panic!("{cid}/{mid} missing from projected models"));
-            assert_eq!(m["registration_state"], json!("ready"), "{cid}/{mid} not ready: {m}");
+            assert_eq!(
+                m["registration_state"],
+                json!("ready"),
+                "{cid}/{mid} not ready: {m}"
+            );
             assert_eq!(m["release_date"], json!(expected_date));
             assert!(
                 projected["offerings"].as_array().unwrap().iter().any(|o| {
@@ -2837,7 +2905,11 @@ mod tests {
             assert_eq!(off["enabled"], json!(expected_enabled), "{oid}");
             assert_eq!(off["priority"], json!(expected_prio), "{oid}");
             assert_eq!(off["context_window"], json!(expected_ctx), "{oid}");
-            assert_eq!(off["metadata_provenance"], json!("official_catalog"), "{oid}");
+            assert_eq!(
+                off["metadata_provenance"],
+                json!("official_catalog"),
+                "{oid}"
+            );
         }
 
         // Verify `gpt-6.3-astra` surfaced on `oauth_codex` while explicitly revoked
@@ -2963,7 +3035,10 @@ mod tests {
             .iter()
             .find(|m| m["creator_id"] == "openai" && m["model_id"] == "gpt-6.9-future")
             .expect("gpt-6.9-future model added");
-        assert_eq!(future_model["registration_state"], json!("pending_metadata"));
+        assert_eq!(
+            future_model["registration_state"],
+            json!("pending_metadata")
+        );
         assert_eq!(
             future_model["metadata_provenance"],
             json!("upstream_reported")
@@ -2986,7 +3061,10 @@ mod tests {
         assert_eq!(future_off["actual_pricing"]["input"], json!(10.0));
         assert_eq!(future_off["actual_pricing"]["output"], json!(50.0));
         assert_eq!(future_off["actual_pricing"]["cache_read"], json!(0.5));
-        assert!(is_chat_picker_eligible_offering(future_off, Some(future_model)));
+        assert!(is_chat_picker_eligible_offering(
+            future_off,
+            Some(future_model)
+        ));
 
         // Credential granted for immediate callability.
         let grants = doc["credentials"][0]["authorization"]["models"]
@@ -3016,8 +3094,280 @@ mod tests {
         assert!(!doc["offerings"].as_array().unwrap().iter().any(|o| {
             matches!(
                 o["model"]["model_id"].as_str(),
-                Some("omni-moderation-latest" | "gpt-4o-realtime-preview" | "tts-1-hd" | "whisper-1")
+                Some(
+                    "omni-moderation-latest" | "gpt-4o-realtime-preview" | "tts-1-hd" | "whisper-1"
+                )
             )
         }));
+    }
+
+    #[test]
+    fn codex_scoped_credential_grants_gpt_6_3_astra_repairs_orphans_and_respects_revocations() {
+        let (templates, defaults, pricing_rows, media_facts) = load_repo_authorities();
+        let snapshot = build_builtin_catalog_snapshot(
+            &templates,
+            &defaults,
+            &pricing_rows,
+            &media_facts,
+            None,
+        );
+        let prior_doc = json!({
+            "contract_version": "2026-04-04",
+            "revision": 5,
+            "creators": [{"creator_id": "openai", "name": "OpenAI"}],
+            "models": [
+                {
+                    "creator_id": "openai",
+                    "model_id": "gpt-6.3-astra",
+                    "display_name": "GPT-6.3 Astra",
+                    "capabilities": ["text", "vision", "audio_chat", "video", "thinking"],
+                    "context_window": 1_050_000,
+                    "max_output_tokens": 128_000,
+                    "registration_state": "ready"
+                },
+                {
+                    "creator_id": "openai",
+                    "model_id": "gpt-6.2-sol",
+                    "display_name": "GPT-6.2 Sol",
+                    "capabilities": ["text", "vision", "thinking"],
+                    "context_window": 1_050_000,
+                    "registration_state": "ready"
+                },
+                {
+                    "creator_id": "openai",
+                    "model_id": "gpt-6.2-astra",
+                    "display_name": "GPT-6.2 Astra",
+                    "capabilities": ["text", "vision", "thinking"],
+                    "context_window": 1_050_000,
+                    "registration_state": "ready"
+                }
+            ],
+            "providers": [
+                {"provider_id": "oauth_codex", "name": "ChatGPT (Codex subscription)", "scope": "public"}
+            ],
+            "provider_accesses": [
+                {"provider_access_id": "pa_codex", "provider_id": "oauth_codex", "enabled": true, "quota_policy": {}}
+            ],
+            "connections": [
+                {
+                    "connection_id": "c_codex",
+                    "provider_access_id": "pa_codex",
+                    "base_url": "https://chatgpt.com/backend-api/codex",
+                    "protocol": "openai_responses",
+                    "enabled": true,
+                    "priority": 10,
+                    "extra_headers": {}
+                }
+            ],
+            "credentials": [
+                {
+                    "credential_id": "cred_codex",
+                    "provider_access_id": "pa_codex",
+                    "kind": "oauth",
+                    "secret_reference": "oauth_codex",
+                    "enabled": true,
+                    "authorization": {
+                        "connection_ids": ["c_codex"],
+                        "models": [{"creator_id": "openai", "model_id": "gpt-6.2-sol"}],
+                        "codex_account_grants": {
+                            "acct_fp_1": [
+                                {"creator_id": "openai", "model_id": "gpt-6.2-sol", "wire_model_id": "gpt-6.2-sol"}
+                            ]
+                        }
+                    }
+                }
+            ],
+            "offerings": [
+                // Orphaned enabled `gpt-6.3-astra` offering (exact state produced when `!has_scoped` skipped grants).
+                {
+                    "offering_id": "off_cur_astra",
+                    "provider_access_id": "pa_codex",
+                    "identity_state": "confirmed",
+                    "model": {"creator_id": "openai", "model_id": "gpt-6.3-astra"},
+                    "capabilities": ["text", "vision", "thinking"],
+                    "context_window": 1_050_000,
+                    "enabled": true,
+                    "priority": 100
+                },
+                // Explicitly disabled offering must NOT be granted or re-enabled.
+                {
+                    "offering_id": "off_disabled_62a",
+                    "provider_access_id": "pa_codex",
+                    "identity_state": "confirmed",
+                    "model": {"creator_id": "openai", "model_id": "gpt-6.2-astra"},
+                    "capabilities": ["text", "vision", "thinking"],
+                    "context_window": 1_050_000,
+                    "enabled": false,
+                    "priority": 100
+                }
+            ],
+            "deployments": [
+                {
+                    "deployment_id": "dep_cur_astra",
+                    "offering_id": "off_cur_astra",
+                    "connection_id": "c_codex",
+                    "wire_model_id": "gpt-6.3-astra",
+                    "identity_confidence": "high",
+                    "probe_status": "unprobed",
+                    "enabled": true,
+                    "priority": 100
+                },
+                {
+                    "deployment_id": "dep_disabled_62a",
+                    "offering_id": "off_disabled_62a",
+                    "connection_id": "c_codex",
+                    "wire_model_id": "gpt-6.2-astra",
+                    "identity_confidence": "high",
+                    "probe_status": "unprobed",
+                    "enabled": true,
+                    "priority": 100
+                }
+            ],
+            "revocation_history": [
+                {
+                    "credential_id": "cred_codex",
+                    "creator_id": "openai",
+                    "model_id": "gpt-6.1-sol",
+                    "model_revoked": true,
+                    "excluded_wire_model_ids": []
+                }
+            ]
+        });
+
+        let codex_curated = vec![
+            CuratedOfferingSpec {
+                creator_id: "openai".into(),
+                model_id: "gpt-6.3-astra".into(),
+                wire_model_id: "gpt-6.3-astra".into(),
+                display_name: Some("GPT-6.3 Astra".into()),
+                capabilities: vec!["text".into(), "vision".into(), "thinking".into()],
+                context_window: Some(1_050_000),
+                max_output_tokens: Some(128_000),
+                inference_profile: None,
+                metadata_provenance: Some("official_catalog".into()),
+            },
+            CuratedOfferingSpec {
+                creator_id: "openai".into(),
+                model_id: "gpt-6.2-astra".into(),
+                wire_model_id: "gpt-6.2-astra".into(),
+                display_name: None,
+                capabilities: vec!["text".into(), "vision".into(), "thinking".into()],
+                context_window: None,
+                max_output_tokens: None,
+                inference_profile: None,
+                metadata_provenance: Some("official_catalog".into()),
+            },
+            CuratedOfferingSpec {
+                creator_id: "openai".into(),
+                model_id: "gpt-6.1-sol".into(),
+                wire_model_id: "gpt-6.1-sol".into(),
+                display_name: None,
+                capabilities: vec!["text".into(), "vision".into(), "thinking".into()],
+                context_window: None,
+                max_output_tokens: None,
+                inference_profile: None,
+                metadata_provenance: Some("official_catalog".into()),
+            },
+            CuratedOfferingSpec {
+                creator_id: "openai".into(),
+                model_id: "gpt-6.1-terra".into(),
+                wire_model_id: "gpt-6.1-terra".into(),
+                display_name: None,
+                capabilities: vec!["text".into(), "vision".into(), "thinking".into()],
+                context_window: None,
+                max_output_tokens: None,
+                inference_profile: None,
+                metadata_provenance: Some("official_catalog".into()),
+            },
+        ];
+
+        let mut doc = prior_doc.clone();
+        let report = reconcile_document_with_builtin_and_curated(
+            &mut doc,
+            &snapshot,
+            &codex_curated,
+            &defaults,
+            &pricing_rows,
+            &media_facts,
+            &BTreeSet::new(),
+        )
+        .expect("reconcile codex");
+        assert!(
+            report.changed,
+            "must repair orphaned gpt-6.3-astra grant and surface gpt-6.1-terra"
+        );
+
+        // Must pass `record_explicit_revocations` cleanly (narrow-only codex_account_grants preserved!).
+        crate::revocation::record_explicit_revocations(&prior_doc, &mut doc)
+            .expect("revocation policy accepts non-revoked authorization.models grants");
+
+        let grants = doc["credentials"][0]["authorization"]["models"]
+            .as_array()
+            .unwrap();
+        assert!(
+            grants
+                .iter()
+                .any(|g| g["creator_id"] == "openai" && g["model_id"] == "gpt-6.3-astra"),
+            "orphaned enabled gpt-6.3-astra must be granted on scoped Codex credential"
+        );
+        assert!(
+            grants
+                .iter()
+                .any(|g| g["creator_id"] == "openai" && g["model_id"] == "gpt-6.1-terra"),
+            "newly surfaced gpt-6.1-terra must be granted on scoped Codex credential"
+        );
+        assert!(
+            !grants
+                .iter()
+                .any(|g| g["creator_id"] == "openai" && g["model_id"] == "gpt-6.2-astra"),
+            "disabled offering must NOT be granted"
+        );
+        assert!(
+            !grants
+                .iter()
+                .any(|g| g["creator_id"] == "openai" && g["model_id"] == "gpt-6.1-sol"),
+            "revoked model must NEVER be granted"
+        );
+
+        // Verify live discovery also grants a brand-new model on a scoped Codex credential
+        // and repairs any orphaned enabled wire cleanly.
+        let disc = apply_live_discovered_models(
+            &mut doc,
+            "oauth_codex",
+            "pa_codex",
+            "c_codex",
+            Some("openai"),
+            &[
+                json!({"slug": "gpt-6.3-astra", "visibility": "list", "supported_in_api": true}),
+                json!({"slug": "gpt-6.4-nova", "visibility": "list", "supported_in_api": true, "context_window": 1_050_000}),
+            ],
+            &snapshot,
+            None,
+            true,
+        )
+        .expect("live codex discovery");
+        assert!(disc.changed);
+        let grants_after = doc["credentials"][0]["authorization"]["models"]
+            .as_array()
+            .unwrap();
+        assert!(
+            grants_after
+                .iter()
+                .any(|g| g["creator_id"] == "openai" && g["model_id"] == "gpt-6.4-nova"),
+            "live discovered Codex model must be granted on scoped Codex credential"
+        );
+
+        // Second reconcile is idempotent.
+        let report2 = reconcile_document_with_builtin_and_curated(
+            &mut doc,
+            &snapshot,
+            &codex_curated,
+            &defaults,
+            &pricing_rows,
+            &media_facts,
+            &BTreeSet::new(),
+        )
+        .expect("reconcile idempotent");
+        assert!(!report2.changed);
     }
 }

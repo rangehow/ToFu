@@ -98,22 +98,27 @@ pub(crate) fn check(
             "output_tokens":output,"margin":request.billing.margin},
     });
     let worker = format!("timer-check:{}", uuid::Uuid::new_v4());
-    let update = |update: Value, phase: &str| {
-        let mut body = json!({"timer_id":request.timer,"user_id":request.owner});
-        body.as_object_mut()
-            .unwrap()
-            .extend(update.as_object().unwrap().clone());
+    let update = |field: &str, value: Value, phase: &str| {
+        let mut body = serde_json::Map::new();
+        body.insert("timer_id".to_owned(), Value::String(request.timer.clone()));
+        body.insert("user_id".to_owned(), Value::from(request.owner));
+        body.insert(field.to_owned(), value);
         client.command(
             "timer.update",
-            body.as_object(),
+            Some(&body),
             Some(&format!("{worker}:{phase}")),
             None,
         )
     };
     let starting = Instant::now();
-    let admitted = update(json!({"paid_check":{
-        "poll_count":request.poll_count,"worker_id":worker,"payer":payer,"instruction":request.instruction,
-    }}), "admit").map_err(|error| {
+    let admitted = update(
+        "paid_check",
+        json!({
+            "poll_count":request.poll_count,"worker_id":worker,"payer":payer,"instruction":request.instruction,
+        }),
+        "admit",
+    )
+    .map_err(|error| {
         if error.code == "database_conflict" { pending() } else { unavailable() }
     })?;
     match admitted["outcome"].as_str() {
@@ -136,7 +141,7 @@ pub(crate) fn check(
         if let Some(observation) = observation {
             step["observation"] = observation;
         }
-        update(json!({"model_transport":step}), action)
+        update("model_transport", step, action)
     };
     if !model_step("begin", None).is_ok_and(|grant| grant["outcome"] == "entered") {
         if model_step("cancel_unstarted", None).is_ok() {

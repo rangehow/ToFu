@@ -590,7 +590,9 @@ fn tokenize(src: &str) -> Result<Vec<Token>, String> {
             continue;
         }
         if b >= 0x80 {
-            let ch = src[i..].chars().next().unwrap();
+            let Some(ch) = src[i..].chars().next() else {
+                break;
+            };
             if ch.is_whitespace() {
                 i += ch.len_utf8();
                 continue;
@@ -619,15 +621,15 @@ fn tokenize(src: &str) -> Result<Vec<Token>, String> {
             let mut pat = String::new();
             let mut in_class = false;
             let mut closed = false;
-            while i < n {
-                let c = src[i..].chars().next().unwrap();
+            while let Some(c) = src[i..].chars().next() {
                 let clen = c.len_utf8();
-                if c == '\\' && i + 1 < n {
-                    let next_c = src[i + 1..].chars().next().unwrap();
-                    pat.push(c);
-                    pat.push(next_c);
-                    i += 1 + next_c.len_utf8();
-                    continue;
+                if c == '\\' {
+                    if let Some(next_c) = src[i + 1..].chars().next() {
+                        pat.push(c);
+                        pat.push(next_c);
+                        i += 1 + next_c.len_utf8();
+                        continue;
+                    }
                 }
                 if c == '[' {
                     in_class = true;
@@ -683,59 +685,59 @@ fn tokenize(src: &str) -> Result<Vec<Token>, String> {
                 return Err("SyntaxError: unterminated string literal".into());
             }
             let mut out = String::from(&src[content_start..i]);
-            while i < n {
-                let c = src[i..].chars().next().unwrap();
-                if c == '\\' && i + 1 < n {
-                    i += 1;
-                    let esc = src[i..].chars().next().unwrap();
-                    match esc {
-                        'n' => {
-                            out.push('\n');
-                            i += 1;
-                        }
-                        'r' => {
-                            out.push('\r');
-                            i += 1;
-                        }
-                        't' => {
-                            out.push('\t');
-                            i += 1;
-                        }
-                        '\\' => {
-                            out.push('\\');
-                            i += 1;
-                        }
-                        '\'' => {
-                            out.push('\'');
-                            i += 1;
-                        }
-                        '"' => {
-                            out.push('"');
-                            i += 1;
-                        }
-                        '0' => {
-                            out.push('\0');
-                            i += 1;
-                        }
-                        'u' if i + 5 <= n
-                            && bytes[i + 1..i + 5].iter().all(u8::is_ascii_hexdigit) =>
-                        {
-                            let hex_s = &src[i + 1..i + 5];
-                            if let Ok(code) = u32::from_str_radix(hex_s, 16) {
-                                if let Some(uc) = char::from_u32(code) {
-                                    out.push(uc);
-                                    i += 5;
-                                    continue;
-                                }
+            while let Some(c) = src[i..].chars().next() {
+                if c == '\\' {
+                    if let Some(esc) = src[i + 1..].chars().next() {
+                        i += 1;
+                        match esc {
+                            'n' => {
+                                out.push('\n');
+                                i += 1;
                             }
-                            i += 1;
+                            'r' => {
+                                out.push('\r');
+                                i += 1;
+                            }
+                            't' => {
+                                out.push('\t');
+                                i += 1;
+                            }
+                            '\\' => {
+                                out.push('\\');
+                                i += 1;
+                            }
+                            '\'' => {
+                                out.push('\'');
+                                i += 1;
+                            }
+                            '"' => {
+                                out.push('"');
+                                i += 1;
+                            }
+                            '0' => {
+                                out.push('\0');
+                                i += 1;
+                            }
+                            'u' if i + 5 <= n
+                                && bytes[i + 1..i + 5].iter().all(u8::is_ascii_hexdigit) =>
+                            {
+                                let hex_s = &src[i + 1..i + 5];
+                                if let Ok(code) = u32::from_str_radix(hex_s, 16) {
+                                    if let Some(uc) = char::from_u32(code) {
+                                        out.push(uc);
+                                        i += 5;
+                                        continue;
+                                    }
+                                }
+                                i += 1;
+                            }
+                            other => {
+                                out.push(other);
+                                i += other.len_utf8();
+                            }
                         }
-                        other => {
-                            out.push(other);
-                            i += other.len_utf8();
-                        }
+                        continue;
                     }
-                    continue;
                 }
                 if c as u32 == quote as u32 {
                     i += 1;
@@ -757,22 +759,22 @@ fn tokenize(src: &str) -> Result<Vec<Token>, String> {
             let mut parts = Vec::new();
             let mut lit = String::new();
             let mut closed = false;
-            while i < n {
-                let c = src[i..].chars().next().unwrap();
-                if c == '\\' && i + 1 < n {
-                    i += 1;
-                    let esc = src[i..].chars().next().unwrap();
-                    match esc {
-                        'n' => lit.push('\n'),
-                        'r' => lit.push('\r'),
-                        't' => lit.push('\t'),
-                        '`' => lit.push('`'),
-                        '$' => lit.push('$'),
-                        '\\' => lit.push('\\'),
-                        other => lit.push(other),
+            while let Some(c) = src[i..].chars().next() {
+                if c == '\\' {
+                    if let Some(esc) = src[i + 1..].chars().next() {
+                        i += 1;
+                        match esc {
+                            'n' => lit.push('\n'),
+                            'r' => lit.push('\r'),
+                            't' => lit.push('\t'),
+                            '`' => lit.push('`'),
+                            '$' => lit.push('$'),
+                            '\\' => lit.push('\\'),
+                            other => lit.push(other),
+                        }
+                        i += esc.len_utf8();
+                        continue;
                     }
-                    i += esc.len_utf8();
-                    continue;
                 }
                 if c == '$' && i + 1 < n && bytes[i + 1] == b'{' {
                     if !lit.is_empty() {

@@ -161,6 +161,10 @@ fn verify_subtree_payload_slice<'a>(
 /// duplicating `BlockId`s on disk.
 pub(crate) struct SubtreeMarkStore {
     instance_id: Uuid,
+    /// Monotonically bumped before every mutation (`append_batch`/`retain_only`)
+    /// so `OnlineGarbageCollector` can prove whether `SubtreeMarkStore` still
+    /// matches the exact state of `PreviousEpoch::segment_scan_cache`.
+    epoch_seq: u64,
     directory: PathBuf,
     path: PathBuf,
     vfs: Arc<dyn Vfs>,
@@ -188,6 +192,7 @@ impl SubtreeMarkStore {
         let path = directory.join(format!("run-subtree-{}.mark", instance_id.simple()));
         Ok(Self {
             instance_id,
+            epoch_seq: 0,
             directory,
             path,
             vfs,
@@ -198,6 +203,96 @@ impl SubtreeMarkStore {
             dead_file_bytes: 0,
             spill_opened: false,
         })
+    }
+
+    pub(crate) fn instance_id(&self) -> Uuid {
+        self.instance_id
+    }
+
+    pub(crate) fn epoch_seq(&self) -> u64 {
+        self.epoch_seq
+    }
+
+    pub(crate) fn bump_epoch_seq(&mut self) {
+        self.epoch_seq = self.epoch_seq.wrapping_add(1);
+    }
+
+    pub(crate) fn contains_leaf(&self, key: &SubtreeCacheKey) -> bool {
+        self.entries.contains_key(key)
+    }
+
+    /// Returns verified read descriptors for all currently cached leaf subtrees
+    /// NOT present in `active_leaf_keys` (i.e. `L_{N-1} \ L_N`), sorted in
+    /// ascending spill-file offset order for coalesced sequential reading.
+    pub(crate) fn evicted_reads(
+        &self,
+        active_leaf_keys: &HashSet<SubtreeCacheKey>,
+    ) -> Vec<ActiveSubtreeRead> {
+        let mut evicted: Vec<ActiveSubtreeRead> = self
+            .entries
+            .iter()
+            .filter(|(key, _)| !active_leaf_keys.contains(key))
+            .map(|(_, entry)| entry.read.clone())
+            .collect();
+        evicted.sort_unstable_by_key(|read| read.offset);
+        evicted
+    }
+
+    /// Streams verified `BlockId`s from a sorted slice of `ActiveSubtreeRead`
+    /// descriptors using 2 MiB coalesced reads. Stops early when `visit`
+    /// returns `Ok(false)`.
+    pub(crate) fn visit_subtrees(
+        &self,
+        reads: &[ActiveSubtreeRead],
+        mut visit: impl FnMut(BlockId) -> io::Result<bool>,
+    ) -> io::Result<()> {
+        if reads.is_empty() || !self.spill_opened {
+            return Ok(());
+        }
+        let mut file = self.vfs.open(
+            &self.path,
+            OpenRequest {
+                read: true,
+                ..OpenRequest::default()
+            },
+        )?;
+        let mut buf = Vec::new();
+        let mut idx = 0_usize;
+        while idx < reads.len() {
+            let first = &reads[idx];
+            let span_start = first.offset;
+            let mut span_end = first.offset + first.encoded_bytes();
+            let mut end_idx = idx + 1;
+            while end_idx < reads.len() {
+                let next = &reads[end_idx];
+                if next.offset != span_end {
+                    break;
+                }
+                let next_len = next.encoded_bytes();
+                if (span_end - span_start).saturating_add(next_len)
+                    > SUBTREE_COALESCE_READ_BYTES as u64
+                {
+                    break;
+                }
+                span_end += next_len;
+                end_idx += 1;
+            }
+            buf.resize((span_end - span_start) as usize, 0);
+            read_exact_at(file.as_mut(), span_start, &mut buf)?;
+            let mut cursor = 0_usize;
+            for entry in &reads[idx..end_idx] {
+                let rec_len = entry.encoded_bytes() as usize;
+                let payload = verify_subtree_payload_slice(&buf[cursor..cursor + rec_len], entry)?;
+                for chunk in payload.as_chunks::<32>().0 {
+                    if !visit(BlockId(*chunk))? {
+                        return Ok(());
+                    }
+                }
+                cursor += rec_len;
+            }
+            idx = end_idx;
+        }
+        Ok(())
     }
 
     pub(crate) fn directory(&self) -> &Path {
@@ -307,8 +402,10 @@ impl SubtreeMarkStore {
             .map(|entry| (entry.read.clone(), entry.raw_references))
     }
 
-    /// Appends all newly walked, self-contained subtrees in one sequential
-    /// write + single fsync barrier. Returns `(appended_keys, newly_written_bytes)`.
+    /// Appends all newly walked, self-contained subtrees in bounded coalesced
+    /// chunks + a single fsync barrier, dropping each item's `block_ids` as it
+    /// is encoded so cold-mark memory stays bounded. Returns
+    /// `(appended_keys, newly_written_bytes)`.
     pub(crate) fn append_batch(
         &mut self,
         pending: Vec<PendingSubtreeWrite>,
@@ -316,11 +413,14 @@ impl SubtreeMarkStore {
         if pending.is_empty() {
             return Ok((Vec::new(), 0));
         }
-        let mut batch_bytes = Vec::new();
         let mut staged: Vec<(SubtreeCacheKey, CachedSubtreeEntry)> =
             Vec::with_capacity(pending.len());
         let mut next_offset = self.file_len;
         let mut seen_in_batch = HashSet::new();
+        let mut chunk_buf: Vec<u8> = Vec::new();
+        let mut chunk_offset = self.file_len;
+        let mut file: Option<Box<dyn VfsFile>> = None;
+        let first_open = !self.spill_opened;
 
         for mut item in pending {
             let key = SubtreeCacheKey {
@@ -335,13 +435,38 @@ impl SubtreeMarkStore {
             let (encoded, digest) = encode_subtree_record(&item.block_ids)?;
             let id_count = u32::try_from(item.block_ids.len())
                 .map_err(|_| invalid_data("subtree cache id count overflow"))?;
+            drop(item.block_ids);
             let encoded_len = encoded.len() as u64;
             let read = ActiveSubtreeRead {
                 offset: next_offset,
                 id_count,
                 digest,
             };
-            batch_bytes.extend_from_slice(&encoded);
+            if !chunk_buf.is_empty()
+                && chunk_buf.len().saturating_add(encoded.len()) > SUBTREE_COALESCE_READ_BYTES
+            {
+                let opened = match file.as_deref_mut() {
+                    Some(existing) => existing,
+                    None => {
+                        self.spill_opened = true;
+                        let opened = self.vfs.open(
+                            &self.path,
+                            OpenRequest {
+                                write: true,
+                                create: true,
+                                ..OpenRequest::default()
+                            },
+                        )?;
+                        file.insert(opened).as_mut()
+                    }
+                };
+                opened.write_all_at(chunk_offset, &chunk_buf)?;
+                chunk_offset = chunk_offset
+                    .checked_add(chunk_buf.len() as u64)
+                    .ok_or_else(|| invalid_data("subtree cache offset overflow"))?;
+                chunk_buf.clear();
+            }
+            chunk_buf.extend_from_slice(&encoded);
             next_offset = next_offset
                 .checked_add(encoded_len)
                 .ok_or_else(|| invalid_data("subtree cache offset overflow"))?;
@@ -359,21 +484,27 @@ impl SubtreeMarkStore {
             return Ok((Vec::new(), 0));
         }
 
-        let start_offset = self.file_len;
-        let written_bytes = batch_bytes.len() as u64;
-        let first_open = !self.spill_opened;
-        self.spill_opened = true;
-        let mut file = self.vfs.open(
-            &self.path,
-            OpenRequest {
-                write: true,
-                create: true,
-                ..OpenRequest::default()
-            },
-        )?;
-        file.write_all_at(start_offset, &batch_bytes)?;
-        sync_all_barrier(file.as_mut())?;
-        drop(file);
+        let written_bytes = next_offset - self.file_len;
+        let mut opened = match file {
+            Some(existing) => existing,
+            None => {
+                self.spill_opened = true;
+                self.vfs.open(
+                    &self.path,
+                    OpenRequest {
+                        write: true,
+                        create: true,
+                        ..OpenRequest::default()
+                    },
+                )?
+            }
+        };
+        if !chunk_buf.is_empty() {
+            opened.write_all_at(chunk_offset, &chunk_buf)?;
+        }
+        drop(chunk_buf);
+        sync_all_barrier(opened.as_mut())?;
+        drop(opened);
         if first_open {
             sync_directory_barrier(self.vfs.as_ref(), &self.directory)?;
         }
@@ -419,10 +550,18 @@ impl SubtreeMarkStore {
             if self.spill_opened {
                 self.cleanup_file()?;
             }
+            self.entries = HashMap::new();
+            self.internal_nodes = HashMap::new();
             self.file_len = 0;
             self.live_file_bytes = 0;
             self.dead_file_bytes = 0;
             return Ok(());
+        }
+        if self.entries.capacity() > self.entries.len().saturating_mul(4) {
+            self.entries.shrink_to_fit();
+        }
+        if self.internal_nodes.capacity() > self.internal_nodes.len().saturating_mul(4) {
+            self.internal_nodes.shrink_to_fit();
         }
 
         if self.dead_file_bytes >= self.live_file_bytes && self.dead_file_bytes > 0 {
@@ -710,12 +849,15 @@ impl EpochMarks {
         self.retain_live_ids_per_segment(std::slice::from_mut(block_ids))
     }
 
-    pub(crate) fn retain_live_ids_per_segment(
+    pub(crate) fn live_bits_per_segment(
         &self,
-        segments: &mut [Vec<BlockId>],
-    ) -> io::Result<()> {
+        segments: &[Vec<BlockId>],
+    ) -> io::Result<Vec<Vec<u8>>> {
         if segments.iter().all(Vec::is_empty) {
-            return Ok(());
+            return Ok(segments
+                .iter()
+                .map(|ids| vec![0_u8; ids.len().div_ceil(8)])
+                .collect());
         }
         let mut index = CandidateMarkIndex::new(segments);
         if let Some(manifest_id) = self.payload_manifest_block_id {
@@ -783,8 +925,23 @@ impl EpochMarks {
             }
         }
 
-        index.retain_matched(segments);
+        Ok(index.into_live_bits())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn retain_live_ids_per_segment(
+        &self,
+        segments: &mut [Vec<BlockId>],
+    ) -> io::Result<()> {
+        let live_bits = self.live_bits_per_segment(segments)?;
+        CandidateMarkIndex::retain_from_live_bits(segments, &live_bits);
         Ok(())
+    }
+
+    /// Consumes this epoch's mark view and returns its delta spill so the
+    /// collector can retain it for the next epoch's exact symmetric diff.
+    pub(crate) fn into_delta(self) -> SpillMarkSet {
+        self.delta
     }
 
     pub(crate) fn cleanup(&self) -> io::Result<()> {

@@ -767,9 +767,9 @@ fn dispatch_media_studio(op: &str, payload: &Value) -> Result<Value, DomainCliEr
             for &page_num in &target_pages {
                 let idx = page_num - 1;
                 let mut page = deck["pages"][idx].clone();
-                if let Some(replacement_slide) = payload.get("slide").filter(|v| v.is_object()) {
+                if let Some(replacement_slide) = payload.get("slide").and_then(Value::as_object) {
                     if let Some(obj) = page.as_object_mut() {
-                        for (k, v) in replacement_slide.as_object().unwrap() {
+                        for (k, v) in replacement_slide {
                             obj.insert(k.clone(), v.clone());
                         }
                     }
@@ -2130,14 +2130,13 @@ fn dispatch_orchestration(op: &str, payload: &Value) -> Result<Value, DomainCliE
                 .or_else(|| verdict.get("valid"))
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            if !valid || prepared.is_none() {
+            let Some(valid_defn) = prepared.as_ref().filter(|_| valid) else {
                 let errors = verdict.get("errors").cloned().unwrap_or_else(|| json!([]));
                 return Err(DomainCliError::Remote {
                     error_type: "OrchestrationValidationError".to_owned(),
                     message: format!("orchestration definition is invalid: {errors}"),
                 });
-            }
-            let valid_defn = prepared.as_ref().unwrap();
+            };
             let plan = tofu_orchestration::graph::compile_plan(valid_defn);
             let layout = tofu_orchestration::graph::project_definition_layout(valid_defn);
             let initial_phase = tofu_orchestration::validation::initial_phase_for_flow(valid_defn);

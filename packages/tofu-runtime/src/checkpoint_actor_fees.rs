@@ -12,7 +12,9 @@ static COST_SCHEMA: LazyLock<Value> = LazyLock::new(|| {
         "../../../contracts/native_aggregate_cost_v1.schema.json"
     ))
     .expect("aggregate cost contract");
-    schema.as_object_mut().unwrap().remove("description");
+    if let Some(object) = schema.as_object_mut() {
+        object.remove("description");
+    }
     schema["properties"]["format"] = json!({"enum":[schema["$id"]]});
     schema
 });

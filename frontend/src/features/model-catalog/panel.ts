@@ -809,7 +809,12 @@ function render(): void {
   const groups = filteredGroups(filterGroupsByKind(allGroups, kindFilter));
   const input = document.getElementById('stgModelCatalogSearch') as HTMLInputElement | null;
   if (input && input.value !== searchQuery) input.value = searchQuery;
-  root.appendChild(renderCloudCatalogBar());
+  // When the Settings Models tab mounts its unified Auto-Discovery + Cloud
+  // Catalog bar (#stgModelAutoDiscoveryBar) above #stgModelCatalog, avoid
+  // rendering a duplicate cloud-catalog strip inside the panel.
+  if (!document.getElementById('stgModelAutoDiscoveryBar')) {
+    root.appendChild(renderCloudCatalogBar());
+  }
   // AA scores and the cost frontier describe conversation models.
   if (!searchQuery && (!kindFilter || kindFilter === 'chat')) {
     const topStrip = element('div', 'stg-mc-top-strip');
@@ -853,7 +858,9 @@ export function renderModelCatalogPanel(documentValue: ModelCatalogDocument,
   stageReasoning = onStageReasoning;
   activeDocument = documentValue;
   render();
-  if (!catalogLoaded && !catalogSyncing) void loadCloudCatalogStatus();
+  if (!catalogLoaded && !catalogSyncing && !document.getElementById('stgModelAutoDiscoveryBar')) {
+    void loadCloudCatalogStatus();
+  }
   if (!aaLoaded && !aaBusy) void loadAa();
 }
 

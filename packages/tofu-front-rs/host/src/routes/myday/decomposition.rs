@@ -11,7 +11,7 @@ use crate::routes::{
 };
 use crate::BoxBody;
 use http::{Method, Response, StatusCode};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use tofu_business_domains::myday::{dispatch, MyDayState};
@@ -239,9 +239,11 @@ async fn authorized_text_target(
     use tofu_model_routing::traversal::{compile_candidates, CompileOptions};
 
     let unavailable = Failure::Model(StatusCode::SERVICE_UNAVAILABLE);
-    let query = json!({"owner_user_id": owner, "tenant_id": tenant});
+    let mut query = Map::new();
+    query.insert("owner_user_id".to_owned(), Value::from(owner));
+    query.insert("tenant_id".to_owned(), Value::String(tenant.to_owned()));
     let mut row = store
-        .query("model_routing.get", query.as_object().unwrap().clone())
+        .query("model_routing.get", query.clone())
         .await
         .map_err(|error| Failure::Goal(GoalError::Storage(error)))?;
     let revision = row["revision"]
@@ -352,7 +354,7 @@ async fn authorized_text_target(
                     &authority.document,
                     &candidate,
                     &binding,
-                    query.clone(),
+                    Value::Object(query.clone()),
                     revision,
                     config,
                 )

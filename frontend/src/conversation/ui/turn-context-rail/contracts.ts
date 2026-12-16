@@ -67,6 +67,19 @@ export interface TurnContextChecklist {
   current: TurnContextTodo;
 }
 
+/** Optional persisted compaction summary attached to a turn context snapshot. */
+export interface TurnContextCompaction {
+  readonly archiveId: string;
+  readonly trigger: string;
+  readonly reasonCode: string;
+  readonly reason: string;
+  readonly resultStatus: string;
+  readonly resultStrategy: string;
+  readonly tokensBefore: number;
+  readonly tokensAfter: number;
+  readonly tokenCountKind: string;
+}
+
 /** Normalized facts of one Turn's context snapshot. */
 export interface TurnContextRailModel {
   modelId: string;
@@ -77,6 +90,7 @@ export interface TurnContextRailModel {
   roots: ReadonlyArray<TurnContextRoot>;
   git: TurnContextGit | null;
   checklist: TurnContextChecklist | null;
+  compaction: TurnContextCompaction | null;
 }
 
 /** The rail and its narrow-pane fold have different DOM homes. */

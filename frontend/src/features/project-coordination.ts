@@ -30,7 +30,14 @@ export interface CoordinationWork {
   status: 'active' | 'completed' | 'failed' | 'cancelled';
   resultSummary?: string; changedPaths?: string[];
 }
-import type { FollowUpAction, ProjectFollowUp, CoordinatorProgressPruneRequest, CoordinatorProgressPruneResponse } from '../api/endpoint-registry/project';
+import type {
+  FollowUpAction,
+  ProjectFollowUp,
+  CoordinatorProgressPruneRequest,
+  CoordinatorProgressPruneResponse,
+  CoordinatorProgressReviveRequest,
+  CoordinatorProgressReviveResponse,
+} from '../api/endpoint-registry/project';
 
 export interface ProjectCoordinationPorts {
   path: string; currentConversationId: string; currentPath(): string;
@@ -56,6 +63,7 @@ export interface ProjectCoordinationPorts {
   progress?: {
     read(path: string, signal?: AbortSignal): Promise<CoordinatorProgressState>;
     prune?(body: CoordinatorProgressPruneRequest): Promise<CoordinatorProgressPruneResponse>;
+    revive?(body: CoordinatorProgressReviveRequest): Promise<CoordinatorProgressReviveResponse>;
   };
   /** A lead conversation's deliverables, the task board expands each task to (Lead deliverables). */
   deliverables?: {

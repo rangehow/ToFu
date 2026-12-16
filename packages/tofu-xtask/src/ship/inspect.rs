@@ -34,6 +34,10 @@ pub(super) fn sha256_bytes(bytes: &[u8]) -> String {
     format!("{:x}", hasher.finalize())
 }
 
+pub(super) fn short_hash(value: &str) -> &str {
+    &value[..value.len().min(12)]
+}
+
 pub(super) fn git_head(root: &Path) -> Result<String, String> {
     let out = Command::new("git")
         .args(["-C", &root.to_string_lossy(), "rev-parse", "HEAD"])
@@ -283,6 +287,20 @@ pub(super) fn inspect_live(root: &Path, server_url: &str, supervisor_url: &str) 
     if mgr_current.is_file() {
         snap.has_slot_manager = true;
         snap.manager_published_sha = sha256_file(&mgr_current).ok();
+    }
+
+    let tofu_db_bin = {
+        let target_p = target_dir(root).join("release/tofu-db");
+        if target_p.is_file() {
+            Some(target_p)
+        } else {
+            let slot_p = root.join("data/releases/current/tofu-db");
+            slot_p.is_file().then_some(slot_p)
+        }
+    };
+    if let Some(path) = tofu_db_bin {
+        snap.has_tofu_db = true;
+        snap.tofu_db_sha = sha256_file(&path).ok();
     }
 
     snap.frontend_bundle_present = root.join("static/vite/manifest.json").is_file();

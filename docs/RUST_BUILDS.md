@@ -67,12 +67,40 @@ For automated agent live verification and zero-friction local shipping, use
      RAII drop guards.
   2. `make ship` (`tofu-xtask ship [--plan] [--probe SPEC]... [--verify-cmd CMD]... [--json]`)
      reuses `test_behavior::WorkspaceGraph` to compute the exact minimal build set
-     against the running release (`no-op`, `reverify-only`, zero-downtime
-     `frontend-only` with `deploy_receipt.sh frontend` hash-chained attestation,
-     targeted `incremental` reusing untouched published binaries, or `full`),
-     uses persistent deploy scratch (`data/scratch/ship/`), runs post-restart smoke
-     + probes (supporting query parameters containing `=` in `METHOD:PATH?k=v:STATUS[=JSON_PATH:VALUE]` via `packages/tofu-xtask/src/ship/probe.rs`) + verify commands with automatic rollback on failure, prunes stale unreferenced hashed bundles under `static/vite/assets/` while keeping both `manifest.json` and `previous-manifest.json` for the zero-downtime rolling window (`packages/tofu-xtask/src/ship/publish.rs`, fail-closed on corrupt/missing manifests), and emits a
-     machine-readable verdict. `tofu doctor` (`packages/tofu-cli/src/doctor.rs`) reports read-only `gitWorktrees` and `frontendAssets` hygiene diagnostics without blocking health checks.
+     against the running release across all 5 runtime roles (`server`, multicall
+     `engine`, `sql_authority`, `tofu_db`, `manager`) plus `frontend` (`no-op`,
+     `reverify-only`, zero-downtime `frontend-only` with `deploy_receipt.sh frontend`
+     hash-chained attestation, targeted `incremental` reusing untouched published
+     binaries, or `full`):
+     - **Multicall hardlink invariant** (`packages/tofu-xtask/src/ship/planner.rs`,
+       `packages/tofu-xtask/src/ship/publish.rs`): because `tofu-server` embeds
+       `tofu-engine` and `tofu-mcp-host` via `argv[0]` dispatch
+       (`packages/tofu-server/src/bin/tofu_server.rs`) at zero extra link cost,
+       whenever `server` is built (`BuildSelection::uses_multicall_engine()`),
+       `tofu-engine` and `tofu-mcp-host` are ALWAYS refreshed via 0-byte hardlinks
+       to the newly compiled `tofu-server` (never leaving a split stale `tofu-engine`
+       from a previous slot), and `build_verify_plan_json` declares the exact
+       `multicallLinks` mapping to `scripts/release_build_verify.cjs` without
+       passing a contradictory standalone `-p tofu-core-rs --bin tofu-engine`.
+     - **First-class `tofu-db` planning & attestation**: `tofu-db` is tracked in
+       `RUNTIME_CRATES`, `BuildSelection`, `LiveSnapshot`, `make ship-plan` JSON,
+       `build_verify_plan_json`, `build_provenance_json` (`deploy-receipt.json`
+       `build.artifacts` role `tofu-db`), and `emit_ship_verdict` (`live.tofuDbSha256`).
+       Edits to `packages/tofu-db` or its Cargo dependencies (`tofu-contracts`,
+       `tofu-bytes-util`, `tofu-compaction`, `tofu-harness-index`, `tofu-runtime`)
+       trigger targeted incremental `tofu-db` rebuilds, byte-binding verification,
+       and a mandatory restart (`!plan.build.tofu_db` guards `already_serving`) so
+       `tofu-manager` activates the new `target/release/tofu-db`.
+     - **Active-at-HEAD literal verification** (`scripts/release_build_verify.cjs`):
+       `deriveRoleLiterals` confirms that every literal derived from ancestor
+       commits still appears in active compiled source at the target `revision`
+       (never failing on code deleted or moved under `#[cfg(test)]` in later
+       commits, such as test-only parity helpers in
+       `packages/tofu-core-rs/src/engine/tools/checkpoint_git.rs` while HTTP routes
+       stay owned by `packages/tofu-front-rs/host/src/routes/workspace_checkpoints.rs`).
+     - Uses persistent deploy scratch (`data/scratch/ship/`), runs post-restart smoke
+       + probes (supporting query parameters containing `=` in `METHOD:PATH?k=v:STATUS[=JSON_PATH:VALUE]` via `packages/tofu-xtask/src/ship/probe.rs`) + verify commands with automatic rollback on failure, prunes stale unreferenced hashed bundles under `static/vite/assets/` while keeping both `manifest.json` and `previous-manifest.json` for the zero-downtime rolling window (`packages/tofu-xtask/src/ship/publish.rs`, fail-closed on corrupt/missing manifests), and emits a
+       machine-readable verdict. `tofu doctor` (`packages/tofu-cli/src/doctor.rs`) reports read-only `gitWorktrees` and `frontendAssets` hygiene diagnostics without blocking health checks.
 - **Alternatives considered**: Adding more flags and heuristics to the 6,600+ lines
   of Bash deploy scripts (compounds shell quoting fragility and cannot share the
   Cargo package graph); disabling frontend bundle attestation on `/api/health`

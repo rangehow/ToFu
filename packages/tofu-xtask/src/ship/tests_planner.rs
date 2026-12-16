@@ -42,6 +42,18 @@ pub(super) fn sample_graph() -> WorkspaceGraph {
             test_targets: BTreeSet::new(),
         },
         WorkspaceCrate {
+            name: "tofu-harness-index".into(),
+            rel_dir: "packages/tofu-harness-index".into(),
+            normal_deps: vec![],
+            test_targets: BTreeSet::new(),
+        },
+        WorkspaceCrate {
+            name: "tofu-db".into(),
+            rel_dir: "packages/tofu-db".into(),
+            normal_deps: vec!["tofu-contracts".into(), "tofu-harness-index".into()],
+            test_targets: BTreeSet::new(),
+        },
+        WorkspaceCrate {
             name: "tofu-manager".into(),
             rel_dir: "packages/tofu-manager".into(),
             normal_deps: vec![],
@@ -67,6 +79,8 @@ pub(super) fn healthy_live() -> LiveSnapshot {
         has_slot_engine: true,
         has_slot_sql_authority: true,
         has_slot_manager: true,
+        has_tofu_db: true,
+        tofu_db_sha: Some("6".repeat(64)),
     }
 }
 
@@ -131,7 +145,8 @@ fn ship_plan_selects_minimal_scope_from_cargo_graph() {
     assert!(fe.build.frontend);
     assert!(!fe.build.any_rust());
 
-    // 3. Front-host change -> Incremental ONLY tofu-server (reuses engine, sql, manager!)
+    // 3. Front-host change -> Incremental server + multicall engine hardlink
+    //    (zero extra cargo bin target; reuses frontend, sql_authority, tofu_db, manager).
     let host = compute_ship_plan(
         &graph,
         &["packages/tofu-front-rs/host/src/routes/router/office_payroll.rs".into()],
@@ -142,10 +157,81 @@ fn ship_plan_selects_minimal_scope_from_cargo_graph() {
     );
     assert_eq!(host.mode, ShipMode::Incremental);
     assert!(host.build.server);
-    assert!(!host.build.engine);
+    assert!(host.build.engine);
+    assert!(host.build.uses_multicall_engine());
     assert!(!host.build.sql_authority);
+    assert!(!host.build.tofu_db);
     assert!(!host.build.manager);
     assert!(!host.build.frontend);
+    assert_eq!(host.build.built_roles(), vec!["server", "engine"]);
+    assert_eq!(
+        host.build.reused_roles(),
+        vec!["frontend", "sql_authority", "tofu_db", "manager"]
+    );
+    assert_eq!(
+        host.build.cargo_build_args(),
+        vec![
+            "build",
+            "--locked",
+            "--offline",
+            "--release",
+            "-p",
+            "tofu-server",
+            "--bin",
+            "tofu-server",
+        ]
+    );
+
+    // 3b. Direct `BuildSelection { server: true, .. }` still treats engine as
+    //     multicall-refreshed (never leaving a split stale tofu-engine).
+    let server_flag_only = BuildSelection {
+        server: true,
+        ..Default::default()
+    };
+    assert!(server_flag_only.uses_multicall_engine());
+    assert_eq!(server_flag_only.built_roles(), vec!["server", "engine"]);
+    assert!(!server_flag_only.reused_roles().contains(&"engine"));
+
+    // 3c. TofuDB-only change -> Incremental ONLY tofu-db!
+    let db_only = compute_ship_plan(
+        &graph,
+        &["packages/tofu-db/src/authority_gc.rs".into()],
+        &live,
+        false,
+        false,
+        false,
+    );
+    assert_eq!(db_only.mode, ShipMode::Incremental);
+    assert!(db_only.build.tofu_db);
+    assert!(!db_only.build.server && !db_only.build.engine && !db_only.build.sql_authority);
+    assert!(!db_only.build.manager && !db_only.build.frontend);
+    assert_eq!(db_only.build.built_roles(), vec!["tofu_db"]);
+    assert_eq!(
+        db_only.build.cargo_build_args(),
+        vec![
+            "build",
+            "--locked",
+            "--offline",
+            "--release",
+            "-p",
+            "tofu-db",
+            "--bin",
+            "tofu-db",
+        ]
+    );
+
+    // 3d. TofuDB dependency crate change -> Incremental tofu-db!
+    let db_dep = compute_ship_plan(
+        &graph,
+        &["packages/tofu-harness-index/src/lib.rs".into()],
+        &live,
+        false,
+        false,
+        false,
+    );
+    assert_eq!(db_dep.mode, ShipMode::Incremental);
+    assert!(db_dep.build.tofu_db);
+    assert!(!db_dep.build.server && !db_dep.build.manager);
 
     // 4. Integration-test-only edit -> NoOp (never triggers release binary rebuild)
     let test_only = compute_ship_plan(
@@ -169,12 +255,13 @@ fn ship_plan_selects_minimal_scope_from_cargo_graph() {
     );
     assert_eq!(mgr.mode, ShipMode::Incremental);
     assert!(mgr.build.manager && mgr.activate_manager);
-    assert!(!mgr.build.server && !mgr.build.engine);
+    assert!(!mgr.build.server && !mgr.build.engine && !mgr.build.tofu_db);
 
-    // 6. Cargo.lock change -> Full 4-binary rebuild
+    // 6. Cargo.lock change -> Full 5-binary rebuild (including tofu_db)
     let lock = compute_ship_plan(&graph, &["Cargo.lock".into()], &live, false, false, false);
     assert_eq!(lock.mode, ShipMode::Full);
     assert!(lock.build.all_rust());
+    assert!(lock.build.tofu_db);
 
     // 7. Unverified slot with matching binaries -> ReverifyOnly (no rebuild, no restart)
     let mut unverified = live.clone();
@@ -306,7 +393,7 @@ fn build_selection_modes_and_remaining_ship_plan_branches() {
     assert_eq!(forced_fe.build.built_roles(), vec!["frontend"]);
     assert_eq!(
         forced_fe.build.reused_roles(),
-        vec!["server", "engine", "sql_authority", "manager"]
+        vec!["server", "engine", "sql_authority", "tofu_db", "manager"]
     );
 
     let forced_full = compute_ship_plan(&graph, &[], &live, true, false, true);
@@ -330,6 +417,10 @@ fn build_selection_modes_and_remaining_ship_plan_branches() {
             "tofu-sql-authority",
             "--bin",
             "tofu-sql-authority",
+            "-p",
+            "tofu-db",
+            "--bin",
+            "tofu-db",
             "-p",
             "tofu-manager",
             "--bin",
@@ -362,8 +453,9 @@ fn build_selection_modes_and_remaining_ship_plan_branches() {
     let full_from_slot = compute_ship_plan(&graph, &[], &no_slot, false, false, false);
     assert_eq!(full_from_slot.mode, ShipMode::Full);
     assert!(full_from_slot.build.frontend);
+    assert!(full_from_slot.build.tofu_db);
 
-    // contracts/ change builds frontend + server + engine (tofu-contracts dependents)
+    // contracts/ change builds frontend + server + engine + tofu_db (tofu-contracts dependents)
     let contract_plan = compute_ship_plan(
         &graph,
         &["contracts/api_v1.yaml".into()],
@@ -376,13 +468,16 @@ fn build_selection_modes_and_remaining_ship_plan_branches() {
     assert!(contract_plan.build.frontend);
     assert!(contract_plan.build.server);
     assert!(contract_plan.build.engine);
+    assert!(contract_plan.build.tofu_db);
     assert!(!contract_plan.build.sql_authority);
     assert!(!contract_plan.build.manager);
 
-    // Missing frontend bundle + missing manager slot + drifted manager while building sql_authority
+    // Missing frontend bundle + missing manager slot + missing tofu-db while building sql_authority
     let mut drifted = live.clone();
     drifted.frontend_bundle_present = false;
     drifted.has_slot_manager = false;
+    drifted.has_tofu_db = false;
+    drifted.tofu_db_sha = None;
     drifted.manager_published_sha = None;
     let sql_plan = compute_ship_plan(
         &graph,
@@ -394,11 +489,12 @@ fn build_selection_modes_and_remaining_ship_plan_branches() {
     );
     assert_eq!(sql_plan.mode, ShipMode::Incremental);
     assert!(sql_plan.build.sql_authority);
+    assert!(sql_plan.build.tofu_db);
     assert!(sql_plan.build.frontend);
     assert!(sql_plan.build.manager);
     assert!(sql_plan.activate_manager);
 
-    // Manager drifted when slot manager exists still adds manager to Rust builds
+    // Manager drifted when slot manager exists still adds manager to Rust builds (plus multicall engine)
     let mut mgr_drift = live.clone();
     mgr_drift.manager_published_sha = Some("3".repeat(64));
     let host_drift = compute_ship_plan(
@@ -410,7 +506,12 @@ fn build_selection_modes_and_remaining_ship_plan_branches() {
         false,
     );
     assert_eq!(host_drift.mode, ShipMode::Incremental);
-    assert!(host_drift.build.server && host_drift.build.manager && host_drift.activate_manager);
+    assert!(
+        host_drift.build.server
+            && host_drift.build.engine
+            && host_drift.build.manager
+            && host_drift.activate_manager
+    );
 
     // Live server binary mismatches slot while slot has server -> ReverifyOnly
     let mut mismatch = live.clone();

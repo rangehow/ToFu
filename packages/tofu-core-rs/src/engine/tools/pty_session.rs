@@ -32,7 +32,8 @@ use crate::engine::types::ToolRun;
 
 use super::command::{
     apply_project_toolchains_with_tmp_roots, default_toolchain_tmp_roots,
-    evaluate_static_command_guards, requested_command, requested_timeout, MAX_CAPTURE_BYTES,
+    evaluate_static_command_guards_with_roots, requested_command, requested_timeout,
+    MAX_CAPTURE_BYTES,
 };
 use super::fs_ops::resolve_confined_path;
 use super::os_sandbox::{PreparedSandbox, SandboxPolicy};
@@ -998,9 +999,12 @@ pub(super) fn tool_run_pty_command(
                 }
                 sent_input = true;
             } else if let Some(cmd_text) = command {
-                if let Some(reason) =
-                    evaluate_static_command_guards(cmd_text, existing.cwd(), workspace)
-                {
+                if let Some(reason) = evaluate_static_command_guards_with_roots(
+                    cmd_text,
+                    existing.cwd(),
+                    workspace,
+                    extra_writable_roots,
+                ) {
                     return ToolRun::RefusedBeforeEntry { reason };
                 }
                 let mut line = cmd_text.to_owned();
@@ -1060,7 +1064,12 @@ pub(super) fn tool_run_pty_command(
     };
 
     if let Some(cmd_text) = command {
-        if let Some(reason) = evaluate_static_command_guards(cmd_text, &cwd, workspace) {
+        if let Some(reason) = evaluate_static_command_guards_with_roots(
+            cmd_text,
+            &cwd,
+            workspace,
+            extra_writable_roots,
+        ) {
             return ToolRun::RefusedBeforeEntry { reason };
         }
     }

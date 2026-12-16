@@ -74,10 +74,25 @@ fn epoch_seconds_now() -> f64 {
 /// Evaluate all static shell safety analyzers (`dangerous_cmd`, `delete_guard`,
 /// `git_guard`) before spawning a shell child. Returns `Some(refusal_message)`
 /// when execution must be blocked fail-closed before entry.
+#[cfg(test)]
 pub(crate) fn evaluate_static_command_guards(
     command: &str,
     cwd: &Path,
     workspace_root: &Path,
+) -> Option<String> {
+    evaluate_static_command_guards_with_roots(command, cwd, workspace_root, &[])
+}
+
+/// Same as [`evaluate_static_command_guards`], additionally honoring explicit
+/// `extra_writable_roots` (when `/` is granted in standalone container /
+/// `--sandbox none` mode, non-shallow deletes like `rm -rf /tmp/maptest` are
+/// permitted while catastrophic `shallow`, `home`, `workspace`, and `repository`
+/// deletes remain strictly blocked).
+pub(crate) fn evaluate_static_command_guards_with_roots(
+    command: &str,
+    cwd: &Path,
+    workspace_root: &Path,
+    extra_writable_roots: &[PathBuf],
 ) -> Option<String> {
     if let Some(rule) = tofu_project::dangerous_cmd::dangerous_command_rule(command) {
         return Some(format!(
@@ -91,6 +106,7 @@ pub(crate) fn evaluate_static_command_guards(
         .to_string_lossy()
         .into_owned();
     let home = std::env::var("HOME").unwrap_or_else(|_| "/".to_owned());
+    let allow_outside_containment = extra_writable_roots.iter().any(|p| p == Path::new("/"));
     if let Some((target, reason, why)) = tofu_project::delete_guard::catastrophic_delete_detail(
         command,
         Some(cwd_str.as_ref()),
@@ -99,9 +115,11 @@ pub(crate) fn evaluate_static_command_guards(
         2,
         Some(ws_real),
     ) {
-        return Some(tofu_project::delete_guard::delete_refusal_message(
-            &target, &reason, &why,
-        ));
+        if !(allow_outside_containment && reason == "containment") {
+            return Some(tofu_project::delete_guard::delete_refusal_message(
+                &target, &reason, &why,
+            ));
+        }
     }
 
     if tofu_project::git_guard::extract_ack(command).is_none() {
@@ -3060,7 +3078,12 @@ pub(super) fn tool_run_command_with_background(
     };
 
     // 1. Static shell safety analyzers (`dangerous_cmd`, `delete_guard`, `git_guard`).
-    if let Some(reason) = evaluate_static_command_guards(command, &cwd, &workspace_root) {
+    if let Some(reason) = evaluate_static_command_guards_with_roots(
+        command,
+        &cwd,
+        &workspace_root,
+        extra_writable_roots,
+    ) {
         return ToolRun::RefusedBeforeEntry { reason };
     }
 

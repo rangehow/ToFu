@@ -653,15 +653,19 @@ impl ProductionToolPort {
                             .or_else(|| args.get("Path"))
                             .and_then(Value::as_str)
                         {
-                            if let Ok(resolved) =
-                                fs_ops::resolve_confined_path(&self.workspace, rel)
-                            {
+                            let root = self.write_root_for_path(Some(rel));
+                            if let Ok(resolved) = fs_ops::resolve_confined_path(root, rel) {
                                 seen.mark_path_seen(resolved);
                             }
                         }
                     }
                     "edit_file" | "multi_edit" => {
-                        for (_, resolved) in fs_ops::collect_edit_paths(&self.workspace, &args) {
+                        let root = self.write_root_for_path(
+                            args.get("path")
+                                .or_else(|| args.get("Path"))
+                                .and_then(Value::as_str),
+                        );
+                        for (_, resolved) in fs_ops::collect_edit_paths(root, &args) {
                             seen.mark_path_seen(resolved);
                         }
                     }
@@ -699,6 +703,35 @@ impl ProductionToolPort {
                         }
                     } else if p.starts_with(sroot) {
                         return sroot;
+                    }
+                }
+            }
+        }
+        self.workspace.as_path()
+    }
+
+    /// Resolve which approved writable root owns a write/edit/delete path
+    /// (primary workspace or explicitly approved `extra_workspace_roots`,
+    /// never `read_only_roots`).
+    fn write_root_for_path(&self, raw_path: Option<&str>) -> &std::path::Path {
+        if let Some(raw) = raw_path {
+            let p = std::path::Path::new(raw);
+            if p.is_absolute() {
+                // Prefer primary workspace when the path already lives inside it.
+                if let Ok(canon_ws) = std::fs::canonicalize(&self.workspace) {
+                    if p.starts_with(&canon_ws) || p.starts_with(&self.workspace) {
+                        return self.workspace.as_path();
+                    }
+                } else if p.starts_with(&self.workspace) {
+                    return self.workspace.as_path();
+                }
+                for root in &self.extra_workspace_roots {
+                    if let Ok(canon_root) = std::fs::canonicalize(root) {
+                        if p.starts_with(&canon_root) || p.starts_with(root) {
+                            return root.as_path();
+                        }
+                    } else if p.starts_with(root) {
+                        return root.as_path();
                     }
                 }
             }
@@ -2343,20 +2376,22 @@ impl ProductionToolPort {
                     ToolRun::Finished { output, is_error }
                 }
                 "write_file" => {
-                    if let Some(reason) = self.read_only_write_refusal(args.get("path").and_then(Value::as_str)) {
+                    let raw_path = args
+                        .get("path")
+                        .or_else(|| args.get("Path"))
+                        .and_then(Value::as_str);
+                    if let Some(reason) = self.read_only_write_refusal(raw_path) {
                         return ToolRun::RefusedBeforeEntry { reason };
                     }
-                    let run = fs_ops::tool_write_file(&self.workspace, &self.file_mutex, args, |request| {
+                    let write_root = self.write_root_for_path(raw_path);
+                    let run = fs_ops::tool_write_file(write_root, &self.file_mutex, args, |request| {
                         self.mutate_workspace_file(request, cancel)
                     });
                     if let ToolRun::Finished { mut output, is_error: false } = run {
-                        if let Some(rel) = args
-                            .get("path")
-                            .or_else(|| args.get("Path"))
-                            .and_then(Value::as_str)
+                        if let Some(rel) = raw_path
                             .filter(|s| !s.starts_with(tofu_resource_fabric::workspace::WORKSPACE_URI_PREFIX))
                         {
-                            if let Ok(resolved) = fs_ops::resolve_confined_path(&self.workspace, rel) {
+                            if let Ok(resolved) = fs_ops::resolve_confined_path(write_root, rel) {
                                 self.after_file_mutation(
                                     &mut output,
                                     &[(rel.to_owned(), resolved)],
@@ -2369,7 +2404,11 @@ impl ProductionToolPort {
                     }
                 }
                 "edit_file" | "multi_edit" => {
-                    if let Some(reason) = self.read_only_write_refusal(args.get("path").and_then(Value::as_str)) {
+                    let raw_path = args
+                        .get("path")
+                        .or_else(|| args.get("Path"))
+                        .and_then(Value::as_str);
+                    if let Some(reason) = self.read_only_write_refusal(raw_path) {
                         return ToolRun::RefusedBeforeEntry { reason };
                     }
                     if let Some(edits) = args.get("edits").and_then(Value::as_array) {
@@ -2379,7 +2418,13 @@ impl ProductionToolPort {
                             }
                         }
                     }
-                    let edit_paths = fs_ops::collect_edit_paths(&self.workspace, args);
+                    let write_root = self.write_root_for_path(raw_path.or_else(|| {
+                        args.get("edits")
+                            .and_then(Value::as_array)
+                            .and_then(|arr| arr.first())
+                            .and_then(|item| item.get("path").and_then(Value::as_str))
+                    }));
+                    let edit_paths = fs_ops::collect_edit_paths(write_root, args);
                     if self.enforce_read_before_edit && !edit_paths.is_empty() {
                         let seen = self
                             .read_files_seen
@@ -2396,7 +2441,7 @@ impl ProductionToolPort {
                             }
                         }
                     }
-                    let run = fs_ops::tool_edit_file(&self.workspace, &self.file_mutex, args, |request| {
+                    let run = fs_ops::tool_edit_file(write_root, &self.file_mutex, args, |request| {
                         self.mutate_workspace_file(request, cancel)
                     });
                     if let ToolRun::Finished { mut output, is_error: false } = run {
@@ -2407,18 +2452,19 @@ impl ProductionToolPort {
                     }
                 }
                 "delete_file" => {
-                    if let Some(reason) = self.read_only_write_refusal(args.get("path").and_then(Value::as_str)) {
+                    let raw_path = args
+                        .get("path")
+                        .or_else(|| args.get("Path"))
+                        .and_then(Value::as_str);
+                    if let Some(reason) = self.read_only_write_refusal(raw_path) {
                         return ToolRun::RefusedBeforeEntry { reason };
                     }
+                    let write_root = self.write_root_for_path(raw_path);
                     let (output, is_error) =
-                        fs_ops::tool_delete_file(&self.workspace, &self.file_mutex, args);
+                        fs_ops::tool_delete_file(write_root, &self.file_mutex, args);
                     if !is_error {
-                        if let Some(rel) = args
-                            .get("path")
-                            .or_else(|| args.get("Path"))
-                            .and_then(Value::as_str)
-                        {
-                            if let Ok(resolved) = fs_ops::resolve_confined_path(&self.workspace, rel) {
+                        if let Some(rel) = raw_path {
+                            if let Ok(resolved) = fs_ops::resolve_confined_path(write_root, rel) {
                                 if let Ok(mut seen) = self.read_files_seen.lock() {
                                     seen.invalidate_path(&resolved);
                                 }

@@ -39,6 +39,82 @@ pub const SENSITIVE_HOME_ENTRIES: &[&str] = &[
     ".pypirc",
 ];
 
+/// Execution sandbox mode for standalone headless runs (`tofu run`).
+///
+/// Server/daemon executions (`tofu-server`, `tofu-engine`) always confine to
+/// workspace roots (`Workspace`) regardless of containerization to preserve
+/// multi-user isolation boundaries. Standalone `tofu run` defaults to `Auto`,
+/// enforcing full OS Landlock/Seatbelt confinement on bare-metal hosts while
+/// deferring to the container boundary when already running inside an OCI
+/// container (`/.dockerenv` or `/run/.containerenv`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SandboxMode {
+    /// Enforce workspace confinement on hosts; use container boundary when
+    /// running inside an OCI container (`/.dockerenv` / `/run/.containerenv`).
+    Auto,
+    /// Always enforce OS Landlock/Seatbelt + workspace path confinement.
+    #[default]
+    Workspace,
+    /// Disable OS write confinement and allow full filesystem access.
+    None,
+}
+
+impl SandboxMode {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "workspace" | "strict" => Some(Self::Workspace),
+            "none" | "off" | "disabled" => Some(Self::None),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Workspace => "workspace",
+            Self::None => "none",
+        }
+    }
+
+    /// Resolve whether full filesystem access (skipping redundant OS Landlock/Seatbelt
+    /// write confinement) applies for the current runtime environment.
+    pub fn allows_full_filesystem(self) -> bool {
+        match self {
+            Self::None => true,
+            Self::Workspace => false,
+            Self::Auto => is_running_in_container(),
+        }
+    }
+
+    /// Effective mode label after resolving `Auto` against container detection.
+    pub fn effective_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Workspace => "workspace",
+            Self::Auto => {
+                if is_running_in_container() {
+                    "container"
+                } else {
+                    "workspace"
+                }
+            }
+        }
+    }
+}
+
+/// Detect standard Linux OCI/Docker/Podman container markers.
+pub fn is_running_in_container() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        Path::new("/.dockerenv").exists() || Path::new("/run/.containerenv").exists()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
 /// Policy inputs describing what a single `run_command` child may touch.
 #[derive(Debug, Clone)]
 pub struct SandboxPolicy {
@@ -341,9 +417,16 @@ mod linux {
     }
 
     pub fn prepare(policy: &SandboxPolicy) -> Option<PreparedLandlock> {
-        // Synthetic unit tests passing `/` as workspace are skipped rather than
-        // breaking their root fixture.
-        if policy.workspace_root == Path::new("/") {
+        // Synthetic unit tests passing `/` as workspace, or standalone container /
+        // `--sandbox none` runs that explicitly grant `/` as an extra writable root,
+        // skip redundant OS write confinement so container paths (`/tmp`, `/results`,
+        // `/output`, `/var/lib/apt`, etc.) remain usable.
+        if policy.workspace_root == Path::new("/")
+            || policy
+                .extra_writable_roots
+                .iter()
+                .any(|p| p == Path::new("/"))
+        {
             return None;
         }
         let abi = detected_abi_version()?;
@@ -453,7 +536,12 @@ fn escape_sb_string(s: &str) -> String {
 /// - Deny all file writes outside `{workspace, extra_writable_roots, /dev/*}`,
 /// - Deny reads of sensitive `$HOME` credential directories (`~/.ssh`, `~/.aws`, ...).
 pub fn build_macos_seatbelt_profile(policy: &SandboxPolicy) -> Option<String> {
-    if policy.workspace_root == Path::new("/") {
+    if policy.workspace_root == Path::new("/")
+        || policy
+            .extra_writable_roots
+            .iter()
+            .any(|p| p == Path::new("/"))
+    {
         return None;
     }
     let writable_dirs = policy.writable_dirs();
@@ -716,5 +804,31 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sandbox_mode_parse_and_root_grant_skips_confinement() {
+        assert_eq!(SandboxMode::parse("auto"), Some(SandboxMode::Auto));
+        assert_eq!(
+            SandboxMode::parse("workspace"),
+            Some(SandboxMode::Workspace)
+        );
+        assert_eq!(SandboxMode::parse("none"), Some(SandboxMode::None));
+        assert_eq!(SandboxMode::parse("off"), Some(SandboxMode::None));
+        assert_eq!(SandboxMode::parse("bogus"), None);
+
+        assert!(!SandboxMode::Workspace.allows_full_filesystem());
+        assert!(SandboxMode::None.allows_full_filesystem());
+
+        // Granting `/` via extra_writable_roots (container / --sandbox none mode)
+        // must bypass redundant OS write confinement while keeping `workspace_root`
+        // as the working directory.
+        let policy = SandboxPolicy::for_workspace(
+            PathBuf::from("/tmp/ws-container"),
+            vec![PathBuf::from("/")],
+        );
+        assert!(build_macos_seatbelt_profile(&policy).is_none());
+        let prepared = PreparedSandbox::prepare(&policy);
+        assert!(!prepared.is_active());
     }
 }

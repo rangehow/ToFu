@@ -333,7 +333,13 @@ const STYLE_OUTPUTS: &[&str] = &["static/styles.css"];
 const VITE_GRAPH_ROOT: &str = "static/vite";
 
 const GENERATORS: &[(&str, &[&str])] = &[
-    ("i18n", &["scripts/gen_i18n_contract.mjs"]),
+    (
+        "i18n",
+        &[
+            "scripts/gen_i18n_contract.mjs",
+            "scripts/i18n_html_templates.mjs",
+        ],
+    ),
     (
         "runtime",
         &[
@@ -356,6 +362,7 @@ const INPUT_ROOTS: &[(&str, &[&str])] = &[
         &[
             "frontend/src/i18n/languages.json",
             "frontend/src/i18n/locales",
+            "index.html",
         ],
     ),
     (
@@ -372,6 +379,7 @@ const OUTPUT_PATTERNS: &[(&str, &[&str])] = &[
             "frontend/src/i18n/contract.generated.ts",
             "frontend/src/i18n/languages.generated.ts",
             "frontend/src/i18n/generated/*.generated.json",
+            "frontend/src/i18n/generated/*.generated.*.json",
         ],
     ),
     (
@@ -379,6 +387,7 @@ const OUTPUT_PATTERNS: &[(&str, &[&str])] = &[
         &[
             "frontend/src/runtime/app-runtime.js",
             "frontend/src/runtime/*.generated.js",
+            "frontend/src/runtime/*.generated.d.ts",
         ],
     ),
     (

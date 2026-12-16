@@ -534,8 +534,13 @@
     },
     {
       "path": "03-paper-workbench.css",
-      "responsibility": "Demand-loaded Paper workbench tabs",
+      "responsibility": "Demand-loaded Paper workbench tabs, Fast-Read Guide rail, and project switcher",
       "featureEntry": "frontend/src/features/paper.ts"
+    },
+    {
+      "path": "03-paper-project-showcase.css",
+      "responsibility": "Demand-loaded Paper-Centric Project Showcase card in World & Project Coordinator",
+      "featureEntry": "frontend/src/features/paper/project-paper-showcase.ts"
     },
     {
       "path": "03-paper-evidence.css",

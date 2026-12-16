@@ -293,6 +293,7 @@ async function runGate(opts) {
     coldStart: {},
     resizeStress: [],
     navigationCycles: [],
+    classicChat1920: {},
     totals: {},
   };
 
@@ -477,6 +478,44 @@ async function runGate(opts) {
           `setInterval leak on #/world return cycle ${cycle}: activeIntervals grew from ${baselineWorldIntervals} to ${worldSnap.activeIntervals}`,
         );
       }
+    }
+
+    // ── Phase 4: Desktop 1920x1080 Classic Chat cold reload with tool-rounds lazy hydration ──
+    await cdp.send('Emulation.setDeviceMetricsOverride', {
+      width: 1920, height: 1080, deviceScaleFactor: 1, mobile: false,
+    }, sessionId);
+    await evalJson(cdp, sessionId, `(() => {
+      try { localStorage.setItem('tofu_landing_workspace', 'chat'); } catch {}
+      return true;
+    })()`);
+    const chatBootStart = Date.now();
+    await cdp.send('Page.navigate', { url: `${opts.url}/` }, sessionId);
+    let chatReady = false;
+    while (Date.now() - chatBootStart < 15_000) {
+      if (targetCrashed) throw new Error('Renderer crashed during 1920x1080 Classic Chat cold load');
+      try {
+        chatReady = await evalJson(cdp, sessionId, 'Boolean(window.__tofuRespGate && window.__tofuRespGate.appReady)', 3000);
+        if (chatReady) break;
+      } catch {}
+      await sleep(150);
+    }
+    if (!chatReady) failures.push('classic chat 1920x1080 cold load: tofu:app-ready did not fire within 15s');
+    await sleep(1500);
+    const chatRafT0 = Date.now();
+    const chatProbe = await evalJson(cdp, sessionId, `new Promise((resolve) => {
+      requestAnimationFrame(() => requestAnimationFrame(() => resolve({
+        workspace: document.body?.dataset?.workspace || '',
+        domNodes: document.querySelectorAll('*').length,
+      })));
+    })`, opts.maxResizeResponseMs);
+    const chatRafMs = Date.now() - chatRafT0;
+    metrics.classicChat1920 = {
+      bootReadyMs: Date.now() - chatBootStart,
+      rafAckMs: chatRafMs,
+      ...chatProbe,
+    };
+    if (chatRafMs > opts.maxResizeResponseMs) {
+      failures.push(`classic chat 1920x1080 rAF ack took ${chatRafMs}ms (> ${opts.maxResizeResponseMs}ms)`);
     }
 
     const finalSnap = await evalJson(cdp, sessionId, `(() => {

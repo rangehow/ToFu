@@ -902,7 +902,7 @@ export function createTurnStore(
     });
     const appliedState = state;
     const update = { previousState, action, changes };
-    for (const listener of listeners) listener(appliedState, update);
+    for (const listener of [...listeners]) listener(appliedState, update);
     return state;
   };
 

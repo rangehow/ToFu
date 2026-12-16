@@ -47,13 +47,16 @@ function _ensureToolRoundsLoaded() {
       const realCard = runtimeScope._toolCardPresentationImpl;
       if (realCard && !_toolCardUnsubscribeReal && typeof realCard.subscribe === 'function') {
         _toolCardUnsubscribeReal = realCard.subscribe(() => {
-          for (const listener of _toolCardProxyListeners) {
+          // Snapshot before iterating: repaint listeners (renderProgramBlock /
+          // renderToolBlock) unsubscribe and re-subscribe a new closure, which
+          // would otherwise cause an infinite live-Set iteration loop.
+          for (const listener of [..._toolCardProxyListeners]) {
             try { listener(); } catch (error) { console.warn('[ToolCards] listener error:', error); }
           }
         });
       }
       _hydratePendingToolRounds();
-      for (const listener of _toolCardProxyListeners) {
+      for (const listener of [..._toolCardProxyListeners]) {
         try { listener(); } catch (error) { console.warn('[ToolCards] hydration listener error:', error); }
       }
       if (typeof activeConvId === 'string' && activeConvId) {

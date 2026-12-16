@@ -17,6 +17,9 @@
  *  6. Equal-jitter minimum floor in `push.js` reconnect backoff (never raw
  *     `Math.random() * baseDelay` with 0ms floor).
  *  7. No zero-delay `schedule(0)` spin inside `devices/relay.ts` loop `finally`.
+ *  8. No un-snapshotted live-`Set` iteration over listener/handler/callback
+ *     collections in `frontend/src/` (must snapshot via `[...set]` or
+ *     `Array.from(set)` so re-subscribing listeners cannot infinite-loop).
  */
 
 import fs from 'node:fs';
@@ -150,12 +153,57 @@ function checkRelaySpinInvariant() {
   }
 }
 
+function walkFrontendSourceFiles(dir, out = []) {
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      walkFrontendSourceFiles(full, out);
+    } else if (
+      /\.(ts|js|mjs)$/.test(entry.name)
+      && !/\.test\.|\.generated\.js$|^app-runtime\.js$/.test(entry.name)
+    ) {
+      out.push(full);
+    }
+  }
+  return out;
+}
+
+function checkLiveSetListenerIterationInvariant() {
+  const files = walkFrontendSourceFiles(path.join(ROOT, 'frontend/src'));
+  const callbackNameRe = /(listener|subscriber|handler|callback|observer|hinted)/i;
+  for (const file of files) {
+    const source = fs.readFileSync(file, 'utf8');
+    const candidateSets = new Set();
+    for (const m of source.matchAll(/\b(?:const|let|var)\s+([A-Za-z0-9_$]+)\s*(?::[^=]+)?=\s*new\s+Set\b/g)) {
+      if (callbackNameRe.test(m[1])) candidateSets.add(m[1]);
+    }
+    for (const m of source.matchAll(/\b(?:const|let|var)\s+([A-Za-z0-9_$]*(?:handlers|Handlers|listeners|Listeners|subscribers|Subscribers))\s*=\s*[A-Za-z0-9_$.]+\.get\(/g)) {
+      candidateSets.add(m[1]);
+    }
+    if (candidateSets.size === 0) continue;
+    const lines = source.split('\n');
+    for (let i = 0; i < lines.length; i += 1) {
+      const line = lines[i];
+      for (const name of candidateSets) {
+        const directForOf = new RegExp(`for\\s*\\(\\s*(?:const|let|var)\\s+[A-Za-z0-9_$]+\\s+of\\s+${name}\\b`);
+        const directForEach = new RegExp(`\\b${name}\\.forEach\\(`);
+        if (directForOf.test(line) || directForEach.test(line)) {
+          failures.push(
+            `${rel(file)}:${i + 1}: un-snapshotted live-Set listener iteration on \`${name}\` (use \`[...${name}]\` to prevent re-subscription infinite loops)`,
+          );
+        }
+      }
+    }
+  }
+}
+
 checkCssInvariants();
 checkInfoRailObserverInvariant();
 checkConversationBarI18nInvariant();
 checkWorldLayoutInvariant();
 checkPushBackoffInvariant();
 checkRelaySpinInvariant();
+checkLiveSetListenerIterationInvariant();
 
 if (failures.length > 0) {
   process.stderr.write(`Frontend responsiveness invariant check FAILED (${failures.length}):\n`);
@@ -163,4 +211,4 @@ if (failures.length > 0) {
   process.exit(1);
 }
 
-process.stdout.write('frontend responsiveness invariants verified (CSS :has/content-visibility, info-rail observer, conversationBar i18n, fitOffice bound, push backoff, relay backoff)\n');
+process.stdout.write('frontend responsiveness invariants verified (CSS :has/content-visibility, info-rail observer, conversationBar i18n, fitOffice bound, push backoff, relay backoff, snapshotted Set listeners)\n');

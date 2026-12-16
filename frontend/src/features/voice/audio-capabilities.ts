@@ -50,7 +50,7 @@ export function createAudioCapabilitiesReader(ports: {
         if (attempt !== generation) continue;
         if (failure) ports.report(failure);
         current = value;
-        for (const listener of listeners) publish(listener);
+        for (const listener of [...listeners]) publish(listener);
         if (attempt === generation) return current;
       }
       return null;

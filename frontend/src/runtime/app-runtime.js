@@ -12119,7 +12119,10 @@ function _populateModelDropdown(models, authoritative = true) {
   if (!dropdown || !Array.isArray(models)) return;
   _registeredModels = models;
   if (authoritative) _registeredModelsLoaded = true;
-  _getModelPickerUi(dropdown).populate(models, { loading: !authoritative });
+  _getModelPickerUi(dropdown).populate(models, {
+    loading: !authoritative,
+    routingDocument: _modelPickerLastRouting,
+  });
   if (typeof _applyImageGenAvailability === 'function') _applyImageGenAvailability();
 }
 

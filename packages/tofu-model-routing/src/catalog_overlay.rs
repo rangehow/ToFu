@@ -13,12 +13,15 @@ use serde_json::{json, Map, Value};
 
 use crate::catalog::{merge_missing_catalog_entities, reconcile_catalog_identities};
 use crate::creator_identity::{strip_channel_tier_suffix, strip_routing_decoration};
+use crate::domain::MANAGED_TIER_TAGS;
 use crate::error::RoutingError;
 use crate::inference::validate_inference_profile;
-use crate::json_util::{as_exact_i64, as_plain_object, py_text_or_empty};
+use crate::json_util::{as_exact_i64, as_finite_f64, as_plain_object, json_f64, py_text_or_empty};
 use crate::model_defaults::{spelling_identity, ModelDefaultsEntry, ModelDefaultsTable};
 use crate::offering::UNKNOWN_CONTEXT_ADMISSION_BUDGET;
-use crate::registration::{project_normalized_document, registration_missing_fields};
+use crate::registration::{
+    caps_set, model_kind_for_model, project_normalized_document, registration_missing_fields,
+};
 
 #[derive(Clone, Debug)]
 pub struct CatalogOverlay {
@@ -447,8 +450,10 @@ pub fn reconcile_document_with_catalog_overlay(
     }
 
     // Step 2: Upgrade existing `pending_metadata` / `pending_validation` models
-    // using newly available verified overlay facts (never touching `disabled` or
-    // already-`ready` models).
+    // using newly available verified overlay facts AND repair capability /
+    // placeholder-context / placeholder-rank drift on already-`ready` models
+    // (never touching `disabled` models or clobbering real owner overrides).
+    let info_state = crate::model_info::ModelInfoState::default();
     if let Some(models_arr) = document.get_mut("models").and_then(Value::as_array_mut) {
         for model in models_arr.iter_mut() {
             let Some(mobj) = model.as_object_mut() else {
@@ -457,84 +462,179 @@ pub fn reconcile_document_with_catalog_overlay(
             let current_state = mobj
                 .get("registration_state")
                 .and_then(Value::as_str)
-                .unwrap_or("ready");
-            if current_state == "disabled" || current_state == "ready" {
+                .unwrap_or("ready")
+                .to_owned();
+            if current_state == "disabled" {
                 continue;
             }
             let cid = py_text_or_empty(mobj.get("creator_id"));
             let mid = py_text_or_empty(mobj.get("model_id"));
-            let Some(ov_model) = overlay.lookup_model(&cid, &mid).and_then(as_plain_object) else {
-                continue;
-            };
+            let ov_model_opt = overlay.lookup_model(&cid, &mid).and_then(as_plain_object);
 
             let mut touched = false;
-            // Backfill missing official metadata without clobbering owner customizations.
-            if !mobj.contains_key("registration_metadata") {
-                if let Some(rm) = ov_model.get("registration_metadata") {
-                    mobj.insert("registration_metadata".into(), rm.clone());
-                    touched = true;
-                }
-            }
-            if !mobj.contains_key("list_pricing") {
-                if let Some(lp) = ov_model.get("list_pricing") {
-                    mobj.insert("list_pricing".into(), lp.clone());
-                    touched = true;
-                }
-            }
-            if !mobj.contains_key("inference_profile")
-                || mobj
+
+            // 2a. Capability/reasoning consistency: confirmed/ready chat models whose
+            //     inference_profile (or official defaults) marks reasoning as supported
+            //     must consistently carry `"thinking"` in capabilities.
+            let mut caps = caps_set(mobj.get("capabilities"));
+            let kind = model_kind_for_model(&mid, &caps);
+            if kind == "chat" {
+                let model_reasoning_supported = mobj
                     .get("inference_profile")
                     .and_then(as_plain_object)
-                    .is_some_and(Map::is_empty)
-            {
-                if let Some(ip) = ov_model.get("inference_profile") {
-                    mobj.insert("inference_profile".into(), ip.clone());
+                    .and_then(|ip| ip.get("reasoning"))
+                    .and_then(as_plain_object)
+                    .and_then(|r| r.get("support"))
+                    .and_then(Value::as_str)
+                    == Some("supported");
+                let default_reasoning_supported = merged_defaults
+                    .resolve(&cid, &mid)
+                    .and_then(|entry| as_plain_object(&entry.profile))
+                    .and_then(|ip| ip.get("reasoning"))
+                    .and_then(as_plain_object)
+                    .and_then(|r| r.get("support"))
+                    .and_then(Value::as_str)
+                    == Some("supported");
+                let explicit_unsupported = mobj
+                    .get("inference_profile")
+                    .and_then(as_plain_object)
+                    .and_then(|ip| ip.get("reasoning"))
+                    .and_then(as_plain_object)
+                    .and_then(|r| r.get("support"))
+                    .and_then(Value::as_str)
+                    == Some("unsupported");
+                if (model_reasoning_supported
+                    || (default_reasoning_supported && !explicit_unsupported))
+                    && caps.insert("thinking".to_owned())
+                {
+                    mobj.insert(
+                        "capabilities".into(),
+                        Value::Array(caps.iter().cloned().map(Value::String).collect()),
+                    );
                     touched = true;
                 }
             }
-            if !mobj.contains_key("media_pricing") {
-                if let Some(mp) = ov_model.get("media_pricing") {
-                    mobj.insert("media_pricing".into(), mp.clone());
-                    touched = true;
-                }
-            }
-            if !mobj.contains_key("media_profile") {
-                if let Some(mp) = ov_model.get("media_profile") {
-                    mobj.insert("media_profile".into(), mp.clone());
-                    touched = true;
-                }
-            }
-            if !mobj.contains_key("max_output_tokens") {
-                if let Some(mot) = ov_model.get("max_output_tokens").and_then(as_exact_i64) {
-                    if mot > 0 {
-                        mobj.insert("max_output_tokens".into(), Value::from(mot));
-                        touched = true;
-                    }
-                }
-            }
+
+            // 2b. Repair placeholder context windows (0, 32768, 128000) using verified
+            //     official overlay context or exact static `model_info` profile.
             let cur_ctx = mobj
                 .get("context_window")
                 .and_then(as_exact_i64)
                 .unwrap_or(0);
             if matches!(cur_ctx, 0 | UNKNOWN_CONTEXT_ADMISSION_BUDGET | 128_000) {
-                if let Some(ov_ctx) = ov_model.get("context_window").and_then(as_exact_i64) {
+                let verified_ctx = ov_model_opt
+                    .and_then(|ov| ov.get("context_window").and_then(as_exact_i64))
+                    .or_else(|| {
+                        crate::model_info::op_static_context_profile(
+                            &info_state,
+                            &json!({"model": mid}),
+                        )
+                        .ok()
+                        .filter(|p| p.get("exact").and_then(Value::as_bool) == Some(true))
+                        .and_then(|p| p.get("window").and_then(as_exact_i64))
+                    });
+                if let Some(ov_ctx) = verified_ctx {
                     if ov_ctx > cur_ctx {
                         mobj.insert("context_window".into(), Value::from(ov_ctx));
                         touched = true;
                     }
                 }
             }
-            let is_bare_text_caps = mobj
-                .get("capabilities")
-                .and_then(Value::as_array)
-                .is_some_and(|a| a.len() == 1 && a[0].as_str() == Some("text"));
-            if is_bare_text_caps {
-                if let Some(ov_caps) = ov_model.get("capabilities").and_then(Value::as_array) {
-                    if ov_caps.len() > 1 {
-                        mobj.insert("capabilities".into(), Value::Array(ov_caps.clone()));
+
+            // 2c. Backfill richer official overlay metadata (for both pending models
+            //     and ready models that still hold bare placeholder `["text"]` / `0.5` rank).
+            if let Some(ov_model) = ov_model_opt {
+                let cur_rank = mobj.get("quality_rank").and_then(as_finite_f64);
+                if cur_rank.is_some_and(|r| (r - 0.5).abs() < 1e-6) {
+                    if let Some(ov_rank) = ov_model.get("quality_rank").and_then(as_finite_f64) {
+                        if (ov_rank - 0.5).abs() >= 1e-6 {
+                            mobj.insert("quality_rank".into(), json_f64(ov_rank));
+                            touched = true;
+                        }
+                    }
+                }
+                if !mobj.contains_key("max_output_tokens") {
+                    if let Some(mot) = ov_model.get("max_output_tokens").and_then(as_exact_i64) {
+                        if mot > 0 {
+                            mobj.insert("max_output_tokens".into(), Value::from(mot));
+                            touched = true;
+                        }
+                    }
+                }
+                let is_bare_text_caps = {
+                    let cur_caps = caps_set(mobj.get("capabilities"));
+                    cur_caps.is_empty()
+                        || (cur_caps.len() == 1 && cur_caps.contains("text"))
+                        || (cur_caps.len() == 2
+                            && cur_caps.contains("text")
+                            && cur_caps.contains("thinking")
+                            && current_state != "ready")
+                };
+                if is_bare_text_caps {
+                    let ov_caps = caps_set(ov_model.get("capabilities"));
+                    if ov_caps.len() > caps_set(mobj.get("capabilities")).len() {
+                        let mut merged = ov_caps;
+                        if caps_set(mobj.get("capabilities")).contains("thinking")
+                            && model_kind_for_model(&mid, &merged) == "chat"
+                        {
+                            merged.insert("thinking".to_owned());
+                        }
+                        mobj.insert(
+                            "capabilities".into(),
+                            Value::Array(merged.into_iter().map(Value::String).collect()),
+                        );
                         touched = true;
                     }
                 }
+
+                if current_state != "ready" {
+                    if !mobj.contains_key("registration_metadata") {
+                        if let Some(rm) = ov_model.get("registration_metadata") {
+                            mobj.insert("registration_metadata".into(), rm.clone());
+                            touched = true;
+                        }
+                    }
+                    if !mobj.contains_key("list_pricing") {
+                        if let Some(lp) = ov_model.get("list_pricing") {
+                            mobj.insert("list_pricing".into(), lp.clone());
+                            touched = true;
+                        }
+                    }
+                    if !mobj.contains_key("inference_profile")
+                        || mobj
+                            .get("inference_profile")
+                            .and_then(as_plain_object)
+                            .is_some_and(Map::is_empty)
+                    {
+                        if let Some(ip) = ov_model.get("inference_profile") {
+                            mobj.insert("inference_profile".into(), ip.clone());
+                            touched = true;
+                        }
+                    }
+                    if !mobj.contains_key("media_pricing") {
+                        if let Some(mp) = ov_model.get("media_pricing") {
+                            mobj.insert("media_pricing".into(), mp.clone());
+                            touched = true;
+                        }
+                    }
+                    if !mobj.contains_key("media_profile") {
+                        if let Some(mp) = ov_model.get("media_profile") {
+                            mobj.insert("media_profile".into(), mp.clone());
+                            touched = true;
+                        }
+                    }
+                }
+            }
+
+            if current_state == "ready" {
+                if touched {
+                    stats.changed = true;
+                }
+                continue;
+            }
+
+            if !touched && ov_model_opt.is_none() {
+                continue;
             }
 
             // Re-evaluate readiness after backfilling.
@@ -583,6 +683,111 @@ pub fn reconcile_document_with_catalog_overlay(
     if confirmed > 0 {
         stats.confirmed_offerings = confirmed;
         stats.changed = true;
+    }
+
+    // Step 4: Repair confirmed Offerings whose placeholder capabilities (`["text"]`)
+    // or placeholder context_window drifted behind their bound official Model
+    // (without overriding explicit `catalog_capabilities` or `reasoning.support=unsupported`).
+    let mut model_lookup: BTreeMap<(String, String), (BTreeSet<String>, i64, String, bool)> =
+        BTreeMap::new();
+    if let Some(models_arr) = document.get("models").and_then(Value::as_array) {
+        for m in models_arr.iter().filter_map(as_plain_object) {
+            let cid = py_text_or_empty(m.get("creator_id"));
+            let mid = py_text_or_empty(m.get("model_id"));
+            if cid.is_empty() || mid.is_empty() {
+                continue;
+            }
+            let mcaps = caps_set(m.get("capabilities"));
+            let mctx = m
+                .get("context_window")
+                .and_then(as_exact_i64)
+                .unwrap_or(UNKNOWN_CONTEXT_ADMISSION_BUDGET);
+            let mkind = m
+                .get("model_kind")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .unwrap_or_else(|| model_kind_for_model(&mid, &mcaps).to_owned());
+            let is_ready = m.get("registration_state").and_then(Value::as_str) == Some("ready");
+            model_lookup.insert((cid, mid), (mcaps, mctx, mkind, is_ready));
+        }
+    }
+    if let Some(offs_arr) = document.get_mut("offerings").and_then(Value::as_array_mut) {
+        for off in offs_arr.iter_mut() {
+            let Some(oobj) = off.as_object_mut() else {
+                continue;
+            };
+            if oobj.get("identity_state").and_then(Value::as_str) != Some("confirmed") {
+                continue;
+            }
+            if oobj.contains_key("catalog_capabilities") {
+                continue;
+            }
+            let Some(mref) = oobj.get("model").and_then(as_plain_object) else {
+                continue;
+            };
+            let cid = py_text_or_empty(mref.get("creator_id"));
+            let mid = py_text_or_empty(mref.get("model_id"));
+            let Some((model_caps, model_ctx, model_kind, model_ready)) =
+                model_lookup.get(&(cid, mid))
+            else {
+                continue;
+            };
+            let off_reasoning_disabled = oobj
+                .get("inference_profile")
+                .and_then(as_plain_object)
+                .and_then(|ip| ip.get("reasoning"))
+                .and_then(as_plain_object)
+                .and_then(|r| r.get("support"))
+                .and_then(Value::as_str)
+                == Some("unsupported");
+
+            let mut off_caps = caps_set(oobj.get("capabilities"));
+            let original_caps = off_caps.clone();
+            let is_bare_placeholder =
+                off_caps.is_empty() || (off_caps.len() == 1 && off_caps.contains("text"));
+            if is_bare_placeholder && !model_caps.is_empty() {
+                if model_kind != "chat" {
+                    off_caps = model_caps.clone();
+                } else if model_caps.len() > 1 {
+                    let mut next = model_caps.clone();
+                    if off_reasoning_disabled {
+                        next.remove("thinking");
+                    }
+                    off_caps = next;
+                }
+            } else if model_kind == "chat"
+                && model_caps.contains("thinking")
+                && !off_reasoning_disabled
+                && off_caps.contains("text")
+            {
+                off_caps.insert("thinking".to_owned());
+            }
+            // Preserve any existing managed tier tags (`cheap`).
+            for &tag in MANAGED_TIER_TAGS {
+                if original_caps.contains(tag) {
+                    off_caps.insert(tag.to_owned());
+                }
+            }
+            if off_caps != original_caps && !off_caps.is_empty() {
+                oobj.insert(
+                    "capabilities".into(),
+                    Value::Array(off_caps.into_iter().map(Value::String).collect()),
+                );
+                stats.changed = true;
+            }
+
+            let off_ctx = oobj
+                .get("context_window")
+                .and_then(as_exact_i64)
+                .unwrap_or(0);
+            if *model_ready
+                && matches!(off_ctx, 0 | UNKNOWN_CONTEXT_ADMISSION_BUDGET | 128_000)
+                && *model_ctx > off_ctx
+            {
+                oobj.insert("context_window".into(), Value::from(*model_ctx));
+                stats.changed = true;
+            }
+        }
     }
 
     Ok(stats)

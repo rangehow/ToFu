@@ -95,6 +95,18 @@ pub fn model_kind_for_caps(caps: &BTreeSet<String>) -> &'static str {
     "chat"
 }
 
+/// Canonical `model_kind` for a Model or Offering: checks explicit non-chat task
+/// capabilities first, then falls back to the authoritative ID classifier
+/// (`creator_identity::infer_model_kind_from_id`) so legacy rows tagged `["text"]`
+/// for realtime/moderation/auxiliary/media endpoints still carry their exact kind.
+pub fn model_kind_for_model(model_id: &str, caps: &BTreeSet<String>) -> &'static str {
+    let by_caps = model_kind_for_caps(caps);
+    if by_caps != "chat" {
+        return by_caps;
+    }
+    crate::creator_identity::infer_model_kind_from_id(model_id)
+}
+
 pub fn is_media_kind(kind_id: &str) -> bool {
     MODEL_KINDS
         .iter()
@@ -407,6 +419,7 @@ pub fn project_normalized_document(
     doc.remove("subscription_accounts");
     doc.remove("subscription_tiers");
     let mut ready_model_keys: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut model_kinds: BTreeMap<(String, String), String> = BTreeMap::new();
     if let Some(models) = doc.get_mut("models").and_then(Value::as_array_mut) {
         for model in models.iter_mut() {
             let Some(mobj) = model.as_object_mut() else {
@@ -464,6 +477,14 @@ pub fn project_normalized_document(
                 mobj.insert("metadata_provenance".into(), Value::String(prov.to_owned()));
             }
             let caps = caps_set(mobj.get("capabilities"));
+            let kind_str = mobj
+                .get("model_kind")
+                .and_then(Value::as_str)
+                .filter(|s| crate::creator_identity::VALID_MODEL_KINDS.contains(s))
+                .map(str::to_owned)
+                .unwrap_or_else(|| model_kind_for_model(&model_id, &caps).to_owned());
+            mobj.insert("model_kind".into(), Value::String(kind_str.clone()));
+            model_kinds.insert((creator_id.clone(), model_id.clone()), kind_str);
             if !is_media_kind(model_kind_for_caps(&caps)) {
                 continue;
             }
@@ -487,12 +508,112 @@ pub fn project_normalized_document(
             }
         }
     }
-    // Stamp honest read-only provenance on offerings that did not explicitly persist one.
+
+    // Build access metadata maps for read-only service_tier / model_kind projection.
+    let mut access_provider_id: BTreeMap<String, String> = BTreeMap::new();
+    if let Some(accesses) = doc.get("provider_accesses").and_then(Value::as_array) {
+        for acc in accesses.iter().filter_map(as_plain_object) {
+            let aid = py_text_or_empty(acc.get("provider_access_id"));
+            let pid = py_text_or_empty(acc.get("provider_id"));
+            if !aid.is_empty() && !pid.is_empty() {
+                access_provider_id.insert(aid, pid);
+            }
+        }
+    }
+    let mut access_protocol: BTreeMap<String, String> = BTreeMap::new();
+    let mut conn_protocol: BTreeMap<String, String> = BTreeMap::new();
+    if let Some(conns) = doc.get("connections").and_then(Value::as_array) {
+        for conn in conns.iter().filter_map(as_plain_object) {
+            let cid = py_text_or_empty(conn.get("connection_id"));
+            let aid = py_text_or_empty(conn.get("provider_access_id"));
+            let proto = py_text_or_empty(conn.get("protocol"));
+            if !cid.is_empty() && !proto.is_empty() {
+                conn_protocol.insert(cid, proto.clone());
+            }
+            if !aid.is_empty() && !proto.is_empty() {
+                access_protocol.entry(aid).or_insert(proto);
+            }
+        }
+    }
+    let mut access_cred_kind: BTreeMap<String, String> = BTreeMap::new();
+    if let Some(creds) = doc.get("credentials").and_then(Value::as_array) {
+        for cred in creds.iter().filter_map(as_plain_object) {
+            let aid = py_text_or_empty(cred.get("provider_access_id"));
+            let kind = py_text_or_empty(cred.get("kind"));
+            if !aid.is_empty() && !kind.is_empty() {
+                access_cred_kind.entry(aid).or_insert(kind);
+            }
+        }
+    }
+    let mut wire_by_offering: BTreeMap<String, String> = BTreeMap::new();
+    if let Some(deps) = doc.get("deployments").and_then(Value::as_array) {
+        for dep in deps.iter().filter_map(as_plain_object) {
+            let oid = py_text_or_empty(dep.get("offering_id"));
+            let wire = py_text_or_empty(dep.get("wire_model_id"));
+            if !oid.is_empty() && !wire.is_empty() {
+                wire_by_offering.entry(oid).or_insert(wire);
+            }
+        }
+    }
+
+    // Stamp honest read-only provenance, model_kind, and service_tier on offerings.
+    let mut offering_service_tier: BTreeMap<String, String> = BTreeMap::new();
+    let mut offering_access_id: BTreeMap<String, String> = BTreeMap::new();
     if let Some(offerings) = doc.get_mut("offerings").and_then(Value::as_array_mut) {
         for offering in offerings.iter_mut() {
             let Some(oobj) = offering.as_object_mut() else {
                 continue;
             };
+            let oid = py_text_or_empty(oobj.get("offering_id"));
+            let aid = py_text_or_empty(oobj.get("provider_access_id"));
+            if !oid.is_empty() && !aid.is_empty() {
+                offering_access_id.insert(oid.clone(), aid.clone());
+            }
+            let pid = access_provider_id
+                .get(&aid)
+                .map(String::as_str)
+                .unwrap_or("");
+            let proto = access_protocol.get(&aid).map(String::as_str);
+            let cred_kind = access_cred_kind.get(&aid).map(String::as_str);
+
+            if !oobj.contains_key("model_kind") {
+                let off_caps = caps_set(oobj.get("capabilities"));
+                let kind = oobj
+                    .get("model")
+                    .and_then(as_plain_object)
+                    .and_then(|m| {
+                        model_kinds.get(&(
+                            py_text_or_empty(m.get("creator_id")),
+                            py_text_or_empty(m.get("model_id")),
+                        ))
+                    })
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        let ref_id = oobj
+                            .get("pending_model_id")
+                            .and_then(Value::as_str)
+                            .or_else(|| wire_by_offering.get(&oid).map(String::as_str))
+                            .unwrap_or("");
+                        model_kind_for_model(ref_id, &off_caps).to_owned()
+                    });
+                oobj.insert("model_kind".into(), Value::String(kind));
+            }
+
+            let tier = oobj
+                .get("service_tier")
+                .and_then(Value::as_str)
+                .filter(|s| crate::creator_identity::VALID_SERVICE_TIERS.contains(s))
+                .map(str::to_owned)
+                .unwrap_or_else(|| {
+                    let is_free = oobj.get("free_tier").and_then(Value::as_bool) == Some(true);
+                    crate::creator_identity::infer_service_tier(pid, proto, cred_kind, is_free)
+                        .to_owned()
+                });
+            oobj.insert("service_tier".into(), Value::String(tier.clone()));
+            if !oid.is_empty() {
+                offering_service_tier.insert(oid, tier);
+            }
+
             if oobj.contains_key("metadata_provenance") {
                 continue;
             }
@@ -534,6 +655,51 @@ pub fn project_normalized_document(
                 }
             };
             oobj.insert("metadata_provenance".into(), Value::String(prov.to_owned()));
+        }
+    }
+
+    // Stamp read-only service_tier on deployments without ever tainting paid routes.
+    if let Some(deps) = doc.get_mut("deployments").and_then(Value::as_array_mut) {
+        for dep in deps.iter_mut() {
+            let Some(dobj) = dep.as_object_mut() else {
+                continue;
+            };
+            if dobj.contains_key("service_tier") {
+                continue;
+            }
+            let oid = py_text_or_empty(dobj.get("offering_id"));
+            let cid = py_text_or_empty(dobj.get("connection_id"));
+            let dep_free = dobj.get("free_tier").and_then(Value::as_bool);
+            let tier = if dep_free == Some(true) {
+                "free".to_owned()
+            } else if dep_free == Some(false) {
+                let aid = offering_access_id.get(&oid).cloned().unwrap_or_default();
+                let pid = access_provider_id
+                    .get(&aid)
+                    .map(String::as_str)
+                    .unwrap_or("");
+                let proto = conn_protocol
+                    .get(&cid)
+                    .or_else(|| access_protocol.get(&aid))
+                    .map(String::as_str);
+                let cred_kind = access_cred_kind.get(&aid).map(String::as_str);
+                crate::creator_identity::infer_service_tier(pid, proto, cred_kind, false).to_owned()
+            } else if let Some(off_tier) = offering_service_tier.get(&oid) {
+                off_tier.clone()
+            } else {
+                let aid = offering_access_id.get(&oid).cloned().unwrap_or_default();
+                let pid = access_provider_id
+                    .get(&aid)
+                    .map(String::as_str)
+                    .unwrap_or("");
+                let proto = conn_protocol
+                    .get(&cid)
+                    .or_else(|| access_protocol.get(&aid))
+                    .map(String::as_str);
+                let cred_kind = access_cred_kind.get(&aid).map(String::as_str);
+                crate::creator_identity::infer_service_tier(pid, proto, cred_kind, false).to_owned()
+            };
+            dobj.insert("service_tier".into(), Value::String(tier));
         }
     }
     projected

@@ -9,7 +9,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{json, Map, Value};
 
-use crate::creator_identity::{canonical_key, creator_family};
+use crate::creator_identity::{
+    canonical_key, non_chat_capability_for_kind, normalize_wire_identity,
+};
 use crate::display_names::canonical_display_name;
 use crate::json_util::{as_exact_i64, as_plain_object, py_text_or_empty, py_truthy, sha256_hex};
 use crate::subscriptions::LOCAL_CLI_PROVIDER_PREFIX;
@@ -140,19 +142,6 @@ fn split_wire_effort_suffix(wire_id: &str) -> Option<(&str, &str)> {
     None
 }
 
-fn strip_cli_tier_suffix(slug: &str) -> &str {
-    let lower = slug.to_ascii_lowercase();
-    for suffix in ["-contributor-free", "-contributor", "-free"] {
-        if lower.ends_with(suffix) && slug.len() > suffix.len() {
-            let stripped = &slug[..slug.len() - suffix.len()];
-            if !stripped.is_empty() {
-                return stripped;
-            }
-        }
-    }
-    slug
-}
-
 fn clean_cli_display_name(raw_name: &str, canonical_model_id: &str) -> String {
     let trimmed = raw_name.trim();
     if trimmed.is_empty() {
@@ -243,22 +232,42 @@ struct CanonicalWireEntry {
 
 struct CanonicalGroup {
     display_name: String,
+    model_kind: &'static str,
+    service_tier: &'static str,
     entries: Vec<CanonicalWireEntry>,
 }
 
+fn companion_http_provider_id(subscription: &str) -> Option<&'static str> {
+    match subscription {
+        "opencode" => Some("opencode_go"),
+        "antigravity" => Some("sub_credit_antigravity"),
+        "codex" => Some("oauth_codex"),
+        "claude" => Some("oauth_claude"),
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn resolve_canonical_identity(
     subscription: &str,
     wire_base: &str,
     existing_exact: &BTreeMap<String, Vec<(String, String)>>,
+    existing_lower: &BTreeMap<String, Vec<(String, String)>>,
     existing_canonical: &BTreeMap<String, Vec<(String, String)>>,
-) -> (String, String) {
-    let (channel, raw_slug) = match wire_base.split_once('/') {
-        Some((prefix, rest)) if !rest.trim().is_empty() => (Some(prefix.trim()), rest.trim()),
-        _ => (None, wire_base.trim()),
-    };
-    let clean_slug = strip_cli_tier_suffix(raw_slug);
-    let inferred_creator = creator_family(clean_slug)
-        .or_else(|| channel.and_then(known_namespace_creator))
+    companion_http_wire_bindings: &BTreeMap<String, (String, String)>,
+    any_http_wire_bindings: &BTreeMap<String, Vec<(String, String)>>,
+) -> (String, String, &'static str) {
+    let normalized = normalize_wire_identity(wire_base, None);
+    let clean_slug = normalized.canonical_slug.as_str();
+    let raw_slug = normalized.stripped_wire.as_str();
+    let inferred_creator = normalized
+        .inferred_creator
+        .or_else(|| {
+            normalized
+                .channel_prefix
+                .as_deref()
+                .and_then(known_namespace_creator)
+        })
         .unwrap_or(subscription);
 
     let pick_match = |candidates: &[(String, String)]| -> Option<(String, String)> {
@@ -275,27 +284,77 @@ fn resolve_canonical_identity(
         None
     };
 
+    // 1. Companion HTTP provider confirmed wire binding (e.g. `opencode_go` for
+    //    `local_cli:opencode`) eliminates split-brain when an HTTP provider already
+    //    mapped `wire: "deepseek-v4.1-flash"` to an existing Model row.
+    for probe in [clean_slug, raw_slug] {
+        let key = probe.to_ascii_lowercase();
+        if let Some((cid, mid)) = companion_http_wire_bindings.get(&key) {
+            return (cid.clone(), mid.clone(), normalized.model_kind);
+        }
+    }
+
+    // 2. Existing doc models (exact / case-insensitive).
     for probe in [clean_slug, raw_slug] {
         if let Some(cands) = existing_exact.get(probe) {
             if let Some(found) = pick_match(cands) {
-                return found;
+                return (found.0, found.1, normalized.model_kind);
             }
         }
+        let lower = probe.to_ascii_lowercase();
+        if let Some(cands) = existing_lower.get(&lower) {
+            if let Some(found) = pick_match(cands) {
+                return (found.0, found.1, normalized.model_kind);
+            }
+        }
+    }
+
+    // 3. Any unambiguous non-CLI HTTP confirmed wire binding matching this bare slug.
+    for probe in [clean_slug, raw_slug] {
+        let key = probe.to_ascii_lowercase();
+        if let Some(cands) = any_http_wire_bindings.get(&key) {
+            if let Some(found) = pick_match(cands) {
+                return (found.0, found.1, normalized.model_kind);
+            }
+        }
+    }
+
+    // 4. Verified cloud overlay explicit wire_mappings / deprecated_aliases.
+    if let Some(overlay) = crate::catalog_overlay::active_catalog_overlay() {
+        for probe in [wire_base, raw_slug, clean_slug] {
+            if let Some((cid, mid)) = overlay.resolve_mapped_identity(probe, None) {
+                return (cid, mid, normalized.model_kind);
+            }
+        }
+    }
+
+    // 5. Existing doc models by canonical_key.
+    for probe in [clean_slug, raw_slug] {
         let ckey = canonical_key(probe);
         if !ckey.is_empty() {
             if let Some(cands) = existing_canonical.get(&ckey) {
                 if let Some(found) = pick_match(cands) {
-                    return found;
+                    return (found.0, found.1, normalized.model_kind);
                 }
             }
         }
     }
 
-    (inferred_creator.to_owned(), clean_slug.to_owned())
+    (
+        inferred_creator.to_owned(),
+        clean_slug.to_owned(),
+        normalized.model_kind,
+    )
 }
 
-fn deterministic_offering_id(subscription: &str, creator_id: &str, model_id: &str) -> String {
-    let digest = sha256_hex(format!("{subscription}\0{creator_id}\0{model_id}").as_bytes());
+fn deterministic_offering_id_for_tier(
+    subscription: &str,
+    creator_id: &str,
+    model_id: &str,
+    service_tier: &str,
+) -> String {
+    let digest =
+        sha256_hex(format!("{subscription}\0{creator_id}\0{model_id}\0{service_tier}").as_bytes());
     format!("off_local_cli_{subscription}_{}", &digest[..12])
 }
 
@@ -338,6 +397,7 @@ pub fn reconcile_local_cli_catalog(document: &Value, input: &CliCatalogInput) ->
 
     // Index existing models for canonical deduplication.
     let mut existing_exact: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+    let mut existing_lower: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
     let mut existing_canonical: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
     let mut existing_models: BTreeMap<(String, String), Map<String, Value>> = BTreeMap::new();
     if let Some(models) = doc.get("models").and_then(Value::as_array) {
@@ -354,6 +414,10 @@ pub fn reconcile_local_cli_catalog(document: &Value, input: &CliCatalogInput) ->
                 .entry(mid.clone())
                 .or_default()
                 .push((cid.clone(), mid.clone()));
+            existing_lower
+                .entry(mid.to_ascii_lowercase())
+                .or_default()
+                .push((cid.clone(), mid.clone()));
             let ckey = canonical_key(&mid);
             if !ckey.is_empty() {
                 existing_canonical
@@ -365,6 +429,81 @@ pub fn reconcile_local_cli_catalog(document: &Value, input: &CliCatalogInput) ->
         }
     }
 
+    // Index existing confirmed non-CLI HTTP wire bindings so CLI reconciliation
+    // converges on the exact same canonical `(creator_id, model_id)` as HTTP
+    // providers (especially companion providers like `opencode_go` for `opencode`).
+    let companion_pid = companion_http_provider_id(subscription);
+    let access_provider_map: BTreeMap<String, String> = doc
+        .get("provider_accesses")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(as_plain_object)
+                .map(|a| {
+                    (
+                        py_text_or_empty(a.get("provider_access_id")),
+                        py_text_or_empty(a.get("provider_id")),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut http_offering_model: BTreeMap<String, (String, String, String)> = BTreeMap::new();
+    if let Some(offs) = doc.get("offerings").and_then(Value::as_array) {
+        for off in offs.iter().filter_map(as_plain_object) {
+            if off.get("identity_state").and_then(Value::as_str) != Some("confirmed")
+                || off.get("stale").and_then(Value::as_bool) == Some(true)
+            {
+                continue;
+            }
+            let aid = py_text_or_empty(off.get("provider_access_id"));
+            let Some(pid) = access_provider_map.get(&aid) else {
+                continue;
+            };
+            if pid.starts_with(LOCAL_CLI_PROVIDER_PREFIX) {
+                continue;
+            }
+            let oid = py_text_or_empty(off.get("offering_id"));
+            let Some(mref) = off.get("model").and_then(as_plain_object) else {
+                continue;
+            };
+            let cid = py_text_or_empty(mref.get("creator_id"));
+            let mid = py_text_or_empty(mref.get("model_id"));
+            if !oid.is_empty() && !cid.is_empty() && !mid.is_empty() {
+                http_offering_model.insert(oid, (pid.clone(), cid, mid));
+            }
+        }
+    }
+    let mut companion_http_wire_bindings: BTreeMap<String, (String, String)> = BTreeMap::new();
+    let mut any_http_wire_bindings: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+    if let Some(deps) = doc.get("deployments").and_then(Value::as_array) {
+        for dep in deps.iter().filter_map(as_plain_object) {
+            let oid = py_text_or_empty(dep.get("offering_id"));
+            let Some((pid, cid, mid)) = http_offering_model.get(&oid) else {
+                continue;
+            };
+            let wire = py_text_or_empty(dep.get("wire_model_id"));
+            if wire.is_empty() {
+                continue;
+            }
+            let norm = normalize_wire_identity(&wire, None);
+            let bare_key = norm.canonical_slug.to_ascii_lowercase();
+            if bare_key.is_empty() {
+                continue;
+            }
+            let pair = (cid.clone(), mid.clone());
+            if companion_pid == Some(pid.as_str()) {
+                companion_http_wire_bindings
+                    .entry(bare_key.clone())
+                    .or_insert_with(|| pair.clone());
+            }
+            let bucket = any_http_wire_bindings.entry(bare_key).or_default();
+            if !bucket.contains(&pair) {
+                bucket.push(pair);
+            }
+        }
+    }
+
     // Detect effort-variant families (e.g. Antigravity `gemini-4-neon-{low,medium,high,xhigh}`).
     let mut effort_family_counts: BTreeMap<String, usize> = BTreeMap::new();
     for item in &input.models {
@@ -373,7 +512,10 @@ pub fn reconcile_local_cli_catalog(document: &Value, input: &CliCatalogInput) ->
         }
     }
 
-    let mut groups: BTreeMap<(String, String), CanonicalGroup> = BTreeMap::new();
+    // Group CLI wires by `(creator_id, model_id, service_tier)` so paid/subscription
+    // channels (`opencode-go/*`) and free-tier channels (`opencode/*-free`) NEVER
+    // collapse into one `free_tier: true` Offering while still sharing ONE canonical Model.
+    let mut groups: BTreeMap<(String, String, &'static str), CanonicalGroup> = BTreeMap::new();
     let mut seen_wire_ids: BTreeSet<String> = BTreeSet::new();
     for item in &input.models {
         let wire = item.wire_model_id.trim();
@@ -390,11 +532,14 @@ pub fn reconcile_local_cli_catalog(document: &Value, input: &CliCatalogInput) ->
             }
             _ => (wire, None),
         };
-        let (creator_id, model_id) = resolve_canonical_identity(
+        let (creator_id, model_id, model_kind) = resolve_canonical_identity(
             subscription,
             wire_base,
             &existing_exact,
+            &existing_lower,
             &existing_canonical,
+            &companion_http_wire_bindings,
+            &any_http_wire_bindings,
         );
         let display = existing_models
             .get(&(creator_id.clone(), model_id.clone()))
@@ -402,11 +547,14 @@ pub fn reconcile_local_cli_catalog(document: &Value, input: &CliCatalogInput) ->
             .and_then(Value::as_str)
             .map(str::to_owned)
             .unwrap_or_else(|| clean_cli_display_name(&item.display_name, &model_id));
+        let service_tier: &'static str = if item.free { "free" } else { "subscription" };
         let priority = if item.free { 10 } else { 50 };
         let group = groups
-            .entry((creator_id.clone(), model_id.clone()))
+            .entry((creator_id.clone(), model_id.clone(), service_tier))
             .or_insert_with(|| CanonicalGroup {
                 display_name: display,
+                model_kind,
+                service_tier,
                 entries: Vec::new(),
             });
         group.entries.push(CanonicalWireEntry {
@@ -448,7 +596,7 @@ pub fn reconcile_local_cli_catalog(document: &Value, input: &CliCatalogInput) ->
                 .map(str::to_owned)
         })
         .collect();
-    for (creator_id, _) in groups.keys() {
+    for (creator_id, _, _) in groups.keys() {
         if existing_creators.insert(creator_id.clone()) {
             creators.push(json!({
                 "creator_id": creator_id,
@@ -466,7 +614,7 @@ pub fn reconcile_local_cli_catalog(document: &Value, input: &CliCatalogInput) ->
         .unwrap_or_default();
     let overlay = crate::catalog_overlay::active_catalog_overlay();
     let info_state = crate::model_info::ModelInfoState::default();
-    for ((creator_id, model_id), group) in &groups {
+    for ((creator_id, model_id, _tier), group) in &groups {
         if existing_models.contains_key(&(creator_id.clone(), model_id.clone())) {
             continue;
         }
@@ -486,7 +634,9 @@ pub fn reconcile_local_cli_catalog(document: &Value, input: &CliCatalogInput) ->
             continue;
         }
         let has_effort = group.entries.iter().any(|e| e.effort.is_some());
-        let caps = if has_effort {
+        let caps = if let Some(non_chat_cap) = non_chat_capability_for_kind(group.model_kind) {
+            json!([non_chat_cap])
+        } else if has_effort {
             json!(["text", "thinking"])
         } else {
             json!(["text"])
@@ -502,6 +652,7 @@ pub fn reconcile_local_cli_catalog(document: &Value, input: &CliCatalogInput) ->
             "creator_id": creator_id,
             "model_id": model_id,
             "display_name": group.display_name,
+            "model_kind": group.model_kind,
             "capabilities": caps,
             "context_window": known_ctx,
             "quality_rank": 0.5,
@@ -606,14 +757,17 @@ pub fn reconcile_local_cli_catalog(document: &Value, input: &CliCatalogInput) ->
     }
     doc.insert("connections".into(), Value::Array(connections));
 
-    // Index existing offerings for this local_cli ProviderAccess so we preserve
-    // owner enabled/priority switches.
+    // Index existing offerings for this local_cli ProviderAccess by
+    // `(creator_id, model_id, service_tier)` so owner enabled/priority switches
+    // are preserved across tier separation without conflating free & paid channels.
     let mut offerings = doc
         .get("offerings")
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    let mut existing_off_idx_by_model: BTreeMap<(String, String), usize> = BTreeMap::new();
+    let mut existing_off_idx_by_model_tier: BTreeMap<(String, String, String), usize> =
+        BTreeMap::new();
+    let mut legacy_enabled_by_model: BTreeMap<(String, String), bool> = BTreeMap::new();
     let mut owned_offering_ids: BTreeSet<String> = BTreeSet::new();
     for (idx, off) in offerings.iter().enumerate() {
         let Some(oobj) = as_plain_object(off) else {
@@ -627,13 +781,25 @@ pub fn reconcile_local_cli_catalog(document: &Value, input: &CliCatalogInput) ->
         let oid = py_text_or_empty(oobj.get("offering_id"));
         owned_offering_ids.insert(oid);
         if let Some(m) = oobj.get("model").and_then(as_plain_object) {
-            existing_off_idx_by_model.insert(
-                (
-                    py_text_or_empty(m.get("creator_id")),
-                    py_text_or_empty(m.get("model_id")),
-                ),
-                idx,
-            );
+            let cid = py_text_or_empty(m.get("creator_id"));
+            let mid = py_text_or_empty(m.get("model_id"));
+            let existing_tier = oobj
+                .get("service_tier")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .unwrap_or_else(|| {
+                    if oobj.get("free_tier").and_then(Value::as_bool) == Some(true) {
+                        "free".to_owned()
+                    } else {
+                        "subscription".to_owned()
+                    }
+                });
+            let en = py_truthy(oobj.get("enabled"));
+            legacy_enabled_by_model
+                .entry((cid.clone(), mid.clone()))
+                .and_modify(|prev| *prev = *prev && en)
+                .or_insert(en);
+            existing_off_idx_by_model_tier.insert((cid, mid, existing_tier), idx);
         }
     }
 
@@ -641,7 +807,7 @@ pub fn reconcile_local_cli_catalog(document: &Value, input: &CliCatalogInput) ->
     let mut new_deployments: Vec<Value> = Vec::new();
     let mut active_model_keys: BTreeSet<(String, String)> = BTreeSet::new();
 
-    for ((creator_id, model_id), group) in &groups {
+    for ((creator_id, model_id, service_tier), group) in &groups {
         active_model_keys.insert((creator_id.clone(), model_id.clone()));
         let model_row = existing_models.get(&(creator_id.clone(), model_id.clone()));
         let model_ctx = model_row
@@ -658,36 +824,64 @@ pub fn reconcile_local_cli_catalog(document: &Value, input: &CliCatalogInput) ->
                     .collect()
             })
             .unwrap_or_else(|| ["text".to_owned()].into_iter().collect());
+        let model_reasoning_supported = model_row
+            .and_then(|m| m.get("inference_profile"))
+            .and_then(as_plain_object)
+            .and_then(|ip| ip.get("reasoning"))
+            .and_then(as_plain_object)
+            .and_then(|r| r.get("support"))
+            .and_then(Value::as_str)
+            == Some("supported");
 
-        let has_effort = group.entries.iter().any(|e| e.effort.is_some());
-        let mut off_caps = Vec::new();
-        if model_caps.contains("text") {
-            off_caps.push(Value::String("text".into()));
-        } else if let Some(first) = model_caps.iter().next() {
-            off_caps.push(Value::String(first.clone()));
+        let mut off_caps_set: BTreeSet<String> = BTreeSet::new();
+        if let Some(non_chat_cap) = non_chat_capability_for_kind(group.model_kind) {
+            off_caps_set.insert(non_chat_cap.to_owned());
+        } else {
+            if model_caps.contains("text") {
+                off_caps_set.insert("text".to_owned());
+            } else if let Some(first) = model_caps.iter().next() {
+                off_caps_set.insert(first.clone());
+            }
+            if model_caps.contains("thinking") || model_reasoning_supported {
+                off_caps_set.insert("thinking".to_owned());
+            }
         }
-        if has_effort && model_caps.contains("thinking") {
-            off_caps.push(Value::String("thinking".into()));
-        }
+        let off_caps: Vec<Value> = off_caps_set.into_iter().map(Value::String).collect();
 
-        let any_free = group.entries.iter().any(|e| e.free);
-        let offering_id = if let Some(oobj) = existing_off_idx_by_model
-            .get(&(creator_id.clone(), model_id.clone()))
+        let is_free_tier = *service_tier == "free";
+        let offering_priority = if is_free_tier { 10 } else { 50 };
+        let offering_id = if let Some(oobj) = existing_off_idx_by_model_tier
+            .get(&(
+                creator_id.clone(),
+                model_id.clone(),
+                (*service_tier).to_owned(),
+            ))
             .and_then(|&idx| offerings.get_mut(idx))
             .and_then(Value::as_object_mut)
         {
             let oid = py_text_or_empty(oobj.get("offering_id"));
             oobj.insert("stale".into(), Value::Bool(false));
+            oobj.insert("model_kind".into(), Value::String(group.model_kind.into()));
+            oobj.insert("service_tier".into(), Value::String((*service_tier).into()));
             oobj.insert("capabilities".into(), Value::Array(off_caps));
             oobj.insert("context_window".into(), Value::Number(model_ctx.into()));
-            if any_free {
+            if is_free_tier {
                 oobj.insert("free_tier".into(), Value::Bool(true));
             } else {
                 oobj.remove("free_tier");
             }
             oid
         } else {
-            let oid = deterministic_offering_id(subscription, creator_id, model_id);
+            let oid = deterministic_offering_id_for_tier(
+                subscription,
+                creator_id,
+                model_id,
+                service_tier,
+            );
+            let inherited_enabled = legacy_enabled_by_model
+                .get(&(creator_id.clone(), model_id.clone()))
+                .copied()
+                .unwrap_or(true);
             let mut oobj = Map::new();
             oobj.insert("offering_id".into(), Value::String(oid.clone()));
             oobj.insert(
@@ -699,14 +893,20 @@ pub fn reconcile_local_cli_catalog(document: &Value, input: &CliCatalogInput) ->
                 "model".into(),
                 json!({ "creator_id": creator_id, "model_id": model_id }),
             );
-            oobj.insert("enabled".into(), Value::Bool(true));
+            oobj.insert("enabled".into(), Value::Bool(inherited_enabled));
+            oobj.insert(
+                "enablement_source".into(),
+                Value::String("auto_admitted".into()),
+            );
             oobj.insert("stale".into(), Value::Bool(false));
-            if any_free {
+            oobj.insert("model_kind".into(), Value::String(group.model_kind.into()));
+            oobj.insert("service_tier".into(), Value::String((*service_tier).into()));
+            if is_free_tier {
                 oobj.insert("free_tier".into(), Value::Bool(true));
             }
             oobj.insert("capabilities".into(), Value::Array(off_caps));
             oobj.insert("context_window".into(), Value::Number(model_ctx.into()));
-            oobj.insert("priority".into(), Value::Number(100.into()));
+            oobj.insert("priority".into(), Value::Number(offering_priority.into()));
             offerings.push(Value::Object(oobj));
             oid
         };
@@ -752,6 +952,7 @@ pub fn reconcile_local_cli_catalog(document: &Value, input: &CliCatalogInput) ->
                 "offering_id": offering_id,
                 "connection_id": resolved_connection_id,
                 "wire_model_id": default_wire,
+                "service_tier": group.service_tier,
                 "effort_wire_ids": Value::Object(effort_map),
                 "inference_profile": {
                     "reasoning": {
@@ -764,9 +965,9 @@ pub fn reconcile_local_cli_catalog(document: &Value, input: &CliCatalogInput) ->
                 },
                 "identity_confidence": "high",
                 "probe_status": "passed",
-                "priority": if any_free { 10 } else { 50 },
+                "priority": if is_free_tier { 10 } else { 50 },
             });
-            if any_free {
+            if is_free_tier {
                 dep["free_tier"] = Value::Bool(true);
             }
             new_deployments.push(dep);
@@ -779,6 +980,7 @@ pub fn reconcile_local_cli_catalog(document: &Value, input: &CliCatalogInput) ->
                     "offering_id": offering_id,
                     "connection_id": resolved_connection_id,
                     "wire_model_id": entry.wire_model_id,
+                    "service_tier": group.service_tier,
                     "identity_confidence": "high",
                     "probe_status": "passed",
                     "priority": entry.priority,
@@ -977,7 +1179,9 @@ mod tests {
         let normalized =
             normalize_document(&reconciled, None, &ModelDefaultsTable::default(), &[]).unwrap();
 
-        // Muse Ember 1.1 collapsed into ONE meta/muse-ember-1.1 model and ONE offering with 2 deployments (free prioritized first).
+        // Muse Ember 1.1 collapses into ONE canonical meta/muse-ember-1.1 Model,
+        // with TWO cleanly separated Offerings: one `free` tier (`free_tier: true`)
+        // and one `subscription` tier (`free_tier` absent — never tainted as Free!).
         let muse_models: Vec<&Value> = normalized["models"]
             .as_array()
             .unwrap()
@@ -995,8 +1199,39 @@ mod tests {
             .iter()
             .filter(|o| o["model"]["model_id"] == "muse-ember-1.1")
             .collect();
-        assert_eq!(muse_offerings.len(), 1);
-        assert_eq!(muse_offerings[0]["free_tier"], true);
+        assert_eq!(muse_offerings.len(), 2);
+        let free_off = muse_offerings
+            .iter()
+            .find(|o| o["service_tier"] == "free")
+            .expect("free offering");
+        let sub_off = muse_offerings
+            .iter()
+            .find(|o| o["service_tier"] == "subscription")
+            .expect("subscription offering");
+        assert_eq!(free_off["free_tier"], true);
+        assert!(sub_off.get("free_tier").is_none());
+
+        // DeepSeek V4.1 Flash also keeps paid/subscription separate from free AND
+        // preserves `"thinking"` capability from its bound official Model!
+        let ds_offerings: Vec<&Value> = normalized["offerings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|o| o["model"]["model_id"] == "deepseek-v4.1-flash")
+            .collect();
+        assert_eq!(ds_offerings.len(), 2);
+        for ds_off in &ds_offerings {
+            let caps: Vec<&str> = ds_off["capabilities"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(Value::as_str)
+                .collect();
+            assert!(
+                caps.contains(&"thinking"),
+                "expected thinking on CLI offering: {caps:?}"
+            );
+        }
 
         let authority = CompiledAuthority::from_normalized(normalized.clone()).unwrap();
         let sel = authority
@@ -1479,5 +1714,235 @@ mod tests {
             .unwrap();
         let denied_out = compile_candidates(&authority, &denied_sel, &opts, None).unwrap();
         assert!(denied_out.candidates.is_empty());
+    }
+
+    #[test]
+    fn opencode_go_and_local_cli_opencode_converge_without_split_brain_or_free_tainting() {
+        let mut base = empty_document(1);
+        base["creators"] = json!([
+            {"creator_id": "deepseek", "name": "DeepSeek"},
+            {"creator_id": "meta", "name": "Meta"}
+        ]);
+        base["models"] = json!([
+            {
+                "creator_id": "deepseek",
+                "model_id": "deepseek-v4.1-flash-1017",
+                "display_name": "DeepSeek V4.1 Flash",
+                "capabilities": ["text", "thinking"],
+                "context_window": 1_048_576,
+                "quality_rank": 92.0
+            },
+            {
+                "creator_id": "meta",
+                "model_id": "muse-ember-1.1",
+                "display_name": "Muse Ember 1.1",
+                "capabilities": ["text"],
+                "context_window": 1_048_576,
+                "quality_rank": 85.0,
+                "inference_profile": {
+                    "reasoning": {
+                        "support": "supported",
+                        "wire_format": "reasoning_effort",
+                        "can_disable": true,
+                        "supported_efforts": ["low", "high"],
+                        "default_effort": "high"
+                    }
+                }
+            }
+        ]);
+        base["providers"] = json!([{
+            "provider_id": "opencode_go",
+            "name": "OpenCode Go",
+            "scope": "public",
+            "brand": "opencode"
+        }]);
+        base["provider_accesses"] = json!([{
+            "provider_access_id": "pa_ocgo",
+            "provider_id": "opencode_go",
+            "enabled": true,
+            "quota_policy": {}
+        }]);
+        base["connections"] = json!([{
+            "connection_id": "conn_ocgo",
+            "provider_access_id": "pa_ocgo",
+            "base_url": "https://opencode.ai/zen/go/v1",
+            "protocol": "openai",
+            "enabled": true,
+            "priority": 100,
+            "extra_headers": {}
+        }]);
+        base["credentials"] = json!([{
+            "credential_id": "cred_ocgo",
+            "provider_access_id": "pa_ocgo",
+            "kind": "api_key",
+            "secret_reference": "sec_ocgo",
+            "key_hint": "sk-...g",
+            "enabled": true,
+            "authorization": {
+                "connection_ids": ["conn_ocgo"],
+                "models": [
+                    {"creator_id": "deepseek", "model_id": "deepseek-v4.1-flash-1017"},
+                    {"creator_id": "meta", "model_id": "muse-ember-1.1"}
+                ]
+            },
+            "quota_policy": {}
+        }]);
+        base["offerings"] = json!([
+            {
+                "offering_id": "off_ocgo_ds",
+                "provider_access_id": "pa_ocgo",
+                "identity_state": "confirmed",
+                "model": {"creator_id": "deepseek", "model_id": "deepseek-v4.1-flash-1017"},
+                "enabled": true,
+                "service_tier": "subscription",
+                "capabilities": ["text", "thinking"],
+                "context_window": 1_048_576,
+                "priority": 100
+            },
+            {
+                "offering_id": "off_ocgo_muse",
+                "provider_access_id": "pa_ocgo",
+                "identity_state": "confirmed",
+                "model": {"creator_id": "meta", "model_id": "muse-ember-1.1"},
+                "enabled": true,
+                "service_tier": "subscription",
+                "capabilities": ["text", "thinking"],
+                "context_window": 1_048_576,
+                "priority": 100
+            }
+        ]);
+        base["deployments"] = json!([
+            {
+                "deployment_id": "dep_ocgo_ds",
+                "offering_id": "off_ocgo_ds",
+                "connection_id": "conn_ocgo",
+                "wire_model_id": "deepseek-v4.1-flash",
+                "identity_confidence": "high",
+                "probe_status": "passed",
+                "priority": 100
+            },
+            {
+                "deployment_id": "dep_ocgo_muse",
+                "offering_id": "off_ocgo_muse",
+                "connection_id": "conn_ocgo",
+                "wire_model_id": "muse-ember-1.1",
+                "identity_confidence": "high",
+                "probe_status": "passed",
+                "priority": 100
+            }
+        ]);
+
+        let input = CliCatalogInput {
+            runtime: "opencode_acp".into(),
+            subscription: "opencode".into(),
+            label: "OpenCode (CLI)".into(),
+            brand: "opencode".into(),
+            models: vec![
+                CliCatalogModel {
+                    wire_model_id: "opencode-go/deepseek-v4.1-flash".into(),
+                    display_name: "OpenCode Go / DeepSeek V4.1 Flash".into(),
+                    free: false,
+                },
+                CliCatalogModel {
+                    wire_model_id: "opencode/deepseek-v4.1-flash-free".into(),
+                    display_name: "OpenCode / DeepSeek V4.1 Flash Free".into(),
+                    free: true,
+                },
+                CliCatalogModel {
+                    wire_model_id: "opencode-go/muse-ember-1.1".into(),
+                    display_name: "OpenCode Go / Muse Ember 1.1".into(),
+                    free: false,
+                },
+                CliCatalogModel {
+                    wire_model_id: "opencode/muse-ember-1.1-free".into(),
+                    display_name: "OpenCode / Muse Ember 1.1 Free".into(),
+                    free: true,
+                },
+            ],
+        };
+
+        let reconciled = reconcile_local_cli_catalog(&base, &input);
+        let normalized =
+            normalize_document(&reconciled, None, &ModelDefaultsTable::default(), &[]).unwrap();
+
+        // 1. ZERO split-brain: DeepSeek stays ONE canonical model row bound by BOTH
+        //    `opencode_go` and `local_cli:opencode`.
+        let ds_models: Vec<&Value> = normalized["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["creator_id"] == "deepseek")
+            .collect();
+        assert_eq!(ds_models.len(), 1);
+        assert_eq!(ds_models[0]["model_id"], "deepseek-v4.1-flash-1017");
+
+        // 2. Capability consistency: `meta::muse-ember-1.1` automatically gains `"thinking"`
+        //    in `normalize_document` AND both CLI offerings carry `"thinking"`.
+        let muse_model = normalized["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["model_id"] == "muse-ember-1.1")
+            .unwrap();
+        let muse_caps: Vec<&str> = muse_model["capabilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(muse_caps.contains(&"thinking"), "muse caps: {muse_caps:?}");
+
+        // 3. ZERO free-tier tainting: `local_cli:opencode` separates paid/subscription
+        //    and free channels into distinct Offerings for each model.
+        let cli_ds_offs: Vec<&Value> = normalized["offerings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|o| {
+                o["provider_access_id"] == "pa_local_cli_opencode"
+                    && o["model"]["model_id"] == "deepseek-v4.1-flash-1017"
+            })
+            .collect();
+        assert_eq!(cli_ds_offs.len(), 2);
+        assert!(cli_ds_offs
+            .iter()
+            .any(|o| o["service_tier"] == "free" && o["free_tier"] == true));
+        assert!(cli_ds_offs
+            .iter()
+            .any(|o| o["service_tier"] == "subscription" && o.get("free_tier").is_none()));
+
+        // 4. Contradictory `service_tier: "paid"` + `free_tier: true` is rejected by domain validation.
+        let mut conflicting = normalized.clone();
+        conflicting["offerings"][0]["service_tier"] = json!("paid");
+        conflicting["offerings"][0]["free_tier"] = json!(true);
+        let err = normalize_document(&conflicting, None, &ModelDefaultsTable::default(), &[])
+            .unwrap_err();
+        assert_eq!(err.kind, "service_tier_conflict");
+
+        // 5. Undated canonical model beats 4-digit MMDD dated snapshot (`1017`) during alias merge.
+        let mut alias_doc = empty_document(1);
+        alias_doc["creators"] = json!([{"creator_id": "deepseek", "name": "DeepSeek"}]);
+        alias_doc["models"] = json!([
+            {
+                "creator_id": "deepseek",
+                "model_id": "deepseek-v4.1-flash-1017",
+                "display_name": "DeepSeek V4.1 Flash",
+                "capabilities": ["text", "thinking"],
+                "context_window": 1_048_576,
+                "quality_rank": 90.0
+            },
+            {
+                "creator_id": "deepseek",
+                "model_id": "deepseek-v4.1-flash",
+                "display_name": "DeepSeek V4.1 Flash",
+                "capabilities": ["text", "thinking"],
+                "context_window": 1_048_576,
+                "quality_rank": 90.0
+            }
+        ]);
+        let merged =
+            normalize_document(&alias_doc, None, &ModelDefaultsTable::default(), &[]).unwrap();
+        assert_eq!(merged["models"].as_array().unwrap().len(), 1);
+        assert_eq!(merged["models"][0]["model_id"], "deepseek-v4.1-flash");
     }
 }

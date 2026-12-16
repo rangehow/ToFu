@@ -835,6 +835,9 @@ pub(super) fn tool_read_file_with_dedup(
             }
             let (bytes, truncated) = read_bounded_bytes(&resolved, read_cap)
                 .map_err(|err| format!("Error reading {rel}: {err}"))?;
+            if !looks_binary(&bytes) {
+                super::lsp::warm_session_async(workspace, &resolved);
+            }
             let mtime_ns = metadata_mtime_ns(&metadata);
             Ok(ReadPayload {
                 bytes,

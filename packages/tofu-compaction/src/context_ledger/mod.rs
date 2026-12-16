@@ -18,9 +18,12 @@ use serde_json::Value;
 pub mod context_compiler;
 pub mod fallback_seal;
 pub mod l1_skeleton;
+pub mod memory_store;
 pub mod ops;
 pub mod reconcile_watermarks;
 pub mod span_ledger;
+
+pub use memory_store::MemoryLedgerStore;
 
 /// Compatibility compaction-archive mirror written on `seal_episode` so the
 /// frontend archive viewer and search index observe ledger episodes without a

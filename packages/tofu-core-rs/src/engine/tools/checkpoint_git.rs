@@ -1145,6 +1145,455 @@ pub fn tool_workspace_rewind_with_touched(
     (receipt.to_string(), false, touched)
 }
 
+// ── Reusable Backend / CLI / Diff-Drawer Checkpoint Service Port ─────────────
+
+/// Single file entry inside a structured [`WorkspaceDiffResult`] (ready for CLI
+/// ANSI rendering and backend/Web Diff Drawer routes).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceDiffFile {
+    pub path: String,
+    pub status: String,
+    pub additions: usize,
+    pub deletions: usize,
+    pub patch: String,
+}
+
+/// Structured net diff between two shadow-git checkpoints or between a
+/// checkpoint and the current workspace.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceDiffResult {
+    pub from_id: String,
+    pub to_label: String,
+    pub stat: String,
+    pub unified_patch: String,
+    pub files: Vec<WorkspaceDiffFile>,
+    pub has_changes: bool,
+}
+
+/// Structured atomic rewind receipt returned by [`WorkspaceCheckpointPort`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceRewindResult {
+    pub checkpoint_id: String,
+    pub tree_oid: String,
+    pub restored: Vec<String>,
+    pub removed: Vec<String>,
+    pub unchanged_count: usize,
+    pub dry_run: bool,
+}
+
+/// Single authority classifier for tools that may mutate files inside a
+/// workspace and therefore trigger automatic shadow-git checkpoint capture on a
+/// Turn boundary.
+pub fn is_workspace_mutating_tool(tool_name: &str) -> bool {
+    matches!(
+        tool_name,
+        "write_file"
+            | "edit_file"
+            | "multi_edit"
+            | "delete_file"
+            | "move_file"
+            | "apply_patch"
+            | "run_command"
+            | "workspace_rewind"
+    )
+}
+
+/// Resolve a persistent shadow-git store root strictly outside `workspace` so
+/// `--resume` sessions retain checkpoints across process restarts while never
+/// polluting `git status`. Returns `None` (default `$TMPDIR` shadow root) if
+/// the user state directory overlaps `workspace`.
+pub fn default_persistent_checkpoint_store_root(workspace: &Path) -> Option<PathBuf> {
+    let candidate = if let Ok(xdg) = std::env::var("XDG_STATE_HOME") {
+        let trimmed = xdg.trim();
+        if !trimmed.is_empty() {
+            Some(PathBuf::from(trimmed).join("tofu"))
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+    .or_else(|| {
+        std::env::var("HOME")
+            .ok()
+            .map(|h| h.trim().to_owned())
+            .filter(|h| !h.is_empty())
+            .map(|h| PathBuf::from(h).join(".tofu"))
+    })?;
+    let canonical_ws = fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+    if candidate.starts_with(&canonical_ws) || canonical_ws.starts_with(&candidate) {
+        return None;
+    }
+    Some(candidate)
+}
+
+/// Backend/Web/CLI service port for shadow-git workspace checkpoints, diffs,
+/// and atomic rewind (designed for direct reuse by `AgentRunner`, `tofu chat`,
+/// `tofu run`, and future server Diff Drawer endpoints).
+pub trait WorkspaceCheckpointPort: Send + Sync {
+    fn capture_checkpoint(
+        &self,
+        workspace: &Path,
+        label: &str,
+        turn_id: Option<&str>,
+        deduplicate: bool,
+    ) -> Result<CheckpointRecord, String>;
+
+    fn list_checkpoints(&self, workspace: &Path) -> Result<Vec<CheckpointRecord>, String>;
+
+    fn diff_checkpoint(
+        &self,
+        workspace: &Path,
+        from_selector: &str,
+        to_selector: Option<&str>,
+        paths: &[String],
+    ) -> Result<WorkspaceDiffResult, String>;
+
+    fn rewind_checkpoint(
+        &self,
+        workspace: &Path,
+        checkpoint_selector: &str,
+        paths: &[String],
+        dry_run: bool,
+    ) -> Result<WorkspaceRewindResult, String>;
+}
+
+/// Concrete [`WorkspaceCheckpointPort`] backed by the zero-interference
+/// shadow-git bare object store.
+#[derive(Clone)]
+pub struct ShadowGitCheckpointService {
+    store_root: Option<PathBuf>,
+    edit_mutex: Arc<FileEditMutex>,
+}
+
+impl ShadowGitCheckpointService {
+    pub fn new(store_root: Option<PathBuf>) -> Self {
+        Self {
+            store_root,
+            edit_mutex: Arc::new(FileEditMutex::new()),
+        }
+    }
+
+    pub fn with_edit_mutex(store_root: Option<PathBuf>, edit_mutex: Arc<FileEditMutex>) -> Self {
+        Self {
+            store_root,
+            edit_mutex,
+        }
+    }
+
+    pub fn store_root(&self) -> Option<&Path> {
+        self.store_root.as_deref()
+    }
+
+    /// Return the most recent recorded checkpoint for `workspace`, if any.
+    pub fn latest_checkpoint(&self, workspace: &Path) -> Result<Option<CheckpointRecord>, String> {
+        let records = self.list_checkpoints(workspace)?;
+        Ok(records.into_iter().last())
+    }
+
+    /// Return `true` when the live workspace tree OID is byte-for-byte
+    /// identical to `checkpoint_selector` without creating a new commit.
+    pub fn workspace_matches_checkpoint(
+        &self,
+        workspace: &Path,
+        checkpoint_selector: &str,
+    ) -> Result<bool, String> {
+        let canonical_ws = fs::canonicalize(workspace)
+            .map_err(|err| format!("workspace root unavailable: {err}"))?;
+        let store_dir = shadow_store_dir(&canonical_ws, self.store_root.as_deref());
+        let store_lock = lock_store(&store_dir);
+        let _guard = store_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let records = load_manifest(&store_dir);
+        let (_, target_tree) = resolve_checkpoint_tree(&records, checkpoint_selector)?;
+        let git_dir = ensure_shadow_repo(&canonical_ws, &store_dir)?;
+        let live_tree = capture_workspace_tree(&git_dir, &canonical_ws)?;
+        Ok(live_tree == target_tree)
+    }
+}
+
+impl WorkspaceCheckpointPort for ShadowGitCheckpointService {
+    fn capture_checkpoint(
+        &self,
+        workspace: &Path,
+        label: &str,
+        turn_id: Option<&str>,
+        deduplicate: bool,
+    ) -> Result<CheckpointRecord, String> {
+        let canonical_ws = fs::canonicalize(workspace)
+            .map_err(|err| format!("workspace root unavailable: {err}"))?;
+        let store_dir = shadow_store_dir(&canonical_ws, self.store_root.as_deref());
+        let store_lock = lock_store(&store_dir);
+        let _guard = store_lock.lock().unwrap_or_else(|e| e.into_inner());
+
+        let git_dir = ensure_shadow_repo(&canonical_ws, &store_dir)?;
+        let tree_oid = capture_workspace_tree(&git_dir, &canonical_ws)?;
+        let mut records = load_manifest(&store_dir);
+        if deduplicate {
+            if let Some(last) = records.last() {
+                if last.tree_oid == tree_oid {
+                    return Ok(last.clone());
+                }
+            }
+        }
+        let seq = records.last().map_or(1, |r| r.seq + 1);
+        let trimmed_label = label.trim();
+        let effective_label = if trimmed_label.is_empty() {
+            format!("checkpoint-{seq:04}")
+        } else {
+            trimmed_label.to_owned()
+        };
+        let effective_turn_id = turn_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let prev_commit = records.last().map(|r| r.commit_oid.as_str());
+        let prev_tree = records.last().map(|r| r.tree_oid.as_str());
+        let commit_oid = create_shadow_commit(&git_dir, &tree_oid, prev_commit, &effective_label)?;
+        let short = &tree_oid[..8.min(tree_oid.len())];
+        let id = format!("cp-{seq:04}-{short}");
+        let ref_name = format!("refs/tofu/checkpoints/{id}");
+        let _ = run_shadow_git(
+            &git_dir,
+            None,
+            None,
+            &["update-ref", &ref_name, &commit_oid],
+        );
+
+        let entries = list_tree_entries(&git_dir, &tree_oid)?;
+        let file_count = entries.len();
+        let changed_files = match prev_tree {
+            Some(prev) => count_tree_diff_files(&git_dir, prev, &tree_oid),
+            None => file_count,
+        };
+        let record = CheckpointRecord {
+            id,
+            seq,
+            label: effective_label,
+            turn_id: effective_turn_id,
+            timestamp_ms: now_unix_ms(),
+            tree_oid,
+            commit_oid,
+            file_count,
+            changed_files,
+        };
+        records.push(record.clone());
+        save_manifest(&store_dir, &records)?;
+        Ok(record)
+    }
+
+    fn list_checkpoints(&self, workspace: &Path) -> Result<Vec<CheckpointRecord>, String> {
+        let canonical_ws = fs::canonicalize(workspace)
+            .map_err(|err| format!("workspace root unavailable: {err}"))?;
+        let store_dir = shadow_store_dir(&canonical_ws, self.store_root.as_deref());
+        let store_lock = lock_store(&store_dir);
+        let _guard = store_lock.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(load_manifest(&store_dir))
+    }
+
+    fn diff_checkpoint(
+        &self,
+        workspace: &Path,
+        from_selector: &str,
+        to_selector: Option<&str>,
+        paths: &[String],
+    ) -> Result<WorkspaceDiffResult, String> {
+        let canonical_ws = fs::canonicalize(workspace)
+            .map_err(|err| format!("workspace root unavailable: {err}"))?;
+        let raw_paths = if paths.is_empty() {
+            None
+        } else {
+            Some(Value::Array(
+                paths.iter().map(|p| Value::String(p.clone())).collect(),
+            ))
+        };
+        let filters = normalize_filter_paths(workspace, &canonical_ws, raw_paths.as_ref())?;
+        let store_dir = shadow_store_dir(&canonical_ws, self.store_root.as_deref());
+        let store_lock = lock_store(&store_dir);
+        let _guard = store_lock.lock().unwrap_or_else(|e| e.into_inner());
+
+        let records = load_manifest(&store_dir);
+        let (from_id, from_tree) = resolve_checkpoint_tree(&records, from_selector)?;
+        let git_dir = ensure_shadow_repo(&canonical_ws, &store_dir)?;
+        let (to_label, to_tree) = match to_selector.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(sel) => resolve_checkpoint_tree(&records, sel)?,
+            None => (
+                "workspace".to_owned(),
+                capture_workspace_tree(&git_dir, &canonical_ws)?,
+            ),
+        };
+
+        let mut stat_args: Vec<&str> = vec![
+            "diff-tree",
+            "-r",
+            "--stat",
+            "--no-color",
+            &from_tree,
+            &to_tree,
+        ];
+        if !filters.is_empty() {
+            stat_args.push("--");
+            for f in &filters {
+                stat_args.push(f.as_str());
+            }
+        }
+        let stat = String::from_utf8_lossy(&run_shadow_git(&git_dir, None, None, &stat_args)?)
+            .trim_end()
+            .to_owned();
+        if stat.is_empty() {
+            return Ok(WorkspaceDiffResult {
+                from_id,
+                to_label,
+                stat: String::new(),
+                unified_patch: String::new(),
+                files: Vec::new(),
+                has_changes: false,
+            });
+        }
+
+        let mut patch_args: Vec<&str> =
+            vec!["diff-tree", "-r", "-p", "--no-color", &from_tree, &to_tree];
+        if !filters.is_empty() {
+            patch_args.push("--");
+            for f in &filters {
+                patch_args.push(f.as_str());
+            }
+        }
+        let unified_patch =
+            String::from_utf8_lossy(&run_shadow_git(&git_dir, None, None, &patch_args)?)
+                .trim_end()
+                .to_owned();
+        let files = parse_unified_diff_files(&unified_patch);
+        Ok(WorkspaceDiffResult {
+            from_id,
+            to_label,
+            stat,
+            unified_patch,
+            files,
+            has_changes: true,
+        })
+    }
+
+    fn rewind_checkpoint(
+        &self,
+        workspace: &Path,
+        checkpoint_selector: &str,
+        paths: &[String],
+        dry_run: bool,
+    ) -> Result<WorkspaceRewindResult, String> {
+        let mut args = serde_json::Map::new();
+        args.insert(
+            "checkpoint_id".into(),
+            Value::String(checkpoint_selector.to_owned()),
+        );
+        args.insert("dry_run".into(), Value::Bool(dry_run));
+        if !paths.is_empty() {
+            args.insert(
+                "paths".into(),
+                Value::Array(paths.iter().map(|p| Value::String(p.clone())).collect()),
+            );
+        }
+        let (out, is_err, _) = tool_workspace_rewind_with_touched(
+            workspace,
+            self.store_root.as_deref(),
+            &self.edit_mutex,
+            &Value::Object(args),
+        );
+        if is_err {
+            return Err(out);
+        }
+        let val: Value = serde_json::from_str(&out)
+            .map_err(|err| format!("failed parsing rewind receipt: {err}"))?;
+        let str_vec = |key: &str| -> Vec<String> {
+            val.get(key)
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let (restored, removed) = if dry_run {
+            (str_vec("would_restore"), str_vec("would_remove"))
+        } else {
+            (str_vec("restored"), str_vec("removed"))
+        };
+        Ok(WorkspaceRewindResult {
+            checkpoint_id: val["checkpoint_id"]
+                .as_str()
+                .unwrap_or(checkpoint_selector)
+                .to_owned(),
+            tree_oid: val["tree_oid"].as_str().unwrap_or("").to_owned(),
+            restored,
+            removed,
+            unchanged_count: val["unchanged_count"].as_u64().unwrap_or(0) as usize,
+            dry_run,
+        })
+    }
+}
+
+/// Split a `git diff-tree -r -p` patch into per-file structured diff entries.
+pub fn parse_unified_diff_files(patch: &str) -> Vec<WorkspaceDiffFile> {
+    let mut files: Vec<WorkspaceDiffFile> = Vec::new();
+    let mut current_lines: Vec<&str> = Vec::new();
+
+    let flush = |lines: &mut Vec<&str>, out: &mut Vec<WorkspaceDiffFile>| {
+        if lines.is_empty() {
+            return;
+        }
+        let header = lines[0];
+        let mut path = header
+            .strip_prefix("diff --git a/")
+            .and_then(|rest| rest.split(" b/").nth(1))
+            .unwrap_or("")
+            .to_owned();
+        let mut status = "modified".to_owned();
+        let mut additions = 0usize;
+        let mut deletions = 0usize;
+        for &line in lines.iter().skip(1) {
+            if line.starts_with("new file mode ") {
+                status = "added".to_owned();
+            } else if line.starts_with("deleted file mode ") {
+                status = "deleted".to_owned();
+            } else if let Some(p) = line.strip_prefix("+++ b/") {
+                if path.is_empty() {
+                    path = p.to_owned();
+                }
+            } else if let Some(p) = line.strip_prefix("--- a/") {
+                if path.is_empty() {
+                    path = p.to_owned();
+                }
+            } else if line.starts_with('+') && !line.starts_with("+++") {
+                additions += 1;
+            } else if line.starts_with('-') && !line.starts_with("---") {
+                deletions += 1;
+            }
+        }
+        if !path.is_empty() {
+            out.push(WorkspaceDiffFile {
+                path,
+                status,
+                additions,
+                deletions,
+                patch: lines.join("\n"),
+            });
+        }
+        lines.clear();
+    };
+
+    for line in patch.lines() {
+        if line.starts_with("diff --git ") {
+            flush(&mut current_lines, &mut files);
+        }
+        if !current_lines.is_empty() || line.starts_with("diff --git ") {
+            current_lines.push(line);
+        }
+    }
+    flush(&mut current_lines, &mut files);
+    files
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

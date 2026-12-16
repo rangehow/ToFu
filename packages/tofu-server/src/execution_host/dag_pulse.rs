@@ -341,12 +341,14 @@ fn drain_pulses_with<Publish, Log>(
         let mut last = first_tool;
         let mut total_delta = first_delta;
         loop {
+            if fence.wait_until_ready() == FenceDecision::Draining {
+                return;
+            }
+            // Drain any additional pulses that arrived before or while parked
+            // on the readiness fence so recovery emits one coalesced commit.
             while let Ok((next_tool, next_delta)) = rx.try_recv() {
                 last = next_tool;
                 total_delta = total_delta.saturating_add(next_delta);
-            }
-            if fence.wait_until_ready() == FenceDecision::Draining {
-                return;
             }
             match publish(&last, total_delta) {
                 Ok(()) => {

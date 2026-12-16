@@ -810,7 +810,211 @@ fn first_sentences(prose: &str, max_sentences: usize) -> String {
     cleaned[..end_idx].trim().to_owned()
 }
 
+fn is_review_receipt_name(lower: &str) -> bool {
+    lower == "paper_review.json"
+        || lower == "paper_check.json"
+        || lower == "paper_review.md"
+        || lower == "review.md"
+        || (lower.contains("paper_review") && (lower.ends_with(".json") || lower.ends_with(".md")))
+}
+
+fn classify_project_file(
+    path: PathBuf,
+    tex_files: &mut Vec<PathBuf>,
+    bib_files: &mut Vec<PathBuf>,
+    pdf_files: &mut Vec<PathBuf>,
+    review_files: &mut Vec<PathBuf>,
+) {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return;
+    };
+    let lower = name.to_ascii_lowercase();
+    if lower.ends_with(".tex") || lower.ends_with(".ltx") {
+        tex_files.push(path);
+    } else if lower.ends_with(".bib") {
+        bib_files.push(path);
+    } else if lower.ends_with(".pdf") {
+        pdf_files.push(path);
+    } else if is_review_receipt_name(&lower) {
+        review_files.push(path);
+    }
+}
+
+fn is_safe_regular_file_under(root: &Path, path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !meta.file_type().is_file() {
+        return false;
+    }
+    let Ok(canon) = fs::canonicalize(path) else {
+        return false;
+    };
+    canon.starts_with(root)
+}
+
+fn scan_tofu_review_receipts(root: &Path, review_files: &mut Vec<PathBuf>) {
+    let tofu_dir = root.join(".tofu");
+    let Ok(meta) = fs::symlink_metadata(&tofu_dir) else {
+        return;
+    };
+    if !meta.file_type().is_dir() {
+        return;
+    }
+    let mut stack = vec![tofu_dir];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let lower = name.to_ascii_lowercase();
+            let path = entry.path();
+            if ft.is_dir() {
+                // Only inspect paper/review receipt subdirs under `.tofu/`; never descend
+                // into operational trees such as `.tofu/worktrees`, `storage`, `logs`, or `cache`.
+                if lower.starts_with("paper") || lower.starts_with("review") {
+                    stack.push(path);
+                }
+            } else if ft.is_file() && is_review_receipt_name(&lower) {
+                review_files.push(path);
+            }
+        }
+    }
+}
+
+fn scan_gitignored_pdfs_in_build_dirs(
+    root: &Path,
+    tex_files: &[PathBuf],
+    pdf_files: &mut Vec<PathBuf>,
+) {
+    let mut base_dirs: HashSet<PathBuf> = HashSet::new();
+    base_dirs.insert(root.to_path_buf());
+    for tex in tex_files {
+        if let Some(parent) = tex.parent() {
+            base_dirs.insert(parent.to_path_buf());
+        }
+    }
+    let mut seen: HashSet<PathBuf> = pdf_files.iter().cloned().collect();
+    for base in base_dirs {
+        for sub in BUILD_OUTPUT_SUBDIRS {
+            let dir = if sub.is_empty() {
+                base.clone()
+            } else {
+                base.join(sub)
+            };
+            let Ok(meta) = fs::symlink_metadata(&dir) else {
+                continue;
+            };
+            if !meta.file_type().is_dir() {
+                continue;
+            }
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if !ft.is_file() {
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.to_ascii_lowercase().ends_with(".pdf") {
+                    let path = entry.path();
+                    if is_safe_regular_file_under(root, &path) && seen.insert(path.clone()) {
+                        pdf_files.push(path);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn collect_project_files_via_git(
+    root: &Path,
+) -> Option<(Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>)> {
+    if !root.join(".git").exists() {
+        return None;
+    }
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args([
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "--",
+            "*.tex",
+            "*.ltx",
+            "*.bib",
+            "*.pdf",
+            "*paper_review*",
+            "*paper_check*",
+            "*review.md",
+        ])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+
+    let mut tex_files = Vec::new();
+    let mut bib_files = Vec::new();
+    let mut pdf_files = Vec::new();
+    let mut review_files = Vec::new();
+    let mut seen = HashSet::new();
+
+    for raw in output.stdout.split(|&b| b == 0) {
+        if raw.is_empty() {
+            continue;
+        }
+        let Ok(rel) = std::str::from_utf8(raw) else {
+            continue;
+        };
+        if rel.starts_with(".tofu/") {
+            continue;
+        }
+        let full = root.join(rel);
+        if !seen.insert(full.clone()) || !is_safe_regular_file_under(root, &full) {
+            continue;
+        }
+        classify_project_file(
+            full,
+            &mut tex_files,
+            &mut bib_files,
+            &mut pdf_files,
+            &mut review_files,
+        );
+    }
+
+    scan_gitignored_pdfs_in_build_dirs(root, &tex_files, &mut pdf_files);
+    scan_tofu_review_receipts(root, &mut review_files);
+
+    tex_files.sort();
+    tex_files.dedup();
+    bib_files.sort();
+    bib_files.dedup();
+    pdf_files.sort();
+    pdf_files.dedup();
+    review_files.sort();
+    review_files.dedup();
+    Some((tex_files, bib_files, pdf_files, review_files))
+}
+
 fn collect_project_files(root: &Path) -> (Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>) {
+    if let Some(git_files) = collect_project_files_via_git(root) {
+        return git_files;
+    }
+
     let mut tex_files = Vec::new();
     let mut bib_files = Vec::new();
     let mut pdf_files = Vec::new();
@@ -832,39 +1036,45 @@ fn collect_project_files(root: &Path) -> (Vec<PathBuf>, Vec<PathBuf>, Vec<PathBu
             let path = entry.path();
             if ft.is_dir() {
                 let lower = name.to_ascii_lowercase();
-                // Allow `.tofu` only for paper check/review receipts; skip other hidden dirs.
-                if name.starts_with('.') && name != ".tofu" {
+                if name == ".tofu" {
+                    // Handled via shallow receipt-only scanner below so `.tofu/worktrees`
+                    // and other operational trees are never walked.
+                    continue;
+                }
+                if name.starts_with('.') {
                     continue;
                 }
                 if SOURCE_SKIP_DIRS.contains(&lower.as_str()) {
                     continue;
                 }
+                // Never cross into nested independent Git repositories from a parent
+                // workspace directory; each repo owns its own manuscripts.
+                if path.join(".git").exists() {
+                    continue;
+                }
                 stack.push(path);
             } else if ft.is_file() {
-                let lower = name.to_ascii_lowercase();
-                if lower.ends_with(".tex") || lower.ends_with(".ltx") {
-                    tex_files.push(path);
-                } else if lower.ends_with(".bib") {
-                    bib_files.push(path);
-                } else if lower.ends_with(".pdf") {
-                    pdf_files.push(path);
-                } else if lower == "paper_review.json"
-                    || lower == "paper_check.json"
-                    || lower == "paper_review.md"
-                    || lower == "review.md"
-                    || (lower.contains("paper_review")
-                        && (lower.ends_with(".json") || lower.ends_with(".md")))
-                {
-                    review_files.push(path);
-                }
+                classify_project_file(
+                    path,
+                    &mut tex_files,
+                    &mut bib_files,
+                    &mut pdf_files,
+                    &mut review_files,
+                );
             }
         }
     }
 
+    scan_tofu_review_receipts(root, &mut review_files);
+
     tex_files.sort();
+    tex_files.dedup();
     bib_files.sort();
+    bib_files.dedup();
     pdf_files.sort();
+    pdf_files.dedup();
     review_files.sort();
+    review_files.dedup();
     (tex_files, bib_files, pdf_files, review_files)
 }
 
@@ -1775,8 +1985,114 @@ fn is_manuscript_relevant_path(rel: &str) -> bool {
         || lower.contains("manuscript")
 }
 
+#[derive(Clone, Debug)]
+struct GitRepoSnapshot {
+    changed: Vec<(String, &'static str, Option<i64>)>,
+    recent_commits: Vec<PaperRecentCommit>,
+}
+
+fn capture_git_repo_snapshot(root: &Path) -> Option<GitRepoSnapshot> {
+    if !root.join(".git").exists() {
+        return None;
+    }
+    let mut changed = Vec::new();
+    let mut seen_changed = HashSet::new();
+    if let Ok(status_out) = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["status", "--porcelain", "--untracked-files=normal"])
+        .output()
+    {
+        if status_out.status.success() {
+            let text = String::from_utf8_lossy(&status_out.stdout);
+            for line in text.lines() {
+                if line.len() < 4 {
+                    continue;
+                }
+                let code = line[..2].trim();
+                let raw_path = line[3..].trim();
+                let rel = raw_path
+                    .rsplit(" -> ")
+                    .next()
+                    .unwrap_or(raw_path)
+                    .trim_matches('"')
+                    .to_owned();
+                if !is_manuscript_relevant_path(&rel) || !seen_changed.insert(rel.clone()) {
+                    continue;
+                }
+                let status = match code {
+                    "??" | "A" => "added",
+                    "D" => "deleted",
+                    _ => "modified",
+                };
+                let mtime = file_mtime_ms(&root.join(&rel));
+                changed.push((rel, status, mtime));
+            }
+        }
+    }
+
+    let mut recent_commits: Vec<PaperRecentCommit> = Vec::new();
+    if let Ok(log_out) = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args([
+            "log",
+            "-n",
+            "6",
+            "--date=unix",
+            "--name-only",
+            "--pretty=format:COMMIT%x1f%h%x1f%ct%x1f%s",
+        ])
+        .output()
+    {
+        if log_out.status.success() {
+            let text = String::from_utf8_lossy(&log_out.stdout);
+            let mut current: Option<PaperRecentCommit> = None;
+            for line in text.lines() {
+                if let Some(rest) = line.strip_prefix("COMMIT\x1f") {
+                    if let Some(commit) = current.take() {
+                        if !commit.files.is_empty() {
+                            recent_commits.push(commit);
+                        }
+                    }
+                    let mut parts = rest.splitn(3, '\x1f');
+                    let sha = parts.next().unwrap_or("").to_owned();
+                    let ts_ms = parts
+                        .next()
+                        .and_then(|s| s.parse::<i64>().ok())
+                        .map(|sec| sec.saturating_mul(1000));
+                    let summary = parts.next().unwrap_or("").trim().to_owned();
+                    current = Some(PaperRecentCommit {
+                        sha,
+                        summary,
+                        timestamp_ms: ts_ms,
+                        files: Vec::new(),
+                    });
+                } else {
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty() && is_manuscript_relevant_path(trimmed) {
+                        if let Some(ref mut commit) = current {
+                            commit.files.push(trimmed.to_owned());
+                        }
+                    }
+                }
+            }
+            if let Some(commit) = current.take() {
+                if !commit.files.is_empty() {
+                    recent_commits.push(commit);
+                }
+            }
+        }
+    }
+
+    Some(GitRepoSnapshot {
+        changed,
+        recent_commits,
+    })
+}
+
 fn collect_recent_changes(
-    root: &Path,
+    git_snapshot: Option<&GitRepoSnapshot>,
     sources: &[(String, String, Option<i64>)],
     sections: &[PaperSectionItem],
 ) -> PaperRecentChanges {
@@ -1792,107 +2108,20 @@ fn collect_recent_changes(
         map
     };
 
-    let git_dir = root.join(".git");
-    if git_dir.exists() {
-        let mut changed_files: Vec<PaperChangedFile> = Vec::new();
-        let mut seen_changed = HashSet::new();
-
-        if let Ok(status_out) = Command::new("git")
-            .arg("-C")
-            .arg(root)
-            .args(["status", "--porcelain", "--untracked-files=normal"])
-            .output()
-        {
-            if status_out.status.success() {
-                let text = String::from_utf8_lossy(&status_out.stdout);
-                for line in text.lines() {
-                    if line.len() < 4 {
-                        continue;
-                    }
-                    let code = line[..2].trim();
-                    let raw_path = line[3..].trim();
-                    let rel = raw_path
-                        .rsplit(" -> ")
-                        .next()
-                        .unwrap_or(raw_path)
-                        .trim_matches('"')
-                        .to_owned();
-                    if !is_manuscript_relevant_path(&rel) || !seen_changed.insert(rel.clone()) {
-                        continue;
-                    }
-                    let status = match code {
-                        "??" | "A" => "added",
-                        "D" => "deleted",
-                        _ => "modified",
-                    };
-                    let hints = sections_by_file
-                        .get(rel.as_str())
-                        .map(|v| v.iter().map(|s| (*s).to_owned()).collect())
-                        .unwrap_or_default();
-                    let mtime = file_mtime_ms(&root.join(&rel));
-                    changed_files.push(PaperChangedFile {
-                        path: rel,
-                        status: status.to_owned(),
-                        section_hints: hints,
-                        modified_at_ms: mtime,
-                    });
-                }
-            }
-        }
-
-        let mut recent_commits: Vec<PaperRecentCommit> = Vec::new();
-        if let Ok(log_out) = Command::new("git")
-            .arg("-C")
-            .arg(root)
-            .args([
-                "log",
-                "-n",
-                "6",
-                "--date=unix",
-                "--name-only",
-                "--pretty=format:COMMIT%x1f%h%x1f%ct%x1f%s",
-            ])
-            .output()
-        {
-            if log_out.status.success() {
-                let text = String::from_utf8_lossy(&log_out.stdout);
-                let mut current: Option<PaperRecentCommit> = None;
-                for line in text.lines() {
-                    if let Some(rest) = line.strip_prefix("COMMIT\x1f") {
-                        if let Some(commit) = current.take() {
-                            if !commit.files.is_empty() {
-                                recent_commits.push(commit);
-                            }
-                        }
-                        let mut parts = rest.splitn(3, '\x1f');
-                        let sha = parts.next().unwrap_or("").to_owned();
-                        let ts_ms = parts
-                            .next()
-                            .and_then(|s| s.parse::<i64>().ok())
-                            .map(|sec| sec.saturating_mul(1000));
-                        let summary = parts.next().unwrap_or("").trim().to_owned();
-                        current = Some(PaperRecentCommit {
-                            sha,
-                            summary,
-                            timestamp_ms: ts_ms,
-                            files: Vec::new(),
-                        });
-                    } else {
-                        let trimmed = line.trim();
-                        if !trimmed.is_empty() && is_manuscript_relevant_path(trimmed) {
-                            if let Some(ref mut commit) = current {
-                                commit.files.push(trimmed.to_owned());
-                            }
-                        }
-                    }
-                }
-                if let Some(commit) = current.take() {
-                    if !commit.files.is_empty() {
-                        recent_commits.push(commit);
-                    }
-                }
-            }
-        }
+    if let Some(snap) = git_snapshot {
+        let changed_files: Vec<PaperChangedFile> = snap
+            .changed
+            .iter()
+            .map(|(rel, status, mtime)| PaperChangedFile {
+                path: rel.clone(),
+                status: (*status).to_owned(),
+                section_hints: sections_by_file
+                    .get(rel.as_str())
+                    .map(|v| v.iter().map(|s| (*s).to_owned()).collect())
+                    .unwrap_or_default(),
+                modified_at_ms: *mtime,
+            })
+            .collect();
 
         let summary = if !changed_files.is_empty() {
             let names: Vec<&str> = changed_files
@@ -1901,7 +2130,7 @@ fn collect_recent_changes(
                 .take(3)
                 .collect();
             format!("Working tree edits in {}", names.join(", "))
-        } else if let Some(first_commit) = recent_commits.first() {
+        } else if let Some(first_commit) = snap.recent_commits.first() {
             format!("{} ({})", first_commit.summary, first_commit.sha)
         } else {
             String::new()
@@ -1911,7 +2140,7 @@ fn collect_recent_changes(
             is_git_repo: true,
             summary,
             changed_files,
-            recent_commits,
+            recent_commits: snap.recent_commits.clone(),
         };
     }
 
@@ -2333,6 +2562,17 @@ fn build_reading_guide(
     vec![step1, step2, step3, step4, step5]
 }
 
+fn is_valid_pdf_header_inside(root: &Path, pdf_path: &Path) -> bool {
+    if !is_safe_regular_file_under(root, pdf_path) {
+        return false;
+    }
+    let Ok(mut file) = fs::File::open(pdf_path) else {
+        return false;
+    };
+    let mut magic = [0u8; 5];
+    file.read_exact(&mut magic).is_ok() && &magic == b"%PDF-"
+}
+
 fn analyze_tex_manuscript(
     input: &PaperOverviewInput,
     root: &Path,
@@ -2340,6 +2580,8 @@ fn analyze_tex_manuscript(
     all_bibs: &[PathBuf],
     all_pdfs: &[PathBuf],
     review_files: &[PathBuf],
+    git_snapshot: Option<&GitRepoSnapshot>,
+    include_recent_changes: bool,
 ) -> Option<PaperManuscriptOverview> {
     let main_rel = path_to_posix(root, main_file)?;
     let main_dir = main_file.parent().unwrap_or(root);
@@ -2404,16 +2646,26 @@ fn analyze_tex_manuscript(
         .as_deref()
         .and_then(|p| path_to_posix(root, p));
     let workspace_pdf_mtime = workspace_pdf.as_deref().and_then(file_mtime_ms);
-    let workspace_pdf_pages = workspace_pdf
-        .as_deref()
-        .and_then(|p| safe_read_file_inside(root, p))
-        .and_then(|bytes| {
-            if bytes.starts_with(b"%PDF-") {
-                Some(extract_pdf_text(&bytes).0)
-            } else {
-                None
-            }
+    let known_pages_from_aux = synctex
+        .as_ref()
+        .and_then(|s| usize::try_from(s.max_page).ok())
+        .filter(|&p| p > 0)
+        .or_else(|| {
+            pages_from_log_text(log_text.as_deref())
+                .and_then(|n| usize::try_from(n).ok())
+                .filter(|&p| p > 0)
         });
+    let workspace_pdf_pages = workspace_pdf.as_deref().and_then(|p| {
+        if let Some(pages) = known_pages_from_aux {
+            return is_valid_pdf_header_inside(root, p).then_some(pages);
+        }
+        let bytes = safe_read_file_inside(root, p)?;
+        if bytes.starts_with(b"%PDF-") {
+            Some(extract_pdf_text(&bytes).0)
+        } else {
+            None
+        }
+    });
 
     let newest_source_mtime = sources.iter().filter_map(|(_, _, m)| *m).max();
 
@@ -2688,17 +2940,25 @@ fn analyze_tex_manuscript(
         issues,
     };
 
-    let recent_changes = collect_recent_changes(root, &sources, &sections);
-    let reading_guide = build_reading_guide(
-        &main_rel,
-        &abstract_text,
-        &sources,
-        &sections,
-        &figures,
-        &check_health,
-        &recent_changes,
-        page_count,
-    );
+    let recent_changes = if include_recent_changes {
+        collect_recent_changes(git_snapshot, &sources, &sections)
+    } else {
+        PaperRecentChanges::default()
+    };
+    let reading_guide = if include_recent_changes {
+        build_reading_guide(
+            &main_rel,
+            &abstract_text,
+            &sources,
+            &sections,
+            &figures,
+            &check_health,
+            &recent_changes,
+            page_count,
+        )
+    } else {
+        Vec::new()
+    };
 
     let mut source_files: Vec<PaperSourceFileInfo> = sources
         .iter()
@@ -2760,6 +3020,8 @@ fn analyze_pdf_only_manuscript(
     pdf_path: &Path,
     all_bibs: &[PathBuf],
     review_files: &[PathBuf],
+    git_snapshot: Option<&GitRepoSnapshot>,
+    include_recent_changes: bool,
 ) -> Option<PaperManuscriptOverview> {
     let bytes = safe_read_file_inside(root, pdf_path)?;
     if !bytes.starts_with(b"%PDF-") {
@@ -2806,17 +3068,25 @@ fn analyze_pdf_only_manuscript(
         issues: review_issues,
     };
 
-    let recent_changes = collect_recent_changes(root, &[], &[]);
-    let reading_guide = build_reading_guide(
-        &rel,
-        &abstract_text,
-        &[],
-        &[],
-        &[],
-        &check_health,
-        &recent_changes,
-        pages,
-    );
+    let recent_changes = if include_recent_changes {
+        collect_recent_changes(git_snapshot, &[], &[])
+    } else {
+        PaperRecentChanges::default()
+    };
+    let reading_guide = if include_recent_changes {
+        build_reading_guide(
+            &rel,
+            &abstract_text,
+            &[],
+            &[],
+            &[],
+            &check_health,
+            &recent_changes,
+            pages,
+        )
+    } else {
+        Vec::new()
+    };
 
     Some(PaperManuscriptOverview {
         id: stable_manuscript_id(&rel),
@@ -2848,6 +3118,20 @@ fn analyze_pdf_only_manuscript(
 /// Automatically detect whether a project is paper-centric and extract its
 /// complete showcase + 5-step Fast-Read Guide overview.
 pub fn analyze_paper_project(input: &PaperOverviewInput) -> PaperProjectOverview {
+    analyze_paper_project_inner(input, true)
+}
+
+/// Fast project summary scan for `/api/v4/paper/projects` that skips unused
+/// per-project git-history (`git status` / `git log`) and reading-guide synthesis.
+pub fn analyze_paper_project_summary(input: &PaperOverviewInput) -> Option<PaperProjectSummary> {
+    let overview = analyze_paper_project_inner(input, false);
+    summarize_paper_project(&overview)
+}
+
+fn analyze_paper_project_inner(
+    input: &PaperOverviewInput,
+    include_recent_changes: bool,
+) -> PaperProjectOverview {
     let project_path_str = input.project_path.to_string_lossy().into_owned();
     let Ok(canon_root) = fs::canonicalize(&input.project_path) else {
         return PaperProjectOverview {
@@ -2906,6 +3190,17 @@ pub fn analyze_paper_project(input: &PaperOverviewInput) -> PaperProjectOverview
     }
     main_tex_candidates.sort_by(|(_, a), (_, b)| manuscript_rank(a).cmp(&manuscript_rank(b)));
 
+    let git_snapshot = if include_recent_changes
+        && (!main_tex_candidates.is_empty()
+            || !bib_files.is_empty()
+            || !review_files.is_empty()
+            || !input.retained_builds.is_empty())
+    {
+        capture_git_repo_snapshot(&canon_root)
+    } else {
+        None
+    };
+
     let mut manuscripts: Vec<PaperManuscriptOverview> = Vec::new();
     for (main_path, _) in &main_tex_candidates {
         if let Some(ms) = analyze_tex_manuscript(
@@ -2915,6 +3210,8 @@ pub fn analyze_paper_project(input: &PaperOverviewInput) -> PaperProjectOverview
             &bib_files,
             &pdf_files,
             &review_files,
+            git_snapshot.as_ref(),
+            include_recent_changes,
         ) {
             manuscripts.push(ms);
         }
@@ -2945,9 +3242,15 @@ pub fn analyze_paper_project(input: &PaperOverviewInput) -> PaperProjectOverview
                 .collect();
             candidate_pdfs.sort_by_key(|p| std::cmp::Reverse(file_mtime_ms(p).unwrap_or(0)));
             for pdf in candidate_pdfs.into_iter().take(3) {
-                if let Some(ms) =
-                    analyze_pdf_only_manuscript(input, &canon_root, &pdf, &bib_files, &review_files)
-                {
+                if let Some(ms) = analyze_pdf_only_manuscript(
+                    input,
+                    &canon_root,
+                    &pdf,
+                    &bib_files,
+                    &review_files,
+                    git_snapshot.as_ref(),
+                    include_recent_changes,
+                ) {
                     manuscripts.push(ms);
                 }
             }
@@ -3300,5 +3603,63 @@ FlashPaper & 2.8 min \\
         assert_eq!(overview.manuscripts[0].compile_status, "compiled");
         assert_eq!(overview.manuscripts[1].title, "Workshop Companion");
         assert_eq!(overview.manuscripts[1].compile_status, "source_only");
+    }
+
+    #[test]
+    fn skips_tofu_worktrees_and_nested_git_repos_while_reading_tofu_review_receipts() {
+        let tmp = TempDir::new().expect("tempdir");
+        fs::create_dir_all(tmp.path().join(".tofu/worktrees/lane-1")).expect("mkdir");
+        fs::create_dir_all(tmp.path().join("child-repo/.git")).expect("mkdir");
+        fs::write(
+            tmp.path().join(".tofu/worktrees/lane-1/main.tex"),
+            "\\documentclass{article}\n\\title{Worktree Noise}\n\\begin{document}x\\end{document}\n",
+        )
+        .expect("write");
+        fs::write(
+            tmp.path().join("child-repo/paper.tex"),
+            "\\documentclass{article}\n\\title{Nested Child Paper}\n\\begin{document}x\\end{document}\n",
+        )
+        .expect("write");
+
+        let input = PaperOverviewInput {
+            project_id: "parent".to_owned(),
+            project_path: tmp.path().to_path_buf(),
+            project_name: "parent".to_owned(),
+            asset_url_prefix: "/api/v4/paper/project-asset?project=parent&file=".to_owned(),
+            retained_builds: Vec::new(),
+            cached_review: None,
+            now_ms: 1_700_000_000_000,
+        };
+        let parent_overview = analyze_paper_project(&input);
+        assert!(
+            !parent_overview.is_paper_project,
+            "worktree and nested git repo tex files must not classify parent container as a paper project"
+        );
+        assert!(analyze_paper_project_summary(&input).is_none());
+
+        // Adding a real manuscript + `.tofu/paper_review.json` at the root works cleanly.
+        fs::write(
+            tmp.path().join("main.tex"),
+            "\\documentclass{article}\n\\title{Root Paper}\n\\begin{document}\\section{Intro}ok\\end{document}\n",
+        )
+        .expect("write");
+        fs::write(
+            tmp.path().join(".tofu/paper_review.json"),
+            r#"{"score":"8/10","venue":"ACL","summary":"Strong"}"#,
+        )
+        .expect("write");
+        let full = analyze_paper_project(&input);
+        assert!(full.is_paper_project);
+        assert_eq!(full.manuscripts.len(), 1);
+        assert_eq!(full.manuscripts[0].title, "Root Paper");
+        assert_eq!(
+            full.manuscripts[0].check_health.review_score.as_deref(),
+            Some("8/10")
+        );
+        let fast = analyze_paper_project_summary(&input).expect("fast summary");
+        let from_full = summarize_paper_project(&full).expect("full summary");
+        assert_eq!(fast.title, from_full.title);
+        assert_eq!(fast.manuscript_count, from_full.manuscript_count);
+        assert_eq!(fast.review_score, from_full.review_score);
     }
 }

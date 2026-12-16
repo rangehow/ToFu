@@ -14,7 +14,7 @@ use crate::routes::{is_personal_deployment, normalize_project_path, projects, ro
 use base64::Engine as _;
 use http::header::{HeaderName, CONTENT_SECURITY_POLICY, X_CONTENT_TYPE_OPTIONS};
 use tofu_paper::project_overview::{
-    analyze_paper_project, paper_asset_mime_type, stable_project_id, summarize_paper_project,
+    analyze_paper_project, analyze_paper_project_summary, paper_asset_mime_type, stable_project_id,
     CachedReviewHint, PaperOverviewInput, PaperProjectOverview, PaperProjectSummary,
     RetainedBuildHint,
 };
@@ -514,28 +514,24 @@ pub(super) async fn handle_paper_projects_list(
     let owned = resolve_owned_projects(routes, owner_id).await;
     let now_ms = now_millis();
 
-    let summaries: Vec<PaperProjectSummary> = crate::spawn_blocking(move || {
-        let mut out = Vec::new();
-        for project in owned {
-            let input = PaperOverviewInput {
-                project_id: project.id.clone(),
-                project_path: project.canon_path.clone(),
-                project_name: project.name.clone(),
-                asset_url_prefix: asset_url_prefix_for(&project),
-                retained_builds: Vec::new(),
-                cached_review: None,
-                now_ms,
-            };
-            let overview = analyze_paper_project(&input);
-            if let Some(summary) = summarize_paper_project(&overview) {
-                out.push(summary);
-            }
-        }
-        out.sort_by_key(|s| std::cmp::Reverse(s.compiled_at_ms.unwrap_or(0)));
-        out
-    })
-    .await
-    .unwrap_or_default();
+    let scan_tasks = owned.into_iter().map(|project| {
+        let input = PaperOverviewInput {
+            project_id: project.id.clone(),
+            project_path: project.canon_path.clone(),
+            project_name: project.name.clone(),
+            asset_url_prefix: asset_url_prefix_for(&project),
+            retained_builds: Vec::new(),
+            cached_review: None,
+            now_ms,
+        };
+        crate::spawn_blocking(move || analyze_paper_project_summary(&input))
+    });
+    let mut summaries: Vec<PaperProjectSummary> = futures_util::future::join_all(scan_tasks)
+        .await
+        .into_iter()
+        .filter_map(|res| res.ok().flatten())
+        .collect();
+    summaries.sort_by_key(|s| std::cmp::Reverse(s.compiled_at_ms.unwrap_or(0)));
 
     let payload = json!({ "projects": summaries });
     v4_conditional_read_response(method, headers, &payload, request_id)

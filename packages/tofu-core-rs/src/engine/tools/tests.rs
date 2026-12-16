@@ -3032,6 +3032,7 @@ fn container_root_grant_allows_outside_write_edit_and_shell_while_default_confin
 
     // 3. Static delete_guard allows removing non-shallow temp files outside workspace
     //    in container mode while still refusing catastrophic shallow/workspace deletes.
+    fs::create_dir_all(ws.join(".git")).unwrap();
     assert!(
         command::evaluate_static_command_guards("rm -rf /tmp/maptest", &ws, &ws).is_some(),
         "default workspace guard must still block deleting outside workspace"

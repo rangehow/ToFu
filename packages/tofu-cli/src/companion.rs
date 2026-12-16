@@ -536,30 +536,26 @@ impl CompanionHttp for UreqCompanionHttp {
         body: Option<&Value>,
         timeout: Duration,
     ) -> Result<HttpJsonResponse, String> {
-        let agent = ureq::AgentBuilder::new()
-            .timeout_connect(timeout.min(Duration::from_secs(5)))
-            .timeout_read(timeout)
-            .build();
-        let mut req = agent.request(method, url);
-        req = req.set("Accept", "application/json");
+        let agent = tofu_core_utils::network_auth::sync_http::SyncHttpClient::new()
+            .connect_timeout(timeout.min(Duration::from_secs(5)))
+            .read_timeout(timeout);
+        let mut req = agent
+            .request(method, url)
+            .header("Accept", "application/json");
         for (name, val) in headers {
-            req = req.set(name, val);
+            req = req.header(*name, val.clone());
         }
-        let outcome = if let Some(payload) = body {
-            req = req.set("Content-Type", "application/json");
+        let resp = if let Some(payload) = body {
             let encoded = serde_json::to_string(payload)
                 .map_err(|e| format!("failed encoding JSON request body: {e}"))?;
-            req.send_string(&encoded)
+            req.header("Content-Type", "application/json")
+                .send_bytes_raw(encoded.as_bytes())
+                .map_err(|err| format!("transport error ({url}): {err}"))?
         } else {
-            req.call()
+            req.call_raw()
+                .map_err(|err| format!("transport error ({url}): {err}"))?
         };
-        let (status, resp) = match outcome {
-            Ok(resp) => (resp.status(), resp),
-            Err(ureq::Error::Status(status, resp)) => (status, resp),
-            Err(ureq::Error::Transport(err)) => {
-                return Err(format!("transport error ({url}): {err}"))
-            }
-        };
+        let status = resp.status();
         let mut raw = Vec::new();
         resp.into_reader()
             .take((MAX_HTTP_RESPONSE_BYTES as u64).saturating_add(1))

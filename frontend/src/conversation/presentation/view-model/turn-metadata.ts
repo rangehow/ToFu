@@ -115,6 +115,22 @@ export function metadataFrom(
   };
 }
 
+/** True only when a turn carries explicit recorded acceptance-review state or criteria. */
+export function hasRecordedTurnReview(reviewState: unknown): boolean {
+  if (!reviewState || typeof reviewState !== 'object' || Array.isArray(reviewState)) {
+    return false;
+  }
+  const rec = reviewState as Readonly<Record<string, unknown>>;
+  if (Array.isArray(rec.criteria) && rec.criteria.length > 0) return true;
+  if (typeof rec.status === 'string') {
+    const status = rec.status.trim().toLowerCase();
+    if (status && status !== 'unconfigured') return true;
+  }
+  if (typeof rec.requirementsRevision === 'number' && rec.requirementsRevision > 0) return true;
+  if (typeof rec.decisionsRevision === 'number' && rec.decisionsRevision > 0) return true;
+  return false;
+}
+
 export function actionsFor(
   actor: TurnRecord['actor'],
   laneId: string,
@@ -126,6 +142,7 @@ export function actionsFor(
   requestInspectorEnabled: boolean,
   backgroundCommandInjected: boolean,
   internalCoordinationTurn = false,
+  recordedReview: boolean | unknown = false,
 ): ConversationTurnActionViewModel[] {
   const disabled = Boolean(commandPending);
   if (laneId !== 'main') {
@@ -141,7 +158,12 @@ export function actionsFor(
       { action: 'delete', disabled },
     ];
   }
-  const review: ConversationTurnActionViewModel[] = actor === 'assistant' && !backgroundCommandInjected
+  const hasReview = typeof recordedReview === 'boolean'
+    ? recordedReview
+    : hasRecordedTurnReview(recordedReview);
+  const review: ConversationTurnActionViewModel[] = actor === 'assistant'
+    && !backgroundCommandInjected
+    && hasReview
     ? [{ action: 'review', disabled: false }] : [];
   if (status === 'pending' || status === 'running') return review;
   const actions: ConversationTurnActionViewModel[] = [

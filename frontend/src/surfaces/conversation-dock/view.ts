@@ -815,15 +815,22 @@ function renderContextSection(
             <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 18V5"/><path d="M15 13a4.17 4.17 0 0 1-3-4 4.17 4.17 0 0 1-3 4"/><path d="M17.598 6.5A3 3 0 1 0 12 5a3 3 0 1 0-5.598 1.5"/></svg>
             <span>${t('convDock.memory')}</span>
           </button>
-          <button
-            type="button"
-            class="cd-chip-btn"
-            ?disabled=${!model.convId}
-            @click=${() => actions.openWorkingFacts()}
-          >
-            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
-            <span>${t('convDock.workingFacts')}</span>
-          </button>
+          ${model.convId && (context.workingFactsCount > 0 || context.staleWorkingFactsCount > 0)
+            ? html`
+              <button
+                type="button"
+                class=${context.staleWorkingFactsCount > 0 ? 'cd-chip-btn cd-chip-btn--warn' : 'cd-chip-btn'}
+                data-part="working-facts"
+                @click=${() => actions.openWorkingFacts()}
+              >
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
+                <span>${t('convDock.workingFacts')}</span>
+                <span class=${context.staleWorkingFactsCount > 0 ? 'cd-chip-badge cd-chip-badge--warn' : 'cd-chip-badge'}>
+                  ${context.staleWorkingFactsCount > 0 ? context.staleWorkingFactsCount : context.workingFactsCount}
+                </span>
+              </button>
+            `
+            : nothing}
           <button type="button" class="cd-chip-btn" @click=${() => actions.openResources()}>
             <span class="cd-res-dot" data-tone=${context.resourceTone} aria-hidden="true"></span>
             <span>${context.resourceSummary || t('convDock.resources')}</span>

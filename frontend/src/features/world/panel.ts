@@ -31,6 +31,7 @@ import { formatWageCny } from './payroll';
 import { renderText } from './text';
 import { worldTheme } from './skin';
 import { portraitStyle } from './sprites';
+import { createProjectPaperShowcase, type ProjectPaperShowcaseHandle } from '../paper/project-paper-showcase';
 
 export interface PanelPorts {
   close(): void;
@@ -282,10 +283,13 @@ export function createPanel(ports: PanelPorts) {
   let resultOpen = false;
   let tasksOpen = false;
   let boardActionPending = false;
+  let paperShowcase: ProjectPaperShowcaseHandle | null = null;
   function resetPerson() {
     resultOpen = false;
     tasksOpen = false;
     boardActionPending = false;
+    paperShowcase?.destroy();
+    paperShowcase = null;
     for (const mount of answers.values()) mount.dispose();
     answers.clear();
     answeredHere.clear();
@@ -959,6 +963,14 @@ export function createPanel(ports: PanelPorts) {
         el('li', '', list).textContent = `${item.title} · ${t('world.brief.dueAgo', { when: ago(item.dueAt, now) })}`;
       }
     }
+    const projectPath = identity.isProject
+      ? (brief.board?.projectPath || (brief.person.team && brief.person.team !== 'router' && brief.person.team !== 'watchdog' ? brief.person.team : ''))
+      : '';
+    if (projectPath) {
+      if (!paperShowcase) paperShowcase = createProjectPaperShowcase({ projectPath, variant: 'world' });
+      else paperShowcase.setProjectPath(projectPath);
+      body.append(paperShowcase.el);
+    } else if (paperShowcase) { paperShowcase.destroy(); paperShowcase = null; }
     payrollAndHarness(body, brief, identity);
     if (person.role === 'worker') workerNow(body, brief);
     else leadNow(body, brief, now);

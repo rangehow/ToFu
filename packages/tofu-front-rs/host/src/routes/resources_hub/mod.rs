@@ -19,6 +19,7 @@ mod snapshot;
 mod snapshot_infra;
 mod snapshot_services;
 mod snapshot_supply;
+mod stats;
 #[cfg(test)]
 mod tests;
 

@@ -529,20 +529,38 @@ pub fn build_l1_content_stub(
                 return content_text.to_owned();
             }
             let lines: Vec<&str> = content_text.lines().collect();
-            let head_raw: String = lines
-                .iter()
-                .take(10)
-                .map(|l| utf8_prefix_by_bytes(l, 200))
-                .collect::<Vec<_>>()
-                .join("\n");
-            let head = utf8_prefix_by_bytes(&head_raw, 600);
-            let tail_start = lines.len().saturating_sub(10);
-            let tail_raw: String = lines[tail_start..]
-                .iter()
-                .map(|l| utf8_prefix_by_bytes(l, 200))
-                .collect::<Vec<_>>()
-                .join("\n");
-            let tail = utf8_suffix_by_bytes(&tail_raw, 600);
+            let (head, tail) = if lines.len() <= 2 {
+                // Single/two-line oversized payload (e.g. minified JSON): take non-overlapping
+                // byte prefix and suffix instead of repeating the same truncated prefix twice.
+                let h = utf8_prefix_by_bytes(content_text, 600).to_owned();
+                let t = if content_text.len() > h.len() {
+                    let rem = content_text.len().saturating_sub(h.len()).min(600);
+                    utf8_suffix_by_bytes(content_text, rem).to_owned()
+                } else {
+                    String::new()
+                };
+                (h, t)
+            } else {
+                let head_raw: String = lines
+                    .iter()
+                    .take(10)
+                    .map(|l| utf8_prefix_by_bytes(l, 200))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let h = utf8_prefix_by_bytes(&head_raw, 600).to_owned();
+                let tail_start = lines.len().saturating_sub(10).max(10.min(lines.len()));
+                let t = if tail_start < lines.len() {
+                    let tail_raw: String = lines[tail_start..]
+                        .iter()
+                        .map(|l| utf8_prefix_by_bytes(l, 200))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    utf8_suffix_by_bytes(&tail_raw, 600).to_owned()
+                } else {
+                    String::new()
+                };
+                (h, t)
+            };
 
             let status = if *is_error { "err" } else { "ok" };
             let diag_section = if *is_error {
@@ -555,9 +573,14 @@ pub fn build_l1_content_stub(
             } else {
                 String::new()
             };
+            let tail_section = if tail.is_empty() || tail == head {
+                String::new()
+            } else {
+                format!("\n--- TAIL ---\n{tail}")
+            };
 
             format!(
-                "[ToolReceipt seq={seq_no} tool={tool_name} status={status} total_bytes={} sha256={}]\n--- HEAD ---\n{head}{diag_section}\n--- TAIL ---\n{tail}\n[EndReceipt: call recall_span(seq_start={seq_no}, seq_end={seq_no}, byte_offset=0) to paginate full output]",
+                "[ToolReceipt seq={seq_no} tool={tool_name} status={status} total_bytes={} sha256={}]\n--- HEAD ---\n{head}{diag_section}{tail_section}\n[EndReceipt: call recall_span(seq_start={seq_no}, seq_end={seq_no}, byte_offset=0) to paginate full output]",
                 content_text.len(),
                 short_sha_hex(sha256_hash)
             )

@@ -7,6 +7,12 @@ import { createButton, createTabs, type TabsHandle } from '../../ui';
 import { featureRegistry } from '../../feature-registry';
 import { t, type I18nKey } from '../../i18n';
 import { submitTurnIntent } from '../../conversation/application/turn-intent';
+import { renderLibraryPdfQuickNav, renderProjectFastReadGuide } from './fast-read-guide';
+import {
+  buildManuscriptContextText,
+  type PaperManuscriptOverview,
+  type PaperProjectOverview,
+} from './project-overview-client';
 
 type State = Record<string, any>;
 const state = (): State => featureRegistry as unknown as State;
@@ -79,13 +85,39 @@ export function renderPaperWorkbench(failed = false): void {
   const shared = state(); const view = shared._reportView?.('report');
   const hasSource = Boolean(shared._paperHash || shared._paperParsedText || shared._paperPdfUrl);
   const fragment = document.createDocumentFragment();
-  const header = text('header', 'paper-workbench-header', '');
-  header.append(text('p', 'paper-workbench-eyebrow', tr('paper.workbenchEyebrow')),
-    text('h1', 'paper-workbench-title', shared._paperFileName || tr('paper.workbenchNoSource')));
-  const provenance = [shared._paperArxivId ? `arXiv ${shared._paperArxivId}` : '',
-    shared._paperTotalPages ? `${shared._paperTotalPages} ${tr('paper.workbenchPages')}` : ''].filter(Boolean);
-  header.append(text('p', 'paper-workbench-provenance', provenance.join(' · ') || tr('paper.workbenchSourceHint')));
-  fragment.append(header);
+  const applyProjectManuscriptToViewer = (ms: PaperManuscriptOverview) => {
+    shared._paperFileName = ms.title;
+    shared._paperPdfUrl = ms.pdf_url || '';
+    shared._paperTotalPages = ms.page_count || 0;
+    shared._paperParsedText = buildManuscriptContextText(ms);
+    shared._updatePaperTitles?.();
+    if (ms.pdf_url) void shared._loadPaperPdf?.(ms.pdf_url);
+    else shared._showProjectSourceOnlyLanding?.(ms);
+    renderPaperWorkbench();
+  };
+  const projectRendered = renderProjectFastReadGuide(fragment, {
+    onRerender: () => renderPaperWorkbench(failed),
+    onSwitchManuscript: ms => applyProjectManuscriptToViewer(ms),
+    onRefreshed: (ov: PaperProjectOverview) => {
+      const next = ov.manuscripts.find(m => m.id === ov.primary_manuscript_id) ?? ov.manuscripts[0];
+      if (next) applyProjectManuscriptToViewer(next);
+      else renderPaperWorkbench();
+    },
+  });
+
+  const overviewTabBtn = tabs?.el.querySelector<HTMLElement>('[role="tab"][data-paper-tab="overview"]');
+  if (overviewTabBtn) {
+    overviewTabBtn.textContent = tr(projectRendered ? 'paper.fastRead.tabLabel' : 'paper.workbenchTab');
+  }
+  if (!projectRendered) {
+    const header = text('header', 'paper-workbench-header', '');
+    header.append(text('p', 'paper-workbench-eyebrow', tr('paper.workbenchEyebrow')),
+      text('h1', 'paper-workbench-title', shared._paperFileName || tr('paper.workbenchNoSource')));
+    const provenance = [shared._paperArxivId ? `arXiv ${shared._paperArxivId}` : '',
+      shared._paperTotalPages ? `${shared._paperTotalPages} ${tr('paper.workbenchPages')}` : ''].filter(Boolean);
+    header.append(text('p', 'paper-workbench-provenance', provenance.join(' · ') || tr('paper.workbenchSourceHint')));
+    fragment.append(header);
+  }
 
   const brief = text('section', 'paper-workbench-brief', '');
   const insight = shared._paperXpGet?.(view, '_xpInsight') || view?._xpInsight;
@@ -157,43 +189,46 @@ export function renderPaperWorkbench(failed = false): void {
   for (const button of controls.querySelectorAll('button')) button.disabled = !hasSource;
   brief.append(controls); fragment.append(brief);
 
-  const roadmap = text('section', 'paper-workbench-roadmap', '');
-  roadmap.append(text('h2', 'paper-workbench-section-title', tr('paper.workbenchReadingPath')));
-  const headings = Array.from(article?.querySelectorAll<HTMLElement>(':scope > h2, :scope > h3') || []).slice(0, 6);
-  if (headings.length) {
-    const list = document.createElement('ol'); list.className = 'paper-workbench-outline';
-    headings.forEach((heading, index) => {
-      const row = document.createElement('li');
-      row.append(text('span', 'paper-workbench-number', String(index + 1).padStart(2, '0')));
-      const body = text('div', 'paper-workbench-outline-body', '');
-      body.append(text('h3', 'paper-workbench-outline-title', heading.textContent?.trim() || tr('paper.workbenchReadReport')));
-      let next = heading.nextElementSibling;
-      while (next && !next.matches('p,h2,h3')) next = next.nextElementSibling;
-      if (next?.matches('p')) body.append(text('p', 'paper-workbench-excerpt', (next.textContent || '').slice(0, 170)));
-      body.append(createButton({ label: tr('paper.workbenchReadSection'), size: 'sm',
-        variant: 'ghost', onClick: () => {
-          open('report');
-          // The report owner can repaint on tab entry. Resolve the new heading.
-          const next = report?.querySelector('.paper-report-article')?.querySelectorAll<HTMLElement>(':scope > h2, :scope > h3')[index];
-          if (next) scrollReportElement(next, Boolean(shared.prefersReducedMotion?.()));
-        } }));
-      row.append(body); list.append(row);
-    }); roadmap.append(list);
-  } else {
-    const prompts: I18nKey[] = ['paper.workbenchQuestionProblem', 'paper.workbenchQuestionMethod',
-      'paper.workbenchQuestionEvidence', 'paper.workbenchQuestionLimits'];
-    const list = text('div', 'paper-workbench-questions', '');
-    prompts.forEach((key, index) => {
-      const row = text('div', 'paper-workbench-question', '');
-      const body = text('div', 'paper-workbench-outline-body', '');
-      body.append(text('p', 'paper-workbench-outline-title', tr(key)),
-        createButton({ label: tr('paper.workbenchAskQuestion'), variant: 'ghost', size: 'sm', disabled: !hasSource,
-          onClick: () => { shared._paperAskQuestion?.(tr(key)); } }));
-      row.append(text('span', 'paper-workbench-number', String(index + 1).padStart(2, '0')), body);
-      list.append(row);
-    }); roadmap.append(list);
+  if (!projectRendered) {
+    renderLibraryPdfQuickNav(fragment, () => renderPaperWorkbench(failed));
+    const roadmap = text('section', 'paper-workbench-roadmap', '');
+    roadmap.append(text('h2', 'paper-workbench-section-title', tr('paper.workbenchReadingPath')));
+    const headings = Array.from(article?.querySelectorAll<HTMLElement>(':scope > h2, :scope > h3') || []).slice(0, 6);
+    if (headings.length) {
+      const list = document.createElement('ol'); list.className = 'paper-workbench-outline';
+      headings.forEach((heading, index) => {
+        const row = document.createElement('li');
+        row.append(text('span', 'paper-workbench-number', String(index + 1).padStart(2, '0')));
+        const body = text('div', 'paper-workbench-outline-body', '');
+        body.append(text('h3', 'paper-workbench-outline-title', heading.textContent?.trim() || tr('paper.workbenchReadReport')));
+        let next = heading.nextElementSibling;
+        while (next && !next.matches('p,h2,h3')) next = next.nextElementSibling;
+        if (next?.matches('p')) body.append(text('p', 'paper-workbench-excerpt', (next.textContent || '').slice(0, 170)));
+        body.append(createButton({ label: tr('paper.workbenchReadSection'), size: 'sm',
+          variant: 'ghost', onClick: () => {
+            open('report');
+            // The report owner can repaint on tab entry. Resolve the new heading.
+            const next = report?.querySelector('.paper-report-article')?.querySelectorAll<HTMLElement>(':scope > h2, :scope > h3')[index];
+            if (next) scrollReportElement(next, Boolean(shared.prefersReducedMotion?.()));
+          } }));
+        row.append(body); list.append(row);
+      }); roadmap.append(list);
+    } else {
+      const prompts: I18nKey[] = ['paper.workbenchQuestionProblem', 'paper.workbenchQuestionMethod',
+        'paper.workbenchQuestionEvidence', 'paper.workbenchQuestionLimits'];
+      const list = text('div', 'paper-workbench-questions', '');
+      prompts.forEach((key, index) => {
+        const row = text('div', 'paper-workbench-question', '');
+        const body = text('div', 'paper-workbench-outline-body', '');
+        body.append(text('p', 'paper-workbench-outline-title', tr(key)),
+          createButton({ label: tr('paper.workbenchAskQuestion'), variant: 'ghost', size: 'sm', disabled: !hasSource,
+            onClick: () => { shared._paperAskQuestion?.(tr(key)); } }));
+        row.append(text('span', 'paper-workbench-number', String(index + 1).padStart(2, '0')), body);
+        list.append(row);
+      }); roadmap.append(list);
+    }
+    fragment.append(roadmap);
   }
-  fragment.append(roadmap);
 
   const studio = text('section', 'paper-workbench-studio', '');
   const studioHead = text('div', 'paper-workbench-studio-heading', '');

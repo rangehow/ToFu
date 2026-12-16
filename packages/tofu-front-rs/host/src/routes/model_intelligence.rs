@@ -1,5 +1,4 @@
-//! Native Rust handlers for owner-scoped model intelligence endpoints
-//! (mirrors `packages/tofu-front-rs/host/src/routes` + `lib/model_catalog/{aa,aa_key,openrouter}.py`):
+//! Native Rust handlers for owner-scoped model intelligence endpoints:
 //! - `GET` / `HEAD` `/api/v4/model-intelligence/aa`
 //! - `POST` `/api/v4/model-intelligence/aa/refresh`
 //! - `PUT` `/api/v4/model-intelligence/aa/key`
@@ -18,15 +17,32 @@ use crate::routes::{
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
+use tofu_model_routing::creator_identity::FAMILY_BRAND_KEYS;
 
 const AA_SECRET_REFERENCE: &str = "settings_model_intelligence_aa";
 const MAX_API_KEY_CHARS: usize = 256;
 const DEFAULT_TTL_SECS: f64 = 86_400.0;
 const AA_CACHE_SCHEMA: i64 = 2;
 const OPENROUTER_MODELS_URL: &str = "https://openrouter.ai/api/v1/models";
-const AA_MODELS_URL: &str = "https://artificialanalysis.ai/api/v2/data/llms/models";
+/// Current Artificial Analysis v2 paginated language-models endpoint
+/// (replaces retired `/api/v2/data/llms/models` which returns HTTP 410 Gone).
+const AA_MODELS_URL: &str = "https://artificialanalysis.ai/api/v2/language/models/free";
+const AA_MAX_DATASET_ROWS: usize = 4096;
+const AA_MAX_DATASET_PAGES: usize = 24;
+const AA_FETCH_TIMEOUT_SECS: u64 = 8;
+const AA_PERFORMANCE_FIELDS: &[(&str, &str)] = &[
+    ("output_tokens_per_second", "mean_output_tokens_per_second"),
+    (
+        "time_to_first_token_seconds",
+        "mean_time_to_first_token_seconds",
+    ),
+    (
+        "time_to_first_answer_token_seconds",
+        "mean_time_to_first_answer_token_seconds",
+    ),
+];
 const MAX_OPENROUTER_ROWS: usize = 2048;
 const DRIFT_TOLERANCE: f64 = 0.25;
 
@@ -515,119 +531,562 @@ async fn fetch_openrouter_dataset_live() -> Result<Vec<Value>, String> {
     parse_openrouter_dataset(&val)
 }
 
+// ── Artificial Analysis dataset parsing, disk cache, score & speed projection ──
+
+fn normalize_alnum(text: &str) -> String {
+    text.chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .map(|ch| ch.to_ascii_lowercase())
+        .collect()
+}
+
+fn normalize_name_val(value: Option<&Value>) -> String {
+    value
+        .and_then(Value::as_str)
+        .map(normalize_alnum)
+        .unwrap_or_default()
+}
+
+fn aa_index_version(value: Option<&Value>) -> Value {
+    match value {
+        Some(Value::Number(n)) if n.as_f64().is_some_and(|v| v.is_finite() && v > 0.0) => {
+            Value::Number(n.clone())
+        }
+        _ => Value::Null,
+    }
+}
+
+fn aa_measurement(value: Option<&Value>) -> Option<f64> {
+    match value {
+        Some(Value::Number(n)) => n.as_f64().filter(|&v| v.is_finite() && v >= 0.0),
+        _ => None,
+    }
+}
+
+fn aa_opt_f64(value: Option<f64>) -> Value {
+    value.map_or(Value::Null, |v| json!(v))
+}
+
+fn aa_str_trimmed(value: Option<&Value>) -> String {
+    value
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_owned()
+}
+
+fn aa_key_array(parts: &[&str]) -> Vec<Value> {
+    let mut set = BTreeSet::new();
+    for part in parts {
+        let norm = normalize_alnum(part);
+        if !norm.is_empty() {
+            set.insert(norm);
+        }
+    }
+    set.into_iter().map(Value::String).collect()
+}
+
+fn aa_creator_identities(creator: &str) -> HashSet<String> {
+    let mut identities = HashSet::new();
+    if !creator.is_empty() {
+        identities.insert(creator.to_owned());
+    }
+    for &(family, brands) in FAMILY_BRAND_KEYS {
+        let mut keys = HashSet::new();
+        let fam_norm = normalize_alnum(family);
+        if !fam_norm.is_empty() {
+            keys.insert(fam_norm);
+        }
+        for &brand in brands {
+            let b_norm = normalize_alnum(brand);
+            if !b_norm.is_empty() {
+                keys.insert(b_norm);
+            }
+        }
+        if keys.contains(creator) {
+            identities.extend(keys);
+        }
+    }
+    identities
+}
+
+fn extract_str_slice(value: Option<&Value>) -> Vec<&str> {
+    value
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default()
+}
+
+fn parse_aa_dataset(payload: &Value) -> Result<Vec<Value>, String> {
+    let Some(rows) = payload
+        .as_object()
+        .and_then(|obj| obj.get("data"))
+        .and_then(Value::as_array)
+    else {
+        return Err("Artificial Analysis payload is missing its data array".to_owned());
+    };
+
+    let mut parsed = Vec::new();
+    let empty_perf = Map::new();
+    for raw in rows.iter().take(AA_MAX_DATASET_ROWS) {
+        let Some(raw_obj) = raw.as_object() else {
+            continue;
+        };
+        let Some(evaluations) = raw_obj.get("evaluations").and_then(Value::as_object) else {
+            continue;
+        };
+        let performance = raw_obj
+            .get("performance_v3")
+            .and_then(Value::as_object)
+            .unwrap_or(&empty_perf);
+
+        let name = aa_str_trimmed(raw_obj.get("name"));
+        let slug = aa_str_trimmed(raw_obj.get("slug"));
+        let creator_name = raw_obj
+            .get("model_creator")
+            .and_then(Value::as_object)
+            .map_or_else(String::new, |c| aa_str_trimmed(c.get("name")));
+
+        let keys = aa_key_array(&[&name, &slug]);
+        if keys.is_empty() {
+            continue;
+        }
+        let creator_keys = aa_key_array(&[&creator_name]);
+
+        let mut row = Map::new();
+        row.insert("aa_name".to_owned(), Value::String(name));
+        row.insert("aa_slug".to_owned(), Value::String(slug));
+        row.insert("aa_creator".to_owned(), Value::String(creator_name));
+        row.insert(
+            "intelligence".to_owned(),
+            aa_opt_f64(aa_measurement(
+                evaluations.get("artificial_analysis_intelligence_index"),
+            )),
+        );
+        row.insert(
+            "coding".to_owned(),
+            aa_opt_f64(aa_measurement(
+                evaluations.get("artificial_analysis_coding_index"),
+            )),
+        );
+        row.insert(
+            "agentic".to_owned(),
+            aa_opt_f64(aa_measurement(
+                evaluations.get("artificial_analysis_agentic_index"),
+            )),
+        );
+        row.insert(
+            "math".to_owned(),
+            aa_opt_f64(aa_measurement(
+                evaluations.get("artificial_analysis_math_index"),
+            )),
+        );
+        for &(field, source) in AA_PERFORMANCE_FIELDS {
+            row.insert(
+                field.to_owned(),
+                aa_opt_f64(aa_measurement(performance.get(source))),
+            );
+        }
+        row.insert("_keys".to_owned(), Value::Array(keys));
+        row.insert("_creator_keys".to_owned(), Value::Array(creator_keys));
+        parsed.push(Value::Object(row));
+    }
+    Ok(parsed)
+}
+
+fn parse_aa_page(
+    payload: &Value,
+    page: usize,
+) -> Result<(Vec<Value>, Value, Option<usize>), String> {
+    let models = parse_aa_dataset(payload)?;
+    let idx_ver = payload.as_object().map_or(Value::Null, |o| {
+        aa_index_version(o.get("intelligence_index_version"))
+    });
+    let next_page = payload
+        .as_object()
+        .and_then(|o| o.get("pagination"))
+        .and_then(Value::as_object)
+        .and_then(|p| {
+            if p.get("has_more") != Some(&Value::Bool(true)) {
+                return None;
+            }
+            let reported = p
+                .get("page")
+                .and_then(Value::as_u64)
+                .and_then(|v| usize::try_from(v).ok())
+                .unwrap_or(page);
+            let next = reported.saturating_add(1);
+            (next > page).then_some(next)
+        });
+    Ok((models, idx_ver, next_page))
+}
+
+fn hydrate_aa_cached_rows(raw_models: &[Value]) -> Vec<Value> {
+    let mut models = Vec::with_capacity(raw_models.len().min(AA_MAX_DATASET_ROWS));
+    for raw in raw_models.iter().take(AA_MAX_DATASET_ROWS) {
+        let Some(raw_obj) = raw.as_object() else {
+            continue;
+        };
+        let mut row = raw_obj.clone();
+        let name = aa_str_trimmed(row.get("aa_name"));
+        let slug = aa_str_trimmed(row.get("aa_slug"));
+        let creator = aa_str_trimmed(row.get("aa_creator"));
+        row.insert(
+            "_keys".to_owned(),
+            Value::Array(aa_key_array(&[&name, &slug])),
+        );
+        row.insert(
+            "_creator_keys".to_owned(),
+            Value::Array(aa_key_array(&[&creator])),
+        );
+        models.push(Value::Object(row));
+    }
+    models
+}
+
+fn read_aa_disk_cache(data_dir: &Path) -> Option<(f64, Value, Vec<Value>)> {
+    let path = data_dir.join("aa_index").join("models.json");
+    let text = std::fs::read_to_string(&path).ok()?;
+    let Value::Object(cached) = serde_json::from_str::<Value>(&text).ok()? else {
+        return None;
+    };
+    if cached.get("schema").and_then(Value::as_i64) != Some(AA_CACHE_SCHEMA) {
+        return None;
+    }
+    let fetched_at = cached.get("fetched_at").and_then(Value::as_f64)?;
+    if !fetched_at.is_finite() {
+        return None;
+    }
+    let raw_models = cached.get("models").and_then(Value::as_array)?;
+    let idx_ver = aa_index_version(cached.get("index_version"));
+    let rows = hydrate_aa_cached_rows(raw_models);
+    Some((fetched_at, idx_ver, rows))
+}
+
+fn write_aa_disk_cache(data_dir: &Path, fetched_at: f64, index_version: &Value, rows: &[Value]) {
+    let path = data_dir.join("aa_index").join("models.json");
+    let mut public_rows = Vec::with_capacity(rows.len().min(AA_MAX_DATASET_ROWS));
+    for row in rows.iter().take(AA_MAX_DATASET_ROWS) {
+        if let Some(obj) = row.as_object() {
+            let mut clean = Map::with_capacity(obj.len());
+            for (k, v) in obj {
+                if k != "_keys" && k != "_creator_keys" {
+                    clean.insert(k.clone(), v.clone());
+                }
+            }
+            public_rows.push(Value::Object(clean));
+        }
+    }
+    let payload = json!({
+        "schema": AA_CACHE_SCHEMA,
+        "fetched_at": fetched_at,
+        "index_version": index_version,
+        "models": public_rows,
+    });
+    let _ = update_json_file_atomic(&path, json!({}), false, |_| {
+        Ok::<(Option<Value>, ()), String>((Some(payload), ()))
+    });
+}
+
+fn match_aa_model_index(model: &Value, rows: &[Value]) -> Option<usize> {
+    let model_id_val = model.get("model_id");
+    let mut names: HashSet<String> = HashSet::new();
+    let mid_norm = normalize_name_val(model_id_val);
+    if !mid_norm.is_empty() {
+        names.insert(mid_norm);
+    }
+    let display_norm = normalize_name_val(model.get("display_name"));
+    if !display_norm.is_empty() {
+        names.insert(display_norm);
+    }
+    if let Some(mid_str) = model_id_val.and_then(Value::as_str) {
+        if let Some((_, leaf)) = mid_str.rsplit_once('/') {
+            let leaf_norm = normalize_alnum(leaf);
+            if !leaf_norm.is_empty() {
+                names.insert(leaf_norm);
+            }
+        }
+    }
+    if names.is_empty() {
+        return None;
+    }
+
+    let identities = aa_creator_identities(&normalize_name_val(model.get("creator_id")));
+    let any_creator_keys = rows
+        .iter()
+        .any(|row| !extract_str_slice(row.get("_creator_keys")).is_empty());
+
+    let mut matched: Option<usize> = None;
+    for (idx, row) in rows.iter().enumerate() {
+        if !identities.is_empty() && any_creator_keys {
+            let row_creators = extract_str_slice(row.get("_creator_keys"));
+            let creator_ok = row_creators.iter().any(|&ck| {
+                identities
+                    .iter()
+                    .any(|id| ck == id || ck.starts_with(id.as_str()) || id.starts_with(ck))
+            });
+            if !creator_ok {
+                continue;
+            }
+        }
+        let row_keys = extract_str_slice(row.get("_keys"));
+        if row_keys.iter().any(|&k| names.contains(k)) {
+            if matched.is_some() {
+                return None;
+            }
+            matched = Some(idx);
+        }
+    }
+    matched
+}
+
+fn speed_reference_stats(rows: &[Value]) -> Option<(f64, usize)> {
+    let mut speeds: Vec<f64> = rows
+        .iter()
+        .filter_map(|row| aa_measurement(row.get("output_tokens_per_second")))
+        .collect();
+    if speeds.is_empty() {
+        return None;
+    }
+    speeds.sort_by(f64::total_cmp);
+    let n = speeds.len();
+    let median = if n % 2 == 1 {
+        speeds[n / 2]
+    } else {
+        (speeds[n / 2 - 1] + speeds[n / 2]) / 2.0
+    };
+    Some((median, n))
+}
+
+fn project_aa_block(
+    models: &[Value],
+    status: &str,
+    fetched_at: Option<f64>,
+    index_version: Value,
+    rows: &[Value],
+    key_source: &str,
+    key_hint: &str,
+) -> Value {
+    let reference = speed_reference_stats(rows);
+    let mut scores = Map::new();
+    let mut speeds = Map::new();
+
+    for model in models {
+        let Some(model_obj) = model.as_object() else {
+            continue;
+        };
+        let Some(idx) = match_aa_model_index(model, rows) else {
+            continue;
+        };
+        let matched = &rows[idx];
+        let skey = model_key(model_obj);
+        if let Some(tps) = aa_measurement(matched.get("output_tokens_per_second")) {
+            let fast = reference.is_some_and(|(median, _)| tps > median);
+            speeds.insert(
+                skey.clone(),
+                json!({
+                    "output_tokens_per_second": tps,
+                    "time_to_first_token_seconds": aa_opt_f64(aa_measurement(
+                        matched.get("time_to_first_token_seconds"),
+                    )),
+                    "time_to_first_answer_token_seconds": aa_opt_f64(aa_measurement(
+                        matched.get("time_to_first_answer_token_seconds"),
+                    )),
+                    "fast": fast,
+                    "aa_name": aa_str_trimmed(matched.get("aa_name")),
+                    "aa_slug": aa_str_trimmed(matched.get("aa_slug")),
+                }),
+            );
+        }
+        let metrics = [
+            (
+                "intelligence",
+                matched.get("intelligence").cloned().unwrap_or(Value::Null),
+            ),
+            (
+                "coding",
+                matched.get("coding").cloned().unwrap_or(Value::Null),
+            ),
+            (
+                "agentic",
+                matched.get("agentic").cloned().unwrap_or(Value::Null),
+            ),
+            ("math", matched.get("math").cloned().unwrap_or(Value::Null)),
+        ];
+        if metrics.iter().all(|(_, v)| v.is_null()) {
+            continue;
+        }
+        let mut entry = Map::new();
+        for (metric, val) in metrics {
+            entry.insert(metric.to_owned(), val);
+        }
+        entry.insert(
+            "aa_name".to_owned(),
+            Value::String(aa_str_trimmed(matched.get("aa_name"))),
+        );
+        entry.insert(
+            "aa_slug".to_owned(),
+            Value::String(aa_str_trimmed(matched.get("aa_slug"))),
+        );
+        scores.insert(skey, Value::Object(entry));
+    }
+
+    let speed_ref_json = reference.map_or(Value::Null, |(median, count)| {
+        json!({
+            "median_output_tokens_per_second": median,
+            "measured_models": count,
+        })
+    });
+
+    json!({
+        "status": status,
+        "source": "Artificial Analysis",
+        "source_url": "https://artificialanalysis.ai/",
+        "fetched_at": fetched_at,
+        "index_version": index_version,
+        "key_source": key_source,
+        "key_hint": key_hint,
+        "scores": scores,
+        "speeds": speeds,
+        "speed_reference": speed_ref_json,
+    })
+}
+
+async fn fetch_aa_dataset_from_base_url(
+    base_url: &str,
+    api_key: &str,
+) -> Result<(Value, Vec<Value>), String> {
+    if api_key.trim().is_empty() {
+        return Err("Artificial Analysis API key is empty".to_owned());
+    }
+    let headers = vec![
+        ("x-api-key".to_owned(), api_key.to_owned()),
+        ("accept".to_owned(), "application/json".to_owned()),
+    ];
+    let mut all_rows: Vec<Value> = Vec::new();
+    let mut index_version = Value::Null;
+    let mut page = 1usize;
+
+    while page <= AA_MAX_DATASET_PAGES && all_rows.len() < AA_MAX_DATASET_ROWS {
+        let url = if page == 1 {
+            base_url.to_owned()
+        } else {
+            let sep = if base_url.contains('?') { '&' } else { '?' };
+            format!("{base_url}{sep}page={page}")
+        };
+        let resp = request_bytes(
+            "GET",
+            &url,
+            &headers,
+            None,
+            AA_FETCH_TIMEOUT_SECS,
+            true,
+            16 * 1024 * 1024,
+        )
+        .await
+        .map_err(|e| format!("AA fetch failed on page {page}: {}", e.detail))?;
+        if !(200..300).contains(&resp.status) {
+            return Err(format!(
+                "Artificial Analysis returned HTTP {} on page {page}",
+                resp.status
+            ));
+        }
+        let parsed: Value = serde_json::from_slice(&resp.body)
+            .map_err(|e| format!("Invalid Artificial Analysis JSON on page {page}: {e}"))?;
+        let (page_rows, page_ver, next_page) = parse_aa_page(&parsed, page)?;
+        if index_version.is_null() && !page_ver.is_null() {
+            index_version = page_ver;
+        }
+        all_rows.extend(page_rows);
+        let Some(next) = next_page else {
+            break;
+        };
+        page = next;
+    }
+    all_rows.truncate(AA_MAX_DATASET_ROWS);
+    Ok((index_version, all_rows))
+}
+
 async fn refresh_aa_block_live(
     routes: &NativeRoutes,
+    models: &[Value],
     api_key: &str,
     key_source: &str,
     key_hint: &str,
 ) -> Value {
-    let headers = vec![("x-api-key".to_owned(), api_key.to_owned())];
     let now = now_seconds();
-    let cache_path = routes.data_dir().join("aa_index").join("models.json");
-    match request_bytes(
-        "GET",
-        AA_MODELS_URL,
-        &headers,
-        None,
-        12,
-        true,
-        16 * 1024 * 1024,
-    )
-    .await
-    {
-        Ok(resp) if (200..300).contains(&resp.status) => {
-            if let Ok(parsed) = serde_json::from_slice::<Value>(&resp.body) {
-                let rows = parsed.get("data").cloned().unwrap_or_else(|| json!([]));
-                let doc = json!({
-                    "schema": AA_CACHE_SCHEMA,
-                    "fetched_at": now,
-                    "index_version": "v2",
-                    "models": rows,
-                });
-                let _ = update_json_file_atomic(&cache_path, json!({}), false, |_| {
-                    Ok::<(Option<Value>, ()), String>((Some(doc), ()))
-                });
-                return json!({
-                    "status": "ok",
-                    "source": "Artificial Analysis",
-                    "source_url": "https://artificialanalysis.ai/",
-                    "fetched_at": now,
-                    "index_version": "v2",
-                    "key_source": key_source,
-                    "key_hint": key_hint,
-                    "scores": {},
-                    "speeds": {},
-                    "speed_reference": null,
-                });
-            }
-            json!({
-                "status": "unavailable",
-                "source": "Artificial Analysis",
-                "source_url": "https://artificialanalysis.ai/",
-                "fetched_at": null,
-                "index_version": null,
-                "key_source": key_source,
-                "key_hint": key_hint,
-                "scores": {},
-                "speeds": {},
-                "speed_reference": null,
-            })
+    let data_dir = routes.data_dir();
+    match fetch_aa_dataset_from_base_url(AA_MODELS_URL, api_key).await {
+        Ok((index_version, rows)) => {
+            write_aa_disk_cache(&data_dir, now, &index_version, &rows);
+            project_aa_block(
+                models,
+                "ok",
+                Some(now),
+                index_version,
+                &rows,
+                key_source,
+                key_hint,
+            )
         }
-        _ => json!({
-            "status": "unavailable",
-            "source": "Artificial Analysis",
-            "source_url": "https://artificialanalysis.ai/",
-            "fetched_at": null,
-            "index_version": null,
-            "key_source": key_source,
-            "key_hint": key_hint,
-            "scores": {},
-            "speeds": {},
-            "speed_reference": null,
-        }),
+        Err(err) => {
+            eprintln!("[model-intelligence] AA live refresh failed: {err}");
+            if let Some((fetched_at, index_version, rows)) = read_aa_disk_cache(&data_dir) {
+                return project_aa_block(
+                    models,
+                    "stale",
+                    Some(fetched_at),
+                    index_version,
+                    &rows,
+                    key_source,
+                    key_hint,
+                );
+            }
+            project_aa_block(
+                models,
+                "unavailable",
+                None,
+                Value::Null,
+                &[],
+                key_source,
+                key_hint,
+            )
+        }
     }
 }
 
-fn read_aa_cached_block(routes: &NativeRoutes, key_source: &str, key_hint: &str) -> Value {
-    let cache_path = routes.data_dir().join("aa_index").join("models.json");
-    if let Ok(text) = std::fs::read_to_string(&cache_path) {
-        if let Ok(Value::Object(cached)) = serde_json::from_str::<Value>(&text) {
-            if cached.get("schema").and_then(Value::as_i64) == Some(AA_CACHE_SCHEMA) {
-                if let Some(fetched_at) = cached.get("fetched_at").and_then(Value::as_f64) {
-                    let age = now_seconds() - fetched_at;
-                    let status = if age >= 0.0 && age < ttl_secs("TOFU_AA_CACHE_TTL_SECONDS") {
-                        "ok"
-                    } else {
-                        "stale"
-                    };
-                    return json!({
-                        "status": status,
-                        "source": "Artificial Analysis",
-                        "source_url": "https://artificialanalysis.ai/",
-                        "fetched_at": fetched_at,
-                        "index_version": cached.get("index_version").cloned().unwrap_or(Value::Null),
-                        "key_source": key_source,
-                        "key_hint": key_hint,
-                        "scores": {},
-                        "speeds": {},
-                        "speed_reference": null,
-                    });
-                }
-            }
-        }
+fn read_aa_cached_block(
+    routes: &NativeRoutes,
+    models: &[Value],
+    key_source: &str,
+    key_hint: &str,
+) -> Value {
+    if let Some((fetched_at, index_version, rows)) = read_aa_disk_cache(&routes.data_dir()) {
+        let age = now_seconds() - fetched_at;
+        let status = if age >= 0.0 && age < ttl_secs("TOFU_AA_CACHE_TTL_SECONDS") {
+            "ok"
+        } else {
+            "stale"
+        };
+        return project_aa_block(
+            models,
+            status,
+            Some(fetched_at),
+            index_version,
+            &rows,
+            key_source,
+            key_hint,
+        );
     }
-    json!({
-        "status": "unavailable",
-        "source": "Artificial Analysis",
-        "source_url": "https://artificialanalysis.ai/",
-        "fetched_at": null,
-        "index_version": null,
-        "key_source": key_source,
-        "key_hint": key_hint,
-        "scores": {},
-        "speeds": {},
-        "speed_reference": null,
-    })
+    project_aa_block(
+        models,
+        "unavailable",
+        None,
+        Value::Null,
+        &[],
+        key_source,
+        key_hint,
+    )
 }
 
 pub(crate) async fn handle(
@@ -668,7 +1127,9 @@ pub(crate) async fn handle(
             } else {
                 ("env", secret_hint(&env_key))
             };
-            let block = read_aa_cached_block(routes, key_source, &key_hint);
+            let (doc, _) = load_owner_routing(routes, owner_user_id, &tenant_id).await;
+            let models = doc_models(&doc);
+            let block = read_aa_cached_block(routes, &models, key_source, &key_hint);
             Some(v4_conditional_read_response(
                 method,
                 headers,
@@ -705,7 +1166,10 @@ pub(crate) async fn handle(
                     request_id,
                 ));
             };
-            let block = refresh_aa_block_live(routes, &effective_key, key_source, &key_hint).await;
+            let (doc, _) = load_owner_routing(routes, owner_user_id, &tenant_id).await;
+            let models = doc_models(&doc);
+            let block =
+                refresh_aa_block_live(routes, &models, &effective_key, key_source, &key_hint).await;
             Some(v4_json_response(
                 method,
                 StatusCode::OK,
@@ -766,8 +1230,11 @@ pub(crate) async fn handle(
                 let block = if env_key.is_empty() {
                     aa_no_key_block()
                 } else {
+                    let (doc, _) =
+                        load_owner_routing(routes, owner_user_id, &tenant_id_str(principal)).await;
+                    let models = doc_models(&doc);
                     let h = secret_hint(&env_key);
-                    read_aa_cached_block(routes, "env", &h)
+                    read_aa_cached_block(routes, &models, "env", &h)
                 };
                 return Some(v4_json_response(
                     method,
@@ -789,7 +1256,7 @@ pub(crate) async fn handle(
             let hint = secret_hint(normalized);
             let mut put_payload = Map::new();
             put_payload.insert("owner_user_id".to_owned(), Value::from(owner_user_id));
-            put_payload.insert("tenant_id".to_owned(), Value::String(tenant_id));
+            put_payload.insert("tenant_id".to_owned(), Value::String(tenant_id.clone()));
             put_payload.insert(
                 "secret_reference".to_owned(),
                 Value::String(AA_SECRET_REFERENCE.to_owned()),
@@ -804,7 +1271,9 @@ pub(crate) async fn handle(
             }
             remove_legacy_aa_key(routes);
             mark_model_routing_secrets_changed(&routes.config_dir(), owner_user_id);
-            let block = read_aa_cached_block(routes, "settings", &hint);
+            let (doc, _) = load_owner_routing(routes, owner_user_id, &tenant_id).await;
+            let models = doc_models(&doc);
+            let block = refresh_aa_block_live(routes, &models, normalized, "settings", &hint).await;
             Some(v4_json_response(
                 method,
                 StatusCode::OK,
@@ -1011,13 +1480,13 @@ pub(crate) async fn run_scheduled_model_intelligence_refresh(
     let legacy_key = read_legacy_aa_key(routes);
     let env_key = resolve_env_aa_key();
     let aa_block = if let Some((_, hint)) = aa_secret {
-        read_aa_cached_block(routes, "settings", &hint)
+        read_aa_cached_block(routes, &models, "settings", &hint)
     } else if !legacy_key.is_empty() {
         let h = secret_hint(&legacy_key);
-        read_aa_cached_block(routes, "legacy_config", &h)
+        read_aa_cached_block(routes, &models, "legacy_config", &h)
     } else if !env_key.is_empty() {
         let h = secret_hint(&env_key);
-        read_aa_cached_block(routes, "env", &h)
+        read_aa_cached_block(routes, &models, "env", &h)
     } else {
         aa_no_key_block()
     };
@@ -1029,4 +1498,221 @@ pub(crate) async fn run_scheduled_model_intelligence_refresh(
         "aa_status": aa_block.get("status").and_then(Value::as_str).unwrap_or("no_key"),
         "revision": revision,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn aa_parse_page_and_project_scores_speeds_and_creator_aliases() {
+        let page1 = json!({
+            "intelligence_index_version": 5,
+            "pagination": { "page": 1, "has_more": true },
+            "data": [
+                {
+                    "name": "Grok 4.1 Fast (Reasoning)",
+                    "slug": "grok-4-1-fast-reasoning",
+                    "model_creator": { "name": "SpaceX AI" },
+                    "evaluations": {
+                        "artificial_analysis_intelligence_index": 71.5,
+                        "artificial_analysis_coding_index": 64.0,
+                        "artificial_analysis_agentic_index": 58.2,
+                        "artificial_analysis_math_index": 82.0
+                    },
+                    "performance_v3": {
+                        "mean_output_tokens_per_second": 180.0,
+                        "mean_time_to_first_token_seconds": 0.42,
+                        "mean_time_to_first_answer_token_seconds": 1.15
+                    }
+                },
+                {
+                    "name": "Ling-1T",
+                    "slug": "ling-1t",
+                    "model_creator": { "name": "InclusionAI" },
+                    "evaluations": {
+                        "artificial_analysis_intelligence_index": 66.0,
+                        "artificial_analysis_coding_index": null,
+                        "artificial_analysis_agentic_index": null,
+                        "artificial_analysis_math_index": null
+                    },
+                    "performance_v3": {
+                        "mean_output_tokens_per_second": 60.0,
+                        "mean_time_to_first_token_seconds": 0.90,
+                        "mean_time_to_first_answer_token_seconds": 1.80
+                    }
+                }
+            ]
+        });
+
+        let (rows, ver, next) = parse_aa_page(&page1, 1).expect("parse page 1");
+        assert_eq!(ver, json!(5));
+        assert_eq!(next, Some(2));
+        assert_eq!(rows.len(), 2);
+
+        let catalog_models = vec![
+            json!({
+                "creator_id": "xai",
+                "model_id": "grok-4.1-fast-reasoning",
+                "display_name": "Grok 4.1 Fast (Reasoning)"
+            }),
+            json!({
+                "creator_id": "bailing",
+                "model_id": "Ling-1T",
+                "display_name": "Ling-1T"
+            }),
+            json!({
+                "creator_id": "meta",
+                "model_id": "Ling-1T",
+                "display_name": "Ling-1T"
+            }),
+        ];
+
+        let block = project_aa_block(
+            &catalog_models,
+            "ok",
+            Some(1_797_000_000.0),
+            ver,
+            &rows,
+            "settings",
+            "aa_v***test",
+        );
+        assert_eq!(block["status"], json!("ok"));
+        assert_eq!(block["index_version"], json!(5));
+        assert_eq!(
+            block["scores"]["xai::grok-4.1-fast-reasoning"]["intelligence"],
+            json!(71.5)
+        );
+        assert_eq!(
+            block["scores"]["bailing::Ling-1T"]["intelligence"],
+            json!(66.0)
+        );
+        assert!(block["scores"].get("meta::Ling-1T").is_none());
+        assert_eq!(
+            block["speeds"]["xai::grok-4.1-fast-reasoning"]["fast"],
+            json!(true)
+        );
+        assert_eq!(block["speeds"]["bailing::Ling-1T"]["fast"], json!(false));
+        assert_eq!(
+            block["speed_reference"],
+            json!({
+                "median_output_tokens_per_second": 120.0,
+                "measured_models": 2,
+            })
+        );
+    }
+
+    #[test]
+    fn aa_disk_cache_roundtrip_strips_internal_keys_and_rehydrates() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let page = json!({
+            "intelligence_index_version": 5,
+            "pagination": { "page": 1, "has_more": false },
+            "data": [{
+                "name": "GPT-5.2",
+                "slug": "gpt-5-2",
+                "model_creator": { "name": "OpenAI" },
+                "evaluations": {
+                    "artificial_analysis_intelligence_index": 78.4
+                },
+                "performance_v3": {
+                    "mean_output_tokens_per_second": 110.5
+                }
+            }]
+        });
+        let (rows, ver, next) = parse_aa_page(&page, 1).expect("parse");
+        assert_eq!(next, None);
+        write_aa_disk_cache(dir.path(), 1_797_000_123.0, &ver, &rows);
+
+        let raw_text =
+            std::fs::read_to_string(dir.path().join("aa_index").join("models.json")).expect("read");
+        assert!(!raw_text.contains("\"_keys\""));
+        assert!(!raw_text.contains("\"_creator_keys\""));
+
+        let (fetched_at, cached_ver, cached_rows) =
+            read_aa_disk_cache(dir.path()).expect("read disk cache");
+        assert_eq!(fetched_at, 1_797_000_123.0);
+        assert_eq!(cached_ver, json!(5));
+        let catalog = vec![json!({
+            "creator_id": "openai",
+            "model_id": "gpt-5.2",
+            "display_name": "GPT-5.2"
+        })];
+        let block = project_aa_block(
+            &catalog,
+            "stale",
+            Some(fetched_at),
+            cached_ver,
+            &cached_rows,
+            "settings",
+            "aa_v***test",
+        );
+        assert_eq!(
+            block["scores"]["openai::gpt-5.2"]["intelligence"],
+            json!(78.4)
+        );
+        assert_eq!(
+            block["speeds"]["openai::gpt-5.2"]["output_tokens_per_second"],
+            json!(110.5)
+        );
+    }
+
+    #[tokio::test]
+    async fn aa_paginated_http_fetch_collects_all_pages() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.expect("accept");
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.expect("read");
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body = if req.contains("page=2") {
+                    json!({
+                        "intelligence_index_version": 5,
+                        "pagination": { "page": 2, "has_more": false },
+                        "data": [{
+                            "name": "Model B",
+                            "slug": "model-b",
+                            "model_creator": { "name": "OpenAI" },
+                            "evaluations": { "artificial_analysis_intelligence_index": 72.0 },
+                            "performance_v3": { "mean_output_tokens_per_second": 95.0 }
+                        }]
+                    })
+                    .to_string()
+                } else {
+                    json!({
+                        "intelligence_index_version": 5,
+                        "pagination": { "page": 1, "has_more": true },
+                        "data": [{
+                            "name": "Model A",
+                            "slug": "model-a",
+                            "model_creator": { "name": "Anthropic" },
+                            "evaluations": { "artificial_analysis_intelligence_index": 80.0 },
+                            "performance_v3": { "mean_output_tokens_per_second": 85.0 }
+                        }]
+                    })
+                    .to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                sock.write_all(resp.as_bytes()).await.expect("write");
+            }
+        });
+
+        let url = format!("http://{addr}/api/v2/language/models/free");
+        let (ver, rows) = fetch_aa_dataset_from_base_url(&url, "aa_test_key")
+            .await
+            .expect("paginated fetch");
+        server.await.expect("server");
+        assert_eq!(ver, json!(5));
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["aa_slug"], json!("model-a"));
+        assert_eq!(rows[1]["aa_slug"], json!("model-b"));
+    }
 }

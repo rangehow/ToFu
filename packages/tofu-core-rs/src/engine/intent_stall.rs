@@ -102,6 +102,47 @@ pub const REASON_NON_RETRYABLE: &str = "non_retryable";
 /// Rust-side label for the budget check; Python returns `None` from
 /// `_handle_intent_stall_nudge` before classifying.
 pub const REASON_BUDGET_EXHAUSTED: &str = "budget_exhausted";
+/// Round end reason when a `finish_reason == "length"` reply exhausted
+/// `max_tokens` during reasoning before emitting any text or tool call.
+pub const REASON_EMPTY_LENGTH_TRUNCATION: &str = "empty_length_truncation";
+
+/// Recovery prompt appended as a meta user turn when the provider truncates an
+/// empty reply (`finish_reason == "length"`, zero tool calls, blank text).
+pub const EMPTY_LENGTH_RECOVERY_TEXT: &str = concat!(
+    "[SYSTEM: RESPONSE TRUNCATED AT MAX_TOKENS BEFORE ACTION]\n",
+    "Your previous reply hit the provider max_tokens output limit during ",
+    "internal reasoning before emitting any tool call or visible output.\n",
+    "Keep reasoning brief and immediately emit a concrete tool call ",
+    "(write_file, edit_file, or run_command) or a concise final answer."
+);
+
+/// Exact protocol marker emitted by `run_command` when a shell command hits its timeout.
+pub const COMMAND_TIMED_OUT_MARKER: &str = "[Command timed out]";
+
+/// True iff the model hit `finish_reason == "length"` with zero tool calls and
+/// blank visible text (the provider truncated output inside reasoning before
+/// emitting any action or answer).
+pub fn is_empty_length_truncation(
+    text: &str,
+    tool_calls: &[ToolCall],
+    finish_reason: &str,
+) -> bool {
+    finish_reason == "length" && tool_calls.is_empty() && py_blank(text)
+}
+
+/// True iff a settled `run_command` call failed with the exact `[Command timed out]`
+/// protocol marker.
+pub fn is_command_timeout_result(tool_name: &str, is_error: bool, result: &str) -> bool {
+    tool_name == "run_command" && is_error && result.contains(COMMAND_TIMED_OUT_MARKER)
+}
+
+/// Crisp recovery hint appended to a timed-out `run_command` result so the
+/// agent avoids burning another timeout retrying an offline or blocking command.
+pub fn format_command_timeout_recovery_suffix() -> &'static str {
+    "\n\n[SYSTEM: COMMAND TIMED OUT]\n\
+     Avoid retrying the same blocking or network-bound command (this environment may be offline or waiting on stdin).\n\
+     Inspect already-installed local tools/packages or bound the operation."
+}
 
 /// One result's metadata within a tool round (`toolRounds[].results[]`):
 /// exactly the fields `_round_failed` and `_is_non_retryable` read.
@@ -471,12 +512,14 @@ pub fn stall_decision(inputs: &StallInputs<'_>) -> StallDecision {
 }
 
 /// Exact structural fingerprint of one settled tool call used for
-/// zero-hyperparameter failing-cycle detection (`(tool_name, canonical_args_sha256, is_error)`).
+/// zero-hyperparameter cycle and stall detection
+/// (`(tool_name, canonical_args_sha256, is_error, optional result_sha256)`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolCallFingerprint {
     pub tool_name: String,
     pub canonical_args_sha256: [u8; 32],
     pub is_error: bool,
+    pub result_sha256: Option<[u8; 32]>,
 }
 
 impl ToolCallFingerprint {
@@ -485,7 +528,34 @@ impl ToolCallFingerprint {
             tool_name: tool_name.into(),
             canonical_args_sha256: canonical_tool_args_sha256(arguments),
             is_error,
+            result_sha256: None,
         }
+    }
+
+    pub fn with_result(
+        tool_name: impl Into<String>,
+        arguments: &str,
+        is_error: bool,
+        result: &str,
+    ) -> Self {
+        Self {
+            tool_name: tool_name.into(),
+            canonical_args_sha256: canonical_tool_args_sha256(arguments),
+            is_error,
+            result_sha256: Some(Sha256::digest(result.as_bytes()).into()),
+        }
+    }
+
+    fn same_call_outcome(&self, other: &Self) -> bool {
+        self.tool_name == other.tool_name
+            && self.canonical_args_sha256 == other.canonical_args_sha256
+            && self.is_error == other.is_error
+    }
+
+    fn same_call_and_result(&self, other: &Self) -> bool {
+        self.same_call_outcome(other)
+            && self.result_sha256.is_some()
+            && self.result_sha256 == other.result_sha256
     }
 }
 
@@ -494,6 +564,27 @@ impl ToolCallFingerprint {
 pub struct FailingCycleMatch {
     /// Minimal cycle period (`1` = identical failing repeat, `2` = 2-cycle
     /// failing oscillation, `3` = 3-cycle failing oscillation).
+    pub period: usize,
+    /// Total consecutive full periods matching at the tail (`>= 2`).
+    pub repetitions: usize,
+    /// Ordered tool names participating in one period of the cycle.
+    pub cycle_tools: Vec<String>,
+}
+
+/// Consecutive failures of the same tool producing byte-for-byte identical
+/// error output even when arguments were tweaked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SameErrorStallMatch {
+    pub tool_name: String,
+    /// Total consecutive failing calls with identical error digest (`>= 2`).
+    pub repetitions: usize,
+}
+
+/// Exact zero-information-gain succeeding cycle detected at the tail of
+/// settled tool history (identical arguments AND identical result digest).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RedundantCycleMatch {
+    /// Minimal cycle period (`1`, `2`, or `3`).
     pub period: usize,
     /// Total consecutive full periods matching at the tail (`>= 2`).
     pub repetitions: usize,
@@ -557,6 +648,14 @@ pub fn canonical_tool_args_sha256(arguments: &str) -> [u8; 32] {
     hasher.finalize().into()
 }
 
+fn slice_matches_by(
+    a: &[ToolCallFingerprint],
+    b: &[ToolCallFingerprint],
+    pred: impl Fn(&ToolCallFingerprint, &ToolCallFingerprint) -> bool,
+) -> bool {
+    a.len() == b.len() && a.iter().zip(b.iter()).all(|(lhs, rhs)| pred(lhs, rhs))
+}
+
 /// Detect an exact structural failing cycle of minimal period `1`, `2`, or `3`
 /// at the tail of `history`.
 ///
@@ -578,16 +677,104 @@ pub fn detect_failing_cycle(history: &[ToolCallFingerprint]) -> Option<FailingCy
         if !cycle.iter().all(|entry| entry.is_error) {
             continue;
         }
-        if &history[n - 2 * period..n - period] != cycle {
+        if !slice_matches_by(
+            &history[n - 2 * period..n - period],
+            cycle,
+            ToolCallFingerprint::same_call_outcome,
+        ) {
             continue;
         }
         let mut repetitions = 2usize;
         let mut cursor = n - 2 * period;
-        while cursor >= period && &history[cursor - period..cursor] == cycle {
+        while cursor >= period
+            && slice_matches_by(
+                &history[cursor - period..cursor],
+                cycle,
+                ToolCallFingerprint::same_call_outcome,
+            )
+        {
             repetitions += 1;
             cursor -= period;
         }
         return Some(FailingCycleMatch {
+            period,
+            repetitions,
+            cycle_tools: cycle.iter().map(|entry| entry.tool_name.clone()).collect(),
+        });
+    }
+    None
+}
+
+/// Detect consecutive failures of the same tool that produce byte-for-byte
+/// identical error output (`result_sha256`), even if arguments were slightly
+/// tweaked. Any intervening edit, different tool, succeeding call, or changed
+/// error output resets the streak immediately (zero hyperparameters).
+pub fn detect_same_error_stall(history: &[ToolCallFingerprint]) -> Option<SameErrorStallMatch> {
+    let last = history.last()?;
+    if !last.is_error {
+        return None;
+    }
+    let last_digest = last.result_sha256?;
+    let mut repetitions = 1usize;
+    for entry in history[..history.len() - 1].iter().rev() {
+        if entry.is_error
+            && entry.tool_name == last.tool_name
+            && entry.result_sha256 == Some(last_digest)
+        {
+            repetitions += 1;
+        } else {
+            break;
+        }
+    }
+    (repetitions >= 2).then(|| SameErrorStallMatch {
+        tool_name: last.tool_name.clone(),
+        repetitions,
+    })
+}
+
+/// Detect an exact zero-information-gain succeeding cycle of minimal period
+/// `1`, `2`, or `3` at the tail of `history`.
+///
+/// Matches iff the trailing `2 * p` calls form an exact repeat `C · C` where
+/// every call succeeded (`!is_error`), recorded a `result_sha256`, and matched
+/// on `(tool_name, canonical_args_sha256, result_sha256)`. Any changing output
+/// (e.g. polling) or intervening edit/other call breaks the cycle immediately.
+pub fn detect_redundant_cycle(history: &[ToolCallFingerprint]) -> Option<RedundantCycleMatch> {
+    let n = history.len();
+    if n < 2 || history[n - 1].is_error || history[n - 1].result_sha256.is_none() {
+        return None;
+    }
+    for period in 1usize..=3 {
+        if n < 2 * period {
+            continue;
+        }
+        let cycle = &history[n - period..n];
+        if !cycle
+            .iter()
+            .all(|entry| !entry.is_error && entry.result_sha256.is_some())
+        {
+            continue;
+        }
+        if !slice_matches_by(
+            &history[n - 2 * period..n - period],
+            cycle,
+            ToolCallFingerprint::same_call_and_result,
+        ) {
+            continue;
+        }
+        let mut repetitions = 2usize;
+        let mut cursor = n - 2 * period;
+        while cursor >= period
+            && slice_matches_by(
+                &history[cursor - period..cursor],
+                cycle,
+                ToolCallFingerprint::same_call_and_result,
+            )
+        {
+            repetitions += 1;
+            cursor -= period;
+        }
+        return Some(RedundantCycleMatch {
             period,
             repetitions,
             cycle_tools: cycle.iter().map(|entry| entry.tool_name.clone()).collect(),
@@ -622,6 +809,197 @@ pub fn format_failing_cycle_recovery_suffix(cycle: &FailingCycleMatch) -> String
     }
 }
 
+/// Crisp recovery suffix appended when consecutive calls to the same tool fail
+/// with byte-for-byte identical error output despite tweaked arguments.
+pub fn format_same_error_stall_recovery_suffix(stall: &SameErrorStallMatch) -> String {
+    format!(
+        "\n\n[SYSTEM: REPEATED IDENTICAL ERROR DETECTED]\n\
+         Consecutive `{}` calls ({} in a row) failed with the exact same error output.\n\
+         Your argument tweak did not change the failure mode: stop repeating this approach, inspect actual workspace/environment state, and switch strategy.",
+        stall.tool_name, stall.repetitions
+    )
+}
+
+/// Crisp recovery suffix appended when [`detect_redundant_cycle`] catches
+/// identical succeeding tool calls returning identical output with zero new information.
+pub fn format_redundant_cycle_recovery_suffix(cycle: &RedundantCycleMatch) -> String {
+    if cycle.period == 1 {
+        let tool = cycle
+            .cycle_tools
+            .first()
+            .map(String::as_str)
+            .unwrap_or("tool");
+        format!(
+            "\n\n[SYSTEM: REDUNDANT TOOL CALL DETECTED]\n\
+             The exact same `{tool}` call returned identical output {} times in a row with no intervening state change.\n\
+             Stop repeating this probe: apply your changes directly (`edit_file`/`write_file`) or change strategy.",
+            cycle.repetitions
+        )
+    } else {
+        let chain = cycle.cycle_tools.join(" -> ");
+        format!(
+            "\n\n[SYSTEM: REDUNDANT TOOL CYCLE DETECTED]\n\
+             The exact {}-step sequence ({chain}) returned identical outputs {} times in a row with no intervening state change.\n\
+             Break the read-only loop: write or edit the required workspace deliverable directly or switch strategy.",
+            cycle.period, cycle.repetitions
+        )
+    }
+}
+
 #[cfg(test)]
 #[path = "intent_stall_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod wave6_tests {
+    use super::*;
+
+    fn fp_res(name: &str, args: &str, err: bool, res: &str) -> ToolCallFingerprint {
+        ToolCallFingerprint::with_result(name, args, err, res)
+    }
+
+    #[test]
+    fn empty_length_truncation_matches_only_blank_length_without_tools() {
+        assert!(is_empty_length_truncation("", &[], "length"));
+        assert!(is_empty_length_truncation("   \n\t ", &[], "length"));
+        assert!(!is_empty_length_truncation("partial answer", &[], "length"));
+        assert!(!is_empty_length_truncation("", &[], "stop"));
+        let tc = ToolCall {
+            id: "c1".into(),
+            name: "read_file".into(),
+            arguments: r#"{"path":"a"}"#.into(),
+        };
+        assert!(!is_empty_length_truncation("", &[tc], "length"));
+    }
+
+    #[test]
+    fn same_error_stall_catches_tweaked_args_with_identical_failure_and_ignores_progress() {
+        let tweaked_timeout = vec![
+            fp_res(
+                "run_command",
+                r#"{"command":"pip install numpy pydantic"}"#,
+                true,
+                "[Command timed out]\n[Terminated by signal 15]",
+            ),
+            fp_res(
+                "run_command",
+                r#"{"command":"pip install pydantic numpy"}"#,
+                true,
+                "[Command timed out]\n[Terminated by signal 15]",
+            ),
+        ];
+        assert_eq!(detect_failing_cycle(&tweaked_timeout), None);
+        let stall = detect_same_error_stall(&tweaked_timeout).expect("identical error stall");
+        assert_eq!(stall.tool_name, "run_command");
+        assert_eq!(stall.repetitions, 2);
+        assert!(format_same_error_stall_recovery_suffix(&stall)
+            .contains("REPEATED IDENTICAL ERROR DETECTED"));
+
+        // Intervening edit breaks the streak (zero false positives on edit-retest).
+        let edit_between = vec![
+            fp_res(
+                "run_command",
+                r#"{"command":"pytest"}"#,
+                true,
+                "AssertionError",
+            ),
+            fp_res("edit_file", r#"{"path":"a.py"}"#, false, "applied 1"),
+            fp_res(
+                "run_command",
+                r#"{"command":"pytest"}"#,
+                true,
+                "AssertionError",
+            ),
+        ];
+        assert_eq!(detect_same_error_stall(&edit_between), None);
+
+        // Changed error output breaks the streak.
+        let different_error = vec![
+            fp_res("run_command", r#"{"command":"cmd1"}"#, true, "error A"),
+            fp_res("run_command", r#"{"command":"cmd2"}"#, true, "error B"),
+        ];
+        assert_eq!(detect_same_error_stall(&different_error), None);
+    }
+
+    #[test]
+    fn redundant_cycle_catches_zero_info_repeats_and_ignores_polling_or_edits() {
+        let p1 = vec![
+            fp_res(
+                "run_command",
+                r#"{"command":"ls -la"}"#,
+                false,
+                "a.py\nb.py\n",
+            ),
+            fp_res(
+                "run_command",
+                r#"{"command":"ls -la"}"#,
+                false,
+                "a.py\nb.py\n",
+            ),
+        ];
+        let hit1 = detect_redundant_cycle(&p1).expect("period-1 redundant repeat");
+        assert_eq!(hit1.period, 1);
+        assert_eq!(hit1.repetitions, 2);
+        assert!(
+            format_redundant_cycle_recovery_suffix(&hit1).contains("REDUNDANT TOOL CALL DETECTED")
+        );
+
+        let p2 = vec![
+            fp_res("read_file", r#"{"path":"a.py"}"#, false, "line1"),
+            fp_res("run_command", r#"{"command":"echo x"}"#, false, "x\n"),
+            fp_res("read_file", r#"{"path":"a.py"}"#, false, "line1"),
+            fp_res("run_command", r#"{"command":"echo x"}"#, false, "x\n"),
+        ];
+        let hit2 = detect_redundant_cycle(&p2).expect("period-2 redundant oscillation");
+        assert_eq!(hit2.period, 2);
+        assert_eq!(hit2.repetitions, 2);
+        assert!(
+            format_redundant_cycle_recovery_suffix(&hit2).contains("REDUNDANT TOOL CYCLE DETECTED")
+        );
+
+        // Polling whose output changes MUST NOT trigger.
+        let polling_progress = vec![
+            fp_res(
+                "run_command",
+                r#"{"command":"status"}"#,
+                false,
+                "building 50%",
+            ),
+            fp_res(
+                "run_command",
+                r#"{"command":"status"}"#,
+                false,
+                "building 100%",
+            ),
+        ];
+        assert_eq!(detect_redundant_cycle(&polling_progress), None);
+
+        // Intervening edit breaks the cycle.
+        let edit_retest = vec![
+            fp_res("run_command", r#"{"command":"pytest"}"#, false, "2 passed"),
+            fp_res("edit_file", r#"{"path":"a.py"}"#, false, "applied 1"),
+            fp_res("run_command", r#"{"command":"pytest"}"#, false, "2 passed"),
+        ];
+        assert_eq!(detect_redundant_cycle(&edit_retest), None);
+    }
+
+    #[test]
+    fn command_timeout_marker_matches_only_timed_out_run_command() {
+        assert!(is_command_timeout_result(
+            "run_command",
+            true,
+            "[Command timed out]\n[Terminated by signal 15]"
+        ));
+        assert!(!is_command_timeout_result(
+            "run_command",
+            false,
+            "[Command timed out]"
+        ));
+        assert!(!is_command_timeout_result(
+            "read_file",
+            true,
+            "[Command timed out]"
+        ));
+        assert!(format_command_timeout_recovery_suffix().contains("COMMAND TIMED OUT"));
+    }
+}

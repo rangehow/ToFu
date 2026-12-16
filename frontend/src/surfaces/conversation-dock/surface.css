@@ -494,6 +494,33 @@
   opacity: 0.45;
   cursor: default;
 }
+.cd-chip-btn--warn {
+  border-color: var(--warning-border);
+  background: var(--warning-bg);
+  color: var(--warning-text);
+}
+.cd-chip-btn--warn:hover:not(:disabled) {
+  border-color: var(--warning-text);
+  background: var(--warning-bg);
+  color: var(--warning-text);
+}
+.cd-chip-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 var(--space-1);
+  border-radius: var(--radius-pill);
+  background: var(--cd-fill);
+  color: var(--cd-ink-soft);
+  font-size: var(--font-size-xs);
+  font-weight: var(--weight-semibold);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.25;
+}
+.cd-chip-badge--warn {
+  background: var(--warning-border);
+  color: var(--warning-text);
+}
 
 /* ── Usage & Cost Grid ──────────────────────────────────────────────────── */
 .cd-usage-panel {

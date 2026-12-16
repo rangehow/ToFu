@@ -7,6 +7,7 @@ import {
   DOCK_WIDTH_DEFAULT,
   DOCK_WIDTH_MAX,
   DOCK_WIDTH_MIN,
+  hasTurnWorkingFactsEvidence,
   mountConversationDock,
   projectConversationDock,
   type DockProjectionInput,
@@ -58,6 +59,36 @@ describe('projectConversationDock', () => {
     expect(model.execution.totalCount).toBe(0);
     expect(model.deliverables.items).toHaveLength(0);
     expect(model.context.tools).toHaveLength(1);
+    expect(model.context.workingFactsCount).toBe(0);
+    expect(model.context.staleWorkingFactsCount).toBe(0);
+  });
+
+  it('tracks working facts counts and turn evidence without showing clutter on ordinary turns', () => {
+    const ordinary = projectConversationDock(baseInput({
+      turns: [{ turnId: 'a-1', actor: 'assistant', status: 'completed', projection: { content: 'Hello!' } }],
+    }));
+    expect(ordinary.context.workingFactsCount).toBe(0);
+    expect(ordinary.context.staleWorkingFactsCount).toBe(0);
+
+    const withToolEvidence = [
+      {
+        turnId: 'a-2',
+        actor: 'assistant',
+        status: 'completed',
+        projection: {
+          toolRounds: [{ calls: [{ name: 'record_working_fact' }] }],
+        },
+      },
+    ];
+    expect(hasTurnWorkingFactsEvidence(withToolEvidence)).toBe(true);
+    expect(projectConversationDock(baseInput({ turns: withToolEvidence })).context.workingFactsCount).toBe(1);
+    // Explicit authoritative server count overrides the turn heuristic
+    expect(
+      projectConversationDock(baseInput({ turns: withToolEvidence, workingFactsCount: 0 })).context.workingFactsCount,
+    ).toBe(0);
+    expect(
+      projectConversationDock(baseInput({ workingFactsCount: 4, staleWorkingFactsCount: 2 })).context,
+    ).toMatchObject({ workingFactsCount: 4, staleWorkingFactsCount: 2 });
   });
 
   it('aggregates tokens, USD/CNY cost, context watermark, todos, agents, commands, deliverables and citations', () => {
@@ -408,5 +439,77 @@ describe('mountConversationDock surface', () => {
     ctrl.dispose();
     expect(host.dataset.surface).toBeUndefined();
     expect(host.children).toHaveLength(0);
+  });
+
+  it('hides working-facts chip on ordinary chats and renders it with badge only when active or stale facts exist', async () => {
+    const onOpenWorkingFacts = vi.fn();
+    let summary = { total: 0, stale: 0 };
+    const loadWorkingFactsSummary = vi.fn(async (_convId: string, _signal: AbortSignal) => summary);
+    let turns = [
+      { turnId: 'u-1', actor: 'human', status: 'completed', projection: { content: '你好' } },
+      { turnId: 'a-1', actor: 'assistant', status: 'completed', projection: { content: '你好！有什么可以帮你的？' } },
+    ];
+
+    const ctrl = mountConversationDock(host, {
+      translate: (key) => key,
+      readProjectionInput: () => baseInput({ turns }),
+      onClose: vi.fn(),
+      onOpenWorkingFacts,
+      loadWorkingFactsSummary,
+    });
+
+    // Closed dock should not issue network fetches
+    expect(loadWorkingFactsSummary).not.toHaveBeenCalled();
+
+    ctrl.setOpen(true);
+    await new Promise((r) => setTimeout(r, 10));
+    expect(loadWorkingFactsSummary).toHaveBeenCalledTimes(1);
+    expect(host.querySelector('[data-part="working-facts"]')).toBeNull();
+
+    // New turn arrives and backend reports 3 active working facts (0 stale)
+    summary = { total: 3, stale: 0 };
+    turns = [
+      ...turns,
+      { turnId: 'a-2', actor: 'assistant', status: 'completed', projection: { content: 'Recorded' } },
+    ];
+    ctrl.refresh();
+    await new Promise((r) => setTimeout(r, 10));
+    const chip = host.querySelector<HTMLButtonElement>('[data-part="working-facts"]');
+    expect(chip).not.toBeNull();
+    expect(chip?.classList.contains('cd-chip-btn--warn')).toBe(false);
+    expect(chip?.querySelector('.cd-chip-badge')?.textContent?.trim()).toBe('3');
+    chip?.click();
+    expect(onOpenWorkingFacts).toHaveBeenCalledWith('conv-1');
+
+    // Stale facts surface a subtle warning badge
+    summary = { total: 3, stale: 1 };
+    ctrl.refresh();
+    await new Promise((r) => setTimeout(r, 10));
+    const warnChip = host.querySelector<HTMLButtonElement>('[data-part="working-facts"]');
+    expect(warnChip?.classList.contains('cd-chip-btn--warn')).toBe(true);
+    expect(warnChip?.querySelector('.cd-chip-badge--warn')?.textContent?.trim()).toBe('1');
+
+    ctrl.dispose();
+  });
+
+  it('aborts in-flight working-facts summary loads cleanly on dispose', () => {
+    let observedSignal: AbortSignal | null = null;
+    const ctrl = mountConversationDock(host, {
+      translate: (key) => key,
+      readProjectionInput: () => baseInput({
+        turns: [{ turnId: 'a-1', actor: 'assistant', status: 'completed', projection: { content: 'Hi' } }],
+      }),
+      onClose: vi.fn(),
+      loadWorkingFactsSummary: (_convId, signal) => {
+        observedSignal = signal;
+        return new Promise(() => { /* never settles */ });
+      },
+    });
+
+    ctrl.setOpen(true);
+    expect(observedSignal).not.toBeNull();
+    expect(observedSignal!.aborted).toBe(false);
+    ctrl.dispose();
+    expect(observedSignal!.aborted).toBe(true);
   });
 });

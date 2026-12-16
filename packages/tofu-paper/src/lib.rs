@@ -13,6 +13,7 @@ pub mod paper_build;
 pub mod paper_tools;
 pub mod pdf_text;
 pub mod podcast;
+pub mod project_overview;
 pub mod prompts_and_report;
 pub mod research_pipeline;
 pub mod review;

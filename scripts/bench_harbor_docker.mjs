@@ -850,7 +850,7 @@ function summarizeWireSession(wirePath, expectedModel = "deepseek-v4.1-flash-101
   const baseModel = normalizeExpectedModelBase(expectedModel);
   let totalPrompt = 0, totalCached = 0, totalComp = 0, totalReason = 0;
   let laterPrompt = 0, laterCached = 0, prefixStable = 0, followTurns = 0;
-  let toolCalls = 0, permDenied = 0, badModel = 0, nonGo = 0, httpErr = 0, allowance = 0;
+  let toolCalls = 0, editWriteCalls = 0, emptyLengthTurns = 0, permDenied = 0, badModel = 0, nonGo = 0, httpErr = 0, allowance = 0;
   let reasoningSentCount = 0;
   for (let i = 0; i < rows.length; i++) {
     const r = rows[i];
@@ -869,7 +869,14 @@ function summarizeWireSession(wirePath, expectedModel = "deepseek-v4.1-flash-101
       laterCached += r.cached_tokens || 0;
       if (r.full_prefix_stable) prefixStable++;
     }
-    toolCalls += (r.assistant_tool_calls || []).length;
+    const tcs = r.assistant_tool_calls || [];
+    toolCalls += tcs.length;
+    for (const tc of tcs) {
+      if (["edit_file", "write_file", "edit", "write"].includes(tc.name)) editWriteCalls++;
+    }
+    if (r.finish_reason === "length" && tcs.length === 0 && !String(r.assistant_content_preview || "").trim()) {
+      emptyLengthTurns++;
+    }
     for (const tr of r.new_tool_results || []) {
       if (tr.has_permission_denied) permDenied++;
     }
@@ -877,6 +884,8 @@ function summarizeWireSession(wirePath, expectedModel = "deepseek-v4.1-flash-101
   return {
     turns: rows.length,
     tool_calls: toolCalls,
+    edit_write_calls: editWriteCalls,
+    empty_length_turns: emptyLengthTurns,
     turn1_prompt_tokens: t1.prompt_tokens || 0,
     turn1_sys_bytes: t1.system_bytes || 0,
     turn1_tools_count: t1.tools_count || 0,
@@ -917,7 +926,7 @@ export function aggregateDuelSummary(opts, taskIds, jobsDir, wireDir) {
     const jobDir = path.join(jobsDir, `arm-${arm}`);
     const perTask = {};
     let solved = 0, ctrfPassed = 0, ctrfTotal = 0, atifValid = 0, atifChecked = 0, timedOutCount = 0;
-    let totalTurns = 0, totalTools = 0, totalPrompt = 0, totalCached = 0, laterPrompt = 0, laterCached = 0;
+    let totalTurns = 0, totalTools = 0, totalEditWriteCalls = 0, totalEmptyLengthTurns = 0, totalPrompt = 0, totalCached = 0, laterPrompt = 0, laterCached = 0;
     let totalComp = 0, totalReason = 0, prefixStable = 0, followTurns = 0, permDenied = 0;
     let badModel = 0, nonGo = 0, httpErr = 0, allowance = 0, t1PromptSum = 0, t1Count = 0;
     let t1SysBytes = 0, t1ToolsBytes = 0, t1ToolsCount = 0, totalElapsedMs = 0, exceptions = 0;
@@ -978,6 +987,8 @@ export function aggregateDuelSummary(opts, taskIds, jobsDir, wireDir) {
       if (wire) {
         totalTurns += wire.turns;
         totalTools += wire.tool_calls;
+        totalEditWriteCalls += wire.edit_write_calls || 0;
+        totalEmptyLengthTurns += wire.empty_length_turns || 0;
         totalPrompt += wire.total_prompt_tokens;
         totalCached += wire.total_cached_tokens;
         laterPrompt += Math.max(0, wire.total_prompt_tokens - wire.turn1_prompt_tokens);
@@ -1020,6 +1031,8 @@ export function aggregateDuelSummary(opts, taskIds, jobsDir, wireDir) {
       median_turns: medianTurns,
       total_tool_calls: totalTools,
       mean_tool_calls: taskIds.length ? Number((totalTools / taskIds.length).toFixed(2)) : 0,
+      total_edit_write_calls: totalEditWriteCalls,
+      total_empty_length_turns: totalEmptyLengthTurns,
       turn1_sys_bytes: t1SysBytes,
       turn1_tools_count: t1ToolsCount,
       turn1_tools_bytes: t1ToolsBytes,
@@ -1105,7 +1118,7 @@ async function runSelfTest() {
       const m2 = [...m1, { role: "assistant", content: "done" }, { role: "user", content: "next" }];
       await (await fetch(base, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ model: "muse-ember-1.1", reasoning_effort: "max", stream: false, messages: m2, tools: [] }) })).text();
       const s = summarizeWireSession(path.join(wireDir, "tofu", "mock-task", "sess-1", "wire.jsonl"), "muse-ember-1.1");
-      if (!s || s.turns !== 2 || s.prefix_stable_turns !== 1 || s.total_follow_turns !== 1 || s.bad_model_turns !== 0 || s.non_go_turns !== 0 || s.wire_reasoning_effort_turns !== 2 || s.wire_reasoning_effort_t1 !== "max") {
+      if (!s || s.turns !== 2 || s.prefix_stable_turns !== 1 || s.total_follow_turns !== 1 || s.bad_model_turns !== 0 || s.non_go_turns !== 0 || s.wire_reasoning_effort_turns !== 2 || s.wire_reasoning_effort_t1 !== "max" || s.edit_write_calls !== 0 || s.empty_length_turns !== 0) {
         throw new Error(`unexpected wire summary: ${JSON.stringify(s)}`);
       }
     } finally {

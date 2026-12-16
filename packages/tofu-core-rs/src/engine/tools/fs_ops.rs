@@ -1001,8 +1001,9 @@ fn read_single_file(
             if complete {
                 out.push_str(&format!("[Showing lines 1-{shown_lines} of {total_lines}]"));
             } else {
+                let next_line = shown_lines.saturating_add(1);
                 out.push_str(&format!(
-                    "[Showing lines 1-{shown_lines} of {total_lines}; {total_bytes} bytes total — pass start_line/end_line to read more]"
+                    "[Showing lines 1-{shown_lines} of {total_lines}; {total_bytes} bytes total — next start_line={next_line}; pass start_line/end_line to read more]"
                 ));
             }
             (out, complete)
@@ -1039,8 +1040,9 @@ fn read_single_file(
             }
             let start_1 = start_idx + 1;
             if line_truncated || byte_truncated {
+                let next_line = shown_end.saturating_add(1);
                 out.push_str(&format!(
-                    "[Showing lines {start_1}-{shown_end} of {total_lines}; truncated at byte limit {max_bytes}]"
+                    "[Showing lines {start_1}-{shown_end} of {total_lines}; truncated at byte limit {max_bytes} — next start_line={next_line}]"
                 ));
             } else {
                 out.push_str(&format!(
@@ -1106,6 +1108,44 @@ pub(super) fn tool_read_file_with_dedup(
     (out.text, out.is_error)
 }
 
+fn format_directory_read_error(rel: &str, resolved: &Path) -> String {
+    let Ok(read_dir) = fs::read_dir(resolved) else {
+        return format!("Error reading {rel}: path is a directory");
+    };
+    let mut entries: Vec<String> = Vec::new();
+    for entry in read_dir.flatten() {
+        let mut name = entry.file_name().to_string_lossy().into_owned();
+        if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+            name.push('/');
+        }
+        entries.push(name);
+    }
+    entries.sort();
+    if entries.is_empty() {
+        return format!("Error reading {rel}: path is a directory (empty)");
+    }
+    let total = entries.len();
+    let mut listing = String::new();
+    let mut shown = 0usize;
+    for name in entries.iter().take(DEFAULT_READ_MAX_LINES) {
+        let line = format!("  {name}\n");
+        if listing.len() + line.len() > DEFAULT_READ_MAX_BYTES && !listing.is_empty() {
+            break;
+        }
+        listing.push_str(&line);
+        shown += 1;
+    }
+    let listing_trimmed = listing.trim_end_matches('\n');
+    let suffix = if shown < total {
+        format!(" (showing {shown} of {total})")
+    } else {
+        format!(" ({total})")
+    };
+    format!(
+        "Error reading {rel}: path is a directory. Entries{suffix}:\n{listing_trimmed}\nPass a specific file path to `read_file`."
+    )
+}
+
 fn tool_read_file_multimodal_with(
     workspace: &Path,
     args: &Value,
@@ -1122,7 +1162,7 @@ fn tool_read_file_multimodal_with(
             let metadata =
                 fs::metadata(&resolved).map_err(|err| format!("Error reading {rel}: {err}"))?;
             if metadata.is_dir() {
-                return Err(format!("Error reading {rel}: path is a directory"));
+                return Err(format_directory_read_error(rel, &resolved));
             }
             let (bytes, truncated) = read_bounded_bytes(&resolved, read_cap)
                 .map_err(|err| format!("Error reading {rel}: {err}"))?;
@@ -1905,10 +1945,9 @@ fn edit_local_files(
         }
     }
 
-    let summary_target = if ordered_paths.len() == 1 {
-        workspace_relative_display(workspace, ordered_paths.iter().next().unwrap())
-    } else {
-        format!("{} files", ordered_paths.len())
+    let summary_target = match (ordered_paths.len(), ordered_paths.iter().next()) {
+        (1, Some(only_path)) => workspace_relative_display(workspace, only_path),
+        (n, _) => format!("{n} files"),
     };
     let mut receipt = format!("applied {total_replacements} replacement(s) to {summary_target}");
     if !post_notes.is_empty() {
@@ -3066,7 +3105,9 @@ mod behavioral_tests {
         assert!(!err, "{limited}");
         assert!(limited.contains("  10\tline-10: payload"));
         assert!(
-            limited.contains("[Showing lines 10-10 of 20; truncated at byte limit 40]"),
+            limited.contains(
+                "[Showing lines 10-10 of 20; truncated at byte limit 40 — next start_line=11]"
+            ),
             "{limited}"
         );
 
@@ -3090,6 +3131,7 @@ mod behavioral_tests {
         assert!(!big_out.contains("row-801"));
         assert!(
             big_out.contains("[Showing lines 1-800 of 850;")
+                && big_out.contains("next start_line=801")
                 && big_out.contains("pass start_line/end_line to read more]"),
             "{big_out}"
         );
@@ -3726,6 +3768,36 @@ pub fn compute_checksum(buf: &[u8]) -> u32 {
         assert!(
             !miss.contains("Closest match near lines"),
             "unrelated target must not emit bogus anchor: {miss}"
+        );
+    }
+
+    #[test]
+    fn read_file_on_directory_returns_error_with_sorted_listing() {
+        let ws = TempWorkspace::new("dir-read");
+        fs::create_dir_all(ws.path().join("pkg/sub")).unwrap();
+        fs::write(ws.path().join("pkg/b.py"), "b").unwrap();
+        fs::write(ws.path().join("pkg/a.py"), "a").unwrap();
+        fs::create_dir_all(ws.path().join("empty_dir")).unwrap();
+
+        let (out, is_err) = tool_read_file(ws.path(), &json!({"path": "pkg"}));
+        assert!(is_err, "directory read must remain an error: {out}");
+        assert!(
+            out.contains("path is a directory"),
+            "directory read must preserve canonical error message: {out}"
+        );
+        let pos_a = out.find("a.py").expect("listing includes a.py");
+        let pos_b = out.find("b.py").expect("listing includes b.py");
+        let pos_sub = out.find("sub/").expect("listing marks subdirs with /");
+        assert!(
+            pos_a < pos_b && pos_b < pos_sub,
+            "entries must be sorted: {out}"
+        );
+
+        let (empty_out, empty_err) = tool_read_file(ws.path(), &json!({"path": "empty_dir"}));
+        assert!(empty_err);
+        assert!(
+            empty_out.contains("path is a directory (empty)"),
+            "{empty_out}"
         );
     }
 }

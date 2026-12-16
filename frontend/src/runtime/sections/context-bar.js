@@ -271,6 +271,8 @@
     const convId = conv ? conv.id : null;
     const scheduled = _scheduledCompactions.pending(convId, { busy, turns: _turnCount(conv) });
     const request = scheduled ? _scheduledCompactions.current(convId) : null;
+    const historyRows = _collectCompactions(conv);
+    const latestCompaction = historyRows.length ? historyRows[historyRows.length - 1] : null;
     return Object.assign({}, contextUsageSummary(), {
       convId,
       busy,
@@ -280,7 +282,8 @@
 
       compacting: !!_manualCompactionId && _manualCompactionId === conv?.id,
       compactionPending: !!_manualCompactionId,
-      hasHistory: _collectCompactions(conv).length > 0,
+      hasHistory: historyRows.length > 0,
+      latestCompaction,
     });
   }
 

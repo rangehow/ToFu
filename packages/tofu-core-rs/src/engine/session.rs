@@ -45,9 +45,12 @@ use super::cost::TurnUsageTotals;
 use super::events::Emitter;
 use super::fallback::{auto_retry_turn, FailureKind, FallbackDecision, FallbackState};
 use super::intent_stall::{
-    delivered_answer, detect_failing_cycle, format_failing_cycle_recovery_suffix, is_silent_turn,
-    paragraph_separator, parse_end_turn_reason, stall_decision, StallDecision, StallInputs,
-    ToolCallFingerprint, ToolResultMeta, ToolRoundOutcome,
+    delivered_answer, detect_failing_cycle, detect_redundant_cycle, detect_same_error_stall,
+    format_command_timeout_recovery_suffix, format_failing_cycle_recovery_suffix,
+    format_redundant_cycle_recovery_suffix, format_same_error_stall_recovery_suffix,
+    is_command_timeout_result, is_empty_length_truncation, is_silent_turn, paragraph_separator,
+    parse_end_turn_reason, stall_decision, StallDecision, StallInputs, ToolCallFingerprint,
+    ToolResultMeta, ToolRoundOutcome, EMPTY_LENGTH_RECOVERY_TEXT, REASON_EMPTY_LENGTH_TRUNCATION,
 };
 use super::ports::{
     ApprovalDecision, ApprovalGatePort, CompactionWorkerPort, ContextLedgerPort, DurableStore,
@@ -336,6 +339,7 @@ struct Loop<'a> {
     tool_outcome_order: Vec<String>,
     tool_call_fingerprints: Vec<ToolCallFingerprint>,
     consecutive_repetition_aborts: u32,
+    consecutive_empty_length_recoveries: u32,
     trace: SessionOutcome,
 }
 
@@ -464,6 +468,7 @@ pub fn run_with_runtime(
         tool_outcome_order: Vec::new(),
         tool_call_fingerprints: Vec::new(),
         consecutive_repetition_aborts: 0,
+        consecutive_empty_length_recoveries: 0,
         trace: SessionOutcome {
             kind: TerminalKind::Error,
             terminal_committed: false,
@@ -624,6 +629,7 @@ impl Loop<'_> {
                 }
                 RoundEnd::RecoverRepetition => {
                     canonical_text_retry = false;
+                    self.consecutive_empty_length_recoveries = 0;
                     let before = self.history.len();
                     let mut recovery_msg = Message::text(
                         Role::User,
@@ -667,6 +673,37 @@ impl Loop<'_> {
                         }
                     }
                     if tool_calls.is_empty() {
+                        if is_empty_length_truncation(&text, &tool_calls, &finish_reason) {
+                            if self.consecutive_empty_length_recoveries == 0 {
+                                self.consecutive_empty_length_recoveries = 1;
+                                canonical_text_retry = false;
+                                let before = self.history.len();
+                                let mut recovery_msg =
+                                    Message::text(Role::User, EMPTY_LENGTH_RECOVERY_TEXT);
+                                recovery_msg.is_meta = true;
+                                self.history.push(std::sync::Arc::new(recovery_msg));
+                                if let Err(error) = self.append_ledger_delta_tagged(
+                                    before,
+                                    &format!(
+                                        "{}:{round}:empty_length_recovery",
+                                        self.config.attempt_id
+                                    ),
+                                ) {
+                                    return self.settle_storage_failure(&error);
+                                }
+                                self.emit(
+                                    "round_end",
+                                    json!({
+                                        "roundNum": round,
+                                        "reason": REASON_EMPTY_LENGTH_TRUNCATION,
+                                    }),
+                                );
+                                self.flush_events();
+                                continue;
+                            }
+                        } else {
+                            self.consecutive_empty_length_recoveries = 0;
+                        }
                         let rounds = self.tool_round_outcomes();
                         let decision = stall_decision(&StallInputs {
                             tool_rounds: &rounds,
@@ -747,6 +784,7 @@ impl Loop<'_> {
                         continue;
                     }
                     canonical_text_retry = false;
+                    self.consecutive_empty_length_recoveries = 0;
                     let before = self.history.len();
                     self.history.push(std::sync::Arc::new(Message {
                         retained_user_history: Vec::new(),
@@ -3134,12 +3172,20 @@ impl Loop<'_> {
                 .context_budget
                 .as_ref()
                 .map_or(DEFAULT_MAX_INLINE_TOOL_CHARS, |c| c.max_inline_tool_chars);
+            // A bounded `read_file` result already comes from an on-disk file and
+            // enforces `DEFAULT_READ_MAX_BYTES`; allow room for its one-line footer
+            // instead of writing a duplicate scratch copy of the file just read.
+            let effective_max_inline = if call.name == "read_file" {
+                max_inline.saturating_add(512)
+            } else {
+                max_inline
+            };
             if let Some(notice) = maybe_offload_large_tool_result(
                 Some(offloader),
                 &call.id,
                 &call.name,
                 &result,
-                max_inline,
+                effective_max_inline,
             ) {
                 self.emit(
                     "tool_compacted",
@@ -3320,15 +3366,24 @@ impl Loop<'_> {
         self.tool_call_meta.insert(call.id.clone(), compact);
         let mut model_result = result.clone();
         if !is_cancelled && !result_is_interrupted {
-            self.tool_call_fingerprints.push(ToolCallFingerprint::new(
-                &call.name,
-                &call.arguments,
-                is_error,
-            ));
+            self.tool_call_fingerprints
+                .push(ToolCallFingerprint::with_result(
+                    &call.name,
+                    &call.arguments,
+                    is_error,
+                    &result,
+                ));
             if is_error {
                 if let Some(cycle) = detect_failing_cycle(&self.tool_call_fingerprints) {
                     model_result.push_str(&format_failing_cycle_recovery_suffix(&cycle));
+                } else if let Some(stall) = detect_same_error_stall(&self.tool_call_fingerprints) {
+                    model_result.push_str(&format_same_error_stall_recovery_suffix(&stall));
                 }
+                if is_command_timeout_result(&call.name, is_error, &result) {
+                    model_result.push_str(format_command_timeout_recovery_suffix());
+                }
+            } else if let Some(cycle) = detect_redundant_cycle(&self.tool_call_fingerprints) {
+                model_result.push_str(&format_redundant_cycle_recovery_suffix(&cycle));
             }
         }
         self.history.push(std::sync::Arc::new(Message::tool_result(
@@ -4824,6 +4879,7 @@ mod streaming_delta_tests {
             tool_outcome_order: Vec::new(),
             tool_call_fingerprints: Vec::new(),
             consecutive_repetition_aborts: 0,
+            consecutive_empty_length_recoveries: 0,
             trace: SessionOutcome {
                 kind: TerminalKind::Error,
                 terminal_committed: false,
@@ -5603,5 +5659,304 @@ mod streaming_delta_tests {
         assert_eq!(out2.finish_reason.as_deref(), Some("error"));
         assert_eq!(out2.error_kind.as_deref(), Some("degenerate_repetition"));
         assert_eq!(out2.request_count, 2);
+    }
+
+    #[test]
+    fn session_recovers_from_empty_length_truncation_preserving_prefix_stability() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct EmptyLengthProvider {
+            step: AtomicUsize,
+            always_empty_length: bool,
+            request_prefixes: Mutex<Vec<Vec<(Role, String)>>>,
+        }
+        impl ProviderPort for EmptyLengthProvider {
+            fn stream(
+                &self,
+                request: &ProviderRequest,
+                on_item: &mut dyn FnMut(StreamItem),
+                _cancel: &CancelToken,
+            ) -> ProviderOutcome {
+                let snap: Vec<(Role, String)> = request
+                    .messages
+                    .iter()
+                    .map(|m| (m.role, m.content.clone()))
+                    .collect();
+                self.request_prefixes.lock().unwrap().push(snap);
+                let s = self.step.fetch_add(1, Ordering::SeqCst);
+                if s == 0 || self.always_empty_length {
+                    ProviderOutcome::Completed {
+                        text: String::new(),
+                        tool_calls: Vec::new(),
+                        finish_reason: "length".into(),
+                        usage: json!({}),
+                        reasoning_blocks: Vec::new(),
+                    }
+                } else {
+                    on_item(StreamItem::Text("Completed after length recovery.".into()));
+                    ProviderOutcome::Completed {
+                        text: "Completed after length recovery.".into(),
+                        tool_calls: Vec::new(),
+                        finish_reason: "stop".into(),
+                        usage: json!({}),
+                        reasoning_blocks: Vec::new(),
+                    }
+                }
+            }
+        }
+
+        struct NoopTools;
+        impl ToolPort for NoopTools {
+            fn effect_class(&self, _name: &str) -> EffectClass {
+                EffectClass::ReadOnly
+            }
+            fn run(&self, _call: &ToolCall, _cancel: &CancelToken) -> ToolRun {
+                ToolRun::Finished {
+                    output: String::new(),
+                    is_error: false,
+                }
+            }
+        }
+
+        let cfg = SessionConfig {
+            task_id: "t-len".into(),
+            attempt_id: "a-len".into(),
+            turn_id: "turn-len".into(),
+            owner_user_id: 1,
+            primary_model: "muse-ember-1.1".into(),
+            fallback_model: None,
+            resumed_accepted_model: None,
+            auto_turn_retry_max: 0,
+        };
+        let redactor = super::super::redaction::ExactValueRedactor::default();
+        let sink = super::super::ports::NullEventSink;
+        let cancel = CancelToken::new();
+
+        // 1. Single empty `finish_reason == "length"` recovers once and preserves 100% prefix stability.
+        let p_recover = EmptyLengthProvider {
+            step: AtomicUsize::new(0),
+            always_empty_length: false,
+            request_prefixes: Mutex::new(Vec::new()),
+        };
+        let store1 = super::super::memory_store::MemoryStore::default();
+        let out1 = run(
+            &cfg,
+            vec![
+                Message::text(Role::System, "minimal system prompt"),
+                Message::text(Role::User, "build filter"),
+            ],
+            &Ports {
+                provider: &p_recover,
+                tools: &NoopTools,
+                store: &store1,
+                sink: &sink,
+                redactor: &redactor,
+                pause: &|_| {},
+            },
+            &cancel,
+        );
+        assert_eq!(out1.kind, TerminalKind::Done);
+        assert_eq!(out1.content, "Completed after length recovery.");
+        assert_eq!(out1.request_count, 2);
+        assert!(out1
+            .events
+            .iter()
+            .any(|e| e["type"] == "round_end" && e["reason"] == "empty_length_truncation"));
+        let prefixes = p_recover.request_prefixes.lock().unwrap();
+        assert_eq!(prefixes.len(), 2);
+        assert_eq!(
+            prefixes[0],
+            prefixes[1][..prefixes[0].len()],
+            "recovery must strictly append without mutating prior messages (100% KV-cache prefix stability)"
+        );
+        assert!(prefixes[1]
+            .last()
+            .is_some_and(|(role, content)| *role == Role::User
+                && content.contains("RESPONSE TRUNCATED AT MAX_TOKENS BEFORE ACTION")));
+
+        // 2. Back-to-back empty `finish_reason == "length"` settles cleanly without infinite looping.
+        let p_stuck = EmptyLengthProvider {
+            step: AtomicUsize::new(0),
+            always_empty_length: true,
+            request_prefixes: Mutex::new(Vec::new()),
+        };
+        let store2 = super::super::memory_store::MemoryStore::default();
+        let out2 = run(
+            &cfg,
+            vec![Message::text(Role::User, "build filter")],
+            &Ports {
+                provider: &p_stuck,
+                tools: &NoopTools,
+                store: &store2,
+                sink: &sink,
+                redactor: &redactor,
+                pause: &|_| {},
+            },
+            &cancel,
+        );
+        assert_eq!(out2.kind, TerminalKind::Done);
+        assert_eq!(out2.finish_reason.as_deref(), Some("length"));
+        assert_eq!(out2.request_count, 2);
+    }
+
+    #[test]
+    fn session_detects_same_error_stall_redundant_cycle_and_command_timeout_preserving_prefix() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct ScriptedProvider {
+            step: AtomicUsize,
+            script: Vec<Vec<ToolCall>>,
+            seen_requests: Mutex<Vec<Vec<(Role, String)>>>,
+        }
+        impl ProviderPort for ScriptedProvider {
+            fn stream(
+                &self,
+                request: &ProviderRequest,
+                on_item: &mut dyn FnMut(StreamItem),
+                _cancel: &CancelToken,
+            ) -> ProviderOutcome {
+                let snap: Vec<(Role, String)> = request
+                    .messages
+                    .iter()
+                    .map(|m| (m.role, m.content.clone()))
+                    .collect();
+                self.seen_requests.lock().unwrap().push(snap);
+                let s = self.step.fetch_add(1, Ordering::SeqCst);
+                if let Some(calls) = self.script.get(s) {
+                    ProviderOutcome::Completed {
+                        text: String::new(),
+                        tool_calls: calls.clone(),
+                        finish_reason: "tool_calls".into(),
+                        usage: json!({}),
+                        reasoning_blocks: Vec::new(),
+                    }
+                } else {
+                    on_item(StreamItem::Text("Done.".into()));
+                    ProviderOutcome::Completed {
+                        text: "Done.".into(),
+                        tool_calls: Vec::new(),
+                        finish_reason: "stop".into(),
+                        usage: json!({}),
+                        reasoning_blocks: Vec::new(),
+                    }
+                }
+            }
+        }
+
+        struct ScriptedTools;
+        impl ToolPort for ScriptedTools {
+            fn effect_class(&self, name: &str) -> EffectClass {
+                if name == "read_file" {
+                    EffectClass::ReadOnly
+                } else {
+                    EffectClass::Mutating
+                }
+            }
+            fn run(&self, call: &ToolCall, _cancel: &CancelToken) -> ToolRun {
+                if call.arguments.contains("pip install") {
+                    ToolRun::Finished {
+                        output: "[Command timed out]\n[Terminated by signal 15]".into(),
+                        is_error: true,
+                    }
+                } else if call.name == "run_command" {
+                    ToolRun::Finished {
+                        output: "same_probe_output\n".into(),
+                        is_error: false,
+                    }
+                } else {
+                    ToolRun::Finished {
+                        output: "applied 1 replacement".into(),
+                        is_error: false,
+                    }
+                }
+            }
+        }
+
+        let cfg = SessionConfig {
+            task_id: "t-stall".into(),
+            attempt_id: "a-stall".into(),
+            turn_id: "turn-stall".into(),
+            owner_user_id: 1,
+            primary_model: "muse-ember-1.1".into(),
+            fallback_model: None,
+            resumed_accepted_model: None,
+            auto_turn_retry_max: 0,
+        };
+        let redactor = super::super::redaction::ExactValueRedactor::default();
+        let sink = super::super::ports::NullEventSink;
+        let cancel = CancelToken::new();
+
+        // Sequence:
+        // R1: pip install a b -> timeout (COMMAND TIMED OUT hint)
+        // R2: pip install b a -> identical timeout output (REPEATED IDENTICAL ERROR + COMMAND TIMED OUT)
+        // R3: probe -> ok
+        // R4: same probe -> identical ok output (REDUNDANT TOOL CALL DETECTED)
+        let provider = ScriptedProvider {
+            step: AtomicUsize::new(0),
+            script: vec![
+                vec![ToolCall {
+                    id: "c1".into(),
+                    name: "run_command".into(),
+                    arguments: r#"{"command":"pip install a b"}"#.into(),
+                }],
+                vec![ToolCall {
+                    id: "c2".into(),
+                    name: "run_command".into(),
+                    arguments: r#"{"command":"pip install b a"}"#.into(),
+                }],
+                vec![ToolCall {
+                    id: "c3".into(),
+                    name: "run_command".into(),
+                    arguments: r#"{"command":"python3 probe.py"}"#.into(),
+                }],
+                vec![ToolCall {
+                    id: "c4".into(),
+                    name: "run_command".into(),
+                    arguments: r#"{"command":"python3 probe.py"}"#.into(),
+                }],
+            ],
+            seen_requests: Mutex::new(Vec::new()),
+        };
+        let store = super::super::memory_store::MemoryStore::default();
+        let out = run(
+            &cfg,
+            vec![
+                Message::text(Role::System, "minimal system prompt"),
+                Message::text(Role::User, "solve"),
+            ],
+            &Ports {
+                provider: &provider,
+                tools: &ScriptedTools,
+                store: &store,
+                sink: &sink,
+                redactor: &redactor,
+                pause: &|_| {},
+            },
+            &cancel,
+        );
+        assert_eq!(out.kind, TerminalKind::Done);
+
+        let reqs = provider.seen_requests.lock().unwrap();
+        assert_eq!(reqs.len(), 5);
+        // Verify 100% byte-strict prefix stability across every follow-up round.
+        for pair in reqs.windows(2) {
+            assert_eq!(
+                pair[0],
+                pair[1][..pair[0].len()],
+                "every follow-up request must preserve prior messages byte-for-byte"
+            );
+        }
+        let tool_msgs: Vec<&str> = reqs[4]
+            .iter()
+            .filter(|(role, _)| *role == Role::Tool)
+            .map(|(_, content)| content.as_str())
+            .collect();
+        assert_eq!(tool_msgs.len(), 4);
+        assert!(tool_msgs[0].contains("COMMAND TIMED OUT"));
+        assert!(!tool_msgs[0].contains("REPEATED IDENTICAL ERROR DETECTED"));
+        assert!(tool_msgs[1].contains("REPEATED IDENTICAL ERROR DETECTED"));
+        assert!(tool_msgs[1].contains("COMMAND TIMED OUT"));
+        assert!(!tool_msgs[2].contains("REDUNDANT TOOL CALL DETECTED"));
+        assert!(tool_msgs[3].contains("REDUNDANT TOOL CALL DETECTED"));
     }
 }

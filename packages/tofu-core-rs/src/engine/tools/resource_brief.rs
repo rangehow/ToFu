@@ -12,6 +12,7 @@ use super::storage_tools::StorageToolContext;
 use super::tool_role_policy::SessionRole;
 use crate::engine::types::ToolRun;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -65,22 +66,34 @@ pub fn specification() -> Value {
     })
 }
 
+fn record_get_with_version(
+    client: &StorageV2Client,
+    owner_user_id: u64,
+    namespace: &str,
+    key: &str,
+) -> Option<(Option<Value>, u64)> {
+    let req = json!({
+        "namespace": namespace,
+        "key": key,
+        "user_id": owner_user_id,
+    });
+    match client.query("record.get", req.as_object(), None, None) {
+        Ok(Value::Null) => Some((None, 0)),
+        Ok(row) => {
+            let version = row.get("version").and_then(Value::as_u64).unwrap_or(0);
+            Some((Some(row["value"].clone()), version))
+        }
+        Err(_) => None,
+    }
+}
+
 fn record_get(
     client: &StorageV2Client,
     owner_user_id: u64,
     namespace: &str,
     key: &str,
 ) -> Option<Value> {
-    let req = json!({
-        "namespace": namespace,
-        "key": key,
-        "user_id": owner_user_id,
-    });
-    client
-        .query("record.get", req.as_object(), None, None)
-        .ok()
-        .filter(|v| !v.is_null())
-        .map(|row| row["value"].clone())
+    record_get_with_version(client, owner_user_id, namespace, key).and_then(|(val, _)| val)
 }
 
 fn list_records(
@@ -101,21 +114,68 @@ fn list_records(
     }
 }
 
-fn record_put_best_effort(
+fn supply_health_command_id(
+    op_tag: &str,
+    owner_user_id: u64,
+    supply_id: &str,
+    now_ms: i64,
+    expected_version: u64,
+    payload: &Value,
+) -> String {
+    let payload_bytes = serde_json::to_vec(payload).unwrap_or_default();
+    let digest = Sha256::digest(&payload_bytes);
+    let digest_prefix = hex::encode(&digest[..6]);
+    let nonce = crate::round::random_hex(6);
+    format!(
+        "supply-health-{op_tag}:{owner_user_id}:{supply_id}:{now_ms}:v{expected_version}:{digest_prefix}:{nonce}"
+    )
+}
+
+fn update_supply_health_cas(
     client: &StorageV2Client,
     owner_user_id: u64,
-    namespace: &str,
-    key: &str,
-    value: Value,
-    cmd_id: &str,
+    op_tag: &str,
+    supply_id: &str,
+    now_ms: i64,
+    mut mutate: impl FnMut(&mut SupplyHealthLedger) -> bool,
 ) {
-    let req = json!({
-        "namespace": namespace,
-        "key": key,
-        "value": value,
-        "user_id": owner_user_id,
-    });
-    let _ = client.command("record.put", req.as_object(), Some(cmd_id), None);
+    let key = SupplyHealthLedger::storage_key(owner_user_id);
+    for _ in 0..4u32 {
+        let Some((existing_value, expected_version)) =
+            record_get_with_version(client, owner_user_id, SUPPLY_HEALTH_NAMESPACE, &key)
+        else {
+            return;
+        };
+        let mut ledger = existing_value
+            .and_then(|val| serde_json::from_value::<SupplyHealthLedger>(val).ok())
+            .unwrap_or_default();
+        if !mutate(&mut ledger) {
+            return;
+        }
+        let Ok(val) = serde_json::to_value(&ledger) else {
+            return;
+        };
+        let cmd = supply_health_command_id(
+            op_tag,
+            owner_user_id,
+            supply_id,
+            now_ms,
+            expected_version,
+            &val,
+        );
+        let req = json!({
+            "namespace": SUPPLY_HEALTH_NAMESPACE,
+            "key": key,
+            "value": val,
+            "user_id": owner_user_id,
+            "expected_version": expected_version,
+        });
+        match client.command("record.put", req.as_object(), Some(&cmd), None) {
+            Ok(_) => return,
+            Err(err) if err.code == "database_conflict" => continue,
+            Err(_) => return,
+        }
+    }
 }
 
 /// Resolve the effective Resource Charter for `(owner, project_path)`.
@@ -165,20 +225,10 @@ pub fn record_supply_failure(
     retry_after_ms: Option<i64>,
     now_ms: i64,
 ) {
-    let mut ledger = load_supply_health(client, owner_user_id);
-    ledger.record_failure(supply_id, class, detail, retry_after_ms, now_ms);
-    if let Ok(val) = serde_json::to_value(&ledger) {
-        let key = SupplyHealthLedger::storage_key(owner_user_id);
-        let cmd = format!("supply-health-fail:{owner_user_id}:{supply_id}:{now_ms}");
-        record_put_best_effort(
-            client,
-            owner_user_id,
-            SUPPLY_HEALTH_NAMESPACE,
-            &key,
-            val,
-            &cmd,
-        );
-    }
+    update_supply_health_cas(client, owner_user_id, "fail", supply_id, now_ms, |ledger| {
+        ledger.record_failure(supply_id, class, detail, retry_after_ms, now_ms);
+        true
+    });
 }
 
 /// Persist an upstream-declared quota exhaustion with its exact reset timestamp
@@ -194,20 +244,17 @@ pub fn record_supply_quota_exhausted(
     if owner_user_id == 0 || supply_id.is_empty() {
         return;
     }
-    let mut ledger = load_supply_health(client, owner_user_id);
-    ledger.record_quota_exhausted_until(supply_id, detail, exact_reset_at_ms, now_ms);
-    if let Ok(val) = serde_json::to_value(&ledger) {
-        let key = SupplyHealthLedger::storage_key(owner_user_id);
-        let cmd = format!("supply-health-quota:{owner_user_id}:{supply_id}:{now_ms}");
-        record_put_best_effort(
-            client,
-            owner_user_id,
-            SUPPLY_HEALTH_NAMESPACE,
-            &key,
-            val,
-            &cmd,
-        );
-    }
+    update_supply_health_cas(
+        client,
+        owner_user_id,
+        "quota",
+        supply_id,
+        now_ms,
+        |ledger| {
+            ledger.record_quota_exhausted_until(supply_id, detail, exact_reset_at_ms, now_ms);
+            true
+        },
+    );
 }
 
 pub fn record_supply_success(
@@ -216,28 +263,18 @@ pub fn record_supply_success(
     supply_id: &str,
     now_ms: i64,
 ) {
-    let mut ledger = load_supply_health(client, owner_user_id);
-    let was_unhealthy = !ledger.is_admissible(supply_id, now_ms)
-        || ledger
-            .entries
-            .get(supply_id)
-            .is_some_and(|e| e.consecutive_failures > 0);
-    if !was_unhealthy {
-        return;
-    }
-    ledger.record_success(supply_id, now_ms);
-    if let Ok(val) = serde_json::to_value(&ledger) {
-        let key = SupplyHealthLedger::storage_key(owner_user_id);
-        let cmd = format!("supply-health-ok:{owner_user_id}:{supply_id}:{now_ms}");
-        record_put_best_effort(
-            client,
-            owner_user_id,
-            SUPPLY_HEALTH_NAMESPACE,
-            &key,
-            val,
-            &cmd,
-        );
-    }
+    update_supply_health_cas(client, owner_user_id, "ok", supply_id, now_ms, |ledger| {
+        let was_unhealthy = !ledger.is_admissible(supply_id, now_ms)
+            || ledger
+                .entries
+                .get(supply_id)
+                .is_some_and(|e| e.consecutive_failures > 0);
+        if !was_unhealthy {
+            return false;
+        }
+        ledger.record_success(supply_id, now_ms);
+        true
+    });
 }
 
 /// Read all cached OpenCode free model IDs (`free == true`) for `owner_user_id`.
@@ -873,5 +910,14 @@ mod tests {
         );
         assert_eq!(healed[0], "opencode/minimax-m2.5-free");
         assert!(skipped_after.is_empty());
+    }
+
+    #[test]
+    fn supply_health_command_ids_are_unique_within_same_millisecond() {
+        let payload = json!({"entries": {"openai:gpt-5": {"consecutiveFailures": 1}}});
+        let a = supply_health_command_id("fail", 1, "openai:gpt-5", 1_700_000_000_000, 3, &payload);
+        let b = supply_health_command_id("fail", 1, "openai:gpt-5", 1_700_000_000_000, 3, &payload);
+        assert_ne!(a, b);
+        assert!(a.contains(":v3:"));
     }
 }

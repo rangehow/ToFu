@@ -4240,6 +4240,11 @@ impl Engine {
                 ..self.state.clone()
             };
         self.publish_control(&next, ControlStaging::Unstaged("WAL generation handover"))?;
+        // Detach the shared WalBarrier from the already-synced predecessor WAL
+        // before re-pointing the barrier at the empty successor, so off-mutex
+        // `predecessor.trim_preallocated_tail()` never waits on the successor's
+        // barrier (which would deadlock until MAX_BARRIER_WAIT).
+        self.wal.detach_barrier();
         successor.set_durability(self.wal_durability);
         if let Some(barrier) = &self.wal_barrier {
             successor.attach_barrier(barrier);

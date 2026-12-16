@@ -1359,7 +1359,7 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
                     "updatedAtMs": now,
                 },
             });
-            let cmd_id = format!("channel-outbox-wake:{owner}:{now}");
+            let cmd_id = format!("channel-outbox-wake:{owner}:{now}:{}", random_hex(8));
             let _ = client_ref.command("record.put", wake_payload.as_object(), Some(&cmd_id), None);
         })
     };
@@ -1492,6 +1492,9 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
     // claim critical path), thread-per-claimed-job (`std::thread::spawn` with
     // zero concurrency caps), and event-driven `worker_watch` sleep when idle.
     let mut try_claim_directly = false;
+    // Coalesce repeated transient `database_unavailable` errors from
+    // `worker_job.claim_horizon` so storage restarts never flood stderr.
+    let mut suppressed_claim_horizon_err: Option<(String, String, u64)> = None;
     while !shutdown.load(Ordering::SeqCst) {
         watch_wake.reset_sleep_flag();
         // Opportunistically reap finished worker threads.
@@ -1510,8 +1513,24 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
             true
         } else {
             match claim_horizon(&authority.client, kinds) {
-                Ok(Some(0)) => true,
+                Ok(Some(0)) => {
+                    if let Some((code, _, suppressed)) = suppressed_claim_horizon_err.take() {
+                        if suppressed > 0 {
+                            eprintln!(
+                                "tofu-engine serve: worker_job.claim_horizon recovered after {suppressed} repeated {code} failure(s)"
+                            );
+                        }
+                    }
+                    true
+                }
                 Ok(delay_opt) => {
+                    if let Some((code, _, suppressed)) = suppressed_claim_horizon_err.take() {
+                        if suppressed > 0 {
+                            eprintln!(
+                                "tofu-engine serve: worker_job.claim_horizon recovered after {suppressed} repeated {code} failure(s)"
+                            );
+                        }
+                    }
                     let wait_ms = delay_opt
                         .map(|d| d.clamp(1, HORIZON_REANCHOR_MS))
                         .unwrap_or(HORIZON_REANCHOR_MS);
@@ -1578,10 +1597,46 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
                     if shutdown.load(Ordering::SeqCst) {
                         break;
                     }
-                    eprintln!(
-                        "tofu-engine serve: worker_job.claim_horizon failed: {}: {}",
-                        err.code, err.message
-                    );
+                    if err.code == "database_unavailable" {
+                        match suppressed_claim_horizon_err.as_mut() {
+                            Some((prev_code, prev_msg, count))
+                                if prev_code == &err.code && prev_msg == &err.message =>
+                            {
+                                *count = count.saturating_add(1);
+                            }
+                            _ => {
+                                if let Some((prev_code, _, prev_count)) =
+                                    suppressed_claim_horizon_err.take()
+                                {
+                                    if prev_count > 0 {
+                                        eprintln!(
+                                            "tofu-engine serve: suppressed {prev_count} repeated worker_job.claim_horizon {prev_code} failure(s)"
+                                        );
+                                    }
+                                }
+                                eprintln!(
+                                    "tofu-engine serve: worker_job.claim_horizon failed: {}: {}",
+                                    err.code, err.message
+                                );
+                                suppressed_claim_horizon_err =
+                                    Some((err.code.clone(), err.message.clone(), 0));
+                            }
+                        }
+                    } else {
+                        if let Some((prev_code, _, prev_count)) =
+                            suppressed_claim_horizon_err.take()
+                        {
+                            if prev_count > 0 {
+                                eprintln!(
+                                    "tofu-engine serve: suppressed {prev_count} repeated worker_job.claim_horizon {prev_code} failure(s)"
+                                );
+                            }
+                        }
+                        eprintln!(
+                            "tofu-engine serve: worker_job.claim_horizon failed: {}: {}",
+                            err.code, err.message
+                        );
+                    }
                     interruptible_sleep(&wake_state, Duration::from_millis(FAILURE_BACKOFF_MS));
                     false
                 }

@@ -1001,11 +1001,17 @@ pub fn search_executable_catalog(req: &SearchRequest<'_>) -> Value {
 
     let original_notice = notice.clone();
     out.insert("notice".into(), Value::String(notice));
-    let init_len = out["items"].as_array().unwrap().len();
+    let init_len = out
+        .get("items")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
     out.insert("items_returned".into(), Value::Number(init_len.into()));
 
     loop {
-        let current_len = out["items"].as_array().unwrap().len();
+        let current_len = out
+            .get("items")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
         if current_len == 0 {
             break;
         }
@@ -1015,7 +1021,13 @@ pub fn search_executable_catalog(req: &SearchRequest<'_>) -> Value {
         if serialized_chars <= LOCAL_TOOL_SEARCH_MAX_RESULT_CHARS {
             break;
         }
-        let removed = out["items"].as_array_mut().unwrap().pop().unwrap();
+        let Some(removed) = out
+            .get_mut("items")
+            .and_then(Value::as_array_mut)
+            .and_then(Vec::pop)
+        else {
+            break;
+        };
         let removed_name = removed.get("name").and_then(Value::as_str).unwrap_or("");
         if exact_lookup_name.as_deref() == Some(removed_name) {
             return json!({
@@ -1028,7 +1040,10 @@ pub fn search_executable_catalog(req: &SearchRequest<'_>) -> Value {
                 },
             });
         }
-        let returned = out["items"].as_array().unwrap().len();
+        let returned = out
+            .get("items")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
         next_offset = offset + returned;
         out.insert("items_returned".into(), Value::Number(returned.into()));
         out.insert(
@@ -1118,24 +1133,24 @@ pub fn resolve_catalog_name_detail(
         candidates.insert(cf.clone());
     }
     if candidates.len() == 1 {
-        let resolved = candidates.into_iter().next().unwrap();
-        let kind = if casefold.contains(&resolved) {
-            "casefold_tool_name"
-        } else {
-            "namespace_tool_name"
-        };
-        return (
-            Some(resolved.clone()),
-            None,
-            Some(json!({
-                "path": "$.name",
-                "kind": kind,
-                "before": attempted,
-                "after": resolved,
-            })),
-        );
-    }
-    if candidates.len() > 1 {
+        if let Some(resolved) = candidates.into_iter().next() {
+            let kind = if casefold.contains(&resolved) {
+                "casefold_tool_name"
+            } else {
+                "namespace_tool_name"
+            };
+            return (
+                Some(resolved.clone()),
+                None,
+                Some(json!({
+                    "path": "$.name",
+                    "kind": kind,
+                    "before": attempted,
+                    "after": resolved,
+                })),
+            );
+        }
+    } else if candidates.len() > 1 {
         let mut sorted: Vec<String> = candidates.into_iter().collect();
         sorted.sort();
         return (
@@ -1591,28 +1606,30 @@ pub fn normalize_schema_value(
 }
 
 pub fn normalize_unified_execute_payload(payload: &Value) -> ToolsResult<Value> {
-    let mut working = match payload {
-        Value::String(s) => json!({"input": s}),
-        Value::Object(_) => payload.clone(),
+    let mut working: Map<String, Value> = match payload {
+        Value::String(s) => Map::from_iter([("input".into(), Value::String(s.clone()))]),
+        Value::Object(map) => map.clone(),
         _ => {
             return Err(ToolsError::value_error(
                 "execute input must be an object or raw text",
             ));
         }
     };
-    let obj = working.as_object().unwrap();
-    if obj.contains_key("input") {
-        let valid_input = obj.len() == 1
-            && obj
-                .get("input")
-                .and_then(Value::as_str)
-                .is_some_and(|s| !s.trim().is_empty());
-        if !valid_input {
+    if working.contains_key("input") {
+        let Some(text) = (working.len() == 1)
+            .then(|| {
+                working
+                    .get("input")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_owned)
+            })
+            .flatten()
+        else {
             return Err(ToolsError::value_error(
                 "input must be non-empty text and cannot be combined with calls or execution",
             ));
-        }
-        let text = obj["input"].as_str().unwrap().to_string();
+        };
         let stripped = text.trim_start();
         if stripped.starts_with('{') {
             match parse_exact_json(&text) {
@@ -1626,7 +1643,11 @@ pub fn normalize_unified_execute_payload(payload: &Value) -> ToolsResult<Value> 
                     if parsed.as_object().is_some()
                         && (parsed.contains_key("calls") || parsed.contains_key("execution"))
                     {
-                        working = parsed.to_serde_value();
+                        if let Value::Object(map) = parsed.to_serde_value() {
+                            working = map;
+                        } else {
+                            return Err(ToolsError::value_error("invalid JSON batch"));
+                        }
                     } else {
                         return Ok(json!({"program": text}));
                     }
@@ -1637,7 +1658,7 @@ pub fn normalize_unified_execute_payload(payload: &Value) -> ToolsResult<Value> 
         }
     }
 
-    let obj = working.as_object().unwrap();
+    let obj = &working;
     let has_unknown = obj.keys().any(|k| k != "calls" && k != "execution");
     if has_unknown || !obj.contains_key("calls") {
         return Err(ToolsError::value_error(
@@ -1682,7 +1703,7 @@ pub fn normalize_unified_execute_payload(payload: &Value) -> ToolsResult<Value> 
             ));
         }
     }
-    Ok(working)
+    Ok(Value::Object(working))
 }
 
 /// Complete post-repair normalization of one gateway call (schema coercion,

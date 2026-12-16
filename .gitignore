@@ -136,6 +136,7 @@
 !/scripts/gen_vite_conflict_outputs.mjs
 !/scripts/bench_headless_vs_pi.mjs
 !/scripts/bench_harbor_docker.mjs
+!/scripts/bench_automation_bench.mjs
 !/scripts/frontend_vendor_assets.mjs
 !/scripts/rootless_egress_bridge.c
 !/scripts/build_frontend.mjs

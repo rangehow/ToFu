@@ -61,20 +61,59 @@ pub const FAMILY_ID_PREFIXES: &[(&str, &[&str])] = &[
             "o4",
             "chatgpt",
             "codex",
+            "dall-e",
+            "tts-",
+            "whisper",
+            "omni-moderation",
+            "text-moderation",
+            "babbage-",
+            "davinci-",
+            "computer-use-",
             "text-embedding-",
             "deep-research-",
+            "sora",
         ],
     ),
     ("anthropic", &["claude"]),
-    ("google", &["gemini", "gemma", "lyria"]),
+    (
+        "google",
+        &[
+            "gemini",
+            "gemma",
+            "lyria",
+            "imagen",
+            "veo",
+            "nano-banana",
+            "genie-",
+            "chirp-",
+        ],
+    ),
     ("deepseek", &["deepseek"]),
     ("moonshot", &["kimi", "moonshot"]),
     ("zhipu", &["glm", "chatglm", "cog"]),
-    ("minimax", &["minimax", "abab", "hailuo"]),
-    ("bytedance", &["doubao", "seed-", "dola", "skylark"]),
+    (
+        "minimax",
+        &["minimax", "abab", "hailuo", "speech-0", "speech-2."],
+    ),
+    (
+        "bytedance",
+        &["doubao", "seed-", "seedream", "seedance", "dola", "skylark"],
+    ),
     ("meituan", &["longcat", "meituan"]),
     ("tencent", &["hunyuan", "hy"]),
-    ("alibaba", &["qwen", "qwq", "qvq", "tongyi"]),
+    (
+        "alibaba",
+        &[
+            "qwen",
+            "qwq",
+            "qvq",
+            "tongyi",
+            "wan",
+            "wanx",
+            "cosyvoice",
+            "paraformer",
+        ],
+    ),
     ("meta", &["llama", "meta-", "muse-"]),
     (
         "mistral",
@@ -571,6 +610,314 @@ pub fn brand_family(brand: &str) -> Option<&'static str> {
 pub fn is_claude_model(model_id: &str) -> bool {
     let lower = model_id.to_lowercase();
     lower.contains("claude") || lower.contains("anthropic") || lower.contains("fable")
+}
+
+/// Valid `model_kind` enum values matching `contracts/model_routing_v2.schema.json`.
+pub const VALID_MODEL_KINDS: &[&str] = &[
+    "chat",
+    "image_generation",
+    "video_generation",
+    "audio_generation",
+    "speech_synthesis",
+    "speech_recognition",
+    "embedding",
+    "reranking",
+    "realtime",
+    "moderation",
+    "auxiliary",
+];
+
+/// Valid `service_tier` enum values matching `contracts/model_routing_v2.schema.json`.
+pub const VALID_SERVICE_TIERS: &[&str] = &["paid", "subscription", "free"];
+
+/// Valid `enablement_source` enum values matching `contracts/model_routing_v2.schema.json`.
+pub const VALID_ENABLEMENT_SOURCES: &[&str] =
+    &["owner_explicit", "auto_admitted", "catalog_default"];
+
+/// Single authoritative task-kind classifier shared by HTTP provider discovery,
+/// CLI catalog reconciliation, and public read-boundary projections so non-chat
+/// media/audio/realtime/embedding/moderation/auxiliary endpoints never pollute
+/// the chat model picker.
+pub fn infer_model_kind_from_id(raw_id: &str) -> &'static str {
+    let decorated = strip_routing_decoration(raw_id);
+    let tier_stripped = strip_channel_tier_suffix(&decorated);
+    let lower = tier_stripped.trim().to_ascii_lowercase();
+    let tail = lower.rsplit_once('/').map_or(lower.as_str(), |(_, t)| t);
+    if tail.is_empty() {
+        return "auxiliary";
+    }
+    if [
+        "embedding",
+        "embed-",
+        "text-embedding",
+        "bge-m3",
+        "bge-large",
+        "bge-base",
+        "gte-",
+    ]
+    .iter()
+    .any(|p| tail.contains(p))
+    {
+        return "embedding";
+    }
+    if tail.contains("rerank") {
+        return "reranking";
+    }
+    if tail == "moderation"
+        || tail.starts_with("omni-moderation")
+        || tail.starts_with("text-moderation")
+        || tail.contains("-moderation")
+        || tail.contains("_moderation")
+    {
+        return "moderation";
+    }
+    if tail.starts_with("gpt-realtime")
+        || tail.contains("-realtime")
+        || tail.starts_with("gpt-audio")
+        || tail.contains("-native-audio")
+        || tail.starts_with("gpt-live")
+        || tail.ends_with("-live")
+        || tail.contains("-live-")
+    {
+        return "realtime";
+    }
+    if [
+        "image-gen",
+        "image_generation",
+        "gpt-image",
+        "dall-e",
+        "imagen",
+        "nano-banana",
+        "qwen-image",
+        "seedream",
+        "doubao-seedream",
+        "wanx",
+        "image-01",
+        "minimax-image",
+        "kolors",
+        "kling-image",
+        "flux-",
+        "midjourney",
+        "stable-diffusion",
+        "-image-preview",
+        "-image",
+    ]
+    .iter()
+    .any(|p| tail.contains(p))
+        || (tail.starts_with("wan") && (tail.contains("image") || tail.contains("t2i")))
+    {
+        return "image_generation";
+    }
+    if [
+        "sora",
+        "veo",
+        "kling",
+        "genie-",
+        "seedance",
+        "hailuo",
+        "minimax-h3",
+        "pixverse",
+        "vidu",
+        "grok-imagine-video",
+        "gen4",
+    ]
+    .iter()
+    .any(|p| tail.contains(p))
+        || tail.ends_with("-video")
+        || tail.contains("-video-")
+        || (tail.starts_with("wan")
+            && (tail.contains("t2v") || tail.contains("i2v") || tail.contains("kf2v")))
+    {
+        return "video_generation";
+    }
+    if ["lyria", "suno", "udio", "chirp-v"]
+        .iter()
+        .any(|p| tail.contains(p))
+        || tail.starts_with("music-")
+        || tail.contains("-music")
+    {
+        return "audio_generation";
+    }
+    if [
+        "-tts",
+        "tts-",
+        "text-to-speech",
+        "cosyvoice",
+        "fish-speech",
+        "qwen-tts",
+        "speech-01",
+        "speech-02",
+        "speech-2.",
+        "minimax-speech",
+    ]
+    .iter()
+    .any(|p| tail.contains(p))
+        || tail == "tts"
+    {
+        return "speech_synthesis";
+    }
+    if [
+        "transcribe",
+        "whisper",
+        "-asr",
+        "speech-to-text",
+        "paraformer",
+    ]
+    .iter()
+    .any(|p| tail.contains(p))
+    {
+        return "speech_recognition";
+    }
+    if matches!(
+        tail,
+        "babbage-002" | "davinci-002" | "aqa" | "codex-auto-review"
+    ) || tail.starts_with("computer-use-")
+        || tail.starts_with("deep-research-")
+        || tail.starts_with("gemini-robotics-")
+        || tail.starts_with("gemini-decision")
+        || tail.starts_with("gemini-omni")
+        || tail.starts_with("antigravity-preview")
+    {
+        return "auxiliary";
+    }
+    "chat"
+}
+
+/// Map a non-chat `model_kind` to its task capability tag in `KNOWN_CAPABILITIES`
+/// (`image_gen`, `video_gen`, `audio_gen`, `tts`, `transcription`, `embedding`,
+/// `reranking`). Returns `None` for `"chat"` and kinds without a separate media
+/// capability (`realtime`, `moderation`, `auxiliary`).
+pub fn non_chat_capability_for_kind(kind: &str) -> Option<&'static str> {
+    match kind {
+        "embedding" => Some("embedding"),
+        "reranking" => Some("reranking"),
+        "image_generation" => Some("image_gen"),
+        "video_generation" => Some("video_gen"),
+        "audio_generation" => Some("audio_gen"),
+        "speech_synthesis" => Some("tts"),
+        "speech_recognition" => Some("transcription"),
+        _ => None,
+    }
+}
+
+/// Canonical normalized wire identity shared by HTTP discovery (`auto_discovery`,
+/// `catalog`, `providers`) and local CLI reconciliation (`cli_catalog`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NormalizedWireIdentity {
+    pub raw_wire: String,
+    pub channel_prefix: Option<String>,
+    pub had_models_resource_prefix: bool,
+    pub stripped_wire: String,
+    pub canonical_slug: String,
+    pub inferred_creator: Option<&'static str>,
+    pub wire_signals_free: bool,
+    pub model_kind: &'static str,
+}
+
+fn is_opaque_generic_slug(slug_lower: &str) -> bool {
+    matches!(
+        slug_lower,
+        "" | "auto" | "default" | "chat-latest" | "latest" | "decision-model-preview" | "router"
+    )
+}
+
+/// Single authoritative wire-ID normalizer: strips `models/`, regional prefixes,
+/// creator namespaces, relay publisher prefixes (`opencode-go/`, `opencode/`,
+/// `openrouter/`, etc.), and supply-channel tier suffixes (`-free`, `:free`,
+/// `-contributor`), while inferring deterministic creator identity and `model_kind`.
+pub fn normalize_wire_identity(
+    raw_wire: &str,
+    provider_brand_hint: Option<&str>,
+) -> NormalizedWireIdentity {
+    let trimmed = raw_wire.trim();
+    let channel_prefix = trimmed
+        .split_once('/')
+        .map(|(head, _)| head.trim().to_ascii_lowercase())
+        .filter(|h| !h.is_empty());
+    let had_models_resource_prefix = trimmed.len() > 7
+        && trimmed[..7].eq_ignore_ascii_case("models/")
+        && trimmed
+            .as_bytes()
+            .get(7)
+            .is_some_and(u8::is_ascii_alphanumeric);
+
+    let stripped_wire = strip_routing_decoration(trimmed);
+    let canonical_slug_ref = strip_channel_tier_suffix(&stripped_wire).trim();
+    let canonical_slug = if canonical_slug_ref.is_empty() {
+        stripped_wire.clone()
+    } else {
+        canonical_slug_ref.to_owned()
+    };
+
+    let stripped_lower = stripped_wire.to_ascii_lowercase();
+    let wire_signals_free = stripped_lower.ends_with(":free")
+        || stripped_lower.ends_with("-free")
+        || stripped_lower.ends_with("-contributor-free");
+
+    let slug_lower = canonical_slug.to_ascii_lowercase();
+    let inferred_creator = if is_opaque_generic_slug(&slug_lower) {
+        None
+    } else {
+        creator_family(trimmed)
+            .or_else(|| creator_family(&canonical_slug))
+            .or_else(|| {
+                channel_prefix.as_deref().and_then(|ns| {
+                    NAMESPACE_FAMILIES
+                        .iter()
+                        .find(|(k, _)| *k == ns)
+                        .map(|(_, fam)| *fam)
+                })
+            })
+            .or(had_models_resource_prefix.then_some("google"))
+            .or_else(|| {
+                provider_brand_hint
+                    .map(str::trim)
+                    .filter(|b| !b.is_empty())
+                    .and_then(brand_family)
+            })
+    };
+
+    let model_kind = infer_model_kind_from_id(&canonical_slug);
+
+    NormalizedWireIdentity {
+        raw_wire: trimmed.to_owned(),
+        channel_prefix,
+        had_models_resource_prefix,
+        stripped_wire,
+        canonical_slug,
+        inferred_creator,
+        wire_signals_free,
+        model_kind,
+    }
+}
+
+/// Infer default commercial `service_tier` from provider/credential context and
+/// explicit `free_tier` signal without ever conflating paid/subscription routes
+/// with free-tier routes.
+pub fn infer_service_tier(
+    provider_id: &str,
+    protocol: Option<&str>,
+    credential_kind: Option<&str>,
+    free_tier: bool,
+) -> &'static str {
+    if free_tier {
+        return "free";
+    }
+    if protocol == Some("local_cli")
+        || matches!(
+            credential_kind,
+            Some("oauth" | "subscription" | "local_identity")
+        )
+        || provider_id.starts_with("oauth_")
+        || provider_id.starts_with("sub_")
+        || provider_id.starts_with("local_cli:")
+        || provider_id == "opencode_go"
+        || provider_id.contains("token_plan")
+        || provider_id.contains("coding_plan")
+    {
+        return "subscription";
+    }
+    "paid"
 }
 
 #[cfg(test)]

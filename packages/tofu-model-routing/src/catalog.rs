@@ -6,9 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::{json, Map, Value};
 
 use crate::catalog_overlay::active_catalog_overlay;
-use crate::creator_identity::{
-    strip_channel_tier_suffix, strip_effort_suffix, strip_routing_decoration,
-};
+use crate::creator_identity::{normalize_wire_identity, strip_effort_suffix};
 use crate::domain::MANAGED_TIER_TAGS;
 use crate::error::RoutingError;
 use crate::json_util::{as_exact_i64, as_plain_object, py_text_or_empty};
@@ -98,30 +96,48 @@ impl<'a> ModelCatalogIndex<'a> {
             }
         }
 
-        // 3. Strip transport/gateway/resource decorations (openai/, models/, openrouter/,
-        //    codex/, opencode/, us.anthropic., -v1:0, @default, -maas, -contributor).
-        let decorated = strip_routing_decoration(mid);
-        if decorated != mid {
-            let found = self.lookup_exact_or_lower(&decorated);
+        // 3. Single authoritative wire-ID normalizer: strips `models/`,
+        //    `opencode-go/`, `opencode/`, creator namespaces, regional prefixes,
+        //    gateway suffixes, and channel tier suffixes (`:free`, `-free`, etc.).
+        let normalized = normalize_wire_identity(mid, provider_id);
+        let filter_creator =
+            |candidates: Vec<&'a Map<String, Value>>| -> Vec<&'a Map<String, Value>> {
+                if candidates.len() <= 1 {
+                    return candidates;
+                }
+                if let Some(inferred) = normalized.inferred_creator {
+                    let matching: Vec<&'a Map<String, Value>> = candidates
+                        .iter()
+                        .copied()
+                        .filter(|m| m.get("creator_id").and_then(Value::as_str) == Some(inferred))
+                        .collect();
+                    if matching.len() == 1 {
+                        return matching;
+                    }
+                }
+                candidates
+            };
+
+        if normalized.stripped_wire != mid {
+            let found = filter_creator(self.lookup_exact_or_lower(&normalized.stripped_wire));
             if !found.is_empty() {
                 return found;
             }
         }
 
-        // 4. Strip non-identity supply-channel suffixes (:free, -free, :beta, :thinking).
-        let tier_stripped = strip_channel_tier_suffix(&decorated);
-        if tier_stripped != decorated {
-            let found = self.lookup_exact_or_lower(tier_stripped);
+        if normalized.canonical_slug != normalized.stripped_wire && normalized.canonical_slug != mid
+        {
+            let found = filter_creator(self.lookup_exact_or_lower(&normalized.canonical_slug));
             if !found.is_empty() {
                 return found;
             }
         }
 
-        // 5. Strip trailing CLI effort suffix (-low/-medium/-high/-xhigh/-max) ONLY when
+        // 4. Strip trailing CLI effort suffix (-low/-medium/-high/-xhigh/-max) ONLY when
         //    the base uniquely matches an already registered Model (never turning `qwen3-max`
         //    into `qwen3` because `qwen3-max` already matched in step 1 if registered).
-        if let Some((base, _effort)) = strip_effort_suffix(tier_stripped) {
-            let found = self.lookup_exact_or_lower(base);
+        if let Some((base, _effort)) = strip_effort_suffix(&normalized.canonical_slug) {
+            let found = filter_creator(self.lookup_exact_or_lower(base));
             if found.len() == 1 {
                 return found;
             }

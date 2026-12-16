@@ -345,7 +345,7 @@ fn prepare_rewritten_shell_command(
 
 const DEFAULT_TOOLCHAIN_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
-fn default_toolchain_tmp_roots(extra_env: &BTreeMap<String, String>) -> Vec<String> {
+pub(super) fn default_toolchain_tmp_roots(extra_env: &BTreeMap<String, String>) -> Vec<String> {
     let mut roots = vec![
         "/tmp".to_owned(),
         "/var/tmp".to_owned(),
@@ -648,7 +648,7 @@ fn has_carriage_return_overwrite(raw: &str) -> bool {
 /// with `tofu_project::ansi_normalize::AnsiState` only when control bytes are
 /// present (preserving raw structured outputs such as JSON and TSV verbatim),
 /// then apply structural log/progress folding via `output_clean`.
-fn normalize_command_stream(raw: &str) -> String {
+pub(super) fn normalize_command_stream(raw: &str) -> String {
     let normalized =
         if raw.contains('\x1b') || raw.contains('\x08') || has_carriage_return_overwrite(raw) {
             let trailing_newline = raw.ends_with('\n');
@@ -1244,7 +1244,7 @@ fn spawn_pipe_drainer_with_spill<R: Read + Send + 'static>(
 /// syscalls inside `pre_exec` (never touches parent OOM score or stderr).
 #[cfg(unix)]
 pub(crate) fn apply_child_work_process_isolation() -> std::io::Result<()> {
-    // 1. New session & process group: child PID becomes its PGID.
+    // 1. New session & process group: child PID becomes its PGID and SID.
     // SAFETY: `setsid` is async-signal-safe in post-fork child.
     unsafe {
         libc::setsid();
@@ -1272,27 +1272,350 @@ pub(crate) fn apply_child_work_process_isolation() -> std::io::Result<()> {
     Ok(())
 }
 
-/// Send `signal` to an isolated child process group (`-pgid`) we spawned.
+/// Full OS-level child isolation for managed subprocesses and PTY sessions:
+/// `setsid()` + Linux `PR_SET_PDEATHSIG(SIGKILL)` (with `getppid()` race check)
+/// + `oom_score_adj=1000` + `nice=19`.
+///
+/// Strictly async-signal-safe for use inside `CommandExt::pre_exec`.
+#[cfg(unix)]
+pub(crate) fn apply_child_work_process_isolation_with_pdeathsig(
+    parent_pid: libc::pid_t,
+) -> std::io::Result<()> {
+    apply_child_work_process_isolation()?;
+
+    #[cfg(target_os = "linux")]
+    unsafe {
+        if libc::prctl(
+            libc::PR_SET_PDEATHSIG,
+            libc::SIGKILL as libc::c_ulong,
+            0,
+            0,
+            0,
+        ) == -1
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        // Close the fork-to-prctl race window: if the parent died before
+        // `PR_SET_PDEATHSIG` was armed, terminate immediately.
+        if parent_pid > 0 && libc::getppid() != parent_pid {
+            libc::_exit(128 + libc::SIGKILL);
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = parent_pid;
+
+    Ok(())
+}
+
+/// Execute `spawn_fn(parent_pid)` on a process-lifetime spawner thread so
+/// Linux `PR_SET_PDEATHSIG(SIGKILL)` tracks the lifetime of the host process
+/// rather than an ephemeral tool worker thread (preventing premature SIGKILL
+/// when a PTY session or handed-off command outlives its spawning worker thread).
+#[cfg(unix)]
+pub(crate) fn spawn_with_process_lifetime<T, F>(spawn_fn: F) -> std::io::Result<T>
+where
+    T: Send + 'static,
+    F: FnOnce(libc::pid_t) -> std::io::Result<T> + Send + 'static,
+{
+    type SpawnJob = Box<dyn FnOnce(libc::pid_t) + Send + 'static>;
+
+    static SPAWNER: OnceLock<std::sync::mpsc::Sender<SpawnJob>> = OnceLock::new();
+    let tx = SPAWNER.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<SpawnJob>();
+        thread::Builder::new()
+            .name("tofu-pdeathsig-spawner".to_owned())
+            .spawn(move || {
+                // SAFETY: `getpid` is always safe and returns the host PID.
+                let host_pid = unsafe { libc::getpid() };
+                while let Ok(job) = rx.recv() {
+                    job(host_pid);
+                }
+            })
+            .expect("failed to start tofu-pdeathsig-spawner thread");
+        tx
+    });
+
+    let (res_tx, res_rx) = std::sync::mpsc::sync_channel(1);
+    tx.send(Box::new(move |parent_pid| {
+        let _ = res_tx.send(spawn_fn(parent_pid));
+    }))
+    .map_err(|_| std::io::Error::other("process spawner thread unavailable"))?;
+    res_rx
+        .recv()
+        .map_err(|_| std::io::Error::other("process spawner channel closed"))?
+}
+
+/// Send `signal` to an isolated child process group (`pgid`) via `killpg`.
 #[cfg(unix)]
 pub(super) fn signal_process_group(pgid: libc::pid_t, signal: libc::c_int) {
     if pgid > 0 {
-        // SAFETY: sending a termination signal to the isolated session/process group we spawned.
-        unsafe { libc::kill(-pgid, signal) };
+        // SAFETY: sending a signal to the isolated session/process group we spawned.
+        unsafe { libc::killpg(pgid, signal) };
     }
 }
 
-/// Signal the child's entire process group (`-pgid`) and reap cleanly.
+/// Returns true if any process in isolated process group `pgid` still exists.
+#[cfg(unix)]
+pub(crate) fn process_group_has_members(pgid: libc::pid_t) -> bool {
+    if pgid <= 0 {
+        return false;
+    }
+    // SAFETY: signal 0 checks whether any member of the process group exists.
+    let rc = unsafe { libc::killpg(pgid, 0) };
+    if rc == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+/// Collect live Linux PIDs belonging to isolated `setsid()` session `sid`.
+/// Catches descendants that moved into a job-control sub-process-group inside
+/// the same session (for example interactive shells running REPL/test children).
+#[cfg(target_os = "linux")]
+pub(crate) fn session_member_pids(sid: libc::pid_t) -> Vec<libc::pid_t> {
+    if sid <= 1 {
+        return Vec::new();
+    }
+    let my_pid = std::process::id() as libc::pid_t;
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    let mut members = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(pid_str) = name.to_str() else {
+            continue;
+        };
+        let Ok(pid) = pid_str.parse::<libc::pid_t>() else {
+            continue;
+        };
+        if pid <= 1 || pid == my_pid {
+            continue;
+        }
+        let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+            continue;
+        };
+        let Some(rparen) = stat.rfind(')') else {
+            continue;
+        };
+        let mut fields = stat[rparen + 1..].split_ascii_whitespace();
+        let state = fields.next().unwrap_or("");
+        if state == "Z" {
+            continue;
+        }
+        let _ppid = fields.next();
+        let pgrp = fields.next().and_then(|s| s.parse::<libc::pid_t>().ok());
+        let proc_sid = fields.next().and_then(|s| s.parse::<libc::pid_t>().ok());
+        if proc_sid == Some(sid) || pgrp == Some(sid) {
+            members.push(pid);
+        }
+    }
+    members
+}
+
+#[cfg(unix)]
+fn signal_session_tree(pgid: libc::pid_t, extra_pgrp: Option<libc::pid_t>, signal: libc::c_int) {
+    signal_process_group(pgid, signal);
+    if let Some(fg) = extra_pgrp {
+        if fg > 1 && fg != pgid {
+            signal_process_group(fg, signal);
+        }
+    }
+    #[cfg(target_os = "linux")]
+    for pid in session_member_pids(pgid) {
+        // SAFETY: `pid` was verified to belong to our isolated `setsid()` session.
+        unsafe { libc::kill(pid, signal) };
+    }
+}
+
+#[cfg(unix)]
+fn session_tree_alive(pgid: libc::pid_t, extra_pgrp: Option<libc::pid_t>) -> bool {
+    if process_group_has_members(pgid) {
+        return true;
+    }
+    if let Some(fg) = extra_pgrp {
+        if fg > 1 && fg != pgid && process_group_has_members(fg) {
+            return true;
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        !session_member_pids(pgid).is_empty()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+/// Reap every surviving process in isolated `setsid()` process group / session
+/// `pgid` (and optional PTY foreground process group `extra_pgrp`) via
+/// `SIGTERM` -> bounded grace (`REAP_GRACE_MS`) -> `SIGKILL`.
+///
+/// Fast path: when no member of the process group or session is alive, returns
+/// immediately without sleeping.
+#[cfg(unix)]
+pub(crate) fn reap_session_and_process_group(pgid: libc::pid_t, extra_pgrp: Option<libc::pid_t>) {
+    if pgid <= 0 {
+        return;
+    }
+    if !session_tree_alive(pgid, extra_pgrp) {
+        return;
+    }
+    signal_session_tree(pgid, extra_pgrp, libc::SIGTERM);
+    let grace_deadline = Instant::now() + Duration::from_millis(REAP_GRACE_MS);
+    while session_tree_alive(pgid, extra_pgrp) {
+        if Instant::now() >= grace_deadline {
+            break;
+        }
+        thread::sleep(Duration::from_millis(COMMAND_POLL_MS));
+    }
+    if session_tree_alive(pgid, extra_pgrp) {
+        signal_session_tree(pgid, extra_pgrp, libc::SIGKILL);
+    }
+}
+
+/// RAII process-group reaper guard. Unless explicitly disarmed (for example on
+/// clean background handoff), dropping this guard guarantees the entire
+/// isolated child process group / session receives `SIGTERM -> SIGKILL` and
+/// any owned `Child` is waited on — preventing orphaned subtrees and zombies
+/// on normal completion, timeout, cancellation, early return, or panic unwind.
+pub struct ProcessGroupReaperGuard {
+    #[cfg(unix)]
+    pgid: libc::pid_t,
+    #[cfg(unix)]
+    extra_pgrp: Option<libc::pid_t>,
+    child: Option<Child>,
+    armed: bool,
+}
+
+impl ProcessGroupReaperGuard {
+    /// Track an isolated process group (`pgid == pid`) whose `Child` exit wait
+    /// is coordinated externally (for example on a waiter thread or handoff path).
+    pub fn for_pgid(pid: u32) -> Self {
+        Self {
+            #[cfg(unix)]
+            pgid: pid as libc::pid_t,
+            #[cfg(unix)]
+            extra_pgrp: None,
+            child: None,
+            armed: true,
+        }
+    }
+
+    /// Take ownership of an isolated `Child` spawned with `setsid()` so
+    /// `pgid == child.id()`. Dropping this guard kills the entire process
+    /// group / session and waits on the direct child.
+    pub fn for_child(child: Child) -> Self {
+        #[cfg(unix)]
+        let pgid = child.id() as libc::pid_t;
+        Self {
+            #[cfg(unix)]
+            pgid,
+            #[cfg(unix)]
+            extra_pgrp: None,
+            child: Some(child),
+            armed: true,
+        }
+    }
+
+    /// Spawn a `Command` inside an isolated `setsid()` + `PR_SET_PDEATHSIG(SIGKILL)`
+    /// process group on the process-lifetime spawner thread and return an armed
+    /// [`ProcessGroupReaperGuard`] owning the child.
+    #[cfg(unix)]
+    pub fn spawn_isolated(mut cmd: Command) -> std::io::Result<Self> {
+        use std::os::unix::process::CommandExt;
+        let child = spawn_with_process_lifetime(move |parent_pid| {
+            // SAFETY: `apply_child_work_process_isolation_with_pdeathsig` runs
+            // strictly async-signal-safe syscalls inside `pre_exec`.
+            unsafe {
+                cmd.pre_exec(move || apply_child_work_process_isolation_with_pdeathsig(parent_pid));
+            }
+            cmd.spawn()
+        })?;
+        Ok(Self::for_child(child))
+    }
+
+    #[cfg(unix)]
+    pub fn set_extra_pgrp(&mut self, extra_pgrp: Option<libc::pid_t>) {
+        self.extra_pgrp = extra_pgrp;
+    }
+
+    pub fn pid(&self) -> Option<u32> {
+        #[cfg(unix)]
+        {
+            (self.pgid > 0).then_some(self.pgid as u32)
+        }
+        #[cfg(not(unix))]
+        {
+            self.child.as_ref().map(Child::id)
+        }
+    }
+
+    pub fn child_mut(&mut self) -> Option<&mut Child> {
+        self.child.as_mut()
+    }
+
+    /// Disarm automatic reaping (used only when transferring ownership to a
+    /// background tracker).
+    pub fn disarm(&mut self) {
+        self.armed = false;
+    }
+
+    /// Forcefully reap the entire process group / session immediately and
+    /// disarm this guard.
+    pub fn reap_now(&mut self) -> Option<std::process::ExitStatus> {
+        if !self.armed {
+            return None;
+        }
+        self.armed = false;
+        let status = if let Some(mut child) = self.child.take() {
+            #[cfg(unix)]
+            {
+                let res = reap_process_group_with_extra(&mut child, self.pgid, self.extra_pgrp);
+                res.ok()
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = child.kill();
+                child.wait().ok()
+            }
+        } else {
+            None
+        };
+        #[cfg(unix)]
+        reap_session_and_process_group(self.pgid, self.extra_pgrp);
+        status
+    }
+}
+
+impl Drop for ProcessGroupReaperGuard {
+    fn drop(&mut self) {
+        let _ = self.reap_now();
+    }
+}
+
+/// Signal the child's entire process group / session and reap cleanly.
 #[cfg(unix)]
 pub(super) fn reap_process_group(
     child: &mut Child,
     pgid: libc::pid_t,
 ) -> std::io::Result<std::process::ExitStatus> {
-    signal_process_group(pgid, libc::SIGTERM);
+    reap_process_group_with_extra(child, pgid, None)
+}
+
+#[cfg(unix)]
+fn reap_process_group_with_extra(
+    child: &mut Child,
+    pgid: libc::pid_t,
+    extra_pgrp: Option<libc::pid_t>,
+) -> std::io::Result<std::process::ExitStatus> {
+    signal_session_tree(pgid, extra_pgrp, libc::SIGTERM);
     let grace_deadline = Instant::now() + Duration::from_millis(REAP_GRACE_MS);
     loop {
         if let Some(status) = child.try_wait()? {
-            // Ensure no lingering background member in the process group survives.
-            signal_process_group(pgid, libc::SIGKILL);
+            // Ensure no lingering grandchild or sub-process-group member survives.
+            signal_session_tree(pgid, extra_pgrp, libc::SIGKILL);
             return Ok(status);
         }
         if Instant::now() >= grace_deadline {
@@ -1300,9 +1623,11 @@ pub(super) fn reap_process_group(
         }
         thread::sleep(Duration::from_millis(COMMAND_POLL_MS));
     }
-    signal_process_group(pgid, libc::SIGKILL);
+    signal_session_tree(pgid, extra_pgrp, libc::SIGKILL);
     let _ = child.kill();
-    child.wait()
+    let status = child.wait()?;
+    signal_session_tree(pgid, extra_pgrp, libc::SIGKILL);
+    Ok(status)
 }
 
 /// Execute one shell command with full isolation, scrubbed environment,
@@ -1324,7 +1649,7 @@ fn execute_shell(
         .as_ref()
         .map_or(spec.command.as_str(), |start| start.shell());
     #[cfg(target_os = "macos")]
-    let mut command = if let Some(profile) = sandbox.and_then(PreparedSandbox::seatbelt_profile) {
+    let command = if let Some(profile) = sandbox.and_then(PreparedSandbox::seatbelt_profile) {
         if Path::new("/usr/bin/sandbox-exec").is_file() {
             let mut cmd = Command::new("/usr/bin/sandbox-exec");
             cmd.arg("-p")
@@ -1344,13 +1669,13 @@ fn execute_shell(
         cmd
     };
     #[cfg(not(target_os = "macos"))]
-    let mut command = {
+    let command = {
         let mut cmd = Command::new("/bin/sh");
         cmd.arg("-c").arg(shell_script);
         cmd
     };
     execute_prepared_command_with_background(
-        &mut command,
+        CommandTarget::Owned(command),
         spec,
         cancel,
         false,
@@ -1648,6 +1973,17 @@ pub fn execute_native_program(
     timeout: Duration,
     cancel: &CancelToken,
 ) -> std::io::Result<std::process::Output> {
+    execute_native_program_with_env(command, BTreeMap::new(), timeout, cancel)
+}
+
+/// Same as [`execute_native_program`] with explicit child environment additions
+/// layered on top of the scrubbed environment.
+pub(super) fn execute_native_program_with_env(
+    command: &mut Command,
+    extra_env: BTreeMap<String, String>,
+    timeout: Duration,
+    cancel: &CancelToken,
+) -> std::io::Result<std::process::Output> {
     if !std::path::Path::new(command.get_program()).is_absolute() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -1662,7 +1998,7 @@ pub fn execute_native_program(
         command: String::new(),
         cwd,
         timeout: Some(timeout),
-        extra_env: BTreeMap::new(),
+        extra_env,
         owner_user_id: 0,
         task_id: String::new(),
         tool_call_id: String::new(),
@@ -1701,6 +2037,20 @@ pub fn execute_native_program(
     })
 }
 
+enum CommandTarget<'a> {
+    Owned(Command),
+    Borrowed(&'a mut Command),
+}
+
+impl CommandTarget<'_> {
+    fn as_mut(&mut self) -> &mut Command {
+        match self {
+            Self::Owned(cmd) => cmd,
+            Self::Borrowed(cmd) => cmd,
+        }
+    }
+}
+
 fn execute_prepared_command(
     cmd: &mut Command,
     spec: &CommandSpec,
@@ -1709,7 +2059,7 @@ fn execute_prepared_command(
     services: Option<super::command_services::CommandServiceLease>,
 ) -> CommandOutcome {
     execute_prepared_command_with_background(
-        cmd,
+        CommandTarget::Borrowed(cmd),
         spec,
         cancel,
         clean_git_environment,
@@ -1722,7 +2072,7 @@ fn execute_prepared_command(
 
 #[allow(clippy::too_many_arguments)]
 fn execute_prepared_command_with_background(
-    cmd: &mut Command,
+    mut target: CommandTarget<'_>,
     spec: &CommandSpec,
     cancel: &CancelToken,
     clean_git_environment: bool,
@@ -1790,7 +2140,9 @@ fn execute_prepared_command_with_background(
     let disk_capture = background
         .as_ref()
         .is_some_and(|start| start.uses_launch_gate());
-    cmd.current_dir(&spec.cwd)
+    target
+        .as_mut()
+        .current_dir(&spec.cwd)
         .env_clear()
         .envs(&env)
         .stdin(if events.is_some() || disk_capture {
@@ -1809,8 +2161,9 @@ fn execute_prepared_command_with_background(
             Stdio::piped()
         });
 
+    let bind_pdeathsig = background.is_none();
     #[cfg(unix)]
-    {
+    let spawn_result = {
         use std::os::unix::process::CommandExt;
         #[cfg(target_os = "linux")]
         let workspace_lease = services
@@ -1821,33 +2174,61 @@ fn execute_prepared_command_with_background(
         let landlock_fd = sandbox.and_then(PreparedSandbox::landlock_fd);
         #[cfg(not(target_os = "linux"))]
         let _ = sandbox;
-        // SAFETY: `apply_child_work_process_isolation`, setting the selected
-        // flock fd's flags, and `PreparedSandbox::enforce_in_pre_exec` perform
-        // strictly async-signal-safe syscalls. The parent owns the descriptors
-        // throughout `spawn()`.
-        unsafe {
-            cmd.pre_exec(move || {
-                apply_child_work_process_isolation()?;
-                #[cfg(target_os = "linux")]
-                if let Some(lease) = workspace_lease {
-                    // The shell can outlive a failed runner. Its inherited
-                    // reference keeps cutover fenced in that interval.
-                    if libc::fcntl(lease, libc::F_SETFD, 0) == -1 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                }
-                #[cfg(target_os = "linux")]
-                if let Some(fd) = landlock_fd {
-                    PreparedSandbox::enforce_in_pre_exec(fd)?;
-                }
-                Ok(())
-            });
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = sandbox;
 
-    let mut child = match cmd.spawn() {
+        let configure_pre_exec = move |cmd: &mut Command, parent_pid: Option<libc::pid_t>| {
+            // SAFETY: `apply_child_work_process_isolation[_with_pdeathsig]`, setting
+            // the selected flock fd's flags, and `PreparedSandbox::enforce_in_pre_exec`
+            // perform strictly async-signal-safe syscalls. The parent owns the
+            // descriptors throughout `spawn()`.
+            unsafe {
+                cmd.pre_exec(move || {
+                    if let Some(ppid) = parent_pid {
+                        apply_child_work_process_isolation_with_pdeathsig(ppid)?;
+                    } else {
+                        apply_child_work_process_isolation()?;
+                    }
+                    #[cfg(target_os = "linux")]
+                    if let Some(lease) = workspace_lease {
+                        // The shell can outlive a failed runner. Its inherited
+                        // reference keeps cutover fenced in that interval.
+                        if libc::fcntl(lease, libc::F_SETFD, 0) == -1 {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                    }
+                    #[cfg(target_os = "linux")]
+                    if let Some(fd) = landlock_fd {
+                        PreparedSandbox::enforce_in_pre_exec(fd)?;
+                    }
+                    Ok(())
+                });
+            }
+        };
+
+        match target {
+            CommandTarget::Owned(mut cmd) if bind_pdeathsig => {
+                spawn_with_process_lifetime(move |parent_pid| {
+                    configure_pre_exec(&mut cmd, Some(parent_pid));
+                    cmd.spawn()
+                })
+            }
+            CommandTarget::Owned(mut cmd) => {
+                configure_pre_exec(&mut cmd, None);
+                cmd.spawn()
+            }
+            CommandTarget::Borrowed(cmd) => {
+                let parent_pid = bind_pdeathsig.then(|| unsafe { libc::getpid() });
+                configure_pre_exec(cmd, parent_pid);
+                cmd.spawn()
+            }
+        }
+    };
+    #[cfg(not(unix))]
+    let spawn_result = {
+        let _ = (sandbox, bind_pdeathsig);
+        target.as_mut().spawn()
+    };
+
+    let mut child = match spawn_result {
         Ok(c) => c,
         Err(err) => {
             return CommandOutcome {
@@ -1920,6 +2301,7 @@ fn execute_prepared_command_with_background(
     if let Some(delivery) = background {
         return delivery.track(spec, cancel, child, stdout_handle, stderr_handle, services);
     }
+    let mut pg_reaper = ProcessGroupReaperGuard::for_pgid(pid);
     let _fg_record_guard =
         data_root.and_then(|root| ForegroundCommandRecordGuard::acquire(root, spec, pid));
     #[cfg(target_os = "linux")]
@@ -2072,6 +2454,7 @@ fn execute_prepared_command_with_background(
         if let Some(err) = wait_failed {
             #[cfg(target_os = "linux")]
             drop(input.take());
+            let _ = pg_reaper.reap_now();
             drop(services.take());
             let stdout = stdout_handle
                 .and_then(|h| h.join().ok())
@@ -2136,6 +2519,7 @@ fn execute_prepared_command_with_background(
                     if let Some(ref reg) = spec.registry {
                         reg.clear_foreground_command(&spec.task_id, pid);
                     }
+                    let _ = pg_reaper.reap_now();
                     drop(services.take());
                     let stdout = stdout_handle
                         .and_then(|h| h.join().ok())
@@ -2308,6 +2692,7 @@ fn execute_prepared_command_with_background(
                         {
                             *foreground = false;
                         }
+                        pg_reaper.disarm();
                         let bg_id = if let Some(completion) = completion.as_mut() {
                             completion.accept_handoff();
                             completion.command_id().to_owned()
@@ -2384,6 +2769,11 @@ fn execute_prepared_command_with_background(
     if let Some(ref reg) = spec.registry {
         reg.clear_foreground_command(&spec.task_id, pid);
     }
+
+    // Reap any surviving descendants in this isolated process group / session
+    // BEFORE joining pipe drainers so a leaked grandchild holding stdout/stderr
+    // open can never stall completion or survive as an orphan process tree.
+    let _ = pg_reaper.reap_now();
 
     drop(services.take());
     let stdout = stdout_handle

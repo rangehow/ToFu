@@ -117,7 +117,16 @@ the owning crate's test suite 扫描所有受管代码，并用合成 AST
   - *Alternatives considered*：对用户真实 `.git` 执行 `git stash`/`git checkout`（破坏用户暂存区与分支状态）。
 - **交互式 TUI v2（`packages/tofu-core-rs/src/engine/headless_cli.rs`）**：TTY 下启用 raw-mode 多行输入、历史导航、`@path` 工作区模糊补全与注入、`/` 命令菜单、流式 ANSI Markdown/代码块高亮、实时工具 spinner、`edit_file` 彩色 inline diff、紧凑底部状态栏（model / reasoning / ctx% / cache% / cost），非 TTY/管道自动优雅降级；`HeadlessSignalGuard` 与 `Esc`/`Ctrl-C` 绑定单轮 `CancelToken`（中断当前轮并返回提示符，连续两次空闲 `Ctrl-C` 退出）；`tofu chat --server URL` 走真实 SSE 多轮延续。
 
-## 7.  checklist(提交前自查)
+## 7. Headless 执行内核底盘能力（复用而非重造）
+
+所有 coding / Terminal-Bench / 无头执行能力默认继承以下 `packages/tofu-core-rs/` 底盘保障：
+
+- **OS 进程组隔离与收割器 (`packages/tofu-core-rs/src/engine/tools/command.rs`)**：受管前台命令与 PTY 会话统一通过进程生命周期专用线程派生，并在 `pre_exec` 中挂载 `setsid()`、Linux `PR_SET_PDEATHSIG(SIGKILL)`（含 `getppid()` 竞态防护）、`oom_score_adj=1000` 与 `os_sandbox`；配合 RAII `ProcessGroupReaperGuard` 在正常退出、取消、超时或 `Drop` 时向整个进程组与会话树发送 `SIGTERM -> SIGKILL`，从内核机制杜绝孤儿测试/编译进程残留。显式持久化 `background: true` 命令保留脱离父进程存活语义。
+- **有状态交互式 Unix PTY 会话 (`packages/tofu-core-rs/src/engine/tools/pty_session.rs`)**：基于 `libc` 原生 `posix_openpt` / `TIOCSWINSZ` / `TIOCSCTTY` 实现跨调用复用（并可通过 `ProductionToolPort::with_shared_pty_sessions` 跨轮共享）的交互式 PTY 管理器，通过 `run_command` 可选字段（`pty`、`session_id`、`stdin`、`close`、`rows`、`cols`、`wait_ms`、`list`）暴露，零破坏 `ToolProfile::MinimalCoding` Turn-1 体积，支持真实 `isatty()`、REPL 状态保持与 `Ctrl-C` (`\x03`) / `EOF` (`\x04`)。
+- **零冷启动编辑后即时诊断 (`packages/tofu-core-rs/src/engine/tools/fs_ops.rs`、`ast_parser.rs`、`lsp.rs`、`mod.rs`)**：首次 `read_file` 代码文件即非阻塞触发 `lsp::warm_session_async` 预热；编辑后 `after_file_mutation` 通过 `lsp::post_edit_instant_diagnostics` 优先返回热身 LSP 诊断，并在冷启动/无头容器环境下即时回退到进程内亚毫秒级词法/结构语法门禁（`ast_parser::check_syntax_for_path`）与隔离的原生脚本检查（`python3 -B -m py_compile`、`node --check`、`sh -n`/`bash -n`）。
+- **严格 Grammar 兼容的 `$defs` 内联编译 (`packages/tofu-core-rs/src/schema.rs`)**：`inline_schema_defs`、`sanitize_wire_tools`、`sanitize_structured_output_schema` 与 `sanitize_response_format` 在发出边界统一完成循环引用安全的 `$defs`/`definitions` + `#/...` 内联展开并剥离不受上游严格 grammar 转换器支持的元字段，保证工具 schema 与 structured output 永不泄露 `$defs`/`$ref`。
+
+## 8.  checklist(提交前自查)
 
 - [ ] 没有新写 `while` + LLM 调用 + 工具处理的循环(棘轮会红)。
 - [ ] 中止走 `AbortSignal` 三个构造器之一,没有自己读 `task['aborted']` / 自造 Event 谓词。

@@ -55,6 +55,7 @@ mod paper_domain;
 pub mod paper_studio;
 pub(crate) mod project_files;
 pub mod ptc_runtime;
+pub mod pty_session;
 pub mod registry;
 pub mod repo_map;
 pub(super) mod research_discovery;
@@ -106,13 +107,17 @@ use super::types::{EffectClass, ToolCall, ToolRun};
 
 pub use command::{
     execute_command, is_sensitive_env_name, scrub_environment, scrubbed_child_environment,
-    CommandOutcome, CommandSpec,
+    CommandOutcome, CommandSpec, ProcessGroupReaperGuard,
 };
 pub use domain_cli::{DomainCliError, DomainCliPool, DomainKind};
 pub use fs_ops::{
     atomic_write_file, looks_binary, resolve_confined_path, FileEditGuard, FileEditMutex,
 };
 pub use mcp::{McpCallError, McpHostClient};
+pub use pty_session::{
+    PtyCloseOutput, PtyExitInfo, PtyReadOutput, PtySession, PtySessionInfo, PtySessionManager,
+    PtySpawnOptions,
+};
 pub use registry::{
     builtin_tool_schemas, effect_class_for_tool, route_for_tool, ToolDescriptor, ToolRoute,
 };
@@ -203,6 +208,7 @@ pub struct ProductionToolPort {
     pub ptc_enabled: bool,
     pub enforce_read_before_edit: bool,
     read_files_seen: Arc<Mutex<fs_ops::ReadFileTracker>>,
+    pty_sessions: Arc<pty_session::PtySessionManager>,
     compaction_epoch: AtomicU64,
     seen_agents_md: Mutex<std::collections::HashSet<PathBuf>>,
     pub extra_workspace_roots: Vec<PathBuf>,
@@ -299,6 +305,7 @@ impl ProductionToolPort {
             ptc_enabled: true,
             enforce_read_before_edit: false,
             read_files_seen: Arc::new(Mutex::new(fs_ops::ReadFileTracker::default())),
+            pty_sessions: Arc::new(pty_session::PtySessionManager::new()),
             compaction_epoch: AtomicU64::new(0),
             seen_agents_md: Mutex::new(std::collections::HashSet::new()),
             extra_workspace_roots: Vec::new(),
@@ -554,6 +561,23 @@ impl ProductionToolPort {
     ) -> Self {
         self.read_files_seen = tracker;
         self
+    }
+
+    /// Share a session-scoped [`pty_session::PtySessionManager`] across
+    /// multiple turns (e.g. `tofu chat` REPL) so stateful interactive PTY
+    /// shells and REPLs stay alive across turns and reap automatically when the
+    /// session drops.
+    pub fn with_shared_pty_sessions(
+        mut self,
+        sessions: Arc<pty_session::PtySessionManager>,
+    ) -> Self {
+        self.pty_sessions = sessions;
+        self
+    }
+
+    /// Access the port's scoped PTY session manager.
+    pub fn pty_sessions(&self) -> &Arc<pty_session::PtySessionManager> {
+        &self.pty_sessions
     }
 
     /// Authorize an explicit session scratch directory for `run_command` spill
@@ -1756,11 +1780,9 @@ impl ProductionToolPort {
             if let Ok(mut seen) = self.read_files_seen.lock() {
                 seen.mark_seen_and_invalidate(resolved.clone());
             }
-            if let Some(diag) = lsp::post_edit_lsp_diagnostics(&self.workspace, resolved) {
+            if let Some(diag) = lsp::post_edit_instant_diagnostics(&self.workspace, resolved) {
                 output.push('\n');
                 output.push_str(&diag);
-            } else {
-                lsp::warm_session_async(&self.workspace, resolved);
             }
             if let Some(alert) = tofu_project::green_spine::IntegrationRadar::global()
                 .record_touch(&repo_key, actor, rel)
@@ -2600,14 +2622,6 @@ impl ProductionToolPort {
                     self.run_registered_workspace_command(&call.id, args, cancel)
                 }
                 "run_command" => {
-                    let background = if args["background"] == true {
-                        match command_background::Delivery::admit(self, cancel) {
-                            Ok(delivery) => Some(delivery),
-                            Err(refusal) => return refusal,
-                        }
-                    } else {
-                        None
-                    };
                     let scratch_env = match self.scratch_environment() {
                         Ok(Some(env)) => Some(env),
                         Ok(None) => match self.tool_output_scratch_dir.as_ref() {
@@ -2626,6 +2640,25 @@ impl ProductionToolPort {
                             None => None,
                         },
                         Err(reason) => return ToolRun::RefusedBeforeEntry { reason },
+                    };
+                    if pty_session::is_pty_command_args(args) {
+                        return pty_session::tool_run_pty_command(
+                            &self.pty_sessions,
+                            &self.workspace,
+                            self.default_command_timeout,
+                            scratch_env,
+                            &self.extra_workspace_roots,
+                            args,
+                            cancel,
+                        );
+                    }
+                    let background = if args["background"] == true {
+                        match command_background::Delivery::admit(self, cancel) {
+                            Ok(delivery) => Some(delivery),
+                            Err(refusal) => return refusal,
+                        }
+                    } else {
+                        None
                     };
                     command::tool_run_command_with_background(
                         command::CommandDirectory::Project(&self.workspace),

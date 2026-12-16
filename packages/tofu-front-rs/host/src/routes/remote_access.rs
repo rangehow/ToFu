@@ -1156,6 +1156,17 @@ async fn serve(
             cloudflared_release_download(std::env::consts::OS, std::env::consts::ARCH).is_some()
                 && routes.cloudflared_installer().is_some();
         let auth_mode = routes.auth_mode_state().mode.as_str();
+        let owner_state = crate::routes::owner_auth::state(routes);
+        let owner_email = match &owner_state {
+            crate::routes::owner_auth::OwnerAuthState::Ready(record) => Some(record.email.as_str()),
+            _ => None,
+        };
+        let owner_password_configured = owner_state.configured();
+        let owner_password_invalid = matches!(
+            owner_state,
+            crate::routes::owner_auth::OwnerAuthState::Invalid(_)
+        );
+        let owner_setup_available = crate::routes::owner_auth::setup_available(routes, headers);
         let data = json!({
             "config": cfg.to_public_view(),
             "runtime": runtime,
@@ -1167,6 +1178,10 @@ async fn serve(
             "local_port": local_port,
             "auth_mode": auth_mode,
             "tunnel_auth_enforced": true,
+            "owner_email": owner_email,
+            "owner_password_configured": owner_password_configured,
+            "owner_password_invalid": owner_password_invalid,
+            "owner_setup_available": owner_setup_available,
             "mobile_tokens": mobile_tokens,
             "connect": connect,
         });
@@ -1532,7 +1547,25 @@ async fn serve(
         let target_url = match explicit_url {
             Ok(Some(u)) => u,
             Ok(None) => {
-                let candidate = match runtime_url.or(cfg.custom_public_url) {
+                let frp_fallback = (cfg.provider == TunnelProvider::Frp).then(|| {
+                    if let Some(domain) = cfg
+                        .frp_custom_domain
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                    {
+                        Some(format!("https://{domain}"))
+                    } else if let (Some(addr), Some(port)) =
+                        (cfg.frp_server_addr.as_deref(), cfg.frp_remote_port)
+                    {
+                        Some(format!("http://{addr}:{port}"))
+                    } else {
+                        None
+                    }
+                });
+                let candidate = match runtime_url
+                    .or(cfg.custom_public_url)
+                    .or_else(|| frp_fallback.flatten())
+                {
                     Some(u) => Some(u),
                     None => probe_tailscale(local_port).await.suggested_url,
                 };
@@ -1621,9 +1654,10 @@ async fn serve(
             return v4_storage_problem(method, &err, path, request_id, false);
         }
 
-        let login_url = format!("{target_url}/?token={plaintext}");
-        let host_label = extract_host(&target_url).unwrap_or_else(|| "Tofu".to_owned());
-        let app_deep_link = build_app_deep_link(&target_url, &host_label);
+        let base_url = target_url.trim_end_matches('/');
+        let login_url = format!("{base_url}/?token={plaintext}");
+        let host_label = extract_host(base_url).unwrap_or_else(|| "Tofu".to_owned());
+        let app_deep_link = build_app_deep_link(base_url, &host_label);
         let login_qr = qr_png_data_uri(&login_url);
         let app_qr = qr_png_data_uri(&app_deep_link);
 
@@ -1635,7 +1669,7 @@ async fn serve(
                 "credential_name": cred_name,
                 "credential_prefix": prefix,
                 "expires_at": expires_at,
-                "url": target_url,
+                "url": base_url,
                 "login_url": login_url,
                 "login_qr": login_qr,
                 "app_deep_link": app_deep_link,

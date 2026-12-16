@@ -239,10 +239,63 @@ if [[ "$EXE_SUFFIX" == ".exe" ]]; then
   for win_asset in \
     desktop/windows/README-Windows.txt \
     desktop/windows/Create-Tofu-Shortcut.ps1; do
-    if [[ -f "$win_asset" ]]; then
-      cp -a "$win_asset" "$STAGE/$(basename "$win_asset")"
-    fi
+    [[ -s "$win_asset" ]] || { echo "missing or empty Windows asset: $win_asset" >&2; exit 1; }
+    cp -a "$win_asset" "$STAGE/$(basename "$win_asset")"
   done
+fi
+
+# Verify staged bundle hygiene: zero legacy Python/NSIS/PyInstaller artifacts,
+# and any .bmp/.ico image present must have a valid binary header.
+if command -v node >/dev/null 2>&1; then
+  node - "$STAGE" <<'NODE'
+const fs = require("node:fs");
+const path = require("node:path");
+const root = process.argv[2];
+const forbiddenDirs = new Set(["_internal", "__pycache__"]);
+const forbiddenFiles = new Set([
+  "welcome.bmp",
+  "directory.bmp",
+  "progress.bmp",
+  "finish.bmp",
+  "installer.nsi",
+  "installer.nsi.tmpl",
+]);
+
+function walk(dir) {
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    const lower = entry.name.toLowerCase();
+    if (entry.isDirectory()) {
+      if (forbiddenDirs.has(lower)) {
+        throw new Error(`legacy pre-Rust directory found in staged bundle: ${path.relative(root, full)}`);
+      }
+      walk(full);
+      continue;
+    }
+    if (!entry.isFile()) continue;
+    if (forbiddenFiles.has(lower) || lower.endsWith(".pyc") || lower.endsWith(".nsi")) {
+      throw new Error(`legacy pre-Rust file found in staged bundle: ${path.relative(root, full)}`);
+    }
+    if (lower.endsWith(".bmp")) {
+      const buf = fs.readFileSync(full);
+      if (buf.length < 54 || buf[0] !== 0x42 || buf[1] !== 0x4d) {
+        throw new Error(`invalid BMP header in staged bundle: ${path.relative(root, full)}`);
+      }
+      const declaredSize = buf.readUInt32LE(2);
+      const dibHeaderSize = buf.readUInt32LE(14);
+      if (dibHeaderSize < 40 || declaredSize > buf.length) {
+        throw new Error(`malformed BMP DIB/size header in staged bundle: ${path.relative(root, full)}`);
+      }
+    } else if (lower.endsWith(".ico")) {
+      const buf = fs.readFileSync(full);
+      if (buf.length < 22 || buf.readUInt16LE(0) !== 0 || buf.readUInt16LE(2) !== 1 || buf.readUInt16LE(4) === 0) {
+        throw new Error(`invalid ICO header in staged bundle: ${path.relative(root, full)}`);
+      }
+    }
+  }
+}
+walk(root);
+NODE
 fi
 
 printf '%s\n' "$VERSION" > "$STAGE/VERSION"

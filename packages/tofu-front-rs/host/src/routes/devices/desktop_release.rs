@@ -2,8 +2,8 @@ use crate::auth::AuthContext;
 use crate::routes::{
     now_millis, now_seconds, parse_json_body, query_param, require_owner_id,
     serve_conditional_file, tenant_id_str, v4_bad_request, v4_conditional_read_response,
-    v4_json_response, v4_not_found, v4_storage_problem, v4_unauthorized, NativeRoutes,
-    RouteStorageError,
+    v4_json_response, v4_not_found, v4_problem_with_code, v4_storage_problem, v4_unauthorized,
+    NativeRoutes, RouteStorageError,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
@@ -37,6 +37,32 @@ pub(super) fn load_desktop_dist_manifest(dist_dir: &Path) -> Map<String, Value> 
     }
 }
 
+fn build_execution_note(os: &str) -> &'static str {
+    if os == "windows" {
+        "tofu-server does not compile Windows binaries in-process; build the native Rust portable ZIP via GitHub Actions (.github/workflows/desktop.yml) or scripts/build_desktop_bundle.sh on Windows."
+    } else {
+        "tofu-server records the build request only; run scripts/build_desktop_bundle.sh on this host or GitHub Actions (.github/workflows/desktop.yml) to produce an attested native Rust bundle."
+    }
+}
+
+fn enrich_build_descriptor(mut value: Value, os: &str) -> Value {
+    if let Some(obj) = value.as_object_mut() {
+        obj.entry("execution_mode".to_owned())
+            .or_insert_with(|| json!("external_workflow"));
+        obj.entry("in_process_builder".to_owned())
+            .or_insert_with(|| json!(false));
+        obj.entry("runtime_kind".to_owned())
+            .or_insert_with(|| json!(distribution::RUNTIME_KIND_RUST_NATIVE));
+        obj.entry("expected_format".to_owned())
+            .or_insert_with(|| json!(if os == "windows" { "zip" } else { "tar.gz" }));
+        if obj.get("state").and_then(Value::as_str) == Some("queued") {
+            obj.entry("note".to_owned())
+                .or_insert_with(|| json!(build_execution_note(os)));
+        }
+    }
+    value
+}
+
 pub(super) async fn handle_desktop_build(
     routes: &NativeRoutes,
     method: &Method,
@@ -51,23 +77,38 @@ pub(super) async fn handle_desktop_build(
     let dist_dir = desktop_dist_dir(routes);
     let data = crate::spawn_blocking(move || {
         let manifest = load_desktop_dist_manifest(&dist_dir);
-        let linux = manifest
-            .get("build")
-            .filter(|v| v.is_object())
-            .cloned()
-            .unwrap_or_else(|| json!({"state": "idle"}));
-        let windows = manifest
-            .get("winbuild")
-            .filter(|v| v.is_object())
-            .cloned()
-            .unwrap_or_else(|| json!({"state": "idle"}));
+        let linux = enrich_build_descriptor(
+            manifest
+                .get("build")
+                .filter(|v| v.is_object())
+                .cloned()
+                .unwrap_or_else(|| json!({"state": "idle"})),
+            "linux",
+        );
+        let windows = enrich_build_descriptor(
+            manifest
+                .get("winbuild")
+                .filter(|v| v.is_object())
+                .cloned()
+                .unwrap_or_else(|| json!({"state": "idle"})),
+            "windows",
+        );
         json!({
             "linux": linux,
             "windows": windows,
+            "execution_mode": "external_workflow",
+            "in_process_builder": false,
         })
     })
     .await
-    .unwrap_or_else(|_| json!({"linux": {"state": "idle"}, "windows": {"state": "idle"}}));
+    .unwrap_or_else(|_| {
+        json!({
+            "linux": enrich_build_descriptor(json!({"state": "idle"}), "linux"),
+            "windows": enrich_build_descriptor(json!({"state": "idle"}), "windows"),
+            "execution_mode": "external_workflow",
+            "in_process_builder": false,
+        })
+    });
 
     v4_conditional_read_response(method, headers, &data, request_id)
 }
@@ -151,6 +192,11 @@ pub(super) async fn handle_desktop_build_start(
         "version": version,
         "reason": "api",
         "started_at": now_millis() as f64 / 1000.0,
+        "execution_mode": "external_workflow",
+        "in_process_builder": false,
+        "runtime_kind": distribution::RUNTIME_KIND_RUST_NATIVE,
+        "expected_format": if raw_os == "windows" { "zip" } else { "tar.gz" },
+        "note": build_execution_note(&raw_os),
     });
     let state_clone = build_state.clone();
     let manifest_path = dist_dir.join("manifest.json");
@@ -213,24 +259,59 @@ pub(super) async fn handle_desktop_download(
     }
     let dist_dir = desktop_dist_dir(routes);
     let fname = filename.to_owned();
+    enum DownloadResolution {
+        Ready(PathBuf),
+        NotFound,
+        Quarantined(&'static str),
+        IntegrityFailed(&'static str),
+    }
     let resolved = crate::spawn_blocking(move || {
         let manifest = load_desktop_dist_manifest(&dist_dir);
-        let has_entry = manifest
+        let Some(entry) = manifest
             .get("artifacts")
             .and_then(Value::as_object)
             .and_then(|a| a.get(&fname))
-            .is_some_and(|v| !v.is_null());
-        if !has_entry {
-            return None;
+            .filter(|v| !v.is_null())
+        else {
+            return DownloadResolution::NotFound;
+        };
+        match distribution::validate_manifest_artifact(&dist_dir, &fname, entry) {
+            Ok(validated) => DownloadResolution::Ready(validated.path),
+            Err(rej) if rej.legacy => DownloadResolution::Quarantined(rej.code),
+            Err(rej) if rej.code == "missing_file" => DownloadResolution::NotFound,
+            Err(rej) => DownloadResolution::IntegrityFailed(rej.code),
         }
-        resolve_dist_artifact(&dist_dir, &fname).map(|(target, _)| target)
     })
     .await
-    .ok()
-    .flatten();
+    .unwrap_or(DownloadResolution::NotFound);
 
-    let Some(file_path) = resolved else {
-        return v4_not_found(method, "not_found", path, request_id);
+    let file_path = match resolved {
+        DownloadResolution::Ready(target) => target,
+        DownloadResolution::NotFound => {
+            return v4_not_found(method, "not_found", path, request_id);
+        }
+        DownloadResolution::Quarantined(code) => {
+            return v4_problem_with_code(
+                method,
+                StatusCode::GONE,
+                "legacy_artifact_quarantined",
+                &format!(
+                    "Artifact '{filename}' was blocked ({code}): legacy pre-Rust or unattested installers are no longer served. Use an attested native Rust desktop bundle instead."
+                ),
+                path,
+                request_id,
+            );
+        }
+        DownloadResolution::IntegrityFailed(code) => {
+            return v4_problem_with_code(
+                method,
+                StatusCode::CONFLICT,
+                "artifact_integrity_failed",
+                &format!("Artifact '{filename}' failed integrity verification ({code})."),
+                path,
+                request_id,
+            );
+        }
     };
     let mime = crate::routes::guess_mime_type(filename);
     let extra = vec![(
@@ -546,8 +627,8 @@ pub(super) async fn handle_desktop_status(
     let dist_dir = desktop_dist_dir(routes);
     let download_base = server_url.clone();
     let download_version = server_version.clone();
-    let downloads = crate::spawn_blocking(move || {
-        distribution::downloads(
+    let inspection = crate::spawn_blocking(move || {
+        distribution::inspect_downloads(
             &dist_dir,
             visitor_os,
             visitor_arch,
@@ -556,7 +637,11 @@ pub(super) async fn handle_desktop_status(
         )
     })
     .await
-    .unwrap_or_default();
+    .unwrap_or(distribution::DownloadsInspection {
+        downloads: Vec::new(),
+        rejected_downloads: Vec::new(),
+        distribution_status: "unavailable",
+    });
 
     Some(v4_conditional_read_response(
         method,
@@ -571,7 +656,9 @@ pub(super) async fn handle_desktop_status(
             "nodes": presence.nodes,
             "setup_state": if connected { "connected" } else { "pair" },
             "download_url": desktop_download_url(),
-            "downloads": downloads,
+            "downloads": inspection.downloads,
+            "rejected_downloads": inspection.rejected_downloads,
+            "distribution_status": inspection.distribution_status,
             "server_version": server_version,
             "installers_refreshing": false,
             "server_url": server_url,

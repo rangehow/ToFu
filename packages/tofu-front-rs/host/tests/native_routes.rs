@@ -3322,3 +3322,506 @@ async fn personal_owner_signup_creates_the_password_login_and_locks_setup() {
     .await;
     assert_eq!(second_setup.status, 403);
 }
+
+#[tokio::test]
+async fn owner_credentials_endpoint_exposes_email_to_owner_only_and_supports_reset_with_fail_closed_authz(
+) {
+    let store = MockApiStore::new();
+    let data = tempfile::tempdir().unwrap();
+    let mut tokens = HashMap::new();
+    tokens.insert(
+        "tofu_admin_owner1".to_owned(),
+        AuthContext {
+            key_id: "k_owner1".to_owned(),
+            name: "owner-admin".to_owned(),
+            scopes: ["admin".to_owned(), "chat".to_owned()]
+                .into_iter()
+                .collect(),
+            owner_user_id: Some(1),
+            tenant_id: Some(String::new()),
+            account_user_id: String::new(),
+            rate_limit_rpm: 0,
+            rate_limit_tpd: 0,
+            via_open_mode: false,
+        },
+    );
+    tokens.insert(
+        "tofu_live_chatonly".to_owned(),
+        AuthContext {
+            key_id: "k_chat".to_owned(),
+            name: "chat-only".to_owned(),
+            scopes: ["chat".to_owned()].into_iter().collect(),
+            owner_user_id: Some(1),
+            tenant_id: Some(String::new()),
+            account_user_id: String::new(),
+            rate_limit_rpm: 0,
+            rate_limit_tpd: 0,
+            via_open_mode: false,
+        },
+    );
+    tokens.insert(
+        "tofu_admin_other_user".to_owned(),
+        AuthContext {
+            key_id: "k_other".to_owned(),
+            name: "other-owner".to_owned(),
+            scopes: ["admin".to_owned()].into_iter().collect(),
+            owner_user_id: Some(2),
+            tenant_id: Some("tenant-2".to_owned()),
+            account_user_id: "u_2".to_owned(),
+            rate_limit_rpm: 0,
+            rate_limit_tpd: 0,
+            via_open_mode: false,
+        },
+    );
+    let server = spawn_host_with_dirs(
+        Arc::clone(&store),
+        AuthMode::Private,
+        tokens,
+        Some(data.path().to_path_buf()),
+        None,
+    )
+    .await;
+
+    // 1. Unauthenticated callers fail closed (401) on POST /api/v4/auth/owner-credentials
+    //    and never see owner_email on GET /api/v4/auth/mode.
+    let unauth_post = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/auth/owner-credentials",
+        &[("Content-Type", "application/json")],
+        br#"{"email":"attacker@evil.example","password":"password1234"}"#,
+    )
+    .await;
+    assert_eq!(unauth_post.status, 401);
+
+    let chat_post = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/auth/owner-credentials",
+        &[
+            ("Authorization", "Bearer tofu_live_chatonly"),
+            ("Content-Type", "application/json"),
+        ],
+        br#"{"email":"chat@example.com","password":"password1234"}"#,
+    )
+    .await;
+    assert_eq!(chat_post.status, 403);
+
+    let foreign_post = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/auth/owner-credentials",
+        &[
+            ("Authorization", "Bearer tofu_admin_other_user"),
+            ("Content-Type", "application/json"),
+        ],
+        br#"{"email":"foreign@example.com","password":"password1234"}"#,
+    )
+    .await;
+    assert_eq!(foreign_post.status, 403);
+
+    // 2. Authenticated owner sets credentials in 1 step (mode 0600, PBKDF2-SHA256, never returns password_hash).
+    let set_resp = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/auth/owner-credentials",
+        &[
+            ("Authorization", "Bearer tofu_admin_owner1"),
+            ("Content-Type", "application/json"),
+        ],
+        br#"{"email":"Owner@Tofu.Local","password":"initial-secret-1"}"#,
+    )
+    .await;
+    assert_eq!(
+        set_resp.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&set_resp.body)
+    );
+    let set_json = set_resp.json();
+    assert_eq!(set_json["data"]["owner_email"], "owner@tofu.local");
+    assert_eq!(set_json["data"]["owner_password_configured"], true);
+    assert_eq!(set_json["data"]["owner_password_invalid"], false);
+    assert!(!serde_json::to_string(&set_json)
+        .unwrap()
+        .contains("pbkdf2$"));
+    assert!(!serde_json::to_string(&set_json)
+        .unwrap()
+        .contains("initial-secret-1"));
+
+    let config_path = data.path().join("config/owner_auth.json");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&config_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    // 3. Authenticated owner reads owner_email (never password_hash); unauthenticated caller does NOT.
+    let auth_mode = send(
+        server.addr,
+        "GET",
+        "/api/v4/auth/mode",
+        &[("Authorization", "Bearer tofu_admin_owner1")],
+    )
+    .await;
+    assert_eq!(auth_mode.status, 200);
+    let auth_mode_json = auth_mode.json();
+    assert_eq!(auth_mode_json["data"]["owner_email"], "owner@tofu.local");
+    assert_eq!(auth_mode_json["data"]["owner_password_configured"], true);
+    assert_eq!(auth_mode_json["data"]["owner_credentials_manageable"], true);
+    assert!(!serde_json::to_string(&auth_mode_json)
+        .unwrap()
+        .contains("pbkdf2$"));
+
+    let unauth_mode = send(server.addr, "GET", "/api/v4/auth/mode", &[]).await;
+    assert_eq!(unauth_mode.status, 200);
+    let unauth_mode_json = unauth_mode.json();
+    assert_eq!(unauth_mode_json["data"]["owner_password_configured"], true);
+    assert!(unauth_mode_json["data"].get("owner_email").is_none());
+
+    // 4. Resetting password alone reuses existing owner_email; login works with new password & rejects old.
+    let reset_resp = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/auth/owner-credentials",
+        &[
+            ("Authorization", "Bearer tofu_admin_owner1"),
+            ("Content-Type", "application/json"),
+        ],
+        br#"{"password":"rotated-secret-2"}"#,
+    )
+    .await;
+    assert_eq!(reset_resp.status, 200);
+    assert_eq!(reset_resp.json()["data"]["owner_email"], "owner@tofu.local");
+
+    let old_login = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/users/login",
+        &[("Content-Type", "application/json")],
+        br#"{"email":"owner@tofu.local","password":"initial-secret-1"}"#,
+    )
+    .await;
+    assert_eq!(old_login.status, 401);
+
+    let new_login = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/users/login",
+        &[("Content-Type", "application/json")],
+        br#"{"email":"owner@tofu.local","password":"rotated-secret-2"}"#,
+    )
+    .await;
+    assert_eq!(
+        new_login.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&new_login.body)
+    );
+    assert!(new_login
+        .headers
+        .get("set-cookie")
+        .unwrap()
+        .starts_with("tofu_session=tofu_admin_"));
+}
+
+#[tokio::test]
+async fn cloudflare_tunnel_magic_login_link_redeems_into_authenticated_session() {
+    struct StoreBackedValidator {
+        store: Arc<MockApiStore>,
+    }
+    impl CredentialValidator for StoreBackedValidator {
+        fn validate(&self, token: &str) -> Result<Option<AuthContext>, AuthError> {
+            let expected_hash = tofu_bytes_util::sha256_hex(token.trim().as_bytes());
+            let cmds = self.store.recorded_commands();
+            for cmd in cmds.iter().rev() {
+                if cmd.operation == "credential.create"
+                    && cmd.payload.get("secret_hash").and_then(Value::as_str)
+                        == Some(expected_hash.as_str())
+                {
+                    let scopes = cmd
+                        .payload
+                        .get("scopes")
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(Value::as_str)
+                                .map(ToOwned::to_owned)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    return Ok(Some(AuthContext {
+                        key_id: cmd
+                            .payload
+                            .get("credential_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("k_magic")
+                            .to_owned(),
+                        name: cmd
+                            .payload
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("magic")
+                            .to_owned(),
+                        scopes,
+                        owner_user_id: cmd.payload.get("owner_user_id").and_then(Value::as_i64),
+                        tenant_id: Some(
+                            cmd.payload
+                                .get("tenant_id")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_owned(),
+                        ),
+                        account_user_id: cmd
+                            .payload
+                            .get("account_user_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned(),
+                        rate_limit_rpm: 0,
+                        rate_limit_tpd: 0,
+                        via_open_mode: false,
+                    }));
+                }
+            }
+            Ok(None)
+        }
+    }
+
+    async fn send_with_host(
+        addr: SocketAddr,
+        method: &str,
+        target: &str,
+        host: &str,
+        headers: &[(&str, &str)],
+        body: &[u8],
+    ) -> HttpReply {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let mut raw =
+            format!("{method} {target} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n");
+        for (k, v) in headers {
+            raw.push_str(&format!("{k}: {v}\r\n"));
+        }
+        if !body.is_empty() {
+            raw.push_str(&format!("Content-Length: {}\r\n", body.len()));
+        }
+        raw.push_str("\r\n");
+        stream.write_all(raw.as_bytes()).await.unwrap();
+        if !body.is_empty() {
+            stream.write_all(body).await.unwrap();
+        }
+        let mut bytes = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            stream.read_to_end(&mut bytes),
+        )
+        .await
+        .expect("response timeout")
+        .unwrap();
+        let split = bytes
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("missing header separator");
+        let head = String::from_utf8_lossy(&bytes[..split]);
+        let mut lines = head.lines();
+        let status_line = lines.next().unwrap();
+        let status: u16 = status_line
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        let mut resp_headers = HashMap::new();
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                resp_headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
+            }
+        }
+        HttpReply {
+            status,
+            headers: resp_headers,
+            body: bytes[split + 4..].to_vec(),
+        }
+    }
+
+    let store = MockApiStore::new();
+    let data = tempfile::tempdir().unwrap();
+    let protected = tofu_front_host::storage_auth::ProtectedHosts::default();
+    let supervisor = Arc::new(
+        tofu_front_host::routes::remote_access::RemoteAccessSupervisor::new(
+            15000,
+            protected.clone(),
+        ),
+    );
+    let validator = Arc::new(StoreBackedValidator {
+        store: Arc::clone(&store),
+    });
+    let gate = Arc::new(
+        AuthGate::with_policy(validator, AuthMode::Open, false).with_protected_hosts(protected),
+    );
+    let store_port: Arc<dyn ApiStoragePort> = store.clone();
+    let routes = NativeRoutes::with_store(store_port)
+        .with_auth_mode_provider(Arc::new(|| AuthModeState {
+            mode: AuthMode::Open,
+            since: 0.0,
+            set_by: "default".to_owned(),
+            source: "default",
+        }))
+        .with_data_dir(data.path().to_path_buf())
+        .with_remote_access_supervisor(supervisor);
+    let host = FrontHost::new(Config {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        static_root: PathBuf::from("/nonexistent-static"),
+        index_file: PathBuf::from("/nonexistent-index.html"),
+    })
+    .unwrap()
+    .with_auth(gate)
+    .with_native_routes(routes);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let _ = serve(listener, host, shutdown_rx).await;
+    });
+
+    // 1. Local owner on loopback sets credentials and mints a Cloudflare magic login link.
+    let cred = send_with_host(
+        addr,
+        "POST",
+        "/api/v4/auth/owner-credentials",
+        "127.0.0.1:15000",
+        &[("Content-Type", "application/json")],
+        br#"{"email":"cf-owner@example.com","password":"cf-password-123"}"#,
+    )
+    .await;
+    assert_eq!(cred.status, 200);
+
+    let minted = send_with_host(
+        addr,
+        "POST",
+        "/api/v4/resources/remote-access/mobile-link",
+        "127.0.0.1:15000",
+        &[("Content-Type", "application/json")],
+        br#"{"url":"https://demo-tunnel.trycloudflare.com","label":"Laptop"}"#,
+    )
+    .await;
+    assert_eq!(
+        minted.status,
+        201,
+        "{}",
+        String::from_utf8_lossy(&minted.body)
+    );
+    let login_url = minted.json()["data"]["login_url"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let token_query = login_url
+        .strip_prefix("https://demo-tunnel.trycloudflare.com")
+        .expect("magic login link prefix");
+    assert!(token_query.starts_with("/?token=tofu_admin_"));
+
+    // 2. Unauthenticated public Cloudflare visitor cannot access owner_email or reset credentials.
+    let cf_headers = [
+        ("CF-Connecting-IP", "203.0.113.42"),
+        ("X-Forwarded-Proto", "https"),
+    ];
+    let cf_mode_unauth = send_with_host(
+        addr,
+        "GET",
+        "/api/v4/auth/mode",
+        "demo-tunnel.trycloudflare.com",
+        &cf_headers,
+        b"",
+    )
+    .await;
+    assert_eq!(cf_mode_unauth.status, 200);
+    assert!(cf_mode_unauth.json()["data"].get("owner_email").is_none());
+
+    let cf_cred_unauth = send_with_host(
+        addr,
+        "POST",
+        "/api/v4/auth/owner-credentials",
+        "demo-tunnel.trycloudflare.com",
+        &[
+            ("CF-Connecting-IP", "203.0.113.42"),
+            ("X-Forwarded-Proto", "https"),
+            ("Content-Type", "application/json"),
+        ],
+        br#"{"email":"evil@example.com","password":"password1234"}"#,
+    )
+    .await;
+    assert_eq!(cf_cred_unauth.status, 401);
+
+    // 3. Redeeming the Cloudflare magic login link sets the session cookie and redirects to `/`.
+    let redeem = send_with_host(
+        addr,
+        "GET",
+        token_query,
+        "demo-tunnel.trycloudflare.com",
+        &cf_headers,
+        b"",
+    )
+    .await;
+    assert_eq!(redeem.status, 303);
+    assert_eq!(
+        redeem.headers.get("location").map(String::as_str),
+        Some("/")
+    );
+    let set_cookie = redeem
+        .headers
+        .get("set-cookie")
+        .expect("magic link sets session cookie");
+    assert!(set_cookie.starts_with("tofu_session=tofu_admin_"));
+    assert!(set_cookie.contains("HttpOnly"));
+    let cookie_pair = set_cookie.split(';').next().unwrap().trim().to_owned();
+
+    // 4. Subsequent Cloudflare request carrying the redeemed session cookie is fully authenticated!
+    let cf_authed_mode = send_with_host(
+        addr,
+        "GET",
+        "/api/v4/auth/mode",
+        "demo-tunnel.trycloudflare.com",
+        &[
+            ("CF-Connecting-IP", "203.0.113.42"),
+            ("X-Forwarded-Proto", "https"),
+            ("Cookie", &cookie_pair),
+        ],
+        b"",
+    )
+    .await;
+    assert_eq!(cf_authed_mode.status, 200);
+    assert_eq!(
+        cf_authed_mode.json()["data"]["owner_email"],
+        "cf-owner@example.com"
+    );
+
+    let cf_remote_status = send_with_host(
+        addr,
+        "GET",
+        "/api/v4/resources/remote-access",
+        "demo-tunnel.trycloudflare.com",
+        &[
+            ("CF-Connecting-IP", "203.0.113.42"),
+            ("X-Forwarded-Proto", "https"),
+            ("Cookie", &cookie_pair),
+        ],
+        b"",
+    )
+    .await;
+    assert_eq!(cf_remote_status.status, 200);
+    assert_eq!(
+        cf_remote_status.json()["data"]["owner_email"],
+        "cf-owner@example.com"
+    );
+    assert_eq!(
+        cf_remote_status.json()["data"]["owner_password_configured"],
+        true
+    );
+
+    let _ = shutdown_tx.send(());
+}

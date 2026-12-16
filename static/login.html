@@ -246,6 +246,17 @@
       <div id="tokenMsg" class="msg" role="alert"></div>
     </div>
 
+    <details id="loginHelp" class="advanced">
+      <summary><span data-i18n="helpSummary">不知道账号密码在哪里？</span></summary>
+      <div id="loginHelpBody" style="margin-top:9px;color:var(--muted);font-size:12px;line-height:1.6">
+        <p style="margin:0 0 6px">本地打开 <code>localhost</code> 时默认免密进入，通过公网链接访问时需要账号密码或免密登录链接：</p>
+        <ol style="margin:0;padding-left:18px">
+          <li style="margin-bottom:5px">在运行 ToFu 的电脑打开 <strong>设置 → 网络 → 公网访问</strong>，即可查看当前登录账号、直接重置密码，或一键复制<strong>免密登录链接 / 手机扫码</strong>。</li>
+          <li>或在服务器终端执行 <code>tofu ctl login-url</code> 生成一条免密登录链接，直接打开或粘贴到下方「使用私有访问链接」即可进入。</li>
+        </ol>
+      </div>
+    </details>
+
     <details id="advanced" class="advanced">
       <summary><span data-i18n="advanced">使用私有访问链接</span></summary>
       <p>如果你收到的是带有 <code>?token=…</code> 的登录链接，可以在这里粘贴。令牌只会写入当前浏览器的安全 Cookie。</p>
@@ -280,6 +291,15 @@
       confirm: '确认密码',
       displayName: '显示名称',
       optional: '（可选）',
+      helpSummary: '不知道账号密码在哪里？',
+      helpIntro: '本地打开 localhost 时默认免密进入，通过公网链接访问时需要账号密码或免密登录链接：',
+      helpStep1Prefix: '在运行 ToFu 的电脑打开 ',
+      helpStep1Bold: '设置 → 网络 → 公网访问',
+      helpStep1Mid: '，即可查看当前登录账号、直接重置密码，或一键复制',
+      helpStep1Strong2: '免密登录链接 / 手机扫码',
+      helpStep1Suffix: '。',
+      helpStep2Prefix: '或在服务器终端执行 ',
+      helpStep2Suffix: ' 生成免密登录链接，直接打开或粘贴到下方「使用私有访问链接」即可进入。',
       advanced: '使用私有访问链接',
       tokenLabel: '私有登录链接或令牌',
       address: '地址',
@@ -326,6 +346,15 @@
       confirm: 'Confirm password',
       displayName: 'Display name',
       optional: '(optional)',
+      helpSummary: 'Where is my Tofu account or password?',
+      helpIntro: 'Local localhost access signs you in automatically, while public links (such as Cloudflare Tunnel) require sign-in:',
+      helpStep1Prefix: 'On the machine running Tofu, open ',
+      helpStep1Bold: 'Settings → Network → Public Access',
+      helpStep1Mid: ' to view your configured email, reset your password directly, or copy a ',
+      helpStep1Strong2: '1-click passwordless login link / QR code',
+      helpStep1Suffix: '.',
+      helpStep2Prefix: 'Or run ',
+      helpStep2Suffix: ' in the server terminal to generate a passwordless login link, then open it or paste it under "Use a private access link" below.',
       advanced: 'Use a private access link',
       tokenLabel: 'Private login link or token',
       address: 'Address',
@@ -457,10 +486,44 @@
     $('tokenInput').placeholder = t('tokenPlaceholder');
     $('advancedToken').placeholder = t('tokenPlaceholder');
     $('advanced').querySelector('p').textContent = t('tokenHelp');
+    renderLoginHelp();
     $('setupPane').querySelector('.secure-note span').textContent = t('setupMsg');
     document.querySelectorAll('[data-reveal]').forEach(function (button) {
       button.textContent = t('show');
     });
+  }
+
+  function renderLoginHelp() {
+    var box = $('loginHelpBody');
+    if (!box) return;
+    box.textContent = '';
+    var intro = document.createElement('p');
+    intro.style.margin = '0 0 6px';
+    intro.textContent = t('helpIntro');
+    var list = document.createElement('ol');
+    list.style.margin = '0';
+    list.style.paddingLeft = '18px';
+    var li1 = document.createElement('li');
+    li1.style.marginBottom = '5px';
+    li1.appendChild(document.createTextNode(t('helpStep1Prefix')));
+    var b1 = document.createElement('strong');
+    b1.textContent = t('helpStep1Bold');
+    li1.appendChild(b1);
+    li1.appendChild(document.createTextNode(t('helpStep1Mid')));
+    var b2 = document.createElement('strong');
+    b2.textContent = t('helpStep1Strong2');
+    li1.appendChild(b2);
+    li1.appendChild(document.createTextNode(t('helpStep1Suffix')));
+    var li2 = document.createElement('li');
+    li2.appendChild(document.createTextNode(t('helpStep2Prefix')));
+    var cmd = document.createElement('code');
+    cmd.textContent = 'tofu ctl login-url';
+    li2.appendChild(cmd);
+    li2.appendChild(document.createTextNode(t('helpStep2Suffix')));
+    list.appendChild(li1);
+    list.appendChild(li2);
+    box.appendChild(intro);
+    box.appendChild(list);
   }
 
   function modeLabel(mode) {

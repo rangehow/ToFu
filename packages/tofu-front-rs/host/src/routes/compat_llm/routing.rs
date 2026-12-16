@@ -350,31 +350,72 @@ pub(super) async fn resolve_compat_candidates(
                             .as_str()
                             .or_else(|| prepared["metadata"]["oauth_provider"].as_str())
                             .unwrap_or_default();
-                        let secret = if !reference.is_empty() {
-                            resolve_secret_plaintext(
-                                routes.route_store(),
-                                &routes.config_dir(),
-                                owner_id,
-                                &tenant,
-                                reference,
+                        let cred_kind =
+                            cand_json["credential"]["kind"].as_str().unwrap_or_default();
+                        let is_oauth_codex = cred_kind == "oauth"
+                            && (oauth_provider.eq_ignore_ascii_case("codex")
+                                || cand_provider_id.contains("codex"));
+                        let is_oauth_claude = cred_kind == "oauth"
+                            && (oauth_provider.eq_ignore_ascii_case("claude")
+                                || cand_provider_id.contains("claude_oauth"));
+                        let (secret, codex_account_id) = if is_oauth_codex {
+                            match resolve_codex_bearer(routes, owner_id, ctx, doc.as_object()).await
+                            {
+                                Some(b) => {
+                                    let acct = b
+                                        .chatgpt_account_id
+                                        .filter(|s| !s.trim().is_empty())
+                                        .unwrap_or_default();
+                                    (Some(b.access_token), Some(acct))
+                                }
+                                None => (None, None),
+                            }
+                        } else if is_oauth_claude {
+                            (
+                                resolve_claude_bearer(routes, owner_id, ctx, doc.as_object())
+                                    .await
+                                    .map(|b| b.access_token),
+                                None,
                             )
-                            .await
+                        } else if !reference.is_empty() {
+                            (
+                                resolve_secret_plaintext(
+                                    routes.route_store(),
+                                    &routes.config_dir(),
+                                    owner_id,
+                                    &tenant,
+                                    reference,
+                                )
+                                .await,
+                                None,
+                            )
                         } else if oauth_provider.eq_ignore_ascii_case("codex")
                             || cand_provider_id.contains("codex")
                         {
-                            resolve_codex_bearer(routes, owner_id, ctx, doc.as_object())
-                                .await
-                                .map(|b| b.access_token)
+                            match resolve_codex_bearer(routes, owner_id, ctx, doc.as_object()).await
+                            {
+                                Some(b) => {
+                                    let acct = b
+                                        .chatgpt_account_id
+                                        .filter(|s| !s.trim().is_empty())
+                                        .unwrap_or_default();
+                                    (Some(b.access_token), Some(acct))
+                                }
+                                None => (None, None),
+                            }
                         } else if oauth_provider.eq_ignore_ascii_case("claude")
                             || cand_provider_id.contains("claude_oauth")
                         {
-                            resolve_claude_bearer(routes, owner_id, ctx, doc.as_object())
-                                .await
-                                .map(|b| b.access_token)
+                            (
+                                resolve_claude_bearer(routes, owner_id, ctx, doc.as_object())
+                                    .await
+                                    .map(|b| b.access_token),
+                                None,
+                            )
                         } else {
-                            None
+                            (None, None)
                         };
-                        if cand_json["credential"]["kind"].as_str() != Some("local_identity")
+                        if cred_kind != "local_identity"
                             && secret.as_deref().unwrap_or("").is_empty()
                         {
                             continue;
@@ -382,8 +423,25 @@ pub(super) async fn resolve_compat_candidates(
                         let Some(config) = prepared["metadata"].as_object() else {
                             continue;
                         };
-                        let Some(headers) = prepared["headers"].as_object() else {
+                        let Some(raw_headers) = prepared["headers"].as_object() else {
                             continue;
+                        };
+                        let codex_headers_owned;
+                        let headers = if let Some(acct_id) = codex_account_id.as_deref() {
+                            let (client_version, user_agent) =
+                                tofu_oauth::cloaking::resolve_codex_client_identity_from_env();
+                            codex_headers_owned = tofu_oauth::cloaking::build_codex_headers(
+                                raw_headers,
+                                &cand_wire_model,
+                                &client_version,
+                                &user_agent,
+                                None,
+                                acct_id,
+                                "",
+                            );
+                            &codex_headers_owned
+                        } else {
+                            raw_headers
                         };
                         let Ok(binding) = native_route_finalize(
                             &cand_json,

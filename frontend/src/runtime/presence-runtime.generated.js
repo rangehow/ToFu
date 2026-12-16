@@ -500,7 +500,18 @@ if (typeof _saveConvProjectPath !== 'function') throw new Error('presence runtim
   runtimeScope.routerConversationIds = function () {
     return [globalRouter.conversationId(), routerWatchdog.conversationId()].filter(Boolean);
   };
+  let _presenceDeferred = false;
+  function _worldHidesClassicChrome() {
+    return typeof document !== 'undefined'
+      && document.body?.dataset?.workspace === 'world'
+      && document.body?.dataset?.conversationDock !== 'chat';
+  }
   runtimeScope.presenceRefresh = function () {
+    if (_worldHidesClassicChrome()) {
+      _presenceDeferred = true;
+      return;
+    }
+    _presenceDeferred = false;
     // Every sidebar render reaches here; re-hiding still rewrites the attribute.
     var routerEntryHidden = sidebarHasProject();
     if (routerEntryHost.hidden !== routerEntryHidden) routerEntryHost.hidden = routerEntryHidden;
@@ -510,6 +521,11 @@ if (typeof _saveConvProjectPath !== 'function') throw new Error('presence runtim
     var projectBarHidden = isRouterManaged(projectPath());
     if (projectBar && projectBar.hidden !== projectBarHidden) projectBar.hidden = projectBarHidden;
     surface.refresh(); sidebarSurface.refresh(); globalRouter.refresh(); routerWatchdog.refresh();
+  };
+  runtimeScope.flushDeferredPresence = function () {
+    if (_presenceDeferred && !_worldHidesClassicChrome()) {
+      runtimeScope.presenceRefresh();
+    }
   };
   // Remove with the retained catalog bridge; grouping policy, rendering and
   // provenance live in the typed group and existing conversation owners.
@@ -583,6 +599,10 @@ if (typeof _saveConvProjectPath !== 'function') throw new Error('presence runtim
    * after its presence refresh; reconciling them first against the previous
    * view doubled that work on every render. */
   runtimeScope.presenceRefresh = function (options) {
+    if (_worldHidesClassicChrome()) {
+      _presenceDeferred = true;
+      return;
+    }
     refreshPresence();
     if (!options || !options.withoutGroups) coordinatorConversationGroups.refresh();
   };

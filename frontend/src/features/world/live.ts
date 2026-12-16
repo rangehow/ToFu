@@ -33,9 +33,11 @@ import type { ProjectDispatchHistoryRow } from '../../api/project-dispatch.gener
 import type {
   CoordinatorConversationPage, CoordinatorProgressState, CoordinatorReportState, LeadDeliverablePage,
 } from '../../api/project-coordination.generated';
+import type { RouterProjectSummary } from '../../api/router.generated';
 import type { BackgroundActivitySnapshot } from '../../background-activity-presentation';
 import { CONVERSATION_DOM_WINDOW_BATCH_TURNS } from '../../conversation/ui/surface-windowing';
 import { CONVERSATION_CATALOG_REFRESH_DELAY_MS } from '../../conversation/application/conversation-catalog-revision-gate';
+import { getSharedPageWakeCoordinator } from '../../core/page-wake-coordinator';
 import { openQuestions, type OpenQuestion } from './attention';
 import { changedFacts, createFactStore, factsReplaceHints, type Fact, type FactFrame, type FactsView } from './facts';
 import type { TeamKind } from './model';
@@ -51,6 +53,7 @@ export interface SourceState<T> { value: T | null; status: 'idle' | 'loading' | 
   denied?: boolean }
 export interface LiveTeam {
   key: string; name: string; color: string; kind: TeamKind; leadId: string; order: number;
+  summary?: RouterProjectSummary | null;
   team: SourceState<CoordinatorConversationPage>;
   assignments: SourceState<ReadonlyArray<ProjectDispatchHistoryRow>>;
   progress: SourceState<CoordinatorProgressState>;
@@ -102,6 +105,8 @@ export interface DeliverablesSource {
 export interface WorldLive {
   state: LiveState; start(): Promise<void>; refreshAll(): void; retryDiscovery(): void; stop(): void;
   cancelFacts(): void; retryFacts(): void;
+  /** Hydrate any deferred per-team sources on demand (e.g. when opening a person's brief). */
+  ensureTeamDetails?(teamKey: string): void;
   /** Refresh daily payroll for `date` (YYYY-MM-DD) or local today when omitted. */
   readPayroll?(date?: string): void;
   /** Refresh live background swarms & shell commands. */
@@ -144,6 +149,27 @@ const SOURCES: Record<TeamKind, ReadonlyArray<SourceName>> = {
   project: ['team', 'progress', 'reports', 'questions', 'assignments'],
   watchdog: ['team', 'reports', 'questions'],
 };
+
+/** HTTP/1.1 browser pool is 6 sockets per origin; reserve 2 for PushHub WS + Sync SSE. */
+const WORLD_READ_CONCURRENCY = 4;
+
+async function runWithConcurrency<T>(
+  items: ReadonlyArray<T>,
+  limit: number,
+  signal: AbortSignal,
+  worker: (item: T, index: number) => Promise<void>,
+): Promise<void> {
+  if (!items.length || signal.aborted) return;
+  let next = 0;
+  const slots = Math.min(Math.max(1, limit), items.length);
+  await Promise.all(Array.from({ length: slots }, async () => {
+    while (!signal.aborted) {
+      const index = next++;
+      if (index >= items.length) return;
+      await worker(items[index], index);
+    }
+  }));
+}
 
 export function createWorldLive(onChange: () => void, push: PushPort | null): WorldLive {
   const transport = readOnlyTransport(apiTransport);
@@ -216,6 +242,41 @@ export function createWorldLive(onChange: () => void, push: PushPort | null): Wo
     }).then(snapshot => openQuestions(team.leadId, snapshot.turns)),
   };
 
+  const queuedRefreshes: Array<{ team: LiveTeam; name: SourceName }> = [];
+  let activeRefreshSlots = 0;
+
+  function pumpRefreshQueue(): void {
+    while (activeRefreshSlots < WORLD_READ_CONCURRENCY && queuedRefreshes.length > 0 && !lifetime.signal.aborted) {
+      const next = queuedRefreshes.shift()!;
+      startRefresh(next.team, next.name);
+    }
+  }
+
+  function startRefresh(team: LiveTeam, name: SourceName): void {
+    const slot = team[name] as SourceState<unknown>;
+    const previous = slot.value;
+    activeRefreshSlots += 1;
+    void readers[name](team, lifetime.signal).then(value => {
+      slot.value = name === 'assignments' ? keepNewerRows(previous as ReadonlyArray<Row> | null, value as ReadonlyArray<Row>) : value;
+      slot.status = 'ok'; slot.denied = false; slot.at = Date.now();
+      if (name === 'team') teamChanged(team, previous as CoordinatorConversationPage | null, value as CoordinatorConversationPage);
+    }, (error: { status?: number }) => {
+      if (!lifetime.signal.aborted) {
+        slot.status = 'error';
+        if (error?.status === 401 || error?.status === 403) {
+          slot.denied = true; slot.value = null;
+        }
+      }
+    }).finally(() => {
+      activeRefreshSlots = Math.max(0, activeRefreshSlots - 1);
+      slot.inFlight = false;
+      if (lifetime.signal.aborted) return;
+      onChange();
+      if (slot.again) { slot.again = false; refresh(team, name); }
+      pumpRefreshQueue();
+    });
+  }
+
   const factsCoverDecisions = () => state.facts?.coverage.decisions === 'complete';
   function refresh(team: LiveTeam, name: SourceName): void {
     if (!SOURCES[team.kind].includes(name)) return;
@@ -230,25 +291,12 @@ export function createWorldLive(onChange: () => void, push: PushPort | null): Wo
     if (slot.inFlight) { slot.again = true; return; }
     slot.inFlight = true;
     if (slot.status === 'idle') slot.status = 'loading';
-    const previous = slot.value;
     onChange();
-    void readers[name](team, lifetime.signal).then(value => {
-      slot.value = name === 'assignments' ? keepNewerRows(previous as ReadonlyArray<Row> | null, value as ReadonlyArray<Row>) : value;
-      slot.status = 'ok'; slot.denied = false; slot.at = Date.now();
-      if (name === 'team') teamChanged(team, previous as CoordinatorConversationPage | null, value as CoordinatorConversationPage);
-    }, (error: { status?: number }) => {
-      if (!lifetime.signal.aborted) {
-        slot.status = 'error';
-        if (error?.status === 401 || error?.status === 403) {
-          slot.denied = true; slot.value = null;
-        }
-      }
-    }).finally(() => {
-      slot.inFlight = false;
-      if (lifetime.signal.aborted) return;
-      onChange();
-      if (slot.again) { slot.again = false; refresh(team, name); }
-    });
+    if (activeRefreshSlots < WORLD_READ_CONCURRENCY) {
+      startRefresh(team, name);
+    } else {
+      queuedRefreshes.push({ team, name });
+    }
   }
 
   function teamChanged(team: LiveTeam, previous: CoordinatorConversationPage | null, next: CoordinatorConversationPage) {
@@ -263,6 +311,44 @@ export function createWorldLive(onChange: () => void, push: PushPort | null): Wo
 
   function refreshTeam(team: LiveTeam) {
     for (const name of SOURCES[team.kind]) refresh(team, name);
+  }
+
+  /** Decide which per-team sources actually need an eager boot read when the
+   * server returned a complete RouterProjectSummary from GET /api/v4/router/projects.
+   * Idle projects with zero active workers/requests, no board, and no report skip
+   * 4 redundant GETs at startup and hydrate on demand (or on the first live fact). */
+  function refreshTeamInitial(team: LiveTeam) {
+    const summary = team.summary;
+    if (!summary || team.kind !== 'project') {
+      refreshTeam(team);
+      return;
+    }
+    const hasActivity = (summary.activeWorkers ?? 0) > 0 || (summary.activeRequests ?? 0) > 0
+      || summary.executionHealth?.state === 'observed' && (
+        summary.executionHealth.status === 'running' || summary.executionHealth.status === 'pending'
+      );
+    const hasBoard = (summary.boardRevision ?? 0) > 0
+      || Boolean(summary.boardSummary)
+      || (summary.openCommitments ?? 0) > 0;
+    const hasReport = Boolean(summary.lastReport);
+    const hasQuestions = (summary.openQuestions ?? 0) > 0;
+    if (hasActivity) {
+      refresh(team, 'team');
+      refresh(team, 'assignments');
+    }
+    if (hasBoard) refresh(team, 'progress');
+    if (hasReport) refresh(team, 'reports');
+    if (hasQuestions) refresh(team, 'questions');
+  }
+
+  function ensureTeamDetails(teamKey: string) {
+    const normalized = trimPath(teamKey);
+    const team = state.teams.find(each => trimPath(each.key) === normalized);
+    if (!team) return;
+    for (const name of SOURCES[team.kind]) {
+      const slot = team[name] as SourceState<unknown>;
+      if (slot.status === 'idle' && !slot.inFlight) refresh(team, name);
+    }
   }
 
   function hint(team: LiveTeam, lead: boolean) {
@@ -457,6 +543,22 @@ export function createWorldLive(onChange: () => void, push: PushPort | null): Wo
         const changes = changedFacts(before, store.view()!.facts);
         if (document.hidden) missed ||= changes.length > 0;
         else for (const change of changes) factEffect(change.fact, change.state);
+      } else {
+        // Hydrate any deferred team sources that have live facts in the initial snapshot.
+        for (const fact of store.view()?.facts.values() ?? []) {
+          const team = teamFor(fact);
+          if (!team) continue;
+          if (fact.fact === 'busy') {
+            if (team.team.status === 'idle') refresh(team, 'team');
+            if (team.assignments.status === 'idle') refresh(team, 'assignments');
+          } else if (fact.fact === 'board' && team.progress.status === 'idle') {
+            refresh(team, 'progress');
+          } else if (fact.fact === 'report' && fact.source === 'coordinator_report' && team.reports.status === 'idle') {
+            refresh(team, 'reports');
+          } else if (fact.fact === 'document' && team.assignments.status === 'idle') {
+            refresh(team, 'assignments');
+          }
+        }
       }
       for (const frame of heldFrames.splice(0)) applyFrame(frame);
     }, (error: { status?: number }) => {
@@ -601,17 +703,25 @@ export function createWorldLive(onChange: () => void, push: PushPort | null): Wo
     });
   }
 
-  function addTeam(kind: TeamKind, key: string, name: string, color: string, leadId: string, order: number) {
+  function addTeam(
+    kind: TeamKind,
+    key: string,
+    name: string,
+    color: string,
+    leadId: string,
+    order: number,
+    summary: RouterProjectSummary | null = null,
+  ) {
     if (state.teams.some(team => team.kind === kind && trimPath(team.key) === trimPath(key))) return;
-    const team: LiveTeam = { key, name, color, kind, leadId, order,
+    const team: LiveTeam = { key, name, color, kind, leadId, order, summary,
       team: blank(), assignments: blank(), progress: blank(), reports: blank(), questions: blank() };
     state.teams.push(team);
     state.teams.sort((a, b) => a.order - b.order);
-    refreshTeam(team);
+    refreshTeamInitial(team);
   }
 
   async function start() {
-    document.addEventListener('visibilitychange', onVisibility);
+    releases.push(getSharedPageWakeCoordinator().onWake(() => onVisibility()));
     if (push) {
       releases.push(push.subscribe('notify', frame => {
         if (frame?.type === 'conv_changed' && typeof frame.convId === 'string') {
@@ -671,10 +781,36 @@ export function createWorldLive(onChange: () => void, push: PushPort | null): Wo
       // The Global Router and the Watchdog take their desks (and start their reads) as soon as each
       // answers, without waiting for the folder list that names the project teams.
       const seen = new Set<string>();
-      const [folderItems] = await Promise.all([
+      // Read all bound project summaries in one batched GET (/api/v4/router/projects)
+      // when supported, eliminating N per-folder /api/v4/project/coordination calls.
+      let routerProjectMap: Map<string, RouterProjectSummary> | null = null;
+      const loadRouterProjects = async (): Promise<Map<string, RouterProjectSummary> | null> => {
+        if (typeof project.routerProjects !== 'function') return null;
+        try {
+          const map = new Map<string, RouterProjectSummary>();
+          let cursor: string | undefined;
+          const seenCursors = new Set<string>();
+          do {
+            const page = await project.routerProjects(cursor, lifetime.signal);
+            if (lifetime.signal.aborted) return null;
+            for (const item of page?.projects || []) {
+              if (item?.projectPath) map.set(trimPath(item.projectPath), item);
+            }
+            const next = typeof page?.nextCursor === 'string' && page.nextCursor ? page.nextCursor : undefined;
+            if (!next || seenCursors.has(next)) break;
+            seenCursors.add(next);
+            cursor = next;
+          } while (!lifetime.signal.aborted);
+          return map;
+        } catch {
+          return null;
+        }
+      };
+      const [folderItems, batchedProjects] = await Promise.all([
         folders.list().then(items => items as FolderItem[]).catch((error: { status?: number }) => {
           if (error?.status !== 404) failed = true; return [] as FolderItem[];
         }),
+        loadRouterProjects(),
         project.globalRouter(lifetime.signal).catch((error: { status?: number }) => {
           if (error?.status !== 404) failed = true; return null;
         }).then(router => {
@@ -690,6 +826,7 @@ export function createWorldLive(onChange: () => void, push: PushPort | null): Wo
           addTeam('watchdog', watchdog.projectPath, '', WATCHDOG_COLOR, watchdog.conversationId, Number.MAX_SAFE_INTEGER);
         }),
       ]);
+      routerProjectMap = batchedProjects;
       if (lifetime.signal.aborted) return;
       const candidates: Array<{ path: string; folder: FolderItem }> = [];
       const ordered = [...folderItems].sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
@@ -701,13 +838,22 @@ export function createWorldLive(onChange: () => void, push: PushPort | null): Wo
         }
       }
       state.started = true; onChange();
-      await Promise.all(candidates.map(async ({ path, folder }, index) => {
-        const binding = await project.coordination(path, lifetime.signal).catch((error: { status?: number }) => {
-          if (error?.status !== 404) failed = true; return null;
+      if (routerProjectMap) {
+        candidates.forEach(({ path, folder }, index) => {
+          const summary = routerProjectMap!.get(trimPath(path));
+          if (!summary || summary.availability !== 'available' || !summary.coordinatorConversationId) return;
+          addTeam('project', path, folder.name, folder.color || TEAM_COLORS[index % TEAM_COLORS.length],
+            summary.coordinatorConversationId, index, summary);
         });
-        if (lifetime.signal.aborted || binding?.availability !== 'available' || !binding.conversationId) return;
-        addTeam('project', path, folder.name, folder.color || TEAM_COLORS[index % TEAM_COLORS.length], binding.conversationId, index);
-      }));
+      } else {
+        await runWithConcurrency(candidates, WORLD_READ_CONCURRENCY, lifetime.signal, async ({ path, folder }, index) => {
+          const binding = await project.coordination(path, lifetime.signal).catch((error: { status?: number }) => {
+            if (error?.status !== 404) failed = true; return null;
+          });
+          if (lifetime.signal.aborted || binding?.availability !== 'available' || !binding.conversationId) return;
+          addTeam('project', path, folder.name, folder.color || TEAM_COLORS[index % TEAM_COLORS.length], binding.conversationId, index);
+        });
+      }
       if (!state.teams.length) state.error = failed ? 'load-failed' : 'no-teams';
     } finally {
       discoveryRunning = false;
@@ -723,6 +869,7 @@ export function createWorldLive(onChange: () => void, push: PushPort | null): Wo
     state, start,
     refreshAll: () => { for (const team of state.teams) refreshTeam(team); readPayroll(); readActivity(); if (conversationsLoaded) readConversations(); },
     retryDiscovery: () => { if (!discoveryRunning) void discover(); },
+    ensureTeamDetails,
     readPayroll,
     readActivity,
     readConversations,
@@ -750,13 +897,13 @@ export function createWorldLive(onChange: () => void, push: PushPort | null): Wo
     stop: () => {
       lifetime.abort(); factsFlight?.abort(); factsFlight = null;
       payrollFlight?.abort(); payrollFlight = null;
+      queuedRefreshes.length = 0;
       if (payrollHintTimer) { window.clearTimeout(payrollHintTimer); payrollHintTimer = 0; }
       if (activityHintTimer) { window.clearTimeout(activityHintTimer); activityHintTimer = 0; }
       deliverableListeners.clear();
       for (const release of releases.splice(0)) release();
       for (const entry of hinted.values()) window.clearTimeout(entry.timer);
       hinted.clear();
-      document.removeEventListener('visibilitychange', onVisibility);
     },
   };
 }

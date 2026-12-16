@@ -14,7 +14,11 @@ import { apiTransport } from '../../api/transport';
 import { createEndpointPorts } from '../../api/endpoint-registry/ports';
 import { createMediaEndpoints } from '../../api/endpoint-registry/media';
 import { submitTurnIntent, type TypedTurnIntent } from '../../conversation/application/turn-intent';
-import { isTaskPushConnected, subscribeTaskPushReconnect } from '../../core/task-event-transport';
+import {
+  isTaskPushConnected,
+  subscribeTaskPushReconnect,
+  subscribeTaskPushStatusChange,
+} from '../../core/task-event-transport';
 import { _i18nLang, t } from '../../i18n';
 
 export type MediaStudioApiClient = ReturnType<typeof createMediaEndpoints>;
@@ -128,6 +132,7 @@ export class UnifiedMediaStudioController {
   private pollTimers = new Map<string, ReturnType<typeof setInterval>>();
   private pushUnsubscribe: (() => void) | null = null;
   private reconnectUnsubscribe: (() => void) | null = null;
+  private statusUnsubscribe: (() => void) | null = null;
   private modelDropdownOpen = false;
   private mountedToolbar: HTMLElement | null = null;
   private galleryOverlay: HTMLElement | null = null;
@@ -515,6 +520,8 @@ export class UnifiedMediaStudioController {
     this.pushUnsubscribe = null;
     this.reconnectUnsubscribe?.();
     this.reconnectUnsubscribe = null;
+    this.statusUnsubscribe?.();
+    this.statusUnsubscribe = null;
   }
 
   private syncModelSelectionForModality(modality: MediaModality): void {
@@ -600,6 +607,19 @@ export class UnifiedMediaStudioController {
       this.reconnectUnsubscribe = subscribeTaskPushReconnect(() => {
         if (this.state.jobs.some((job) => !isTerminalStatus(job.status))) {
           void this.refreshJobs();
+        }
+      });
+    }
+    if (!this.statusUnsubscribe) {
+      this.statusUnsubscribe = subscribeTaskPushStatusChange((connected) => {
+        if (!connected) {
+          for (const job of this.state.jobs) {
+            if (!isTerminalStatus(job.status)) this.ensureJobPolling(job.generation_id);
+          }
+        } else {
+          for (const jobId of [...this.pollTimers.keys()]) {
+            this.stopJobPolling(jobId);
+          }
         }
       });
     }

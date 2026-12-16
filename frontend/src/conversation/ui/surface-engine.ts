@@ -199,10 +199,11 @@ export function createConversationSurfaceEngine(
       if (scrollAnchor?.following) reconciler.clearBlockWindows();
       state.latestViewModel = viewModel;
       reconciler.commit();
-      const refilled = prepared.retainedTails.length > 0 && residency.refillRetainedTails(prepared.retainedTails);
-      if (refilled) reconciler.commit();
+      if (prepared.retainedTails.length > 0) {
+        residency.queueRetainedTails(prepared.retainedTails);
+      }
       if (reset && previous) scrollAnchor?.followLatest?.(root);
-      if (!residency.shouldSkipResidency(previous, viewModel, reset, refilled)) {
+      if (prepared.retainedTails.length > 0 || !residency.shouldSkipResidency(previous, viewModel, reset, false)) {
         residency.scheduleResidency(null, false);
       }
     },

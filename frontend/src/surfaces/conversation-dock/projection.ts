@@ -7,7 +7,7 @@
  * Zero DOM access, zero network calls, zero timers.
  */
 import type { AgentDockItem } from '../../agent-sidebar-dock';
-import { swarmAgentBrief } from '../../conversation/presentation/swarm-agent-presentation';
+import { swarmAgentBrief } from '../../conversation/presentation/swarm-launch-summary';
 import type {
   TurnContextChecklist,
   TurnContextRoot,

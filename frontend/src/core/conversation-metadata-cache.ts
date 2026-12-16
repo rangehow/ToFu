@@ -137,19 +137,67 @@ function nonNegativeInteger(value: unknown): number {
   return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : 0;
 }
 
+const UTF8_ENCODER = typeof TextEncoder === 'function' ? new TextEncoder() : null;
+
 function serializedBytes(value: unknown): number | null {
   try {
     const serialized = JSON.stringify(value);
     if (typeof serialized !== 'string') return null;
-    return typeof TextEncoder === 'function'
-      ? new TextEncoder().encode(serialized).byteLength
+    return UTF8_ENCODER
+      ? UTF8_ENCODER.encode(serialized).byteLength
       : serialized.length * 4;
   } catch {
     return null;
   }
 }
 
+/** Fast zero-allocation conservative UTF-8 byte upper bound for flat/shallow
+ * cache rows on cold read. Returns null if the row contains nested structures
+ * that require exact JSON serialization to measure. */
+function fastRowByteUpperBound(value: UnknownRecord, limit: number): number | null {
+  let bytes = 64;
+  for (const key in value) {
+    if (!Object.prototype.hasOwnProperty.call(value, key)) continue;
+    bytes += key.length * 3 + 8;
+    const field = value[key];
+    if (field === null || field === undefined) {
+      bytes += 4;
+    } else if (typeof field === 'string') {
+      bytes += field.length * 3 + 2;
+    } else if (typeof field === 'number' || typeof field === 'boolean') {
+      bytes += 24;
+    } else if (key === 'settings' && typeof field === 'object' && !Array.isArray(field)) {
+      const settings = field as UnknownRecord;
+      bytes += 8;
+      for (const sKey in settings) {
+        if (!Object.prototype.hasOwnProperty.call(settings, sKey)) continue;
+        bytes += sKey.length * 3 + 8;
+        const sVal = settings[sKey];
+        if (sVal === null || sVal === undefined) {
+          bytes += 4;
+        } else if (typeof sVal === 'string') {
+          bytes += sVal.length * 3 + 2;
+        } else if (typeof sVal === 'number' || typeof sVal === 'boolean') {
+          bytes += 24;
+        } else {
+          return null;
+        }
+        if (bytes > limit) return null;
+      }
+    } else {
+      return null;
+    }
+    if (bytes > limit) return null;
+  }
+  return bytes;
+}
+
 function withinByteLimit(value: unknown, maximumBytes: number): boolean {
+  const candidate = record(value);
+  if (candidate) {
+    const fastUpper = fastRowByteUpperBound(candidate, maximumBytes);
+    if (fastUpper !== null && fastUpper <= maximumBytes) return true;
+  }
   const size = serializedBytes(value);
   return size !== null && size <= maximumBytes;
 }

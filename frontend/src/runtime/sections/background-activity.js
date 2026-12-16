@@ -476,12 +476,13 @@ let backgroundConversationActivity = new Map();
 
     _unsubscribeReconnect?.();
     _unsubscribeNativeVisibility?.();
+    _unsubscribeWake?.();
+    _unsubscribeWake = null;
     if (typeof pushUnsubscribe === 'function') {
       pushUnsubscribe('notify', '*', _activityHint);
       pushUnsubscribe('swarm', '*', _activityHint);
     }
     _closePopover();
-    document.removeEventListener('visibilitychange', _onVisibilityChange);
     document.removeEventListener('DOMContentLoaded', _onReady);
     if (_state) {
       _state.el.removeEventListener('click', _onChipClick);
@@ -495,9 +496,15 @@ let backgroundConversationActivity = new Map();
     backgroundConversationActivity = new Map();
   }
 
+  let _unsubscribeWake = null;
   runtimeScope._registerCompositionCleanup?.(_dispose);
   if (typeof document !== 'undefined') {
-    document.addEventListener('visibilitychange', _onVisibilityChange);
+    if (runtimeScope.PageWakeCoordinator?.subscribe) {
+      _unsubscribeWake = runtimeScope.PageWakeCoordinator.subscribe(_onVisibilityChange);
+    } else {
+      document.addEventListener('visibilitychange', _onVisibilityChange);
+      _unsubscribeWake = () => document.removeEventListener('visibilitychange', _onVisibilityChange);
+    }
     if (document.readyState === 'loading') {
       document.addEventListener('DOMContentLoaded', _onReady, { once: true });
     } else {

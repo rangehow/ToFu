@@ -16,6 +16,7 @@ export type BackendAvailabilityPhase = 'online' | 'suspect' | 'offline';
 
 export interface BackendPushReading {
   readonly connected?: boolean;
+  readonly everConnected?: boolean;
   readonly downReason?: string | null;
   /** Timestamp of an actual inbound frame, never the reading's publication. */
   readonly lastInboundAt?: number;
@@ -698,8 +699,15 @@ export function createBackendAvailabilityMonitor(
     ownSubscription(() => ports.subscribePushReading((reading) => {
       if (!reading || !state.started || state.plannedInterruption) return;
       if (reading.connected === false) {
+        // Distinguish "never opened / handshake rejected / policy refused" from
+        // an actual mid-session drop: repeated WS upgrade rejections (e.g. a
+        // reverse proxy rejecting WS) must never trigger push_drop / /api/health
+        // probe storms while HTTP requests remain healthy.
         if (reading.downReason === 'connecting'
             || reading.downReason === 'suspended'
+            || reading.downReason === 'refused'
+            || reading.downReason === 'handshake'
+            || reading.everConnected === false
             || !ports.isVisible()) {
           return;
         }

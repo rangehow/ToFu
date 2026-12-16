@@ -82,33 +82,44 @@ export const COMMONS_MIN_W = Math.min(...ORDER.map(vignette => vignette.w)) + PA
 /** The lowest area that holds a group. */
 export const COMMONS_MIN_H = Math.min(...ORDER.map(vignette => vignette.h)) + PAD * 2;
 
+/** Standard 8K display / GPU 2D-canvas coordinate ceiling; guards direct callers against unbounded furniture explosions. */
+const MAX_FURNISH_WIDTH = 8_192;
+const MAX_FURNISH_HEIGHT = 4_320;
+
 /** The pieces that furnish `area`; `seed` picks which group comes first. As many bands of groups as the area's
  * height holds, each filled in turn from the cycle of groups (skipping one that does not fit) and spread evenly.
  * Each band starts half the cycle further round than the one above, so a wide area's bands never stack a group
  * over its twin. */
 export function furnishArea(area: Rect, seed: number): Placed[] {
   const placed: Placed[] = [];
+  if (!Number.isFinite(area.x) || !Number.isFinite(area.y) || !Number.isFinite(area.w) || !Number.isFinite(area.h)) {
+    return placed;
+  }
+  if (area.w < COMMONS_MIN_W || area.h < COMMONS_MIN_H) return placed;
+  const safeW = Math.min(area.w, MAX_FURNISH_WIDTH);
+  const safeH = Math.min(area.h, MAX_FURNISH_HEIGHT);
+  const safeSeed = Number.isFinite(seed) ? Math.abs(Math.trunc(seed)) : 0;
   const tallest = Math.max(...ORDER.map(vignette => vignette.h));
-  const bands = Math.max(1, Math.floor((area.h - PAD) / (tallest + PAD)));
-  const bandH = (area.h - PAD) / bands;
+  const bands = Math.max(1, Math.floor((safeH - PAD) / (tallest + PAD)));
+  const bandH = (safeH - PAD) / bands;
   for (let band = 0; band < bands; band += 1) {
-    let next = seed + band * Math.ceil(ORDER.length / 2);
+    let next = safeSeed + band * Math.ceil(ORDER.length / 2);
     const row: Vignette[] = [];
     let used = 0;
     for (let misses = 0; misses < ORDER.length;) {
       const vignette = ORDER[next % ORDER.length];
-      if (vignette.h + PAD <= bandH && used + vignette.w + PAD * (row.length + 2) <= area.w) {
+      if (vignette.h + PAD <= bandH && used + vignette.w + PAD * (row.length + 2) <= safeW) {
         row.push(vignette); used += vignette.w; misses = 0;
       } else misses += 1;
       next += 1;
     }
-    const space = (area.w - used) / (row.length + 1);
+    const space = (safeW - used) / (row.length + 1);
     let x = area.x + space;
     row.forEach((vignette, index) => {
       const top = area.y + PAD / 2 + band * bandH + (bandH - vignette.h) / 2;
       vignette.pieces.forEach((piece, at) => placed.push({
         ...piece, x: x + piece.x, y: top + piece.y, slot: `${band}:${index}:${vignette.name}:${at}`,
-        variant: (seed + band * 7 + index * 3) * GROUP_STRIDE + at,
+        variant: (safeSeed + band * 7 + index * 3) * GROUP_STRIDE + at,
       }));
       x += vignette.w + space;
     });

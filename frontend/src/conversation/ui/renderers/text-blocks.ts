@@ -116,7 +116,7 @@ import {
   liveStatusPhase,
   presentLivePhaseLabel,
 } from '../../presentation/live-phase';
-import { swarmAgentPhaseLabel } from '../../presentation/swarm-agent-presentation';
+import { swarmAgentPhaseLabel } from '../../presentation/swarm-launch-summary';
 import { createButton } from '../../../ui/button';
 import { observeVisibleAnimation } from '../../../ui/visible-animation';
 

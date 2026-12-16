@@ -2558,11 +2558,16 @@ _startTimerPolling();
 // Initial badge check
 setTimeout(_refreshTimerBadge, 3000);
 
-document.addEventListener("visibilitychange", () => {
+const _onTimerWake = () => {
   if (document.visibilityState === "visible" && !_timerShellHidden()) {
     _scheduleTimerRefresh();
   }
-});
+};
+if (runtimeScope.PageWakeCoordinator?.onWake) {
+  runtimeScope.PageWakeCoordinator.onWake(_onTimerWake);
+} else {
+  document.addEventListener("visibilitychange", _onTimerWake);
+}
 
 
 // BEGIN GENERATED LAZY RUNTIME PORTS — utility-panels

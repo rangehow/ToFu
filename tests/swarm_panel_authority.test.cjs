@@ -5,11 +5,18 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const ts = require('typescript');
 const root = require('node:path').resolve(__dirname, '..');
+function launchSummaryModule() {
+  const exports = {};
+  const source = fs.readFileSync(`${root}/frontend/src/conversation/presentation/swarm-launch-summary.ts`, 'utf8');
+  vm.runInNewContext(ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText,
+    { exports, Date, Map, Set });
+  return exports;
+}
 function presentationModule() {
   const exports = {};
   const source = fs.readFileSync(`${root}/frontend/src/conversation/presentation/swarm-agent-presentation.ts`, 'utf8');
   vm.runInNewContext(ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText,
-    { exports, Date, Map, Set });
+    { exports, Date, Map, Set, require: (spec) => spec === './swarm-launch-summary' ? launchSummaryModule() : {} });
   return exports;
 }
 function failureModule() {

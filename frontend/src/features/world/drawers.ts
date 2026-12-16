@@ -195,13 +195,34 @@ export function createOfficeDrawer(ports: DrawerPorts) {
   let mode: DrawerMode = 'closed';
   let searchQuery = '';
   let lastDeskState: DeskViewState | null = null;
+  let lastMergedSessions: SessionEntry[] | null = null;
+  let lastMergedSource: {
+    office: Office | null;
+    conversations: ReadonlyArray<CatalogConversation>;
+    payroll: PayrollIndex | null;
+    minuteBucket: number;
+  } | null = null;
   let lastPayrollSig = '';
   let lastDeskSig = '';
+  let sessionListEl: HTMLUListElement | null = null;
+  const sessionRowById = new Map<string, {
+    li: HTMLLIElement;
+    btn: HTMLButtonElement;
+    dot: HTMLSpanElement;
+    title: HTMLElement;
+    meta: HTMLElement;
+    right: HTMLSpanElement;
+    wage: HTMLSpanElement | null;
+    entry: SessionEntry;
+  }>();
+  const arrowIconMarkup = iconHtml('arrowRight');
 
   searchInput.addEventListener('input', () => {
     searchQuery = searchInput.value.trim().toLowerCase();
     lastDeskSig = '';
-    if (lastDeskState && mode === 'desk') renderDeskBody(lastDeskState);
+    if (lastDeskState && mode === 'desk') {
+      renderDeskBody(lastDeskState, getMergedSessions(lastDeskState));
+    }
   });
 
   function renderPayroll(view: PayrollViewState) {
@@ -211,14 +232,7 @@ export function createOfficeDrawer(ports: DrawerPorts) {
     deskWrap.hidden = true;
     const today = localIsoDate(view.now);
     const activeDate = view.date || view.payroll?.date || today;
-    const sig = JSON.stringify([
-      view.status, activeDate, today,
-      view.payroll?.company.costCny ?? 0,
-      view.payroll?.company.apiRounds ?? 0,
-      view.payroll?.company.totalTokens ?? 0,
-      view.payroll?.departments.length ?? 0,
-      view.payroll?.partial ?? false,
-    ]);
+    const sig = `${view.status}|${activeDate}|${today}|${view.payroll?.company.costCny ?? 0}|${view.payroll?.company.apiRounds ?? 0}|${view.payroll?.company.totalTokens ?? 0}|${view.payroll?.departments.length ?? 0}|${view.payroll?.partial ? 1 : 0}`;
     if (sig === lastPayrollSig && payrollWrap.childElementCount > 0) return;
     lastPayrollSig = sig;
     payrollWrap.replaceChildren();
@@ -450,7 +464,8 @@ export function createOfficeDrawer(ports: DrawerPorts) {
     const commands = view.activity?.backgroundCommands ?? [];
     const harnessCount = swarms.length + commands.length;
     const filesCount = (view.office?.documents.length ?? 0) + (view.office?.trophies.length ?? 0);
-    const sessionCount = mergedSessions(view).length;
+    const sessions = getMergedSessions(view);
+    const sessionCount = sessions.length;
 
     const counts: Record<DeskTab, number> = { sessions: sessionCount, harness: harnessCount, files: filesCount };
     for (const id of ['sessions', 'harness', 'files'] as const) {
@@ -458,7 +473,8 @@ export function createOfficeDrawer(ports: DrawerPorts) {
       btn.setAttribute('aria-selected', String(view.tab === id));
       btn.dataset.active = String(view.tab === id);
       const badge = btn.querySelector('.w-drawer-tab-count')!;
-      badge.textContent = counts[id] > 0 ? String(counts[id]) : '';
+      const label = counts[id] > 0 ? String(counts[id]) : '';
+      if (badge.textContent !== label) badge.textContent = label;
     }
     sessionsControls.hidden = view.tab !== 'sessions';
     for (const [id, btn] of filterBtns) {
@@ -466,7 +482,7 @@ export function createOfficeDrawer(ports: DrawerPorts) {
       btn.setAttribute('aria-pressed', String(view.filter === id));
     }
 
-    renderDeskBody(view);
+    renderDeskBody(view, sessions);
   }
 
   interface SessionEntry {
@@ -531,22 +547,66 @@ export function createOfficeDrawer(ports: DrawerPorts) {
     return [...byId.values()].sort((a, b) => Number(b.busy) - Number(a.busy) || b.updatedAt - a.updatedAt);
   }
 
-  function renderDeskBody(view: DeskViewState) {
-    const sessions = mergedSessions(view);
-    const sig = JSON.stringify([
-      view.tab, view.filter, searchQuery, view.conversationsStatus,
-      sessions.map(s => [s.id, s.title, s.busy, Math.round(s.wageCny * 100), Math.floor(s.updatedAt / 60_000)]),
-      view.activity?.swarms?.length ?? 0, view.activity?.backgroundCommands?.length ?? 0,
-      view.office?.documents.map(d => d.id) ?? [],
-      view.office?.trophies.map(tr => tr.id) ?? [],
-    ]);
+  function getMergedSessions(view: DeskViewState): SessionEntry[] {
+    const minuteBucket = Math.floor(view.now / 60_000);
+    if (
+      lastMergedSessions
+      && lastMergedSource
+      && lastMergedSource.office === view.office
+      && lastMergedSource.conversations === view.conversations
+      && lastMergedSource.payroll === view.payroll
+      && lastMergedSource.minuteBucket === minuteBucket
+    ) {
+      return lastMergedSessions;
+    }
+    const merged = mergedSessions(view);
+    lastMergedSessions = merged;
+    lastMergedSource = {
+      office: view.office,
+      conversations: view.conversations,
+      payroll: view.payroll,
+      minuteBucket,
+    };
+    return merged;
+  }
+
+  function deskSignature(view: DeskViewState, sessions: ReadonlyArray<SessionEntry>): string {
+    const parts: string[] = [
+      view.tab,
+      view.filter,
+      searchQuery,
+      view.conversationsStatus,
+      String(Math.floor(view.now / 60_000)),
+      String(view.activity?.swarms?.length ?? 0),
+      String(view.activity?.backgroundCommands?.length ?? 0),
+    ];
+    if (view.tab === 'sessions') {
+      parts.push(String(sessions.length));
+      for (let i = 0; i < sessions.length; i += 1) {
+        const s = sessions[i];
+        parts.push(`${s.id}\u0001${s.title}\u0001${s.busy ? 1 : 0}\u0001${Math.round(s.wageCny * 100)}\u0001${Math.floor(s.updatedAt / 60_000)}`);
+      }
+    } else if (view.tab === 'files') {
+      for (const d of view.office?.documents ?? []) parts.push(d.id);
+      parts.push('|');
+      for (const tr of view.office?.trophies ?? []) parts.push(tr.id);
+    }
+    return parts.join('\u0002');
+  }
+
+  function renderDeskBody(view: DeskViewState, sessions: SessionEntry[]) {
+    const sig = deskSignature(view, sessions);
     if (sig === lastDeskSig && deskList.childElementCount > 0) return;
     lastDeskSig = sig;
-    deskList.replaceChildren();
 
     if (view.tab === 'sessions') {
       renderSessionsTab(view, sessions);
-    } else if (view.tab === 'harness') {
+      return;
+    }
+    sessionListEl = null;
+    sessionRowById.clear();
+    deskList.replaceChildren();
+    if (view.tab === 'harness') {
       renderHarnessTab(view);
     } else {
       renderFilesTab(view);
@@ -569,43 +629,98 @@ export function createOfficeDrawer(ports: DrawerPorts) {
     }
 
     if (view.conversationsStatus === 'loading' && !filtered.length) {
+      sessionListEl = null;
+      sessionRowById.clear();
+      deskList.replaceChildren();
       el('p', 'w-empty-note', deskList).textContent = t('common.loading');
       return;
     }
     if (!filtered.length) {
+      sessionListEl = null;
+      sessionRowById.clear();
+      deskList.replaceChildren();
       el('p', 'w-empty-note', deskList).textContent = t('world.desk.noSessions');
       return;
     }
 
-    const list = el('ul', 'w-session-list', deskList);
+    if (!sessionListEl || sessionListEl.parentElement !== deskList) {
+      deskList.replaceChildren();
+      sessionRowById.clear();
+      sessionListEl = el('ul', 'w-session-list', deskList);
+      sessionListEl.addEventListener('click', (event) => {
+        const btn = (event.target as HTMLElement | null)?.closest<HTMLButtonElement>('.w-session-btn');
+        const id = btn?.dataset.conversationId;
+        const row = id ? sessionRowById.get(id) : undefined;
+        if (row) ports.openConversation(row.entry.id, row.entry.title, row.entry.projectPath);
+      });
+    }
+    const list = sessionListEl;
+    const keepIds = new Set<string>();
+    let cursor: ChildNode | null = list.firstChild;
     for (const item of filtered) {
-      const li = el('li', 'w-card w-session-item', list);
-      if (item.teamColor) li.style.setProperty('--c', item.teamColor);
-      const btn = el('button', 'w-session-btn', li);
-      btn.type = 'button';
-      btn.dataset.conversationId = item.id;
+      keepIds.add(item.id);
+      let row = sessionRowById.get(item.id);
+      if (!row) {
+        const li = document.createElement('li');
+        li.className = 'w-card w-session-item';
+        li.style.contentVisibility = 'auto';
+        li.style.containIntrinsicSize = 'auto 56px';
+        const btn = el('button', 'w-session-btn', li);
+        btn.type = 'button';
+        btn.dataset.conversationId = item.id;
 
-      const dot = el('span', 'w-session-dot', btn);
-      dot.dataset.busy = String(item.busy);
-      dot.setAttribute('aria-hidden', 'true');
+        const dot = el('span', 'w-session-dot', btn);
+        dot.setAttribute('aria-hidden', 'true');
 
-      const info = el('span', 'w-session-info', btn);
-      el('b', 'w-session-title', info).textContent = item.title;
-      const metaParts = [
+        const info = el('span', 'w-session-info', btn);
+        const title = el('b', 'w-session-title', info);
+        const meta = el('small', 'w-session-meta', info);
+
+        const right = el('span', 'w-session-right', btn);
+        const openGlyph = el('span', 'w-session-arrow', right);
+        openGlyph.innerHTML = arrowIconMarkup;
+
+        row = { li, btn, dot, title, meta, right, wage: null, entry: item };
+        sessionRowById.set(item.id, row);
+      }
+      row.entry = item;
+      if (item.teamColor) {
+        if (row.li.style.getPropertyValue('--c') !== item.teamColor) row.li.style.setProperty('--c', item.teamColor);
+      } else if (row.li.style.getPropertyValue('--c')) {
+        row.li.style.removeProperty('--c');
+      }
+      const busyText = String(item.busy);
+      if (row.dot.dataset.busy !== busyText) row.dot.dataset.busy = busyText;
+      if (row.title.textContent !== item.title) row.title.textContent = item.title;
+      const metaText = [
         item.teamName || t('world.payroll.personalDept'),
         item.model ? shortModel(item.model) : '',
         item.updatedAt > 0 ? ago(item.updatedAt, view.now) : '',
-      ].filter(Boolean);
-      el('small', 'w-session-meta', info).textContent = metaParts.join(' · ');
-
-      const right = el('span', 'w-session-right', btn);
+      ].filter(Boolean).join(' · ');
+      if (row.meta.textContent !== metaText) row.meta.textContent = metaText;
       if (item.wageCny > 0) {
-        el('span', 'w-session-wage', right).textContent = formatWageCny(item.wageCny, true);
+        const wageText = formatWageCny(item.wageCny, true);
+        if (!row.wage) {
+          row.wage = document.createElement('span');
+          row.wage.className = 'w-session-wage';
+          row.right.insertBefore(row.wage, row.right.firstChild);
+        }
+        if (row.wage.textContent !== wageText) row.wage.textContent = wageText;
+      } else if (row.wage) {
+        row.wage.remove();
+        row.wage = null;
       }
-      const openGlyph = el('span', 'w-session-arrow', right);
-      openGlyph.innerHTML = iconHtml('arrowRight');
-
-      btn.addEventListener('click', () => ports.openConversation(item.id, item.title, item.projectPath));
+      if (cursor === row.li) {
+        cursor = cursor.nextSibling;
+      } else {
+        list.insertBefore(row.li, cursor);
+      }
+    }
+    for (const [id, row] of sessionRowById) {
+      if (!keepIds.has(id)) {
+        row.li.remove();
+        sessionRowById.delete(id);
+      }
     }
   }
 
@@ -747,6 +862,8 @@ export function createOfficeDrawer(ports: DrawerPorts) {
       deskWrap.hidden = true;
       lastPayrollSig = '';
       lastDeskSig = '';
+      lastMergedSessions = null;
+      lastMergedSource = null;
     },
     focus() {
       if (mode === 'desk' && lastDeskState?.tab === 'sessions') {

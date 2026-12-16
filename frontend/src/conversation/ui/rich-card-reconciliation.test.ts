@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 /** Reader state (focus, selection) survives Surface moves at one snapshot per render. */
 import { afterEach, expect, it, vi } from 'vitest';
-import { moveRetainedNodeBefore, preserveReaderState } from './rich-card-reconciliation';
+import { moveRetainedNodeBefore, preserveReaderState, reconcileRichCardHtml } from './rich-card-reconciliation';
 
 afterEach(() => { vi.restoreAllMocks(); document.body.replaceChildren(); });
 
@@ -67,4 +67,43 @@ it('keeps per-move protection outside a preserved render', () => {
   document.getSelection()!.setBaseAndExtent(selected, 0, selected, 5);
   moveRetainedNodeBefore(container, children()[1], null);
   expect(document.getSelection()!.toString()).toBe('block');
+});
+
+it('performs zero scrollTop/scrollLeft layout reads when reconciling unscrolled rich cards', () => {
+  const card = document.createElement('div');
+  card.innerHTML = '<div data-rich-key="k"><pre>line 1\nline 2</pre><textarea>draft</textarea></div>';
+  document.body.append(card);
+  const pre = card.querySelector('pre')!;
+  const textarea = card.querySelector('textarea')!;
+  let layoutReads = 0;
+  for (const el of [card, pre, textarea]) {
+    Object.defineProperty(el, 'scrollTop', {
+      configurable: true,
+      get() { layoutReads += 1; return 0; },
+      set() {},
+    });
+    Object.defineProperty(el, 'scrollLeft', {
+      configurable: true,
+      get() { layoutReads += 1; return 0; },
+      set() {},
+    });
+  }
+  reconcileRichCardHtml(card, '<div data-rich-key="k"><pre>line 1\nline 2\nline 3</pre><textarea>draft</textarea></div>');
+  expect(layoutReads).toBe(0);
+});
+
+it('preserves scroll offsets for rich-card leaves that actually scrolled', () => {
+  const card = document.createElement('div');
+  card.innerHTML = '<div data-rich-key="k"><pre data-rich-key="out">a\nb\nc</pre></div>';
+  document.body.append(card);
+  // First reconcile installs the passive document capture scroll tracker.
+  reconcileRichCardHtml(card, '<div data-rich-key="k"><pre data-rich-key="out">a\nb\nc\nd</pre></div>');
+  const pre = card.querySelector('pre')!;
+  pre.scrollTop = 140;
+  pre.scrollLeft = 24;
+  pre.dispatchEvent(new Event('scroll', { bubbles: false }));
+  reconcileRichCardHtml(card, '<div data-rich-key="k"><pre data-rich-key="out">a\nb\nc\nd\ne</pre></div>');
+  expect(card.querySelector('pre')).toBe(pre);
+  expect(pre.scrollTop).toBe(140);
+  expect(pre.scrollLeft).toBe(24);
 });

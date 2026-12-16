@@ -3,8 +3,9 @@
 .turn-context-content{display:contents}
 
 /* The existing rail extends beyond its short input host into the reply gutter.
- * Lift that host above later reply hit boxes, below all popup/overlay layers. */
-.conversation-turn.user-msg:has(> .turn-ctx .agent-dock:not([hidden])){z-index:var(--z-turn-context)}
+ * Lift that host above later reply hit boxes, below all popup/overlay layers
+ * using the O(1) attribute written by agent-sidebar-dock.ts. */
+.conversation-turn.user-msg[data-has-agent-dock="true"]{z-index:var(--z-turn-context)}
 .agent-dock{min-width:0;margin-top:var(--space-2);padding-top:var(--space-2);border-top:var(--control-edge-inset) solid var(--border);color:var(--tctx-ink-soft);font:var(--font-size-sm)/1.45 var(--font-ui);font-weight:var(--weight-regular)}
 /* Inside the rail the dock is one more section: the rail's section gap
  * separates it, and its heading speaks the rail's section-label voice. */

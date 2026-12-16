@@ -75,6 +75,11 @@ const _toolRoundsPresenters = createToolRoundsPresenters({
     return String(preview?.title || '');
   },
   translationTarget: () => {
+    if (typeof document !== 'undefined'
+        && document.body?.dataset?.workspace === 'world'
+        && document.body?.dataset?.conversationDock !== 'chat') {
+      return '';
+    }
     const conv = (runtimeScope.conversations || []).find((item) => item?.id === runtimeScope.activeConvId);
     return conv && convAutoTranslate(conv) && typeof runtimeScope._uiTranslateTarget === 'function'
       ? runtimeScope._uiTranslateTarget() : '';
@@ -1271,7 +1276,8 @@ const _toolGroupPorts = {
   renderProgram: (round, batched) => programExecutionCardHtml(round, (key, _fallback, values) => t(key, values), batched, _toolGroupPorts.debugEnabled()),
   debugEnabled: () => !!runtimeScope._featureFlags?.debug_mode,
   taskIdForRound: (round) => typeof _riTaskIdForRound === 'function' ? _riTaskIdForRound(round) : '',
-  debugLog: (message) => { if (typeof debugLog === 'function') debugLog(message, 'info'); },
+  // Hot-path inspector badge rendering must stay silent in production (no per-round console spam).
+  debugLog: undefined,
 };
 const _toolGroupPresentation = createToolGroupPresentation(_toolGroupPorts);
 function _createToolGroupRenderer(allRounds) { return _toolGroupPresentation.createSession(allRounds); }
@@ -1809,9 +1815,14 @@ if (typeof document !== 'undefined' && typeof document.addEventListener === 'fun
             for (const round of allRounds) {
               const slot = document.createElement('div');
               slot.setAttribute('data-prn', round.roundNum);
-              slot.innerHTML = typeof _renderUnifiedToolLine === 'function'
+              const lineHtml = typeof _renderUnifiedToolLine === 'function'
                 ? _renderUnifiedToolLine(round, false)
                 : `<div class="ptool-line"><span class="ptool-text">${escapeHtml(round.toolName || round.query || '')}</span></div>`;
+              if (lineHtml.includes('hg-card') || lineHtml.includes('ptool-cmd-stdin')
+                  || lineHtml.includes('ptool-pending') || lineHtml.includes('sw-panel')) {
+                slot.setAttribute('data-prn-interactive', 'true');
+              }
+              slot.innerHTML = lineHtml;
               body.appendChild(slot);
             }
           }

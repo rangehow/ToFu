@@ -186,30 +186,17 @@ const DebugShellState = Object.freeze({
   reportError: _reportClientError,
 });
 
-// Crash breadcrumbs live in this tab's sessionStorage so they survive a
-// renderer crash; the next page instance reports them once boot is ready.
-// A visible page also publishes an origin record, so that any later tab of the
-// same owner and browser session reports it if the page's tab was closed instead.
-const _pageCrashJournal = startPageCrashJournal({
-  storage: window.sessionStorage,
-  lifecycle: window,
-  wasDiscarded: () => Boolean(document.wasDiscarded),
-  hasOpener: () => Boolean(window.opener),
-  navigationType: () => performance.getEntriesByType?.('navigation')?.[0]?.type || '',
-  now: () => Date.now(),
-  newInstanceId: () => newPageInstanceId(crypto),
-  environment: () => crashEnvironment(navigator, document),
-  context: () => crashContext(location.hash, activeConvId,
-    runtimeScope.ConversationTurnRead?.state?.(activeConvId)),
-  crashReport: window.crashReport || null,
-  originStorage: resolveBrowserLocalStorage() ?? null,
-  locks: navigator.locks ?? null,
-  browserSession: () => browserSessionId(document, () => newPageInstanceId(crypto),
-    location.protocol === 'https:'),
-  visibility: document,
-});
-const _disposePageCrashInputs = installPageCrashInputs(_pageCrashJournal, window, console);
+// Post-boot passive diagnostics: load crash journal + responsiveness monitor
+// right after first paint so startup pays zero bytes while keeping continuous
+// crash breadcrumb and freeze telemetry active.
+let _pageCrashJournal = null;
+let _disposePageCrashInputs = null;
+let _bootReadySeen = false;
+let _pendingCrashesDispatched = false;
 const _sendPendingPageCrashes = () => {
+  _bootReadySeen = true;
+  if (!_pageCrashJournal || _pendingCrashesDispatched) return;
+  _pendingCrashesDispatched = true;
   // Another tab's record is reported only to its own owner.
   void initCurrentUserId()
     .then((ownerId) => _pageCrashJournal.noteOwner(ownerId))
@@ -220,16 +207,7 @@ const _sendPendingPageCrashes = () => {
     })));
 };
 window.addEventListener('tofu:boot-ready', _sendPendingPageCrashes);
-// The composition is destroyed by an earlier-registered final-pagehide
-// listener; the journal itself stays installed so that pagehide still clears
-// the alive marker (otherwise every clean reload would read as a crash).
-retainedCompositionLifecycle.add(() => {
-  window.removeEventListener('tofu:boot-ready', _sendPendingPageCrashes);
-  _disposePageCrashInputs();
-});
 
-// Post-boot passive diagnostics: load responsiveness monitor after first paint
-// so startup pays zero bytes while keeping continuous freeze telemetry active.
 let _responsivenessDisposed = false;
 let _responsivenessInteractions = null;
 let _responsivenessMonitor = null;
@@ -237,10 +215,41 @@ const _startPostBootResponsiveness = () => {
   if (_responsivenessDisposed) return;
   void _ensureDebugRuntimeOwner();
   void Promise.all([
+    import('../core/page-crash-journal'),
+    import('../core/page-crash-origin'),
     import('../core/browser-interaction-context'),
     import('../core/browser-responsiveness-monitor'),
-  ]).then(([{ createBrowserInteractionContext }, { responsivenessContext, startBrowserResponsivenessMonitor }]) => {
+  ]).then(([
+    {
+      crashContext, crashEnvironment, freezeEvidenceFromReport,
+      installPageCrashInputs, newPageInstanceId, startPageCrashJournal,
+    },
+    { browserSessionId },
+    { createBrowserInteractionContext },
+    { responsivenessContext, startBrowserResponsivenessMonitor },
+  ]) => {
     if (_responsivenessDisposed) return;
+    _pageCrashJournal = startPageCrashJournal({
+      storage: window.sessionStorage,
+      lifecycle: window,
+      wasDiscarded: () => Boolean(document.wasDiscarded),
+      hasOpener: () => Boolean(window.opener),
+      navigationType: () => performance.getEntriesByType?.('navigation')?.[0]?.type || '',
+      now: () => Date.now(),
+      newInstanceId: () => newPageInstanceId(crypto),
+      environment: () => crashEnvironment(navigator, document),
+      context: () => crashContext(location.hash, activeConvId,
+        runtimeScope.ConversationTurnRead?.state?.(activeConvId)),
+      crashReport: window.crashReport || null,
+      originStorage: resolveBrowserLocalStorage() ?? null,
+      locks: navigator.locks ?? null,
+      browserSession: () => browserSessionId(document, () => newPageInstanceId(crypto),
+        location.protocol === 'https:'),
+      visibility: document,
+    });
+    _disposePageCrashInputs = installPageCrashInputs(_pageCrashJournal, window, console);
+    if (_bootReadySeen) _sendPendingPageCrashes();
+
     _responsivenessInteractions = createBrowserInteractionContext(document, () => performance.now());
     _responsivenessMonitor = startBrowserResponsivenessMonitor({
       now: () => performance.now(),
@@ -264,7 +273,7 @@ const _startPostBootResponsiveness = () => {
       report: (message) => {
         console.warn(message);
         const evidence = freezeEvidenceFromReport(message);
-        if (evidence) _pageCrashJournal.recordFreeze(evidence);
+        if (evidence) _pageCrashJournal?.recordFreeze(evidence);
         runtimeScope.__clientLogRelay?.flush({ urgent: true });
       },
     });
@@ -279,6 +288,8 @@ if (typeof window !== 'undefined' && typeof requestAnimationFrame === 'function'
 }
 retainedCompositionLifecycle.add(() => {
   _responsivenessDisposed = true;
+  window.removeEventListener('tofu:boot-ready', _sendPendingPageCrashes);
+  _disposePageCrashInputs?.();
   _responsivenessMonitor?.dispose();
   _responsivenessInteractions?.dispose();
 });

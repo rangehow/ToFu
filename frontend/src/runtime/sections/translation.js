@@ -208,34 +208,49 @@ async function _waitForTranslationSettlement({
   while (_translationTasksByTurn.get(taskKey)?.taskId === taskId) {
     let wakeResolve = null;
     let fallbackTimer = null;
-    const wake = () => {
+    const cancelFallback = () => {
       if (fallbackTimer != null) {
         clearTimeout(fallbackTimer);
         fallbackTimer = null;
       }
+    };
+    const armFallback = () => {
+      if (!wakeResolve || fallbackTimer != null) return;
+      const expected = wakeResolve;
+      fallbackTimer = setTimeout(() => {
+        fallbackTimer = null;
+        if (wakeResolve === expected) {
+          wakeResolve = null;
+          expected();
+        }
+      }, _TRANSLATE_FALLBACK_DELAY);
+    };
+    const wake = () => {
+      cancelFallback();
       if (wakeResolve) {
         const fn = wakeResolve;
         wakeResolve = null;
         fn();
       }
     };
-    const waiter = { done: wake, reconcile: wake };
+    const waiter = {
+      done: wake,
+      reconcile: wake,
+      onStatusChange(connected) {
+        if (!connected) armFallback();
+        else cancelFallback();
+      },
+    };
     _translationWaitersByTask.set(taskId, waiter);
     try {
       await new Promise((resolve) => {
         wakeResolve = resolve;
         if (!_translationPushConnected()) {
-          fallbackTimer = setTimeout(() => {
-            fallbackTimer = null;
-            if (wakeResolve === resolve) {
-              wakeResolve = null;
-              resolve();
-            }
-          }, _TRANSLATE_FALLBACK_DELAY);
+          armFallback();
         }
       });
     } finally {
-      if (fallbackTimer != null) clearTimeout(fallbackTimer);
+      cancelFallback();
       if (_translationWaitersByTask.get(taskId) === waiter) {
         _translationWaitersByTask.delete(taskId);
       }
@@ -505,6 +520,14 @@ async function _handleTranslatePushFrame(frame) {
       const currentId = _translationActiveConvId();
       if (currentId) {
         void _rehydrateRunningTurnPreviews(currentId);
+      }
+    });
+  }
+  const onStatusChange = runtimeScope.pushOnStatusChange;
+  if (typeof onStatusChange === 'function') {
+    onStatusChange((connected) => {
+      for (const waiter of _translationWaitersByTask.values()) {
+        waiter?.onStatusChange?.(connected);
       }
     });
   }

@@ -265,4 +265,62 @@ describe('network indicator wired to the real availability monitor', () => {
     expect(env.badge.dataset.state).toBe('good');
     env.monitor.destroy();
   });
+
+  it('never triggers push_drop health storms on repeated handshake rejections or 1008 policy refusals', async () => {
+    const probes = vi.fn(async () => ({ ok: true, status: 200 }));
+    const pushListeners = new Set<(reading: any) => void>();
+    const doc = document.implementation.createHTMLDocument('availability');
+    const clock = scheduler();
+    const monitor = createBackendAvailabilityMonitor({
+      document: doc,
+      browserEvents: new EventTarget(),
+      schedule: clock.port,
+      copy: {
+        backendOfflineTitle: () => 'offline',
+        backendOfflineDescription: () => 'desc',
+        networkOfflineTitle: () => 'net',
+        networkOfflineDescription: () => 'netdesc',
+        offlineElapsed: () => '1s',
+        retryNow: () => 'retry',
+        reloadPage: () => 'reload',
+        snooze: () => 'snooze',
+        restoredTitle: () => 'ok',
+        restoredDescription: () => 'ok',
+        backendTitlePrefix: () => '',
+        networkTitlePrefix: () => '',
+      },
+      log: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
+      offlineIconHtml: () => '',
+      isVisible: () => true,
+      isNetworkOnline: () => true,
+      probeHealth: probes,
+      subscribePushReading: (fn) => { pushListeners.add(fn); return () => pushListeners.delete(fn); },
+      subscribePushReconnect: () => () => {},
+      nudgePushConnection: vi.fn(),
+      probeStuckStreams: vi.fn(),
+      recoverOfflineConversations: vi.fn(),
+      revalidateOnResume: vi.fn(),
+      notifyRecovery: vi.fn(),
+    });
+    monitor.start();
+    for (let i = 0; i < 10; i += 1) {
+      for (const fn of pushListeners) {
+        fn({ connected: false, everConnected: false, downReason: 'handshake', ms: null, state: 'offline' });
+      }
+    }
+    for (const fn of pushListeners) {
+      fn({ connected: false, everConnected: true, downReason: 'refused', ms: null, state: 'offline' });
+    }
+    await flush();
+    expect(probes).not.toHaveBeenCalled();
+    expect(monitor.snapshot().phase).toBe('online');
+
+    // A genuine mid-session drop still probes health immediately.
+    for (const fn of pushListeners) {
+      fn({ connected: false, everConnected: true, downReason: 'dropped', ms: null, state: 'offline' });
+    }
+    await flush();
+    expect(probes).toHaveBeenCalledTimes(1);
+    monitor.destroy();
+  });
 });

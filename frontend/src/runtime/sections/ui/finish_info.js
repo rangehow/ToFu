@@ -181,6 +181,11 @@ function _stopWaitingBlockObservation(details) {
     try { cleanup(); } catch (_ignored) {}
   }
   _waitingBlockPolls.delete(details);
+  if (typeof _activeWaitingBlocks !== 'undefined') _activeWaitingBlocks.delete(details);
+  if (typeof _waitingBlockIO !== 'undefined' && _waitingBlockIO) {
+    try { _waitingBlockIO.unobserve(details); } catch (_ignored) {}
+  }
+  if (details) details._waitPausedOffscreen = false;
 }
 function _renderWaitingBlockStatus(details, status) {
   const body = details.querySelector('.wait-block-body');
@@ -231,8 +236,48 @@ async function _refreshWaitingBlockOnce(details) {
   } catch (_ignored) {}
   return false;
 }
+const _activeWaitingBlocks = new Set();
+let _waitingBlockIO = null;
+
+function _ensureWaitingBlockIO() {
+  if (_waitingBlockIO || typeof IntersectionObserver !== 'function') return _waitingBlockIO;
+  _waitingBlockIO = new IntersectionObserver((entries) => {
+    for (let i = 0; i < entries.length; i += 1) {
+      const details = entries[i].target;
+      if (!details.isConnected || !details.open) {
+        _stopWaitingBlockObservation(details);
+        continue;
+      }
+      if (!entries[i].isIntersecting) {
+        // Pause push subscription while scrolled off-screen; resume cleanly on re-entry.
+        const stop = _waitingBlockPolls.get(details);
+        if (stop) {
+          stop();
+          _waitingBlockPolls.delete(details);
+          details._waitPausedOffscreen = true;
+        }
+      } else if (details._waitPausedOffscreen) {
+        details._waitPausedOffscreen = false;
+        _startWaitingBlockObservation(details);
+      }
+    }
+  }, { rootMargin: '400px 0px' });
+  return _waitingBlockIO;
+}
+
+function _cleanupDetachedWaitBlocks() {
+  for (const details of _activeWaitingBlocks) {
+    if (!details.isConnected || !details.open) {
+      _stopWaitingBlockObservation(details);
+    }
+  }
+}
+runtimeScope.cleanupDetachedWaitBlocks = _cleanupDetachedWaitBlocks;
+
 function _startWaitingBlockObservation(details) {
+  _cleanupDetachedWaitBlocks();
   _stopWaitingBlockObservation(details);
+  details._waitPausedOffscreen = false;
   const swarmKey = details.getAttribute('data-wait-swarm-key') || '';
   const convId = details.getAttribute('data-wait-conv-id') || '';
   const hydrated = _readHydratedWaitBlockSnapshot(details);
@@ -279,6 +324,8 @@ function _startWaitingBlockObservation(details) {
     const unsubReconnect = pushOnReconnect(() => { void _refreshWaitingBlockOnce(details); });
     if (typeof unsubReconnect === 'function') cleanups.push(unsubReconnect);
   }
+  _activeWaitingBlocks.add(details);
+  _ensureWaitingBlockIO()?.observe(details);
   _waitingBlockPolls.set(details, () => {
     for (const fn of cleanups) { try { fn(); } catch (_ignored) {} }
   });

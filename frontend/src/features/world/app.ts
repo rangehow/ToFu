@@ -486,11 +486,30 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
 
   let panelFocus: DeskDocument['ref'] | undefined;
   let activeJournal: { id: string; path: string } | undefined;
-  let briefSignature = '';
+  let briefVersion: {
+    viewMode: 'brief' | 'chat';
+    personId: string;
+    personName: string;
+    personDetail: string;
+    personState: string;
+    personEmphasis: string;
+    personWage: number;
+    teamPage: TeamInput['team'] | undefined;
+    assignments: TeamInput['assignments'] | undefined;
+    progress: TeamInput['progress'] | undefined;
+    reports: TeamInput['reports'] | undefined;
+    questions: TeamInput['questions'] | undefined;
+    reportsDenied: boolean;
+    focus: DeskDocument['ref'] | undefined;
+    journalItems: ReadonlyArray<unknown>;
+    journalStatus: string;
+    minuteBucket: number;
+  } | null = null;
   /** Repaints the brief only when what it shows changed, so reading, focus and selection survive live updates. */
-  function showBrief(personId: string, force = false, viewMode: 'brief' | 'chat' = 'brief'): boolean {
+  function showBrief(personId: string, force = false, viewMode: 'brief' | 'chat' = 'brief'): { found: boolean; painted: boolean } {
     const person = personOf(personId);
-    if (!person) return false;
+    if (!person) return { found: false, painted: false };
+    live.ensureTeamDetails?.(person.team);
     const teamInput = inputs.get(person.team);
     const path = teamInput?.reports?.projectPath || person.team;
     if (viewMode === 'brief') {
@@ -500,24 +519,66 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
       activeJournal = { id: personId, path };
     }
     const journal = journals.get(personId, path);
+    const minuteBucket = Math.floor(now() / 60_000);
+    const reportsDenied = Boolean(teamInput?.reportsDenied);
+    const nextVersion = {
+      viewMode,
+      personId: person.id,
+      personName: person.name,
+      personDetail: person.detail,
+      personState: person.state,
+      personEmphasis: String(person.emphasis || ''),
+      personWage: person.wageCny ?? 0,
+      teamPage: teamInput?.team,
+      assignments: teamInput?.assignments,
+      progress: teamInput?.progress,
+      reports: teamInput?.reports,
+      questions: teamInput?.questions,
+      reportsDenied,
+      focus: panelFocus,
+      journalItems: journal.items,
+      journalStatus: String(journal.status || ''),
+      minuteBucket,
+    };
+    if (
+      !force
+      && briefVersion
+      && briefVersion.viewMode === nextVersion.viewMode
+      && briefVersion.personId === nextVersion.personId
+      && briefVersion.personName === nextVersion.personName
+      && briefVersion.personDetail === nextVersion.personDetail
+      && briefVersion.personState === nextVersion.personState
+      && briefVersion.personEmphasis === nextVersion.personEmphasis
+      && briefVersion.personWage === nextVersion.personWage
+      && briefVersion.teamPage === nextVersion.teamPage
+      && briefVersion.assignments === nextVersion.assignments
+      && briefVersion.progress === nextVersion.progress
+      && briefVersion.reports === nextVersion.reports
+      && briefVersion.questions === nextVersion.questions
+      && briefVersion.reportsDenied === nextVersion.reportsDenied
+      && briefVersion.focus === nextVersion.focus
+      && briefVersion.journalItems === nextVersion.journalItems
+      && briefVersion.journalStatus === nextVersion.journalStatus
+      && briefVersion.minuteBucket === nextVersion.minuteBucket
+    ) {
+      return { found: true, painted: false };
+    }
+    briefVersion = nextVersion;
     // A report denial removes the report projection itself; the separate
     // deliverables read may still hold its old report row until a fresh read.
-    const visibleJournal = teamInput?.reportsDenied && journal.items.some(item => item.kind === 'report')
+    const visibleJournal = reportsDenied && journal.items.some(item => item.kind === 'report')
       ? { ...journal, items: journal.items.filter(item => item.kind !== 'report') }
       : journal;
     const brief = projectBrief(person, teamInput, now(), panelFocus, visibleJournal);
     const who = identity(person);
-    const signature = JSON.stringify([viewMode, brief, who, Math.floor(now() / 60_000)]);
-    if (!force && signature === briefSignature) return true;
-    briefSignature = signature;
     panel.render(brief, who, now(), viewMode);
-    return true;
+    return { found: true, painted: true };
   }
 
   function switchPersonToBrief(personId: string) {
     drawer.hide();
     activeConvId = personId;
-    if (!showBrief(personId, true, 'brief')) return;
+    if (!showBrief(personId, true, 'brief').found) return;
     dock('brief');
     scene.select(personId);
     panel.focus();
@@ -786,7 +847,7 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
     drawer.hide();
     activeConvId = personId;
     if (target.kind === 'person' && target.mode === 'board') panel.expandTasks();
-    if (!showBrief(personId, true, 'brief')) return;
+    if (!showBrief(personId, true, 'brief').found) return;
     if (target.kind === 'document') panel.body.dataset.document = target.id;
     else delete panel.body.dataset.document;
     dock('brief');
@@ -906,9 +967,9 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
     });
     if (dockMode === 'brief' && panel.person()) {
       const body = panel.body;
-      const scroll = body.scrollTop;
-      showBrief(panel.person(), false, 'brief');
-      body.scrollTop = scroll;
+      const priorScroll = body.scrollTop;
+      const result = showBrief(panel.person(), false, 'brief');
+      if (result.painted && body.scrollTop !== priorScroll) body.scrollTop = priorScroll;
     } else if (dockMode === 'chat' && panel.person()) {
       showBrief(panel.person(), false, 'chat');
     } else if (dockMode === 'payroll' || dockMode === 'desk') {
@@ -994,24 +1055,32 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
     event.preventDefault();
   }
   document.addEventListener('keydown', onKey);
-  const minute = window.setInterval(schedule, 60_000);
+  let disposed = false;
+  const minute = window.setInterval(() => { if (!disposed) schedule(); }, 60_000);
   void live.start();
 
   return {
     dispose() {
-      emptySurface.dispose();
-      live.stop();
-      journals.dispose();
-      resizeObserver?.disconnect();
-      scene.destroy();
+      if (disposed) return;
+      disposed = true;
+      window.clearInterval(minute);
+      if (frame) { cancelAnimationFrame(frame); frame = 0; }
       window.removeEventListener('resize', onWindowResize);
       document.removeEventListener('keydown', onKey);
-      window.clearInterval(minute);
-      if (frame) cancelAnimationFrame(frame);
-      if (dockMode === 'chat') shell.setChatSuspended?.(true);
-      shell.setDockWide?.(false);
-      shell.dock('closed');
-      hud.element.remove(); stage.remove(); panel.head.remove(); panel.body.remove(); drawer.element.remove();
+      try { resizeObserver?.disconnect(); } finally {
+        try { emptySurface.dispose(); } finally {
+          try { live.stop(); } finally {
+            try { journals.dispose(); } finally {
+              try { scene.destroy(); } finally {
+                if (dockMode === 'chat') shell.setChatSuspended?.(true);
+                shell.setDockWide?.(false);
+                shell.dock('closed');
+                hud.element.remove(); stage.remove(); panel.head.remove(); panel.body.remove(); drawer.element.remove();
+              }
+            }
+          }
+        }
+      }
     },
     route(_path: string) { schedule(); },
     openDockedChat(conversationId: string, turn: TurnRef | null = null) { openDockedChat(conversationId, turn); },

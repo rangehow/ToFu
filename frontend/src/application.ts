@@ -27,6 +27,7 @@ import { inspectSurfaceTree } from './surfaces/provenance';
 import { goToWorkspace, installWorkspaceNavigation, showWorkspace, workspaceFromPath, workspacePath } from './application-shell/page-host';
 import { createFeatureLoadRecovery, installFeatureLoadRecovery } from './core/feature-load-recovery';
 import { createFeatureModuleCache } from './core/feature-module-cache';
+import { getSharedPageWakeCoordinator } from './core/page-wake-coordinator';
 import type { TurnRuntime } from './core/turn-runtime';
 import './conversation/application/turn-intent';
 import { startBootSplash } from './boot-splash';
@@ -820,6 +821,7 @@ const installIntentFeaturePreload = (): void => {
   }, { capture: true, passive: true });
 };
 export function startApplication(): Promise<void> {
+  setRuntimeService('PageWakeCoordinator', getSharedPageWakeCoordinator());
   installPageVisibilityAnimationGuard(document);
   // Wire desktop browser session-expiry UX (outer gateway 401/403 + push 1008)
   // and read-only live surface provenance inspector for LLM/CDP debugging.

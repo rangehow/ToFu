@@ -216,14 +216,20 @@ function _revalidateOnResume(trigger) {
 }
 runtimeScope._revalidateOnResume = _revalidateOnResume;
 
-document.addEventListener('visibilitychange', () => {
-  if (_effectiveHidden()) return;
-  _revalidateOnResume('visibilitychange');
-});
-
-window.addEventListener('online', () => {
-  _revalidateOnResume('online');
-});
+if (runtimeScope.PageWakeCoordinator?.onWake) {
+  runtimeScope.PageWakeCoordinator.onWake((ev) => {
+    if (_effectiveHidden()) return;
+    _revalidateOnResume(ev.reasons.has('online') ? 'online' : 'visibilitychange');
+  });
+} else {
+  document.addEventListener('visibilitychange', () => {
+    if (_effectiveHidden()) return;
+    _revalidateOnResume('visibilitychange');
+  });
+  window.addEventListener('online', () => {
+    _revalidateOnResume('online');
+  });
+}
 
 async function _recoverOfflineConversations() {
   const targets = conversations.filter((conversation) =>

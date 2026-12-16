@@ -310,12 +310,21 @@ describe('hidden background tabs release the response', () => {
     const { multiplexer, natives, setVisible } = visibilityFixture(true);
     const a = multiplexer.open({ conversationId: 'a', after: 'a-1' });
     const b = multiplexer.open({ conversationId: 'b', after: 'b-1' });
+    const opens: string[] = [];
+    a.addEventListener('open', () => opens.push('a'));
+    b.addEventListener('open', () => opens.push('b'));
     await settle();
     natives[0].open();
+    expect(opens).toEqual(['a', 'b']);
+    expect(a.readyState).toBe(1);
     natives[0].frame(0, 'sync.heartbeat', { conversationId: 'a' }, 'a-7');
     b.addEventListener('sync.heartbeat', () => {});
     setVisible(false);
     expect(natives[0].closed).toBe(true);
+    // Closing the shared EventSource on tab hide transitions active members back
+    // to CONNECTING so tab resume fires `open` immediately when the new socket opens.
+    expect(a.readyState).toBe(0);
+    expect(b.readyState).toBe(0);
     await vi.advanceTimersByTimeAsync(20_000);
     expect(natives).toHaveLength(1);
     setVisible(true);
@@ -325,7 +334,11 @@ describe('hidden background tabs release the response', () => {
       { conversationId: 'a', after: 'a-7', streamGeneration: 2 },
       { conversationId: 'b', after: 'b-1', streamGeneration: 2 },
     ]);
+    expect(a.readyState).toBe(0);
+    natives[1].open();
     expect(a.readyState).toBe(1);
+    expect(b.readyState).toBe(1);
+    expect(opens).toEqual(['a', 'b', 'a', 'b']);
   });
 
   it('does not open a response for a stream created while hidden', async () => {

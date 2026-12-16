@@ -5,7 +5,9 @@ import type {
 } from './contract.generated';
 import {
   DEFAULT_UI_LANGUAGE,
+  I18N_DOMAIN_PREFIXES,
   UI_LANGUAGES,
+  type I18nDomain,
   type UiLanguage,
   type UiLanguageDescriptor,
 } from './languages.generated';
@@ -16,10 +18,10 @@ export type {
   I18nParamsFor,
   Translator,
 } from './contract.generated';
-export type { UiLanguage, UiLanguageDescriptor } from './languages.generated';
-export { UI_LANGUAGES } from './languages.generated';
+export type { I18nDomain, UiLanguage, UiLanguageDescriptor } from './languages.generated';
+export { I18N_DOMAINS, UI_LANGUAGES } from './languages.generated';
 
-type Messages = Readonly<Record<string, string>>;
+type Messages = Record<string, string>;
 type TranslationParams = Readonly<Record<string, unknown>>;
 
 const descriptors: ReadonlyMap<string, UiLanguageDescriptor> = new Map(
@@ -30,26 +32,52 @@ function isUiLanguage(value: unknown): value is UiLanguage {
   return typeof value === 'string' && descriptors.has(value);
 }
 
+/** Return the lazy i18n domain that owns a key's prefix, if any. */
+export function domainForKey(key: string): I18nDomain | undefined {
+  for (let i = 0; i < I18N_DOMAIN_PREFIXES.length; i += 1) {
+    const entry = I18N_DOMAIN_PREFIXES[i];
+    if (key.startsWith(entry[0])) return entry[1];
+  }
+  return undefined;
+}
+
 // Only the active language's catalog is retained: every delivery catalog is
 // complete (the generator fills pending translations from the fallback
 // locale), so no second catalog is ever consulted.
 const loaded = new Map<UiLanguage, Messages>();
+const loadedDomains = new Map<UiLanguage, Set<I18nDomain>>();
+// Domains demanded during this page session; preserved across language switches
+// so mounted panels immediately re-render in the newly selected language.
+const activeDomains = new Set<I18nDomain>();
 // Coalescing preserves the module-loader behavior that concurrent boot/switch
-// requests share one network read.
+// or domain requests share one network read.
 const loading = new Map<UiLanguage, Promise<Messages>>();
+const loadingDomains = new Map<string, Promise<Messages>>();
+// Fallback verification queue for unexpected lookups against unloaded domains.
+const pendingDomainLookups = new Map<I18nDomain, Set<string>>();
 // The latest picker choice wins even when an earlier catalog arrives later.
 let latestLanguageRequest = 0;
 
-function decodeMessages(language: UiLanguage, value: unknown): Messages {
+function decodeMessages(language: UiLanguage, value: unknown, label = 'catalog'): Messages {
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
-    throw new Error(`Invalid ${language} locale catalog root`);
+    throw new Error(`Invalid ${language} locale ${label} root`);
   }
-  for (const [key, message] of Object.entries(value)) {
-    if (!key || typeof message !== 'string') {
-      throw new Error(`Invalid ${language} locale catalog entry: ${key}`);
+  const record = value as Record<string, unknown>;
+  for (const key in record) {
+    if (!Object.prototype.hasOwnProperty.call(record, key)) continue;
+    if (!key || typeof record[key] !== 'string') {
+      throw new Error(`Invalid ${language} locale ${label} entry: ${key}`);
     }
   }
-  return value as Messages;
+  return record as Messages;
+}
+
+function mergeMessages(target: Messages, chunk: Messages): void {
+  for (const key in chunk) {
+    if (Object.prototype.hasOwnProperty.call(chunk, key)) {
+      target[key] = chunk[key];
+    }
+  }
 }
 const missing = new Set<string>();
 // Lookups before any catalog arrives (the retained runtime paints while the
@@ -88,12 +116,34 @@ async function fetchCatalog(
   language: UiLanguage,
   url: string,
   init: RequestInit,
+  label = 'catalog',
 ): Promise<Messages> {
   const response = await fetch(url, init);
   if (!response.ok) {
-    throw new Error(`Locale catalog request failed (${language}): ${response.status}`);
+    throw new Error(`Locale ${label} request failed (${language}): ${response.status}`);
   }
-  return decodeMessages(language, await response.json());
+  return decodeMessages(language, await response.json(), label);
+}
+
+async function fetchCatalogWithReload(
+  language: UiLanguage,
+  url: string,
+  label = 'catalog',
+): Promise<Messages> {
+  try {
+    // Valid hashed catalogs carry immutable HTTP cache headers; avoid
+    // force-cache so stale or error entries are never pinned across reloads.
+    return await fetchCatalog(language, url, {
+      credentials: 'same-origin',
+    }, label);
+  } catch {
+    // Recover once from a poisoned HTTP cache entry without requiring a
+    // manual hard refresh.
+    return await fetchCatalog(language, url, {
+      cache: 'reload',
+      credentials: 'same-origin',
+    }, label);
+  }
 }
 
 async function loadLanguage(language: UiLanguage): Promise<Messages> {
@@ -103,22 +153,14 @@ async function loadLanguage(language: UiLanguage): Promise<Messages> {
   if (pending) return pending;
   const url = descriptors.get(language)!.catalogUrl;
   const request = (async () => {
-    let messages: Messages;
-    try {
-      // Valid hashed catalogs carry immutable HTTP cache headers; avoid
-      // force-cache so stale or error entries are never pinned across reloads.
-      messages = await fetchCatalog(language, url, {
-        credentials: 'same-origin',
-      });
-    } catch {
-      // Recover once from a poisoned HTTP cache entry without requiring a
-      // manual hard refresh.
-      messages = await fetchCatalog(language, url, {
-        cache: 'reload',
-        credentials: 'same-origin',
-      });
+    const messages = await fetchCatalogWithReload(language, url, 'catalog');
+    const existing = loaded.get(language);
+    if (existing) {
+      mergeMessages(existing, messages);
+      return existing;
     }
     loaded.set(language, messages);
+    if (!loadedDomains.has(language)) loadedDomains.set(language, new Set());
     return messages;
   })();
   loading.set(language, request);
@@ -129,15 +171,100 @@ async function loadLanguage(language: UiLanguage): Promise<Messages> {
   }
 }
 
+async function fetchDomainChunk(language: UiLanguage, domain: I18nDomain): Promise<Messages> {
+  const cacheKey = `${language}:${domain}`;
+  const pending = loadingDomains.get(cacheKey);
+  if (pending) return pending;
+  const url = descriptors.get(language)!.domainUrls[domain];
+  const request = fetchCatalogWithReload(language, url, `${domain} domain catalog`);
+  loadingDomains.set(cacheKey, request);
+  try {
+    return await request;
+  } finally {
+    if (loadingDomains.get(cacheKey) === request) loadingDomains.delete(cacheKey);
+  }
+}
+
+async function loadDomainInto(
+  language: UiLanguage,
+  catalog: Messages,
+  domainsSet: Set<I18nDomain>,
+  domain: I18nDomain,
+): Promise<void> {
+  if (domainsSet.has(domain)) return;
+  const chunk = await fetchDomainChunk(language, domain);
+  mergeMessages(catalog, chunk);
+  domainsSet.add(domain);
+}
+
+/**
+ * Load one or more lazy i18n domains for the active language on demand.
+ * Safe to run in parallel with lazy feature `import(...)` calls: coalesced
+ * per `(language, domain)` and preserved across subsequent language switches.
+ */
+export async function ensureI18nDomains(...domains: readonly I18nDomain[]): Promise<void> {
+  if (!domains.length) return;
+  for (const domain of domains) activeDomains.add(domain);
+  while (true) {
+    const language = _i18nLang;
+    const loadedSet = loadedDomains.get(language);
+    const needed = domains.filter((domain) => !loadedSet?.has(domain));
+    if (!needed.length && loaded.has(language)) return;
+    const [catalog, chunks] = await Promise.all([
+      loadLanguage(language),
+      Promise.all(needed.map(async (domain) => [domain, await fetchDomainChunk(language, domain)] as const)),
+    ]);
+    let targetDomains = loadedDomains.get(language);
+    if (!targetDomains) {
+      targetDomains = new Set();
+      loadedDomains.set(language, targetDomains);
+    }
+    for (const [domain, chunk] of chunks) {
+      mergeMessages(catalog, chunk);
+      targetDomains.add(domain);
+    }
+    if (_i18nLang === language) return;
+  }
+}
+
 function retainOnlyActiveCatalog(): void {
   for (const language of [...loaded.keys()]) {
     if (language !== _i18nLang) loaded.delete(language);
   }
+  for (const language of [...loadedDomains.keys()]) {
+    if (language !== _i18nLang) loadedDomains.delete(language);
+  }
+}
+
+const I18N_ATTR_SELECTOR = '[data-i18n],[data-i18n-html],[data-i18n-placeholder],[data-i18n-title],[data-i18n-aria-label]';
+
+function missingDomDomains(catalog: Messages, root: ParentNode = document): I18nDomain[] {
+  const needed = new Set<I18nDomain>();
+  const inspect = (key: string | undefined): void => {
+    if (!key || catalog[key] !== undefined) return;
+    const domain = domainForKey(key);
+    if (domain) needed.add(domain);
+  };
+  root.querySelectorAll<HTMLElement>(I18N_ATTR_SELECTOR).forEach((element) => {
+    inspect(element.dataset.i18n);
+    inspect(element.dataset.i18nHtml);
+    inspect(element.dataset.i18nPlaceholder);
+    inspect(element.dataset.i18nTitle);
+    inspect(element.dataset.i18nAriaLabel);
+  });
+  for (const key of premature) inspect(key);
+  return [...needed];
 }
 
 /** Load the preferred locale data before the application announces readiness. */
 export async function ready(): Promise<void> {
-  await loadLanguage(_i18nLang);
+  const language = _i18nLang;
+  const catalog = await loadLanguage(language);
+  const initialDomains = new Set<I18nDomain>(activeDomains);
+  for (const domain of missingDomDomains(catalog)) initialDomains.add(domain);
+  if (initialDomains.size) {
+    await ensureI18nDomains(...initialDomains);
+  }
   retainOnlyActiveCatalog();
   for (const key of premature) lookupMessage(key);
   premature.clear();
@@ -152,6 +279,14 @@ export async function ready(): Promise<void> {
   }));
 }
 
+function reportMissingKey(key: string): void {
+  const fingerprint = `${_i18nLang}:${key}`;
+  if (!missing.has(fingerprint)) {
+    missing.add(fingerprint);
+    console.warn(`[i18n] missing ${fingerprint}`);
+  }
+}
+
 function lookupMessage(key: string): string | undefined {
   const messages = loaded.get(_i18nLang);
   if (!messages) {
@@ -160,11 +295,41 @@ function lookupMessage(key: string): string | undefined {
   }
   const value = messages[key];
   if (value === undefined) {
-    const fingerprint = `${_i18nLang}:${key}`;
-    if (!missing.has(fingerprint)) {
-      missing.add(fingerprint);
-      console.warn(`[i18n] missing ${fingerprint}`);
+    const domain = domainForKey(key);
+    const activeLoaded = loadedDomains.get(_i18nLang);
+    if (domain && !activeLoaded?.has(domain)) {
+      let queued = pendingDomainLookups.get(domain);
+      const shouldFetch = !queued;
+      if (!queued) {
+        queued = new Set();
+        pendingDomainLookups.set(domain, queued);
+      }
+      queued.add(key);
+      if (shouldFetch) {
+        void ensureI18nDomains(domain).then(() => {
+          const keys = pendingDomainLookups.get(domain);
+          pendingDomainLookups.delete(domain);
+          const current = loaded.get(_i18nLang);
+          if (keys && current) {
+            for (const candidate of keys) {
+              if (current[candidate] === undefined) reportMissingKey(candidate);
+            }
+          }
+          _applyI18n();
+          window.dispatchEvent(new CustomEvent('tofu:i18n-domain-loaded', {
+            detail: { language: _i18nLang, domain },
+          }));
+        }).catch(() => {
+          const keys = pendingDomainLookups.get(domain);
+          pendingDomainLookups.delete(domain);
+          if (keys) {
+            for (const candidate of keys) reportMissingKey(candidate);
+          }
+        });
+      }
+      return undefined;
     }
+    reportMissingKey(key);
   }
   return value;
 }
@@ -191,14 +356,34 @@ export const t: Translator = <K extends I18nKey>(
 export async function setLanguage(language: string): Promise<void> {
   if (!isUiLanguage(language)) return;
   const request = ++latestLanguageRequest;
-  const catalog = await loadLanguage(language);
+  const domainsSnapshot = [...activeDomains];
+  const [catalog, initialChunks] = await Promise.all([
+    loadLanguage(language),
+    Promise.all(domainsSnapshot.map(async (domain) => (
+      [domain, await fetchDomainChunk(language, domain)] as const
+    ))),
+  ]);
+  const domainsSet = loadedDomains.get(language) ?? new Set<I18nDomain>();
+  for (const [domain, chunk] of initialChunks) {
+    mergeMessages(catalog, chunk);
+    domainsSet.add(domain);
+  }
+  // Load any domain that became active while the language switch was in flight.
+  const extraDomains = [...activeDomains].filter((domain) => !domainsSet.has(domain));
+  if (extraDomains.length) {
+    await Promise.all(extraDomains.map((domain) => loadDomainInto(language, catalog, domainsSet, domain)));
+  }
   if (request !== latestLanguageRequest) {
-    if (language !== _i18nLang && loaded.get(language) === catalog) loaded.delete(language);
+    if (language !== _i18nLang && loaded.get(language) === catalog) {
+      loaded.delete(language);
+      loadedDomains.delete(language);
+    }
     return;
   }
   // A concurrent ready() may have retired this catalog between loading and
   // committing the choice. Restore the captured catalog before it becomes active.
   loaded.set(language, catalog);
+  loadedDomains.set(language, domainsSet);
   _i18nLang = language;
   retainOnlyActiveCatalog();
   try {

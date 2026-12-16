@@ -9,12 +9,6 @@ import { installApplicationInteractions, installViewportHeightGuard } from '../a
 // Lazy-loaded receipt/card presenters (zero first-paint cost until such a tool round renders).
 const loadWorkUnitTrackerModule = () => loadLazyFeature(
   'workUnitTracker', () => import('../conversation/ui/work-unit/tracker'));
-// Context rail bridge (info-rail.js); remove when the Surface port takes the rail host directly.
-import {
-  renderTurnContextRailHtml,
-  renderTurnContextRootBranchHtml,
-  renderTurnContextChecklistRowHtml,
-} from '../conversation/ui/turn-context-rail';
 import { prefillWorkUnitComposer } from '../conversation/ui/work-unit/composer';
 import { observeBackendUnavailable, observeStorageUnavailable, resolvePath as resolveWorkUnitResourceUrl } from '../api/transport';
 
@@ -147,9 +141,6 @@ import { createConversationCatalogRevisionGate } from '../conversation/applicati
 
 import { createFolderPresetMutations, folderPresetWorkspace } from '../conversation/application/folder-presets';
 
-// Project settings load with their folder browser and workspace rail when they first open.
-const loadFolderSettingsDialog = () => loadLazyFeature(
-  'folderSettings', () => import('../conversation/ui/folder-settings'));
 import { holdComposerModelNotice, renderComposerModelNotice } from '../conversation/ui/composer-model-notice';
 
 // Temporary shell badge port; remove with the retained new-chat presentation.
@@ -185,10 +176,6 @@ import { createConversationProjectController, captureConversationProject, captur
 import { effectiveThinkingDepth, projectReasoningControl, THINKING_DEPTH_LABELS } from '../features/thinking-depth-policy';
 
 import { createProjectContext } from '../features/conversation-bar/project-context';
-import { createContextMeter } from '../features/conversation-bar/context-meter';
-import {
-  cancelledCompactionNotice, createScheduledCompactions, readCancelledCompaction, scheduledCompactionNotice,
-} from '../features/conversation-bar/scheduled-compaction';
 import { createConversationModelController, captureComposerModel, commitComposerModel } from '../conversation/application/conversation-model';
 import { createBranchComposerSession } from '../conversation/application/branch-composer';
 import {
@@ -214,7 +201,6 @@ import {
 import { createHumanGuidancePresentationStore } from '../conversation/application/human-guidance-presentation';
 
 import { createAuthenticatedChoiceInteractionPorts } from '../conversation/application/choice-interaction';
-import { findQuestionFocus } from '../conversation/application/question-focus';
 
 import { createTurnCommandId } from '../core/turn-command';
 import {
@@ -240,8 +226,6 @@ import {
   createTurnProvenancePresentation,
 } from '../conversation/presentation/turn-provenance';
 import {
-  agentApiRoundCount,
-  latestAgentApiRoundUsage,
   resolveTurnServingRoute,
 
   presentTurnReasoningMapping,
@@ -252,7 +236,7 @@ import {
   conversationTimestampLabels,
   stripNoTranslateTags,
 } from '../conversation/presentation/shell-localization';
-import { mountFolderConfigControls, installFolderConfigInteractions, makeFolderContextMenuAccessible } from '../conversation/ui/folder-config-control';
+import { mountFolderConfigControls, installFolderConfigInteractions } from '../conversation/ui/folder-config-control';
 import {
   createSendStartupLease, createComposerSubmissionGate, awaitSendPreparation, retryTransientSendStartup,
 } from '../core/send-startup';
@@ -2544,88 +2528,19 @@ function formatCny(val) {
   return "¥" + val.toFixed(4);
 }
 /* ===== migrated source: core/debug_state.js ===== */
-/* Post-boot diagnostics proxy; collection, bounds, and lifecycle live in
- * `core/debug-runtime-owner.ts` loaded right after first paint (or on first error). */
+/* Lean cold-boot diagnostics proxy; owner + crash journal + responsiveness
+ * monitor wiring live in lazy `diag-boot-runtime.generated.js` (`core/debug_boot.js`)
+ * loaded post-boot or on first client error. */
 let _debugRuntimeOwner = null;
-let _debugRuntimeLoading = null;
+let _debugBootPromise = null;
 let _debugRuntimeDisposed = false;
+let _bootReadySeen = false;
 const _earlyDiagRing = [];
 const _pendingClientErrors = [];
 const _pendingDebugSnapshots = [];
 const _earlyDebugCache = Object.create(null);
 const _earlyDebugRequests = Object.create(null);
 runtimeScope.__tofuDiagRing = _earlyDiagRing;
-
-function _ensureDebugRuntimeOwner() {
-  if (_debugRuntimeOwner) return Promise.resolve(_debugRuntimeOwner);
-  if (_debugRuntimeDisposed) return Promise.resolve(null);
-  if (!_debugRuntimeLoading) {
-    _debugRuntimeLoading = import('../core/debug-runtime-owner').then(({ createDebugRuntimeOwner }) => {
-      if (_debugRuntimeDisposed) return null;
-      const owner = createDebugRuntimeOwner({
-        now: () => Date.now(),
-        writeConsole: (level, message) => console.log(`[${level}]`, message),
-        warnConsole: (message, error) => console.warn(message, error),
-        currentUrl: () => location.href,
-        userAgent: () => navigator.userAgent,
-        conversationCount: () => conversations?.length || 0,
-        report: (payload) => Api.clientError.report(payload),
-        subscribeError: (listener) => {
-          window.addEventListener('error', listener);
-          return () => window.removeEventListener('error', listener);
-        },
-        subscribeUnhandledRejection: (listener) => {
-          window.addEventListener('unhandledrejection', listener);
-          return () => window.removeEventListener('unhandledrejection', listener);
-        },
-        resolveClipboardWrite: () => {
-          const clipboard = typeof navigator !== 'undefined' ? navigator.clipboard : null;
-          return clipboard?.writeText ? (text) => clipboard.writeText(text) : null;
-        },
-        createClipboardTextarea: () => document.createElement('textarea'),
-        appendClipboardTextarea: (textarea) => document.body.appendChild(textarea),
-        removeClipboardTextarea: (textarea) => textarea.remove(),
-        executeClipboardCopy: () => { document.execCommand('copy'); },
-        activeConversationId: () => activeConvId,
-        conversations: () => conversations,
-        config: () => config,
-        visible: () => Boolean(debugVisible),
-        setVisible: (value) => { debugVisible = value; },
-        readTurnState: (conversationId) =>
-          runtimeScope.ConversationTurnRead?.state?.(conversationId),
-      });
-      owner.start();
-      if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
-        window.removeEventListener('error', _onEarlyWindowError);
-        window.removeEventListener('unhandledrejection', _onEarlyUnhandledRejection);
-      }
-      if (_earlyDiagRing.length) {
-        owner.diagnosticRing.push(..._earlyDiagRing);
-        if (owner.diagnosticRing.length > 80) {
-          owner.diagnosticRing.splice(0, owner.diagnosticRing.length - 80);
-        }
-      }
-      runtimeScope.__tofuDiagRing = owner.diagnosticRing;
-      Object.assign(owner.shellState.cache, _earlyDebugCache);
-      Object.assign(owner.shellState.requests, _earlyDebugRequests);
-      _debugRuntimeOwner = owner;
-      while (_pendingDebugSnapshots.length) {
-        const [taskId, snapshot] = _pendingDebugSnapshots.shift();
-        owner.shellState.recordSnapshot(taskId, snapshot);
-      }
-      while (_pendingClientErrors.length) {
-        const [msg, extra] = _pendingClientErrors.shift();
-        owner.reportClientError(msg, extra);
-      }
-      return owner;
-    }).catch((error) => {
-      _debugRuntimeLoading = null;
-      console.warn('[DebugRuntime] lazy load failed:', error);
-      return null;
-    });
-  }
-  return _debugRuntimeLoading;
-}
 
 const _onEarlyWindowError = (event) => {
   if (_debugRuntimeOwner) return;
@@ -2643,16 +2558,89 @@ const _onEarlyUnhandledRejection = (event) => {
     stack: String(reason?.stack ?? '').slice(0, 1000),
   });
 };
+
+const _debugBootBridge = {
+  attached: false,
+  getOwner: () => _debugRuntimeOwner,
+  isDisposed: () => _debugRuntimeDisposed,
+  bootReadySeen: () => _bootReadySeen,
+  getVisible: () => Boolean(debugVisible),
+  setVisible: (value) => { debugVisible = Boolean(value); },
+  ensureDebugRuntimeOwner: null,
+  startResponsiveness: null,
+  onBootReady: null,
+  disposeResponsiveness: null,
+  installOwner(owner) {
+    if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+      window.removeEventListener('error', _onEarlyWindowError);
+      window.removeEventListener('unhandledrejection', _onEarlyUnhandledRejection);
+    }
+    if (_earlyDiagRing.length) {
+      owner.diagnosticRing.push(..._earlyDiagRing);
+      if (owner.diagnosticRing.length > 80) {
+        owner.diagnosticRing.splice(0, owner.diagnosticRing.length - 80);
+      }
+    }
+    runtimeScope.__tofuDiagRing = owner.diagnosticRing;
+    Object.assign(owner.shellState.cache, _earlyDebugCache);
+    Object.assign(owner.shellState.requests, _earlyDebugRequests);
+    _debugRuntimeOwner = owner;
+    while (_pendingDebugSnapshots.length) {
+      const [taskId, snapshot] = _pendingDebugSnapshots.shift();
+      owner.shellState.recordSnapshot(taskId, snapshot);
+    }
+    while (_pendingClientErrors.length) {
+      const [msg, extra] = _pendingClientErrors.shift();
+      owner.reportClientError(msg, extra);
+    }
+  },
+};
+runtimeScope._debugBootBridge = _debugBootBridge;
+
+function _ensureDiagBoot() {
+  if (_debugRuntimeDisposed) return Promise.resolve(null);
+  if (_debugBootBridge.attached) return Promise.resolve(_debugBootBridge);
+  if (!_debugBootPromise) {
+    const loader = runtimeScope._loadDiagBootRuntime;
+    if (typeof loader !== 'function') return Promise.resolve(null);
+    const pending = Promise.resolve(loader()).then(() => _debugBootBridge).catch((error) => {
+      if (_debugBootPromise === pending) _debugBootPromise = null;
+      console.warn('[DebugBoot] lazy load failed:', error);
+      return null;
+    });
+    _debugBootPromise = pending;
+  }
+  return _debugBootPromise;
+}
+
+function _ensureDebugRuntimeOwner() {
+  if (_debugRuntimeOwner) return Promise.resolve(_debugRuntimeOwner);
+  return _ensureDiagBoot().then((bridge) => (
+    bridge && typeof bridge.ensureDebugRuntimeOwner === 'function'
+      ? bridge.ensureDebugRuntimeOwner()
+      : null
+  ));
+}
+
 if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
   window.addEventListener('error', _onEarlyWindowError);
   window.addEventListener('unhandledrejection', _onEarlyUnhandledRejection);
 }
+
+const _onBootReadyForCrashes = () => {
+  _bootReadySeen = true;
+  _debugBootBridge.onBootReady?.();
+};
+window.addEventListener('tofu:boot-ready', _onBootReadyForCrashes);
+
 retainedCompositionLifecycle.add(() => {
   _debugRuntimeDisposed = true;
+  window.removeEventListener('tofu:boot-ready', _onBootReadyForCrashes);
   if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
     window.removeEventListener('error', _onEarlyWindowError);
     window.removeEventListener('unhandledrejection', _onEarlyUnhandledRejection);
   }
+  _debugBootBridge.disposeResponsiveness?.();
   _debugRuntimeOwner?.dispose();
   _debugRuntimeOwner = null;
 });
@@ -2731,113 +2719,17 @@ const DebugShellState = Object.freeze({
   reportError: _reportClientError,
 });
 
-// Post-boot passive diagnostics: load crash journal + responsiveness monitor
-// right after first paint so startup pays zero bytes while keeping continuous
-// crash breadcrumb and freeze telemetry active.
-let _pageCrashJournal = null;
-let _disposePageCrashInputs = null;
-let _bootReadySeen = false;
-let _pendingCrashesDispatched = false;
-const _sendPendingPageCrashes = () => {
-  _bootReadySeen = true;
-  if (!_pageCrashJournal || _pendingCrashesDispatched) return;
-  _pendingCrashesDispatched = true;
-  // Another tab's record is reported only to its own owner.
-  void initCurrentUserId()
-    .then((ownerId) => _pageCrashJournal.noteOwner(ownerId))
-    .then(() => _pageCrashJournal.sendPending((report) => Api.clientCrash.report(report).catch((error) => {
-      // The server refused the report itself; resending it cannot succeed.
-      if (error?.status === 400 || error?.status === 413) return null;
-      throw error;
-    })));
-};
-window.addEventListener('tofu:boot-ready', _sendPendingPageCrashes);
-
-let _responsivenessDisposed = false;
-let _responsivenessInteractions = null;
-let _responsivenessMonitor = null;
-const _startPostBootResponsiveness = () => {
-  if (_responsivenessDisposed) return;
-  void _ensureDebugRuntimeOwner();
-  void Promise.all([
-    import('../core/page-crash-journal'),
-    import('../core/page-crash-origin'),
-    import('../core/browser-interaction-context'),
-    import('../core/browser-responsiveness-monitor'),
-  ]).then(([
-    {
-      crashContext, crashEnvironment, freezeEvidenceFromReport,
-      installPageCrashInputs, newPageInstanceId, startPageCrashJournal,
-    },
-    { browserSessionId },
-    { createBrowserInteractionContext },
-    { responsivenessContext, startBrowserResponsivenessMonitor },
-  ]) => {
-    if (_responsivenessDisposed) return;
-    _pageCrashJournal = startPageCrashJournal({
-      storage: window.sessionStorage,
-      lifecycle: window,
-      wasDiscarded: () => Boolean(document.wasDiscarded),
-      hasOpener: () => Boolean(window.opener),
-      navigationType: () => performance.getEntriesByType?.('navigation')?.[0]?.type || '',
-      now: () => Date.now(),
-      newInstanceId: () => newPageInstanceId(crypto),
-      environment: () => crashEnvironment(navigator, document),
-      context: () => crashContext(location.hash, activeConvId,
-        runtimeScope.ConversationTurnRead?.state?.(activeConvId)),
-      crashReport: window.crashReport || null,
-      originStorage: resolveBrowserLocalStorage() ?? null,
-      locks: navigator.locks ?? null,
-      browserSession: () => browserSessionId(document, () => newPageInstanceId(crypto),
-        location.protocol === 'https:'),
-      visibility: document,
-    });
-    _disposePageCrashInputs = installPageCrashInputs(_pageCrashJournal, window, console);
-    if (_bootReadySeen) _sendPendingPageCrashes();
-
-    _responsivenessInteractions = createBrowserInteractionContext(document, () => performance.now());
-    _responsivenessMonitor = startBrowserResponsivenessMonitor({
-      now: () => performance.now(),
-      wallNow: () => Date.now(),
-      schedule: window,
-      lifecycle: window,
-      interactionContext: (startMs, endMs) => _responsivenessInteractions.context(startMs, endMs),
-      timeOriginMs: performance.timeOrigin,
-      visibility: document,
-      observe: (type, receive) => {
-        if (typeof PerformanceObserver === 'undefined'
-            || !PerformanceObserver.supportedEntryTypes.includes(type)) return null;
-        const observer = new PerformanceObserver((list) => receive(list.getEntries()));
-        observer.observe({ type, buffered: false });
-        return { disconnect: () => observer.disconnect(), takeRecords: () => observer.takeRecords() };
-      },
-      context: () => responsivenessContext(activeConvId,
-        runtimeScope.ConversationTurnRead?.state?.(activeConvId)),
-      memory: () => performance.memory ?? null,
-      domElementCount: () => document.getElementsByTagName('*').length,
-      report: (message) => {
-        console.warn(message);
-        const evidence = freezeEvidenceFromReport(message);
-        if (evidence) _pageCrashJournal?.recordFreeze(evidence);
-        runtimeScope.__clientLogRelay?.flush({ urgent: true });
-      },
-    });
-  }).catch((error) => {
-    console.warn('[ResponsivenessMonitor] lazy load failed:', error);
+const _schedulePostBootDiag = () => {
+  if (_debugRuntimeDisposed) return;
+  void _ensureDiagBoot().then((bridge) => {
+    if (!_debugRuntimeDisposed) bridge?.startResponsiveness?.();
   });
 };
 if (typeof window !== 'undefined' && typeof requestAnimationFrame === 'function') {
-  requestAnimationFrame(() => _startPostBootResponsiveness());
+  requestAnimationFrame(_schedulePostBootDiag);
 } else {
-  queueMicrotask(_startPostBootResponsiveness);
+  queueMicrotask(_schedulePostBootDiag);
 }
-retainedCompositionLifecycle.add(() => {
-  _responsivenessDisposed = true;
-  window.removeEventListener('tofu:boot-ready', _sendPendingPageCrashes);
-  _disposePageCrashInputs?.();
-  _responsivenessMonitor?.dispose();
-  _responsivenessInteractions?.dispose();
-});
 /* ===== migrated source: core/brand_logo.js ===== */
 /* ═══════════════════════════════════════════════════════════════════
    core/brand_logo.js — THE single source of the brand mascot URL
@@ -5909,1043 +5801,185 @@ function _applyDisarmResponse(convId, resp) {
     console.warn('[Autopilot] apply disarm response failed:', e && e.message);
   }
 }
-/* ===== migrated source: ui/popups.js ===== */
-/* ═══════════════════════════════════════════════════════════════════
-   popups — extracted from ui.js (split 2026-05-28)
+/* ===== migrated source: ui/popups_turn_nav_proxy.js ===== */
+/* Demand-loaded proxy for `chat-popups-nav-runtime.generated.js` (`ui/popups.js`
+ * + `ui/turn_nav.js`, ~20 KiB raw with `question-focus.ts`). Keeps selection
+ * popups, reply quotes, @-mention chips, and turn navigation off cold boot
+ * until a conversation has turns or the user interacts with quotes/refs. */
+let _chatPopupsNavLoaded = false;
+let _chatPopupsNavLoading = null;
+let _turnNavLatestConv = null;
 
-   Selection popup, reply quotes, conversation references.
-
-   This file is concatenated by Vite's module graph — symbols share
-   the same window scope as every other frontend/src/runtime/*.js file. No
-   exports / imports needed.
-   ═══════════════════════════════════════════════════════════════════ */
-
-// Temporary composition bridge; delete when composer orchestration migrates.
-let _selectionPopup = null;
-let _selectionPopupModule = null;
-let _selectionPopupLoading = null;
-let _selectionPopupTriggerAttached = false;
-let _pendingReplyQuotes = [];
-
-function _loadSelectionPopupModule() {
-  if (_selectionPopupModule) return Promise.resolve(_selectionPopupModule);
-  if (!_selectionPopupLoading) {
-    _selectionPopupLoading = loadLazyFeature(
-      'selectionPopup', () => import('../selection-popup'),
-    ).then((mod) => {
-      _selectionPopupModule = mod;
-      return mod;
+function _ensureChatPopupsNav() {
+  if (_chatPopupsNavLoaded) return Promise.resolve();
+  if (!_chatPopupsNavLoading) {
+    const loader = runtimeScope._loadChatPopupsNavRuntime;
+    if (typeof loader !== 'function') return Promise.resolve();
+    const pending = Promise.resolve(loader()).then(() => {
+      _chatPopupsNavLoaded = true;
     }).catch((error) => {
-      _selectionPopupLoading = null;
-      throw error;
+      if (_chatPopupsNavLoading === pending) _chatPopupsNavLoading = null;
+      console.warn('[ChatPopupsNav] lazy load failed:', error);
     });
+    _chatPopupsNavLoading = pending;
   }
-  return _selectionPopupLoading;
-}
-
-function _mountSelectionPopupNow() {
-  if (_selectionPopup) return Promise.resolve(_selectionPopup);
-  return _loadSelectionPopupModule().then((mod) => {
-    if (_selectionPopup) return _selectionPopup;
-    _selectionPopup = mod.createSelectionPopup({
-      t,
-      conversationId: () => getActiveConv()?.id || null,
-      quote: ({ text }) => {
-        _addReplyQuote(text);
-        document.getElementById('userInput')?.focus();
-      },
-      branch: ({ conversationId, turnId, text }) => {
-        if (getActiveConv()?.id !== conversationId) return Promise.resolve(false);
-        const title = Array.from(text.replace(/\s+/g, ' ')).slice(0, 40).join('');
-        return promptNewBranch(turnId, title, text);
-      },
-    });
-    if (typeof retainedCompositionLifecycle !== 'undefined') {
-      retainedCompositionLifecycle.add(_selectionPopup.destroy);
-    }
-    return _selectionPopup;
-  }).catch(() => null);
+  return _chatPopupsNavLoading;
 }
 
 function _initSelectionPopup() {
-  if (_selectionPopupTriggerAttached || typeof document === 'undefined') return;
-  _selectionPopupTriggerAttached = true;
+  if (typeof document === 'undefined') return;
   const onSelectCandidate = () => {
-    if (_selectionPopup) return;
+    if (_chatPopupsNavLoaded) return;
     const sel = window.getSelection?.();
     if (!sel || sel.isCollapsed || !sel.toString().trim()) return;
     const anchor = sel.anchorNode;
     const host = anchor?.nodeType === 1 ? anchor : anchor?.parentElement;
     if (!host?.closest?.('.chat-container')) return;
-    void _mountSelectionPopupNow().then(() => {
-      // Re-dispatch mouseup so the freshly mounted popup immediately shows for this selection.
+    document.removeEventListener('mouseup', onSelectCandidate);
+    document.removeEventListener('touchend', onSelectCandidate);
+    document.removeEventListener('keyup', onSelectCandidate);
+    void _ensureChatPopupsNav().then(() => {
+      runtimeScope._initSelectionPopupImpl?.();
       document.dispatchEvent(new Event('selectionchange'));
     });
   };
   document.addEventListener('mouseup', onSelectCandidate, { passive: true });
   document.addEventListener('touchend', onSelectCandidate, { passive: true });
   document.addEventListener('keyup', onSelectCandidate, { passive: true });
-  if (typeof retainedCompositionLifecycle !== 'undefined') {
-    retainedCompositionLifecycle.add(() => {
-      document.removeEventListener('mouseup', onSelectCandidate);
-      document.removeEventListener('touchend', onSelectCandidate);
-      document.removeEventListener('keyup', onSelectCandidate);
-      _selectionPopupTriggerAttached = false;
-    });
-  }
+  retainedCompositionLifecycle.add(() => {
+    document.removeEventListener('mouseup', onSelectCandidate);
+    document.removeEventListener('touchend', onSelectCandidate);
+    document.removeEventListener('keyup', onSelectCandidate);
+  });
 }
 
-// ── Reply quotes: existing send/ACK/rollback owner retains the state. ──
 function _addReplyQuote(text) {
-  if (!text?.trim() || _pendingReplyQuotes.includes(text)) return;
-  _pendingReplyQuotes.push(text);
-  _renderReplyQuoteChips();
-}
-
-function _renderReplyQuoteChips() {
-  let container = document.getElementById('reply-quote-container');
-  if (!container) {
-    if (!_pendingReplyQuotes.length) return;
-    const inputActions = document.querySelector('.input-box .input-actions');
-    if (!inputActions) return;
-    container = document.createElement('div');
-    container.id = 'reply-quote-container';
-    container.className = 'reply-quote-container';
-    inputActions.parentElement.insertBefore(container, inputActions);
-  }
-  if (!_pendingReplyQuotes.length && !_selectionPopupModule) {
-    container.textContent = '';
-    return;
-  }
-  if (_selectionPopupModule) {
-    _selectionPopupModule.renderReplyQuotePreviews(container, _pendingReplyQuotes, t, _removeReplyQuote);
-    return;
-  }
-  void _loadSelectionPopupModule().then((mod) => {
-    if (container.isConnected) {
-      mod.renderReplyQuotePreviews(container, _pendingReplyQuotes, t, _removeReplyQuote);
-    }
-  }).catch(() => {});
-}
-
-window.addEventListener('tofu:language-change', _renderReplyQuoteChips);
-
-function _removeReplyQuote(idx) {
-  _pendingReplyQuotes.splice(idx, 1);
-  _renderReplyQuoteChips();
+  if (_chatPopupsNavLoaded) { runtimeScope._addReplyQuoteImpl?.(text); return; }
+  void _ensureChatPopupsNav().then(() => runtimeScope._addReplyQuoteImpl?.(text));
 }
 
 function clearReplyQuote() {
-  _pendingReplyQuotes = [];
-  _renderReplyQuoteChips();
+  if (_chatPopupsNavLoaded) runtimeScope._clearReplyQuoteImpl?.();
 }
 
-/** Remove only quotes carried by an acknowledged composer submission. */
 function consumePendingReplyQuotes(consumedQuotes) {
-  for (const quote of consumedQuotes || []) {
-    const index = _pendingReplyQuotes.indexOf(quote);
-    if (index >= 0) _pendingReplyQuotes.splice(index, 1);
-  }
-  _renderReplyQuoteChips();
+  if (_chatPopupsNavLoaded) runtimeScope._consumePendingReplyQuotesImpl?.(consumedQuotes);
 }
 
 function getPendingReplyQuotes() {
-  return _pendingReplyQuotes.length > 0 ? [..._pendingReplyQuotes] : null;
-}
-/** Re-queue quotes from an uncommitted composer submission (send rollback). */
-function restorePendingReplyQuotes(quotes) {
-  const missing = (quotes || []).filter(
-    (quote) => !_pendingReplyQuotes.includes(quote),
-  );
-  if (missing.length > 0) _pendingReplyQuotes.unshift(...missing);
-  _renderReplyQuoteChips();
+  return _chatPopupsNavLoaded ? (runtimeScope._getPendingReplyQuotesImpl?.() ?? null) : null;
 }
 
-// ══════════════════════════════════════════════════════
-// Conversation Reference Chips (@-mention)
-// ══════════════════════════════════════════════════════
-const _pendingConvRefs = [];  // [{id, title}]
+function restorePendingReplyQuotes(quotes) {
+  if (!quotes || !quotes.length) return;
+  if (_chatPopupsNavLoaded) { runtimeScope._restorePendingReplyQuotesImpl?.(quotes); return; }
+  void _ensureChatPopupsNav().then(() => runtimeScope._restorePendingReplyQuotesImpl?.(quotes));
+}
 
 function addConvRef(convId, convTitle) {
-  // Don't add duplicates or self-references
-  const activeConv = getActiveConv();
-  if (activeConv && activeConv.id === convId) {
-    showToast?.(t('convRef.cannotRef'), "warning");
-    return;
-  }
-  if (_pendingConvRefs.some(r => r.id === convId)) {
-    showToast?.(t('convRef.alreadyRef'), "info");
-    return;
-  }
-  _pendingConvRefs.push({ id: convId, title: convTitle || "Untitled" });
-  _renderConvRefChips();
-  // Focus the input and show confirmation
-  document.getElementById("userInput")?.focus();
-  const shortTitle = (convTitle || "Untitled").slice(0, 30) + (convTitle && convTitle.length > 30 ? "…" : "");
-  showToast?.(t('convRef.referencedToast', { title: shortTitle }), "success");
+  if (_chatPopupsNavLoaded) { runtimeScope._addConvRefImpl?.(convId, convTitle); return; }
+  void _ensureChatPopupsNav().then(() => runtimeScope._addConvRefImpl?.(convId, convTitle));
 }
 
-function removeConvRef(index) {
-  _pendingConvRefs.splice(index, 1);
-  _renderConvRefChips();
-}
-
-/** Remove only references carried by an acknowledged composer submission. */
 function consumePendingConvRefs(consumedRefs) {
-  for (const consumed of consumedRefs || []) {
-    const index = _pendingConvRefs.findIndex((candidate) =>
-      candidate.id === consumed.id && candidate.title === consumed.title);
-    if (index >= 0) _pendingConvRefs.splice(index, 1);
-  }
-  _renderConvRefChips();
+  if (_chatPopupsNavLoaded) runtimeScope._consumePendingConvRefsImpl?.(consumedRefs);
 }
 
 function getPendingConvRefs() {
-  return _pendingConvRefs.length > 0 ? _pendingConvRefs.map(r => ({...r})) : null;
+  return _chatPopupsNavLoaded ? (runtimeScope._getPendingConvRefsImpl?.() ?? null) : null;
 }
-/** Re-queue references from an uncommitted composer submission (rollback). */
+
 function restorePendingConvRefs(refs) {
-  const missing = (refs || []).filter((ref) => ref
-    && !_pendingConvRefs.some((candidate) =>
-      candidate.id === ref.id && candidate.title === ref.title));
-  if (missing.length > 0) _pendingConvRefs.unshift(...missing);
-  _renderConvRefChips();
+  if (!refs || !refs.length) return;
+  if (_chatPopupsNavLoaded) { runtimeScope._restorePendingConvRefsImpl?.(refs); return; }
+  void _ensureChatPopupsNav().then(() => runtimeScope._restorePendingConvRefsImpl?.(refs));
 }
 
-function _renderConvRefChips() {
-  let container = document.getElementById("conv-ref-container");
-  if (!container) {
-    if (!_pendingConvRefs.length) {
-      const refBtn = document.getElementById("convRefBtn");
-      if (refBtn) refBtn.classList.remove("has-refs");
-      return;
-    }
-    container = document.createElement("div");
-    container.id = "conv-ref-container";
-    container.className = "conv-ref-container";
-    // Place inside .input-box, just above .input-actions toolbar
-    const inputActions = document.querySelector(".input-box .input-actions");
-    if (inputActions) inputActions.parentElement.insertBefore(container, inputActions);
+async function openConversationAtTurn(conversationId, turn) {
+  await _ensureChatPopupsNav();
+  return runtimeScope.openConversationAtTurn?.(conversationId, turn);
+}
+runtimeScope.openConversationAtTurn = openConversationAtTurn;
+
+async function openConversationAtQuestion(conversationId, question) {
+  await _ensureChatPopupsNav();
+  return runtimeScope.openConversationAtQuestion?.(conversationId, question);
+}
+runtimeScope.openConversationAtQuestion = openConversationAtQuestion;
+
+function buildTurnNav(conv) {
+  _turnNavLatestConv = conv;
+  if (_chatPopupsNavLoaded) { runtimeScope._buildTurnNavImpl?.(conv); return; }
+  const nav = typeof document !== 'undefined' ? document.getElementById('turnNav') : null;
+  if (!nav) return;
+  const conversationId = conv?._localOnly ? '' : conv?.id || '';
+  const state = conversationId
+    ? runtimeScope.ConversationTurnStore?.readRuntimeState?.(conversationId)
+    : null;
+  const hasTurns = Boolean(
+    conversationId && ((state?.laneOrder?.main?.length || 0) > 0 || (conv?._serverTurnCount || 0) > 0),
+  );
+  if (!hasTurns) {
+    nav.dataset.empty = 'true';
+    return;
   }
-  const items = _pendingConvRefs.map((ref) => {
-    const localConv = (typeof conversations !== "undefined" ? conversations : []).find(c => c.id === ref.id);
-    const msgCount = localConv
-      ? (runtimeScope.ConversationTurnRead?.ordered?.(localConv)?.length
-        || localConv._serverTurnCount || 0)
-      : 0;
-    return {
-      id: ref.id,
-      title: ref.title || "Untitled",
-      subtitle: msgCount > 0 ? t('convRef.messagesCount', { n: msgCount }) : t('convRef.convRef'),
-    };
+  void _ensureChatPopupsNav().then(() => {
+    runtimeScope._buildTurnNavImpl?.(_turnNavLatestConv);
   });
-  if (typeof runtimeScope.renderConvRefChipsSurface === "function") {
-    runtimeScope.renderConvRefChipsSurface(container, items, t('convRef.removeRef'), removeConvRef);
-  } else {
-    container.textContent = "";
-    items.forEach((item, i) => {
-      const chip = document.createElement("div");
-      chip.className = "conv-ref-chip";
-      chip.dataset.index = String(i);
-      const icon = document.createElement("span");
-      icon.className = "conv-ref-chip-icon";
-      icon.textContent = "@";
-      const info = document.createElement("span");
-      info.className = "conv-ref-chip-info";
-      const titleEl = document.createElement("span");
-      titleEl.className = "conv-ref-chip-title";
-      titleEl.textContent = item.title.length > 45 ? item.title.slice(0, 42) + "…" : item.title;
-      const subEl = document.createElement("span");
-      subEl.className = "conv-ref-chip-id";
-      subEl.textContent = item.subtitle;
-      info.append(titleEl, subEl);
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = "conv-ref-chip-remove";
-      btn.dataset.index = String(i);
-      btn.title = t('convRef.removeRef');
-      btn.textContent = "×";
-      btn.addEventListener("click", (e) => {
-        e.stopPropagation();
-        removeConvRef(i);
-      });
-      chip.append(icon, info, btn);
-      container.append(chip);
-    });
-  }
-  // Update toolbar @ button active state
-  const refBtn = document.getElementById("convRefBtn");
-  if (refBtn) refBtn.classList.toggle("has-refs", _pendingConvRefs.length > 0);
 }
-/* ===== migrated source: ui/finish_info.js ===== */
-/* ═══════════════════════════════════════════════════════════════════
-   finish info — extracted from ui.js (split 2026-05-28)
 
-   renderFinishInfo (usage/cost) + file-changes bar.
-
-   This file is concatenated by Vite's module graph — symbols share
-   the same window scope as every other frontend/src/runtime/*.js file. No
-   exports / imports needed.
-   ═══════════════════════════════════════════════════════════════════ */
-
-// ═══════════════════════════════════════════════════════════════════
-// Cost popover — a styled, click-to-open breakdown panel that replaces
-//   the old raw `title=""` browser tooltip. Shows per-round token/cost,
-//   the API key that served each round, and the cache-invalidation reason.
-// ═══════════════════════════════════════════════════════════════════
-
-// Warning triangle glyph for the collapsed cache-invalidation badge.
-// The full cache-break translation table and popover breakdown live in the
-// lazy `cost-popover` bundle (ui/finish_info_rich.js).
+function updateActiveTurn() {
+  if (_chatPopupsNavLoaded) runtimeScope._updateActiveTurnImpl?.();
+}
+/* ===== migrated source: ui/finish_info_proxy.js ===== */
+/* Demand-loaded proxy for `finish-info-runtime.generated.js` (~39 KiB raw).
+ * Retains the tiny `_costCtxByTurnId` map and `clearFinishInfoPresentation`
+ * synchronously for `cost-popover` and turn teardown while deferring the full
+ * finish-bar/quota/waiting-on renderer until a conversation actually has turns. */
 const _CP_WARN_SVG = '<svg class="cp-ico" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>';
-
-/**
- * Build the inner HTML of the cost popover for one assistant message.
- * Returns an HTML string (already escaped where needed).
- */
-
-/* ── cost-popover family MOVED to ui/finish_info_rich.js (the migrated lazy-module graph, Epic-E  sub-8, 2026-08-01) — the popover builds lazily on first open from the _costCtxByMsg stash; _toggleCostPopover is a feature-bridge entry point. ── */
-
-
-// ── Scroll branch panel to bottom ──
-/* Lazily built cost-popover input keyed by stable Turn identity. The renderer
- * receives this id explicitly; it never re-resolves a positional message. */
 var _costCtxByTurnId = new Map();
-const _COST_CONTEXT_LIMIT = 500;
-
-function _rememberCostContext(turnId, context) {
-  if (!turnId) return;
-  // Refresh insertion order for active Turns and keep this presentation cache
-  // bounded even when the tab visits thousands of historical conversations.
-  _costCtxByTurnId.delete(turnId);
-  _costCtxByTurnId.set(turnId, context);
-  while (_costCtxByTurnId.size > _COST_CONTEXT_LIMIT) {
-    const oldestTurnId = _costCtxByTurnId.keys().next().value;
-    if (!oldestTurnId) break;
-    _costCtxByTurnId.delete(oldestTurnId);
-  }
-}
 
 function clearFinishInfoPresentation(turnIds) {
   for (const turnId of turnIds || []) _costCtxByTurnId.delete(turnId);
 }
 
-function _quotaPct(value) {
-  const n = Number(value);
-  if (!Number.isFinite(n)) return '';
-  return (Math.round(n * 10) / 10).toFixed(1).replace(/\.0$/, '');
-}
+let _finishInfoLoaded = false;
+let _finishInfoLoading = null;
+const _finishInfoPendingConvs = new Set();
 
-function _quotaWindowLabel(minutes) {
-  const n = Number(minutes || 0);
-  if (n === 300) return t('quota.window5h');
-  if (n === 10080) return t('quota.window7d');
-  if (n > 0 && n % 1440 === 0) return t('quota.windowDays', { n: n / 1440 });
-  if (n > 0 && n % 60 === 0) return t('quota.windowHours', { n: n / 60 });
-  if (n > 0) return t('quota.windowMinutes', { n });
-  return t('quota.windowUnknown');
-}
-
-function _quotaUsageTokens(usage) {
-  if (!usage || typeof usage !== 'object') return 0;
-  const total = Number(usage.total_tokens ?? usage.totalTokens);
-  if (Number.isFinite(total) && total >= 0) return total;
-  const input = Number(usage.prompt_tokens ?? usage.input_tokens ?? usage.inputTokens ?? 0);
-  const output = Number(usage.completion_tokens ?? usage.output_tokens ?? usage.outputTokens ?? 0);
-  return (Number.isFinite(input) && input > 0 ? input : 0)
-    + (Number.isFinite(output) && output > 0 ? output : 0);
-}
-
-/** Latest account-wide Codex quota snapshot + observed deltas for this turn.
- *
- * Only calls whose upstream returned quota headers carry a snapshot, and one
- * turn can mix routes: a metered API-key main model plus an internal
- * compaction call on a ChatGPT subscription. Tokens are therefore summed over
- * snapshot-bearing calls only; when other token-bearing calls exist the turn
- * is mixed and `sources` names the calls behind the readings. A snapshot kept
- * only on the turn usage cannot be split by call, so it keeps the whole-turn
- * total. Summed adjacent-snapshot differences remain account-wide (concurrent
- * conversations may move the same counter), so the UI calls them "observed"
- * rather than exact cost.
- */
-function _subscriptionQuotaForMessage(msg) {
-  const rounds = msg.apiRounds || [];
-  const snapshots = [];
-  const sources = [];
-  let turnTokens = 0;
-  let otherCalls = 0;
-  for (const rd of rounds) {
-    const tokens = _quotaUsageTokens(rd && rd.usage);
-    const q = rd && rd.usage && rd.usage._subscription_quota;
-    if (!q) {
-      if (tokens > 0) otherCalls += 1;
-      continue;
-    }
-    snapshots.push(q);
-    turnTokens += tokens;
-    const model = String(rd.usage._dispatch?.model || rd.model || '').trim()
-      || t('finishInfo.unknownValue');
-    const source = rd.kind === 'compaction'
-      ? t('finishInfo.quotaSourceCompaction', { model }) : model;
-    if (!sources.includes(source)) sources.push(source);
-  }
-  const quotaCalls = snapshots.length;
-  if (!quotaCalls) {
-    if (!(msg.usage && msg.usage._subscription_quota)) return null;
-    snapshots.push(msg.usage._subscription_quota);
-    turnTokens = rounds.reduce(
-      (sum, rd) => sum + _quotaUsageTokens(rd && rd.usage), 0,
-    ) || _quotaUsageTokens(msg.usage);
-    otherCalls = 0;
-  }
-  const latest = snapshots[snapshots.length - 1];
-  const deltas = { primary: 0, secondary: 0 };
-  const baselines = { primary: false, secondary: false };
-  for (const snap of snapshots) {
-    for (const name of ['primary', 'secondary']) {
-      const win = snap && snap[name];
-      if (!win || !win.has_previous_snapshot) continue;
-      baselines[name] = true;
-      const delta = Number(win.observed_delta_percent);
-      if (Number.isFinite(delta) && delta > 0) deltas[name] += delta;
-    }
-  }
-  return {
-    latest, deltas, baselines, turnTokens, quotaCalls, otherCalls, sources,
-  };
-}
-
-/** Wall-clock turn duration: 8.4s → "8.4s", 65s → "1m05s", 75m → "1h15m". */
-function _formatTurnDuration(ms) {
-  const totalSeconds = Math.max(0, Number(ms) || 0) / 1000;
-  if (totalSeconds < 10) {
-    return `${(Math.round(totalSeconds * 10) / 10).toFixed(1)}s`;
-  }
-  const seconds = Math.round(totalSeconds);
-  if (seconds < 60) return `${seconds}s`;
-  const minutes = Math.floor(seconds / 60);
-  const remSeconds = seconds % 60;
-  if (minutes < 60) return `${minutes}m${String(remSeconds).padStart(2, '0')}s`;
-  const hours = Math.floor(minutes / 60);
-  return `${hours}h${String(minutes % 60).padStart(2, '0')}m`;
-}
-
-
-
-
-/* WeakMap keyed on the details node: a node removed while closed is collected
- * instead of pinning its poll entry forever. The toggle handler is the only
- * writer, and _stopWaitingBlockPoll still runs on toggle/terminal/disconnect,
- * so no poll outlives an open, mounted block. */
-const _waitingBlockPolls = new WeakMap();
-function _waitText(key, fallback, values) {
-  const value = typeof t === 'function' ? t(key, values) : '';
-  return value && value !== key ? value : fallback;
-}
-function _waitingAgentChips(agents) {
-  return (Array.isArray(agents) ? agents : []).map((agent) =>
-    `<span class="wait-block-agent-chip"><b>${escapeHtml(String(agent?.role || '?'))}</b> ${escapeHtml(String(agent?.status || '?'))}</span>`).join('');
-}
-function renderWaitingOnBlock(waitingOn, context) {
-  if (!waitingOn || waitingOn.kind !== 'swarm' || !waitingOn.swarmKey) return '';
-  const note = waitingOn.autoResume
-    ? _waitText('waitBlock.autoResume', 'Will continue automatically when the blocker settles.')
-    : _waitText('waitBlock.manualResume', 'Resume manually when the blocker settles.');
-  const key = String(waitingOn.swarmKey);
-  return `<details class="wait-block" data-wait-swarm-key="${escapeHtml(key)}" data-wait-conv-id="${escapeHtml(context?.conversationId || '')}"><summary><span class="wait-block-icon">${Icon('hourglass', 14)}</span><span class="wait-block-title">${escapeHtml(_waitText('waitBlock.title', 'Waiting on background work'))}</span><span class="wait-block-note">${escapeHtml(note)}</span><span class="wait-block-snapshot">${_waitingAgentChips(waitingOn.agents)}</span></summary><div class="wait-block-body"><div class="wait-block-live">${escapeHtml(_waitText('waitBlock.viewStatus', 'View live status'))}</div></div></details>`;
-}
-function _stopWaitingBlockObservation(details) {
-  const cleanup = _waitingBlockPolls.get(details);
-  if (typeof cleanup === 'function') {
-    try { cleanup(); } catch (_ignored) {}
-  }
-  _waitingBlockPolls.delete(details);
-  if (typeof _activeWaitingBlocks !== 'undefined') _activeWaitingBlocks.delete(details);
-  if (typeof _waitingBlockIO !== 'undefined' && _waitingBlockIO) {
-    try { _waitingBlockIO.unobserve(details); } catch (_ignored) {}
-  }
-  if (details) details._waitPausedOffscreen = false;
-}
-function _renderWaitingBlockStatus(details, status) {
-  const body = details.querySelector('.wait-block-body');
-  if (!body) return;
-  const rows = (Array.isArray(status?.agents) ? status.agents : []).map((agent) => `<div class="wait-block-agent-row"><code>${escapeHtml(String(agent?.id || '?'))}</code><span>${escapeHtml(String(agent?.role || '?'))}</span><span>${escapeHtml(String(agent?.status || '?'))}${agent?.rounds != null ? ` · ${escapeHtml(String(agent.rounds))} rounds` : ''}</span></div>`).join('');
-  body.innerHTML = rows || `<div class="wait-block-live">${escapeHtml(_waitText('waitBlock.agentStatus', 'No live agent status yet.'))}</div>`;
-}
-function _readHydratedWaitBlockSnapshot(details) {
-  const convId = details.getAttribute('data-wait-conv-id') || '';
-  const swarmKey = details.getAttribute('data-wait-swarm-key') || '';
-  if (!convId || !swarmKey || typeof runtimeScope === 'undefined') return null;
-  const state = runtimeScope.ConversationTurnStore?.readRuntimeState?.(convId);
-  if (!state || !state.turnsById) return null;
-  const turns = Object.values(state.turnsById)
-    .filter(Boolean)
-    .sort((a, b) => Number(a.ordinal || 0) - Number(b.ordinal || 0));
-  for (let i = turns.length - 1; i >= 0; i -= 1) {
-    const turn = turns[i];
-    const rounds = Array.isArray(turn?.projection?.toolRounds) ? turn.projection.toolRounds : [];
-    for (let r = rounds.length - 1; r >= 0; r -= 1) {
-      const snap = rounds[r]?._swarmSnapshot;
-      if (!snap || !Array.isArray(snap.agents) || !snap.agents.length) continue;
-      if (snap.swarm_key === swarmKey || snap.swarm_id === swarmKey || rounds[r]?.taskId === swarmKey) {
-        return { agents: snap.agents, active: snap.settled !== true, known: true, terminated: snap.settled === true };
+function _ensureFinishInfoRuntime() {
+  if (_finishInfoLoaded) return Promise.resolve();
+  if (!_finishInfoLoading) {
+    const loader = runtimeScope._loadFinishInfoRuntime;
+    if (typeof loader !== 'function') return Promise.resolve();
+    const pending = Promise.resolve(loader()).then(() => {
+      _finishInfoLoaded = true;
+      const toRender = [..._finishInfoPendingConvs];
+      _finishInfoPendingConvs.clear();
+      const activeId = runtimeScope.activeConvId;
+      if (activeId && toRender.includes(activeId)
+          && typeof runtimeScope.requestAuthoritativeConversationRender === 'function') {
+        runtimeScope.requestAuthoritativeConversationRender(activeId, { force: true, forceScroll: false });
       }
-    }
-  }
-  return null;
-}
-async function _refreshWaitingBlockOnce(details) {
-  if (!details.isConnected || !details.open) {
-    _stopWaitingBlockObservation(details);
-    return false;
-  }
-  if (typeof Api === 'undefined' || !Api.swarm?.status) return false;
-  try {
-    const status = await Api.swarm.status(details.getAttribute('data-wait-swarm-key'));
-    if (!details.isConnected || !details.open) return false;
-    _renderWaitingBlockStatus(details, status);
-    if (status?.terminated || (status?.known === true && status?.active === false)) {
-      const body = details.querySelector('.wait-block-body');
-      if (body && !body.querySelector('.wait-block-resolved')) {
-        body.insertAdjacentHTML('afterbegin', `<div class="wait-block-resolved">${escapeHtml(_waitText('waitBlock.resolved', 'Background work resolved.'))}</div>`);
-      }
-      _stopWaitingBlockObservation(details);
-      return true;
-    }
-  } catch (_ignored) {}
-  return false;
-}
-const _activeWaitingBlocks = new Set();
-let _waitingBlockIO = null;
-
-function _ensureWaitingBlockIO() {
-  if (_waitingBlockIO || typeof IntersectionObserver !== 'function') return _waitingBlockIO;
-  _waitingBlockIO = new IntersectionObserver((entries) => {
-    for (let i = 0; i < entries.length; i += 1) {
-      const details = entries[i].target;
-      if (!details.isConnected || !details.open) {
-        _stopWaitingBlockObservation(details);
-        continue;
-      }
-      if (!entries[i].isIntersecting) {
-        // Pause push subscription while scrolled off-screen; resume cleanly on re-entry.
-        const stop = _waitingBlockPolls.get(details);
-        if (stop) {
-          stop();
-          _waitingBlockPolls.delete(details);
-          details._waitPausedOffscreen = true;
-        }
-      } else if (details._waitPausedOffscreen) {
-        details._waitPausedOffscreen = false;
-        _startWaitingBlockObservation(details);
-      }
-    }
-  }, { rootMargin: '400px 0px' });
-  return _waitingBlockIO;
-}
-
-function _cleanupDetachedWaitBlocks() {
-  for (const details of _activeWaitingBlocks) {
-    if (!details.isConnected || !details.open) {
-      _stopWaitingBlockObservation(details);
-    }
-  }
-}
-runtimeScope.cleanupDetachedWaitBlocks = _cleanupDetachedWaitBlocks;
-
-function _startWaitingBlockObservation(details) {
-  _cleanupDetachedWaitBlocks();
-  _stopWaitingBlockObservation(details);
-  details._waitPausedOffscreen = false;
-  const swarmKey = details.getAttribute('data-wait-swarm-key') || '';
-  const convId = details.getAttribute('data-wait-conv-id') || '';
-  const hydrated = _readHydratedWaitBlockSnapshot(details);
-  if (hydrated) {
-    _renderWaitingBlockStatus(details, hydrated);
-    if (hydrated.terminated) {
-      const body = details.querySelector('.wait-block-body');
-      if (body && !body.querySelector('.wait-block-resolved')) {
-        body.insertAdjacentHTML('afterbegin', `<div class="wait-block-resolved">${escapeHtml(_waitText('waitBlock.resolved', 'Background work resolved.'))}</div>`);
-      }
-      return;
-    }
-  }
-  // Event-driven observation over PushHub `swarm` channel (zero setInterval).
-  const cleanups = [];
-  const onSwarmFrame = (frame) => {
-    if (!details.isConnected || !details.open) {
-      _stopWaitingBlockObservation(details);
-      return;
-    }
-    const frameKey = String(frame?.swarm_key || frame?.taskId || frame?.swarm_id || '');
-    const frameConv = String(frame?.conv_id || frame?.convId || '');
-    if (swarmKey && frameKey && frameKey !== swarmKey && (!convId || frameConv !== convId)) return;
-    if (Array.isArray(frame?.agents)) {
-      _renderWaitingBlockStatus(details, frame);
-      if (frame.settled === true || frame.active === false || frame.type === 'swarm_done') {
-        const body = details.querySelector('.wait-block-body');
-        if (body && !body.querySelector('.wait-block-resolved')) {
-          body.insertAdjacentHTML('afterbegin', `<div class="wait-block-resolved">${escapeHtml(_waitText('waitBlock.resolved', 'Background work resolved.'))}</div>`);
-        }
-        _stopWaitingBlockObservation(details);
-      }
-    } else {
-      void _refreshWaitingBlockOnce(details);
-    }
-  };
-  if (typeof pushSubscribe === 'function' && swarmKey) {
-    pushSubscribe('swarm', swarmKey, onSwarmFrame);
-    cleanups.push(() => {
-      if (typeof pushUnsubscribe === 'function') pushUnsubscribe('swarm', swarmKey, onSwarmFrame);
+    }).catch((error) => {
+      if (_finishInfoLoading === pending) _finishInfoLoading = null;
+      console.warn('[FinishInfo] lazy load failed:', error);
     });
+    _finishInfoLoading = pending;
   }
-  if (typeof pushOnReconnect === 'function') {
-    const unsubReconnect = pushOnReconnect(() => { void _refreshWaitingBlockOnce(details); });
-    if (typeof unsubReconnect === 'function') cleanups.push(unsubReconnect);
-  }
-  _activeWaitingBlocks.add(details);
-  _ensureWaitingBlockIO()?.observe(details);
-  _waitingBlockPolls.set(details, () => {
-    for (const fn of cleanups) { try { fn(); } catch (_ignored) {} }
-  });
-  void _refreshWaitingBlockOnce(details);
-}
-/* Feature-detect, not existence-detect (the push.js pattern): bare-node
- * harnesses stub `document = {}` without addEventListener, and an existence
- * check alone crashes module evaluation there. */
-if (typeof document !== 'undefined' && document.addEventListener) document.addEventListener('toggle', (event) => {
-  const details = event.target;
-  if (!details?.classList?.contains('wait-block')) return;
-  if (details.open) _startWaitingBlockObservation(details);
-  else _stopWaitingBlockObservation(details);
-}, true);
-
-function _isSubscriptionRouteProvider(providerId, subProvider) {
-  if (typeof subProvider === 'string' && subProvider.trim()) return true;
-  const pid = String(providerId || '').trim().toLowerCase();
-  if (!pid) return false;
-  if (pid.startsWith('oauth_') || pid.startsWith('local_cli:')) return true;
-  return [
-    'ark_coding_plan', 'bailian_coding_plan', 'bailian_token_plan',
-    'baidu_token_plan', 'glm_coding_plan', 'tencent_coding_plan',
-    'minimax_mplan', 'opencode_go', 'command_code', 'opendesign', 'kimi_code',
-  ].includes(pid);
+  return _finishInfoLoading;
 }
 
-function _turnSubscriptionMeta(msg, providerId) {
-  const rounds = Array.isArray(msg?.apiRounds) ? msg.apiRounds : [];
-  let subProvider = '';
-  let accountLabel = '';
-  let subRounds = 0;
-  let totalRounds = 0;
-  for (const rd of rounds) {
-    if (!rd || typeof rd !== 'object') continue;
-    totalRounds += 1;
-    const disp = (rd.usage && typeof rd.usage === 'object' && rd.usage._dispatch) || {};
-    const rdSub = String(rd.subscriptionProvider || disp.subscription_provider || '').trim();
-    const rdPid = String(rd.providerId || rd.provider_id || disp.provider_id || providerId || '').trim();
-    if (_isSubscriptionRouteProvider(rdPid, rdSub)) {
-      subRounds += 1;
-      if (rdSub) subProvider = rdSub;
-    }
-    const acct = String(disp.account_label || rd.accountId || disp.account_id || '').trim();
-    if (acct) accountLabel = acct;
-  }
-  const uDisp = (msg?.usage && typeof msg.usage === 'object' && msg.usage._dispatch) || {};
-  if (!subProvider) subProvider = String(uDisp.subscription_provider || '').trim();
-  if (!accountLabel) accountLabel = String(uDisp.account_label || uDisp.account_id || '').trim();
-  const isSubscription = totalRounds > 0
-    ? subRounds === totalRounds
-    : _isSubscriptionRouteProvider(providerId, subProvider);
-  const shortAccount = accountLabel.length > 18
-    ? `${accountLabel.slice(0, 8)}…${accountLabel.slice(-6)}`
-    : accountLabel;
-  return { subProvider, accountLabel: shortAccount, fullAccount: accountLabel, isSubscription };
-}
+runtimeScope._ensureFinishInfoRuntime = _ensureFinishInfoRuntime;
 
 function renderFinishInfo(msg, turnId) {
-  // A recovery command is pending locally but the authoritative ACK has not
-  // arrived yet. Keep the same bubble visibly active and never flash its old
-  // terminal settlement during that window.
-  if (msg._commandPending) return "";
-  const _turnStatus = msg._turnStatus || '';
-  const _turnTerminal = ['completed', 'interrupted', 'truncated', 'failed']
-    .includes(_turnStatus);
-  if (!_turnTerminal) return "";
-  const parts = [];
-  const _mid = msg.model || msg.preset || msg.effort || "";
-  const _pid = msg.provider_id || msg.providerId || "";
-  const u = msg.usage || {};
-  const _settledCost = msg.cost || null;
-  const _tokens = normalizeTokenUsage(u, _settledCost);
-  const fmt = (n) => {
-    const v = Number(n);
-    if (!Number.isFinite(v)) return '0';
-    return v >= 1000000 ? (v / 1000000).toFixed(1) + "m" : v >= 1000 ? (v / 1000).toFixed(1) + "k" : v.toString();
-  };
-  const thk = _tokens.thinkingTokens ?? 0;
-
-  // Model tag — auto-detect brand from model_id
-  // The typed owner reads the canonical response-authoring round. It may use
-  // a bounded main-round compatibility scan for old projections, but internal
-  // compaction and discarded billing rows can never become the finish route.
-  const _route = typeof resolveTurnServingRoute === 'function'
-    ? resolveTurnServingRoute(msg)
-    : { model: _mid, providerId: _pid, keyName: '', keyTail: '' };
-  const _realModel = _route.model || _mid;
-  const _realProvider = _route.providerId || _pid;
-  const _subMeta = typeof _turnSubscriptionMeta === 'function'
-    ? _turnSubscriptionMeta(msg, _realProvider)
-    : { subProvider: '', accountLabel: '', fullAccount: '', isSubscription: false };
-  // Friendly key display: prefer the last 4 chars of the real API key
-  //   (rendered as ••1234), else account identifier for OAuth, else raw slot name.
-  const _keyTail = _route.keyTail;
-  const _keyDisplay = _keyTail ? ('••' + _keyTail) : (_subMeta.accountLabel || _route.keyName || "");
-
-  if (_realModel) {
-    const _brandModel = _route.brandModel || _realModel;
-    const _brand = typeof _modelBrand === 'function'
-      ? _modelBrand(_brandModel, _route.brandCreatorId)
-      : (typeof _detectBrand === 'function' ? _detectBrand(_brandModel) : 'generic');
-    const icon = (typeof _brandSvg === 'function') ? _brandSvg(_brand, 12) : Icon('star', 12);
-    // Show the actual model id (e.g. "aws.claude-opus-4.8"), not the
-    // friendly short name — the user wants the real upstream model here.
-    const displayName = _realModel;
-    // Runtime mapping is evidence-only; model metadata cannot supply an actual rung.
-    const depth = typeof presentTurnReasoningMapping === 'function'
-      ? presentTurnReasoningMapping(msg) : '';
-    const depthStr = depth ? ` ${escapeHtml(depth)}` : '';
-    parts.push(
-      `<span class="finish-tag preset" data-preset="${_brand}" title="Model: ${escapeHtml(_realModel)}${depth ? ' · Depth: ' + escapeHtml(depth) : ''}">${icon} ${escapeHtml(displayName)}${depthStr}</span>`,
-    );
+  if (_finishInfoLoaded && typeof runtimeScope.renderFinishInfo === 'function') {
+    return runtimeScope.renderFinishInfo(msg, turnId);
   }
-
-  const _modelRoute = msg.orchestration?.modelRoute;
-  if (_modelRoute?.selectedModel && _modelRoute.resolvedModel
-      && _modelRoute.selectedModel !== _modelRoute.resolvedModel) {
-    const _modelRouteLabel = t('finishInfo.modelRouteTag', {
-      from: _modelRoute.selectedModel,
-      to: _modelRoute.resolvedModel,
-    });
-    const _modelRouteTip = t('finishInfo.modelRouteTip', {
-      from: _modelRoute.selectedModel,
-      to: _modelRoute.resolvedModel,
-      role: _modelRoute.role || '?',
-      tier: _modelRoute.tier || '?',
-    });
-    parts.push(
-      `<span class="finish-tag warn model-route" title="${escapeHtml(_modelRouteTip)}">${escapeHtml(_modelRouteLabel)}</span>`,
-    );
-  }
-
-  // Route tag — the actual provider + API-key slot that served this turn.
-  if (_realProvider || _keyDisplay) {
-    const _provName = (typeof _providerDisplayName === 'function')
-      ? _providerDisplayName(_realProvider) : (_realProvider || "");
-    const _routeBits = [];
-    if (_provName) _routeBits.push(escapeHtml(_provName));
-    if (_keyDisplay) _routeBits.push(escapeHtml(_keyDisplay));
-    if (_routeBits.length) {
-      const _routeTip = [
-        _realProvider ? `Provider: ${escapeHtml(_realProvider)}` : "",
-        _keyDisplay ? `Key: ${escapeHtml(_keyDisplay)}` : "",
-        _realModel ? `Actual model: ${escapeHtml(_realModel)}` : "",
-      ].filter(Boolean).join("\n");
-      parts.push(`<span class="finish-tag route" title="${_routeTip}">${_routeBits.join(" · ")}</span>`);
-    }
-  }
-
-  // Sticky experiment arm — persisted with the real usage/cost snapshot so
-  // live completion and reload show the same assignment.
-  const _costExperiment = msg.costExperiment;
-  if (_costExperiment && _costExperiment.status === 'assigned' && _costExperiment.arm) {
-    const _arm = _costExperiment.arm;
-    const _armLabel = _arm === 'optimized'
-      ? t('settings.costExperimentArmOptimized')
-      : t('settings.costExperimentArmControl');
-    const _expTip = `${t('settings.costExperiment')}: ${_costExperiment.experiment_id || ''}`;
-    parts.push(`<span class="finish-tag cost-experiment ${escapeHtml(_arm)}" title="${escapeHtml(_expTip)}">A/B · ${escapeHtml(_armLabel)}</span>`);
-  }
-
-  const _presentation = (typeof runtimeScope.ConversationTurnStore !== 'undefined')
-    ? runtimeScope.ConversationTurnStore.finishPresentation({
-        status: _turnStatus, settlement: msg._turnSettlement || {},
-      }) : null;
-  const _terminalError = (msg._turnSettlement || {}).error || msg.error;
-  const _terminalEnv = (typeof normalizeErrorEnvelope === 'function')
-    ? normalizeErrorEnvelope(_terminalError) : null;
-  const _kindLabel = (typeof errorEnvelopeKindLabel === 'function')
-    ? errorEnvelopeKindLabel(_terminalError) : '';
-  const _detail = _presentation?.detail;
-  const _presentationDetail = (typeof _detail === 'string')
-    ? _detail : (_detail ? JSON.stringify(_detail) : '');
-  const _detailText = _terminalEnv && typeof errorEnvelopeMessage === 'function'
-    ? errorEnvelopeMessage(_terminalEnv)
-    : (_presentationDetail
-       || (typeof _terminalError === 'string' ? _terminalError : ''));
-  /* A goal-mode/flow worker step can fail inside a turn that later
-   * completes: its durable message carries msg.error. Render the error tag
-   * on THAT message instead of a ✓ over the failure text. */
-  if (_turnStatus === 'completed' && !_terminalError) {
-    const _completedLabel = _presentation?.label || 'Completed';
-    parts.push(`<span class="finish-tag ok" title="${escapeHtml(_completedLabel)}" aria-label="${escapeHtml(_completedLabel)}">${Icon('check', 12)}</span>`);
-  } else if (_turnStatus === 'failed' || _terminalError) {
-    const _failedTone = (_terminalEnv?.severity === 'warning'
-      || _presentation?.tone === 'warning') ? 'warn' : 'err';
-    const _failedLabel = (_presentation?.label === 'Refused' ? t('finishInfo.reasonRefused') : '')
-      || _kindLabel || t('finishInfo.reasonFailed');
-    const _failedTip = _detailText || t('finishInfo.reasonFailedTip');
-    const _failedIcon = _failedTone === 'warn'
-      ? Icon('alertTriangle', 12) : Icon('x', 12);
-    const _kindAttr = _terminalEnv?.kind
-      ? ` data-error-kind="${escapeHtml(_terminalEnv.kind)}"` : '';
-    parts.push(`<span class="finish-tag ${_failedTone} terminal-failure"${_kindAttr} title="${escapeHtml(_failedTip)}">${_failedIcon}${escapeHtml(_failedLabel)}</span>`);
-  } else {
-    const _warnLabel = _presentation?.label === 'Refused'
-      ? t('finishInfo.reasonRefused') : (_presentation?.label || _turnStatus);
-    parts.push(`<span class="finish-tag warn" title="${escapeHtml(_detailText)}">${escapeHtml(_warnLabel)}</span>`);
-  }
-  /* The typed presenter selects the server's proven execution duration. */
-  const _timing = typeof presentTurnExecutionTiming === 'function'
-    ? presentTurnExecutionTiming(
-      msg.timingTrace, Number(msg._turnUpdatedAt) || 0, msg._taskId || undefined,
-    ) : { settledAtMs: Number(msg._turnUpdatedAt) || 0, durationMs: null };
-  const _tSettled = _timing.settledAtMs;
-  if (_tSettled > 0) {
-    const _settledDate = new Date(_tSettled);
-    if (!Number.isNaN(_settledDate.getTime())) {
-      const _clockText = _settledDate.toLocaleTimeString([], {
-        hour: '2-digit', minute: '2-digit', second: '2-digit',
-      });
-      const _hasDuration = _timing.durationMs !== null
-        && (typeof _formatTurnDuration === 'function');
-      const _durationText = _hasDuration
-        ? _formatTurnDuration(_timing.durationMs) : '';
-      const _fullStamp = _settledDate.toLocaleString([], {
-        year: 'numeric', month: '2-digit', day: '2-digit',
-        hour: '2-digit', minute: '2-digit', second: '2-digit',
-      });
-      const _timingTip = _hasDuration
-        ? t('finishInfo.timingTip', { time: _fullStamp, duration: _durationText })
-        : t('finishInfo.timingTipNoDuration', { time: _fullStamp });
-      const _timingLabel = _durationText
-        ? `${_clockText} · ${_durationText}` : _clockText;
-      parts.push(
-        `<span class="finish-tag timing" title="${escapeHtml(_timingTip)}">` +
-        `${Icon('clock', 12)} ${escapeHtml(_timingLabel)}</span>`,
-      );
-    }
-  }
-  if (u) {
-    const inp = _tokens.totalInputTokens ?? 0;
-    const out = _tokens.outputTokens ?? 0;
-    // API rounds info
-    const rounds = msg.apiRounds || [];
-    const numRounds = rounds.length;
-    const _tokenText = value => value === null ? t('finishInfo.unknownValue') : fmt(value);
-    const _emptyZeroRoundPlaceholder = u.rounds === 0
-      && !('prompt_tokens' in u)
-      && !_settledCost
-      && (_tokens.totalInputTokens ?? 0) === 0
-      && (_tokens.outputTokens ?? 0) === 0
-      && (_tokens.cacheReadTokens ?? 0) === 0
-      && (_tokens.cacheWriteTokens ?? 0) === 0
-      && thk === 0;
-    if (!_emptyZeroRoundPlaceholder
-        && Object.values(_tokens).some(value => value !== null)) {
-      // Equal total input/output can have radically different prices when one
-      // request reuses a warm prefix and another re-bills it uncached. Keep
-      // the collapsed footer honest by showing the backend's convention-safe
-      // split at a glance; the rich popover remains the per-round drill-down.
-      const _estPrefix = (u.estimated === true || msg.usageComplete === false) ? '~' : '';
-      let tokText = _estPrefix + escapeHtml(t('finishInfo.inputSplit', {
-        total: _tokenText(_tokens.totalInputTokens),
-        uncached: _tokenText(_tokens.inputTokens),
-        cache: _tokenText(_tokens.cacheReadTokens),
-        output: _tokenText(_tokens.outputTokens),
-      }));
-      if (thk > 0)
-        tokText += ` <span style="color:#a78bfa;opacity:0.8">(${fmt(thk)}${t('msg.thinking')})</span>`;
-      parts.push(`<span class="token-tag">${tokText}</span>`);
-    }
-    // typeof-guarded for the repository's isolated-function harnesses and
-    // script-tag degraded mode, which can load renderFinishInfo without the
-    // helper prefix.  The production bundle always provides the helper.
-    const _quota = (typeof _subscriptionQuotaForMessage === 'function')
-      ? _subscriptionQuotaForMessage(msg) : null;
-    if (_quota) {
-      const _labels = [];
-      const _tips = [];
-      let _delta = 0;
-      let _hasBaseline = false;
-      for (const name of ['primary', 'secondary']) {
-        const win = _quota.latest && _quota.latest[name];
-        if (!win || !Number.isFinite(Number(win.remaining_percent))) continue;
-        const wl = _quotaWindowLabel(win.window_minutes);
-        const remain = _quotaPct(win.remaining_percent);
-        const used = _quotaPct(win.used_percent);
-        _labels.push(t('finishInfo.quotaRemainingShort', { window: wl, remaining: remain }));
-        _tips.push(t('finishInfo.quotaWindowDetail', {
-          window: wl, used, remaining: remain,
-        }));
-        _delta = Math.max(_delta, Number(_quota.deltas[name]) || 0);
-        _hasBaseline = _hasBaseline || _quota.baselines[name];
-      }
-      if (_labels.length) {
-        let observed = '';
-        if (_delta > 0) {
-          observed = t('finishInfo.quotaObservedDelta', { delta: _quotaPct(_delta) });
-          _tips.push(observed);
-        } else if (_hasBaseline) {
-          observed = t('finishInfo.quotaObservedNoTick');
-          _tips.push(observed);
-        }
-        const _mixedTurn = _quota.otherCalls > 0;
-        const _sources = _quota.sources.join(t('finishInfo.listSepDot'));
-        let exactTokens = '';
-        if (_quota.turnTokens > 0) {
-          exactTokens = _mixedTurn
-            ? t('finishInfo.quotaSubscriptionTokens', { tokens: fmt(_quota.turnTokens) })
-            : t('finishInfo.quotaTurnTokens', { tokens: fmt(_quota.turnTokens) });
-        }
-        if (_mixedTurn) {
-          _tips.unshift(t('finishInfo.quotaMixedTurnDetail', {
-            calls: _quota.quotaCalls, other: _quota.otherCalls, source: _sources,
-          }));
-        } else if (exactTokens) {
-          _tips.push(t('finishInfo.quotaTurnTokensDetail', {
-            tokens: fmt(_quota.turnTokens),
-          }));
-        }
-        _tips.push(t('finishInfo.quotaCaveat'));
-        /* One flex item per fact, never one monolithic joined blob: the
-         * finish row's flex-wrap can only break BETWEEN items, and every
-         * tag is white-space:nowrap, so a single joined quota string
-         * (~half the row wide) dropped whole to the next line whenever it
-         * missed the remaining space by a pixel — stranding half of line 1
-         * empty. Split facts pack greedily and wrap one by one. The group
-         * prefix rides on the first fact; every fact keeps the full detail
-         * tooltip so hover anywhere in the group shows the same breakdown. */
-        const _facts = _labels.slice();
-        if (exactTokens) _facts.push(exactTokens);
-        if (observed) _facts.push(observed);
-        const _prefix = _mixedTurn
-          ? t('finishInfo.quotaPrefixWithSource', { source: _sources })
-          : t('finishInfo.quotaPrefix');
-        _facts[0] = `${_prefix} · ${_facts[0]}`;
-        const _quotaTip = escapeHtml(_tips.join('\n'));
-        for (const _fact of _facts) {
-          parts.push(`<span class="subscription-quota-tag" title="${_quotaTip}">${escapeHtml(_fact)}</span>`);
-        }
-      }
-    }
-    const cw = _tokens.cacheWriteTokens ?? 0;
-    const cr = _tokens.cacheReadTokens ?? 0;
-    // Enhanced cost display with per-round breakdown.
-    // Prefer cost from the authoritative settled-turn projection. Fall back
-    // to lazy calculation while the live terminal projection is arriving or
-    // for historical turns persisted without `projection.cost`.
-    const _costModel = _realModel || _mid || msg._conversationModel || "";
-    const _costProvider = _realProvider || _pid || msg._conversationProviderId || "";
-    const costInfo = _settledCost || calcCostCny(u, _costModel, _costProvider);
-    if (costInfo && Number.isFinite(Number(costInfo.costCny)) && costInfo.costCny > 0) {
-      /* Epic-E sub-8: the popover builds LAZILY on first open — the
-       * builder lives in ui/finish_info_rich.js and the feature bridge
-       * prepares its lazy ESM domain before dispatching _toggleCostPopover.
-       * Stash the build context by stable Turn identity; embed nothing. */
-      if (turnId) _rememberCostContext(turnId, {
-        costInfo, rounds, numRounds, u, inp, out, cw, cr, thk,
-        mid: _costModel, pid: _costProvider, taskId: msg._taskId || '',
-        toolRounds: msg.toolRounds || [],
-        isSubscription: _subMeta.isSubscription,
-        subscriptionProvider: _subMeta.subProvider,
-        accountLabel: _subMeta.accountLabel,
-      });
-      let savingsHtml = "";
-      if (Number.isFinite(Number(costInfo.cacheSavingsCny)) && costInfo.cacheSavingsCny > 0)
-        savingsHtml = ` <span class="cost-savings">↓${(costInfo.cacheSavingsCny >= 0.01 ? "¥" + costInfo.cacheSavingsCny.toFixed(3) : "¥" + costInfo.cacheSavingsCny.toFixed(4))}</span>`;
-      // At-a-glance cache-miss marker: if any round had a cache break,
-      //   surface a small warning glyph on the COLLAPSED tag so the user
-      //   notices without opening the popover. The full reason is inside.
-      let breakHtml = "";
-      const _brokenRounds = rounds.filter(rd => rd.cacheBreak);
-      if (_brokenRounds.length) {
-        const _fmtReason = typeof runtimeScope._cacheBreakReason === 'function'
-          ? runtimeScope._cacheBreakReason : null;
-        const _reasons = _fmtReason
-          ? _brokenRounds.map(rd => _fmtReason(rd.cacheBreak)).filter(Boolean)
-          : [];
-        // Only assert a cause when the backend actually supplied one (and the
-        // lazy cost-popover breakdown dictionary is already loaded). Otherwise
-        // state the round count plainly and show full detail on click.
-        const _tip = _reasons.length
-          ? t('finishInfo.cacheBreakSummary', { n: _brokenRounds.length, reasons: _reasons.join(t('finishInfo.listSepSemi')) })
-          : t('finishInfo.cacheBreakSummaryPlain', { n: _brokenRounds.length });
-        breakHtml = ` <span class="cost-cache-warn" title="${escapeHtml(_tip)}">${_CP_WARN_SVG}</span>`;
-      }
-      const _subPrefixHtml = _subMeta.isSubscription
-        ? `<span class="cost-sub-badge">${escapeHtml(t('finishInfo.quotaPrefix'))} · ≈</span>`
-        : '';
-      parts.push(
-        `<span class="cost-tag cost-tag-detail${_brokenRounds.length ? ' cost-tag-warn' : ''}${_subMeta.isSubscription ? ' cost-tag-subscription' : ''}" tabindex="0" role="button" ` +
-        `data-tofu-action="_toggleCostPopover(event,this)">` +
-        `${_subPrefixHtml}${formatCny(costInfo.costCny)}${savingsHtml}${breakHtml}` +
-        `<span class="cost-popover-data" hidden></span>` +
-        `</span>`,
-      );
-    }
-  }
-  // Clickable trace tag — click to copy full trace_id (debug mode only)
-  if (typeof _featureFlags !== 'undefined' && _featureFlags.debug_mode) {
-    const _allTraces = (msg.apiRounds || []).map(rd => (rd.usage || {}).trace_id).filter(Boolean);
-    const _lastTrace = _allTraces.length ? _allTraces[_allTraces.length - 1] : ((msg.usage || {}).trace_id || '');
-    if (_lastTrace) {
-      const _allStr = _allTraces.length > 1 ? _allTraces.join('\n') : _lastTrace;
-      // Escape for safe embedding inside inline onclick JS string literal (single-quoted)
-      const _jsSafe = _allStr.replace(/\\/g, '\\\\').replace(/'/g, "\\'").replace(/\n/g, '\\n');
-      parts.push(
-        `<span class="finish-tag" style="cursor:pointer;opacity:0.6;font-size:0.8em" title="${escapeHtml(t('finishInfo.traceCopyTip', { ids: _allStr }))}" data-tofu-action="_safeClipboardWrite('${_jsSafe}');this.textContent='copied'">${escapeHtml(_lastTrace.slice(0,8))}</span>`
-      );
-    }
-  }
-  if (msg.fallbackModel) {
-    /* The cause is rendered as VISIBLE text, not only in the hover title.
-     *   A tooltip is unreachable on touch and easy to miss on desktop, so a
-     *   settled fallback used to read as "回退 → kimi-k3" with no cause at
-     *   all — the reason (often an entire upstream HTML error page) was
-     *   locked inside `title`. Formatting comes from the shared
-     *   typed error-presentation owner so this tag and the live streaming
-     *   banner can never name the same failure differently. */
-    const _fb = (typeof fallbackCauseParts === 'function')
-      ? fallbackCauseParts(msg)
-      /* The composition prelude binds the typed presentation owner before this
-       * retained adapter. The guard is for isolated JSDOM harnesses that load
-       * finish_info.js alone; degrade to the verbatim cause rather than
-       * throwing and killing the whole finish bar. */
-      : { kindLabel: '', detail: String(msg.fallbackReason || msg.fallbackKind || ''),
-          shown: '', hasCause: false };
-    const _reasonLine = _fb.detail || _fb.kindLabel
-      ? t('finishInfo.fallbackReason', { reason: _fb.detail || _fb.kindLabel })
-      : "";
-    const _tip = t('finishInfo.fallbackTip', { from: msg.fallbackFrom || "?", to: msg.fallbackModel, reason: _reasonLine });
-    parts.push(
-      `<span class="finish-tag warn" title="${escapeHtml(_tip)}">${escapeHtml(t('finishInfo.fallbackTag'))} → ${escapeHtml(msg.fallbackModel)}</span>`,
-    );
-    if (_fb.hasCause) {
-      parts.push(
-        `<span class="finish-tag warn fb-cause" title="${escapeHtml(_fb.detail || _fb.kindLabel)}">` +
-        (_fb.kindLabel ? `<span class="fb-cause-kind">${escapeHtml(_fb.kindLabel)}</span>` : '') +
-        (_fb.shown ? `<span class="fb-cause-detail">${escapeHtml(_fb.shown)}</span>` : '') +
-        `</span>`,
-      );
-    }
-  }
-  const waitingBlock = renderWaitingOnBlock(msg.waitingOn, {
-    conversationId: msg._conversationId,
-  });
-  if (waitingBlock) parts.push(waitingBlock);
-  if (parts.length === 0) return "";
-  return `<div class="message-finish">${parts.join("")}</div>`;
+  const cid = (msg && msg._conversationId) || runtimeScope.activeConvId;
+  if (cid) _finishInfoPendingConvs.add(cid);
+  void _ensureFinishInfoRuntime();
+  return '';
 }
 /* ===== migrated source: ui/tool_rounds_proxy.js ===== */
 /* Demand-loaded proxy for `tool-rounds-runtime.generated.js` (`ui/tool_rounds.js`
@@ -7140,167 +6174,6 @@ function _wuFillComposer(message) {
   prefillWorkUnitComposer(document, message, () => updateSendButton());
 }
 runtimeScope.TofuComposerPrefill = _wuFillComposer;
-/* ===== migrated source: ui/turn_nav.js ===== */
-/* TurnStore/Surface bridge only; compact UI is owned by turn-navigation.ts. */
-let _turnNavigation = null;
-let _turnNavigationHost = null;
-let _turnNavigationConvId = '';
-let _turnJumpEpoch = 0;
-
-function scrollToTurn(turnId, target) {
-  const stableTurnId = typeof turnId === 'string' ? turnId : '';
-  if (!stableTurnId) return;
-  const epoch = ++_turnJumpEpoch;
-  const conversationId = typeof getActiveConv === 'function' ? getActiveConv()?.id : '';
-  if (typeof conversationId !== 'string' || !conversationId) return;
-  const reveal = runtimeScope.ConversationSurfacePresentation?.revealTurn;
-  if (reveal?.(conversationId, stableTurnId, target)) return;
-  runtimeScope.requestAuthoritativeConversationRender(conversationId, { forceScroll: false });
-  if (typeof requestAnimationFrame === 'function') {
-    requestAnimationFrame(() => requestAnimationFrame(() => {
-      if (epoch !== _turnJumpEpoch || typeof getActiveConv !== 'function'
-        || getActiveConv()?.id !== conversationId) return;
-      if (!runtimeScope.ConversationSurfacePresentation?.revealTurn?.(conversationId, stableTurnId, target)) {
-        console.warn('[turnNav] Turn node unavailable after convergence:', stableTurnId);
-      }
-    }));
-  }
-}
-
-/* Open a conversation at one Turn (a sidebar search body hit): select it,
- * page the Turn in by its lane ordinal, then reveal it. A Turn that no longer
- * exists leaves the conversation open at its ordinary position. */
-async function openConversationAtTurn(conversationId, turn) {
-  const epoch = ++_turnJumpEpoch;
-  await loadConversation(conversationId);
-  const active = () => (epoch === _turnJumpEpoch && typeof getActiveConv === 'function'
-    && getActiveConv()?.id === conversationId ? getActiveConv() : null);
-  const conv = active();
-  if (!conv) return;
-  try {
-    await runtimeScope.ConversationTurnStore.hydrateConversationRound(
-      conv, 'main', { turnId: turn.turnId, ordinal: turn.ordinal });
-  } catch (error) {
-    console.warn('[turnNav] search match Turn unavailable:', error?.message || error);
-    return;
-  }
-  if (active()) scrollToTurn(turn.turnId);
-}
-/* The office world's "show in the conversation" (features/world.ts) uses this same owner. */
-runtimeScope.openConversationAtTurn = openConversationAtTurn;
-
-/* "Answer in conversation" (the studio question card, a '?' lead in the sidebar's lead office): open the
- * conversation scrolled to the question's own card, highlighted, with the composer replying to it (a
- * removable reply-quote chip that carries the question id, so the sent message answers that question).
- * `question` names one ({ turnId, ordinal, guidanceId }); without it the newest open question is used.
- * Pure selection lives in conversation/application/question-focus.ts. */
-async function openConversationAtQuestion(conversationId, question) {
-  const epoch = ++_turnJumpEpoch;
-  await loadConversation(conversationId);
-  const active = () => (epoch === _turnJumpEpoch && typeof getActiveConv === 'function'
-    && getActiveConv()?.id === conversationId ? getActiveConv() : null);
-  const conv = active();
-  if (!conv) return false;
-  const guidanceId = typeof question?.guidanceId === 'string' ? question.guidanceId : '';
-  if (question?.turnId && Number.isInteger(question.ordinal) && question.ordinal > 0) {
-    try {
-      await runtimeScope.ConversationTurnStore.hydrateConversationRound(
-        conv, 'main', { turnId: question.turnId, ordinal: question.ordinal });
-    } catch (error) {
-      // The loaded tail may still hold it; the lookup below decides.
-      console.warn('[turnNav] question Turn unavailable:', error?.message || error);
-    }
-  }
-  if (!active()) return false;
-  const focus = findQuestionFocus(runtimeScope.ConversationTurnRead?.ordered?.(conv) || [], guidanceId);
-  if (!focus) {
-    if (question?.turnId) scrollToTurn(question.turnId);
-    return false;
-  }
-  scrollToTurn(focus.turnId, { guidanceId: focus.guidanceId });
-  if (typeof _addReplyQuote === 'function') _addReplyQuote(focus.quote);
-  document.getElementById('userInput')?.focus({ preventScroll: true });
-  return true;
-}
-runtimeScope.openConversationAtQuestion = openConversationAtQuestion;
-
-let _turnNavigationModule = null;
-let _turnNavigationPromise = null;
-let _turnNavigationLatestConv = null;
-
-function _mountTurnNavigationWithModule(mod, nav) {
-  _turnNavigation?.destroy();
-  _turnNavigationHost = nav;
-  _turnNavigation = nav ? mod.createTurnNavigation({
-    host: nav,
-    translate: (key, params) => t(key, params),
-    scrollToTurn,
-    directoryKey: (id) => runtimeScope.ConversationTurnStore.roundDirectoryKey(id),
-    directory: async (id, offset, limit, anchor) => {
-      const active = typeof getActiveConv === 'function' ? getActiveConv() : null;
-      if (!active || active.id !== id) throw new Error('Conversation changed');
-      return runtimeScope.ConversationTurnStore.loadConversationRoundDirectory(active, 'main', offset, limit, anchor);
-    },
-    hydrateRound: async (id, entry) => {
-      const active = typeof getActiveConv === 'function' ? getActiveConv() : null;
-      if (!active || active.id !== id) throw new Error('Conversation changed');
-      await runtimeScope.ConversationTurnStore.hydrateConversationRound(active, 'main', entry);
-    },
-    loadEarlier: async (conversationId, beforeOrdinal) => {
-      const conv = typeof getActiveConv === 'function' ? getActiveConv() : null;
-      if (!conv || conv.id !== conversationId) return;
-      await runtimeScope.ConversationTurnStore.loadConversationTurnPage(conv, 'main', beforeOrdinal, 64);
-    },
-  }) : null;
-}
-
-function buildTurnNav(conv) {
-  const nav = document.getElementById('turnNav');
-  const conversationId = conv?._localOnly ? '' : conv?.id || '';
-  if (conversationId !== _turnNavigationConvId || nav !== _turnNavigationHost) _turnJumpEpoch++;
-  _turnNavigationConvId = conversationId;
-  _turnNavigationLatestConv = conv;
-  if (!nav) {
-    _turnNavigation?.destroy();
-    _turnNavigation = null;
-    _turnNavigationHost = null;
-    return;
-  }
-  const state = conversationId
-    ? runtimeScope.ConversationTurnStore?.readRuntimeState?.(conversationId)
-    : null;
-  if (!_turnNavigationModule) {
-    const hasTurns = Boolean(conversationId && ((state?.laneOrder?.main?.length || 0) > 0 || (conv?._serverTurnCount || 0) > 0));
-    if (!hasTurns) {
-      nav.dataset.empty = 'true';
-      return;
-    }
-    if (!_turnNavigationPromise) {
-      _turnNavigationPromise = loadLazyFeature(
-        'turnNavigation', () => import('../features/conversation-bar/turn-navigation'),
-      ).then((mod) => {
-        _turnNavigationModule = mod;
-        buildTurnNav(_turnNavigationLatestConv);
-        return mod;
-      }).catch((error) => {
-        _turnNavigationPromise = null;
-        throw error;
-      });
-    }
-    return;
-  }
-  if (nav !== _turnNavigationHost) {
-    _mountTurnNavigationWithModule(_turnNavigationModule, nav);
-  }
-  _turnNavigation?.update(conversationId, state || null);
-}
-
-function updateActiveTurn() {
-  const container = typeof _getChatContainer === 'function'
-    ? _getChatContainer() : document.getElementById('chatContainer');
-  const inner = document.getElementById('chatInner');
-  if (container && inner) _turnNavigation?.updateActive(container, inner);
-}
 /* ===== migrated source: ui/swarm_proxy.js ===== */
 /* Demand-loaded proxy for `swarm-runtime.generated.js` (`streaming_swarm_panel.js`
  * + `swarm_live_projection.js`, ~88 KiB raw). Non-swarm conversations pay zero
@@ -14003,163 +12876,71 @@ async function _populateFlowMenu() {
 /* ═══ Folder management UI ═══ */
 /* ===== migrated source: main/main_folders_mobile.js ===== */
 /* ═══════════════════════════════════════════════════════════════════
-   main folders mobile — extracted from main.js (split 2026-05-28)
-
-   Folder picker / tabs / drag-drop + sidebar + mobile sheet + mobile backend section.
-
-   This file is concatenated by Vite's module graph BEFORE main.js so
-   the boot IIFE can reference these symbols. Symbols share `window`
-   scope — no imports / exports needed.
+   main folders mobile — lean boot-critical rail/sidebar/composer shell.
+   Folder picker, project settings ports, and tab context menus lazy-load via
+   `folder-actions-runtime.generated.js`; touch swipe gestures live in
+   `mobile-panels-runtime.generated.js`.
    ═══════════════════════════════════════════════════════════════════ */
 
-/** Show a dropdown under the folder-assign button to pick or create a folder */
+let _folderActionsLoaded = false;
+let _folderActionsLoading = null;
+let _folderActionsImpl = null;
+
+function _ensureFolderActionsRuntime() {
+  if (_folderActionsLoaded) return Promise.resolve(_folderActionsImpl);
+  if (!_folderActionsLoading) {
+    const loader = runtimeScope._loadFolderActionsRuntime;
+    if (typeof loader !== 'function') return Promise.resolve(null);
+    const pending = Promise.resolve(loader()).then(() => {
+      _folderActionsImpl = {
+        showFolderPicker: runtimeScope._showFolderPickerImpl,
+        promptCreateFolder: runtimeScope._promptCreateFolderImpl,
+        promptRenameFolder: runtimeScope._promptRenameFolderImpl,
+        confirmDeleteFolder: runtimeScope._confirmDeleteFolderImpl,
+        showFolderTabMenu: runtimeScope._showFolderTabMenuImpl,
+      };
+      _folderActionsLoaded = true;
+      return _folderActionsImpl;
+    }).catch((error) => {
+      if (_folderActionsLoading === pending) _folderActionsLoading = null;
+      console.warn('[FolderActions] lazy load failed:', error);
+      return null;
+    });
+    _folderActionsLoading = pending;
+  }
+  return _folderActionsLoading;
+}
+
 function _showFolderPicker(convId, anchorEl) {
-  // Remove any existing picker
-  _closeFolderPicker();
-  const conv = conversations.find(c => c.id === convId);
-  if (!conv) return;
-
-  const folders = typeof getFolders === 'function' ? getFolders() : [];
-  const picker = document.createElement('div');
-  picker.className = 'folder-picker';
-  picker.id = '_folderPicker';
-
-  let html = `<div class="folder-picker-title">${t('folder.moveToFolder')}</div>`;
-  // "Remove from folder" option if currently in a folder
-  if (conv.folderId) {
-    html += `<div class="folder-picker-item folder-picker-remove" data-folder-id="">` +
-      `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>` +
-      `${t('folder.removeFromFolder')}</div>`;
+  if (_folderActionsImpl?.showFolderPicker) {
+    _folderActionsImpl.showFolderPicker(convId, anchorEl);
+    return;
   }
-  // Existing folders
-  for (const f of folders) {
-    const active = conv.folderId === f.id ? ' active' : '';
-    const dot = f.color ? `<span class="folder-color-dot" style="background:${escapeHtml(f.color)}"></span>` : '';
-    html += `<div class="folder-picker-item${active}" data-folder-id="${escapeHtml(f.id)}">${dot}${escapeHtml(f.name)}</div>`;
-  }
-  // "New folder" option
-  html += `<div class="folder-picker-divider"></div>`;
-  html += `<div class="folder-picker-item folder-picker-new">` +
-    `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>` +
-    `${t('folder.newFolder')}</div>`;
-
-  picker.innerHTML = html;
-
-  // Position near the anchor button
-  document.body.appendChild(picker);
-  const rect = anchorEl.getBoundingClientRect();
-  picker.style.top = Math.min(rect.bottom + 4, window.innerHeight - picker.offsetHeight - 8) + 'px';
-  picker.style.left = Math.min(rect.left, window.innerWidth - picker.offsetWidth - 8) + 'px';
-
-  // Handle clicks
-  picker.addEventListener('click', async (ev) => {
-    ev.stopPropagation();
-    if (!(ev.target instanceof Element)) return;
-    const item = ev.target.closest('.folder-picker-item');
-    if (!item) return;
-
-    if (item.classList.contains('folder-picker-new')) {
-      _closeFolderPicker();
-      _promptCreateFolder(convId);
-      return;
-    }
-    const folderId = item.dataset.folderId;
-    setConversationFolder(convId, folderId || null);
-    _closeFolderPicker();
-    if (folderId) {
-      const f = getFolderById(folderId);
-      if (typeof showToast === 'function') showToast('', t('folder.movedToFolder'), f ? f.name : '', 2000);
-    } else {
-      if (typeof showToast === 'function') showToast('', t('folder.removedFromFolder'), '', 2000);
-    }
-  });
-
-  // Close on outside click
-  setTimeout(() => {
-    document.addEventListener('click', _closeFolderPicker, { once: true });
-  }, 0);
+  void _ensureFolderActionsRuntime().then((impl) => impl?.showFolderPicker?.(convId, anchorEl));
 }
 
-function _closeFolderPicker() {
-  const p = document.getElementById('_folderPicker');
-  if (p) p.remove();
-}
-
-/* Temporary folder-dialog ports: all editor/browser behavior lives in the typed
- * owner. Remove this seam when the retained sidebar composition migrates. */
-let _folderSettingsDialog = null;
-let _folderSettingsRequest = 0;
-
-/** Replace the open project dialog; only the latest request opens once its owner has loaded. */
-function _openFolderSettingsDialog(open) {
-  if (_folderSettingsDialog) _folderSettingsDialog.dispose();
-  _folderSettingsDialog = null;
-  const request = ++_folderSettingsRequest;
-  loadFolderSettingsDialog().then(module => {
-    if (request === _folderSettingsRequest) _folderSettingsDialog = open(module);
-  }).catch(error => {
-    if (typeof showToast === 'function') showToast(error.message || String(error), 'error');
-  });
-}
-
-function _folderSettingsPorts(assignConvId) {
-  return {
-    t,
-    create: async values => {
-      const folder = await createFolder(values.name, values.color, values.projectPaths, values.readOnlyPaths);
-      if (!folder) throw new Error(t('folder.createFailed'));
-      return folder;
-    },
-    onSaved: folder => {
-      if (assignConvId) setConversationFolder(assignConvId, folder.id);
-      renderConversationList();
-    },
-    update: async (id, values) => {
-      const folder = await updateFolder(id, values);
-      if (!folder) throw new Error(t('folder.settings.saveFailed'));
-      renderConversationList();
-      return folder;
-    },
-    reload: async id => {
-      await loadFolders();
-      const folder = getFolderById(id);
-      if (!folder) throw new Error(t('folder.settings.reloadFailed'));
-      return folder;
-    },
-    browse: (path, showHidden, signal) => Api.project.browse(path, showHidden, { onError: 'throw', signal }),
-    mkdir: (parent, name) => Api.project.mkdir(parent, name),
-    rmdir: path => Api.project.rmdir(path),
-    browseStorage: () => window.sessionStorage,
-    recent: () => Api.project.recentList(),
-    recentClear: () => Api.project.recentClear(),
-    remove: async id => {
-      const result = await deleteFolder(id);
-      if (!result) throw new Error(t('folder.deleteFailed'));
-      if (getActiveFolderId() === id) setActiveFolderId(null);
-      renderConversationList();
-      return result;
-    },
-  };
-}
-
-/** Create with a name alone, optionally assigning the captured conversation. */
 function _promptCreateFolder(assignConvId) {
-  const ports = _folderSettingsPorts(assignConvId);
-  if (!assignConvId) ports.onSaved = folder => { setActiveFolderId(folder.id); renderConversationList(); };
-  _openFolderSettingsDialog(module => module.openFolderSettings(ports));
+  if (_folderActionsImpl?.promptCreateFolder) {
+    _folderActionsImpl.promptCreateFolder(assignConvId);
+    return;
+  }
+  void _ensureFolderActionsRuntime().then((impl) => impl?.promptCreateFolder?.(assignConvId));
 }
 
-/** Kept action name for registry compatibility; this is Project settings. */
 function _promptRenameFolder(folderId) {
-  const folder = getFolderById(folderId);
-  if (!folder) return;
-  _openFolderSettingsDialog(module => module.openFolderSettings(_folderSettingsPorts(), folder));
+  if (_folderActionsImpl?.promptRenameFolder) {
+    _folderActionsImpl.promptRenameFolder(folderId);
+    return;
+  }
+  void _ensureFolderActionsRuntime().then((impl) => impl?.promptRenameFolder?.(folderId));
 }
 
-function _confirmDeleteFolder(folderId) {
-  const folder = getFolderById(folderId);
-  if (!folder) return;
-  _openFolderSettingsDialog(module => module.openFolderDeleteConfirmation(t, folder, _folderSettingsPorts().remove));
+function _showFolderTabMenu(folderId, x, y) {
+  if (_folderActionsImpl?.showFolderTabMenu) {
+    _folderActionsImpl.showFolderTabMenu(folderId, x, y);
+    return;
+  }
+  void _ensureFolderActionsRuntime().then((impl) => impl?.showFolderTabMenu?.(folderId, x, y));
 }
 
 /** Toggle the vertical project rail between labeled and icon-only, persisting
@@ -14172,14 +12953,11 @@ function _toggleProjectRail() {
   sidebar.classList.toggle('rail-collapsed', collapsed);
   try { localStorage.setItem(_RAIL_COLLAPSE_KEY, collapsed ? '1' : '0'); }
   catch (e) { console.warn('[rail] persist collapse failed: %s', e); }
-  // Keep the pre-paint html[data-rail] hint in sync so the NEXT load paints at
-  // the matching (full vs collapsed) rail width — zero CLS across the toggle.
   try {
     if (document.documentElement.hasAttribute('data-rail')) {
       document.documentElement.setAttribute('data-rail', collapsed ? 'collapsed' : 'full');
     }
   } catch (e) { /* non-DOM context */ }
-  // Refresh the collapse button's tooltip to match the new state.
   const btn = document.querySelector('.project-rail-collapse');
   if (btn) {
     const tip = collapsed ? t('sidebar.expandRail') : t('sidebar.collapseRail');
@@ -14193,7 +12971,6 @@ function _initFolderTabs() {
   const tabsEl = document.getElementById('folderTabs');
   if (!tabsEl) return;
 
-  // ── Quick "+ New folder" entry point (shown when 0 folders exist) ──
   const quickAdd = document.getElementById('folderQuickAdd');
   if (quickAdd) {
     quickAdd.addEventListener('click', (e) => {
@@ -14201,8 +12978,6 @@ function _initFolderTabs() {
       _promptCreateFolder(null);
     });
   }
-
-  // Click: rail collapse toggle, new-folder footer, or switch project.
 
   const disposeConfigInteractions = installFolderConfigInteractions(tabsEl, {
     settings: _promptRenameFolder,
@@ -14232,7 +13007,6 @@ function _initFolderTabs() {
     setActiveFolderId(folderId || null);
   });
 
-  // Right-click / context menu on folder tabs (rename/delete)
   tabsEl.addEventListener('contextmenu', (e) => {
     if (!(e.target instanceof Element)) return;
     const tab = e.target.closest('.folder-tab');
@@ -14242,11 +13016,6 @@ function _initFolderTabs() {
     _showFolderTabMenu(tab.dataset.folderId, e.clientX, e.clientY);
   });
 
-  /* Touch long-press → rename/delete menu. Mobile browsers don't reliably
-   * fire `contextmenu` on a long-press, so on touch devices that menu was
-   * unreachable. A 500ms hold (cancelled by movement or an early release)
-   * opens the same _showFolderTabMenu. `_lpFired` suppresses the click that
-   * a tap-release would otherwise deliver (which switches folders). */
   if ("ontouchstart" in window) {
     let _lpTimer = null, _lpFired = false, _lpX = 0, _lpY = 0;
     const _lpCancel = () => { if (_lpTimer) { clearTimeout(_lpTimer); _lpTimer = null; } };
@@ -14270,13 +13039,11 @@ function _initFolderTabs() {
     }, { passive: true });
     tabsEl.addEventListener('touchend', _lpCancel, { passive: true });
     tabsEl.addEventListener('touchcancel', _lpCancel, { passive: true });
-    // Swallow the click that follows a long-press so the folder isn't switched.
     tabsEl.addEventListener('click', (e) => {
       if (_lpFired) { _lpFired = false; e.stopPropagation(); e.preventDefault(); }
     }, true);
   }
 
-  // Drag-and-drop: allow dragging conversations onto folder tabs
   tabsEl.addEventListener('dragover', (e) => {
     if (!_dragConvId) return;
     if (!(e.target instanceof Element)) return;
@@ -14313,56 +13080,6 @@ function _initFolderTabs() {
   });
 }
 
-/** Show context menu for a folder tab (rename/delete) */
-function _showFolderTabMenu(folderId, x, y) {
-  // Remove existing
-  const old = document.getElementById('_folderTabMenu');
-  if (old) old.remove();
-
-  const f = getFolderById(folderId);
-  if (!f) return;
-
-  const menu = document.createElement('div');
-  menu.id = '_folderTabMenu';
-  menu.className = 'folder-tab-menu';
-  menu.innerHTML = `
-    <div class="folder-tab-menu-item" data-action="rename">
-      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 3a2.828 2.828 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5L17 3z"/></svg>
-      ${t('folder.settings.title')}
-    </div>
-    <div class="folder-tab-menu-item folder-tab-menu-delete" data-action="delete">
-      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>
-      ${t('folder.deleteAction')}
-    </div>
-  `;
-  document.body.appendChild(menu);
-
-  // Position
-  const mw = menu.offsetWidth, mh = menu.offsetHeight;
-  menu.style.left = Math.min(x, window.innerWidth - mw - 8) + 'px';
-  menu.style.top = Math.min(y, window.innerHeight - mh - 8) + 'px';
-
-  makeFolderContextMenuAccessible(menu);
-
-  menu.addEventListener('click', (e) => {
-    if (!(e.target instanceof Element)) return;
-    const item = e.target.closest('.folder-tab-menu-item');
-    if (!item) return;
-    menu.remove();
-    if (item.dataset.action === 'rename') _promptRenameFolder(folderId);
-    else if (item.dataset.action === 'delete') _confirmDeleteFolder(folderId);
-  });
-
-  // Close on outside click
-  setTimeout(() => {
-    document.addEventListener('click', function _close() {
-      menu.remove();
-      document.removeEventListener('click', _close);
-    }, { once: true });
-  }, 0);
-}
-
-/* ── Drag-and-drop conversations — drag from convList, drop on folder tabs ── */
 let _dragConvId = null;
 function _initFolderDragDrop() {
   const convList = document.getElementById('convList');
@@ -14376,7 +13093,6 @@ function _initFolderDragDrop() {
     e.dataTransfer.effectAllowed = 'move';
     e.dataTransfer.setData('text/plain', item.dataset.convId);
     item.classList.add('conv-dragging');
-    // Highlight folder tabs as drop targets
     setTimeout(() => {
       const tabsEl = document.getElementById('folderTabs');
       if (tabsEl) tabsEl.classList.add('folder-tabs-drop-active');
@@ -14397,22 +13113,18 @@ function _initFolderDragDrop() {
   convList.addEventListener('dragend', _onDragEnd);
 }
 
-
 function toggleSidebar() {
   const sidebar = document.getElementById("sidebar");
   const backdrop = document.getElementById("sidebarBackdrop");
   sidebar.classList.toggle("collapsed");
-  // Mobile only: show/hide backdrop overlay
   if (backdrop) {
     const isDrawer = isDrawerViewport();
     const isOpen = !sidebar.classList.contains("collapsed");
     backdrop.classList.toggle("visible", isDrawer && isOpen);
   }
-  /* Sidebar width change affects available space for toolbar */
-  setTimeout(_scheduleReflow, 250);  /* after sidebar transition finishes */
+  setTimeout(_scheduleReflow, 250);
 }
 
-/* ── Mobile: auto-collapse sidebar on load ── */
 (function initMobileLayout() {
   if (isDrawerViewport()) {
     const sidebar = document.getElementById("sidebar");
@@ -14422,12 +13134,6 @@ function toggleSidebar() {
   }
 })();
 
-/* ═══ Mobile "More" Bottom Sheet ═══
- * Mirrors the state of the desktop toolbar toggles (codeExec, memory,
- * translate, browser, imageGen, humanGuidance, swarm, and Agent Mode).
- * Each item reads the live state from the existing toggle elements. */
-
-// Remove these action-name bridges when the shell binds directly to the typed owner.
 function toggleMobileSheet() {
   composerOptionsSheet.toggle();
 }
@@ -14459,12 +13165,10 @@ function updateMobileSheet() {
     }
   }
 
-  /* Sync each mobile sheet item's .active class with the desktop toggle state.
-   * codeExec / memory are gone — the capability mode owns them now. */
   const map = {
-    mobileTranslate:   "translateToggle",
-    mobileImageGen:    "imageGenToggle",
-    mobileHumanGuidance: "humanGuidanceToggle"
+    mobileTranslate: "translateToggle",
+    mobileImageGen: "imageGenToggle",
+    mobileHumanGuidance: "humanGuidanceToggle",
   };
   let activeCount = agentMode === 'standard' && !activeFlow ? 0 : 1;
   for (const [mobileId, desktopId] of Object.entries(map)) {
@@ -14475,22 +13179,13 @@ function updateMobileSheet() {
     mobileEl.classList.toggle("active", isActive);
     if (isActive) activeCount++;
   }
-  /* Update the "more" button to show if any toggles are active */
   const moreBtn = document.getElementById("mobileMoreBtn");
   if (moreBtn) moreBtn.classList.toggle("has-active", activeCount > 0);
-  /* Also update desktop submenu counts (they still exist in DOM) */
   if (typeof updateSubmenuCounts === "function") updateSubmenuCounts();
-  /* Sync mobile depth section visibility + active state */
   updateMobileDepth();
-  /* Sync the Context section — the compaction entry point (the desktop
-   * context sphere is display:none below 900px, so this is the only mobile
-   * access). Reflect live usage % + disable "compact now" while a task runs
-   * (mirrors the desktop popover's busy guard), and hide "view history" when
-   * this conversation has no compaction snapshots. */
   updateMobileContext();
 }
 
-/** Sync the mobile bottom-sheet Context section with live usage + state. */
 function updateMobileContext() {
   const section = document.getElementById("mobileContextSection");
   if (!section) return;
@@ -14498,8 +13193,6 @@ function updateMobileContext() {
   const summary = (typeof runtimeScope.contextUsageSummary === "function")
     ? runtimeScope.contextUsageSummary() : null;
 
-  /* "Compact now" — while a task is live the server schedules it for the
-   * running reply's next model call instead of rewriting mid-turn. */
   const compactItem = document.getElementById("mobileCompactNow");
   const desc = document.getElementById("mobileCompactDesc");
   const busy = Boolean(conv && typeof convIsBusy === 'function' && convIsBusy(conv));
@@ -14510,7 +13203,6 @@ function updateMobileContext() {
         desc.textContent = (typeof t === "function")
           ? t("compactNow.schedule") : "Compact at the next model call";
       } else if (summary && summary.hasUsage) {
-        /* Show the live percentage so the user sees WHY they'd compact. */
         desc.textContent = (typeof t === "function")
           ? t("mobile.compactUsage", { pct: summary.pct }) : (summary.pct + "% used");
       } else {
@@ -14520,7 +13212,6 @@ function updateMobileContext() {
     }
   }
 
-  /* "View history" — only meaningful when snapshots exist. */
   const histItem = document.getElementById("mobileCompactHistory");
   if (histItem) {
     const hasHistory = !!(summary && summary.compactions > 0);
@@ -14529,9 +13220,6 @@ function updateMobileContext() {
 }
 if (typeof window !== "undefined") runtimeScope.updateMobileContext = updateMobileContext;
 
-/** Run manual compaction from the mobile sheet, then close it. Delegates to
- * the same closure the desktop context sphere uses (reload + re-render +
- * gauge drop + toast), so behaviour is identical across surfaces. */
 function _mobileCompactNow() {
   const item = document.getElementById("mobileCompactNow");
   if (item && item.classList.contains("disabled")) return;
@@ -14546,40 +13234,26 @@ function _mobileCompactNow() {
 }
 if (typeof window !== "undefined") runtimeScope._mobileCompactNow = _mobileCompactNow;
 
-/**
- * Sync the mobile bottom sheet depth bar with the desktop depth bar.
- * Shows/hides the section based on whether the model supports thinking depth.
- */
 function updateMobileDepth() {
   _updateDepthButtons(_composerDepthIntent(config.thinkingDepth));
 }
 
-/* ── Reflow toolbar on window resize / orientation change ── */
-window.addEventListener('resize', (function() {
+window.addEventListener('resize', (function () {
   let tid;
-  /* Remember the last drawer-vs-desktop state so we only act on a CROSSING
-   * (a tablet rotating portrait↔landscape, or a resize past the breakpoint) —
-   * not on every keyboard-driven resize event within the same layout class. */
   let _wasDrawer = (typeof isDrawerViewport === 'function') && isDrawerViewport();
-  return function() {
+  return function () {
     clearTimeout(tid);
-    tid = setTimeout(function() {
+    tid = setTimeout(function () {
       _scheduleReflow();
       const nowDrawer = isDrawerViewport();
       const sidebar = document.getElementById("sidebar");
       const bd = document.getElementById('sidebarBackdrop');
       if (nowDrawer && !_wasDrawer) {
-        /* Crossed INTO the drawer viewport (e.g. landscape→portrait tablet):
-         * the CSS just turned .sidebar into a fixed slide-over. If it was left
-         * expanded from the desktop split it would now cover the chat with no
-         * backdrop, so collapse it — same guard as initMobileLayout on load. */
         if (sidebar && !sidebar.classList.contains("collapsed")) {
           sidebar.classList.add("collapsed");
         }
         if (bd) bd.classList.remove('visible');
       } else if (!nowDrawer && _wasDrawer) {
-        /* Crossed OUT to the pinned two-pane layout: drop the drawer backdrop
-         * (and un-collapse so the desktop sidebar is visible again). */
         if (bd) bd.classList.remove('visible');
         if (sidebar) sidebar.classList.remove("collapsed");
       }
@@ -14588,120 +13262,13 @@ window.addEventListener('resize', (function() {
   };
 })());
 
-/* ── Mobile: swipe-to-open sidebar + swipe-to-close ── */
-(function initMobileGestures() {
-  if (!("ontouchstart" in window)) return;
-
-  let touchStartX = 0, touchStartY = 0, touchDelta = 0, tracking = false, direction = null;
-  const EDGE_WIDTH = 30;       // px from left edge to start tracking
-  const SWIPE_THRESHOLD = 60;  // px to confirm a swipe
-
-  /* A bottom sheet / portaled panel is a modal surface: a horizontal swipe on
-   * it must NOT reach the sidebar-drawer gesture, otherwise the drawer opens
-   * BEHIND the sheet. Covers #mobileSheet, #mobileFlowSheet, the portaled
-   * timer panel and its shared backdrop. */
-  function _isMobileOverlayOpen() {
-    return !!document.querySelector(
-      ".mobile-bottom-sheet.open, .mobile-panel-portaled.visible, " +
-      ".mobile-panel-backdrop.open, .mobile-bottom-sheet-backdrop.open");
-  }
-
-  document.addEventListener("touchstart", function(e) {
-    if (_isMobileOverlayOpen()) { tracking = false; return; }
-    const t = e.touches[0];
-    touchStartX = t.clientX;
-    touchStartY = t.clientY;
-    touchDelta = 0;
-    direction = null;
-    const sidebar = document.getElementById("sidebar");
-    const isCollapsed = sidebar.classList.contains("collapsed");
-    // Track: swipe from left edge to open, or swipe on open sidebar/backdrop to close
-    if (isCollapsed && touchStartX < EDGE_WIDTH) {
-      tracking = true;
-    } else if (!isCollapsed) {
-      tracking = true;
-    }
-  }, { passive: true });
-
-  document.addEventListener("touchmove", function(e) {
-    if (!tracking) return;
-    const t = e.touches[0];
-    const dx = t.clientX - touchStartX;
-    const dy = t.clientY - touchStartY;
-    // Lock direction on first significant move
-    if (!direction) {
-      if (Math.abs(dx) > 8 || Math.abs(dy) > 8) {
-        direction = Math.abs(dx) > Math.abs(dy) ? "horizontal" : "vertical";
-      }
-    }
-    if (direction === "horizontal") {
-      touchDelta = dx;
-    }
-  }, { passive: true });
-
-  document.addEventListener("touchend", function(e) {
-    if (!tracking || direction !== "horizontal") {
-      tracking = false;
-      return;
-    }
-    const sidebar = document.getElementById("sidebar");
-    const isCollapsed = sidebar.classList.contains("collapsed");
-    if (isCollapsed && touchDelta > SWIPE_THRESHOLD) {
-      // Swipe right from edge → open
-      toggleSidebar();
-    } else if (!isCollapsed && touchDelta < -SWIPE_THRESHOLD) {
-      // Swipe left → close
-      toggleSidebar();
-    }
-    tracking = false;
-  }, { passive: true });
-
-  // Mobile: close submenus/dropdowns when tapping outside
-  document.addEventListener("click", function(e) {
-    if (!isMobileViewport()) return;
-    // Close open toolbar submenus
-    document.querySelectorAll(".toolbar-submenu.open").forEach(sub => {
-      if (!sub.contains(/** @type {Node} */ (e.target))) sub.classList.remove("open");
-    });
-    // Close preset dropdown
-    const pw = document.querySelector(".preset-toggle-wrapper.open");
-    if (pw && !pw.contains(/** @type {Node} */ (e.target))) pw.classList.remove("open");
-  });
-})();
-
-/* ── Mobile: auto-collapse sidebar on conversation select ── */
-(function patchMobileConvSelect() {
-  // After the page loads, intercept conversation clicks
-  document.addEventListener("click", function(e) {
-    if (!isDrawerViewport()) return;
-    if (!(e.target instanceof Element)) return;
-    const convItem = e.target.closest(".conv-item");
-    if (convItem) {
-      // Let the real click handler fire first, then close sidebar
-      setTimeout(() => {
-        const sidebar = document.getElementById("sidebar");
-        if (sidebar && !sidebar.classList.contains("collapsed")) {
-          toggleSidebar();
-        }
-      }, 150);
-    }
-  });
-})();
-
-// Paperclip (Lucide) SVG used inline in the input-send hint where the
-// {clip} token appears. 13px so it sits on the text baseline.
 const _CLIP_SVG = '<svg class="input-hint-clip" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m16 6-8.414 8.586a2 2 0 0 0 2.829 2.829l8.414-8.586a4 4 0 1 0-5.657-5.657l-8.379 8.551a6 6 0 1 0 8.485 8.485l8.379-8.551"/></svg>';
 
-// Turn a hint template containing the literal `{clip}` token into safe HTML:
-// every non-token segment is HTML-escaped, the token becomes the inline SVG.
 function _renderHintHtml(tmpl) {
   return String(tmpl).split('{clip}').map(escapeHtml).join(_CLIP_SVG);
 }
 
 function _inputSendHintText() {
-  // Returns the footer hint TEMPLATE for the normal (non-image-gen) input mode,
-  // honoring config.inputSendMode and the current i18n language. The returned
-  // string contains a `{clip}` token; render via _renderHintHtml() into innerHTML.
   const m = (typeof config !== 'undefined' && config && config.inputSendMode) === 'ctrl_enter'
     ? 'ctrl_enter' : 'enter';
   try {
@@ -14715,7 +13282,6 @@ function _inputSendHintText() {
 }
 
 function refreshInputSendHint() {
-  // Update the #inputHint footer if we are not in image-gen mode.
   try {
     if (typeof imageGenMode !== 'undefined' && imageGenMode) return;
     const hint = document.getElementById('inputHint');
@@ -14734,21 +13300,12 @@ function _insertNewlineAtCursor(ta) {
 }
 
 function _getSendMode() {
-  // 'enter' (default) — Enter sends, Ctrl+Enter newline
-  // 'ctrl_enter'      — Ctrl+Enter sends, Enter newline
-  // Shift+Enter always inserts a newline regardless of mode.
   const m = (typeof config !== 'undefined' && config && config.inputSendMode) || 'enter';
   return m === 'ctrl_enter' ? 'ctrl_enter' : 'enter';
 }
 
 function _doSendOrGenerate() {
   if (imageGenMode) { runtimeScope.generateImageDirect?.(); return; }
-  /* Empty-send while streaming = "take over from here" arm gesture.
-   * During streaming the composer button IS the Stop button, so pressing
-   * Enter on an empty input is a free, non-conflicting gesture. If autopilot
-   * is on we queue a Goal continuation behind the current accepted turn. A
-   * non-empty send still queues a real message
-   * (which takes priority over autopilot), so this only fires when empty. */
   const _inp = document.getElementById("userInput");
   const _empty = !(_inp && _inp.value.trim())
     && (typeof pendingImages === 'undefined' || pendingImages.length === 0)
@@ -14758,16 +13315,10 @@ function _doSendOrGenerate() {
     const _streaming = _conv && typeof convIsBusy === 'function'
       && convIsBusy(_conv);
     if (typeof autopilotEnabled !== 'undefined' && autopilotEnabled) {
-      /* Empty-send = the explicit "hand it over" gesture. ARM creates a
-       * cancellable durable continuation when a turn is currently live. */
       if (typeof _maybeArmAutopilot === 'function') _maybeArmAutopilot();
-      /* If the conversation has already finished (no live task), also KICK so
-       * the VU starts composing the next reply now — there is no end-of-turn
-       * hook to fire otherwise. While streaming, queue settlement dispatches
-       * the explicit continuation through the normal turn lane. */
       if (!_streaming && typeof _kickAutopilot === 'function') _kickAutopilot();
     }
-    return;  // never call sendMessage() with empty input
+    return;
   }
   sendMessage();
 }
@@ -14966,148 +13517,32 @@ function closeSidebarSearch() {
   if (restoreFocus) toggle?.focus();
   renderConversationList();
 }
-/* ===== migrated source: diag_collect.js ===== */
-/* ═══════════════════════════════════════════════════════════════════
-   diag_collect.js — one-click diagnostics collector
-
-   Exposes runtimeScope.__tofuCollectDiagnostics(): a Promise<string> resolving to a
-   JSON blob describing the client's current state. The Android WebView shell's
-   "Copy diagnostics" FAB (tofu-android WebScreen.kt) calls this via
-   evaluateJavascript() and writes the result to the NATIVE clipboard, so a user
-   can hand the maintainer exactly the evidence needed when the SPA is wedged.
-
-   HARD RULE: this must NEVER throw and NEVER depend on app state being healthy.
-   Every field is guarded; a partial blob is more useful than an exception. It
-   is strictly read-only and never creates a second transcript request.
-   ═══════════════════════════════════════════════════════════════════ */
-
-(function () {
-  'use strict';
-
-  function _safe(fn, dflt) {
-    try { return fn(); } catch (_) { return dflt; }
-  }
-
-  /* Snapshot the catalog shell and its authoritative TurnState read model. */
-  function _activeConvSnapshot() {
-    return _safe(function () {
-      var id = (typeof activeConvId !== 'undefined') ? activeConvId : null;
-      if (!id || typeof conversations === 'undefined') return { activeConvId: id };
-      var c = conversations.find(function (x) { return x && x.id === id; });
-      if (!c) return { activeConvId: id, found: false };
-      var state = runtimeScope.ConversationTurnRead?.state?.(c);
-      return {
-        activeConvId: id,
-        found: true,
-        turnSnapshotRequired: !!c._turnSnapshotRequired,
-        inMemoryTurnCount: runtimeScope.ConversationTurnRead?.ordered?.(c)?.length || 0,
-        serverTurnCount: c._serverTurnCount || 0,
-        revision: state?.conversationRevision || 0,
-        transport: state?.transport || 'unavailable',
-        activeAttemptCount:
-          runtimeScope.ConversationTurnRead?.activeAttemptIds?.(c)?.length || 0,
-        livePhase: state?.livePhase || null,
-      };
-    }, { error: 'activeConv snapshot failed' });
-  }
-
-  function _surfaceSnapshot() {
-    return _safe(function () {
-      var surface = document.querySelector(
-        '[data-conversation-surface="turn-store"]',
-      );
-      if (!surface) return null;
-      return {
-        conversationId: surface.dataset.conversationId || null,
-        revision: Number(surface.dataset.conversationRevision || 0),
-        transport: surface.dataset.transport || null,
-        turnNodeCount: surface.querySelectorAll('[data-turn-id]').length,
-      };
-    }, null);
-  }
-
-  function _conversationSyncConfig() {
-    return {
-      protocol: 'conversation-sync-v3',
-      authority: 'sidecar-turn-store',
-      browserTranscriptCache: 'none',
-    };
-  }
-
-  function _liveStateProbe() {
-    return _safe(function () {
-      var id = (typeof activeConvId !== 'undefined') ? activeConvId : null;
-      if (!id) return { skipped: 'no active conversation' };
-      var state = runtimeScope.ConversationTurnRead?.state?.(id);
-      if (!state) return {
-        protocol: 'conversation-sync-v3',
-        conversationId: id,
-        skipped: 'TurnStore state unavailable',
-      };
-      return {
-        protocol: 'conversation-sync-v3',
-        conversationId: id,
-        revision: state.conversationRevision || 0,
-        transport: state.transport || 'unavailable',
-        turnCount: runtimeScope.ConversationTurnRead?.ordered?.(id)?.length || 0,
-        activeAttemptCount:
-          runtimeScope.ConversationTurnRead?.activeAttemptIds?.(id)?.length || 0,
-        livePhase: state.livePhase || null,
-      };
-    }, { error: 'live TurnStore probe failed' });
-  }
-
-  function _collectDiagnosticsLegacy() {
-    var blob = {
-      collectedAt: new Date().toISOString(),
-      note: 'Tofu client diagnostics — paste this to the maintainer.',
-      location: _safe(function () { return location.href; }, null),
-      userAgent: _safe(function () { return navigator.userAgent; }, null),
-      viewport: _safe(function () {
-        return {
-          innerWidth: window.innerWidth,
-          innerHeight: window.innerHeight,
-          dpr: window.devicePixelRatio,
-          vh100: document.documentElement.style.getPropertyValue('--vh100') || '(unset)',
-        };
-      }, null),
-      bundle: _safe(function () {
-        var s = document.querySelector('script[src*="bundle-"]');
-        return s ? (s.getAttribute('src') || '').replace(/^.*\//, '') : '(dev, unbundled)';
-      }, null),
-      conversationCount: _safe(function () {
-        return (typeof conversations !== 'undefined') ? conversations.length : null;
-      }, null),
-      conversationSync: _conversationSyncConfig(),
-      surface: _surfaceSnapshot(),
-      activeConv: _activeConvSnapshot(),
-      recentLog: _safe(function () { return (runtimeScope.__tofuDiagRing || []).slice(-60); }, []),
-    };
-    blob.liveStateProbe = _liveStateProbe();
-    return Promise.resolve(JSON.stringify(blob, null, 2));
-  }
-
-  /* Prefer the typed, independently cached Vite chunk when it is available.
-   * Keep the full collector above as rollback authority: stale manifests,
-   * blocked module requests, and older Android WebViews must still produce the
-   * diagnostic blob precisely when the rest of the SPA is unhealthy. */
-  runtimeScope.__tofuCollectDiagnostics = function () {
-    var modern = _safe(function () {
-      return window.TofuModules && window.TofuModules.collectDiagnostics;
-    }, null);
-    if (typeof modern === 'function') {
-      try {
-        return Promise.resolve(modern.call(window.TofuModules)).then(
-          function (value) { return value; },
-          function () { return _collectDiagnosticsLegacy(); }
-        );
-      } catch (_) {
-        return _collectDiagnosticsLegacy();
-      }
+/* ===== migrated source: diag_collect_proxy.js ===== */
+/* Demand-loaded proxy for `diag_collect.js` inside `diag-boot-runtime.generated.js`.
+ * Always prefers `window.TofuModules.collectDiagnostics()` first and falls back
+ * to the lazy legacy collector only when needed. */
+runtimeScope.__tofuCollectDiagnostics = function () {
+  const modern = window.TofuModules && window.TofuModules.collectDiagnostics;
+  const fallback = () => {
+    const load = runtimeScope._loadDiagBootRuntime;
+    if (typeof load === 'function') {
+      return Promise.resolve(load()).then(() => (
+        typeof runtimeScope._collectDiagnosticsLegacyImpl === 'function'
+          ? runtimeScope._collectDiagnosticsLegacyImpl()
+          : JSON.stringify({ collectedAt: new Date().toISOString(), error: 'legacy collector unavailable' })
+      ));
     }
-    return _collectDiagnosticsLegacy();
+    return Promise.resolve(JSON.stringify({ collectedAt: new Date().toISOString(), error: 'diagnostics loader unavailable' }));
   };
-})();
+  if (typeof modern === 'function') {
+    try {
+      return Promise.resolve(modern.call(window.TofuModules)).catch(fallback);
+    } catch (_) {
+      return fallback();
+    }
+  }
+  return fallback();
+};
 /* ===== migrated source: main.js ===== */
 /* ═══════════════════════════════════════════
    main.js — Chat Core, Toolbar, Init
@@ -16827,65 +15262,40 @@ function getCompactionHistory(conversationId) {
 function loadCompactionHistory(conversationId) {
   return CompactionHistoryState.refresh(conversationId);
 }
-/* ===== migrated source: context-bar.js ===== */
-/* Context policy/accounting and manual compaction adapter. Presentation is owned by context-meter.ts. */
+/* ===== migrated source: context_bar_proxy.js ===== */
+/* Demand-loaded proxy for `context-bar-runtime.generated.js` (~54 KiB raw with
+ * `context-meter.ts` and `scheduled-compaction.ts`). Keeps `#/world` and empty
+ * welcome sessions from downloading context-gauge/compaction UI until a
+ * conversation with turns activates or manual compaction is invoked. */
 (function () {
   'use strict';
 
-  /* ── Context-window policy.  The authoritative limits + compaction
-   *    thresholds live in Python (packages/tofu-tasks/src/compaction) and are served
-   *    via /api/v4/server-config → cached on `runtimeScope._contextPolicy` by
-   *    _loadServerConfigAndPopulate().  We DO NOT re-derive them here — a
-   *    hard-coded copy silently drifted (the JS threshold was stuck at 0.82
-   *    vs the real 0.90, and the regex limit table missed learned overrides).
-   *
-   *    Policy shape (see build_context_policy()):
-   *      { default_limit, output_reserve, compaction_reserve,
-   *        summary_trigger_ratio, working_set_tokens,
-   *        per_model: { <model_id>: <limit> } }
-   *
-   *    `_FALLBACK_LIMIT` is used only before the config has loaded (or if the
-   *    fetch failed) — it must never be the primary source of truth. */
-  const _CRIT_THRESHOLD = 0.95;
+  let _loaded = false;
+  let _loading = null;
 
-  function _policy() {
-    return (typeof window !== 'undefined' && runtimeScope._contextPolicy) || null;
-  }
+  const _EXPORTED_NAMES = [
+    'updateContextBar',
+    'flashGaugeForArchive',
+    '_resolveContextLimit',
+    '_resolveContextProfile',
+    'runManualCompaction',
+    'contextUsageSummary',
+  ];
 
-  /* Fraction of the FULL context window at which the server force-compacts.
-   * The server triggers on the lower of `usable * summary_trigger_ratio` and
-   * `working_set_tokens` (when non-zero), where
-   * `usable = limit - output_reserve - compaction_reserve`, so the
-   * full-window fraction is model-dependent. Compute it exactly from the
-   * policy for the given limit; fall back to a conservative 0.82 only until
-   * the policy loads. */
-  function _compactThreshold(limit) {
-    const p = _policy();
-    if (!p || !limit) return 0.82;
-    /* Mirror packages/tofu-compaction/src — a fixed
-     * output_reserve can exceed a small window, so usable is floored at
-     * min_usable_ratio of the limit.  Keep this in lock-step with the server
-     * or the "hot" zone won't line up with the real auto-compact trigger. */
-    const raw = limit - (p.output_reserve || 0) - (p.compaction_reserve || 0);
-    const usable = Math.max(raw, limit * (p.min_usable_ratio || 0.5));
-    if (usable <= 0) return 0.82;
-    const ratio = (p.summary_trigger_ratio || 0.9);
-    const windowTrigger = usable * ratio;
-    const workingSet = Number(p.working_set_tokens || 0);
-    const effectiveTrigger = workingSet > 0
-      ? Math.min(windowTrigger, workingSet)
-      : windowTrigger;
-    return Math.min(0.99, effectiveTrigger / limit);
+  function _publishGlobals() {
+    const target = /** @type {Record<string, unknown>} */ (globalThis);
+    for (const name of _EXPORTED_NAMES) {
+      if (typeof runtimeScope[name] === 'function') target[name] = runtimeScope[name];
+    }
   }
 
   function _resolveContextProfile(modelId, providerId) {
-    const p = _policy();
+    const p = runtimeScope._contextPolicy || null;
     const unknown = { window: null, source: 'unknown', exact: false };
     if (!p || !modelId || !p.per_model) return unknown;
     const key = (providerId || '') + '::' + modelId;
     const value = p.per_model[key] != null ? p.per_model[key] : p.per_model[modelId];
     if (value && typeof value === 'object') return value;
-    /* Compatibility with an older server that returned bare integer entries. */
     if (Number(value) > 0) return { window: Number(value), source: 'legacy', exact: false };
     if (Number(p.default_limit) > 0) {
       return { window: Number(p.default_limit), source: 'legacy_default', exact: false };
@@ -16897,584 +15307,96 @@ function loadCompactionHistory(conversationId) {
     return _resolveContextProfile(modelId, providerId).window;
   }
 
-  function _activeConv() {
-    return getConvById(typeof activeConvId !== 'undefined' ? activeConvId : null);
-  }
-
-  function _activeModel(conv) {
-    if (conv && conv.model) return conv.model;
-    if (typeof config !== 'undefined' && config && config.model) return config.model;
-    if (typeof serverModel !== 'undefined' && serverModel) return serverModel;
-    return '';
-  }
-
-  function _activeProvider(conv) {
-    if (conv && conv.provider_id) return conv.provider_id;
-    if (typeof config !== 'undefined' && config) return config.provider_id || '';
-    return '';
-  }
-
-  /* Reduce a single usage dict (one API round) to "total prompt tokens
-   * sent on that round".  Anthropic convention: prompt_tokens is the
-   * uncached residual only — when cache_* are non-zero and the residual
-   * is <= cache, the real total is inp + cw + cr.  Otherwise (OpenAI
-   * convention) prompt_tokens already includes cache. Mirrors ui.js:1853. */
-  function _promptTokensFromUsage(u) {
-    if (!u) return 0;
-    if (typeof normalizeTokenUsage === 'function') return normalizeTokenUsage(u).totalInputTokens ?? 0;
-    const inp = u.prompt_tokens || u.input_tokens || u.inputTokens || 0;
-    const cw = u.cache_write_tokens || u.cache_creation_input_tokens || u.cacheWriteTokens || 0;
-    const cr = u.cache_read_tokens || u.cache_read_input_tokens || u.cacheReadTokens || 0;
-    return (cw > 0 || cr > 0) && inp < cw + cr ? inp + cw + cr : inp;
-  }
-
-  /* Estimate the size of the prompt the model JUST received — the
-   * closest available proxy for what the NEXT request will look like.
-   * Source priority (most → least live):
-   *
-   *   1. `projection._liveLastRoundUsage.tokensIn` — populated by the
-   *      `round_usage` SSE event (packages/tofu-tasks/src
-   *      :_emit_round_usage) the moment each LLM round lands.  This is
-   *      what makes the gauge move between tool rounds, BEFORE the
-   *      `done` event arrives.  Server-side already normalized
-   *      Anthropic-vs-OpenAI cache convention into a single number.
-   *   1b. `projection.lastRoundUsage.tokensIn` — the durable equivalent of
-   *      (1): the round_usage frame's reading folded into the durable turn
-   *      projection (packages/tofu-turn-lifecycle/src). This is the
-   *      ONLY live source under turn-native protocol, where the v1 SSE lane
-   *      (and its round_usage handler) never runs.
-   *   2. `projection.apiRounds[-1].usage` — populated at settlement.
-   *      Used for completed Turns on reload
-   *      (when `_liveLastRoundUsage` is gone) and at the moment a
-   *      task transitions from streaming to done.
-   *   3. `projection.usage / N` — last-ditch average, ONLY when N is known
-   *      from a non-empty `apiRounds` (e.g. every round's usage read
-   *      zero on stream-anomaly rounds).  `msg.usage` is the
-   *      per-message ACCUMULATED sum across all rounds (see
-   *      packages/tofu-tasks/src) — tokens BILLED, not
-   *      tokens currently in the prompt — so with N unknown it must
-   *      not be presented as a prompt size. Projections with no apiRounds
-   *      show no reading rather
-   *      than a fabricated one.
-   *
-   * Walks assistant Turns newest-first and returns the first usable
-   * reading. Skips zero readings so an in-flight bubble with no usage
-   * yet doesn't shadow the previous turn's number. */
-  function _lastUsageTokens(conv) {
-    if (!conv) return 0;
-    const state = runtimeScope.ConversationTurnRead?.state?.(conv);
-    const turns = runtimeScope.ConversationTurnRead?.ordered?.(conv) || [];
-
-    /* ── Gauge scheme B, correctly ordered by RECENCY (the "ball never drops
-     *    after /compact" bug). A manual compaction rewrites the conversation to
-     *      [system] + [anchor?] + [summary] + [preserved reserve turns...]
-     *    The preserved reserve assistants sit AFTER the summary in ARRAY order
-     *    but ran BEFORE it, so they still carry their PRE-compaction usage (the
-     *    huge old prompt size). A naive newest-by-INDEX walk reads that stale
-     *    number first and the liquid never falls. The summary carries the true
-     *    post-compaction size in `_estimatedPromptTokens` and, being minted at
-     *    compaction time, has the NEWEST timestamp — so if it is at least as
-     *    recent as every real-usage assistant, it must win. A genuinely newer
-     *    real turn (typed after the compaction) naturally supersedes it. */
-    let summaryEst = 0, summaryTs = -1;
-    for (let i = turns.length - 1; i >= 0; i--) {
-      const turn = turns[i];
-      const projection = turn.projection || {};
-      if (turn.actor === 'assistant' && projection._isCompactionSummary
-          && projection._estimatedPromptTokens > 0) {
-        summaryEst = projection._estimatedPromptTokens;
-        summaryTs = projection.timestamp || turn.updatedAt || 0;
-        break;                                   // newest summary by index
-      }
+  function _ensureContextBar() {
+    if (_loaded) return Promise.resolve();
+    if (!_loading) {
+      const loader = runtimeScope._loadContextBarRuntime;
+      if (typeof loader !== 'function') return Promise.resolve();
+      const pending = Promise.resolve(loader()).then(() => {
+        _loaded = true;
+        _publishGlobals();
+      }).catch((error) => {
+        if (_loading === pending) _loading = null;
+        console.warn('[ContextBar] lazy load failed:', error);
+      });
+      _loading = pending;
     }
+    return _loading;
+  }
 
-    for (let i = turns.length - 1; i >= 0; i--) {
-      const turn = turns[i];
-      const m = turn.projection || {};
-      if (turn.actor !== 'assistant') continue;
-      /* A real-usage reading only supersedes the summary estimate when its
-       * message is strictly NEWER than the summary — otherwise it is a
-       * preserved reserve turn that ran before the compaction and carries a
-       * stale (pre-compaction) prompt size. */
-      if (summaryEst > 0 && (m.timestamp || turn.updatedAt || 0) <= summaryTs) continue;
-      // 1. Live in-flight reading from the round_usage SSE event.
-      const liveUsage = state?.liveRoundUsageByTurn?.[turn.turnId];
-      if (liveUsage && liveUsage.tokensIn > 0) {
-        return liveUsage.tokensIn;
-      }
-      // 1b. turn-native turn lane: the same per-round reading, folded into the
-      //     durable turn projection by packages/tofu-turn-lifecycle/src
-      //     (stashed as task._lastRoundUsage by llm_fallback._emit_round_usage
-      //     on every response-authoring round, so it is fresh BETWEEN tool
-      //     rounds — apiRounds only lands at finalize). Riding the projection means it survives
-      //     projection rebuilds, reconnect tail-hydration and slim-delta
-      //     windows, none of which session-only SSE state could. Compaction
-      //     and discarded billing calls remain accounting-only apiRounds.
-      if (m.lastRoundUsage && m.lastRoundUsage.tokensIn > 0) {
-        return m.lastRoundUsage.tokensIn;
-      }
-      // 2. Final apiRounds breakdown (post-done event).
-      if (Array.isArray(m.apiRounds) && m.apiRounds.length) {
-        const authoritativeUsage = typeof latestAgentApiRoundUsage === 'function'
-          ? latestAgentApiRoundUsage(m.apiRounds) : null;
-        if (authoritativeUsage) {
-          const tokens = _promptTokensFromUsage(authoritativeUsage);
-          if (tokens > 0) return tokens;
-        }
-        // Compatibility for isolated retained-section harnesses. Production
-        // composes the typed selector above; this path still excludes both
-        // historical auxiliary row shapes.
-        for (let j = m.apiRounds.length - 1; j >= 0; j--) {
-          const round = m.apiRounds[j] || {};
-          if (round.kind === 'compaction'
-              || /(?:^|[-_])(?:discarded|compaction)(?:$|[-_])/i
-                .test(round.tag || '')) continue;
-          const t = _promptTokensFromUsage(round.usage);
-          if (t > 0) return t;
-        }
-      }
-      // 3. Last-ditch average over the KNOWN round count. The divisor
-      //    comes from apiRounds; a genuinely LEGACY message (pre-turn
-      //    protocol, no `_turnId`) may still fall back to ÷1 — its usage
-      //    IS the whole turn's bill, which for the single-round turns of
-      //    that era equals the prompt. A TURN-NATIVE message missing
-      //    apiRounds is the dropped-projection shape (2026-08-20: the turn-native
-      //    turn projection stripped apiRounds, so every reloaded message
-      //    fell through to ÷1 and presented a 35-round 1.3M bill as one
-      //    prompt — fake "1.3M / 1.1M = 100%" on a real ~170k prompt).
-      //    For those, no reading beats a fabricated one.
-      if (m.usage) {
-        const t = _promptTokensFromUsage(m.usage);
-        const n = typeof agentApiRoundCount === 'function'
-          ? agentApiRoundCount(m.apiRounds)
-          : (Array.isArray(m.apiRounds) && m.apiRounds.length) || 0;
-        if (t > 0 && n > 0) return n > 1 ? Math.round(t / n) : t;
-      }
+  function _activeConvHasActivity() {
+    const cid = runtimeScope.activeConvId;
+    if (!cid || typeof getConvById !== 'function') return false;
+    const conv = getConvById(cid);
+    if (!conv || conv._localOnly) return false;
+    const ordered = runtimeScope.ConversationTurnRead?.ordered?.(conv);
+    if (Array.isArray(ordered) && ordered.length > 0) return true;
+    if (Number(conv._serverTurnCount || 0) > 0) return true;
+    const hist = typeof getCompactionHistory === 'function' ? getCompactionHistory(cid) : null;
+    return Array.isArray(hist) && hist.length > 0;
+  }
+
+  runtimeScope._resolveContextProfile = _resolveContextProfile;
+  runtimeScope._resolveContextLimit = _resolveContextLimit;
+
+  runtimeScope.updateContextBar = function () {
+    if (!_activeConvHasActivity()) {
+      const bar = typeof document !== 'undefined' ? document.getElementById('contextHealthBar') : null;
+      if (bar) bar.hidden = true;
+      return;
     }
-    // 4. No real-usage reading newer than the compaction summary — fall back to
-    //    the server-computed post-compaction estimate (scheme B). This is what
-    //    makes the liquid drop immediately after a /compact even though the
-    //    preserved reserve turns still carry their old usage. Server fact, not
-    //    a client inference.
-    return summaryEst;
-  }
-
-  /* Read compaction history from its endpoint-backed presentation cache.
-   * Transcript Turns carry only the compaction summary block they own. */
-  function _collectCompactions(conv) {
-    if (!conv) return [];
-    return [...(runtimeScope.getCompactionHistory?.(conv.id) || [])];
-  }
-
-  /* Listed archive count, or null while no listing has settled. */
-  function _countCompactions(conv) {
-    const count = conv ? runtimeScope.CompactionHistoryState?.count?.(conv.id) : null;
-    return Number.isFinite(count) ? Math.max(0, count) : null;
-  }
-
-  let _state = null;
-
-  // One manual request per page. It may finish offscreen, but only its own
-  // conversation can display progress; repeated clicks never duplicate POSTs.
-  let _manualCompactionId = null;
-  // Protected or busy conversations answer with a server-held working-view
-  // request; at most one cancellation is in flight per page.
-  const _scheduledCompactions = createScheduledCompactions();
-  let _cancellingCompactionId = null;
-
-  function _turnCount(conv) {
-    return conv ? (runtimeScope.ConversationTurnRead?.ordered?.(conv) || []).length : 0;
-  }
-
-  function _tt(key, fallback, vars) {
-    return (typeof t === 'function') ? t(key, vars) : fallback;
-  }
-
-  function _convHasLiveTask(conv) {
-    return Boolean(conv && typeof convIsBusy === 'function' && convIsBusy(conv));
-  }
-
-  function _meterSnapshot() {
-    const conv = _activeConv();
-    const busy = _convHasLiveTask(conv);
-    const convId = conv ? conv.id : null;
-    const scheduled = _scheduledCompactions.pending(convId, { busy, turns: _turnCount(conv) });
-    const request = scheduled ? _scheduledCompactions.current(convId) : null;
-    const historyRows = _collectCompactions(conv);
-    const latestCompaction = historyRows.length ? historyRows[historyRows.length - 1] : null;
-    return Object.assign({}, contextUsageSummary(), {
-      convId,
-      busy,
-      compactionScheduled: scheduled,
-      compactionAppliesAt: request ? request.appliesAt : null,
-      compactionCancelPending: !!convId && _cancellingCompactionId === convId,
-
-      compacting: !!_manualCompactionId && _manualCompactionId === conv?.id,
-      compactionPending: !!_manualCompactionId,
-      hasHistory: historyRows.length > 0,
-      latestCompaction,
+    void _ensureContextBar().then(() => {
+      if (_loaded && typeof runtimeScope.updateContextBar === 'function') {
+        runtimeScope.updateContextBar();
+      }
     });
-  }
+  };
 
-  function _ensureBar() {
-    if (_state && _state.el.isConnected) return _state;
-    const host = document.getElementById('convStatusStrip');
-    if (!host) return null;
-    if (_state) _state.destroy();
-    _state = createContextMeter({
-      host,
-      translate: _tt,
-      read: _meterSnapshot,
-      onCompact: _runManualCompaction,
-      onCancelScheduled: _cancelScheduledCompaction,
-      onHistory: (convId) => runtimeScope.openCompactionViewer?.(convId),
-      workingFacts: {
-        load: (id, signal) => Api.conversations.workingFacts(id, signal),
-        save: (id, command, signal) => Api.conversations.saveWorkingFact(id, command, signal),
-        consumers: (id, cursor, signal) => Api.conversations.workingFactConsumers(id, cursor, signal),
-      },
+  runtimeScope.flashGaugeForArchive = function (archiveId) {
+    if (archiveId == null) return;
+    void _ensureContextBar().then(() => {
+      if (_loaded && typeof runtimeScope.flashGaugeForArchive === 'function') {
+        runtimeScope.flashGaugeForArchive(archiveId);
+      }
     });
-    return _state;
-  }
+  };
 
-  function _openLiveSummaryCard(convId) { _state?.openLiveSummary(convId); }
-  function _appendLiveSummary(convId, chunk) { _state?.appendLiveSummary(convId, chunk); }
-  function _closeLiveSummaryCard() { _state?.closeLiveSummary(); }
-
-  /* Push handler for the ('compaction', convId) channel. Grows the overlay on
-   * each delta; the terminal states (done/failed) are handled by the POST
-   * closure (which reloads the real card), so here they only stop the stream. */
-  function _onCompactionPush(convId, ev) {
-    if (!ev || (ev.taskId && ev.taskId !== convId)
-        || _manualCompactionId !== convId || _activeConv()?.id !== convId) return;
-    if (ev.type === 'summary_start') {
-      _openLiveSummaryCard(convId);
-    } else if (ev.type === 'summary_delta') {
-      _appendLiveSummary(convId, ev.text || '');
-    }
-    // summary_done / summary_failed: the POST closure takes over (authoritative
-    // hydration + Surface commit or terminal toast), so it owns teardown.
-  }
-
-  /* ── The full success CLOSURE: POST → hydrate Turns → re-render the
-   *    boundary card → refresh context usage (scheme B). Without
-   *    the reload+re-render the user would click and see nothing change
-   *    (the durable Turn graph was rewritten server-side).
-   *
-   * TOAST CONTRACT (do not regress): AT MOST ONE toast per invocation, and it
-   * is always a TERMINAL toast (success / nothing / failed / busy). There is
-   * NO optimistic "starting" toast — the context control conveys in-progress. So
-   * "正在压缩" and "无需压缩" can never appear together. */
-  async function _runManualCompaction(convId) {
-    if (!convId || _manualCompactionId) return;
-    /* A running task never blocks the request: the server schedules a
-     * working-view compaction for its next model call instead. */
-
-    /* Resolve to a single {msg, level} terminal outcome, THEN toast once. */
-    let outcome = null;
-    _manualCompactionId = convId;
-    _doUpdate();
-    /* B: subscribe to the live-summary push channel BEFORE the POST so we don't
-     * miss the summary_start the backend emits as soon as summarization begins.
-     * Best-effort — pushSubscribe may be unavailable (older bundle / no socket);
-     * the POST + reload closure works regardless. */
-    let _pushHandler = null;
-    if (typeof pushSubscribe === 'function') {
-      _pushHandler = (ev) => _onCompactionPush(convId, ev);
-      try { pushSubscribe('compaction', convId, _pushHandler); }
-      catch (e) { console.debug('[compactNow] push subscribe failed', e); _pushHandler = null; }
-    }
-    try {
-      let res;
-      try {
-        res = await Api.compactions.compactNow(convId, {});
-      } catch (err) {
-        const code = err && err.code;
-        if (code === 'nothing_to_compact') {
-          // Not a failure — a neutral, informative note (context already lean).
-          outcome = { msg: _tt('compactNow.nothing', '上下文已很精简，暂无需压缩'), level: 'info' };
-        } else {
-          outcome = { msg: _tt('compactNow.failed', '压缩失败'), level: 'error' };
-        }
-        return;
+  runtimeScope.runManualCompaction = function (convId) {
+    return _ensureContextBar().then(() => {
+      if (_loaded && typeof runtimeScope.runManualCompaction === 'function') {
+        return runtimeScope.runManualCompaction(convId);
       }
-      if (!res || !res.ok) {
-        // Non-throwing client: map the same codes so behavior is identical.
-        const code = res && res.code;
-        if (code === 'nothing_to_compact') {
-          outcome = { msg: _tt('compactNow.nothing', '上下文已很精简，暂无需压缩'), level: 'info' };
-        } else {
-          outcome = { msg: _tt('compactNow.failed', '压缩失败'), level: 'error' };
-        }
-        return;
-      }
-
-      /* Scheduled (protected or busy conversation): nothing was rewritten,
-       * so there is nothing to reload; a model call compacts the working view. */
-      const scheduledConv = getConvById(convId);
-      const scheduled = _scheduledCompactions.accept(convId, res, {
-        busy: _convHasLiveTask(scheduledConv), turns: _turnCount(scheduledConv) });
-      if (scheduled) {
-        outcome = { msg: scheduledCompactionNotice(scheduled, _tt), level: 'info' };
-        return;
-      }
-
-      /* ── CLOSURE: make the rewrite visible ── */
-      try {
-        if (typeof ConvCache !== 'undefined' && ConvCache && ConvCache.remove) {
-          await ConvCache.remove(convId);       // drop stale IDB copy
-        }
-      } catch (e) { console.warn('[compactNow] cache invalidate failed', e); }
-      const c = getConvById(convId);
-      if (c) {
-        c._turnSnapshotRequired = true;                     // force a server re-fetch
-        try {
-          if (typeof hydrateConversationRuntime === 'function') {
-            await hydrateConversationRuntime(convId);
-          }
-        } catch (e) { console.warn('[compactNow] reload failed', e); }
-        if (convId === activeConvId) {
-          runtimeScope.requestAuthoritativeConversationRender(
-            c.id, { forceScroll: false },
-          ); // re-render → boundary card shows
-        }
-      }
-      updateContextBar();                        // gauge scheme B drops the level
-      if (res.archiveId != null && typeof flashGaugeForArchive === 'function') {
-        flashGaugeForArchive(res.archiveId);     // refresh compaction count
-      }
-      const tb = res.tokensBefore || 0, ta = res.tokensAfter || 0;
-      const fmt = (n) => n >= 1000 ? (n / 1000).toFixed(0) + 'k' : String(n);
-      const tokenPrefix = res.tokenCountKind === 'estimated' ? '≈' : '';
-      outcome = {
-        msg: _tt('compactNow.done', '已压缩：{before} → {after} tokens（-{pct}%）',
-                 { before: tokenPrefix + fmt(tb), after: tokenPrefix + fmt(ta),
-                   pct: res.reductionPct != null ? res.reductionPct : 0 }),
-        level: 'success',
-      };
-    } finally {
-      _manualCompactionId = null;
-      _doUpdate();
-      // B: tear down the live-summary stream — the settled boundary card from
-      // the authoritative Surface commit, or the terminal toast, now stands in.
-      if (_pushHandler && typeof pushUnsubscribe === 'function') {
-        try { pushUnsubscribe('compaction', convId, _pushHandler); }
-        catch (e) { console.debug('[compactNow] push unsubscribe failed', e); }
-      }
-      _closeLiveSummaryCard();
-      if (outcome && typeof showToast === 'function') {
-        showToast(outcome.msg, outcome.level);
-      }
-    }
-  }
-
-  /* Withdraw the acknowledged scheduled request; one terminal toast. */
-  async function _cancelScheduledCompaction(convId) {
-    const request = _scheduledCompactions.current(convId);
-    if (!convId || !request || _cancellingCompactionId) return;
-    _cancellingCompactionId = convId;
-    _doUpdate();
-    let outcome = null;
-    try {
-      const result = readCancelledCompaction(
-        await Api.compactions.cancelScheduled(convId, request.requestId));
-      if (!result) throw new Error('Malformed cancellation reply');
-      _scheduledCompactions.forget(convId);
-      outcome = cancelledCompactionNotice(result, _tt);
-    } catch (err) {
-      console.warn('[compactNow] cancel failed', err);
-      outcome = { msg: _tt('compactNow.cancelFailed', 'Could not cancel the scheduled compaction'),
-                  level: 'error' };
-    } finally {
-      _cancellingCompactionId = null;
-      _doUpdate();
-      if (outcome && typeof showToast === 'function') showToast(outcome.msg, outcome.level);
-    }
-  }
-
-  let _scheduled = false;
-
-  function updateContextBar() {
-    if (_scheduled) return;
-    _scheduled = true;
-    requestAnimationFrame(() => {
-      _scheduled = false;
-      _doUpdate();
     });
-  }
+  };
 
-  function _doUpdate() {
-    const s = _ensureBar();
-    if (s) s.update(_meterSnapshot());
-    runtimeScope.syncConversationDock?.();
-  }
-
-  /* Existing event entry point retained; compactions update quietly. */
-  function flashGaugeForArchive(archiveId) {
-    if (archiveId != null) updateContextBar();
-  }
-
-  /* Read real prompt-segment breakdown, throughput, and cumulative session cost
-   * strictly from durable turn projections & live round telemetry (zero invented values). */
-  function _contextTelemetrySummary(conv, used, limit) {
-    const empty = {
-      systemTokens: null,
-      cachedTokens: null,
-      historyTokens: null,
-      headroomTokens: Number(limit) > 0 && used > 0 ? Math.max(0, limit - used) : null,
-      tokensPerSec: null,
-      sessionCostUsd: null,
-    };
-    if (!conv) return empty;
-    const state = runtimeScope.ConversationTurnRead?.state?.(conv);
-    const turns = runtimeScope.ConversationTurnRead?.ordered?.(conv) || [];
-    if (!turns.length) return empty;
-
-    let systemTokens = null;
-    let cachedTokens = null;
-    let tokensPerSec = null;
-    let totalCostUsd = 0;
-    let hasCost = false;
-
-    const positiveNumber = (v) => {
-      const n = Number(v);
-      return Number.isFinite(n) && n > 0 ? n : null;
-    };
-
-    const readCached = (u) => {
-      if (!u || typeof u !== 'object') return null;
-      return positiveNumber(
-        u.cacheReadTokens ?? u.cache_read_tokens ?? u.cache_read_input_tokens ?? u.cachedTokens ?? u.cached_tokens,
-      );
-    };
-    const readSystem = (u) => {
-      if (!u || typeof u !== 'object') return null;
-      return positiveNumber(u.systemTokens ?? u.system_tokens ?? u.systemPromptTokens ?? u.system_prompt_tokens);
-    };
-
-    // Accumulate real session cost across assistant turns.
-    for (let i = 0; i < turns.length; i++) {
-      const turn = turns[i];
-      if (turn.actor !== 'assistant') continue;
-      const proj = turn.projection || {};
-      const costObj = proj.cost && typeof proj.cost === 'object' ? proj.cost : null;
-      const usageObj = proj.usage && typeof proj.usage === 'object' ? proj.usage : null;
-      const usd = positiveNumber(
-        costObj?.costUsd ?? costObj?.cost_usd ?? usageObj?.costUsd ?? usageObj?.cost_usd,
-      );
-      if (usd !== null) {
-        totalCostUsd += usd;
-        hasCost = true;
-      }
-    }
-
-    // Walk newest assistant turn first for latest prompt breakdown & throughput.
-    for (let i = turns.length - 1; i >= 0; i--) {
-      const turn = turns[i];
-      if (turn.actor !== 'assistant') continue;
-      const proj = turn.projection || {};
-      const liveUsage = state?.liveRoundUsageByTurn?.[turn.turnId];
-      const latestApiUsage = Array.isArray(proj.apiRounds) && proj.apiRounds.length
-        ? (typeof latestAgentApiRoundUsage === 'function'
-          ? latestAgentApiRoundUsage(proj.apiRounds)
-          : (proj.apiRounds[proj.apiRounds.length - 1]?.usage || null))
-        : null;
-      const sources = [liveUsage, proj.lastRoundUsage, latestApiUsage, proj.usage];
-
-      if (cachedTokens === null) {
-        for (const src of sources) {
-          const val = readCached(src);
-          if (val !== null) { cachedTokens = val; break; }
-        }
-      }
-      if (systemTokens === null) {
-        for (const src of sources) {
-          const val = readSystem(src);
-          if (val !== null) { systemTokens = val; break; }
-        }
-      }
-      if (tokensPerSec === null) {
-        for (const src of sources) {
-          const explicit = positiveNumber(src?.tokensPerSec ?? src?.tokens_per_sec);
-          if (explicit !== null) { tokensPerSec = explicit; break; }
-        }
-        if (tokensPerSec === null) {
-          const outTok = positiveNumber(
-            liveUsage?.tokensOut ?? liveUsage?.outputTokens ?? proj.lastRoundUsage?.tokensOut
-            ?? latestApiUsage?.completion_tokens ?? latestApiUsage?.output_tokens ?? latestApiUsage?.outputTokens
-            ?? proj.usage?.completion_tokens ?? proj.usage?.output_tokens ?? proj.usage?.outputTokens,
-          );
-          const durMs = positiveNumber(
-            proj.durationMs ?? proj.elapsedMs
-            ?? (turn.updatedAt && turn.createdAt && turn.updatedAt > turn.createdAt
-              ? (turn.updatedAt - turn.createdAt)
-              : null),
-          );
-          if (outTok !== null && durMs !== null) {
-            const sec = durMs > 1000 ? durMs / 1000 : durMs;
-            if (sec > 0) tokensPerSec = outTok / sec;
-          }
-        }
-      }
-      if (cachedTokens !== null && systemTokens !== null && tokensPerSec !== null) break;
-    }
-
-    const boundedSys = systemTokens !== null && used > 0 ? Math.min(used, systemTokens) : systemTokens;
-    const boundedCache = cachedTokens !== null && used > 0
-      ? Math.min(Math.max(0, used - (boundedSys || 0)), cachedTokens)
-      : cachedTokens;
-    const historyTokens = (used > 0 && (boundedSys !== null || boundedCache !== null))
-      ? Math.max(0, used - (boundedSys || 0) - (boundedCache || 0))
-      : null;
-
-    return {
-      systemTokens: boundedSys,
-      cachedTokens: boundedCache,
-      historyTokens,
-      headroomTokens: Number(limit) > 0 && used > 0 ? Math.max(0, limit - used) : null,
-      tokensPerSec,
-      sessionCostUsd: hasCost ? totalCostUsd : null,
-    };
-  }
-
-  /* Read-only accounting snapshot shared with other conversation surfaces. */
-  function contextUsageSummary() {
-    const conv  = _activeConv();
-    const model = _activeModel(conv);
-    const profile = _resolveContextProfile(model, _activeProvider(conv));
+  runtimeScope.contextUsageSummary = function () {
+    const cid = runtimeScope.activeConvId;
+    const conv = cid && typeof getConvById === 'function' ? getConvById(cid) : null;
+    const model = (conv && conv.model) || (config && config.model) || serverModel || '';
+    const provider = (conv && conv.provider_id) || (config && config.provider_id) || '';
+    const profile = _resolveContextProfile(model, provider);
     const limit = profile.window;
-    const used = _lastUsageTokens(conv);
     const known = Number(limit) > 0;
-    const pctRaw = known ? Math.min(1, used / limit) : 0;
-    let zone = known ? 'ok' : 'unknown';
-    if (known && pctRaw >= _CRIT_THRESHOLD)          zone = 'crit';
-    else if (known && pctRaw >= _compactThreshold(limit)) zone = 'hot';
-    else if (known && pctRaw >= 0.60)                     zone = 'warn';
-    const telemetry = _contextTelemetrySummary(conv, used, limit);
+    if (_activeConvHasActivity()) void _ensureContextBar();
     return {
-      used, limit, zone, pctRaw,
-      pct: known ? Math.round(pctRaw * 100) : null,
+      used: 0,
+      limit,
+      zone: known ? 'ok' : 'unknown',
+      pctRaw: 0,
+      pct: known ? 0 : null,
       source: profile.source || 'unknown',
       exact: profile.exact === true,
       known,
-      hasUsage: used > 0,
-      compactions: _countCompactions(conv),
-      ...telemetry,
+      hasUsage: false,
+      compactions: 0,
+      systemTokens: null,
+      cachedTokens: null,
+      historyTokens: null,
+      headroomTokens: null,
+      tokensPerSec: null,
+      sessionCostUsd: null,
     };
-  }
-
-  runtimeScope.updateContextBar = updateContextBar;
-  runtimeScope.flashGaugeForArchive = flashGaugeForArchive;
-  runtimeScope._resolveContextLimit = _resolveContextLimit;
-  runtimeScope._resolveContextProfile = _resolveContextProfile;
-  runtimeScope.runManualCompaction = _runManualCompaction;
-  runtimeScope.contextUsageSummary = contextUsageSummary;
-
-  if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', updateContextBar, { once: true });
-  } else {
-    updateContextBar();
-  }
+  };
 })();
 /* ===== migrated source: background_activity_proxy.js ===== */
 /* Demand-loaded proxy for `background-activity-runtime.generated.js` (~37 KiB raw).
@@ -17584,992 +15506,164 @@ if (!runtimeScope.__presenceWired) {
     ))
   );
 }
-/* ===== migrated source: info-rail.js ===== */
-/* ═══════════════════════════════════════════════════════════════════
-   info-rail.js — Per-turn context note (a fact card, not a UI snapshot)
-
-   Each USER turn carries a small note in the right gutter describing what
-   the turn ACTUALLY ran with. Two-phase lifecycle:
-
-     • SEND (client) — `buildTurnCtxSnapshot()` captures the LIVE toolbar
-       state (workspace roots, tools, modes, model, depth, git branch) and
-       freezes it onto `userMsg._ctx`. This is a best-effort SNAPSHOT and
-       may drift from truth for up to a few seconds — the user can pause in
-       the composer and switch preset / toggle a mode between send and the
-       stream actually starting.
-     • DONE (server-authoritative) — the DONE SSE frame ships the FACT
-       card (`actualModel` / `actualDepth` / `actualModes`).
-       `reconcileTurnCtxCapsule()` OVERWRITES the snapshot
-       fields with those facts, so the note settles as the truth: which
-       model actually answered (after any dispatcher fallback), which
-       thinking depth actually applied, and which run-mode set was live
-       server-side.
-
-   Between SEND and DONE the note may briefly display the send-time
-   snapshot — that is the honest "fact-not-yet-in" state, not a bug.
-
-   ── Live state (branch + checklist) ──
-   Two rows are deliberately LIVE, not frozen: the workspace git branch and
-   the running turn's checklist. A turn is long-lived — the agent can
-   `git checkout` mid-run, and every `todo_write` rewrites the plan — so a
-   send-time snapshot would lie for most of the turn. The rail therefore
-   re-renders those rows from the CURRENT live state on every
-   branch/checklist change, and re-reconciles the persisted snapshot for
-   the ACTIVE turn so a mid-turn reload still paints the latest state.
-   The frozen send-time values stay on the snapshot (`snap.git` as
-   captured at send) for history; the live patch path overwrites them.
-
-   ── Public API ──
-     runtimeScope.buildTurnCtxSnapshot()               — capture current context (or null).
-     runtimeScope.renderTurnCtxNote(snapshot)          — snapshot → { fold, rail } HTML
-        strings (two surfaces with DIFFERENT DOM homes — see renderTurnCtxNote).
-        A bridge: the markup is owned by the typed module
-        frontend/src/conversation/ui/turn-context-rail (see its AGENTS.md);
-        this section only supplies the retained catalog/branch services.
-        Deletion path: the Surface port takes those services directly.
-     runtimeScope.reconcileTurnCtxCapsule(snap, fact)  — overwrite snap in place
-        with facts from the done event; `fact` fields are ALL optional:
-          { actualModel?, actualDepth?, actualModes? }. Returns true when
-          anything changed. Called from sse_pipeline.js on every done frame.
-     runtimeScope.applyProjectGitState(projectData)    — ingest a project
-        status payload ({gitBranch, gitBranches}) into the live branch
-        state; re-renders live rails + notifies on a real switch.
-     runtimeScope.updateTurnCtxTodos(todos, opts)      — ingest a checklist
-        state (todo_write round / done todoState); re-renders live rails.
-     runtimeScope.activateTurnCtxConversation(convId)   — bind the live rows
-        (git + checklist) to a newly-active conversation and CLEAR any
-        previous chat's live state, so a running turn's rows never leak
-        across conversations. Called on conversation open / new-chat.
-   ═══════════════════════════════════════════════════════════════════ */
+/* ===== migrated source: info_rail_proxy.js ===== */
+/* Demand-loaded proxy for `info-rail-runtime.generated.js` (~68 KiB raw with
+ * `turn-context-rail`). Keeps `#/world` and empty welcome boots from paying
+ * for per-turn context-rail layout/markup until a conversation renders turns
+ * or the user focuses the composer. */
 (function () {
   'use strict';
 
-  /* NOTE on global access: the toolbar state (searchMode, browserEnabled,
-   * …) and `config`/`serverModel` are declared with `let` in core.js. Such
-   * top-level `let`/`const` bindings live in the shared SCRIPT lexical scope
-   * — readable as bare identifiers by every classic script (bundled or dev)
-   * — but they are NOT properties of `window`. So we reference them directly,
-   * each guarded by `typeof` against load-order races. Do NOT switch to
-   * `window[name]`: it would always be undefined. */
+  let _loaded = false;
+  let _loading = null;
+  let _pendingMcp = null;
+  let _hasPendingMcp = false;
+  let _pendingConvId = undefined;
+  let _pendingGit = null;
+  let _pendingTodos = null;
+  let _pendingTodosOpts = null;
+  let _pendingReconciles = [];
+  let _needsRerender = false;
+  let _needsTrackSchedule = false;
 
-  function _short(p) {
-    const parts = String(p).split('/').filter(Boolean);
-    if (parts.length <= 2) return p;
-    return parts.slice(-2).join('/');
-  }
+  const _EXPORTED_NAMES = [
+    'buildTurnCtxSnapshot',
+    'renderTurnCtxNote',
+    'reconcileTurnCtxCapsule',
+    'applyMcpToolSummary',
+    'applyProjectGitState',
+    'updateTurnCtxTodos',
+    'activateTurnCtxConversation',
+    'readLiveTurnCtxTodos',
+    'scheduleRailTracks',
+  ];
 
-  /* ── Collect workspace roots from projectState ───────────────────
-   * Returns [{path, short, readOnly}], primary first. */
-  function _collectRoots() {
-    const ps = (typeof projectState !== 'undefined') ? projectState : null;
-    if (!ps || !ps.active || !ps.path) return [];
-    const out = [];
-    out.push({ path: ps.path, short: _short(ps.path), readOnly: !!ps.readOnly });
-    if (Array.isArray(ps.extraRoots)) {
-      for (const r of ps.extraRoots) {
-        const p = typeof r === 'string' ? r : (r && r.path);
-        if (!p || out.some((o) => o.path === p)) continue;
-        const ro = (typeof r === 'object' && r) ? !!r.readOnly : false;
-        out.push({ path: p, short: _short(p), readOnly: ro });
-      }
+  function _publishGlobals() {
+    const target = /** @type {Record<string, unknown>} */ (globalThis);
+    for (const name of _EXPORTED_NAMES) {
+      if (typeof runtimeScope[name] === 'function') target[name] = runtimeScope[name];
     }
-    return out;
   }
 
-  /* ── MCP rail state ──────────────────────────────────────────────
-   * MCP tools are NOT a composer toggle — they come from connected MCP
-   * servers (lib/mcp). The already-required server-config response carries
-   * a compact server/count projection for first paint; Settings carries the
-   * same projection on catalog and per-tool mutation responses. The rail
-   * therefore owns no request, timer, or schema-sized cache. Shape:
-   *   { servers: [{name, count}], total: <enabledToolCount> }. */
-  const _MCP_RAIL_MAX_SERVERS = 64;
-  const _MCP_RAIL_MAX_NAME_CHARS = 120;
-  const _MCP_RAIL_MAX_TOOL_COUNT = 100000;
-  let _mcpRail = { servers: [], total: 0 };
-
-  function applyMcpToolSummary(summary) {
-    const rows = summary && Array.isArray(summary.servers) ? summary.servers : [];
-    const counts = new Map();
-    for (const row of rows) {
-      if (counts.size >= _MCP_RAIL_MAX_SERVERS) break;
-      const name = typeof row?.name === 'string'
-        ? row.name.trim().slice(0, _MCP_RAIL_MAX_NAME_CHARS) : '';
-      const numericCount = Number(row?.count);
-      const count = Number.isFinite(numericCount)
-        ? Math.min(_MCP_RAIL_MAX_TOOL_COUNT, Math.max(0, Math.floor(numericCount))) : 0;
-      if (!name || count < 1 || counts.has(name)) continue;
-      counts.set(name, count);
+  function _ensureInfoRail() {
+    if (_loaded) return Promise.resolve();
+    if (!_loading) {
+      const loader = runtimeScope._loadInfoRailRuntime;
+      if (typeof loader !== 'function') return Promise.resolve();
+      const pending = Promise.resolve(loader()).then(() => {
+        _loaded = true;
+        _publishGlobals();
+        if (_hasPendingMcp && typeof runtimeScope.applyMcpToolSummary === 'function') {
+          const mcp = _pendingMcp;
+          _pendingMcp = null;
+          _hasPendingMcp = false;
+          runtimeScope.applyMcpToolSummary(mcp);
+        }
+        if (_pendingConvId !== undefined && typeof runtimeScope.activateTurnCtxConversation === 'function') {
+          const cid = _pendingConvId;
+          _pendingConvId = undefined;
+          runtimeScope.activateTurnCtxConversation(cid);
+        }
+        if (_pendingGit && typeof runtimeScope.applyProjectGitState === 'function') {
+          const git = _pendingGit;
+          _pendingGit = null;
+          runtimeScope.applyProjectGitState(git);
+        }
+        if (_pendingTodos && typeof runtimeScope.updateTurnCtxTodos === 'function') {
+          const todos = _pendingTodos;
+          const opts = _pendingTodosOpts;
+          _pendingTodos = null;
+          _pendingTodosOpts = null;
+          runtimeScope.updateTurnCtxTodos(todos, opts);
+        }
+        if (_pendingReconciles.length && typeof runtimeScope.reconcileTurnCtxCapsule === 'function') {
+          const items = _pendingReconciles.splice(0);
+          for (const [snap, fact] of items) runtimeScope.reconcileTurnCtxCapsule(snap, fact);
+        }
+        if (_needsRerender) {
+          _needsRerender = false;
+          const cid = runtimeScope.activeConvId;
+          if (cid && typeof runtimeScope.requestAuthoritativeConversationRender === 'function') {
+            runtimeScope.requestAuthoritativeConversationRender(cid, { force: true, forceScroll: false });
+          }
+        }
+        if (_needsTrackSchedule && typeof runtimeScope.scheduleRailTracks === 'function') {
+          _needsTrackSchedule = false;
+          runtimeScope.scheduleRailTracks();
+        }
+      }).catch((error) => {
+        if (_loading === pending) _loading = null;
+        console.warn('[InfoRail] lazy load failed:', error);
+      });
+      _loading = pending;
     }
-    const servers = Array.from(counts, ([name, count]) => ({ name, count }))
-      .sort((left, right) => left.name.localeCompare(right.name));
-    _mcpRail = {
-      servers,
-      total: servers.reduce((sum, row) => sum + row.count, 0),
-    };
+    return _loading;
   }
 
-  /* ── Collect the active-tool set ─────────────────────────────────
-   * Returns [{label, tone}]. Only ENABLED tools are listed (plus the
-   * search mode, which is shown whenever it's not "off", and each
-   * connected MCP server). */
-  function _collectTools() {
-    const out = [];
-    const sm = (typeof searchMode !== 'undefined') ? searchMode : 'off';
-    if (sm && sm !== 'off') {
-      out.push({ label: sm === 'single' ? 'Search' : 'Search ×N', tone: 'search' });
+  runtimeScope._ensureInfoRailRuntime = _ensureInfoRail;
+
+  runtimeScope.buildTurnCtxSnapshot = function () {
+    void _ensureInfoRail();
+    return null;
+  };
+  runtimeScope.renderTurnCtxNote = function (snap) {
+    if (!snap) return '';
+    _needsRerender = true;
+    void _ensureInfoRail();
+    return { fold: '', rail: '' };
+  };
+  runtimeScope.reconcileTurnCtxCapsule = function (snap, fact) {
+    if (snap && fact) _pendingReconciles.push([snap, fact]);
+    void _ensureInfoRail();
+    return false;
+  };
+  runtimeScope.applyMcpToolSummary = function (summary) {
+    _pendingMcp = summary;
+    _hasPendingMcp = true;
+  };
+  runtimeScope.applyProjectGitState = function (data) {
+    _pendingGit = data;
+    if (data && (data.gitBranch || (Array.isArray(data.gitBranches) && data.gitBranches.length))) {
+      void _ensureInfoRail();
     }
-    if (typeof fetchEnabled !== 'undefined' && fetchEnabled) out.push({ label: 'Fetch', tone: 'net' });
-    if (typeof codeExecEnabled !== 'undefined' && codeExecEnabled) out.push({ label: 'Code Exec', tone: 'code' });
-    if (typeof memoryEnabled !== 'undefined' && memoryEnabled) out.push({ label: 'Memory', tone: 'ai' });
-    // Scheduler and Browser are default tools (always on, no toggle) — like
-    // read_files / todo they are intentionally NOT shown as per-turn chips
-    // (would be constant noise). The reconcile rule below still maps the
-    // scheduler fn names defensively.
-    if (typeof imageGenEnabled !== 'undefined' && imageGenEnabled) out.push({ label: 'Image Gen', tone: 'ai' });
-    if (typeof humanGuidanceEnabled !== 'undefined' && humanGuidanceEnabled) out.push({ label: 'Ask User', tone: 'ai' });
-    if (typeof autoTranslate !== 'undefined' && autoTranslate) out.push({ label: 'Translate', tone: 'ai' });
-    // MCP: one chip per connected server, labeled "MCP: <server> ×N".
-    // MCP is on by default (no composer toggle); a server being connected
-    // means its tools are live for the turn.
-    for (const srv of (_mcpRail.servers || [])) {
-      const cnt = srv.count > 1 ? ' ×' + srv.count : '';
-      out.push({ label: 'MCP: ' + srv.name + cnt, tone: 'mcp' });
+  };
+  runtimeScope.updateTurnCtxTodos = function (raw, opts) {
+    _pendingTodos = raw;
+    _pendingTodosOpts = opts;
+    if (raw && ((Array.isArray(raw) && raw.length) || (Array.isArray(raw.todos) && raw.todos.length))) {
+      void _ensureInfoRail();
     }
-    return out;
-  }
-
-  /* ── Collect the active orchestration mode(s) ────────────────────
-   * Modes (Autopilot / Swarm / a named flow) are distinct
-   * from tools: they change HOW the turn runs, not which capability it
-   * can reach. They get their own always-visible badge on the collapsed
-   * bar. A flow supersedes the Autopilot toggle. Returns
-   * [{label, tone:'mode'}]. */
-  function _collectModes() {
-    const out = [];
-    const flow = (typeof activeFlow !== 'undefined') ? activeFlow : '';
-    if (flow) {
-      const name = (typeof _flowDisplayName === 'function') ? _flowDisplayName(flow) : 'Flow';
-      out.push({ label: name, tone: 'mode' });
-    } else {
-      if (typeof autopilotEnabled !== 'undefined' && autopilotEnabled) {
-        const autoLabel = (typeof t === 'function') ? t('toolbar.autopilot') : 'Autonomous';
-        out.push({ label: autoLabel && autoLabel !== 'toolbar.autopilot' ? autoLabel : 'Autonomous', tone: 'mode' });
-      }
+    return false;
+  };
+  runtimeScope.activateTurnCtxConversation = function (convId) {
+    _pendingConvId = convId;
+    _pendingTodos = null;
+    _pendingTodosOpts = null;
+    if (convId) void _ensureInfoRail();
+  };
+  runtimeScope.readLiveTurnCtxTodos = function () {
+    return [];
+  };
+  runtimeScope.scheduleRailTracks = function () {
+    if (typeof document !== 'undefined' && document.querySelector('.turn-ctx')) {
+      _needsTrackSchedule = true;
+      void _ensureInfoRail();
     }
-    return out;
-  }
-
-  /* ── Collect the git branch state ────────────────────────────────
-   * projectState.gitBranch / gitBranches are kept live by
-   * applyProjectGitState (fed by every project status payload). The
-   * snapshot records the primary branch and each root's own branch, so
-   * every workspace line of the rail reads `root:branch`.
-   * Returns { branch, branches: [{path, branch}] } or null. */
-  function _collectGit() {
-    const ps = (typeof projectState !== 'undefined') ? projectState : null;
-    if (!ps) return null;
-    const branches = [];
-    const seen = new Set();
-    const rows = Array.isArray(ps.gitBranches) ? ps.gitBranches : [];
-    for (const row of rows) {
-      const path = typeof row?.path === 'string' ? row.path : '';
-      const branch = typeof row?.branch === 'string' ? row.branch.trim() : '';
-      if (!path || !branch || seen.has(path)) continue;
-      seen.add(path);
-      branches.push({ path, branch: branch.slice(0, 80) });
-    }
-    let branch = typeof ps.gitBranch === 'string' ? ps.gitBranch.trim() : '';
-    if (!branch && branches.length) branch = branches[0].branch;
-    if (!branch) return null;
-    /* A status payload without per-root probes names the primary's branch. */
-    return { branch, branches: branches.length ? branches : [{ path: ps.path || '', branch }] };
-  }
-
-  function _resolveModel() {
-    if (typeof config !== 'undefined' && config && config.model) return config.model;
-    if (typeof serverModel !== 'undefined' && serverModel) return serverModel;
-    return '';
-  }
-  /**
-   * Capture the current context as a plain serializable snapshot.
-   * Returns null when there's nothing worth recording.
-   */
-  function buildTurnCtxSnapshot() {
-    const modelId = _resolveModel();
-    const savedDepth = (typeof config !== 'undefined' && config && config.thinkingDepth) || '';
-    /* The note is a FACT card: it names the depth this turn submits — the
-     * rung the slider paints (_routeThinkingDepth) — never a catalog guess. */
-    const depthRaw = (typeof _routeThinkingDepth === 'function'
-      ? _routeThinkingDepth(savedDepth) : savedDepth) || '';
-    const _isThink = (typeof _isThinkingCapable === 'function') ? _isThinkingCapable(modelId) : false;
-    const snap = {
-      roots: _collectRoots().map((r) => ({ short: r.short, path: r.path, ro: r.readOnly })),
-      tools: _collectTools(),
-      modes: _collectModes(),
-      model: modelId,
-      depth: _isThink ? depthRaw : '',
-      git: _collectGit(),
-      /* The live checklist is attached by the patch path, not here: at
-       * send time there is no list yet (the model writes it DURING the
-       * turn), so a send-time snapshot of `_liveTodos` would be empty
-       * noise. History turns read their final list back off the
-       * persisted snapshot the patch path froze. */
-    };
-    if (!snap.roots.length && !snap.tools.length && !snap.modes.length
-        && !snap.model && !snap.git) return null;
-    return snap;
-  }
-
-  /* Retained services of the typed rail renderer
-   * (frontend/src/conversation/ui/turn-context-rail, the single owner of the
-   * rail's markup): the catalog's model names, the brand marks the model
-   * picker paints, and the branch the workspace is on now. */
-  const _railHost = {
-    text(key, fallback, values) {
-      const localized = t(key, values);
-      if (localized && localized !== key) return localized;
-      return String(fallback).replace(/\{(\w+)\}/g, (token, name) => (
-        values && Object.prototype.hasOwnProperty.call(values, name) ? String(values[name]) : token));
-    },
-    modelLabel(modelId) {
-      return (typeof _modelShortName === 'function') ? _modelShortName(modelId) : modelId;
-    },
-    brandIconHtml(modelId) {
-      if (typeof _brandSvg !== 'function') return '';
-      if (typeof _modelBrand === 'function') return _brandSvg(_modelBrand(modelId), 16);
-      if (typeof _detectBrand === 'function') return _brandSvg(_detectBrand(modelId), 16);
-      return '';
-    },
-    currentGit: _collectGit,
   };
 
-  /**
-   * Render a captured or persisted snapshot into the per-turn context
-   * surfaces: `{fold, rail}` HTML strings, or '' when there is nothing to
-   * show. The two have DIFFERENT DOM homes: the rail (`.turn-ctx`) is a
-   * direct child of the Turn, absolutely positioned into the rail column the
-   * pane owns and stretched into the track its sticky card travels (see
-   * "Rail tracks" below); the fold (`.tctx-fold`)
-   * sits inside `.message-content` and shows exactly when the pane cannot
-   * grant the track. Keep them separate: spliced as one string, the fold
-   * auto-placed into the zero-width rail track and painted nothing.
-   */
-  function _humanizeSnapshotModes(snap) {
-    if (!snap || typeof snap !== 'object' || !Array.isArray(snap.modes) || !snap.modes.length) {
-      return snap;
-    }
-    const autoLabel = (typeof t === 'function') ? t('toolbar.autopilot') : 'Autonomous';
-    const localizedAuto = autoLabel && autoLabel !== 'toolbar.autopilot' ? autoLabel : 'Autonomous';
-    let changed = false;
-    const nextModes = snap.modes.map((m) => {
-      const raw = typeof m === 'string' ? m.trim() : (m && typeof m.label === 'string' ? m.label.trim() : '');
-      if (!/^(?:autopilot|builtin:autopilot)$/i.test(raw)) return m;
-      changed = true;
-      return typeof m === 'string' ? localizedAuto : { ...m, label: localizedAuto };
-    });
-    return changed ? { ...snap, modes: nextModes } : snap;
-  }
-
-  function renderTurnCtxNote(snap) {
-    return renderTurnContextRailHtml(_humanizeSnapshotModes(snap), _railHost) || '';
-  }
-
-  /* "+N" toggle + rail click guard. Delegated at document level so it
-   * survives every re-render of the message list without per-node listener
-   * bookkeeping. Expanding grows the card IN FLOW — no overlay, no paint
-   * containment to escape; the card's CSS height bound absorbs the growth
-   * and the track is unchanged. The card is hit-testable (it scrolls, paths
-   * have hover titles), but a click ANYWHERE inside the rail must never be
-   * seen by a message-level delegated handler — so every rail click is
-   * swallowed here, toggle or not. */
-  function _onTctxClick(ev) {
-    const rail = (ev.target && ev.target.closest)
-      ? ev.target.closest('.turn-ctx') : null;
-    if (!rail) return;
-    const btn = ev.target.closest('[data-tctx-more]');
-    if (btn) {
-      /* The toggle sits on its section heading and gates the hidden
-       * .tctx-overflow group of the same row. Search the toggle's parent
-       * first, then the row, so a differently-shaped row (checklist) still
-       * resolves its own overflow. */
-      const scope = btn.parentNode;
-      const row = btn.closest('.tctx-row');
-      const hidden = (scope && scope.querySelector('.tctx-overflow'))
-        || (row && row.querySelector('.tctx-overflow'));
-      if (hidden) {
-        const opening = hidden.hasAttribute('hidden');
-        if (opening) hidden.removeAttribute('hidden');
-        else hidden.setAttribute('hidden', '');
-        btn.setAttribute('aria-expanded', opening ? 'true' : 'false');
-        btn.textContent = opening ? t('turnCtx.showLess') : t('turnCtx.showMore', {count: hidden.children.length});
-      }
-    }
-    ev.stopPropagation();
-  }
-
-  /* ── Rail tracks ─────────────────────────────────────────────────
-   * The rail root (`.turn-ctx`) is absolutely positioned at the TOP of its
-   * own turn's box (out of flow so it never inflates the row). That box is
-   * short — an input turn is often one line — while the round's reply fills
-   * screens below it, and the context must move along with the reading
-   * until the next round arrives (2026-09-08 owner report).
-   *
-   * Each rail root is therefore a TRACK: stretched from its host's top down
-   * to the host of the next visible rail in the same lane, or to the end of
-   * the transcript. Its card (`.tctx-card`) is `position: sticky` inside it
-   * (23-reading-context-rail.css), so the browser does the travel — pinned
-   * under the pane's top edge inside its round, pushed out exactly as the
-   * next round's card arrives, in one continuous motion, in the same frame
-   * as the scroll. The card is bounded by its track and by the pane height
-   * published here, so a card with more facts than fit scrolls within itself
-   * and its last section is reachable from anywhere in the round.
-   *
-   * This replaced a follower that translated each card from a scroll
-   * listener and sized it to the free track below it: the card trailed the
-   * compositor's scroll by a frame or more (worst while a stream kept the
-   * main thread busy), and a card taller than the pane hung below its edge,
-   * unreachable until the reader scrolled to the round's end (2026-11-01
-   * owner report).
-   *
-   * Assistant turns can also carry context; treating only human turns as
-   * boundaries stacks two cards. An input persisted without a context
-   * snapshot is not a boundary: the preceding card keeps its seat beside
-   * that round instead of leaving the gutter empty.
-   *
-   * Script measures LAYOUT only. A track's length is a difference of host
-   * positions, which scrolling never changes; it changes when content inside
-   * or above a round changes size (streaming, disclosures, re-renders, a
-   * rail appearing). The pane height changes with the window and composer.
-   * Resizes are measured before the frame paints; structure changes take a
-   * pass coalesced to the next frame; nothing runs on scroll. */
-  /* Matches `@container chatpane (min-width: 1056px)` in 23-reading-context-rail.css. */
-  const _RAIL_VISIBLE_MIN_WIDTH_PX = 1056;
-  let _railTracksScheduled = false;
-  let _railTracksObserved = [];
-  let _railTracksRO = null;
-  let _railTracksHadVisible = false;
-  /* Per-container IntersectionObserver tracking which turns intersect the
-   * viewport so only the 1-3 visible rounds (plus the single covering host
-   * above the viewport top) receive `data-tctx-in-view="true"` (lifting
-   * content-visibility: auto). Every other off-screen turn keeps
-   * content-visibility: auto untouched. */
-  const _railContainerIO = new WeakMap();
-  const _railVisibleTurns = new WeakMap();
-  const _railObservedTurns = new WeakSet();
-  const _railActiveInViewHosts = new WeakMap();
-  /* The length last written per track: a fractional px value does not
-   * round-trip through the CSSOM serializer, so compare with the write. */
-  const _railTrackLength = new WeakMap();
-
-  function _setRailTrack(rail, length) {
-    if (_railTrackLength.get(rail) === length) return;
-    _railTrackLength.set(rail, length);
-    rail.style.height = length === null ? '' : length + 'px';
-  }
-
-  function _syncVisibleRailHosts(cont) {
-    const visible = _railVisibleTurns.get(cont);
-    const desired = new Set();
-    if (visible && visible.size > 0) {
-      let firstVisible = null;
-      for (const turn of visible) {
-        if (!turn.isConnected) {
-          visible.delete(turn);
-          continue;
-        }
-        if (turn.dataset?.hasContextRail === 'true') desired.add(turn);
-        if (!firstVisible || (firstVisible.compareDocumentPosition(turn) & Node.DOCUMENT_POSITION_PRECEDING)) {
-          firstVisible = turn;
-        }
-      }
-      if (firstVisible && firstVisible.dataset?.hasContextRail !== 'true') {
-        for (let prev = firstVisible.previousElementSibling; prev; prev = prev.previousElementSibling) {
-          if (prev.dataset?.hasContextRail === 'true') {
-            desired.add(prev);
-            break;
-          }
-        }
-      }
-    }
-    if (desired.size === 0) {
-      // First paint before IntersectionObserver delivers initial entries:
-      // keep only the latest railed turn active so the tail rail paints cleanly.
-      const railed = cont.querySelectorAll('.message[data-has-context-rail="true"]');
-      if (railed.length > 0) desired.add(railed[railed.length - 1]);
-    }
-    let prevActive = _railActiveInViewHosts.get(cont);
-    if (!prevActive) {
-      prevActive = new Set();
-      _railActiveInViewHosts.set(cont, prevActive);
-    }
-    let changed = false;
-    for (const host of prevActive) {
-      if (!desired.has(host)) {
-        if (host.isConnected && 'tctxInView' in host.dataset) delete host.dataset.tctxInView;
-        prevActive.delete(host);
-        changed = true;
-      }
-    }
-    for (const host of desired) {
-      if (!prevActive.has(host)) {
-        if (host.dataset.tctxInView !== 'true') host.dataset.tctxInView = 'true';
-        prevActive.add(host);
-        changed = true;
-      }
-    }
-    return changed;
-  }
-
-  function _ensureContainerIntersectionObserver(cont) {
-    if (typeof IntersectionObserver !== 'function') return null;
-    let io = _railContainerIO.get(cont);
-    if (!io) {
-      const visibleSet = new Set();
-      _railVisibleTurns.set(cont, visibleSet);
-      io = new IntersectionObserver((entries) => {
-        for (let i = 0; i < entries.length; i += 1) {
-          const entry = entries[i];
-          if (entry.isIntersecting) visibleSet.add(entry.target);
-          else visibleSet.delete(entry.target);
-        }
-        if (_syncVisibleRailHosts(cont)) _scheduleRailTracks();
-      }, { root: cont, rootMargin: '120px 0px' });
-      _railContainerIO.set(cont, io);
-    }
-    const turns = cont.querySelectorAll('.conversation-turn');
-    for (let i = 0; i < turns.length; i += 1) {
-      const turn = turns[i];
-      if (!_railObservedTurns.has(turn)) {
-        _railObservedTurns.add(turn);
-        io.observe(turn);
-      }
-    }
-    return io;
-  }
-
-  /* Writes only track lengths, the pane height and paint state, none of
-   * which resizes an observed box, so it is safe inside a resize callback.
-   * Strict two-phase read-then-write: reading offsetParent / rects / computed
-   * style after setting --tctx-pane-h or rail.style.height forces a full-tree
-   * style recalc + layout on every container and rail. */
-  function _measureRailTracks() {
-    const containers = document.querySelectorAll('.chat-container');
-    if (!containers.length) {
-      _railTracksHadVisible = false;
-      return;
-    }
-    const hasIO = typeof IntersectionObserver === 'function';
-    let anyLive = false;
-    const plan = [];
-    for (const cont of containers) {
-      const paneClientH = cont.clientHeight;
-      if (paneClientH <= 0) continue;
-      const railVisible = cont.clientWidth >= _RAIL_VISIBLE_MIN_WIDTH_PX;
-      const nextRailVisible = railVisible ? 'true' : 'false';
-      const writeRailVisible = cont.dataset.railVisible !== nextRailVisible;
-      const paneHeight = paneClientH + 'px';
-      const writePaneH = cont.style.getPropertyValue('--tctx-pane-h') !== paneHeight;
-      const hidden = [];
-      const live = [];
-      if (!railVisible) {
-        for (const rail of cont.querySelectorAll('.turn-ctx')) hidden.push(rail);
-      } else {
-        if (hasIO) {
-          _ensureContainerIntersectionObserver(cont);
-          _syncVisibleRailHosts(cont);
-        }
-        for (const rail of cont.querySelectorAll('.turn-ctx')) {
-          if (rail.hidden) {
-            hidden.push(rail);
-            continue;
-          }
-          const host = rail.parentElement;
-          if (hasIO && host && host.dataset?.tctxInView !== 'true') continue;
-          if (rail.offsetParent === null) hidden.push(rail);
-          else live.push(rail);
-        }
-      }
-      if (live.length) anyLive = true;
-      const transcript = live.length ? cont.querySelector('.chat-inner') : null;
-      let tracks = null;
-      if (live.length && transcript) {
-        const contR = cont.getBoundingClientRect();
-        /* The last track ends with the transcript's in-flow content, or at the
-         * pane's bottom while the transcript is shorter than the pane. Never
-         * the scroll height, which a track's own extent could feed. */
-        const end = Math.max(transcript.getBoundingClientRect().bottom,
-          contR.top + cont.clientTop + paneClientH - cont.scrollTop);
-        /* Pre-index the next visible railed sibling per host in one linear pass
-         * across all railed hosts in this container so in-view tracks end cleanly
-         * at the next railed round even when that next round is still off-screen. */
-        const nextHostByHost = new Map();
-        const lastHostByLane = new Map();
-        for (const rail of cont.querySelectorAll('.turn-ctx')) {
-          if (rail.hidden) continue;
-          const host = rail.parentElement;
-          const lane = host?.parentElement;
-          if (!host || !lane) continue;
-          const prev = lastHostByLane.get(lane);
-          if (prev && prev !== host) nextHostByHost.set(prev, host);
-          lastHostByLane.set(lane, host);
-        }
-        const hostTopCache = new Map();
-        /* Every .tctx-card inside one container shares the same padding/border
-         * tokens, so read computed insets once per container instead of per rail. */
-        let sharedInsets = null;
-        tracks = live.map((rail) => {
-          const host = rail.parentElement;
-          let nextTop = end;
-          /* The next visible card, a new round's or a railed assistant's,
-           * ends this one. Sibling hosts keep independent lanes from
-           * constraining each other. Hidden/empty rails never reserve a
-           * boundary. */
-          const nextHost = nextHostByHost.get(host);
-          if (nextHost) {
-            let cachedTop = hostTopCache.get(nextHost);
-            if (cachedTop === undefined) {
-              cachedTop = nextHost.getBoundingClientRect().top;
-              hostTopCache.set(nextHost, cachedTop);
-            }
-            nextTop = cachedTop;
-          }
-          const card = rail.querySelector(':scope > .tctx-card');
-          let insets = 0;
-          if (card) {
-            if (sharedInsets === null) {
-              const style = getComputedStyle(card);
-              sharedInsets = (parseFloat(style.paddingTop) || 0) + (parseFloat(style.paddingBottom) || 0)
-                + (parseFloat(style.borderTopWidth) || 0) + (parseFloat(style.borderBottomWidth) || 0);
-            }
-            insets = sharedInsets;
-          }
-          /* From the track's own top: its grid placement inside the host may
-           * start below the host's border edge, and its top never depends on
-           * the length written below. */
-          return { rail, insets,
-            length: Math.max(0, nextTop - rail.getBoundingClientRect().top) };
-        });
-      }
-      plan.push({ cont, paneHeight, writePaneH, nextRailVisible, writeRailVisible, hidden, tracks });
-    }
-    _railTracksHadVisible = anyLive;
-    for (const item of plan) {
-      if (item.writeRailVisible) item.cont.dataset.railVisible = item.nextRailVisible;
-      if (item.writePaneH) item.cont.style.setProperty('--tctx-pane-h', item.paneHeight);
-      for (const rail of item.hidden) {
-        /* Fold mode / empty rail: drop its track so a re-granted rail
-         * never resurrects a stale length. toggle(false) leaves an absent
-         * class untouched; remove() rewrites the class attribute. */
-        _setRailTrack(rail, null);
-        rail.classList.toggle('tctx-no-space', false);
-      }
-      if (!item.tracks) continue;
-      for (const { rail, length, insets } of item.tracks) {
-        _setRailTrack(rail, length);
-        /* A card cannot shrink below its padding, so a shorter track would
-         * paint a sliver of it over the next card. Suppress it without
-         * display:none/hidden, which would drop this rail from the next pass
-         * and prevent recovery when space returns. */
-        rail.classList.toggle('tctx-no-space', length <= insets);
-      }
-    }
-  }
-
-  function _railTrackPass() {
-    /* Partial-DOM guard: bare-node harnesses and SSR shims stub `document`
-     * with only readyState/addEventListener. Bailing here keeps those loads
-     * inert without changing the real-browser path (where querySelectorAll
-     * always exists). */
-    if (typeof document === 'undefined'
-        || typeof document.querySelectorAll !== 'function') return;
-    runtimeScope.mountBackgroundAgents?.();
-    _measureRailTracks();
-    _observeRailTrackLayout();
-  }
-
-  /* Lengthen the tracks before this frame paints. A stream grows the
-   * transcript and follows its end in one frame; a pass a frame later let
-   * the last card paint pushed up by that growth, then snap back. A pane
-   * resize can also move the agent section between card and fold, which
-   * mounts in-flow content and so stays on the coalesced pass. */
-  function _onRailTrackResize(entries) {
-    const containerResized = entries.some((entry) => entry.target.classList.contains('chat-container'));
-    // Short-circuit immediately during streaming growth (.chat-inner resize)
-    // when zero visible .turn-ctx rails exist in the viewport.
-    if (!containerResized && !_railTracksHadVisible) return;
-    _scheduleRailTracks();
-  }
-
-  /* chat-inner's box changes with streaming growth and every content resize;
-   * the chat container's with the window, sidebar, drawer and composer (the
-   * pane height). Track writes never change these observed boxes, so the
-   * observer cannot self-feed. Explicit commit notifications
-   * (`runtimeScope.scheduleRailTracks`) replace the old subtree MutationObserver
-   * on `.chat-container` so streaming tokens never wake a DOM mutation scan. */
-  function _observeRailTrackLayout() {
-    if (typeof ResizeObserver === 'undefined') return;
-    const nodes = [];
-    document.querySelectorAll('.chat-container').forEach((c) => {
-      nodes.push(c);
-      const inner = c.querySelector('.chat-inner');
-      if (inner) nodes.push(inner);
-      _ensureContainerIntersectionObserver(c);
-    });
-    const same = nodes.length === _railTracksObserved.length
-      && nodes.every((n, i) => n === _railTracksObserved[i]);
-    if (same) return;
-    if (_railTracksRO) _railTracksRO.disconnect();
-    else _railTracksRO = new ResizeObserver(_onRailTrackResize);
-    _railTracksObserved = nodes;
-    nodes.forEach((n) => _railTracksRO.observe(n));
-  }
-
-  function _scheduleRailTracks() {
-    if (_railTracksScheduled) return;
-    _railTracksScheduled = true;
-    if (typeof requestAnimationFrame !== 'function') {
-      _railTracksScheduled = false;
-      _railTrackPass();
-      return;
-    }
-    requestAnimationFrame(() => {
-      _railTracksScheduled = false;
-      _railTrackPass();
-    });
-  }
-
-  /* Fact-card fields on the done frame the reconcile MAY overwrite. Kept as
-   * a named list so a test / audit can enumerate what "settles" at done. */
-  const _CTX_FACT_FIELDS = ['actualModel', 'actualDepth', 'actualModes'];
-
-  /**
-   * Reconcile a captured/persisted turn-ctx snapshot against the done
-   * frame's authoritative fact card. Mutates `snap` in place; returns true
-   * when anything changed. `fact.actualModel` / `fact.actualDepth` /
-   *      `fact.actualModes` are the server-authoritative record of what
-   *      the turn actually ran with. When present they OVERWRITE
-   *      `snap.model` / `snap.depth` / `snap.modes` verbatim so the note
-   *      settles as the truth after a dispatcher fallback or a preset
-   *      switched in the pause between send and stream-start. See the
-   *      file-header contract at the top for the send-vs-done lifecycle.
-   *
-   * @param {object} snap — a captured/persisted turn-ctx snapshot (msg._ctx).
-   * @param {object} fact — done-event projection; ALL fields optional:
-   *   { actualModel?, actualDepth?, actualModes? }
-   */
-  function reconcileTurnCtxCapsule(snap, fact) {
-    if (!snap || typeof snap !== 'object' || !fact || typeof fact !== 'object') return false;
-    let modes = Array.isArray(snap.modes) ? snap.modes.slice() : [];
-    let changed = false;
-    if (typeof fact.actualModel === 'string' && fact.actualModel
-        && snap.model !== fact.actualModel) {
-      snap.model = fact.actualModel;
-      changed = true;
-    }
-    if (Object.prototype.hasOwnProperty.call(fact, 'actualDepth')) {
-      /* The server echoes the depth the turn ran with. Composer turns submit
-       * the painted rung, so a 'default' echo means the turn really ran on
-       * the destination's default and is shown as such, not as a guess. */
-      const _newDepth = typeof fact.actualDepth === 'string' ? fact.actualDepth : '';
-      if ((snap.depth || '') !== _newDepth) {
-        snap.depth = _newDepth;
-        changed = true;
-      }
-    }
-    if (Array.isArray(fact.actualModes)) {
-      // Full replacement so a mode that was live at send-time but not
-      // actually on the run (or vice versa) reflects truth. Preserve the
-      // {label, tone:'mode'} shape the renderer expects, and humanize any
-      // legacy raw "Autopilot" label into the active localized product term.
-      const autoLabel = (typeof t === 'function') ? t('toolbar.autopilot') : 'Autonomous';
-      const localizedAuto = autoLabel && autoLabel !== 'toolbar.autopilot' ? autoLabel : 'Autonomous';
-      const _newModes = fact.actualModes
-        .filter((m) => m && typeof m.label === 'string' && m.label)
-        .map((m) => {
-          const raw = m.label.trim();
-          const label = /^(?:autopilot|builtin:autopilot)$/i.test(raw) ? localizedAuto : raw;
-          return { label, tone: 'mode' };
-        });
-      const _sameLen = _newModes.length === modes.length;
-      const _sameLabels = _sameLen && _newModes.every(
-        (m, i) => modes[i] && modes[i].label === m.label);
-      if (!_sameLabels) {
-        snap.modes = _newModes;
-        changed = true;
-      }
-    }
-    return changed;
-  }
-  reconcileTurnCtxCapsule._FACT_FIELDS = _CTX_FACT_FIELDS;
-
-  /* ═══════════════ Live branch + checklist state ═══════════════
-   * The two rows that must move DURING a turn: the workspace git branch
-   * (the agent can `git checkout` mid-run) and the checklist (every
-   * todo_write rewrites it). Everything else on the card is a frozen
-   * send-time snapshot.
-   *
-   * CONVERSATION SCOPING (2026-09-21 cross-chat leak fix): the live state
-   * below belongs to the ACTIVE conversation's IN-FLIGHT turn ONLY. It used
-   * to be applied to EVERY `.turn-ctx` on the page and NEVER reset on a
-   * conversation switch, so one chat's running checklist/branch bled into
-   * every other open conversation — and even overwrote settled turns' own
-   * frozen rows. Now each settled rail keeps the rows frozen into its OWN
-   * snapshot (rendered by renderTurnCtxNote), and the live patch only
-   * rewrites the active conversation's in-flight rail. Switching
-   * conversations clears the live state (see activateTurnCtxConversation)
-   * so nothing carries across chats. */
-  let _liveGit = null;           // { branch, branches:[{path,short,branch}] } | null
-  let _liveTodos = [];           // [{content,status},…] from the latest todo_write
-  let _liveConvId = null;        // active conversation these live rows belong to
-  let _patchScheduled = false;
-
-  function _snapshotLiveState() {
-    return { git: _liveGit, todos: _liveTodos.slice() };
-  }
-
-  /* Reset / re-bind the live rows to a newly-active conversation. Called on
-   * every conversation open / new-chat so a previous chat's running
-   * checklist or branch never leaks into this one. The freshly-rendered
-   * rails show their own per-turn frozen snapshots; live updates resume on
-   * the next git / todo_write event for THIS conversation. */
-  function activateTurnCtxConversation(convId) {
-    const next = (convId == null) ? null : String(convId);
-    if (next === _liveConvId) return;
-    _liveConvId = next;
-    _liveGit = null;
-    _liveTodos = [];
-    _scheduleCtxPatch();
-    runtimeScope.syncConversationDock?.();
-  }
-
-  /* Ingest a project status payload's git fields into the live branch
-   * state. Detects a real branch SWITCH and surfaces it (debug toast) so
-   * a mid-run `git checkout` is visible even off the rail. Returns true
-   * when the primary branch changed. */
-  function applyProjectGitState(data) {
-    if (!data || typeof data !== 'object') return false;
-    const ps = (typeof projectState !== 'undefined') ? projectState : null;
-    if (ps) {
-      if (typeof data.gitBranch === 'string') ps.gitBranch = data.gitBranch;
-      else if (Array.isArray(data.gitBranches) && data.gitBranches.length) {
-        ps.gitBranch = data.gitBranches[0].branch || '';
-      } else if (Object.prototype.hasOwnProperty.call(data, 'gitBranch')) {
-        ps.gitBranch = data.gitBranch;
-      }
-      if (Array.isArray(data.gitBranches)) ps.gitBranches = data.gitBranches;
-    }
-    const next = _collectGit();
-    const prevBranch = _liveGit && _liveGit.branch;
-    const nextBranch = next && next.branch;
-    const changed = prevBranch !== nextBranch;
-    const sameShape = JSON.stringify(_liveGit) === JSON.stringify(next);
-    _liveGit = next;
-    if (!sameShape) {
-      _scheduleCtxPatch();
-      _repaintRailsMissingBranch();
-    }
-    if (changed && nextBranch) {
-      /* A real switch mid-turn: the rail re-renders via the patch above;
-       * this log line is the off-rail signal so the change isn't silent
-       * when the rail track is folded away. */
-      if (typeof debugLog === 'function') {
-        debugLog(
-          (typeof t === 'function'
-            ? t('turnCtx.branchSwitched', { branch: nextBranch })
-            : 'Branch → ' + nextBranch),
-          'info',
-        );
-      }
-    }
-    return changed;
-  }
-
-  /* Turns sent BEFORE the workspace's branch was known froze a snapshot with
-   * no `git` — an engine restart clears the scoped root registry, so the branch
-   * only arrives with the enrichment fetch that follows the saved project
-   * path. Their rails were already painted from those snapshots, so ask the
-   * authoritative surface to repaint; the render path then falls back to the
-   * live branch (`renderTurnCtxNote`) without writing into the frozen record.
-   * Only a conversation that actually has a branch-less human turn with
-   * workspace roots (a root-less turn shows no branch) triggers the repaint,
-   * so this cannot loop. */
-  function _repaintRailsMissingBranch() {
-    const conv = (typeof getActiveConv === 'function') ? getActiveConv() : null;
-    if (!conv || !conv.id) return;
-    const read = runtimeScope.ConversationTurnRead;
-    if (!read || typeof read.ordered !== 'function') return;
-    const missing = (read.ordered(conv) || []).some((turn) => {
-      if (!turn || turn.actor !== 'human') return false;
-      const snap = _turnCtxSnapshot(turn);
-      return !!snap && !snap.git && Array.isArray(snap.roots) && snap.roots.length > 0;
-    });
-    if (!missing) return;
-    if (typeof runtimeScope.requestAuthoritativeConversationRender === 'function') {
-      runtimeScope.requestAuthoritativeConversationRender(conv.id);
-    }
-  }
-
-  /* Ingest a checklist state — from a live todo_write round (results[0]
-   * .todos / round.todos), the done frame's todoState, or a persisted
-   * turn's todoState. Normalizes to the renderer's {content,status}
-   * shape. Re-renders the live rails on change. */
-  function updateTurnCtxTodos(raw, opts) {
-    const list = Array.isArray(raw) ? raw
-      : (raw && Array.isArray(raw.todos) ? raw.todos : null);
-    if (!list) return false;
-    const next = [];
-    for (const item of list) {
-      if (!item || typeof item !== 'object') continue;
-      const content = String(item.content || '').trim();
-      if (!content) continue;
-      next.push({
-        content: content.slice(0, 240),
-        status: (item.status === 'completed' || item.status === 'in_progress'
-          || item.status === 'blocked') ? item.status : 'pending',
-      });
-    }
-    const same = next.length === _liveTodos.length
-      && next.every((x, i) => _liveTodos[i]
-        && _liveTodos[i].content === x.content && _liveTodos[i].status === x.status);
-    if (same) return false;
-    _liveTodos = next;
-    _scheduleCtxPatch();
-    return true;
-  }
-
-  /* Resolve the turn's context snapshot object. The single wire/projection
-   * representation is `projection.contextSnapshot.snapshot` (nested); the
-   * legacy flat `projection._ctx` is deleted on rebind and never present on
-   * an authoritative turn. Returns the nested snapshot so reads AND writes
-   * land where renderTurnCtxNote actually looks (block.value.snapshot). */
-  function _turnCtxSnapshot(turn) {
-    const proj = turn && turn.projection;
-    if (!proj || typeof proj !== 'object') return null;
-    const cs = proj.contextSnapshot;
-    if (cs && typeof cs === 'object' && cs.snapshot && typeof cs.snapshot === 'object') {
-      return cs.snapshot;
-    }
-    return (proj._ctx && typeof proj._ctx === 'object') ? proj._ctx : null;
-  }
-
-  /* Rebuild the branch + checklist rows of the ACTIVE conversation's
-   * IN-FLIGHT rail, in place, from the live state — one rAF batch per
-   * change burst so a rapid todo_write stream never thrashes layout.
-   *
-   * SCOPE: the in-flight turn is TRANSIENT (excluded from
-   * ConversationTurnRead.ordered()) and renders as the LAST human-input
-   * rail in the conversation, so the DOM patch targets that last rail.
-   * Settled turns — in this chat and every other — keep the rows frozen
-   * into their OWN snapshots, which is what kills the cross-chat leak: a
-   * global live state is never broadcast to every rail on the page. The
-   * running turn's authoritative contextSnapshot.snapshot is reconciled
-   * too, so the authoritative re-render and a mid-turn reload keep the
-   * latest branch/list. */
-  function _patchLiveCtxRails() {
-    _patchScheduled = false;
-    if (typeof document === 'undefined'
-        || typeof document.querySelectorAll !== 'function') return;
-    const live = _snapshotLiveState();
-    try {
-      const conv = (typeof getActiveConv === 'function') ? getActiveConv() : null;
-      /* Ignore live state left over from a different conversation. */
-      if (!conv || (_liveConvId !== null && String(conv.id) !== _liveConvId)) return;
-      /* The in-flight turn is TRANSIENT (excluded from ConversationTurnRead
-       * .ordered()) and is always rendered as the LAST human-input rail in
-       * the conversation. Patch that rail's rows in place. Settled turns —
-       * in this chat and every other — keep the rows frozen into their OWN
-       * snapshots, which is what kills the cross-chat leak.
-       *
-       * SCOPE the selector to HUMAN turns (.user-msg). Every turn — human
-       * AND assistant — carries data-turn-id (conversation-surface.ts sets it
-       * unconditionally), and a streaming assistant turn ALSO renders a rail,
-       * one that has NO tctx-head / tools / workspace. Selecting the bare
-       * `[data-turn-id] > .turn-ctx` last-match landed the patch on that
-       * assistant rail during a stream and appended branch+checklist rows
-       * into it — the head-less, rows-piled-on-each-other overlap reported
-       * 2026-09-23. The live branch/checklist belong ONLY on the in-flight
-       * human turn's rail, which always has the full head+tools+workspace. */
-      const rails = document.querySelectorAll('.chat-container .user-msg[data-turn-id] > .turn-ctx');
-      const rail = rails.length ? rails[rails.length - 1] : null;
-      if (rail) {
-        const facts = rail.querySelector('[data-conversation-part="turn-context-content"]') || rail;
-        /* Each workspace line ends with its root's branch (`root:branch`):
-         * rebuild (or remove) that suffix in place. Prefer the live branch
-         * (it moves on a mid-turn `git checkout`); fall back to the branch
-         * derivable from projectState so a gap in the live state never
-         * blanks a branch the workspace is still on. Lines keep snapshot
-         * order, so the first is the primary root. */
-        const gitForRow = live.git || _collectGit();
-        rail.querySelectorAll('[data-tctx-root]').forEach((line, index) => {
-          const html = renderTurnContextRootBranchHtml(gitForRow, line.dataset.tctxRoot, index === 0);
-          const suffix = line.querySelector('[data-tctx-git]');
-          if (suffix) suffix.outerHTML = html;
-          else if (html) line.querySelector('.tctx-path-text')?.insertAdjacentHTML('beforeend', html);
-        });
-        /* Checklist row: rebuild (or remove) in place. */
-        const todoRow = rail.querySelector('[data-tctx-todo]');
-        const todoHtml = renderTurnContextChecklistRowHtml(live.todos, _railHost);
-        if (todoHtml) {
-          if (todoRow) todoRow.outerHTML = todoHtml;
-          else facts.insertAdjacentHTML('beforeend', todoHtml);
-        } else if (todoRow) todoRow.remove();
-      }
-      /* Reconcile the in-flight turn's persisted snapshot so the authoritative
-       * re-render (and a mid-turn reload) keeps the latest branch/list. Find
-       * the running assistant turn's parent human turn and write into its
-       * contextSnapshot.snapshot — the same object the rail renders from. */
-      const read = runtimeScope.ConversationTurnRead;
-      if (read && typeof read.ordered === 'function') {
-        const turns = read.ordered(conv) || [];
-        for (let i = turns.length - 1; i >= 0; i--) {
-          const turn = turns[i];
-          if (!turn || turn.actor !== 'assistant') continue;
-          if (!(turn.status === 'pending' || turn.status === 'running')) break;
-          for (let j = i - 1; j >= 0; j--) {
-            const ut = turns[j];
-            if (!ut || ut.actor !== 'human') break;
-            const snap = _turnCtxSnapshot(ut);
-            if (snap) {
-              if (live.git) snap.git = live.git;
-              snap.todos = live.todos.slice();
-            }
-            break;
-          }
-          break;
-        }
-      }
-    } catch (_e) { /* best-effort reconcile; settled rails already correct */ }
-    runtimeScope.syncConversationDock?.();
-  }
-
-  function _scheduleCtxPatch() {
-    if (_patchScheduled) return;
-    _patchScheduled = true;
-    if (typeof requestAnimationFrame !== 'function') {
-      _patchLiveCtxRails();
-      return;
-    }
-    requestAnimationFrame(_patchLiveCtxRails);
-  }
-
-  runtimeScope.buildTurnCtxSnapshot = buildTurnCtxSnapshot;
-  runtimeScope.renderTurnCtxNote = renderTurnCtxNote;
-  runtimeScope.reconcileTurnCtxCapsule = reconcileTurnCtxCapsule;
-  runtimeScope.applyMcpToolSummary = applyMcpToolSummary;
-  runtimeScope.applyProjectGitState = applyProjectGitState;
-  runtimeScope.updateTurnCtxTodos = updateTurnCtxTodos;
-  runtimeScope.activateTurnCtxConversation = activateTurnCtxConversation;
-  runtimeScope.readLiveTurnCtxTodos = () => _liveTodos.slice();
-  runtimeScope.scheduleRailTracks = _scheduleRailTracks;
-
-  /* Browser lifecycle: clicks (delegated), one boot pass, and the resize /
-   * mutation observers (re)bound by every pass for layout changes. Scrolling
-   * runs no script: the sticky card travels on its own. MCP state arrives
-   * through existing responses and installs no hook. */
+  // Warm the context-rail chunk when the user focuses the composer so the
+  // very first send captures a full send-time context snapshot synchronously.
   if (typeof document !== 'undefined') {
-    document.addEventListener('click', _onTctxClick);
-    _scheduleRailTracks();
+    const warmOnFocus = (ev) => {
+      if (ev.target && ev.target.id === 'userInput') {
+        document.removeEventListener('focusin', warmOnFocus, true);
+        void _ensureInfoRail();
+      }
+    };
+    document.addEventListener('focusin', warmOnFocus, true);
+    if (typeof retainedCompositionLifecycle !== 'undefined') {
+      retainedCompositionLifecycle.add(() => document.removeEventListener('focusin', warmOnFocus, true));
+    }
   }
 })();
 /* ===== migrated source: mobile_panels_proxy.js ===== */
@@ -19380,6 +16474,22 @@ const ProjectPresentationShellState = Object.freeze({
   },
 });
 
+// Live toolbar/project snapshot port for the demand-loaded info-rail runtime.
+const InfoRailShellState = Object.freeze({
+  get searchMode() { return searchMode; },
+  get fetchEnabled() { return fetchEnabled; },
+  get codeExecEnabled() { return codeExecEnabled; },
+  get memoryEnabled() { return memoryEnabled; },
+  get imageGenEnabled() { return imageGenEnabled; },
+  get humanGuidanceEnabled() { return humanGuidanceEnabled; },
+  get autoTranslate() { return autoTranslate; },
+  get activeFlow() { return activeFlow; },
+  get autopilotEnabled() { return autopilotEnabled; },
+  get serverModel() { return serverModel; },
+  get config() { return config; },
+  get projectState() { return projectState; },
+});
+
 Object.assign(runtimeScope, {
   // Lazy retained feature runtimes declare and validate every lexical service
   // they consume. Keep this list explicit: a moved section must not fall back
@@ -19391,8 +16501,28 @@ Object.assign(runtimeScope, {
   IconDot,
   CompactionHistoryState,
   ImageGenerationComposerState,
+  InfoRailShellState,
   DebugShellState,
   ProjectPresentationShellState,
+  _flowDisplayName,
+  _getChatContainer,
+  _isThinkingCapable,
+  _routeThinkingDepth,
+  createFolder,
+  deleteFolder,
+  errorEnvelopeKindLabel,
+  getFolderById,
+  hydrateConversationRuntime,
+  initCurrentUserId,
+  isDrawerViewport,
+  isMobileViewport,
+  loadFolders,
+  promptNewBranch,
+  resolveBrowserLocalStorage,
+  setActiveFolderId,
+  setConversationFolder,
+  toggleSidebar,
+  updateFolder,
   _applyProjectData,
   _buildSwarmPanelHTML,
   _callTranslateAPI,
@@ -19611,6 +16741,11 @@ Object.defineProperties(runtimeScope, {
     enumerable: false,
     get: () => _registeredModels,
     set: (value) => { if (Array.isArray(value)) _registeredModels = value; },
+  },
+  serverModel: {
+    configurable: false,
+    enumerable: false,
+    get: () => serverModel,
   },
   projectState: {
     configurable: false,

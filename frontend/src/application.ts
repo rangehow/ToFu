@@ -9,7 +9,10 @@ import {
   resolveRuntimeAction,
   setRuntimeService,
 } from './runtime/app-runtime.js';
-import { _i18nLang, _onLanguageChange, t, UI_LANGUAGES, type I18nKey, type UiLanguage } from './i18n';
+import {
+  _i18nLang, _onLanguageChange, ensureI18nDomains, t, UI_LANGUAGES,
+  type I18nDomain, type I18nKey, type UiLanguage,
+} from './i18n';
 import { createLanguageMirror } from './i18n/language-mirror';
 import type { createUsersEndpoints } from './api/endpoint-registry/users';
 import { installPageVisibilityAnimationGuard, setUiTranslator, toast, type ToastHandle } from './ui';
@@ -99,28 +102,33 @@ const routedFeatureEntries = new Set([
   'openOrchestration', '_wireConvSyncPush',
 ]);
 
+const withI18n = <T>(
+  load: () => Promise<T>,
+  ...domains: readonly I18nDomain[]
+): (() => Promise<T>) => () => Promise.all([load(), ensureI18nDomains(...domains)]).then(([mod]) => mod);
+
 const domainLoaders = Object.freeze({
-  world: () => import('./features/world'),
-  settings: () => import('./features/settings'),
-  memory: () => import('./features/memory'),
-  skills: () => import('./features/skills'),
-  paper: () => import('./features/paper'),
-  paperPreview: () => import('./features/paper-preview'),
-  image: () => import('./features/image'),
-  projectBrain: () => import('./features/project-brain'),
-  myday: () => import('./features/myday'),
-  utilityPanels: () => import('./features/utility-panels'),
-  project: () => import('./features/project'),
-  browserExtension: () => import('./features/browser-extension'),
-  diagnosticsPresenters: () => import('./features/diagnostics-presenters'),
-  compactionViewer: () => import('./features/compaction-viewer'),
+  world: withI18n(() => import('./features/world'), 'world', 'devices'),
+  settings: withI18n(() => import('./features/settings'), 'settings', 'knowledge', 'update', 'devices'),
+  memory: withI18n(() => import('./features/memory'), 'settings'),
+  skills: withI18n(() => import('./features/skills'), 'settings'),
+  paper: withI18n(() => import('./features/paper'), 'paper'),
+  paperPreview: withI18n(() => import('./features/paper-preview'), 'paper'),
+  image: withI18n(() => import('./features/image'), 'media'),
+  projectBrain: withI18n(() => import('./features/project-brain'), 'project-brain'),
+  myday: withI18n(() => import('./features/myday'), 'extras'),
+  utilityPanels: withI18n(() => import('./features/utility-panels'), 'update'),
+  project: withI18n(() => import('./features/project'), 'world'),
+  browserExtension: withI18n(() => import('./features/browser-extension'), 'settings'),
+  diagnosticsPresenters: withI18n(() => import('./features/diagnostics-presenters'), 'extras'),
+  compactionViewer: withI18n(() => import('./features/compaction-viewer'), 'compaction-viewer'),
   costPopover: () => import('./features/cost-popover'),
   misc: () => import('./features/misc'),
-  slides: () => import('./features/slides'),
+  slides: withI18n(() => import('./features/slides'), 'media'),
   conversationTools: () => import('./features/conversation-tools'),
-  orchestration: () => import('./features/orchestration'),
-  devices: () => import('./features/devices'),
-  knowledge: () => import('./features/knowledge-workspace'),
+  orchestration: withI18n(() => import('./features/orchestration'), 'orch'),
+  devices: withI18n(() => import('./features/devices'), 'devices'),
+  knowledge: withI18n(() => import('./features/knowledge-workspace'), 'knowledge'),
   infrastructure: () => import('./features/infrastructure'),
 });
 
@@ -273,9 +281,11 @@ setRuntimeService('_uiToast', toast);
 try {
   if (window.location.hash === '#tofu-agent-relay') {
     history.replaceState(null, '', `${window.location.pathname}${window.location.search}#/devices`);
-    void import('./features/devices/relay').then(relay => relay.ensureRelay()).catch((error: unknown) => {
-      console.warn('[modules] device relay deep link failed', error);
-    });
+    void Promise.all([import('./features/devices/relay'), ensureI18nDomains('devices')])
+      .then(([relay]) => relay.ensureRelay())
+      .catch((error: unknown) => {
+        console.warn('[modules] device relay deep link failed', error);
+      });
   }
 } catch (error) {
   console.warn('[modules] device relay deep link location unavailable', error);
@@ -324,7 +334,7 @@ setRuntimeService('renderConvRefChipsSurface', (
  * from fetching the lit-html surface chunk. */
 const ONBOARD_DISMISS_KEY = 'tofu_onboarding_v1_done';
 let onboardingLoaded = false;
-const loadOnboarding = lazySingleton(() => { onboardingLoaded = true; return import('./surfaces/onboarding'); });
+const loadOnboarding = lazySingleton(withI18n(() => { onboardingLoaded = true; return import('./surfaces/onboarding'); }, 'extras'));
 const closeOnboardingAction = (): void => {
   try { window.localStorage.setItem(ONBOARD_DISMISS_KEY, '1'); } catch { /* private mode */ }
   document.getElementById('onboardingModal')?.remove();
@@ -395,12 +405,18 @@ setRuntimeService('_loadTranslationRuntime', () => import('./runtime/translation
 setRuntimeService('_loadUploadRuntime', () => import('./runtime/upload-runtime.generated.js'));
 setRuntimeService('_loadMobilePanelsRuntime', () => import('./runtime/mobile-panels-runtime.generated.js'));
 setRuntimeService('_loadSwarmRuntime', () => import('./features/swarm-runtime'));
-setRuntimeService('_loadToolRoundsRuntime', () => import('./features/tool-rounds-runtime'));
+setRuntimeService('_loadToolRoundsRuntime', withI18n(() => import('./features/tool-rounds-runtime'), 'project-brain'));
 setRuntimeService('_loadBackgroundActivityRuntime', () => import('./runtime/background-activity-runtime.generated.js'));
-setRuntimeService('_loadPresenceRuntime', () => import('./runtime/presence-runtime.generated.js'));
+setRuntimeService('_loadPresenceRuntime', withI18n(() => import('./runtime/presence-runtime.generated.js'), 'world'));
+setRuntimeService('_loadInfoRailRuntime', () => import('./runtime/info-rail-runtime.generated.js'));
+setRuntimeService('_loadContextBarRuntime', () => import('./runtime/context-bar-runtime.generated.js'));
+setRuntimeService('_loadFinishInfoRuntime', () => import('./runtime/finish-info-runtime.generated.js'));
+setRuntimeService('_loadChatPopupsNavRuntime', () => import('./runtime/chat-popups-nav-runtime.generated.js'));
+setRuntimeService('_loadFolderActionsRuntime', () => import('./runtime/folder-actions-runtime.generated.js'));
+setRuntimeService('_loadDiagBootRuntime', () => import('./runtime/diag-boot-runtime.generated.js'));
 /* Deliverable Studio / Cinema Director controller: lazy-loaded on demand so
  * ordinary chat startup pays zero bytes for multimedia studio interactions. */
-setRuntimeService('_loadCinemaDirector', () => import('./conversation/ui/cinema-director/controller'));
+setRuntimeService('_loadCinemaDirector', withI18n(() => import('./conversation/ui/cinema-director/controller'), 'media'));
 /* Background agent dock & swarm projection bundle: lazy-loaded only when a
  * conversation actually carries swarm turns or active background agents. */
 const loadAgentDockBundle = lazySingleton(async () => {
@@ -435,7 +451,7 @@ const openRemoteAccessAction = (): void => {
 setRuntimeService('openRemoteAccess', openRemoteAccessAction);
 registerAction('openRemoteAccess', openRemoteAccessAction);
 
-const loadResourceMountPicker = lazySingleton(() => import('./features/resource-mount-picker'));
+const loadResourceMountPicker = lazySingleton(withI18n(() => import('./features/resource-mount-picker'), 'devices'));
 const toggleResourceMountPickerAction = (...args: unknown[]): void => {
   const event = args[0] instanceof Event ? args[0] : undefined;
   event?.stopPropagation?.();
@@ -448,7 +464,7 @@ const toggleResourceMountPickerAction = (...args: unknown[]): void => {
 setRuntimeService('toggleResourceMountPicker', toggleResourceMountPickerAction);
 registerAction('toggleResourceMountPicker', toggleResourceMountPickerAction);
 
-const loadBrowserSitePacksHub = lazySingleton(() => import('./features/browser-site-packs-hub'));
+const loadBrowserSitePacksHub = lazySingleton(withI18n(() => import('./features/browser-site-packs-hub'), 'devices'));
 const toggleBrowserSitePacksHubAction = (...args: unknown[]): void => {
   const event = args[0] instanceof Event ? args[0] : undefined;
   event?.stopPropagation?.();

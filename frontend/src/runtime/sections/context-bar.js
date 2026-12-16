@@ -68,14 +68,29 @@
     return _resolveContextProfile(modelId, providerId).window;
   }
 
+  function _currentActiveConvId() {
+    if (typeof runtimeScope !== 'undefined' && runtimeScope.activeConvId !== undefined) {
+      return runtimeScope.activeConvId;
+    }
+    return /** @type {any} */ (globalThis).activeConvId ?? null;
+  }
+
+  function _currentServerModel() {
+    if (typeof runtimeScope !== 'undefined' && runtimeScope.serverModel !== undefined) {
+      return runtimeScope.serverModel;
+    }
+    return /** @type {any} */ (globalThis).serverModel || '';
+  }
+
   function _activeConv() {
-    return getConvById(typeof activeConvId !== 'undefined' ? activeConvId : null);
+    return getConvById(_currentActiveConvId());
   }
 
   function _activeModel(conv) {
     if (conv && conv.model) return conv.model;
     if (typeof config !== 'undefined' && config && config.model) return config.model;
-    if (typeof serverModel !== 'undefined' && serverModel) return serverModel;
+    const sm = _currentServerModel();
+    if (sm) return sm;
     return '';
   }
 
@@ -404,7 +419,7 @@
             await hydrateConversationRuntime(convId);
           }
         } catch (e) { console.warn('[compactNow] reload failed', e); }
-        if (convId === activeConvId) {
+        if (convId === _currentActiveConvId()) {
           runtimeScope.requestAuthoritativeConversationRender(
             c.id, { forceScroll: false },
           ); // re-render → boundary card shows

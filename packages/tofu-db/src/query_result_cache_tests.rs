@@ -401,3 +401,66 @@ fn query_result_cache_snapshot_admission_needs_repetition_after_each_publication
     assert_eq!(cache.metrics()["admissionDeferrals"], 4);
     assert_eq!(cache.metrics()["entries"], 1);
 }
+
+#[test]
+fn query_result_cache_prunes_superseded_snapshots_and_preserves_hot_key_probation() {
+    let cache = QueryResultCache::new(65536);
+    let hot_key = request("hot-repeated-key");
+    let snap_key = request("snapshot-scoped");
+    put(&cache, &hot_key, 1);
+    for _ in 0..2 {
+        cache.insert(
+            (&snap_key).into(),
+            snapshot(1),
+            4,
+            Admission::RepeatedSnapshot,
+            || {
+                Some(IrResponse::from_snapshot_cache(
+                    b"null".to_vec(),
+                    Admission::RepeatedSnapshot,
+                ))
+            },
+        );
+    }
+    assert_eq!(cache.metrics()["entries"], 2);
+
+    // Re-applying an identical capacity must be an idempotent no-op.
+    let before = cache.metrics();
+    cache.configure(65536);
+    assert_eq!(cache.metrics()["entries"], before["entries"]);
+    assert_eq!(
+        cache.metrics()["probationObservations"],
+        before["probationObservations"]
+    );
+
+    // Advancing to snapshot 2 must drop all stale snapshot-1 response payloads.
+    cache.prune_stale_snapshot(snapshot(2));
+    assert_eq!(cache.metrics()["entries"], 0);
+    assert_eq!(cache.metrics()["resultAccountedBytes"], 0);
+
+    // Hot `RepeatedKey` was seeded back into probation so its very first insert
+    // at snapshot 2 admits immediately without a deferral round.
+    cache.insert(
+        (&hot_key).into(),
+        snapshot(2),
+        4,
+        Admission::RepeatedKey,
+        || {
+            Some(IrResponse::from_snapshot_cache(
+                b"null".to_vec(),
+                Admission::RepeatedKey,
+            ))
+        },
+    );
+    assert!(cache.get((&hot_key).into(), snapshot(2)).is_some());
+
+    // `RepeatedSnapshot` still requires repetition within snapshot 2.
+    cache.insert(
+        (&snap_key).into(),
+        snapshot(2),
+        4,
+        Admission::RepeatedSnapshot,
+        || panic!("first observation in snapshot 2 must remain deferred"),
+    );
+    assert!(cache.get((&snap_key).into(), snapshot(2)).is_none());
+}

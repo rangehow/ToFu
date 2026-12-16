@@ -1,15 +1,18 @@
 /**
  * Calm Editorial unified multimodal generation controller:
- * - Composer bar (`#igModeToolbar`): 4-modality switcher (图片 / 视频 / 音乐 / 配音),
+ * - Composer bar (`#igModeToolbar`): 4-modality switcher (Image / Video / Music / Speech),
  *   subscription-backed dynamic model picker (zero hardcoded models), schema-driven
  *   primary & advanced parameter controls, first/last frame & reference upload,
- *   subscription provenance & live cost estimate strip.
+ *   subscription provenance & live cost estimate strip — rendered declaratively with `lit-html`.
  * - Standalone Creation Studio & Asset Gallery (`#mediaStudioGalleryModal`):
  *   durable reload hydration from `GET /api/v4/media/generations`, real-time
- *   PushHub `media_generation` updates, in-flight progress cards with Cancel,
- *   lightbox preview, multi-image comparison, Remix, and one-click handoff to
- *   Slides (`produce_slides`) and Narrated Video (`Cinema Director`).
+ *   PushHub `media_generation` updates, visibility-aware sequential fallback polling,
+ *   in-flight progress cards with Cancel, lightbox preview, multi-image comparison,
+ *   Remix, and seamless handoffs to Slides, Cinema/Video, and Paper workspaces.
  */
+import { html, nothing, svg, type TemplateResult } from 'lit-html';
+import { live } from 'lit-html/directives/live.js';
+import { repeat } from 'lit-html/directives/repeat.js';
 import { apiTransport } from '../../api/transport';
 import { createEndpointPorts } from '../../api/endpoint-registry/ports';
 import { createMediaEndpoints } from '../../api/endpoint-registry/media';
@@ -19,12 +22,8 @@ import {
   subscribeTaskPushReconnect,
   subscribeTaskPushStatusChange,
 } from '../../core/task-event-transport';
+import { featureRegistry } from '../../feature-registry';
 import { _i18nLang, t } from '../../i18n';
-
-export type MediaStudioApiClient = ReturnType<typeof createMediaEndpoints>;
-const _defaultMediaApi: MediaStudioApiClient = createMediaEndpoints(
-  createEndpointPorts(apiTransport, () => _i18nLang || 'zh'),
-);
 import type {
   CreateMediaGenerationRequest,
   MediaCapabilitiesCatalog,
@@ -50,11 +49,20 @@ import {
 } from './parameter-controls';
 import {
   jobToMediaCardModel,
-  renderUnifiedMediaCardHtml,
+  sanitizeMediaCardUrl,
   wireUnifiedMediaCardInteractions,
   type UnifiedMediaAssetView,
   type UnifiedMediaCardModel,
 } from './media-card';
+import { renderUnifiedMediaCardTemplate, safeLitRender } from './media-card-view';
+
+export type MediaStudioApiClient = ReturnType<typeof createMediaEndpoints>;
+const _defaultMediaApi: MediaStudioApiClient = createMediaEndpoints(
+  createEndpointPorts(apiTransport, () => _i18nLang || 'zh'),
+);
+
+/** Fallback poll cadence when PushHub is disconnected (existing contract: 2500ms). */
+const MEDIA_JOB_POLL_INTERVAL_MS = 2500;
 
 export interface MediaStudioRuntimePorts {
   api?: MediaStudioApiClient;
@@ -82,6 +90,16 @@ export interface MediaStudioRuntimePorts {
   }) => Promise<void> | void;
 }
 
+export interface ExternalMediaHandoffPayload {
+  modality?: MediaModality;
+  assetUrl?: string;
+  assetId?: string;
+  name?: string;
+  prompt?: string;
+  role?: MediaInputRole;
+  sourceStudio?: 'paper' | 'cinema' | 'slides' | string;
+}
+
 export interface MediaStudioStateSnapshot {
   modality: MediaModality;
   catalog: MediaCapabilitiesCatalog | null;
@@ -97,18 +115,26 @@ export interface MediaStudioStateSnapshot {
   submitting: boolean;
 }
 
-function escapeHtml(raw: string): string {
-  return String(raw)
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
+interface PollEntry {
+  timer: ReturnType<typeof setTimeout> | null;
+  inFlight: boolean;
+  generation: number;
 }
 
-function svgIcon(paths: readonly string[], size = 14): string {
-  const body = paths.map((d) => `<path d="${d}"/>`).join('');
-  return `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${body}</svg>`;
+function svgIconTemplate(paths: readonly string[], size = 14): TemplateResult {
+  return html`<svg
+    width=${size}
+    height=${size}
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    stroke-width="1.9"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+    aria-hidden="true"
+  >
+    ${paths.map((d) => svg`<path d=${d} />`)}
+  </svg>`;
 }
 
 export class UnifiedMediaStudioController {
@@ -129,15 +155,24 @@ export class UnifiedMediaStudioController {
     jobs: [],
     submitting: false,
   };
-  private pollTimers = new Map<string, ReturnType<typeof setInterval>>();
+  private pollStates = new Map<string, PollEntry>();
+  private pollGeneration = 0;
   private pushUnsubscribe: (() => void) | null = null;
   private reconnectUnsubscribe: (() => void) | null = null;
   private statusUnsubscribe: (() => void) | null = null;
+  private lifecycleAbort: AbortController | null = null;
   private modelDropdownOpen = false;
   private mountedToolbar: HTMLElement | null = null;
   private galleryOverlay: HTMLElement | null = null;
+  private galleryBackdropBound = false;
   private lightboxEl: HTMLElement | null = null;
+  private lightboxState: { open: boolean; src: string; caption: string } = {
+    open: false,
+    src: '',
+    caption: '',
+  };
   private globalWired = false;
+  private latestGalleryCards = new Map<string, UnifiedMediaCardModel>();
 
   constructor(doc: Document = document, ports: MediaStudioRuntimePorts = {}) {
     this.doc = doc;
@@ -194,7 +229,6 @@ export class UnifiedMediaStudioController {
       for (const job of resp.generations) {
         byId.set(job.generation_id, job);
       }
-      // Preserve locally-known newer or in-flight jobs if a concurrent list read is stale.
       for (const local of this.state.jobs) {
         const server = byId.get(local.generation_id);
         if (!server) {
@@ -290,6 +324,7 @@ export class UnifiedMediaStudioController {
   openGallery(filter?: MediaModality | 'all'): void {
     if (filter) this.state.galleryFilter = filter;
     this.state.galleryOpen = true;
+    this.ensureGlobalListeners();
     this.ensureGalleryModal();
     this.renderGallery();
     if (this.galleryOverlay) {
@@ -303,11 +338,36 @@ export class UnifiedMediaStudioController {
     this.galleryOverlay?.classList.remove('is-open');
   }
 
+  /** Receive a figure, media asset, or creative prompt from Paper Studio, Slide Studio, or Cinema Director. */
+  receiveExternalAsset(payload: ExternalMediaHandoffPayload): void {
+    const safeUrl = payload.assetUrl ? sanitizeMediaCardUrl(payload.assetUrl) : '';
+    const hasPrompt = Boolean(payload.prompt?.trim());
+    if (!safeUrl && !payload.assetId && !hasPrompt) return;
+    const targetModality: MediaModality = payload.modality === 'video' ? 'video' : 'image';
+    this.ports.enterCreativeMode?.();
+    this.setModality(targetModality);
+    if (safeUrl || payload.assetId) {
+      const role: MediaInputRole = payload.role
+        ?? (targetModality === 'video' ? 'first_frame' : 'reference_image');
+      this.addInputRef({
+        role,
+        asset_id: payload.assetId,
+        url: payload.assetId ? undefined : safeUrl,
+        name: payload.name || t('mediaStudio.remixRefName'),
+      });
+    }
+    this.closeGallery();
+    this.ports.focusPromptInput?.(payload.prompt || '');
+    if (safeUrl || payload.assetId) {
+      this.ports.notify?.(t('mediaStudio.notify.remixLoaded'), 'info');
+    }
+  }
+
   /** Submit current prompt + schema-driven params to `POST /api/v4/media/generations`. */
   async submitFromPrompt(promptRaw: string): Promise<MediaGenerationJob | null> {
     const prompt = promptRaw.trim();
     if (!prompt) {
-      this.ports.notify?.('请先输入创作描述词', 'warn');
+      this.ports.notify?.(t('mediaStudio.notify.enterPrompt'), 'warn');
       return null;
     }
     const model = this.getSelectedModel();
@@ -339,7 +399,7 @@ export class UnifiedMediaStudioController {
       return job;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      this.ports.notify?.(`生成失败：${msg}`, 'error');
+      this.ports.notify?.(t('mediaStudio.notify.failed', { error: msg }), 'error');
       return null;
     } finally {
       this.state.submitting = false;
@@ -373,12 +433,12 @@ export class UnifiedMediaStudioController {
         role: targetModality === 'video' ? 'first_frame' : 'reference_image',
         asset_id: chosenAsset.assetId,
         url: chosenAsset.assetId ? undefined : chosenAsset.url,
-        name: chosenAsset.filename || 'Remix 参考',
+        name: chosenAsset.filename || t('mediaStudio.remixRefName'),
       });
     }
     this.closeGallery();
     this.ports.focusPromptInput?.(card.prompt || '');
-    this.ports.notify?.('已载入 Remix 参考资产与提示词', 'info');
+    this.ports.notify?.(t('mediaStudio.notify.remixLoaded'), 'info');
   }
 
   insertIntoChat(card: UnifiedMediaCardModel, asset?: UnifiedMediaAssetView): void {
@@ -387,17 +447,18 @@ export class UnifiedMediaStudioController {
     const label = MODALITY_META[card.modality]?.label || card.modality;
     this.closeGallery();
     this.ports.exitCreativeMode?.();
+    const continueLead = t('mediaStudio.chatSnippetImage', { label });
     const snippet = card.modality === 'image' && refUrl
-      ? `![${card.prompt || label}](${refUrl})\n\n请基于这张${label}继续：`
-      : `[${label}资产：${card.prompt || chosen?.filename || card.generationId}](${refUrl})\n\n请基于这份${label}资产继续：`;
+      ? `![${card.prompt || label}](${refUrl})\n\n${continueLead}`
+      : `[${t('mediaStudio.chatSnippetAsset', { label, name: card.prompt || chosen?.filename || card.generationId })}](${refUrl})\n\n${continueLead}`;
     this.ports.focusPromptInput?.(snippet);
-    this.ports.notify?.('已将资产插入当前对话输入框', 'success');
+    this.ports.notify?.(t('mediaStudio.notify.insertedChat'), 'success');
   }
 
   async shareAssetPublic(card: UnifiedMediaCardModel, asset?: UnifiedMediaAssetView): Promise<void> {
     const chosen = asset || card.assets[0];
     if (!chosen?.assetId) {
-      this.ports.notify?.('该资产尚未持久化到资产库，暂不支持公网分享', 'warn');
+      this.ports.notify?.(t('mediaStudio.notify.notPersisted'), 'warn');
       return;
     }
     const kind = card.modality === 'video'
@@ -405,7 +466,7 @@ export class UnifiedMediaStudioController {
       : card.modality === 'music' || card.modality === 'speech'
         ? 'audio'
         : 'image';
-    const title = (card.prompt || chosen.filename || `${MODALITY_META[card.modality]?.label || 'Media'} Creation`).slice(0, 80);
+    const title = (card.prompt || chosen.filename || MODALITY_META[card.modality]?.label || card.modality).slice(0, 80);
     if (this.ports.sharePublicPage) {
       await this.ports.sharePublicPage({
         media_asset_id: chosen.assetId,
@@ -439,7 +500,7 @@ export class UnifiedMediaStudioController {
         ...(chosen?.assetId ? { assetId: chosen.assetId } : {}),
         prompt: card.prompt || '',
       },
-      displayLabel: '将已生成视觉素材融入演示幻灯片',
+      displayLabel: t('mediaStudio.intent.slidesFromMedia'),
     };
     this.closeGallery();
     this.ports.exitCreativeMode?.();
@@ -447,7 +508,7 @@ export class UnifiedMediaStudioController {
       ? Promise.resolve(this.ports.submitIntent(convId, intent))
       : submitTurnIntent(convId, intent);
     void dispatch.then(() => {
-      this.ports.notify?.('已发送幻灯片制作意图', 'success');
+      this.ports.notify?.(t('mediaStudio.notify.slidesIntentSent'), 'success');
     }).catch((err) => {
       const msg = err instanceof Error ? err.message : String(err);
       this.ports.notify?.(msg, 'error');
@@ -466,7 +527,7 @@ export class UnifiedMediaStudioController {
         modality: card.modality,
         prompt: card.prompt || '',
       },
-      displayLabel: '将已生成素材导入解说视频制作流程',
+      displayLabel: t('mediaStudio.intent.videoFromMedia'),
     };
     this.closeGallery();
     this.ports.exitCreativeMode?.();
@@ -474,7 +535,35 @@ export class UnifiedMediaStudioController {
       ? Promise.resolve(this.ports.submitIntent(convId, intent))
       : submitTurnIntent(convId, intent);
     void dispatch.then(() => {
-      this.ports.notify?.('已发送解说视频制作意图', 'success');
+      this.ports.notify?.(t('mediaStudio.notify.videoIntentSent'), 'success');
+    }).catch((err) => {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.ports.notify?.(msg, 'error');
+    });
+  }
+
+  /** Cross-studio handoff: send a generated media asset to the Paper workspace via typed `paper.chat.ask` TurnIntent. */
+  handoffToPaper(card: UnifiedMediaCardModel, asset?: UnifiedMediaAssetView): void {
+    const chosen = asset || card.assets[0];
+    const refUrl = chosen?.url || '';
+    const convId = this.ports.getActiveConversationId?.() || '';
+    const intent: TypedTurnIntent = {
+      intent: 'paper.chat.ask',
+      params: {
+        assetUrl: refUrl,
+        ...(chosen?.assetId ? { assetId: chosen.assetId } : {}),
+        modality: card.modality,
+        prompt: card.prompt || '',
+      },
+      displayLabel: t('mediaStudio.intent.paperFromMedia'),
+    };
+    this.closeGallery();
+    this.ports.exitCreativeMode?.();
+    const dispatch = this.ports.submitIntent
+      ? Promise.resolve(this.ports.submitIntent(convId, intent))
+      : submitTurnIntent(convId, intent);
+    void dispatch.then(() => {
+      this.ports.notify?.(t('mediaStudio.notify.paperHandoffSent'), 'success');
     }).catch((err) => {
       const msg = err instanceof Error ? err.message : String(err);
       this.ports.notify?.(msg, 'error');
@@ -486,42 +575,61 @@ export class UnifiedMediaStudioController {
       this.ports.openLightbox(src, caption);
       return;
     }
-    if (!this.lightboxEl) {
+    const safeSrc = sanitizeMediaCardUrl(src);
+    if (!this.lightboxEl || !this.doc.body.contains(this.lightboxEl)) {
       const box = this.doc.createElement('div');
       box.className = 'ms-lightbox';
-      box.innerHTML = `<div class="ms-lightbox-backdrop" data-ms-lightbox-close="1"></div>`
-        + `<div class="ms-lightbox-stage" role="dialog" aria-modal="true" aria-label="图片预览">`
-        + `<button type="button" class="ms-lightbox-close" data-ms-lightbox-close="1" aria-label="关闭">×</button>`
-        + `<img class="ms-lightbox-img" alt="" />`
-        + `<p class="ms-lightbox-caption"></p>`
-        + `</div>`;
-      box.addEventListener('click', (ev) => {
-        if ((ev.target as HTMLElement | null)?.closest('[data-ms-lightbox-close]')) {
-          box.classList.remove('is-open');
-        }
-      });
       this.doc.body.appendChild(box);
       this.lightboxEl = box;
     }
-    const img = this.lightboxEl.querySelector<HTMLImageElement>('.ms-lightbox-img');
-    const cap = this.lightboxEl.querySelector<HTMLElement>('.ms-lightbox-caption');
-    if (img) {
-      img.src = src;
-      img.alt = caption || 'Preview';
-    }
-    if (cap) cap.textContent = caption;
-    this.lightboxEl.classList.add('is-open');
+    this.lightboxState = { open: true, src: safeSrc, caption };
+    this.renderLightbox();
+  }
+
+  private closeImageLightbox(): void {
+    this.lightboxState = { ...this.lightboxState, open: false };
+    this.renderLightbox();
+  }
+
+  private renderLightbox(): void {
+    if (!this.lightboxEl) return;
+    this.lightboxEl.classList.toggle('is-open', this.lightboxState.open);
+    const { src, caption } = this.lightboxState;
+    safeLitRender(
+      html`<div class="ms-lightbox-backdrop" data-ms-lightbox-close="1" @click=${() => this.closeImageLightbox()}></div>
+        <div class="ms-lightbox-stage" role="dialog" aria-modal="true" aria-label=${t('mediaStudio.lightbox.ariaLabel')}>
+          <button
+            type="button"
+            class="ms-lightbox-close"
+            data-ms-lightbox-close="1"
+            aria-label=${t('mediaStudio.lightbox.close')}
+            @click=${() => this.closeImageLightbox()}
+          >×</button>
+          <img class="ms-lightbox-img" src=${src} alt=${caption || t('mediaStudio.lightbox.previewAlt')} />
+          <p class="ms-lightbox-caption">${caption}</p>
+        </div>`,
+      this.lightboxEl,
+    );
   }
 
   dispose(): void {
-    for (const timer of this.pollTimers.values()) clearInterval(timer);
-    this.pollTimers.clear();
+    for (const generationId of [...this.pollStates.keys()]) {
+      this.stopJobPolling(generationId);
+    }
+    this.pollStates.clear();
+    this.pollGeneration += 1;
+    this.lifecycleAbort?.abort();
+    this.lifecycleAbort = null;
+    this.globalWired = false;
+    this.galleryBackdropBound = false;
     this.pushUnsubscribe?.();
     this.pushUnsubscribe = null;
     this.reconnectUnsubscribe?.();
     this.reconnectUnsubscribe = null;
     this.statusUnsubscribe?.();
     this.statusUnsubscribe = null;
+    this.lightboxEl?.remove();
+    this.lightboxEl = null;
   }
 
   private syncModelSelectionForModality(modality: MediaModality): void {
@@ -617,7 +725,7 @@ export class UnifiedMediaStudioController {
             if (!isTerminalStatus(job.status)) this.ensureJobPolling(job.generation_id);
           }
         } else {
-          for (const jobId of [...this.pollTimers.keys()]) {
+          for (const jobId of [...this.pollStates.keys()]) {
             this.stopJobPolling(jobId);
           }
         }
@@ -625,37 +733,111 @@ export class UnifiedMediaStudioController {
     }
   }
 
+  /**
+   * Start strictly sequential, visibility-aware fallback polling for an in-flight job:
+   * - Zero overlapping async requests (`inFlight` gate)
+   * - Pauses timer while `document.hidden === true`, resumes immediately on wake
+   * - Push-first: arms zero timers while PushHub is connected
+   */
   private ensureJobPolling(generationId: string): void {
-    if (this.pollTimers.has(generationId)) return;
-    // Push-first: when PushHub is connected and subscribed on `media_generation`,
-    // live frames + onReconnect drive progress with zero periodic polling.
+    if (this.pollStates.has(generationId)) return;
     if (this.pushUnsubscribe && isTaskPushConnected()) return;
-    const timer = setInterval(() => {
-      void this.api.getGeneration(generationId).then((job: MediaGenerationJob | null) => {
-        if (!job) {
-          this.stopJobPolling(generationId);
-          return;
-        }
-        this.upsertJob(job);
-        if (isTerminalStatus(job.status)) {
-          this.stopJobPolling(generationId);
-        }
-      });
-    }, 2500);
-    this.pollTimers.set(generationId, timer);
+    this.ensureGlobalListeners();
+    const entry: PollEntry = {
+      timer: null,
+      inFlight: false,
+      generation: ++this.pollGeneration,
+    };
+    this.pollStates.set(generationId, entry);
+    this.scheduleNextPollTick(generationId, entry);
+  }
+
+  private scheduleNextPollTick(generationId: string, entry: PollEntry): void {
+    if (entry.timer !== null) {
+      clearTimeout(entry.timer);
+      entry.timer = null;
+    }
+    if (this.pollStates.get(generationId) !== entry) return;
+    if (entry.inFlight || this.doc.hidden) return;
+    if (this.pushUnsubscribe && isTaskPushConnected()) {
+      this.stopJobPolling(generationId);
+      return;
+    }
+    entry.timer = setTimeout(() => {
+      entry.timer = null;
+      void this.runPollTick(generationId, entry);
+    }, MEDIA_JOB_POLL_INTERVAL_MS);
+  }
+
+  private async runPollTick(generationId: string, entry: PollEntry): Promise<void> {
+    if (this.pollStates.get(generationId) !== entry || entry.inFlight || this.doc.hidden) return;
+    if (entry.timer !== null) {
+      clearTimeout(entry.timer);
+      entry.timer = null;
+    }
+    entry.inFlight = true;
+    try {
+      const job = await this.api.getGeneration(generationId);
+      if (this.pollStates.get(generationId) !== entry) return;
+      if (!job) {
+        this.stopJobPolling(generationId);
+        return;
+      }
+      this.upsertJob(job);
+      if (isTerminalStatus(job.status)) {
+        this.stopJobPolling(generationId);
+        return;
+      }
+    } catch {
+      // Transient poll failure: schedule next sequential tick if still active.
+    } finally {
+      entry.inFlight = false;
+      if (this.pollStates.get(generationId) === entry) {
+        this.scheduleNextPollTick(generationId, entry);
+      }
+    }
   }
 
   private stopJobPolling(generationId: string): void {
-    const timer = this.pollTimers.get(generationId);
-    if (timer) {
-      clearInterval(timer);
-      this.pollTimers.delete(generationId);
+    const entry = this.pollStates.get(generationId);
+    if (!entry) return;
+    if (entry.timer !== null) {
+      clearTimeout(entry.timer);
+      entry.timer = null;
     }
+    this.pollStates.delete(generationId);
+  }
+
+  private ensureLifecycleSignal(): AbortSignal {
+    if (!this.lifecycleAbort || this.lifecycleAbort.signal.aborted) {
+      const AbortCtor = this.doc.defaultView?.AbortController ?? AbortController;
+      this.lifecycleAbort = new AbortCtor();
+    }
+    return this.lifecycleAbort.signal;
   }
 
   private ensureGlobalListeners(): void {
     if (this.globalWired) return;
     this.globalWired = true;
+    const signal = this.ensureLifecycleSignal();
+
+    this.doc.addEventListener('visibilitychange', () => {
+      if (this.doc.hidden) {
+        for (const entry of this.pollStates.values()) {
+          if (entry.timer !== null) {
+            clearTimeout(entry.timer);
+            entry.timer = null;
+          }
+        }
+        return;
+      }
+      for (const [generationId, entry] of [...this.pollStates.entries()]) {
+        if (!entry.inFlight) {
+          void this.runPollTick(generationId, entry);
+        }
+      }
+    }, { signal });
+
     this.doc.addEventListener('click', (ev) => {
       const target = ev.target as HTMLElement | null;
       if (this.modelDropdownOpen && !target?.closest('.ms-model-picker')) {
@@ -666,7 +848,7 @@ export class UnifiedMediaStudioController {
         this.state.advancedOpen = false;
         this.renderToolbar();
       }
-      // Also catch Remix / Insert / Share / Slides / Video actions emitted by Agent tool cards in conversation stream!
+      // Catch Remix / Insert / Share / Slides / Video / Paper actions emitted by Agent tool cards in conversation stream.
       const actionBtn = target?.closest<HTMLElement>('[data-media-action]');
       if (actionBtn && !actionBtn.closest('#mediaStudioGalleryModal') && !actionBtn.closest('#igModeToolbar')) {
         const action = actionBtn.dataset.mediaAction;
@@ -676,6 +858,7 @@ export class UnifiedMediaStudioController {
           || action === 'share-public'
           || action === 'import-slides'
           || action === 'import-video'
+          || action === 'import-paper'
         ) {
           const genId = actionBtn.dataset.genId || '';
           const existing = this.state.jobs.find((j) => j.generation_id === genId);
@@ -703,38 +886,72 @@ export class UnifiedMediaStudioController {
           else if (action === 'share-public') void this.shareAssetPublic(card);
           else if (action === 'import-slides') this.handoffToSlides(card);
           else if (action === 'import-video') this.handoffToVideo(card);
+          else if (action === 'import-paper') this.handoffToPaper(card);
         }
       }
-    });
+    }, { signal });
   }
 
-  private renderPrimaryParamControl(field: ParameterField): string {
+  private renderPrimaryParamControl(field: ParameterField): TemplateResult {
     const val = this.state.params[field.key] ?? field.default_value;
     if (field.control_type === 'enum' && field.options?.length) {
       if (field.options.length <= 5) {
-        const pills = field.options.map((opt) => {
-          const active = String(val) === String(opt.value);
-          return `<button type="button" class="ig-pill${active ? ' active' : ''}" data-ms-param-key="${escapeHtml(field.key)}" data-ms-param-val="${escapeHtml(opt.value)}" title="${escapeHtml(opt.hint || opt.label)}" aria-pressed="${active ? 'true' : 'false'}">${escapeHtml(opt.label)}</button>`;
-        }).join('');
-        return `<div class="ig-seg ms-param-seg" role="group" aria-label="${escapeHtml(field.label)}">${pills}</div>`;
+        return html`<div class="ig-seg ms-param-seg" role="group" aria-label=${field.label}>
+          ${repeat(
+            field.options,
+            (opt) => String(opt.value),
+            (opt) => {
+              const active = String(val) === String(opt.value);
+              return html`<button
+                type="button"
+                class=${`ig-pill${active ? ' active' : ''}`}
+                data-ms-param-key=${field.key}
+                data-ms-param-val=${String(opt.value)}
+                title=${opt.hint || opt.label}
+                aria-pressed=${active ? 'true' : 'false'}
+                @click=${() => this.setParam(field.key, opt.value)}
+              >${opt.label}</button>`;
+            },
+          )}
+        </div>`;
       }
-      const opts = field.options.map((opt) => {
-        const sel = String(val) === String(opt.value) ? ' selected' : '';
-        return `<option value="${escapeHtml(opt.value)}"${sel}>${escapeHtml(opt.label)}</option>`;
-      }).join('');
-      return `<label class="ms-select-wrap"><span class="ms-select-label">${escapeHtml(field.label)}</span><select class="ms-select" data-ms-param-select="${escapeHtml(field.key)}" aria-label="${escapeHtml(field.label)}">${opts}</select></label>`;
+      return html`<label class="ms-select-wrap">
+        <span class="ms-select-label">${field.label}</span>
+        <select
+          class="ms-select"
+          data-ms-param-select=${field.key}
+          aria-label=${field.label}
+          .value=${live(String(val ?? ''))}
+          @change=${(ev: Event) => this.setParam(field.key, (ev.currentTarget as HTMLSelectElement).value)}
+        >
+          ${field.options.map((opt) => html`<option value=${String(opt.value)} ?selected=${String(val) === String(opt.value)}>${opt.label}</option>`)}
+        </select>
+      </label>`;
     }
     if (field.control_type === 'boolean') {
       const checked = Boolean(val);
-      return `<button type="button" class="ms-toggle-pill${checked ? ' active' : ''}" data-ms-param-bool="${escapeHtml(field.key)}" aria-pressed="${checked ? 'true' : 'false'}">${escapeHtml(field.label)}</button>`;
+      return html`<button
+        type="button"
+        class=${`ms-toggle-pill${checked ? ' active' : ''}`}
+        data-ms-param-bool=${field.key}
+        aria-pressed=${checked ? 'true' : 'false'}
+        @click=${() => this.setParam(field.key, !Boolean(this.state.params[field.key]))}
+      >${field.label}</button>`;
     }
-    const unit = field.unit ? `<span class="ms-num-unit">${escapeHtml(field.unit)}</span>` : '';
-    return `<label class="ms-num-wrap"><span class="ms-select-label">${escapeHtml(field.label)}</span>`
-      + `<input type="number" class="ms-num-input" data-ms-param-input="${escapeHtml(field.key)}" value="${escapeHtml(String(val ?? ''))}"`
-      + (field.min != null ? ` min="${field.min}"` : '')
-      + (field.max != null ? ` max="${field.max}"` : '')
-      + (field.step != null ? ` step="${field.step}"` : '')
-      + `/>${unit}</label>`;
+    return html`<label class="ms-num-wrap">
+      <span class="ms-select-label">${field.label}</span>
+      <input
+        type="number"
+        class="ms-num-input"
+        data-ms-param-input=${field.key}
+        .value=${live(String(val ?? ''))}
+        min=${field.min != null ? String(field.min) : nothing}
+        max=${field.max != null ? String(field.max) : nothing}
+        step=${field.step != null ? String(field.step) : nothing}
+        @change=${(ev: Event) => this.setParam(field.key, (ev.currentTarget as HTMLInputElement).value)}
+      />
+      ${field.unit ? html`<span class="ms-num-unit">${field.unit}</span>` : nothing}
+    </label>`;
   }
 
   private applicableInputRefs(
@@ -767,7 +984,25 @@ export class UnifiedMediaStudioController {
       });
   }
 
-  private renderAdvancedField(field: ParameterField): string {
+  private handleReferenceFileChange(ev: Event, role: MediaInputRole): void {
+    const fileInput = ev.currentTarget as HTMLInputElement;
+    const file = fileInput.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') {
+        this.addInputRef({
+          role,
+          data_uri: reader.result,
+          mime_type: file.type || 'image/png',
+          name: file.name,
+        });
+      }
+    };
+    reader.readAsDataURL(file);
+  }
+
+  private renderAdvancedField(field: ParameterField): TemplateResult {
     const val = this.state.params[field.key] ?? field.default_value ?? '';
     if (field.control_type === 'media_ref' || field.control_type === 'media_ref_list') {
       const role: MediaInputRole = field.key === 'first_frame'
@@ -776,30 +1011,73 @@ export class UnifiedMediaStudioController {
           ? 'last_frame'
           : 'reference_image';
       const existing = this.state.inputRefs.filter((r) => r.role === role);
-      return `<div class="ms-adv-field">`
-        + `<div class="ms-adv-label">${escapeHtml(field.label)}${existing.length ? `（已选 ${existing.length}）` : ''}</div>`
-        + `<label class="ms-file-btn">选择本地图片<input type="file" accept="image/*" class="ms-file-input" data-ms-ref-role="${role}" /></label>`
-        + `</div>`;
+      return html`<div class="ms-adv-field">
+        <div class="ms-adv-label">${field.label}${existing.length ? t('mediaStudio.toolbar.selectedCount', { count: existing.length }) : ''}</div>
+        <label class="ms-file-btn">
+          ${t('mediaStudio.toolbar.chooseLocalImage')}
+          <input
+            type="file"
+            accept="image/*"
+            class="ms-file-input"
+            data-ms-ref-role=${role}
+            @change=${(ev: Event) => this.handleReferenceFileChange(ev, role)}
+          />
+        </label>
+      </div>`;
     }
     if (field.control_type === 'textarea') {
-      return `<label class="ms-adv-field"><span class="ms-adv-label">${escapeHtml(field.label)}</span>`
-        + `<textarea class="ms-adv-textarea" rows="3" data-ms-param-input="${escapeHtml(field.key)}" placeholder="${escapeHtml(field.placeholder || '')}">${escapeHtml(String(val))}</textarea></label>`;
+      return html`<label class="ms-adv-field">
+        <span class="ms-adv-label">${field.label}</span>
+        <textarea
+          class="ms-adv-textarea"
+          rows="3"
+          data-ms-param-input=${field.key}
+          placeholder=${field.placeholder || ''}
+          .value=${live(String(val))}
+          @change=${(ev: Event) => this.setParam(field.key, (ev.currentTarget as HTMLTextAreaElement).value)}
+        ></textarea>
+      </label>`;
     }
     if (field.control_type === 'enum' && field.options?.length) {
-      const opts = field.options.map((opt) => `<option value="${escapeHtml(opt.value)}"${String(val) === String(opt.value) ? ' selected' : ''}>${escapeHtml(opt.label)}</option>`).join('');
-      return `<label class="ms-adv-field"><span class="ms-adv-label">${escapeHtml(field.label)}</span><select class="ms-adv-input" data-ms-param-select="${escapeHtml(field.key)}">${opts}</select></label>`;
+      return html`<label class="ms-adv-field">
+        <span class="ms-adv-label">${field.label}</span>
+        <select
+          class="ms-adv-input"
+          data-ms-param-select=${field.key}
+          .value=${live(String(val))}
+          @change=${(ev: Event) => this.setParam(field.key, (ev.currentTarget as HTMLSelectElement).value)}
+        >
+          ${field.options.map((opt) => html`<option value=${String(opt.value)} ?selected=${String(val) === String(opt.value)}>${opt.label}</option>`)}
+        </select>
+      </label>`;
     }
     if (field.control_type === 'boolean') {
       const checked = Boolean(val);
-      return `<label class="ms-adv-field ms-adv-check"><input type="checkbox" data-ms-param-checkbox="${escapeHtml(field.key)}"${checked ? ' checked' : ''} /><span>${escapeHtml(field.label)}</span></label>`;
+      return html`<label class="ms-adv-field ms-adv-check">
+        <input
+          type="checkbox"
+          data-ms-param-checkbox=${field.key}
+          .checked=${live(checked)}
+          @change=${(ev: Event) => this.setParam(field.key, (ev.currentTarget as HTMLInputElement).checked)}
+        />
+        <span>${field.label}</span>
+      </label>`;
     }
     const inputType = field.control_type === 'integer' || field.control_type === 'number' ? 'number' : 'text';
-    return `<label class="ms-adv-field"><span class="ms-adv-label">${escapeHtml(field.label)}</span>`
-      + `<input type="${inputType}" class="ms-adv-input" data-ms-param-input="${escapeHtml(field.key)}" value="${escapeHtml(String(val))}" placeholder="${escapeHtml(field.placeholder || '')}"`
-      + (field.min != null ? ` min="${field.min}"` : '')
-      + (field.max != null ? ` max="${field.max}"` : '')
-      + (field.step != null ? ` step="${field.step}"` : '')
-      + ` /></label>`;
+    return html`<label class="ms-adv-field">
+      <span class="ms-adv-label">${field.label}</span>
+      <input
+        type=${inputType}
+        class="ms-adv-input"
+        data-ms-param-input=${field.key}
+        .value=${live(String(val))}
+        placeholder=${field.placeholder || ''}
+        min=${field.min != null ? String(field.min) : nothing}
+        max=${field.max != null ? String(field.max) : nothing}
+        step=${field.step != null ? String(field.step) : nothing}
+        @change=${(ev: Event) => this.setParam(field.key, (ev.currentTarget as HTMLInputElement).value)}
+      />
+    </label>`;
   }
 
   renderToolbar(): void {
@@ -812,209 +1090,245 @@ export class UnifiedMediaStudioController {
     const activeModel = this.getSelectedModel();
     const grouped = splitParameterFields(activeModel);
     const inflightCount = this.state.jobs.filter((j) => !isTerminalStatus(j.status)).length;
-
-    // 1. Unified 4-modality switcher tabs
-    const modalityTabsHtml = MODALITY_ORDER.map((m) => {
-      const info = MODALITY_META[m];
-      const summary = this.state.catalog?.modalities.find((s) => s.modality === m);
-      const count = summary?.model_count ?? modelsForModality(this.state.catalog, m).length;
-      const unlocked = summary ? summary.unlocked : count > 0;
-      const isActive = m === modality;
-      return `<button type="button" class="ms-mod-tab${isActive ? ' active' : ''}${unlocked ? '' : ' is-locked'}" data-ms-modality="${m}" aria-pressed="${isActive ? 'true' : 'false'}" title="${escapeHtml(unlocked ? `${info.label}（${count} 个可用模型）` : info.emptyGuide)}">`
-        + `<span class="ms-mod-icon">${svgIcon(info.iconPaths, 14)}</span>`
-        + `<span class="ms-mod-label">${escapeHtml(info.shortLabel)}</span>`
-        + `<span class="ms-mod-count">${count}</span>`
-        + `</button>`;
-    }).join('');
-
-    // 2. Dynamic model dropdown grouped by subscription/provider
     const modelGroups = groupModelsByProvider(models);
-    const dropdownItemsHtml = modelGroups.length
-      ? modelGroups.map((grp) => {
-          const badge = quotaStatusBadge(grp.source);
-          const rows = grp.models.map((m) => {
-            const isSel = activeModel?.model_id === m.model_id && activeModel?.provider_id === m.provider_id;
-            const costText = formatPricingEstimate(m.pricing_estimate, this.state.params);
-            return `<button type="button" class="ig-model-option${isSel ? ' active' : ''}" data-ms-select-model="${escapeHtml(m.model_id)}" data-ms-select-provider="${escapeHtml(m.provider_id)}">`
-              + `<span class="ig-model-info"><span class="ig-model-name">${escapeHtml(m.display_name || m.model_id)}</span>`
-              + `<span class="ms-model-subline">${escapeHtml(m.model_id)}${costText ? ` · ${escapeHtml(costText)}` : ''}</span></span>`
-              + `<span class="ig-model-check" aria-hidden="true">${isSel ? '✓' : ''}</span>`
-              + `</button>`;
-          }).join('');
-          return `<div class="ig-model-section"><span>${escapeHtml(grp.providerName)}</span><span class="ms-quota-tag is-${badge.tone}">${escapeHtml(badge.label)}</span></div>${rows}`;
-        }).join('')
-      : `<div class="ms-dropdown-empty"><p>${escapeHtml(modMeta.emptyGuide)}</p><button type="button" class="ms-action-btn ms-action-primary" data-ms-action="open-settings">前往绑定订阅 / 凭证</button></div>`;
-
     const modelLabel = this.state.loadingCatalog
-      ? '正在同步能力…'
+      ? t('mediaStudio.toolbar.syncingCapabilities')
       : activeModel
         ? (activeModel.display_name || activeModel.model_id)
-        : '未解锁模型';
+        : t('mediaStudio.toolbar.noUnlockedModel');
 
-    // 3. Inline primary parameter controls
-    const primaryControlsHtml = grouped.primary.map((f) => this.renderPrimaryParamControl(f)).join('');
-
-    // 4. Advanced & Reference popover
     const extraFields = [...grouped.reference, ...grouped.advanced];
     const hasExtra = extraFields.length > 0;
-    const advPopoverHtml = hasExtra && this.state.advancedOpen
-      ? `<div class="ms-adv-popover" role="dialog" aria-label="高级参数与参考素材">`
-        + `<div class="ms-adv-head"><span>参数与参考素材</span><button type="button" class="ms-adv-close" data-ms-action="close-advanced" aria-label="关闭">×</button></div>`
-        + `<div class="ms-adv-grid">${extraFields.map((f) => this.renderAdvancedField(f)).join('')}</div>`
-        + `</div>`
-      : '';
-
-    // 5. Provenance, cost estimate & active reference strip (filtered to model's supported inputs)
     const promptVal = (this.doc.getElementById('userInput') as HTMLTextAreaElement | null)?.value || '';
     const activeRefs = this.applicableInputRefs(activeModel);
-    const refChipsHtml = activeRefs.map(({ ref, index }) => {
-      const roleLabel = ref.role === 'first_frame'
-        ? '首帧'
-        : ref.role === 'last_frame'
-          ? '尾帧'
-          : '参考图';
-      return `<span class="ms-ref-chip"><span>${roleLabel}：${escapeHtml(ref.name || '已选择')}</span>`
-        + `<button type="button" class="ms-ref-remove" data-ms-remove-ref="${index}" aria-label="移除参考">×</button></span>`;
-    }).join('');
-
-    const provenanceHtml = activeModel
-      ? `<div class="ms-provenance-row">`
-        + `<span class="ms-prov-badge">${escapeHtml(formatSubscriptionProvenance(activeModel.subscription_source))}</span>`
-        + `<span class="ms-cost-badge">${escapeHtml(formatPricingEstimate(activeModel.pricing_estimate, this.state.params, promptVal))}</span>`
-        + (refChipsHtml ? `<div class="ms-ref-list">${refChipsHtml}</div>` : '')
-        + `</div>`
-      : `<div class="ms-provenance-row is-empty">`
-        + `<span class="ms-empty-guide">${escapeHtml(modMeta.emptyGuide)}</span>`
-        + `<button type="button" class="ms-link-inline" data-ms-action="open-settings">绑定订阅</button>`
-        + `</div>`;
 
     container.className = 'ig-toolbar ms-toolbar';
-    container.innerHTML = `<div class="ms-toolbar-primary">`
-      + `<button type="button" class="ig-exit" data-ms-action="exit-creative" title="${escapeHtml(t('toolbar.exitCreativeTooltip'))}" aria-label="${escapeHtml(t('toolbar.exitCreativeTooltip'))}">`
-      + `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>`
-      + `</button>`
-      + `<div class="ms-modality-bar" role="tablist" aria-label="生成模态">${modalityTabsHtml}</div>`
-      + `<div class="preset-toggle-wrapper ig-model-wrapper ms-model-picker${this.modelDropdownOpen ? ' open' : ''}" id="igModelPicker">`
-      + `<button type="button" class="preset-toggle ig-preset" data-ms-action="toggle-model-dropdown" aria-expanded="${this.modelDropdownOpen ? 'true' : 'false'}">`
-      + `<span class="ps-label" id="igModelLabel">${escapeHtml(modelLabel)}</span>`
-      + `<span class="ps-arrow"><svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><polyline points="6 9 12 15 18 9"/></svg></span>`
-      + `</button>`
-      + `<div class="preset-dropdown ig-preset-dropdown" id="igModelDropdown">${dropdownItemsHtml}</div>`
-      + `</div>`
-      + `<div class="ms-primary-params">${primaryControlsHtml}</div>`
-      + `<span class="ig-flex"></span>`
-      + (hasExtra
-        ? `<button type="button" class="ms-tool-btn${this.state.advancedOpen ? ' active' : ''}" data-ms-action="toggle-advanced" aria-expanded="${this.state.advancedOpen ? 'true' : 'false'}">参数${activeRefs.length ? ` (${activeRefs.length})` : ''}</button>`
-        : '')
-      + `<button type="button" class="ms-tool-btn" data-ms-action="open-gallery">资产库${inflightCount ? `<span class="ms-live-pill">${inflightCount}</span>` : (this.state.jobs.length ? ` (${this.state.jobs.length})` : '')}</button>`
-      + `<button type="button" class="ig-generate-btn" id="igGenerateBtn" data-ms-action="generate"${(!activeModel || this.state.submitting) ? ' disabled' : ''}>`
-      + `<span class="ig-gen-text">${this.state.submitting ? '提交中…' : escapeHtml(modMeta.actionLabel)}</span>`
-      + `</button>`
-      + `</div>`
-      + provenanceHtml
-      + advPopoverHtml;
+    safeLitRender(
+      html`
+        <div class="ms-toolbar-primary">
+          <button
+            type="button"
+            class="ig-exit"
+            data-ms-action="exit-creative"
+            title=${t('toolbar.exitCreativeTooltip')}
+            aria-label=${t('toolbar.exitCreativeTooltip')}
+            @click=${(ev: Event) => { ev.stopPropagation(); this.ports.exitCreativeMode?.(); }}
+          >
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+          </button>
 
-    this.bindToolbarEvents(container);
-  }
+          <div class="ms-modality-bar" role="tablist" aria-label=${t('mediaStudio.toolbar.modalityTabsAria')}>
+            ${repeat(
+              MODALITY_ORDER,
+              (m) => m,
+              (m) => {
+                const info = MODALITY_META[m];
+                const summary = this.state.catalog?.modalities.find((s) => s.modality === m);
+                const count = summary?.model_count ?? modelsForModality(this.state.catalog, m).length;
+                const unlocked = summary ? summary.unlocked : count > 0;
+                const isActive = m === modality;
+                return html`<button
+                  type="button"
+                  class=${`ms-mod-tab${isActive ? ' active' : ''}${unlocked ? '' : ' is-locked'}`}
+                  data-ms-modality=${m}
+                  aria-pressed=${isActive ? 'true' : 'false'}
+                  title=${unlocked
+                    ? t('mediaStudio.toolbar.modalityCountTitle', { label: info.label, count })
+                    : info.emptyGuide}
+                  @click=${() => this.setModality(m)}
+                >
+                  <span class="ms-mod-icon">${svgIconTemplate(info.iconPaths, 14)}</span>
+                  <span class="ms-mod-label">${info.shortLabel}</span>
+                  <span class="ms-mod-count">${count}</span>
+                </button>`;
+              },
+            )}
+          </div>
 
-  private bindToolbarEvents(container: HTMLElement): void {
-    container.querySelectorAll<HTMLElement>('[data-ms-modality]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const mod = btn.dataset.msModality as MediaModality | undefined;
-        if (mod) this.setModality(mod);
-      });
-    });
-    container.querySelectorAll<HTMLElement>('[data-ms-select-model]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const modelId = btn.dataset.msSelectModel || '';
-        const providerId = btn.dataset.msSelectProvider || '';
-        this.selectModel(modelId, providerId);
-      });
-    });
-    container.querySelectorAll<HTMLElement>('[data-ms-param-key]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const key = btn.dataset.msParamKey || '';
-        const val = btn.dataset.msParamVal ?? '';
-        if (key) this.setParam(key, val);
-      });
-    });
-    container.querySelectorAll<HTMLSelectElement>('[data-ms-param-select]').forEach((sel) => {
-      sel.addEventListener('change', () => {
-        const key = sel.dataset.msParamSelect || '';
-        if (key) this.setParam(key, sel.value);
-      });
-    });
-    container.querySelectorAll<HTMLElement>('[data-ms-param-bool]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const key = btn.dataset.msParamBool || '';
-        if (key) this.setParam(key, !Boolean(this.state.params[key]));
-      });
-    });
-    container.querySelectorAll<HTMLInputElement>('[data-ms-param-checkbox]').forEach((cb) => {
-      cb.addEventListener('change', () => {
-        const key = cb.dataset.msParamCheckbox || '';
-        if (key) this.setParam(key, cb.checked);
-      });
-    });
-    container.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>('[data-ms-param-input]').forEach((inp) => {
-      inp.addEventListener('change', () => {
-        const key = inp.dataset.msParamInput || '';
-        if (key) this.setParam(key, inp.value);
-      });
-    });
-    container.querySelectorAll<HTMLInputElement>('[data-ms-ref-role]').forEach((fileInput) => {
-      fileInput.addEventListener('change', () => {
-        const file = fileInput.files?.[0];
-        const role = (fileInput.dataset.msRefRole as MediaInputRole) || 'reference_image';
-        if (!file) return;
-        const reader = new FileReader();
-        reader.onload = () => {
-          if (typeof reader.result === 'string') {
-            this.addInputRef({
-              role,
-              data_uri: reader.result,
-              mime_type: file.type || 'image/png',
-              name: file.name,
-            });
-          }
-        };
-        reader.readAsDataURL(file);
-      });
-    });
-    container.querySelectorAll<HTMLElement>('[data-ms-remove-ref]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const idx = Number(btn.dataset.msRemoveRef);
-        if (Number.isFinite(idx)) this.removeInputRef(idx);
-      });
-    });
-    container.querySelectorAll<HTMLElement>('[data-ms-action]').forEach((btn) => {
-      btn.addEventListener('click', (ev) => {
-        ev.stopPropagation();
-        const act = btn.dataset.msAction;
-        if (act === 'exit-creative') this.ports.exitCreativeMode?.();
-        else if (act === 'toggle-model-dropdown') {
-          this.modelDropdownOpen = !this.modelDropdownOpen;
-          this.renderToolbar();
-        } else if (act === 'toggle-advanced') {
-          this.state.advancedOpen = !this.state.advancedOpen;
-          this.renderToolbar();
-        } else if (act === 'close-advanced') {
-          this.state.advancedOpen = false;
-          this.renderToolbar();
-        } else if (act === 'open-gallery') {
-          this.openGallery('all');
-        } else if (act === 'open-settings') {
-          this.ports.openSettings?.('models-hub');
-        } else if (act === 'generate') {
-          const input = this.doc.getElementById('userInput') as HTMLTextAreaElement | null;
-          void this.submitFromPrompt(input?.value || '');
-        }
-      });
-    });
+          <div class=${`preset-toggle-wrapper ig-model-wrapper ms-model-picker${this.modelDropdownOpen ? ' open' : ''}`} id="igModelPicker">
+            <button
+              type="button"
+              class="preset-toggle ig-preset"
+              data-ms-action="toggle-model-dropdown"
+              aria-expanded=${this.modelDropdownOpen ? 'true' : 'false'}
+              @click=${(ev: Event) => {
+                ev.stopPropagation();
+                this.modelDropdownOpen = !this.modelDropdownOpen;
+                this.renderToolbar();
+              }}
+            >
+              <span class="ps-label" id="igModelLabel">${modelLabel}</span>
+              <span class="ps-arrow"><svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><polyline points="6 9 12 15 18 9"/></svg></span>
+            </button>
+            <div class="preset-dropdown ig-preset-dropdown" id="igModelDropdown">
+              ${modelGroups.length
+                ? repeat(
+                    modelGroups,
+                    (grp) => grp.providerId,
+                    (grp) => {
+                      const badge = quotaStatusBadge(grp.source);
+                      return html`
+                        <div class="ig-model-section">
+                          <span>${grp.providerName}</span>
+                          <span class=${`ms-quota-tag is-${badge.tone}`}>${badge.label}</span>
+                        </div>
+                        ${repeat(
+                          grp.models,
+                          (m) => `${m.provider_id}:${m.model_id}`,
+                          (m) => {
+                            const isSel = activeModel?.model_id === m.model_id && activeModel?.provider_id === m.provider_id;
+                            const costText = formatPricingEstimate(m.pricing_estimate, this.state.params);
+                            return html`<button
+                              type="button"
+                              class=${`ig-model-option${isSel ? ' active' : ''}`}
+                              data-ms-select-model=${m.model_id}
+                              data-ms-select-provider=${m.provider_id}
+                              @click=${() => this.selectModel(m.model_id, m.provider_id)}
+                            >
+                              <span class="ig-model-info">
+                                <span class="ig-model-name">${m.display_name || m.model_id}</span>
+                                <span class="ms-model-subline">${m.model_id}${costText ? ` · ${costText}` : ''}</span>
+                              </span>
+                              <span class="ig-model-check" aria-hidden="true">${isSel ? '✓' : ''}</span>
+                            </button>`;
+                          },
+                        )}
+                      `;
+                    },
+                  )
+                : html`<div class="ms-dropdown-empty">
+                    <p>${modMeta.emptyGuide}</p>
+                    <button
+                      type="button"
+                      class="ms-action-btn ms-action-primary"
+                      data-ms-action="open-settings"
+                      @click=${(ev: Event) => { ev.stopPropagation(); this.ports.openSettings?.('models-hub'); }}
+                    >${t('mediaStudio.toolbar.bindCredentials')}</button>
+                  </div>`}
+            </div>
+          </div>
+
+          <div class="ms-primary-params">
+            ${repeat(grouped.primary, (f) => `${modality}:${f.key}`, (f) => this.renderPrimaryParamControl(f))}
+          </div>
+
+          <span class="ig-flex"></span>
+
+          ${hasExtra
+            ? html`<button
+                type="button"
+                class=${`ms-tool-btn${this.state.advancedOpen ? ' active' : ''}`}
+                data-ms-action="toggle-advanced"
+                aria-expanded=${this.state.advancedOpen ? 'true' : 'false'}
+                @click=${(ev: Event) => {
+                  ev.stopPropagation();
+                  this.state.advancedOpen = !this.state.advancedOpen;
+                  this.renderToolbar();
+                }}
+              >${t('mediaStudio.toolbar.paramsButton')}${activeRefs.length ? ` (${activeRefs.length})` : ''}</button>`
+            : nothing}
+
+          <button
+            type="button"
+            class="ms-tool-btn"
+            data-ms-action="open-gallery"
+            @click=${(ev: Event) => { ev.stopPropagation(); this.openGallery('all'); }}
+          >${t('mediaStudio.toolbar.galleryButton')}${inflightCount
+            ? html`<span class="ms-live-pill">${inflightCount}</span>`
+            : (this.state.jobs.length ? ` (${this.state.jobs.length})` : '')}</button>
+
+          <button
+            type="button"
+            class="ig-generate-btn"
+            id="igGenerateBtn"
+            data-ms-action="generate"
+            ?disabled=${!activeModel || this.state.submitting}
+            @click=${(ev: Event) => {
+              ev.stopPropagation();
+              const input = this.doc.getElementById('userInput') as HTMLTextAreaElement | null;
+              void this.submitFromPrompt(input?.value || '');
+            }}
+          >
+            <span class="ig-gen-text">${this.state.submitting ? t('mediaStudio.toolbar.submitting') : modMeta.actionLabel}</span>
+          </button>
+        </div>
+
+        ${activeModel
+          ? html`<div class="ms-provenance-row">
+              <span class="ms-prov-badge">${formatSubscriptionProvenance(activeModel.subscription_source)}</span>
+              <span class="ms-cost-badge">${formatPricingEstimate(activeModel.pricing_estimate, this.state.params, promptVal)}</span>
+              ${activeRefs.length
+                ? html`<div class="ms-ref-list">
+                    ${repeat(
+                      activeRefs,
+                      ({ ref, index }) => `${index}:${ref.role}:${ref.asset_id || ref.name || ''}`,
+                      ({ ref, index }) => {
+                        const roleLabel = ref.role === 'first_frame'
+                          ? t('mediaStudio.toolbar.refFirstFrame')
+                          : ref.role === 'last_frame'
+                            ? t('mediaStudio.toolbar.refLastFrame')
+                            : t('mediaStudio.toolbar.refImage');
+                        return html`<span class="ms-ref-chip">
+                          <span>${roleLabel}: ${ref.name || t('mediaStudio.toolbar.refSelected')}</span>
+                          <button
+                            type="button"
+                            class="ms-ref-remove"
+                            data-ms-remove-ref=${index}
+                            aria-label=${t('mediaStudio.toolbar.removeRefAria')}
+                            @click=${() => this.removeInputRef(index)}
+                          >×</button>
+                        </span>`;
+                      },
+                    )}
+                  </div>`
+                : nothing}
+            </div>`
+          : html`<div class="ms-provenance-row is-empty">
+              <span class="ms-empty-guide">${modMeta.emptyGuide}</span>
+              <button
+                type="button"
+                class="ms-link-inline"
+                data-ms-action="open-settings"
+                @click=${(ev: Event) => { ev.stopPropagation(); this.ports.openSettings?.('models-hub'); }}
+              >${t('mediaStudio.toolbar.bindSubscription')}</button>
+            </div>`}
+
+        ${hasExtra && this.state.advancedOpen
+          ? html`<div class="ms-adv-popover" role="dialog" aria-label=${t('mediaStudio.toolbar.advancedDialogAria')}>
+              <div class="ms-adv-head">
+                <span>${t('mediaStudio.toolbar.advancedTitle')}</span>
+                <button
+                  type="button"
+                  class="ms-adv-close"
+                  data-ms-action="close-advanced"
+                  aria-label=${t('mediaStudio.lightbox.close')}
+                  @click=${(ev: Event) => {
+                    ev.stopPropagation();
+                    this.state.advancedOpen = false;
+                    this.renderToolbar();
+                  }}
+                >×</button>
+              </div>
+              <div class="ms-adv-grid">
+                ${repeat(extraFields, (f) => `${modality}:${f.key}`, (f) => this.renderAdvancedField(f))}
+              </div>
+            </div>`
+          : nothing}
+      `,
+      container,
+    );
   }
 
   private ensureGalleryModal(): void {
-    if (this.galleryOverlay && this.doc.body.contains(this.galleryOverlay)) return;
+    if (this.galleryOverlay && this.doc.body.contains(this.galleryOverlay)) {
+      if (!this.galleryBackdropBound) {
+        this.galleryBackdropBound = true;
+        this.galleryOverlay.addEventListener('click', (ev) => {
+          if (ev.target === this.galleryOverlay) this.closeGallery();
+        }, { signal: this.ensureLifecycleSignal() });
+      }
+      return;
+    }
     let existing = this.doc.getElementById('mediaStudioGalleryModal');
     if (!existing) {
       existing = this.doc.createElement('div');
@@ -1023,9 +1337,10 @@ export class UnifiedMediaStudioController {
       this.doc.body.appendChild(existing);
     }
     this.galleryOverlay = existing;
+    this.galleryBackdropBound = true;
     this.galleryOverlay.addEventListener('click', (ev) => {
       if (ev.target === this.galleryOverlay) this.closeGallery();
-    });
+    }, { signal: this.ensureLifecycleSignal() });
   }
 
   renderGallery(): void {
@@ -1036,58 +1351,88 @@ export class UnifiedMediaStudioController {
       : this.state.jobs.filter((j) => j.modality === filter);
 
     const tabs: Array<{ id: MediaModality | 'all'; label: string }> = [
-      { id: 'all', label: `全部 (${this.state.jobs.length})` },
+      { id: 'all', label: t('mediaStudio.gallery.filterAll', { count: this.state.jobs.length }) },
       ...MODALITY_ORDER.map((m) => ({
         id: m,
-        label: `${MODALITY_META[m].label} (${this.state.jobs.filter((j) => j.modality === m).length})`,
+        label: t('mediaStudio.gallery.filterModality', {
+          label: MODALITY_META[m].label,
+          count: this.state.jobs.filter((j) => j.modality === m).length,
+        }),
       })),
     ];
 
-    const tabsHtml = tabs.map((t) => `<button type="button" class="ms-gallery-tab${t.id === filter ? ' active' : ''}" data-ms-gallery-filter="${t.id}">${escapeHtml(t.label)}</button>`).join('');
-
     const cardsById = new Map<string, UnifiedMediaCardModel>();
-    const cardsHtml = filtered.length
-      ? filtered.map((job) => {
-          const model = jobToMediaCardModel(job);
-          cardsById.set(model.generationId, model);
-          return renderUnifiedMediaCardHtml(model);
-        }).join('')
-      : `<div class="ms-gallery-empty"><p>还没有保存的创作资产</p><span>在输入框切换到图片、视频、音乐或配音即可生成并自动归档至此。</span></div>`;
-
-    this.galleryOverlay.innerHTML = `<div class="ms-gallery-panel" role="dialog" aria-modal="true" aria-label="多模态创作资产库">`
-      + `<header class="ms-gallery-head">`
-      + `<div class="ms-gallery-title-group"><h3>多模态创作资产库</h3><span class="ms-gallery-sub">支持后台持久渲染、页面刷新不丢与一键导入幻灯片 / 解说视频</span></div>`
-      + `<button type="button" class="ms-gallery-close" data-ms-gallery-close="1" aria-label="关闭">×</button>`
-      + `</header>`
-      + `<nav class="ms-gallery-tabs" aria-label="按模态筛选">${tabsHtml}</nav>`
-      + `<div class="ms-gallery-grid">${cardsHtml}</div>`
-      + `</div>`;
-
-    this.galleryOverlay.querySelector('[data-ms-gallery-close]')?.addEventListener('click', () => this.closeGallery());
-    this.galleryOverlay.querySelectorAll<HTMLElement>('[data-ms-gallery-filter]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const next = (btn.dataset.msGalleryFilter as MediaModality | 'all') || 'all';
-        this.state.galleryFilter = next;
-        this.renderGallery();
-      });
+    const models = filtered.map((job) => {
+      const model = jobToMediaCardModel(job);
+      cardsById.set(model.generationId, model);
+      return model;
     });
+    this.latestGalleryCards = cardsById;
+
+    safeLitRender(
+      html`<div class="ms-gallery-panel" role="dialog" aria-modal="true" aria-label=${t('mediaStudio.gallery.title')}>
+        <header class="ms-gallery-head">
+          <div class="ms-gallery-title-group">
+            <h3>${t('mediaStudio.gallery.title')}</h3>
+            <span class="ms-gallery-sub">${t('mediaStudio.gallery.subtitle')}</span>
+          </div>
+          <button
+            type="button"
+            class="ms-gallery-close"
+            data-ms-gallery-close="1"
+            aria-label=${t('mediaStudio.lightbox.close')}
+            @click=${() => this.closeGallery()}
+          >×</button>
+        </header>
+        <nav class="ms-gallery-tabs" aria-label=${t('mediaStudio.gallery.filterAria')}>
+          ${repeat(
+            tabs,
+            (tab) => tab.id,
+            (tab) => html`<button
+              type="button"
+              class=${`ms-gallery-tab${tab.id === filter ? ' active' : ''}`}
+              data-ms-gallery-filter=${tab.id}
+              @click=${() => {
+                this.state.galleryFilter = tab.id;
+                this.renderGallery();
+              }}
+            >${tab.label}</button>`,
+          )}
+        </nav>
+        <div class="ms-gallery-grid">
+          ${models.length
+            ? repeat(models, (card) => card.generationId, (card) => renderUnifiedMediaCardTemplate(card))
+            : html`<div class="ms-gallery-empty">
+                <p>${t('mediaStudio.gallery.emptyTitle')}</p>
+                <span>${t('mediaStudio.gallery.emptyHint')}</span>
+              </div>`}
+        </div>
+      </div>`,
+      this.galleryOverlay,
+    );
 
     const grid = this.galleryOverlay.querySelector<HTMLElement>('.ms-gallery-grid');
     if (grid) {
-      wireUnifiedMediaCardInteractions(grid, (id) => cardsById.get(id), {
-        onPreviewImage: (asset, _idx, card) => this.openImageLightbox(asset.url, card.prompt),
-        onCancel: (id) => { void this.cancelJob(id); },
-        onRetry: (card) => {
-          this.setModality(card.modality);
-          if (card.modelId) this.selectModel(card.modelId, card.providerId || '');
-          void this.submitFromPrompt(card.prompt);
+      wireUnifiedMediaCardInteractions(
+        grid,
+        (id) => this.latestGalleryCards.get(id),
+        {
+          onPreviewImage: (asset, _idx, card) => this.openImageLightbox(asset.url, card.prompt),
+          onCancel: (id) => { void this.cancelJob(id); },
+          onRetry: (card) => {
+            this.setModality(card.modality);
+            if (card.modelId) this.selectModel(card.modelId, card.providerId || '');
+            void this.submitFromPrompt(card.prompt);
+          },
+          onRemix: (card, asset) => this.remixFromCard(card, asset),
+          onInsertChat: (card, asset) => this.insertIntoChat(card, asset),
+          onSharePublic: (card, asset) => { void this.shareAssetPublic(card, asset); },
+          onImportSlides: (card, asset) => this.handoffToSlides(card, asset),
+          onImportVideo: (card, asset) => this.handoffToVideo(card, asset),
+          onImportPaper: (card, asset) => this.handoffToPaper(card, asset),
         },
-        onRemix: (card, asset) => this.remixFromCard(card, asset),
-        onInsertChat: (card, asset) => this.insertIntoChat(card, asset),
-        onSharePublic: (card, asset) => { void this.shareAssetPublic(card, asset); },
-        onImportSlides: (card, asset) => this.handoffToSlides(card, asset),
-        onImportVideo: (card, asset) => this.handoffToVideo(card, asset),
-      });
+        { signal: this.ensureLifecycleSignal() },
+      );
     }
   }
 }
@@ -1100,6 +1445,35 @@ export function getMediaStudioController(ports?: MediaStudioRuntimePorts): Unifi
   }
   return _singleton;
 }
+
+/** Cross-studio handoff entry point for Paper Studio, Slide Studio, and Cinema Director. */
+export function openAssetInMediaStudio(payload: ExternalMediaHandoffPayload): void {
+  const win = window as unknown as Record<string, unknown>;
+  const existing = win.__TOFU_MEDIA_STUDIO__ as UnifiedMediaStudioController | undefined;
+  const enterCreative = featureRegistry.enterImageGenMode as (() => void) | undefined;
+  const controller = existing ?? getMediaStudioController({
+    enterCreativeMode: () => {
+      const isActive = document.querySelector('.input-box')?.classList.contains('ig-active');
+      if (!isActive) enterCreative?.();
+    },
+    focusPromptInput: (text) => {
+      const input = document.getElementById('userInput') as HTMLTextAreaElement | null;
+      if (!input) return;
+      if (typeof text === 'string') {
+        input.value = text;
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      }
+      input.focus();
+    },
+    notify: (msg, level) => {
+      const toast = featureRegistry.showToast as ((m: string, l?: string) => void) | undefined;
+      toast?.(msg, level || 'info');
+    },
+  });
+  controller.receiveExternalAsset(payload);
+}
+
+featureRegistry._openInMediaStudio = openAssetInMediaStudio;
 
 export function resetMediaStudioControllerForTests(): void {
   _singleton?.dispose();

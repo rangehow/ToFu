@@ -30,7 +30,12 @@ export function resetReportLocalState(viewArg?: LooseObject | null): void {
   invalidateReportStart(view);
   const stream = view.stream as LooseObject | null | undefined;
   if (stream?.pollTimer) window.clearTimeout(stream.pollTimer);
-  if (stream) paperDetachPush(stream);
+  if (stream?.abortGraceTimer) window.clearTimeout(stream.abortGraceTimer);
+  if (stream) {
+    stream.pollTimer = null;
+    stream.abortGraceTimer = null;
+    paperDetachPush(stream);
+  }
   view.stream = null;
   view.meta = null;
   if (view.kind === 'review') {
@@ -118,7 +123,8 @@ export async function pollReportTask(viewArg?: LooseObject | null): Promise<void
         stream.status = 'error';
         stream.workerActive = false;
         paperDetachPush(stream);
-        stream.error = 'Task no longer available on server. Please regenerate.';
+        stream.error = globals().t?.('paper.reportTaskExpired')
+          || 'Task no longer available on server. Please regenerate.';
         globals()._paintReportFromState?.(view);
         return;
       }
@@ -221,7 +227,9 @@ export function stopPaperReport(viewArg?: LooseObject | null): void {
     console.warn('[Paper:Report] stop request failed:', error);
   });
   const grace = Number(globals()._REPORT_ABORT_GRACE_MS) || 8000;
-  window.setTimeout(() => {
+  if (stream.abortGraceTimer) window.clearTimeout(stream.abortGraceTimer);
+  stream.abortGraceTimer = window.setTimeout(() => {
+    stream.abortGraceTimer = null;
     if (view.stream !== stream || stream.status !== 'running' || !stream.stopRequested) return;
     console.warn('[Paper:Report] abort not confirmed by server — forcing local aborted state for task '
       + stream.taskId);
@@ -253,7 +261,12 @@ export function destroyReportRuntime(): void {
     if (view) invalidateReportStart(view);
     const stream = view?.stream as LooseObject | null | undefined;
     if (stream?.pollTimer) window.clearTimeout(stream.pollTimer);
-    if (stream) paperDetachPush(stream);
+    if (stream?.abortGraceTimer) window.clearTimeout(stream.abortGraceTimer);
+    if (stream) {
+      stream.pollTimer = null;
+      stream.abortGraceTimer = null;
+      paperDetachPush(stream);
+    }
     if (view) view.stream = null;
   }
 }

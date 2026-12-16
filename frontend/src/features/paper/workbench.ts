@@ -5,7 +5,8 @@
 import { scrollReportElement } from './report-article/headings';
 import { createButton, createTabs, type TabsHandle } from '../../ui';
 import { featureRegistry } from '../../feature-registry';
-import type { I18nKey } from '../../i18n';
+import { t, type I18nKey } from '../../i18n';
+import { submitTurnIntent } from '../../conversation/application/turn-intent';
 
 type State = Record<string, any>;
 const state = (): State => featureRegistry as unknown as State;
@@ -100,7 +101,59 @@ export function renderPaperWorkbench(failed = false): void {
       ? (thesis || firstParagraph).slice(0, 900)
       : tr(failed ? 'paper.workbenchLookupFailed' : 'paper.workbenchReadHint')));
   const controls = text('div', 'ui-row ui-row--wrap', '');
-  controls.append(action('paper.workbenchReadReport', 'report'), action('paper.workbenchAsk', 'qa'));
+  const paperTitle = String(shared._paperFileName || tr('paper.workbenchNoSource')).replace(/\.pdf$/i, '');
+  const toSlidesBtn = createButton({
+    label: tr('paper.handoffToSlides'),
+    variant: 'secondary',
+    onClick: () => {
+      const convId = String(shared.activeConvId || '');
+      if (shared.paperMode && typeof shared.exitPaperMode === 'function') {
+        shared.exitPaperMode();
+      }
+      const displayLabel = typeof shared.t === 'function'
+        ? String(shared.t('paper.handoffSlidesIntent', { title: paperTitle }))
+        : t('paper.handoffSlidesIntent', { title: paperTitle });
+      void submitTurnIntent(convId, {
+        intent: 'slides.from_report',
+        displayLabel,
+        params: {
+          paperHash: String(shared._paperHash || ''),
+          paperTitle,
+          arxivId: String(shared._paperArxivId || ''),
+        },
+      }).catch(() => undefined);
+    },
+  });
+  toSlidesBtn.dataset.paperHandoff = 'slides';
+  const toMediaBtn = createButton({
+    label: tr('paper.handoffToMedia'),
+    variant: 'secondary',
+    onClick: () => {
+      const payload = {
+        modality: 'image' as const,
+        name: paperTitle.slice(0, 60),
+        prompt: thesis || paperTitle,
+        sourceStudio: 'paper' as const,
+      };
+      if (shared.paperMode && typeof shared.exitPaperMode === 'function') {
+        shared.exitPaperMode();
+      }
+      if (typeof shared._openInMediaStudio === 'function') {
+        shared._openInMediaStudio(payload);
+      } else {
+        void import('../media-studio/composer-bar').then(({ openAssetInMediaStudio }) => {
+          openAssetInMediaStudio(payload);
+        });
+      }
+    },
+  });
+  toMediaBtn.dataset.paperHandoff = 'media';
+  controls.append(
+    action('paper.workbenchReadReport', 'report'),
+    action('paper.workbenchAsk', 'qa'),
+    toSlidesBtn,
+    toMediaBtn,
+  );
   for (const button of controls.querySelectorAll('button')) button.disabled = !hasSource;
   brief.append(controls); fragment.append(brief);
 

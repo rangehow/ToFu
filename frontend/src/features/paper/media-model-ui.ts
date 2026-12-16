@@ -192,8 +192,33 @@ export function selectMediaModel(panel: MediaPanel, modelId: string): void {
     .forEach((item) => item.classList.toggle('active', item.title === modelId));
 }
 
+let mediaModelDismissAbort: AbortController | null = null;
+
+function ensureMediaModelDismiss(): void {
+  if (mediaModelDismissAbort && !mediaModelDismissAbort.signal.aborted) return;
+  if (typeof document === 'undefined') return;
+  const AbortCtor = document.defaultView?.AbortController ?? AbortController;
+  mediaModelDismissAbort = new AbortCtor();
+  document.addEventListener('click', () => {
+    for (const id of ['podcastModelDropdown', 'videoModelDropdown']) {
+      document.getElementById(id)?.classList.remove('open');
+    }
+  }, { signal: mediaModelDismissAbort.signal });
+}
+
+export function destroyMediaModelUi(): void {
+  mediaModelDismissAbort?.abort();
+  mediaModelDismissAbort = null;
+  if (typeof document !== 'undefined') {
+    for (const id of ['podcastModelDropdown', 'videoModelDropdown']) {
+      document.getElementById(id)?.classList.remove('open');
+    }
+  }
+}
+
 export function toggleModelDropdown(event: Event | null, panel: MediaPanel): void {
   event?.stopPropagation();
+  ensureMediaModelDismiss();
   const dropdown = document.getElementById(`${panelPrefix(panel)}ModelDropdown`);
   if (!dropdown) return;
   if (!dropdown.classList.contains('open')) populateModelDropdown(panel);
@@ -272,11 +297,5 @@ function installMediaModelGlobals(): void {
   target._pmModelFieldHtml = modelFieldHtml;
   target._pmModelInlineHtml = modelInlineHtml;
 }
-
-document.addEventListener('click', () => {
-  for (const id of ['podcastModelDropdown', 'videoModelDropdown']) {
-    document.getElementById(id)?.classList.remove('open');
-  }
-});
 
 installMediaModelGlobals();

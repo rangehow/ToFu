@@ -12,6 +12,7 @@ import type { PaperDocumentsApi } from '../../api/paper-documents';
 import { apiFailure } from '../../api/errors';
 import type { Translator } from '../../i18n';
 import { createPaperSourceEditor, type PaperSourceEditor, type SourceEditorLanguage } from './source-editor';
+import { safeLitRender, unsafeHTML } from './lit-render';
 
 export interface SourceViewContext {
   api: PaperBuildApi;
@@ -152,7 +153,7 @@ function renderSourceLines(pre: HTMLElement, content: string, language: string):
   void ensureHljs(language).then(grammar => {
     if (!grammar || !pre.isConnected) return;
     pre.querySelectorAll('code').forEach(code => {
-      code.innerHTML = grammar.highlight(code.textContent ?? '', { language }).value;
+      safeLitRender(unsafeHTML(grammar.highlight(code.textContent ?? '', { language }).value), code);
       code.classList.add('hljs');
     });
   });

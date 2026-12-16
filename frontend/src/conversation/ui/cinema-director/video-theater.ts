@@ -1,7 +1,7 @@
 /** Fullscreen Media Lightbox & Interactive Video Theater with synced segment
  * subtitle proofreading and incremental single-segment re-dubbing.
  */
-import { escapeHtml } from "../../../html-safety";
+import { html, live, nothing, repeat, safeLitRender } from "./lit-render";
 import { t } from "../../../i18n";
 import {
   unwrap,
@@ -24,6 +24,11 @@ export interface LightboxOptions {
 }
 
 const LIGHTBOX_ID = "cinemaLightbox";
+const PLAYBACK_SPEEDS = [0.75, 1, 1.25, 1.5] as const;
+
+type LightboxElement = HTMLElement & {
+  __videoTheaterAbort?: AbortController;
+};
 
 function fmtTime(sec: number): string {
   const s = Math.max(0, Math.floor(sec));
@@ -33,8 +38,12 @@ function fmtTime(sec: number): string {
 }
 
 export function closeMediaLightbox(doc: Document): void {
-  const lb = doc.getElementById(LIGHTBOX_ID);
-  if (lb) lb.remove();
+  const lb = doc.getElementById(LIGHTBOX_ID) as LightboxElement | null;
+  if (lb) {
+    lb.__videoTheaterAbort?.abort();
+    lb.__videoTheaterAbort = undefined;
+    lb.remove();
+  }
 }
 
 export function openMediaLightbox(opts: LightboxOptions): void {
@@ -47,55 +56,80 @@ export function openMediaLightbox(opts: LightboxOptions): void {
   let cues: VideoSubtitleCue[] = [];
   let canRedub = false;
   let busy = false;
+  let activeSpeed = 1;
 
-  const overlay = doc.createElement("div");
+  const AbortCtor = doc.defaultView?.AbortController ?? AbortController;
+  const abort = new AbortCtor();
+  const { signal } = abort;
+
+  const overlay = doc.createElement("div") as LightboxElement;
   overlay.id = LIGHTBOX_ID;
   overlay.className = `cinema-lightbox${isVideo ? " cinema-lightbox-theater" : ""}`;
   overlay.setAttribute("role", "dialog");
   overlay.setAttribute("aria-modal", "true");
-  overlay.setAttribute("aria-label", caption || "Media Preview");
-
-  const speedBar = isVideo
-    ? `<div class="cinema-speed-group" role="group" aria-label="Playback speed">`
-      + [0.75, 1, 1.25, 1.5]
-        .map(
-          (spd) =>
-            `<button type="button" class="cinema-tag-chip${spd === 1 ? " active" : ""}" data-cinema-action="video-speed" data-speed="${spd}">${spd}×</button>`,
-        )
-        .join("")
-      + `</div>`
-    : "";
+  overlay.setAttribute("aria-label", caption || t("videoTheater.previewAriaLabel"));
+  overlay.__videoTheaterAbort = abort;
 
   const canInspectSubs = Boolean(isVideo && opts.api?.cinemaVideoSubtitles && opts.convId && opts.videoPath);
-  const bodyHtml = isVideo
-    ? `<div class="cinema-theater-stage">`
-      + `<video class="cinema-lightbox-video" data-theater-video src="${escapeHtml(src)}" controls autoplay playsinline crossorigin="use-credentials">`
-      + (vttUrl ? `<track kind="subtitles" srclang="zh" label="${escapeHtml(t("videoTheater.downloadVtt"))}" src="${escapeHtml(vttUrl)}" default />` : "")
-      + `</video></div>`
-      + (canInspectSubs
-        ? `<aside class="cinema-theater-subs" data-theater-subs>`
-          + `<div class="cinema-theater-subs-head"><strong>${escapeHtml(t("videoTheater.subtitlesTitle"))}</strong></div>`
-          + `<div class="cinema-theater-subs-list" data-theater-subs-list></div>`
-          + `<div class="cinema-theater-subs-actions" data-theater-subs-actions></div>`
-          + `</aside>`
-        : "")
-    : `<img class="cinema-lightbox-img" src="${escapeHtml(src)}" alt="${escapeHtml(caption)}" />`;
 
-  overlay.innerHTML =
-    `<div class="cinema-lightbox-backdrop" data-cinema-action="close-lightbox"></div>`
-    + `<div class="cinema-lightbox-sheet">`
-    + `<div class="cinema-lightbox-header">`
-    + `<span class="cinema-lightbox-caption">${escapeHtml(caption || "Preview")}</span>`
-    + `<div class="cinema-lightbox-tools">`
-    + speedBar
-    + (isVideo && vttUrl
-      ? `<a class="cinema-btn cinema-btn-secondary" data-theater-vtt-dl href="${escapeHtml(vttUrl)}" download>${escapeHtml(t("videoTheater.downloadVtt"))}</a>`
-      : "")
-    + `<a class="cinema-btn cinema-btn-secondary" href="${escapeHtml(src)}" download>${escapeHtml(isVideo ? t("videoTheater.downloadVideo") : t("videoTheater.downloadImage"))}</a>`
-    + `<button type="button" class="cinema-btn cinema-btn-secondary" data-cinema-action="close-lightbox">${escapeHtml(t("slideStudio.close"))}</button>`
-    + `</div></div>`
-    + `<div class="cinema-lightbox-body${canInspectSubs ? " cinema-theater-split" : ""}">${bodyHtml}</div>`
-    + `</div>`;
+  safeLitRender(
+    html`
+      <div class="cinema-lightbox-backdrop" data-cinema-action="close-lightbox"></div>
+      <div class="cinema-lightbox-sheet">
+        <div class="cinema-lightbox-header">
+          <span class="cinema-lightbox-caption">${caption || t("videoTheater.previewFallback")}</span>
+          <div class="cinema-lightbox-tools">
+            ${isVideo
+              ? html`<div class="cinema-speed-group" role="group" aria-label=${t("videoTheater.playbackSpeedAria")}>
+                  ${PLAYBACK_SPEEDS.map(
+                    (spd) => html`<button
+                      type="button"
+                      class=${`cinema-tag-chip${spd === activeSpeed ? " active" : ""}`}
+                      data-cinema-action="video-speed"
+                      data-speed=${String(spd)}
+                    >${spd}×</button>`,
+                  )}
+                </div>`
+              : nothing}
+            ${isVideo && vttUrl
+              ? html`<a class="cinema-btn cinema-btn-secondary" data-theater-vtt-dl href=${vttUrl} download>${t("videoTheater.downloadVtt")}</a>`
+              : nothing}
+            <a class="cinema-btn cinema-btn-secondary" href=${src} download>${isVideo ? t("videoTheater.downloadVideo") : t("videoTheater.downloadImage")}</a>
+            <button type="button" class="cinema-btn cinema-btn-secondary" data-cinema-action="close-lightbox">${t("slideStudio.close")}</button>
+          </div>
+        </div>
+        <div class=${`cinema-lightbox-body${canInspectSubs ? " cinema-theater-split" : ""}`}>
+          ${isVideo
+            ? html`
+                <div class="cinema-theater-stage">
+                  <video
+                    class="cinema-lightbox-video"
+                    data-theater-video
+                    src=${src}
+                    controls
+                    autoplay
+                    playsinline
+                    crossorigin="use-credentials"
+                  >
+                    ${vttUrl
+                      ? html`<track kind="subtitles" srclang="zh" label=${t("videoTheater.downloadVtt")} src=${vttUrl} default />`
+                      : nothing}
+                  </video>
+                </div>
+                ${canInspectSubs
+                  ? html`<aside class="cinema-theater-subs" data-theater-subs>
+                      <div class="cinema-theater-subs-head"><strong>${t("videoTheater.subtitlesTitle")}</strong></div>
+                      <div class="cinema-theater-subs-list" data-theater-subs-list></div>
+                      <div class="cinema-theater-subs-actions" data-theater-subs-actions></div>
+                    </aside>`
+                  : nothing}
+              `
+            : html`<img class="cinema-lightbox-img" src=${src} alt=${caption} />`}
+        </div>
+      </div>
+    `,
+    overlay,
+  );
   doc.body.appendChild(overlay);
 
   if (!canInspectSubs) return;
@@ -105,31 +139,72 @@ export function openMediaLightbox(opts: LightboxOptions): void {
   const actionsEl = overlay.querySelector<HTMLElement>("[data-theater-subs-actions]");
 
   function renderSubtitlesPanel(): void {
-    if (!listEl || !actionsEl) return;
+    if (!listEl || !actionsEl || signal.aborted) return;
     if (!cues.length) {
-      listEl.innerHTML = `<div class="cinema-drawer-empty">${escapeHtml(t("videoTheater.noSubtitles"))}</div>`;
-      actionsEl.innerHTML = "";
+      safeLitRender(html`<div class="cinema-drawer-empty">${t("videoTheater.noSubtitles")}</div>`, listEl);
+      safeLitRender(nothing, actionsEl);
       return;
     }
-    listEl.innerHTML = cues
-      .map((cue, idx) => {
-        const badge = cue.page ? `#${cue.page}` : `${idx + 1}`;
-        const spk = cue.speaker ? ` · ${cue.speaker}` : "";
-        return `<div class="theater-cue-item" data-cue-idx="${idx}" data-cue-start="${cue.start_s}" data-cue-end="${cue.end_s}">`
-          + `<div class="theater-cue-meta">`
-          + `<button type="button" class="theater-cue-seek" data-theater-seek="${cue.start_s}">▶ ${escapeHtml(fmtTime(cue.start_s))}–${escapeHtml(fmtTime(cue.end_s))}</button>`
-          + `<span class="slides-meta-pill">${escapeHtml(`${badge}${spk}`)}</span>`
-          + `</div>`
-          + `<textarea class="slide-studio-textarea theater-cue-text" rows="2" data-cue-input="${idx}">${escapeHtml(cue.text)}</textarea>`
-          + `</div>`;
-      })
-      .join("");
+    safeLitRender(
+      html`${repeat(
+        cues,
+        (cue, idx) => cue.id ?? `${idx}:${cue.start_s}`,
+        (cue, idx) => {
+          const badge = cue.page ? `#${cue.page}` : `${idx + 1}`;
+          const spk = cue.speaker ? ` · ${cue.speaker}` : "";
+          const rangeText = `${fmtTime(cue.start_s)}–${fmtTime(cue.end_s)}`;
+          return html`<div
+            class="theater-cue-item"
+            data-cue-idx=${idx}
+            data-cue-start=${cue.start_s}
+            data-cue-end=${cue.end_s}
+          >
+            <div class="theater-cue-meta">
+              <button
+                type="button"
+                class="theater-cue-seek"
+                data-theater-seek=${cue.start_s}
+                aria-label=${t("videoTheater.seekCueAria", { range: rangeText })}
+              >
+                <svg width="10" height="10" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4"/></svg>
+                <span>${rangeText}</span>
+              </button>
+              <span class="slides-meta-pill">${`${badge}${spk}`}</span>
+            </div>
+            <textarea
+              class="slide-studio-textarea theater-cue-text"
+              rows="2"
+              data-cue-input=${idx}
+              .value=${live(cue.text)}
+              @input=${(ev: Event) => {
+                cues[idx] = { ...cues[idx], text: (ev.currentTarget as HTMLTextAreaElement).value };
+              }}
+            ></textarea>
+          </div>`;
+        },
+      )}`,
+      listEl,
+    );
 
-    actionsEl.innerHTML =
-      `<button type="button" class="cinema-btn cinema-btn-secondary" data-theater-action="save-subs"${busy ? " disabled" : ""}>${escapeHtml(t("videoTheater.saveSubtitles"))}</button>`
-      + (canRedub
-        ? `<button type="button" class="cinema-btn cinema-btn-primary" data-theater-action="redub-subs"${busy ? " disabled" : ""}>${escapeHtml(t("videoTheater.redubVideo"))}</button>`
-        : "");
+    safeLitRender(
+      html`
+        <button
+          type="button"
+          class="cinema-btn cinema-btn-secondary"
+          data-theater-action="save-subs"
+          ?disabled=${busy}
+        >${t("videoTheater.saveSubtitles")}</button>
+        ${canRedub
+          ? html`<button
+              type="button"
+              class="cinema-btn cinema-btn-primary"
+              data-theater-action="redub-subs"
+              ?disabled=${busy}
+            >${t("videoTheater.redubVideo")}</button>`
+          : nothing}
+      `,
+      actionsEl,
+    );
   }
 
   videoEl?.addEventListener("timeupdate", () => {
@@ -139,10 +214,10 @@ export function openMediaLightbox(opts: LightboxOptions): void {
       const e = Number(row.dataset.cueEnd || "0");
       row.classList.toggle("active", tNow >= s && tNow <= e);
     });
-  });
+  }, { signal });
 
   async function saveCues(redub: boolean): Promise<void> {
-    if (!opts.api?.cinemaVideoSubtitlesSave || !opts.convId || !opts.videoPath || busy) return;
+    if (!opts.api?.cinemaVideoSubtitlesSave || !opts.convId || !opts.videoPath || busy || signal.aborted) return;
     const edited = cues.map((cue, idx) => {
       const ta = overlay.querySelector<HTMLTextAreaElement>(`[data-cue-input="${idx}"]`);
       return {
@@ -159,6 +234,7 @@ export function openMediaLightbox(opts: LightboxOptions): void {
         cues: edited,
         redub,
       });
+      if (signal.aborted || !overlay.isConnected) return;
       const data = unwrap<{ subtitles?: VideoSubtitlesPayload }>(resp);
       if (data?.subtitles?.cues) {
         cues = data.subtitles.cues;
@@ -183,11 +259,14 @@ export function openMediaLightbox(opts: LightboxOptions): void {
       opts.showToast?.(redub ? t("videoTheater.redubDone") : t("videoTheater.subtitlesSaved"), "success");
       opts.onVideoUpdated?.();
     } catch (err) {
+      if (signal.aborted) return;
       const msg = err instanceof Error ? err.message : String(err);
       opts.showToast?.(msg, "error");
     } finally {
-      busy = false;
-      renderSubtitlesPanel();
+      if (!signal.aborted) {
+        busy = false;
+        renderSubtitlesPanel();
+      }
     }
   }
 
@@ -202,6 +281,11 @@ export function openMediaLightbox(opts: LightboxOptions): void {
       }
       return;
     }
+    const speedBtn = (ev.target as HTMLElement | null)?.closest<HTMLElement>('[data-cinema-action="video-speed"]');
+    if (speedBtn) {
+      const spd = Number(speedBtn.dataset.speed || "1");
+      if (Number.isFinite(spd) && spd > 0) activeSpeed = spd;
+    }
     const act = (ev.target as HTMLElement | null)?.closest<HTMLElement>("[data-theater-action]");
     if (!act) return;
     ev.preventDefault();
@@ -210,11 +294,12 @@ export function openMediaLightbox(opts: LightboxOptions): void {
     } else if (act.dataset.theaterAction === "redub-subs") {
       void saveCues(true);
     }
-  });
+  }, { signal });
 
   void (async () => {
     try {
       const resp = await opts.api!.cinemaVideoSubtitles!(opts.convId!, opts.videoPath!);
+      if (signal.aborted || !overlay.isConnected) return;
       const data = unwrap<VideoSubtitlesPayload>(resp);
       if (data && Array.isArray(data.cues)) {
         cues = data.cues;
@@ -224,6 +309,7 @@ export function openMediaLightbox(opts: LightboxOptions): void {
         }
       }
     } catch {
+      if (signal.aborted) return;
       cues = [];
     }
     renderSubtitlesPanel();

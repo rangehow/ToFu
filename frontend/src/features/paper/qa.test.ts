@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 /** Paper Q&A folds batch receipts into the same tool rows it renders. */
 import { describe, expect, it } from 'vitest';
 import { applyQAEvent } from './qa';

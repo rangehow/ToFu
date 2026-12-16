@@ -71,7 +71,7 @@ Up to the first eight `pub mod` declarations from the crate's `lib.rs`.
 | `tofu-business-domains` | `automations`, `billing`, `conv_ref`, `error`, `myday`, `schema` |
 | `tofu-bytes-util` | `zip` |
 | `tofu-channels-router` | `channels`, `error`, `router`, `util` |
-| `tofu-cli` | `approval`, `bootstrap`, `bootstrap_install`, `bootstrap_providers`, `bootstrap_status`, `bounded_exec`, `catalog_bundle`, `conv`, … |
+| `tofu-cli` | `approval`, `bootstrap`, `bootstrap_install`, `bootstrap_providers`, `bootstrap_status`, `bounded_exec`, `catalog_bundle`, `companion`, … |
 | `tofu-compaction` | `anchor`, `common`, `context_ledger`, `continuity`, `evidence`, `handoff`, `history`, `layer2_helpers`, … |
 | `tofu-contracts` | `acceptance_records`, `account_patch`, `account_read`, `assignment_publication`, `automation_agent`, `automation_flow`, `continuation_policy`, `conversation_dispatch`, … |
 | `tofu-conversation-sync` | `broker_state`, `command_policy`, `dispatch_contract`, `execution_identity`, `schema_validation`, `settings_policy`, `tool_results`, `turn_image`, … |
@@ -86,8 +86,8 @@ Up to the first eight `pub mod` declarations from the crate's `lib.rs`.
 | `tofu-mcp` | `bridge`, `browser_credentials`, `callback`, `coerce`, `connector_guidance`, `errors`, `health_probe`, `host`, … |
 | `tofu-media-studio` | `common`, `generation`, `motion`, `slides` |
 | `tofu-memory` | `contracts`, `frontmatter`, `fs_util`, `project_memory`, `redact`, `search`, `storage`, `working_facts` |
-| `tofu-model-routing` | `candidate`, `catalog`, `catalog_overlay`, `cli_catalog`, `controls`, `creator_identity`, `display_names`, `domain`, … |
-| `tofu-node` | `autostart`, `cli`, `commands`, `config`, `contract`, `host_identity`, `http`, `inventory`, … |
+| `tofu-model-routing` | `auto_discovery`, `candidate`, `catalog`, `catalog_overlay`, `cli_catalog`, `controls`, `creator_identity`, `display_names`, … |
+| `tofu-node` | `autostart`, `cli`, `commands`, `companion`, `config`, `contract`, `host_identity`, `http`, … |
 | `tofu-oauth` | `account_usage`, `accounts`, `antigravity`, `cloaking`, `codex_native`, `error`, `flow_manager`, `json_util`, … |
 | `tofu-orchestration` | `chat_projection`, `contracts`, `engine_runtime`, `events`, `graph`, `io_plane`, `journal`, `lifecycle`, … |
 | `tofu-overleaf-mcp` | `error`, `overleaf_mcp` |

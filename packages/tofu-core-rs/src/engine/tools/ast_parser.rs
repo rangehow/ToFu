@@ -50,7 +50,7 @@ impl Language {
             "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "mts" | "cts" => Some(Self::TypeScript),
             "py" | "pyi" => Some(Self::Python),
             "go" => Some(Self::Go),
-            "c" | "cc" | "cpp" | "cxx" | "h" | "hh" | "hpp" | "hxx" => {
+            "c" | "cc" | "cpp" | "cxx" | "c++" | "h" | "hh" | "hpp" | "hxx" | "h++" => {
                 Some(Self::CLike(CLikeFlavor::CCpp))
             }
             "java" => Some(Self::CLike(CLikeFlavor::Java)),
@@ -249,69 +249,140 @@ impl ParsedFile {
     }
 }
 
-/// Extract contiguous doc-comment lines immediately preceding `start_line` (1-based).
+/// Extract contiguous doc-comment lines immediately preceding `start_line` (1-based),
+/// plus Python triple-quoted docstrings right after a `def`/`class` header.
 pub fn extract_doc_comment(source: &str, start_line: usize, lang: Language) -> Option<String> {
-    if start_line <= 1 {
+    let lines: Vec<&str> = source.lines().collect();
+    if lines.is_empty() || start_line == 0 {
         return None;
     }
-    let lines: Vec<&str> = source.lines().collect();
-    let mut idx = start_line
-        .saturating_sub(2)
-        .min(lines.len().saturating_sub(1));
     let mut collected = Vec::new();
-    let mut in_block = false;
-    loop {
-        let trimmed = lines[idx].trim();
-        let keep = match lang {
-            Language::Python => trimmed.starts_with('#') || trimmed.starts_with('@'),
-            Language::Rust => {
-                if trimmed.starts_with("///")
-                    || trimmed.starts_with("//")
-                    || trimmed.starts_with("#[")
-                {
-                    true
-                } else if trimmed.ends_with("*/") {
-                    in_block = true;
-                    true
-                } else if in_block {
-                    if trimmed.starts_with("/*") {
-                        in_block = false;
+    if start_line > 1 {
+        let mut idx = start_line
+            .saturating_sub(2)
+            .min(lines.len().saturating_sub(1));
+        let mut in_block = false;
+        loop {
+            let trimmed = lines[idx].trim();
+            let keep = match lang {
+                Language::Python => trimmed.starts_with('#') || trimmed.starts_with('@'),
+                Language::Rust => {
+                    if trimmed.starts_with("///")
+                        || trimmed.starts_with("//")
+                        || trimmed.starts_with("#[")
+                    {
+                        true
+                    } else if trimmed.ends_with("*/") {
+                        in_block = true;
+                        true
+                    } else if in_block {
+                        if trimmed.starts_with("/*") {
+                            in_block = false;
+                        }
+                        true
+                    } else {
+                        false
                     }
-                    true
-                } else {
-                    false
                 }
-            }
-            _ => {
-                if trimmed.starts_with("//") || trimmed.starts_with('@') {
-                    true
-                } else if trimmed.ends_with("*/") {
-                    in_block = true;
-                    true
-                } else if in_block {
-                    if trimmed.starts_with("/*") {
-                        in_block = false;
+                _ => {
+                    if trimmed.starts_with("//") || trimmed.starts_with('@') {
+                        true
+                    } else if trimmed.ends_with("*/") {
+                        in_block = true;
+                        true
+                    } else if in_block {
+                        if trimmed.starts_with("/*") {
+                            in_block = false;
+                        }
+                        true
+                    } else {
+                        false
                     }
-                    true
-                } else {
-                    false
                 }
+            };
+            if !keep {
+                break;
             }
-        };
-        if !keep {
-            break;
+            collected.push(trimmed.to_owned());
+            if idx == 0 {
+                break;
+            }
+            idx -= 1;
         }
-        collected.push(trimmed);
-        if idx == 0 {
-            break;
-        }
-        idx -= 1;
+        collected.reverse();
     }
+
+    if lang == Language::Python {
+        if let Some(doc) = extract_python_docstring(&lines, start_line) {
+            collected.push(doc);
+        }
+    }
+
     if collected.is_empty() {
         return None;
     }
-    collected.reverse();
     Some(collected.join("\n"))
+}
+
+fn extract_python_docstring(lines: &[&str], start_line: usize) -> Option<String> {
+    // Advance past a potentially multi-line `def`/`class` signature ending in `:`.
+    let mut idx = start_line.saturating_sub(1);
+    while idx < lines.len() {
+        let trimmed = lines[idx].trim();
+        let code_part = trimmed.split('#').next().unwrap_or("").trim_end();
+        idx += 1;
+        if code_part.ends_with(':') {
+            break;
+        }
+        if idx > start_line + 16 {
+            return None;
+        }
+    }
+    while idx < lines.len() && lines[idx].trim().is_empty() {
+        idx += 1;
+    }
+    let first = lines.get(idx)?.trim();
+    let (quote, rest) = if let Some(r) = first
+        .strip_prefix("\"\"\"")
+        .or_else(|| first.strip_prefix("r\"\"\""))
+        .or_else(|| first.strip_prefix("f\"\"\""))
+    {
+        ("\"\"\"", r)
+    } else {
+        let r = first
+            .strip_prefix("'''")
+            .or_else(|| first.strip_prefix("r'''"))
+            .or_else(|| first.strip_prefix("f'''"))?;
+        ("'''", r)
+    };
+    if let Some(end_pos) = rest.find(quote) {
+        let body = rest[..end_pos].trim();
+        return (!body.is_empty()).then(|| body.to_owned());
+    }
+    let mut parts = Vec::new();
+    if !rest.trim().is_empty() {
+        parts.push(rest.trim().to_owned());
+    }
+    idx += 1;
+    while idx < lines.len() {
+        let t = lines[idx].trim();
+        if let Some(end_pos) = t.find(quote) {
+            let tail = t[..end_pos].trim();
+            if !tail.is_empty() {
+                parts.push(tail.to_owned());
+            }
+            break;
+        }
+        if !t.is_empty() {
+            parts.push(t.to_owned());
+        }
+        idx += 1;
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("\n"))
+    }
 }
 
 /// Parse source text in `lang` into a structured `ParsedFile`.

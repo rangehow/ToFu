@@ -2274,7 +2274,7 @@ impl Page {
 
 /// Persistent-pin catalog records one walk found: in one root's graph, or
 /// below one page.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct PinCatalogTally {
     declared_count: Option<usize>,
     pins: usize,
@@ -2616,6 +2616,7 @@ where
 }
 
 /// What one [`visit_entity_page_graphs_once`] call walked.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct EntityPageGraphsWalk {
     /// Distinct pages, each read and visited once.
@@ -2671,6 +2672,7 @@ pub(crate) struct LeafBatching<'a> {
 /// of leaf visits changes. A leaf's pin records join its walk's tally and
 /// the kept tally of every page on its path, as if it had been read in its
 /// place.
+#[cfg(test)]
 pub(crate) fn visit_entity_page_graphs_once_batched<ReadBlock, VisitPage, VisitValue>(
     roots: &[Option<BlockId>],
     batching: LeafBatching<'_>,
@@ -2686,6 +2688,7 @@ where
     visit_graphs_once(roots, Some(batching), read_block, visit_page, visit_value)
 }
 
+#[cfg(test)]
 fn visit_graphs_once<ReadBlock, VisitPage, VisitValue>(
     roots: &[Option<BlockId>],
     mut batching: Option<LeafBatching<'_>>,
@@ -2723,6 +2726,499 @@ where
         walked_pages: visits.pages.len(),
         skipped_pages: visits.skipped_pages,
     })
+}
+
+/// Reusable cross-epoch metadata for an immutable, content-addressed entity
+/// subtree whose reachable blocks are stored in the collector's subtree cache.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct CachedSubtreeSummary {
+    pub block_id: BlockId,
+    pub discover_persistent_roots: bool,
+    pub level: u8,
+    pub first_key: Vec<u8>,
+    pub last_key: Vec<u8>,
+    pub page_count: u64,
+    pub pin_tally: PinCatalogTally,
+    pub discovered_roots: Vec<BlockId>,
+}
+
+/// Output metadata for one newly-walked partition subtree during an
+/// incremental mark walk.
+#[derive(Clone, Debug)]
+pub(crate) struct BuiltSubtreeSummary {
+    pub summary: CachedSubtreeSummary,
+    /// `true` iff every descendant page inside this subtree was walked inside
+    /// this subtree's own closure (none skipped via an unrelated earlier walk
+    /// in the same epoch). Only complete subtrees enter the cross-epoch cache.
+    pub complete_for_cache: bool,
+}
+
+/// What one [`visit_entity_page_graphs_incremental`] call walked and reused.
+#[derive(Debug, Default)]
+pub(crate) struct IncrementalEntityGraphsWalk {
+    /// Distinct pages actually read and walked in this epoch.
+    pub walked_pages: usize,
+    /// Total page references skipped (intra-epoch shared + cross-epoch cached).
+    pub skipped_pages: u64,
+    /// Pages avoided specifically via cross-epoch Merkle subtree cache hits.
+    pub cross_epoch_skipped_pages: u64,
+    /// Newly walked partition subtrees indexed by `owner_subtree: usize`.
+    pub built_subtrees: Vec<BuiltSubtreeSummary>,
+}
+
+struct IncrementalDeferredLeaf {
+    block_id: BlockId,
+    lower_bound: Option<u32>,
+    upper_bound: Option<u32>,
+    parent: Option<u32>,
+    owner_subtree: Option<usize>,
+    discover_persistent_roots: bool,
+    first_walk: bool,
+}
+
+/// Decodes one B+Tree page header/bounds when needed for subtree metadata.
+fn decode_page_bounds(encoded: &[u8]) -> io::Result<(u8, Vec<u8>, Vec<u8>)> {
+    let page = Page::decode(encoded)?;
+    Ok((
+        page.level(),
+        page.first_key_ref()?.to_vec(),
+        page.last_key()?.to_vec(),
+    ))
+}
+
+/// Cross-epoch incremental variant of [`visit_entity_page_graphs_once_batched`].
+///
+/// For every entity B+Tree root of height `L >= 1`, defines the structural
+/// partition boundary at `partition_level = L.saturating_sub(2)` (zero tuning
+/// constants: at most `B²` subtrees at any tree depth, spine <= `1 + B` pages).
+/// Any partition subtree (or deferred root) already present in `lookup_cached`
+/// is verified against its level and key-range witnesses, joins its cached pin
+/// tally and deferred pin roots, and skips reading its entire subtree from
+/// disk. Missed partition subtrees are walked with the same single-batch leaf
+/// reader and attributed to `owner_subtree: Some(idx)` so the caller can spill
+/// each self-contained closure into the cross-epoch cache.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn visit_entity_page_graphs_incremental<
+    LookupCached,
+    OnCachedHit,
+    ReadBlock,
+    VisitPage,
+    VisitValue,
+>(
+    roots: &[Option<BlockId>],
+    mut batching: LeafBatching<'_>,
+    mut lookup_cached: LookupCached,
+    mut on_cached_hit: OnCachedHit,
+    mut read_block: ReadBlock,
+    mut visit_page: VisitPage,
+    mut visit_value: VisitValue,
+) -> io::Result<IncrementalEntityGraphsWalk>
+where
+    LookupCached: FnMut(BlockId, bool) -> Option<CachedSubtreeSummary>,
+    OnCachedHit: FnMut(BlockId, bool) -> io::Result<()>,
+    ReadBlock: FnMut(BlockId) -> io::Result<Vec<u8>>,
+    VisitPage: FnMut(Option<usize>, BlockId, &[u8]) -> io::Result<()>,
+    VisitValue: FnMut(Option<usize>, &EntityKey, &[u8]) -> io::Result<()>,
+{
+    let mut visits = EntityPageVisits::default();
+    let mut walked_pages = 0_usize;
+    let mut cross_epoch_skipped_pages = 0_u64;
+    let mut built_subtrees: Vec<BuiltSubtreeSummary> = Vec::new();
+
+    for root in roots.iter().flatten() {
+        walk_entity_page_graph_incremental(
+            reachability_root(*root, true),
+            &mut visits,
+            &mut batching,
+            &mut lookup_cached,
+            &mut on_cached_hit,
+            &mut read_block,
+            &mut visit_page,
+            &mut visit_value,
+            &mut walked_pages,
+            &mut cross_epoch_skipped_pages,
+            &mut built_subtrees,
+        )?;
+    }
+    while let Some(block_id) = visits.deferred.pop() {
+        walk_entity_page_graph_incremental(
+            reachability_root(block_id, false),
+            &mut visits,
+            &mut batching,
+            &mut lookup_cached,
+            &mut on_cached_hit,
+            &mut read_block,
+            &mut visit_page,
+            &mut visit_value,
+            &mut walked_pages,
+            &mut cross_epoch_skipped_pages,
+            &mut built_subtrees,
+        )?;
+    }
+    Ok(IncrementalEntityGraphsWalk {
+        walked_pages,
+        skipped_pages: visits.skipped_pages,
+        cross_epoch_skipped_pages,
+        built_subtrees,
+    })
+}
+
+fn check_cached_witness(node: &ReachabilityNode, cached: &CachedSubtreeSummary) -> io::Result<()> {
+    if node
+        .expected_level
+        .is_some_and(|expected| expected != cached.level)
+        || node
+            .lower_bound
+            .as_deref()
+            .is_some_and(|expected| cached.first_key.as_slice() != expected)
+        || node
+            .upper_bound
+            .as_deref()
+            .is_some_and(|upper| cached.last_key.as_slice() >= upper)
+    {
+        return Err(invalid_data(
+            "entity reachability level or key-range witness mismatch",
+        ));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_entity_page_graph_incremental<LookupCached, OnCachedHit, ReadBlock, VisitPage, VisitValue>(
+    start: ReachabilityNode,
+    visits: &mut EntityPageVisits,
+    batching: &mut LeafBatching<'_>,
+    lookup_cached: &mut LookupCached,
+    on_cached_hit: &mut OnCachedHit,
+    read_block: &mut ReadBlock,
+    visit_page: &mut VisitPage,
+    visit_value: &mut VisitValue,
+    walked_pages: &mut usize,
+    cross_epoch_skipped_pages: &mut u64,
+    built_subtrees: &mut Vec<BuiltSubtreeSummary>,
+) -> io::Result<()>
+where
+    LookupCached: FnMut(BlockId, bool) -> Option<CachedSubtreeSummary>,
+    OnCachedHit: FnMut(BlockId, bool) -> io::Result<()>,
+    ReadBlock: FnMut(BlockId) -> io::Result<Vec<u8>>,
+    VisitPage: FnMut(Option<usize>, BlockId, &[u8]) -> io::Result<()>,
+    VisitValue: FnMut(Option<usize>, &EntityKey, &[u8]) -> io::Result<()>,
+{
+    visits.walks += 1;
+    let mut pending: Vec<(ReachabilityNode, Option<u32>, Option<usize>)> =
+        vec![(start, None, None)];
+    let mut tally = PinCatalogTally::default();
+    let mut metrics = EntityPageReachabilityMetrics {
+        maximum_frontier: 1,
+        ..EntityPageReachabilityMetrics::default()
+    };
+    let mut partition_level: Option<u8> = None;
+    let mut path: Vec<(BlockId, Option<u32>)> = Vec::new();
+    let mut deferred: Vec<IncrementalDeferredLeaf> = Vec::new();
+    let mut leaf_keys = LeafKeys::default();
+    let mut deferred_tally = PinCatalogTally::default();
+
+    loop {
+        visits.close_finished(pending.len(), tally)?;
+        let Some((node, parent, mut owner_subtree)) = pending.pop() else {
+            if !deferred.is_empty() {
+                expand_deferred_leaves_incremental(
+                    &mut deferred,
+                    &mut leaf_keys,
+                    &path,
+                    batching,
+                    visits,
+                    &mut deferred_tally,
+                    &mut metrics,
+                    &mut pending,
+                    visit_page,
+                    visit_value,
+                    walked_pages,
+                    built_subtrees,
+                )?;
+                continue;
+            }
+            break;
+        };
+
+        if !deferred.is_empty() && visits.walked_by_current_walk(node.block_id) {
+            expand_deferred_leaves_incremental(
+                &mut deferred,
+                &mut leaf_keys,
+                &path,
+                batching,
+                visits,
+                &mut deferred_tally,
+                &mut metrics,
+                &mut pending,
+                visit_page,
+                visit_value,
+                walked_pages,
+                built_subtrees,
+            )?;
+        }
+
+        let first_walk = match visits.admit(&node, &mut tally)? {
+            Some(first_walk) => first_walk,
+            None => {
+                if let Some(sid) = owner_subtree {
+                    built_subtrees[sid].complete_for_cache = false;
+                }
+                continue;
+            }
+        };
+
+        // Check cross-epoch Merkle subtree cache at root entry (for unchanged
+        // roots/mounts) or at the tree's structural partition level.
+        let at_partition = owner_subtree.is_none()
+            && first_walk
+            && (node.expected_level.is_none()
+                || (partition_level.is_some() && node.expected_level == partition_level));
+        if at_partition {
+            if let Some(cached) = lookup_cached(node.block_id, node.discover_persistent_roots) {
+                check_cached_witness(&node, &cached)?;
+                visits.note_walk(&node);
+                if node.discover_persistent_roots {
+                    if !cached.pin_tally.is_empty() {
+                        visits
+                            .pin_catalog_tallies
+                            .insert(node.block_id, cached.pin_tally);
+                        tally.join(cached.pin_tally)?;
+                    }
+                    visits
+                        .deferred
+                        .extend(cached.discovered_roots.iter().copied());
+                }
+                visits.skipped_pages = visits.skipped_pages.saturating_add(cached.page_count);
+                *cross_epoch_skipped_pages =
+                    cross_epoch_skipped_pages.saturating_add(cached.page_count);
+                on_cached_hit(cached.block_id, cached.discover_persistent_roots)?;
+                continue;
+            }
+            if let Some(part_level) = partition_level {
+                if node.expected_level == Some(part_level) {
+                    let sid = built_subtrees.len();
+                    built_subtrees.push(BuiltSubtreeSummary {
+                        summary: CachedSubtreeSummary {
+                            block_id: node.block_id,
+                            discover_persistent_roots: node.discover_persistent_roots,
+                            level: part_level,
+                            first_key: Vec::new(),
+                            last_key: Vec::new(),
+                            page_count: 0,
+                            pin_tally: PinCatalogTally::default(),
+                            discovered_roots: Vec::new(),
+                        },
+                        complete_for_cache: true,
+                    });
+                    owner_subtree = Some(sid);
+                }
+            }
+        }
+
+        let frontier_below = pending.len();
+        let tally_before = tally;
+        if metrics.page_count == MAX_ENTITY_REACHABILITY_PAGES as u64 {
+            return Err(invalid_input("entity reachability page bound exceeded"));
+        }
+
+        if node.expected_level == Some(0) {
+            visits.note_walk(&node);
+            metrics.page_count = metrics
+                .page_count
+                .checked_add(1)
+                .ok_or_else(|| invalid_data("entity reachability page count overflow"))?;
+            let ReachabilityNode {
+                block_id,
+                lower_bound,
+                upper_bound,
+                discover_persistent_roots,
+                ..
+            } = node;
+            deferred.push(IncrementalDeferredLeaf {
+                block_id,
+                lower_bound: leaf_keys.push(lower_bound)?,
+                upper_bound: leaf_keys.push(upper_bound)?,
+                parent,
+                owner_subtree,
+                discover_persistent_roots,
+                first_walk,
+            });
+            continue;
+        }
+
+        let encoded = read_block(node.block_id)?;
+        let discover = node.discover_persistent_roots;
+        if !encoded.starts_with(ROOT_DIRECTORY_MAGIC) {
+            let (level, first_key, last_key) = decode_page_bounds(&encoded)?;
+            if node.expected_level.is_none() {
+                partition_level = (level >= 1).then(|| level.saturating_sub(2));
+            }
+            if let Some(sid) = owner_subtree {
+                let entry = &mut built_subtrees[sid];
+                if entry.summary.block_id == node.block_id {
+                    entry.summary.level = level;
+                    entry.summary.first_key = first_key;
+                    entry.summary.last_key = last_key;
+                }
+                entry.summary.page_count = entry.summary.page_count.saturating_add(1);
+            }
+        }
+        let reached_from = {
+            let index = u32::try_from(path.len())
+                .map_err(|_| invalid_data("entity reachability page count overflow"))?;
+            path.push((node.block_id, parent));
+            Some(index)
+        };
+        expand_entity_graph_node(
+            &node,
+            &encoded,
+            &mut tally,
+            |key, value| {
+                if first_walk {
+                    visit_value(owner_subtree, key, value)
+                } else {
+                    Ok(())
+                }
+            },
+            |reference| {
+                match reference {
+                    EntityGraphReference::Page(child) => {
+                        pending.push((child, reached_from, owner_subtree))
+                    }
+                    EntityGraphReference::Root(root) => {
+                        visits.deferred.push(root);
+                        if discover {
+                            if let Some(sid) = owner_subtree {
+                                built_subtrees[sid].summary.discovered_roots.push(root);
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            },
+        )?;
+        if pending.len() > MAX_ENTITY_REACHABILITY_FRONTIER {
+            return Err(invalid_input("entity reachability frontier bound exceeded"));
+        }
+        if first_walk {
+            *walked_pages += 1;
+            visit_page(owner_subtree, node.block_id, &encoded)?;
+        }
+        visits.walked(&node, frontier_below, tally_before);
+        note_reachability_page(&mut metrics, pending.len(), encoded.len())?;
+    }
+
+    tally.join(deferred_tally)?;
+    tally.check_catalog()?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn expand_deferred_leaves_incremental<VisitPage, VisitValue>(
+    deferred: &mut Vec<IncrementalDeferredLeaf>,
+    leaf_keys: &mut LeafKeys,
+    path: &[(BlockId, Option<u32>)],
+    batching: &mut LeafBatching<'_>,
+    visits: &mut EntityPageVisits,
+    deferred_tally: &mut PinCatalogTally,
+    metrics: &mut EntityPageReachabilityMetrics,
+    pending: &mut Vec<(ReachabilityNode, Option<u32>, Option<usize>)>,
+    visit_page: &mut VisitPage,
+    visit_value: &mut VisitValue,
+    walked_pages: &mut usize,
+    built_subtrees: &mut [BuiltSubtreeSummary],
+) -> io::Result<()>
+where
+    VisitPage: FnMut(Option<usize>, BlockId, &[u8]) -> io::Result<()>,
+    VisitValue: FnMut(Option<usize>, &EntityKey, &[u8]) -> io::Result<()>,
+{
+    let mut leaves = std::mem::take(deferred);
+    leaves.sort_unstable_by_key(|leaf| leaf.block_id);
+    let ids: Vec<BlockId> = leaves.iter().map(|leaf| leaf.block_id).collect();
+    let mut expanded = vec![false; ids.len()];
+    let keys: &LeafKeys = &*leaf_keys;
+    (batching.read)(&ids, &mut |id, encoded| {
+        let position = ids
+            .binary_search(&id)
+            .map_err(|_| invalid_data("entity leaf batch returned a block it did not ask for"))?;
+        if std::mem::replace(&mut expanded[position], true) {
+            return Err(invalid_data("entity leaf batch returned a block twice"));
+        }
+        let leaf = &leaves[position];
+        let discover = leaf.discover_persistent_roots;
+        let first_walk = leaf.first_walk;
+        let owner_subtree = leaf.owner_subtree;
+        if let Some(sid) = owner_subtree {
+            let entry = &mut built_subtrees[sid];
+            if entry.summary.block_id == id {
+                let (level, first_key, last_key) = decode_page_bounds(&encoded)?;
+                entry.summary.level = level;
+                entry.summary.first_key = first_key;
+                entry.summary.last_key = last_key;
+            }
+            entry.summary.page_count = entry.summary.page_count.saturating_add(1);
+        }
+        let node = ReachabilityNode {
+            block_id: leaf.block_id,
+            expected_level: Some(0),
+            lower_bound: keys.owned(leaf.lower_bound),
+            upper_bound: keys.owned(leaf.upper_bound),
+            discover_persistent_roots: discover,
+        };
+        let mut leaf_tally = PinCatalogTally::default();
+        expand_entity_graph_node(
+            &node,
+            &encoded,
+            &mut leaf_tally,
+            |key, value| {
+                if first_walk {
+                    visit_value(owner_subtree, key, value)
+                } else {
+                    Ok(())
+                }
+            },
+            |reference| {
+                match reference {
+                    EntityGraphReference::Page(child) => {
+                        pending.push((child, leaf.parent, owner_subtree))
+                    }
+                    EntityGraphReference::Root(root) => {
+                        visits.deferred.push(root);
+                        if discover {
+                            if let Some(sid) = owner_subtree {
+                                built_subtrees[sid].summary.discovered_roots.push(root);
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            },
+        )?;
+        if first_walk {
+            *walked_pages += 1;
+            visit_page(owner_subtree, id, &encoded)?;
+        }
+        if let Some(sid) = owner_subtree {
+            if !leaf_tally.is_empty() {
+                built_subtrees[sid].summary.pin_tally.join(leaf_tally)?;
+            }
+        }
+        deferred_tally.join(leaf_tally)?;
+        let leaf_path = std::iter::successors(leaf.parent, |&index| path[index as usize].1)
+            .map(|index| path[index as usize].0);
+        visits.note_deferred_leaf_tally(id, leaf_tally, leaf_path)?;
+        metrics.payload_bytes = metrics
+            .payload_bytes
+            .checked_add(encoded.len() as u64)
+            .ok_or_else(|| invalid_data("entity reachability byte count overflow"))?;
+        Ok(())
+    })?;
+    if expanded.contains(&false) {
+        return Err(invalid_data("entity leaf batch skipped a block"));
+    }
+    leaf_keys.clear();
+    (batching.expanded)()
 }
 
 fn note_reachability_page(

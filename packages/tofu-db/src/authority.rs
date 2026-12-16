@@ -1123,10 +1123,23 @@ impl AuthorityDatabase {
         &self,
         handle: crate::authority_gc_online::OnlineGarbageCollectionHandle,
     ) {
+        self.block_store_shared()
+            .set_online_gc_change_signal(handle.state_change_signal());
         *self
             .online_gc
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(handle);
+    }
+
+    fn notify_online_gc_state_changed(&self) {
+        let handle = self
+            .online_gc
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(handle) = handle {
+            handle.notify_state_changed();
+        }
     }
 
     /// Binds the search worker's commit sequence; the latest consumer wins.
@@ -1276,6 +1289,73 @@ impl AuthorityDatabase {
 
     pub(crate) fn merge_overlay_fully_for_operators(&mut self) -> io::Result<()> {
         self.entities.merge_overlay_fully()
+    }
+
+    /// Computes the exact in-memory persistent state fingerprint for online
+    /// GC's O(1) idle skip gate without cloning history or opening the relink
+    /// fence. Returns `(fingerprint, catalog_segments_len, has_pinned_roots)`.
+    pub(crate) fn online_gc_state_fingerprint(
+        &self,
+    ) -> io::Result<(
+        crate::authority_gc_online::SettledStateFingerprint,
+        usize,
+        bool,
+    )> {
+        let engine = self.entities.writer_engine()?;
+        let (authority_state_root, payload_manifest_block_id, engine_history_wal_digest) =
+            engine.online_gc_engine_state_fingerprint()?;
+        let mut pinned_roots: Vec<crate::block::BlockId> = self
+            .entities
+            .pinned_snapshots()?
+            .into_iter()
+            .filter_map(|snapshot| snapshot.root)
+            .collect();
+        let anchors = self
+            .backup_anchors
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        pinned_roots.extend(anchors.iter().filter_map(|(_, anchor)| anchor.root));
+        let has_pinned_roots = !pinned_roots.is_empty() || !anchors.is_empty();
+        pinned_roots.sort_unstable();
+        pinned_roots.dedup();
+        let mut pin_hasher = blake3::Hasher::new();
+        pin_hasher.update(b"tofu-db:online-gc:pins:v1\0");
+        pin_hasher.update(&(pinned_roots.len() as u64).to_le_bytes());
+        for root in &pinned_roots {
+            pin_hasher.update(&root.0);
+        }
+        let mut history_hasher = blake3::Hasher::new();
+        history_hasher.update(b"tofu-db:online-gc:history-wal-with-anchors:v1\0");
+        history_hasher.update(&engine_history_wal_digest);
+        history_hasher.update(&(anchors.len() as u64).to_le_bytes());
+        for (_, anchor) in &anchors {
+            if let Some(id) = anchor.history_manifest_block_id {
+                history_hasher.update(&id.0);
+            }
+            for seg in &anchor.history_segments {
+                history_hasher.update(&seg.block_id.0);
+            }
+            for id in &anchor.tail_block_ids {
+                history_hasher.update(&id.0);
+            }
+        }
+        let blocks = engine.block_store_shared();
+        let (payload_manifest_fingerprint, catalog_segments_len) =
+            blocks.payload_manifest_fingerprint()?;
+        let loose_block_fingerprint = blocks.loose_block_fingerprint();
+        Ok((
+            crate::authority_gc_online::SettledStateFingerprint {
+                authority_state_root,
+                pinned_roots_digest: *pin_hasher.finalize().as_bytes(),
+                history_and_wal_digest: *history_hasher.finalize().as_bytes(),
+                payload_manifest_block_id,
+                payload_manifest_fingerprint,
+                loose_block_fingerprint,
+            },
+            catalog_segments_len,
+            has_pinned_roots,
+        ))
     }
 
     /// Captures one online-GC epoch's mark inputs under the caller's
@@ -3635,6 +3715,7 @@ impl AuthorityDatabase {
         if search_invalidated {
             self.note_search_invalidation_commit(tenant_id, owner_user_id);
         }
+        self.notify_online_gc_state_changed();
         Ok(AuthorityCommitResult {
             conversation_notices: conversation_notices
                 .into_iter()

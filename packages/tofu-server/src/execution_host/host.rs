@@ -28,6 +28,7 @@ use crate::execution_host::ops::{
     AbortReceipt, AbortRequest, BackgroundCommandRequest, EventRequest, ExecutionHostPort,
     HostCapability, StartReceipt, StartRequest, SteerReceipt, SteerRequest, TaskSnapshot,
 };
+use crate::execution_host::storage_fence::StorageReadinessFence;
 use crate::execution_host::task::{SessionReport, TaskControl, TaskStatus};
 
 pub const HOST_REASON: &str =
@@ -179,6 +180,7 @@ struct HostInner {
     settled: Mutex<TaskTable<SettledTask>>,
     shutting_down: AtomicBool,
     compact_settled_reports: AtomicBool,
+    storage_fence: Arc<StorageReadinessFence>,
 }
 
 impl HostInner {
@@ -276,6 +278,7 @@ impl NativeExecutionHost {
                 settled: Mutex::new(TaskTable::new()),
                 shutting_down: AtomicBool::new(false),
                 compact_settled_reports: AtomicBool::new(false),
+                storage_fence: StorageReadinessFence::shared(),
             }),
         }
     }
@@ -321,9 +324,37 @@ impl NativeExecutionHost {
         self
     }
 
+    /// Attach a shared storage readiness/drain fence so host shutdown
+    /// (`cancel_active`) cleanly drains every background poller sharing it.
+    pub fn with_storage_readiness_fence(self, fence: Arc<StorageReadinessFence>) -> Self {
+        Self {
+            inner: Arc::new(HostInner {
+                launcher: Arc::clone(&self.inner.launcher),
+                settlement: OnceLock::new(),
+                commands: OnceLock::new(),
+                human_gates: OnceLock::new(),
+                sink: Arc::clone(&self.inner.sink),
+                admission: Mutex::new(()),
+                active: Mutex::new(TaskTable::new()),
+                settled: Mutex::new(TaskTable::new()),
+                shutting_down: AtomicBool::new(self.inner.shutting_down.load(Ordering::SeqCst)),
+                compact_settled_reports: AtomicBool::new(
+                    self.inner.compact_settled_reports.load(Ordering::Relaxed),
+                ),
+                storage_fence: fence,
+            }),
+        }
+    }
+
+    /// Return the host's storage readiness/drain event fence.
+    pub fn storage_readiness_fence(&self) -> Arc<StorageReadinessFence> {
+        Arc::clone(&self.inner.storage_fence)
+    }
+
     /// Mark the host as shutting down and cancel every active task token up
     /// front without blocking on thread joins (safe on async executors).
     pub fn cancel_active(&self, reason: &str) -> usize {
+        self.inner.storage_fence.begin_drain(reason);
         let controls: Vec<Arc<TaskControl>> = {
             let _admission = self
                 .inner

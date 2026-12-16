@@ -32,6 +32,7 @@ pub mod host;
 pub mod ops;
 pub mod push_sink;
 pub mod storage;
+pub mod storage_fence;
 pub mod task;
 
 pub use compaction_worker::{
@@ -57,6 +58,10 @@ pub use push_sink::{
     PushHubEventSink, CHAT_PUSH_CHANNEL, SWARM_PUSH_CHANNEL,
 };
 pub use storage::{FnEnginePortsFactory, NativeEngineConfig, NativeEnginePortsFactory};
+pub use storage_fence::{
+    is_transient_storage_unavailable, FenceDecision, StorageReadinessFence, StorageReadinessState,
+    TransientFailureAction,
+};
 pub use task::{SessionReport, TaskControl, TaskStatus, ToolCallReport};
 pub use tofu_core_rs::engine::cancel::CancelToken;
 pub use tofu_core_rs::engine::ports::EventSink;

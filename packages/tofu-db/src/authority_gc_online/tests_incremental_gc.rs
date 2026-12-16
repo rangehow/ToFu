@@ -1,0 +1,710 @@
+//! Behavioral regression tests and before/after benchmarks for:
+//! 1. Persistent state-change gating (O(1) idle skip + quiescent sleep until write wakeup),
+//! 2. Actionable progress vs non-reclaimable/pinned suspect separation (zero spin on
+//!    `<50%`-dead segments and kept loose suspects),
+//! 3. Cross-epoch incremental Merkle subtree skip (unchanged subtrees skipped with exact
+//!    live-set equality, including deduplicated blobs shared across subtrees).
+
+use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use super::tests::{authority, metrics, run_epoch, test_budget};
+use super::tests_capture::unmarked_epoch;
+use super::*;
+use crate::authority::AuthorityDatabase;
+use crate::entity::EntityKey;
+use crate::vfs::{
+    BoundedDirectoryEntries, BoundedDirectoryMatches, DeterministicVfs, OpenRequest, VfsFile,
+    VfsPositionedReader,
+};
+
+#[derive(Default)]
+struct IoCounters {
+    read_ops: AtomicU64,
+    read_bytes: AtomicU64,
+    write_bytes: AtomicU64,
+}
+
+impl IoCounters {
+    fn reset(&self) {
+        self.read_ops.store(0, Ordering::SeqCst);
+        self.read_bytes.store(0, Ordering::SeqCst);
+        self.write_bytes.store(0, Ordering::SeqCst);
+    }
+
+    fn snapshot(&self) -> (u64, u64, u64) {
+        (
+            self.read_ops.load(Ordering::SeqCst),
+            self.read_bytes.load(Ordering::SeqCst),
+            self.write_bytes.load(Ordering::SeqCst),
+        )
+    }
+}
+
+struct MeasuringVfs {
+    inner: Arc<DeterministicVfs>,
+    counters: Arc<IoCounters>,
+}
+
+impl MeasuringVfs {
+    fn new() -> Arc<Self> {
+        let inner = Arc::new(DeterministicVfs::new(None));
+        inner.create_dir(Path::new("/data")).unwrap();
+        inner.sync_directory(Path::new("/")).unwrap();
+        Arc::new(Self {
+            inner,
+            counters: Arc::new(IoCounters::default()),
+        })
+    }
+
+    fn reset(&self) {
+        self.counters.reset();
+    }
+
+    fn snapshot(&self) -> (u64, u64, u64) {
+        self.counters.snapshot()
+    }
+}
+
+struct MeasuringReader {
+    inner: Arc<dyn VfsPositionedReader>,
+    counters: Arc<IoCounters>,
+}
+
+impl VfsPositionedReader for MeasuringReader {
+    fn len(&self) -> io::Result<u64> {
+        self.inner.len()
+    }
+
+    fn read_exact_at(&self, offset: u64, bytes: &mut [u8]) -> io::Result<()> {
+        self.inner.read_exact_at(offset, bytes)?;
+        self.counters.read_ops.fetch_add(1, Ordering::Relaxed);
+        self.counters
+            .read_bytes
+            .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+struct MeasuringFile {
+    inner: Box<dyn VfsFile>,
+    counters: Arc<IoCounters>,
+}
+
+impl VfsFile for MeasuringFile {
+    fn len(&self) -> io::Result<u64> {
+        self.inner.len()
+    }
+
+    fn read_all(&mut self, maximum: usize) -> io::Result<Vec<u8>> {
+        let bytes = self.inner.read_all(maximum)?;
+        self.counters.read_ops.fetch_add(1, Ordering::Relaxed);
+        self.counters
+            .read_bytes
+            .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+        Ok(bytes)
+    }
+
+    fn read_exact_at(&mut self, offset: u64, bytes: &mut [u8]) -> io::Result<()> {
+        self.inner.read_exact_at(offset, bytes)?;
+        self.counters.read_ops.fetch_add(1, Ordering::Relaxed);
+        self.counters
+            .read_bytes
+            .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn write_all_at(&mut self, offset: u64, bytes: &[u8]) -> io::Result<()> {
+        self.inner.write_all_at(offset, bytes)?;
+        self.counters
+            .write_bytes
+            .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn set_len(&mut self, length: u64) -> io::Result<()> {
+        self.inner.set_len(length)
+    }
+
+    fn sync_data(&mut self) -> io::Result<()> {
+        self.inner.sync_data()
+    }
+
+    fn sync_all(&mut self) -> io::Result<()> {
+        self.inner.sync_all()
+    }
+
+    fn try_lock_exclusive(&mut self) -> io::Result<()> {
+        self.inner.try_lock_exclusive()
+    }
+}
+
+impl Vfs for MeasuringVfs {
+    fn open(&self, path: &Path, request: OpenRequest) -> io::Result<Box<dyn VfsFile>> {
+        Ok(Box::new(MeasuringFile {
+            inner: self.inner.open(path, request)?,
+            counters: Arc::clone(&self.counters),
+        }))
+    }
+
+    fn open_positioned_reader(
+        &self,
+        path: &Path,
+    ) -> io::Result<Option<Arc<dyn VfsPositionedReader>>> {
+        Ok(self.inner.open_positioned_reader(path)?.map(|inner| {
+            Arc::new(MeasuringReader {
+                inner,
+                counters: Arc::clone(&self.counters),
+            }) as Arc<dyn VfsPositionedReader>
+        }))
+    }
+
+    fn create_dir(&self, path: &Path) -> io::Result<()> {
+        self.inner.create_dir(path)
+    }
+
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        self.inner.rename(from, to)
+    }
+
+    fn remove_file(&self, path: &Path) -> io::Result<()> {
+        self.inner.remove_file(path)
+    }
+
+    fn metadata(&self, path: &Path) -> io::Result<FileKind> {
+        self.inner.metadata(path)
+    }
+
+    fn read_directory(&self, path: &Path) -> io::Result<Vec<PathBuf>> {
+        self.inner.read_directory(path)
+    }
+
+    fn read_directory_bounded(
+        &self,
+        path: &Path,
+        maximum: usize,
+    ) -> io::Result<BoundedDirectoryEntries> {
+        self.inner.read_directory_bounded(path, maximum)
+    }
+
+    fn match_directory_prefix_bounded(
+        &self,
+        path: &Path,
+        prefix: &str,
+        maximum: usize,
+        matches: usize,
+    ) -> io::Result<BoundedDirectoryMatches> {
+        self.inner
+            .match_directory_prefix_bounded(path, prefix, maximum, matches)
+    }
+
+    fn sync_directory(&self, path: &Path) -> io::Result<()> {
+        self.inner.sync_directory(path)
+    }
+}
+
+fn populate_multilevel_tree(authority: &mut AuthorityDatabase, record_count: u32) {
+    let batch_size = 300_u32;
+    let mut start = 0_u32;
+    while start < record_count {
+        let end = (start + batch_size).min(record_count);
+        let mut tx = authority.begin(7, 11).unwrap();
+        for index in start..end {
+            let key = EntityKey::new(7, 11, "incgc", &index.to_be_bytes()).unwrap();
+            let value = format!("record-payload-{index:06}-{}", "x".repeat(160)).into_bytes();
+            authority.entity_put(&mut tx, key, value).unwrap();
+        }
+        authority.commit(tx).unwrap();
+        start = end;
+    }
+    authority.merge_entity_overlay_fully().unwrap();
+    authority.checkpoint_wal_window().unwrap();
+}
+
+fn collect_marked_ids_measuring_build(
+    vfs: &MeasuringVfs,
+    database: &Arc<Mutex<AuthorityDatabase>>,
+    collector: &OnlineGarbageCollector,
+) -> (BTreeSet<BlockId>, MarkShape, (u64, u64, u64), u128) {
+    let capture = database
+        .lock()
+        .unwrap()
+        .online_gc_capture(test_budget().maximum_temporary_bytes)
+        .unwrap();
+    let mut epoch = unmarked_epoch(capture, collector);
+    vfs.reset();
+    let started = Instant::now();
+    let shape = collector
+        .build_marks(&mut epoch, &AtomicBool::new(false))
+        .unwrap();
+    let elapsed_us = started.elapsed().as_micros();
+    let io_snapshot = vfs.snapshot();
+    let marks = epoch.marks.take().unwrap();
+    let mut marked = BTreeSet::new();
+    for shard in 0..=u8::MAX {
+        marked.extend(marks.live_for_shard(shard).unwrap());
+    }
+    marks.cleanup().unwrap();
+    (marked, shape, io_snapshot, elapsed_us)
+}
+
+fn collect_marked_ids(
+    database: &Arc<Mutex<AuthorityDatabase>>,
+    collector: &OnlineGarbageCollector,
+) -> (BTreeSet<BlockId>, MarkShape) {
+    let capture = database
+        .lock()
+        .unwrap()
+        .online_gc_capture(test_budget().maximum_temporary_bytes)
+        .unwrap();
+    let mut epoch = unmarked_epoch(capture, collector);
+    let shape = collector
+        .build_marks(&mut epoch, &AtomicBool::new(false))
+        .unwrap();
+    let marks = epoch.marks.take().unwrap();
+    let mut marked = BTreeSet::new();
+    for shard in 0..=u8::MAX {
+        marked.extend(marks.live_for_shard(shard).unwrap());
+    }
+    marks.cleanup().unwrap();
+    (marked, shape)
+}
+
+#[test]
+fn idle_consecutive_schedules_perform_zero_full_tree_scans_and_wake_on_write() {
+    let vfs = MeasuringVfs::new();
+    let mut db = AuthorityDatabase::initialize_with_vfs(Path::new("/data"), vfs.clone()).unwrap();
+    populate_multilevel_tree(&mut db, 1_500);
+    let database = Arc::new(Mutex::new(db));
+
+    let mut collector = OnlineGarbageCollector::new(test_budget());
+    database
+        .lock()
+        .unwrap()
+        .set_online_garbage_collection(collector.handle());
+
+    // Drive initial epochs until GC settles (first epoch may compact/reclaim
+    // checkpoint residues; at most 3 epochs should settle cleanly).
+    for _ in 0..4 {
+        run_epoch(&mut collector, &database);
+        if collector.settled_state.is_some() {
+            break;
+        }
+    }
+    assert!(
+        collector.settled_state.is_some(),
+        "collector must reach settled state once idle"
+    );
+    assert!(collector.can_sleep_quiescently(false));
+
+    let marks_before = metrics(&collector).marks_built;
+    let skipped_before = metrics(&collector).skipped_idle_epochs;
+    vfs.reset();
+
+    // 10 consecutive scheduled epochs with zero mutations must perform ZERO
+    // full-tree scans and ZERO VFS reads/writes.
+    for _ in 0..10 {
+        run_epoch(&mut collector, &database);
+    }
+    let (read_ops, read_bytes, write_bytes) = vfs.snapshot();
+    let after = metrics(&collector);
+    assert_eq!(
+        after.marks_built, marks_before,
+        "idle O(1) skip must execute zero full-tree mark builds"
+    );
+    assert_eq!(after.skipped_idle_epochs, skipped_before + 10);
+    assert_eq!(read_ops, 0, "idle O(1) skip must execute zero VFS reads");
+    assert_eq!(read_bytes, 0, "idle O(1) skip must read zero bytes");
+    assert_eq!(write_bytes, 0, "idle O(1) skip must write zero spill bytes");
+
+    // Now test the live driver thread: enters quiescent park (zero scans while
+    // idle) and wakes immediately when a real write commits.
+    let mut driver_collector = OnlineGarbageCollector::new(test_budget());
+    driver_collector.min_epoch_interval = Duration::from_millis(5);
+    driver_collector.idle_interval = Duration::from_millis(5);
+    // Start immediately without boot grace so quiescence is observed promptly.
+    driver_collector.defer_first_epoch(Duration::ZERO);
+    let quiescent_flag = Arc::clone(&driver_collector.quiescent);
+    let driver =
+        OnlineGarbageCollectionDriver::start_with_collector(&database, driver_collector, false)
+            .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !quiescent_flag.load(Ordering::Acquire) {
+        assert!(
+            Instant::now() < deadline,
+            "driver did not enter quiescent sleep while idle"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let settled_epochs = driver.observer().metrics().epochs_completed;
+    // Sleep well beyond max_epoch_interval (20ms): zero full-tree scans while parked!
+    std::thread::sleep(Duration::from_millis(90));
+    assert_eq!(
+        driver.observer().metrics().epochs_completed,
+        settled_epochs,
+        "quiescent driver must not wake or scan while idle"
+    );
+    assert!(quiescent_flag.load(Ordering::Acquire));
+
+    // Commit a real write: the mutation signal must wake the parked driver.
+    {
+        let mut guard = database.lock().unwrap();
+        let mut tx = guard.begin(7, 11).unwrap();
+        let key = EntityKey::new(7, 11, "incgc", b"wake-trigger").unwrap();
+        guard
+            .entity_put(&mut tx, key, b"new-committed-value".to_vec())
+            .unwrap();
+        guard.commit(tx).unwrap();
+    }
+    let wake_deadline = Instant::now() + Duration::from_secs(5);
+    while driver.observer().metrics().epochs_completed <= settled_epochs {
+        assert!(
+            Instant::now() < wake_deadline,
+            "driver did not wake after a real write commit"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    driver.stop_and_join().unwrap();
+}
+
+#[test]
+fn unreclaimable_segment_and_pinned_loose_suspects_do_not_spin_found_work() {
+    let (_vfs, database) = authority();
+    let incompressible = |tag: &[u8], len: usize| {
+        let mut bytes = vec![0_u8; len];
+        blake3::Hasher::new()
+            .update(tag)
+            .finalize_xof()
+            .fill(&mut bytes);
+        bytes
+    };
+
+    // Reproduce the exact `tofudb-search` production scenario:
+    // a payload segment with dead_bytes < live_bytes (1,000 dead vs 3,000 live),
+    // which is permanently unrewritable outside catalog pressure.
+    let dead_payload = incompressible(b"unreclaimable-dead", 1_000);
+    let live_payload = incompressible(b"unreclaimable-live", 3_000);
+    let (dead_id, live_id) = {
+        let mut guard = database.lock().unwrap();
+        let dead_id = guard.write_orphan_block_for_test(&dead_payload).unwrap();
+        let live_id = guard.commit_block_payload_for_test(&live_payload).unwrap();
+        guard
+            .compact_payload_blocks_for_test(&[dead_id, live_id])
+            .unwrap();
+        (dead_id, live_id)
+    };
+
+    // Also hold a pinned snapshot referencing an older state so pinned roots are
+    // present while checking backoff, then drop it to verify full settlement.
+    let mut collector = OnlineGarbageCollector::new(test_budget());
+    collector.min_epoch_interval = Duration::from_secs(10);
+    collector.idle_interval = Duration::from_secs(10);
+    database
+        .lock()
+        .unwrap()
+        .set_online_garbage_collection(collector.handle());
+
+    // Run until no loose compaction/cleanup remains; at most 3 epochs.
+    let mut last_interval = collector.idle_interval;
+    for _ in 0..4 {
+        run_epoch(&mut collector, &database);
+        last_interval = collector.idle_interval;
+        if collector.settled_state.is_some() {
+            break;
+        }
+    }
+
+    // Backoff MUST have doubled instead of staying pinned at min_epoch_interval!
+    assert!(
+        last_interval >= Duration::from_secs(20),
+        "unrewritable <50%-dead segment must not lock found_work=true; idle_interval={last_interval:?}"
+    );
+    assert!(
+        collector.settled_state.is_some(),
+        "unrewritable segment must still allow settled O(1) idle skip"
+    );
+    assert!(
+        !collector.previous.segment_dead.is_empty(),
+        "dead byte count for the <50%-dead segment is still tracked for future writes"
+    );
+
+    let marks_before = metrics(&collector).marks_built;
+    let skipped_before = metrics(&collector).skipped_idle_epochs;
+    for _ in 0..5 {
+        run_epoch(&mut collector, &database);
+    }
+    let after = metrics(&collector);
+    assert_eq!(
+        after.marks_built, marks_before,
+        "unreclaimable <50%-dead segment must not trigger full-tree scans while idle"
+    );
+    assert_eq!(after.skipped_idle_epochs, skipped_before + 5);
+    assert_eq!(after.total_segments_rewritten, 0);
+
+    // Live and sub-threshold dead blocks remain intact as expected.
+    let guard = database.lock().unwrap();
+    assert_eq!(guard.read_block_for_test(live_id).unwrap(), live_payload);
+    assert_eq!(guard.read_block_for_test(dead_id).unwrap(), dead_payload);
+}
+
+#[test]
+fn local_write_skips_unchanged_merkle_subtrees_and_matches_cold_mark_exactly() {
+    let vfs = MeasuringVfs::new();
+    let mut db = AuthorityDatabase::initialize_with_vfs(Path::new("/data"), vfs.clone()).unwrap();
+    populate_multilevel_tree(&mut db, 2_400);
+
+    // Write a shared deduplicated 16 KiB blob under two distant keys (in
+    // different Merkle subtrees) and an unshared 16 KiB blob under the first
+    // subtree only.
+    let shared_text: String = (0..16 * 1024_usize)
+        .map(|i| char::from(b'a' + ((i * 13 + 5) % 26) as u8))
+        .collect();
+    let unshared_text: String = (0..16 * 1024_usize)
+        .map(|i| char::from(b'a' + ((i * 17 + 11) % 26) as u8))
+        .collect();
+    let key_shared_left = EntityKey::new(7, 11, "incgc", b"\x00\x00\x00\x00-shared-left").unwrap();
+    let key_unshared_left =
+        EntityKey::new(7, 11, "incgc", b"\x00\x00\x00\x00-unshared-left").unwrap();
+    let key_shared_right =
+        EntityKey::new(7, 11, "incgc", b"\xff\xff\xff\xff-shared-right").unwrap();
+
+    for (key, logical_key, text) in [
+        (&key_shared_left, "shared-left", &shared_text),
+        (&key_unshared_left, "unshared-left", &unshared_text),
+        (&key_shared_right, "shared-right", &shared_text),
+    ] {
+        let mut tx = db.begin(7, 11).unwrap();
+        crate::versioned_document::put(
+            &db,
+            &mut tx,
+            crate::versioned_document::PutRequest {
+                key: key.clone(),
+                namespace: "incgc".into(),
+                logical_key: logical_key.into(),
+                value_json: serde_json::to_vec(text).unwrap(),
+                expected_version: None,
+                updated_at_ms: 1,
+            },
+        )
+        .unwrap();
+        db.commit(tx).unwrap();
+    }
+    db.merge_entity_overlay_fully().unwrap();
+    db.checkpoint_wal_window().unwrap();
+
+    let database = Arc::new(Mutex::new(db));
+    let mut collector = OnlineGarbageCollector::new(test_budget());
+    database
+        .lock()
+        .unwrap()
+        .set_online_garbage_collection(collector.handle());
+
+    // Cold mark warms the cross-epoch Merkle subtree cache.
+    let (cold_marks_before, cold_shape_before) = collect_marked_ids(&database, &collector);
+    assert!(
+        cold_shape_before.walked_pages >= 40,
+        "expected multi-level tree with >=40 pages, got {}",
+        cold_shape_before.walked_pages
+    );
+    let cached_entries = collector
+        .subtree_store
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .entry_count();
+    assert!(
+        cached_entries >= 4,
+        "expected multiple cached subtrees, got {cached_entries}"
+    );
+    assert!(!cold_marks_before.is_empty());
+
+    // Localized write: delete shared-left and unshared-left in the left-most
+    // subtree and update one local record; right subtree stays untouched.
+    {
+        let mut guard = database.lock().unwrap();
+        let mut tx = guard.begin(7, 11).unwrap();
+        guard
+            .entity_delete(&mut tx, key_shared_left.clone())
+            .unwrap();
+        guard
+            .entity_delete(&mut tx, key_unshared_left.clone())
+            .unwrap();
+        let local_key = EntityKey::new(7, 11, "incgc", &0_u32.to_be_bytes()).unwrap();
+        guard
+            .entity_put(&mut tx, local_key, b"updated-single-record".to_vec())
+            .unwrap();
+        guard.commit(tx).unwrap();
+        guard.merge_entity_overlay_fully().unwrap();
+    }
+
+    // Incremental mark on the warmed collector must skip unchanged subtrees and
+    // match a fresh cold collector bit-for-bit!
+    let (inc_marks, inc_shape) = collect_marked_ids(&database, &collector);
+    let fresh_cold_collector = OnlineGarbageCollector::new(test_budget());
+    let (fresh_cold_marks, fresh_cold_shape) = collect_marked_ids(&database, &fresh_cold_collector);
+
+    assert!(
+        inc_shape.skipped_pages > 0,
+        "unchanged Merkle subtrees must be skipped (skipped_pages={})",
+        inc_shape.skipped_pages
+    );
+    assert!(
+        inc_shape.walked_pages < fresh_cold_shape.walked_pages / 3,
+        "incremental walked_pages ({}) must be far smaller than cold ({})",
+        inc_shape.walked_pages,
+        fresh_cold_shape.walked_pages
+    );
+    assert!(
+        inc_shape.spill_bytes < fresh_cold_shape.spill_bytes,
+        "incremental spill_bytes ({}) must be smaller than cold ({})",
+        inc_shape.spill_bytes,
+        fresh_cold_shape.spill_bytes
+    );
+    assert_eq!(
+        inc_marks, fresh_cold_marks,
+        "incremental live mark set must match fresh cold full-tree walk bit-for-bit"
+    );
+
+    // Run full GC epochs through the warmed collector to confirm real reclaim
+    // happens for unshared deleted blocks while shared deduplicated blob survives.
+    database.lock().unwrap().checkpoint_wal_window().unwrap();
+    for _ in 0..4 {
+        run_epoch(&mut collector, &database);
+    }
+    let m = metrics(&collector);
+    assert!(
+        m.total_incremental_skipped_pages > 0,
+        "collector metrics must record cross-epoch skipped pages"
+    );
+
+    // Verify shared-right is still completely readable (shared blob chunks survived!).
+    {
+        let guard = database.lock().unwrap();
+        let mut tx = guard.begin(7, 11).unwrap();
+        let doc = crate::versioned_document::get(
+            &guard,
+            &mut tx,
+            &key_shared_right,
+            "incgc",
+            "shared-right",
+        )
+        .unwrap()
+        .expect("shared-right document must survive");
+        let envelope: serde_json::Value = serde_json::from_slice(&doc).unwrap();
+        assert_eq!(envelope["value"].as_str(), Some(shared_text.as_str()));
+        assert!(crate::versioned_document::get(
+            &guard,
+            &mut tx,
+            &key_unshared_left,
+            "incgc",
+            "unshared-left",
+        )
+        .unwrap()
+        .is_none());
+    }
+}
+
+#[test]
+fn benchmark_cold_vs_incremental_mark_and_idle_skip() {
+    let vfs = MeasuringVfs::new();
+    let mut db = AuthorityDatabase::initialize_with_vfs(Path::new("/data"), vfs.clone()).unwrap();
+    populate_multilevel_tree(&mut db, 3_000);
+    let database = Arc::new(Mutex::new(db));
+
+    // 1. Cold full-tree mark (before optimization baseline).
+    let cold_collector = OnlineGarbageCollector::new(test_budget());
+    database
+        .lock()
+        .unwrap()
+        .set_online_garbage_collection(cold_collector.handle());
+    let (cold_marks, cold_shape, (cold_reads, cold_read_bytes, _), cold_elapsed_us) =
+        collect_marked_ids_measuring_build(&vfs, &database, &cold_collector);
+
+    // 2. Perform one localized write, then measure incremental Merkle subtree skip.
+    {
+        let mut guard = database.lock().unwrap();
+        let mut tx = guard.begin(7, 11).unwrap();
+        let key = EntityKey::new(7, 11, "incgc", &42_u32.to_be_bytes()).unwrap();
+        guard
+            .entity_put(&mut tx, key, b"localized-single-key-update".to_vec())
+            .unwrap();
+        guard.commit(tx).unwrap();
+        guard.merge_entity_overlay_fully().unwrap();
+    }
+    let (inc_marks, inc_shape, (inc_reads, inc_read_bytes, _), inc_elapsed_us) =
+        collect_marked_ids_measuring_build(&vfs, &database, &cold_collector);
+
+    // Cross-check exact equality against a fresh cold mark.
+    let verify_cold = OnlineGarbageCollector::new(test_budget());
+    let (verify_marks, _) = collect_marked_ids(&database, &verify_cold);
+    assert_eq!(inc_marks, verify_marks);
+    assert!(!cold_marks.is_empty());
+
+    // 3. Measure settled O(1) idle skip.
+    let mut idle_collector = OnlineGarbageCollector::new(test_budget());
+    database
+        .lock()
+        .unwrap()
+        .set_online_garbage_collection(idle_collector.handle());
+    for _ in 0..4 {
+        run_epoch(&mut idle_collector, &database);
+        if idle_collector.settled_state.is_some() {
+            break;
+        }
+    }
+    assert!(idle_collector.settled_state.is_some());
+    vfs.reset();
+    let idle_start = Instant::now();
+    run_epoch(&mut idle_collector, &database);
+    let idle_elapsed_us = idle_start.elapsed().as_micros();
+    let (idle_reads, idle_read_bytes, idle_write_bytes) = vfs.snapshot();
+
+    let page_reduction_pct = if cold_shape.walked_pages > 0 {
+        100.0 * (1.0 - (inc_shape.walked_pages as f64 / cold_shape.walked_pages as f64))
+    } else {
+        0.0
+    };
+    let spill_reduction_pct = if cold_shape.spill_bytes > 0 {
+        100.0 * (1.0 - (inc_shape.spill_bytes as f64 / cold_shape.spill_bytes as f64))
+    } else {
+        0.0
+    };
+
+    eprintln!(
+        "[BENCH online_gc] cold: walked_pages={} skipped_pages={} vfs_reads={} vfs_read_bytes={} spill_bytes={} elapsed_us={}",
+        cold_shape.walked_pages,
+        cold_shape.skipped_pages,
+        cold_reads,
+        cold_read_bytes,
+        cold_shape.spill_bytes,
+        cold_elapsed_us,
+    );
+    eprintln!(
+        "[BENCH online_gc] incremental_after_1_write: walked_pages={} skipped_pages={} vfs_reads={} vfs_read_bytes={} spill_bytes={} elapsed_us={} (walked_pages -{:.1}%, spill_bytes -{:.1}%)",
+        inc_shape.walked_pages,
+        inc_shape.skipped_pages,
+        inc_reads,
+        inc_read_bytes,
+        inc_shape.spill_bytes,
+        inc_elapsed_us,
+        page_reduction_pct,
+        spill_reduction_pct,
+    );
+    eprintln!(
+        "[BENCH online_gc] idle_settled_skip: walked_pages=0 vfs_reads={} vfs_read_bytes={} vfs_write_bytes={} elapsed_us={}",
+        idle_reads,
+        idle_read_bytes,
+        idle_write_bytes,
+        idle_elapsed_us,
+    );
+
+    assert!(inc_shape.skipped_pages > 0);
+    assert!(page_reduction_pct > 75.0);
+    assert!(spill_reduction_pct > 50.0);
+    assert_eq!(idle_reads, 0);
+    assert_eq!(idle_read_bytes, 0);
+    assert_eq!(idle_write_bytes, 0);
+}

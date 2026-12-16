@@ -3029,6 +3029,60 @@ impl Engine {
         })
     }
 
+    /// Pure in-memory fingerprint of the engine's authority root, payload
+    /// manifest root, history manifest, staged history, and active WAL
+    /// committed envelopes for online GC's O(1) persistent state-change gate.
+    /// Never performs file I/O or opens the relink fence.
+    pub(crate) fn online_gc_engine_state_fingerprint(
+        &self,
+    ) -> io::Result<(Option<BlockId>, Option<BlockId>, [u8; 32])> {
+        let authority_state_root = self.state.authority_state_root.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "online GC refuses a legacy CONTROL root",
+            )
+        })?;
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"tofu-db:online-gc:engine-history-wal:v1\0");
+        match self.state.history_manifest_block_id {
+            Some(id) => {
+                hasher.update(&[1]);
+                hasher.update(&id.0);
+            }
+            None => {
+                hasher.update(&[0]);
+            }
+        }
+        if let Some(manifest) = self.history_manifest.as_ref() {
+            hasher.update(&(manifest.segments.len() as u64).to_le_bytes());
+            for seg in &manifest.segments {
+                hasher.update(&seg.block_id.0);
+                hasher.update(&seg.first_sequence.to_le_bytes());
+                hasher.update(&seg.last_sequence.to_le_bytes());
+            }
+        } else {
+            hasher.update(&0_u64.to_le_bytes());
+        }
+        hasher.update(&(self.staged_history.len() as u64).to_le_bytes());
+        for seg in &self.staged_history {
+            hasher.update(&seg.block_id.0);
+            hasher.update(&seg.first_sequence.to_le_bytes());
+            hasher.update(&seg.last_sequence.to_le_bytes());
+        }
+        let mut tx_count = 0_u64;
+        for tx in self.active_transactions() {
+            tx_count += 1;
+            hasher.update(&tx.sequence.to_le_bytes());
+            hasher.update(&tx.record_hash);
+        }
+        hasher.update(&tx_count.to_le_bytes());
+        Ok((
+            authority_state_root,
+            self.state.payload_manifest_block_id,
+            *hasher.finalize().as_bytes(),
+        ))
+    }
+
     /// Eager source-validated snapshot for backup, verification and salvage.
     /// History routing metadata reads complete here before returning inputs.
     /// The online collector uses the explicitly off-authority variant below.

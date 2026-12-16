@@ -123,10 +123,19 @@ migration is an explicit `pg-migrate` step, not an application-start side
 effect. Distributed startup requires the documented preview/read-only mode
 until schema readiness is verified.
 
-Both backends implement the same operation catalog, error codes and owner
-scoping (including all 8 unified context-ledger operations via the shared
+Both backends implement the full **394/394** authored operation catalog
+(`contracts/storage_operations_v1.json`, including `project.coordinator.report.publish`,
+`project.coordinator.report.relay`, `task_results.headless_replay_page`,
+`tenant.user.patch`, and all 8 unified context-ledger operations via the shared
 `tofu-compaction::context_ledger` engine; `NATIVE_ONLY_STORAGE_OPERATIONS` is
-empty). Backend-specific SQL stays inside `tofu-sql-authority`.
+empty). Desktop pairing (`packages/tofu-sql-authority/src/ops/desktop_pairing.rs`:
+`redeem`, `authorize`, `authorize_device_policy`, `replace`, `detach`) runs
+dialect-agnostically on both SQLite and PostgreSQL with transaction-scoped
+advisory locks (`session.lock_key`), and `packages/tofu-sql-authority/src/pg_backend.rs`
+translates `instr(...)` to PostgreSQL `strpos(CAST(... AS TEXT), CAST(... AS TEXT))`
+(verified by dual-backend SQLite + loopback PG wire v3 parity tests in
+`packages/tofu-sql-authority/tests/sql_parity_and_postgres.rs`). Backend-specific
+SQL stays inside `tofu-sql-authority`.
 
 **Declarative backend capabilities (`StorageCapabilities`).** Consumers derive
 transport, watch, health-probe, native-execution, and dialect properties once
@@ -204,6 +213,20 @@ The manager drains the native engine by closing its recorded stdin pipe, then
 joins the exact child incarnation. A nonzero exit remains a failed close on
 retry. The storage connection document is removed under the service lease only
 after a clean shutdown.
+
+**Event-driven storage readiness and drain fences.** To eliminate tight-loop
+error storms (`database_unavailable`, `storage.v2 transport closed`) during
+planned storage restarts and host shutdown, `execution_host` exposes
+`StorageReadinessFence` (`packages/tofu-server/src/execution_host/storage_fence.rs`,
+wired into `NativeExecutionHost`, `NativeEnginePortsFactory`, and
+`DispatchLeasePulse` in `packages/tofu-server/src/execution_host/dag_pulse.rs`)
+and the router domain exposes `RouterSweepFence`
+(`packages/tofu-channels-router/src/router/sweep_fence.rs`). Both fences track
+`Ready` / `Reconnecting` (`Suspended`) / terminal `Draining` via condition
+variables and `tokio::sync::watch` with zero arbitrary sleep/backoff constants:
+at most one structured transition log is emitted per outage window, background
+pollers/sweeps park until readiness returns or exit silently on planned drain,
+and non-transient errors continue surfacing immediately.
 
 ## Managed child liveness
 

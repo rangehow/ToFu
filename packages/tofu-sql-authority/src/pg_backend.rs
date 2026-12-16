@@ -663,6 +663,25 @@ fn translate_sql_inner<'a>(sql: &'a str, param_idx: &mut usize, top_level: bool)
                 }
             }
 
+            // 9. `instr(haystack, needle)` -> `strpos(CAST(haystack AS TEXT), CAST(needle AS TEXT))`
+            if word.eq_ignore_ascii_case("instr") {
+                let open = skip_ws(bytes, ident_end);
+                if let Some(close) = find_matching_paren(sql, open) {
+                    if let Some((haystack, needle)) = split_top_level_args(sql, open + 1, close) {
+                        let translated_haystack = translate_sql_inner(haystack, param_idx, false);
+                        let translated_needle = translate_sql_inner(needle, param_idx, false);
+                        push_rewrite!(ident_start, close + 1, |buf: &mut String| {
+                            let _ = write!(
+                                buf,
+                                "strpos(CAST({translated_haystack} AS TEXT), CAST({translated_needle} AS TEXT))"
+                            );
+                        });
+                        at_statement_start = false;
+                        continue;
+                    }
+                }
+            }
+
             // 10. `FROM sqlite_master|sqlite_schema WHERE type = 'table' AND name = ?`
             if word.eq_ignore_ascii_case("FROM") {
                 if let Some(p1) = skip_ws_required(bytes, ident_end) {

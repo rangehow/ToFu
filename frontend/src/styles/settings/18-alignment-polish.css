@@ -1,0 +1,124 @@
+/* ══════════════════════════════════════════════════════════════════════════
+   Settings Alignment Polish — composed last in settings.generated.css.
+
+   Root causes fixed here (zero !important, 100% design-token compliant):
+   1. Ambient `.modal h3` / `.modal label` / `.modal input` / `.modal select`
+      rules (0,1,1) leak bottom margins (6px–18px) into horizontal flex rows
+      inside `#settingsModal .settings-panel`, pulling headings, toggles,
+      inputs, and selects 3px–16px off their sibling controls.
+   2. Buttons, pills, badges, and inline SVGs inside Settings must use
+      inline-flex vertical centering with `line-height: 1` and block SVGs so
+      CJK + Latin labels and icons sit dead-center without baseline drift.
+   3. Inline form/toolbar rows match their sibling control heights on the
+      shared `--control-h-sm` (28px) / `--control-h-md` (34px) ramps.
+   ══════════════════════════════════════════════════════════════════════════ */
+
+/* ── 1. Neutralize ambient .modal vertical margin leaks in flex rows ── */
+#settingsModal .settings-panel label.stg-toggle {
+  margin-block: var(--space-0);
+}
+
+#settingsModal .settings-panel .oauth-provider-header > h3,
+#settingsModal .settings-panel .oauth-directory-group-title-row > h3,
+#settingsModal .settings-panel .oauth-provider-name,
+#settingsModal .settings-panel .oauth-directory-group-title {
+  margin: var(--space-0);
+}
+
+#settingsModal .settings-panel .oauth-value-tier > label,
+#settingsModal .settings-panel .ed-plan-toolbar > label {
+  margin: var(--space-0);
+  display: inline-flex;
+  align-items: center;
+}
+
+#settingsModal .settings-panel .priv-host-add > input,
+#settingsModal .settings-panel .search-deny-row > input,
+#settingsModal .settings-panel .ed-plan-toolbar > select,
+#settingsModal .settings-panel .oauth-value-tier > select,
+#settingsModal .settings-panel .dev-int-form-row .dev-int-input,
+#settingsModal .settings-panel .skill-env-editor > input,
+#settingsModal .settings-panel .oauth-manual-fallback input {
+  margin-block: var(--space-0);
+}
+
+/* ── 2. Developer Integrations header & PAT form row alignment ── */
+#settingsModal .settings-panel .dev-int-card-head {
+  align-items: center;
+}
+
+#settingsModal .settings-panel .dev-int-form-row .dev-int-input {
+  height: var(--control-h-md);
+  box-sizing: border-box;
+  padding-block: var(--space-0);
+}
+
+#settingsModal .settings-panel .dev-int-form-row > button:not([hidden]) {
+  height: var(--control-h-md);
+  box-sizing: border-box;
+}
+
+#settingsModal .settings-panel .dev-int-client-tab:not([hidden]) {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  line-height: 1;
+}
+
+/* ── 3. Consistent button, badge, tab & SVG icon vertical centering ── */
+#settingsModal .settings-panel .btn:not([hidden]),
+#settingsModal .settings-panel .btn-xs:not([hidden]),
+#settingsModal .settings-panel .btn-sm:not([hidden]),
+#settingsModal .settings-panel .btn-danger:not([hidden]),
+#settingsModal .settings-panel .stg-btn-add:not([hidden]),
+#settingsModal .settings-panel .stg-btn-secondary:not([hidden]),
+#settingsModal .settings-panel .stg-btn-primary:not([hidden]),
+#settingsModal .settings-panel .stg-btn-danger:not([hidden]),
+#settingsModal .settings-panel .auth-src-btn:not([hidden]),
+#settingsModal .settings-panel .settings-footer .btn:not([hidden]) {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-1-5);
+  line-height: 1;
+}
+
+#settingsModal .settings-panel .stg-badge:not([hidden]) {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-1);
+  line-height: 1;
+}
+
+#settingsModal .settings-panel .settings-tab:not([hidden]) {
+  line-height: 1.2;
+}
+
+#settingsModal .settings-panel .settings-footer {
+  align-items: center;
+}
+
+#settingsModal .settings-panel button > svg,
+#settingsModal .settings-panel a > svg,
+#settingsModal .settings-panel .stg-badge > svg,
+#settingsModal .settings-panel .settings-tab > svg,
+#settingsModal .settings-panel .settings-section-title > svg {
+  display: block;
+  flex-shrink: 0;
+}
+
+/* ── 4. Shared control-height ramps for inline input/select + button rows ── */
+#settingsModal .settings-panel .oauth-value-tier > select.oauth-value-tier-select {
+  height: var(--control-h-sm);
+  box-sizing: border-box;
+  padding-block: var(--space-0);
+}
+
+#settingsModal .settings-panel .priv-host-add > input.priv-host-input,
+#settingsModal .settings-panel .priv-host-add > .priv-host-btn,
+#settingsModal .settings-panel .search-deny-row > input,
+#settingsModal .settings-panel .search-deny-row > .stg-btn-secondary {
+  height: var(--control-h-md);
+  box-sizing: border-box;
+}

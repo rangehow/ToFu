@@ -283,12 +283,20 @@
   gap: var(--space-2);
   padding-block: var(--space-1);
 }
-.oauth-value-tier-label { font-weight: var(--weight-semibold); }
+.oauth-value-tier-label {
+  margin: var(--space-0);
+  font-weight: var(--weight-semibold);
+}
 .oauth-value-tier .oauth-value-tier-select {
   width: auto;
   max-width: 100%;
-  margin: 0;
+  height: var(--control-h-sm);
+  box-sizing: border-box;
+  margin: var(--space-0);
+  padding-block: var(--space-0);
   font-family: inherit;
+  font-size: var(--font-size-xs);
+  line-height: 1.2;
 }
 @container subscription-value (min-width: 36.01rem) {
   .oauth-value-metric > .oauth-value-label { display: none; }

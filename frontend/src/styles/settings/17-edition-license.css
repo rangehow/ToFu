@@ -143,14 +143,15 @@
   margin-block-end: var(--space-1);
   justify-content: flex-end;
 }
-.ed-plan-toolbar .ed-label { margin: 0; }
+.ed-plan-toolbar .ed-label { margin: var(--space-0); }
 .ed-plan-toolbar select, .ed-quote-controls select {
   width: auto;
   max-width: 100%;
+  margin: var(--space-0);
 }
 .ed-plan-card, .ed-feature-row, .ed-device-row, .ed-receipt-row {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   justify-content: space-between;
   gap: var(--space-2) var(--space-3);
   padding-block: var(--space-3);

@@ -154,3 +154,79 @@ it("shows a Worker's assignment steps, task, result gist and checks", async () =
   expect(section('progress')).toBeNull();
   expect(section('files').textContent).toContain(t('world.brief.noFiles'));
 });
+
+it('renders explicit wait reasons, separated terminal limits, and 1-click revive/archive controls in the World panel without writing on render', async () => {
+  const reviveSpy = vi.fn(async () => ({
+    woke: true,
+    disposition: 'woken' as const,
+    projectPath: PROJECT,
+    conversationId: LEAD,
+    wakeKey: 'owner-revive:w1',
+    targetedCount: 1,
+    counts: { readyToDispatch: 0, danglingDecision: 1, orphanedDispatch: 0, externalResource: 0 },
+    targetedTitles: ['Ghost question'],
+  }));
+  const archiveLimitsSpy = vi.fn(async () => ({
+    pruned_count: 1,
+    pruned_completed: 0,
+    pruned_cancelled: 0,
+    pruned_limits: 1,
+    pruned_orphans: 0,
+    remaining_count: 2,
+    revision: 8,
+    removed_titles: ['Hard limit'],
+  }));
+  world.dispose();
+  shell.reviveBoard = reviveSpy;
+  shell.archiveLimits = archiveLimitsSpy;
+  const customSnap = snapshot();
+  customSnap.teams[0].progress = {
+    projectPath: PROJECT,
+    conversationId: LEAD,
+    bindingRevision: 1,
+    taskKeys: ['k-dangling', 'k-ext', 'k-limit'],
+    board: {
+      revision: 7,
+      updatedAt: NOW - 30_000,
+      summary: 'Pending waits with one terminal limit',
+      tasks: [
+        { title: 'Ghost question', status: 'pending', blocker: { kind: 'needs_owner_decision', questionId: 'missing-q', question: 'Unlinked prompt' } },
+        { title: 'Wait for GPU 0', status: 'pending', blocker: { kind: 'needs_external_resource', resource: 'GPU 0', check: 'nvidia-smi', ownerAction: 'Re-check GPU availability' } },
+        { title: 'Hard limit', status: 'pending', blocker: { kind: 'needs_external_resource', resource: 'Retired rack', check: 'ssh', unavailable: true, limit: 'Decommissioned' } },
+      ],
+    },
+  };
+  world = mountWorld(root, shell, { now: () => NOW, live: onChange => fixtureLive(customSnap, onChange) });
+  paint();
+  openPerson({ kind: 'person', id: LEAD });
+  await flush();
+
+  // Zero writes on render!
+  expect(reviveSpy).not.toHaveBeenCalled();
+  expect(archiveLimitsSpy).not.toHaveBeenCalled();
+
+  const nowSec = section('now');
+  const fold = nowSec.querySelector<HTMLDetailsElement>('.w-tasks-fold')!;
+  fold.open = true;
+  expect([...fold.querySelectorAll<HTMLElement>('.w-task')].map(el => el.dataset.waitKind))
+    .toEqual(['dangling_decision', 'external_resource']);
+  expect(fold.querySelector('.w-task-dangling-note')?.textContent).toBe(t('coordinatorProgress.danglingNotice'));
+
+  // Clicking 1-click dangling task revive sends targeted request.
+  const danglingBtn = fold.querySelector<HTMLButtonElement>('[data-action="world-revive-task"][data-wait-kind="dangling_decision"]')!;
+  danglingBtn.click();
+  await flush();
+  expect(reviveSpy).toHaveBeenCalledWith({
+    path: PROJECT,
+    task_keys: ['k-dangling'],
+    mode: 'dangling_decision',
+  });
+
+  // Separated limits section has 1-click archive-limits button.
+  const limitsSec = nowSec.querySelector<HTMLElement>('.w-limits')!;
+  expect(limitsSec).not.toBeNull();
+  expect(limitsSec.querySelectorAll('.w-task')).toHaveLength(1);
+  limitsSec.querySelector<HTMLButtonElement>('[data-action="world-archive-limits"]')!.click();
+  await flush();
+  expect(archiveLimitsSpy).toHaveBeenCalledWith(PROJECT);
+});

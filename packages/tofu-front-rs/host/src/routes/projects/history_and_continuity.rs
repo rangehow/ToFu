@@ -2031,9 +2031,11 @@ pub(super) async fn handle_coordination_progress(
     request_id: &str,
 ) -> Option<Response<BoxBody>> {
     use tofu_turn_lifecycle::continuation::{
-        phase_for_unlinked, progress_stalled_and_unverified, unknown_work_evidence,
+        phase_for_unlinked_with_questions, progress_stalled_and_unverified,
+        progress_wait_key_buckets, unknown_work_evidence,
     };
     use tofu_turn_lifecycle::mailbox_progress_ops::finalize_progress_read_state;
+    use tofu_turn_lifecycle::progress::{classify_pending_wait_kind, summarize_wait_diagnostics};
 
     let owner = match require_scope_owner(method, path, principal, "conversations", request_id) {
         Ok(id) => id,
@@ -2116,11 +2118,17 @@ pub(super) async fn handle_coordination_progress(
         .and_then(|p| p.tenant_id.as_deref())
         .map(|s| Value::String(s.to_owned()))
         .unwrap_or(Value::Null);
-    let (active_by_task, active_by_conv) = if evidence_allowed {
-        load_active_worker_jobs(routes, owner).await
-    } else {
-        (HashMap::new(), HashMap::new())
-    };
+    let ((active_by_task, active_by_conv), (open_questions, active_question_ids), history_links) = tokio::join!(
+        async {
+            if evidence_allowed {
+                load_active_worker_jobs(routes, owner).await
+            } else {
+                (HashMap::new(), HashMap::new())
+            }
+        },
+        load_coordinator_open_questions(routes, owner, &state.binding.conversation_id),
+        load_history_last_assignments(routes, owner, &project, &state.binding),
+    );
     let assignments = if evidence_allowed {
         load_progress_assignments(
             routes,
@@ -2135,8 +2143,6 @@ pub(super) async fn handle_coordination_progress(
     } else {
         Vec::new()
     };
-    let history_links =
-        load_history_last_assignments(routes, owner, &project, &state.binding).await;
 
     let board_key_set: HashSet<&str> = task_keys.iter().map(String::as_str).collect();
     let assignment_by_id: HashMap<&str, &ProgressAssignmentRow> = assignments
@@ -2232,6 +2238,16 @@ pub(super) async fn handle_coordination_progress(
         unknown_work_evidence()
     };
 
+    let live_assignment_ids: HashSet<String> = assignments
+        .iter()
+        .filter(|a| a.live)
+        .map(|a| a.assignment_id.clone())
+        .collect();
+    let dependency_phases: HashMap<String, String> = assignments
+        .iter()
+        .map(|a| (a.assignment_id.clone(), a.phase.clone()))
+        .collect();
+
     // Build progressEvidence rows in board order.
     let mut projected_rows = Vec::with_capacity(tasks.len());
     for (task, tkey) in tasks.iter().zip(task_keys.iter()) {
@@ -2240,11 +2256,16 @@ pub(super) async fn handle_coordination_progress(
             .and_then(Value::as_str)
             .unwrap_or("pending");
         let is_open = matches!(status, "pending" | "in_progress");
+        let blocker_kind = task
+            .get("blocker")
+            .and_then(|b| b.get("kind"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
 
         let linked: Option<(&str, &'static str)> =
             if let Some(a) = board_key_link.get(tkey.as_str()) {
                 Some((a.assignment_id.as_str(), "board_key"))
-            } else if task["blocker"]["kind"].as_str() == Some("active_dispatch") {
+            } else if blocker_kind == "active_dispatch" {
                 task["blocker"]["assignmentId"]
                     .as_str()
                     .filter(|s| !s.is_empty())
@@ -2258,6 +2279,7 @@ pub(super) async fn handle_coordination_progress(
         let mut row = Map::new();
         row.insert("taskKey".to_owned(), Value::String(tkey.clone()));
         row.insert("status".to_owned(), Value::String(status.to_owned()));
+        let resolved_phase: String;
         if let Some((aid, source)) = linked {
             row.insert("assignmentId".to_owned(), Value::String(aid.to_owned()));
             row.insert("source".to_owned(), Value::String(source.to_owned()));
@@ -2275,12 +2297,24 @@ pub(super) async fn handle_coordination_progress(
                 (p, false, None)
             } else if let Some(a) = resolved {
                 (a.phase.as_str(), a.live, a.failure_reason.as_deref())
-            } else if evidence_allowed && status == "in_progress" && source == "active_dispatch" {
+            } else if evidence_allowed && is_open && source == "active_dispatch" {
                 ("orphaned", false, Some("assignment_not_found"))
+            } else if status == "pending"
+                && source == "history"
+                && blocker_kind != "active_dispatch"
+            {
+                // A pending row whose blocker is a typed wait/decision/action (not
+                // active_dispatch) should classify its current wait phase instead of
+                // masking it as `unknown` from an older historical assignment.
+                let unlinked = phase_for_unlinked_with_questions(task, Some(&active_question_ids));
+                let reason =
+                    (unlinked == "dangling_decision").then_some("question_not_found_or_resolved");
+                (unlinked, false, reason)
             } else {
                 ("unknown", false, None)
             };
-            row.insert("phase".to_owned(), Value::String(phase.to_owned()));
+            resolved_phase = phase.to_owned();
+            row.insert("phase".to_owned(), Value::String(resolved_phase.clone()));
             row.insert("live".to_owned(), Value::Bool(is_live));
             if let Some(reason) = failure_reason.filter(|s| !s.is_empty()) {
                 row.insert("failureReason".to_owned(), Value::String(reason.to_owned()));
@@ -2297,11 +2331,54 @@ pub(super) async fn handle_coordination_progress(
                 }
             }
         } else {
-            row.insert(
-                "phase".to_owned(),
-                Value::String(phase_for_unlinked(task).to_owned()),
-            );
+            let phase = phase_for_unlinked_with_questions(task, Some(&active_question_ids));
+            resolved_phase = phase.to_owned();
+            row.insert("phase".to_owned(), Value::String(resolved_phase.clone()));
             row.insert("live".to_owned(), Value::Bool(false));
+            if phase == "dangling_decision" {
+                row.insert(
+                    "failureReason".to_owned(),
+                    Value::String("question_not_found_or_resolved".to_owned()),
+                );
+            }
+        }
+
+        if status == "pending" {
+            let wait_kind = classify_pending_wait_kind(
+                task,
+                Some(&active_question_ids),
+                if evidence_allowed {
+                    Some(&live_assignment_ids)
+                } else {
+                    None
+                },
+                if evidence_allowed {
+                    Some(&dependency_phases)
+                } else {
+                    None
+                },
+                Some(resolved_phase.as_str()),
+            );
+            row.insert(
+                "waitKind".to_owned(),
+                Value::String(wait_kind.as_str().to_owned()),
+            );
+            if blocker_kind == "needs_owner_decision" {
+                if let Some(qid) = task
+                    .get("blocker")
+                    .and_then(|b| b.get("questionId"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    row.insert("questionId".to_owned(), Value::String(qid.to_owned()));
+                }
+            }
+        } else if status == "in_progress" && resolved_phase == "orphaned" {
+            row.insert(
+                "waitKind".to_owned(),
+                Value::String("orphaned_dispatch".to_owned()),
+            );
         }
         projected_rows.push(Value::Object(row));
     }
@@ -2337,6 +2414,23 @@ pub(super) async fn handle_coordination_progress(
         data.insert("progressEvidence".to_owned(), Value::Array(rows.clone()));
         let (stalled, unverified) = progress_stalled_and_unverified(rows);
         let orphaned = tofu_turn_lifecycle::continuation::progress_orphaned(rows);
+        let (dangling_decisions, recheckable_waits, terminal_limits) =
+            progress_wait_key_buckets(rows);
+        let wait_diag = summarize_wait_diagnostics(
+            &tasks,
+            Some(rows),
+            Some(&active_question_ids),
+            if evidence_allowed {
+                Some(&live_assignment_ids)
+            } else {
+                None
+            },
+            if evidence_allowed {
+                Some(&dependency_phases)
+            } else {
+                None
+            },
+        );
         data.insert(
             "stalledTaskKeys".to_owned(),
             Value::Array(stalled.into_iter().map(Value::String).collect()),
@@ -2346,10 +2440,24 @@ pub(super) async fn handle_coordination_progress(
             Value::Array(orphaned.into_iter().map(Value::String).collect()),
         );
         data.insert(
+            "danglingDecisionTaskKeys".to_owned(),
+            Value::Array(dangling_decisions.into_iter().map(Value::String).collect()),
+        );
+        data.insert(
+            "recheckableWaitTaskKeys".to_owned(),
+            Value::Array(recheckable_waits.into_iter().map(Value::String).collect()),
+        );
+        data.insert(
+            "terminalLimitTaskKeys".to_owned(),
+            Value::Array(terminal_limits.into_iter().map(Value::String).collect()),
+        );
+        data.insert("waitDiagnostics".to_owned(), wait_diag.to_json());
+        data.insert(
             "unverifiedTaskKeys".to_owned(),
             Value::Array(unverified.into_iter().map(Value::String).collect()),
         );
     }
+    data.insert("openQuestions".to_owned(), Value::Array(open_questions));
     if let Some(idle) = finalized.get("idleTaskKeys").and_then(Value::as_array) {
         data.insert("idleTaskKeys".to_owned(), Value::Array(idle.clone()));
     }

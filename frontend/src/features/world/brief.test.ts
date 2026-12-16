@@ -46,4 +46,49 @@ describe('a person panel leads with what they did, the evidence and the decision
     expect(brief.board).toMatchObject({ done: 1, total: 3 });
     expect(brief.board!.tasks.map(task => task.status)).toEqual(['in_progress', 'pending']);
   });
+
+  it('classifies pending waits, flags dangling decisions, links open decisions, and separates terminal limits', () => {
+    const liveQuestions = openQuestions(LEAD, [askTurn]);
+    const liveGuid = liveQuestions[0].guidanceId;
+    const input = tofu({
+      questions: liveQuestions,
+      progress: {
+        projectPath: '/repo/world-waits',
+        conversationId: LEAD,
+        bindingRevision: 1,
+        taskKeys: ['k1', 'k2', 'k3', 'k4', 'k5'],
+        board: {
+          revision: 7,
+          updatedAt: NOW - 60_000,
+          summary: 'Mixed world waits',
+          tasks: [
+            { title: 'Dispatch eval', status: 'pending', blocker: { kind: 'next_action', action: 'Launch eval worker' } },
+            { title: 'Confirm Paper A jobs', status: 'pending', blocker: { kind: 'needs_owner_decision', questionId: liveGuid, question: 'Keep 8 jobs or cut to 4?' } },
+            { title: 'Fabricated decision', status: 'pending', blocker: { kind: 'needs_owner_decision', questionId: 'no-such-question', question: 'Stale prompt' } },
+            { title: 'Wait for GPU 0', status: 'pending', blocker: { kind: 'needs_external_resource', resource: 'GPU 0', check: 'nvidia-smi', ownerAction: 'Re-check GPU availability' } },
+            { title: 'Unavailable H200', status: 'pending', blocker: { kind: 'needs_external_resource', resource: 'H200', check: 'ssh', unavailable: true, limit: 'Hardware unavailable' } },
+          ],
+        },
+      },
+    });
+    const person = projectOffice(NOW, [input], labels).people.get(LEAD)!;
+    const brief = projectBrief(person, input, NOW);
+    expect(brief.board).not.toBeNull();
+    expect(brief.board!.tasks.map(t => [t.title, t.waitKind])).toEqual([
+      ['Dispatch eval', 'ready_to_dispatch'],
+      ['Confirm Paper A jobs', 'owner_decision'],
+      ['Fabricated decision', 'dangling_decision'],
+      ['Wait for GPU 0', 'external_resource'],
+    ]);
+    expect(brief.board!.tasks[1].linkedDecision?.guidanceId).toBe(liveGuid);
+    expect(brief.board!.tasks[2].linkedDecision).toBeUndefined();
+    expect(brief.board!.limits).toHaveLength(1);
+    expect(brief.board!.limits[0]).toMatchObject({
+      title: 'Unavailable H200',
+      waitKind: 'terminal_limit',
+    });
+    expect(brief.board!.revivableCount).toBe(3);
+    expect(brief.board!.danglingCount).toBe(1);
+    expect(brief.board!.externalWaitCount).toBe(1);
+  });
 });

@@ -8,9 +8,15 @@ import { createButton } from '../ui';
 import { t } from '../i18n';
 import { apiFailure, isTransientApiFailure } from '../api/errors';
 import { request as transportRequest } from '../api/transport';
+import { readLiveRuntimeBinding } from '../feature-registry';
 import type { CoordinatorProgressCard, CoordinatorProgressPruneResult, CoordinatorProgressView } from './coordinator-progress';
 import { coordinatorProgressHeadline, coordinatorProgressText } from './coordinator-progress-summary';
-import type { CoordinatorProgressBoard, CoordinatorReportState } from '../api/project-coordination.generated';
+import type {
+  CoordinatorProgressBoard,
+  CoordinatorProgressReviveRequest,
+  CoordinatorProgressReviveResponse,
+  CoordinatorReportState,
+} from '../api/project-coordination.generated';
 import { coordinationText } from './project-coordination-board';
 import { createRouterWorkerModel, type RouterWorkerModelControl } from './router-worker-model';
 import { createRouterResourceCharter, type RouterResourceCharterControl } from './router-resource-charter';
@@ -389,6 +395,8 @@ export function createProjectCoordinationSurface(ports: {
       const translation = progressBoard ? progress?.translation : undefined;
       const workEvidence = progressBoard && !detailsPending && !resumed ? progress?.workEvidence : undefined;
       const progressEvidence = progressBoard && !detailsPending && !resumed ? progress?.progressEvidence : undefined;
+      const progressOpenQuestions = progressBoard && !detailsPending && !resumed ? progress?.openQuestions : undefined;
+      const progressWaitDiagnostics = progressBoard && !detailsPending && !resumed ? progress?.waitDiagnostics : undefined;
 
       const returnedReport = reportRead.status === 'fulfilled' ? reportRead.value : undefined;
       const reportMatches = !returnedReport || !!binding && typeof returnedReport.projectPath === 'string'
@@ -408,7 +416,7 @@ export function createProjectCoordinationSurface(ports: {
       const live = binding?.availability === 'available'
         ? ports.liveActivity?.(binding.conversationId) ?? null
         : null;
-      const facts = JSON.stringify([key, detailsPending, binding, progressBoard, translation, workEvidence, progressEvidence, progressUnavailable, boardViewUnavailable, visibleReport, live,
+      const facts = JSON.stringify([key, detailsPending, binding, progressBoard, translation, workEvidence, progressEvidence, progressOpenQuestions, progressWaitDiagnostics, progressUnavailable, boardViewUnavailable, visibleReport, live,
         reportFailure && [reportFailure.code, reportFailure.status, reportFailure.message]]);
       if (facts === rendered) return;
       rendered = facts;
@@ -540,22 +548,32 @@ export function createProjectCoordinationSurface(ports: {
       // The sidebar owns navigation only, never the active conversation canvas.
       if (ports.mode !== 'sidebar' && binding?.availability === 'available' && binding.conversationId === scope.currentConversationId) {
         if (boardCard) {
-          const boardSig = JSON.stringify([boardCard.key, progressUnavailable, progressBoard, translation, progress?.taskKeys, workEvidence, progressEvidence]);
+          const boardSig = JSON.stringify([boardCard.key, progressUnavailable, progressBoard, translation, progress?.taskKeys, workEvidence, progressEvidence, progressOpenQuestions, progressWaitDiagnostics]);
           if (boardSig !== renderedBoard) {
             renderedBoard = boardSig;
             const view: CoordinatorProgressView = progressUnavailable ? { kind: 'unavailable' }
               : progressBoard ? {
                   kind: 'board', board: progressBoard, translation, taskKeys: progress?.taskKeys,
-                  workEvidence, progressEvidence, projectPath: scope.path,
+                  workEvidence, progressEvidence, openQuestions: progressOpenQuestions,
+                  waitDiagnostics: progressWaitDiagnostics, projectPath: scope.path,
                 }
                 : { kind: 'empty' };
-            const prune = async (): Promise<CoordinatorProgressPruneResult> => {
-              const payload = {
-                path: scope.path,
-                prune_completed: true,
-                prune_cancelled: true,
-                prune_orphaned_dispatches: true,
-              };
+            const prune = async (opts?: { includeLimits?: boolean; onlyLimits?: boolean }): Promise<CoordinatorProgressPruneResult> => {
+              const payload = opts?.onlyLimits
+                ? {
+                    path: scope.path,
+                    prune_completed: false,
+                    prune_cancelled: false,
+                    prune_limits: true,
+                    prune_orphaned_dispatches: false,
+                  }
+                : {
+                    path: scope.path,
+                    prune_completed: true,
+                    prune_cancelled: true,
+                    ...(opts?.includeLimits ? { prune_limits: true } : {}),
+                    prune_orphaned_dispatches: true,
+                  };
               const result = scope.progress?.prune
                 ? await scope.progress.prune(payload)
                 : await transportRequest<CoordinatorProgressPruneResult>(
@@ -565,7 +583,35 @@ export function createProjectCoordinationSurface(ports: {
               invalidate();
               return result;
             };
-            boardCard.card.render(view, { history, retry: invalidate, openWorker: navigate, prune });
+            const revive = async (
+              req: Omit<CoordinatorProgressReviveRequest, 'path'>,
+            ): Promise<CoordinatorProgressReviveResponse> => {
+              const payload: CoordinatorProgressReviveRequest = { path: scope.path, ...req };
+              const result = scope.progress?.revive
+                ? await scope.progress.revive(payload)
+                : await transportRequest<CoordinatorProgressReviveResponse>(
+                  '/api/v4/project/coordination/progress/revive',
+                  { method: 'POST', json: payload, onError: 'throw' },
+                );
+              invalidate();
+              return result;
+            };
+            const openQuestion = (question: { conversationId: string; turnId: string; ordinal?: number; guidanceId: string }) => {
+              type OpenAtQuestion = (conversationId: string, question: { turnId: string; ordinal?: number; guidanceId: string }) => void;
+              const openAt = readLiveRuntimeBinding('openConversationAtQuestion') as OpenAtQuestion | undefined;
+              if (openAt) {
+                openAt(question.conversationId, {
+                  turnId: question.turnId,
+                  ...(question.ordinal !== undefined ? { ordinal: question.ordinal } : {}),
+                  guidanceId: question.guidanceId,
+                });
+              } else {
+                navigate(question.conversationId);
+              }
+            };
+            boardCard.card.render(view, {
+              history, retry: invalidate, openWorker: navigate, prune, revive, openQuestion,
+            });
           }
           if (progressBoard && progressBoard.revision !== shownBoardRevision) {
             const first = shownBoardRevision === 0;

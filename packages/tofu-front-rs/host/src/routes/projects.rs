@@ -73,6 +73,7 @@ mod dispatch_dag;
 mod history_and_continuity;
 mod memory;
 mod progress_prune;
+mod progress_revive;
 mod shared_files_handlers;
 
 pub(super) use brain::{brain_command, read_brain_projection};
@@ -94,9 +95,10 @@ pub(crate) use coordination_mutations::{parse_browse_request, start_browse_direc
 pub(crate) use coordination_read::coordinator_conversation_id;
 use coordination_read::{
     coordination_identity, handle_coordination, handle_coordination_budget,
-    handle_coordination_messages, handle_coordination_reports, locate_mailbox_message, mailbox_key,
-    read_coordination_binding, read_coordinator_reports, read_mailbox_head, read_mailbox_segment,
-    read_mailbox_tail, report_head_key, CoordinationBinding, MailboxHead,
+    handle_coordination_messages, handle_coordination_reports, load_coordinator_open_questions,
+    locate_mailbox_message, mailbox_key, parse_open_question_record, read_coordination_binding,
+    read_coordinator_reports, read_mailbox_head, read_mailbox_segment, read_mailbox_tail,
+    report_head_key, CoordinationBinding, MailboxHead,
 };
 pub(super) use coordination_read::{
     coordinator_report_metadata_batch, coordinator_report_summary, coordinator_turn_scope,
@@ -126,6 +128,7 @@ use memory::{
     handle_project_memory_export, handle_project_memory_get, handle_project_memory_import,
     handle_project_memory_mutate, handle_project_memory_sync,
 };
+pub(crate) use progress_prune::load_live_assignment_ids_for_project;
 use shared_files_handlers::{
     canonical_abs_project_path, handle_coordination_responsibilities_control,
     handle_coordination_shared_files_read, handle_coordination_shared_files_refresh,
@@ -268,6 +271,7 @@ enum ProjectsRoute {
     CoordinationProgress,
     CoordinationProgressHistory,
     CoordinationProgressPrune,
+    CoordinationProgressRevive,
     CoordinationDeliverables,
     CoordinationAssignments,
     CoordinationScopeChanges,
@@ -324,6 +328,9 @@ fn match_route(path: &str) -> Option<ProjectsRoute> {
         }
         "/api/v4/project/coordination/progress/prune" => {
             Some(ProjectsRoute::CoordinationProgressPrune)
+        }
+        "/api/v4/project/coordination/progress/revive" => {
+            Some(ProjectsRoute::CoordinationProgressRevive)
         }
         "/api/v4/project/coordination/deliverables" => {
             Some(ProjectsRoute::CoordinationDeliverables)
@@ -393,6 +400,7 @@ pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
                         | "/api/v4/project/coordination/reports/read"
                         | "/api/v4/project/coordination/report-links"
                         | "/api/v4/project/coordination/progress/prune"
+                        | "/api/v4/project/coordination/progress/revive"
                         | "/api/v4/project/coordination/responsibilities/pause"
                         | "/api/v4/project/coordination/responsibilities/cancel"
                         | "/api/v4/project/coordination/responsibilities/reconcile"
@@ -547,6 +555,12 @@ pub(crate) async fn handle(
         }
         (&Method::POST, ProjectsRoute::CoordinationProgressPrune) => Some(
             progress_prune::handle_coordination_progress_prune(
+                routes, method, path, headers, body, principal, request_id,
+            )
+            .await,
+        ),
+        (&Method::POST, ProjectsRoute::CoordinationProgressRevive) => Some(
+            progress_revive::handle_coordination_progress_revive(
                 routes, method, path, headers, body, principal, request_id,
             )
             .await,

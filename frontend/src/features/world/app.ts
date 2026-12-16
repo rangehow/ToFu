@@ -9,6 +9,11 @@ import { t } from '../../i18n';
 import { iconHtml } from '../../icons';
 import { createButton } from '../../ui';
 import type { ChoicePorts } from '../../rich-response/choices';
+import type {
+  CoordinatorProgressReviveRequest,
+  CoordinatorProgressReviveResponse,
+} from '../../api/project-coordination.generated';
+import type { CoordinatorProgressPruneResponse } from '../../api/endpoint-registry/project';
 import { projectBrief, type TurnRef } from './brief';
 import { createOfficeDrawer, type DeskTab, type SessionsFilter } from './drawers';
 import { reportEvents } from './events';
@@ -52,6 +57,10 @@ export interface WorldShell {
   answerPorts(conversationId: string, turnId: string): ChoicePorts | undefined;
   /** Settles a non-blocking owner question on its stated default; nothing is sent to the lead. */
   confirmDefault(conversationId: string, guidanceId: string): Promise<void>;
+  /** Explicit owner-clicked 1-click revival / readiness-probe wake for a project's idle Coordinator. */
+  reviveBoard?(request: CoordinatorProgressReviveRequest): Promise<CoordinatorProgressReviveResponse>;
+  /** Explicit owner-clicked 1-click archive of terminal external-boundary (`unavailable: true`) board rows. */
+  archiveLimits?(projectPath: string): Promise<CoordinatorProgressPruneResponse>;
   dock(mode: ConversationDock): void;
   classic(): void;
   /** Optional first-run Studio Launchpad & in-office shell launchers. */
@@ -224,6 +233,20 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
     retry: () => { if (activeJournal) journals.retry(activeJournal.id, activeJournal.path); },
     cancel: () => { if (activeJournal) journals.cancel(activeJournal.id, activeJournal.path); },
     confirmDefault: decision => shell.confirmDefault(decision.conversationId, decision.guidanceId),
+    reviveBoard: shell.reviveBoard
+      ? async req => {
+          const result = await shell.reviveBoard!(req);
+          live.refreshTeamProgress?.(req.path);
+          return result;
+        }
+      : undefined,
+    archiveLimits: shell.archiveLimits
+      ? async projectPath => {
+          const result = await shell.archiveLimits!(projectPath);
+          live.refreshTeamProgress?.(projectPath);
+          return result;
+        }
+      : undefined,
     setViewMode: canDockChat
       ? mode => {
           const id = panel.person();

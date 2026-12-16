@@ -228,6 +228,8 @@ if (typeof _saveConvProjectPath !== 'function') throw new Error('presence runtim
           resourceCharter: sidebarOnly || isRouterManaged(root) ? undefined : routerResourceCharterPorts,
           progress: isRouterWatchdog(root) ? undefined : {
             read: function (path, signal) { return sharedRead('coordinatorProgress', [path], signal); },
+            prune: function (body) { return api.pruneCoordinatorProgress(body); },
+            revive: function (body) { return api.reviveCoordinatorProgress(body); },
           },
           // The task board expands each task to its reports and files (Lead deliverables).
           deliverables: isRouterWatchdog(root) ? undefined : {

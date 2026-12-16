@@ -1471,6 +1471,127 @@ async fn project_coordination_progress_populates_work_and_progress_evidence() {
 }
 
 #[tokio::test]
+async fn project_coordination_progress_classifies_pending_waits_and_dangling_decisions() {
+    let store = TrackDStore::new();
+    let host = start_host(store.clone()).await;
+
+    let project = "/tmp/track_d_pending_waits_proj";
+    let coord = "conv_coord_waits";
+    let binding_key = format!("1:{}", sha256_hex(project.as_bytes()));
+    store.seed_record(
+        "project.coordination.binding.v1",
+        &binding_key,
+        json!({
+            "user_id": 1,
+            "projectPath": project,
+            "conversationId": coord,
+            "revision": 1,
+            "availability": "available",
+        }),
+        1,
+    );
+    store.seed_conversation(
+        1,
+        coord,
+        json!({"id": coord, "rev": 1, "settings": {"projectPath": project}}),
+    );
+    store.seed_record(
+        "router.proactive.questions.v1",
+        "1:q-live-open",
+        json!({
+            "owner": 1,
+            "coordinatorId": coord,
+            "guidanceId": "guid-live-1",
+            "turnId": "turn-q-1",
+            "ordinal": 4,
+            "blocking": true,
+            "question": "Approve canary?",
+            "status": "open",
+            "createdAt": 1_700_000_005_000i64,
+        }),
+        1,
+    );
+
+    let k_ready = "10000000000000000000000000000001";
+    let k_live_q = "10000000000000000000000000000002";
+    let k_dangling = "10000000000000000000000000000003";
+    let k_ext = "10000000000000000000000000000004";
+    let k_limit = "10000000000000000000000000000005";
+    let k_zombie = "10000000000000000000000000000006";
+    let progress_key = tofu_turn_lifecycle::task_history::progress_head_key(1, project);
+    store.seed_record(
+        "project.coordinator.progress.v1",
+        &progress_key,
+        json!({
+            "scope": {
+                "owner": 1,
+                "projectPath": project,
+                "coordinatorId": coord,
+                "bindingRevision": 1,
+            },
+            "taskKeys": [k_ready, k_live_q, k_dangling, k_ext, k_limit, k_zombie],
+            "board": {
+                "summary": "Pending transparency check",
+                "revision": 2,
+                "updatedAt": 1_700_000_010_000i64,
+                "tasks": [
+                    {"title": "Ready row", "status": "pending", "blocker": {"kind": "next_action", "action": "Dispatch suite"}},
+                    {"title": "Live decision", "status": "pending", "blocker": {"kind": "needs_owner_decision", "questionId": "guid-live-1", "question": "Approve canary?"}},
+                    {"title": "Dangling decision", "status": "pending", "blocker": {"kind": "needs_owner_decision", "questionId": "fabricated-2026", "question": "Ghost choice"}},
+                    {"title": "GPU wait", "status": "pending", "blocker": {"kind": "needs_external_resource", "resource": "GPU 0", "check": "nvidia-smi"}},
+                    {"title": "Hard limit", "status": "pending", "blocker": {"kind": "needs_external_resource", "resource": "Old cluster", "check": "ssh", "unavailable": true, "limit": "Decommissioned"}},
+                    {"title": "Zombie pending dispatch", "status": "pending", "blocker": {"kind": "active_dispatch", "assignmentId": "asgn-ghost-1"}},
+                ],
+            },
+        }),
+        1,
+    );
+
+    let enc_proj = project.replace('/', "%2F");
+    let resp = send(
+        host.addr,
+        "GET",
+        &format!("/api/v4/project/coordination/progress?path={enc_proj}"),
+        &[AUTH_OWNER],
+        b"",
+    )
+    .await;
+    assert_eq!(resp.status, 200, "GET progress: {}", resp.text());
+    let data = &resp.json()["data"];
+
+    let pe = data["progressEvidence"].as_array().unwrap();
+    assert_eq!(pe.len(), 6);
+    assert_eq!(pe[0]["phase"], "ready_to_dispatch");
+    assert_eq!(pe[0]["waitKind"], "ready_to_dispatch");
+    assert_eq!(pe[1]["phase"], "waiting");
+    assert_eq!(pe[1]["waitKind"], "owner_decision");
+    assert_eq!(pe[1]["questionId"], "guid-live-1");
+    assert_eq!(pe[2]["phase"], "dangling_decision");
+    assert_eq!(pe[2]["waitKind"], "dangling_decision");
+    assert_eq!(pe[2]["questionId"], "fabricated-2026");
+    assert_eq!(pe[3]["phase"], "waiting");
+    assert_eq!(pe[3]["waitKind"], "external_resource");
+    assert_eq!(pe[4]["phase"], "limit");
+    assert_eq!(pe[4]["waitKind"], "terminal_limit");
+    assert_eq!(pe[5]["phase"], "orphaned");
+    assert_eq!(pe[5]["waitKind"], "orphaned_dispatch");
+
+    assert_eq!(data["danglingDecisionTaskKeys"], json!([k_dangling]));
+    assert_eq!(data["recheckableWaitTaskKeys"], json!([k_ext]));
+    assert_eq!(data["terminalLimitTaskKeys"], json!([k_limit]));
+    assert_eq!(data["orphanedTaskKeys"], json!([k_zombie]));
+    assert_eq!(data["waitDiagnostics"]["danglingDecision"], 1);
+    assert_eq!(data["waitDiagnostics"]["ownerDecision"], 1);
+    assert_eq!(data["waitDiagnostics"]["externalResource"], 1);
+    assert_eq!(data["waitDiagnostics"]["terminalLimit"], 1);
+    assert_eq!(data["waitDiagnostics"]["orphanedDispatch"], 1);
+    assert_eq!(data["waitDiagnostics"]["readyToDispatch"], 1);
+    assert_eq!(data["waitDiagnostics"]["actionableReviveCount"], 4);
+    assert_eq!(data["openQuestions"].as_array().unwrap().len(), 1);
+    assert_eq!(data["openQuestions"][0]["guidanceId"], "guid-live-1");
+}
+
+#[tokio::test]
 async fn project_coordination_assignments_admits_project_coordinator_and_extended_fields() {
     let store = TrackDStore::new();
     let host = start_host(store.clone()).await;

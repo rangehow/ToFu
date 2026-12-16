@@ -132,6 +132,7 @@ fn build_unavailable_summary(kind: &'static str, binding: &router::CoordinationB
         "trophies": [],
         "latestReport": Value::Null,
         "progress": Value::Null,
+        "waitDiagnostics": Value::Null,
         "openQuestionsCount": 0,
         "openQuestions": [],
     })
@@ -280,64 +281,10 @@ pub(super) async fn handle_coordination_summary(
     // 4. Group owner-scoped open questions by coordinator conversationId.
     let mut questions_by_coord: HashMap<String, Vec<Value>> = HashMap::new();
     if let Ok(rows) = questions_res {
-        for row in rows {
-            let Some(val) = row.get("value").and_then(Value::as_object) else {
-                continue;
-            };
-            if val.get("owner").and_then(is_strict_int) != Some(owner) {
-                continue;
+        for row in &rows {
+            if let Some((cid, _gid, entry)) = parse_open_question_record(owner, row) {
+                questions_by_coord.entry(cid).or_default().push(entry);
             }
-            if router::json_truthy(val.get("answeredAt"))
-                || router::json_truthy(val.get("withdrawnAt"))
-                || router::json_truthy(val.get("defaultAcceptedAt"))
-                || val
-                    .get("status")
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| !matches!(s, "open" | "pending"))
-            {
-                continue;
-            }
-            let cid = val
-                .get("coordinatorId")
-                .or_else(|| val.get("conversationId"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let gid = val
-                .get("guidanceId")
-                .or_else(|| val.get("questionId"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let turn_id = val.get("turnId").and_then(Value::as_str).unwrap_or("");
-            if cid.is_empty() || gid.is_empty() || turn_id.is_empty() {
-                continue;
-            }
-            let ordinal = val.get("ordinal").and_then(is_strict_int).unwrap_or(0);
-            let blocking = val.get("blocking").and_then(Value::as_bool).unwrap_or(true);
-            let question_text = val
-                .get("question")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned();
-            let default_text = val
-                .get("defaultText")
-                .or_else(|| val.get("default"))
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned();
-            let created_at = val.get("createdAt").and_then(is_strict_int).unwrap_or(0);
-            questions_by_coord
-                .entry(cid.to_owned())
-                .or_default()
-                .push(json!({
-                    "conversationId": cid,
-                    "turnId": turn_id,
-                    "ordinal": ordinal,
-                    "guidanceId": gid,
-                    "blocking": blocking,
-                    "question": question_text,
-                    "defaultText": default_text,
-                    "createdAt": created_at,
-                }));
         }
     }
 
@@ -667,9 +614,188 @@ pub(super) async fn handle_coordination_summary(
             Err(_) => Value::Null,
         };
 
-        let progress_val = match head_res {
+        let open_questions = questions_by_coord
+            .remove(&binding.conversation_id)
+            .unwrap_or_default();
+        let active_question_ids: HashSet<String> = open_questions
+            .iter()
+            .filter_map(|q| {
+                q.get("guidanceId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            })
+            .collect();
+        let live_assignment_ids: HashSet<String> = desk_json
+            .iter()
+            .filter(|d| d.get("busy").and_then(Value::as_bool).unwrap_or(false))
+            .filter_map(|d| {
+                d.get("assignmentId")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .collect();
+
+        let (progress_val, wait_diagnostics_val) = match head_res {
             Ok(Some(head)) => {
                 if let Some(board) = head.get("board").filter(|v| v.is_object()) {
+                    let tasks = board
+                        .get("tasks")
+                        .and_then(Value::as_array)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    let task_keys: Vec<String> = match head
+                        .get("taskKeys")
+                        .and_then(Value::as_array)
+                        .filter(|arr| arr.len() == tasks.len())
+                    {
+                        Some(arr) => arr
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect(),
+                        None => tofu_turn_lifecycle::task_history::plan_transition_in_memory(
+                            &Value::Null,
+                            &[],
+                            board,
+                            &Map::new(),
+                            false,
+                        ),
+                    };
+                    let mut ev_rows = Vec::with_capacity(tasks.len());
+                    for (task, tkey) in tasks.iter().zip(task_keys.iter()) {
+                        let status = task
+                            .get("status")
+                            .and_then(Value::as_str)
+                            .unwrap_or("pending");
+                        let blocker = task.get("blocker").and_then(Value::as_object);
+                        let bkind = blocker
+                            .and_then(|b| b.get("kind"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let mut ev = Map::new();
+                        ev.insert("taskKey".to_owned(), Value::String(tkey.clone()));
+                        ev.insert("status".to_owned(), Value::String(status.to_owned()));
+                        if status == "pending" {
+                            let wk = tofu_turn_lifecycle::progress::classify_pending_wait_kind(
+                                task,
+                                Some(&active_question_ids),
+                                Some(&live_assignment_ids),
+                                None,
+                                None,
+                            );
+                            let (phase, live, failure_reason) = match wk {
+                                tofu_turn_lifecycle::progress::PendingWaitKind::ReadyToDispatch => {
+                                    ("ready_to_dispatch", false, None)
+                                }
+                                tofu_turn_lifecycle::progress::PendingWaitKind::ActiveDispatch => {
+                                    ("active", true, None)
+                                }
+                                tofu_turn_lifecycle::progress::PendingWaitKind::OrphanedDispatch => {
+                                    ("orphaned", false, Some("no_live_worker"))
+                                }
+                                tofu_turn_lifecycle::progress::PendingWaitKind::DanglingDecision => {
+                                    ("dangling_decision", false, Some("question_not_found_or_resolved"))
+                                }
+                                tofu_turn_lifecycle::progress::PendingWaitKind::TerminalLimit => {
+                                    ("limit", false, None)
+                                }
+                                tofu_turn_lifecycle::progress::PendingWaitKind::OwnerDecision
+                                | tofu_turn_lifecycle::progress::PendingWaitKind::ExternalResource
+                                | tofu_turn_lifecycle::progress::PendingWaitKind::Dependency => {
+                                    ("waiting", false, None)
+                                }
+                                tofu_turn_lifecycle::progress::PendingWaitKind::Unclassified => {
+                                    ("idle", false, None)
+                                }
+                            };
+                            ev.insert("phase".to_owned(), Value::String(phase.to_owned()));
+                            ev.insert("waitKind".to_owned(), Value::String(wk.as_str().to_owned()));
+                            ev.insert("live".to_owned(), Value::Bool(live));
+                            if let Some(reason) = failure_reason {
+                                ev.insert(
+                                    "failureReason".to_owned(),
+                                    Value::String(reason.to_owned()),
+                                );
+                            }
+                            if bkind == "needs_owner_decision" {
+                                if let Some(qid) = blocker
+                                    .and_then(|b| b.get("questionId"))
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    ev.insert(
+                                        "questionId".to_owned(),
+                                        Value::String(qid.to_owned()),
+                                    );
+                                }
+                            } else if bkind == "active_dispatch" {
+                                if let Some(aid) = blocker
+                                    .and_then(|b| b.get("assignmentId"))
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    ev.insert(
+                                        "assignmentId".to_owned(),
+                                        Value::String(aid.to_owned()),
+                                    );
+                                }
+                            }
+                        } else if status == "in_progress" {
+                            let aid = blocker
+                                .filter(|b| {
+                                    b.get("kind").and_then(Value::as_str) == Some("active_dispatch")
+                                })
+                                .and_then(|b| b.get("assignmentId"))
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty());
+                            if let Some(aid) = aid {
+                                ev.insert("assignmentId".to_owned(), Value::String(aid.to_owned()));
+                                if live_assignment_ids.contains(aid) {
+                                    ev.insert(
+                                        "phase".to_owned(),
+                                        Value::String("active".to_owned()),
+                                    );
+                                    ev.insert("live".to_owned(), Value::Bool(true));
+                                } else {
+                                    ev.insert(
+                                        "phase".to_owned(),
+                                        Value::String("orphaned".to_owned()),
+                                    );
+                                    ev.insert(
+                                        "waitKind".to_owned(),
+                                        Value::String("orphaned_dispatch".to_owned()),
+                                    );
+                                    ev.insert("live".to_owned(), Value::Bool(false));
+                                    ev.insert(
+                                        "failureReason".to_owned(),
+                                        Value::String("no_live_worker".to_owned()),
+                                    );
+                                }
+                            } else {
+                                let phase =
+                                    tofu_turn_lifecycle::continuation::phase_for_unlinked(task);
+                                ev.insert("phase".to_owned(), Value::String(phase.to_owned()));
+                                ev.insert("live".to_owned(), Value::Bool(false));
+                            }
+                        } else {
+                            ev.insert("phase".to_owned(), Value::String(status.to_owned()));
+                            ev.insert("live".to_owned(), Value::Bool(false));
+                        }
+                        ev_rows.push(Value::Object(ev));
+                    }
+                    let diag = tofu_turn_lifecycle::progress::summarize_wait_diagnostics(
+                        tasks,
+                        Some(&ev_rows),
+                        Some(&active_question_ids),
+                        Some(&live_assignment_ids),
+                        None,
+                    )
+                    .to_json();
                     let mut p = Map::new();
                     p.insert("board".to_owned(), board.clone());
                     if let Some(commitments) = head.get("commitments").filter(|v| v.is_array()) {
@@ -678,17 +804,19 @@ pub(super) async fn handle_coordination_summary(
                     if let Some(translation) = head.get("translation").filter(|v| v.is_object()) {
                         p.insert("translation".to_owned(), translation.clone());
                     }
-                    Value::Object(p)
+                    p.insert(
+                        "taskKeys".to_owned(),
+                        Value::Array(task_keys.into_iter().map(Value::String).collect()),
+                    );
+                    p.insert("progressEvidence".to_owned(), Value::Array(ev_rows));
+                    p.insert("waitDiagnostics".to_owned(), diag.clone());
+                    (Value::Object(p), diag)
                 } else {
-                    Value::Null
+                    (Value::Null, Value::Null)
                 }
             }
-            _ => Value::Null,
+            _ => (Value::Null, Value::Null),
         };
-
-        let open_questions = questions_by_coord
-            .remove(&binding.conversation_id)
-            .unwrap_or_default();
         let lead_busy = busy_convs.contains(&binding.conversation_id);
         let active_workers = desk_json.len();
         let open_questions_count = open_questions.len();
@@ -705,6 +833,7 @@ pub(super) async fn handle_coordination_summary(
             "trophies": trophy_json,
             "latestReport": latest_report,
             "progress": progress_val,
+            "waitDiagnostics": wait_diagnostics_val,
             "openQuestionsCount": open_questions_count,
             "openQuestions": open_questions,
         });
@@ -1221,5 +1350,99 @@ mod tests {
         assert_eq!(projects2[0]["projectPath"], "/workspace/owner2-secret");
         assert_eq!(projects2[0]["openQuestionsCount"], 1);
         assert_eq!(projects2[0]["openQuestions"][0]["guidanceId"], "g-secret");
+    }
+
+    #[tokio::test]
+    async fn coordination_summary_projects_wait_diagnostics_and_pending_evidence() {
+        let mut store = SummaryTestStore::empty();
+        let proj = "/workspace/proj-waits";
+        let conv = "coord-waits";
+        let bkey = format!("1:{}", sha256_hex(proj.as_bytes()));
+        store.bindings.push(json!({
+            "key": bkey,
+            "version": 1,
+            "value": { "user_id": 1, "projectPath": proj, "conversationId": conv }
+        }));
+        store.convs.insert(
+            conv.to_owned(),
+            json!({ "metadata": { "id": conv, "title": "Waits Lead", "settings": { "projectPath": proj } } }),
+        );
+        store.questions.push(json!({
+            "key": "1:q-real",
+            "value": {
+                "owner": 1,
+                "coordinatorId": conv,
+                "guidanceId": "g-real-1",
+                "turnId": "t-q1",
+                "ordinal": 2,
+                "blocking": true,
+                "question": "Keep 4 GPUs?",
+                "status": "open",
+                "createdAt": 1_700_000_000_000i64
+            }
+        }));
+        let pkey = progress_head_key(1, proj);
+        store.progress.insert(
+            pkey,
+            json!({
+                "version": 1,
+                "value": {
+                    "scope": { "owner": 1, "projectPath": proj, "coordinatorId": conv, "bindingRevision": 1 },
+                    "taskKeys": ["k1", "k2", "k3", "k4", "k5", "k6"],
+                    "board": {
+                        "revision": 4,
+                        "updatedAt": 1_700_000_010_000i64,
+                        "summary": "Mixed pending states",
+                        "tasks": [
+                            { "title": "Ready step", "status": "pending", "blocker": { "kind": "next_action", "action": "Run bench" } },
+                            { "title": "Real decision", "status": "pending", "blocker": { "kind": "needs_owner_decision", "questionId": "g-real-1", "question": "Keep 4 GPUs?" } },
+                            { "title": "Dangling decision", "status": "pending", "blocker": { "kind": "needs_owner_decision", "questionId": "missing-qid", "question": "Ghost question" } },
+                            { "title": "GPU wait", "status": "pending", "blocker": { "kind": "needs_external_resource", "resource": "GPU 0", "check": "nvidia-smi" } },
+                            { "title": "Hard limit", "status": "pending", "blocker": { "kind": "needs_external_resource", "resource": "Archived DB", "check": "access", "unavailable": true, "limit": "Deleted upstream" } },
+                            { "title": "Zombie dispatch", "status": "pending", "blocker": { "kind": "active_dispatch", "assignmentId": "asgn-dead" } }
+                        ]
+                    }
+                }
+            }),
+        );
+
+        let routes = NativeRoutes::with_store(Arc::new(store));
+        let headers = HeaderMap::new();
+        let owner1 = auth_for(1, &["conversations"]);
+        let resp = handle_coordination_summary(
+            &routes,
+            &Method::GET,
+            "/api/v4/project/coordination/summary",
+            &headers,
+            Some(&owner1),
+            "req-waits",
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = read_body_json(resp).await;
+        let p = &body["data"]["projects"][0];
+        let diag = &p["waitDiagnostics"];
+        assert_eq!(diag["readyToDispatch"], 1);
+        assert_eq!(diag["ownerDecision"], 1);
+        assert_eq!(diag["danglingDecision"], 1);
+        assert_eq!(diag["externalResource"], 1);
+        assert_eq!(diag["terminalLimit"], 1);
+        assert_eq!(diag["orphanedDispatch"], 1);
+        assert_eq!(diag["actionableReviveCount"], 4);
+
+        let pe = p["progress"]["progressEvidence"]
+            .as_array()
+            .expect("evidence array");
+        assert_eq!(pe.len(), 6);
+        assert_eq!(pe[0]["waitKind"], "ready_to_dispatch");
+        assert_eq!(pe[1]["waitKind"], "owner_decision");
+        assert_eq!(pe[1]["phase"], "waiting");
+        assert_eq!(pe[2]["waitKind"], "dangling_decision");
+        assert_eq!(pe[2]["phase"], "dangling_decision");
+        assert_eq!(pe[3]["waitKind"], "external_resource");
+        assert_eq!(pe[4]["waitKind"], "terminal_limit");
+        assert_eq!(pe[4]["phase"], "limit");
+        assert_eq!(pe[5]["waitKind"], "orphaned_dispatch");
+        assert_eq!(pe[5]["phase"], "orphaned");
     }
 }

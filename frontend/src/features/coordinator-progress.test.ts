@@ -770,3 +770,148 @@ it('displays exact prune breakdown counts, archive preview list, and instant inl
     expect(feedback?.textContent).toBe('coordinatorProgress.prunedToast:{"count":3,"remaining":2}');
   });
 });
+
+it('classifies all pending wait categories transparently, flags dangling decisions, separates terminal limits, and wires 1-click revive & archive-limits actions', async () => {
+  toastSpy.mockReset();
+  transportSpy.mockReset();
+  const K_READY = '1'.repeat(32);
+  const K_DECISION = '2'.repeat(32);
+  const K_DANGLING = '3'.repeat(32);
+  const K_EXT = '4'.repeat(32);
+  const K_LIMIT = '5'.repeat(32);
+  const K_ZOMBIE = '6'.repeat(32);
+
+  const richBoard: CoordinatorProgressBoard = {
+    revision: 21,
+    updatedAt: Date.UTC(2026, 10, 2, 11, 30),
+    summary: 'Pending transparency board',
+    tasks: [
+      { title: 'Dispatch benchmark', status: 'pending', blocker: { kind: 'next_action', action: 'Run eval suite' } },
+      { title: 'Approve GPU split', status: 'pending', blocker: { kind: 'needs_owner_decision', questionId: 'guid-live-1', question: 'Keep 4 GPUs?' } },
+      { title: 'Ghost owner decision', status: 'pending', blocker: { kind: 'needs_owner_decision', questionId: 'fabricated-qid', question: 'Pick wording' } },
+      { title: 'Wait for free GPU', status: 'pending', blocker: { kind: 'needs_external_resource', resource: 'GPU 0', check: 'nvidia-smi free > 40GB', ownerAction: 'Wait for GPU slot' } },
+      { title: 'Unsupported H200 tier', status: 'pending', blocker: { kind: 'needs_external_resource', resource: 'H200 node', check: 'ssh', unavailable: true, limit: 'Not provisioned' } },
+      { title: 'Zombie pending dispatch', status: 'pending', blocker: { kind: 'active_dispatch', assignmentId: 'asgn-dead-7' } },
+    ],
+  };
+  const keys = [K_READY, K_DECISION, K_DANGLING, K_EXT, K_LIMIT, K_ZOMBIE];
+  const evidence: NonNullable<CoordinatorProgressState['progressEvidence']> = [
+    { taskKey: K_READY, status: 'pending', phase: 'ready_to_dispatch', waitKind: 'ready_to_dispatch', live: false },
+    { taskKey: K_DECISION, status: 'pending', phase: 'waiting', waitKind: 'owner_decision', questionId: 'guid-live-1', live: false },
+    { taskKey: K_DANGLING, status: 'pending', phase: 'dangling_decision', waitKind: 'dangling_decision', questionId: 'fabricated-qid', live: false },
+    { taskKey: K_EXT, status: 'pending', phase: 'waiting', waitKind: 'external_resource', live: false },
+    { taskKey: K_LIMIT, status: 'pending', phase: 'limit', waitKind: 'terminal_limit', live: false },
+    { taskKey: K_ZOMBIE, status: 'pending', phase: 'orphaned', waitKind: 'orphaned_dispatch', assignmentId: 'asgn-dead-7', live: false, failureReason: 'no_live_worker' },
+  ];
+  const openQuestions: NonNullable<CoordinatorProgressState['openQuestions']> = [
+    {
+      conversationId: 'coord-1',
+      turnId: 'turn-q-1',
+      ordinal: 9,
+      guidanceId: 'guid-live-1',
+      blocking: true,
+      question: 'Keep 4 GPUs?',
+      defaultText: '',
+      createdAt: Date.UTC(2026, 10, 2, 11, 0),
+    },
+  ];
+
+  // analyzePrunableTasks must count BOTH terminal limits AND pending orphaned dispatches!
+  const breakdown = analyzePrunableTasks(richBoard.tasks, keys, new Map(evidence.map(e => [e.taskKey, e])));
+  expect(breakdown).toMatchObject({ total: 2, completed: 0, cancelled: 0, limits: 1, orphaned: 1, stale: 0 });
+  expect(breakdown.items.map(i => [i.category, i.title])).toEqual([
+    ['limit', 'Unsupported H200 tier'],
+    ['orphaned', 'Zombie pending dispatch'],
+  ]);
+
+  const revivePort = vi.fn(async () => ({
+    woke: true,
+    disposition: 'woken' as const,
+    projectPath: '/repo/transparent',
+    conversationId: 'coord-1',
+    wakeKey: 'owner-revive:1',
+    targetedCount: 1,
+    counts: { readyToDispatch: 0, danglingDecision: 1, orphanedDispatch: 0, externalResource: 0 },
+    targetedTitles: ['Ghost owner decision'],
+  }));
+  const prunePort = vi.fn(async () => ({
+    pruned_count: 1,
+    pruned_completed: 0,
+    pruned_cancelled: 0,
+    pruned_limits: 1,
+    pruned_orphans: 0,
+    remaining_count: 5,
+    revision: 22,
+    removed_titles: ['Unsupported H200 tier'],
+  }));
+  const openQuestionPort = vi.fn();
+
+  const card = createCoordinatorProgress(ports());
+  card.render(
+    {
+      kind: 'board',
+      board: richBoard,
+      taskKeys: keys,
+      progressEvidence: evidence,
+      openQuestions,
+      projectPath: '/repo/transparent',
+    },
+    { ...actions(), revive: revivePort, prune: prunePort, openQuestion: openQuestionPort },
+  );
+
+  // Active waits list has 5 rows; terminal limit is visually separated into `.coordinator-progress-limits`.
+  const activeRows = [...card.el.querySelectorAll<HTMLLIElement>(':scope > .coordinator-progress-body > .coordinator-progress-content > .coordinator-progress-tasks > li')];
+  expect(activeRows.map(r => r.dataset.waitKind)).toEqual([
+    'ready_to_dispatch', 'owner_decision', 'dangling_decision', 'external_resource', 'orphaned_dispatch',
+  ]);
+  const limitSection = card.el.querySelector<HTMLElement>('.coordinator-progress-limits')!;
+  expect(limitSection).not.toBeNull();
+  const limitRows = [...limitSection.querySelectorAll<HTMLLIElement>('.coordinator-progress-tasks > li')];
+  expect(limitRows).toHaveLength(1);
+  expect(limitRows[0].dataset.waitKind).toBe('terminal_limit');
+  expect(limitRows[0].dataset.status).toBe('limited');
+
+  // Dangling decision renders clear notice + dedicated revive button.
+  const danglingRow = activeRows[2];
+  expect(danglingRow.querySelector('.coordinator-progress-dangling-note')?.textContent).toBe('coordinatorProgress.danglingNotice');
+  const danglingBtn = danglingRow.querySelector<HTMLButtonElement>('[data-action="revive-task"]')!;
+  expect(danglingBtn.textContent).toBe('coordinatorProgress.reviveRow.dangling');
+  danglingBtn.click();
+  await vi.waitFor(() => expect(revivePort).toHaveBeenCalledWith({
+    task_keys: [K_DANGLING],
+    mode: 'dangling_decision',
+  }));
+
+  // Live owner decision links directly to openQuestionPort via 1-click answer button.
+  const decisionBtn = activeRows[1].querySelector<HTMLButtonElement>('[data-action="answer-question"]')!;
+  expect(decisionBtn.textContent).toBe('coordinatorProgress.answerQuestion');
+  decisionBtn.click();
+  expect(openQuestionPort).toHaveBeenCalledWith(openQuestions[0]);
+
+  // Actionable external wait shows recheck & wake button.
+  const extBtn = activeRows[3].querySelector<HTMLButtonElement>('[data-action="revive-task"]')!;
+  expect(extBtn.textContent).toBe('coordinatorProgress.reviveRow.external');
+  extBtn.click();
+  await vi.waitFor(() => expect(revivePort).toHaveBeenCalledWith({
+    task_keys: [K_EXT],
+    mode: 'external_resource',
+  }));
+
+  // Separated limits section offers 1-click archive-limits calling prune({ onlyLimits: true }).
+  const archiveLimitsBtn = limitSection.querySelector<HTMLButtonElement>('[data-action="archive-limits"]')!;
+  expect(archiveLimitsBtn.textContent).toBe('coordinatorProgress.archiveLimitsAction');
+  archiveLimitsBtn.click();
+  await vi.waitFor(() => expect(prunePort).toHaveBeenCalledWith({ onlyLimits: true }));
+
+  // Board-level 1-click revive button wakes all 4 revivable tasks.
+  const reviveAllBtn = card.el.querySelector<HTMLButtonElement>('[data-action="revive-board"]')!;
+  expect(reviveAllBtn.dataset.reviveCount).toBe('4');
+  reviveAllBtn.click();
+  await vi.waitFor(() => expect(revivePort).toHaveBeenCalledWith({ mode: 'all' }));
+
+  // Hygiene chips include limits count and main prune passes includeLimits: true when limits > 0.
+  const limitChip = card.el.querySelector<HTMLElement>('.coordinator-progress-hygiene-chip[data-hygiene-kind="limit"]');
+  expect(limitChip?.textContent).toBe('coordinatorProgress.pruneCount.limits:{"count":1}');
+  card.el.querySelector<HTMLButtonElement>('[data-action="prune-board"]')!.click();
+  await vi.waitFor(() => expect(prunePort).toHaveBeenCalledWith({ includeLimits: true }));
+});

@@ -54,6 +54,28 @@ pub trait LedgerStore {
     /// Read one versioned JSON document by `(namespace, logical_key)`.
     fn read_doc(&mut self, namespace: &str, logical_key: &str) -> io::Result<Option<(Value, u64)>>;
 
+    /// Read one versioned document's raw JSON bytes by `(namespace, logical_key)`
+    /// without constructing an intermediate `serde_json::Value` tree.
+    ///
+    /// Backends override this to return materialized bytes directly so callers
+    /// can deserialize straight into typed records (`serde_json::from_slice`).
+    fn read_doc_bytes(
+        &mut self,
+        namespace: &str,
+        logical_key: &str,
+    ) -> io::Result<Option<(Vec<u8>, u64)>> {
+        let Some((value, version)) = self.read_doc(namespace, logical_key)? else {
+            return Ok(None);
+        };
+        let bytes = serde_json::to_vec(&value).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "ledger document cannot be encoded",
+            )
+        })?;
+        Ok(Some((bytes, version)))
+    }
+
     /// Upsert one versioned JSON document by `(namespace, logical_key)`.
     fn write_doc(
         &mut self,
@@ -78,6 +100,40 @@ pub trait LedgerStore {
         logical_end: Option<&str>,
         maximum_bytes: usize,
     ) -> io::Result<Vec<(String, Value)>>;
+
+    /// Scan raw JSON bytes of `(logical_key, bytes)` documents in ascending
+    /// lexicographic key order within `logical_prefix`, optionally clamped to
+    /// `[logical_start, logical_end)` (half-open), checking every row's byte
+    /// length against `maximum_bytes`. Backends override this to return
+    /// materialized bytes directly without building an intermediate
+    /// `serde_json::Value` tree.
+    fn scan_doc_bytes_range(
+        &mut self,
+        namespace: &str,
+        logical_prefix: &str,
+        logical_start: Option<&str>,
+        logical_end: Option<&str>,
+        maximum_bytes: usize,
+    ) -> io::Result<Vec<(String, Vec<u8>)>> {
+        let rows = self.scan_doc_range(
+            namespace,
+            logical_prefix,
+            logical_start,
+            logical_end,
+            maximum_bytes,
+        )?;
+        let mut out = Vec::with_capacity(rows.len());
+        for (key, value) in rows {
+            let bytes = serde_json::to_vec(&value).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "ledger document cannot be encoded",
+                )
+            })?;
+            out.push((key, bytes));
+        }
+        Ok(out)
+    }
 
     /// Return `true` if any document exists with `logical_prefix` in `namespace`.
     fn has_any_in_prefix(&mut self, namespace: &str, logical_prefix: &str) -> io::Result<bool>;

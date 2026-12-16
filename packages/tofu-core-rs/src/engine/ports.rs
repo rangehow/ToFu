@@ -395,6 +395,17 @@ pub enum HookDecision {
     Refuse { reason: String },
 }
 
+/// Decision returned by [`HarnessHook::before_settle`] before the session loop
+/// accepts terminal completion on a text-only model answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SettleDecision {
+    /// Accept the model's final answer and commit terminal `done`.
+    Accept,
+    /// Veto premature completion and inject deterministic feedback as a
+    /// synthetic meta user message so the model repairs the failure in a new round.
+    ContinueWithFeedback(String),
+}
+
 /// First-class composable lifecycle hook seam executed inside [`super::session`]
 /// without duplicating loop logic. Attach via
 /// [`super::session::RuntimeOptions::with_hook`].
@@ -427,6 +438,182 @@ pub trait HarnessHook: Send + Sync {
         _tool_call_count: usize,
         _finish_reason: &str,
     ) {
+    }
+
+    /// Invoked once before the session loop accepts terminal completion on a
+    /// text-only answer (`tool_calls.is_empty()`). Returning
+    /// [`SettleDecision::ContinueWithFeedback`] vetoes premature settlement and
+    /// injects exact feedback into the next round of the same loop.
+    fn before_settle(
+        &self,
+        _round: u32,
+        _final_text: &str,
+        _cancel: &CancelToken,
+    ) -> SettleDecision {
+        SettleDecision::Accept
+    }
+}
+
+/// Structured outcome of one [`CommandVerificationHook`] check execution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandVerificationOutcome {
+    pub command: String,
+    pub passed: bool,
+    pub exit_code: Option<i32>,
+    pub signal: Option<i32>,
+    pub cancelled: bool,
+    pub stdout: String,
+    pub stderr: String,
+    pub error_kind: Option<String>,
+}
+
+/// Deterministic [`HarnessHook`] implementing [`HarnessHook::before_settle`] by
+/// executing a concrete `verification_command` directly in the workspace or
+/// isolated Git worktree.
+///
+/// Exits 0 -> accepts settlement and records `passed() == true`.
+/// Non-zero exit / spawn failure -> vetoes settlement and injects exact exit
+/// code, stdout, and stderr back into the agent loop for self-repair (bounded
+/// solely by the existing turn/attempt liveness and cancellation contract).
+pub struct CommandVerificationHook {
+    workspace: std::path::PathBuf,
+    command: String,
+    owner_user_id: u64,
+    task_id: String,
+    last_passed: std::sync::atomic::AtomicBool,
+    runs: std::sync::atomic::AtomicU32,
+    last_outcome: std::sync::Mutex<Option<CommandVerificationOutcome>>,
+}
+
+impl CommandVerificationHook {
+    pub fn new(workspace: impl Into<std::path::PathBuf>, command: impl Into<String>) -> Self {
+        Self {
+            workspace: workspace.into(),
+            command: command.into(),
+            owner_user_id: 0,
+            task_id: String::new(),
+            last_passed: std::sync::atomic::AtomicBool::new(false),
+            runs: std::sync::atomic::AtomicU32::new(0),
+            last_outcome: std::sync::Mutex::new(None),
+        }
+    }
+
+    pub fn with_identity(mut self, owner_user_id: u64, task_id: impl Into<String>) -> Self {
+        self.owner_user_id = owner_user_id;
+        self.task_id = task_id.into();
+        self
+    }
+
+    pub fn command(&self) -> &str {
+        &self.command
+    }
+
+    pub fn workspace(&self) -> &std::path::Path {
+        &self.workspace
+    }
+
+    pub fn passed(&self) -> bool {
+        self.last_passed.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn runs(&self) -> u32 {
+        self.runs.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn last_outcome(&self) -> Option<CommandVerificationOutcome> {
+        self.last_outcome
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    /// Execute the verification command synchronously inside `self.workspace`,
+    /// observing `cancel` cleanly via the shared process-group command runner.
+    pub fn run_check(&self, round: u32, cancel: &CancelToken) -> CommandVerificationOutcome {
+        self.runs.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        if cancel.is_cancelled() {
+            let outcome = CommandVerificationOutcome {
+                command: self.command.clone(),
+                passed: false,
+                exit_code: None,
+                signal: None,
+                cancelled: true,
+                stdout: String::new(),
+                stderr: String::new(),
+                error_kind: Some("cancelled".to_owned()),
+            };
+            self.last_passed
+                .store(false, std::sync::atomic::Ordering::Release);
+            *self.last_outcome.lock().unwrap_or_else(|p| p.into_inner()) = Some(outcome.clone());
+            return outcome;
+        }
+        let spec = super::tools::command::CommandSpec {
+            command: self.command.clone(),
+            cwd: self.workspace.clone(),
+            timeout: None,
+            extra_env: Default::default(),
+            owner_user_id: self.owner_user_id,
+            task_id: self.task_id.clone(),
+            tool_call_id: format!("before-settle-verify:r{round}"),
+            registry: None,
+        };
+        let raw = super::tools::command::execute_command(&spec, cancel);
+        let passed = !raw.is_error() && raw.exit_code == Some(0);
+        let outcome = CommandVerificationOutcome {
+            command: self.command.clone(),
+            passed,
+            exit_code: raw.exit_code,
+            signal: raw.signal,
+            cancelled: raw.cancelled,
+            stdout: raw.stdout,
+            stderr: raw.stderr,
+            error_kind: raw.error_kind,
+        };
+        self.last_passed
+            .store(passed, std::sync::atomic::Ordering::Release);
+        *self.last_outcome.lock().unwrap_or_else(|p| p.into_inner()) = Some(outcome.clone());
+        outcome
+    }
+
+    pub fn format_failure_feedback(outcome: &CommandVerificationOutcome) -> String {
+        let status_summary = match (outcome.exit_code, outcome.signal, &outcome.error_kind) {
+            (Some(code), _, _) => format!("exit code {code}"),
+            (None, Some(sig), _) => format!("signal {sig}"),
+            (None, None, Some(kind)) => format!("error ({kind})"),
+            (None, None, None) => "non-zero exit".to_owned(),
+        };
+        let mut msg = format!(
+            "[VERIFICATION GATE FAILED]\n\
+             Settlement was rejected because the required verification command did not exit 0.\n\
+             Command: `{}`\n\
+             Status: {status_summary}\n",
+            outcome.command
+        );
+        if !outcome.stdout.trim().is_empty() {
+            msg.push_str("\n--- stdout ---\n");
+            msg.push_str(outcome.stdout.trim_end());
+            msg.push('\n');
+        }
+        if !outcome.stderr.trim().is_empty() {
+            msg.push_str("\n--- stderr ---\n");
+            msg.push_str(outcome.stderr.trim_end());
+            msg.push('\n');
+        }
+        msg.push_str(
+            "\nFix the underlying root cause in the workspace so the verification command exits 0, then conclude.",
+        );
+        msg
+    }
+}
+
+impl HarnessHook for CommandVerificationHook {
+    fn before_settle(&self, round: u32, _final_text: &str, cancel: &CancelToken) -> SettleDecision {
+        let outcome = self.run_check(round, cancel);
+        if outcome.passed {
+            SettleDecision::Accept
+        } else {
+            SettleDecision::ContinueWithFeedback(Self::format_failure_feedback(&outcome))
+        }
     }
 }
 
@@ -550,13 +737,41 @@ pub struct LedgerFrame {
     pub frame_id: u64,
 }
 
-/// Archive work the ledger asks the host to run off the agent loop.
+/// Exact view-state watermark `(ledger_generation, sealed_count, active_watermark)`
+/// returned by the ledger authority so the session loop can append delta messages
+/// incrementally to its cached request view whenever the compiled prefix is
+/// unchanged, and invalidate strictly on generation/compaction/seal change.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LedgerViewWatermark {
+    pub ledger_generation: u64,
+    pub sealed_count: u64,
+    pub active_watermark: u64,
+}
+
+/// Compiled four-layer context view paired with its optional exact view-state
+/// watermark and whether the trailing span resides in the L0 verbatim tail.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CompiledRoundContext {
+    pub messages: Vec<Value>,
+    pub watermark: Option<LedgerViewWatermark>,
+    pub last_span_is_l0: bool,
+}
+
+/// Archive work and exact view-state watermark returned by `append_round_group`.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct LedgerTickets {
     pub soft_seal: Option<Value>,
     pub era_rollup: Option<Value>,
     pub sync_fallback_episodes: usize,
     pub sync_fallback_eras: usize,
+    /// Exact `(ledger_generation, sealed_count, active_watermark)` reported by
+    /// the authority after committing this group (`None` forces conservative
+    /// full recompile on ports that do not emit watermarks).
+    pub view_watermark: Option<LedgerViewWatermark>,
+    /// `true` when passive recall attached `<recalled_archive_evidence>` to an
+    /// appended user span (requiring a recompile so the recalled evidence is
+    /// visible in the next model request).
+    pub has_recalled_attachment: bool,
 }
 
 /// The engine's context-ledger boundary. The host adapter compiles these
@@ -582,6 +797,20 @@ pub trait ContextLedgerPort: Send + Sync {
         frame: &LedgerFrame,
         system_prompt: &str,
     ) -> Result<Vec<Value>, StoreError>;
+    /// Compile the four-layer view along with its exact [`LedgerViewWatermark`]
+    /// when supported by the storage authority. Defaults to delegating to
+    /// [`Self::compile_round_context`] with `None` watermark.
+    fn compile_round_context_with_watermark(
+        &self,
+        frame: &LedgerFrame,
+        system_prompt: &str,
+    ) -> Result<CompiledRoundContext, StoreError> {
+        Ok(CompiledRoundContext {
+            messages: self.compile_round_context(frame, system_prompt)?,
+            watermark: None,
+            last_span_is_l0: false,
+        })
+    }
     /// Fold a finished sub-agent child frame into one parent `SubFrameReceipt`
     /// after the current tool batch has been appended in chronological order.
     fn fold_subframe(

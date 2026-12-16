@@ -1246,14 +1246,26 @@ fn verify_generated_tree(
     let archive_arg = format!("--output={}", archive.display());
     let generator = gi_command(family, true, "")?;
     let sources = match family {
-        "i18n" => vec!["frontend/src/i18n".to_owned(), generator[1].clone()],
-        "runtime" => gi_family_roots(&[family.to_owned()])?,
-        "styles" => vec![
-            "frontend/src".to_owned(),
-            generator[1].clone(),
-            "scripts/style_token_policy.mjs".to_owned(),
-            "static/styles.css".to_owned(),
-        ],
+        "i18n" | "runtime" | "styles" => {
+            let mut roots = gi_family_roots(&[family.to_owned()])?;
+            if family == "i18n" && !roots.iter().any(|p| p == "frontend/src/i18n") {
+                roots.push("frontend/src/i18n".to_owned());
+            }
+            let mut ls_args = vec!["ls-tree", "--name-only", tree, "--"];
+            ls_args.extend(roots.iter().map(String::as_str));
+            let existing = cl_git(root, &ls_args, env, &[], None, true)?;
+            let matched: Vec<String> = String::from_utf8_lossy(&existing.stdout)
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .map(ToOwned::to_owned)
+                .collect();
+            if matched.is_empty() {
+                roots
+            } else {
+                matched
+            }
+        }
         _ => {
             return Err(landing_err(format!(
                 "unsupported generated family: {family}"
@@ -2324,6 +2336,48 @@ mod tests {
         git(top, &["commit", "-qam", "generate catalogs"]);
         git(top, &["switch", "--quiet", "i18n-destination"]);
         let accepted = land(top, source_branch, &env).unwrap();
+        assert_eq!(accepted["status"], "landed", "{accepted}");
+        assert_eq!(fs::read_to_string(top.join(generated)).unwrap(), "updated");
+    }
+
+    #[test]
+    fn generated_i18n_stages_html_template_helper_and_index_html() {
+        let repo = fixture();
+        let top = repo.path();
+        let source = "frontend/src/i18n/locales/en.json";
+        let generated = "frontend/src/i18n/generated/en.generated.core.json";
+        let generator = "scripts/gen_i18n_contract.mjs";
+        let helper = "scripts/i18n_html_templates.mjs";
+        let index_html = "index.html";
+        for path in [source, generated, generator, helper, index_html] {
+            if let Some(parent) = top.join(path).parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+        }
+        fs::write(top.join(source), "original").unwrap();
+        fs::write(top.join(generated), "original").unwrap();
+        fs::write(top.join(index_html), "<div data-i18n=\"k\"></div>").unwrap();
+        fs::write(
+            top.join(helper),
+            "export const i18nDataAttributes = /data-i18n=\"([^\"]+)\"/g;\n",
+        )
+        .unwrap();
+        fs::write(
+            top.join(generator),
+            format!(
+                "import {{readFileSync}} from 'node:fs';\nimport {{i18nDataAttributes}} from './i18n_html_templates.mjs';\nconst html = readFileSync('{index_html}', 'utf8');\nif (!i18nDataAttributes.test(html) || readFileSync('{source}', 'utf8') !== readFileSync('{generated}', 'utf8')) process.exit(1);\n"
+            ),
+        )
+        .unwrap();
+        git(top, &["add", "."]);
+        git(top, &["commit", "-qm", "i18n split authority"]);
+        git(top, &["switch", "-qc", "i18n-split"]);
+        fs::write(top.join(source), "updated").unwrap();
+        fs::write(top.join(generated), "updated").unwrap();
+        git(top, &["commit", "-qam", "update split catalogs"]);
+        git(top, &["switch", "--quiet", "main"]);
+        let env = std::env::vars().collect();
+        let accepted = land(top, "i18n-split", &env).unwrap();
         assert_eq!(accepted["status"], "landed", "{accepted}");
         assert_eq!(fs::read_to_string(top.join(generated)).unwrap(), "updated");
     }

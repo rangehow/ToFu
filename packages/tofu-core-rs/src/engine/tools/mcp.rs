@@ -21,7 +21,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 
 use crate::engine::cancel::CancelToken;
 use crate::engine::ports::{
@@ -400,7 +400,11 @@ impl McpHostClient {
             .unwrap_or_else(|e| e.into_inner())
             .live_tool_defs
             .get(&owner_user_id)
-            .cloned()
+            .map(|defs| {
+                defs.iter()
+                    .map(crate::schema::inline_tool_definition_defs)
+                    .collect()
+            })
     }
 
     /// Aggregate all catalog changes for `owner_user_id` strictly newer than
@@ -1301,6 +1305,10 @@ impl McpHostClient {
             None,
         ) {
             Ok(Value::Array(defs)) => {
+                let defs: Vec<Value> = defs
+                    .iter()
+                    .map(crate::schema::inline_tool_definition_defs)
+                    .collect();
                 // Eagerly extract any inline `annotations.readOnlyHint == true`
                 // metadata from the returned tool definitions and refresh the
                 // host's safety table on first discovery so parallel read-only
@@ -1561,7 +1569,11 @@ fn handle_host_notification(
             let defs = params
                 .get("openai_tool_defs")
                 .and_then(Value::as_array)
-                .cloned();
+                .map(|rows| {
+                    rows.iter()
+                        .map(crate::schema::inline_tool_definition_defs)
+                        .collect::<Vec<_>>()
+                });
             let ro = params
                 .get("tool_safety")
                 .and_then(Value::as_object)
@@ -1929,51 +1941,7 @@ impl<'a> McpLiveCatalogToolPort<'a> {
             }
         }
 
-        let query = args.get("query").and_then(Value::as_str).unwrap_or("");
-        let namespace = args.get("namespace").and_then(Value::as_str).unwrap_or("");
-        let limit = args.get("limit").and_then(Value::as_i64);
-        let cursor = args.get("cursor").and_then(Value::as_str).unwrap_or("");
-        let mut namespace_by_name = Map::new();
-        for spec in &catalog {
-            if let Some(name) = spec["function"]["name"].as_str() {
-                namespace_by_name.insert(
-                    name.to_owned(),
-                    Value::String(super::surface::tool_namespace_for_name(name)),
-                );
-            }
-        }
-        let empty_map = Map::new();
-        let disclosed_snapshot = self
-            .inner
-            .disclosed_tools
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_default();
-        let res = crate::tools_catalog::gateway_search::search_executable_catalog(
-            &crate::tools_catalog::gateway_search::SearchRequest {
-                catalog: &catalog,
-                query,
-                namespace,
-                limit,
-                cursor,
-                namespace_by_name: &namespace_by_name,
-                search_text_by_name: &empty_map,
-                contract_documents_by_name: &empty_map,
-                visible_names: &self.inner.wire_visible_names,
-                disclosed_names: &disclosed_snapshot,
-                execution_gateway: crate::tools_catalog::gateway_schema::EXECUTE_NAME,
-                pre_resolved_alias: None,
-            },
-        );
-        if let Some(items) = res.get("items").and_then(Value::as_array) {
-            if let Ok(mut guard) = self.inner.disclosed_tools.lock() {
-                for item in items {
-                    if let Some(name) = item.get("name").and_then(Value::as_str) {
-                        guard.insert(name.to_owned());
-                    }
-                }
-            }
-        }
+        let res = self.inner.search_tools_value_with_catalog(args, &catalog);
         let is_error = res.get("status").and_then(Value::as_str) == Some("error");
         Some(ToolRun::Finished {
             output: res.to_string(),
@@ -2642,7 +2610,7 @@ done
         fn strip_sliding_cache_control(val: &Value) -> Value {
             match val {
                 Value::Object(map) => {
-                    let mut out = Map::new();
+                    let mut out = serde_json::Map::new();
                     for (k, v) in map {
                         if k == "cache_control" {
                             continue;

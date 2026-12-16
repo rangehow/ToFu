@@ -235,8 +235,10 @@ pub fn should_enable_deliverables(
     }
 }
 
-/// Whether `config` indicates a coding workspace or explicit lean coding profile.
-fn has_coding_context(config: &Map<String, Value>) -> bool {
+/// Whether `config` names a workspace/project path (used to keep secondary
+/// tools like `web_search`/`web_fetch` deferred off Turn-1 wire even when local
+/// file/shell tools are disabled for pure MCP/SaaS sessions).
+fn has_workspace_context(config: &Map<String, Value>) -> bool {
     ToolProfile::from_config(config).is_lean_coding()
         || config
             .get("workspace")
@@ -246,6 +248,38 @@ fn has_coding_context(config: &Map<String, Value>) -> bool {
             .or_else(|| config.get("working_dir"))
             .and_then(Value::as_str)
             .is_some_and(|s| !s.trim().is_empty())
+}
+
+/// Whether local file + shell coding tools have all been explicitly disabled in `config`.
+fn local_coding_tools_disabled(config: &Map<String, Value>) -> bool {
+    let disabled = disabled_tool_rules(config);
+    let code_exec_disabled = !bool_toggle(config, "codeExecEnabled", "code_exec_enabled", true);
+    if disabled.is_empty() && !code_exec_disabled {
+        return false;
+    }
+    let file_tools_disabled = ["read_file", "write_file", "edit_file"].iter().all(|name| {
+        crate::tools_catalog::tool_lifecycle::matching_disabled_rule(name, "", &disabled).is_some()
+    });
+    let shell_disabled = code_exec_disabled
+        || crate::tools_catalog::tool_lifecycle::matching_disabled_rule(
+            "run_command",
+            "",
+            &disabled,
+        )
+        .is_some();
+    file_tools_disabled && shell_disabled
+}
+
+/// Whether `config` indicates an active coding workspace (for injecting
+/// `MINIMAL_HEADLESS_CODING_PROMPT`). Returns `false` when no explicit lean
+/// coding profile was requested and all core local coding tools (`read_file`,
+/// `write_file`, `edit_file`, `run_command` / `code_exec_enabled: false`) are
+/// disabled.
+fn has_coding_context(config: &Map<String, Value>) -> bool {
+    if ToolProfile::from_config(config).is_lean_coding() {
+        return true;
+    }
+    has_workspace_context(config) && !local_coding_tools_disabled(config)
 }
 
 /// Compact, byte-stable static presentation guide appended ONLY on
@@ -275,7 +309,7 @@ fn fn_spec(name: &str, description: &str, parameters: Value) -> Value {
         "function": {
             "name": name,
             "description": description,
-            "parameters": parameters,
+            "parameters": crate::schema::inline_schema_defs(&parameters),
         }
     })
 }
@@ -764,6 +798,13 @@ fn build_all_tool_specifications() -> BTreeMap<String, Value> {
         "poll".to_owned(),
         super::command_background::poll_specification(),
     );
+
+    for spec in specs.values_mut() {
+        let inlined = crate::schema::inline_tool_definition_defs(spec);
+        if &inlined != spec {
+            *spec = inlined;
+        }
+    }
 
     specs
 }
@@ -1403,7 +1444,7 @@ pub fn deferred_role_tool_specs(opts: &ToolSurfaceOptions<'_>) -> Vec<Value> {
             }
         }
         SessionRole::Unspecified => {
-            if opts.has_project_workspace {
+            if opts.has_project_workspace && !local_coding_tools_disabled(opts.config) {
                 push_unique(
                     &mut specs,
                     catalog,
@@ -1691,6 +1732,13 @@ pub fn reconcile_turn_tool_surface_with_deferred(
 ) -> LifecycleSurfaceProjection {
     use crate::tools_catalog::{gateway_schema, tool_lifecycle};
 
+    for spec in &mut authority_specs {
+        let inlined = crate::schema::inline_tool_definition_defs(spec);
+        if &inlined != spec {
+            *spec = inlined;
+        }
+    }
+
     let mut deferred_names: HashSet<String> = HashSet::new();
     let existing_names: HashSet<String> = authority_specs
         .iter()
@@ -1699,7 +1747,7 @@ pub fn reconcile_turn_tool_surface_with_deferred(
     for spec in deferred_searchable_specs {
         if let Some(name) = spec["function"]["name"].as_str() {
             if !existing_names.contains(name) && deferred_names.insert(name.to_owned()) {
-                authority_specs.push(spec.clone());
+                authority_specs.push(crate::schema::inline_tool_definition_defs(spec));
             }
         }
     }
@@ -1733,7 +1781,7 @@ pub fn reconcile_turn_tool_surface_with_deferred(
     let current_role = SessionRole::resolve_from_config(config, None, owner_user_id);
     let is_coding_workspace = current_role == SessionRole::Unspecified
         && !profile.is_lean_coding()
-        && (has_coding_context(config)
+        && (has_workspace_context(config)
             || (existing_names.contains("edit_file")
                 && existing_names.contains("write_file")
                 && existing_names.contains("run_command")));
@@ -1794,6 +1842,37 @@ pub fn reconcile_turn_tool_surface_with_deferred(
             .as_str()
             .is_some_and(|n| n.starts_with("mcp__"))
     });
+    // Pure headless MCP workflow sessions (local file + shell coding tools disabled)
+    // should not pollute `search_tools` with unrequested desktop browser bridge,
+    // web fetch/search, or local subagent orchestration tools unless explicitly enabled.
+    let pure_headless_mcp = current_role == SessionRole::Unspecified
+        && SurfaceProfile::resolve(current_role, config).is_headless()
+        && !has_coding_context(config)
+        && has_mcp;
+    if pure_headless_mcp {
+        let browser_explicit = bool_toggle(config, "browserEnabled", "browser_enabled", false);
+        let web_explicit = bool_toggle(config, "webSearchEnabled", "web_search_enabled", false);
+        authority_specs.retain(|spec| {
+            let Some(name) = spec["function"]["name"].as_str() else {
+                return false;
+            };
+            if !browser_explicit && name.starts_with("browser_") {
+                return false;
+            }
+            if !web_explicit && matches!(name, "web_search" | "web_fetch") {
+                return false;
+            }
+            !matches!(
+                name,
+                "spawn_agents"
+                    | "manage_agents"
+                    | "get_agent_result"
+                    | "resource_brief"
+                    | "todo_list"
+                    | "todo_write"
+            )
+        });
+    }
     let has_deferrable_injected = authority_specs.iter().any(|s| {
         s["function"]["name"].as_str().is_some_and(|n| {
             should_defer_injected_tool(n) || (is_coding_workspace && should_defer_coding_tool(n))
@@ -3081,6 +3160,9 @@ mod tests {
                 namespace: "",
                 limit: Some(10),
                 cursor: "",
+                detail: "",
+                include_schema: false,
+                describe: "",
                 namespace_by_name: &ns_map,
                 search_text_by_name: &empty_map,
                 contract_documents_by_name: &empty_map,
@@ -3165,6 +3247,9 @@ mod tests {
                     namespace: "",
                     limit: Some(10),
                     cursor: "",
+                    detail: "",
+                    include_schema: false,
+                    describe: "",
                     namespace_by_name: &role_ns,
                     search_text_by_name: &empty_map,
                     contract_documents_by_name: &empty_map,

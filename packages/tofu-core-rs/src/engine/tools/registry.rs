@@ -877,6 +877,12 @@ fn build_builtin_tool_schemas() -> HashMap<String, Value> {
             map.entry(alias.to_owned()).or_insert(schema);
         }
     }
+    for schema in map.values_mut() {
+        let inlined = crate::schema::inline_schema_defs(schema);
+        if &inlined != schema {
+            *schema = inlined;
+        }
+    }
     map
 }
 

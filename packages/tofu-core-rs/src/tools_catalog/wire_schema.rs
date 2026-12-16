@@ -32,8 +32,6 @@ const SCHEMA_ROOT_KEY_ORDER: &[&str] = &[
     "oneOf",
     "allOf",
     "not",
-    "$defs",
-    "$ref",
 ];
 
 fn ordered_keys(node: &Map<String, Value>, order: &[&str]) -> Vec<String> {

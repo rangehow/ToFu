@@ -18,48 +18,20 @@ use super::storage_tools::{storage_err_run, StorageToolContext};
 
 pub(in crate::engine) const NAME: &str = "update_task_progress";
 
-fn expand_schema(mut schema: Value) -> Value {
-    if let Some(reference) = schema["$ref"]
-        .as_str()
-        .and_then(|reference| reference.strip_prefix('#'))
-    {
-        let mut target = contract::contract()
-            .pointer(reference)
-            .expect("board schema reference")
-            .clone();
-        let overrides = schema.as_object_mut().expect("schema reference");
-        overrides.remove("$ref");
-        target
-            .as_object_mut()
-            .expect("board schema object")
-            .append(overrides);
-        schema = target;
-    }
-    match &mut schema {
-        Value::Object(fields) => {
-            for value in fields.values_mut() {
-                if value.is_object() || value.is_array() {
-                    *value = expand_schema(std::mem::take(value));
-                }
-            }
-        }
-        Value::Array(items) => {
-            for value in items {
-                if value.is_object() || value.is_array() {
-                    *value = expand_schema(std::mem::take(value));
-                }
-            }
-        }
-        _ => {}
-    }
-    schema
+fn expand_schema(schema: &Value) -> Value {
+    crate::schema::inline_schema_defs_with_root(schema, contract::contract())
 }
 
 pub(in crate::engine) fn specification() -> &'static Value {
     static SPEC: OnceLock<Value> = OnceLock::new();
     SPEC.get_or_init(|| {
-        let mut parameters = expand_schema(contract::contract()["$defs"]["progressToolCall"].clone());
-        parameters["properties"].as_object_mut().expect("board tool arguments").remove("expected_revision");
+        let mut parameters = expand_schema(&contract::contract()["$defs"]["progressToolCall"]);
+        if let Some(props) = parameters
+            .get_mut("properties")
+            .and_then(Value::as_object_mut)
+        {
+            props.remove("expected_revision");
+        }
         json!({
             "type": "function",
             "function": {
@@ -506,7 +478,7 @@ fn run(
             .map_err(|error| reject(error.message))?;
     static BOARD_SCHEMA: OnceLock<Value> = OnceLock::new();
     let schema = BOARD_SCHEMA
-        .get_or_init(|| expand_schema(contract::contract()["$defs"]["progressRequest"].clone()));
+        .get_or_init(|| expand_schema(&contract::contract()["$defs"]["progressRequest"]));
     validate(&board, schema)?;
     let tasks = board["tasks"].as_array().expect("board tasks verified");
     progress::check_task_reasons(tasks).map_err(|error| reject(error.message))?;

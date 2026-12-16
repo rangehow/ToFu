@@ -369,26 +369,7 @@ fn preserve_direct(
 // ── gateway schemas (packages/tofu-core-rs/src/tools_catalog) ─────────────────────────────────
 
 fn search_tools_schema() -> Value {
-    serde_json::json!({
-        "type": "function",
-        "function": {
-            "name": SEARCH_TOOLS,
-            "description": "Find task-available tools absent from this request. This only finds tools. To use a result, call `execute` with its exact `name` and `arguments` matching the returned `arguments_schema`.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "query": {"type": "string", "minLength": 1, "maxLength": 512},
-                    "namespace": {"type": "string", "maxLength": 128,
-                                  "description": "Optional namespace from an earlier result. Omit if unsure."},
-                    "limit": {"type": "integer", "minimum": 1, "maximum": 20, "default": 8,
-                              "description": "Max results per call (1–20)."},
-                    "cursor": {"type": "string", "maxLength": 128},
-                },
-                "required": ["query"],
-                "additionalProperties": false,
-            },
-        },
-    })
+    crate::tools_catalog::gateway_schema::search_tools_schema()
 }
 
 fn execute_schema(include_program: bool) -> Value {
@@ -683,6 +664,7 @@ fn guard_fields(body: &Msg) -> Result<()> {
 /// `wire::prepare` applies next. Mutates `body["tools"]` / `tool_choice`.
 pub fn project_tool_wire(body: &mut Msg, protocol: &str, route: &RouteSpec<'_>) -> Result<()> {
     guard_fields(body)?;
+    crate::schema::sanitize_body_response_schemas(body);
     let model = body
         .get("model")
         .and_then(Value::as_str)
@@ -989,14 +971,33 @@ mod tests {
 
     #[test]
     fn unified_execute_schemas_match_single_authority_and_stay_lean() {
-        use sha2::{Digest, Sha256};
-
-        let search_bytes = compact(&search_tools_schema());
-        assert_eq!(search_bytes.len(), 684);
-        assert_eq!(
-            format!("{:x}", Sha256::digest(&search_bytes)),
-            "ce24894ef5621dac3b8e00067556e7f83bccf4e7b3f6d5e58597e3752a40a814"
+        let search_schema = search_tools_schema();
+        let canonical_search = crate::tools_catalog::gateway_schema::search_tools_schema();
+        assert_eq!(compact(&search_schema), compact(&canonical_search));
+        let search_bytes = compact(&search_schema);
+        assert!(
+            search_bytes.len() <= 1_100,
+            "search_tools_schema() must stay lean: {} B",
+            search_bytes.len()
         );
+        assert!(
+            !crate::schema::has_schema_defs_or_refs(&search_schema["function"]["parameters"]),
+            "search_tools_schema must never emit $defs/$ref"
+        );
+        let props = search_schema["function"]["parameters"]["properties"]
+            .as_object()
+            .expect("search_tools properties");
+        for key in [
+            "query",
+            "namespace",
+            "limit",
+            "cursor",
+            "detail",
+            "include_schema",
+            "describe",
+        ] {
+            assert!(props.contains_key(key), "missing search_tools param {key}");
+        }
         for program in [false, true] {
             let schema = execute_schema(program);
             let canonical = crate::tools_catalog::gateway_schema::execute_schema(program);
@@ -1008,10 +1009,6 @@ mod tests {
                 bytes.len()
             );
         }
-        assert_eq!(
-            search_tools_schema()["function"]["description"],
-            "Find task-available tools absent from this request. This only finds tools. To use a result, call `execute` with its exact `name` and `arguments` matching the returned `arguments_schema`."
-        );
     }
 
     #[test]

@@ -253,6 +253,9 @@ fn tool_profile_minimal_and_coding_with_search_meet_pi_budgets_and_determinism()
         namespace: "",
         limit: Some(5),
         cursor: "",
+        detail: "",
+        include_schema: false,
+        describe: "",
         namespace_by_name: &empty_map,
         search_text_by_name: &empty_map,
         contract_documents_by_name: &empty_map,
@@ -1414,6 +1417,654 @@ fn tofu_run_passes_reasoning_effort_to_upstream_wire_and_exports_strict_atif_v17
     }
     assert_eq!(atif["final_metrics"]["extra"]["total_reasoning_tokens"], 42);
     assert_eq!(atif["final_metrics"]["total_cached_tokens"], 256);
+
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn every_outbound_tool_schema_and_response_format_has_zero_defs_or_refs() {
+    use tofu_core_rs::schema::{has_schema_defs_or_refs, sanitize_wire_tools};
+    use tofu_core_rs::tools_catalog::{gateway_schema, moonshot_schema};
+    use tofu_core_rs::wire::prepare_request_json;
+
+    // 1. Collect every built-in tool schema across static, browser, coordinator,
+    //    gateway, and advertised role tool surfaces (internal `device_wait`,
+    //    `coordinator_board`, `coordinator_report`, and `registry` builders are
+    //    additionally audited directly in `engine::tools::tests`).
+    let mut all_tools: Vec<Value> = all_tool_specifications_ref().values().cloned().collect();
+    assert!(
+        all_tools.len() > 50,
+        "expected full built-in tool specification catalog, got {}",
+        all_tools.len()
+    );
+    all_tools.push(gateway_schema::search_tools_schema());
+    all_tools.push(gateway_schema::execute_schema(true));
+    all_tools.push(gateway_schema::execute_schema(false));
+    all_tools.push(gateway_schema::execute_tools_schema(true));
+    all_tools.push(gateway_schema::execute_program_schema());
+
+    for spec in &all_tools {
+        let name = tool_name(spec);
+        assert!(
+            !has_schema_defs_or_refs(spec),
+            "built-in tool '{name}' leaked $defs/definitions/$ref: {spec}"
+        );
+    }
+
+    // 2. Synthetic Pydantic-style MCP tool schema with nested `$defs`, legacy `definitions`,
+    //    `$ref`, and a self-referential cycle.
+    let mcp_with_defs = json!({
+        "type": "function",
+        "function": {
+            "name": "mcp__automationbench__complex_order",
+            "description": "Create nested order.",
+            "parameters": {
+                "type": "object",
+                "$defs": {
+                    "Address": {
+                        "type": "object",
+                        "properties": {
+                            "city": {"type": "string"},
+                            "parent": {"$ref": "#/$defs/Address"}
+                        },
+                        "required": ["city"]
+                    }
+                },
+                "definitions": {
+                    "Priority": {"type": "string", "enum": ["low", "high"]}
+                },
+                "properties": {
+                    "ship_to": {"$ref": "#/$defs/Address"},
+                    "priority": {"$ref": "#/definitions/Priority"}
+                },
+                "required": ["ship_to"]
+            }
+        }
+    });
+
+    // 3. Every sanitizer / projector must eliminate 100% of `$defs`, `definitions`, `$ref`.
+    let (sanitized_core, _isolated) =
+        sanitize_wire_tools(std::slice::from_ref(&mcp_with_defs), "muse-ember-1.1")
+            .expect("sanitize_wire_tools");
+    assert!(!has_schema_defs_or_refs(&sanitized_core[0]));
+
+    for kimi in [false, true] {
+        let sanitized_gw =
+            gateway_schema::sanitize_wire_tools(std::slice::from_ref(&mcp_with_defs), kimi);
+        assert!(
+            !has_schema_defs_or_refs(&sanitized_gw[0]),
+            "gateway_schema::sanitize_wire_tools(kimi={kimi}) leaked $defs/$ref: {}",
+            sanitized_gw[0]
+        );
+    }
+
+    let mfjs = moonshot_schema::project_mfjs_schema(
+        &mcp_with_defs["function"]["parameters"],
+        "parameters",
+    );
+    assert!(
+        !has_schema_defs_or_refs(&mfjs.schema),
+        "project_mfjs_schema leaked $defs/$ref: {}",
+        mfjs.schema
+    );
+
+    // 4. Full wire::prepare_request_json across all protocols with both MCP `$defs` tools
+    //    AND `response_format` containing `$defs`/`$ref` (the exact live 400 failure vector).
+    let response_format_with_defs = json!({
+        "type": "json_schema",
+        "json_schema": {
+            "name": "audit_result",
+            "strict": true,
+            "schema": {
+                "type": "object",
+                "$defs": {
+                    "Finding": {
+                        "type": "object",
+                        "properties": {
+                            "severity": {"type": "string", "enum": ["info", "error"]},
+                            "message": {"type": "string"}
+                        },
+                        "required": ["severity", "message"],
+                        "additionalProperties": false
+                    }
+                },
+                "properties": {
+                    "findings": {"type": "array", "items": {"$ref": "#/$defs/Finding"}}
+                },
+                "required": ["findings"],
+                "additionalProperties": false
+            }
+        }
+    });
+
+    let mut wire_tools = all_tools.clone();
+    wire_tools.push(mcp_with_defs);
+
+    for (protocol, model, base_url) in [
+        ("openai", "muse-ember-1.1", "https://api.example.com/v1"),
+        (
+            "anthropic",
+            "claude-sonnet-4-5",
+            "https://api.anthropic.com/v1",
+        ),
+        ("responses", "gpt-5.2", "https://api.openai.com/v1"),
+        (
+            "gemini",
+            "gemini-2.5-pro",
+            "https://generativelanguage.googleapis.com/v1beta",
+        ),
+    ] {
+        let body_extra = if protocol == "openai" {
+            json!({ "response_format": response_format_with_defs })
+        } else {
+            json!({})
+        };
+        let req = json!({
+            "protocol": protocol,
+            "model": model,
+            "base_url": base_url,
+            "max_tokens": 1024,
+            "api_key": "test-key",
+            "messages": [{"role": "user", "content": "audit"}],
+            "tools": wire_tools,
+            "body_extra": body_extra,
+        });
+        let sealed = prepare_request_json(&req)
+            .unwrap_or_else(|e| panic!("prepare_request_json failed for {protocol}: {e}"));
+        let parsed: Value = serde_json::from_slice(&sealed.payload).expect("valid wire JSON");
+        assert!(
+            !has_schema_defs_or_refs(&parsed),
+            "wire payload for protocol={protocol} leaked $defs/definitions/$ref: {}",
+            String::from_utf8_lossy(&sealed.payload)
+        );
+        if protocol == "openai" {
+            assert_eq!(
+                parsed["response_format"]["json_schema"]["schema"]["properties"]["findings"]
+                    ["items"]["properties"]["severity"]["enum"],
+                json!(["info", "error"]),
+                "response_format $ref must be losslessly inlined on the wire"
+            );
+        }
+    }
+
+    // Also verify `sanitize_body_response_schemas` compiles Anthropic `output_config.format`
+    // and OpenAI Responses `text.format` schemas containing `$defs`/`$ref`.
+    let mut multi_body = Map::new();
+    multi_body.insert("response_format".into(), response_format_with_defs.clone());
+    multi_body.insert(
+        "output_config".into(),
+        json!({
+            "format": {
+                "type": "json_schema",
+                "schema": response_format_with_defs["json_schema"]["schema"]
+            }
+        }),
+    );
+    multi_body.insert(
+        "text".into(),
+        json!({
+            "format": {
+                "type": "json_schema",
+                "name": "audit_result",
+                "schema": response_format_with_defs["json_schema"]["schema"]
+            }
+        }),
+    );
+    tofu_core_rs::schema::sanitize_body_response_schemas(&mut multi_body);
+    for (key, val) in &multi_body {
+        assert!(
+            !has_schema_defs_or_refs(val),
+            "sanitize_body_response_schemas leaked $defs/$ref in {key}: {val}"
+        );
+    }
+}
+
+#[test]
+fn search_tools_and_ptc_mcp_namespace_inventory_compact_ts_and_dedup() {
+    let ws = unique_temp_dir("wave6-search-ptc");
+    std::fs::write(ws.join("notes.txt"), "alpha=1\nbeta=2\n").expect("write notes");
+
+    let mcp_catalog = vec![
+        json!({
+            "type": "function",
+            "function": {
+                "name": "mcp__automationbench__xero_create_bill",
+                "description": "[MCP:automationbench] Create a bill (accounts payable invoice) in Xero.\n\nArgs:\n    contact_name: Supplier contact name (required).\n    status: DRAFT or AUTHORISED.\n\nReturns:\n    JSON string with created bill details.",
+                "parameters": {
+                    "type": "object",
+                    "$defs": {
+                        "Currency": {"type": "string", "enum": ["USD", "EUR", "GBP"]}
+                    },
+                    "properties": {
+                        "contact_name": {"type": "string"},
+                        "currency": {"anyOf": [{"$ref": "#/$defs/Currency"}, {"type": "null"}], "default": null},
+                        "status": {"type": "string", "default": "DRAFT"},
+                        "line_unit_amount": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null}
+                    },
+                    "required": ["contact_name"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "mcp__automationbench__xero_update_contact",
+                "description": "[MCP:automationbench] Update an existing contact in Xero.\n\nArgs:\n    contact_id: Contact ID to update.\n    contact_status: ACTIVE, ARCHIVED, or GDPRREQUEST.\n\nReturns:\n    JSON string.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "contact_id": {"type": "string"},
+                        "contact_status": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null}
+                    },
+                    "required": ["contact_id"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "mcp__automationbench__google_sheets_get_many_rows",
+                "description": "[MCP:automationbench] Get multiple rows from a worksheet.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "spreadsheet": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null},
+                        "range": {"type": "string", "default": "A:Z"},
+                        "row_count": {"type": "integer", "default": 10}
+                    }
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "mcp__github__list_issues",
+                "description": "[MCP:github] List GitHub repository issues.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "repo": {"type": "string"},
+                        "state": {"type": "string", "enum": ["open", "closed"], "default": "open"}
+                    },
+                    "required": ["repo"]
+                }
+            }
+        }),
+    ];
+
+    let empty_map = Map::new();
+    let empty_set = std::collections::HashSet::new();
+
+    // 1. Bare MCP server alias, `mcp__<server>`, `mcp:<server>`, and `"mcp"` all match cleanly.
+    for ns in [
+        "automationbench",
+        "mcp__automationbench",
+        "mcp:automationbench",
+        "mcp",
+    ] {
+        let res = search_executable_catalog(&SearchRequest {
+            catalog: &mcp_catalog,
+            query: "xero bill",
+            namespace: ns,
+            limit: Some(10),
+            cursor: "",
+            detail: "",
+            include_schema: false,
+            describe: "",
+            namespace_by_name: &empty_map,
+            search_text_by_name: &empty_map,
+            contract_documents_by_name: &empty_map,
+            visible_names: &empty_set,
+            disclosed_names: &empty_set,
+            execution_gateway: "execute",
+            pre_resolved_alias: None,
+        });
+        let items = res["items"].as_array().expect("items array");
+        assert!(
+            items
+                .iter()
+                .any(|i| i["name"] == "mcp__automationbench__xero_create_bill"),
+            "namespace={ns:?} must match automationbench tools: {res}"
+        );
+        assert_eq!(res["detail_level"], json!("compact"));
+        assert!(
+            items[0].get("arguments_schema").is_none(),
+            "compact multi-tool search must omit raw arguments_schema bloat: {res}"
+        );
+        let sig = items[0]["signature"].as_str().expect("signature string");
+        assert!(
+            sig.contains("contact_name: string")
+                && sig.contains("currency?: \"USD\" | \"EUR\" | \"GBP\"")
+                && sig.contains("status?: string = \"DRAFT\"")
+                && !sig.contains("| null")
+                && !sig.contains("[MCP:automationbench]"),
+            "compact TS signature must be lossless and clean: {sig}"
+        );
+        // Verify massive size reduction vs raw JSON Schema.
+        let raw_bytes = serde_json::to_string(&mcp_catalog[0]).unwrap().len();
+        let compact_bytes = serde_json::to_string(&items[0]).unwrap().len();
+        assert!(
+            compact_bytes * 2 < raw_bytes,
+            "compact TS item ({compact_bytes} B) must be dramatically smaller than raw schema ({raw_bytes} B)"
+        );
+    }
+
+    // 2. Unknown namespace surfaces `available_namespaces` and `available_mcp_servers`.
+    let miss = search_executable_catalog(&SearchRequest {
+        catalog: &mcp_catalog,
+        query: "xero",
+        namespace: "nonexistent_srv",
+        limit: Some(5),
+        cursor: "",
+        detail: "",
+        include_schema: false,
+        describe: "",
+        namespace_by_name: &empty_map,
+        search_text_by_name: &empty_map,
+        contract_documents_by_name: &empty_map,
+        visible_names: &empty_set,
+        disclosed_names: &empty_set,
+        execution_gateway: "execute",
+        pre_resolved_alias: None,
+    });
+    assert_eq!(miss["total"], json!(0));
+    assert!(miss["available_mcp_servers"]
+        .as_array()
+        .is_some_and(|a| a.contains(&json!("automationbench")) && a.contains(&json!("github"))));
+
+    // 3. Full MCP server inventory browse (`namespace` alone, bare server query,
+    //    or server name + browse words like `"automationbench tools list"`).
+    for (q, ns) in [
+        ("", "automationbench"),
+        ("automationbench", ""),
+        ("mcp__automationbench", ""),
+        ("automationbench", "mcp__automationbench"),
+        ("automationbench tools list", "automationbench"),
+    ] {
+        let inv = search_executable_catalog(&SearchRequest {
+            catalog: &mcp_catalog,
+            query: q,
+            namespace: ns,
+            limit: None,
+            cursor: "",
+            detail: "",
+            include_schema: false,
+            describe: "",
+            namespace_by_name: &empty_map,
+            search_text_by_name: &empty_map,
+            contract_documents_by_name: &empty_map,
+            visible_names: &empty_set,
+            disclosed_names: &empty_set,
+            execution_gateway: "execute",
+            pre_resolved_alias: None,
+        });
+        assert_eq!(
+            inv["detail_level"],
+            json!("inventory"),
+            "q={q:?} ns={ns:?}: {inv}"
+        );
+        assert_eq!(inv["prefix"], json!("mcp__automationbench__"));
+        assert_eq!(inv["total"], json!(3));
+        assert_eq!(
+            inv["tool_names"],
+            json!([
+                "google_sheets_get_many_rows",
+                "xero_create_bill",
+                "xero_update_contact"
+            ])
+        );
+    }
+
+    // 4. Multi-tool batch `describe` preserves docstring `Args:` notes and flags missing names.
+    let batch_desc = search_executable_catalog(&SearchRequest {
+        catalog: &mcp_catalog,
+        query: "",
+        namespace: "",
+        limit: None,
+        cursor: "",
+        detail: "",
+        include_schema: false,
+        describe: "xero_create_bill, xero_update_contact, xero_delete_bill",
+        namespace_by_name: &empty_map,
+        search_text_by_name: &empty_map,
+        contract_documents_by_name: &empty_map,
+        visible_names: &empty_set,
+        disclosed_names: &empty_set,
+        execution_gateway: "execute",
+        pre_resolved_alias: None,
+    });
+    assert_eq!(batch_desc["detail_level"], json!("describe"));
+    assert_eq!(batch_desc["total"], json!(2));
+    assert_eq!(batch_desc["missing_names"], json!(["xero_delete_bill"]));
+    let update_item = batch_desc["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["name"] == "mcp__automationbench__xero_update_contact")
+        .expect("xero_update_contact in batch describe");
+    assert!(
+        update_item["notes"]
+            .as_str()
+            .is_some_and(|n| n.contains("ACTIVE, ARCHIVED, or GDPRREQUEST")),
+        "batch describe must preserve docstring enum notes: {update_item}"
+    );
+
+    // 5. Exact single `describe` exposes full grammar-inlined JSON Schema with zero `$defs`/`$ref`.
+    let single_desc = search_executable_catalog(&SearchRequest {
+        catalog: &mcp_catalog,
+        query: "",
+        namespace: "",
+        limit: None,
+        cursor: "",
+        detail: "",
+        include_schema: false,
+        describe: "xero_create_bill",
+        namespace_by_name: &empty_map,
+        search_text_by_name: &empty_map,
+        contract_documents_by_name: &empty_map,
+        visible_names: &empty_set,
+        disclosed_names: &empty_set,
+        execution_gateway: "execute",
+        pre_resolved_alias: None,
+    });
+    let full_schema = &single_desc["items"][0]["arguments_schema"];
+    assert!(
+        full_schema.is_object(),
+        "single describe must return arguments_schema: {single_desc}"
+    );
+    assert!(
+        !tofu_core_rs::schema::has_schema_defs_or_refs(full_schema),
+        "single describe arguments_schema must be grammar-inlined: {full_schema}"
+    );
+
+    // 6. ProductionToolPort: concurrent parallel `search_tools` deduplicates cleanly,
+    //    AND JS PTC `execute` supports `catalog.search(...)` + `tools.invoke(...)` without
+    //    leaking raw child call outputs into the LLM tool result.
+    let mut catalog_with_read = mcp_catalog.clone();
+    catalog_with_read.push(all_tool_specifications_ref()["read_file"].clone());
+    let proj = tofu_core_rs::engine::tools::surface::reconcile_turn_tool_surface_with_deferred(
+        vec![all_tool_specifications_ref()["read_file"].clone()],
+        &mcp_catalog,
+        &Map::new(),
+        7,
+        "conv-wave6-ptc",
+        0,
+        None,
+        &[],
+    );
+    let port = Arc::new(
+        ProductionToolPort::new(ws.clone(), 7, "t-wave6", None, None)
+            .with_lifecycle_projection(&proj, &[]),
+    );
+    let cancel = CancelToken::new();
+
+    // Concurrent parallel searches for overlapping query must emit each tool signature once.
+    let handles: Vec<_> = (0..4)
+        .map(|i| {
+            let p = Arc::clone(&port);
+            let c = cancel.clone();
+            thread::spawn(move || {
+                let run = p.run(
+                    &ToolCall {
+                        id: format!("par-search-{i}"),
+                        name: "search_tools".into(),
+                        arguments: json!({"query": "xero", "namespace": "automationbench"})
+                            .to_string(),
+                    },
+                    &c,
+                );
+                match run {
+                    ToolRun::Finished {
+                        output,
+                        is_error: false,
+                    } => serde_json::from_str::<Value>(&output).expect("valid search json"),
+                    other => panic!("unexpected search result: {other:?}"),
+                }
+            })
+        })
+        .collect();
+    let results: Vec<Value> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    let total_emitted: usize = results
+        .iter()
+        .map(|r| r["items"].as_array().map_or(0, Vec::len))
+        .sum();
+    assert_eq!(
+        total_emitted, 2,
+        "4 concurrent overlapping search_tools calls must emit the 2 xero tools exactly once total: {results:?}"
+    );
+    assert!(
+        results
+            .iter()
+            .any(|r| r["already_disclosed_matches"].as_array().is_some_and(|a| !a.is_empty())),
+        "subsequent concurrent searches must report already_disclosed_matches instead of empty confusion: {results:?}"
+    );
+
+    // JS PTC `execute`: discover inventory + describe + read file in ONE script, and
+    // verify raw `childCalls` output NEVER leaks into the LLM `role: tool` payload.
+    let ptc_script = r#"
+const inv = await catalog.search("automationbench");
+const described = await catalog.search(["xero_create_bill", "xero_update_contact"]);
+const raw = await tools.invoke("read_file", { path: "notes.txt" });
+return {
+  serverTools: inv.tool_names.length,
+  describedCount: described.items.length,
+  hasAlpha: String(raw).includes("alpha=1"),
+};
+"#;
+    let ToolRun::Finished {
+        output: ptc_out,
+        is_error: false,
+    } = port.run(
+        &ToolCall {
+            id: "ptc-wave6".into(),
+            name: "execute".into(),
+            arguments: json!({"input": ptc_script}).to_string(),
+        },
+        &cancel,
+    )
+    else {
+        panic!("PTC execute failed");
+    };
+    let ptc_json: Value = serde_json::from_str(&ptc_out).expect("valid PTC output JSON");
+    assert_eq!(ptc_json["status"], json!("ok"), "{ptc_json}");
+    assert_eq!(ptc_json["result"]["serverTools"], json!(3), "{ptc_json}");
+    assert_eq!(ptc_json["result"]["describedCount"], json!(2), "{ptc_json}");
+    assert_eq!(ptc_json["result"]["hasAlpha"], json!(true), "{ptc_json}");
+    assert!(
+        ptc_json.get("childCalls").is_none() && !ptc_out.contains("beta=2"),
+        "JS PTC model-facing output must NOT leak raw unfiltered childCalls output: {ptc_out}"
+    );
+
+    // Bracket-indexing `tools['...'](...)` must emit an inline `tools.invoke` recovery hint
+    // so the model recovers immediately without burning a `search_tools("execute")` turn.
+    let ToolRun::Finished {
+        output: bad_ptc_out,
+        is_error: true,
+    } = port.run(
+        &ToolCall {
+            id: "ptc-bracket-err".into(),
+            name: "execute".into(),
+            arguments: json!({"input": "return await tools['read_file']({path:'notes.txt'});"})
+                .to_string(),
+        },
+        &cancel,
+    )
+    else {
+        panic!("expected bracket call on tools to error with hint");
+    };
+    let bad_ptc_json: Value = serde_json::from_str(&bad_ptc_out).expect("valid error JSON");
+    assert!(
+        bad_ptc_json["hint"]
+            .as_str()
+            .is_some_and(|h| h.contains("await tools.invoke(name, args)")),
+        "tools[name](args) TypeError must return inline tools.invoke recovery hint: {bad_ptc_json}"
+    );
+
+    // 7. System prompt omits coding-agent instructions when all local coding tools are disabled.
+    let mut saas_cfg = Map::new();
+    saas_cfg.insert("workspace".into(), json!(ws.to_string_lossy().to_string()));
+    saas_cfg.insert("presentationSurface".into(), json!("headless"));
+    saas_cfg.insert(
+        "systemPrompt".into(),
+        json!("You are a workflow automation agent."),
+    );
+    saas_cfg.insert(
+        "disabledTools".into(),
+        json!(["read_file", "write_file", "edit_file"]),
+    );
+    saas_cfg.insert("code_exec_enabled".into(), json!(false));
+    let saas_prompt =
+        compose_system_prompt(SessionRole::Unspecified, &saas_cfg, None, &[]).expect("saas prompt");
+    assert!(
+        !saas_prompt.contains("software engineering agent") && !saas_prompt.contains("edit_file"),
+        "disabled local coding tools must not inject coding prompt: {saas_prompt}"
+    );
+    assert!(saas_prompt.contains("workflow automation agent"));
+
+    // Secondary web_search / web_fetch tools must ALSO stay deferred off Turn-1 wire
+    // on pure SaaS / MCP workspace sessions where local coding tools are disabled.
+    let saas_opts = ToolSurfaceOptions {
+        role: SessionRole::Unspecified,
+        config: &saas_cfg,
+        ledger_active: true,
+        can_write_worker: false,
+        has_git_workspace: false,
+        conversation_input_allowed: false,
+        has_project_workspace: true,
+        mcp_tools: &mcp_catalog,
+    };
+    let saas_proj = resolve_turn_tool_surface(
+        Vec::new(),
+        &saas_opts,
+        ToolProfile::Full,
+        SurfaceProfile::Headless,
+        false,
+        1,
+        "conv-saas-mcp",
+        0,
+        None,
+        &[],
+    );
+    let saas_wire_names: Vec<&str> = saas_proj.wire_tools.iter().map(tool_name).collect();
+    assert!(
+        !saas_wire_names.contains(&"web_search") && !saas_wire_names.contains(&"web_fetch"),
+        "pure MCP workspace session must keep web_search/web_fetch deferred off Turn-1 wire: {saas_wire_names:?}"
+    );
+    let saas_exec_names: Vec<&str> = saas_proj.executable_catalog.iter().map(tool_name).collect();
+    for noisy in [
+        "browser_navigate",
+        "browser_site",
+        "browser_snapshot",
+        "todo_list",
+        "conversation_tail",
+        "web_search",
+        "web_fetch",
+    ] {
+        assert!(
+            !saas_exec_names.contains(&noisy),
+            "pure headless MCP session must not pollute search catalog with {noisy}: {saas_exec_names:?}"
+        );
+    }
 
     let _ = std::fs::remove_dir_all(&ws);
 }

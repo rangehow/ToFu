@@ -24,29 +24,37 @@ pub(in crate::engine) fn specification(accepts_files: bool) -> &'static Value {
     specification.get_or_init(|| {
         let contract = coordinator_report_tasks::project_contract();
         let report = &contract["$defs"]["reportRequest"]["properties"];
-        let mut specification = json!({
+        let mut parameters = json!({
+            "type": "object",
+            "properties": {
+                "kind": report["kind"],
+                "title": report["title"],
+                "message": report["message"],
+                "tasks": contract["$defs"]["reportTaskTitles"],
+            },
+            "required": ["title", "message"],
+            "additionalProperties": false,
+        });
+        if accepts_files {
+            if let Some(props) = parameters
+                .get_mut("properties")
+                .and_then(Value::as_object_mut)
+            {
+                props.insert(
+                    "files".to_owned(),
+                    contract["$defs"]["reportFilePaths"].clone(),
+                );
+            }
+        }
+        let parameters = crate::schema::inline_schema_defs_with_root(&parameters, contract);
+        json!({
             "type": "function",
             "function": {
                 "name": NAME,
                 "description": "Publish a concise project report to the owner in this Coordinator conversation.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "kind": report["kind"],
-                        "title": report["title"],
-                        "message": report["message"],
-                        "tasks": contract["$defs"]["reportTaskTitles"],
-                    },
-                    "required": ["title", "message"],
-                    "additionalProperties": false,
-                },
+                "parameters": parameters,
             },
-        });
-        if accepts_files {
-            specification["function"]["parameters"]["properties"]["files"] =
-                contract["$defs"]["reportFilePaths"].clone();
-        }
-        specification
+        })
     })
 }
 

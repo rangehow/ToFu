@@ -20,12 +20,16 @@ pub(in crate::engine) fn specification() -> &'static Value {
         let contract: Value = serde_json::from_str(include_str!(
             "../../../../../contracts/device_waits_v1.schema.json"
         )).expect("device wait schema parses");
+        let parameters = crate::schema::inline_schema_defs_with_root(
+            &contract["$defs"]["awaitDeviceArguments"],
+            &contract,
+        );
         json!({
             "type":"function",
             "function":{
                 "name":NAME,
                 "description":"Wait for your desktop device by ID or name. If it is already online, no wait is registered. Otherwise register the wait, tell the user and end your turn. A later device connection can continue this conversation with its existing tools and approvals.",
-                "parameters":contract["$defs"]["awaitDeviceArguments"],
+                "parameters":parameters,
             },
         })
     })

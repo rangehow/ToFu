@@ -3198,3 +3198,93 @@ return { skipped: true };
 
     let _ = fs::remove_dir_all(&ws);
 }
+
+#[test]
+fn internal_builtin_specs_inline_defs_and_gateway_resolves_short_mcp_names() {
+    use crate::schema::has_schema_defs_or_refs;
+
+    for (label, spec) in [
+        ("device_wait", device_wait::specification()),
+        ("update_task_progress", coordinator_board::specification()),
+        (
+            "report_to_user(false)",
+            coordinator_report::specification(false),
+        ),
+        (
+            "report_to_user(true)",
+            coordinator_report::specification(true),
+        ),
+    ] {
+        assert!(
+            !has_schema_defs_or_refs(spec),
+            "internal tool spec {label} leaked $defs/definitions/$ref: {spec}"
+        );
+    }
+
+    for (name, schema) in registry::builtin_tool_schemas() {
+        assert!(
+            !has_schema_defs_or_refs(&schema),
+            "registry schema {name} leaked $defs/definitions/$ref: {schema}"
+        );
+    }
+
+    // Verify unambiguous short MCP tail & server-qualified names resolve cleanly,
+    // while ambiguous short names shared across two servers fail closed.
+    let ws = temp_workspace("short-mcp-resolve");
+    let deferred = vec![
+        json!({
+            "type": "function",
+            "function": {
+                "name": "mcp__automationbench__gmail_find_email",
+                "description": "Find emails",
+                "parameters": {"type": "object", "properties": {}}
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "mcp__automationbench__shared_ping",
+                "description": "Ping A",
+                "parameters": {"type": "object", "properties": {}}
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "mcp__other__shared_ping",
+                "description": "Ping B",
+                "parameters": {"type": "object", "properties": {}}
+            }
+        }),
+    ];
+    let proj = surface::reconcile_turn_tool_surface_with_deferred(
+        Vec::new(),
+        &deferred,
+        &serde_json::Map::new(),
+        7,
+        "conv-short-mcp",
+        0,
+        None,
+        &[],
+    );
+    let port = ProductionToolPort::new(ws.clone(), 7, "t-short", None, None)
+        .with_lifecycle_projection(&proj, &[]);
+    assert_eq!(
+        port.resolve_gateway_child_tool_name("gmail_find_email"),
+        "mcp__automationbench__gmail_find_email"
+    );
+    assert_eq!(
+        port.resolve_gateway_child_tool_name("automationbench.gmail_find_email"),
+        "mcp__automationbench__gmail_find_email"
+    );
+    assert_eq!(
+        port.resolve_gateway_child_tool_name("automationbench/shared_ping"),
+        "mcp__automationbench__shared_ping"
+    );
+    assert_eq!(
+        port.resolve_gateway_child_tool_name("shared_ping"),
+        "shared_ping",
+        "ambiguous short MCP name across two servers must fail closed"
+    );
+    let _ = fs::remove_dir_all(&ws);
+}

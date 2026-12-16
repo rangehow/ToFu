@@ -1085,6 +1085,13 @@ pub fn work_evidence_phase(view: &Value) -> &'static str {
 }
 
 pub fn phase_for_unlinked(task: &Value) -> &'static str {
+    phase_for_unlinked_with_questions(task, None)
+}
+
+pub fn phase_for_unlinked_with_questions(
+    task: &Value,
+    active_question_ids: Option<&HashSet<String>>,
+) -> &'static str {
     let status = task.get("status").and_then(Value::as_str).unwrap_or("");
     if !OPEN_STATUSES.contains(&status) {
         return match status {
@@ -1106,7 +1113,15 @@ pub fn phase_for_unlinked(task: &Value) -> &'static str {
                 "waiting"
             }
         }
-        "blocked_by_dependency" | "needs_owner_decision" => "waiting",
+        "needs_owner_decision" => {
+            if let Some(active_qs) = active_question_ids {
+                if crate::progress::task_is_dangling_decision(task, active_qs) {
+                    return "dangling_decision";
+                }
+            }
+            "waiting"
+        }
+        "blocked_by_dependency" => "waiting",
         "next_action" => {
             if status == "pending" {
                 let empty_set = HashSet::new();
@@ -1153,7 +1168,8 @@ pub fn owned_assignment(
 pub fn progress_orphaned(rows: &[Value]) -> Vec<String> {
     let mut orphaned = Vec::new();
     for ev in rows {
-        if ev.get("status").and_then(Value::as_str) != Some("in_progress") {
+        let status = ev.get("status").and_then(Value::as_str).unwrap_or("");
+        if !OPEN_STATUSES.contains(&status) {
             continue;
         }
         if ev.get("phase").and_then(Value::as_str) == Some("orphaned") {
@@ -1163,6 +1179,36 @@ pub fn progress_orphaned(rows: &[Value]) -> Vec<String> {
         }
     }
     orphaned
+}
+
+/// Partition `progressEvidence` rows into `(dangling_decision, recheckable_wait, terminal_limit)`
+/// task-key vectors so read projections expose crystal-clear wait buckets.
+pub fn progress_wait_key_buckets(rows: &[Value]) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let mut dangling = Vec::new();
+    let mut recheckable = Vec::new();
+    let mut limits = Vec::new();
+    for ev in rows {
+        if ev.get("status").and_then(Value::as_str) != Some("pending") {
+            continue;
+        }
+        let Some(key) = ev
+            .get("taskKey")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let wait_kind = ev.get("waitKind").and_then(Value::as_str).unwrap_or("");
+        let phase = ev.get("phase").and_then(Value::as_str).unwrap_or("");
+        if wait_kind == "dangling_decision" || phase == "dangling_decision" {
+            dangling.push(key.to_owned());
+        } else if wait_kind == "external_resource" {
+            recheckable.push(key.to_owned());
+        } else if wait_kind == "terminal_limit" || phase == "limit" {
+            limits.push(key.to_owned());
+        }
+    }
+    (dangling, recheckable, limits)
 }
 
 /// Concise proactive hygiene notice emitted whenever a Coordinator wakes with
@@ -1607,6 +1653,21 @@ mod tests {
             ),
             "waiting"
         );
+        let live_qs = HashSet::from(["hg_real".to_owned()]);
+        assert_eq!(
+            phase_for_unlinked_with_questions(
+                &json!({"status": "pending", "blocker": {"kind": "needs_owner_decision", "questionId": "hg_real", "question": "Proceed?"}}),
+                Some(&live_qs)
+            ),
+            "waiting"
+        );
+        assert_eq!(
+            phase_for_unlinked_with_questions(
+                &json!({"status": "pending", "blocker": {"kind": "needs_owner_decision", "questionId": "paper3_wording", "question": "Proceed?"}}),
+                Some(&live_qs)
+            ),
+            "dangling_decision"
+        );
         assert_eq!(
             phase_for_unlinked(
                 &json!({"status": "pending", "blocker": {"kind": "next_action", "action": "run tests"}})
@@ -1638,11 +1699,26 @@ mod tests {
             json!({"status": "in_progress", "phase": "unverified", "taskKey": "k2"}),
             json!({"status": "pending", "phase": "ended", "taskKey": "k3"}),
             json!({"status": "in_progress", "phase": "orphaned", "taskKey": "k4"}),
+            json!({"status": "pending", "phase": "orphaned", "waitKind": "orphaned_dispatch", "taskKey": "k5"}),
+            json!({"status": "pending", "phase": "dangling_decision", "waitKind": "dangling_decision", "taskKey": "k6"}),
+            json!({"status": "pending", "phase": "waiting", "waitKind": "external_resource", "taskKey": "k7"}),
+            json!({"status": "pending", "phase": "limit", "waitKind": "terminal_limit", "taskKey": "k8"}),
         ];
         let (stalled, unverified) = progress_stalled_and_unverified(&rows);
         assert_eq!(stalled, vec!["k1".to_owned(), "k4".to_owned()]);
         assert_eq!(unverified, vec!["k2".to_owned()]);
-        assert_eq!(progress_orphaned(&rows), vec!["k4".to_owned()]);
+        assert_eq!(
+            progress_orphaned(&rows),
+            vec!["k4".to_owned(), "k5".to_owned()]
+        );
+        assert_eq!(
+            progress_wait_key_buckets(&rows),
+            (
+                vec!["k6".to_owned()],
+                vec!["k7".to_owned()],
+                vec!["k8".to_owned()]
+            )
+        );
 
         // board_hygiene_notice: None on clean open-only board, concise summary when terminal or orphaned rows exist.
         let clean_board = json!({"tasks": [{"title": "Live", "status": "in_progress"}]});

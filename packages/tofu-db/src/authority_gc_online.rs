@@ -9,7 +9,7 @@
 //! O(in-memory capture), O(one bounded publish) or one loose-file unlink.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -56,17 +56,36 @@ const ONLINE_GC_MAX_IDLE_INTERVAL: Duration = Duration::from_secs(3600);
 
 const WORK_DIRECTORY: &str = "authority-gc/online";
 const MARKS_DIRECTORY: &str = "marks";
+const PREVIOUS_MARKS_DIRECTORY: &str = "marks-prev";
 const SUSPECTS_DIRECTORIES: [&str; 2] = ["suspects-0", "suspects-1"];
 
 /// Digest of a segment's dead set: its sorted block IDs absent from the sorted
 /// retained ones. Two marks confirm a segment's dead blocks when their digests
 /// agree; 32 bytes per segment replace the sets themselves, so confirmation
 /// tracks every catalogued segment without a count.
+#[cfg(test)]
 fn dead_set_digest(block_ids: &[BlockId], retained_ids: &[BlockId]) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"tofu-db:online-gc:segment-dead-set:v1\0");
     for block_id in block_ids {
         if retained_ids.binary_search(block_id).is_err() {
+            hasher.update(&block_id.0);
+        }
+    }
+    *hasher.finalize().as_bytes()
+}
+
+/// Bitset-driven equivalent of `dead_set_digest`: computes the identical BLAKE3
+/// digest directly from a packed 1-bit-per-position `live_bits` slice without
+/// cloning or allocating a `retained_ids` vector.
+fn dead_set_digest_from_live_bits(block_ids: &[BlockId], live_bits: &[u8]) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"tofu-db:online-gc:segment-dead-set:v1\0");
+    for (pos, block_id) in block_ids.iter().enumerate() {
+        let is_live = live_bits
+            .get(pos >> 3)
+            .is_some_and(|byte| (byte & (1_u8 << (pos & 7))) != 0);
+        if !is_live {
             hasher.update(&block_id.0);
         }
     }
@@ -104,21 +123,21 @@ fn ensure_directory(path: &Path, parent: &Path, vfs: &dyn Vfs) -> io::Result<()>
 /// Common mark query interface implemented by both per-epoch [`EpochMarks`]
 /// and standalone [`SpillMarkSet`] (used by unit specs).
 pub(crate) trait MarkSetQuery {
-    fn retain_live_ids_per_segment(&self, segments: &mut [Vec<BlockId>]) -> io::Result<()>;
+    fn live_bits_per_segment(&self, segments: &[Vec<BlockId>]) -> io::Result<Vec<Vec<u8>>>;
     fn mark_fingerprint(&self) -> Option<[u8; 32]> {
         None
     }
 }
 
 impl MarkSetQuery for SpillMarkSet {
-    fn retain_live_ids_per_segment(&self, segments: &mut [Vec<BlockId>]) -> io::Result<()> {
-        SpillMarkSet::retain_live_ids_per_segment(self, segments)
+    fn live_bits_per_segment(&self, segments: &[Vec<BlockId>]) -> io::Result<Vec<Vec<u8>>> {
+        SpillMarkSet::live_bits_per_segment(self, segments)
     }
 }
 
 impl MarkSetQuery for EpochMarks {
-    fn retain_live_ids_per_segment(&self, segments: &mut [Vec<BlockId>]) -> io::Result<()> {
-        EpochMarks::retain_live_ids_per_segment(self, segments)
+    fn live_bits_per_segment(&self, segments: &[Vec<BlockId>]) -> io::Result<Vec<Vec<u8>>> {
+        EpochMarks::live_bits_per_segment(self, segments)
     }
 
     fn mark_fingerprint(&self) -> Option<[u8; 32]> {
@@ -589,9 +608,22 @@ struct Epoch {
     /// Exact fingerprint of this epoch's live mark set (excluding
     /// `payload_manifest_block_id`) for cross-epoch unchanged-segment skipping.
     mark_fingerprint: Option<[u8; 32]>,
+    /// `(instance_id, epoch_seq)` of `SubtreeMarkStore` after this epoch's
+    /// `build_marks` completed; promoted into `PreviousEpoch` only at Phase 5.
+    subtree_state_next: Option<(Uuid, u64)>,
+    /// True when `dirty_segments` + `covered_location_segments` accurately
+    /// bound every segment whose liveness could have changed since `PreviousEpoch`.
+    dirty_segments_valid: bool,
+    /// Segments in `covered_location_segments` containing at least one block
+    /// from `(L_{N-1} △ L_N) ∪ (D_{N-1} △ D_N) ∪ manifest changes`.
+    dirty_segments: HashSet<Uuid>,
+    /// Exact segment witnesses indexed by the `CatalogLocationTable` used to
+    /// compute `dirty_segments`; any segment absent or differing is treated as dirty.
+    covered_location_segments: HashMap<Uuid, PayloadSegmentReference>,
     /// Per-segment exact scan summaries produced by this epoch, carried into
     /// `PreviousEpoch` so unchanged immutable segments skip re-scanning in O(1)
-    /// when `mark_fingerprint` is unchanged.
+    /// when `mark_fingerprint` is unchanged or exact dirty-segment tracking
+    /// proves the segment untouched.
     segment_scan_cache_next: BTreeMap<Uuid, CachedSegmentScan>,
     /// Two-mark-confirmed dead-position bitsets for planned consolidation and
     /// rewrite victims so Phase 4 builds replacements without re-reading marks.
@@ -699,6 +731,12 @@ struct PreviousEpoch {
     mark_fingerprint: Option<[u8; 32]>,
     payload_manifest_block_id: Option<BlockId>,
     segment_scan_cache: BTreeMap<Uuid, CachedSegmentScan>,
+    /// Completed delta spill relocated into `marks-prev/gc-runs` from the last
+    /// finished epoch, enabling exact symmetric diff (`D_{N-1} △ D_N`).
+    delta_marks: Option<SpillMarkSet>,
+    /// `(instance_id, epoch_seq)` of `SubtreeMarkStore` at the last completed
+    /// epoch; mismatches after any aborted/failed epoch fall back to full scan.
+    subtree_state: Option<(Uuid, u64)>,
 }
 
 /// One run of single-file deletion holds (docs/TOFUDB_ONLINE_GC.md, "One
@@ -1014,6 +1052,8 @@ impl OnlineGarbageCollector {
                 mark_fingerprint: None,
                 payload_manifest_block_id: None,
                 segment_scan_cache: BTreeMap::new(),
+                delta_marks: None,
+                subtree_state: None,
             },
             subtree_store: Arc::new(Mutex::new(None)),
             settled_state: None,
@@ -1343,6 +1383,15 @@ impl OnlineGarbageCollector {
             self.next_epoch_not_before = duty_floor;
         }
         self.set_in_progress(false);
+        // Return freed epoch scratch arenas back to the OS promptly after every
+        // executed epoch (skip on O(1) IdleSkip which allocates nothing).
+        if !matches!(
+            outcome,
+            Ok((OnlineGarbageCollectionOutcome::EpochComplete, false))
+        ) || self.settled_state.is_none()
+        {
+            crate::reclaim_allocator_memory();
+        }
         outcome.map(|(outcome, _)| outcome)
     }
 
@@ -1486,6 +1535,10 @@ impl OnlineGarbageCollector {
             consolidations_planned: Vec::new(),
             pressure_candidates: Vec::new(),
             mark_fingerprint: None,
+            subtree_state_next: None,
+            dirty_segments_valid: false,
+            dirty_segments: HashSet::new(),
+            covered_location_segments: HashMap::new(),
             segment_scan_cache_next: BTreeMap::new(),
             planned_confirmed_dead_bits: BTreeMap::new(),
         };
@@ -1566,8 +1619,33 @@ impl OnlineGarbageCollector {
         self.previous.mark_fingerprint = epoch.mark_fingerprint;
         self.previous.payload_manifest_block_id = epoch.capture.snapshot.payload_manifest_block_id;
         self.previous.segment_scan_cache = std::mem::take(&mut epoch.segment_scan_cache_next);
+        self.previous.subtree_state = epoch.subtree_state_next;
         if let Some(marks) = epoch.marks.take() {
-            let _ = marks.cleanup();
+            let mut curr_delta = marks.into_delta();
+            let work_directory = epoch.capture.data_dir.join(WORK_DIRECTORY);
+            let prev_marks_dir = work_directory.join(PREVIOUS_MARKS_DIRECTORY);
+            let prev_marks_runs = prev_marks_dir.join("gc-runs");
+            let relocated =
+                ensure_directory(&prev_marks_dir, &work_directory, epoch.capture.vfs.as_ref())
+                    .and_then(|()| {
+                        ensure_directory(
+                            &prev_marks_runs,
+                            &prev_marks_dir,
+                            epoch.capture.vfs.as_ref(),
+                        )
+                    })
+                    .and_then(|()| curr_delta.relocate_to(&prev_marks_dir));
+            match relocated {
+                Ok(()) => {
+                    self.previous.delta_marks = Some(curr_delta);
+                }
+                Err(_) => {
+                    let _ = curr_delta.cleanup();
+                    if let Some(old) = self.previous.delta_marks.take() {
+                        let _ = old.cleanup();
+                    }
+                }
+            }
         }
         let catalog_expedited = self.catalog_pressure_expedited(ending_catalog_segments);
         let made_reclaim_progress = epoch.reclaimed_bytes > 0
@@ -1593,6 +1671,8 @@ impl OnlineGarbageCollector {
         // updates and parked segment retirements never self-trigger another
         // full mark-and-sweep epoch. Parked retirements are swept lock-free
         // after their reader grace expires without running an epoch.
+        // When `previous.unlinked_loose` is non-empty, allow one clean O(1)
+        // cached follow-up epoch to drain the S10 rebirth guard before settling.
         let unmergeable_under_pressure = self.catalog_pressure(ending_catalog_segments)
             && epoch.consolidations == 0
             && epoch.rewrite_victims.is_empty();
@@ -1601,6 +1681,7 @@ impl OnlineGarbageCollector {
         let can_settle = !has_pending_confirmation
             && !more_pressure_consolidation
             && (!catalog_expedited || unmergeable_under_pressure);
+        let mut pruned_query_cache = false;
         if can_settle {
             if !made_reclaim_progress {
                 self.settled_state = Some(capture_fingerprint);
@@ -1611,6 +1692,8 @@ impl OnlineGarbageCollector {
             {
                 if let Ok(guard) = database.lock() {
                     if let Ok(db) = guard.gc_database() {
+                        db.online_gc_prune_stale_query_cache();
+                        pruned_query_cache = true;
                         if let Ok((post_fp, post_segments, post_pins)) =
                             db.online_gc_state_fingerprint()
                         {
@@ -1635,6 +1718,13 @@ impl OnlineGarbageCollector {
                             }
                         }
                     }
+                }
+            }
+        }
+        if !pruned_query_cache {
+            if let Ok(guard) = database.try_lock() {
+                if let Ok(db) = guard.gc_database() {
+                    db.online_gc_prune_stale_query_cache();
                 }
             }
         }
@@ -1817,6 +1907,10 @@ impl OnlineGarbageCollector {
             Option<(PathBuf, Arc<dyn Vfs>, Vec<ActiveSubtreeRead>, u64, u64)>,
             u64,
             [u8; 32],
+            Option<(Uuid, u64)>,
+            bool,
+            HashSet<Uuid>,
+            HashMap<Uuid, PayloadSegmentReference>,
         )> {
             // Each catalogued segment index is read once here, instead of a
             // witness walk plus a verified index open per block (TraversalReader).
@@ -1912,78 +2006,184 @@ impl OnlineGarbageCollector {
             let delta_run_digests = live_cell.borrow().run_digests();
             let manifest_ref_count = u64::from(snapshot.payload_manifest_block_id.is_some());
 
-            let (subtree_attachment, total_references, total_new_spill_bytes, mark_fingerprint) =
-                if let Some(store) = store_guard.as_mut() {
-                    let (appended, new_subtree_spill_bytes) =
-                        store.append_batch(graphs.new_subtrees)?;
-                    for (key, _, _) in &appended {
-                        active_leaf_keys.insert(*key);
+            // Exact dirty-segment invalidation: compute the superset of all
+            // catalogued segments containing any block in
+            // `(L_{N-1} △ L_N) ∪ (D_{N-1} △ D_N) ∪ manifest changes` BEFORE
+            // `store.retain_only` evicts `L_{N-1} \ L_N`. Any mismatch (first
+            // epoch, aborted previous epoch, missing location table, or spill
+            // read error) leaves `dirty_segments_valid = false` and falls back
+            // cleanly to full-catalog scanning.
+            let mut dirty_segments_valid = false;
+            let mut dirty_segments = HashSet::new();
+            let mut covered_location_segments = HashMap::new();
+            if let (Some(store), Some(prev_delta), Some(locations)) = (
+                store_guard.as_ref(),
+                self.previous.delta_marks.as_ref(),
+                reader.location_table(),
+            ) {
+                if self.previous.subtree_state == Some((store.instance_id(), store.epoch_seq()))
+                    && !self.previous.segment_scan_cache.is_empty()
+                {
+                    covered_location_segments = locations
+                        .segments()
+                        .iter()
+                        .map(|reference| (reference.segment_id, *reference))
+                        .collect();
+                    let total_covered = covered_location_segments.len();
+                    let mut all_active_leaf_keys = active_leaf_keys.clone();
+                    for item in &graphs.new_subtrees {
+                        all_active_leaf_keys.insert(SubtreeCacheKey {
+                            root: item.summary.block_id,
+                            discover_persistent_roots: item.summary.discover_persistent_roots,
+                        });
                     }
-                    store.insert_internals(
-                        graphs.new_internals,
-                        &active_leaf_keys,
-                        &mut active_internal_keys,
-                    );
-                    store.retain_only(&active_leaf_keys, &active_internal_keys)?;
-                    let mut sorted_leaf_keys: Vec<SubtreeCacheKey> =
-                        active_leaf_keys.iter().copied().collect();
-                    sorted_leaf_keys
-                        .sort_unstable_by_key(|k| (k.root, k.discover_persistent_roots));
-                    let mut fp_hasher = blake3::Hasher::new();
-                    fp_hasher.update(b"tofu-db:online-gc:mark-fp:v1\0");
-                    fp_hasher.update(&(sorted_leaf_keys.len() as u64).to_le_bytes());
-                    for key in &sorted_leaf_keys {
-                        fp_hasher.update(&key.root.0);
-                        fp_hasher.update(&[u8::from(key.discover_persistent_roots)]);
-                    }
-                    fp_hasher.update(&(delta_run_digests.len() as u64).to_le_bytes());
-                    for digest in &delta_run_digests {
-                        fp_hasher.update(digest);
-                    }
-                    let mark_fingerprint = *fp_hasher.finalize().as_bytes();
-
-                    let mut active_reads: Vec<ActiveSubtreeRead> =
-                        Vec::with_capacity(sorted_leaf_keys.len());
-                    let mut subtree_references = 0_u64;
-                    for key in &sorted_leaf_keys {
-                        if let Some((read, raw_refs)) = store.active_read(*key) {
-                            active_reads.push(read);
-                            subtree_references = subtree_references.saturating_add(raw_refs);
+                    let evicted_reads = store.evicted_reads(&all_active_leaf_keys);
+                    let mut all_dirty = dirty_segments.len() >= total_covered;
+                    let mut mark_dirty = |block_id: BlockId| -> io::Result<bool> {
+                        if dirty_segments.len() >= total_covered {
+                            return Ok(false);
                         }
+                        for (_, reference, _) in locations.candidates(block_id) {
+                            dirty_segments.insert(reference.segment_id);
+                        }
+                        Ok(dirty_segments.len() < total_covered)
+                    };
+                    let diff_ok = (|| -> io::Result<()> {
+                        store.visit_subtrees(&evicted_reads, &mut mark_dirty)?;
+                        for item in &graphs.new_subtrees {
+                            if all_dirty {
+                                break;
+                            }
+                            let key = SubtreeCacheKey {
+                                root: item.summary.block_id,
+                                discover_persistent_roots: item.summary.discover_persistent_roots,
+                            };
+                            if store.contains_leaf(&key) {
+                                continue;
+                            }
+                            for &block_id in &item.block_ids {
+                                if !mark_dirty(block_id)? {
+                                    all_dirty = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if !all_dirty {
+                            SpillMarkSet::visit_symmetric_diff(
+                                prev_delta,
+                                &live_cell.borrow(),
+                                &mut mark_dirty,
+                            )?;
+                        }
+                        if snapshot.payload_manifest_block_id
+                            != self.previous.payload_manifest_block_id
+                        {
+                            if let Some(id) = snapshot.payload_manifest_block_id {
+                                let _ = mark_dirty(id)?;
+                            }
+                            if let Some(id) = self.previous.payload_manifest_block_id {
+                                let _ = mark_dirty(id)?;
+                            }
+                        }
+                        Ok(())
+                    })();
+                    if diff_ok.is_ok() {
+                        dirty_segments_valid = true;
+                    } else {
+                        dirty_segments.clear();
+                        covered_location_segments.clear();
                     }
-                    let total_refs = delta_metrics
-                        .references
-                        .saturating_add(subtree_references)
-                        .saturating_add(manifest_ref_count);
-                    let total_spill = delta_metrics
-                        .spill_bytes
-                        .saturating_add(new_subtree_spill_bytes);
-                    let attachment = (!active_reads.is_empty()).then(|| {
-                        (
-                            store.path().to_path_buf(),
-                            store.vfs(),
-                            active_reads,
-                            subtree_references,
-                            new_subtree_spill_bytes,
-                        )
-                    });
-                    (attachment, total_refs, total_spill, mark_fingerprint)
-                } else {
-                    let mut fp_hasher = blake3::Hasher::new();
-                    fp_hasher.update(b"tofu-db:online-gc:mark-fp:v1\0");
-                    fp_hasher.update(&0_u64.to_le_bytes());
-                    fp_hasher.update(&(delta_run_digests.len() as u64).to_le_bytes());
-                    for digest in &delta_run_digests {
-                        fp_hasher.update(digest);
+                }
+            }
+
+            let (
+                subtree_attachment,
+                total_references,
+                total_new_spill_bytes,
+                mark_fingerprint,
+                subtree_state_next,
+            ) = if let Some(store) = store_guard.as_mut() {
+                // Advance `epoch_seq` BEFORE mutating `store` so even a failed
+                // append/compaction invalidates dirty-segment reuse next epoch.
+                store.bump_epoch_seq();
+                let (appended, new_subtree_spill_bytes) =
+                    store.append_batch(graphs.new_subtrees)?;
+                for (key, _, _) in &appended {
+                    active_leaf_keys.insert(*key);
+                }
+                store.insert_internals(
+                    graphs.new_internals,
+                    &active_leaf_keys,
+                    &mut active_internal_keys,
+                );
+                store.retain_only(&active_leaf_keys, &active_internal_keys)?;
+                let subtree_state_next = Some((store.instance_id(), store.epoch_seq()));
+                let mut sorted_leaf_keys: Vec<SubtreeCacheKey> =
+                    active_leaf_keys.iter().copied().collect();
+                sorted_leaf_keys
+                    .sort_unstable_by_key(|k| (k.root, k.discover_persistent_roots));
+                let mut fp_hasher = blake3::Hasher::new();
+                fp_hasher.update(b"tofu-db:online-gc:mark-fp:v1\0");
+                fp_hasher.update(&(sorted_leaf_keys.len() as u64).to_le_bytes());
+                for key in &sorted_leaf_keys {
+                    fp_hasher.update(&key.root.0);
+                    fp_hasher.update(&[u8::from(key.discover_persistent_roots)]);
+                }
+                fp_hasher.update(&(delta_run_digests.len() as u64).to_le_bytes());
+                for digest in &delta_run_digests {
+                    fp_hasher.update(digest);
+                }
+                let mark_fingerprint = *fp_hasher.finalize().as_bytes();
+
+                let mut active_reads: Vec<ActiveSubtreeRead> =
+                    Vec::with_capacity(sorted_leaf_keys.len());
+                let mut subtree_references = 0_u64;
+                for key in &sorted_leaf_keys {
+                    if let Some((read, raw_refs)) = store.active_read(*key) {
+                        active_reads.push(read);
+                        subtree_references = subtree_references.saturating_add(raw_refs);
                     }
-                    let mark_fingerprint = *fp_hasher.finalize().as_bytes();
+                }
+                let total_refs = delta_metrics
+                    .references
+                    .saturating_add(subtree_references)
+                    .saturating_add(manifest_ref_count);
+                let total_spill = delta_metrics
+                    .spill_bytes
+                    .saturating_add(new_subtree_spill_bytes);
+                let attachment = (!active_reads.is_empty()).then(|| {
                     (
-                        None,
-                        delta_metrics.references.saturating_add(manifest_ref_count),
-                        delta_metrics.spill_bytes,
-                        mark_fingerprint,
+                        store.path().to_path_buf(),
+                        store.vfs(),
+                        active_reads,
+                        subtree_references,
+                        new_subtree_spill_bytes,
                     )
-                };
+                });
+                (
+                    attachment,
+                    total_refs,
+                    total_spill,
+                    mark_fingerprint,
+                    subtree_state_next,
+                )
+            } else {
+                let mut fp_hasher = blake3::Hasher::new();
+                fp_hasher.update(b"tofu-db:online-gc:mark-fp:v1\0");
+                fp_hasher.update(&0_u64.to_le_bytes());
+                fp_hasher.update(&(delta_run_digests.len() as u64).to_le_bytes());
+                for digest in &delta_run_digests {
+                    fp_hasher.update(digest);
+                }
+                let mark_fingerprint = *fp_hasher.finalize().as_bytes();
+                (
+                    None,
+                    delta_metrics.references.saturating_add(manifest_ref_count),
+                    delta_metrics.spill_bytes,
+                    mark_fingerprint,
+                    None,
+                )
+            };
             Ok((
                 MarkShape {
                     roots: roots.len(),
@@ -1996,11 +2196,24 @@ impl OnlineGarbageCollector {
                 subtree_attachment,
                 graphs.cross_epoch_skipped_pages,
                 mark_fingerprint,
+                subtree_state_next,
+                dirty_segments_valid,
+                dirty_segments,
+                covered_location_segments,
             ))
         })();
         drop(store_guard);
         match mark_result {
-            Ok((shape, subtree_attachment, cross_epoch_skipped_pages, mark_fingerprint)) => {
+            Ok((
+                shape,
+                subtree_attachment,
+                cross_epoch_skipped_pages,
+                mark_fingerprint,
+                subtree_state_next,
+                dirty_segments_valid,
+                dirty_segments,
+                covered_location_segments,
+            )) => {
                 let payload_manifest_block_id = epoch.capture.snapshot.payload_manifest_block_id;
                 let epoch_marks = match subtree_attachment {
                     Some((
@@ -2042,6 +2255,10 @@ impl OnlineGarbageCollector {
                 );
                 epoch.cross_epoch_skipped_pages = cross_epoch_skipped_pages;
                 epoch.mark_fingerprint = Some(mark_fingerprint);
+                epoch.subtree_state_next = subtree_state_next;
+                epoch.dirty_segments_valid = dirty_segments_valid;
+                epoch.dirty_segments = dirty_segments;
+                epoch.covered_location_segments = covered_location_segments;
                 epoch.marks = Some(epoch_marks);
                 Ok(shape)
             }
@@ -2132,146 +2349,151 @@ impl OnlineGarbageCollector {
         // scanning every small Level-1 subtree 256 separate times.
         let mut pending_shards: Vec<(u8, Vec<BlockId>)> = Vec::new();
         let mut pending_total = 0_usize;
-        let mut flush_batch =
-            |pending: &mut Vec<(u8, Vec<BlockId>)>, pending_len: &mut usize| -> io::Result<()> {
-                if pending.is_empty() {
-                    return Ok(());
-                }
+        let mut flush_batch = |pending: &mut Vec<(u8, Vec<BlockId>)>,
+                               pending_len: &mut usize|
+         -> io::Result<()> {
+            if pending.is_empty() {
+                return Ok(());
+            }
+            if stop.load(Ordering::Acquire) {
+                return Err(would_block("online GC epoch stopped"));
+            }
+            let batch = std::mem::take(pending);
+            *pending_len = 0;
+            let (batch_shards, batch_ids): (Vec<u8>, Vec<Vec<BlockId>>) = batch.into_iter().unzip();
+            let live_bits_per_shard = marks.live_bits_per_segment(&batch_ids)?;
+            for ((shard, block_ids), live_bits) in batch_shards
+                .into_iter()
+                .zip(batch_ids)
+                .zip(live_bits_per_shard)
+            {
                 if stop.load(Ordering::Acquire) {
                     return Err(would_block("online GC epoch stopped"));
                 }
-                let batch = std::mem::take(pending);
-                *pending_len = 0;
-                let mut live_batches: Vec<Vec<BlockId>> =
-                    batch.iter().map(|(_, ids)| ids.clone()).collect();
-                marks.retain_live_ids_per_segment(&mut live_batches)?;
-                for ((shard, block_ids), live_for_shard) in batch.into_iter().zip(live_batches) {
+                let previous_for_shard = match self.previous.suspects.as_ref() {
+                    Some(previous) => previous.live_for_shard(shard)?,
+                    None => Vec::new(),
+                };
+                // Live blocks of this shard whose loose file is a redundant
+                // copy, with the catalogued segment that holds each.
+                let mut redundant_copies = Vec::new();
+                let mut victims = Vec::new();
+                for (pos, block_id) in block_ids.into_iter().enumerate() {
                     if stop.load(Ordering::Acquire) {
                         return Err(would_block("online GC epoch stopped"));
                     }
-                    let previous_for_shard = match self.previous.suspects.as_ref() {
-                        Some(previous) => previous.live_for_shard(shard)?,
-                        None => Vec::new(),
-                    };
-                    // Live blocks of this shard whose loose file is a redundant
-                    // copy, with the catalogued segment that holds each.
-                    let mut redundant_copies = Vec::new();
-                    let mut victims = Vec::new();
-                    for block_id in block_ids {
-                        if stop.load(Ordering::Acquire) {
-                            return Err(would_block("online GC epoch stopped"));
+                    let is_live = live_bits
+                        .get(pos >> 3)
+                        .is_some_and(|byte| (byte & (1_u8 << (pos & 7))) != 0);
+                    if current_payload_manifest == Some(block_id) || is_live {
+                        // One exact membership probe per live block while
+                        // either of its uses is open: a block the catalog
+                        // already holds is a redundant copy; any other is a
+                        // compaction candidate once its size fits a segment,
+                        // and only compaction sizes a block.
+                        if !(copies_open || compaction_open) {
+                            continue;
                         }
-                        if current_payload_manifest == Some(block_id)
-                            || live_for_shard.binary_search(&block_id).is_ok()
-                        {
-                            // One exact membership probe per live block while
-                            // either of its uses is open: a block the catalog
-                            // already holds is a redundant copy; any other is a
-                            // compaction candidate once its size fits a segment,
-                            // and only compaction sizes a block.
-                            if !(copies_open || compaction_open) {
-                                continue;
+                        if let Some(segment_id) = blocks.catalogued_payload_segment(block_id)? {
+                            if copies_open {
+                                redundant_copies.push((block_id, segment_id));
                             }
-                            if let Some(segment_id) = blocks.catalogued_payload_segment(block_id)? {
-                                if copies_open {
-                                    redundant_copies.push((block_id, segment_id));
-                                }
-                                continue;
-                            }
-                            if compaction_open {
-                                let block_bytes = blocks.block_file_bytes(block_id)?;
-                                if block_bytes <= compaction_byte_limit {
-                                    // A block the open segment cannot take closes
-                                    // it: pack that segment, then open the next.
-                                    if epoch.compaction_ids.len() == MAX_SEGMENT_BLOCKS
-                                        || compaction_bytes + block_bytes > compaction_byte_limit
+                            continue;
+                        }
+                        if compaction_open {
+                            let block_bytes = blocks.block_file_bytes(block_id)?;
+                            if block_bytes <= compaction_byte_limit {
+                                // A block the open segment cannot take closes
+                                // it: pack that segment, then open the next.
+                                if epoch.compaction_ids.len() == MAX_SEGMENT_BLOCKS
+                                    || compaction_bytes + block_bytes > compaction_byte_limit
+                                {
+                                    // Any error but a stop ends compaction
+                                    // only; the suspects still complete.
+                                    compaction_open = match self
+                                        .pack_compaction_segment(database, epoch, blocks, stop)
                                     {
-                                        // Any error but a stop ends compaction
-                                        // only; the suspects still complete.
-                                        compaction_open = match self
-                                            .pack_compaction_segment(database, epoch, blocks, stop)
-                                        {
-                                            Err(error) if !stop.load(Ordering::Acquire) => {
-                                                epoch.scan_failure.get_or_insert(error);
-                                                false
-                                            }
-                                            packed => packed?,
-                                        };
-                                        compaction_bytes = 0;
-                                    }
-                                    if compaction_open {
-                                        epoch.compaction_ids.push(block_id);
-                                        compaction_bytes += block_bytes;
-                                    }
+                                        Err(error) if !stop.load(Ordering::Acquire) => {
+                                            epoch.scan_failure.get_or_insert(error);
+                                            false
+                                        }
+                                        packed => packed?,
+                                    };
+                                    compaction_bytes = 0;
+                                }
+                                if compaction_open {
+                                    epoch.compaction_ids.push(block_id);
+                                    compaction_bytes += block_bytes;
                                 }
                             }
-                            continue;
                         }
-                        suspects_next.insert(block_id)?;
-                        // A block unlinked after `previous` was observed can be
-                        // listed again only as a fresh write, which no relink
-                        // decision records; it confirms from this scan instead.
-                        if previous_for_shard.binary_search(&block_id).is_err()
-                            || self
-                                .previous
-                                .unlinked_loose
-                                .binary_search(&block_id)
-                                .is_ok()
-                        {
-                            epoch.newly_observed_loose_suspects += 1;
-                            continue;
-                        }
-                        victims.push(block_id);
+                        continue;
                     }
-                    // The shard's redundant copies and confirmed victims go before
-                    // the next shard is listed, so their IDs never outgrow one
-                    // shard and no count bounds what one epoch reclaims.
-                    if !redundant_copies.is_empty() && copies_open {
-                        let before = holds.removed;
-                        let removed =
-                            self.remove_loose_copies(database, &mut holds, redundant_copies, stop);
-                        copies_removed.blocks_removed +=
-                            holds.removed.blocks_removed - before.blocks_removed;
-                        copies_removed.bytes_removed +=
-                            holds.removed.bytes_removed - before.bytes_removed;
-                        if let Err(error) = removed {
-                            if stop.load(Ordering::Acquire) {
-                                return Err(error);
-                            }
-                            // Any error but a stop ends copy removal only; the
-                            // suspects still complete.
-                            epoch.scan_failure.get_or_insert(error);
-                            copies_open = false;
-                        }
+                    suspects_next.insert(block_id)?;
+                    // A block unlinked after `previous` was observed can be
+                    // listed again only as a fresh write, which no relink
+                    // decision records; it confirms from this scan instead.
+                    if previous_for_shard.binary_search(&block_id).is_err()
+                        || self
+                            .previous
+                            .unlinked_loose
+                            .binary_search(&block_id)
+                            .is_ok()
+                    {
+                        epoch.newly_observed_loose_suspects += 1;
+                        continue;
                     }
-                    if !victims.is_empty() && victims_open {
-                        epoch.confirmed_loose_planned = true;
-                        let before = holds.removed;
-                        let deleted = self.delete_victims(
-                            database,
-                            &mut holds,
-                            victims,
-                            &mut epoch.unlinked_loose,
-                            stop,
-                        );
-                        victims_removed.blocks_removed +=
-                            holds.removed.blocks_removed - before.blocks_removed;
-                        victims_removed.bytes_removed +=
-                            holds.removed.bytes_removed - before.bytes_removed;
-                        if let Err(error) = deleted {
-                            if stop.load(Ordering::Acquire) {
-                                return Err(error);
-                            }
-                            // Any error but a stop ends victim deletion only; the
-                            // suspects still complete, and the victims it left
-                            // confirm again next epoch.
-                            epoch.scan_failure.get_or_insert(error);
-                            victims_open = false;
+                    victims.push(block_id);
+                }
+                // The shard's redundant copies and confirmed victims go before
+                // the next shard is listed, so their IDs never outgrow one
+                // shard and no count bounds what one epoch reclaims.
+                if !redundant_copies.is_empty() && copies_open {
+                    let before = holds.removed;
+                    let removed =
+                        self.remove_loose_copies(database, &mut holds, redundant_copies, stop);
+                    copies_removed.blocks_removed +=
+                        holds.removed.blocks_removed - before.blocks_removed;
+                    copies_removed.bytes_removed +=
+                        holds.removed.bytes_removed - before.bytes_removed;
+                    if let Err(error) = removed {
+                        if stop.load(Ordering::Acquire) {
+                            return Err(error);
                         }
+                        // Any error but a stop ends copy removal only; the
+                        // suspects still complete.
+                        epoch.scan_failure.get_or_insert(error);
+                        copies_open = false;
                     }
                 }
-                Ok(())
-            };
+                if !victims.is_empty() && victims_open {
+                    epoch.confirmed_loose_planned = true;
+                    let before = holds.removed;
+                    let deleted = self.delete_victims(
+                        database,
+                        &mut holds,
+                        victims,
+                        &mut epoch.unlinked_loose,
+                        stop,
+                    );
+                    victims_removed.blocks_removed +=
+                        holds.removed.blocks_removed - before.blocks_removed;
+                    victims_removed.bytes_removed +=
+                        holds.removed.bytes_removed - before.bytes_removed;
+                    if let Err(error) = deleted {
+                        if stop.load(Ordering::Acquire) {
+                            return Err(error);
+                        }
+                        // Any error but a stop ends victim deletion only; the
+                        // suspects still complete, and the victims it left
+                        // confirm again next epoch.
+                        epoch.scan_failure.get_or_insert(error);
+                        victims_open = false;
+                    }
+                }
+            }
+            Ok(())
+        };
         let result = blocks
             .visit_block_shards(|shard, mut block_ids| {
                 if stop.load(Ordering::Acquire) {
@@ -2330,63 +2552,95 @@ impl OnlineGarbageCollector {
         segments_len >= self.catalog_expedite_floor
     }
 
-    /// Packs small/dead-heavy segments into disjoint format-bounded
+    /// Packs small/dead-heavy segments into multiple disjoint format-bounded
     /// replacement segments (up to `MAX_SEGMENT_BLOCKS` and `byte_limit` per
-    /// group, with zero arbitrary victim-count cap) until the projected
-    /// catalog count drops below `catalog_pressure_floor` or no further
-    /// mergeable pair exists. Eliminates the O(N^2) snowball loop of merging
-    /// a tiny fixed slice per epoch.
+    /// group, and bounded across the epoch by `MAX_DEFERRED_RETIREMENTS` total
+    /// victims so parked reader-grace slots are never forcibly evicted) until
+    /// the projected catalog count drops below `catalog_pressure_floor` or no
+    /// further mergeable pair exists.
     fn plan_consolidation(&self, epoch: &mut Epoch, segments_len: usize) {
         if !self.catalog_pressure(segments_len) || !epoch.consolidations_planned.is_empty() {
             return;
         }
-        let mut candidates: Vec<_> = epoch.pressure_candidates.clone();
+        let mut remaining: Vec<_> = epoch.pressure_candidates.clone();
         // Prefer fully-dead and lowest-retained-byte segments first so catalog
         // pressure frees maximum segment slots and disk space per consolidation.
-        candidates.sort_by_key(|(reference, _retained, _dead, live_bytes)| {
+        remaining.sort_by_key(|(reference, _retained, _dead, live_bytes)| {
             (*live_bytes, reference.file_bytes)
         });
         let byte_limit = self
             .budget
             .maximum_temporary_bytes
             .min(MAX_SEGMENT_PAYLOAD_BYTES);
-        let max_victims = crate::payload_segment::MAX_DEFERRED_RETIREMENTS;
-        let mut victims = Vec::new();
-        let mut retained_bytes = 0_u64;
-        let mut retained_blocks = 0_usize;
-        for (reference, retained, _, live_bytes) in candidates {
-            let next_bytes = if retained == 0 {
-                retained_bytes
-            } else {
-                retained_bytes.saturating_add(live_bytes)
-            };
-            let next_blocks = retained_blocks + retained;
-            if retained != 0 && (next_bytes > byte_limit || next_blocks > MAX_SEGMENT_BLOCKS) {
-                continue;
+        let max_total_victims = crate::payload_segment::MAX_DEFERRED_RETIREMENTS;
+        let mut plans: Vec<ConsolidationPlan> = Vec::new();
+        let mut projected_segments = segments_len;
+        let mut total_planned_victims = 0_usize;
+
+        while self.catalog_pressure(projected_segments)
+            && remaining.len() >= 2
+            && total_planned_victims + 2 <= max_total_victims
+        {
+            let group_victim_cap = max_total_victims - total_planned_victims;
+            let mut victims = Vec::new();
+            let mut chosen_indices = Vec::new();
+            let mut retained_bytes = 0_u64;
+            let mut retained_blocks = 0_usize;
+            for (index, (reference, retained, _, live_bytes)) in remaining.iter().enumerate() {
+                let next_bytes = if *retained == 0 {
+                    retained_bytes
+                } else {
+                    retained_bytes.saturating_add(*live_bytes)
+                };
+                let next_blocks = retained_blocks + *retained;
+                if *retained != 0 && (next_bytes > byte_limit || next_blocks > MAX_SEGMENT_BLOCKS) {
+                    continue;
+                }
+                victims.push(*reference);
+                chosen_indices.push(index);
+                retained_bytes = next_bytes;
+                retained_blocks = next_blocks;
+                let replacement_slots = usize::from(retained_blocks > 0);
+                let next_projected = projected_segments
+                    .saturating_sub(victims.len())
+                    .saturating_add(replacement_slots);
+                if victims.len() >= group_victim_cap
+                    || (victims.len() >= 2 && !self.catalog_pressure(next_projected))
+                {
+                    break;
+                }
             }
-            victims.push(reference);
-            retained_bytes = next_bytes;
-            retained_blocks = next_blocks;
-            let replacement_slots = usize::from(retained_blocks > 0);
-            let projected_segments = segments_len
-                .saturating_sub(victims.len())
-                .saturating_add(replacement_slots);
-            if victims.len() >= max_victims
-                || (victims.len() >= 2 && !self.catalog_pressure(projected_segments))
-            {
+            if victims.len() >= 2 {
+                let replacement_slots = usize::from(retained_blocks > 0);
+                projected_segments = projected_segments
+                    .saturating_sub(victims.len())
+                    .saturating_add(replacement_slots);
+                total_planned_victims += victims.len();
+                for index in chosen_indices.into_iter().rev() {
+                    remaining.remove(index);
+                }
+                plans.push(ConsolidationPlan { victims });
+            } else if let Some(&unpairable) = chosen_indices.first() {
+                // This candidate cannot pair with any remaining candidate
+                // within format limits; drop it from consideration and try the
+                // remaining candidates.
+                remaining.remove(unpairable);
+            } else {
                 break;
             }
         }
-        if victims.len() >= 2 {
-            let consolidated_ids: HashSet<Uuid> =
-                victims.iter().map(|victim| victim.segment_id).collect();
+        if !plans.is_empty() {
+            let consolidated_ids: HashSet<Uuid> = plans
+                .iter()
+                .flat_map(|plan| plan.victims.iter().map(|victim| victim.segment_id))
+                .collect();
             // Consolidation subsumes any rewrite that shares a victim; never
             // run both against the same segment in one epoch.
             epoch
                 .rewrite_victims
                 .retain(|reference| !consolidated_ids.contains(&reference.segment_id));
             epoch.rewrite_planned = !epoch.rewrite_victims.is_empty();
-            epoch.consolidations_planned = vec![ConsolidationPlan { victims }];
+            epoch.consolidations_planned = plans;
         }
         // Keep only confirmed dead bitsets needed by planned Phase-4 victims.
         let planned_ids: HashSet<Uuid> = epoch
@@ -2403,7 +2657,8 @@ impl OnlineGarbageCollector {
     /// Each segment's liveness summary under `marks` (the installed catalog's
     /// protected manifest block always retained) and the digest of its dead
     /// set, for one budget-bounded batch of segments: one pass over the mark
-    /// runs answers the whole batch with O(1) hash-table probes per live ID.
+    /// runs answers the whole batch with O(1) hash-table probes per live ID
+    /// without cloning segment ID vectors.
     fn retained_window<M: MarkSetQuery>(
         &self,
         epoch: &Epoch,
@@ -2427,25 +2682,19 @@ impl OnlineGarbageCollector {
         if stop.load(Ordering::Acquire) {
             return Err(would_block("online GC epoch stopped"));
         }
-        let mut retained_window = window.clone();
-        marks.retain_live_ids_per_segment(&mut retained_window)?;
+        let live_bits_per_segment = marks.live_bits_per_segment(&window)?;
         Ok(selected
             .iter()
-            .zip(window.into_iter().zip(retained_window).zip(lengths))
-            .map(|(reference, ((block_ids, mut retained_ids), lengths))| {
+            .zip(window.into_iter().zip(live_bits_per_segment).zip(lengths))
+            .map(|(reference, ((block_ids, mut live_bits), lengths))| {
                 let mut contains_protected_manifest = false;
-                if let Some(protected) = epoch
-                    .capture
-                    .snapshot
-                    .payload_manifest_block_id
-                    .filter(|id| block_ids.binary_search(id).is_ok())
-                {
-                    contains_protected_manifest = true;
-                    if let Err(position) = retained_ids.binary_search(&protected) {
-                        retained_ids.insert(position, protected);
+                if let Some(protected) = epoch.capture.snapshot.payload_manifest_block_id {
+                    if let Ok(position) = block_ids.binary_search(&protected) {
+                        contains_protected_manifest = true;
+                        live_bits[position >> 3] |= 1_u8 << (position & 7);
                     }
                 }
-                let digest = dead_set_digest(&block_ids, &retained_ids);
+                let digest = dead_set_digest_from_live_bits(&block_ids, &live_bits);
                 let prev_bits = self.previous.segment_dead_bits.get(&reference.segment_id);
                 let bitset_len = block_ids.len().div_ceil(8);
                 let mut dead_bits = vec![0_u8; bitset_len];
@@ -2458,16 +2707,8 @@ impl OnlineGarbageCollector {
                 let mut confirmed_live_bytes = 0_u64;
                 let mut total_dead_bytes = 0_u64;
                 let mut total_live_bytes = 0_u64;
-                // Both `block_ids` and `retained_ids` are strictly sorted, so
-                // one linear two-pointer pass replaces O(N log N) binary searches.
-                let mut ri = 0_usize;
-                for (pos, (block_id, length)) in block_ids.iter().zip(lengths).enumerate() {
-                    let is_live_now = if ri < retained_ids.len() && retained_ids[ri] == *block_id {
-                        ri += 1;
-                        true
-                    } else {
-                        false
-                    };
+                for (pos, length) in lengths.into_iter().enumerate() {
+                    let is_live_now = (live_bits[pos >> 3] & (1_u8 << (pos & 7))) != 0;
                     if is_live_now {
                         live_blocks += 1;
                         total_live_bytes += u64::from(length);
@@ -2664,7 +2905,12 @@ impl OnlineGarbageCollector {
             if stop.load(Ordering::Acquire) {
                 return Err(would_block("online GC epoch stopped"));
             }
-            let cached_hit = if can_reuse_scan_cache && !curr_manifest_is_packed {
+            let segment_clean = (can_reuse_scan_cache && !curr_manifest_is_packed)
+                || (epoch.dirty_segments_valid
+                    && epoch.covered_location_segments.get(&reference.segment_id)
+                        == Some(reference)
+                    && !epoch.dirty_segments.contains(&reference.segment_id));
+            let cached_hit = if segment_clean {
                 self.previous
                     .segment_scan_cache
                     .get(&reference.segment_id)
@@ -2682,9 +2928,9 @@ impl OnlineGarbageCollector {
                 None
             };
             if let Some(cached) = cached_hit {
-                // Live set is bit-for-bit identical to the previous epoch, so
-                // every dead block from `cached.dead_bits` is now confirmed by
-                // two consecutive marks in O(1).
+                // Live set for this segment is proven bit-for-bit identical to
+                // the previous epoch, so every dead block in `cached.dead_bits`
+                // is confirmed by two consecutive marks in O(1).
                 let segment = WindowSegment {
                     confirmed_retained_blocks: cached.live_blocks,
                     digest: cached.digest,
@@ -2705,13 +2951,16 @@ impl OnlineGarbageCollector {
             }
         }
 
+        // Release dirty-tracking scratch maps immediately before scanning
+        // uncached segments.
+        epoch.dirty_segments = HashSet::new();
+        epoch.covered_location_segments = HashMap::new();
+
         // Size uncached segment batches to `self.budget.maximum_temporary_bytes`
-        // (each candidate block occupies ~64 bytes across `window` +
-        // `CandidateMarkIndex`) so a full sweep reads `EpochMarks` once (or a
-        // handful of times on lean budgets) instead of `ceil(N / 16)` times.
-        const BYTES_PER_WINDOW_CANDIDATE: u64 = 64;
+        // using the exact structural size per candidate across `window` +
+        // `lengths` + borrowed `CandidateMarkIndex`.
         let max_blocks_per_batch = (self.budget.maximum_temporary_bytes
-            / BYTES_PER_WINDOW_CANDIDATE)
+            / crate::backup_gc::WINDOW_CANDIDATE_STRUCTURAL_BYTES)
             .max(MAX_SEGMENT_BLOCKS as u64);
         let mut cursor = 0_usize;
         while cursor < uncached.len() {
@@ -3092,25 +3341,47 @@ impl OnlineGarbageCollector {
 
     /// Builds the consolidation replacement off-mutex: the union of every
     /// victim's retained blocks in one new segment (`None` when every
-    /// victim is fully dead, which frees all their slots).
+    /// victim is fully dead, which frees all their slots). Opens each victim
+    /// with retained blocks once and reads payloads directly from it instead
+    /// of repeating full catalog lookups per block.
     fn build_consolidation_segment(
         &self,
         blocks: &Arc<BlockStore>,
         plan: &ConsolidationPlanBuild,
     ) -> io::Result<Option<(PayloadSegment, PayloadSegmentReference)>> {
-        let mut retained: Vec<BlockId> =
-            plan.retained_per_victim.iter().flatten().copied().collect();
-        if retained.is_empty() {
+        let store = blocks.payload_segment_store()?;
+        let total_retained: usize = plan.retained_per_victim.iter().map(Vec::len).sum();
+        if total_retained == 0 {
             return Ok(None);
+        }
+        let mut opened_victims: Vec<PayloadSegment> = Vec::new();
+        let mut source_by_id: HashMap<BlockId, usize> = HashMap::with_capacity(total_retained);
+        let mut retained: Vec<BlockId> = Vec::with_capacity(total_retained);
+        for (victim, victim_retained) in plan.victims.iter().zip(&plan.retained_per_victim) {
+            if victim_retained.is_empty() {
+                continue;
+            }
+            let source_idx = opened_victims.len();
+            opened_victims.push(store.open_segment(victim.segment_id)?);
+            for &block_id in victim_retained {
+                if source_by_id.entry(block_id).or_insert(source_idx) == &source_idx {
+                    retained.push(block_id);
+                }
+            }
         }
         retained.sort_unstable();
         retained.dedup();
         let segment_id = Uuid::new_v4();
-        let segment = blocks
-            .payload_segment_store()?
-            .create(segment_id, retained, |block_id| {
-                blocks.get_traversal(block_id)
-            })?;
+        let segment = store.create(segment_id, retained, |block_id| {
+            if let Some(&source_idx) = source_by_id.get(&block_id) {
+                if let Some(payload) = opened_victims[source_idx].get(block_id)? {
+                    return Ok(payload);
+                }
+            }
+            blocks.get_traversal(block_id)
+        })?;
+        drop(opened_victims);
+        drop(source_by_id);
         let reference = PayloadSegmentReference::new(
             segment.metadata(),
             segment.first_block_id(),
@@ -3167,6 +3438,7 @@ pub(crate) fn wipe_work_directories(data_dir: &Path, vfs: &dyn Vfs) {
     let work = data_dir.join(WORK_DIRECTORY);
     for leaf in [
         MARKS_DIRECTORY,
+        PREVIOUS_MARKS_DIRECTORY,
         SUBTREE_CACHE_DIRECTORY,
         SUSPECTS_DIRECTORIES[0],
         SUSPECTS_DIRECTORIES[1],

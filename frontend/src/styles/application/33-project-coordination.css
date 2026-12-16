@@ -408,6 +408,47 @@
 /* The one note that asks for something: a missing precondition, not progress. */
 .coordinator-progress-task[data-status="waiting"] .coordinator-progress-task-note { color: var(--warning-text); }
 .coordinator-progress-task:is([data-status="waiting"], [data-status="pending"], [data-status="dropped"], [data-status="cancelled"]) .coordinator-progress-task-note { white-space: normal; overflow-wrap: anywhere; text-align: start; }
+/* Explicit plain-language wait-kind pills, dangling notice, inline unblock buttons & separated external limits. */
+.coordinator-progress-wait-kind {
+  flex: none; padding: var(--space-0) var(--space-2);
+  border: var(--control-edge-inset) solid var(--border); border-radius: var(--radius-pill);
+  background: var(--bg-tertiary); color: var(--text-secondary);
+  font-size: var(--font-size-xs); font-weight: var(--weight-medium); line-height: 1.65; white-space: nowrap;
+}
+.coordinator-progress-wait-kind[data-wait-kind="ready_to_dispatch"] {
+  background: var(--accent-subtle); border-color: var(--accent); color: var(--accent);
+}
+.coordinator-progress-wait-kind[data-wait-kind="owner_decision"] {
+  background: var(--warning-bg); border-color: var(--warning-border); color: var(--warning-text);
+}
+.coordinator-progress-wait-kind[data-wait-kind="dangling_decision"],
+.coordinator-progress-wait-kind[data-wait-kind="orphaned_dispatch"] {
+  background: var(--error-bg); border-color: var(--error-border); color: var(--error-text);
+}
+.coordinator-progress-wait-kind[data-wait-kind="external_resource"] {
+  background: var(--bg-tertiary); border-color: var(--warning-border); color: var(--warning-text);
+}
+.coordinator-progress-wait-kind[data-wait-kind="terminal_limit"] {
+  background: var(--bg-tertiary); border-color: var(--border); color: var(--text-tertiary);
+}
+.coordinator-progress-dangling-note {
+  color: var(--error-text); font-size: var(--font-size-xs); line-height: 1.45; white-space: normal; overflow-wrap: anywhere;
+}
+.coordinator-progress-row-action {
+  flex: none; margin-inline-start: auto; align-self: center; white-space: nowrap;
+}
+.coordinator-progress-limits {
+  display: flex; flex-direction: column; gap: var(--space-1);
+  margin-block-start: var(--space-1-5); padding: var(--space-2);
+  border: var(--control-edge-inset) dashed var(--border); border-radius: var(--radius-sm);
+  background: var(--bg-secondary); min-width: 0;
+}
+.coordinator-progress-limits-head {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-2);
+}
+.coordinator-progress-limits-title {
+  color: var(--text-tertiary); font-size: var(--font-size-xs); font-weight: var(--weight-medium);
+}
 /* Completed notes stay available without taking a second line in the archive. */
 .coordinator-progress-task[data-status="completed"] .coordinator-progress-task-note { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); }
 .coordinator-progress-finished > summary, .coordinator-progress-group > summary { cursor: pointer; color: var(--text-secondary); font-size: var(--font-size-xs); }
@@ -435,6 +476,9 @@
 }
 .coordinator-progress-hygiene-chip[data-hygiene-kind="cancelled"] {
   background: var(--bg-tertiary); border-color: var(--border); color: var(--text-tertiary);
+}
+.coordinator-progress-hygiene-chip[data-hygiene-kind="limit"] {
+  background: var(--bg-tertiary); border-color: var(--border); color: var(--text-secondary);
 }
 .coordinator-progress-hygiene-chip[data-hygiene-kind="orphaned"] {
   background: var(--error-bg); border-color: var(--error-border); color: var(--error-text);

@@ -64,6 +64,7 @@ struct Entry {
     operation: String,
     payload: Vec<u8>,
     snapshot: EntitySnapshot,
+    admission: Admission,
     response: Arc<IrResponse>,
     bytes: usize,
     hot: AtomicBool,
@@ -102,26 +103,45 @@ impl State {
             .saturating_mul(2)
             .max(1)
     }
-    fn admit_repeated(&mut self, hash: u64) -> bool {
+    fn ensure_probation(&mut self) -> bool {
+        if !self.probation.is_empty() {
+            return true;
+        }
         let budget = self.capacity / PROBATION_BUDGET_DIVISOR;
-        if self.probation.is_empty() {
-            // A four-position Bloom doorkeeper uses 1/128..1/64 of the cache
-            // budget. Allocate lazily and fall back on allocation uncertainty.
-            let words = (budget / (2 * std::mem::size_of::<u64>()))
-                .max(1)
-                .checked_next_power_of_two();
-            let Some(words) = words.filter(|words| *words <= budget / std::mem::size_of::<u64>())
-            else {
-                return false;
-            };
-            if self.probation.try_reserve_exact(words).is_err() {
-                return false;
-            }
-            if self.probation_bytes() > budget {
-                self.probation = Vec::new();
-                return false;
-            }
-            self.probation.resize(words, 0);
+        // A four-position Bloom doorkeeper uses 1/128..1/64 of the cache
+        // budget. Allocate lazily and fall back on allocation uncertainty.
+        let words = (budget / (2 * std::mem::size_of::<u64>()))
+            .max(1)
+            .checked_next_power_of_two();
+        let Some(words) = words.filter(|words| *words <= budget / std::mem::size_of::<u64>())
+        else {
+            return false;
+        };
+        if self.probation.try_reserve_exact(words).is_err() {
+            return false;
+        }
+        if self.probation_bytes() > budget {
+            self.probation = Vec::new();
+            return false;
+        }
+        self.probation.resize(words, 0);
+        true
+    }
+    fn seed_probation_without_counting(&mut self, hash: u64) {
+        if !self.ensure_probation() {
+            return;
+        }
+        let mask = (self.probation.len() * 64 - 1) as u64;
+        let stride = hash.rotate_right(29) | 1;
+        for lane in 0..4u64 {
+            let bit = hash.wrapping_add(lane.wrapping_mul(stride)) & mask;
+            let word = &mut self.probation[(bit / 64) as usize];
+            *word |= 1u64 << (bit % 64);
+        }
+    }
+    fn admit_repeated(&mut self, hash: u64) -> bool {
+        if !self.ensure_probation() {
+            return false;
         }
         if self.probation_observations >= self.probation_window_requests() {
             self.probation.fill(0);
@@ -173,6 +193,9 @@ impl QueryResultCache {
     }
     pub(crate) fn configure(&self, capacity: usize) {
         if let Ok(mut state) = self.state.write() {
+            if state.capacity == capacity {
+                return;
+            }
             state.capacity = capacity;
             state.probation = Vec::new();
             state.probation_observations = 0;
@@ -186,8 +209,50 @@ impl QueryResultCache {
                 }
             }
             if state.entries.is_empty() {
-                state.clock.clear();
+                state.entries = HashMap::new();
+                state.clock = VecDeque::new();
+            } else if state.entries.capacity() > state.entries.len().saturating_mul(4) {
+                state.entries.shrink_to_fit();
+            }
+        }
+    }
+    /// Releases cached responses bound to superseded snapshots that can never
+    /// match `current`. For `RepeatedKey` entries, records the key hash in the
+    /// probation doorkeeper so a subsequent query still bypasses first-use
+    /// deferral without pinning dead response payloads in RAM.
+    pub(crate) fn prune_stale_snapshot(&self, current: EntitySnapshot) {
+        let Ok(mut state_guard) = self.state.try_write() else {
+            return;
+        };
+        let state = &mut *state_guard;
+        if state.entries.is_empty() {
+            return;
+        }
+        let stale: Vec<(u64, Admission)> = state
+            .entries
+            .iter()
+            .filter(|(_, entry)| entry.snapshot != current)
+            .map(|(&hash, entry)| (hash, entry.admission))
+            .collect();
+        if stale.is_empty() {
+            return;
+        }
+        for (hash, admission) in stale {
+            if state.remove(hash) && admission == Admission::RepeatedKey {
+                state.seed_probation_without_counting(hash);
+            }
+        }
+        if state.entries.is_empty() {
+            state.entries = HashMap::new();
+            state.clock = VecDeque::new();
+        } else {
+            let entries = &state.entries;
+            state.clock.retain(|key| entries.contains_key(key));
+            if state.clock.capacity() > state.clock.len().saturating_mul(2) {
                 state.clock.shrink_to_fit();
+            }
+            if state.entries.capacity() > state.entries.len().saturating_mul(4) {
+                state.entries.shrink_to_fit();
             }
         }
     }
@@ -236,9 +301,10 @@ impl QueryResultCache {
         if !key.within_frame_bounds() || response_len > crate::protocol::MAX_PAYLOAD_BYTES {
             return;
         }
-        let Ok(mut state) = self.state.try_write() else {
+        let Ok(mut state_guard) = self.state.try_write() else {
             return;
         };
+        let state = &mut *state_guard;
         let Some(bytes) = MINIMUM_RESULT_ACCOUNTED_BYTES
             .checked_add(key.operation.len())
             .and_then(|v| v.checked_add(key.payload.len()))
@@ -306,6 +372,7 @@ impl QueryResultCache {
             operation: key.operation.to_owned(),
             payload: key.payload.to_vec(),
             snapshot,
+            admission,
             response: Arc::new(response),
             bytes,
             hot: AtomicBool::new(true),

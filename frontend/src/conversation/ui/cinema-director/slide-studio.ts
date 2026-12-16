@@ -1,19 +1,22 @@
-/** Full-screen Interactive Slide Deck Studio modal (Round 2):
- * - Flicker-free surgical DOM updates (builds shell ONCE on open; never wipes shell.innerHTML on page switch)
+/** Full-screen Interactive Slide Deck Studio modal:
+ * - Flicker-free declarative `lit-html` DOM updates (builds shell ONCE on open; zero `.innerHTML` wipes)
  * - Miniature scaled slide preview rail with drag-and-drop reordering & page add/duplicate/delete
  * - Full element editing (text, native charts, native tables, shapes, images, [x,y,w,h] bounds, add/duplicate/delete)
  * - Durable Undo/Redo (Ctrl+Z / Ctrl+Shift+Z + header controls)
  * - One-click deterministic narrated MP4 export via `/api/v4/motion/cinema/slides/to-video` -> launches Video Theater
+ * - Cross-studio handoff to Media Studio for refining slide images
  * - 100% 7-locale i18n and semantic CSS tokens (zero hardcoded hex)
  */
+import { html, nothing, repeat, safeLitRender, type TemplateResult } from "./lit-render";
 import { submitTurnIntent, type TypedTurnIntent } from "../../application/turn-intent";
-import { escapeHtml } from "../../../html-safety";
+import { featureRegistry } from "../../../feature-registry";
 import { t } from "../../../i18n";
 import { createSlideEditorDialog } from "../../../ui/slide-editor-shell";
 import {
   collectInspectorOps,
+  editableElements,
   renderSlideInspectorPanel,
-  renderThemeSwatchDots,
+  renderThemeSwatchDotsTemplate,
 } from "./slide-studio-inspector";
 import { renderSlideRail, syncSlideRailInPlace, syncSlideRailSelection } from "./slide-studio-rail";
 import {
@@ -38,6 +41,7 @@ export interface SlideStudioOptions {
   showToast?(message: string, type?: string): void;
   onDeckMutated?(): void;
   onOpenVideo?(videoPath: string, vttPath?: string, caption?: string): void;
+  onRefineImageInMediaStudio?(payload: { assetUrl: string; name?: string; prompt?: string }): void;
 }
 
 const MODAL_ID = "cinemaSlideStudioModal";
@@ -70,6 +74,7 @@ export async function openSlideStudio(opts: SlideStudioOptions): Promise<void> {
   let mounted = false;
   let lastStageKey = "";
   let lastRailKey = "";
+  let draftTableRows: string[][] | null = null;
 
   function pageRevFor(pageNum: number): number {
     return pageRevs.get(pageNum) ?? iframeRev;
@@ -79,15 +84,21 @@ export async function openSlideStudio(opts: SlideStudioOptions): Promise<void> {
     doc,
     id: MODAL_ID,
     className: "slide-studio-modal",
-    ariaLabel: `Slide Studio: ${baseName(deckPath)}`,
+    ariaLabel: t("slideStudio.modalAriaLabel", { name: baseName(deckPath) }),
     onRequestClose: () => closeSlideStudio(doc),
   });
   const modal = dialogHandle.dialog;
-  modal.innerHTML =
-    `<div class="slide-studio-shell">`
-    + `<div class="slide-studio-loading">${escapeHtml(t("slideStudio.loading"))}</div>`
-    + `</div>`;
+  safeLitRender(
+    html`<div class="slide-studio-shell">
+      <div class="slide-studio-loading">${t("slideStudio.loading")}</div>
+    </div>`,
+    modal,
+  );
   dialogHandle.open();
+
+  const AbortCtor = doc.defaultView?.AbortController ?? AbortController;
+  const lifecycleAbort = new AbortCtor();
+  const { signal } = lifecycleAbort;
 
   const onKeyDown = (ev: KeyboardEvent) => {
     const active = doc.activeElement as HTMLElement | null;
@@ -116,9 +127,9 @@ export async function openSlideStudio(opts: SlideStudioOptions): Promise<void> {
       goToPage(currentPage + 1);
     }
   };
-  doc.addEventListener("keydown", onKeyDown);
+  doc.addEventListener("keydown", onKeyDown, { signal });
   (modal as HTMLElement & { __slideStudioCleanup?: () => void }).__slideStudioCleanup = () => {
-    doc.removeEventListener("keydown", onKeyDown);
+    lifecycleAbort.abort();
     dialogHandle.close();
   };
 
@@ -156,47 +167,54 @@ export async function openSlideStudio(opts: SlideStudioOptions): Promise<void> {
           const eid = hit.getAttribute("data-element-id") || "";
           if (!eid) return;
           selectedElementId = eid;
+          draftTableRows = null;
           syncIframeSelection(iframe);
           syncInspector();
         });
       } catch {
         // Non-fatal
       }
-    });
+    }, { signal });
   }
 
   function mountShell(): void {
     const shell = modal.querySelector<HTMLElement>(".slide-studio-shell");
     if (!shell || !manifest) return;
     const downloadUrl = api.cinemaFileUrl(convId, deckPath);
-    shell.innerHTML =
-      `<div class="slide-studio-header">`
-      + `<div class="slide-studio-title-group">`
-      + `<span class="slide-studio-title" data-studio-title>📊 ${escapeHtml(manifest.title || baseName(deckPath))}</span>`
-      + `<span class="slides-meta-pill" data-studio-page-counter>1 / 1</span>`
-      + `<span class="av-qa-pill av-qa-ok" data-studio-qa-pill>${escapeHtml(t("slideStudio.qaPassed"))}</span>`
-      + `</div>`
-      + `<div class="slide-studio-header-actions">`
-      + `<button type="button" class="cinema-btn cinema-btn-secondary" data-studio-action="undo" data-studio-undo disabled>${escapeHtml(t("slideStudio.undo"))}</button>`
-      + `<button type="button" class="cinema-btn cinema-btn-secondary" data-studio-action="redo" data-studio-redo disabled>${escapeHtml(t("slideStudio.redo"))}</button>`
-      + `<button type="button" class="cinema-btn cinema-btn-secondary" data-studio-action="to-narrated-video" data-studio-to-video>${escapeHtml(t("slideStudio.toVideo"))}</button>`
-      + `<button type="button" class="cinema-btn cinema-btn-secondary" data-studio-action="download-pptx" data-download-url="${escapeHtml(downloadUrl)}">${escapeHtml(t("slideStudio.downloadPptx"))}</button>`
-      + `<button type="button" class="cinema-btn cinema-btn-secondary" data-studio-action="close">${escapeHtml(t("slideStudio.close"))}</button>`
-      + `</div></div>`
-      + `<div class="slide-studio-theme-bar" data-studio-theme-bar></div>`
-      + `<div class="slide-studio-main">`
-      + `<aside class="slide-studio-rail" data-studio-rail aria-label="Slide pages"></aside>`
-      + `<section class="slide-studio-stage-wrap">`
-      + `<div class="slide-studio-stage-toolbar">`
-      + `<button type="button" class="cinema-btn cinema-btn-secondary" data-studio-action="prev-page" data-studio-prev>${escapeHtml(t("slideStudio.prevPage"))}</button>`
-      + `<span class="slide-studio-page-caption" data-studio-page-caption></span>`
-      + `<button type="button" class="cinema-btn cinema-btn-secondary" data-studio-action="next-page" data-studio-next>${escapeHtml(t("slideStudio.nextPage"))}</button>`
-      + `</div>`
-      + `<div class="slide-studio-canvas-frame">`
-      + `<iframe class="slide-studio-iframe" data-studio-iframe sandbox="allow-same-origin" title="Slide Preview"></iframe>`
-      + `</div></section>`
-      + `<aside class="slide-studio-inspector" data-studio-inspector></aside>`
-      + `</div>`;
+    safeLitRender(
+      html`
+        <div class="slide-studio-header">
+          <div class="slide-studio-title-group">
+            <span class="slide-studio-title" data-studio-title>${`📊 ${manifest.title || baseName(deckPath)}`}</span>
+            <span class="slides-meta-pill" data-studio-page-counter>1 / 1</span>
+            <span class="av-qa-pill av-qa-ok" data-studio-qa-pill>${t("slideStudio.qaPassed")}</span>
+          </div>
+          <div class="slide-studio-header-actions">
+            <button type="button" class="cinema-btn cinema-btn-secondary" data-studio-action="undo" data-studio-undo disabled>${t("slideStudio.undo")}</button>
+            <button type="button" class="cinema-btn cinema-btn-secondary" data-studio-action="redo" data-studio-redo disabled>${t("slideStudio.redo")}</button>
+            <button type="button" class="cinema-btn cinema-btn-secondary" data-studio-action="to-narrated-video" data-studio-to-video>${t("slideStudio.toVideo")}</button>
+            <button type="button" class="cinema-btn cinema-btn-secondary" data-studio-action="download-pptx" data-download-url=${downloadUrl}>${t("slideStudio.downloadPptx")}</button>
+            <button type="button" class="cinema-btn cinema-btn-secondary" data-studio-action="close">${t("slideStudio.close")}</button>
+          </div>
+        </div>
+        <div class="slide-studio-theme-bar" data-studio-theme-bar></div>
+        <div class="slide-studio-main">
+          <aside class="slide-studio-rail" data-studio-rail aria-label=${t("slideStudio.railAriaLabel")}></aside>
+          <section class="slide-studio-stage-wrap">
+            <div class="slide-studio-stage-toolbar">
+              <button type="button" class="cinema-btn cinema-btn-secondary" data-studio-action="prev-page" data-studio-prev>${t("slideStudio.prevPage")}</button>
+              <span class="slide-studio-page-caption" data-studio-page-caption></span>
+              <button type="button" class="cinema-btn cinema-btn-secondary" data-studio-action="next-page" data-studio-next>${t("slideStudio.nextPage")}</button>
+            </div>
+            <div class="slide-studio-canvas-frame">
+              <iframe class="slide-studio-iframe" data-studio-iframe sandbox="allow-same-origin" title=${t("slideStudio.stagePreviewTitle")}></iframe>
+            </div>
+          </section>
+          <aside class="slide-studio-inspector" data-studio-inspector></aside>
+        </div>
+      `,
+      shell,
+    );
 
     const iframe = shell.querySelector<HTMLIFrameElement>("[data-studio-iframe]");
     if (iframe) bindIframeCanvas(iframe);
@@ -227,24 +245,37 @@ export async function openSlideStudio(opts: SlideStudioOptions): Promise<void> {
   function syncThemeBar(): void {
     const bar = modal.querySelector<HTMLElement>("[data-studio-theme-bar]");
     if (!bar || !manifest) return;
-    const themes = Array.isArray(manifest.available_themes) ? manifest.available_themes : [];
+    const themes = (Array.isArray(manifest.available_themes) ? manifest.available_themes : [])
+      .filter((th) => Boolean(th.id))
+      .slice(0, 8);
     if (!themes.length) {
       bar.hidden = true;
       return;
     }
     bar.hidden = false;
-    const chips = themes.slice(0, 8).map((th) => {
-      const tid = String(th.id || "");
-      if (!tid) return "";
-      const active = manifest?.theme_preset === tid;
-      const dots = renderThemeSwatchDots(th.colors);
-      return `<button type="button" class="slide-studio-theme-pill${active ? " active" : ""}"`
-        + ` data-studio-action="apply-theme" data-theme-id="${escapeHtml(tid)}"`
-        + `${busy || !manifest?.editable ? " disabled" : ""}>${dots}<span>${escapeHtml(th.name || th.label || tid)}</span></button>`;
-    }).join("");
-    bar.innerHTML =
-      `<span class="slide-studio-theme-label">${escapeHtml(t("slideStudio.themeBarLabel"))}</span>`
-      + `<div class="slide-studio-theme-list">${chips}</div>`;
+    safeLitRender(
+      html`
+        <span class="slide-studio-theme-label">${t("slideStudio.themeBarLabel")}</span>
+        <div class="slide-studio-theme-list">
+          ${repeat(
+            themes,
+            (th) => String(th.id || ""),
+            (th) => {
+              const tid = String(th.id || "");
+              const active = manifest?.theme_preset === tid;
+              return html`<button
+                type="button"
+                class=${`slide-studio-theme-pill${active ? " active" : ""}`}
+                data-studio-action="apply-theme"
+                data-theme-id=${tid}
+                ?disabled=${busy || !manifest?.editable}
+              >${renderThemeSwatchDotsTemplate(th.colors)}<span>${th.name || th.label || tid}</span></button>`;
+            },
+          )}
+        </div>
+      `,
+      bar,
+    );
   }
 
   function syncRail(forceRebuild = false): void {
@@ -313,8 +344,10 @@ export async function openSlideStudio(opts: SlideStudioOptions): Promise<void> {
       page: currentPageObj(),
       selectedElementId,
       busy,
+      draftTableRows,
       onSelectElement: (eid) => {
         selectedElementId = eid;
+        draftTableRows = null;
         const iframe = modal.querySelector<HTMLIFrameElement>("[data-studio-iframe]");
         if (iframe) syncIframeSelection(iframe);
         syncInspector();
@@ -340,6 +373,7 @@ export async function openSlideStudio(opts: SlideStudioOptions): Promise<void> {
     if (clamped === currentPage) return;
     currentPage = clamped;
     selectedElementId = "";
+    draftTableRows = null;
     syncHeader();
     syncRail(false);
     syncStage();
@@ -360,6 +394,7 @@ export async function openSlideStudio(opts: SlideStudioOptions): Promise<void> {
         path: deckPath,
         ...payload,
       });
+      if (signal.aborted) return;
       const data = unwrap<{ manifest?: DeckManifest; receipt?: { page?: number }; ok?: boolean }>(resp);
       if (data?.manifest) {
         manifest = data.manifest;
@@ -367,6 +402,7 @@ export async function openSlideStudio(opts: SlideStudioOptions): Promise<void> {
         const refreshed = unwrap<DeckManifest>(await api.cinemaSlidesManifest!(convId, deckPath));
         if (refreshed) manifest = refreshed;
       }
+      draftTableRows = null;
       if (typeof nextFocusPage === "number" && nextFocusPage >= 1) {
         currentPage = nextFocusPage;
         selectedElementId = "";
@@ -390,11 +426,14 @@ export async function openSlideStudio(opts: SlideStudioOptions): Promise<void> {
       opts.showToast?.(successMsg, "success");
       opts.onDeckMutated?.();
     } catch (err) {
+      if (signal.aborted) return;
       const msg = err instanceof Error ? err.message : String(err);
       opts.showToast?.(t("slideStudio.updateFailed", { error: msg }), "error");
     } finally {
-      busy = false;
-      syncAll(Boolean(payload.page_ops));
+      if (!signal.aborted) {
+        busy = false;
+        syncAll(Boolean(payload.page_ops));
+      }
     }
   }
 
@@ -405,7 +444,7 @@ export async function openSlideStudio(opts: SlideStudioOptions): Promise<void> {
       const intent: TypedTurnIntent = {
         intent: "slides.to_video",
         params: { deckPath },
-        displayLabel: `将演示稿 ${baseName(deckPath)} 导出为配音讲解视频`,
+        displayLabel: t("slideStudio.toVideoIntent", { name: baseName(deckPath) }),
       };
       if (opts.submitIntent) {
         void Promise.resolve(opts.submitIntent(intent));
@@ -431,6 +470,7 @@ export async function openSlideStudio(opts: SlideStudioOptions): Promise<void> {
         burn_subtitles: true,
         lower_third: true,
       });
+      if (signal.aborted) return;
       const data = unwrap<{ mp4_path?: string; output_path?: string; subtitle_vtt_path?: string }>(resp);
       const mp4Path = data?.mp4_path || data?.output_path || "";
       opts.showToast?.(t("slideStudio.videoExported"), "success");
@@ -441,16 +481,33 @@ export async function openSlideStudio(opts: SlideStudioOptions): Promise<void> {
         return;
       }
     } catch (err) {
+      if (signal.aborted) return;
       const msg = err instanceof Error ? err.message : String(err);
       opts.showToast?.(t("slideStudio.updateFailed", { error: msg }), "error");
     } finally {
-      busy = false;
-      if (vidBtn) {
-        vidBtn.disabled = false;
-        vidBtn.textContent = prevText || t("slideStudio.toVideo");
+      if (!signal.aborted) {
+        busy = false;
+        if (vidBtn) {
+          vidBtn.disabled = false;
+          vidBtn.textContent = prevText || t("slideStudio.toVideo");
+        }
+        syncHeader();
       }
-      syncHeader();
     }
+  }
+
+  function readLiveTableRows(): string[][] {
+    const tbody = modal.querySelector<HTMLTableSectionElement>("[data-studio-table-grid] tbody");
+    if (!tbody) return [];
+    const rows: string[][] = [];
+    tbody.querySelectorAll<HTMLTableRowElement>("tr").forEach((tr) => {
+      const vals: string[] = [];
+      tr.querySelectorAll<HTMLInputElement>("input[data-table-r]").forEach((inp) => {
+        vals.push(inp.value);
+      });
+      if (vals.length) rows.push(vals);
+    });
+    return rows;
   }
 
   modal.addEventListener("click", (ev) => {
@@ -547,6 +604,7 @@ export async function openSlideStudio(opts: SlideStudioOptions): Promise<void> {
       ev.preventDefault();
       const targetId = selectedElementId;
       selectedElementId = "";
+      draftTableRows = null;
       void submitPatch(
         { page: currentPage, ops: [{ op: "delete", target: targetId }] },
         t("slideStudio.saveSuccess", { page: String(currentPage) }),
@@ -555,25 +613,49 @@ export async function openSlideStudio(opts: SlideStudioOptions): Promise<void> {
     }
     if (action === "table-add-row" || action === "table-add-col") {
       ev.preventDefault();
-      const tbody = modal.querySelector<HTMLTableSectionElement>("[data-studio-table-grid] tbody");
-      if (!tbody) return;
-      const rows = Array.from(tbody.querySelectorAll("tr"));
+      const currentRows = readLiveTableRows();
+      if (!currentRows.length) return;
       if (action === "table-add-row") {
-        const cols = rows[0]?.querySelectorAll("td").length || 2;
-        const rIdx = rows.length;
-        const tr = doc.createElement("tr");
-        tr.dataset.studioTableRow = String(rIdx);
-        tr.innerHTML = Array.from({ length: cols }, (_, cIdx) =>
-          `<td><input type="text" class="slide-studio-table-cell" data-table-r="${rIdx}" data-table-c="${cIdx}" value="" /></td>`,
-        ).join("");
-        tbody.appendChild(tr);
+        const cols = currentRows[0]?.length || 2;
+        draftTableRows = [...currentRows, Array.from({ length: cols }, () => "")];
       } else {
-        rows.forEach((tr, rIdx) => {
-          const cIdx = tr.querySelectorAll("td").length;
-          const td = doc.createElement("td");
-          td.innerHTML = `<input type="text" class="slide-studio-table-cell" data-table-r="${rIdx}" data-table-c="${cIdx}" value="" />`;
-          tr.appendChild(td);
-        });
+        draftTableRows = currentRows.map((row) => [...row, ""]);
+      }
+      syncInspector();
+      return;
+    }
+    if (action === "refine-image-in-media") {
+      ev.preventDefault();
+      const page = currentPageObj();
+      const sel = editableElements(page).find((e) => e.elementId === selectedElementId);
+      const rawSrc = modal.querySelector<HTMLInputElement>("[data-studio-img-src]")?.value.trim()
+        || String(sel?.image?.src || "").trim();
+      if (!rawSrc) return;
+      const assetUrl = /^(?:https?:|blob:|\/|data:)/i.test(rawSrc)
+        ? rawSrc
+        : api.cinemaFileUrl(convId, rawSrc);
+      const handoff = {
+        assetUrl,
+        name: baseName(rawSrc),
+        prompt: String(sel?.image?.alt || page?.title || ""),
+      };
+      closeSlideStudio(doc);
+      if (opts.onRefineImageInMediaStudio) {
+        opts.onRefineImageInMediaStudio(handoff);
+      } else {
+        const opener = featureRegistry._openInMediaStudio as ((payload: {
+          modality?: "image" | "video";
+          assetUrl: string;
+          name?: string;
+          prompt?: string;
+        }) => void) | undefined;
+        if (opener) {
+          opener({ modality: "image", ...handoff });
+        } else {
+          void import("../../../features/media-studio/composer-bar").then(({ openAssetInMediaStudio }) => {
+            openAssetInMediaStudio({ modality: "image", ...handoff });
+          });
+        }
       }
       return;
     }
@@ -605,7 +687,7 @@ export async function openSlideStudio(opts: SlideStudioOptions): Promise<void> {
       const intent: TypedTurnIntent = {
         intent: "slides.rewrite_page",
         params: { deckPath, page: currentPage, pageTitle: pgTitle },
-        displayLabel: `AI 优化演示稿第 ${currentPage} 页（${pgTitle}）`,
+        displayLabel: t("slideStudio.aiRewriteIntent", { page: currentPage, title: pgTitle }),
       };
       if (opts.submitIntent) {
         void Promise.resolve(opts.submitIntent(intent));
@@ -643,10 +725,11 @@ export async function openSlideStudio(opts: SlideStudioOptions): Promise<void> {
       ev.preventDefault();
       void handleExportNarratedVideo();
     }
-  });
+  }, { signal });
 
   try {
     const resp = await api.cinemaSlidesManifest(convId, deckPath);
+    if (signal.aborted) return;
     const loaded = unwrap<DeckManifest>(resp);
     if (!loaded || loaded.ok === false) {
       throw new Error(t("slideStudio.unsupported"));
@@ -654,15 +737,20 @@ export async function openSlideStudio(opts: SlideStudioOptions): Promise<void> {
     manifest = loaded;
     syncAll(true);
   } catch (err) {
+    if (signal.aborted) return;
     const msg = err instanceof Error ? err.message : String(err);
     const shell = modal.querySelector<HTMLElement>(".slide-studio-shell");
     if (shell) {
-      shell.innerHTML =
-        `<div class="slide-studio-header">`
-        + `<span class="slide-studio-title">📊 ${escapeHtml(baseName(deckPath))}</span>`
-        + `<button type="button" class="cinema-btn cinema-btn-secondary" data-studio-action="close">${escapeHtml(t("slideStudio.close"))}</button>`
-        + `</div>`
-        + `<div class="slide-studio-loading">${escapeHtml(t("slideStudio.loadFailed", { error: msg }))}</div>`;
+      safeLitRender(
+        html`
+          <div class="slide-studio-header">
+            <span class="slide-studio-title">${`📊 ${baseName(deckPath)}`}</span>
+            <button type="button" class="cinema-btn cinema-btn-secondary" data-studio-action="close">${t("slideStudio.close")}</button>
+          </div>
+          <div class="slide-studio-loading">${t("slideStudio.loadFailed", { error: msg })}</div>
+        `,
+        shell,
+      );
     }
   }
 }

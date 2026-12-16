@@ -4,6 +4,7 @@
 pub mod autostart;
 pub mod cli;
 pub mod commands;
+pub mod companion;
 pub mod config;
 pub mod contract;
 pub mod host_identity;

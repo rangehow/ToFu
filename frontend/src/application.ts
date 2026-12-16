@@ -31,6 +31,7 @@ import { getSharedPageWakeCoordinator } from './core/page-wake-coordinator';
 import type { TurnRuntime } from './core/turn-runtime';
 import './conversation/application/turn-intent';
 import { startBootSplash } from './boot-splash';
+import { createCoalescedBootRequest, type BootstrapReadyPayload } from './features/world/boot-coalesce';
 
 type DomainModule = {
   prepare?(name: string): Promise<void>;
@@ -157,8 +158,15 @@ function domainLoader(name: string): () => Promise<DomainModule> {
 
 // Observe boot without covering the shell. The shared send admission stays
 // closed until ready; reading and drafting remain available throughout.
+// Coalesce the first cold-boot `/api/v4/boot` probe with the already in-flight
+// `/api/v4/bootstrap` read so a healthy server does not pay for both.
 startBootSplash({
-  request,
+  request: createCoalescedBootRequest({
+    request,
+    getBootstrapPromise: () => (
+      getRuntimeService('_workspaceBootstrapPromise') as Promise<BootstrapReadyPayload | null> | undefined
+    ),
+  }),
   errorStatus: error => (error instanceof ApiError ? error.status : undefined),
   translate: t,
 });
@@ -776,11 +784,22 @@ const mountDevicesPill = (): void => {
     console.warn('[modules] devices pill load failed', error);
   });
 };
-const preloadIdleFeatures = (): void => {
-  preloadBackground();
+let classicIdleFeaturesMounted = false;
+const mountClassicIdleFeatures = (): void => {
+  if (classicIdleFeaturesMounted) return;
+  classicIdleFeaturesMounted = true;
   mountDevicesPill();
   const ensureBg = getRuntimeService('ensureBackgroundActivityRuntime');
   if (typeof ensureBg === 'function') void (ensureBg as () => Promise<unknown>)();
+};
+const preloadIdleFeatures = (): void => {
+  preloadBackground();
+  // `#/world` hides the classic sidebar (devices pill) and owns its own
+  // shared `/api/v4/activity/background` reader. Defer classic-only idle
+  // features until the user visits classic chat or another shell workspace.
+  if (workspaceFromPath(workspacePath()) !== 'world') {
+    mountClassicIdleFeatures();
+  }
 };
 const WORKSPACE_PRELOAD_ENTRIES: Readonly<Record<string, string>> = {
   world: 'openWorld',
@@ -881,13 +900,15 @@ export function startApplication(): Promise<void> {
       }
     });
     let initialDockOpen = false;
-    try {
-      const pref = window.localStorage.getItem(DOCK_OPEN_KEY);
-      if (pref === '1') initialDockOpen = true;
-      else if (pref === null && window.innerWidth >= 1280 && workspaceFromPath(workspacePath()) === 'chat') {
-        initialDockOpen = true;
-      }
-    } catch { /* ignore */ }
+    if (workspaceFromPath(workspacePath()) === 'chat') {
+      try {
+        const pref = window.localStorage.getItem(DOCK_OPEN_KEY);
+        if (pref === '1') initialDockOpen = true;
+        else if (pref === null && window.innerWidth >= 1280) {
+          initialDockOpen = true;
+        }
+      } catch { /* ignore */ }
+    }
     if (initialDockOpen) {
       void setConversationDockOpen(true, false);
     }
@@ -900,6 +921,16 @@ export function startApplication(): Promise<void> {
         const exit = getFeatureBinding('exitPaperMode');
         if (typeof exit === 'function') (exit as () => void)();
         showWorkspace('chat');
+        mountClassicIdleFeatures();
+        const flushPresence = getRuntimeService('flushDeferredPresence');
+        if (typeof flushPresence === 'function') (flushPresence as () => void)();
+        const flushRestore = getRuntimeService('flushDeferredBootRestore');
+        if (typeof flushRestore === 'function') (flushRestore as () => void)();
+        const flushVoice = getRuntimeService('flushDeferredVoice');
+        if (typeof flushVoice === 'function') (flushVoice as () => void)();
+        if (document.getElementById('welcome')?.getClientRects().length) {
+          mountStudioLaunchpad(document.getElementById('welcomeStudioLaunchpadHost'));
+        }
         if (!convDockOpen) {
           try {
             const pref = window.localStorage.getItem(DOCK_OPEN_KEY);
@@ -909,6 +940,9 @@ export function startApplication(): Promise<void> {
           } catch { /* ignore */ }
         }
         return;
+      }
+      if (page !== 'world') {
+        mountClassicIdleFeatures();
       }
       const name = page === 'world'
         ? 'openWorld'

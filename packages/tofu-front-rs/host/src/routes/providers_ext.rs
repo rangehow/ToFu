@@ -53,7 +53,7 @@ use std::sync::{Arc, OnceLock};
 
 const PROVIDER_TEMPLATES_JSON: &str = include_str!("provider_templates_static.json");
 
-fn provider_templates_doc() -> &'static Value {
+pub(crate) fn provider_templates_doc() -> &'static Value {
     static DOC: OnceLock<Value> = OnceLock::new();
     DOC.get_or_init(|| {
         serde_json::from_str(PROVIDER_TEMPLATES_JSON).unwrap_or_else(|_| json!({"items": []}))
@@ -179,7 +179,7 @@ fn is_valid_routing_identifier(value: &str) -> bool {
     !value.is_empty() && value.chars().count() <= 256 && !value.chars().any(|c| (c as u32) < 32)
 }
 
-fn extract_string_headers(obj: &Map<String, Value>, field: &str) -> Vec<(String, String)> {
+pub(crate) fn extract_string_headers(obj: &Map<String, Value>, field: &str) -> Vec<(String, String)> {
     obj.get(field)
         .and_then(Value::as_object)
         .map(|map| {
@@ -194,7 +194,7 @@ fn extract_string_headers(obj: &Map<String, Value>, field: &str) -> Vec<(String,
         .unwrap_or_default()
 }
 
-fn merge_header_pairs(
+pub(crate) fn merge_header_pairs(
     base: &[(String, String)],
     overlay: &[(String, String)],
 ) -> Vec<(String, String)> {
@@ -206,13 +206,13 @@ fn merge_header_pairs(
     merged
 }
 
-pub(super) struct DecryptedCredential {
-    pub(super) api_key: String,
-    pub(super) oauth: String,
-    pub(super) extra_headers: Vec<(String, String)>,
+pub(crate) struct DecryptedCredential {
+    pub(crate) api_key: String,
+    pub(crate) oauth: String,
+    pub(crate) extra_headers: Vec<(String, String)>,
 }
 
-async fn decrypt_credential_secret_from_store(
+pub(crate) async fn decrypt_credential_secret_from_store(
     store: Arc<dyn ApiStoragePort>,
     config_dir: PathBuf,
     owner_user_id: i64,

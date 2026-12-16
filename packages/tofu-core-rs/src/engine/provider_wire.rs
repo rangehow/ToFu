@@ -80,6 +80,247 @@ pub struct PreparedRequest {
 /// https://ai.google.dev/gemini-api/docs/video-understanding
 pub(super) const GEMINI_INLINE_VIDEO_REQUEST_BYTES: u64 = 20_000_000;
 
+/// Structured prefix carried in `ProviderOutcome::Dropped::detail` when the
+/// mid-stream suffix-repetition detector aborts a degenerate output loop.
+pub const DEGENERATE_REPETITION_PREFIX: &str = "degenerate_stream_repetition";
+
+/// Exact evidence of a verbatim runaway suffix-repetition loop caught mid-stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SuffixRepetitionHit {
+    /// Smallest exact repeating period in bytes.
+    pub period_bytes: usize,
+    /// Number of consecutive verbatim copies covering the trailing span.
+    pub repetitions: usize,
+    /// Total contiguous periodic suffix length in bytes.
+    pub span_bytes: usize,
+}
+
+/// Pure O(N) / bounded-memory mid-stream exact suffix-repetition detector using
+/// the KMP prefix function over the reversed sliding tail window.
+///
+/// Detects verbatim runaway repetition loops (e.g. `"Wait, let me check... "`
+/// or multi-sentence reasoning loops) regardless of SSE chunk boundaries while
+/// avoiding false positives on whitespace, ASCII/Markdown borders, repeated
+/// zeroes/single-character padding, normal code, and normal Markdown tables.
+#[derive(Debug, Clone, Default)]
+pub struct StreamingSuffixRepetitionDetector {
+    window: Vec<u8>,
+    bytes_since_check: usize,
+}
+
+impl StreamingSuffixRepetitionDetector {
+    const WINDOW_BYTES: usize = 8192;
+    const MIN_SPAN_BYTES: usize = 1024;
+    const CHECK_STRIDE_BYTES: usize = 256;
+    const SHORT_PERIOD_BYTES: usize = 128;
+    const MIN_REPS_SHORT: usize = 8;
+    const MIN_REPS_LONG: usize = 4;
+
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn reset(&mut self) {
+        self.window.clear();
+        self.bytes_since_check = 0;
+    }
+
+    /// Feed incremental UTF-8 bytes from one stream channel (`thinking` or `text`).
+    /// Returns `Some(SuffixRepetitionHit)` as soon as a verbatim runaway suffix
+    /// repetition is detected.
+    pub fn feed(&mut self, chunk: &[u8]) -> Option<SuffixRepetitionHit> {
+        if chunk.is_empty() {
+            return None;
+        }
+        if chunk.len() >= Self::WINDOW_BYTES {
+            self.window.clear();
+            self.window
+                .extend_from_slice(&chunk[chunk.len() - Self::WINDOW_BYTES..]);
+            self.bytes_since_check = 0;
+            return self.detect_on_window();
+        }
+        self.window.extend_from_slice(chunk);
+        if self.window.len() > Self::WINDOW_BYTES {
+            let overflow = self.window.len() - Self::WINDOW_BYTES;
+            self.window.drain(..overflow);
+        }
+        self.bytes_since_check = self.bytes_since_check.saturating_add(chunk.len());
+        if self.window.len() < Self::MIN_SPAN_BYTES
+            || self.bytes_since_check < Self::CHECK_STRIDE_BYTES
+        {
+            return None;
+        }
+        self.bytes_since_check = 0;
+        self.detect_on_window()
+    }
+
+    fn detect_on_window(&self) -> Option<SuffixRepetitionHit> {
+        let n = self.window.len();
+        if n < Self::MIN_SPAN_BYTES {
+            return None;
+        }
+        // KMP prefix function over the reversed tail `rev[i] = window[n - 1 - i]`.
+        // By the fundamental border lemma, `border = pi[i]` gives the exact
+        // smallest period `period = (i + 1) - border` of `window[n - (i + 1)..n]`.
+        let mut pi = vec![0usize; n];
+        let mut k = 0usize;
+        let mut best: Option<SuffixRepetitionHit> = None;
+        for i in 1..n {
+            let ch = self.window[n - 1 - i];
+            while k > 0 && self.window[n - 1 - k] != ch {
+                k = pi[k - 1];
+            }
+            if self.window[n - 1 - k] == ch {
+                k += 1;
+            }
+            pi[i] = k;
+
+            let len = i + 1;
+            if len < Self::MIN_SPAN_BYTES || k == 0 {
+                continue;
+            }
+            let period = len - k;
+            let min_reps = if period < Self::SHORT_PERIOD_BYTES {
+                Self::MIN_REPS_SHORT
+            } else {
+                Self::MIN_REPS_LONG
+            };
+            let reps = len / period;
+            if reps < min_reps {
+                continue;
+            }
+            let unit = &self.window[n - period..n];
+            if !has_substantive_repetition_unit(unit) {
+                continue;
+            }
+            best = Some(SuffixRepetitionHit {
+                period_bytes: period,
+                repetitions: reps,
+                span_bytes: len,
+            });
+        }
+        best
+    }
+}
+
+fn has_substantive_repetition_unit(unit: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(unit);
+    let mut first_alpha: Option<char> = None;
+    let mut alpha_count = 0usize;
+    for ch in text.chars() {
+        if ch.is_alphabetic() {
+            alpha_count += 1;
+            let lower = ch.to_lowercase().next().unwrap_or(ch);
+            match first_alpha {
+                None => first_alpha = Some(lower),
+                Some(prev) if prev != lower && alpha_count >= 2 => return true,
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+/// Determine whether the active model/profile supports multimodal vision image
+/// inputs. Explicit profile metadata (`vision`, `capabilities`, `input_modalities`)
+/// always takes precedence; otherwise known text-only model families return
+/// `false` while vision-capable and custom/local models return `true`.
+pub fn model_supports_vision(model: &str, inference_profile: Option<&Value>) -> bool {
+    if let Some(profile) = inference_profile {
+        if let Some(explicit) = profile
+            .get("vision")
+            .or_else(|| profile.get("supports_vision"))
+            .and_then(Value::as_bool)
+        {
+            return explicit;
+        }
+        if let Some(caps) = profile.get("capabilities").and_then(Value::as_array) {
+            let has_vision = caps.iter().filter_map(Value::as_str).any(|c| {
+                matches!(
+                    c.trim().to_ascii_lowercase().as_str(),
+                    "vision" | "image" | "images" | "multimodal"
+                )
+            });
+            return has_vision;
+        }
+        if let Some(mods) = profile.get("input_modalities").and_then(Value::as_array) {
+            let has_image = mods.iter().filter_map(Value::as_str).any(|m| {
+                matches!(
+                    m.trim().to_ascii_lowercase().as_str(),
+                    "image" | "images" | "vision"
+                )
+            });
+            return has_image;
+        }
+    }
+
+    let low = model.trim().to_ascii_lowercase();
+    if low.is_empty() {
+        return true;
+    }
+    // Explicit vision/multimodal tokens override text-only family defaults.
+    if low.contains("-vl")
+        || low.contains("_vl")
+        || low.contains("vision")
+        || low.contains("4v")
+        || low.contains("4.5v")
+        || low.contains("4.6v")
+        || low.contains("pixtral")
+    {
+        return true;
+    }
+    // Known text-only model families that reject `image_url` payloads with HTTP 400.
+    let known_text_only = low.contains("deepseek")
+        || low.contains("o1-mini")
+        || low.contains("o3-mini")
+        || low.contains("qwen-coder")
+        || low.contains("qwen2.5-coder")
+        || low.contains("qwen3-coder")
+        || low.contains("codestral")
+        || low.contains("devstral");
+    !known_text_only
+}
+
+fn is_vision_unsupported_error(detail: &str) -> bool {
+    let low = detail.to_ascii_lowercase();
+    (low.contains("image") || low.contains("vision") || low.contains("multimodal"))
+        && (low.contains("not support")
+            || low.contains("unsupported")
+            || low.contains("does not accept")
+            || low.contains("only text")
+            || low.contains("text-only")
+            || low.contains("unknown variant `image_url`")
+            || low.contains("invalid content type")
+            || low.contains("cannot read image"))
+}
+
+fn strip_meta_tool_images(messages: &[Arc<Message>]) -> Vec<Arc<Message>> {
+    messages
+        .iter()
+        .map(|msg| {
+            if msg.is_meta && !msg.images.is_empty() {
+                let mut cloned = (**msg).clone();
+                let count = cloned.images.len();
+                cloned.images.clear();
+                if !cloned
+                    .content
+                    .contains("omitted: active model/provider does not support vision")
+                {
+                    if !cloned.content.is_empty() {
+                        cloned.content.push('\n');
+                    }
+                    cloned.content.push_str(&format!(
+                        "[{count} image(s) omitted: active model/provider does not support vision inputs]"
+                    ));
+                }
+                Arc::new(cloned)
+            } else {
+                Arc::clone(msg)
+            }
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod owned_image_wire_tests {
     use base64::engine::general_purpose::STANDARD;
@@ -5242,6 +5483,9 @@ pub fn stream_decode(
 
     let mut pending_text = String::new();
     let mut pending_thinking = String::new();
+    let mut text_rep_detector = StreamingSuffixRepetitionDetector::new();
+    let mut thinking_rep_detector = StreamingSuffixRepetitionDetector::new();
+    let mut repetition_abort: Option<(&'static str, SuffixRepetitionHit)> = None;
     let flush_pending = |pending_text: &mut String,
                          pending_thinking: &mut String,
                          on_item: &mut dyn FnMut(StreamItem),
@@ -5293,12 +5537,16 @@ pub fn stream_decode(
                     continue;
                 }
                 let feed_outcome = parser.feed(&buf[..n], &mut |delta| {
-                    if cancel.is_cancelled() {
+                    if cancel.is_cancelled() || repetition_abort.is_some() {
                         return;
                     }
                     match delta {
                         IncrementalDelta::Text(text) => {
                             if text.is_empty() {
+                                return;
+                            }
+                            if let Some(hit) = text_rep_detector.feed(text.as_bytes()) {
+                                repetition_abort = Some(("text", hit));
                                 return;
                             }
                             if !pending_thinking.is_empty() {
@@ -5311,6 +5559,10 @@ pub fn stream_decode(
                             if thinking.is_empty() {
                                 return;
                             }
+                            if let Some(hit) = thinking_rep_detector.feed(thinking.as_bytes()) {
+                                repetition_abort = Some(("thinking", hit));
+                                return;
+                            }
                             if !pending_text.is_empty() {
                                 let chunk = std::mem::take(&mut pending_text);
                                 on_item(StreamItem::Text(chunk));
@@ -5318,6 +5570,10 @@ pub fn stream_decode(
                             pending_thinking.push_str(&thinking);
                         }
                         other => {
+                            if matches!(other, IncrementalDelta::ToolCall { .. }) {
+                                text_rep_detector.reset();
+                                thinking_rep_detector.reset();
+                            }
                             flush_pending(
                                 &mut pending_text,
                                 &mut pending_thinking,
@@ -5328,6 +5584,35 @@ pub fn stream_decode(
                         }
                     }
                 });
+                if let Some((channel, hit)) = repetition_abort.take() {
+                    let partial_text = parser.partial_text().to_owned();
+                    let response_id = parser.response_id().map(str::to_owned);
+                    if let Some(usage) = parser.partial_usage() {
+                        on_item(StreamItem::Usage(usage));
+                    }
+                    drop(stream);
+                    let detail = format!(
+                        "{DEGENERATE_REPETITION_PREFIX}: channel={channel} period_bytes={} repetitions={} span_bytes={}",
+                        hit.period_bytes, hit.repetitions, hit.span_bytes
+                    );
+                    return ProviderReport {
+                        outcome: ProviderOutcome::Dropped {
+                            partial_text,
+                            detail: detail.clone(),
+                        },
+                        parsed: None,
+                        response: TransportResponse {
+                            status: Some(status),
+                            body: Vec::new(),
+                            failure: Some(TransportFailure::Dropped(detail)),
+                        },
+                        stream_evidence: Some(StreamEvidence {
+                            response_id,
+                            verified_openai_usage: None,
+                            verified_anthropic_billing: None,
+                        }),
+                    };
+                }
                 flush_pending(&mut pending_text, &mut pending_thinking, on_item, cancel);
                 match feed_outcome {
                     Ok(FeedResult::Continue) => {}
@@ -6822,6 +7107,7 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn prepare_for_target(
         &self,
         request: &ProviderRequest,
@@ -6832,11 +7118,24 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
         fold_system: bool,
         omit_stream_options: bool,
         omit_encrypted_reasoning: bool,
+        omit_meta_images: bool,
     ) -> Result<PreparedRequest, String> {
-        let messages = if fold_system {
-            fold_system_messages(&request.messages)
+        let should_strip_meta_images = omit_meta_images
+            || !model_supports_vision(&target.wire_model_id, target.inference_profile.as_ref());
+        let base_messages = if should_strip_meta_images
+            && request
+                .messages
+                .iter()
+                .any(|m| m.is_meta && !m.images.is_empty())
+        {
+            strip_meta_tool_images(&request.messages)
         } else {
             request.messages.clone()
+        };
+        let messages = if fold_system {
+            fold_system_messages(&base_messages)
+        } else {
+            base_messages
         };
         let wire_request = ProviderRequest {
             allow_tools: request.allow_tools && !omit_tools,
@@ -7365,6 +7664,7 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                 let mut fold_system = false;
                 let mut omit_stream_options = false;
                 let mut omit_encrypted_reasoning = false;
+                let mut omit_meta_images = false;
                 let mut geo_healed = false;
                 let mut skip_gemini_explicit_cache = false;
                 let mut refreshed_401 = false;
@@ -7388,6 +7688,7 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                         fold_system,
                         omit_stream_options,
                         omit_encrypted_reasoning,
+                        omit_meta_images,
                     ) {
                         Ok(p) => p,
                         Err(detail) => {
@@ -7411,6 +7712,7 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                                 fold_system,
                                 omit_stream_options,
                                 omit_encrypted_reasoning,
+                                omit_meta_images,
                             ) {
                                 Ok(p) => p,
                                 Err(detail) => {
@@ -7425,6 +7727,7 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                         && !fold_system
                         && !omit_stream_options
                         && !omit_encrypted_reasoning
+                        && !omit_meta_images
                         && !geo_healed
                         && !skip_gemini_explicit_cache
                         && !refreshed_401
@@ -7432,7 +7735,7 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                         self.trace_id.clone()
                     } else {
                         format!(
-                            "{}-a{}{}{}{}{}{}{}{}",
+                            "{}-a{}{}{}{}{}{}{}{}{}",
                             self.trace_id,
                             total_attempts,
                             if omit_tools { "-notools" } else { "" },
@@ -7447,6 +7750,7 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                             } else {
                                 ""
                             },
+                            if omit_meta_images { "-noimg" } else { "" },
                             if geo_healed { "-geo" } else { "" },
                             if skip_gemini_explicit_cache {
                                 "-nogcache"
@@ -7724,6 +8028,25 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                                     && is_developer_instruction_unsupported_error(detail) =>
                                 {
                                     fold_system = true;
+                                    continue;
+                                }
+                                ProviderOutcome::HttpError {
+                                    status,
+                                    partial_text,
+                                    detail,
+                                } if metered_protocol.is_none()
+                                    && self.transport.allows_response_retry()
+                                    && !emitted_any
+                                    && partial_text.is_empty()
+                                    && *status == 400
+                                    && !omit_meta_images
+                                    && request
+                                        .messages
+                                        .iter()
+                                        .any(|m| m.is_meta && !m.images.is_empty())
+                                    && is_vision_unsupported_error(detail) =>
+                                {
+                                    omit_meta_images = true;
                                     continue;
                                 }
                                 ProviderOutcome::HttpError {
@@ -8563,7 +8886,17 @@ mod context_overflow_classification_tests {
         let p_default = make_provider(None);
         let target_default = &p_default.routes["gpt-5.4"][0];
         let prep = p_default
-            .prepare_for_target(&req, target_default, None, None, true, false, false, false)
+            .prepare_for_target(
+                &req,
+                target_default,
+                None,
+                None,
+                true,
+                false,
+                false,
+                false,
+                false,
+            )
             .unwrap();
         let body: Value = serde_json::from_slice(&prep.sealed.payload).unwrap();
         assert_eq!(body["stream_options"]["include_usage"], json!(true));
@@ -8573,7 +8906,17 @@ mod context_overflow_classification_tests {
         })));
         let target_unsup = &p_unsup.routes["gpt-5.4"][0];
         let prep_unsup = p_unsup
-            .prepare_for_target(&req, target_unsup, None, None, true, false, false, false)
+            .prepare_for_target(
+                &req,
+                target_unsup,
+                None,
+                None,
+                true,
+                false,
+                false,
+                false,
+                false,
+            )
             .unwrap();
         let body_unsup: Value = serde_json::from_slice(&prep_unsup.sealed.payload).unwrap();
         assert!(body_unsup.get("stream_options").is_none());
@@ -9022,5 +9365,202 @@ mod context_overflow_classification_tests {
             "failed Gemini cachedContents POST must be memoized across rounds"
         );
         assert_eq!(gen_hits.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn suffix_repetition_detector_catches_verbatim_loops_and_ignores_normal_code_and_tables() {
+        // 1. Short phrase loop split across misaligned 7-byte streaming chunks.
+        let mut det = StreamingSuffixRepetitionDetector::new();
+        let loop_phrase = "Wait, let me check. ";
+        let repeated = loop_phrase.repeat(120);
+        let mut hit = None;
+        for chunk in repeated.as_bytes().chunks(7) {
+            if let Some(found) = det.feed(chunk) {
+                hit = Some(found);
+                break;
+            }
+        }
+        let hit = hit.expect("must catch verbatim short-phrase repetition loop");
+        assert_eq!(hit.period_bytes, loop_phrase.len());
+        assert!(hit.repetitions >= 8);
+        assert!(hit.span_bytes >= 1024);
+
+        // 2. CJK reasoning repetition loop.
+        let mut det_cjk = StreamingSuffixRepetitionDetector::new();
+        let cjk_phrase = "让我再仔细检查一下这个边界条件。";
+        let hit_cjk = det_cjk
+            .feed(cjk_phrase.repeat(40).as_bytes())
+            .expect("must catch CJK verbatim repetition loop");
+        assert_eq!(hit_cjk.period_bytes, cjk_phrase.len());
+
+        // 3. Longer multi-sentence paragraph loop (300B x 5).
+        let mut det_para = StreamingSuffixRepetitionDetector::new();
+        let para = "Wait, let me reconsider the memory layout of the ring buffer header. \
+            If the write index wraps past capacity, we need to ensure the consumer pointer \
+            does not advance past the uncommitted tail before the memory fence settles. \
+            Let me double-check the exact arithmetic in step three.\n";
+        assert!(para.len() > 250);
+        let mut para_hit = None;
+        for _ in 0..6 {
+            if let Some(found) = det_para.feed(para.as_bytes()) {
+                para_hit = Some(found);
+                break;
+            }
+        }
+        let para_hit = para_hit.expect("must catch long paragraph 4x+ repetition");
+        assert_eq!(para_hit.period_bytes, para.len());
+        assert!(para_hit.repetitions >= 4);
+
+        // 4. Non-trigger on normal code with numbered cases/assertions, Markdown tables,
+        //    dividers, ASCII borders, whitespace, zero arrays, and base64 zero padding.
+        let normal_code: String = (0..120)
+            .map(|i| format!("    assert_eq!(compute_value({i}), expected[{i}]);\n"))
+            .collect();
+        let normal_table: String =
+            std::iter::once("| Id | Metric | Status |\n|---|---|---|\n".to_owned())
+                .chain((0..120).map(|i| format!("| row-{i:03} | {}.{} | pass |\n", i * 3, i % 10)))
+                .collect();
+        let markdown_divider = "|---".repeat(600);
+        let ascii_border = "=".repeat(3000);
+        let whitespace_run = "    \n".repeat(600);
+        let zero_array = "0, ".repeat(600);
+        let base64_zeros = "AAAA".repeat(600);
+        let short_repeat_fixture = "    assert_eq!(status, 200);\n".repeat(12); // ~348 B < 1024 B
+
+        for (label, sample) in [
+            ("normal_code", normal_code.as_str()),
+            ("normal_table", normal_table.as_str()),
+            ("markdown_divider", markdown_divider.as_str()),
+            ("ascii_border", ascii_border.as_str()),
+            ("whitespace_run", whitespace_run.as_str()),
+            ("zero_array", zero_array.as_str()),
+            ("base64_zeros", base64_zeros.as_str()),
+            ("short_repeat_fixture", short_repeat_fixture.as_str()),
+        ] {
+            let mut d = StreamingSuffixRepetitionDetector::new();
+            for chunk in sample.as_bytes().chunks(128) {
+                assert_eq!(
+                    d.feed(chunk),
+                    None,
+                    "detector must NOT false-trigger on {label}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn stream_decode_aborts_degenerate_thinking_loop_mid_stream_before_eof() {
+        struct EndlessLoopSseReader {
+            chunks_served: Arc<AtomicU64>,
+            buf: Vec<u8>,
+            pos: usize,
+        }
+        impl Read for EndlessLoopSseReader {
+            fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+                if self.pos >= self.buf.len() {
+                    let idx = self.chunks_served.fetch_add(1, Ordering::SeqCst);
+                    let delta_chunk = json!({
+                        "id": "chatcmpl-loop",
+                        "object": "chat.completion.chunk",
+                        "created": 1,
+                        "model": "deepseek-v4.1-flash",
+                        "choices": [{
+                            "index": 0,
+                            "delta": {
+                                "reasoning_content": if idx == 0 {
+                                    "Starting analysis of the build error.\n"
+                                } else {
+                                    "Wait, let me double-check the offset. "
+                                }
+                            },
+                            "finish_reason": null
+                        }]
+                    });
+                    self.buf = format!("data: {delta_chunk}\n\n").into_bytes();
+                    self.pos = 0;
+                }
+                let avail = &self.buf[self.pos..];
+                let n = avail.len().min(out.len());
+                out[..n].copy_from_slice(&avail[..n]);
+                self.pos += n;
+                Ok(n)
+            }
+        }
+
+        let chunks_served = Arc::new(AtomicU64::new(0));
+        let reader = EndlessLoopSseReader {
+            chunks_served: Arc::clone(&chunks_served),
+            buf: Vec::new(),
+            pos: 0,
+        };
+        let req = ProviderRequest::new(
+            "deepseek-v4.1-flash".into(),
+            vec![Message::text(super::super::types::Role::User, "hi")],
+            1,
+            false,
+        );
+        let prepared = prepare(
+            &req,
+            &RequestOptions {
+                protocol: Protocol::OpenAi,
+                route: RouteSpec::plain("http://127.0.0.1:1/v1", "sk-test"),
+                max_tokens: 16384,
+                temperature: None,
+                tools: None,
+                reasoning: None,
+            },
+        )
+        .unwrap();
+        let body = StreamingHttpBody {
+            status: 200,
+            reader: Box::new(reader),
+            retry_after_secs: None,
+            response_meta: UpstreamResponseMeta::default(),
+        };
+        let cancel = CancelToken::new();
+        let report = stream_decode(&prepared, body, "trace-loop", &mut |_| {}, &cancel);
+        match report.outcome {
+            ProviderOutcome::Dropped { detail, .. } => {
+                assert!(
+                    detail.starts_with(DEGENERATE_REPETITION_PREFIX),
+                    "expected degenerate repetition prefix, got: {detail}"
+                );
+                assert!(detail.contains("channel=thinking"), "{detail}");
+                assert!(detail.contains("period_bytes=38"), "{detail}");
+            }
+            other => panic!("expected ProviderOutcome::Dropped abort, got {other:?}"),
+        }
+        let served = chunks_served.load(Ordering::SeqCst);
+        assert!(
+            served < 80,
+            "stream_decode must abort early on endless repetition instead of reading endlessly (served {served} chunks)"
+        );
+    }
+
+    #[test]
+    fn model_supports_vision_respects_profile_and_known_text_only_families() {
+        assert!(!model_supports_vision("deepseek-v4.1-flash", None));
+        assert!(!model_supports_vision("deepseek-v4.1-flash-1017", None));
+        assert!(!model_supports_vision("deepseek-r1", None));
+        assert!(!model_supports_vision("qwen2.5-coder-32b", None));
+        assert!(model_supports_vision("deepseek-vl2", None));
+        assert!(model_supports_vision("claude-sonnet-4", None));
+        assert!(model_supports_vision("gpt-5.4", None));
+        assert!(model_supports_vision("gemini-2.5-pro", None));
+        assert!(model_supports_vision("fixture-model", None));
+
+        // Explicit inference profile overrides family defaults in both directions.
+        let no_vis = json!({"vision": false});
+        let with_caps = json!({"capabilities": ["text", "vision"]});
+        let text_only_mods = json!({"input_modalities": ["text"]});
+        assert!(!model_supports_vision("gpt-5.4", Some(&no_vis)));
+        assert!(model_supports_vision(
+            "deepseek-v4.1-flash",
+            Some(&with_caps)
+        ));
+        assert!(!model_supports_vision(
+            "claude-sonnet-4",
+            Some(&text_only_mods)
+        ));
     }
 }

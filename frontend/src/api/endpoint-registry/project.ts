@@ -6,6 +6,67 @@ import { buildProjectContinuityEndpoints } from './project-continuity';
 import type { CoordinatorProgressHistoryGroup, CoordinatorProgressHistoryPage, LeadDeliverablePage } from '../project-coordination.generated';
 
 import type { CoordinatorConversationPage, CoordinatorReportState, CoordinatorReportReadRequest, CoordinationBinding, CoordinatorProgressState, ProjectMessagePage } from '../project-coordination.generated';
+export interface CoordinationDeskStatus {
+  conversationId: string;
+  title: string;
+  status: 'running' | 'queued' | 'waiting' | 'blocked';
+  busy: boolean;
+  grantRevision: number;
+  assignmentId?: string;
+  resultRevision?: number;
+  turnId?: string;
+  briefPreview?: string;
+}
+export interface CoordinationSummaryTrophy {
+  assignmentId: string;
+  recipientId: string;
+  title: string;
+  resultRevision: number;
+  turnId: string;
+}
+export interface CoordinationSummaryQuestion {
+  conversationId: string;
+  turnId: string;
+  ordinal: number;
+  guidanceId: string;
+  blocking: boolean;
+  question: string;
+  defaultText: string;
+  createdAt: number;
+}
+export interface CoordinationSummaryReport {
+  turnId: string;
+  ordinal: number;
+  title: string;
+  kind: 'progress' | 'decision' | 'blocked' | 'delivery';
+  createdAt: number;
+  unread: boolean;
+}
+export interface CoordinationSummaryProgress {
+  board: NonNullable<CoordinatorProgressState['board']>;
+  commitments?: CoordinatorProgressState['commitments'];
+  translation?: CoordinatorProgressState['translation'];
+}
+export interface CoordinationProjectSummary {
+  kind: 'router' | 'watchdog' | 'project';
+  projectPath: string;
+  conversationId: string;
+  bindingRevision: number;
+  availability: 'unbound' | 'available' | 'unavailable';
+  busy: boolean;
+  activeWorkers: number;
+  deskStatuses: CoordinationDeskStatus[];
+  trophies: CoordinationSummaryTrophy[];
+  latestReport: CoordinationSummaryReport | null;
+  progress: CoordinationSummaryProgress | null;
+  openQuestionsCount: number;
+  openQuestions: CoordinationSummaryQuestion[];
+}
+export interface CoordinationSummary {
+  router: CoordinationProjectSummary | null;
+  watchdog: CoordinationProjectSummary | null;
+  projects: CoordinationProjectSummary[];
+}
 import type { RouterInstruction, RouterInstructionPage, RouterProjectsPage,
   RouterState, RouterWatchdogState } from '../router.generated';
 
@@ -247,6 +308,8 @@ export function createProjectEndpoints(ports: EndpointPorts) {
       get('/api/v4/project/board', { query: { path }, signal, timeout: COORDINATION_READ_TIMEOUT_MS, onError: 'null', coalesce: true }),
     coordination: (path: string, signal?: AbortSignal) =>
       get<CoordinationBinding>('/api/v4/project/coordination', { query: { path }, signal, timeout: COORDINATION_READ_TIMEOUT_MS, onError: 'throw', coalesce: true }),
+    coordinationSummary: (signal?: AbortSignal) =>
+      get<CoordinationSummary>('/api/v4/project/coordination/summary', { signal, timeout: COORDINATION_READ_TIMEOUT_MS, onError: 'throw', coalesce: true }),
     projectFollowUp: (path: string) =>
       get<ProjectFollowUp>('/api/v4/project/coordination/lifecycle',
         { query: { project_path: path }, onError: 'throw', coalesce: true }),

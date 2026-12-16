@@ -1,6 +1,21 @@
 // @vitest-environment jsdom
-import { describe, expect, it, vi } from 'vitest';
+import { beforeAll, describe, expect, it, vi } from 'vitest';
+import { setLanguage } from '../../../i18n';
+import zhMessages from '../../../i18n/locales/zh.json';
 import { createCinemaDirectorController, type CinemaApiFacade } from './controller';
+
+beforeAll(async () => {
+  const prevFetch = globalThis.fetch;
+  globalThis.fetch = vi.fn(async () => new Response(JSON.stringify(zhMessages), {
+    status: 200,
+    headers: { 'content-type': 'application/json' },
+  })) as unknown as typeof fetch;
+  try {
+    await setLanguage('zh');
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
+});
 
 function setupDom(): void {
   document.body.innerHTML = `
@@ -422,5 +437,144 @@ describe('cinema-director controller, categorized drawer, Video Theater & Intera
       path: 'slides/q4.mp4',
       redub: true,
     });
+    ctrl.dispose();
+  });
+
+  it('preserves lit-html DOM identity & video elements across drawer refreshes, escapes XSS, cleans up on dispose, and dispatches cross-studio handoffs', async () => {
+    setupDom();
+    const openMediaSpy = vi.fn();
+    const openPaperSpy = vi.fn();
+    const xssTitle = '<img src=x onerror=alert(1)>';
+    const xssCaption = '<script>alert(2)</script>';
+
+    const api: CinemaApiFacade = {
+      cinemaFileUrl: (cid, p) => `/api/v4/motion/cinema/file?conv_id=${encodeURIComponent(cid)}&path=${encodeURIComponent(p)}`,
+      cinemaWorkspace: vi.fn(async () => ({
+        data: {
+          conv_id: 'conv-1',
+          has_deliverables: true,
+          artifacts: [
+            {
+              path: 'renders/hero.mp4',
+              name: xssTitle,
+              category: 'video',
+              kind: 'video',
+              subtitle_vtt_path: 'renders/hero.vtt',
+            },
+            {
+              path: 'plates/keyframe.png',
+              name: 'Keyframe 01',
+              category: 'image',
+              kind: 'image',
+            },
+            {
+              path: 'reports/brief.pdf',
+              name: xssCaption,
+              category: 'document',
+              kind: 'document',
+            },
+          ],
+        },
+      })),
+      cinemaApproveQuote: vi.fn(async () => ({ ok: true })),
+      cinemaSubmitTaste: vi.fn(async () => ({ ok: true })),
+      cinemaSlidesManifest: vi.fn(async () => ({
+        data: {
+          ok: true,
+          editable: true,
+          title: xssTitle,
+          width: 1280,
+          height: 720,
+          slide_count: 1,
+          theme_preset: 'editorial_ink',
+          pages: [
+            {
+              page: 1,
+              title: xssTitle,
+              layout: 'image_focus',
+              notes: '',
+              elements: [
+                {
+                  elementId: 'p1-img',
+                  elementType: 'image',
+                  image: {
+                    src: '/api/v4/motion/cinema/file?conv_id=conv-1&path=plates/keyframe.png',
+                    alt: 'Hero visual',
+                  },
+                },
+              ],
+            },
+          ],
+        },
+      })),
+      cinemaSlidesPageHtmlUrl: (cid, p, page, rev) =>
+        `/api/v4/motion/cinema/slides/page-html?conv_id=${cid}&path=${encodeURIComponent(p)}&page=${page}&v=${rev || 1}`,
+      cinemaSlidesPatch: vi.fn(async () => ({ data: { ok: true } })),
+    };
+
+    const ctrl = createCinemaDirectorController({
+      getConvId: () => 'conv-1',
+      getApi: () => api,
+      sendPrompt: () => {},
+      fillPrompt: () => {},
+      showToast: () => {},
+      openInMediaStudio: openMediaSpy,
+      openInPaperReader: openPaperSpy,
+    });
+    ctrl.install(document);
+    await ctrl.refresh('conv-1');
+
+    // Open drawer and capture <video> node identity before second refresh.
+    document.getElementById('cinemaDrawerToggleBtn')?.click();
+    const drawer = document.getElementById('cinemaArtifactsDrawer')!;
+    expect(drawer.classList.contains('open')).toBe(true);
+    const videoElBefore = drawer.querySelector('video');
+    expect(videoElBefore).toBeTruthy();
+
+    // XSS regression: untrusted names render as escaped text with zero injected elements.
+    expect(drawer.querySelector('script')).toBeNull();
+    expect(drawer.querySelector('[onerror]')).toBeNull();
+    expect(drawer.textContent).toContain(xssTitle);
+    expect(drawer.textContent).toContain(xssCaption);
+
+    // Refreshing workspace patches in place and preserves <video> playback DOM identity.
+    await ctrl.refresh('conv-1');
+    expect(drawer.querySelector('video')).toBe(videoElBefore);
+
+    // Cross-studio handoff: Drawer image -> Media Studio
+    drawer.querySelector<HTMLButtonElement>('[data-cinema-action="refine-in-media"][data-cinema-modality="image"]')?.click();
+    expect(openMediaSpy).toHaveBeenCalledWith(expect.objectContaining({
+      modality: 'image',
+      assetUrl: expect.stringContaining('plates%2Fkeyframe.png'),
+      name: 'Keyframe 01',
+    }));
+
+    // Cross-studio handoff: Drawer PDF -> Paper Reader
+    drawer.querySelector<HTMLButtonElement>('[data-cinema-action="open-in-paper"]')?.click();
+    expect(openPaperSpy).toHaveBeenCalledWith(
+      expect.stringContaining('reports%2Fbrief.pdf'),
+      xssCaption,
+    );
+
+    // Cross-studio handoff: Slide Studio image element -> Media Studio
+    document.getElementById('launchStudio')?.click();
+    await vi.waitFor(() => {
+      expect(document.querySelector('[data-studio-action="refine-image-in-media"]')).toBeTruthy();
+    }, { timeout: 10000 });
+    const modal = document.getElementById('cinemaSlideStudioModal')!;
+    expect(modal.querySelector('script')).toBeNull();
+    expect(modal.querySelector('[onerror]')).toBeNull();
+    modal.querySelector<HTMLButtonElement>('[data-studio-action="refine-image-in-media"]')?.click();
+    expect(openMediaSpy).toHaveBeenCalledWith(expect.objectContaining({
+      modality: 'image',
+      assetUrl: '/api/v4/motion/cinema/file?conv_id=conv-1&path=plates/keyframe.png',
+    }));
+    expect(document.getElementById('cinemaSlideStudioModal')).toBeNull();
+
+    // Controller dispose() detaches document click/keydown listeners cleanly.
+    ctrl.dispose();
+    drawer.classList.add('open');
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    expect(drawer.classList.contains('open')).toBe(true);
   });
 });

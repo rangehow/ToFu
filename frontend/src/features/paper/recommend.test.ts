@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 /** Paper recommendation stream folds batch receipts into its live tool rows. */
 import { describe, expect, it } from 'vitest';
 import { applyRecommendEvent, newRecStream } from './recommend';

@@ -4,12 +4,14 @@
  * - Native Charts (chartType, title, categories, multi-series numeric grid)
  * - Native Tables (live editable spreadsheet cells, +Row, +Col)
  * - Shapes (shapeName, fill, border, opacity, inner label)
- * - Images (workspace src, fit, borderRadius, opacity, alt)
+ * - Images (workspace src, fit, borderRadius, opacity, alt, Refine in Media Studio)
  * - Geometry bounds ([x, y, w, h]) for every element
  * - Inserting new elements (+Text, +Shape, +Table, +Chart), duplicating & deleting
  * - Speaker notes with live spoken-duration estimate
+ *
+ * Rendered declaratively via `lit-html` to preserve input focus and DOM identity across re-renders.
  */
-import { escapeHtml } from "../../../html-safety";
+import { html, keyed, nothing, safeLitRender, type TemplateResult } from "./lit-render";
 import { t } from "../../../i18n";
 import {
   estimateSpokenSeconds,
@@ -25,19 +27,28 @@ export function editableElements(page: SlidePageManifest | null): SlideElementMa
   return page.elements.filter((el) => Boolean(el.elementId));
 }
 
-function renderBoundsEditor(bounds?: number[]): string {
+function renderBoundsEditor(bounds?: number[]): TemplateResult {
   const b = Array.isArray(bounds) && bounds.length === 4 ? bounds : [0, 0, 0, 0];
-  return `<div class="slide-studio-field">`
-    + `<label class="slide-studio-label">${escapeHtml(t("slideStudio.boundsLabel"))}</label>`
-    + `<div class="slide-studio-bounds-grid">`
-    + ["x", "y", "w", "h"].map((axis, idx) =>
-      `<label class="slide-studio-mini-field"><span>${axis.toUpperCase()}</span>`
-      + `<input type="number" step="1" class="slide-studio-input" data-studio-bound="${axis}" value="${escapeHtml(String(Math.round(Number(b[idx] || 0))))}" /></label>`,
-    ).join("")
-    + `</div></div>`;
+  return html`<div class="slide-studio-field">
+    <label class="slide-studio-label">${t("slideStudio.boundsLabel")}</label>
+    <div class="slide-studio-bounds-grid">
+      ${(["x", "y", "w", "h"] as const).map(
+        (axis, idx) => html`<label class="slide-studio-mini-field">
+          <span>${axis.toUpperCase()}</span>
+          <input
+            type="number"
+            step="1"
+            class="slide-studio-input"
+            data-studio-bound=${axis}
+            .value=${String(Math.round(Number(b[idx] || 0)))}
+          />
+        </label>`,
+      )}
+    </div>
+  </div>`;
 }
 
-function renderChartEditor(sel: SlideElementManifest): string {
+function renderChartEditor(sel: SlideElementManifest): TemplateResult {
   const ch = sel.chart || {};
   const ctype = String(ch.chartType || "column");
   const cats = Array.isArray(ch.categories) ? ch.categories.join(", ") : "";
@@ -45,93 +56,139 @@ function renderChartEditor(sel: SlideElementManifest): string {
     ? ch.series.map((s) => `${s.name || "Series"}: ${(Array.isArray(s.values) ? s.values : []).join(", ")}`).join("\n")
     : "";
   const types = ["column", "bar", "line", "pie", "doughnut", "area", "radar"];
-  return `<div class="slide-studio-type-box">`
-    + `<div class="slide-studio-label">${escapeHtml(t("slideStudio.chartEditor"))}</div>`
-    + `<div class="slide-studio-style-row">`
-    + `<label class="slide-studio-mini-field"><span>${escapeHtml(t("slideStudio.chartType"))}</span>`
-    + `<select class="slide-studio-select" data-studio-chart-type>`
-    + types.map((k) => `<option value="${k}"${ctype === k ? " selected" : ""}>${k}</option>`).join("")
-    + `</select></label>`
-    + `<label class="slide-studio-mini-field"><span>${escapeHtml(t("slideStudio.chartTitle"))}</span>`
-    + `<input type="text" class="slide-studio-input" data-studio-chart-title value="${escapeHtml(String(ch.title || ""))}" /></label>`
-    + `</div>`
-    + `<div class="slide-studio-field">`
-    + `<label class="slide-studio-label">${escapeHtml(t("slideStudio.chartCategories"))}</label>`
-    + `<input type="text" class="slide-studio-input" data-studio-chart-cats value="${escapeHtml(cats)}" />`
-    + `</div>`
-    + `<div class="slide-studio-field">`
-    + `<label class="slide-studio-label">${escapeHtml(t("slideStudio.chartSeries"))}</label>`
-    + `<textarea class="slide-studio-textarea" rows="4" data-studio-chart-series>${escapeHtml(seriesLines)}</textarea>`
-    + `</div></div>`;
+  return html`<div class="slide-studio-type-box">
+    <div class="slide-studio-label">${t("slideStudio.chartEditor")}</div>
+    <div class="slide-studio-style-row">
+      <label class="slide-studio-mini-field">
+        <span>${t("slideStudio.chartType")}</span>
+        <select class="slide-studio-select" data-studio-chart-type .value=${ctype}>
+          ${types.map((k) => html`<option value=${k} ?selected=${ctype === k}>${k}</option>`)}
+        </select>
+      </label>
+      <label class="slide-studio-mini-field">
+        <span>${t("slideStudio.chartTitle")}</span>
+        <input type="text" class="slide-studio-input" data-studio-chart-title .value=${String(ch.title || "")} />
+      </label>
+    </div>
+    <div class="slide-studio-field">
+      <label class="slide-studio-label">${t("slideStudio.chartCategories")}</label>
+      <input type="text" class="slide-studio-input" data-studio-chart-cats .value=${cats} />
+    </div>
+    <div class="slide-studio-field">
+      <label class="slide-studio-label">${t("slideStudio.chartSeries")}</label>
+      <textarea class="slide-studio-textarea" rows="4" data-studio-chart-series .value=${seriesLines}></textarea>
+    </div>
+  </div>`;
 }
 
-function renderTableEditor(sel: SlideElementManifest): string {
-  const rows = Array.isArray(sel.table?.rows) && sel.table!.rows!.length
-    ? sel.table!.rows!
-    : [["Header 1", "Header 2"], ["Value 1", "Value 2"]];
-  const gridHtml = rows
-    .map((row, rIdx) =>
-      `<tr data-studio-table-row="${rIdx}">`
-      + row.map((cell, cIdx) =>
-        `<td><input type="text" class="slide-studio-table-cell" data-table-r="${rIdx}" data-table-c="${cIdx}" value="${escapeHtml(String(cell ?? ""))}" /></td>`,
-      ).join("")
-      + `</tr>`,
-    )
-    .join("");
-  return `<div class="slide-studio-type-box">`
-    + `<div class="slide-studio-table-head">`
-    + `<span class="slide-studio-label">${escapeHtml(t("slideStudio.tableEditor"))}</span>`
-    + `<span class="slide-studio-table-btns">`
-    + `<button type="button" class="cinema-btn cinema-btn-secondary slide-mini-btn" data-studio-action="table-add-row">${escapeHtml(t("slideStudio.addRow"))}</button>`
-    + `<button type="button" class="cinema-btn cinema-btn-secondary slide-mini-btn" data-studio-action="table-add-col">${escapeHtml(t("slideStudio.addCol"))}</button>`
-    + `</span></div>`
-    + `<div class="slide-studio-table-scroll"><table class="slide-studio-table-grid" data-studio-table-grid><tbody>${gridHtml}</tbody></table></div>`
-    + `</div>`;
+function renderTableEditor(sel: SlideElementManifest, draftRows?: string[][] | null): TemplateResult {
+  const rows = Array.isArray(draftRows) && draftRows.length
+    ? draftRows
+    : Array.isArray(sel.table?.rows) && sel.table!.rows!.length
+      ? sel.table!.rows!
+      : [
+          [t("slideStudio.tableDefaultHeader", { n: 1 }), t("slideStudio.tableDefaultHeader", { n: 2 })],
+          [t("slideStudio.tableDefaultValue", { n: 1 }), t("slideStudio.tableDefaultValue", { n: 2 })],
+        ];
+  return html`<div class="slide-studio-type-box">
+    <div class="slide-studio-table-head">
+      <span class="slide-studio-label">${t("slideStudio.tableEditor")}</span>
+      <span class="slide-studio-table-btns">
+        <button type="button" class="cinema-btn cinema-btn-secondary slide-mini-btn" data-studio-action="table-add-row">${t("slideStudio.addRow")}</button>
+        <button type="button" class="cinema-btn cinema-btn-secondary slide-mini-btn" data-studio-action="table-add-col">${t("slideStudio.addCol")}</button>
+      </span>
+    </div>
+    <div class="slide-studio-table-scroll">
+      <table class="slide-studio-table-grid" data-studio-table-grid>
+        <tbody>
+          ${rows.map(
+            (row, rIdx) => html`<tr data-studio-table-row=${rIdx}>
+              ${row.map(
+                (cell, cIdx) => html`<td>
+                  <input
+                    type="text"
+                    class="slide-studio-table-cell"
+                    data-table-r=${rIdx}
+                    data-table-c=${cIdx}
+                    .value=${String(cell ?? "")}
+                  />
+                </td>`,
+              )}
+            </tr>`,
+          )}
+        </tbody>
+      </table>
+    </div>
+  </div>`;
 }
 
-function renderShapeEditor(sel: SlideElementManifest): string {
+function renderShapeEditor(sel: SlideElementManifest): TemplateResult {
   const sh = sel.shape || {};
   const shapeName = String(sh.shapeName || "roundRect");
   const shapes = ["roundRect", "rect", "ellipse", "diamond", "rightArrow", "chevron"];
-  return `<div class="slide-studio-type-box">`
-    + `<div class="slide-studio-label">${escapeHtml(t("slideStudio.shapeEditor"))}</div>`
-    + `<div class="slide-studio-style-row">`
-    + `<label class="slide-studio-mini-field"><span>Shape</span>`
-    + `<select class="slide-studio-select" data-studio-shape-name>`
-    + shapes.map((s) => `<option value="${s}"${shapeName === s ? " selected" : ""}>${s}</option>`).join("")
-    + `</select></label>`
-    + `<label class="slide-studio-mini-field"><span>${escapeHtml(t("slideStudio.shapeFill"))}</span>`
-    + `<input type="text" class="slide-studio-input" data-studio-shape-fill value="${escapeHtml(String(sh.fill || ""))}" placeholder="$primary" /></label>`
-    + `<label class="slide-studio-mini-field"><span>${escapeHtml(t("slideStudio.shapeBorder"))}</span>`
-    + `<input type="text" class="slide-studio-input" data-studio-shape-border value="${escapeHtml(String(sh.border || ""))}" placeholder="$hairline" /></label>`
-    + `<label class="slide-studio-mini-field"><span>${escapeHtml(t("slideStudio.opacity"))}</span>`
-    + `<input type="number" min="0" max="1" step="0.05" class="slide-studio-input" data-studio-shape-opacity value="${escapeHtml(String(sh.opacity ?? 1))}" /></label>`
-    + `</div>`
-    + `<div class="slide-studio-field">`
-    + `<label class="slide-studio-label">${escapeHtml(t("slideStudio.textContent"))}</label>`
-    + `<input type="text" class="slide-studio-input" data-studio-shape-text value="${escapeHtml(String(sh.text || ""))}" />`
-    + `</div></div>`;
+  return html`<div class="slide-studio-type-box">
+    <div class="slide-studio-label">${t("slideStudio.shapeEditor")}</div>
+    <div class="slide-studio-style-row">
+      <label class="slide-studio-mini-field">
+        <span>${t("slideStudio.shapeKindLabel")}</span>
+        <select class="slide-studio-select" data-studio-shape-name .value=${shapeName}>
+          ${shapes.map((s) => html`<option value=${s} ?selected=${shapeName === s}>${s}</option>`)}
+        </select>
+      </label>
+      <label class="slide-studio-mini-field">
+        <span>${t("slideStudio.shapeFill")}</span>
+        <input type="text" class="slide-studio-input" data-studio-shape-fill .value=${String(sh.fill || "")} placeholder="$primary" />
+      </label>
+      <label class="slide-studio-mini-field">
+        <span>${t("slideStudio.shapeBorder")}</span>
+        <input type="text" class="slide-studio-input" data-studio-shape-border .value=${String(sh.border || "")} placeholder="$hairline" />
+      </label>
+      <label class="slide-studio-mini-field">
+        <span>${t("slideStudio.opacity")}</span>
+        <input type="number" min="0" max="1" step="0.05" class="slide-studio-input" data-studio-shape-opacity .value=${String(sh.opacity ?? 1)} />
+      </label>
+    </div>
+    <div class="slide-studio-field">
+      <label class="slide-studio-label">${t("slideStudio.textContent")}</label>
+      <input type="text" class="slide-studio-input" data-studio-shape-text .value=${String(sh.text || "")} />
+    </div>
+  </div>`;
 }
 
-function renderImageEditor(sel: SlideElementManifest): string {
+function renderImageEditor(sel: SlideElementManifest, busy: boolean): TemplateResult {
   const im = sel.image || {};
   const fit = String(im.fit || "cover");
-  return `<div class="slide-studio-type-box">`
-    + `<div class="slide-studio-label">${escapeHtml(t("slideStudio.imageEditor"))}</div>`
-    + `<div class="slide-studio-field">`
-    + `<label class="slide-studio-label">${escapeHtml(t("slideStudio.imageSrc"))}</label>`
-    + `<input type="text" class="slide-studio-input" data-studio-img-src value="${escapeHtml(String(im.src || ""))}" />`
-    + `</div>`
-    + `<div class="slide-studio-style-row">`
-    + `<label class="slide-studio-mini-field"><span>${escapeHtml(t("slideStudio.imageFit"))}</span>`
-    + `<select class="slide-studio-select" data-studio-img-fit>`
-    + ["cover", "contain", "fill"].map((k) => `<option value="${k}"${fit === k ? " selected" : ""}>${k}</option>`).join("")
-    + `</select></label>`
-    + `<label class="slide-studio-mini-field"><span>Radius</span>`
-    + `<input type="number" min="0" max="120" step="2" class="slide-studio-input" data-studio-img-radius value="${escapeHtml(String(im.borderRadius ?? 0))}" /></label>`
-    + `<label class="slide-studio-mini-field"><span>${escapeHtml(t("slideStudio.opacity"))}</span>`
-    + `<input type="number" min="0" max="1" step="0.05" class="slide-studio-input" data-studio-img-opacity value="${escapeHtml(String(im.opacity ?? 1))}" /></label>`
-    + `</div></div>`;
+  return html`<div class="slide-studio-type-box">
+    <div class="slide-studio-label">${t("slideStudio.imageEditor")}</div>
+    <div class="slide-studio-field">
+      <label class="slide-studio-label">${t("slideStudio.imageSrc")}</label>
+      <input type="text" class="slide-studio-input" data-studio-img-src .value=${String(im.src || "")} />
+    </div>
+    <div class="slide-studio-style-row">
+      <label class="slide-studio-mini-field">
+        <span>${t("slideStudio.imageFit")}</span>
+        <select class="slide-studio-select" data-studio-img-fit .value=${fit}>
+          ${(["cover", "contain", "fill"] as const).map((k) => html`<option value=${k} ?selected=${fit === k}>${k}</option>`)}
+        </select>
+      </label>
+      <label class="slide-studio-mini-field">
+        <span>${t("slideStudio.imageRadiusLabel")}</span>
+        <input type="number" min="0" max="120" step="2" class="slide-studio-input" data-studio-img-radius .value=${String(im.borderRadius ?? 0)} />
+      </label>
+      <label class="slide-studio-mini-field">
+        <span>${t("slideStudio.opacity")}</span>
+        <input type="number" min="0" max="1" step="0.05" class="slide-studio-input" data-studio-img-opacity .value=${String(im.opacity ?? 1)} />
+      </label>
+    </div>
+    <div class="slide-studio-el-actions">
+      <button
+        type="button"
+        class="cinema-btn cinema-btn-secondary slide-mini-btn"
+        data-studio-action="refine-image-in-media"
+        ?disabled=${busy || !String(im.src || "").trim()}
+      >${t("slideStudio.refineInMediaStudio")}</button>
+    </div>
+  </div>`;
 }
 
 export function renderSlideInspectorPanel(args: {
@@ -140,16 +197,19 @@ export function renderSlideInspectorPanel(args: {
   page: SlidePageManifest | null;
   selectedElementId: string;
   busy: boolean;
+  draftTableRows?: string[][] | null;
   onSelectElement(eid: string): void;
 }): string {
-  const { panel, manifest, page, busy } = args;
+  const { panel, manifest, page, busy, draftTableRows } = args;
   const isEditable = manifest.editable === true;
   if (!isEditable) {
-    panel.innerHTML =
-      `<div class="slide-studio-readonly-note">`
-      + `<strong>${escapeHtml(t("slideStudio.readonlyTitle"))}</strong>`
-      + `<p>${escapeHtml(t("slideStudio.readonlyDesc"))}</p>`
-      + `</div>`;
+    safeLitRender(
+      html`<div class="slide-studio-readonly-note">
+        <strong>${t("slideStudio.readonlyTitle")}</strong>
+        <p>${t("slideStudio.readonlyDesc")}</p>
+      </div>`,
+      panel,
+    );
     return "";
   }
 
@@ -161,16 +221,6 @@ export function renderSlideInspectorPanel(args: {
   }
   const sel = elements.find((e) => e.elementId === selectedId) || null;
   const selStyle = sel?.style || {};
-
-  const optsHtml = elements
-    .map((el) => {
-      const eid = String(el.elementId || "");
-      const preview = (el.text || el.chart?.title || "").trim().replace(/\s+/g, " ").slice(0, 26);
-      const label = `[${el.elementType || "el"}] ${eid}${preview ? ` — ${preview}` : ""}`;
-      return `<option value="${escapeHtml(eid)}"${eid === selectedId ? " selected" : ""}>${escapeHtml(label)}</option>`;
-    })
-    .join("");
-
   const colorVal = safeColorOrToken(selStyle.color) || "";
   const fontSizeVal = typeof selStyle.fontSize === "number" ? String(selStyle.fontSize) : "";
   const isBold = selStyle.bold === true;
@@ -178,83 +228,143 @@ export function renderSlideInspectorPanel(args: {
   const alignVal = String(selStyle.align || "left");
   const etype = String(sel?.elementType || "");
 
-  let bodyEditor = "";
-  if (sel) {
-    if (etype === "text" || (etype !== "shape" && etype !== "chart" && etype !== "table" && etype !== "image" && typeof sel.text === "string")) {
-      bodyEditor =
-        `<div class="slide-studio-field">`
-        + `<label class="slide-studio-label">${escapeHtml(t("slideStudio.textContent"))}</label>`
-        + `<textarea class="slide-studio-textarea" rows="4" data-studio-el-text>${escapeHtml(String(sel.text || ""))}</textarea>`
-        + `</div>`
-        + `<div class="slide-studio-style-row">`
-        + `<label class="slide-studio-mini-field"><span>${escapeHtml(t("slideStudio.fontSize"))}</span><input type="number" min="10" max="120" step="1" class="slide-studio-input" data-studio-el-size value="${escapeHtml(fontSizeVal)}" placeholder="auto" /></label>`
-        + `<label class="slide-studio-mini-field"><span>${escapeHtml(t("slideStudio.color"))}</span><input type="text" class="slide-studio-input" data-studio-el-color value="${escapeHtml(colorVal)}" placeholder="$ink" /></label>`
-        + `<label class="slide-studio-mini-field"><span>${escapeHtml(t("slideStudio.align"))}</span><select class="slide-studio-select" data-studio-el-align>`
-        + `<option value="left"${alignVal === "left" ? " selected" : ""}>${escapeHtml(t("slideStudio.alignLeft"))}</option>`
-        + `<option value="center"${alignVal === "center" ? " selected" : ""}>${escapeHtml(t("slideStudio.alignCenter"))}</option>`
-        + `<option value="right"${alignVal === "right" ? " selected" : ""}>${escapeHtml(t("slideStudio.alignRight"))}</option>`
-        + `</select></label>`
-        + `<label class="slide-studio-check"><input type="checkbox" data-studio-el-bold${isBold ? " checked" : ""} /><span>${escapeHtml(t("slideStudio.bold"))}</span></label>`
-        + `<label class="slide-studio-check"><input type="checkbox" data-studio-el-italic${isItalic ? " checked" : ""} /><span>${escapeHtml(t("slideStudio.italic"))}</span></label>`
-        + `</div>`;
-    } else if (etype === "chart") {
-      bodyEditor = renderChartEditor(sel);
-    } else if (etype === "table") {
-      bodyEditor = renderTableEditor(sel);
-    } else if (etype === "shape") {
-      bodyEditor = renderShapeEditor(sel);
-    } else if (etype === "image") {
-      bodyEditor = renderImageEditor(sel);
-    }
-    bodyEditor += renderBoundsEditor(sel.bounds);
-    bodyEditor += `<div class="slide-studio-el-actions">`
-      + `<button type="button" class="cinema-btn cinema-btn-secondary" data-studio-action="duplicate-el"${busy ? " disabled" : ""}>${escapeHtml(t("slideStudio.duplicateEl"))}</button>`
-      + `<button type="button" class="cinema-btn cinema-btn-secondary" data-studio-action="delete-el"${busy ? " disabled" : ""}>${escapeHtml(t("slideStudio.deleteEl"))}</button>`
-      + `</div>`;
-  }
-
   const notesText = String(page?.notes || "");
   const estSec = estimateSpokenSeconds(notesText);
+  const pageKey = String(page?.page ?? "0");
 
-  panel.innerHTML =
-    `<div class="slide-studio-add-bar">`
-    + `<span class="slide-studio-label">${escapeHtml(t("slideStudio.addElementLabel"))}</span>`
-    + `<div class="slide-studio-add-btns">`
-    + `<button type="button" class="cinema-btn cinema-btn-secondary slide-mini-btn" data-studio-action="add-el" data-el-type="text"${busy ? " disabled" : ""}>${escapeHtml(t("slideStudio.addText"))}</button>`
-    + `<button type="button" class="cinema-btn cinema-btn-secondary slide-mini-btn" data-studio-action="add-el" data-el-type="shape"${busy ? " disabled" : ""}>${escapeHtml(t("slideStudio.addShape"))}</button>`
-    + `<button type="button" class="cinema-btn cinema-btn-secondary slide-mini-btn" data-studio-action="add-el" data-el-type="table"${busy ? " disabled" : ""}>${escapeHtml(t("slideStudio.addTable"))}</button>`
-    + `<button type="button" class="cinema-btn cinema-btn-secondary slide-mini-btn" data-studio-action="add-el" data-el-type="chart"${busy ? " disabled" : ""}>${escapeHtml(t("slideStudio.addChart"))}</button>`
-    + `</div></div>`
-    + `<div class="slide-studio-field">`
-    + `<label class="slide-studio-label">${escapeHtml(t("slideStudio.selectElement"))}</label>`
-    + `<select class="slide-studio-select" data-studio-el-select>${optsHtml || `<option value="">${escapeHtml(t("slideStudio.noElements"))}</option>`}</select>`
-    + `</div>`
-    + bodyEditor
-    + `<div class="slide-studio-field slide-studio-notes-field">`
-    + `<label class="slide-studio-label">${escapeHtml(t("slideStudio.notesLabel"))}</label>`
-    + `<textarea class="slide-studio-textarea" rows="3" data-studio-notes placeholder="${escapeHtml(t("slideStudio.notesPlaceholder"))}">${escapeHtml(notesText)}</textarea>`
-    + `<span class="slide-studio-notes-pace" data-studio-notes-pace>${escapeHtml(t("slideStudio.notesPaceHint", { chars: String(notesText.trim().length), sec: String(estSec) }))}</span>`
-    + `</div>`
-    + `<div class="slide-studio-save-bar">`
-    + `<button type="button" class="cinema-btn cinema-btn-primary" data-studio-action="save-page"${busy ? " disabled" : ""}>${escapeHtml(t("slideStudio.savePage"))}</button>`
-    + `<button type="button" class="cinema-btn cinema-btn-secondary" data-studio-action="ai-rewrite-page">${escapeHtml(t("slideStudio.aiRewritePage"))}</button>`
-    + `</div>`;
+  let bodyEditor: unknown = nothing;
+  if (sel) {
+    let typeSpecific: TemplateResult | typeof nothing = nothing;
+    if (etype === "text" || (etype !== "shape" && etype !== "chart" && etype !== "table" && etype !== "image" && typeof sel.text === "string")) {
+      typeSpecific = html`
+        <div class="slide-studio-field">
+          <label class="slide-studio-label">${t("slideStudio.textContent")}</label>
+          <textarea class="slide-studio-textarea" rows="4" data-studio-el-text .value=${String(sel.text || "")}></textarea>
+        </div>
+        <div class="slide-studio-style-row">
+          <label class="slide-studio-mini-field">
+            <span>${t("slideStudio.fontSize")}</span>
+            <input
+              type="number"
+              min="10"
+              max="120"
+              step="1"
+              class="slide-studio-input"
+              data-studio-el-size
+              .value=${fontSizeVal}
+              placeholder=${t("slideStudio.fontSizeAutoPlaceholder")}
+            />
+          </label>
+          <label class="slide-studio-mini-field">
+            <span>${t("slideStudio.color")}</span>
+            <input type="text" class="slide-studio-input" data-studio-el-color .value=${colorVal} placeholder="$ink" />
+          </label>
+          <label class="slide-studio-mini-field">
+            <span>${t("slideStudio.align")}</span>
+            <select class="slide-studio-select" data-studio-el-align .value=${alignVal}>
+              <option value="left" ?selected=${alignVal === "left"}>${t("slideStudio.alignLeft")}</option>
+              <option value="center" ?selected=${alignVal === "center"}>${t("slideStudio.alignCenter")}</option>
+              <option value="right" ?selected=${alignVal === "right"}>${t("slideStudio.alignRight")}</option>
+            </select>
+          </label>
+          <label class="slide-studio-check">
+            <input type="checkbox" data-studio-el-bold .checked=${isBold} />
+            <span>${t("slideStudio.bold")}</span>
+          </label>
+          <label class="slide-studio-check">
+            <input type="checkbox" data-studio-el-italic .checked=${isItalic} />
+            <span>${t("slideStudio.italic")}</span>
+          </label>
+        </div>
+      `;
+    } else if (etype === "chart") {
+      typeSpecific = renderChartEditor(sel);
+    } else if (etype === "table") {
+      typeSpecific = renderTableEditor(sel, draftTableRows);
+    } else if (etype === "shape") {
+      typeSpecific = renderShapeEditor(sel);
+    } else if (etype === "image") {
+      typeSpecific = renderImageEditor(sel, busy);
+    }
 
-  const selEl = panel.querySelector<HTMLSelectElement>("[data-studio-el-select]");
-  selEl?.addEventListener("change", () => {
-    args.onSelectElement(selEl.value);
-  });
+    bodyEditor = keyed(
+      `${pageKey}:${selectedId}:${etype}`,
+      html`
+        ${typeSpecific}
+        ${renderBoundsEditor(sel.bounds)}
+        <div class="slide-studio-el-actions">
+          <button type="button" class="cinema-btn cinema-btn-secondary" data-studio-action="duplicate-el" ?disabled=${busy}>${t("slideStudio.duplicateEl")}</button>
+          <button type="button" class="cinema-btn cinema-btn-secondary" data-studio-action="delete-el" ?disabled=${busy}>${t("slideStudio.deleteEl")}</button>
+        </div>
+      `,
+    );
+  }
 
-  const notesEl = panel.querySelector<HTMLTextAreaElement>("[data-studio-notes]");
-  const paceEl = panel.querySelector<HTMLElement>("[data-studio-notes-pace]");
-  notesEl?.addEventListener("input", () => {
-    if (!paceEl) return;
-    const raw = notesEl.value.trim();
-    paceEl.textContent = t("slideStudio.notesPaceHint", {
-      chars: String(raw.length),
-      sec: String(estimateSpokenSeconds(raw)),
-    });
-  });
+  safeLitRender(
+    html`
+      <div class="slide-studio-add-bar">
+        <span class="slide-studio-label">${t("slideStudio.addElementLabel")}</span>
+        <div class="slide-studio-add-btns">
+          <button type="button" class="cinema-btn cinema-btn-secondary slide-mini-btn" data-studio-action="add-el" data-el-type="text" ?disabled=${busy}>${t("slideStudio.addText")}</button>
+          <button type="button" class="cinema-btn cinema-btn-secondary slide-mini-btn" data-studio-action="add-el" data-el-type="shape" ?disabled=${busy}>${t("slideStudio.addShape")}</button>
+          <button type="button" class="cinema-btn cinema-btn-secondary slide-mini-btn" data-studio-action="add-el" data-el-type="table" ?disabled=${busy}>${t("slideStudio.addTable")}</button>
+          <button type="button" class="cinema-btn cinema-btn-secondary slide-mini-btn" data-studio-action="add-el" data-el-type="chart" ?disabled=${busy}>${t("slideStudio.addChart")}</button>
+        </div>
+      </div>
+
+      <div class="slide-studio-field">
+        <label class="slide-studio-label">${t("slideStudio.selectElement")}</label>
+        <select
+          class="slide-studio-select"
+          data-studio-el-select
+          .value=${selectedId}
+          @change=${(ev: Event) => args.onSelectElement((ev.currentTarget as HTMLSelectElement).value)}
+        >
+          ${elements.length
+            ? elements.map((el) => {
+                const eid = String(el.elementId || "");
+                const preview = (el.text || el.chart?.title || "").trim().replace(/\s+/g, " ").slice(0, 26);
+                const label = `[${el.elementType || "el"}] ${eid}${preview ? ` — ${preview}` : ""}`;
+                return html`<option value=${eid} ?selected=${eid === selectedId}>${label}</option>`;
+              })
+            : html`<option value="">${t("slideStudio.noElements")}</option>`}
+        </select>
+      </div>
+
+      ${bodyEditor}
+
+      ${keyed(
+        pageKey,
+        html`<div class="slide-studio-field slide-studio-notes-field">
+          <label class="slide-studio-label">${t("slideStudio.notesLabel")}</label>
+          <textarea
+            class="slide-studio-textarea"
+            rows="3"
+            data-studio-notes
+            placeholder=${t("slideStudio.notesPlaceholder")}
+            .value=${notesText}
+            @input=${(ev: Event) => {
+              const raw = (ev.currentTarget as HTMLTextAreaElement).value.trim();
+              const paceEl = panel.querySelector<HTMLElement>("[data-studio-notes-pace]");
+              if (paceEl) {
+                paceEl.textContent = t("slideStudio.notesPaceHint", {
+                  chars: String(raw.length),
+                  sec: String(estimateSpokenSeconds(raw)),
+                });
+              }
+            }}
+          ></textarea>
+          <span class="slide-studio-notes-pace" data-studio-notes-pace>${t("slideStudio.notesPaceHint", { chars: String(notesText.trim().length), sec: String(estSec) })}</span>
+        </div>`,
+      )}
+
+      <div class="slide-studio-save-bar">
+        <button type="button" class="cinema-btn cinema-btn-primary" data-studio-action="save-page" ?disabled=${busy}>${t("slideStudio.savePage")}</button>
+        <button type="button" class="cinema-btn cinema-btn-secondary" data-studio-action="ai-rewrite-page">${t("slideStudio.aiRewritePage")}</button>
+      </div>
+    `,
+    panel,
+  );
 
   return selectedId;
 }
@@ -407,6 +517,14 @@ export function collectInspectorOps(
   const notesValue = notesEl ? notesEl.value : String(page?.notes || "");
   const notesChanged = Boolean(notesEl) && notesValue !== String(page?.notes || "");
   return { ops, notesChanged, notesValue };
+}
+
+export function renderThemeSwatchDotsTemplate(colors?: Record<string, string>): TemplateResult {
+  const pal = colors || {};
+  return html`${(["bg", "accent", "ink"] as const).map((k) => {
+    const hex = safeHex(pal[k]);
+    return hex ? html`<span class="slides-swatch-dot" style=${`background:${hex}`}></span>` : nothing;
+  })}`;
 }
 
 export function renderThemeSwatchDots(colors?: Record<string, string>): string {

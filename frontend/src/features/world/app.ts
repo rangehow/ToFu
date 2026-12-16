@@ -828,6 +828,9 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
       const desk = [...office.documents, ...arrived].find(each => each.id === target.id);
       const source = desk || office.trophies.find(each => each.id === target.id);
       if (!source) return;
+      // Hydrate the owning team's full sources on demand (e.g. full report body
+      // when seeded from the lightweight batched coordination summary).
+      live.ensureTeamDetails?.(source.team);
       // A deliverable opens itself (report card, Worker result), not its author's conversation.
       const item = deliverableOf(source);
       if (item && deliverables.open(item)) {

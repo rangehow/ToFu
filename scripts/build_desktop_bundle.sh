@@ -57,6 +57,54 @@ STAGE_ARGS=()
 [[ -n "$BIN_DIR" ]] && STAGE_ARGS+=(--bin-dir "$BIN_DIR")
 scripts/stage_native_bundle.sh "${STAGE_ARGS[@]}" "$STAGE" "$VERSION"
 
+SERVER_COMMIT="$(git -C "$ROOT" rev-parse HEAD 2>/dev/null || echo unknown)"
+FRONTEND_TREE_SHA=""
+if command -v node >/dev/null 2>&1 && [[ -f "$ROOT/scripts/frontend_bundle_digest.mjs" ]]; then
+  FRONTEND_TREE_SHA="$(node "$ROOT/scripts/frontend_bundle_digest.mjs" --project "$STAGE" --quiet | node -e 'const d = JSON.parse(require("node:fs").readFileSync(0,"utf8")); process.stdout.write(d.treeSha256 || "");' 2>/dev/null || true)"
+fi
+BUILD_FINGERPRINT="rust-native:${VERSION}:${SERVER_COMMIT:0:12}:${FRONTEND_TREE_SHA:0:12}"
+
+write_attestation() {
+  local artifact="$1"
+  local os_name="$2"
+  local arch_name="$3"
+  local fmt="$4"
+  local label="$5"
+  local sha_file="${artifact}.sha256"
+  local sha_val=""
+  if [[ -f "$sha_file" ]]; then
+    sha_val="$(awk '{print tolower($1)}' "$sha_file" | tr -d '[:space:]')"
+  elif command -v sha256sum >/dev/null 2>&1; then
+    sha_val="$(sha256sum "$artifact" | awk '{print tolower($1)}')"
+  elif command -v shasum >/dev/null 2>&1; then
+    sha_val="$(shasum -a 256 "$artifact" | awk '{print tolower($1)}')"
+  fi
+  local size_bytes
+  size_bytes="$(wc -c < "$artifact" | tr -d '[:space:]')"
+  local built_at
+  built_at="$(date +%s)"
+  local fname
+  fname="$(basename "$artifact")"
+  cat > "${artifact}.attestation.json" <<JSON
+{
+  "filename": "${fname}",
+  "os": "${os_name}",
+  "arch": "${arch_name}",
+  "label": "${label}",
+  "version": "${VERSION}",
+  "kind": "full",
+  "source": "built",
+  "runtime_kind": "rust-native",
+  "format": "${fmt}",
+  "size": ${size_bytes},
+  "sha256": "${sha_val}",
+  "server_commit": "${SERVER_COMMIT}",
+  "build_fingerprint": "${BUILD_FINGERPRINT}",
+  "built_at": ${built_at}
+}
+JSON
+}
+
 # Desktop entry payload. `Tofu` is the same binary; argv[0] selects the
 # launcher. Native Windows keeps the `.exe` suffix and does not take the Linux
 # menu/install metadata.
@@ -83,11 +131,19 @@ case "$(uname -s)" in
     if command -v sha256sum >/dev/null 2>&1; then
       (cd "$OUT" && sha256sum "$(basename "$TARBALL")" > "$(basename "$TARBALL").sha256")
     fi
+    write_attestation "$TARBALL" "linux" "$ARCH" "tar.gz" "Linux (${ARCH}) native bundle"
     echo "built: $TARBALL"
     if [[ "$BUILD_DEB" -eq 1 ]]; then
       if command -v dpkg-deb >/dev/null 2>&1; then
         echo "note: the .deb installs under /opt; use the tarball for a writable per-user app root"
         desktop/build-deb.sh "$STAGE" "$VERSION" "$OUT"
+        DEB_FILE="$OUT/Tofu-${VERSION}-linux-${ARCH}.deb"
+        if [[ -f "$DEB_FILE" ]]; then
+          if command -v sha256sum >/dev/null 2>&1; then
+            (cd "$OUT" && sha256sum "$(basename "$DEB_FILE")" > "$(basename "$DEB_FILE").sha256")
+          fi
+          write_attestation "$DEB_FILE" "linux" "$ARCH" "deb" "Linux (${ARCH}) .deb package"
+        fi
       else
         echo "skipped .deb: dpkg-deb not installed"
       fi
@@ -155,6 +211,7 @@ PLIST
         xcrun stapler staple "$DMG"
       fi
       (cd "$OUT" && shasum -a 256 "$(basename "$DMG")" > "$(basename "$DMG").sha256")
+      write_attestation "$DMG" "macos" "$ARCH" "dmg" "macOS (${ARCH}) DMG"
       echo "built: $DMG"
     else
       echo "staged macOS app: $APP (hdiutil unavailable; unsigned local build)"
@@ -246,16 +303,43 @@ PLIST
     "$POWERSHELL" -NoProfile -NonInteractive -Command "
 \$ErrorActionPreference = 'Stop'
 \$ProgressPreference = 'SilentlyContinue'
+Add-Type -AssemblyName System.IO.Compression.FileSystem
 \$stage = $(ps_quote "$STAGE_WIN")
 \$zip = $(ps_quote "$ZIP_WIN")
 \$sha = $(ps_quote "$SHA_WIN")
 \$name = $(ps_quote "$(basename "$ZIP")")
+\$parseErrors = \$null
+[void][System.Management.Automation.Language.Parser]::ParseFile((Join-Path \$stage 'Create-Tofu-Shortcut.ps1'), [ref]\$null, [ref]\$parseErrors)
+if (\$parseErrors -and \$parseErrors.Count -gt 0) {
+  throw ('Create-Tofu-Shortcut.ps1 parse error: ' + \$parseErrors[0].Message)
+}
 Compress-Archive -Path (\$stage + '\*') -DestinationPath \$zip -CompressionLevel Optimal -Force
+\$archive = [System.IO.Compression.ZipFile]::OpenRead(\$zip)
+try {
+  \$entries = \$archive.Entries | ForEach-Object { \$_.FullName.Replace('\', '/') }
+  foreach (\$req in @('Tofu.exe', 'bin/tofu-server.exe', 'static/vite/manifest.json', 'README-Windows.txt', 'Create-Tofu-Shortcut.ps1')) {
+    if (-not (\$entries -contains \$req)) {
+      throw ('ZIP missing required entry: ' + \$req)
+    }
+  }
+  \$bad = \$entries | Where-Object { \$_ -match '(^|/)_internal/|\\.bmp\$|\\.nsi\$' }
+  if (\$bad) {
+    throw ('ZIP contains forbidden legacy artifact: ' + (\$bad -join ', '))
+  }
+} finally {
+  \$archive.Dispose()
+}
 \$hash = (Get-FileHash -LiteralPath \$zip -Algorithm SHA256).Hash.ToLowerInvariant()
 [System.IO.File]::WriteAllText(\$sha, \"\$hash  \$name\" + [char]10)
 "
     [[ -s "$ZIP" ]] || { echo "zip was not created: $ZIP" >&2; exit 1; }
     [[ -s "$ZIP.sha256" ]] || { echo "checksum was not created: $ZIP.sha256" >&2; exit 1; }
+    if [[ "$ARCH" == "aarch64" ]]; then
+      WIN_LABEL="Windows (ARM64) portable ZIP"
+    else
+      WIN_LABEL="Windows (x64) portable ZIP"
+    fi
+    write_attestation "$ZIP" "windows" "$ARCH" "zip" "$WIN_LABEL"
     echo "built: $ZIP"
     ;;
   *)

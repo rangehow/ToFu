@@ -31,6 +31,9 @@ use tofu_resource_fabric::{
 /// Default line/byte read ceilings matching the bounded `read_file` surface.
 pub const DEFAULT_READ_MAX_LINES: usize = 800;
 pub const DEFAULT_READ_MAX_BYTES: usize = 64 * 1024;
+/// Inline image transport ceiling aligned with OpenAI / Anthropic / Gemini
+/// multimodal image request limits (20 MiB).
+pub const MAX_INLINE_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 pub use tofu_resource_fabric::workspace_file::HARD_READ_MAX_BYTES;
 
 static TEMP_NONCE: AtomicU64 = AtomicU64::new(1);
@@ -524,17 +527,218 @@ pub struct SeenReadEntry {
     pub enclosing_full_file: bool,
 }
 
-/// Per-Turn exact tracker of seen workspace paths (for `enforce_read_before_edit`)
-/// and active-epoch file reads (for zero-hyperparameter fresh-unchanged dedup).
+/// Detected image format & optional pixel dimensions parsed purely from file
+/// magic bytes and headers (zero external decoder subprocesses).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DetectedImageInfo {
+    pub mime: &'static str,
+    pub dimensions: Option<(u32, u32)>,
+}
+
+/// Multimodal image block returned by `read_file` when a PNG, JPEG, WebP, or
+/// GIF image is detected via magic bytes.
+#[derive(Debug, Clone)]
+pub struct ReadFileImageBlock {
+    pub path: String,
+    pub mime: &'static str,
+    pub total_bytes: u64,
+    pub dimensions: Option<(u32, u32)>,
+    pub caption: String,
+    pub image: crate::engine::types::MessageImage,
+}
+
+/// Full multimodal result of [`tool_read_file_multimodal`].
+#[derive(Debug, Clone)]
+pub struct ReadFileOutput {
+    pub text: String,
+    pub images: Vec<ReadFileImageBlock>,
+    pub is_error: bool,
+}
+
+fn parse_png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 24 || &bytes[12..16] != b"IHDR" {
+        return None;
+    }
+    let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    (w > 0 && h > 0).then_some((w, h))
+}
+
+fn parse_gif_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 10 {
+        return None;
+    }
+    let w = u16::from_le_bytes([bytes[6], bytes[7]]) as u32;
+    let h = u16::from_le_bytes([bytes[8], bytes[9]]) as u32;
+    (w > 0 && h > 0).then_some((w, h))
+}
+
+fn parse_webp_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 24 {
+        return None;
+    }
+    match &bytes[12..16] {
+        b"VP8X" if bytes.len() >= 30 => {
+            let w = 1
+                + (u32::from(bytes[24])
+                    | (u32::from(bytes[25]) << 8)
+                    | (u32::from(bytes[26]) << 16));
+            let h = 1
+                + (u32::from(bytes[27])
+                    | (u32::from(bytes[28]) << 8)
+                    | (u32::from(bytes[29]) << 16));
+            (w > 0 && h > 0).then_some((w, h))
+        }
+        b"VP8 " if bytes.len() >= 30 && bytes[23..26] == [0x9D, 0x01, 0x2A] => {
+            let w = u32::from(u16::from_le_bytes([bytes[26], bytes[27]]) & 0x3FFF);
+            let h = u32::from(u16::from_le_bytes([bytes[28], bytes[29]]) & 0x3FFF);
+            (w > 0 && h > 0).then_some((w, h))
+        }
+        b"VP8L" if bytes.len() >= 25 && bytes[20] == 0x2F => {
+            let bits = u32::from_le_bytes([bytes[21], bytes[22], bytes[23], bytes[24]]);
+            let w = (bits & 0x3FFF) + 1;
+            let h = ((bits >> 14) & 0x3FFF) + 1;
+            Some((w, h))
+        }
+        _ => None,
+    }
+}
+
+fn parse_jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 4 {
+        return None;
+    }
+    let mut pos = 2usize;
+    while pos + 1 < bytes.len() {
+        while pos < bytes.len() && bytes[pos] != 0xFF {
+            pos += 1;
+        }
+        while pos < bytes.len() && bytes[pos] == 0xFF {
+            pos += 1;
+        }
+        if pos >= bytes.len() {
+            break;
+        }
+        let marker = bytes[pos];
+        pos += 1;
+        // EOI or SOS terminates header scan.
+        if marker == 0xD9 || marker == 0xDA {
+            break;
+        }
+        // Standalone markers carry no length field.
+        if matches!(marker, 0x01 | 0xD0..=0xD8) {
+            continue;
+        }
+        if pos + 2 > bytes.len() {
+            break;
+        }
+        let seg_len = usize::from(u16::from_be_bytes([bytes[pos], bytes[pos + 1]]));
+        if seg_len < 2 || pos + seg_len > bytes.len() {
+            break;
+        }
+        if matches!(
+            marker,
+            0xC0 | 0xC1
+                | 0xC2
+                | 0xC3
+                | 0xC5
+                | 0xC6
+                | 0xC7
+                | 0xC9
+                | 0xCA
+                | 0xCB
+                | 0xCD
+                | 0xCE
+                | 0xCF
+        ) && pos + 7 <= bytes.len()
+        {
+            let h = u32::from(u16::from_be_bytes([bytes[pos + 3], bytes[pos + 4]]));
+            let w = u32::from(u16::from_be_bytes([bytes[pos + 5], bytes[pos + 6]]));
+            if w > 0 && h > 0 {
+                return Some((w, h));
+            }
+        }
+        pos += seg_len;
+    }
+    None
+}
+
+/// Detect PNG, JPEG, WebP, or GIF image files strictly from magic bytes.
+pub fn detect_image_magic(bytes: &[u8]) -> Option<DetectedImageInfo> {
+    if bytes.len() >= 8 && bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Some(DetectedImageInfo {
+            mime: "image/png",
+            dimensions: parse_png_dimensions(bytes),
+        });
+    }
+    if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+        return Some(DetectedImageInfo {
+            mime: "image/jpeg",
+            dimensions: parse_jpeg_dimensions(bytes),
+        });
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some(DetectedImageInfo {
+            mime: "image/webp",
+            dimensions: parse_webp_dimensions(bytes),
+        });
+    }
+    if bytes.len() >= 6 && (bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) {
+        return Some(DetectedImageInfo {
+            mime: "image/gif",
+            dimensions: parse_gif_dimensions(bytes),
+        });
+    }
+    None
+}
+
+/// Per-Turn exact tracker of seen workspace paths (for `enforce_read_before_edit`),
+/// active-epoch file reads (for zero-hyperparameter fresh-unchanged dedup), and
+/// verified multimodal images staged by `read_file`.
 #[derive(Default)]
 pub struct ReadFileTracker {
     seen_paths: HashSet<PathBuf>,
     seen_reads: HashMap<(PathBuf, ReadRangeKey), SeenReadEntry>,
+    vision_disabled: bool,
+    pending_images: Vec<(String, String, crate::engine::types::MessageImage)>,
 }
 
 impl ReadFileTracker {
     pub fn contains_path(&self, path: &Path) -> bool {
         self.seen_paths.contains(path)
+    }
+
+    /// Control whether `read_file` stages verified image bytes for multimodal
+    /// vision injection (defaults to `true`; disable for known text-only models).
+    pub fn set_vision_enabled(&mut self, enabled: bool) {
+        self.vision_disabled = !enabled;
+    }
+
+    pub fn vision_enabled(&self) -> bool {
+        !self.vision_disabled
+    }
+
+    /// Stage a verified image read during `read_file` for session-level vision injection.
+    pub fn stage_image(
+        &mut self,
+        call_id: String,
+        caption: String,
+        image: crate::engine::types::MessageImage,
+    ) {
+        self.pending_images.push((call_id, caption, image));
+    }
+
+    /// Drain staged `read_file` images in arrival order.
+    pub fn drain_staged_images(&mut self) -> Vec<(String, crate::engine::types::MessageImage)> {
+        self.pending_images
+            .drain(..)
+            .map(|(_, caption, image)| (caption, image))
+            .collect()
+    }
+
+    /// Clear any staged `read_file` images (e.g. discarded speculative batch).
+    pub fn clear_staged_images(&mut self) {
+        self.pending_images.clear();
     }
 
     /// Mark a path as seen in the session (for session-level `read_before_edit`
@@ -636,6 +840,7 @@ fn read_single_file(
     args: &Value,
     read: &impl Fn(&str, usize) -> Result<ReadPayload, String>,
     dedup: Option<&ReadDedupContext<'_>>,
+    staged_out: &mut Vec<ReadFileImageBlock>,
 ) -> Result<String, String> {
     let range_key = ReadRangeKey::from_args(args);
     let max_bytes = range_key.max_bytes;
@@ -650,7 +855,75 @@ fn read_single_file(
     } else {
         max_bytes
     };
-    let payload = read(rel, read_cap)?;
+    let mut payload = read(rel, read_cap)?;
+    if let Some(mut img_info) = detect_image_magic(&payload.bytes) {
+        if payload.total_bytes > MAX_INLINE_IMAGE_BYTES as u64 {
+            return Err(format!(
+                "Error reading {rel}: image file ({}, {} bytes) exceeds {} byte inline image limit",
+                img_info.mime, payload.total_bytes, MAX_INLINE_IMAGE_BYTES
+            ));
+        }
+        if payload.truncated {
+            let full_cap = usize::try_from(payload.total_bytes).unwrap_or(MAX_INLINE_IMAGE_BYTES);
+            payload = read(rel, full_cap)?;
+            if payload.truncated {
+                return Err(format!(
+                    "Error reading {rel}: image file ({}, {} bytes) exceeds readable inline byte ceiling",
+                    img_info.mime, payload.total_bytes
+                ));
+            }
+            if let Some(updated_info) = detect_image_magic(&payload.bytes) {
+                img_info = updated_info;
+            }
+        }
+        let dim_label = img_info
+            .dimensions
+            .map(|(w, h)| format!(", {w}x{h}"))
+            .unwrap_or_default();
+        let vision_enabled = dedup
+            .and_then(|ctx| ctx.tracker.lock().ok().map(|t| t.vision_enabled()))
+            .unwrap_or(true);
+        let mark_seen_only = dedup.is_some_and(|ctx| ctx.mark_seen_only);
+        let caption = format!(
+            "read_file({rel}) [{}{dim_label}, {} bytes]",
+            img_info.mime, payload.total_bytes
+        );
+        if let (Some(ctx), Some((resolved, _))) = (dedup, payload.local_meta.as_ref()) {
+            if let Ok(mut tracker) = ctx.tracker.lock() {
+                tracker.mark_path_seen(resolved.clone());
+            }
+        }
+        if !vision_enabled {
+            return Ok(format!(
+                "[Image file: {rel} ({}{dim_label}, {} bytes) — active model does not support vision inputs; inspect metadata or analyze with tools]",
+                img_info.mime, payload.total_bytes
+            ));
+        }
+        let verified_img =
+            super::media_inspect::build_verified_tool_image(img_info.mime, payload.bytes);
+        if let Some(ctx) = dedup.filter(|_| !mark_seen_only) {
+            if let Ok(mut tracker) = ctx.tracker.lock() {
+                tracker.stage_image(
+                    ctx.call_id.to_owned(),
+                    caption.clone(),
+                    verified_img.clone(),
+                );
+            }
+        }
+        staged_out.push(ReadFileImageBlock {
+            path: rel.to_owned(),
+            mime: img_info.mime,
+            total_bytes: payload.total_bytes,
+            dimensions: img_info.dimensions,
+            caption,
+            image: verified_img,
+        });
+        return Ok(format!(
+            "[Image file: {rel} ({}{dim_label}, {} bytes) — attached as multimodal image]",
+            img_info.mime, payload.total_bytes
+        ));
+    }
+
     let bytes = payload.bytes;
     let byte_truncated = payload.truncated;
     let total_bytes = payload.total_bytes;
@@ -809,19 +1082,18 @@ fn read_single_file(
     Ok(result_text)
 }
 
-/// Execute `read_file` / `read_files`. Returns `(output, is_error)`.
-pub fn tool_read_file(workspace: &Path, args: &Value) -> (String, bool) {
-    tool_read_file_with(workspace, args, |_, _| {
+/// Execute `read_file` / `read_files` and return both text output and any
+/// verified multimodal image blocks detected by magic bytes (PNG/JPEG/WebP/GIF).
+pub fn tool_read_file_multimodal(workspace: &Path, args: &Value) -> ReadFileOutput {
+    tool_read_file_multimodal_with(workspace, args, None, |_, _| {
         Err("This conversation cannot read registered workspaces.".into())
     })
 }
 
-pub(super) fn tool_read_file_with(
-    workspace: &Path,
-    args: &Value,
-    registered_read: impl Fn(&str, usize) -> Result<FilePrefix, String>,
-) -> (String, bool) {
-    tool_read_file_with_dedup(workspace, args, None, registered_read)
+/// Execute `read_file` / `read_files`. Returns `(output, is_error)`.
+pub fn tool_read_file(workspace: &Path, args: &Value) -> (String, bool) {
+    let out = tool_read_file_multimodal(workspace, args);
+    (out.text, out.is_error)
 }
 
 pub(super) fn tool_read_file_with_dedup(
@@ -830,6 +1102,16 @@ pub(super) fn tool_read_file_with_dedup(
     dedup: Option<&ReadDedupContext<'_>>,
     registered_read: impl Fn(&str, usize) -> Result<FilePrefix, String>,
 ) -> (String, bool) {
+    let out = tool_read_file_multimodal_with(workspace, args, dedup, registered_read);
+    (out.text, out.is_error)
+}
+
+fn tool_read_file_multimodal_with(
+    workspace: &Path,
+    args: &Value,
+    dedup: Option<&ReadDedupContext<'_>>,
+    registered_read: impl Fn(&str, usize) -> Result<FilePrefix, String>,
+) -> ReadFileOutput {
     read_files_with(
         args,
         |rel, read_cap| {
@@ -863,11 +1145,12 @@ pub(super) fn tool_read_file_with_prefix(
     args: &Value,
     reader: impl Fn(&str, usize) -> Result<FilePrefix, String>,
 ) -> (String, bool) {
-    read_files_with(
+    let out = read_files_with(
         args,
         |relative, limit| read_prefix(relative, limit, &reader),
         None,
-    )
+    );
+    (out.text, out.is_error)
 }
 
 fn read_prefix(
@@ -890,16 +1173,18 @@ fn read_files_with(
     args: &Value,
     read: impl Fn(&str, usize) -> Result<ReadPayload, String>,
     dedup: Option<&ReadDedupContext<'_>>,
-) -> (String, bool) {
+) -> ReadFileOutput {
+    let mut staged_images = Vec::new();
     let reads = args.get("reads").and_then(Value::as_array);
     let paths = args.get("paths").and_then(Value::as_array);
     if let Some(entries) = reads.or(paths) {
         let key = if reads.is_some() { "reads" } else { "paths" };
         if entries.is_empty() {
-            return (
-                format!("Error: read_files {key} array must not be empty"),
-                true,
-            );
+            return ReadFileOutput {
+                text: format!("Error: read_files {key} array must not be empty"),
+                images: staged_images,
+                is_error: true,
+            };
         }
         let mut sections = Vec::with_capacity(entries.len());
         let mut any_error = false;
@@ -918,7 +1203,7 @@ fn read_files_with(
                 });
                 continue;
             };
-            match read_single_file(rel, options, &read, dedup) {
+            match read_single_file(rel, options, &read, dedup, &mut staged_images) {
                 Ok(text) => sections.push(format!("=== {rel} ===\n{text}")),
                 Err(err) => {
                     any_error = true;
@@ -926,18 +1211,34 @@ fn read_files_with(
                 }
             }
         }
-        return (sections.join("\n"), any_error);
+        return ReadFileOutput {
+            text: sections.join("\n"),
+            images: staged_images,
+            is_error: any_error,
+        };
     }
     let Some(rel) = args
         .get("path")
         .or_else(|| args.get("Path"))
         .and_then(Value::as_str)
     else {
-        return ("Error: read_file requires path".into(), true);
+        return ReadFileOutput {
+            text: "Error: read_file requires path".into(),
+            images: staged_images,
+            is_error: true,
+        };
     };
-    match read_single_file(rel, args, &read, dedup) {
-        Ok(text) => (text, false),
-        Err(err) => (err, true),
+    match read_single_file(rel, args, &read, dedup, &mut staged_images) {
+        Ok(text) => ReadFileOutput {
+            text,
+            images: staged_images,
+            is_error: false,
+        },
+        Err(err) => ReadFileOutput {
+            text: err,
+            images: staged_images,
+            is_error: true,
+        },
     }
 }
 
@@ -1233,6 +1534,230 @@ pub(super) fn parse_edits(args: &Value) -> Result<Vec<ParsedEdit>, String> {
     }
 }
 
+/// Closest line-window anchor found when an `edit_file` target does not match.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClosestAnchorHint {
+    /// 1-based inclusive start line in the file.
+    pub start_line: usize,
+    /// 1-based inclusive end line in the file.
+    pub end_line: usize,
+    /// Similarity score in `[0.0, 1.0]`.
+    pub similarity: f64,
+    /// Numbered lines of the closest matching window.
+    pub lines: Vec<(usize, String)>,
+}
+
+fn line_anchor_similarity(a: &str, b: &str) -> f64 {
+    let at = a.trim();
+    let bt = b.trim();
+    if at.is_empty() && bt.is_empty() {
+        return 0.5;
+    }
+    if at.is_empty() || bt.is_empty() {
+        return 0.0;
+    }
+    if at == bt {
+        return 1.0;
+    }
+    let a_chars: Vec<char> = at.chars().collect();
+    let b_chars: Vec<char> = bt.chars().collect();
+    let min_len = a_chars.len().min(b_chars.len());
+    let max_len = a_chars.len().max(b_chars.len());
+    let mut lcp = 0usize;
+    while lcp < min_len && a_chars[lcp] == b_chars[lcp] {
+        lcp += 1;
+    }
+    let rem = min_len - lcp;
+    let mut lcs = 0usize;
+    while lcs < rem && a_chars[a_chars.len() - 1 - lcs] == b_chars[b_chars.len() - 1 - lcs] {
+        lcs += 1;
+    }
+    let affix_sim = (lcp + lcs) as f64 / max_len as f64;
+
+    let mut tokens_a: HashMap<&str, usize> = HashMap::new();
+    let mut total_a = 0usize;
+    for tok in at.split(|c: char| !(c.is_alphanumeric() || c == '_')) {
+        if !tok.is_empty() {
+            *tokens_a.entry(tok).or_insert(0) += 1;
+            total_a += 1;
+        }
+    }
+    let mut total_b = 0usize;
+    let mut common = 0usize;
+    for tok in bt.split(|c: char| !(c.is_alphanumeric() || c == '_')) {
+        if !tok.is_empty() {
+            total_b += 1;
+            if let Some(count) = tokens_a.get_mut(tok) {
+                if *count > 0 {
+                    *count -= 1;
+                    common += 1;
+                }
+            }
+        }
+    }
+    let token_sim = if total_a + total_b > 0 {
+        (2.0 * common as f64) / ((total_a + total_b) as f64)
+    } else {
+        0.0
+    };
+    affix_sim.max(token_sim)
+}
+
+/// Locate the closest matching line window in `file_text` for a missed
+/// `edit_file` `target` using an exact prefix/suffix + identifier-token line
+/// similarity scan.
+pub fn find_closest_anchor_window(file_text: &str, target: &str) -> Option<ClosestAnchorHint> {
+    let norm_file = file_text.replace("\r\n", "\n");
+    let norm_target = target.replace("\r\n", "\n");
+    let file_lines: Vec<&str> = norm_file.split('\n').collect();
+    let mut target_lines: Vec<&str> = norm_target.split('\n').collect();
+    while target_lines.len() > 1 && target_lines.last().is_some_and(|l| l.is_empty()) {
+        target_lines.pop();
+    }
+    if file_lines.is_empty()
+        || target_lines.is_empty()
+        || file_lines.iter().all(|l| l.trim().is_empty())
+        || target_lines.iter().all(|l| l.trim().is_empty())
+    {
+        return None;
+    }
+
+    let win_len = target_lines.len().min(file_lines.len());
+    let max_start = file_lines.len() - win_len;
+    let file_trim: Vec<&str> = file_lines.iter().map(|l| l.trim()).collect();
+    let target_trim: Vec<&str> = target_lines.iter().map(|l| l.trim()).collect();
+
+    // Collect informative anchor tokens & line prefixes from the target to focus
+    // candidate starts on huge files without skipping matches.
+    let mut anchor_tokens: HashSet<&str> = HashSet::new();
+    let mut anchor_prefixes: Vec<&str> = Vec::new();
+    for line in &target_trim {
+        if line.is_empty() {
+            continue;
+        }
+        let pref_end = line
+            .char_indices()
+            .nth(8)
+            .map_or(line.len(), |(idx, _)| idx);
+        let pref = &line[..pref_end];
+        if pref.chars().count() >= 4 {
+            anchor_prefixes.push(pref);
+        }
+        for tok in line.split(|c: char| !(c.is_alphanumeric() || c == '_')) {
+            if tok.len() >= 3 {
+                anchor_tokens.insert(tok);
+            }
+        }
+    }
+
+    let mut candidate_starts: BTreeSet<usize> = BTreeSet::new();
+    if max_start <= 2_000 {
+        for s in 0..=max_start {
+            candidate_starts.insert(s);
+        }
+    } else {
+        for (idx, line) in file_trim.iter().enumerate() {
+            if line.is_empty() {
+                continue;
+            }
+            let hit = anchor_prefixes.iter().any(|p| line.contains(p))
+                || line
+                    .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                    .any(|tok| tok.len() >= 3 && anchor_tokens.contains(tok));
+            if hit {
+                let lo = idx.saturating_sub(win_len - 1);
+                let hi = idx.min(max_start);
+                for s in lo..=hi {
+                    candidate_starts.insert(s);
+                }
+            }
+        }
+    }
+
+    let length_scale = win_len as f64 / target_trim.len() as f64;
+    let mut best_start = 0usize;
+    let mut best_score = 0.0f64;
+
+    for start in candidate_starts {
+        let mut weighted_sum = 0.0f64;
+        let mut weight_total = 0.0f64;
+        for (k, tgt) in target_trim[..win_len].iter().enumerate() {
+            let weight = if tgt.is_empty() { 0.25 } else { 1.0 };
+            let exact_pos = line_anchor_similarity(file_trim[start + k], tgt);
+            let mut line_best = exact_pos;
+            if win_len >= 3 && exact_pos < 1.0 {
+                if k > 0 {
+                    line_best =
+                        line_best.max(line_anchor_similarity(file_trim[start + k - 1], tgt) * 0.95);
+                }
+                if k + 1 < win_len {
+                    line_best =
+                        line_best.max(line_anchor_similarity(file_trim[start + k + 1], tgt) * 0.95);
+                }
+            }
+            weighted_sum += line_best * weight;
+            weight_total += weight;
+        }
+        let score = if weight_total > 0.0 {
+            (weighted_sum / weight_total) * length_scale
+        } else {
+            0.0
+        };
+        if score > best_score {
+            best_score = score;
+            best_start = start;
+        }
+    }
+
+    if best_score < 0.30 {
+        return None;
+    }
+
+    let lines = file_lines[best_start..best_start + win_len]
+        .iter()
+        .enumerate()
+        .map(|(offset, line)| (best_start + offset + 1, (*line).to_owned()))
+        .collect();
+    Some(ClosestAnchorHint {
+        start_line: best_start + 1,
+        end_line: best_start + win_len,
+        similarity: best_score,
+        lines,
+    })
+}
+
+fn format_edit_not_found_error(rel_path: &str, file_text: &str, target: &str) -> String {
+    let total_lines = file_text.split('\n').count();
+    let mut msg = format!(
+        "Error editing {rel_path} [match_not_found]: target not found in {rel_path} ({total_lines} lines)."
+    );
+    if let Some(hint) = find_closest_anchor_window(file_text, target) {
+        let pct = (hint.similarity * 100.0).round() as u32;
+        msg.push_str(&format!(
+            "\nClosest match near lines {}–{} ({pct}% match):",
+            hint.start_line, hint.end_line
+        ));
+        let preview_limit = 12usize;
+        for (line_no, text) in hint.lines.iter().take(preview_limit) {
+            msg.push_str(&format!("\n  {line_no:>4}\t{text}"));
+        }
+        if hint.lines.len() > preview_limit {
+            msg.push_str(&format!(
+                "\n  ... ({} more line(s) in matched window)",
+                hint.lines.len() - preview_limit
+            ));
+        }
+        let read_start = hint.start_line.saturating_sub(3).max(1);
+        let read_end = hint.end_line.saturating_add(3).min(total_lines);
+        msg.push_str(&format!(
+            "\nInspect lines {read_start}-{read_end} with `read_file` or copy the exact lines above into `target`."
+        ));
+    } else {
+        msg.push_str(" Use `read_file` to inspect exact lines before retrying.");
+    }
+    msg
+}
+
 /// Apply single- or multi-file edits under sorted per-path mutexes using the
 /// 6-rung drift-tolerant matching ladder (`tofu_project::edit_text::compute_diff`),
 /// atomic rollback on partial multi-file write failure, and post-edit JSON checks.
@@ -1324,6 +1849,12 @@ fn edit_local_files(
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
+            if matches!(err_kind, Some("match-not-found" | "match_not_found")) {
+                return (
+                    format_edit_not_found_error(&edit.rel_path, current, &edit.edit.target),
+                    true,
+                );
+            }
             let detail = match err_kind {
                 Some(kind) => format!("Error editing {} [{kind}]: {err_msg}", edit.rel_path),
                 None => format!("Error editing {}: {err_msg}", edit.rel_path),
@@ -3006,5 +3537,195 @@ mod behavioral_tests {
                 "expected {needle:?} in {out:?}"
             );
         }
+    }
+
+    #[test]
+    fn read_file_detects_png_jpeg_webp_gif_magic_bytes_and_stages_multimodal_images() {
+        let ws = TempWorkspace::new("read-vision");
+
+        // 1. Real PNG header (16x12) including oversized >64 KiB payload to verify full re-read.
+        let mut png = Vec::new();
+        png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&16u32.to_be_bytes());
+        png.extend_from_slice(&12u32.to_be_bytes());
+        png.extend_from_slice(&[8, 2, 0, 0, 0]); // bit depth, color type, etc.
+        png.extend_from_slice(&[0u8; 4]); // CRC placeholder
+        png.extend_from_slice(&vec![0xAA; DEFAULT_READ_MAX_BYTES + 2048]);
+        fs::write(ws.path().join("diagram.png"), &png).unwrap();
+
+        // 2. Minimal JPEG header with SOF0 (32x24).
+        let jpeg: Vec<u8> = vec![
+            0xFF, 0xD8, // SOI
+            0xFF, 0xC0, // SOF0
+            0x00, 0x0B, // length = 11
+            0x08, // precision
+            0x00, 0x18, // height = 24
+            0x00, 0x20, // width = 32
+            0x01, 0x01, 0x11, 0x00, // 1 component
+            0xFF, 0xD9, // EOI
+        ];
+        fs::write(ws.path().join("photo.jpg"), &jpeg).unwrap();
+
+        // 3. Minimal WEBP VP8L (8x6).
+        let bits: u32 = (8 - 1) | ((6 - 1) << 14);
+        let mut webp = Vec::new();
+        webp.extend_from_slice(b"RIFF");
+        webp.extend_from_slice(&20u32.to_le_bytes());
+        webp.extend_from_slice(b"WEBP");
+        webp.extend_from_slice(b"VP8L");
+        webp.extend_from_slice(&5u32.to_le_bytes());
+        webp.push(0x2F);
+        webp.extend_from_slice(&bits.to_le_bytes());
+        fs::write(ws.path().join("sprite.webp"), &webp).unwrap();
+
+        // 4. Minimal GIF89a (4x5).
+        let gif = b"GIF89a\x04\x00\x05\x00\x80\x00\x00\x00\x00\x00\xFF\xFF\xFF\x3B";
+        fs::write(ws.path().join("icon.gif"), gif).unwrap();
+
+        // Direct multimodal reads for all 4 formats.
+        let png_out = tool_read_file_multimodal(ws.path(), &json!({"path": "diagram.png"}));
+        assert!(!png_out.is_error, "{}", png_out.text);
+        assert!(png_out.text.contains("image/png") && png_out.text.contains("16x12"));
+        assert!(!png_out.text.contains('\u{FFFD}'));
+        assert_eq!(png_out.images.len(), 1);
+        assert_eq!(png_out.images[0].mime, "image/png");
+        assert_eq!(png_out.images[0].dimensions, Some((16, 12)));
+        assert_eq!(
+            png_out.images[0].image.bytes().map(|b| b.len()),
+            Some(png.len()),
+            "images larger than DEFAULT_READ_MAX_BYTES must re-read full untruncated bytes"
+        );
+
+        let jpg_out = tool_read_file_multimodal(ws.path(), &json!({"path": "photo.jpg"}));
+        assert!(!jpg_out.is_error, "{}", jpg_out.text);
+        assert_eq!(jpg_out.images.len(), 1);
+        assert_eq!(jpg_out.images[0].mime, "image/jpeg");
+        assert_eq!(jpg_out.images[0].dimensions, Some((32, 24)));
+
+        let webp_out = tool_read_file_multimodal(ws.path(), &json!({"path": "sprite.webp"}));
+        assert!(!webp_out.is_error, "{}", webp_out.text);
+        assert_eq!(webp_out.images[0].mime, "image/webp");
+        assert_eq!(webp_out.images[0].dimensions, Some((8, 6)));
+
+        let gif_out = tool_read_file_multimodal(ws.path(), &json!({"path": "icon.gif"}));
+        assert!(!gif_out.is_error, "{}", gif_out.text);
+        assert_eq!(gif_out.images[0].mime, "image/gif");
+        assert_eq!(gif_out.images[0].dimensions, Some((4, 5)));
+
+        // Tracker staging honors `vision_enabled`: stages when true, omits bytes cleanly when false.
+        let tracker = Mutex::new(ReadFileTracker::default());
+        let ctx_vis = ReadDedupContext {
+            tracker: &tracker,
+            call_id: "call-vis-1",
+            compaction_epoch: 0,
+            mark_seen_only: false,
+        };
+        let (out_vis, err_vis) = tool_read_file_with_dedup(
+            ws.path(),
+            &json!({"path": "photo.jpg"}),
+            Some(&ctx_vis),
+            |_, _| Err("no remote".into()),
+        );
+        assert!(!err_vis, "{out_vis}");
+        assert!(out_vis.contains("attached as multimodal image"));
+        assert_eq!(tracker.lock().unwrap().drain_staged_images().len(), 1);
+
+        tracker.lock().unwrap().set_vision_enabled(false);
+        let (out_novis, err_novis) = tool_read_file_with_dedup(
+            ws.path(),
+            &json!({"path": "photo.jpg"}),
+            Some(&ctx_vis),
+            |_, _| Err("no remote".into()),
+        );
+        assert!(!err_novis, "{out_novis}");
+        assert!(
+            out_novis.contains("image/jpeg")
+                && out_novis.contains("32x24")
+                && out_novis.contains("does not support vision"),
+            "{out_novis}"
+        );
+        assert!(
+            tracker.lock().unwrap().drain_staged_images().is_empty(),
+            "text-only mode must not stage binary image payloads"
+        );
+    }
+
+    #[test]
+    fn edit_file_mismatch_returns_closest_anchor_line_window_hint() {
+        let ws = TempWorkspace::new("edit-anchor");
+        let mutex = FileEditMutex::new();
+        let mut lines = Vec::new();
+        for i in 1..=40 {
+            match i {
+                22 => lines.push("pub fn compute_checksum(buf: &[u8]) -> u32 {".to_owned()),
+                23 => lines.push("    let mut acc: u32 = 0x811c_9dc5;".to_owned()),
+                24 => lines.push("    for &byte in buf {".to_owned()),
+                25 => lines
+                    .push("        acc = acc.wrapping_mul(16777619) ^ u32::from(byte);".to_owned()),
+                26 => lines.push("    }".to_owned()),
+                27 => lines.push("    acc".to_owned()),
+                28 => lines.push("}".to_owned()),
+                _ => lines.push(format!("// filler line {i:02}")),
+            }
+        }
+        fs::write(ws.path().join("hash.rs"), lines.join("\n")).unwrap();
+
+        // Target has a typo on line 23 (`0x811c_9dc4` vs `0x811c_9dc5`) and renamed `b` vs `byte`.
+        let drifted_target = "\
+pub fn compute_checksum(buf: &[u8]) -> u32 {
+    let mut acc: u32 = 0x811c_9dc4;
+    for &b in buf {
+        acc = acc.wrapping_mul(16777619) ^ u32::from(b);";
+
+        let ToolRun::Finished { output, is_error } = tool_edit_file(
+            ws.path(),
+            &mutex,
+            &json!({
+                "path": "hash.rs",
+                "target": drifted_target,
+                "replacement": "// replaced"
+            }),
+            |_| panic!("local edit"),
+        ) else {
+            panic!("expected finished mismatch");
+        };
+        assert!(is_error);
+        assert!(
+            output.contains("Closest match near lines 22–25"),
+            "mismatch error must point to exact closest line range: {output}"
+        );
+        assert!(
+            output.contains("0x811c_9dc5"),
+            "mismatch error must show the actual closest lines for immediate recovery: {output}"
+        );
+        assert!(
+            output.contains("`read_file`") && !output.contains("read_files"),
+            "mismatch hint must reference `read_file` (not retired `read_files`): {output}"
+        );
+
+        // Completely unrelated target emits no bogus line-window anchor.
+        let ToolRun::Finished {
+            output: miss,
+            is_error: miss_err,
+        } = tool_edit_file(
+            ws.path(),
+            &mutex,
+            &json!({
+                "path": "hash.rs",
+                "target": "zzzz_totally_unrelated_quantum_banana_99999",
+                "replacement": "x"
+            }),
+            |_| panic!("local edit"),
+        )
+        else {
+            panic!("expected finished mismatch");
+        };
+        assert!(miss_err);
+        assert!(
+            !miss.contains("Closest match near lines"),
+            "unrelated target must not emit bogus anchor: {miss}"
+        );
     }
 }

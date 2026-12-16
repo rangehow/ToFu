@@ -9,5 +9,5 @@ const Api = runtimeScope.Api;
 // folders, conversation catalog, pending resume) into one round-trip before
 // retained runtime sections fire their initial reads.
 if (typeof startWorkspaceBootstrap === 'function' && Api.bootstrap && typeof Api.bootstrap.get === 'function') {
-  void startWorkspaceBootstrap(() => Api.bootstrap.get({ onError: 'null', timeout: 15000 }));
+  runtimeScope._workspaceBootstrapPromise = startWorkspaceBootstrap(() => Api.bootstrap.get({ onError: 'null', timeout: 15000 }));
 }

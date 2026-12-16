@@ -52,6 +52,9 @@
     },
     {
       "path": "17-edition-license.css"
+    },
+    {
+      "path": "18-alignment-polish.css"
     }
   ],
   "sourceEntry": "settings.generated.css",

@@ -601,3 +601,110 @@ fn a_provisional_answer_followed_by_prose_only_renders_once() {
     live.push_str("ADDENDUM\n\n[END_TURN: done]");
     assert_eq!(delivered_answer(&live), "ANSWER\n\nADDENDUM");
 }
+
+#[test]
+fn canonical_tool_args_sha256_normalizes_json_key_order_and_whitespace() {
+    let a = canonical_tool_args_sha256(r#"{"b": 2, "a": {"y": true, "x": [1, 2]}}"#);
+    let b = canonical_tool_args_sha256(r#"{"a":{"x":[1,2],"y":true},"b":2}"#);
+    let c = canonical_tool_args_sha256(r#"{"a":{"x":[2,1],"y":true},"b":2}"#);
+    assert_eq!(a, b);
+    assert_ne!(a, c);
+}
+
+#[test]
+fn failing_cycle_detects_identical_repeat_and_two_and_three_cycles() {
+    let fp = |name: &str, args: &str, err: bool| ToolCallFingerprint::new(name, args, err);
+
+    // 1. Period-1 identical repeat (even with reordered JSON keys).
+    let p1 = vec![
+        fp("edit_file", r#"{"path":"a.rs","target":"x"}"#, true),
+        fp("edit_file", r#"{"target":"x","path":"a.rs"}"#, true),
+    ];
+    let hit1 = detect_failing_cycle(&p1).expect("period-1 failing repeat");
+    assert_eq!(hit1.period, 1);
+    assert_eq!(hit1.repetitions, 2);
+    assert_eq!(hit1.cycle_tools, vec!["edit_file"]);
+    let suffix1 = format_failing_cycle_recovery_suffix(&hit1);
+    assert!(suffix1.contains("REPEATED FAILING CALL DETECTED"));
+    assert!(suffix1.contains("edit_file"));
+
+    // 3rd identical failure reports repetitions == 3.
+    let mut p1_3 = p1.clone();
+    p1_3.push(fp("edit_file", r#"{"path":"a.rs","target":"x"}"#, true));
+    let hit1_3 = detect_failing_cycle(&p1_3).expect("period-1 triple repeat");
+    assert_eq!(hit1_3.period, 1);
+    assert_eq!(hit1_3.repetitions, 3);
+
+    // 2. Period-2 failing oscillation: A(err), B(err), A(err), B(err).
+    let p2 = vec![
+        fp("run_command", r#"{"command":"cargo test"}"#, true),
+        fp("edit_file", r#"{"path":"a.rs","target":"missing"}"#, true),
+        fp("run_command", r#"{"command":"cargo test"}"#, true),
+        fp("edit_file", r#"{"path":"a.rs","target":"missing"}"#, true),
+    ];
+    let hit2 = detect_failing_cycle(&p2).expect("period-2 failing oscillation");
+    assert_eq!(hit2.period, 2);
+    assert_eq!(hit2.repetitions, 2);
+    assert_eq!(hit2.cycle_tools, vec!["run_command", "edit_file"]);
+    let suffix2 = format_failing_cycle_recovery_suffix(&hit2);
+    assert!(suffix2.contains("FAILING TOOL CYCLE DETECTED"));
+    assert!(suffix2.contains("run_command -> edit_file"));
+
+    // 3. Period-3 failing oscillation: A, B, C, A, B, C.
+    let p3 = vec![
+        fp("run_command", r#"{"command":"make a"}"#, true),
+        fp("run_command", r#"{"command":"make b"}"#, true),
+        fp("run_command", r#"{"command":"make c"}"#, true),
+        fp("run_command", r#"{"command":"make a"}"#, true),
+        fp("run_command", r#"{"command":"make b"}"#, true),
+        fp("run_command", r#"{"command":"make c"}"#, true),
+    ];
+    let hit3 = detect_failing_cycle(&p3).expect("period-3 failing oscillation");
+    assert_eq!(hit3.period, 3);
+    assert_eq!(hit3.repetitions, 2);
+    assert_eq!(hit3.cycle_tools.len(), 3);
+}
+
+#[test]
+fn failing_cycle_never_triggers_on_valid_progress_or_succeeding_calls() {
+    let fp = |name: &str, args: &str, err: bool| ToolCallFingerprint::new(name, args, err);
+
+    // Single failure never triggers.
+    assert_eq!(
+        detect_failing_cycle(&[fp("run_command", r#"{"command":"pytest"}"#, true)]),
+        None
+    );
+
+    // Intervening successful edit between identical failing test runs is valid progress.
+    let edit_retest = vec![
+        fp("run_command", r#"{"command":"pytest"}"#, true),
+        fp("edit_file", r#"{"path":"app.py","target":"a"}"#, false),
+        fp("run_command", r#"{"command":"pytest"}"#, true),
+        fp("edit_file", r#"{"path":"app.py","target":"b"}"#, false),
+        fp("run_command", r#"{"command":"pytest"}"#, true),
+    ];
+    assert_eq!(detect_failing_cycle(&edit_retest), None);
+
+    // Identical succeeding calls never trigger.
+    let ok_repeats = vec![
+        fp("read_file", r#"{"path":"a.rs"}"#, false),
+        fp("read_file", r#"{"path":"a.rs"}"#, false),
+    ];
+    assert_eq!(detect_failing_cycle(&ok_repeats), None);
+
+    // Distinct failing arguments never trigger.
+    let varied_failures = vec![
+        fp("run_command", r#"{"command":"pytest tests/a.py"}"#, true),
+        fp("run_command", r#"{"command":"pytest tests/b.py"}"#, true),
+    ];
+    assert_eq!(detect_failing_cycle(&varied_failures), None);
+
+    // Polling ok + failing check oscillation is not an all-failing doom loop.
+    let poll_and_check = vec![
+        fp("poll", r#"{"id":"bg1"}"#, false),
+        fp("run_command", r#"{"command":"check"}"#, true),
+        fp("poll", r#"{"id":"bg1"}"#, false),
+        fp("run_command", r#"{"command":"check"}"#, true),
+    ];
+    assert_eq!(detect_failing_cycle(&poll_and_check), None);
+}

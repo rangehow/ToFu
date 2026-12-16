@@ -3,6 +3,8 @@ import { destroyVideoRuntime } from './video-runtime';
 import { featureRegistry } from '../../feature-registry';
 import { renderPaperWorkbench } from './workbench';
 import { destroyPaperEvidence } from './evidence';
+import { destroyReaderPrefsDismiss } from './reader-prefs';
+import { destroyMediaModelUi } from './media-model-ui';
 type JsonObject = Record<string, unknown>;
 
 interface ReportView extends JsonObject {
@@ -224,6 +226,8 @@ export function destroyPaperSession(): void {
   state._destroyArxivFetch?.();
   destroyPodcastRuntime();
   destroyVideoRuntime();
+  destroyReaderPrefsDismiss();
+  destroyMediaModelUi();
   state._destroyFulltextRuntime?.();
   state._destroyReportRuntime?.();
 }

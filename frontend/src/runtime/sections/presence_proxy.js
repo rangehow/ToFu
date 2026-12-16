@@ -5,6 +5,7 @@
  * out of the critical startup bundle while hydrating immediately on first
  * presence refresh or coordination interaction. */
 let _presenceRuntimePromise = null;
+let _presenceProxyDeferred = false;
 
 function _ensurePresenceRuntime() {
   if (runtimeScope.__presenceWired) return Promise.resolve();
@@ -28,7 +29,27 @@ if (!runtimeScope.__presenceWired) {
   );
   runtimeScope.routerConversationIds = () => [];
   runtimeScope.presenceRefresh = () => {
+    // Keep the ~114 KiB presence bundle and its eager /router, /watchdog, and
+    // paginated /coordination/conversations reads idle while `#/world` hides
+    // classic chat chrome. Leaving `#/world` or opening docked chat flushes it.
+    if (typeof _worldHidesClassicChrome === 'function' && _worldHidesClassicChrome()) {
+      _presenceProxyDeferred = true;
+      return;
+    }
+    _presenceProxyDeferred = false;
     void _ensurePresenceRuntime();
+  };
+  runtimeScope.flushDeferredPresence = () => {
+    if (typeof _worldHidesClassicChrome === 'function' && _worldHidesClassicChrome()) return;
+    runtimeScope.flushDeferredVoice?.();
+    runtimeScope.flushDeferredBusyWakes?.();
+    if (typeof runtimeScope.ensureBackgroundActivityRuntime === 'function') {
+      void runtimeScope.ensureBackgroundActivityRuntime();
+    }
+    if (_presenceProxyDeferred) {
+      _presenceProxyDeferred = false;
+      void _ensurePresenceRuntime();
+    }
   };
   runtimeScope.observeCoordinatorProgress = (progress) => {
     void _ensurePresenceRuntime().then(() => {

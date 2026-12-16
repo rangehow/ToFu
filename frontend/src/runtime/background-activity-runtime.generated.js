@@ -419,10 +419,37 @@ let backgroundConversationActivity = new Map();
   /* ── Poll loop ────────────────────────────────────────────────── */
   let _fetched = false;
 
+  function _sharedBgActivityBus() {
+    const host = typeof globalThis !== 'undefined' ? globalThis : window;
+    let bus = host.__tofuSharedBgActivity;
+    if (!bus || typeof bus !== 'object') {
+      bus = { inFlight: null, last: null, at: 0, liveOwners: 0 };
+      host.__tofuSharedBgActivity = bus;
+    }
+    return bus;
+  }
+
   const controller = createBackgroundActivityController({
     hidden: () => document.hidden || runtimeScope.nativeVisibility?.isHidden() === true,
-    read: () => Promise.resolve().then(() =>
-      typeof Api !== 'undefined' && Api?.activity ? Api.activity.background() : null),
+    read: () => {
+      const bus = _sharedBgActivityBus();
+      if (bus.inFlight) return bus.inFlight;
+      if (!_fetched && bus.liveOwners > 0 && bus.last) {
+        return Promise.resolve(bus.last);
+      }
+      if (typeof Api === 'undefined' || !Api?.activity) return Promise.resolve(null);
+      const created = Promise.resolve().then(() => Api.activity.background());
+      bus.inFlight = created;
+      void created.then((raw) => {
+        if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+          bus.last = raw;
+          bus.at = Date.now();
+        }
+      }, () => {}).finally(() => {
+        if (bus.inFlight === created) bus.inFlight = null;
+      });
+      return created;
+    },
     apply(data) {
         _fetched = true;
         _last = data;

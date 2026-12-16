@@ -1,0 +1,3023 @@
+//! Automatic new-model discovery, built-in + cloud catalog snapshot
+//! reconciliation, curated provider surfacing, and truthful public metadata
+//! enrichment (`models.dev` / OpenRouter fallback).
+//!
+//! Strictly obeys `docs/MODEL_REGISTRATION.md` and `AGENTS.md`:
+//! - Never fabricates missing prices, context windows, capabilities, or
+//!   official `ready` status. Unknown facts stay absent and models enriched
+//!   only from upstream listings or public registries carry honest
+//!   `metadata_provenance = "upstream_reported"` (or `"unverified"`) and
+//!   `registration_state = "pending_metadata"`.
+//! - Never overwrites explicit owner `enabled = false` switches, priorities,
+//!   custom display names, credentials, or `revocation_history` tombstones.
+//! - Zero tuning hyperparameters; every rule derives from official contracts
+//!   or upstream protocol payloads.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde_json::{json, Map, Value};
+
+use crate::catalog::{merge_missing_catalog_entities, reconcile_catalog_identities};
+use crate::catalog_overlay::{reconcile_document_with_catalog_overlay, CatalogOverlay};
+use crate::creator_identity::{
+    brand_family, creator_family, strip_channel_tier_suffix, strip_routing_decoration,
+};
+use crate::display_names::canonical_display_name;
+use crate::error::RoutingError;
+use crate::json_util::{as_exact_i64, as_plain_object, py_text_or_empty, sha256_hex, stable_id};
+use crate::model_defaults::{spelling_identity, ModelDefaultsEntry, ModelDefaultsTable};
+use crate::model_info::{op_release_date, op_static_context_profile, ModelInfoState};
+use crate::offering::UNKNOWN_CONTEXT_ADMISSION_BUDGET;
+use crate::providers::infer_non_chat_capability;
+use crate::registration::{
+    model_kind_for_caps, project_normalized_document, registration_missing_fields,
+};
+use crate::upstream_metadata::{extract_upstream_model_metadata, UpstreamModelMetadata};
+
+/// Capabilities that belong to non-chat task families and must stay excluded
+/// from the main chat model picker.
+const NON_CHAT_TASK_CAPABILITIES: &[&str] = &[
+    "image_gen",
+    "video_gen",
+    "audio_gen",
+    "tts",
+    "transcription",
+    "embedding",
+    "reranking",
+];
+
+/// Curated offering entry extracted from a provider template or Codex cache.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CuratedOfferingSpec {
+    pub creator_id: String,
+    pub model_id: String,
+    pub wire_model_id: String,
+    pub display_name: Option<String>,
+    pub capabilities: Vec<String>,
+    pub context_window: Option<i64>,
+    pub max_output_tokens: Option<i64>,
+    pub inference_profile: Option<Value>,
+    pub metadata_provenance: Option<String>,
+}
+
+/// Complete active catalog snapshot combining compiled-in/repository authorities
+/// with any verified signed cloud catalog overlay.
+#[derive(Clone, Debug)]
+pub struct BuiltinCatalogSnapshot {
+    pub overlay: CatalogOverlay,
+    pub curated_recipes: BTreeMap<String, Vec<CuratedOfferingSpec>>,
+    pub retired_by_provider: BTreeMap<String, BTreeSet<String>>,
+    pub digest: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReconcileScope {
+    /// Safe automatic startup/read-path reconciliation: only adds official
+    /// models referenced by existing `pending_identity` Offerings,
+    /// `pending_metadata`/`pending_validation` Models, or enabled connected
+    /// curated providers/subscriptions. Leaves unrelated synthetic documents
+    /// completely untouched.
+    Targeted,
+    /// Full catalog reconciliation used by explicit catalog hot-sync: merges
+    /// all absent official models from the built-in + verified cloud catalog,
+    /// upgrades all pending rows, and surfaces curated provider offerings.
+    FullCatalog,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AutoReconcileReport {
+    pub added_models: usize,
+    pub upgraded_models: usize,
+    pub confirmed_offerings: usize,
+    pub surfaced_curated_offerings: usize,
+    pub changed: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LiveDiscoveryApplyReport {
+    pub listed_count: usize,
+    pub discovered_new_models: usize,
+    pub admitted_offerings: usize,
+    pub upgraded_official: usize,
+    pub enriched_upstream: usize,
+    pub skipped_non_chat: usize,
+    pub changed: bool,
+}
+
+/// Public open metadata registry index built from conditional-`ETag` reads of
+/// `models.dev/api.json` and/or `openrouter.ai/api/v1/models`.
+///
+/// Strictly provides `upstream_reported` fallback metadata when a connected
+/// provider (such as OpenAI `/v1/models`) returns bare model IDs without
+/// context limits or pricing. Never grants `official_catalog` or `ready` status.
+#[derive(Clone, Debug, Default)]
+pub struct PublicModelMetadataIndex {
+    /// Exact lowercased key (`"openai/gpt-6.9"` or `"gpt-6.9"`) -> metadata.
+    by_exact: BTreeMap<String, UpstreamModelMetadata>,
+    /// `(creator_id, bare_lower)` -> metadata.
+    by_creator_bare: BTreeMap<(String, String), UpstreamModelMetadata>,
+    /// `bare_lower` -> list of `(creator_hint, metadata)` (used only when unique).
+    by_bare: BTreeMap<String, Vec<(Option<String>, UpstreamModelMetadata)>>,
+}
+
+impl PublicModelMetadataIndex {
+    pub fn is_empty(&self) -> bool {
+        self.by_exact.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.by_exact.len()
+    }
+
+    fn insert_entry(&mut self, creator_hint: Option<&str>, mut meta: UpstreamModelMetadata) {
+        if !meta.has_real_metadata {
+            return;
+        }
+        let raw_lower = meta.raw_id.trim().to_ascii_lowercase();
+        if raw_lower.is_empty() {
+            return;
+        }
+        let stripped = strip_routing_decoration(&meta.raw_id);
+        let bare = strip_channel_tier_suffix(&stripped)
+            .trim()
+            .to_ascii_lowercase();
+        let inferred_creator = creator_hint
+            .map(|c| c.trim().to_ascii_lowercase())
+            .filter(|c| !c.is_empty())
+            .or_else(|| {
+                brand_family(
+                    meta.raw_id
+                        .split_once('/')
+                        .map(|(p, _)| p)
+                        .unwrap_or_default(),
+                )
+                .map(str::to_owned)
+            })
+            .or_else(|| creator_family(&meta.raw_id).map(str::to_owned))
+            .or_else(|| creator_family(&bare).map(str::to_owned));
+
+        // Prefer richer metadata if an entry already exists under the same key.
+        let prefer_new = |existing: &UpstreamModelMetadata, incoming: &UpstreamModelMetadata| {
+            let score = |m: &UpstreamModelMetadata| {
+                usize::from(m.context_window.is_some())
+                    + usize::from(m.max_output_tokens.is_some())
+                    + usize::from(m.actual_pricing.is_some())
+                    + usize::from(m.capabilities.len() > 1)
+                    + usize::from(m.display_name.is_some())
+            };
+            score(incoming) > score(existing)
+        };
+
+        meta.free_tier = false;
+
+        match self.by_exact.get(&raw_lower) {
+            Some(prev) if !prefer_new(prev, &meta) => {}
+            _ => {
+                self.by_exact.insert(raw_lower.clone(), meta.clone());
+            }
+        }
+        if let Some(ref cid) = inferred_creator {
+            let scoped_key = format!("{cid}/{bare}");
+            match self.by_exact.get(&scoped_key) {
+                Some(prev) if !prefer_new(prev, &meta) => {}
+                _ => {
+                    self.by_exact.insert(scoped_key, meta.clone());
+                }
+            }
+            let pair = (cid.clone(), bare.clone());
+            match self.by_creator_bare.get(&pair) {
+                Some(prev) if !prefer_new(prev, &meta) => {}
+                _ => {
+                    self.by_creator_bare.insert(pair, meta.clone());
+                }
+            }
+        }
+        if !bare.is_empty() {
+            let bucket = self.by_bare.entry(bare).or_default();
+            if let Some(pos) = bucket.iter().position(|(c, _)| c == &inferred_creator) {
+                if prefer_new(&bucket[pos].1, &meta) {
+                    bucket[pos].1 = meta;
+                }
+            } else {
+                bucket.push((inferred_creator, meta));
+            }
+        }
+    }
+
+    /// Merge entries from a `models.dev/api.json` payload:
+    /// `{ "<provider>": { "id": "...", "models": { "<model_id>": { ... } } } }`.
+    pub fn ingest_models_dev_payload(&mut self, payload: &Value) -> usize {
+        let Some(root) = as_plain_object(payload) else {
+            return 0;
+        };
+        let mut count = 0usize;
+        for (provider_key, provider_val) in root {
+            let Some(pobj) = as_plain_object(provider_val) else {
+                continue;
+            };
+            let Some(models) = pobj.get("models").and_then(as_plain_object) else {
+                continue;
+            };
+            let creator_hint = brand_family(provider_key).or_else(|| {
+                pobj.get("id")
+                    .and_then(Value::as_str)
+                    .and_then(brand_family)
+            });
+            for (model_key, model_val) in models {
+                let Some(mut mobj) = as_plain_object(model_val).cloned() else {
+                    continue;
+                };
+                if !mobj.contains_key("id") {
+                    mobj.insert("id".into(), Value::String(model_key.clone()));
+                }
+                if let Some(meta) = extract_upstream_model_metadata(&Value::Object(mobj)) {
+                    if meta.has_real_metadata {
+                        let resolved_creator = creator_family(&meta.raw_id).or(creator_hint);
+                        self.insert_entry(resolved_creator, meta);
+                        count += 1;
+                    }
+                }
+            }
+        }
+        count
+    }
+
+    /// Merge entries from an OpenRouter `/api/v1/models` payload:
+    /// `{ "data": [ { "id": "openai/...", ... } ] }`.
+    pub fn ingest_openrouter_payload(&mut self, payload: &Value) -> usize {
+        let Some(rows) = payload
+            .get("data")
+            .and_then(Value::as_array)
+            .or_else(|| payload.as_array())
+        else {
+            return 0;
+        };
+        let mut count = 0usize;
+        for row in rows {
+            if let Some(meta) = extract_upstream_model_metadata(row) {
+                if meta.has_real_metadata {
+                    let prefix_creator = meta
+                        .raw_id
+                        .split_once('/')
+                        .and_then(|(p, _)| brand_family(p))
+                        .or_else(|| creator_family(&meta.raw_id));
+                    self.insert_entry(prefix_creator, meta);
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
+
+    pub fn lookup(
+        &self,
+        raw_id: &str,
+        creator_hint: Option<&str>,
+    ) -> Option<&UpstreamModelMetadata> {
+        let trimmed = raw_id.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if let Some(found) = self.by_exact.get(&lower) {
+            return Some(found);
+        }
+        let stripped = strip_routing_decoration(trimmed);
+        let bare = strip_channel_tier_suffix(&stripped)
+            .trim()
+            .to_ascii_lowercase();
+        let resolved_creator = creator_hint
+            .map(|c| c.trim().to_ascii_lowercase())
+            .filter(|c| !c.is_empty() && c != "custom")
+            .or_else(|| creator_family(trimmed).map(str::to_owned))
+            .or_else(|| creator_family(&bare).map(str::to_owned));
+
+        if let Some(ref cid) = resolved_creator {
+            if let Some(found) = self.by_creator_bare.get(&(cid.clone(), bare.clone())) {
+                return Some(found);
+            }
+        }
+        if let Some(bucket) = self.by_bare.get(&bare) {
+            if bucket.len() == 1 {
+                return Some(&bucket[0].1);
+            }
+            if let Some(ref cid) = resolved_creator {
+                if let Some((_, meta)) = bucket.iter().find(|(c, _)| c.as_deref() == Some(cid)) {
+                    return Some(meta);
+                }
+            }
+        }
+        None
+    }
+}
+
+/// Enrich a provider-reported `UpstreamModelMetadata` row using the public
+/// metadata registry (`models.dev` / OpenRouter) ONLY for missing fields.
+///
+/// The provider's own reported fields always win; provenance remains strictly
+/// `"upstream_reported"` (when enriched) or `"unverified"` (when still bare) —
+/// NEVER `"official_catalog"`.
+pub fn enrich_upstream_metadata(
+    primary: &UpstreamModelMetadata,
+    creator_hint: Option<&str>,
+    registry: Option<&PublicModelMetadataIndex>,
+) -> UpstreamModelMetadata {
+    let Some(reg) = registry else {
+        return primary.clone();
+    };
+    let Some(fallback) = reg.lookup(&primary.raw_id, creator_hint) else {
+        return primary.clone();
+    };
+    let mut out = primary.clone();
+    let mut enriched = false;
+    if out.context_window.is_none() {
+        if let Some(ctx) = fallback.context_window {
+            out.context_window = Some(ctx);
+            enriched = true;
+        }
+    }
+    if out.max_output_tokens.is_none() {
+        if let Some(mot) = fallback.max_output_tokens {
+            out.max_output_tokens = Some(mot);
+            enriched = true;
+        }
+    }
+    if out.actual_pricing.is_none() {
+        if let Some(ref ap) = fallback.actual_pricing {
+            out.actual_pricing = Some(ap.clone());
+            enriched = true;
+        }
+    }
+    if out.display_name.is_none() {
+        if let Some(ref dn) = fallback.display_name {
+            out.display_name = Some(dn.clone());
+        }
+    }
+    let primary_is_bare_text =
+        out.capabilities.is_empty() || (out.capabilities.len() == 1 && out.capabilities[0] == "text");
+    let primary_is_non_chat = is_chat_picker_excluded(&out.raw_id, &out.capabilities);
+    if primary_is_bare_text && !primary_is_non_chat && fallback.capabilities.len() > 1 {
+        let mut merged: BTreeSet<String> = fallback.capabilities.iter().cloned().collect();
+        if !merged.iter().any(|c| NON_CHAT_TASK_CAPABILITIES.contains(&c.as_str())) {
+            merged.insert("text".to_owned());
+        }
+        out.capabilities = merged.into_iter().collect();
+        enriched = true;
+    }
+    if enriched {
+        out.has_real_metadata = true;
+    }
+    out
+}
+
+/// Identifies auxiliary non-chat endpoints (moderation, realtime audio, legacy
+/// completions, internal review helpers) that must never flood the chat picker.
+pub fn is_non_chat_auxiliary_endpoint(raw_id: &str) -> bool {
+    let lower = raw_id.trim().to_ascii_lowercase();
+    let tail = lower.rsplit_once('/').map_or(lower.as_str(), |(_, t)| t);
+    if tail.is_empty() {
+        return true;
+    }
+    if tail == "moderation"
+        || tail.starts_with("omni-moderation")
+        || tail.starts_with("text-moderation")
+        || tail.contains("-moderation")
+        || tail.contains("_moderation")
+    {
+        return true;
+    }
+    if tail.starts_with("gpt-realtime")
+        || tail.contains("-realtime")
+        || tail.starts_with("gpt-audio")
+        || tail.contains("-native-audio")
+        || tail.starts_with("gpt-live")
+        || tail.ends_with("-live")
+        || tail.contains("-live-")
+    {
+        return true;
+    }
+    matches!(
+        tail,
+        "babbage-002" | "davinci-002" | "aqa" | "codex-auto-review"
+    ) || tail.starts_with("computer-use-")
+        || tail.starts_with("deep-research-")
+}
+
+/// Returns `true` when a model or offering belongs to a non-chat endpoint
+/// (`embedding`, `reranking`, `moderation`, `tts`, `whisper`/`transcription`,
+/// `realtime`, `image_gen`, `video_gen`, `audio_gen`) and must be excluded from
+/// the main chat model picker.
+pub fn is_chat_picker_excluded(raw_id: &str, capabilities: &[String]) -> bool {
+    if is_non_chat_auxiliary_endpoint(raw_id) || infer_non_chat_capability(raw_id).is_some() {
+        return true;
+    }
+    let caps: BTreeSet<String> = capabilities.iter().cloned().collect();
+    if !caps.is_empty() && model_kind_for_caps(&caps) != "chat" {
+        return true;
+    }
+    capabilities
+        .iter()
+        .any(|c| NON_CHAT_TASK_CAPABILITIES.contains(&c.as_str()))
+}
+
+/// Returns `true` if a model-routing v2 Offering is eligible to appear in the
+/// main Chat Model Picker.
+pub fn is_chat_picker_eligible_offering(offering: &Value, model: Option<&Value>) -> bool {
+    let Some(off_obj) = as_plain_object(offering) else {
+        return false;
+    };
+    if off_obj.get("enabled").and_then(Value::as_bool) != Some(true)
+        || off_obj.get("stale").and_then(Value::as_bool) == Some(true)
+    {
+        return false;
+    }
+    if let Some(m) = model.and_then(as_plain_object) {
+        if m.get("registration_state").and_then(Value::as_str) == Some("disabled") {
+            return false;
+        }
+    }
+    let id = model
+        .and_then(as_plain_object)
+        .and_then(|m| m.get("model_id"))
+        .and_then(Value::as_str)
+        .or_else(|| {
+            off_obj
+                .get("model")
+                .and_then(as_plain_object)
+                .and_then(|m| m.get("model_id"))
+                .and_then(Value::as_str)
+        })
+        .or_else(|| off_obj.get("pending_model_id").and_then(Value::as_str))
+        .unwrap_or("");
+    let caps: Vec<String> = off_obj
+        .get("capabilities")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    !is_chat_picker_excluded(id, &caps)
+}
+
+fn creator_display_name(creator_id: &str) -> String {
+    match creator_id {
+        "openai" => "OpenAI".to_owned(),
+        "anthropic" => "Anthropic".to_owned(),
+        "google" => "Google".to_owned(),
+        "deepseek" => "DeepSeek".to_owned(),
+        "moonshot" => "Moonshot".to_owned(),
+        "zhipu" => "Zhipu".to_owned(),
+        "minimax" => "MiniMax".to_owned(),
+        "bytedance" => "ByteDance".to_owned(),
+        "meituan" => "Meituan".to_owned(),
+        "tencent" => "Tencent".to_owned(),
+        "alibaba" => "Alibaba".to_owned(),
+        "meta" => "Meta".to_owned(),
+        "mistral" => "Mistral".to_owned(),
+        "xai" => "xAI".to_owned(),
+        "stepfun" => "StepFun".to_owned(),
+        "cohere" => "Cohere".to_owned(),
+        "nvidia" => "NVIDIA".to_owned(),
+        "microsoft" => "Microsoft".to_owned(),
+        "amazon" => "Amazon".to_owned(),
+        "perplexity" => "Perplexity".to_owned(),
+        "xiaomi" => "Xiaomi".to_owned(),
+        "bailing" => "InclusionAI".to_owned(),
+        "kuaishou" => "Kuaishou".to_owned(),
+        "pixverse" => "PixVerse".to_owned(),
+        "runway" => "Runway".to_owned(),
+        "thinkingmachines" => "Thinking Machines".to_owned(),
+        "openbmb" => "OpenBMB".to_owned(),
+        other => canonical_display_name(other),
+    }
+}
+
+fn pricing_row_to_list_pricing(row: &Map<String, Value>) -> Option<Value> {
+    let inp = row.get("input").and_then(Value::as_f64)?;
+    let out = row.get("output").and_then(Value::as_f64)?;
+    if !inp.is_finite() || !out.is_finite() || (inp <= 0.0 && out <= 0.0) {
+        return None;
+    }
+    let currency = row
+        .get("currency")
+        .and_then(Value::as_str)
+        .filter(|c| matches!(*c, "USD" | "CNY"))
+        .unwrap_or("USD");
+    let mut lp = Map::new();
+    lp.insert("input".into(), json!(inp));
+    lp.insert("output".into(), json!(out));
+    lp.insert("currency".into(), Value::String(currency.to_owned()));
+    lp.insert("unit".into(), Value::String("per_million_tokens".into()));
+    if let Some(cr_mul) = row.get("cacheReadMul").and_then(Value::as_f64) {
+        if cr_mul > 0.0 && inp > 0.0 {
+            let cr = ((inp * cr_mul) * 1_000_000.0).round() / 1_000_000.0;
+            lp.insert("cache_read".into(), json!(cr));
+        }
+    }
+    if let Some(cw_mul) = row.get("cacheWriteMul").and_then(Value::as_f64) {
+        if cw_mul > 0.0 && inp > 0.0 && (cw_mul - 1.0).abs() > f64::EPSILON {
+            let cw = ((inp * cw_mul) * 1_000_000.0).round() / 1_000_000.0;
+            lp.insert("cache_write".into(), json!(cw));
+        }
+    }
+    Some(Value::Object(lp))
+}
+
+fn lookup_pricing_ci<'a>(
+    pricing_lower: &'a BTreeMap<String, &'a Map<String, Value>>,
+    model_id: &str,
+) -> Option<&'a Map<String, Value>> {
+    let lower = model_id.to_ascii_lowercase();
+    if let Some(row) = pricing_lower.get(&lower) {
+        return Some(*row);
+    }
+    let stripped = strip_routing_decoration(model_id).to_ascii_lowercase();
+    pricing_lower.get(&stripped).copied()
+}
+
+/// Build a deterministic snapshot of the active built-in catalog merged with
+/// any verified signed cloud catalog overlay.
+pub fn build_builtin_catalog_snapshot(
+    provider_templates: &[Value],
+    defaults: &ModelDefaultsTable,
+    official_pricing_rows: &Map<String, Value>,
+    media_facts: &BTreeMap<(String, String), Value>,
+    active_overlay: Option<&CatalogOverlay>,
+) -> BuiltinCatalogSnapshot {
+    let mut pricing_lower: BTreeMap<String, &Map<String, Value>> = BTreeMap::new();
+    for (k, v) in official_pricing_rows {
+        if let Some(obj) = as_plain_object(v) {
+            pricing_lower
+                .entry(k.to_ascii_lowercase())
+                .or_insert(obj);
+        }
+    }
+
+    let mut creators: BTreeMap<String, Value> = BTreeMap::new();
+    let mut models: BTreeMap<(String, String), Map<String, Value>> = BTreeMap::new();
+    let mut curated_recipes: BTreeMap<String, Vec<CuratedOfferingSpec>> = BTreeMap::new();
+    let mut retired_by_provider: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut wire_mappings: BTreeMap<String, (String, String, Option<String>)> = BTreeMap::new();
+    let mut deprecated_aliases: BTreeMap<String, (String, String)> = BTreeMap::new();
+
+    let ensure_creator = |map: &mut BTreeMap<String, Value>, cid: &str| {
+        map.entry(cid.to_owned()).or_insert_with(|| {
+            json!({
+                "creator_id": cid,
+                "name": creator_display_name(cid),
+            })
+        });
+    };
+
+    // 1. Harvest official OpenAI contract models & curated provider offering recipes.
+    let mut openai_contract_ctx = 1_050_000_i64;
+    let mut openai_contract_max_out = 128_000_i64;
+
+    for tpl in provider_templates {
+        let Some(obj) = as_plain_object(tpl) else {
+            continue;
+        };
+        let key = py_text_or_empty(obj.get("key"));
+        if key.is_empty() {
+            continue;
+        }
+        let brand = py_text_or_empty(obj.get("brand"));
+        if let Some(retired) = obj.get("retired_model_ids").and_then(Value::as_array) {
+            let set: BTreeSet<String> = retired
+                .iter()
+                .filter_map(|v| v.as_str().map(|s| s.trim().to_ascii_lowercase()))
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !set.is_empty() {
+                retired_by_provider.insert(key.clone(), set);
+            }
+        }
+
+        if key == "openai" {
+            if let Some(contract) = obj.get("contract").and_then(as_plain_object) {
+                if let Some(ctx) = contract.get("context_window").and_then(as_exact_i64) {
+                    openai_contract_ctx = ctx;
+                }
+                if let Some(mot) = contract.get("max_output_tokens").and_then(as_exact_i64) {
+                    openai_contract_max_out = mot;
+                }
+                if let Some(alias_map) = contract.get("alias").and_then(as_plain_object) {
+                    for (alias, target) in alias_map {
+                        if let Some(target_id) = target.as_str() {
+                            deprecated_aliases.insert(
+                                alias.trim().to_ascii_lowercase(),
+                                ("openai".to_owned(), target_id.to_owned()),
+                            );
+                        }
+                    }
+                }
+                if let Some(cmodels) = contract.get("models").and_then(as_plain_object) {
+                    for (mid, spec_val) in cmodels {
+                        let Some(spec) = as_plain_object(spec_val) else {
+                            continue;
+                        };
+                        ensure_creator(&mut creators, "openai");
+                        let display_name = spec
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.trim().is_empty())
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| canonical_display_name(mid));
+                        let mut m = Map::new();
+                        m.insert("creator_id".into(), Value::String("openai".into()));
+                        m.insert("model_id".into(), Value::String(mid.clone()));
+                        m.insert("display_name".into(), Value::String(display_name));
+                        m.insert("capabilities".into(), json!(["text", "vision", "thinking"]));
+                        m.insert(
+                            "context_window".into(),
+                            Value::from(
+                                spec.get("context_window")
+                                    .and_then(as_exact_i64)
+                                    .unwrap_or(openai_contract_ctx),
+                            ),
+                        );
+                        m.insert(
+                            "max_output_tokens".into(),
+                            Value::from(
+                                spec.get("max_output_tokens")
+                                    .and_then(as_exact_i64)
+                                    .unwrap_or(openai_contract_max_out),
+                            ),
+                        );
+                        m.insert("quality_rank".into(), json!(90.0));
+                        m.insert("lifecycle".into(), Value::String("stable".into()));
+                        if let (Some(inp), Some(out)) = (
+                            spec.get("input").and_then(Value::as_f64),
+                            spec.get("output").and_then(Value::as_f64),
+                        ) {
+                            let mut lp = json!({
+                                "input": inp,
+                                "output": out,
+                                "currency": "USD",
+                                "unit": "per_million_tokens",
+                            });
+                            if let Some(cr) = spec.get("cached_input").and_then(Value::as_f64) {
+                                lp["cache_read"] = json!(cr);
+                            }
+                            if let Some(cw) = spec.get("cache_write").and_then(Value::as_f64) {
+                                lp["cache_write"] = json!(cw);
+                            }
+                            m.insert("list_pricing".into(), lp);
+                        }
+                        models.insert(("openai".to_owned(), mid.clone()), m);
+                    }
+                }
+            }
+        }
+
+        let is_curated = obj.get("catalog_mode").and_then(Value::as_str) == Some("curated")
+            || matches!(
+                key.as_str(),
+                "openai" | "deepseek" | "anthropic" | "gemini" | "opencode_go" | "kimi" | "kimi_code"
+            );
+        let mut template_specs: Vec<CuratedOfferingSpec> = Vec::new();
+        if let Some(recipes) = obj.get("offering_recipes").and_then(Value::as_array) {
+            for recipe in recipes.iter().filter_map(as_plain_object) {
+                let raw_mid = py_text_or_empty(recipe.get("model_id"));
+                let raw_mid = raw_mid.trim();
+                if raw_mid.is_empty() {
+                    continue;
+                }
+                let bare = raw_mid.rsplit_once('/').map_or(raw_mid, |(_, t)| t);
+                let Some(cid) = creator_family(raw_mid)
+                    .or_else(|| creator_family(bare))
+                    .or_else(|| brand_family(&brand))
+                else {
+                    continue;
+                };
+                ensure_creator(&mut creators, cid);
+                // Canonicalize template recipe spelling variants (e.g. `qwen-3.8-27b` vs
+                // canonical `qwen3.8-27b` in `model_inference_defaults.json`) so the
+                // built-in catalog never emits duplicate alias rows while still mapping
+                // the provider's wire ID cleanly to the canonical model.
+                let canonical_mid: String =
+                    if defaults.exact.contains_key(&(cid.to_owned(), bare.to_owned())) {
+                        bare.to_owned()
+                    } else if let Some(twins) = defaults.spelling.get(&spelling_identity(cid, bare)) {
+                        if twins.len() == 1 {
+                            twins[0].1.clone()
+                        } else {
+                            bare.to_owned()
+                        }
+                    } else {
+                        bare.to_owned()
+                    };
+                if !raw_mid.eq_ignore_ascii_case(&canonical_mid) {
+                    wire_mappings.insert(
+                        raw_mid.to_ascii_lowercase(),
+                        (cid.to_owned(), canonical_mid.clone(), None),
+                    );
+                }
+                if !bare.eq_ignore_ascii_case(&canonical_mid) {
+                    wire_mappings.insert(
+                        bare.to_ascii_lowercase(),
+                        (cid.to_owned(), canonical_mid.clone(), Some(key.clone())),
+                    );
+                }
+                let wire_id = recipe
+                    .get("request_ids")
+                    .and_then(Value::as_array)
+                    .and_then(|a| a.first())
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(raw_mid)
+                    .to_owned();
+                if !wire_id.eq_ignore_ascii_case(&canonical_mid) {
+                    wire_mappings.insert(
+                        wire_id.to_ascii_lowercase(),
+                        (cid.to_owned(), canonical_mid.clone(), Some(key.clone())),
+                    );
+                }
+                let recipe_caps: Vec<String> = recipe
+                    .get("capabilities")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(str::trim))
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let clean_model_caps: Vec<String> = recipe_caps
+                    .iter()
+                    .filter(|c| c.as_str() != "cheap")
+                    .cloned()
+                    .collect();
+                let recipe_ctx = recipe.get("context_window").and_then(as_exact_i64).filter(|&v| v > 0);
+                let recipe_mot = recipe
+                    .get("max_output_tokens")
+                    .and_then(as_exact_i64)
+                    .filter(|&v| v > 0);
+                let recipe_name = recipe
+                    .get("display_name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+
+                let entry = models
+                    .entry((cid.to_owned(), canonical_mid.clone()))
+                    .or_insert_with(|| {
+                        let mut m = Map::new();
+                        m.insert("creator_id".into(), Value::String(cid.to_owned()));
+                        m.insert("model_id".into(), Value::String(canonical_mid.clone()));
+                        m.insert(
+                            "display_name".into(),
+                            Value::String(
+                                recipe_name
+                                    .clone()
+                                    .unwrap_or_else(|| canonical_display_name(&canonical_mid)),
+                            ),
+                        );
+                        m.insert(
+                            "capabilities".into(),
+                            Value::Array(
+                                if clean_model_caps.is_empty() {
+                                    vec![Value::String("text".into())]
+                                } else {
+                                    clean_model_caps.iter().cloned().map(Value::String).collect()
+                                },
+                            ),
+                        );
+                        m.insert(
+                            "context_window".into(),
+                            Value::from(recipe_ctx.unwrap_or(128_000)),
+                        );
+                        if let Some(mot) = recipe_mot {
+                            m.insert("max_output_tokens".into(), Value::from(mot));
+                        }
+                        m.insert("quality_rank".into(), json!(50.0));
+                        m
+                    });
+                // Upgrade capabilities / context / max_output_tokens from official templates.
+                if !clean_model_caps.is_empty() {
+                    let cur_len = entry
+                        .get("capabilities")
+                        .and_then(Value::as_array)
+                        .map_or(0, Vec::len);
+                    if clean_model_caps.len() > cur_len {
+                        entry.insert(
+                            "capabilities".into(),
+                            Value::Array(clean_model_caps.iter().cloned().map(Value::String).collect()),
+                        );
+                    }
+                }
+                if let Some(ctx) = recipe_ctx {
+                    let cur = entry
+                        .get("context_window")
+                        .and_then(as_exact_i64)
+                        .unwrap_or(0);
+                    if ctx > cur {
+                        entry.insert("context_window".into(), Value::from(ctx));
+                    }
+                }
+                if let Some(mot) = recipe_mot {
+                    if !entry.contains_key("max_output_tokens") {
+                        entry.insert("max_output_tokens".into(), Value::from(mot));
+                    }
+                }
+
+                if is_curated {
+                    template_specs.push(CuratedOfferingSpec {
+                        creator_id: cid.to_owned(),
+                        model_id: canonical_mid,
+                        wire_model_id: wire_id,
+                        display_name: recipe_name,
+                        capabilities: if recipe_caps.is_empty() {
+                            vec!["text".to_owned()]
+                        } else {
+                            recipe_caps
+                        },
+                        context_window: recipe_ctx,
+                        max_output_tokens: recipe_mot,
+                        inference_profile: recipe.get("inference_profile").cloned(),
+                        metadata_provenance: Some("official_catalog".to_owned()),
+                    });
+                }
+            }
+        }
+        if is_curated && !template_specs.is_empty() {
+            curated_recipes.insert(key, template_specs);
+        }
+    }
+
+    // 2. Harvest every official model declared in `model_inference_defaults.json`.
+    //    This guarantees built-in models like `hy4-flash`, `step-5`, `MiniMax-M4`,
+    //    `glm-5.4`, `gemini-4-neon`, `gpt-6.3-astra`, and `deepseek-v4.1-flash-1214`
+    //    are always present in the built-in snapshot even if not listed on a template.
+    let info_state = ModelInfoState::default();
+    for ((cid, mid), def_entry) in &defaults.exact {
+        ensure_creator(&mut creators, cid);
+        let entry = models
+            .entry((cid.clone(), mid.clone()))
+            .or_insert_with(|| {
+                let mut m = Map::new();
+                m.insert("creator_id".into(), Value::String(cid.clone()));
+                m.insert("model_id".into(), Value::String(mid.clone()));
+                let dn = lookup_pricing_ci(&pricing_lower, mid)
+                    .and_then(|p| p.get("name").and_then(Value::as_str))
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| canonical_display_name(mid));
+                m.insert("display_name".into(), Value::String(dn));
+                let mut caps = vec!["text".to_owned()];
+                if def_entry
+                    .profile
+                    .get("reasoning")
+                    .and_then(|r| r.get("support"))
+                    .and_then(Value::as_str)
+                    == Some("supported")
+                {
+                    caps.push("thinking".to_owned());
+                }
+                m.insert(
+                    "capabilities".into(),
+                    Value::Array(caps.into_iter().map(Value::String).collect()),
+                );
+                m.insert("context_window".into(), Value::from(128_000));
+                m.insert("quality_rank".into(), json!(50.0));
+                m
+            });
+        entry.insert("inference_profile".into(), def_entry.profile.clone());
+        if def_entry
+            .profile
+            .get("reasoning")
+            .and_then(|r| r.get("support"))
+            .and_then(Value::as_str)
+            == Some("supported")
+        {
+            if let Some(caps) = entry.get_mut("capabilities").and_then(Value::as_array_mut) {
+                let is_media = caps.iter().any(|c| {
+                    c.as_str()
+                        .is_some_and(|s| NON_CHAT_TASK_CAPABILITIES.contains(&s))
+                });
+                if !is_media && !caps.iter().any(|c| c.as_str() == Some("thinking")) {
+                    caps.push(Value::String("thinking".into()));
+                }
+            }
+        }
+    }
+
+    // 3. Harvest official media models from `media_model_facts.json`.
+    for ((cid, mid), facts) in media_facts {
+        let Some(fobj) = as_plain_object(facts) else {
+            continue;
+        };
+        let cap = match fobj.get("kind").and_then(Value::as_str) {
+            Some("video_generation") => "video_gen",
+            Some("image_generation") => "image_gen",
+            Some("audio_generation") => "audio_gen",
+            Some("speech_synthesis") => "tts",
+            Some("speech_recognition") => "transcription",
+            Some("embedding") => "embedding",
+            Some("reranking") => "reranking",
+            _ => continue,
+        };
+        ensure_creator(&mut creators, cid);
+        let entry = models
+            .entry((cid.clone(), mid.clone()))
+            .or_insert_with(|| {
+                let mut m = Map::new();
+                m.insert("creator_id".into(), Value::String(cid.clone()));
+                m.insert("model_id".into(), Value::String(mid.clone()));
+                m.insert(
+                    "display_name".into(),
+                    Value::String(canonical_display_name(mid)),
+                );
+                m.insert("capabilities".into(), json!([cap]));
+                m.insert("context_window".into(), Value::from(128_000));
+                m.insert("quality_rank".into(), json!(50.0));
+                m
+            });
+        if let Some(mp) = fobj.get("media_pricing") {
+            entry.insert("media_pricing".into(), mp.clone());
+        }
+        if let Some(mp) = fobj.get("media_profile") {
+            entry.insert("media_profile".into(), mp.clone());
+        }
+    }
+
+    // 4. Enrich every harvested built-in model with exact static context window,
+    //    official release date, and official list pricing.
+    let mut release_dates = Map::new();
+    let mut context_windows: BTreeMap<String, i64> = BTreeMap::new();
+    let mut models_by_lower: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+    let mut exact_defaults: BTreeMap<(String, String), ModelDefaultsEntry> = defaults.exact.clone();
+
+    for ((cid, mid), mobj) in &mut models {
+        let lower_mid = mid.to_ascii_lowercase();
+        let bucket = models_by_lower.entry(lower_mid.clone()).or_default();
+        let key = (cid.clone(), mid.clone());
+        if !bucket.contains(&key) {
+            bucket.push(key);
+        }
+
+        if let Ok(profile) = op_static_context_profile(&info_state, &json!({"model": mid})) {
+            if profile.get("exact").and_then(Value::as_bool) == Some(true) {
+                if let Some(win) = profile.get("window").and_then(as_exact_i64) {
+                    if win > 0 {
+                        mobj.insert("context_window".into(), Value::from(win));
+                        context_windows.insert(lower_mid.clone(), win);
+                    }
+                }
+            }
+        }
+        if let Some(ctx) = mobj.get("context_window").and_then(as_exact_i64) {
+            if ctx > 0 {
+                context_windows.entry(lower_mid.clone()).or_insert(ctx);
+            }
+        }
+        if let Ok(Value::String(date)) = op_release_date(&json!({"model": mid})) {
+            if !date.is_empty() {
+                release_dates.insert(mid.clone(), Value::String(date.clone()));
+                release_dates.insert(lower_mid.clone(), Value::String(date));
+            }
+        }
+        if !mobj.contains_key("list_pricing") {
+            if let Some(prow) = lookup_pricing_ci(&pricing_lower, mid) {
+                if let Some(lp) = pricing_row_to_list_pricing(prow) {
+                    mobj.insert("list_pricing".into(), lp);
+                }
+                if let Some(pname) = prow.get("name").and_then(Value::as_str) {
+                    if !pname.trim().is_empty()
+                        && mobj.get("display_name").and_then(Value::as_str)
+                            == Some(canonical_display_name(mid).as_str())
+                    {
+                        mobj.insert("display_name".into(), Value::String(pname.to_owned()));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut overlay_models: BTreeMap<(String, String), Value> = models
+        .into_iter()
+        .map(|(k, v)| (k, Value::Object(v)))
+        .collect();
+    let mut overlay_media = media_facts.clone();
+    let mut overlay_pricing = official_pricing_rows.clone();
+    let mut catalog_version = "builtin".to_owned();
+    let mut published_at = String::new();
+    let mut verified_key_id = String::new();
+
+    // 5. Layer active verified signed cloud overlay on top so signed cloud facts
+    //    always win over compiled-in defaults.
+    if let Some(ov) = active_overlay {
+        catalog_version = ov.catalog_version.clone();
+        published_at = ov.published_at.clone();
+        verified_key_id = ov.verified_key_id.clone();
+        for (k, v) in &ov.creators {
+            creators.insert(k.clone(), v.clone());
+        }
+        for (k, v) in &ov.models {
+            let lower_mid = k.1.to_ascii_lowercase();
+            let bucket = models_by_lower.entry(lower_mid).or_default();
+            if !bucket.contains(k) {
+                bucket.push(k.clone());
+            }
+            overlay_models.insert(k.clone(), v.clone());
+        }
+        for (k, v) in &ov.inference_defaults.exact {
+            exact_defaults.insert(k.clone(), v.clone());
+        }
+        for (k, v) in &ov.release_dates {
+            release_dates.insert(k.clone(), v.clone());
+        }
+        for (k, v) in &ov.context_windows {
+            context_windows.insert(k.clone(), *v);
+        }
+        for (k, v) in &ov.media_facts {
+            overlay_media.insert(k.clone(), v.clone());
+        }
+        for (k, v) in &ov.wire_mappings {
+            wire_mappings.insert(k.clone(), v.clone());
+        }
+        for (k, v) in &ov.deprecated_aliases {
+            deprecated_aliases.insert(k.clone(), v.clone());
+        }
+        for (k, v) in &ov.pricing_rows {
+            overlay_pricing.insert(k.clone(), v.clone());
+        }
+    }
+
+    let mut spelling: BTreeMap<(String, String), Vec<(String, String)>> = BTreeMap::new();
+    for key in exact_defaults.keys() {
+        spelling
+            .entry(spelling_identity(&key.0, &key.1))
+            .or_default()
+            .push(key.clone());
+    }
+    let inference_defaults = ModelDefaultsTable {
+        exact: exact_defaults,
+        spelling,
+    };
+
+    // Compute deterministic SHA-256 catalog digest over sorted active catalog state.
+    let mut digest_buf = String::with_capacity(4096);
+    digest_buf.push_str("v1|");
+    digest_buf.push_str(&catalog_version);
+    digest_buf.push('|');
+    digest_buf.push_str(&published_at);
+    digest_buf.push('\n');
+    for ((cid, mid), mval) in &overlay_models {
+        digest_buf.push_str(cid);
+        digest_buf.push('/');
+        digest_buf.push_str(mid);
+        digest_buf.push(':');
+        if let Some(ctx) = mval.get("context_window").and_then(as_exact_i64) {
+            digest_buf.push_str(&ctx.to_string());
+        }
+        digest_buf.push(':');
+        if let Some(mot) = mval.get("max_output_tokens").and_then(as_exact_i64) {
+            digest_buf.push_str(&mot.to_string());
+        }
+        digest_buf.push(':');
+        if let Some(rd) = release_dates.get(mid).and_then(Value::as_str) {
+            digest_buf.push_str(rd);
+        }
+        digest_buf.push('\n');
+    }
+    for (prov, specs) in &curated_recipes {
+        digest_buf.push_str("recipe:");
+        digest_buf.push_str(prov);
+        digest_buf.push('=');
+        for spec in specs {
+            digest_buf.push_str(&spec.creator_id);
+            digest_buf.push('/');
+            digest_buf.push_str(&spec.model_id);
+            digest_buf.push(',');
+        }
+        digest_buf.push('\n');
+    }
+    let digest = sha256_hex(digest_buf.as_bytes());
+
+    let overlay = CatalogOverlay {
+        catalog_version,
+        published_at,
+        verified_key_id,
+        creators,
+        models: overlay_models,
+        models_by_lower,
+        inference_defaults,
+        release_dates,
+        context_windows,
+        media_facts: overlay_media,
+        wire_mappings,
+        deprecated_aliases,
+        pricing_rows: overlay_pricing,
+    };
+
+    BuiltinCatalogSnapshot {
+        overlay,
+        curated_recipes,
+        retired_by_provider,
+        digest,
+    }
+}
+
+fn collect_revoked_models(document: &Value) -> BTreeSet<(String, String, String)> {
+    let mut out = BTreeSet::new();
+    let Some(revs) = document
+        .get("revocation_history")
+        .and_then(Value::as_array)
+    else {
+        return out;
+    };
+    for row in revs.iter().filter_map(as_plain_object) {
+        if row.get("model_revoked").and_then(Value::as_bool) == Some(true) {
+            let cid = py_text_or_empty(row.get("credential_id"));
+            let creator = py_text_or_empty(row.get("creator_id"));
+            let model = py_text_or_empty(row.get("model_id"));
+            if !cid.is_empty() && !creator.is_empty() && !model.is_empty() {
+                out.insert((cid, creator, model));
+            }
+        }
+    }
+    out
+}
+
+fn collect_revoked_wires(document: &Value) -> BTreeSet<(String, String, String, String)> {
+    let mut out = BTreeSet::new();
+    let Some(revs) = document
+        .get("revocation_history")
+        .and_then(Value::as_array)
+    else {
+        return out;
+    };
+    for row in revs.iter().filter_map(as_plain_object) {
+        let cid = py_text_or_empty(row.get("credential_id"));
+        let creator = py_text_or_empty(row.get("creator_id"));
+        let model = py_text_or_empty(row.get("model_id"));
+        if cid.is_empty() || creator.is_empty() || model.is_empty() {
+            continue;
+        }
+        if let Some(wires) = row
+            .get("excluded_wire_model_ids")
+            .and_then(Value::as_array)
+        {
+            for w in wires.iter().filter_map(Value::as_str) {
+                let wt = w.trim();
+                if !wt.is_empty() {
+                    out.insert((
+                        cid.clone(),
+                        creator.clone(),
+                        model.clone(),
+                        wt.to_ascii_lowercase(),
+                    ));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn template_key_for_provider_id(provider_id: &str) -> Option<&str> {
+    match provider_id {
+        "openai" | "sub_credit_codex" => Some("openai"),
+        "deepseek" => Some("deepseek"),
+        "anthropic" | "sub_credit_claude" | "oauth_claude" => Some("anthropic"),
+        "gemini" | "sub_credit_antigravity" => Some("gemini"),
+        "kimi" | "sub_credit_kimi" => Some("kimi"),
+        "opencode_go" => Some("opencode_go"),
+        other => Some(other),
+    }
+}
+
+/// Idempotently reconcile an owner's `tofu.model-routing/v2` document against
+/// the active built-in + verified cloud catalog snapshot and curated provider
+/// recipes (plus optional Codex provisioned models):
+/// 1. Adds absent official models and upgrades `pending_metadata` Models and
+///    `pending_identity` Offerings to `ready`/`confirmed` WITHOUT touching
+///    owner `enabled = false` switches, priorities, or credentials.
+/// 2. Surfaces newly added curated models into enabled connected curated
+///    providers/subscriptions (`codex`, `openai`, `deepseek`, `opencode_go`,
+///    `claude`, `gemini`, `kimi`, etc.), strictly respecting existing offerings
+///    (including disabled ones) and `revocation_history` tombstones.
+pub fn reconcile_document_with_builtin_and_curated(
+    document: &mut Value,
+    snapshot: &BuiltinCatalogSnapshot,
+    codex_curated: &[CuratedOfferingSpec],
+    base_defaults: &ModelDefaultsTable,
+    official_pricing_rows: &Map<String, Value>,
+    base_media_facts: &BTreeMap<(String, String), Value>,
+    registered_dialects: &BTreeSet<String>,
+) -> Result<AutoReconcileReport, RoutingError> {
+    reconcile_document_with_builtin_and_curated_scoped(
+        document,
+        snapshot,
+        codex_curated,
+        base_defaults,
+        official_pricing_rows,
+        base_media_facts,
+        registered_dialects,
+        ReconcileScope::FullCatalog,
+    )
+}
+
+/// Build a filtered overlay containing ONLY the official models actually needed
+/// by `document` (matching `pending_identity` Offerings, `pending_*` Models, or
+/// curated models for enabled connected providers) so automatic startup /
+/// read-path reconciliation never injects unrelated models into minimal documents.
+fn build_targeted_overlay(
+    document: &Value,
+    snapshot: &BuiltinCatalogSnapshot,
+    codex_curated: &[CuratedOfferingSpec],
+) -> CatalogOverlay {
+    let mut needed_keys: BTreeSet<(String, String)> = BTreeSet::new();
+
+    // 1. Existing non-ready models in `doc["models"]`.
+    if let Some(models) = document.get("models").and_then(Value::as_array) {
+        for m in models.iter().filter_map(as_plain_object) {
+            let state = m
+                .get("registration_state")
+                .and_then(Value::as_str)
+                .unwrap_or("ready");
+            if state != "ready" && state != "disabled" {
+                let cid = py_text_or_empty(m.get("creator_id"));
+                let mid = py_text_or_empty(m.get("model_id"));
+                if let Some(found) = snapshot.overlay.lookup_model(&cid, &mid) {
+                    let fc = py_text_or_empty(found.get("creator_id"));
+                    let fm = py_text_or_empty(found.get("model_id"));
+                    if !fc.is_empty() && !fm.is_empty() {
+                        needed_keys.insert((fc, fm));
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Existing `pending_identity` Offerings (resolve via pending_model_id or deployment wire).
+    let mut wire_by_off: BTreeMap<String, String> = BTreeMap::new();
+    if let Some(deps) = document.get("deployments").and_then(Value::as_array) {
+        for d in deps.iter().filter_map(as_plain_object) {
+            let oid = py_text_or_empty(d.get("offering_id"));
+            let wire = py_text_or_empty(d.get("wire_model_id"));
+            if !oid.is_empty() && !wire.is_empty() {
+                wire_by_off.entry(oid).or_insert(wire);
+            }
+        }
+    }
+    let mut access_provider: BTreeMap<String, String> = BTreeMap::new();
+    if let Some(accesses) = document.get("provider_accesses").and_then(Value::as_array) {
+        for a in accesses.iter().filter_map(as_plain_object) {
+            let aid = py_text_or_empty(a.get("provider_access_id"));
+            let pid = py_text_or_empty(a.get("provider_id"));
+            if !aid.is_empty() && !pid.is_empty() {
+                access_provider.insert(aid, pid);
+            }
+        }
+    }
+    if let Some(offs) = document.get("offerings").and_then(Value::as_array) {
+        for o in offs.iter().filter_map(as_plain_object) {
+            if o.get("identity_state").and_then(Value::as_str) != Some("pending_identity") {
+                continue;
+            }
+            let aid = py_text_or_empty(o.get("provider_access_id"));
+            let pid = access_provider.get(&aid).map(String::as_str);
+            let oid = py_text_or_empty(o.get("offering_id"));
+            let mut candidates: Vec<String> = Vec::new();
+            if let Some(pm) = o.get("pending_model_id").and_then(Value::as_str) {
+                if !pm.trim().is_empty() {
+                    candidates.push(pm.trim().to_owned());
+                }
+            }
+            if let Some(w) = wire_by_off.get(&oid) {
+                candidates.push(w.clone());
+            }
+            for raw in candidates {
+                if let Some((c, m)) = snapshot.overlay.resolve_mapped_identity(&raw, pid) {
+                    if snapshot.overlay.models.contains_key(&(c.clone(), m.clone())) {
+                        needed_keys.insert((c, m));
+                        continue;
+                    }
+                }
+                let stripped = strip_routing_decoration(&raw);
+                let tier_stripped = strip_channel_tier_suffix(&stripped).trim();
+                for cand in [raw.as_str(), stripped.as_str(), tier_stripped] {
+                    let lower = cand.to_ascii_lowercase();
+                    if let Some(matches) = snapshot.overlay.models_by_lower.get(&lower) {
+                        if matches.len() == 1 {
+                            needed_keys.insert(matches[0].clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Curated recipes for enabled connected providers/subscriptions.
+    let enabled_conn_accesses: BTreeSet<String> = document
+        .get("connections")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(as_plain_object)
+                .filter(|c| {
+                    c.get("enabled").and_then(Value::as_bool) != Some(false)
+                        && c.get("protocol").and_then(Value::as_str) != Some("local_cli")
+                })
+                .map(|c| py_text_or_empty(c.get("provider_access_id")))
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let enabled_cred_accesses: BTreeSet<String> = document
+        .get("credentials")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(as_plain_object)
+                .filter(|c| c.get("enabled").and_then(Value::as_bool) == Some(true))
+                .map(|c| py_text_or_empty(c.get("provider_access_id")))
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    if let Some(accesses) = document.get("provider_accesses").and_then(Value::as_array) {
+        for a in accesses.iter().filter_map(as_plain_object) {
+            if a.get("enabled").and_then(Value::as_bool) != Some(true) {
+                continue;
+            }
+            let aid = py_text_or_empty(a.get("provider_access_id"));
+            let pid = py_text_or_empty(a.get("provider_id"));
+            if !enabled_conn_accesses.contains(&aid) || !enabled_cred_accesses.contains(&aid) {
+                continue;
+            }
+            let specs: &[CuratedOfferingSpec] = if pid == "oauth_codex" {
+                codex_curated
+            } else if let Some(tpl_key) = template_key_for_provider_id(&pid) {
+                snapshot
+                    .curated_recipes
+                    .get(tpl_key)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[])
+            } else {
+                &[]
+            };
+            for spec in specs {
+                if let Some(found) = snapshot
+                    .overlay
+                    .lookup_model(&spec.creator_id, &spec.model_id)
+                {
+                    let fc = py_text_or_empty(found.get("creator_id"));
+                    let fm = py_text_or_empty(found.get("model_id"));
+                    if !fc.is_empty() && !fm.is_empty() {
+                        needed_keys.insert((fc, fm));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut filtered_models = BTreeMap::new();
+    let mut filtered_by_lower: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+    let mut filtered_creators = BTreeMap::new();
+    for key in needed_keys {
+        if let Some(mval) = snapshot.overlay.models.get(&key) {
+            filtered_models.insert(key.clone(), mval.clone());
+            filtered_by_lower
+                .entry(key.1.to_ascii_lowercase())
+                .or_default()
+                .push(key.clone());
+            if let Some(cval) = snapshot.overlay.creators.get(&key.0) {
+                filtered_creators.insert(key.0.clone(), cval.clone());
+            }
+        }
+    }
+
+    CatalogOverlay {
+        catalog_version: snapshot.overlay.catalog_version.clone(),
+        published_at: snapshot.overlay.published_at.clone(),
+        verified_key_id: snapshot.overlay.verified_key_id.clone(),
+        creators: filtered_creators,
+        models: filtered_models,
+        models_by_lower: filtered_by_lower,
+        inference_defaults: snapshot.overlay.inference_defaults.clone(),
+        release_dates: snapshot.overlay.release_dates.clone(),
+        context_windows: snapshot.overlay.context_windows.clone(),
+        media_facts: snapshot.overlay.media_facts.clone(),
+        wire_mappings: snapshot.overlay.wire_mappings.clone(),
+        deprecated_aliases: snapshot.overlay.deprecated_aliases.clone(),
+        pricing_rows: snapshot.overlay.pricing_rows.clone(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn reconcile_document_with_builtin_and_curated_scoped(
+    document: &mut Value,
+    snapshot: &BuiltinCatalogSnapshot,
+    codex_curated: &[CuratedOfferingSpec],
+    base_defaults: &ModelDefaultsTable,
+    official_pricing_rows: &Map<String, Value>,
+    base_media_facts: &BTreeMap<(String, String), Value>,
+    registered_dialects: &BTreeSet<String>,
+    scope: ReconcileScope,
+) -> Result<AutoReconcileReport, RoutingError> {
+    let mut report = AutoReconcileReport::default();
+    if !document.is_object() {
+        return Ok(report);
+    }
+
+    // Phase 1: Reconcile built-in + verified cloud overlay catalog models and
+    // upgrade any matching `pending_identity` Offerings & `pending_metadata` Models.
+    let targeted_storage;
+    let effective_overlay: &CatalogOverlay = match scope {
+        ReconcileScope::FullCatalog => &snapshot.overlay,
+        ReconcileScope::Targeted => {
+            targeted_storage = build_targeted_overlay(document, snapshot, codex_curated);
+            &targeted_storage
+        }
+    };
+    let overlay_stats = reconcile_document_with_catalog_overlay(
+        document,
+        effective_overlay,
+        base_defaults,
+        official_pricing_rows,
+        base_media_facts,
+        registered_dialects,
+    )?;
+    report.added_models = overlay_stats.added_models;
+    report.upgraded_models = overlay_stats.upgraded_models;
+    report.confirmed_offerings = overlay_stats.confirmed_offerings;
+    report.changed = overlay_stats.changed;
+
+    // Phase 2: Surface newly added curated models on enabled connected curated
+    // providers/subscriptions while honoring existing offerings (even disabled)
+    // and revocation tombstones.
+    let revoked_models = collect_revoked_models(document);
+    let revoked_wires = collect_revoked_wires(document);
+
+    // Index current catalog models.
+    let mut models_by_key: BTreeMap<(String, String), Value> = BTreeMap::new();
+    let mut models_by_lower: BTreeMap<String, (String, String)> = BTreeMap::new();
+    if let Some(models) = document.get("models").and_then(Value::as_array) {
+        for m in models {
+            if let Some(mobj) = as_plain_object(m) {
+                let cid = py_text_or_empty(mobj.get("creator_id"));
+                let mid = py_text_or_empty(mobj.get("model_id"));
+                if !cid.is_empty() && !mid.is_empty() {
+                    models_by_lower
+                        .entry(mid.to_ascii_lowercase())
+                        .or_insert_with(|| (cid.clone(), mid.clone()));
+                    models_by_key.insert((cid, mid), m.clone());
+                }
+            }
+        }
+    }
+
+    // Collect enabled provider accesses that have an enabled connection + credential.
+    let accesses: Vec<(String, String)> = document
+        .get("provider_accesses")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(as_plain_object)
+                .filter(|a| a.get("enabled").and_then(Value::as_bool) == Some(true))
+                .map(|a| {
+                    (
+                        py_text_or_empty(a.get("provider_access_id")),
+                        py_text_or_empty(a.get("provider_id")),
+                    )
+                })
+                .filter(|(aid, pid)| !aid.is_empty() && !pid.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut primary_conn_by_access: BTreeMap<String, String> = BTreeMap::new();
+    if let Some(conns) = document.get("connections").and_then(Value::as_array) {
+        let mut by_access: BTreeMap<String, Vec<(i64, String)>> = BTreeMap::new();
+        for c in conns.iter().filter_map(as_plain_object) {
+            if c.get("enabled").and_then(Value::as_bool) == Some(false) {
+                continue;
+            }
+            if c.get("protocol").and_then(Value::as_str) == Some("local_cli") {
+                continue;
+            }
+            let aid = py_text_or_empty(c.get("provider_access_id"));
+            let cid = py_text_or_empty(c.get("connection_id"));
+            let prio = c.get("priority").and_then(as_exact_i64).unwrap_or(100);
+            if !aid.is_empty() && !cid.is_empty() {
+                by_access.entry(aid).or_default().push((prio, cid));
+            }
+        }
+        for (aid, mut list) in by_access {
+            list.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            if let Some((_, cid)) = list.into_iter().next() {
+                primary_conn_by_access.insert(aid, cid);
+            }
+        }
+    }
+
+    let mut enabled_creds_by_access: BTreeMap<String, Vec<(String, BTreeSet<String>, bool)>> =
+        BTreeMap::new();
+    if let Some(creds) = document.get("credentials").and_then(Value::as_array) {
+        for c in creds.iter().filter_map(as_plain_object) {
+            if c.get("enabled").and_then(Value::as_bool) != Some(true) {
+                continue;
+            }
+            let aid = py_text_or_empty(c.get("provider_access_id"));
+            let cid = py_text_or_empty(c.get("credential_id"));
+            if aid.is_empty() || cid.is_empty() {
+                continue;
+            }
+            let auth = c.get("authorization").and_then(as_plain_object);
+            let conn_ids: BTreeSet<String> = auth
+                .and_then(|a| a.get("connection_ids"))
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let has_scoped_codex_grants = auth
+                .and_then(|a| a.get("codex_account_grants"))
+                .and_then(as_plain_object)
+                .is_some_and(|m| !m.is_empty());
+            enabled_creds_by_access.entry(aid).or_default().push((
+                cid,
+                conn_ids,
+                has_scoped_codex_grants,
+            ));
+        }
+    }
+
+    // Track existing offerings and deployments per access (including disabled ones
+    // so an owner-disabled offering is NEVER duplicated or resurrected).
+    let mut existing_models_by_access: BTreeMap<String, BTreeSet<(String, String)>> =
+        BTreeMap::new();
+    let mut existing_pending_by_access: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut offering_access_map: BTreeMap<String, String> = BTreeMap::new();
+    if let Some(offs) = document.get("offerings").and_then(Value::as_array) {
+        for o in offs.iter().filter_map(as_plain_object) {
+            let aid = py_text_or_empty(o.get("provider_access_id"));
+            let oid = py_text_or_empty(o.get("offering_id"));
+            if !oid.is_empty() && !aid.is_empty() {
+                offering_access_map.insert(oid, aid.clone());
+            }
+            if let Some(m) = o.get("model").and_then(as_plain_object) {
+                let cid = py_text_or_empty(m.get("creator_id")).to_ascii_lowercase();
+                let mid = py_text_or_empty(m.get("model_id")).to_ascii_lowercase();
+                if !cid.is_empty() && !mid.is_empty() {
+                    existing_models_by_access
+                        .entry(aid.clone())
+                        .or_default()
+                        .insert((cid, mid));
+                }
+            }
+            if let Some(pm) = o.get("pending_model_id").and_then(Value::as_str) {
+                let pml = pm.trim().to_ascii_lowercase();
+                if !pml.is_empty() {
+                    existing_pending_by_access
+                        .entry(aid.clone())
+                        .or_default()
+                        .insert(pml);
+                }
+            }
+        }
+    }
+    let mut existing_wires_by_access: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    if let Some(deps) = document.get("deployments").and_then(Value::as_array) {
+        for d in deps.iter().filter_map(as_plain_object) {
+            let oid = py_text_or_empty(d.get("offering_id"));
+            let wire = py_text_or_empty(d.get("wire_model_id"))
+                .trim()
+                .to_ascii_lowercase();
+            if !wire.is_empty() {
+                if let Some(aid) = offering_access_map.get(&oid) {
+                    existing_wires_by_access
+                        .entry(aid.clone())
+                        .or_default()
+                        .insert(wire);
+                }
+            }
+        }
+    }
+
+    let mut new_offerings: Vec<Value> = Vec::new();
+    let mut new_deployments: Vec<Value> = Vec::new();
+    // (credential_id, creator_id, model_id)
+    let mut new_grants: Vec<(String, String, String)> = Vec::new();
+
+    for (access_id, provider_id) in accesses {
+        let Some(conn_id) = primary_conn_by_access.get(&access_id).cloned() else {
+            continue;
+        };
+        let Some(access_creds) = enabled_creds_by_access.get(&access_id) else {
+            continue;
+        };
+        if access_creds.is_empty() {
+            continue;
+        }
+
+        let specs: Vec<CuratedOfferingSpec> = if provider_id == "oauth_codex" {
+            codex_curated.to_vec()
+        } else if let Some(tpl_key) = template_key_for_provider_id(&provider_id) {
+            snapshot
+                .curated_recipes
+                .get(tpl_key)
+                .cloned()
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        if specs.is_empty() {
+            continue;
+        }
+        let retired = template_key_for_provider_id(&provider_id)
+            .and_then(|k| snapshot.retired_by_provider.get(k));
+
+        let existing_models = existing_models_by_access
+            .entry(access_id.clone())
+            .or_default();
+        let existing_wires = existing_wires_by_access
+            .entry(access_id.clone())
+            .or_default();
+        let existing_pending = existing_pending_by_access
+            .entry(access_id.clone())
+            .or_default();
+
+        for spec in specs {
+            if is_non_chat_auxiliary_endpoint(&spec.wire_model_id)
+                || is_non_chat_auxiliary_endpoint(&spec.model_id)
+            {
+                continue;
+            }
+            if retired.is_some_and(|set| {
+                set.contains(&spec.model_id.to_ascii_lowercase())
+                    || set.contains(&spec.wire_model_id.to_ascii_lowercase())
+            }) {
+                continue;
+            }
+            // Resolve canonical (creator_id, model_id) from doc["models"].
+            let canonical_pair = if models_by_key
+                .contains_key(&(spec.creator_id.clone(), spec.model_id.clone()))
+            {
+                Some((spec.creator_id.clone(), spec.model_id.clone()))
+            } else {
+                models_by_lower
+                    .get(&spec.model_id.to_ascii_lowercase())
+                    .cloned()
+            };
+            let Some((cid, mid)) = canonical_pair else {
+                continue;
+            };
+            let Some(model_val) = models_by_key.get(&(cid.clone(), mid.clone())) else {
+                continue;
+            };
+            if model_val.get("registration_state").and_then(Value::as_str) == Some("disabled") {
+                continue;
+            }
+            let pair_lower = (cid.to_ascii_lowercase(), mid.to_ascii_lowercase());
+            let wire_lower = spec.wire_model_id.to_ascii_lowercase();
+            if existing_models.contains(&pair_lower)
+                || existing_wires.contains(&wire_lower)
+                || existing_pending.contains(&wire_lower)
+                || existing_pending.contains(&mid.to_ascii_lowercase())
+            {
+                continue;
+            }
+
+            // Respect revocation tombstones: if every reachable enabled credential
+            // explicitly revoked this model or wire, never resurrect it.
+            let eligible_creds: Vec<&str> = access_creds
+                .iter()
+                .filter(|(cred_id, conn_ids, has_scoped)| {
+                    !has_scoped
+                        && (conn_ids.is_empty() || conn_ids.contains(&conn_id))
+                        && !revoked_models.contains(&(cred_id.clone(), cid.clone(), mid.clone()))
+                        && !revoked_wires.contains(&(
+                            cred_id.clone(),
+                            cid.clone(),
+                            mid.clone(),
+                            wire_lower.clone(),
+                        ))
+                })
+                .map(|(cred_id, _, _)| cred_id.as_str())
+                .collect();
+            let all_revoked = access_creds.iter().all(|(cred_id, _, _)| {
+                revoked_models.contains(&(cred_id.clone(), cid.clone(), mid.clone()))
+                    || revoked_wires.contains(&(
+                        cred_id.clone(),
+                        cid.clone(),
+                        mid.clone(),
+                        wire_lower.clone(),
+                    ))
+            });
+            if all_revoked {
+                continue;
+            }
+
+            let model_caps: Vec<String> = model_val
+                .get("capabilities")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let allowed_set: BTreeSet<String> = model_caps.iter().cloned().collect();
+            let mut off_caps: Vec<String> = spec
+                .capabilities
+                .iter()
+                .filter(|c| allowed_set.contains(*c) || c.as_str() == "cheap")
+                .cloned()
+                .collect();
+            if off_caps.is_empty() {
+                off_caps = model_caps;
+            }
+            if off_caps.is_empty() {
+                off_caps.push("text".to_owned());
+            }
+
+            let model_ctx = model_val
+                .get("context_window")
+                .and_then(as_exact_i64)
+                .unwrap_or(UNKNOWN_CONTEXT_ADMISSION_BUDGET);
+            let off_ctx = match spec.context_window {
+                Some(c) if c > 0 => c.min(model_ctx),
+                _ => model_ctx,
+            };
+            let off_mot = spec
+                .max_output_tokens
+                .or_else(|| model_val.get("max_output_tokens").and_then(as_exact_i64));
+            let is_ready =
+                model_val.get("registration_state").and_then(Value::as_str) == Some("ready");
+            let prov = if is_ready {
+                "official_catalog"
+            } else {
+                spec.metadata_provenance
+                    .as_deref()
+                    .unwrap_or("upstream_reported")
+            };
+
+            let offering_id = stable_id(
+                "off_cur",
+                &[&access_id, &cid, &mid, &spec.wire_model_id],
+            );
+            let deployment_id = stable_id(
+                "dep_cur",
+                &[&access_id, &conn_id, &spec.wire_model_id],
+            );
+
+            let mut off = json!({
+                "offering_id": offering_id,
+                "provider_access_id": access_id,
+                "identity_state": "confirmed",
+                "model": {"creator_id": cid, "model_id": mid},
+                "capabilities": off_caps,
+                "context_window": off_ctx,
+                "metadata_provenance": prov,
+                "enabled": true,
+                "stale": false,
+                "priority": 100,
+            });
+            if let Some(mot) = off_mot.filter(|&v| v > 0) {
+                off["max_output_tokens"] = json!(mot);
+            }
+            if let Some(ref ip) = spec.inference_profile {
+                if !is_ready {
+                    off["inference_profile"] = ip.clone();
+                }
+            }
+            new_offerings.push(off);
+            new_deployments.push(json!({
+                "deployment_id": deployment_id,
+                "offering_id": offering_id,
+                "connection_id": conn_id,
+                "wire_model_id": spec.wire_model_id,
+                "identity_confidence": "high",
+                "probe_status": "unprobed",
+                "enabled": true,
+                "priority": 100,
+            }));
+            for cred_id in eligible_creds {
+                new_grants.push((cred_id.to_owned(), cid.clone(), mid.clone()));
+            }
+            existing_models.insert(pair_lower);
+            existing_wires.insert(wire_lower);
+        }
+    }
+
+    if !new_offerings.is_empty() {
+        let surfaced = new_offerings.len();
+        if let Some(doc_obj) = document.as_object_mut() {
+            if let Some(arr) = doc_obj
+                .entry("offerings".to_owned())
+                .or_insert_with(|| Value::Array(Vec::new()))
+                .as_array_mut()
+            {
+                arr.extend(new_offerings);
+            }
+            if let Some(arr) = doc_obj
+                .entry("deployments".to_owned())
+                .or_insert_with(|| Value::Array(Vec::new()))
+                .as_array_mut()
+            {
+                arr.extend(new_deployments);
+            }
+            if let Some(creds) = doc_obj.get_mut("credentials").and_then(Value::as_array_mut) {
+                for (target_cred, cid, mid) in new_grants {
+                    for cred in creds.iter_mut().filter_map(Value::as_object_mut) {
+                        if cred.get("credential_id").and_then(Value::as_str)
+                            != Some(target_cred.as_str())
+                        {
+                            continue;
+                        }
+                        if let Some(models_arr) = cred
+                            .get_mut("authorization")
+                            .and_then(Value::as_object_mut)
+                            .and_then(|a| a.get_mut("models"))
+                            .and_then(Value::as_array_mut)
+                        {
+                            let already = models_arr.iter().filter_map(Value::as_object).any(|g| {
+                                g.get("creator_id").and_then(Value::as_str) == Some(cid.as_str())
+                                    && g.get("model_id").and_then(Value::as_str)
+                                        == Some(mid.as_str())
+                            });
+                            if !already {
+                                models_arr.push(json!({"creator_id": cid, "model_id": mid}));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        report.surfaced_curated_offerings = surfaced;
+        report.changed = true;
+    }
+
+    Ok(report)
+}
+
+fn infer_creator_and_model(raw_wire: &str, provider_brand: Option<&str>) -> (String, String) {
+    let stripped = strip_routing_decoration(raw_wire);
+    let stripped_tier = strip_channel_tier_suffix(&stripped).trim();
+    let (prefix_creator, bare) = match raw_wire.split_once('/') {
+        Some((p, tail)) if !p.trim().is_empty() && !tail.trim().is_empty() => (
+            brand_family(p.trim()).or_else(|| creator_family(p.trim())),
+            strip_channel_tier_suffix(tail.trim()).trim(),
+        ),
+        _ => (None, stripped_tier),
+    };
+    let model_id = if bare.is_empty() {
+        raw_wire.trim().to_owned()
+    } else {
+        bare.to_owned()
+    };
+    let creator_id = creator_family(raw_wire)
+        .or_else(|| creator_family(&model_id))
+        .or(prefix_creator)
+        .or_else(|| provider_brand.and_then(brand_family))
+        .unwrap_or("custom")
+        .to_owned();
+    (creator_id, model_id)
+}
+
+/// Apply live upstream `/models` discovery results from one connected provider
+/// into the owner's `tofu.model-routing/v2` document.
+///
+/// - Official built-in / signed cloud catalog matches admit with
+///   `metadata_provenance = "official_catalog"`.
+/// - Brand-new unseen models are enriched from the provider payload first,
+///   then optional `public_registry` (`models.dev` / OpenRouter), strictly
+///   carrying `metadata_provenance = "upstream_reported"` (or `"unverified"`)
+///   and `registration_state = "pending_metadata"` — NEVER forging official status.
+/// - Per the 2026-12-12 owner decision, chat/coding models are immediately
+///   callable when `auto_admit_new_models` is enabled (and not revoked), while
+///   non-chat endpoints (`moderation`, `realtime`, `tts`, `embedding`, `whisper`,
+///   etc.) stay cleanly excluded from the chat model picker.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_live_discovered_models(
+    document: &mut Value,
+    provider_id: &str,
+    provider_access_id: &str,
+    connection_id: &str,
+    provider_brand: Option<&str>,
+    discovered_rows: &[Value],
+    snapshot: &BuiltinCatalogSnapshot,
+    public_registry: Option<&PublicModelMetadataIndex>,
+    auto_admit_new_models: bool,
+) -> Result<LiveDiscoveryApplyReport, RoutingError> {
+    let mut report = LiveDiscoveryApplyReport::default();
+    if !document.is_object() || discovered_rows.is_empty() {
+        return Ok(report);
+    }
+
+    let revoked_models = collect_revoked_models(document);
+    let revoked_wires = collect_revoked_wires(document);
+
+    // Existing offerings/wires for this access (NEVER resurrect disabled offerings).
+    let mut offering_ids: BTreeSet<String> = BTreeSet::new();
+    let mut existing_models: BTreeSet<(String, String)> = BTreeSet::new();
+    if let Some(offs) = document.get("offerings").and_then(Value::as_array) {
+        for o in offs.iter().filter_map(as_plain_object) {
+            if py_text_or_empty(o.get("provider_access_id")) != provider_access_id {
+                continue;
+            }
+            offering_ids.insert(py_text_or_empty(o.get("offering_id")));
+            if let Some(m) = o.get("model").and_then(as_plain_object) {
+                existing_models.insert((
+                    py_text_or_empty(m.get("creator_id")).to_ascii_lowercase(),
+                    py_text_or_empty(m.get("model_id")).to_ascii_lowercase(),
+                ));
+            }
+        }
+    }
+    let mut existing_wires: BTreeSet<String> = BTreeSet::new();
+    if let Some(deps) = document.get("deployments").and_then(Value::as_array) {
+        for d in deps.iter().filter_map(as_plain_object) {
+            let oid = py_text_or_empty(d.get("offering_id"));
+            let cid = py_text_or_empty(d.get("connection_id"));
+            if offering_ids.contains(&oid) || cid == connection_id {
+                let w = py_text_or_empty(d.get("wire_model_id"))
+                    .trim()
+                    .to_ascii_lowercase();
+                if !w.is_empty() {
+                    existing_wires.insert(w);
+                }
+            }
+        }
+    }
+
+    // Index doc["models"].
+    let mut doc_models_by_pair: BTreeMap<(String, String), Value> = BTreeMap::new();
+    let mut doc_models_by_lower: BTreeMap<String, (String, String)> = BTreeMap::new();
+    if let Some(models) = document.get("models").and_then(Value::as_array) {
+        for m in models {
+            if let Some(mobj) = as_plain_object(m) {
+                let cid = py_text_or_empty(mobj.get("creator_id"));
+                let mid = py_text_or_empty(mobj.get("model_id"));
+                if !cid.is_empty() && !mid.is_empty() {
+                    doc_models_by_lower
+                        .entry(mid.to_ascii_lowercase())
+                        .or_insert_with(|| (cid.clone(), mid.clone()));
+                    doc_models_by_pair.insert((cid, mid), m.clone());
+                }
+            }
+        }
+    }
+
+    // Enabled credentials for this access.
+    let access_creds: Vec<(String, BTreeSet<String>, bool)> = document
+        .get("credentials")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(as_plain_object)
+                .filter(|c| {
+                    py_text_or_empty(c.get("provider_access_id")) == provider_access_id
+                        && c.get("enabled").and_then(Value::as_bool) == Some(true)
+                })
+                .map(|c| {
+                    let cid = py_text_or_empty(c.get("credential_id"));
+                    let auth = c.get("authorization").and_then(as_plain_object);
+                    let conns: BTreeSet<String> = auth
+                        .and_then(|a| a.get("connection_ids"))
+                        .and_then(Value::as_array)
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|v| v.as_str().map(str::to_owned))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let scoped = auth
+                        .and_then(|a| a.get("codex_account_grants"))
+                        .and_then(as_plain_object)
+                        .is_some_and(|m| !m.is_empty());
+                    (cid, conns, scoped)
+                })
+                .filter(|(cid, _, _)| !cid.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let snapshot_pricing_ids: BTreeSet<String> =
+        snapshot.overlay.pricing_rows.keys().cloned().collect();
+
+    let mut incoming_creators: Vec<Value> = Vec::new();
+    let mut incoming_models: Vec<Value> = Vec::new();
+    let mut new_offerings: Vec<Value> = Vec::new();
+    let mut new_deployments: Vec<Value> = Vec::new();
+    let mut new_grants: Vec<(String, String, String)> = Vec::new();
+
+    for raw_row in discovered_rows {
+        if let Some(robj) = as_plain_object(raw_row) {
+            if robj.get("supported_in_api").and_then(Value::as_bool) == Some(false) {
+                continue;
+            }
+            if robj.get("visibility").and_then(Value::as_str) == Some("hide") {
+                continue;
+            }
+        }
+        let Some(base_meta) = extract_upstream_model_metadata(raw_row) else {
+            continue;
+        };
+        let raw_wire = base_meta.raw_id.trim().to_owned();
+        if raw_wire.is_empty() || raw_wire.chars().count() > 256 {
+            continue;
+        }
+        report.listed_count += 1;
+
+        let wire_lower = raw_wire.to_ascii_lowercase();
+        if existing_wires.contains(&wire_lower) {
+            continue;
+        }
+
+        // Skip auxiliary non-chat endpoints (moderation, realtime audio, legacy
+        // completions) completely so they never flood the chat picker.
+        if is_non_chat_auxiliary_endpoint(&raw_wire) {
+            report.skipped_non_chat += 1;
+            continue;
+        }
+
+        let (inferred_creator, inferred_model) = infer_creator_and_model(&raw_wire, provider_brand);
+        let stripped = strip_routing_decoration(&raw_wire);
+        let stripped_tier = strip_channel_tier_suffix(&stripped).trim();
+
+        // Check non-chat task families (embedding, tts, whisper/transcription,
+        // image_gen, video_gen, audio_gen, reranking).
+        let is_non_chat = is_chat_picker_excluded(&raw_wire, &base_meta.capabilities);
+
+        // Try matching official catalog (existing doc["models"] or built-in/cloud snapshot).
+        let existing_doc_match = doc_models_by_pair
+            .get(&(inferred_creator.clone(), inferred_model.clone()))
+            .cloned()
+            .or_else(|| {
+                doc_models_by_lower
+                    .get(&inferred_model.to_ascii_lowercase())
+                    .and_then(|k| doc_models_by_pair.get(k))
+                    .cloned()
+            })
+            .or_else(|| {
+                doc_models_by_lower
+                    .get(&stripped_tier.to_ascii_lowercase())
+                    .and_then(|k| doc_models_by_pair.get(k))
+                    .cloned()
+            });
+
+        let official_snapshot_match = if existing_doc_match.is_none() {
+            snapshot
+                .overlay
+                .resolve_mapped_identity(&raw_wire, Some(provider_id))
+                .and_then(|(c, m)| snapshot.overlay.models.get(&(c, m)))
+                .or_else(|| {
+                    snapshot
+                        .overlay
+                        .lookup_model(&inferred_creator, &inferred_model)
+                })
+                .or_else(|| {
+                    snapshot
+                        .overlay
+                        .lookup_model(&inferred_creator, stripped_tier)
+                })
+                .cloned()
+        } else {
+            None
+        };
+
+        // If this is a non-chat endpoint (e.g. `tts-1`, `text-embedding-3-large`,
+        // `whisper-1`) that is NOT in the official catalog, skip admitting it
+        // during automatic discovery so non-chat noise never enters the chat picker.
+        if is_non_chat && existing_doc_match.is_none() && official_snapshot_match.is_none() {
+            report.skipped_non_chat += 1;
+            continue;
+        }
+
+        let enriched = enrich_upstream_metadata(
+            &base_meta,
+            Some(&inferred_creator),
+            public_registry,
+        );
+
+        let (
+            creator_id,
+            model_id,
+            capabilities,
+            context_window,
+            max_output_tokens,
+            provenance,
+            is_official,
+        ) = if let Some(ref existing) = existing_doc_match {
+            if existing.get("registration_state").and_then(Value::as_str) == Some("disabled") {
+                continue;
+            }
+            let cid = py_text_or_empty(existing.get("creator_id"));
+            let mid = py_text_or_empty(existing.get("model_id"));
+            let caps: Vec<String> = existing
+                .get("capabilities")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .filter(|v: &Vec<String>| !v.is_empty())
+                .unwrap_or_else(|| enriched.capabilities.clone());
+            let ctx = existing
+                .get("context_window")
+                .and_then(as_exact_i64)
+                .filter(|&v| v > 0)
+                .unwrap_or_else(|| {
+                    enriched
+                        .context_window
+                        .unwrap_or(UNKNOWN_CONTEXT_ADMISSION_BUDGET)
+                });
+            let mot = existing
+                .get("max_output_tokens")
+                .and_then(as_exact_i64)
+                .or(enriched.max_output_tokens);
+            let ready =
+                existing.get("registration_state").and_then(Value::as_str) == Some("ready");
+            let prov = if ready {
+                "official_catalog"
+            } else {
+                enriched.provenance()
+            };
+            (cid, mid, caps, ctx, mot, prov, ready)
+        } else if let Some(ref snap_model) = official_snapshot_match {
+            let cid = py_text_or_empty(snap_model.get("creator_id"));
+            let mid = py_text_or_empty(snap_model.get("model_id"));
+            let probe_doc = json!({ "models": [snap_model] });
+            let projected = project_normalized_document(
+                probe_doc,
+                &snapshot.overlay.release_dates,
+                &snapshot.overlay.pricing_rows,
+                &snapshot.overlay.media_facts,
+            );
+            let proj_model = projected
+                .get("models")
+                .and_then(Value::as_array)
+                .and_then(|a| a.first())
+                .unwrap_or(snap_model);
+            let missing = registration_missing_fields(
+                proj_model,
+                &snapshot.overlay.inference_defaults,
+                &snapshot_pricing_ids,
+                &snapshot.overlay.media_facts,
+                &BTreeSet::new(),
+            );
+            let snap_ready = missing.is_empty();
+            let mut mclone = snap_model.clone();
+            if let Some(mobj) = mclone.as_object_mut() {
+                mobj.remove("release_date");
+                mobj.insert(
+                    "metadata_provenance".into(),
+                    Value::String(
+                        if snap_ready {
+                            "official_catalog"
+                        } else {
+                            enriched.provenance()
+                        }
+                        .into(),
+                    ),
+                );
+                mobj.insert(
+                    "registration_state".into(),
+                    Value::String(
+                        if snap_ready {
+                            "ready"
+                        } else {
+                            "pending_metadata"
+                        }
+                        .into(),
+                    ),
+                );
+                if snap_ready {
+                    mobj.insert("registration_issues".into(), Value::Array(Vec::new()));
+                }
+            }
+            incoming_creators.push(json!({
+                "creator_id": cid,
+                "name": creator_display_name(&cid),
+            }));
+            incoming_models.push(mclone.clone());
+            doc_models_by_pair.insert((cid.clone(), mid.clone()), mclone.clone());
+            doc_models_by_lower.insert(mid.to_ascii_lowercase(), (cid.clone(), mid.clone()));
+
+            let caps: Vec<String> = snap_model
+                .get("capabilities")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .filter(|v: &Vec<String>| !v.is_empty())
+                .unwrap_or_else(|| vec!["text".to_owned()]);
+            let ctx = snap_model
+                .get("context_window")
+                .and_then(as_exact_i64)
+                .filter(|&v| v > 0)
+                .unwrap_or(UNKNOWN_CONTEXT_ADMISSION_BUDGET);
+            let mot = snap_model
+                .get("max_output_tokens")
+                .and_then(as_exact_i64)
+                .or(enriched.max_output_tokens);
+            if snap_ready {
+                report.upgraded_official += 1;
+            }
+            report.discovered_new_models += 1;
+            let prov = if snap_ready {
+                "official_catalog"
+            } else {
+                enriched.provenance()
+            };
+            (cid, mid, caps, ctx, mot, prov, snap_ready)
+        } else {
+            // Unseen brand-new model (e.g. next week's `openai/gpt-6.9-future`):
+            // NEVER fabricate `ready` or `official_catalog`.
+            let cid = inferred_creator.clone();
+            let mid = inferred_model.clone();
+            let caps = if enriched.capabilities.is_empty() {
+                vec!["text".to_owned()]
+            } else {
+                enriched.capabilities.clone()
+            };
+            let ctx = enriched
+                .context_window
+                .unwrap_or(UNKNOWN_CONTEXT_ADMISSION_BUDGET);
+            let prov = enriched.provenance();
+            let display_name = enriched
+                .display_name
+                .clone()
+                .unwrap_or_else(|| canonical_display_name(&mid));
+
+            let mut mobj = json!({
+                "creator_id": cid,
+                "model_id": mid,
+                "display_name": display_name,
+                "capabilities": caps.clone(),
+                "context_window": ctx,
+                "quality_rank": 0.5,
+                "registration_state": "pending_metadata",
+                "metadata_provenance": prov,
+            });
+            if let Some(mot) = enriched.max_output_tokens {
+                mobj["max_output_tokens"] = json!(mot);
+            }
+            if let Some(ref ip) = enriched.inference_profile {
+                mobj["inference_profile"] = ip.clone();
+            }
+            incoming_creators.push(json!({
+                "creator_id": cid,
+                "name": creator_display_name(&cid),
+            }));
+            incoming_models.push(mobj.clone());
+            doc_models_by_pair.insert((cid.clone(), mid.clone()), mclone_val(&mobj));
+            doc_models_by_lower.insert(mid.to_ascii_lowercase(), (cid.clone(), mid.clone()));
+
+            if prov == "upstream_reported" {
+                report.enriched_upstream += 1;
+            }
+            report.discovered_new_models += 1;
+            (
+                cid,
+                mid,
+                caps,
+                ctx,
+                enriched.max_output_tokens,
+                prov,
+                false,
+            )
+        };
+
+        // Re-check chat exclusion using resolved capabilities (so official
+        // embedding/tts/image/video models stay cleanly tagged non-chat and
+        // never pollute the chat picker).
+        let final_is_non_chat = is_chat_picker_excluded(&model_id, &capabilities);
+        if final_is_non_chat {
+            report.skipped_non_chat += 1;
+        }
+
+        let pair_lower = (creator_id.to_ascii_lowercase(), model_id.to_ascii_lowercase());
+        if existing_models.contains(&pair_lower) {
+            existing_wires.insert(wire_lower);
+            continue;
+        }
+
+        // Respect revocation tombstones strictly.
+        let all_revoked = !access_creds.is_empty()
+            && access_creds.iter().all(|(cred_id, _, _)| {
+                revoked_models.contains(&(
+                    cred_id.clone(),
+                    creator_id.clone(),
+                    model_id.clone(),
+                )) || revoked_wires.contains(&(
+                    cred_id.clone(),
+                    creator_id.clone(),
+                    model_id.clone(),
+                    wire_lower.clone(),
+                ))
+            });
+        if all_revoked {
+            existing_wires.insert(wire_lower);
+            continue;
+        }
+
+        // Admit callable offering when auto_admit_new_models is enabled and not
+        // an auxiliary non-chat endpoint. Official non-chat models keep their
+        // non-chat capability tag so the chat picker excludes them automatically.
+        let offering_enabled = auto_admit_new_models && !final_is_non_chat;
+        if !auto_admit_new_models && !is_official {
+            continue;
+        }
+
+        let offering_id = stable_id(
+            "off_disc",
+            &[provider_access_id, &creator_id, &model_id, &raw_wire],
+        );
+        let deployment_id = stable_id(
+            "dep_disc",
+            &[provider_access_id, connection_id, &raw_wire],
+        );
+
+        let mut offering = json!({
+            "offering_id": offering_id,
+            "provider_access_id": provider_access_id,
+            "identity_state": "confirmed",
+            "model": {"creator_id": creator_id, "model_id": model_id},
+            "capabilities": capabilities,
+            "context_window": context_window,
+            "metadata_provenance": provenance,
+            "enabled": offering_enabled,
+            "stale": false,
+            "priority": 100,
+        });
+        if let Some(mot) = max_output_tokens.filter(|&v| v > 0) {
+            offering["max_output_tokens"] = json!(mot);
+        }
+        if let Some(ref ap) = enriched.actual_pricing {
+            offering["actual_pricing"] = ap.clone();
+        }
+        if let Some(ref dn) = enriched.display_name {
+            offering["upstream_display_name"] = json!(dn);
+        }
+        if enriched.free_tier {
+            offering["free_tier"] = json!(true);
+        }
+        if !is_official {
+            if let Some(ref ip) = enriched.inference_profile {
+                offering["inference_profile"] = ip.clone();
+            }
+        }
+
+        let mut dep = json!({
+            "deployment_id": deployment_id,
+            "offering_id": offering_id,
+            "connection_id": connection_id,
+            "wire_model_id": raw_wire,
+            "identity_confidence": if is_official { "high" } else { "medium" },
+            "probe_status": "unprobed",
+            "enabled": offering_enabled,
+            "priority": 100,
+        });
+        if enriched.free_tier {
+            dep["free_tier"] = json!(true);
+        }
+
+        new_offerings.push(offering);
+        new_deployments.push(dep);
+        if offering_enabled {
+            for (cred_id, conns, scoped) in &access_creds {
+                if *scoped {
+                    continue;
+                }
+                if !conns.is_empty() && !conns.contains(connection_id) {
+                    continue;
+                }
+                if revoked_models.contains(&(
+                    cred_id.clone(),
+                    creator_id.clone(),
+                    model_id.clone(),
+                )) || revoked_wires.contains(&(
+                    cred_id.clone(),
+                    creator_id.clone(),
+                    model_id.clone(),
+                    wire_lower.clone(),
+                )) {
+                    continue;
+                }
+                new_grants.push((cred_id.clone(), creator_id.clone(), model_id.clone()));
+            }
+        }
+        existing_models.insert(pair_lower);
+        existing_wires.insert(wire_lower);
+    }
+
+    if !incoming_models.is_empty() {
+        merge_missing_catalog_entities(
+            document,
+            &json!({
+                "creators": incoming_creators,
+                "models": incoming_models,
+            }),
+        )?;
+        report.changed = true;
+    }
+
+    if !new_offerings.is_empty() {
+        report.admitted_offerings = new_offerings.len();
+        if let Some(doc_obj) = document.as_object_mut() {
+            if let Some(arr) = doc_obj
+                .entry("offerings".to_owned())
+                .or_insert_with(|| Value::Array(Vec::new()))
+                .as_array_mut()
+            {
+                arr.extend(new_offerings);
+            }
+            if let Some(arr) = doc_obj
+                .entry("deployments".to_owned())
+                .or_insert_with(|| Value::Array(Vec::new()))
+                .as_array_mut()
+            {
+                arr.extend(new_deployments);
+            }
+            if let Some(creds) = doc_obj.get_mut("credentials").and_then(Value::as_array_mut) {
+                for (target_cred, cid, mid) in new_grants {
+                    for cred in creds.iter_mut().filter_map(Value::as_object_mut) {
+                        if cred.get("credential_id").and_then(Value::as_str)
+                            != Some(target_cred.as_str())
+                        {
+                            continue;
+                        }
+                        if let Some(models_arr) = cred
+                            .get_mut("authorization")
+                            .and_then(Value::as_object_mut)
+                            .and_then(|a| a.get_mut("models"))
+                            .and_then(Value::as_array_mut)
+                        {
+                            let already = models_arr.iter().filter_map(Value::as_object).any(|g| {
+                                g.get("creator_id").and_then(Value::as_str) == Some(cid.as_str())
+                                    && g.get("model_id").and_then(Value::as_str)
+                                        == Some(mid.as_str())
+                            });
+                            if !already {
+                                models_arr.push(json!({"creator_id": cid, "model_id": mid}));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        report.changed = true;
+    }
+
+    // Reconcile any remaining pending offerings that now match newly added models.
+    let extra_confirmed = reconcile_catalog_identities(document, Some(provider_access_id))?;
+    if extra_confirmed > 0 {
+        report.upgraded_official += extra_confirmed;
+        report.changed = true;
+    }
+
+    Ok(report)
+}
+
+fn mclone_val(v: &Value) -> Value {
+    v.clone()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::registration::{prepare_registration_document, public_projection_document};
+    use std::path::Path;
+
+    fn repo_root() -> std::path::PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize()
+            .expect("repo root")
+    }
+
+    fn load_repo_authorities() -> (
+        Vec<Value>,
+        ModelDefaultsTable,
+        Map<String, Value>,
+        BTreeMap<(String, String), Value>,
+    ) {
+        let root = repo_root();
+        let defaults_text =
+            std::fs::read_to_string(root.join("lib/model_info/model_inference_defaults.json"))
+                .expect("read defaults");
+        let defaults = ModelDefaultsTable::parse(&defaults_text).expect("parse defaults");
+
+        let pricing_text = std::fs::read_to_string(
+            root.join("packages/tofu-core-utils/src/pricing/pricing_tables.json"),
+        )
+        .expect("read pricing_tables.json");
+        let pricing_doc: Value = serde_json::from_str(&pricing_text).expect("parse pricing");
+        let pricing_rows = pricing_doc["model_pricing"]
+            .as_object()
+            .cloned()
+            .expect("model_pricing object");
+
+        let mut templates = Vec::new();
+        for file in ["openai.json", "deepseek.json", "opencode_go.json"] {
+            let text =
+                std::fs::read_to_string(root.join("lib/model_info/data").join(file)).expect(file);
+            templates.push(serde_json::from_str::<Value>(&text).expect("parse template"));
+        }
+
+        (templates, defaults, pricing_rows, BTreeMap::new())
+    }
+
+    /// Verification Gate 1:
+    /// `gpt-6.3-astra` & `deepseek-v4.1-flash-1214` admit as `ready` with exact
+    /// verified pricing, context, output limits, capabilities, and reasoning
+    /// ladders, and appear in curated projections.
+    #[test]
+    fn gpt_6_3_astra_and_deepseek_v4_1_flash_1214_admit_as_ready_with_verified_facts() {
+        let (templates, defaults, pricing_rows, media_facts) = load_repo_authorities();
+        let snapshot = build_builtin_catalog_snapshot(
+            &templates,
+            &defaults,
+            &pricing_rows,
+            &media_facts,
+            None,
+        );
+
+        // Verify both models exist in built-in snapshot with exact verified facts.
+        let astra = snapshot
+            .overlay
+            .lookup_model("openai", "gpt-6.3-astra")
+            .expect("gpt-6.3-astra in snapshot");
+        assert_eq!(astra["context_window"], json!(1_050_000));
+        assert_eq!(astra["max_output_tokens"], json!(128_000));
+        assert_eq!(astra["list_pricing"]["input"], json!(8.0));
+        assert_eq!(astra["list_pricing"]["output"], json!(40.0));
+        assert_eq!(astra["list_pricing"]["cache_read"], json!(0.4));
+        let astra_caps: BTreeSet<&str> = astra["capabilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        for cap in ["text", "vision", "audio_chat", "video", "thinking"] {
+            assert!(astra_caps.contains(cap), "gpt-6.3-astra missing cap {cap}");
+        }
+        assert_eq!(
+            astra["inference_profile"]["reasoning"]["can_disable"],
+            json!(false)
+        );
+        assert_eq!(
+            astra["inference_profile"]["reasoning"]["default_effort"],
+            json!("medium")
+        );
+        assert_eq!(
+            astra["inference_profile"]["reasoning"]["supported_efforts"],
+            json!(["low", "medium", "high", "xhigh", "max"])
+        );
+        assert_eq!(
+            op_release_date(&json!({"model": "gpt-6.3-astra"})).unwrap(),
+            json!("2026-12-11")
+        );
+
+        let ds1214 = snapshot
+            .overlay
+            .lookup_model("deepseek", "deepseek-v4.1-flash-1214")
+            .expect("deepseek-v4.1-flash-1214 in snapshot");
+        assert_eq!(ds1214["context_window"], json!(1_048_576));
+        assert_eq!(ds1214["max_output_tokens"], json!(384_192));
+        assert_eq!(ds1214["list_pricing"]["input"], json!(0.15));
+        assert_eq!(ds1214["list_pricing"]["output"], json!(0.6));
+        assert_eq!(ds1214["list_pricing"]["cache_read"], json!(0.003));
+        let ds_caps: BTreeSet<&str> = ds1214["capabilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        for cap in ["text", "vision", "thinking"] {
+            assert!(
+                ds_caps.contains(cap),
+                "deepseek-v4.1-flash-1214 missing cap {cap}"
+            );
+        }
+        assert_eq!(
+            ds1214["inference_profile"]["reasoning"]["wire_format"],
+            json!("thinking_type")
+        );
+        assert_eq!(
+            op_release_date(&json!({"model": "deepseek-v4.1-flash-1214"})).unwrap(),
+            json!("2026-12-14")
+        );
+
+        // Verify curated recipes contain both models on their official providers
+        // (and `opencode_go` does NOT falsely claim `gpt-6.3-astra`).
+        assert!(snapshot
+            .curated_recipes
+            .get("openai")
+            .unwrap()
+            .iter()
+            .any(|s| s.model_id == "gpt-6.3-astra"));
+        assert!(snapshot
+            .curated_recipes
+            .get("deepseek")
+            .unwrap()
+            .iter()
+            .any(|s| s.model_id == "deepseek-v4.1-flash-1214"));
+        assert!(!snapshot
+            .curated_recipes
+            .get("opencode_go")
+            .unwrap()
+            .iter()
+            .any(|s| s.model_id == "gpt-6.3-astra"));
+
+        // Verify admission through `prepare_registration_document` marks both `ready`!
+        let mut doc = json!({
+            "contract_version": "tofu.model-routing/v2",
+            "revision": 1,
+            "creators": [],
+            "models": [],
+            "providers": [
+                {"provider_id": "openai", "name": "OpenAI", "brand": "openai", "scope": "owner"},
+                {"provider_id": "deepseek", "name": "DeepSeek", "brand": "deepseek", "scope": "owner"}
+            ],
+            "provider_accesses": [
+                {"provider_access_id": "pa_oa", "provider_id": "openai", "enabled": true, "quota_policy": {}},
+                {"provider_access_id": "pa_ds", "provider_id": "deepseek", "enabled": true, "quota_policy": {}}
+            ],
+            "connections": [
+                {"connection_id": "c_oa", "provider_access_id": "pa_oa", "base_url": "https://api.openai.com/v1", "protocol": "responses", "enabled": true, "priority": 0, "extra_headers": {}},
+                {"connection_id": "c_ds", "provider_access_id": "pa_ds", "base_url": "https://api.deepseek.com", "protocol": "openai", "enabled": true, "priority": 0, "extra_headers": {}}
+            ],
+            "credentials": [
+                {"credential_id": "k_oa", "provider_access_id": "pa_oa", "kind": "api_key", "secret_reference": "mrs_oa", "key_hint": "sk-...", "enabled": true, "quota_policy": {}, "authorization": {"connection_ids": ["c_oa"], "models": []}},
+                {"credential_id": "k_ds", "provider_access_id": "pa_ds", "kind": "api_key", "secret_reference": "mrs_ds", "key_hint": "sk-...", "enabled": true, "quota_policy": {}, "authorization": {"connection_ids": ["c_ds"], "models": []}}
+            ],
+            "offerings": [],
+            "deployments": []
+        });
+        let empty_prev = doc.clone();
+        let report = reconcile_document_with_builtin_and_curated(
+            &mut doc,
+            &snapshot,
+            &[],
+            &defaults,
+            &pricing_rows,
+            &media_facts,
+            &BTreeSet::new(),
+        )
+        .expect("reconcile");
+        assert!(report.changed);
+        assert!(report.surfaced_curated_offerings >= 2);
+
+        let pricing_ids: BTreeSet<String> = pricing_rows.keys().cloned().collect();
+        let admitted = prepare_registration_document(
+            &doc,
+            &empty_prev,
+            &defaults,
+            &[],
+            &snapshot.overlay.release_dates,
+            &pricing_rows,
+            &pricing_ids,
+            &media_facts,
+            &BTreeSet::new(),
+        )
+        .expect("admit");
+        let projected = public_projection_document(
+            &admitted,
+            &defaults,
+            &[],
+            &snapshot.overlay.release_dates,
+            &pricing_rows,
+            &media_facts,
+        )
+        .expect("project");
+
+        for (cid, mid, expected_date) in [
+            ("openai", "gpt-6.3-astra", "2026-12-11"),
+            ("deepseek", "deepseek-v4.1-flash-1214", "2026-12-14"),
+        ] {
+            let m = projected["models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|m| m["creator_id"] == cid && m["model_id"] == mid)
+                .unwrap_or_else(|| panic!("{cid}/{mid} missing from projected models"));
+            assert_eq!(m["registration_state"], json!("ready"), "{cid}/{mid} not ready: {m}");
+            assert_eq!(m["release_date"], json!(expected_date));
+            assert!(
+                projected["offerings"].as_array().unwrap().iter().any(|o| {
+                    o["identity_state"] == "confirmed"
+                        && o["enabled"] == true
+                        && o["model"]["creator_id"] == cid
+                        && o["model"]["model_id"] == mid
+                }),
+                "{cid}/{mid} missing from curated offerings"
+            );
+        }
+    }
+
+    /// Verification Gate 2:
+    /// Startup built-in catalog reconciliation upgrades existing `pending_identity`
+    /// offerings (`hy4-flash`, `step-5`, `minimax-m4`, `glm-5.4`) to `confirmed`/`ready`
+    /// while preserving explicit `enabled: false` revocations and tombstones.
+    #[test]
+    fn startup_builtin_reconcile_upgrades_pending_offerings_and_preserves_owner_revocations() {
+        let (templates, defaults, pricing_rows, media_facts) = load_repo_authorities();
+        let snapshot = build_builtin_catalog_snapshot(
+            &templates,
+            &defaults,
+            &pricing_rows,
+            &media_facts,
+            None,
+        );
+
+        let mut doc = json!({
+            "contract_version": "tofu.model-routing/v2",
+            "revision": 5,
+            "creators": [],
+            "models": [],
+            "providers": [
+                {"provider_id": "opencode_go", "name": "OpenCode Go", "brand": "opencode", "scope": "owner"},
+                {"provider_id": "oauth_codex", "name": "Codex", "brand": "openai", "scope": "owner"}
+            ],
+            "provider_accesses": [
+                {"provider_access_id": "pa_oc", "provider_id": "opencode_go", "enabled": true, "quota_policy": {}},
+                {"provider_access_id": "pa_codex", "provider_id": "oauth_codex", "enabled": true, "quota_policy": {}}
+            ],
+            "connections": [
+                {"connection_id": "c_oc", "provider_access_id": "pa_oc", "base_url": "https://opencode.ai/inference/go/openai/v1", "protocol": "openai", "enabled": true, "priority": 10, "extra_headers": {}},
+                {"connection_id": "c_codex", "provider_access_id": "pa_codex", "base_url": "https://chatgpt.com/backend-api/codex", "protocol": "openai_responses", "enabled": true, "priority": 10, "extra_headers": {}}
+            ],
+            "credentials": [
+                {"credential_id": "k_oc", "provider_access_id": "pa_oc", "kind": "api_key", "secret_reference": "mrs_oc", "key_hint": "sk-...", "enabled": true, "quota_policy": {}, "authorization": {"connection_ids": ["c_oc"], "models": []}},
+                {"credential_id": "k_codex", "provider_access_id": "pa_codex", "kind": "oauth", "secret_reference": "mrs_codex", "key_hint": "oauth", "enabled": true, "quota_policy": {}, "authorization": {"connection_ids": ["c_codex"], "models": []}}
+            ],
+            "revocation_history": [
+                {
+                    "credential_id": "k_codex",
+                    "creator_id": "openai",
+                    "model_id": "gpt-6.2-sol",
+                    "model_revoked": true,
+                    "excluded_wire_model_ids": []
+                }
+            ],
+            "offerings": [
+                {"offering_id": "o_hy4", "provider_access_id": "pa_oc", "identity_state": "pending_identity", "pending_model_id": "hy4-flash", "enabled": false, "priority": 77, "capabilities": ["text"], "context_window": 32768},
+                {"offering_id": "o_step5", "provider_access_id": "pa_oc", "identity_state": "pending_identity", "pending_model_id": "step-5", "enabled": false, "priority": 88, "capabilities": ["text"], "context_window": 32768},
+                {"offering_id": "o_mm4", "provider_access_id": "pa_oc", "identity_state": "pending_identity", "pending_model_id": "minimax-m4", "enabled": false, "priority": 55, "capabilities": ["text"], "context_window": 32768},
+                {"offering_id": "o_glm54", "provider_access_id": "pa_oc", "identity_state": "pending_identity", "pending_model_id": "glm-5.4", "enabled": true, "priority": 44, "capabilities": ["text"], "context_window": 32768}
+            ],
+            "deployments": [
+                {"deployment_id": "d_hy4", "offering_id": "o_hy4", "connection_id": "c_oc", "wire_model_id": "hy4-flash", "identity_confidence": "pending", "probe_status": "unprobed", "priority": 0},
+                {"deployment_id": "d_step5", "offering_id": "o_step5", "connection_id": "c_oc", "wire_model_id": "step-5", "identity_confidence": "pending", "probe_status": "unprobed", "priority": 0},
+                {"deployment_id": "d_mm4", "offering_id": "o_mm4", "connection_id": "c_oc", "wire_model_id": "minimax-m4", "identity_confidence": "pending", "probe_status": "unprobed", "priority": 0},
+                {"deployment_id": "d_glm54", "offering_id": "o_glm54", "connection_id": "c_oc", "wire_model_id": "glm-5.4", "identity_confidence": "pending", "probe_status": "unprobed", "priority": 0}
+            ]
+        });
+
+        let codex_curated = vec![
+            CuratedOfferingSpec {
+                creator_id: "openai".into(),
+                model_id: "gpt-6.3-astra".into(),
+                wire_model_id: "gpt-6.3-astra".into(),
+                display_name: Some("GPT-6.3 Astra".into()),
+                capabilities: vec!["text".into(), "vision".into(), "thinking".into()],
+                context_window: Some(1_050_000),
+                max_output_tokens: Some(128_000),
+                inference_profile: None,
+                metadata_provenance: Some("official_catalog".into()),
+            },
+            CuratedOfferingSpec {
+                creator_id: "openai".into(),
+                model_id: "gpt-6.2-sol".into(),
+                wire_model_id: "gpt-6.2-sol".into(),
+                display_name: Some("GPT-6.2 Sol".into()),
+                capabilities: vec!["text".into(), "vision".into(), "thinking".into()],
+                context_window: Some(1_050_000),
+                max_output_tokens: Some(128_000),
+                inference_profile: None,
+                metadata_provenance: Some("official_catalog".into()),
+            },
+        ];
+
+        let report = reconcile_document_with_builtin_and_curated(
+            &mut doc,
+            &snapshot,
+            &codex_curated,
+            &defaults,
+            &pricing_rows,
+            &media_facts,
+            &BTreeSet::new(),
+        )
+        .expect("reconcile");
+        assert!(report.changed);
+        assert_eq!(report.confirmed_offerings, 4);
+
+        // Verify all 4 pending_identity offerings upgraded to confirmed with real
+        // contexts while preserving explicit `enabled: false` and priorities!
+        for (oid, expected_model, expected_enabled, expected_prio, expected_ctx) in [
+            ("o_hy4", "hy4-flash", false, 77, 1_048_576),
+            ("o_step5", "step-5", false, 88, 1_000_000),
+            ("o_mm4", "MiniMax-M4", false, 55, 1_000_000),
+            ("o_glm54", "glm-5.4", true, 44, 1_000_000),
+        ] {
+            let off = doc["offerings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|o| o["offering_id"] == oid)
+                .unwrap_or_else(|| panic!("missing offering {oid}"));
+            assert_eq!(off["identity_state"], json!("confirmed"), "{oid}");
+            assert_eq!(off["model"]["model_id"], json!(expected_model), "{oid}");
+            assert_eq!(off["enabled"], json!(expected_enabled), "{oid}");
+            assert_eq!(off["priority"], json!(expected_prio), "{oid}");
+            assert_eq!(off["context_window"], json!(expected_ctx), "{oid}");
+            assert_eq!(off["metadata_provenance"], json!("official_catalog"), "{oid}");
+        }
+
+        // Verify `gpt-6.3-astra` surfaced on `oauth_codex` while explicitly revoked
+        // `gpt-6.2-sol` NEVER resurrected!
+        let codex_offerings: Vec<&Value> = doc["offerings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|o| o["provider_access_id"] == "pa_codex")
+            .collect();
+        assert!(codex_offerings
+            .iter()
+            .any(|o| o["model"]["model_id"] == "gpt-6.3-astra" && o["enabled"] == true));
+        assert!(!codex_offerings
+            .iter()
+            .any(|o| o["model"]["model_id"] == "gpt-6.2-sol"));
+
+        // Idempotent second run changes nothing.
+        let report2 = reconcile_document_with_builtin_and_curated(
+            &mut doc,
+            &snapshot,
+            &codex_curated,
+            &defaults,
+            &pricing_rows,
+            &media_facts,
+            &BTreeSet::new(),
+        )
+        .expect("reconcile 2");
+        assert!(!report2.changed);
+        assert_eq!(report2.confirmed_offerings, 0);
+        assert_eq!(report2.surfaced_curated_offerings, 0);
+    }
+
+    /// Verification Gate 3:
+    /// Live provider discovery + `models.dev`/OpenRouter fallback enrichment admits
+    /// an unseen brand-new future model (`openai/gpt-6.9-future`) with honest
+    /// `upstream_reported` provenance (never fabricating `official_catalog`/`ready`)
+    /// and cleanly excludes `tts`/`embedding`/`moderation`/`whisper`/`realtime`
+    /// from the chat picker.
+    #[test]
+    fn live_discovery_enriches_unseen_future_model_truthfully_and_excludes_non_chat() {
+        let (templates, defaults, pricing_rows, media_facts) = load_repo_authorities();
+        let snapshot = build_builtin_catalog_snapshot(
+            &templates,
+            &defaults,
+            &pricing_rows,
+            &media_facts,
+            None,
+        );
+
+        let mut registry = PublicModelMetadataIndex::default();
+        let models_dev_json = json!({
+            "openai": {
+                "id": "openai",
+                "models": {
+                    "gpt-6.9-future": {
+                        "id": "gpt-6.9-future",
+                        "name": "GPT-6.9 Future",
+                        "reasoning": true,
+                        "modalities": { "input": ["text", "image"], "output": ["text"] },
+                        "cost": { "input": 10.0, "output": 50.0, "cache_read": 0.5 },
+                        "limit": { "context": 2_000_000, "output": 256_000 }
+                    }
+                }
+            }
+        });
+        assert_eq!(registry.ingest_models_dev_payload(&models_dev_json), 1);
+
+        let mut doc = json!({
+            "contract_version": "tofu.model-routing/v2",
+            "revision": 1,
+            "creators": [{"creator_id": "openai", "name": "OpenAI"}],
+            "models": [],
+            "providers": [
+                {"provider_id": "openai", "name": "OpenAI", "brand": "openai", "scope": "owner"}
+            ],
+            "provider_accesses": [
+                {"provider_access_id": "pa_oa", "provider_id": "openai", "enabled": true, "quota_policy": {}}
+            ],
+            "connections": [
+                {"connection_id": "c_oa", "provider_access_id": "pa_oa", "base_url": "https://api.openai.com/v1", "protocol": "responses", "enabled": true, "priority": 0, "extra_headers": {}}
+            ],
+            "credentials": [
+                {"credential_id": "k_oa", "provider_access_id": "pa_oa", "kind": "api_key", "secret_reference": "mrs_oa", "key_hint": "sk-...", "enabled": true, "quota_policy": {}, "authorization": {"connection_ids": ["c_oa"], "models": []}}
+            ],
+            "offerings": [],
+            "deployments": []
+        });
+
+        // Bare OpenAI `/v1/models` payload containing a brand-new future model plus
+        // non-chat endpoints (tts, embedding, moderation, whisper, realtime).
+        let live_models = vec![
+            json!({"id": "gpt-6.9-future"}),
+            json!({"id": "tts-1-hd"}),
+            json!({"id": "text-embedding-3-large"}),
+            json!({"id": "omni-moderation-latest"}),
+            json!({"id": "whisper-1"}),
+            json!({"id": "gpt-4o-realtime-preview"}),
+        ];
+
+        let report = apply_live_discovered_models(
+            &mut doc,
+            "openai",
+            "pa_oa",
+            "c_oa",
+            Some("openai"),
+            &live_models,
+            &snapshot,
+            Some(&registry),
+            true,
+        )
+        .expect("live discovery");
+
+        assert!(report.changed);
+        assert_eq!(report.listed_count, 6);
+        assert_eq!(report.enriched_upstream, 1);
+        assert!(report.skipped_non_chat >= 4);
+
+        // `gpt-6.9-future` admitted as callable `pending_metadata` + honest `upstream_reported`!
+        let future_model = doc["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["creator_id"] == "openai" && m["model_id"] == "gpt-6.9-future")
+            .expect("gpt-6.9-future model added");
+        assert_eq!(future_model["registration_state"], json!("pending_metadata"));
+        assert_eq!(
+            future_model["metadata_provenance"],
+            json!("upstream_reported")
+        );
+        assert_eq!(future_model["context_window"], json!(2_000_000));
+        assert_eq!(future_model["max_output_tokens"], json!(256_000));
+        assert_eq!(future_model["display_name"], json!("GPT-6.9 Future"));
+
+        let future_off = doc["offerings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["model"]["model_id"] == "gpt-6.9-future")
+            .expect("gpt-6.9-future offering admitted");
+        assert_eq!(future_off["enabled"], json!(true));
+        assert_eq!(
+            future_off["metadata_provenance"],
+            json!("upstream_reported")
+        );
+        assert_eq!(future_off["actual_pricing"]["input"], json!(10.0));
+        assert_eq!(future_off["actual_pricing"]["output"], json!(50.0));
+        assert_eq!(future_off["actual_pricing"]["cache_read"], json!(0.5));
+        assert!(is_chat_picker_eligible_offering(future_off, Some(future_model)));
+
+        // Credential granted for immediate callability.
+        let grants = doc["credentials"][0]["authorization"]["models"]
+            .as_array()
+            .unwrap();
+        assert!(grants
+            .iter()
+            .any(|g| g["creator_id"] == "openai" && g["model_id"] == "gpt-6.9-future"));
+
+        // Non-chat endpoints MUST NOT be chat-picker eligible!
+        for off in doc["offerings"].as_array().unwrap() {
+            let mid = off["model"]["model_id"].as_str().unwrap_or("");
+            if matches!(
+                mid,
+                "tts-1-hd"
+                    | "text-embedding-3-large"
+                    | "omni-moderation-latest"
+                    | "whisper-1"
+                    | "gpt-4o-realtime-preview"
+            ) {
+                assert!(
+                    !is_chat_picker_eligible_offering(off, None),
+                    "non-chat model {mid} must never be chat-picker eligible!"
+                );
+            }
+        }
+        assert!(!doc["offerings"].as_array().unwrap().iter().any(|o| {
+            matches!(
+                o["model"]["model_id"].as_str(),
+                Some("omni-moderation-latest" | "gpt-4o-realtime-preview" | "tts-1-hd" | "whisper-1")
+            )
+        }));
+    }
+}

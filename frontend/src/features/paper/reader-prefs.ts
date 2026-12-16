@@ -113,7 +113,7 @@ export function readerWidthCycle(): void {
   applyReaderPreferences(prefs);
 }
 
-let popoverDismissBound = false;
+let popoverDismissAbort: AbortController | null = null;
 
 function closeAllPaperToolbarPopovers(exceptId?: string): void {
   document.querySelectorAll<HTMLElement>('.paper-toolbar-popover.open').forEach((pop) => {
@@ -125,16 +125,25 @@ function closeAllPaperToolbarPopovers(exceptId?: string): void {
 }
 
 function bindPopoverDismiss(): void {
-  if (popoverDismissBound) return;
-  popoverDismissBound = true;
+  if (popoverDismissAbort && !popoverDismissAbort.signal.aborted) return;
+  const AbortCtor = document.defaultView?.AbortController ?? AbortController;
+  popoverDismissAbort = new AbortCtor();
+  const { signal } = popoverDismissAbort;
   document.addEventListener('click', (event) => {
     const target = event.target as Element | null;
     if (target?.closest('.paper-toolbar-popover-wrap')) return;
     closeAllPaperToolbarPopovers();
-  });
+  }, { signal });
   document.addEventListener('keydown', (event) => {
     if (event.key === 'Escape') closeAllPaperToolbarPopovers();
-  });
+  }, { signal });
+}
+
+/** Detach toolbar popover dismiss listeners when leaving a Paper session. */
+export function destroyReaderPrefsDismiss(): void {
+  popoverDismissAbort?.abort();
+  popoverDismissAbort = null;
+  if (typeof document !== 'undefined') closeAllPaperToolbarPopovers();
 }
 
 /** Toggle a Paper Report/Review toolbar Display & Actions popover. */

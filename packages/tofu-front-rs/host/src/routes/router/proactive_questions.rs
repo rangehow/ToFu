@@ -11,7 +11,7 @@ use serde_json::{json, Map, Value};
 use super::bindings::*;
 use super::delegation_history::*;
 
-pub(super) const QUESTIONS_NAMESPACE: &str = "router.proactive.questions.v1";
+pub(in crate::routes) const QUESTIONS_NAMESPACE: &str = "router.proactive.questions.v1";
 
 pub(super) fn question_confirm_refusal(
     value: &Map<String, Value>,

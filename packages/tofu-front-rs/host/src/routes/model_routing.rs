@@ -584,6 +584,11 @@ async fn handle_get_model_routing(
     if tenant_id.is_empty() {
         super::oauth::sync_cached_local_cli_catalogs(routes, principal).await;
     }
+    super::model_catalog_sync::ensure_owner_builtin_catalog_reconciled(
+        routes, owner_id, &tenant_id,
+    )
+    .await;
+    super::model_catalog_sync::maybe_spawn_background_auto_discovery(routes, owner_id, &tenant_id);
     let row = match routes
         .query(
             "model_routing.get",
@@ -649,6 +654,11 @@ async fn handle_list_providers(
     if tenant_id.is_empty() {
         super::oauth::sync_cached_local_cli_catalogs(routes, principal).await;
     }
+    super::model_catalog_sync::ensure_owner_builtin_catalog_reconciled(
+        routes, owner_id, &tenant_id,
+    )
+    .await;
+    super::model_catalog_sync::maybe_spawn_background_auto_discovery(routes, owner_id, &tenant_id);
     let row = match routes
         .query(
             "model_routing.get",
@@ -716,6 +726,11 @@ async fn handle_get_provider(
     if tenant_id.is_empty() {
         super::oauth::sync_cached_local_cli_catalogs(routes, principal).await;
     }
+    super::model_catalog_sync::ensure_owner_builtin_catalog_reconciled(
+        routes, owner_id, &tenant_id,
+    )
+    .await;
+    super::model_catalog_sync::maybe_spawn_background_auto_discovery(routes, owner_id, &tenant_id);
     let row = match routes
         .query(
             "model_routing.get",

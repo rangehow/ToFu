@@ -2,6 +2,7 @@
  * Pure schema-driven multimodal parameter state, subscription provenance
  * formatting, and cost estimation helpers (zero DOM, zero hardcoded models).
  */
+import { t } from '../../i18n';
 import type {
   MediaCapabilitiesCatalog,
   MediaGenerationStatus,
@@ -24,58 +25,81 @@ export interface ModalityPresentation {
 
 export const MODALITY_ORDER: readonly MediaModality[] = ['image', 'video', 'music', 'speech'];
 
+const MODALITY_ICONS: Readonly<Record<MediaModality, readonly string[]>> = {
+  image: [
+    'M3 5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5Z',
+    'M8.5 10a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3Z',
+    'M21 15l-5-5L5 21',
+  ],
+  video: [
+    'M2 7a2 2 0 0 1 2-2h11a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V7Z',
+    'M17 10l5-3v10l-5-3v-4Z',
+  ],
+  music: [
+    'M9 18V5l12-2v13',
+    'M9 18a3 3 0 1 1-6 0 3 3 0 0 1 6 0Z',
+    'M21 16a3 3 0 1 1-6 0 3 3 0 0 1 6 0Z',
+  ],
+  speech: [
+    'M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z',
+    'M19 10v2a7 7 0 0 1-14 0v-2',
+    'M12 19v3',
+  ],
+};
+
+function modalityLabel(modality: MediaModality): string {
+  switch (modality) {
+    case 'image': return t('mediaStudio.modality.image');
+    case 'video': return t('mediaStudio.modality.video');
+    case 'music': return t('mediaStudio.modality.music');
+    case 'speech': return t('mediaStudio.modality.speech');
+  }
+}
+
+function modalityPlaceholder(modality: MediaModality): string {
+  switch (modality) {
+    case 'image': return t('mediaStudio.placeholder.image');
+    case 'video': return t('mediaStudio.placeholder.video');
+    case 'music': return t('mediaStudio.placeholder.music');
+    case 'speech': return t('mediaStudio.placeholder.speech');
+  }
+}
+
+function modalityActionLabel(modality: MediaModality): string {
+  switch (modality) {
+    case 'image': return t('mediaStudio.action.image');
+    case 'video': return t('mediaStudio.action.video');
+    case 'music': return t('mediaStudio.action.music');
+    case 'speech': return t('mediaStudio.action.speech');
+  }
+}
+
+function modalityEmptyGuide(modality: MediaModality): string {
+  switch (modality) {
+    case 'image': return t('mediaStudio.emptyGuide.image');
+    case 'video': return t('mediaStudio.emptyGuide.video');
+    case 'music': return t('mediaStudio.emptyGuide.music');
+    case 'speech': return t('mediaStudio.emptyGuide.speech');
+  }
+}
+
+function createModalityPresentation(modality: MediaModality): ModalityPresentation {
+  return {
+    modality,
+    get label() { return modalityLabel(modality); },
+    get shortLabel() { return modalityLabel(modality); },
+    get placeholder() { return modalityPlaceholder(modality); },
+    get actionLabel() { return modalityActionLabel(modality); },
+    get emptyGuide() { return modalityEmptyGuide(modality); },
+    iconPaths: MODALITY_ICONS[modality],
+  };
+}
+
 export const MODALITY_META: Readonly<Record<MediaModality, ModalityPresentation>> = {
-  image: {
-    modality: 'image',
-    label: '图片',
-    shortLabel: '图片',
-    placeholder: '描述想生成的画面构图、光线、材质或修改要求…',
-    actionLabel: '生成图片',
-    emptyGuide: '绑定 OpenAI / Google Gemini / MiniMax / 通义 / 火山 / 可灵 订阅即可自动解锁生图能力',
-    iconPaths: [
-      'M3 5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5Z',
-      'M8.5 10a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3Z',
-      'M21 15l-5-5L5 21',
-    ],
-  },
-  video: {
-    modality: 'video',
-    label: '视频',
-    shortLabel: '视频',
-    placeholder: '描述镜头运动、场景氛围、主体动作（支持上传首帧 / 尾帧参考图）…',
-    actionLabel: '生成视频',
-    emptyGuide: '绑定 Google Gemini (Veo) / OpenAI (Sora) / MiniMax / 通义万相 / 火山 Seedance / 可灵 订阅即可自动解锁生视频',
-    iconPaths: [
-      'M2 7a2 2 0 0 1 2-2h11a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V7Z',
-      'M17 10l5-3v10l-5-3v-4Z',
-    ],
-  },
-  music: {
-    modality: 'music',
-    label: '音乐',
-    shortLabel: '音乐',
-    placeholder: '描述曲风、乐器编排、情绪与节奏（可在更多参数中填写歌词或切换纯音乐）…',
-    actionLabel: '生成音乐',
-    emptyGuide: '绑定 Google Gemini (Lyria) / MiniMax Music / Suno / OpenRouter 订阅即可自动解锁生音乐',
-    iconPaths: [
-      'M9 18V5l12-2v13',
-      'M9 18a3 3 0 1 1-6 0 3 3 0 0 1 6 0Z',
-      'M21 16a3 3 0 1 1-6 0 3 3 0 0 1 6 0Z',
-    ],
-  },
-  speech: {
-    modality: 'speech',
-    label: '配音',
-    shortLabel: '配音',
-    placeholder: '输入需要朗读的旁白或台词正文，选择音色与语速即可生成高清配音…',
-    actionLabel: '生成配音',
-    emptyGuide: '绑定 OpenAI / Google Gemini TTS / MiniMax Speech / 通义 Qwen-TTS 订阅即可自动解锁配音',
-    iconPaths: [
-      'M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z',
-      'M19 10v2a7 7 0 0 1-14 0v-2',
-      'M12 19v3',
-    ],
-  },
+  image: createModalityPresentation('image'),
+  video: createModalityPresentation('video'),
+  music: createModalityPresentation('music'),
+  speech: createModalityPresentation('speech'),
 };
 
 export interface GroupedParameterFields {
@@ -152,12 +176,12 @@ export function normalizeParamValue(field: ParameterField, raw: unknown): unknow
 
 export function sourceKindLabel(kind: SubscriptionSource['source_kind']): string {
   switch (kind) {
-    case 'oauth': return 'OAuth 订阅';
-    case 'plan_key': return '订阅计划';
-    case 'api_credit': return 'API 备用额度';
-    case 'api_key': return 'API Key';
-    case 'local': return '本地服务';
-    default: return '已连接';
+    case 'oauth': return t('mediaStudio.source.oauth');
+    case 'plan_key': return t('mediaStudio.source.planKey');
+    case 'api_credit': return t('mediaStudio.source.apiCredit');
+    case 'api_key': return t('mediaStudio.source.apiKey');
+    case 'local': return t('mediaStudio.source.local');
+    default: return t('mediaStudio.source.connected');
   }
 }
 
@@ -170,20 +194,29 @@ export function quotaStatusBadge(source: SubscriptionSource): {
     : null;
   switch (source.quota_status) {
     case 'ok':
-      return { label: pct != null ? `余量 ${pct}%` : '配额正常', tone: 'ok' };
+      return {
+        label: pct != null ? t('mediaStudio.quota.remaining', { percent: pct }) : t('mediaStudio.quota.ok'),
+        tone: 'ok',
+      };
     case 'nearly_spent':
       return {
-        label: source.overflow_available ? '即将用尽 · 可自动溢出' : '配额偏紧',
+        label: source.overflow_available
+          ? t('mediaStudio.quota.nearlySpentOverflow')
+          : t('mediaStudio.quota.nearlySpent'),
         tone: 'warn',
       };
     case 'exhausted':
       return {
-        label: source.overflow_available ? '主配额已满 · 自动溢出' : '配额已用尽',
+        label: source.overflow_available
+          ? t('mediaStudio.quota.exhaustedOverflow')
+          : t('mediaStudio.quota.exhausted'),
         tone: source.overflow_available ? 'warn' : 'err',
       };
     case 'cooldown':
       return {
-        label: source.overflow_available ? '冷却中 · 备用通道就绪' : '通道冷却中',
+        label: source.overflow_available
+          ? t('mediaStudio.quota.cooldownOverflow')
+          : t('mediaStudio.quota.cooldown'),
         tone: 'warn',
       };
     default:
@@ -192,10 +225,10 @@ export function quotaStatusBadge(source: SubscriptionSource): {
 }
 
 export function formatSubscriptionProvenance(source: SubscriptionSource | null | undefined): string {
-  if (!source) return '未绑定凭证';
+  if (!source) return t('mediaStudio.source.unbound');
   const alias = source.account_alias ? ` (${source.account_alias})` : '';
   const kind = sourceKindLabel(source.source_kind);
-  const overflow = source.overflow_available ? ' · 自动溢出就绪' : '';
+  const overflow = source.overflow_available ? ` · ${t('mediaStudio.source.overflowReady')}` : '';
   return `${source.provider_name}${alias} · ${kind}${overflow}`;
 }
 
@@ -206,43 +239,73 @@ export function formatPricingEstimate(
 ): string {
   if (!estimate) return '';
   if (estimate.included_in_subscription) {
-    return '包含在订阅内';
+    return t('mediaStudio.pricing.included');
   }
   const symbol = estimate.currency === 'CNY' ? '¥' : '$';
   if (!estimate.pricing_known || typeof estimate.unit_price !== 'number') {
-    return '按官方通道计费';
+    return t('mediaStudio.pricing.providerBilled');
   }
   const unitPrice = estimate.unit_price;
-  const prefix = estimate.estimated ? '预估约 ' : '';
+  const prefix = estimate.estimated ? t('mediaStudio.pricing.estimatedPrefix') : '';
   switch (estimate.unit) {
     case 'per_image': {
       const count = Math.max(1, Number(params.n ?? params.count ?? 1) || 1);
       const total = unitPrice * count;
       return count > 1
-        ? `${prefix}${symbol}${total.toFixed(3)}（${count} 张 × ${symbol}${unitPrice.toFixed(3)}）`
-        : `${prefix}${symbol}${unitPrice.toFixed(3)} / 张`;
+        ? t('mediaStudio.pricing.perImageMulti', {
+            prefix,
+            symbol,
+            total: total.toFixed(3),
+            count,
+            unitPrice: unitPrice.toFixed(3),
+          })
+        : t('mediaStudio.pricing.perImageSingle', {
+            prefix,
+            symbol,
+            unitPrice: unitPrice.toFixed(3),
+          });
     }
     case 'per_second': {
       const secs = Math.max(1, Number(params.duration_s ?? 5) || 5);
       const total = unitPrice * secs;
-      return `${prefix}${symbol}${total.toFixed(2)}（${secs}s × ${symbol}${unitPrice.toFixed(2)}/s）`;
+      return t('mediaStudio.pricing.perSecond', {
+        prefix,
+        symbol,
+        total: total.toFixed(2),
+        seconds: secs,
+        unitPrice: unitPrice.toFixed(2),
+      });
     }
     case 'per_minute': {
       const mins = Math.max(0.25, (Number(params.duration_s ?? 30) || 30) / 60);
       const total = unitPrice * mins;
-      return `${prefix}${symbol}${total.toFixed(3)}（${symbol}${unitPrice.toFixed(3)}/分钟）`;
+      return t('mediaStudio.pricing.perMinute', {
+        prefix,
+        symbol,
+        total: total.toFixed(3),
+        unitPrice: unitPrice.toFixed(3),
+      });
     }
     case 'per_million_characters': {
       const chars = Math.max(1, promptText.trim().length || 200);
       const total = (unitPrice * chars) / 1_000_000;
-      return `${prefix}${symbol}${total.toFixed(4)}（${symbol}${unitPrice.toFixed(2)}/百万字）`;
+      return t('mediaStudio.pricing.perMillionChars', {
+        prefix,
+        symbol,
+        total: total.toFixed(4),
+        unitPrice: unitPrice.toFixed(2),
+      });
     }
     case 'per_request':
-      return `${prefix}${symbol}${unitPrice.toFixed(3)} / 次`;
+      return t('mediaStudio.pricing.perRequest', {
+        prefix,
+        symbol,
+        unitPrice: unitPrice.toFixed(3),
+      });
     case 'included_in_plan':
-      return '包含在订阅内';
+      return t('mediaStudio.pricing.included');
     default:
-      return '按官方通道计费';
+      return t('mediaStudio.pricing.providerBilled');
   }
 }
 
@@ -286,12 +349,22 @@ export interface ProgressStepView {
   state: 'done' | 'active' | 'pending' | 'error';
 }
 
-const PROGRESS_STAGES: readonly { key: MediaGenerationStatus; label: string }[] = [
-  { key: 'queued', label: '排队' },
-  { key: 'submitting', label: '提交' },
-  { key: 'rendering', label: '渲染' },
-  { key: 'downloading', label: '落盘' },
-  { key: 'ready', label: '完成' },
+function progressStageLabel(key: MediaGenerationStatus): string {
+  switch (key) {
+    case 'queued': return t('mediaStudio.stage.queued');
+    case 'submitting': return t('mediaStudio.stage.submitting');
+    case 'rendering': return t('mediaStudio.stage.rendering');
+    case 'downloading': return t('mediaStudio.stage.downloading');
+    default: return t('mediaStudio.stage.ready');
+  }
+}
+
+const PROGRESS_STAGE_KEYS: readonly MediaGenerationStatus[] = [
+  'queued',
+  'submitting',
+  'rendering',
+  'downloading',
+  'ready',
 ];
 
 export function buildProgressSteps(status: MediaGenerationStatus): ProgressStepView[] {
@@ -305,16 +378,17 @@ export function buildProgressSteps(status: MediaGenerationStatus): ProgressStepV
     cancelled: 2,
   };
   const idx = order[status] ?? 0;
-  return PROGRESS_STAGES.map((stage, i) => {
-    if (status === 'ready') return { ...stage, state: 'done' };
+  return PROGRESS_STAGE_KEYS.map((key, i) => {
+    const label = progressStageLabel(key);
+    if (status === 'ready') return { key, label, state: 'done' };
     if (status === 'failed' || status === 'cancelled') {
-      if (i < idx) return { ...stage, state: 'done' };
-      if (i === idx) return { ...stage, state: 'error' };
-      return { ...stage, state: 'pending' };
+      if (i < idx) return { key, label, state: 'done' };
+      if (i === idx) return { key, label, state: 'error' };
+      return { key, label, state: 'pending' };
     }
-    if (i < idx) return { ...stage, state: 'done' };
-    if (i === idx) return { ...stage, state: 'active' };
-    return { ...stage, state: 'pending' };
+    if (i < idx) return { key, label, state: 'done' };
+    if (i === idx) return { key, label, state: 'active' };
+    return { key, label, state: 'pending' };
   });
 }
 

@@ -1,9 +1,9 @@
 /** Source-bound, on-demand section depth. Owns drawer jobs and cancellation;
  * canonical report/review language and stored sections stay authoritative. */
 import { featureRegistry } from '../../feature-registry';
-import { escapeHtml as escape } from '../../html-safety';
 import type { I18nKey } from '../../i18n';
 import { createButton, createIconButton, createSpinner } from '../../ui';
+import { createSvgIcon, html, nothing, safeLitRender, unsafeHTML } from './lit-render';
 import { syncReportFinishTag } from './report-article/metadata';
 import {
   observePaperTask,
@@ -117,9 +117,10 @@ export function deepenReportHeadings(article: Element): HTMLElement[] {
 }
 
 function deepenButton(mode: DeepenMode, sectionIndex: number, label: string): HTMLButtonElement {
-  const icon = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-  icon.setAttribute('viewBox', '0 0 24 24'); icon.setAttribute('fill', 'none'); icon.setAttribute('stroke', 'currentColor'); icon.setAttribute('stroke-width', '2'); icon.setAttribute('aria-hidden', 'true');
-  icon.innerHTML = '<circle cx="10" cy="10" r="6"/><path d="m15 15 5 5"/>';
+  const icon = createSvgIcon(document, {
+    circles: [{ cx: 10, cy: 10, r: 6 }],
+    paths: ['m15 15 5 5'],
+  });
   const button = createIconButton({ label, icon });
   button.classList.add('paper-deepen-btn', `xp-deep-${mode}`);
   button.dataset.mode = mode; button.dataset.secIdx = String(sectionIndex);
@@ -199,21 +200,28 @@ function paintContent(
   usage: JsonObject | null,
   cached: boolean,
 ): void {
-  let meta = '';
-  if (usage && (usage.prompt_tokens || usage.completion_tokens)) {
-    meta = '<div class="paper-deepen-meta">'
-      + (cached ? `${escape(translate('paper.deepenCached'))} · ` : '')
-      + `${formatTokens(usage.prompt_tokens)} → `
-      + `${formatTokens(usage.completion_tokens)} tok</div>`;
-  }
+  const hasUsage = Boolean(usage && (usage.prompt_tokens || usage.completion_tokens));
   const render = globals().renderMarkdown;
-  const body = typeof render === 'function' ? render(content) : escape(content);
-  drawer.innerHTML = `<div class="paper-deepen-body">${body}</div>${meta}`;
+  safeLitRender(
+    html`<div class="paper-deepen-body">
+        ${typeof render === 'function' ? unsafeHTML(render(content)) : content}
+      </div>
+      ${hasUsage
+        ? html`<div class="paper-deepen-meta">
+            ${cached ? `${translate('paper.deepenCached')} · ` : ''}${formatTokens(usage?.prompt_tokens)} → ${formatTokens(usage?.completion_tokens)} tok
+          </div>`
+        : nothing}`,
+    drawer,
+  );
 }
 
 function paintError(drawer: HTMLElement, message: string): void {
-  drawer.innerHTML = '<div class="paper-deepen-status paper-deepen-error">'
-    + `${escape(message || 'deepen failed')}</div>`;
+  safeLitRender(
+    html`<div class="paper-deepen-status paper-deepen-error">
+      ${message || translate('paper.deepenFailed')}
+    </div>`,
+    drawer,
+  );
 }
 
 async function syncReportMeta(view: ReportView | null, job: DeepenJob): Promise<void> {

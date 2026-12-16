@@ -25,8 +25,6 @@ export interface AntigravityInstallResult {
   version?: string;
   reason?: string;
 }
-export type AntigravityPromptResult = {state: 'ready'; text: string}
-  | {state: Exclude<AntigravityState, 'ready'>; browser_login_available?: boolean};
 const ANTIGRAVITY_PATH = '/api/v4/oauth/antigravity';
 export interface OpencodeModel { id: string; name: string; free?: boolean; }
 export type OpencodeState = 'unsupported' | 'missing_cli' | 'login_required' | 'ready' | 'unavailable';
@@ -60,8 +58,6 @@ export function createOauthEndpoints(ports: EndpointPorts) {
       post<AntigravityStatus>(`${ANTIGRAVITY_PATH}/logout`, undefined, options),
     antigravityInstall: (options: Pick<RequestOptions, 'signal'> = {}) =>
       post<AntigravityInstallResult>(`${ANTIGRAVITY_PATH}/install`, undefined, {timeout: 900_000, ...options}),
-    antigravityPrompt: (prompt: string, options: Pick<RequestOptions, 'signal'>) =>
-      post<AntigravityPromptResult>(ANTIGRAVITY_PATH, {prompt}, options),
     loginPost:   (provider: string, preferConsole: boolean) =>
       post<Response | null>('/api/oauth/login',
            preferConsole ? { provider, prefer_console: true } : { provider },

@@ -13,7 +13,6 @@ import { featureRegistry } from '../../feature-registry';
 import {activateIndependentSettingsTab} from './tab-activation';
 import {syncAntigravityAccountTab} from './antigravity-card';
 import {syncOpencodeAccountTab} from './opencode-card';
-import {syncAntigravityPromptTab} from './antigravity-prompt-card';
 import {syncSubscriptionTab} from './subscription-navigation';
 import {isMessagingPlatform, openMessagingPlatform} from './messaging-platforms';
 import {repaintActiveHubSubtabs, resolveSettingsHub, syncSettingsHubSubtabs} from './hub-tabs';
@@ -269,7 +268,6 @@ function switchSettingsTab(tabId: string): void {
   notifyMcpSettingsVisibility();
   syncAntigravityAccountTab(panelTab);
   syncOpencodeAccountTab(panelTab);
-  syncAntigravityPromptTab(panelTab);
   syncSubscriptionTab(panelTab);
   activateIndependentSettingsTab(panelTab);
   if (panelTab === 'speech' && typeof bridge._refreshSttStatus === 'function') {

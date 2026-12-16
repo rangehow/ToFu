@@ -17,6 +17,11 @@
 //! `tray-icon` on macOS and Windows (`native.rs`). Every action runs on its
 //! own thread, never on the backend's event thread.
 
+use crate::autostart;
+use crate::companion::{
+    self, CompanionUpdateRequest, CompanionUpdateService, HotkeySpec, LocalServerConfig,
+    LocalServerController, QuickAskBridge, ServerHealthState,
+};
 use crate::config;
 use crate::contract;
 use crate::links::{LinkRow, NodeLinks};
@@ -127,6 +132,14 @@ fn os_locale() -> Option<String> {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Action {
     Open(String),
+    QuickAsk,
+    ClipboardToChat,
+    ScreenToChat,
+    RestartLocalServer,
+    OpenLogs,
+    CheckUpdates,
+    ApplyUpdate(String),
+    ToggleAutostart,
     ToggleComputerControl,
     TogglePermission(&'static str),
     Join,
@@ -156,6 +169,28 @@ pub enum Item {
     Separator,
 }
 
+/// Companion state surfaced in the system tray menu alongside paired node links.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompanionTrayState {
+    pub hotkey: String,
+    pub autostart_supported: bool,
+    pub autostart_enabled: bool,
+    pub server_health: Option<ServerHealthState>,
+    pub available_update_tag: Option<String>,
+}
+
+impl Default for CompanionTrayState {
+    fn default() -> Self {
+        Self {
+            hotkey: companion::default_quick_ask_hotkey().display(),
+            autostart_supported: autostart::supported(),
+            autostart_enabled: false,
+            server_health: None,
+            available_update_tag: None,
+        }
+    }
+}
+
 /// The facts the menu shows.
 pub struct View {
     pub lang: Lang,
@@ -164,6 +199,8 @@ pub struct View {
     pub rows: Vec<LinkRow>,
     /// The page "Open Tofu" opens: the local server, else the first joined one.
     pub open_url: Option<String>,
+    /// Daily-driver companion controls (Quick Ask, local server, updates, autostart).
+    pub companion: Option<CompanionTrayState>,
 }
 
 /// `role_window._link_status_text` for one joined server, plus the pending
@@ -217,6 +254,75 @@ pub fn menu(view: &View) -> Vec<Item> {
             enabled: true,
             action: Some(Action::Open(url.clone())),
         });
+        items.push(Item::Separator);
+    }
+    if let Some(comp) = &view.companion {
+        let is_zh = lang == Lang::Zh;
+        items.push(Item::Button {
+            label: fill("desktop.tray.quickAsk", lang, &[("hotkey", &comp.hotkey)]),
+            enabled: true,
+            action: Some(Action::QuickAsk),
+        });
+        items.push(Item::Button {
+            label: t("desktop.tray.clipboardToChat", lang),
+            enabled: true,
+            action: Some(Action::ClipboardToChat),
+        });
+        items.push(Item::Button {
+            label: t("desktop.tray.screenToChat", lang),
+            enabled: true,
+            action: Some(Action::ScreenToChat),
+        });
+        items.push(Item::Separator);
+        let status_label = comp
+            .server_health
+            .unwrap_or(ServerHealthState::Stopped)
+            .display_label(is_zh);
+        items.push(Item::Submenu {
+            label: t("desktop.tray.localServer", lang),
+            children: vec![
+                Item::Button {
+                    label: fill(
+                        "desktop.tray.serverHealth",
+                        lang,
+                        &[("status", status_label)],
+                    ),
+                    enabled: false,
+                    action: None,
+                },
+                Item::Button {
+                    label: t("desktop.tray.restartServer", lang),
+                    enabled: true,
+                    action: Some(Action::RestartLocalServer),
+                },
+                Item::Button {
+                    label: t("desktop.tray.openLogs", lang),
+                    enabled: true,
+                    action: Some(Action::OpenLogs),
+                },
+            ],
+        });
+        if let Some(tag) = &comp.available_update_tag {
+            items.push(Item::Button {
+                label: fill("desktop.tray.applyUpdate", lang, &[("tag", tag)]),
+                enabled: true,
+                action: Some(Action::ApplyUpdate(tag.clone())),
+            });
+        } else {
+            items.push(Item::Button {
+                label: t("desktop.tray.checkUpdates", lang),
+                enabled: true,
+                action: Some(Action::CheckUpdates),
+            });
+        }
+        if comp.autostart_supported {
+            items.push(Item::Check {
+                label: t("desktop.tray.autostart", lang),
+                enabled: true,
+                checked: comp.autostart_enabled,
+                action: Action::ToggleAutostart,
+            });
+        }
         items.push(Item::Separator);
     }
     items.push(Item::Check {
@@ -528,6 +634,7 @@ pub struct Tray {
     pub lang: Lang,
     computer_control: AtomicBool,
     local: Option<(String, String)>,
+    companion_state: Mutex<CompanionTrayState>,
     refresh: Refresh,
     on_quit: Refresh,
 }
@@ -552,12 +659,18 @@ impl Tray {
                 }
             }),
         ));
+        let mut comp_state = CompanionTrayState::default();
+        if let Ok(st) = autostart::status() {
+            comp_state.autostart_supported = st.supported;
+            comp_state.autostart_enabled = st.enabled;
+        }
         Arc::new(Self {
             links,
             permissions,
             lang: detect_lang(),
             computer_control: AtomicBool::new(false),
             local,
+            companion_state: Mutex::new(comp_state),
             refresh,
             on_quit: Arc::new(Mutex::new(None)),
         })
@@ -632,6 +745,11 @@ impl Tray {
             .as_ref()
             .map(|(url, _)| url.clone())
             .or_else(|| rows.iter().find(|r| !r.local).map(|r| r.url.clone()));
+        let companion = self
+            .companion_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         View {
             lang: self.lang,
             computer_control: self.computer_control(),
@@ -642,7 +760,26 @@ impl Tray {
                 .clone(),
             rows,
             open_url,
+            companion: Some(companion),
         }
+    }
+
+    fn local_server_controller(&self) -> LocalServerController {
+        let explicit = self.local.as_ref().map(|(url, _)| url.as_str());
+        LocalServerController::new(LocalServerConfig::from_env(explicit))
+    }
+
+    fn quick_ask_bridge(&self) -> QuickAskBridge {
+        let explicit = self.local.as_ref().map(|(url, _)| url.as_str());
+        QuickAskBridge::from_env(explicit, None)
+    }
+
+    pub fn refresh_local_health(&self) {
+        let report = self.local_server_controller().probe_health();
+        self.companion_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .server_health = Some(report.state);
     }
 
     /// Perform `action` on its own thread, then re-render.
@@ -675,6 +812,120 @@ impl Tray {
     fn perform(&self, action: Action) {
         match action {
             Action::Open(url) => open_url(&url),
+            Action::QuickAsk => {
+                let title = t("desktop.tray.quickAskTitle", self.lang);
+                let text = t("desktop.tray.quickAskPrompt", self.lang);
+                let Some(input) = prompt(&title, &text).filter(|s| !s.trim().is_empty()) else {
+                    return;
+                };
+                match self.quick_ask_bridge().ask_prompt(&input, None) {
+                    Ok(res) => open_url(&res.chat_url),
+                    Err(err) => alert(&title, &err.to_string()),
+                }
+            }
+            Action::ClipboardToChat => {
+                let title = t("desktop.tray.clipboardToChat", self.lang);
+                match self.quick_ask_bridge().clipboard_to_chat(None, None) {
+                    Ok(res) => open_url(&res.chat_url),
+                    Err(err) => alert(&title, &err.to_string()),
+                }
+            }
+            Action::ScreenToChat => {
+                let title = t("desktop.tray.screenToChat", self.lang);
+                match self
+                    .quick_ask_bridge()
+                    .screen_to_chat(None, None, Some(1600))
+                {
+                    Ok(res) => open_url(&res.chat_url),
+                    Err(err) => alert(&title, &err.to_string()),
+                }
+            }
+            Action::RestartLocalServer => {
+                let title = t("desktop.tray.restartServer", self.lang);
+                match self.local_server_controller().restart_server() {
+                    Ok(_) => self.refresh_local_health(),
+                    Err(err) => alert(&title, &err),
+                }
+            }
+            Action::OpenLogs => {
+                let title = t("desktop.tray.openLogs", self.lang);
+                if let Err(err) = self
+                    .local_server_controller()
+                    .open_logs_with(companion::open_path_in_os)
+                {
+                    alert(&title, &err);
+                }
+            }
+            Action::CheckUpdates => {
+                let title = t("desktop.tray.checkUpdates", self.lang);
+                let svc = CompanionUpdateService::new();
+                match svc.check(&CompanionUpdateRequest::default()) {
+                    Ok(report) => {
+                        let tag = if report.update_available {
+                            Some(report.tag.clone())
+                        } else {
+                            None
+                        };
+                        self.companion_state
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .available_update_tag = tag;
+                        if !report.update_available {
+                            log::info(&report.summary);
+                        }
+                    }
+                    Err(err) => alert(&title, &err),
+                }
+            }
+            Action::ApplyUpdate(tag) => {
+                let title = t("desktop.tray.checkUpdates", self.lang);
+                let svc = CompanionUpdateService::new();
+                let req = CompanionUpdateRequest {
+                    version: Some(tag),
+                    ..CompanionUpdateRequest::default()
+                };
+                match svc.apply(&req) {
+                    Ok(applied) => {
+                        self.companion_state
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .available_update_tag = None;
+                        log::info(&applied.summary);
+                        self.refresh_local_health();
+                    }
+                    Err(err) => alert(&title, &err),
+                }
+            }
+            Action::ToggleAutostart => {
+                let title = t("desktop.tray.autostart", self.lang);
+                let currently_enabled = self
+                    .companion_state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .autostart_enabled;
+                let res = if currently_enabled {
+                    autostart::disable()
+                } else {
+                    let exe = std::env::current_exe()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    let cwd = std::env::current_dir()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    autostart::enable(&[exe, "--tray".into()], &cwd)
+                };
+                match res {
+                    Ok(st) => {
+                        let mut guard = self
+                            .companion_state
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        guard.autostart_supported = st.supported;
+                        guard.autostart_enabled = st.enabled;
+                    }
+                    Err(err) => alert(&title, err.message()),
+                }
+            }
             Action::BrowserRelay(url) => {
                 open_url(&format!("{}/#tofu-agent-relay", url.trim_end_matches('/')))
             }
@@ -744,6 +995,27 @@ impl Tray {
 /// Run the tray until Quit. `restored` is the persisted Computer Control
 /// switch; a node that just joined turns it on.
 pub fn run(tray: Arc<Tray>, restored: bool) -> Result<(), String> {
+    tray.refresh_local_health();
+    let hotkey_spec: HotkeySpec = companion::default_quick_ask_hotkey();
+    let hotkey_tray = tray.clone();
+    let _hotkey_guard = companion::start_global_hotkey_listener(
+        hotkey_spec,
+        Arc::new(move || {
+            hotkey_tray.activate(Action::QuickAsk);
+        }),
+    );
+    match _hotkey_guard.status() {
+        companion::HotkeyStatus::Active { hotkey, backend } => {
+            log::info(&format!(
+                "Global Quick-Ask hotkey active ({hotkey} via {backend})"
+            ));
+        }
+        companion::HotkeyStatus::HeadlessFallback { hotkey, reason } => {
+            log::info(&format!(
+                "Global Quick-Ask hotkey ({hotkey}) using fallback: {reason}"
+            ));
+        }
+    }
     if restored {
         log::info("Computer control was enabled at last exit — restoring");
         tray.enable();
@@ -871,6 +1143,7 @@ mod tests {
             permissions: Permissions::from_tiers(&["exec"]),
             rows: vec![row("active", true, Some(Status::Ok { via_browser: false }))],
             open_url: Some("http://127.0.0.1:1".into()),
+            companion: None,
         };
         let items = menu(&view);
         assert_eq!(
@@ -972,5 +1245,51 @@ mod tests {
             json!({"enabled": false, "perms": {"allow_write": true, "allow_exec": true, "allow_gui": false,
                                                 "allow_egress": false, "allow_codex_login": false}})
         );
+    }
+
+    #[test]
+    fn menu_model_renders_companion_quick_ask_local_server_updates_and_autostart() {
+        let view = View {
+            lang: Lang::En,
+            computer_control: false,
+            permissions: Permissions::default(),
+            rows: vec![],
+            open_url: Some("http://127.0.0.1:15000".into()),
+            companion: Some(CompanionTrayState {
+                hotkey: "Ctrl+Shift+Space".into(),
+                autostart_supported: true,
+                autostart_enabled: true,
+                server_health: Some(ServerHealthState::Running),
+                available_update_tag: Some("v0.22.0".into()),
+            }),
+        };
+        let items = menu(&view);
+        let lbls = labels(&items);
+        assert!(lbls.contains(&"Quick Ask… (Ctrl+Shift+Space)".to_owned()));
+        assert!(lbls.contains(&"Send Clipboard to Chat".to_owned()));
+        assert!(lbls.contains(&"Capture Screen to Chat".to_owned()));
+        assert!(lbls.contains(&"Local Server".to_owned()));
+        assert!(lbls.contains(&"Install Verified Update (v0.22.0)".to_owned()));
+        assert!(lbls.contains(&"Start at login".to_owned()));
+
+        let server_sub = submenu(&items, "Local Server");
+        assert_eq!(
+            labels(server_sub),
+            ["Status: Running", "Restart Local Server", "Open Logs"]
+        );
+        assert!(matches!(
+            &server_sub[1],
+            Item::Button {
+                action: Some(Action::RestartLocalServer),
+                ..
+            }
+        ));
+        assert!(matches!(
+            &server_sub[2],
+            Item::Button {
+                action: Some(Action::OpenLogs),
+                ..
+            }
+        ));
     }
 }

@@ -1332,7 +1332,8 @@
         "deepseek-v4-flash-vision-exp",
         "deepseek-v4.1-flash",
         "deepseek-v4-1-flash",
-        "deepseek-v4.1-flash-1017"
+        "deepseek-v4.1-flash-1017",
+        "deepseek-v4.1-flash-1214"
       ],
       "inference_profile": {
         "source": "official",

@@ -353,4 +353,223 @@ describe('remote access panel mobile UX', () => {
     expect(document.querySelector('.rh-remote__owner-auth')?.textContent).toContain('reset-owner@example.com');
     close();
   });
+
+  it('renders plain-language 429 recovery card with direct retry, Named Tunnel, Tailscale, and LAN QR 1-click actions', async () => {
+    const configureRemoteAccess = vi.fn(async () => ({}));
+    const startRemoteAccess = vi.fn(async () => ({
+      runtime: {
+        state: 'running' as const,
+        provider: 'cloudflare_quick' as const,
+        public_url: 'https://direct-retry-ok.trycloudflare.com',
+        egress_mode: 'direct',
+      },
+    }));
+    const mintMobileLink = vi.fn(async () => ({
+      credential_id: 'k_lan1',
+      credential_name: 'Mobile / Remote Access · My Phone',
+      credential_prefix: 'tofu_admin_la',
+      expires_at: 2_000_000_000,
+      url: 'http://192.168.1.50:15000',
+      login_url: 'http://192.168.1.50:15000/?token=tofu_admin_lan99',
+      login_qr: 'data:image/png;base64,iVBORw0KGgo=',
+      app_deep_link: 'tofu://connect?url=http%3A%2F%2F192.168.1.50%3A15000',
+      app_qr: 'data:image/png;base64,iVBORw0KGgo=',
+    }));
+
+    const client = {
+      remoteAccessStatus: vi.fn(async () => makeStatus({
+        config: {
+          provider: 'cloudflare_quick',
+          auto_start: false,
+          cloudflare_protocol: 'http2',
+          direct_mode: false,
+          custom_public_url: null,
+          has_cloudflare_token: false,
+          has_frp_token: false,
+          updated_at_ms: 1000,
+        },
+        runtime: {
+          state: 'error',
+          provider: 'cloudflare_quick',
+          public_url: null,
+          public_host: null,
+          started_at_ms: 1000,
+          last_error: 'Cloudflare Quick Tunnel (trycloudflare.com) temporarily rate-limited this egress IP (HTTP 429).',
+          last_error_code: 'quick_tunnel_rate_limited',
+          egress_mode: 'proxy',
+          recent_logs: ['quick tunnel provisioning failed with status 429'],
+        },
+        binaries: {
+          cloudflared: { installed: true, path: 'data/bin/cloudflared', auto_install_supported: true },
+          tailscale: { installed: false, auto_install_supported: true },
+          frpc: { installed: false, auto_install_supported: true },
+        },
+        tailscale: { installed: false, running: false },
+        lan: {
+          url: 'http://192.168.1.50:15000',
+          ip: '192.168.1.50',
+          deep_link: 'tofu://connect?url=http%3A%2F%2F192.168.1.50%3A15000',
+          web_qr: 'data:image/png;base64,iVBORw0KGgo=',
+          app_qr: 'data:image/png;base64,iVBORw0KGgo=',
+        },
+        connect: null,
+      })),
+      configureRemoteAccess,
+      startRemoteAccess,
+      mintMobileLink,
+    } as unknown as DevicesClient;
+
+    const close = openRemoteAccess(client, () => {});
+    await settle();
+
+    // Hero card reflects rate_limited state and rate-limit recovery card is visible.
+    const hero = document.querySelector<HTMLElement>('.rh-remote__hero');
+    expect(hero?.dataset.state).toBe('rate_limited');
+    const rlCard = document.querySelector('.rh-remote__rate-limit-card');
+    expect(rlCard).toBeTruthy();
+    expect(rlCard!.textContent).toContain('devicesPage.remote.rateLimitTitle');
+
+    // Logs drawer is collapsed by default.
+    const logsDrawer = document.querySelector<HTMLDetailsElement>('.rh-remote__logs-drawer');
+    expect(logsDrawer).toBeTruthy();
+    expect(logsDrawer!.open).toBe(false);
+
+    // 1-click LAN QR button shows LAN URL & mints passwordless LAN QR.
+    const lanBtn = [...rlCard!.querySelectorAll('button')].find(
+      (b) => b.textContent === 'devicesPage.remote.rateLimitShowLanQr',
+    );
+    expect(lanBtn).toBeTruthy();
+    lanBtn!.click();
+    await settle();
+    expect(document.querySelector('.rh-remote__lan-panel')?.textContent).toContain('http://192.168.1.50:15000');
+
+    const mintLanBtn = [...document.querySelectorAll<HTMLButtonElement>('.rh-remote__lan-panel button')].find(
+      (b) => b.textContent === 'devicesPage.remote.mintLanLoginQrBtn',
+    );
+    expect(mintLanBtn).toBeTruthy();
+    mintLanBtn!.click();
+    await settle();
+    expect(mintMobileLink).toHaveBeenCalledWith(expect.objectContaining({
+      url: 'http://192.168.1.50:15000',
+    }));
+
+    // 1-click direct retry passes direct_mode: true.
+    const retryDirectBtn = [...document.querySelectorAll<HTMLButtonElement>('.rh-remote__rate-limit-card button')].find(
+      (b) => b.textContent === 'devicesPage.remote.rateLimitRetryDirect',
+    );
+    expect(retryDirectBtn).toBeTruthy();
+    retryDirectBtn!.click();
+    await settle();
+    expect(startRemoteAccess).toHaveBeenCalledWith(expect.objectContaining({
+      provider: 'cloudflare_quick',
+      direct_mode: true,
+    }));
+
+    // 1-click switch to Named Tunnel & Tailscale.
+    const namedBtn = [...document.querySelectorAll<HTMLButtonElement>('.rh-remote__rate-limit-card button')].find(
+      (b) => b.textContent === 'devicesPage.remote.rateLimitSwitchNamed',
+    );
+    namedBtn!.click();
+    await settle();
+    expect(document.body.textContent).toContain('devicesPage.remote.cfTokenLabel');
+
+    close();
+  });
+
+  it('auto-installs Tailscale, displays auth QR on needs_auth, and renders mobile Tailscale download QR tabs', async () => {
+    let tsInstalled = false;
+    let authState: 'stopped' | 'needs_auth' = 'stopped';
+    const installRemoteBinary = vi.fn(async (binary: string) => {
+      if (binary === 'tailscale') tsInstalled = true;
+      return { binary, status: 'installed', path: 'data/bin/tailscale' };
+    });
+    const configureRemoteAccess = vi.fn(async () => ({}));
+    const startRemoteAccess = vi.fn(async () => {
+      authState = 'needs_auth';
+      return {
+        runtime: {
+          state: 'needs_auth' as const,
+          provider: 'tailscale' as const,
+          auth_url: 'https://login.tailscale.com/a/qr1234',
+          auth_qr: 'data:image/png;base64,iVBORw0KGgo=',
+        },
+      };
+    });
+
+    const client = {
+      remoteAccessStatus: vi.fn(async () => makeStatus({
+        config: {
+          provider: 'tailscale',
+          auto_start: false,
+          cloudflare_protocol: 'http2',
+          custom_public_url: null,
+          has_cloudflare_token: false,
+          has_frp_token: false,
+          updated_at_ms: 1000,
+        },
+        runtime: {
+          state: authState,
+          provider: 'tailscale',
+          public_url: null,
+          public_host: null,
+          started_at_ms: 1000,
+          auth_url: authState === 'needs_auth' ? 'https://login.tailscale.com/a/qr1234' : null,
+          auth_qr: authState === 'needs_auth' ? 'data:image/png;base64,iVBORw0KGgo=' : null,
+          last_error: null,
+          recent_logs: [],
+        },
+        binaries: {
+          cloudflared: { installed: true, auto_install_supported: true },
+          tailscale: { installed: tsInstalled, auto_install_supported: true },
+          frpc: { installed: false, auto_install_supported: true },
+        },
+        tailscale: {
+          installed: tsInstalled,
+          daemon_installed: tsInstalled,
+          running: false,
+        },
+        tailscale_app_qrs: {
+          universal: { url: 'https://tailscale.com/download', qr: 'data:image/png;base64,UNI' },
+          ios: { url: 'https://apps.apple.com/app/tailscale/id1475387142', qr: 'data:image/png;base64,IOS' },
+          android: { url: 'https://play.google.com/store/apps/details?id=com.tailscale.ipn', qr: 'data:image/png;base64,AND' },
+        },
+        connect: null,
+      })),
+      installRemoteBinary,
+      configureRemoteAccess,
+      startRemoteAccess,
+    } as unknown as DevicesClient;
+
+    const close = openRemoteAccess(client, () => {});
+    await settle();
+
+    // Mobile Tailscale client download QR card switches between Universal / iOS / Android.
+    const dlCard = document.querySelector('.rh-remote__app-download-card');
+    expect(dlCard).toBeTruthy();
+    expect(dlCard!.querySelector<HTMLImageElement>('img')?.getAttribute('src')).toBe('data:image/png;base64,UNI');
+    const iosBtn = [...dlCard!.querySelectorAll('button')].find((b) => b.textContent === 'iOS App Store');
+    iosBtn!.click();
+    await settle();
+    expect(document.querySelector<HTMLImageElement>('.rh-remote__app-download-card img')?.getAttribute('src'))
+      .toBe('data:image/png;base64,IOS');
+
+    // One-click Install & Start Tailscale installs tailscale+tailscaled and starts QR auth.
+    const tsInstallBtn = [...document.querySelectorAll('button')].find(
+      (b) => b.textContent === 'devicesPage.remote.installAndStartTailscaleBtn',
+    );
+    expect(tsInstallBtn).toBeTruthy();
+    tsInstallBtn!.click();
+    await settle();
+
+    expect(installRemoteBinary).toHaveBeenCalledWith('tailscale');
+    expect(startRemoteAccess).toHaveBeenCalledWith(expect.objectContaining({ provider: 'tailscale' }));
+
+    // Auth QR card appears for scanning on phone.
+    const authCard = document.querySelector('.rh-remote__auth-card');
+    expect(authCard).toBeTruthy();
+    expect(authCard!.textContent).toContain('https://login.tailscale.com/a/qr1234');
+    expect(authCard!.querySelector<HTMLImageElement>('img')?.getAttribute('src'))
+      .toBe('data:image/png;base64,iVBORw0KGgo=');
+    close();
+  });
 });

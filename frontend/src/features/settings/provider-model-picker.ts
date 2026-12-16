@@ -5,8 +5,12 @@
  */
 import type {ModelRoutingDocument, ModelRoutingModel} from '../../api/api-v1-model-routing.generated';
 import {featureRegistry} from '../../feature-registry';
+import {t} from '../../i18n';
+import {persistModelRoutingNow} from './model-routing-authority';
+import {enableProviderDisabledOfferings} from './provider-model-staging';
 import {
   createProviderSettingsProjection, providerAddableCatalogModels, providerWireModelIds,
+  summarizeProviderSupply,
   type ProviderSettingsContext,
 } from './provider-settings-projection';
 
@@ -40,6 +44,7 @@ interface ProviderModelPickerPorts {
     emptyReason: 'filtered' | 'exhausted'): void;
   renderCount(view: ProviderModelPickerView, count: number): void;
   notify(notice: PickerNotice): void;
+  persistRouting?(): Promise<unknown>;
 }
 
 interface PickerSession {
@@ -198,6 +203,7 @@ class ProviderModelPicker {
   private render(session: PickerSession): void {
     const view = this.view(session);
     if (!view) return;
+    this.renderSupplySummary(session, view);
     const available = this.available(session);
     if (!available) return;
     const keys = new Set(available.map(modelKey));
@@ -209,6 +215,67 @@ class ProviderModelPicker {
       String(right.display_name || right.model_id), undefined, {numeric: true, sensitivity: 'base'}));
     this.ports.renderRows(view, rows.slice(0, 120), session.checked, available.length ? 'filtered' : 'exhausted');
     this.ports.renderCount(view, session.checked.size);
+  }
+
+  private renderSupplySummary(session: PickerSession, view: ProviderModelPickerView): void {
+    const summary = summarizeProviderSupply(this.ports.document(), session.providerId);
+    const existing = view.root.querySelector<HTMLElement>('.stg-v2-supply-summary');
+    if (!summary || summary.total === 0) {
+      existing?.remove();
+      return;
+    }
+    const ownerDoc = view.root.ownerDocument;
+    let bar = existing;
+    if (!bar) {
+      bar = ownerDoc.createElement('div');
+      bar.className = 'stg-v2-supply-summary';
+      const anchor = view.root.querySelector('.stg-v2-manager-body') || view.list.parentElement;
+      if (anchor) anchor.insertBefore(bar, anchor.firstChild);
+      else return;
+    }
+    bar.replaceChildren();
+    const meta = ownerDoc.createElement('div');
+    meta.className = 'stg-supply-meta';
+    const counts = ownerDoc.createElement('span');
+    counts.textContent = t('settings.providerSupplyCounts', {
+      enabled: summary.enabled,
+      total: summary.total,
+      disabled: summary.disabled,
+    });
+    meta.append(counts);
+    if (summary.pendingCount > 0) {
+      const pendingBadge = ownerDoc.createElement('span');
+      pendingBadge.className = 'ps-dd-model-badge ps-dd-model-badge--unreg';
+      pendingBadge.textContent = t('settings.providerSupplyPending', {count: summary.pendingCount});
+      meta.append(pendingBadge);
+    }
+    bar.append(meta);
+    if (summary.enableableDisabledIds.length > 0) {
+      const btn = ownerDoc.createElement('button');
+      btn.type = 'button';
+      btn.className = 'stg-supply-bulk-btn';
+      btn.textContent = t('settings.providerEnableAllDisabled', {
+        count: summary.enableableDisabledIds.length,
+      });
+      btn.onclick = async () => {
+        if (btn.disabled) return;
+        btn.disabled = true;
+        btn.textContent = t('settings.providerEnablingAll');
+        const outcome = enableProviderDisabledOfferings(this.ports.document(), session.providerId);
+        if (outcome.enabledCount > 0) {
+          try {
+            const bridge = featureRegistry as unknown as {_renderModelRoutingTabs?: () => void};
+            bridge._renderModelRoutingTabs?.();
+            if (this.ports.persistRouting) await this.ports.persistRouting();
+            else await persistModelRoutingNow();
+          } catch (error) {
+            this.ports.notify({kind: 'save-error', error});
+          }
+        }
+        this.render(session);
+      };
+      bar.append(btn);
+    }
   }
 
   private view(session: PickerSession | null): ProviderModelPickerView | null {

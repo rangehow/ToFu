@@ -1,8 +1,23 @@
 /** Model-picker display contracts. Canonical routing DTOs remain generated; browser selection is injected, never owned here. */
 import type { FoldableModelEntry, ModelDisplayUnit } from '../../core/model-display-fold';
-import type { ReasoningControls } from '../../api/api-v1-model-routing.generated';
+import type {
+  ModelRoutingModelKind,
+  ModelRoutingServiceTier,
+  ReasoningControls,
+} from '../../api/api-v1-model-routing.generated';
 import type { MetadataProvenance } from '../../api/model-catalog-bundle.generated';
 type ChatAvailability = ReasoningControls['availability'];
+export type ServiceTier = ModelRoutingServiceTier;
+export type ChannelKind = 'api' | 'subscription' | 'local_cli';
+export type PickerGroupMode = 'by_creator' | 'by_provider';
+export type PickerQuickFilter = 'all' | 'direct' | 'free' | 'thinking';
+export interface DisabledProviderSummary {
+  readonly provider_id: string;
+  readonly provider_name: string;
+  readonly disabled_count: number;
+  readonly total_count: number;
+  readonly brand?: string;
+}
 export interface ExternalRuntimeSelection { runtime: string; subscription: string }
 export interface ExternalRuntimeCatalogEntry {
   runtime: string;
@@ -21,12 +36,22 @@ export interface ProviderOption {
   brand?: string;
   availability?: ChatAvailability;
   free_tier?: boolean;
+  service_tier?: ServiceTier;
+  channel_kind?: ChannelKind;
   is_local_cli?: boolean;
+  wire_model_ids?: readonly string[];
 }
 export interface PickerModel extends FoldableModelEntry {
   model_id: string; display_name?: string; creator_id?: string; creator_name?: string; provider_id?: string; provider_name?: string;
   offering_id?: string; brand?: string; routing_v2?: boolean; pending_identity?: boolean;
   unregistered?: boolean; metadata_provenance?: MetadataProvenance; free_tier?: boolean; is_local_cli?: boolean;
+  model_kind?: ModelRoutingModelKind | string;
+  service_tier?: ServiceTier;
+  channel_kind?: ChannelKind;
+  wire_model_ids?: readonly string[];
+  has_free_option?: boolean;
+  has_direct_option?: boolean;
+  pinned_provider_id?: string;
   external_runtime?: ExternalRuntimeSelection;
   capabilities?: readonly string[]; thinking_default?: boolean; provider_options?: ProviderOption[];
   availability?: ChatAvailability;
@@ -65,7 +90,17 @@ export function isCurrentModel(model: PickerModel, selection: PickerSelection): 
   const ref = selection.modelRef;
   if (model.pending_identity) return (model.provider_id || '') === selection.preferredProviderId
     && (!ref?.offering_id || ref.offering_id === model.offering_id);
-  return (!ref?.creator_id || ref.creator_id === model.creator_id) && (!ref?.model_id || ref.model_id === model.model_id);
+  const sameModel = (!ref?.creator_id || ref.creator_id === model.creator_id)
+    && (!ref?.model_id || ref.model_id === model.model_id);
+  if (!sameModel) return false;
+  if (model.pinned_provider_id) {
+    if (selection.preferredProviderId) {
+      return selection.preferredProviderId === model.pinned_provider_id;
+    }
+    const primaryProvider = model.provider_options?.[0]?.provider_id;
+    return !primaryProvider || primaryProvider === model.pinned_provider_id;
+  }
+  return true;
 }
 export function preferredProvider(model: PickerModel, selection: PickerSelection): string {
   return isCurrentModel(model, selection) ? selection.preferredProviderId : '';

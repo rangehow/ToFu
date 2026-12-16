@@ -43,6 +43,8 @@ interface AutoDiscoverySummary {
 
 interface AutoDiscoveryStatus {
   source?: string;
+  feed_status?: string | null;
+  feed_configured?: boolean;
   catalog_version?: string | null;
   catalog_digest?: string | null;
   synced_at?: number | null;
@@ -156,10 +158,11 @@ function formatShortCatalogVersion(status: AutoDiscoveryStatus | null): string {
   if (status.source === 'cloud_overlay' && status.catalog_version) {
     return status.catalog_version;
   }
-  const digest = typeof status.catalog_digest === 'string' ? status.catalog_digest.slice(0, 8) : '';
-  return digest
-    ? `${t('modelCatalog.cloud.sourceBuiltin')} (${digest})`
+  const baseLabel = status.feed_status === 'builtin_with_live_registries'
+    ? t('modelCatalog.cloud.sourceBuiltinLive')
     : t('modelCatalog.cloud.sourceBuiltin');
+  const digest = typeof status.catalog_digest === 'string' ? status.catalog_digest.slice(0, 8) : '';
+  return digest ? `${baseLabel} (${digest})` : baseLabel;
 }
 
 function formatDiscoveryCounts(

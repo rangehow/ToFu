@@ -1,19 +1,35 @@
 /** Model row presentation. Native menu/button factories own controls; routing selection and current preference are explicit ports. */
 import { createButton } from '../../ui';
-import { isCurrentModel, isExternalCliOnlyModel, preferredProvider, type ModelPickerPorts, type PickerModel, type PickerSelection } from './types';
+import {
+  isCurrentModel,
+  isExternalCliOnlyModel,
+  preferredProvider,
+  type ModelPickerPorts,
+  type PickerGroupMode,
+  type PickerModel,
+  type PickerSelection,
+} from './types';
 import { PROVIDER_ARROW } from './glyphs';
 import type { ModelPickerFilter, SearchRow } from './filter';
 export interface ModelRowView { model: PickerModel; element: HTMLElement; chipLabel?: HTMLElement; refresh(selection?: PickerSelection): void }
-export function renderModelRow(model: PickerModel, section: string, options: { sub?: boolean; rawId?: boolean; extraSearch?: string },
-  ports: ModelPickerPorts, filter: ModelPickerFilter, views: ModelRowView[], select: (model: PickerModel) => void,
-  provider: (chip: HTMLElement, model: PickerModel) => void): SearchRow {
+export function renderModelRow(
+  model: PickerModel,
+  section: string,
+  options: { sub?: boolean; rawId?: boolean; extraSearch?: string; groupMode?: PickerGroupMode },
+  ports: ModelPickerPorts,
+  filter: ModelPickerFilter,
+  views: ModelRowView[],
+  select: (model: PickerModel) => void,
+  provider: (chip: HTMLElement, model: PickerModel) => void,
+): SearchRow {
   const document = ports.document, row = document.createElement('div');
+  const byProvider = options.groupMode === 'by_provider';
   row.className = 'preset-dropdown-item' + (options.sub ? ' ps-dd-sub-item' : '');
   row.dataset.value = model.model_id; row.dataset.section = section;
   row.dataset.routeKey = [
     model.external_runtime
       ? `${model.external_runtime.runtime}:${model.external_runtime.subscription}`
-      : (model.provider_id || 'auto'),
+      : (model.pinned_provider_id || model.provider_id || 'auto'),
     model.creator_id || '', model.offering_id || '', model.model_id,
   ].join('::');
   /* The Model's registered name beats the pricing-era label: two Models can
@@ -32,10 +48,11 @@ export function renderModelRow(model: PickerModel, section: string, options: { s
   const icon = document.createElement('span'); icon.className = 'ps-dd-icon'; icon.innerHTML = ports.icon(ports.brand(model), 14) || '✦';
   const name = document.createElement('span'); name.className = 'ps-dd-label'; name.textContent = label; name.title = model.model_id;
   choose.append(icon, name);
-  const badgeText = (key: string, fallback: string) => {
-    const value = ports.text(key);
-    return value && value !== key ? value : fallback;
+  const translated = (key: string, params?: Record<string, unknown>) => {
+    const value = ports.text(key, params);
+    return value && value !== key ? value : '';
   };
+  const badgeText = (key: string, fallback: string) => translated(key) || fallback;
   const freeLabel = badgeText('modelPicker.freeBadge', 'Free');
   const upstreamLabel = badgeText('modelPicker.upstreamBadge', 'Upstream');
   const unregLabel = badgeText('modelPicker.unregisteredBadge', 'Unregistered');
@@ -71,33 +88,91 @@ export function renderModelRow(model: PickerModel, section: string, options: { s
   row.append(choose);
   if (!disabled) row.onclick = () => select(model);
   const opts = model.provider_options || [];
-  const haystack = [label, model.model_id, model.creator_name || '',
-    model.provider_name || '', model.external_runtime?.subscription || '',
-    (model.free_tier || opts.some(o => o.free_tier)) ? `free 免费 ${freeLabel}` : '',
-    (model.is_local_cli || model.external_runtime || opts.some(o => o.is_local_cli)) ? 'cli' : '',
+  const caps = model.capabilities || [];
+  const hasThinking = Boolean(model.thinking_default || caps.includes('thinking'));
+  const hasFree = Boolean(model.free_tier || model.has_free_option || opts.some(o => o.free_tier));
+  const hasDirect = Boolean(
+    model.has_direct_option !== undefined
+      ? model.has_direct_option
+      : (opts.length > 0 ? opts.some(o => !o.is_local_cli) : (!model.is_local_cli && !model.external_runtime)),
+  );
+  const hasPaid = Boolean(
+    model.service_tier === 'paid'
+    || model.service_tier === 'subscription'
+    || opts.some(o => o.service_tier === 'paid' || o.service_tier === 'subscription' || !o.free_tier),
+  );
+  const haystack = [
+    label,
+    model.model_id,
+    model.creator_id || '',
+    model.creator_name || '',
+    model.provider_id || '',
+    model.provider_name || '',
+    model.external_runtime?.subscription || '',
+    ...(model.wire_model_ids || []),
+    ...caps,
+    hasThinking ? 'thinking reasoning 推理 思考' : '',
+    hasFree ? `free 免费 ${freeLabel}` : '',
+    hasPaid ? 'paid 付费 subscription 订阅' : '',
+    hasDirect ? 'api direct 直连' : '',
+    (model.is_local_cli || model.external_runtime || opts.some(o => o.is_local_cli)) ? 'cli local 本机' : '',
     (model.unregistered || model.pending_identity)
       ? `unregistered 未注册 pending 待补全 upstream 上游元数据 ${upstreamLabel} ${unregLabel}`
       : '',
-    ...opts.map(option => option.provider_name), options.extraSearch || ''].join(' ').toLowerCase();
+    ...opts.flatMap(option => [
+      option.provider_name,
+      option.provider_id,
+      option.service_tier || '',
+      option.channel_kind || '',
+      ...(option.wire_model_ids || []),
+    ]),
+    options.extraSearch || '',
+  ].join(' ').toLowerCase();
   row.dataset.search = haystack;
+  const distinctProviders = [...new Map((model.provider_options || []).map(option => [option.provider_id, option])).values()];
   const view: ModelRowView = { model, element: row, refresh(selection = ports.selection()) {
     const active = isCurrentModel(model, selection);
     row.classList.toggle('active', active); choose.setAttribute('aria-pressed', String(active));
     if (view.chipLabel) {
       const matchedOpt = model.provider_options?.find(option => option.provider_id === preferredProvider(model, selection));
-      const chipText = matchedOpt
-        ? (matchedOpt.free_tier && !model.free_tier ? `${matchedOpt.provider_name} · ${freeLabel}` : matchedOpt.provider_name)
-        : '自动服务商';
-      view.chipLabel.textContent = chipText; view.chipLabel.title = chipText;
+      let chipText: string;
+      let chipTitle: string;
+      if (matchedOpt) {
+        chipText = matchedOpt.free_tier && !model.free_tier
+          ? `${matchedOpt.provider_name} · ${freeLabel}`
+          : matchedOpt.provider_name;
+        chipTitle = chipText;
+      } else {
+        const primary = distinctProviders[0];
+        const more = Math.max(0, distinctProviders.length - 1);
+        const autoSummary = primary && more > 0
+          ? translated('modelPicker.autoProviderSummary', { provider: primary.provider_name, more })
+          : '';
+        chipText = autoSummary || translated('modelPicker.autoProvider') || '自动服务商';
+        chipTitle = distinctProviders.length > 1
+          ? `${chipText} (${distinctProviders.map(o => o.provider_name).join(' / ')})`
+          : chipText;
+      }
+      view.chipLabel.textContent = chipText; view.chipLabel.title = chipTitle;
     }
   } };
-  /* One source surface for every route kind. A registered Model with several
-   * Provider choices keeps the clickable preference chip; every other row —
-   * single-Provider Model, pending Offering, external subscription — shows
-   * its one actual source in the same chip label instead of a second tag
-   * dialect or a content-free 自动服务商. */
-  const distinctProviders = [...new Map((model.provider_options || []).map(option => [option.provider_id, option])).values()];
-  if (model.routing_v2 && !model.pending_identity && distinctProviders.length > 1) {
+  /* One source surface for every route kind. In By-Creator mode, multi-Provider
+   * Models show an informative Auto summary (`自动 · OpenCode Go +1`) on the
+   * clickable preference chip; in By-Provider mode the group header names the
+   * Provider so each row shows its Creator cleanly instead. */
+  if (byProvider) {
+    const creatorLabel = model.creator_name || model.creator_id || '';
+    if (creatorLabel) {
+      const chip = document.createElement('span');
+      chip.className = 'ps-dd-provider-chip ps-dd-provider-chip--static ps-dd-provider-chip--creator';
+      chip.title = creatorLabel;
+      const chipLabel = document.createElement('span');
+      chipLabel.className = 'ps-dd-provider-chip-label';
+      chipLabel.textContent = creatorLabel;
+      chip.append(chipLabel);
+      row.append(chip);
+    }
+  } else if (model.routing_v2 && !model.pending_identity && distinctProviders.length > 1) {
     const chip = createButton({ label: '', variant: 'ghost', size: 'sm' }, document);
     chip.classList.add('ps-dd-provider-chip'); chip.setAttribute('aria-haspopup', 'listbox'); chip.setAttribute('aria-expanded', 'false');
     chip.setAttribute('aria-label', label + ' 服务商偏好'); chip.title = '服务商偏好；自动模式会在同一模型的可用服务商间轮转';
@@ -122,5 +197,15 @@ export function renderModelRow(model: PickerModel, section: string, options: { s
     }
   }
   view.refresh(); views.push(view);
-  const searchRow = { element: row, haystack, section, disabled }; filter.addRow(searchRow); return searchRow;
+  const searchRow: SearchRow = {
+    element: row,
+    haystack,
+    section,
+    disabled,
+    direct: hasDirect,
+    free: hasFree,
+    thinking: hasThinking,
+  };
+  filter.addRow(searchRow);
+  return searchRow;
 }

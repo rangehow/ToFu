@@ -10,17 +10,22 @@ import {featureRegistry} from '../../feature-registry';
 import {t} from '../../i18n';
 import {brandIconHtml} from '../../core/model-brand-icons';
 import {request} from '../../api/transport';
+import type {ModelRoutingDocument} from '../../api/api-v1-model-routing.generated';
 import {createOAuthAccountClient, type directory, type subscription} from '../../api/oauth-accounts.generated';
 import {mountSubscriptionAccounts, unmountSubscriptionAccounts} from './oauth-accounts';
 import {kimiCodeLogin} from './kimi-code-login';
+import {loadModelRoutingAuthority, persistModelRoutingNow} from './model-routing-authority';
 import {currentSettingsReadSession} from './panel-read-session';
+import {enableProviderDisabledOfferings, toggleProviderOfferingEnabled} from './provider-model-staging';
+import {summarizeProviderSupply} from './provider-settings-projection';
 import {mountSubscriptionApiCredit, unmountSubscriptionApiCredit} from './subscription-api-credit';
 import {mountOpencodeCliCard, prepareOpencodeDetail} from './opencode-card';
 import {renderSubscriptionGuide, subscriptionDisplayName} from './subscription-guides';
 import type {LifecycleScope} from '../../lifecycle';
 
 interface Globals {
-  _stgModelRouting?: {providers: Array<{provider_id: string}>; provider_accesses: Array<{provider_id: string; provider_access_id: string}>; offerings: Array<{provider_access_id: string; identity_state?: string; model?: {creator_id: string; model_id: string}}>};
+  _stgModelRouting?: ModelRoutingDocument | null;
+  _renderModelRoutingTabs?: () => void;
 }
 const globals = () => featureRegistry as unknown as Globals;
 
@@ -118,6 +123,210 @@ function badgeText(summary: {total: number; ready: number} | null): string {
     : t('settings.subscriptionAccountCountReady', {n: summary.total, ready: summary.ready});
 }
 
+function renderSubscriptionSupplyCard(
+  host: HTMLElement,
+  providerId: string,
+  state: {query: string; filter: 'all' | 'disabled' | 'enabled'; feedback: string; busy: boolean},
+): void {
+  const doc = globals()._stgModelRouting;
+  const summary = summarizeProviderSupply(doc, providerId);
+  if (!summary || summary.total === 0) {
+    host.hidden = true;
+    host.replaceChildren();
+    return;
+  }
+  host.hidden = false;
+  host.replaceChildren();
+
+  const head = document.createElement('div');
+  head.className = 'stg-supply-head';
+  const titleWrap = document.createElement('div');
+  const heading = document.createElement('h4');
+  heading.className = 'oauth-provider-name';
+  heading.textContent = t('settings.providerSupplyTitle');
+  const meta = document.createElement('div');
+  meta.className = 'stg-supply-meta';
+  const counts = document.createElement('span');
+  counts.textContent = t('settings.providerSupplyCounts', {
+    enabled: summary.enabled,
+    total: summary.total,
+    disabled: summary.disabled,
+  });
+  meta.append(counts);
+  if (summary.pendingCount > 0) {
+    const pendingTag = document.createElement('span');
+    pendingTag.className = 'ps-dd-model-badge ps-dd-model-badge--unreg';
+    pendingTag.textContent = t('settings.providerSupplyPending', {count: summary.pendingCount});
+    meta.append(pendingTag);
+  }
+  if (state.feedback) {
+    const fb = document.createElement('span');
+    fb.className = 'ps-dd-model-badge ps-dd-model-badge--free';
+    fb.textContent = state.feedback;
+    meta.append(fb);
+  }
+  titleWrap.append(heading, meta);
+  head.append(titleWrap);
+
+  if (summary.enableableDisabledIds.length > 0) {
+    const bulkBtn = document.createElement('button');
+    bulkBtn.type = 'button';
+    bulkBtn.className = 'stg-supply-bulk-btn';
+    bulkBtn.disabled = state.busy;
+    bulkBtn.textContent = state.busy
+      ? t('settings.providerEnablingAll')
+      : t('settings.providerEnableAllDisabled', {count: summary.enableableDisabledIds.length});
+    bulkBtn.onclick = async () => {
+      if (state.busy) return;
+      state.busy = true;
+      state.feedback = '';
+      renderSubscriptionSupplyCard(host, providerId, state);
+      const outcome = enableProviderDisabledOfferings(globals()._stgModelRouting, providerId);
+      try {
+        if (outcome.enabledCount > 0) {
+          globals()._renderModelRoutingTabs?.();
+          await persistModelRoutingNow();
+          state.feedback = t('settings.providerEnabledAllDone', {count: outcome.enabledCount});
+        }
+      } finally {
+        state.busy = false;
+        renderSubscriptionSupplyCard(host, providerId, state);
+      }
+    };
+    head.append(bulkBtn);
+  }
+
+  const toolbar = document.createElement('div');
+  toolbar.className = 'stg-supply-toolbar';
+  const searchInput = document.createElement('input');
+  searchInput.type = 'search';
+  searchInput.className = 'stg-supply-search';
+  searchInput.placeholder = t('settings.providerSupplySearch');
+  searchInput.value = state.query;
+
+  const filters = document.createElement('div');
+  filters.className = 'stg-supply-filters';
+  const filterSpecs: ReadonlyArray<{id: 'all' | 'disabled' | 'enabled'; label: string}> = [
+    {id: 'all', label: t('settings.providerSupplyFilterAll', {count: summary.total})},
+    {id: 'disabled', label: t('settings.providerSupplyFilterDisabled', {count: summary.disabled})},
+    {id: 'enabled', label: t('settings.providerSupplyFilterEnabled', {count: summary.enabled})},
+  ];
+  const list = document.createElement('div');
+  list.className = 'stg-supply-list';
+
+  const paintList = () => {
+    list.replaceChildren();
+    const q = state.query.trim().toLowerCase();
+    const filtered = summary.rows.filter(row => {
+      if (state.filter === 'disabled' && row.enabled) return false;
+      if (state.filter === 'enabled' && !row.enabled) return false;
+      if (!q) return true;
+      const hay = [
+        row.displayName, row.canonical, row.creatorName, row.creatorId,
+        row.serviceTier, row.modelKind, ...row.wireIds, ...row.capabilities,
+      ].join(' ').toLowerCase();
+      return hay.includes(q);
+    });
+    if (!filtered.length) {
+      const empty = document.createElement('div');
+      empty.className = 'stg-supply-empty';
+      empty.textContent = t('settings.providerSupplyEmpty');
+      list.append(empty);
+      return;
+    }
+    for (const row of filtered) {
+      const item = document.createElement('div');
+      item.className = 'stg-supply-row';
+      const info = document.createElement('div');
+      info.className = 'stg-supply-row-info';
+      const title = document.createElement('div');
+      title.className = 'stg-supply-row-title';
+      const nameSpan = document.createElement('span');
+      nameSpan.textContent = row.displayName;
+      title.append(nameSpan);
+      if (row.creatorName) {
+        const creatorTag = document.createElement('span');
+        creatorTag.className = 'ps-dd-model-badge';
+        creatorTag.textContent = row.creatorName;
+        title.append(creatorTag);
+      }
+      const tierBadge = document.createElement('span');
+      tierBadge.className = 'ps-dd-model-badge ' + (
+        row.serviceTier === 'free'
+          ? 'ps-dd-model-badge--free'
+          : row.serviceTier === 'subscription'
+            ? 'ps-dd-model-badge--subscription'
+            : 'ps-dd-model-badge--paid'
+      );
+      tierBadge.textContent = row.serviceTier === 'free'
+        ? t('modelPicker.freeBadge')
+        : row.serviceTier === 'subscription'
+          ? t('modelPicker.channelSubscription')
+          : t('modelPicker.paidBadge');
+      title.append(tierBadge);
+      if (!row.isChat) {
+        const nonChat = document.createElement('span');
+        nonChat.className = 'ps-dd-model-badge ps-dd-model-badge--unreg';
+        nonChat.textContent = t('settings.providerSupplyNonChatTag');
+        title.append(nonChat);
+      }
+      const sub = document.createElement('div');
+      sub.className = 'stg-supply-row-sub';
+      sub.textContent = row.wireIds.join(', ') || row.canonical;
+      info.append(title, sub);
+
+      const toggle = document.createElement('input');
+      toggle.type = 'checkbox';
+      toggle.className = 'stg-supply-toggle';
+      toggle.checked = row.enabled;
+      toggle.disabled = state.busy;
+      toggle.setAttribute('aria-label', row.displayName);
+      toggle.onchange = async () => {
+        if (state.busy) return;
+        state.busy = true;
+        state.feedback = '';
+        const changed = toggleProviderOfferingEnabled(
+          globals()._stgModelRouting, providerId, row.offering.offering_id, toggle.checked,
+        );
+        try {
+          if (changed) {
+            globals()._renderModelRoutingTabs?.();
+            await persistModelRoutingNow();
+          }
+        } finally {
+          state.busy = false;
+          renderSubscriptionSupplyCard(host, providerId, state);
+        }
+      };
+      item.append(info, toggle);
+      list.append(item);
+    }
+  };
+
+  for (const spec of filterSpecs) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'ps-dd-filter-pill' + (state.filter === spec.id ? ' active' : '');
+    btn.textContent = spec.label;
+    btn.onclick = () => {
+      state.filter = spec.id;
+      for (const child of filters.querySelectorAll<HTMLButtonElement>('.ps-dd-filter-pill')) {
+        child.classList.toggle('active', child === btn);
+      }
+      paintList();
+    };
+    filters.append(btn);
+  }
+  searchInput.oninput = () => {
+    state.query = searchInput.value;
+    paintList();
+  };
+
+  toolbar.append(searchInput, filters);
+  paintList();
+  host.append(head, toolbar, list);
+}
+
 function card(spec: subscription): HTMLElement {
   const root = document.createElement('section');
   root.className = 'oauth-plan-detail oauth-detail-stack';
@@ -172,7 +381,16 @@ function card(spec: subscription): HTMLElement {
   accounts.className = 'oauth-provider-card oauth-account-panel oauth-plan-accounts';
   accounts.id = `oauthPlanAccounts-${spec.provider}`;
 
-  // 3. Optional Local CLI sibling card (OpenCode dual-mode).
+  // 3. Authorized Model Supply Matrix sibling card.
+  const supplyCard = document.createElement('section');
+  supplyCard.className = 'oauth-provider-card oauth-plan-supply stg-supply-card';
+  supplyCard.id = `oauthPlanSupply-${spec.provider}`;
+  supplyCard.hidden = true;
+  const supplyState: {query: string; filter: 'all' | 'disabled' | 'enabled'; feedback: string; busy: boolean} = {
+    query: '', filter: 'all', feedback: '', busy: false,
+  };
+
+  // 4. Optional Local CLI sibling card (OpenCode dual-mode).
   const cliHost = spec.provider === 'opencode_go' ? (() => {
     const el = document.createElement('section');
     el.className = 'oauth-cli-host';
@@ -180,17 +398,26 @@ function card(spec: subscription): HTMLElement {
     return el;
   })() : null;
 
-  // 4. Companion API Credit sibling card.
+  // 5. Companion API Credit sibling card.
   const creditHost = document.createElement('section');
   creditHost.className = 'oauth-credit-host';
   creditHost.id = `oauthPlanCredit-${spec.provider}`;
 
-  if (cliHost) root.append(hero, accounts, cliHost, creditHost);
-  else root.append(hero, accounts, creditHost);
+  if (cliHost) root.append(hero, accounts, supplyCard, cliHost, creditHost);
+  else root.append(hero, accounts, supplyCard, creditHost);
   root.dataset.accountBadge = '1';
 
   // The inventory is mounted on first open, never for every card in the grid.
   (root as HTMLElement & {prepareAccounts?: () => void}).prepareAccounts = () => {
+    if (globals()._stgModelRouting) {
+      renderSubscriptionSupplyCard(supplyCard, spec.provider, supplyState);
+    } else {
+      void loadModelRoutingAuthority(true).then(() => {
+        if (supplyCard.isConnected) {
+          renderSubscriptionSupplyCard(supplyCard, spec.provider, supplyState);
+        }
+      });
+    }
     if (cliHost) {
       if (!cliCardScopes.has(spec.provider)) {
         const session = currentSettingsReadSession();

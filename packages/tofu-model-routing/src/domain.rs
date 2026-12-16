@@ -9,8 +9,9 @@ use serde_json::{json, Map, Value};
 use url::Url;
 
 use crate::creator_identity::{
-    creator_family, merge_keys, strip_creator_namespace, strip_region_display_tag,
-    strip_routing_decoration,
+    creator_family, infer_model_kind_from_id, merge_keys, strip_creator_namespace,
+    strip_region_display_tag, strip_routing_decoration, VALID_ENABLEMENT_SOURCES,
+    VALID_MODEL_KINDS, VALID_SERVICE_TIERS,
 };
 use crate::error::RoutingError;
 use crate::headers::{is_credential_header, sanitise_extra_headers};
@@ -308,9 +309,53 @@ fn unique_index(
 fn alias_date_token_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?:^|[^a-z0-9])(20\d{6}|\d{6}|20\d{2}|0\d{3})(?:[^a-z0-9]|$)")
-            .expect("static alias date token regex")
+        Regex::new(
+            r"(?:^|[^a-z0-9])(20\d{6}|\d{6}|20\d{2}|(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01]))(?:[^a-z0-9]|$)",
+        )
+        .expect("static alias date token regex")
     })
+}
+
+fn ensure_reasoning_thinking_capability(model: &mut Map<String, Value>) {
+    let supports_reasoning = model
+        .get("inference_profile")
+        .and_then(as_plain_object)
+        .and_then(|ip| ip.get("reasoning"))
+        .and_then(as_plain_object)
+        .and_then(|r| r.get("support"))
+        .and_then(Value::as_str)
+        == Some("supported");
+    if !supports_reasoning {
+        return;
+    }
+    let model_id = model.get("model_id").and_then(Value::as_str).unwrap_or("");
+    let explicit_kind = model.get("model_kind").and_then(Value::as_str);
+    let mut caps: BTreeSet<String> = model
+        .get("capabilities")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    let effective_kind = explicit_kind.unwrap_or_else(|| {
+        let by_caps = crate::registration::model_kind_for_caps(&caps);
+        if by_caps != "chat" {
+            by_caps
+        } else {
+            infer_model_kind_from_id(model_id)
+        }
+    });
+    if effective_kind != "chat" {
+        return;
+    }
+    if caps.insert("thinking".to_owned()) {
+        model.insert(
+            "capabilities".into(),
+            Value::Array(caps.into_iter().map(Value::String).collect()),
+        );
+    }
 }
 
 fn alias_quant_suffix_re() -> &'static Regex {
@@ -909,6 +954,13 @@ pub fn normalize_document(
                     .with_field(format!("models[{index}].registration_state")));
             }
         }
+        if let Some(mk) = model.get("model_kind") {
+            let valid_mk = mk.as_str().is_some_and(|s| VALID_MODEL_KINDS.contains(&s));
+            if !valid_mk {
+                return Err(RoutingError::routing("invalid model_kind")
+                    .with_field(format!("models[{index}].model_kind")));
+            }
+        }
         if let Some(issues) = model.get("registration_issues") {
             let valid_issues = issues.as_array().is_some_and(|arr| {
                 arr.len() <= 64
@@ -922,6 +974,7 @@ pub fn normalize_document(
             }
         }
         apply_model_defaults(&mut model, None, defaults)?;
+        ensure_reasoning_thinking_capability(&mut model);
         model_by_ref.insert(model_ref, model);
     }
 
@@ -952,6 +1005,7 @@ pub fn normalize_document(
             row.insert("display_name".into(), Value::String(bare));
         }
         apply_model_defaults(&mut row, None, defaults)?;
+        ensure_reasoning_thinking_capability(&mut row);
         model_by_ref.insert(canonical.clone(), row);
         for target in alias_map.values_mut() {
             if *target == r {
@@ -1613,6 +1667,44 @@ pub fn normalize_document(
             };
             offering.insert("free_tier".into(), Value::Bool(ft_bool));
         }
+        if let Some(st) = offering.get("service_tier") {
+            let Some(st_str) = st.as_str().filter(|s| VALID_SERVICE_TIERS.contains(s)) else {
+                return Err(RoutingError::routing(format!(
+                    "offerings[{index}].service_tier is invalid"
+                ))
+                .with_field(format!("offerings[{index}].service_tier")));
+            };
+            let st_owned = st_str.to_owned();
+            if st_owned == "free" {
+                offering.insert("free_tier".into(), Value::Bool(true));
+            } else if offering.get("free_tier").and_then(Value::as_bool) == Some(true) {
+                return Err(RoutingError::routing(format!(
+                    "offerings[{index}].service_tier '{st_owned}' conflicts with free_tier=true"
+                ))
+                .with_kind("service_tier_conflict")
+                .with_field(format!("offerings[{index}].service_tier")));
+            }
+        }
+        if let Some(es) = offering.get("enablement_source") {
+            let valid_es = es
+                .as_str()
+                .is_some_and(|s| VALID_ENABLEMENT_SOURCES.contains(&s));
+            if !valid_es {
+                return Err(RoutingError::routing(format!(
+                    "offerings[{index}].enablement_source is invalid"
+                ))
+                .with_field(format!("offerings[{index}].enablement_source")));
+            }
+        }
+        if let Some(mk) = offering.get("model_kind") {
+            let valid_mk = mk.as_str().is_some_and(|s| VALID_MODEL_KINDS.contains(&s));
+            if !valid_mk {
+                return Err(RoutingError::routing(format!(
+                    "offerings[{index}].model_kind is invalid"
+                ))
+                .with_field(format!("offerings[{index}].model_kind")));
+            }
+        }
         if let Some(mot) = offering.get("max_output_tokens") {
             let validated =
                 validate_positive_int(Some(mot), &format!("offerings[{index}].max_output_tokens"))?;
@@ -1736,6 +1828,24 @@ pub fn normalize_document(
                 .with_field(format!("deployments[{index}].free_tier")));
             };
             deployment.insert("free_tier".into(), Value::Bool(ft_bool));
+        }
+        if let Some(st) = deployment.get("service_tier") {
+            let Some(st_str) = st.as_str().filter(|s| VALID_SERVICE_TIERS.contains(s)) else {
+                return Err(RoutingError::routing(format!(
+                    "deployments[{index}].service_tier is invalid"
+                ))
+                .with_field(format!("deployments[{index}].service_tier")));
+            };
+            let st_owned = st_str.to_owned();
+            if st_owned == "free" {
+                deployment.insert("free_tier".into(), Value::Bool(true));
+            } else if deployment.get("free_tier").and_then(Value::as_bool) == Some(true) {
+                return Err(RoutingError::routing(format!(
+                    "deployments[{index}].service_tier '{st_owned}' conflicts with free_tier=true"
+                ))
+                .with_kind("service_tier_conflict")
+                .with_field(format!("deployments[{index}].service_tier")));
+            }
         }
         if let Some(ew_val) = deployment.get("effort_wire_ids").cloned() {
             if ew_val.is_null() {

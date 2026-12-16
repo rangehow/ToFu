@@ -4,6 +4,7 @@
  * and its listeners without cancelling an already authorized model add.
  */
 import type {ModelRoutingDocument, ModelRoutingModel} from '../../api/api-v1-model-routing.generated';
+import {featureRegistry} from '../../feature-registry';
 import {
   createProviderSettingsProjection, providerAddableCatalogModels, providerWireModelIds,
   type ProviderSettingsContext,
@@ -76,6 +77,14 @@ class ProviderModelPicker {
 
   close(): void {
     if (this.current) this.retire(this.current);
+  }
+
+  /** Re-project rows for the currently open picker when `model_routing.changed`
+   * arrives via PushHub, preserving the user's filter query and selections. */
+  refresh(): void {
+    const session = this.current;
+    if (!session || !this.view(session)) return;
+    this.render(session);
   }
 
   filter(value: string): void {
@@ -248,5 +257,10 @@ class ProviderModelPicker {
 }
 
 export function createProviderModelPicker(ports: ProviderModelPickerPorts): ProviderModelPicker {
-  return new ProviderModelPicker(ports);
+  const picker = new ProviderModelPicker(ports);
+  const registry = featureRegistry as unknown as {_refreshOpenProviderModelPicker?: () => void};
+  registry._refreshOpenProviderModelPicker = () => {
+    picker.refresh();
+  };
+  return picker;
 }

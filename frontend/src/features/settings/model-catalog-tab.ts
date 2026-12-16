@@ -17,6 +17,7 @@
  * effect.
  */
 
+import { request } from '../../api/transport';
 import { featureRegistry } from '../../feature-registry';
 import { escapeHtml } from '../../html-safety';
 import type {
@@ -24,6 +25,48 @@ import type {
   ModelRoutingMediaPricing,
   ModelRoutingMediaProfile,
 } from '../../api/api-v1-model-routing.generated';
+
+const CATALOG_STATUS_PATH = '/api/v4/model-routing/catalog/status';
+const CATALOG_SYNC_PATH = '/api/v4/model-routing/catalog/sync';
+
+interface AutoDiscoverySummary {
+  discovered_models?: number;
+  upgraded_models?: number;
+  confirmed_offerings?: number;
+  surfaced_curated_offerings?: number;
+  providers_scanned?: number;
+  providers_failed?: number;
+  catalog_version?: string | null;
+  ran_at?: number | null;
+}
+
+interface AutoDiscoveryStatus {
+  source?: string;
+  catalog_version?: string | null;
+  catalog_digest?: string | null;
+  synced_at?: number | null;
+  signature_verified?: boolean;
+  model_count?: number;
+  pricing_count?: number;
+  last_error?: string | null;
+  auto_discovery_enabled?: boolean;
+  last_auto_sync_at?: number | null;
+  last_live_discovery_at?: number | null;
+  last_discovery_summary?: AutoDiscoverySummary | null;
+}
+
+interface AutoDiscoverySyncResponse {
+  sync_outcome?: string;
+  changed?: boolean;
+  discovered_models?: number;
+  upgraded_models?: number;
+  confirmed_offerings?: number;
+  surfaced_curated_offerings?: number;
+  providers_scanned?: number;
+  providers_failed?: number;
+  revision?: number | null;
+  status?: AutoDiscoveryStatus;
+}
 
 interface ModelCatalogPricing {
   input?: unknown;
@@ -77,9 +120,12 @@ type ModelCatalogGlobals = Window & {
   _brandSvg?: (brand: string, size: number) => string;
   _modelBrand?: (modelId: string, creatorId?: string) => string;
   _detectBrand?: (text: string) => string;
+  _loadModelRoutingAuthority?: (preserveDraft?: boolean) => Promise<unknown>;
+  _invalidateModelCatalogAaScores?: () => void;
   _renderModelRoutingTabs?: () => void;
   _renderModelCatalogTab?: () => void;
   _setModelCatalogSearch?: (value: unknown) => void;
+  _refreshModelAutoDiscoveryBar?: () => void;
 };
 
 function globals(): ModelCatalogGlobals {
@@ -94,6 +140,257 @@ function detach<T>(value: T | undefined): T | undefined {
  *  static/settings_panels/models.html). Kept across re-renders so typing in
  *  either tab never drops the query. */
 let _stgModelCatalogQuery = '';
+
+let _autoDiscoveryStatus: AutoDiscoveryStatus | null = null;
+let _autoDiscoveryLoaded = false;
+let _autoDiscoveryBusy = false;
+let _autoDiscoveryToggleBusy = false;
+let _autoDiscoveryNotice = '';
+let _autoDiscoveryError = '';
+let _autoDiscoveryGeneration = 0;
+
+function formatShortCatalogVersion(status: AutoDiscoveryStatus | null): string {
+  if (!status) return '内置目录';
+  if (status.source === 'cloud_overlay' && status.catalog_version) {
+    return status.catalog_version;
+  }
+  const digest = typeof status.catalog_digest === 'string' ? status.catalog_digest.slice(0, 8) : '';
+  return digest ? `内置 (${digest})` : '内置目录';
+}
+
+function formatDiscoveryCounts(
+  counts: {
+    discovered: number;
+    upgraded: number;
+    confirmed: number;
+    surfaced: number;
+    scanned: number;
+    version: string;
+  },
+): string {
+  const parts: string[] = [
+    `发现 ${counts.discovered} 个新模型`,
+    `认证升级 ${counts.upgraded + counts.confirmed} 个`,
+  ];
+  if (counts.surfaced > 0) parts.push(`新增精选供应 ${counts.surfaced} 个`);
+  if (counts.scanned > 0) parts.push(`扫描 ${counts.scanned} 个服务商`);
+  parts.push(`云目录版本 ${counts.version}`);
+  return parts.join(' · ');
+}
+
+function formatEpochShort(epochSeconds: number | null | undefined): string {
+  if (!epochSeconds || !Number.isFinite(epochSeconds)) return '';
+  try {
+    return new Date(epochSeconds * 1000).toLocaleString(undefined, {
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+  } catch {
+    return new Date(epochSeconds * 1000).toISOString().slice(5, 16).replace('T', ' ');
+  }
+}
+
+async function fetchAutoDiscoveryStatus(): Promise<void> {
+  const generation = ++_autoDiscoveryGeneration;
+  try {
+    const status = await request<AutoDiscoveryStatus>(CATALOG_STATUS_PATH);
+    if (generation !== _autoDiscoveryGeneration) return;
+    _autoDiscoveryStatus = status || null;
+    _autoDiscoveryLoaded = true;
+    renderAutoDiscoveryStrip();
+  } catch {
+    if (generation !== _autoDiscoveryGeneration) return;
+    _autoDiscoveryLoaded = true;
+    renderAutoDiscoveryStrip();
+  }
+}
+
+async function toggleAutoDiscoveryPreference(enabled: boolean): Promise<void> {
+  if (_autoDiscoveryToggleBusy) return;
+  const generation = ++_autoDiscoveryGeneration;
+  _autoDiscoveryToggleBusy = true;
+  _autoDiscoveryError = '';
+  renderAutoDiscoveryStrip();
+  try {
+    const result = await request<AutoDiscoverySyncResponse>(CATALOG_SYNC_PATH, {
+      method: 'POST',
+      json: { auto_discovery_enabled: enabled, settings_only: true },
+    });
+    if (generation !== _autoDiscoveryGeneration) return;
+    if (result?.status) _autoDiscoveryStatus = result.status;
+    _autoDiscoveryNotice = enabled
+      ? '已开启自动发现新模型：启动与每日检测将自动同步新上线模型。'
+      : '已关闭自动发现新模型：仅在手动点击同步时拉取新模型。';
+  } catch (error) {
+    if (generation !== _autoDiscoveryGeneration) return;
+    _autoDiscoveryError = error instanceof Error ? error.message : String(error || '设置更新失败');
+  } finally {
+    if (generation === _autoDiscoveryGeneration) {
+      _autoDiscoveryToggleBusy = false;
+      renderAutoDiscoveryStrip();
+    }
+  }
+}
+
+async function triggerOneClickDiscoverAndSync(): Promise<void> {
+  if (_autoDiscoveryBusy) return;
+  const generation = ++_autoDiscoveryGeneration;
+  _autoDiscoveryBusy = true;
+  _autoDiscoveryError = '';
+  _autoDiscoveryNotice = '';
+  renderAutoDiscoveryStrip();
+  try {
+    const result = await request<AutoDiscoverySyncResponse>(CATALOG_SYNC_PATH, {
+      method: 'POST',
+      json: { discover_providers: true, force: true },
+    });
+    if (generation !== _autoDiscoveryGeneration) return;
+    if (result?.status) _autoDiscoveryStatus = result.status;
+    _autoDiscoveryLoaded = true;
+    const version = formatShortCatalogVersion(result?.status ?? _autoDiscoveryStatus);
+    _autoDiscoveryNotice = formatDiscoveryCounts({
+      discovered: Number(result?.discovered_models ?? 0),
+      upgraded: Number(result?.upgraded_models ?? 0),
+      confirmed: Number(result?.confirmed_offerings ?? 0),
+      surfaced: Number(result?.surfaced_curated_offerings ?? 0),
+      scanned: Number(result?.providers_scanned ?? 0),
+      version,
+    });
+    const bridge = globals();
+    if (typeof bridge._loadModelRoutingAuthority === 'function') {
+      await bridge._loadModelRoutingAuthority(false);
+      bridge._invalidateModelCatalogAaScores?.();
+      bridge._renderModelRoutingTabs?.();
+    }
+  } catch (error) {
+    if (generation !== _autoDiscoveryGeneration) return;
+    _autoDiscoveryError = error instanceof Error ? error.message : String(error || '发现与同步失败');
+  } finally {
+    if (generation === _autoDiscoveryGeneration) {
+      _autoDiscoveryBusy = false;
+      renderAutoDiscoveryStrip();
+    }
+  }
+}
+
+function renderAutoDiscoveryStrip(): void {
+  const panel = document.getElementById('settingsTab_models');
+  const list = document.getElementById('stgModelCatalog');
+  if (!panel || !list || !panel.classList.contains('active')) return;
+  if (!_autoDiscoveryLoaded && _autoDiscoveryGeneration === 0) {
+    void fetchAutoDiscoveryStatus();
+  }
+
+  let bar = document.getElementById('stgModelAutoDiscoveryBar');
+  if (!bar) {
+    bar = document.createElement('section');
+    bar.id = 'stgModelAutoDiscoveryBar';
+    bar.className = 'stg-mc-cloud-bar';
+    list.parentElement?.insertBefore(bar, list);
+  }
+  bar.replaceChildren();
+
+  const status = _autoDiscoveryStatus;
+  const enabled = status?.auto_discovery_enabled !== false;
+  const isCloud = status?.source === 'cloud_overlay';
+
+  const main = document.createElement('div');
+  main.className = 'stg-mc-cloud-main';
+
+  const titleRow = document.createElement('div');
+  titleRow.className = 'stg-mc-cloud-title-row';
+
+  const title = document.createElement('strong');
+  title.className = 'stg-mc-cloud-title';
+  title.textContent = '自动发现新模型';
+  titleRow.appendChild(title);
+
+  const toggleLabel = document.createElement('label');
+  toggleLabel.style.cssText = 'display:inline-flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;user-select:none;';
+  const toggleInput = document.createElement('input');
+  toggleInput.type = 'checkbox';
+  toggleInput.checked = enabled;
+  toggleInput.disabled = _autoDiscoveryToggleBusy || _autoDiscoveryBusy;
+  toggleInput.setAttribute('aria-label', '自动发现新模型');
+  toggleInput.addEventListener('change', () => {
+    void toggleAutoDiscoveryPreference(toggleInput.checked);
+  });
+  const toggleText = document.createElement('span');
+  toggleText.textContent = enabled ? '已开启' : '已关闭';
+  toggleLabel.append(toggleInput, toggleText);
+  titleRow.appendChild(toggleLabel);
+
+  const versionPill = document.createElement('span');
+  versionPill.className = `stg-mc-cloud-pill ${isCloud ? 'is-cloud' : 'is-builtin'}`;
+  versionPill.textContent = isCloud
+    ? `云目录 ${status?.catalog_version || '—'}`
+    : formatShortCatalogVersion(status);
+  titleRow.appendChild(versionPill);
+
+  if (isCloud && status?.signature_verified) {
+    const verified = document.createElement('span');
+    verified.className = 'stg-mc-cloud-pill is-verified';
+    verified.textContent = 'Ed25519 已验签';
+    titleRow.appendChild(verified);
+  }
+
+  main.appendChild(titleRow);
+
+  const meta = document.createElement('span');
+  meta.className = 'stg-mc-cloud-meta';
+  const metaParts: string[] = [];
+  if (status) {
+    if (typeof status.model_count === 'number' && typeof status.pricing_count === 'number') {
+      metaParts.push(`${status.model_count} 个目录模型 · ${status.pricing_count} 条官方报价`);
+    }
+    const lastTime = formatEpochShort(status.last_live_discovery_at ?? status.synced_at);
+    if (lastTime) metaParts.push(`上次检测 ${lastTime}`);
+    const sum = status.last_discovery_summary;
+    if (sum?.ran_at && !_autoDiscoveryNotice) {
+      metaParts.push(formatDiscoveryCounts({
+        discovered: Number(sum.discovered_models ?? 0),
+        upgraded: Number(sum.upgraded_models ?? 0),
+        confirmed: Number(sum.confirmed_offerings ?? 0),
+        surfaced: Number(sum.surfaced_curated_offerings ?? 0),
+        scanned: Number(sum.providers_scanned ?? 0),
+        version: sum.catalog_version || formatShortCatalogVersion(status),
+      }));
+    }
+  } else {
+    metaParts.push('启动自动对齐内置目录 + 定时扫描已连接服务商 /models + 公开元数据补全');
+  }
+  meta.textContent = metaParts.join(' · ');
+  main.appendChild(meta);
+
+  if (_autoDiscoveryNotice) {
+    const notice = document.createElement('span');
+    notice.className = 'stg-mc-cloud-notice';
+    notice.textContent = _autoDiscoveryNotice;
+    main.appendChild(notice);
+  } else if (_autoDiscoveryError) {
+    const err = document.createElement('span');
+    err.className = 'stg-mc-cloud-error';
+    err.textContent = _autoDiscoveryError;
+    main.appendChild(err);
+  }
+
+  const syncBtn = document.createElement('button');
+  syncBtn.type = 'button';
+  syncBtn.className = 'stg-mc-cloud-sync-btn';
+  syncBtn.disabled = _autoDiscoveryBusy;
+  syncBtn.textContent = _autoDiscoveryBusy ? '正在发现 & 同步…' : '立即发现 & 同步新模型';
+  syncBtn.addEventListener('click', () => {
+    void triggerOneClickDiscoverAndSync();
+  });
+
+  bar.append(main, syncBtn);
+}
+
+function refreshModelAutoDiscoveryBar(): void {
+  void fetchAutoDiscoveryStatus();
+}
 
 /** Repaint both model-routing settings tabs. Use this after any flow that
  *  reloads the v2 authority or changes creators/models (settings open,
@@ -120,6 +417,7 @@ function renderModelCatalogTab(): void {
   // activation; skip building thousands of DOM nodes while the tab is hidden.
   const panel = document.getElementById('settingsTab_models');
   if (panel && !panel.classList.contains('active')) return;
+  renderAutoDiscoveryStrip();
   const routing = globals()._stgModelRouting;
   if (!routing) {
     const loadError = globals()._stgModelRoutingLoadError;
@@ -217,3 +515,4 @@ const bridge = globals();
 bridge._renderModelRoutingTabs = renderModelRoutingTabs;
 bridge._renderModelCatalogTab = renderModelCatalogTab;
 bridge._setModelCatalogSearch = setModelCatalogSearch;
+bridge._refreshModelAutoDiscoveryBar = refreshModelAutoDiscoveryBar;

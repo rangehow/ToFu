@@ -18,6 +18,7 @@ pub struct ModelInfoState {
 
 const EXACT_CONTEXT_RULES: &[(&str, i64, &str)] = &[
     ("gpt-6.3-astra", 1_050_000, "vendor_official"),
+    ("deepseek-v4.1-flash-1214", 1_048_576, "vendor_official"),
     ("kimi-k3.1", 1_048_576, "vendor_official"),
     ("kimi-k3", 1_000_000, "repository_verified"),
     ("gpt-5.5", 1_050_000, "vendor_official"),
@@ -162,6 +163,7 @@ const RELEASE_RULES: &[(&str, &str)] = &[
     ("gemini-2-5-pro", "2025-06"),
     ("gemini-2-5-flash", "2025-06"),
     // DeepSeek
+    ("deepseek-v4-1-flash-1214", "2026-12-14"),
     ("deepseek-v4-1-flash-1017", "2026-10-17"),
     ("deepseek-v4-1-flash", "2026-09-10"),
     ("deepseek-flash", "2026-09-10"),
@@ -488,6 +490,11 @@ pub fn op_static_context_profile(state: &ModelInfoState, payload: &Value) -> Res
     }
 
     let folded = canon_id(&name);
+    for (needle, window, source) in exact_context_rules_canon() {
+        if folded.contains(needle.as_str()) {
+            return Ok(json!({"window": *window, "source": *source, "exact": true}));
+        }
+    }
     if is_deepseek(&folded) {
         let tokens: Vec<&str> = sep_re().split(&folded).collect();
         let gen = deepseek_line_version(&folded);
@@ -509,12 +516,6 @@ pub fn op_static_context_profile(state: &ModelInfoState, payload: &Value) -> Res
                 }
                 _ => {}
             }
-        }
-    }
-
-    for (needle, window, source) in exact_context_rules_canon() {
-        if folded.contains(needle.as_str()) {
-            return Ok(json!({"window": *window, "source": *source, "exact": true}));
         }
     }
     if folded.contains("gemini-3.5")

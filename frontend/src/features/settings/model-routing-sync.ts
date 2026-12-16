@@ -18,12 +18,20 @@ import { featureRegistry } from '../../feature-registry';
 import { narrowModelRoutingChangedFrame } from '../../core/frame-identity';
 
 interface ModelRoutingSyncGlobals {
+  Api?: {
+    modelRouting?: {
+      get(): Promise<{ revision?: number; model_routing?: { revision?: number } } | null>;
+    };
+  };
   _stgModelRouting?: unknown;
   _stgModelRoutingSavedJson?: string;
   _stgModelRoutingRevision?: number;
   _stgPendingCredentialSecrets?: Record<string, unknown>;
+  _adoptModelRoutingResponse?: (response: unknown) => boolean;
   _loadModelRoutingAuthority?: (preserveDraft?: boolean) => Promise<unknown>;
   _renderModelRoutingTabs?: () => void;
+  _refreshModelAutoDiscoveryBar?: () => void;
+  _refreshOpenProviderModelPicker?: () => void;
   _invalidateModelCatalogAaScores?: () => void;
   _frameIsOurs?: (frameOwnerId: unknown) => boolean;
   pushSubscribe?: (
@@ -55,19 +63,68 @@ function draftDirty(): boolean {
   return Object.keys(bridge._stgPendingCredentialSecrets || {}).length > 0;
 }
 
+let pickerRefreshInFlight: Promise<void> | null = null;
+let lastAdoptedPickerRevision = 0;
+
+/** Keep the Chat Model Picker fresh via `PushHub` even before Settings opens. */
+async function refreshChatModelPickerOnly(trigger: string): Promise<void> {
+  if (pickerRefreshInFlight) return pickerRefreshInFlight;
+  const bridge = globals();
+  if (typeof bridge.Api?.modelRouting?.get !== 'function'
+      || typeof bridge._adoptModelRoutingResponse !== 'function') {
+    return;
+  }
+  const run = (async () => {
+    try {
+      const response = await bridge.Api!.modelRouting!.get();
+      if (!response) return;
+      const rev = Number(response.revision ?? response.model_routing?.revision ?? 0);
+      if (Number.isSafeInteger(rev) && rev > 0) {
+        lastAdoptedPickerRevision = Math.max(lastAdoptedPickerRevision, rev);
+      }
+      bridge._adoptModelRoutingResponse?.(response);
+      bridge.debugLog?.('[ModelPicker] live model-routing push applied (' + trigger + ')', 'info');
+    } catch {
+      // Fail-soft: next push or explicit reload reconciles cleanly.
+    }
+  })().finally(() => {
+    if (pickerRefreshInFlight === run) pickerRefreshInFlight = null;
+  });
+  pickerRefreshInFlight = run;
+  return run;
+}
+
 async function revalidateModelRouting(trigger: string): Promise<void> {
   const bridge = globals();
   const hadDocument = !!bridge._stgModelRouting;
-  // Nothing staged and nothing visible: the next settings open fetches fresh.
-  if (!hadDocument && !settingsModalOpen()) return;
-  if (draftDirty()) return;
-  if (typeof bridge._loadModelRoutingAuthority !== 'function') return;
+  // When Settings has no staged document and is closed, still refresh the
+  // Chat Model Picker live so newly discovered/reconciled models appear
+  // immediately without page reload.
+  if (!hadDocument && !settingsModalOpen()) {
+    await refreshChatModelPickerOnly(trigger);
+    return;
+  }
+  if (draftDirty()) {
+    await refreshChatModelPickerOnly(trigger);
+    return;
+  }
+  if (typeof bridge._loadModelRoutingAuthority !== 'function') {
+    await refreshChatModelPickerOnly(trigger);
+    return;
+  }
   // preserveDraft guards a document already staged; with none there is no
   // draft to protect (the loader's preserveDraft path no-ops on a null doc).
   const loaded = await bridge._loadModelRoutingAuthority(hadDocument);
-  if (!loaded || draftDirty() || !settingsModalOpen()) return;
+  if (!loaded || draftDirty()) return;
+  const currentRev = Number(bridge._stgModelRoutingRevision || 0);
+  if (Number.isSafeInteger(currentRev) && currentRev > 0) {
+    lastAdoptedPickerRevision = Math.max(lastAdoptedPickerRevision, currentRev);
+  }
+  if (!settingsModalOpen()) return;
   bridge._invalidateModelCatalogAaScores?.();
   bridge._renderModelRoutingTabs?.();
+  bridge._refreshModelAutoDiscoveryBar?.();
+  bridge._refreshOpenProviderModelPicker?.();
   bridge.debugLog?.('[Settings] model-routing hot update applied (' + trigger + ')', 'info');
 }
 
@@ -84,8 +141,11 @@ export function wireModelRoutingLiveSync(): void {
     if (!narrowed) return;
     const isOurs = globals()._frameIsOurs;
     if (typeof isOurs === 'function' && !isOurs(narrowed.userId)) return;
-    // Revision gate: suppress a read the staged authority already reached.
-    const stagedRevision = Number(globals()._stgModelRoutingRevision || 0);
+    // Revision gate: suppress a read the staged authority & picker already reached.
+    const stagedRevision = Math.max(
+      Number(globals()._stgModelRoutingRevision || 0),
+      lastAdoptedPickerRevision,
+    );
     if (Number.isSafeInteger(narrowed.rev) && (narrowed.rev as number) > 0
         && stagedRevision >= (narrowed.rev as number)) {
       return;

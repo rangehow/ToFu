@@ -1,6 +1,7 @@
 //! First-party model-routing: candidate compilation, authorization, catalog
 //! reconciliation, template supply and migration.
 
+pub mod auto_discovery;
 pub mod candidate;
 pub mod catalog;
 pub mod catalog_overlay;

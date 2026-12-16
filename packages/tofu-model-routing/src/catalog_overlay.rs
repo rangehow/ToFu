@@ -328,6 +328,11 @@ fn prepare_model_row_for_v2(raw: &Value, overlay_ready: bool) -> Option<Value> {
     if overlay_ready {
         obj.insert("registration_state".into(), Value::String("ready".into()));
         obj.insert("registration_issues".into(), Value::Array(Vec::new()));
+    } else {
+        obj.insert(
+            "registration_state".into(),
+            Value::String("pending_metadata".into()),
+        );
     }
     Some(Value::Object(obj))
 }

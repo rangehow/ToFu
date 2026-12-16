@@ -312,6 +312,13 @@ pub fn reconcile_catalog_identities(
                 off_ctx.min(mod_ctx)
             };
             off_obj.insert("context_window".into(), Value::Number(resolved_ctx.into()));
+            if !off_obj.contains_key("max_output_tokens") {
+                if let Some(mot) = model.get("max_output_tokens").and_then(as_exact_i64) {
+                    if mot > 0 {
+                        off_obj.insert("max_output_tokens".into(), Value::Number(mot.into()));
+                    }
+                }
+            }
 
             if let Some(didxs) = deps_by_offering_idx.get(&oid) {
                 dep_indices_to_confirm.extend(didxs.iter().copied());

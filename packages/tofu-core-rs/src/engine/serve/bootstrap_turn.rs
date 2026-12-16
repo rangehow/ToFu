@@ -239,9 +239,10 @@ impl LazyCompactionSummarizer {
                         let cost_usd =
                             super::super::cost::estimate_raw_usage_cost_usd(used_model, usage);
                         let ts_ms = now_unix_ms();
+                        let nonce = super::random_hex(8);
                         // Persist background compaction spend durably with full cache-token
                         // and USD cost accounting via the unified pricing authority.
-                        let record_key = format!("u{owner}:{usage_conv}:{ts_ms}");
+                        let record_key = format!("u{owner}:{usage_conv}:{ts_ms}:{nonce}");
                         let put_payload = json!({
                             "namespace": "compaction_usage_v1",
                             "key": record_key,
@@ -259,7 +260,7 @@ impl LazyCompactionSummarizer {
                                 "recordedAtMs": ts_ms,
                             },
                         });
-                        let cmd_id = format!("compaction-usage:{usage_task}:{ts_ms}");
+                        let cmd_id = format!("compaction-usage:{usage_task}:{ts_ms}:{nonce}");
                         let _ = usage_client.command(
                             "record.put",
                             put_payload.as_object(),

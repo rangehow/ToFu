@@ -383,7 +383,6 @@ fn wake_global_router_after_relay(ctx: &ServeContext, reservation: &Value, relay
                 "origin": {
                     "blockId": "origin",
                     "initiator": "peer",
-                    "sourceTurnId": relay_task_id,
                 },
             },
             "config": Value::Object(wake_config.clone()),
@@ -431,8 +430,8 @@ fn wake_global_router_after_relay(ctx: &ServeContext, reservation: &Value, relay
             "_msgId": wake_cmd,
             "_isVirtualUser": true,
             "origin": {
+                "blockId": "origin",
                 "initiator": "peer",
-                "sourceTurnId": relay_task_id,
             },
         },
         "config": Value::Object(wake_config),

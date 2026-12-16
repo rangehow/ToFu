@@ -1784,26 +1784,33 @@ pub(super) fn normalize_visible_origin(message: &Map<String, Value>) -> Option<M
     Some(origin)
 }
 
-/// Historical producers wrote the initiator at the projection top level,
-/// which the sync wire contract does not declare there (it lives under
-/// `origin`). Fold it into `origin` on both write and read so stored turns
-/// and live sync events stay contract-compliant, synthesizing `origin` from
-/// the legacy flags the same producers also wrote.
+/// Historical producers wrote the initiator at the projection top level, or
+/// leaked undeclared fields (such as `sourceTurnId`) inside `origin`, which
+/// the sync wire contract rejects (`TurnOrigin` has `additionalProperties: false`).
+/// Always sanitize `origin` against `ORIGIN_FIELDS` and fold any legacy top-level
+/// `initiator` into `origin` on both write and read so stored turns and live sync
+/// events stay contract-compliant.
 pub(crate) fn fold_projection_initiator(projection: &mut Map<String, Value>) -> bool {
-    let Some(initiator) = projection.remove("initiator") else {
-        return false;
-    };
-    let declared_top = initiator
-        .as_str()
+    let top_initiator = projection.remove("initiator");
+    let mut changed = top_initiator.is_some();
+    let declared_top = top_initiator
+        .as_ref()
+        .and_then(Value::as_str)
         .map(str::trim)
         .filter(|value| VALID_INITIATORS.contains(value));
     if let Some(origin) = projection.get_mut("origin").and_then(Value::as_object_mut) {
+        let before_len = origin.len();
+        origin.retain(|key, _| ORIGIN_FIELDS.contains(&key.as_str()));
+        if origin.len() != before_len {
+            changed = true;
+        }
         if origin
             .get("blockId")
             .and_then(Value::as_str)
             .is_none_or(str::is_empty)
         {
             origin.insert("blockId".to_owned(), Value::String("origin".to_owned()));
+            changed = true;
         }
         let has_valid_initiator = origin
             .get("initiator")
@@ -1812,12 +1819,17 @@ pub(crate) fn fold_projection_initiator(projection: &mut Map<String, Value>) -> 
         if !has_valid_initiator {
             if let Some(top) = declared_top {
                 origin.insert("initiator".to_owned(), Value::String(top.to_owned()));
+                changed = true;
             }
         }
-        return true;
+        return changed;
     }
     if projection.get("origin").is_some() {
         projection.remove("origin");
+        changed = true;
+    }
+    if top_initiator.is_none() {
+        return changed;
     }
     if let Some(mut origin) = normalize_visible_origin(projection) {
         if origin.get("initiator").and_then(Value::as_str) == Some("human")
@@ -2174,4 +2186,57 @@ pub(super) fn visible_shape(
         visible_stable_segments(&mut projection, actor);
     }
     (actor.to_owned(), kind.to_owned(), projection)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fold_projection_initiator_sanitizes_undeclared_origin_fields_without_top_level_initiator() {
+        let mut projection: Map<String, Value> = serde_json::from_value(json!({
+            "content": "relay wake notice",
+            "origin": {
+                "initiator": "peer",
+                "sourceTurnId": "relay-task-42",
+                "sourceConversationId": "conv-source",
+                "unexpectedExtra": true
+            }
+        }))
+        .unwrap();
+
+        assert!(fold_projection_initiator(&mut projection));
+        assert_eq!(
+            projection.get("origin"),
+            Some(&json!({
+                "blockId": "origin",
+                "initiator": "peer",
+                "sourceConversationId": "conv-source"
+            }))
+        );
+        // Second pass on an already-clean origin is a no-op.
+        assert!(!fold_projection_initiator(&mut projection));
+    }
+
+    #[test]
+    fn fold_projection_initiator_sanitizes_origin_and_folds_top_level_initiator() {
+        let mut projection: Map<String, Value> = serde_json::from_value(json!({
+            "initiator": "operator",
+            "origin": {
+                "blockId": "origin",
+                "sourceTurnId": "relay-task-99"
+            }
+        }))
+        .unwrap();
+
+        assert!(fold_projection_initiator(&mut projection));
+        assert!(projection.get("initiator").is_none());
+        assert_eq!(
+            projection.get("origin"),
+            Some(&json!({
+                "blockId": "origin",
+                "initiator": "operator"
+            }))
+        );
+    }
 }

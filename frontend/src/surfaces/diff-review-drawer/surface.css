@@ -79,6 +79,7 @@ dialog.drd-dialog::backdrop {
 .drd-btn {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: var(--space-1);
   padding: var(--space-1) var(--space-2-5);
   min-height: var(--control-h-sm);
@@ -89,12 +90,20 @@ dialog.drd-dialog::backdrop {
   font-family: var(--font-ui);
   font-size: var(--font-size-xs);
   font-weight: var(--weight-medium);
+  line-height: 1;
   cursor: pointer;
   transition: background var(--motion-fast) var(--ease-standard), border-color var(--motion-fast) var(--ease-standard);
 }
 .drd-btn:hover {
   background: var(--bg-hover);
   border-color: var(--accent);
+}
+.drd-btn:focus-visible,
+.drd-cp-chip:focus-visible,
+.drd-file-item:focus-visible,
+.drd-branch-input:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
 }
 .drd-btn[aria-pressed="true"] {
   background: var(--accent-subtle);
@@ -112,7 +121,7 @@ dialog.drd-dialog::backdrop {
 }
 .drd-btn--primary:hover:not(:disabled) {
   background: var(--accent);
-  color: var(--surface-elevated);
+  color: var(--text-on-accent);
 }
 .drd-btn--danger {
   border-color: var(--error-text);
@@ -168,7 +177,20 @@ dialog.drd-dialog::backdrop {
 .drd-segmented {
   display: inline-flex;
   align-items: center;
-  gap: var(--space-1);
+  gap: var(--space-0-5);
+  padding: var(--space-0-5);
+  border-radius: var(--radius-sm);
+  border: var(--control-edge-inset) solid var(--border);
+  background: var(--surface-elevated);
+}
+.drd-segmented > .drd-btn {
+  border-color: transparent;
+  background: transparent;
+}
+.drd-segmented > .drd-btn[aria-pressed="true"] {
+  background: var(--accent-subtle);
+  border-color: var(--accent);
+  color: var(--accent);
 }
 .drd-timeline-strip {
   display: flex;
@@ -201,6 +223,7 @@ dialog.drd-dialog::backdrop {
 .drd-cp-chip[aria-current="true"] {
   background: var(--accent-subtle);
   border-color: var(--accent);
+  box-shadow: inset 3px 0 0 var(--accent);
 }
 .drd-cp-top {
   display: flex;
@@ -241,8 +264,13 @@ dialog.drd-dialog::backdrop {
   gap: var(--space-3);
   padding: var(--space-2-5) var(--space-4);
   border-bottom: var(--control-edge-inset) solid var(--border);
+  border-inline-start: calc(3 * var(--control-edge-inset)) solid var(--accent);
   background: var(--surface-elevated);
   flex-shrink: 0;
+}
+.drd-confirm-bar[data-tone="danger"] {
+  border-inline-start-color: var(--error-text);
+  background: var(--error-bg);
 }
 .drd-confirm-copy {
   display: flex;
@@ -505,10 +533,24 @@ dialog.drd-dialog::backdrop {
   font-size: inherit;
 }
 .drd-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-2);
   padding: var(--space-8) var(--space-5);
   text-align: center;
   color: var(--text-tertiary);
   font-size: var(--font-size-sm);
+}
+.drd-empty--compact {
+  padding: var(--space-5) var(--space-3);
+}
+.drd-empty-title {
+  margin: var(--space-0);
+  color: var(--text-secondary);
+  font-size: var(--font-size-sm);
+  line-height: 1.5;
 }
 .drd-footer {
   display: flex;

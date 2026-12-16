@@ -570,6 +570,9 @@
   background: var(--mc-paper);
   box-shadow: var(--s-shadow-xs);
 }
+.stg-mc-autodiscovery-bar {
+  margin-bottom: var(--space-3);
+}
 .stg-mc-cloud-main {
   display: grid;
   gap: var(--space-1);
@@ -585,6 +588,33 @@
   color: var(--mc-ink);
   font-size: var(--font-size-sm);
   font-weight: var(--weight-bold);
+}
+.stg-mc-auto-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1-5);
+  margin: var(--space-0);
+  padding: var(--space-0-5) var(--space-2);
+  border: var(--s-border);
+  border-radius: var(--radius-pill);
+  background: var(--mc-white);
+  color: var(--mc-ink);
+  font-size: var(--font-size-xs);
+  font-weight: var(--weight-medium);
+  line-height: 1.2;
+  white-space: nowrap;
+  cursor: pointer;
+  user-select: none;
+}
+.stg-mc-auto-toggle > input[type="checkbox"] {
+  width: 14px;
+  height: 14px;
+  margin: var(--space-0);
+  padding: var(--space-0);
+  flex-shrink: 0;
+  box-shadow: none;
+  accent-color: var(--accent);
+  cursor: pointer;
 }
 .stg-mc-cloud-pill {
   display: inline-flex;
@@ -624,14 +654,20 @@
   font-size: var(--font-size-xs);
 }
 .stg-mc-cloud-sync-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-1-5);
   flex-shrink: 0;
-  padding: var(--space-2) var(--space-3-5);
+  min-height: var(--control-h-md);
+  padding: var(--space-1-5) var(--space-3-5);
   border: 1px solid var(--mc-gold-dim);
   border-radius: var(--s-radius);
   background: var(--mc-white);
   color: var(--mc-ink);
   font-size: var(--font-size-xs);
   font-weight: var(--weight-semibold);
+  line-height: 1;
   cursor: pointer;
   transition: background .14s ease, border-color .14s ease, box-shadow .14s ease;
 }

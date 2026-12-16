@@ -75,6 +75,7 @@ export interface DiffReviewDrawerViewProps {
 
 export interface DiffReviewDrawerViewPorts {
   readonly onFilterInput: (value: string) => void;
+  readonly onClearFilter: () => void;
   readonly onSelectFile: (id: string) => void;
   readonly onCopyPath: (path: string) => void;
   readonly onToggleExpandContext: () => void;
@@ -313,7 +314,7 @@ function renderConfirmationBar(
           : 'Direct rewind will overwrite current working files without creating a branch snapshot first.');
 
   return html`
-    <div class="drd-confirm-bar" role="alertdialog" aria-label=${isZh ? '确认操作' : 'Confirm workspace action'}>
+    <div class="drd-confirm-bar" data-tone=${isBranch || isRevert ? 'safe' : 'danger'} role="alertdialog" aria-label=${isZh ? '确认操作' : 'Confirm workspace action'}>
       <div class="drd-confirm-copy">
         <strong class="drd-confirm-title">${heading}</strong>
         <span class="drd-confirm-note">${safetyNote}</span>
@@ -473,7 +474,27 @@ export function renderDiffReviewDrawerView(
             ${props.diffLoading
               ? html`<div class="drd-empty">${isZh ? '正在加载检查点差异…' : 'Loading checkpoint diff…'}</div>`
               : props.filteredFiles.length === 0
-                ? html`<div class="drd-empty">${isZh ? '没有匹配的变更文件' : 'No matching changed files'}</div>`
+                ? html`
+                    <div class="drd-empty drd-empty--compact">
+                      <p class="drd-empty-title">
+                        ${props.filterQuery.trim()
+                          ? (isZh ? '没有匹配的变更文件' : 'No matching changed files')
+                          : (isZh ? '暂无变更文件' : 'No changed files')}
+                      </p>
+                      ${props.filterQuery.trim() && props.files.length > 0
+                        ? html`
+                            <button
+                              type="button"
+                              class="drd-btn"
+                              data-drd-action="clear-filter"
+                              @click=${() => ports.onClearFilter()}
+                            >
+                              ${isZh ? '清除筛选' : 'Clear filter'}
+                            </button>
+                          `
+                        : nothing}
+                    </div>
+                  `
                 : props.filteredFiles.map((file) => {
                     const full = file.root ? `${file.root}:${file.path}` : file.path;
                     const { name, dir } = splitPath(full);
@@ -566,10 +587,26 @@ export function renderDiffReviewDrawerView(
                   </div>
                 `
               : html`
-                  <div class="drd-empty">
-                    ${isZh
-                      ? '当前对话暂无可审查的文件变更。'
-                      : 'No file changes recorded in the active conversation yet.'}
+                  <div class="drd-empty drd-empty--stage">
+                    <p class="drd-empty-title">
+                      ${props.filterQuery.trim() && props.files.length > 0
+                        ? (isZh ? '当前筛选条件下没有匹配文件' : 'No files match the current filter')
+                        : props.checkpointsEnabled && props.compareMode === 'workspace'
+                          ? (isZh ? '当前工作区与所选检查点一致，无文件差异。' : 'Live workspace matches the selected checkpoint — no differences.')
+                          : (isZh ? '当前对话暂无可审查的文件变更。' : 'No file changes recorded in the active conversation yet.')}
+                    </p>
+                    ${props.filterQuery.trim() && props.files.length > 0
+                      ? html`
+                          <button
+                            type="button"
+                            class="drd-btn"
+                            data-drd-action="clear-filter-stage"
+                            @click=${() => ports.onClearFilter()}
+                          >
+                            ${isZh ? '清除筛选' : 'Clear filter'}
+                          </button>
+                        `
+                      : nothing}
                   </div>
                 `}
         </section>

@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { expect, it, vi } from 'vitest';
 import {
-  coordinatorTaskLimit, coordinatorTaskStatus, createCoordinatorProgress,
+  analyzePrunableTasks, coordinatorTaskLimit, coordinatorTaskStatus, createCoordinatorProgress,
   type CoordinatorProgressActions, type CoordinatorProgressPorts,
 } from './coordinator-progress';
 import { coordinatorProgressHeadline, coordinatorProgressTally, coordinatorProgressText } from './coordinator-progress-summary';
@@ -687,4 +687,86 @@ it('shows the 1-click prune action only when finished or orphaned tasks exist, c
   card.render({ kind: 'board', board, projectPath: '/repo/direct' }, { ...actions(), prune: failPrune });
   card.el.querySelector<HTMLButtonElement>('[data-action="prune-board"]')!.click();
   await vi.waitFor(() => expect(toastSpy).toHaveBeenCalledWith('Storage busy', { variant: 'warning' }));
+});
+
+it('displays exact prune breakdown counts, archive preview list, and instant inline feedback badge after 1-click prune', async () => {
+  toastSpy.mockReset();
+  const KEY_C = 'c'.repeat(32);
+  const KEY_D = 'd'.repeat(32);
+  const KEY_E = 'e'.repeat(32);
+  const mixedBoard: CoordinatorProgressBoard = {
+    revision: 12,
+    updatedAt: Date.UTC(2026, 10, 2, 11, 0),
+    summary: 'Mixed board ready for cleanup',
+    tasks: [
+      { title: 'Active live build', status: 'in_progress' },
+      { title: 'Orphaned worker row', status: 'in_progress' },
+      { title: 'Stalled ended row', status: 'in_progress' },
+      { title: 'Shipped feature', status: 'completed' },
+      { title: 'Dropped prototype', status: 'cancelled', reason: 'Replaced' },
+    ],
+  };
+  const keys = [KEY_A, KEY_B, KEY_C, KEY_D, KEY_E];
+  const evidence: NonNullable<CoordinatorProgressState['progressEvidence']> = [
+    { taskKey: KEY_A, status: 'in_progress', phase: 'active', live: true },
+    { taskKey: KEY_B, status: 'in_progress', phase: 'orphaned', live: false, failureReason: 'restarted' },
+    { taskKey: KEY_C, status: 'in_progress', phase: 'ended' },
+    { taskKey: KEY_D, status: 'completed', phase: 'delivered' },
+    { taskKey: KEY_E, status: 'cancelled', phase: 'ended' },
+  ];
+
+  const breakdown = analyzePrunableTasks(mixedBoard.tasks, keys, new Map(evidence.map(e => [e.taskKey, e])));
+  expect(breakdown).toMatchObject({
+    total: 3,
+    completed: 1,
+    cancelled: 1,
+    orphaned: 1,
+    stale: 1,
+  });
+  expect(breakdown.items.map(i => [i.category, i.title])).toEqual([
+    ['orphaned', 'Orphaned worker row'],
+    ['completed', 'Shipped feature'],
+    ['cancelled', 'Dropped prototype'],
+  ]);
+
+  const card = createCoordinatorProgress(ports());
+  const prunePort = vi.fn(async () => ({
+    pruned_count: 3,
+    pruned_completed: 1,
+    pruned_cancelled: 1,
+    pruned_orphans: 1,
+    remaining_count: 2,
+    revision: 13,
+    removed_titles: ['Orphaned worker row', 'Shipped feature', 'Dropped prototype'],
+  }));
+  card.render(
+    { kind: 'board', board: mixedBoard, taskKeys: keys, progressEvidence: evidence, projectPath: '/repo/hygiene' },
+    { ...actions(), prune: prunePort },
+  );
+
+  // Breakdown chips show exact counts for completed, cancelled, orphaned, and stale in-progress.
+  const chips = [...card.el.querySelectorAll<HTMLElement>('.coordinator-progress-hygiene-chip')];
+  expect(chips.map(c => [c.dataset.hygieneKind, c.textContent])).toEqual([
+    ['completed', 'coordinatorProgress.pruneCount.completed:{"count":1}'],
+    ['cancelled', 'coordinatorProgress.pruneCount.cancelled:{"count":1}'],
+    ['orphaned', 'coordinatorProgress.pruneCount.orphaned:{"count":1}'],
+    ['stale', 'coordinatorProgress.pruneCount.stale:{"count":1}'],
+  ]);
+
+  // Archive preview disclosure is collapsed by default and lists every task that will move to Task history.
+  const preview = card.el.querySelector<HTMLDetailsElement>('.coordinator-progress-prune-preview')!;
+  expect(preview).not.toBeNull();
+  expect(preview.open).toBe(false);
+  expect(preview.querySelector('summary')?.textContent).toBe('coordinatorProgress.prunePreviewToggle:{"count":3}');
+  const previewTitles = [...preview.querySelectorAll('.coordinator-progress-prune-preview-title')].map(n => n.textContent);
+  expect(previewTitles).toEqual(['Orphaned worker row', 'Shipped feature', 'Dropped prototype']);
+
+  // Clicking 1-click prune triggers prunePort, toasts, and paints an instant inline feedback badge.
+  card.el.querySelector<HTMLButtonElement>('[data-action="prune-board"]')!.click();
+  await vi.waitFor(() => {
+    const feedback = card.el.querySelector<HTMLElement>('.coordinator-progress-prune-feedback');
+    expect(feedback).not.toBeNull();
+    expect(feedback?.dataset.tone).toBe('success');
+    expect(feedback?.textContent).toBe('coordinatorProgress.prunedToast:{"count":3,"remaining":2}');
+  });
 });

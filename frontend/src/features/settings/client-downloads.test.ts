@@ -63,10 +63,22 @@ describe('Settings desktop client downloads card', () => {
 
     const html = stgDownloadLinks(status, 'x86');
     expect(html).toContain('已自动拦截旧版安装包');
+    expect(html).toContain('stg-desktop-status-card--quarantined');
+    expect(html).toContain('data-distribution-status="legacy_quarantined"');
+    expect(html).toContain('stg-desktop-cta');
     expect(html).toContain('Tofu-Setup-0.19.4-win64.exe');
     expect(html).toContain('Tofu-0.19.4-windows-x86_64.zip');
+    expect(html).not.toContain('⚠️');
     expect(html).not.toContain('/api/v4/desktop/download/');
     expect(html).toContain('https://github.com/rangehow/ToFu/releases/latest');
+
+    // English UI also renders clear quarantine explanation, direct releases CTA, and companion guidance.
+    document.documentElement.lang = 'en';
+    const enHtml = stgDownloadLinks(status, 'x86');
+    expect(enHtml).toContain('Legacy pre-Rust installer quarantined');
+    expect(enHtml).toContain('Get verified Rust release');
+    expect(enHtml).toContain('Tofu.exe');
+    expect(enHtml).not.toContain('⚠️');
   });
 
   it('flags verified bundles that are older than server_version', () => {

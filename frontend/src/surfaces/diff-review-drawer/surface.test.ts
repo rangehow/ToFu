@@ -513,4 +513,64 @@ describe('diff-review-drawer surface', () => {
     expect(dialog.querySelectorAll('.drd-file-item')).toHaveLength(1);
     expect(dialog.querySelector('.drd-stage-path')?.textContent).toBe('notes.md');
   });
+
+  it('handles native Escape cancel cleanly (dismissing pending confirmation first, then closing) and offers 1-click filter clear', async () => {
+    const listCheckpoints = vi.fn(async (): Promise<WorkspaceCheckpointListResponse> => ({
+      conversationId: 'conv-42',
+      workspace: '/repo',
+      hasWorkspace: true,
+      count: 2,
+      checkpoints: [SAMPLE_CP_1, SAMPLE_CP_2],
+    }));
+    const getCheckpointDiff = vi.fn(async () => SAMPLE_DIFF_CP2_PARENT);
+    const onClose = vi.fn();
+
+    openDiffReviewDrawer({
+      document,
+      lang: () => 'en',
+      convId: 'conv-42',
+      checkpointClient: {
+        listCheckpoints,
+        getCheckpointDiff,
+        revertFile: vi.fn(),
+        rewind: vi.fn(),
+      },
+      onClose,
+    });
+    await flushMicrotasks();
+
+    const dialog = document.querySelector<HTMLDialogElement>('dialog.drd-dialog')!;
+    expect(dialog.querySelectorAll('.drd-file-item')).toHaveLength(2);
+
+    // Filtering to zero matches reveals a 1-click Clear filter button.
+    const filterInput = dialog.querySelector<HTMLInputElement>('.drd-filter-input')!;
+    filterInput.value = 'does-not-exist';
+    filterInput.dispatchEvent(new Event('input', { bubbles: true }));
+    expect(dialog.querySelectorAll('.drd-file-item')).toHaveLength(0);
+    const clearBtn = dialog.querySelector<HTMLButtonElement>('[data-drd-action="clear-filter"]')!;
+    expect(clearBtn).not.toBeNull();
+    clearBtn.click();
+    expect(dialog.querySelectorAll('.drd-file-item')).toHaveLength(2);
+
+    // Branch & Rewind opens a safe-toned confirmation bar; Direct Rewind opens a danger-toned bar.
+    dialog.querySelector<HTMLButtonElement>('[data-drd-action="branch-rewind"]')!.click();
+    expect(dialog.querySelector<HTMLElement>('.drd-confirm-bar')?.dataset.tone).toBe('safe');
+
+    // First native cancel event (Escape) dismisses confirmation bar without closing drawer.
+    dialog.dispatchEvent(new Event('cancel', { cancelable: true }));
+    expect(dialog.querySelector('.drd-confirm-bar')).toBeNull();
+    expect(document.querySelector('dialog.drd-dialog')).toBe(dialog);
+    expect(onClose).not.toHaveBeenCalled();
+
+    // Direct rewind sets danger tone.
+    dialog.querySelector<HTMLButtonElement>('[data-drd-action="rewind"]')!.click();
+    expect(dialog.querySelector<HTMLElement>('.drd-confirm-bar')?.dataset.tone).toBe('danger');
+    dialog.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', cancelable: true }));
+    expect(dialog.querySelector('.drd-confirm-bar')).toBeNull();
+
+    // Second Escape closes the drawer cleanly.
+    dialog.dispatchEvent(new Event('cancel', { cancelable: true }));
+    expect(document.querySelector('dialog.drd-dialog')).toBeNull();
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
 });

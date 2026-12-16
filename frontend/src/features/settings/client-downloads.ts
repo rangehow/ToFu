@@ -168,6 +168,68 @@ function formatDownloadBadge(pick: DesktopDownloadPick, zh: boolean): string {
   return isNative ? (zh ? '原生 Rust' : 'Native Rust') : '';
 }
 
+const SHIELD_ALERT_ICON =
+  '<svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">' +
+  '<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>' +
+  '<path d="M12 8v4"/><path d="M12 16h.01"/></svg>';
+
+const EXTERNAL_LINK_ICON =
+  '<svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">' +
+  '<path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>' +
+  '<polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>';
+
+const INFO_ICON =
+  '<svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">' +
+  '<circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg>';
+
+function renderDesktopStatusCard(opts: {
+  variant: 'quarantined' | 'warning' | 'info';
+  statusCode: string;
+  title: string;
+  badge: string;
+  body: string;
+  blockedFiles?: string[];
+  blockedLabel?: string;
+  pageUrl?: string;
+  ctaLabel?: string;
+  companionNote?: string;
+}): string {
+  const icon = opts.variant === 'info' ? INFO_ICON : SHIELD_ALERT_ICON;
+  let card = '<section class="stg-desktop-status-card stg-desktop-status-card--' + opts.variant +
+    '" data-distribution-status="' + escapeHtml(opts.statusCode) + '" role="status">' +
+    '<div class="stg-desktop-status-head">' +
+      '<span class="stg-desktop-status-icon">' + icon + '</span>' +
+      '<strong class="stg-desktop-status-title">' + escapeHtml(opts.title) + '</strong>' +
+      '<span class="stg-desktop-status-badge">' + escapeHtml(opts.badge) + '</span>' +
+    '</div>' +
+    '<p class="stg-desktop-status-body">' + escapeHtml(opts.body) + '</p>';
+  if (opts.blockedFiles && opts.blockedFiles.length > 0) {
+    card += '<div class="stg-desktop-quarantined-list">' +
+      (opts.blockedLabel
+        ? '<span class="stg-desktop-quarantined-label">' + escapeHtml(opts.blockedLabel) + '</span>'
+        : '') +
+      opts.blockedFiles.map((name) =>
+        '<code class="stg-desktop-quarantined-file">' + escapeHtml(name) + '</code>',
+      ).join('') +
+    '</div>';
+  }
+  if (opts.pageUrl || opts.companionNote) {
+    card += '<div class="stg-desktop-status-footer">';
+    if (opts.pageUrl && opts.ctaLabel) {
+      card += '<a class="stg-desktop-cta" href="' + escapeHtml(opts.pageUrl) +
+        '" target="_blank" rel="noopener noreferrer">' +
+        '<span>' + escapeHtml(opts.ctaLabel) + '</span>' +
+        EXTERNAL_LINK_ICON + '</a>';
+    }
+    if (opts.companionNote) {
+      card += '<p class="stg-desktop-companion-note">' + escapeHtml(opts.companionNote) + '</p>';
+    }
+    card += '</div>';
+  }
+  card += '</section>';
+  return card;
+}
+
 export function stgDownloadLinks(d: DesktopStatus | null, arch: string): string {
   const page = ((d && d.download_url) || '').trim();
   const picks = (d && Array.isArray(d.downloads)) ? d.downloads : [];
@@ -177,6 +239,7 @@ export function stgDownloadLinks(d: DesktopStatus | null, arch: string): string 
   let html = '';
   let older: DesktopDownloadPick | null = null;
   let hasWindowsZip = false;
+  let renderedPrimaryPageCta = false;
   if (picks.length) {
     html += '<div class="stg-mobile-rows stg-desktop-downloads">';
     for (const rawPick of picks) {
@@ -233,40 +296,79 @@ export function stgDownloadLinks(d: DesktopStatus | null, arch: string): string 
       const tip = zh
         ? '提示：Windows 已升级为原生 Rust 绿色便携 ZIP（无 Python/NSIS 安装向导），请解压全部文件后直接双击 Tofu.exe 启动。'
         : 'Tip: Windows ships as a native Rust portable ZIP (no legacy NSIS/Python wizard). Extract the full archive and double-click Tofu.exe.';
-      html += '<p class="settings-desc" style="margin:6px 0 0">' + escapeHtml(tip) + '</p>';
+      html += '<p class="stg-desktop-tip">' + escapeHtml(tip) + '</p>';
     }
   } else {
     const serverVer = d?.server_version || '?';
     const legacyRejected = rejected.filter((r) => r && r.legacy);
     if (d?.distribution_status === 'legacy_quarantined' || legacyRejected.length > 0) {
-      const names = legacyRejected.map((r) => r.filename).filter(Boolean).join(', ');
-      const warn = zh
-        ? `⚠️ 已自动拦截旧版安装包${names ? `（${names}）` : ''}：该文件属于旧架构 Python/NSIS 安装器，存在 BMP 资源打不开与运行时不兼容问题。当前服务器（v${serverVer}）仅分发通过校验的原生 Rust 绿色便携包（Windows 请获取 Tofu-${serverVer}-windows-x86_64.zip，解压即用，请勿运行旧版 Tofu-Setup-*.exe）。`
-        : `⚠️ Blocked legacy pre-Rust installer${names ? ` (${names})` : ''}: legacy Python/NSIS installers have broken BMP wizard resources and an incompatible runtime. Server v${serverVer} only distributes verified native Rust bundles (on Windows, download Tofu-${serverVer}-windows-x86_64.zip instead of legacy Tofu-Setup-*.exe).`;
-      html += '<p class="stg-desktop-older">' + escapeHtml(warn) + '</p>';
+      const blockedFiles = legacyRejected.map((r) => r.filename || '').filter(Boolean);
+      const expectedZip = `Tofu-${serverVer}-windows-x86_64.zip`;
+      renderedPrimaryPageCta = Boolean(page);
+      html += renderDesktopStatusCard({
+        variant: 'quarantined',
+        statusCode: 'legacy_quarantined',
+        title: zh ? '已自动拦截旧版安装包' : 'Legacy pre-Rust installer quarantined',
+        badge: zh ? '仅分发原生 Rust' : 'Native Rust Only',
+        body: zh
+          ? `旧架构 Python/NSIS 安装器（Tofu-Setup-*.exe）存在 BMP 向导资源损坏与运行时不兼容问题，已被服务器自动隔离。当前服务器（v${serverVer}）仅分发通过校验的原生 Rust 绿色便携包（Windows 请下载 ${expectedZip}）。`
+          : `Legacy Python/NSIS installers (Tofu-Setup-*.exe) have broken BMP wizard resources and an incompatible runtime, so this server quarantined them automatically. Server v${serverVer} only distributes verified native Rust bundles (on Windows, download ${expectedZip}).`,
+        blockedFiles,
+        blockedLabel: zh ? '已隔离文件：' : 'Quarantined:',
+        pageUrl: page || undefined,
+        ctaLabel: zh ? '前往 Releases 获取已校验原生 Rust 包' : 'Get verified Rust release',
+        companionNote: zh
+          ? '获取后解压全部文件并双击 Tofu.exe 启动；也可在「设置 → 设备与算力」中完成桌面端伴侣配对。'
+          : 'Extract the full ZIP and double-click Tofu.exe to launch, or pair the desktop companion under Settings → Devices.',
+      });
     } else if (rejected.length > 0) {
-      const warn = zh
-        ? `⚠️ 检测到本地暂存桌面包未通过完整性校验（SHA-256 或归档头异常），已停止提供下载。请通过下方「查看全部下载」获取 v${serverVer} 原生 Rust 发布包。`
-        : `⚠️ Local desktop package failed integrity attestation (SHA-256 or archive header check) and was withheld. Use "View all downloads" below for verified v${serverVer} native Rust bundles.`;
-      html += '<p class="stg-desktop-older">' + escapeHtml(warn) + '</p>';
+      const blockedFiles = rejected.map((r) => r.filename || '').filter(Boolean);
+      renderedPrimaryPageCta = Boolean(page);
+      html += renderDesktopStatusCard({
+        variant: 'warning',
+        statusCode: d?.distribution_status || 'invalid_artifacts',
+        title: zh ? '本地桌面包完整性校验未通过' : 'Local desktop bundle failed integrity check',
+        badge: zh ? '已暂停分发' : 'Withheld',
+        body: zh
+          ? `检测到本地暂存桌面包未通过 SHA-256 或归档头校验，已停止提供下载。请前往 Releases 获取 v${serverVer} 已校验原生 Rust 发布包。`
+          : `A staged local desktop bundle failed SHA-256 or archive-header attestation and was withheld. Download a verified v${serverVer} native Rust release below.`,
+        blockedFiles,
+        blockedLabel: zh ? '未通过校验：' : 'Withheld:',
+        pageUrl: page || undefined,
+        ctaLabel: zh ? '前往 Releases 查看已校验版本' : 'View verified releases',
+      });
     } else if (d?.visitor_os === 'windows') {
-      const info = zh
-        ? `当前服务器尚未本地暂存 v${serverVer} 的原生 Rust Windows 绿色便携包（Tofu-${serverVer}-windows-x86_64.zip）。点击下方「查看全部下载」时请认准原生 Rust ZIP 便携包，避免下载旧版本遗留的 Tofu-Setup-*.exe。`
-        : `No local native Rust Windows portable ZIP (Tofu-${serverVer}-windows-x86_64.zip) is staged on this server yet. On Releases below, choose the native Rust ZIP bundle and avoid older pre-Rust Tofu-Setup-*.exe installers.`;
-      html += '<p class="stg-desktop-older">' + escapeHtml(info) + '</p>';
+      const expectedZip = `Tofu-${serverVer}-windows-x86_64.zip`;
+      renderedPrimaryPageCta = Boolean(page);
+      html += renderDesktopStatusCard({
+        variant: 'info',
+        statusCode: d?.distribution_status || 'unavailable',
+        title: zh ? '请从 Releases 获取 Windows 原生 Rust 便携包' : 'Download Windows Native Rust ZIP from Releases',
+        badge: `v${serverVer}`,
+        body: zh
+          ? `当前服务器尚未本地暂存 v${serverVer} 的原生 Rust Windows 绿色便携包（${expectedZip}）。请前往 Releases 选择原生 Rust ZIP 便携包，避免下载旧版 Tofu-Setup-*.exe。`
+          : `No local native Rust Windows portable ZIP (${expectedZip}) is staged on this server yet. Choose the native Rust ZIP bundle on Releases and avoid legacy Tofu-Setup-*.exe installers.`,
+        pageUrl: page || undefined,
+        ctaLabel: zh ? '前往 Releases 获取便携包' : 'Open verified releases',
+        companionNote: zh
+          ? '下载解压后直接运行 Tofu.exe 即可连接本服务器。'
+          : 'Extract the archive and run Tofu.exe directly to connect to this server.',
+      });
     }
   }
   if (older) {
     const note = d?.installers_refreshing
       ? stgDlT('settings.desktopOlderRefreshing',
-        '⚠️ 这个安装包是 v{version}，比服务器（v{server}）旧，可能无法启动或连接。服务器正在获取新版，完成后这里会自动换成新链接。')
+        '这个安装包是 v{version}，比服务器（v{server}）旧，可能无法启动或连接。服务器正在获取新版，完成后这里会自动换成新链接。')
       : stgDlT('settings.desktopOlder',
-        '⚠️ 这个安装包是 v{version}，比服务器（v{server}）旧，可能无法启动或连接。服务器暂时没取到新版，请稍后再打开这里，或从「查看全部下载」获取。');
-    html += '<p class="stg-desktop-older">' + escapeHtml(note
+        '这个安装包是 v{version}，比服务器（v{server}）旧，可能无法启动或连接。服务器暂时没取到新版，请稍后再打开这里，或从「查看全部下载」获取。');
+    const cleaned = note
+      .replace(/^⚠️\s*/, '')
       .replace('{version}', older.version || '?')
-      .replace('{server}', d?.server_version || '?')) + '</p>';
+      .replace('{server}', d?.server_version || '?');
+    html += '<p class="stg-desktop-older">' + SHIELD_ALERT_ICON + '<span>' + escapeHtml(cleaned) + '</span></p>';
   }
-  if (page) {
+  if (page && !renderedPrimaryPageCta) {
     html += '<a class="stg-desktop-all" href="' +
       escapeHtml(page) + '" target="_blank" rel="noopener noreferrer">' +
       escapeHtml(stgDlT('settings.desktopDownloadAll', '查看全部下载 ↗')) + '</a>';

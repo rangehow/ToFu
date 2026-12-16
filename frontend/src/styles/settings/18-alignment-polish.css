@@ -18,6 +18,23 @@
   margin-block: var(--space-0);
 }
 
+#settingsModal .settings-panel label.stg-mc-auto-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1-5);
+  margin-block: var(--space-0);
+  white-space: nowrap;
+}
+
+#settingsModal .settings-panel label.stg-mc-auto-toggle > input[type="checkbox"] {
+  width: 14px;
+  height: 14px;
+  margin: var(--space-0);
+  padding: var(--space-0);
+  flex-shrink: 0;
+  box-shadow: none;
+}
+
 #settingsModal .settings-panel .oauth-provider-header > h3,
 #settingsModal .settings-panel .oauth-directory-group-title-row > h3,
 #settingsModal .settings-panel .oauth-provider-name,

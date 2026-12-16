@@ -47,15 +47,25 @@ export function renderAutopilotRunNoticeBlock(
   };
   const document = node.ownerDocument;
   const notice = document.createElement('div');
+  const tone = block.value.reason === 'yielded_to_human' || block.value.reason === 'superseded'
+    ? 'info'
+    : 'warning';
   notice.className = 'ap-run-notice';
   notice.dataset.apNotice = '1';
   notice.dataset.apRunId = block.value.runId;
   notice.dataset.apReason = block.value.reason;
+  notice.dataset.apTone = tone;
+  const head = document.createElement('div');
+  head.className = 'ap-run-notice-head';
+  const badge = document.createElement('span');
+  badge.className = 'ap-run-notice-badge';
+  badge.textContent = textFor(ports, 'toolbar.autopilot', 'Autonomous');
   const label = document.createElement('span');
   label.className = 'ap-run-notice-label';
   const [key, fallback] = labels[block.value.reason];
   label.textContent = textFor(ports, key, fallback);
-  notice.appendChild(label);
+  head.append(badge, label);
+  notice.appendChild(head);
   /* The report panel shows for unsent replies (its historical home) and for
    * evidence-terminal reasons (stalled / vu_blocked), where the terminal
    * report IS the point. Content is the settings excerpt; when the durable

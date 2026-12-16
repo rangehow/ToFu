@@ -72,6 +72,14 @@
 .stg-mx-status.error { color: var(--error-text); }
 /* Spin the bolt glyph only — rotating the whole button flings its
    "probing…" status text around the toolbar. */
+.stg-mx-probe {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-1-5);
+  line-height: 1;
+}
+.stg-mx-probe svg { display: block; flex-shrink: 0; }
 .stg-mx-probe.running svg { animation: stg-mx-spin 0.7s linear infinite; }
 .stg-mx-apply {
   background: var(--success-bg) !important;

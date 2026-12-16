@@ -66,7 +66,7 @@
 
 #settingsTab_database .db-engine-identity {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   flex-wrap: wrap;
   gap: var(--space-3);
 }
@@ -78,6 +78,8 @@
 }
 
 #settingsTab_database .db-state-pill {
+  display: inline-flex;
+  align-items: center;
   padding: var(--space-1) var(--space-2);
   border: 1px solid var(--warning-border);
   border-radius: var(--radius-pill);
@@ -85,7 +87,7 @@
   color: var(--warning-text);
   font-size: var(--font-size-sm);
   font-weight: var(--weight-medium);
-  line-height: var(--leading-tight);
+  line-height: 1;
   overflow-wrap: anywhere;
 }
 
@@ -404,7 +406,7 @@
 
 #settingsTab_database .db-toggle-row {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   gap: var(--space-4);
   margin-top: var(--space-4);
 }

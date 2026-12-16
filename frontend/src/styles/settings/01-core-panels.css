@@ -146,6 +146,10 @@
   display: none;
 }
 .settings-hub-subtab {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-1-5);
   min-height: 30px;
   padding: var(--space-1) var(--space-3);
   border: 1px solid transparent;
@@ -155,6 +159,7 @@
   font-family: var(--font-ui);
   font-size: var(--font-size-sm);
   font-weight: var(--weight-medium);
+  line-height: 1;
   cursor: pointer;
   white-space: nowrap;
   transition: background var(--motion-fast) var(--ease-standard),
@@ -235,15 +240,21 @@
   margin-bottom: var(--space-1);
 }
 .oauth-provider-name {
+  margin: var(--space-0);
   font-weight: 800;
   font-size: var(--font-size-lg);
+  line-height: 1.25;
   color: var(--s-ink);
   flex: 1;
 }
 .oauth-status-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
   font-size: var(--font-size-xs);
   font-weight: 600;
-  padding: var(--space-0-5) var(--space-2);
+  line-height: 1;
+  padding: var(--space-1) var(--space-2);
   border-radius: var(--radius-pill);
   background: var(--s-cream);
   color: var(--s-ink-soft);
@@ -488,9 +499,14 @@
 }
 .oauth-provider-actions .btn-small,
 .oauth-manual-fallback .btn-small {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-1-5);
   padding: var(--space-1-5) var(--space-4);
   font-size: var(--font-size-sm);
   font-weight: var(--weight-medium);
+  line-height: 1;
   border: 1px solid var(--s-line-strong);
   border-radius: var(--radius-sm);
   cursor: pointer;

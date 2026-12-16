@@ -56,7 +56,7 @@
     "tofu-compaction": 16,
     "tofu-contracts": 15,
     "tofu-conversation-sync": 10,
-    "tofu-core-rs": 71,
+    "tofu-core-rs": 73,
     "tofu-core-utils": 18,
     "tofu-db": 978,
     "tofu-engine-e2e": 0,

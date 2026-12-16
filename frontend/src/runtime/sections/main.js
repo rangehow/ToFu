@@ -1177,7 +1177,7 @@ function _startBuildWatch() {
   // ── Init model toggle from config ──
   (function initModelToggle() {
     _applyModelUI(config.model);
-    _loadServerConfigAndPopulate();
+    runtimeScope._initialModelRoutingPromise = Promise.resolve(_loadServerConfigAndPopulate()).catch(() => {});
   })();
   // Apply stored input-send-mode hint text on load
   try { refreshInputSendHint(); } catch (_) {}
@@ -1200,7 +1200,6 @@ function _startBuildWatch() {
     .getElementById("memoryBadge")
     ?.classList.toggle("visible", memoryEnabled);
   if (typeof updateSubmenuCounts === "function") updateSubmenuCounts();
-  renderConversationList();
   const reportInteractionFailure = error => {
     console.warn('[ApplicationInteraction]', error);
     showToast(error instanceof Error ? error.message : String(error), 'error');
@@ -1293,7 +1292,40 @@ function _startBuildWatch() {
    * neither owner can block catalog/folder initialization. */
   backendAvailabilityMonitor.start();
   networkIndicator.start();
-  void storageAvailabilityMonitor.check();
+  // Coalesce cold-boot storage readiness check with GET /api/v4/bootstrap
+  // (which embeds ready.ok + ready.storageReady) so a healthy cold boot never
+  // fires a duplicate /api/health probe alongside bootstrap. Any non-ready or
+  // failed bootstrap immediately runs storageAvailabilityMonitor.check().
+  const _bootPromiseForStorage = runtimeScope._workspaceBootstrapPromise;
+  if (_bootPromiseForStorage && typeof _bootPromiseForStorage.then === 'function') {
+    void _bootPromiseForStorage.then((payload) => {
+      if (payload?.ready?.ok === true && payload.ready.storageReady === true) return;
+      return storageAvailabilityMonitor.check();
+    }, () => storageAvailabilityMonitor.check());
+  } else {
+    void storageAvailabilityMonitor.check();
+  }
+
+  let _bootCatalogSettled = false;
+  let _bootRestoreDeferred = false;
+  runtimeScope.flushDeferredBootRestore = () => {
+    if (!_bootRestoreDeferred) return;
+    if (typeof _worldHidesClassicChrome === 'function' && _worldHidesClassicChrome()) return;
+    _bootRestoreDeferred = false;
+    if (activeConvId || typeof loadConversation !== 'function') return;
+    if (_bootCatalogSettled) {
+      _bootRestoreActiveConv(_restoredConvId);
+      if (activeConvId) _resumePendingTranslations(activeConvId);
+    } else {
+      let _target = null;
+      if (_restoredConvId && conversations.find(c => c.id === _restoredConvId)) {
+        _target = _restoredConvId;
+      } else if (!_restoredConvId && conversations.length > 0) {
+        _target = conversations[0].id;
+      }
+      if (_target) loadConversation(_target, { restore: true });
+    }
+  };
 
   // ── Restore PDF/VLM state from sessionStorage (survives page refresh) ──
   if (typeof _vlmRestoreState === 'function') {
@@ -1324,6 +1356,10 @@ function _startBuildWatch() {
        *   server reconcile is a surgical in-place
        *   refresh, not a re-open. */
       if (!activeConvId && typeof loadConversation === 'function') {
+        if (typeof _worldHidesClassicChrome === 'function' && _worldHidesClassicChrome()) {
+          _bootRestoreDeferred = true;
+          return;
+        }
         let _target = null;
         if (_restoredConvId && conversations.find(c => c.id === _restoredConvId)) {
           /* Specific last-active conv IS in the cache → transfer its Surface
@@ -1416,8 +1452,13 @@ function _startBuildWatch() {
     } else {
       _clearBootReconnectBanner();
     }
+    _bootCatalogSettled = true;
     renderConversationList();
-    _bootRestoreActiveConv(_restoredConvId);
+    if (typeof _worldHidesClassicChrome === 'function' && _worldHidesClassicChrome()) {
+      _bootRestoreDeferred = true;
+    } else {
+      _bootRestoreActiveConv(_restoredConvId);
+    }
     /* Restart batch-resume prompt: offer to continue conversations the boot
      * recovery settled as interrupted. Runs once per page load; failures are
      * swallowed inside (a null payload simply shows nothing). */

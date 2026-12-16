@@ -5,6 +5,7 @@
 let _voiceModule = null;
 let _voiceModulePromise = null;
 let _voiceDestroyed = false;
+let _voiceDeferred = false;
 let _pendingAudioRoutingRevision = null;
 
 function _ensureVoiceModule() {
@@ -34,8 +35,31 @@ function _ensureVoiceModule() {
 
 runtimeScope.initVoiceInput = () => {
   if (_voiceDestroyed) return;
+  if (typeof _worldHidesClassicChrome === 'function' && _worldHidesClassicChrome()) {
+    _voiceDeferred = true;
+    return;
+  }
+  _voiceDeferred = false;
   const run = () => {
-    void _ensureVoiceModule().then((bundle) => {
+    if (_voiceDestroyed) return;
+    if (typeof _worldHidesClassicChrome === 'function' && _worldHidesClassicChrome()) {
+      _voiceDeferred = true;
+      return;
+    }
+    // Wait for initial bootstrap/model-routing settlement so applyRouting's
+    // _audioCapabilitiesRoutingAccepted(rev) coalesces into the single initial
+    // /api/v4/audio/capabilities read instead of triggering a second fetch.
+    const settleRouting = runtimeScope._initialModelRoutingPromise
+      || runtimeScope._workspaceBootstrapPromise
+      || Promise.resolve();
+    void Promise.resolve(settleRouting).catch(() => null).then(() => {
+      if (_voiceDestroyed) return null;
+      if (typeof _worldHidesClassicChrome === 'function' && _worldHidesClassicChrome()) {
+        _voiceDeferred = true;
+        return null;
+      }
+      return _ensureVoiceModule();
+    }).then((bundle) => {
       if (!_voiceDestroyed) bundle?.voice?.initVoiceInput?.();
     });
   };
@@ -43,6 +67,12 @@ runtimeScope.initVoiceInput = () => {
     window.requestIdleCallback(run, { timeout: 2500 });
   } else {
     setTimeout(run, 600);
+  }
+};
+runtimeScope.flushDeferredVoice = () => {
+  if (_voiceDeferred && !_voiceDestroyed
+      && !(typeof _worldHidesClassicChrome === 'function' && _worldHidesClassicChrome())) {
+    runtimeScope.initVoiceInput();
   }
 };
 runtimeScope.toggleVoiceInput = () => {

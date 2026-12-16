@@ -38,6 +38,7 @@
 //! - `GET` / `HEAD` `/api/v4/project/coordination/responsibilities`
 //! - `GET` / `HEAD` `/api/v4/project/coordination/responsibilities/read`
 //! - `GET` / `HEAD` `/api/v4/project/coordination/shared-files`
+//! - `GET` / `HEAD` `/api/v4/project/coordination/summary`
 //! - `GET` / `HEAD` `/api/v4/project/coordination/batches`
 //!
 //! Intentionally kept proxied to Python:
@@ -67,6 +68,7 @@ mod shared_files;
 mod brain;
 mod coordination_mutations;
 mod coordination_read;
+mod coordination_summary;
 mod dispatch_dag;
 mod history_and_continuity;
 mod memory;
@@ -99,6 +101,7 @@ pub(super) use coordination_read::{
     coordinator_report_metadata_batch, coordinator_report_summary, coordinator_turn_scope,
     project_compaction_protection,
 };
+use coordination_summary::handle_coordination_summary;
 use dispatch_dag::{
     claims_dispatch_dag_mutation, handle_dispatch_dag_endpoints, DAG_ADMISSION_PATH,
     DAG_VERIFICATION_PATH, LIFECYCLE_PATH,
@@ -275,6 +278,7 @@ enum ProjectsRoute {
     CoordinationSharedFilesRead,
     CoordinationSharedFilesRefresh,
     CoordinationSharedFilesRegister,
+    CoordinationSummary,
     CoordinationBatches,
     ProjectMemory,
     ProjectMemorySync,
@@ -348,6 +352,7 @@ fn match_route(path: &str) -> Option<ProjectsRoute> {
         "/api/v4/project/coordination/shared-files/register" => {
             Some(ProjectsRoute::CoordinationSharedFilesRegister)
         }
+        "/api/v4/project/coordination/summary" => Some(ProjectsRoute::CoordinationSummary),
         "/api/v4/project/coordination/batches" => Some(ProjectsRoute::CoordinationBatches),
         "/api/v4/project/memory" => Some(ProjectsRoute::ProjectMemory),
         "/api/v4/project/memory/sync" => Some(ProjectsRoute::ProjectMemorySync),
@@ -598,6 +603,9 @@ pub(crate) async fn handle(
         }
         (&Method::GET | &Method::HEAD, ProjectsRoute::CoordinationSharedFiles) => Some(
             shared_files::handle(routes, method, path, query, headers, principal, request_id).await,
+        ),
+        (&Method::GET | &Method::HEAD, ProjectsRoute::CoordinationSummary) => Some(
+            handle_coordination_summary(routes, method, path, headers, principal, request_id).await,
         ),
         (&Method::POST, ProjectsRoute::CoordinationSharedFilesRead) => {
             handle_coordination_shared_files_read(

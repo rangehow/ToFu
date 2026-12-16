@@ -23,8 +23,13 @@
  * above stay the source.
  * Entry point: createWorldLive. Dependencies: api transport, endpoint facades, sync client, facts store. */
 import { apiTransport, type ApiTransport } from '../../api/transport';
+import { readLiveRuntimeBinding } from '../../feature-registry';
 import { createEndpointPorts } from '../../api/endpoint-registry/ports';
-import { createProjectEndpoints } from '../../api/endpoint-registry/project';
+import {
+  createProjectEndpoints,
+  type CoordinationProjectSummary,
+  type CoordinationSummary,
+} from '../../api/endpoint-registry/project';
 import { createFoldersEndpoints } from '../../api/endpoint-registry/folders';
 import { createActivityEndpoints } from '../../api/endpoint-registry/activity';
 import { createConversationsEndpoints } from '../../api/endpoint-registry/conversations';
@@ -50,7 +55,9 @@ const TEAM_COLORS = ['#e8a33d', '#58b7a8', '#8f7ae6', '#e46f7a', '#6aa6e8', '#9b
 export type SourceName = 'team' | 'assignments' | 'progress' | 'reports' | 'questions';
 export interface SourceState<T> { value: T | null; status: 'idle' | 'loading' | 'ok' | 'error'; at: number; inFlight: boolean; again: boolean;
   /** The server denied this source; its previous value is no longer display authority. */
-  denied?: boolean }
+  denied?: boolean;
+  /** Seeded from batched GET /api/v4/project/coordination/summary; full per-project source loads on demand. */
+  summaryOnly?: boolean }
 export interface LiveTeam {
   key: string; name: string; color: string; kind: TeamKind; leadId: string; order: number;
   summary?: RouterProjectSummary | null;
@@ -132,6 +139,165 @@ export function readOnlyTransport(transport: ApiTransport): ApiTransport {
 }
 
 const blank = <T,>(): SourceState<T> => ({ value: null, status: 'idle', at: 0, inFlight: false, again: false });
+const seeded = <T,>(value: T, at: number): SourceState<T> => ({
+  value, status: 'ok', at, inFlight: false, again: false, summaryOnly: true,
+});
+
+function summaryAssignmentsOf(item: CoordinationProjectSummary): ReadonlyArray<ProjectDispatchHistoryRow> {
+  const rows: ProjectDispatchHistoryRow[] = [];
+  for (const desk of item.deskStatuses || []) {
+    if (!desk.assignmentId) continue;
+    const brief = desk.briefPreview || desk.title || desk.conversationId;
+    const isWaiting = desk.status === 'waiting';
+    rows.push({
+      assignmentId: desk.assignmentId,
+      grantRevision: desk.grantRevision || 1,
+      revoked: false,
+      canonicalDelivery: false,
+      dispatch: isWaiting ? 'deferred' : 'started',
+      request: {
+        projectPath: item.projectPath,
+        coordinatorId: item.conversationId,
+        recipientId: desk.conversationId,
+        brief,
+        profile: { mode: 'project', tools: [], readPaths: [], writePaths: [] },
+      },
+      execution: isWaiting
+        ? null
+        : {
+            turnId: desk.turnId ?? null,
+            attemptId: null,
+            taskId: null,
+            status: desk.status,
+            resultRevision: desk.resultRevision ?? null,
+            result: {},
+          },
+      review: null,
+    } as unknown as ProjectDispatchHistoryRow);
+  }
+  for (const trophy of item.trophies || []) {
+    rows.push({
+      assignmentId: trophy.assignmentId,
+      grantRevision: 1,
+      revoked: false,
+      canonicalDelivery: true,
+      request: {
+        projectPath: item.projectPath,
+        coordinatorId: item.conversationId,
+        recipientId: trophy.recipientId,
+        brief: trophy.title || trophy.recipientId,
+        profile: { mode: 'project', tools: [], readPaths: [], writePaths: [] },
+      },
+      execution: {
+        turnId: trophy.turnId,
+        attemptId: null,
+        taskId: null,
+        status: 'completed',
+        resultRevision: trophy.resultRevision,
+        result: {},
+      },
+      review: { decision: 'accept', note: '' },
+      delivery: { status: 'delivered' },
+    } as unknown as ProjectDispatchHistoryRow);
+  }
+  return rows;
+}
+
+function seedTeamFromSummary(team: LiveTeam, item: CoordinationProjectSummary): void {
+  const at = Date.now();
+  const conversations: CoordinatorConversationPage['conversations'] = [];
+  if (item.busy) {
+    conversations.push({
+      conversationId: item.conversationId,
+      title: team.name || item.conversationId,
+      turnCount: 0,
+      coordinatorId: null,
+      folderId: null,
+      busy: true,
+    });
+  }
+  for (const desk of item.deskStatuses || []) {
+    conversations.push({
+      conversationId: desk.conversationId,
+      title: desk.title || desk.briefPreview || desk.conversationId,
+      turnCount: 0,
+      coordinatorId: item.conversationId,
+      folderId: null,
+      ...(desk.busy ? { busy: true as const } : {}),
+    });
+  }
+  team.team = seeded<CoordinatorConversationPage>(
+    { conversations, nextCursor: null, coverage: 'page' },
+    at,
+  );
+  team.reports = seeded<CoordinatorReportState>(
+    {
+      projectPath: item.projectPath,
+      conversationId: item.conversationId,
+      bindingRevision: item.bindingRevision,
+      unread: Boolean(item.latestReport?.unread),
+      latest: item.latestReport
+        ? {
+            turnId: item.latestReport.turnId,
+            ordinal: item.latestReport.ordinal,
+            title: item.latestReport.title,
+            kind: item.latestReport.kind,
+            createdAt: item.latestReport.createdAt,
+            content: '',
+          }
+        : null,
+    },
+    at,
+  );
+  team.questions = seeded<ReadonlyArray<OpenQuestion>>(
+    (item.openQuestions || []).map(q => ({
+      conversationId: q.conversationId,
+      turnId: q.turnId,
+      ordinal: q.ordinal,
+      guidanceId: q.guidanceId,
+      blocking: q.blocking,
+      question: q.question,
+      defaultText: q.defaultText,
+      createdAt: q.createdAt,
+    })),
+    at,
+  );
+  if (SOURCES[team.kind].includes('assignments')) {
+    team.assignments = seeded(summaryAssignmentsOf(item), at);
+  }
+  if (SOURCES[team.kind].includes('progress')) {
+    team.progress = seeded<CoordinatorProgressState>(
+      {
+        projectPath: item.projectPath,
+        conversationId: item.conversationId,
+        bindingRevision: item.bindingRevision,
+        board: item.progress?.board ?? null,
+        ...(item.progress?.commitments ? { commitments: item.progress.commitments } : {}),
+        ...(item.progress?.translation ? { translation: item.progress.translation } : {}),
+      },
+      at,
+    );
+  }
+}
+
+interface SharedBgActivityBus {
+  inFlight: Promise<unknown> | null;
+  last: BackgroundActivitySnapshot | null;
+  at: number;
+  liveOwners: number;
+}
+
+function sharedBgActivityBus(): SharedBgActivityBus {
+  const host = globalThis as Record<string, unknown>;
+  let bus = host.__tofuSharedBgActivity as SharedBgActivityBus | undefined;
+  if (!bus) {
+    bus = { inFlight: null, last: null, at: 0, liveOwners: 0 };
+    host.__tofuSharedBgActivity = bus;
+  } else if (typeof bus.liveOwners !== 'number') {
+    bus.liveOwners = 0;
+  }
+  return bus;
+}
 /** Project hints name the project by its normalized path (packages/tofu-front-rs/host/src/routes/conversations.rs). */
 const trimPath = (path: string) => path.replace(/[\\/]+$/, '');
 type Row = ProjectDispatchHistoryRow;
@@ -200,6 +366,7 @@ export function createWorldLive(onChange: () => void, push: PushPort | null): Wo
   let activityInFlight = false;
   let activityAgain = false;
   let activityHintTimer = 0;
+  let bgOwnerRegistered = false;
   let conversationsLoaded = false;
   let conversationsInFlight = false;
   let conversationsAgain = false;
@@ -255,11 +422,14 @@ export function createWorldLive(onChange: () => void, push: PushPort | null): Wo
   function startRefresh(team: LiveTeam, name: SourceName): void {
     const slot = team[name] as SourceState<unknown>;
     const previous = slot.value;
+    const wasSummaryOnly = slot.summaryOnly === true;
     activeRefreshSlots += 1;
     void readers[name](team, lifetime.signal).then(value => {
-      slot.value = name === 'assignments' ? keepNewerRows(previous as ReadonlyArray<Row> | null, value as ReadonlyArray<Row>) : value;
-      slot.status = 'ok'; slot.denied = false; slot.at = Date.now();
-      if (name === 'team') teamChanged(team, previous as CoordinatorConversationPage | null, value as CoordinatorConversationPage);
+      slot.value = name === 'assignments'
+        ? keepNewerRows(wasSummaryOnly ? null : previous as ReadonlyArray<Row> | null, value as ReadonlyArray<Row>)
+        : value;
+      slot.status = 'ok'; slot.denied = false; slot.summaryOnly = false; slot.at = Date.now();
+      if (name === 'team' && !wasSummaryOnly) teamChanged(team, previous as CoordinatorConversationPage | null, value as CoordinatorConversationPage);
     }, (error: { status?: number }) => {
       if (!lifetime.signal.aborted) {
         slot.status = 'error';
@@ -347,7 +517,7 @@ export function createWorldLive(onChange: () => void, push: PushPort | null): Wo
     if (!team) return;
     for (const name of SOURCES[team.kind]) {
       const slot = team[name] as SourceState<unknown>;
-      if (slot.status === 'idle' && !slot.inFlight) refresh(team, name);
+      if ((slot.status === 'idle' || slot.summaryOnly) && !slot.inFlight) refresh(team, name);
     }
   }
 
@@ -429,7 +599,22 @@ export function createWorldLive(onChange: () => void, push: PushPort | null): Wo
     if (lifetime.signal.aborted || typeof activityApi?.background !== 'function') return;
     if (activityInFlight) { activityAgain = true; return; }
     activityInFlight = true;
-    void activityApi.background().then(raw => {
+    const bus = sharedBgActivityBus();
+    let flight = bus.inFlight;
+    if (!flight) {
+      const created = Promise.resolve().then(() => activityApi.background());
+      flight = created;
+      bus.inFlight = created;
+      void created.then(raw => {
+        if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+          bus.last = raw as BackgroundActivitySnapshot;
+          bus.at = Date.now();
+        }
+      }, () => {}).finally(() => {
+        if (bus.inFlight === created) bus.inFlight = null;
+      });
+    }
+    void flight.then(raw => {
       if (lifetime.signal.aborted) return;
       if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
         state.activity = raw as BackgroundActivitySnapshot;
@@ -544,17 +729,27 @@ export function createWorldLive(onChange: () => void, push: PushPort | null): Wo
         if (document.hidden) missed ||= changes.length > 0;
         else for (const change of changes) factEffect(change.fact, change.state);
       } else {
-        // Hydrate any deferred team sources that have live facts in the initial snapshot.
+        // Hydrate any deferred team sources that have live facts not yet covered
+        // by the batched coordination summary (or when the server lacked it).
         for (const fact of store.view()?.facts.values() ?? []) {
           const team = teamFor(fact);
           if (!team) continue;
           if (fact.fact === 'busy') {
-            if (team.team.status === 'idle') refresh(team, 'team');
+            const listed = fact.conversationId === team.leadId
+              || Boolean(team.team.value?.conversations.some(member => member.conversationId === fact.conversationId));
+            if (team.team.status === 'idle' || !listed) refresh(team, 'team');
             if (team.assignments.status === 'idle') refresh(team, 'assignments');
-          } else if (fact.fact === 'board' && team.progress.status === 'idle') {
-            refresh(team, 'progress');
-          } else if (fact.fact === 'report' && fact.source === 'coordinator_report' && team.reports.status === 'idle') {
-            refresh(team, 'reports');
+          } else if (fact.fact === 'board') {
+            const boardRev = team.progress.value?.board?.revision ?? 0;
+            const factRev = typeof fact.revision === 'number' ? fact.revision : 0;
+            if (team.progress.status === 'idle' || (factRev > 0 && boardRev < factRev)) {
+              refresh(team, 'progress');
+            }
+          } else if (fact.fact === 'report' && fact.source === 'coordinator_report') {
+            const knownTurnId = team.reports.value?.latest?.turnId || '';
+            if (team.reports.status === 'idle' || (fact.turnId && knownTurnId !== fact.turnId)) {
+              refresh(team, 'reports');
+            }
           } else if (fact.fact === 'document' && team.assignments.status === 'idle') {
             refresh(team, 'assignments');
           }
@@ -703,6 +898,23 @@ export function createWorldLive(onChange: () => void, push: PushPort | null): Wo
     });
   }
 
+  function addTeamFromSummary(
+    kind: TeamKind,
+    key: string,
+    name: string,
+    color: string,
+    order: number,
+    item: CoordinationProjectSummary,
+  ) {
+    if (state.teams.some(team => team.kind === kind && trimPath(team.key) === trimPath(key))) return;
+    const team: LiveTeam = { key, name, color, kind, leadId: item.conversationId, order, summary: null,
+      team: blank(), assignments: blank(), progress: blank(), reports: blank(), questions: blank() };
+    seedTeamFromSummary(team, item);
+    state.teams.push(team);
+    state.teams.sort((a, b) => a.order - b.order);
+    onChange();
+  }
+
   function addTeam(
     kind: TeamKind,
     key: string,
@@ -767,22 +979,108 @@ export function createWorldLive(onChange: () => void, push: PushPort | null): Wo
         for (const listener of [...deliverableListeners]) listener('', 'reconnect');
       }));
     }
+    if (!bgOwnerRegistered) {
+      bgOwnerRegistered = true;
+      sharedBgActivityBus().liveOwners += 1;
+    }
     readFacts();
     readPayroll();
     readActivity();
     await discover();
   }
 
-  async function discover() {
+  async function discover(isRetry = false) {
     if (discoveryRunning) return;
     discoveryRunning = true; discovering = true; state.error = ''; state.loading = true; onChange();
     let failed = false;
     try {
-      // The Global Router and the Watchdog take their desks (and start their reads) as soon as each
-      // answers, without waiting for the folder list that names the project teams.
       const seen = new Set<string>();
-      // Read all bound project summaries in one batched GET (/api/v4/router/projects)
-      // when supported, eliminating N per-folder /api/v4/project/coordination calls.
+      const readFolders = async (): Promise<FolderItem[]> => {
+        if (!isRetry) {
+          const areLoaded = readLiveRuntimeBinding('areFoldersLoaded');
+          const readCached = readLiveRuntimeBinding('getFolders');
+          if (typeof areLoaded === 'function' && (areLoaded as () => boolean)() && typeof readCached === 'function') {
+            const cached = (readCached as () => unknown)();
+            if (Array.isArray(cached)) return cached as FolderItem[];
+          }
+        }
+        return folders.list().then(items => items as FolderItem[]).catch((error: { status?: number }) => {
+          if (error?.status !== 404) failed = true; return [] as FolderItem[];
+        });
+      };
+
+      type SummaryOutcome =
+        | { kind: 'ok'; data: CoordinationSummary }
+        | { kind: 'unsupported' }
+        | { kind: 'failed' };
+
+      const loadCoordinationSummary = async (): Promise<SummaryOutcome> => {
+        if (typeof project.coordinationSummary !== 'function') return { kind: 'unsupported' };
+        try {
+          const data = await project.coordinationSummary(lifetime.signal);
+          if (lifetime.signal.aborted) return { kind: 'failed' };
+          if (!data || typeof data !== 'object' || !Array.isArray(data.projects)) {
+            return { kind: 'unsupported' };
+          }
+          if (data.router?.availability === 'available' && data.router.conversationId && data.router.projectPath) {
+            seen.add(trimPath(data.router.projectPath));
+            addTeamFromSummary('router', data.router.projectPath, '', ROUTER_COLOR, -1, data.router);
+          }
+          if (data.watchdog?.availability === 'available' && data.watchdog.conversationId && data.watchdog.projectPath) {
+            seen.add(trimPath(data.watchdog.projectPath));
+            addTeamFromSummary('watchdog', data.watchdog.projectPath, '', WATCHDOG_COLOR, Number.MAX_SAFE_INTEGER, data.watchdog);
+          }
+          return { kind: 'ok', data };
+        } catch (error: unknown) {
+          const status = (error as { status?: number } | null)?.status;
+          if (status === 404) return { kind: 'unsupported' };
+          if (!lifetime.signal.aborted) failed = true;
+          return { kind: 'failed' };
+        }
+      };
+
+      const foldersPromise = readFolders();
+      const summaryOutcome = await loadCoordinationSummary();
+      if (lifetime.signal.aborted) return;
+
+      if (summaryOutcome.kind === 'ok') {
+        const folderItems = await foldersPromise;
+        if (lifetime.signal.aborted) return;
+        const ordered = [...folderItems].sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
+        state.folders = ordered;
+        const candidates: Array<{ path: string; folder: FolderItem }> = [];
+        for (const preferPrimary of [true, false]) for (const folder of ordered) {
+          for (const path of folder.projectPaths || []) {
+            const norm = trimPath(path);
+            if (!norm || seen.has(norm) || (preferPrimary && trimPath(folder.projectPath || '') !== norm)) continue;
+            seen.add(norm); candidates.push({ path, folder });
+          }
+        }
+        state.started = true; onChange();
+        const summaryByPath = new Map<string, CoordinationProjectSummary>();
+        for (const item of summaryOutcome.data.projects) {
+          if (item?.projectPath) summaryByPath.set(trimPath(item.projectPath), item);
+        }
+        candidates.forEach(({ path, folder }, index) => {
+          const item = summaryByPath.get(trimPath(path));
+          if (!item || item.availability !== 'available' || !item.conversationId) return;
+          addTeamFromSummary('project', path, folder.name, folder.color || TEAM_COLORS[index % TEAM_COLORS.length], index, item);
+        });
+        if (!state.teams.length) state.error = failed ? 'load-failed' : 'no-teams';
+        return;
+      }
+
+      if (summaryOutcome.kind === 'failed') {
+        const folderItems = await foldersPromise;
+        if (lifetime.signal.aborted) return;
+        state.folders = [...folderItems].sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
+        state.started = true; onChange();
+        if (!state.teams.length) state.error = failed ? 'load-failed' : 'no-teams';
+        return;
+      }
+
+      // Older server without GET /api/v4/project/coordination/summary: fall back to
+      // routerProjects + globalRouter + routerWatchdog without waiting on folders.
       let routerProjectMap: Map<string, RouterProjectSummary> | null = null;
       const loadRouterProjects = async (): Promise<Map<string, RouterProjectSummary> | null> => {
         if (typeof project.routerProjects !== 'function') return null;
@@ -807,9 +1105,7 @@ export function createWorldLive(onChange: () => void, push: PushPort | null): Wo
         }
       };
       const [folderItems, batchedProjects] = await Promise.all([
-        folders.list().then(items => items as FolderItem[]).catch((error: { status?: number }) => {
-          if (error?.status !== 404) failed = true; return [] as FolderItem[];
-        }),
+        foldersPromise,
         loadRouterProjects(),
         project.globalRouter(lifetime.signal).catch((error: { status?: number }) => {
           if (error?.status !== 404) failed = true; return null;
@@ -868,7 +1164,7 @@ export function createWorldLive(onChange: () => void, push: PushPort | null): Wo
   return {
     state, start,
     refreshAll: () => { for (const team of state.teams) refreshTeam(team); readPayroll(); readActivity(); if (conversationsLoaded) readConversations(); },
-    retryDiscovery: () => { if (!discoveryRunning) void discover(); },
+    retryDiscovery: () => { if (!discoveryRunning) void discover(true); },
     ensureTeamDetails,
     readPayroll,
     readActivity,
@@ -895,6 +1191,11 @@ export function createWorldLive(onChange: () => void, push: PushPort | null): Wo
       },
     },
     stop: () => {
+      if (bgOwnerRegistered) {
+        bgOwnerRegistered = false;
+        const bus = sharedBgActivityBus();
+        bus.liveOwners = Math.max(0, bus.liveOwners - 1);
+      }
       lifetime.abort(); factsFlight?.abort(); factsFlight = null;
       payrollFlight?.abort(); payrollFlight = null;
       queuedRefreshes.length = 0;

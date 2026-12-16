@@ -13653,6 +13653,27 @@
     },
     {
       "method": "GET",
+      "path": "/api/v4/project/coordination/summary",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Read batched owner-scoped coordination overview across Router, Watchdog, and all projects",
+      "tags": [
+        "project"
+      ],
+      "scope": "conversations",
+      "public": false,
+      "requiredScopes": [
+        "conversations"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/projects/coordination_summary.rs",
+      "handler": "project_coordination_summary",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/projects/coordination_summary.rs"
+      ]
+    },
+    {
+      "method": "GET",
       "path": "/api/v4/project/feed",
       "transport": "http",
       "responseContract": "tofu.api/v4",

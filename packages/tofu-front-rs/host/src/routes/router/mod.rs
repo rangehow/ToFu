@@ -48,15 +48,22 @@ pub(super) use office_payroll::OfficePayrollCache;
 pub(super) use office_reports::OfficeReports;
 
 // Cross-module and sibling-submodule re-exports
-use bindings::coordination_binding_page_with_limit;
+pub(in crate::routes) use bindings::{
+    coordination_binding_page_with_limit, json_truthy, resolve_coordination_binding_rows_batch,
+    WORKER_ASSIGNMENT_NAMESPACE,
+};
 pub(crate) use bindings::{
     coordinator_report_destination, global_router_conversation_id, is_ephemeral_probe_conv_id,
     router_home_location, watchdog_home_location, CoordinationBinding,
 };
-pub(super) use bindings::{read_coordination_binding, watchdog_location};
+pub(in crate::routes) use bindings::{read_coordination_binding, watchdog_location};
 pub(crate) use delegation_grants::allows_project_follow_up;
 use office_facts::read_office_facts;
 use office_facts_support::OfficeProjection;
+pub(in crate::routes) use office_facts_support::{
+    list_namespace_records, read_project_dispatch_assignments_for_office_batch,
+};
+pub(in crate::routes) use proactive_questions::QUESTIONS_NAMESPACE;
 
 use bindings::handle_router_projects;
 use delegation_grants::{handle_owner_delegation, handle_owner_delegation_post};
@@ -75,7 +82,7 @@ use watchdog_review::{
 
 pub(super) const PAGE_ROWS: usize = 32;
 /// Native protocol upper bound of `storage.v2` `record.list` (`1..=1000`).
-pub(super) const RECORD_LIST_PROTOCOL_MAX_PAGE: usize = 1000;
+pub(in crate::routes) const RECORD_LIST_PROTOCOL_MAX_PAGE: usize = 1000;
 
 pub(super) enum RouterRoute {
     State,

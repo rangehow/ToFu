@@ -910,6 +910,104 @@
         "translation": {"$ref": "#/$defs/progressTranslation"},
         "taskKeys": {"type": "array", "items": {"$ref": "#/$defs/progressHistoryKey"}, "description": "History identity of each board task, in board order (progressHead.taskKeys; for a head written before task history, each title's first identity). The browser matches a task's deliverables by it."}
       }
+    },
+    "coordinationDeskStatus": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Lightweight seated worker desk status returned by GET /api/v4/project/coordination/summary for initial #/world floor paint.",
+      "required": ["conversationId", "title", "status", "busy", "grantRevision"],
+      "properties": {
+        "conversationId": {"type": "string", "minLength": 1, "maxLength": 256},
+        "title": {"type": "string", "maxLength": 200},
+        "status": {"enum": ["running", "queued", "waiting", "blocked"]},
+        "busy": {"type": "boolean"},
+        "grantRevision": {"type": "integer", "minimum": 1},
+        "assignmentId": {"type": "string", "minLength": 1, "maxLength": 256},
+        "resultRevision": {"type": "integer", "minimum": 0},
+        "turnId": {"type": "string", "minLength": 1, "maxLength": 256},
+        "briefPreview": {"type": "string", "maxLength": 512}
+      }
+    },
+    "coordinationSummaryTrophy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["assignmentId", "recipientId", "title", "resultRevision", "turnId"],
+      "properties": {
+        "assignmentId": {"type": "string", "minLength": 1, "maxLength": 256},
+        "recipientId": {"type": "string", "minLength": 1, "maxLength": 256},
+        "title": {"type": "string", "maxLength": 200},
+        "resultRevision": {"type": "integer", "minimum": 0},
+        "turnId": {"type": "string", "minLength": 1, "maxLength": 256}
+      }
+    },
+    "coordinationSummaryQuestion": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["conversationId", "turnId", "ordinal", "guidanceId", "blocking", "question", "defaultText", "createdAt"],
+      "properties": {
+        "conversationId": {"type": "string", "minLength": 1, "maxLength": 256},
+        "turnId": {"type": "string", "minLength": 1, "maxLength": 256},
+        "ordinal": {"type": "integer", "minimum": 0},
+        "guidanceId": {"type": "string", "minLength": 1, "maxLength": 256},
+        "blocking": {"type": "boolean"},
+        "question": {"type": "string"},
+        "defaultText": {"type": "string"},
+        "createdAt": {"type": "integer", "minimum": 0}
+      }
+    },
+    "coordinationSummaryReport": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["turnId", "ordinal", "title", "kind", "createdAt", "unread"],
+      "properties": {
+        "turnId": {"type": "string", "minLength": 1, "maxLength": 256},
+        "ordinal": {"type": "integer", "minimum": 0},
+        "title": {"type": "string", "minLength": 1, "maxLength": 120},
+        "kind": {"enum": ["progress", "decision", "blocked", "delivery"]},
+        "createdAt": {"type": "integer", "minimum": 0},
+        "unread": {"type": "boolean"}
+      }
+    },
+    "coordinationSummaryProgress": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["board"],
+      "properties": {
+        "board": {"$ref": "#/$defs/progressBoard"},
+        "commitments": {"type": "array", "items": {"$ref": "#/$defs/progressCommitment"}},
+        "translation": {"$ref": "#/$defs/progressTranslation"}
+      }
+    },
+    "coordinationProjectSummary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "projectPath", "conversationId", "bindingRevision", "availability", "busy", "activeWorkers", "deskStatuses", "trophies", "latestReport", "progress", "openQuestionsCount", "openQuestions"],
+      "properties": {
+        "kind": {"enum": ["router", "watchdog", "project"]},
+        "projectPath": {"type": "string", "minLength": 1, "maxLength": 4096},
+        "conversationId": {"type": "string", "maxLength": 256},
+        "bindingRevision": {"type": "integer", "minimum": 0},
+        "availability": {"enum": ["unbound", "available", "unavailable"]},
+        "busy": {"type": "boolean"},
+        "activeWorkers": {"type": "integer", "minimum": 0},
+        "deskStatuses": {"type": "array", "items": {"$ref": "#/$defs/coordinationDeskStatus"}},
+        "trophies": {"type": "array", "items": {"$ref": "#/$defs/coordinationSummaryTrophy"}},
+        "latestReport": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/coordinationSummaryReport"}]},
+        "progress": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/coordinationSummaryProgress"}]},
+        "openQuestionsCount": {"type": "integer", "minimum": 0},
+        "openQuestions": {"type": "array", "items": {"$ref": "#/$defs/coordinationSummaryQuestion"}}
+      }
+    },
+    "coordinationSummary": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Owner-scoped batched coordination overview across Global Router, Watchdog, and every bound project.",
+      "required": ["router", "watchdog", "projects"],
+      "properties": {
+        "router": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/coordinationProjectSummary"}]},
+        "watchdog": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/coordinationProjectSummary"}]},
+        "projects": {"type": "array", "items": {"$ref": "#/$defs/coordinationProjectSummary"}}
+      }
     }
   },
   "reporting": {

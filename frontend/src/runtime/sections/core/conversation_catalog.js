@@ -132,9 +132,16 @@ function _mergeCatalogRow(local, row) {
  * in-flight set is per conversation so a wake for one page never swallows
  * another page's busy rows. */
 const _serverBusyWakesInFlight = new Set();
+const _deferredBusyWakeIds = new Set();
 function _wakeServerBusyConversations(rows) {
   const turnStore = runtimeScope.ConversationTurnStore;
   if (!turnStore?.wakeConversation) return;
+  if (typeof _worldHidesClassicChrome === 'function' && _worldHidesClassicChrome()) {
+    for (const row of rows || []) {
+      if (row?.busy && row.id) _deferredBusyWakeIds.add(row.id);
+    }
+    return;
+  }
   const targets = [];
   for (const row of rows || []) {
     if (!row?.busy || !row.id || _serverBusyWakesInFlight.has(row.id)) continue;
@@ -159,6 +166,13 @@ function _wakeServerBusyConversations(rows) {
     for (const conv of targets) _serverBusyWakesInFlight.delete(conv.id);
   });
 }
+runtimeScope.flushDeferredBusyWakes = () => {
+  if (!_deferredBusyWakeIds.size) return;
+  if (typeof _worldHidesClassicChrome === 'function' && _worldHidesClassicChrome()) return;
+  const pending = [..._deferredBusyWakeIds].map((id) => ({ id, busy: true }));
+  _deferredBusyWakeIds.clear();
+  _wakeServerBusyConversations(pending);
+};
 
 /** Merge any folder/pagination/catalog rows through the same shell rules. */
 function mergeConversationCatalogRows(rows) {

@@ -11,6 +11,9 @@ use url::Url;
 pub const CONFIG_NAMESPACE: &str = "resource_fabric.remote_access.config.v1";
 pub const SECRET_PURPOSE: &str = "remote_access.tunnel_secret";
 pub const MOBILE_TOKEN_PREFIX: &str = "Mobile / Remote Access";
+pub const ERROR_CODE_QUICK_TUNNEL_RATE_LIMITED: &str = "quick_tunnel_rate_limited";
+pub const QUICK_TUNNEL_RATE_LIMITED_DETAIL: &str =
+    "Cloudflare Quick Tunnel (trycloudflare.com) temporarily rate-limited this egress IP (HTTP 429).";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -77,12 +80,40 @@ impl CloudflareProtocol {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoteAccessBinary {
+    Cloudflared,
+    Tailscale,
+    Frpc,
+}
+
+impl RemoteAccessBinary {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Cloudflared => "cloudflared",
+            Self::Tailscale => "tailscale",
+            Self::Frpc => "frpc",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "cloudflared" | "cloudflare" => Some(Self::Cloudflared),
+            "tailscale" | "tailscaled" | "ts" => Some(Self::Tailscale),
+            "frpc" | "frp" => Some(Self::Frpc),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TunnelState {
     #[default]
     Stopped,
     Starting,
+    NeedsAuth,
     Running,
     Error,
 }
@@ -95,6 +126,10 @@ pub struct RemoteAccessConfig {
     pub auto_start: bool,
     #[serde(default)]
     pub cloudflare_protocol: CloudflareProtocol,
+    /// When true, Cloudflare Quick Tunnel bypasses saved/inherited outbound
+    /// proxy environment variables and connects directly to Cloudflare.
+    #[serde(default)]
+    pub direct_mode: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_public_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -120,6 +155,7 @@ impl RemoteAccessConfig {
             provider: self.provider,
             auto_start: self.auto_start,
             cloudflare_protocol: self.cloudflare_protocol,
+            direct_mode: self.direct_mode,
             custom_public_url: self.custom_public_url.clone(),
             has_cloudflare_token: self
                 .sealed_cloudflare_token
@@ -143,6 +179,8 @@ pub struct RemoteAccessConfigView {
     pub provider: TunnelProvider,
     pub auto_start: bool,
     pub cloudflare_protocol: CloudflareProtocol,
+    #[serde(default)]
+    pub direct_mode: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_public_url: Option<String>,
     pub has_cloudflare_token: bool,
@@ -171,7 +209,15 @@ pub struct BinaryStatus {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TailscaleProbe {
     pub installed: bool,
+    #[serde(default)]
+    pub daemon_installed: bool,
     pub running: bool,
+    #[serde(default)]
+    pub managed_userspace: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dns_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -191,7 +237,15 @@ pub struct TunnelRuntimeSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_qr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress_mode: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recent_logs: Vec<String>,
 }
@@ -260,6 +314,61 @@ pub fn extract_trycloudflare_url(line: &str) -> Option<String> {
     }
     Some(format!("https://{host}"))
 }
+
+/// Extract a Tailscale interactive login URL (`https://login.tailscale.com/...`)
+/// from `tailscale up` output or status JSON.
+pub fn extract_tailscale_auth_url(line: &str) -> Option<String> {
+    let start = line.find("https://")?;
+    let tail = &line[start..];
+    let candidate: String = tail
+        .chars()
+        .take_while(|c| {
+            !c.is_whitespace() && !matches!(*c, '"' | '\'' | ')' | ']' | '>' | ',' | ';')
+        })
+        .collect();
+    let parsed = Url::parse(&candidate).ok()?;
+    if parsed.scheme() != "https" || !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    if host != "login.tailscale.com" && !host.ends_with(".tailscale.com") {
+        return None;
+    }
+    if parsed.path().len() <= 1 {
+        return None;
+    }
+    Some(candidate)
+}
+
+/// Official Tailscale static tarball architecture key under
+/// `https://pkgs.tailscale.com/stable/?mode=json` (`Tarballs.<arch>`).
+pub fn tailscale_static_arch(os: &str, arch: &str) -> Option<&'static str> {
+    match (os, arch) {
+        ("linux", "x86_64") => Some("amd64"),
+        ("linux", "aarch64") => Some("arm64"),
+        ("linux", "arm") => Some("arm"),
+        ("linux", "x86") => Some("386"),
+        _ => None,
+    }
+}
+
+/// Official `fatedier/frp` GitHub Release tarball filename suffix for the host
+/// OS/architecture.
+pub fn frpc_release_asset_suffix(os: &str, arch: &str) -> Option<&'static str> {
+    match (os, arch) {
+        ("linux", "x86_64") => Some("_linux_amd64.tar.gz"),
+        ("linux", "aarch64") => Some("_linux_arm64.tar.gz"),
+        ("macos", "x86_64") => Some("_darwin_amd64.tar.gz"),
+        ("macos", "aarch64") => Some("_darwin_arm64.tar.gz"),
+        _ => None,
+    }
+}
+
+/// Official Tailscale mobile client download URLs for phone QR scanning.
+pub const TAILSCALE_DOWNLOAD_UNIVERSAL_URL: &str = "https://tailscale.com/download";
+pub const TAILSCALE_DOWNLOAD_IOS_URL: &str = "https://apps.apple.com/app/tailscale/id1475387142";
+pub const TAILSCALE_DOWNLOAD_ANDROID_URL: &str =
+    "https://play.google.com/store/apps/details?id=com.tailscale.ipn";
 
 /// Validate an FRP hostname/IP string cleanly against control chars and TOML quotes.
 pub fn validate_hostname(raw: &str) -> Result<String, &'static str> {
@@ -362,6 +471,47 @@ pub fn cloudflared_release_download(os: &str, arch: &str) -> Option<(&'static st
     }
 }
 
+/// Detect Cloudflare Quick Tunnel (`api.trycloudflare.com`) HTTP 429 /
+/// rate-limit errors in `cloudflared` output lines.
+pub fn is_quick_tunnel_rate_limited(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    let has_429_or_limit = lower.contains("429")
+        || lower.contains("too many requests")
+        || lower.contains("rate limit")
+        || lower.contains("rate-limit");
+    if !has_429_or_limit {
+        return false;
+    }
+    lower.contains("quick tunnel")
+        || lower.contains("trycloudflare")
+        || lower.contains("status 429")
+        || lower.contains("status code 429")
+        || lower.contains("http 429")
+        || lower.contains("429 too many requests")
+}
+
+/// Inspect diagnostic logs for a known structured tunnel error code and clean
+/// human-readable summary.
+pub fn classify_tunnel_logs<'a, I>(
+    provider: TunnelProvider,
+    logs: I,
+) -> Option<(&'static str, &'static str)>
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    if provider == TunnelProvider::CloudflareQuick {
+        for line in logs {
+            if is_quick_tunnel_rate_limited(line) {
+                return Some((
+                    ERROR_CODE_QUICK_TUNNEL_RATE_LIMITED,
+                    QUICK_TUNNEL_RATE_LIMITED_DETAIL,
+                ));
+            }
+        }
+    }
+    None
+}
+
 /// Scrub accidental tokens/bearer strings from child tunnel logs before storing in memory.
 pub fn scrub_log_line(raw: &str) -> String {
     let trimmed = raw.trim();
@@ -434,6 +584,90 @@ mod tests {
         assert_eq!(
             scrub_log_line("INF Registered tunnel connection connIndex=0"),
             "INF Registered tunnel connection connIndex=0"
+        );
+    }
+
+    #[test]
+    fn detects_quick_tunnel_429_and_classifies_logs() {
+        assert!(is_quick_tunnel_rate_limited(
+            "quick tunnel provisioning failed with status 429"
+        ));
+        assert!(is_quick_tunnel_rate_limited(
+            "2026-12-16T14:26:09Z ERR failed to request quick Tunnel: 429 Too Many Requests"
+        ));
+        assert!(is_quick_tunnel_rate_limited(
+            "api.trycloudflare.com returned status code 429"
+        ));
+        assert!(!is_quick_tunnel_rate_limited(
+            "2026-12-16T14:26:09Z INF Requesting new quick Tunnel on trycloudflare.com..."
+        ));
+        assert!(!is_quick_tunnel_rate_limited(
+            "INF Registered tunnel connection connIndex=0"
+        ));
+
+        let logs = [
+            "2026-12-16T14:26:09Z INF Requesting new quick Tunnel on trycloudflare.com...",
+            "quick tunnel provisioning failed with status 429",
+        ];
+        let classified = classify_tunnel_logs(TunnelProvider::CloudflareQuick, logs);
+        assert_eq!(
+            classified,
+            Some((
+                ERROR_CODE_QUICK_TUNNEL_RATE_LIMITED,
+                QUICK_TUNNEL_RATE_LIMITED_DETAIL
+            ))
+        );
+        assert_eq!(
+            classify_tunnel_logs(TunnelProvider::CloudflareNamed, logs),
+            None
+        );
+
+        // Legacy persisted config without `direct_mode` defaults to false.
+        let legacy: RemoteAccessConfig =
+            serde_json::from_str(r#"{"provider":"cloudflare_quick"}"#).unwrap();
+        assert!(!legacy.direct_mode);
+        assert!(!legacy.to_public_view().direct_mode);
+    }
+
+    #[test]
+    fn extracts_tailscale_auth_url_and_maps_release_targets() {
+        let line = "To authenticate, visit:\n\thttps://login.tailscale.com/a/12345abcdef6789";
+        assert_eq!(
+            extract_tailscale_auth_url(line).as_deref(),
+            Some("https://login.tailscale.com/a/12345abcdef6789")
+        );
+        assert_eq!(
+            extract_tailscale_auth_url("https://evil.example.com/a/12345"),
+            None
+        );
+        assert_eq!(
+            extract_tailscale_auth_url("https://login.tailscale.com/"),
+            None
+        );
+
+        assert_eq!(tailscale_static_arch("linux", "x86_64"), Some("amd64"));
+        assert_eq!(tailscale_static_arch("linux", "aarch64"), Some("arm64"));
+        assert_eq!(tailscale_static_arch("windows", "x86_64"), None);
+
+        assert_eq!(
+            frpc_release_asset_suffix("linux", "x86_64"),
+            Some("_linux_amd64.tar.gz")
+        );
+        assert_eq!(
+            frpc_release_asset_suffix("macos", "aarch64"),
+            Some("_darwin_arm64.tar.gz")
+        );
+        assert_eq!(
+            RemoteAccessBinary::parse("tailscale"),
+            Some(RemoteAccessBinary::Tailscale)
+        );
+        assert_eq!(
+            RemoteAccessBinary::parse("frpc"),
+            Some(RemoteAccessBinary::Frpc)
+        );
+        assert_eq!(
+            RemoteAccessBinary::parse("cloudflared"),
+            Some(RemoteAccessBinary::Cloudflared)
         );
     }
 }

@@ -9,7 +9,10 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
-use crate::difflib_compat::{OpTag, SequenceMatcher};
+use crate::difflib_compat::{OpTag, Opcode, SequenceMatcher};
+
+/// Standard POSIX unified diff (`diff -u` / Git) hunk context line count.
+pub const DIFF_CONTEXT_LINES: usize = 3;
 
 fn unicode_escape_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
@@ -160,9 +163,29 @@ pub fn describe_duplicate_matches(
     if n == 0 || content_lines.len() < n {
         return String::new();
     }
-    let starts: Vec<usize> = (0..=content_lines.len() - n)
+    let mut starts: Vec<usize> = (0..=content_lines.len() - n)
         .filter(|&i| content_lines[i..i + n] == search_lines[..])
         .collect();
+    if starts.is_empty() && !search.is_empty() {
+        let mut seen = BTreeSet::new();
+        for (byte_pos, _) in content.match_indices(search) {
+            let ln = content[..byte_pos].bytes().filter(|&b| b == b'\n').count();
+            if ln + n <= content_lines.len() {
+                seen.insert(ln);
+            }
+        }
+        starts = seen.into_iter().collect();
+    }
+    if starts.is_empty() {
+        starts = (0..=content_lines.len() - n)
+            .filter(|&i| {
+                content_lines[i..i + n]
+                    .iter()
+                    .zip(search_lines.iter())
+                    .all(|(a, b)| a.trim() == b.trim())
+            })
+            .collect();
+    }
     if starts.is_empty() {
         return String::new();
     }
@@ -954,6 +977,1094 @@ pub fn invalid_edit_entry_msg(i: usize, is_str: bool, type_name: &str, expected:
     }
 }
 
+// ── Logical Line Helpers, Patience-Anchored Diff & Post-Edit Hunk Receipts ───
+
+/// Split `s` into logical lines matching `str::lines()` (ignoring a single
+/// trailing `\n` or `\r\n` and stripping per-line trailing `\r`).
+pub fn split_logical_lines(s: &str) -> Vec<&str> {
+    if s.is_empty() {
+        return Vec::new();
+    }
+    let body = s
+        .strip_suffix("\r\n")
+        .or_else(|| s.strip_suffix('\n'))
+        .unwrap_or(s);
+    body.split('\n')
+        .map(|l| l.strip_suffix('\r').unwrap_or(l))
+        .collect()
+}
+
+/// Return `(start_byte, end_byte)` ranges for every 1-based logical line in
+/// `content`, where each slice includes its trailing `\n` / `\r\n` if present.
+/// Concatenating all ranges reproduces `content` byte-for-byte.
+pub fn line_byte_ranges(content: &str) -> Vec<(usize, usize)> {
+    if content.is_empty() {
+        return Vec::new();
+    }
+    let bytes = content.as_bytes();
+    let mut ranges = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\n' {
+            ranges.push((start, i + 1));
+            start = i + 1;
+        }
+        i += 1;
+    }
+    if start < bytes.len() {
+        ranges.push((start, bytes.len()));
+    }
+    ranges
+}
+
+fn push_opcode_merged(out: &mut Vec<Opcode>, op: Opcode) {
+    if op.i1 == op.i2 && op.j1 == op.j2 {
+        return;
+    }
+    if op.tag == OpTag::Equal {
+        if let Some(last) = out.last_mut() {
+            if last.tag == OpTag::Equal && last.i2 == op.i1 && last.j2 == op.j1 {
+                last.i2 = op.i2;
+                last.j2 = op.j2;
+                return;
+            }
+        }
+    }
+    out.push(op);
+}
+
+fn emit_gap_opcodes(a: &[&str], b: &[&str], i_off: usize, j_off: usize, out: &mut Vec<Opcode>) {
+    if a.is_empty() && b.is_empty() {
+        return;
+    }
+    if a.is_empty() {
+        push_opcode_merged(
+            out,
+            Opcode {
+                tag: OpTag::Insert,
+                i1: i_off,
+                i2: i_off,
+                j1: j_off,
+                j2: j_off + b.len(),
+            },
+        );
+        return;
+    }
+    if b.is_empty() {
+        push_opcode_merged(
+            out,
+            Opcode {
+                tag: OpTag::Delete,
+                i1: i_off,
+                i2: i_off + a.len(),
+                j1: j_off,
+                j2: j_off,
+            },
+        );
+        return;
+    }
+    for op in SequenceMatcher::new(a, b).get_opcodes() {
+        push_opcode_merged(
+            out,
+            Opcode {
+                tag: op.tag,
+                i1: i_off + op.i1,
+                i2: i_off + op.i2,
+                j1: j_off + op.j1,
+                j2: j_off + op.j2,
+            },
+        );
+    }
+}
+
+/// Exact line-level diff opcodes between `before` and `after` using common
+/// prefix/suffix trimming + Patience unique-line LIS anchoring + `SequenceMatcher`
+/// gap fill (zero tuning knobs, fast on arbitrarily large files).
+pub fn compute_line_opcodes(before: &[&str], after: &[&str]) -> Vec<Opcode> {
+    let mut prefix = 0usize;
+    let min_len = before.len().min(after.len());
+    while prefix < min_len && before[prefix] == after[prefix] {
+        prefix += 1;
+    }
+    let mut suffix = 0usize;
+    let rem_a = before.len() - prefix;
+    let rem_b = after.len() - prefix;
+    let max_suffix = rem_a.min(rem_b);
+    while suffix < max_suffix
+        && before[before.len() - 1 - suffix] == after[after.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+
+    let mut out = Vec::new();
+    if prefix > 0 {
+        push_opcode_merged(
+            &mut out,
+            Opcode {
+                tag: OpTag::Equal,
+                i1: 0,
+                i2: prefix,
+                j1: 0,
+                j2: prefix,
+            },
+        );
+    }
+
+    let a_mid = &before[prefix..before.len() - suffix];
+    let b_mid = &after[prefix..after.len() - suffix];
+
+    if a_mid.is_empty() || b_mid.is_empty() {
+        emit_gap_opcodes(a_mid, b_mid, prefix, prefix, &mut out);
+    } else {
+        // Patience unique-line LIS anchors keep worst-case runtime fast even on
+        // very large files with distant hunks.
+        let mut a_counts: std::collections::HashMap<&str, (usize, usize)> =
+            std::collections::HashMap::with_capacity(a_mid.len());
+        for (idx, &line) in a_mid.iter().enumerate() {
+            let entry = a_counts.entry(line).or_insert((0, idx));
+            entry.0 += 1;
+        }
+        let mut b_counts: std::collections::HashMap<&str, (usize, usize)> =
+            std::collections::HashMap::with_capacity(b_mid.len());
+        for (idx, &line) in b_mid.iter().enumerate() {
+            let entry = b_counts.entry(line).or_insert((0, idx));
+            entry.0 += 1;
+        }
+        let mut pairs: Vec<(usize, usize)> = Vec::new();
+        for (ai, &line) in a_mid.iter().enumerate() {
+            if let (Some(&(1, _)), Some(&(1, bi))) = (a_counts.get(line), b_counts.get(line)) {
+                pairs.push((ai, bi));
+            }
+        }
+
+        let mut tails: Vec<usize> = Vec::new();
+        let mut prev: Vec<Option<usize>> = vec![None; pairs.len()];
+        for (k, &(_, bi)) in pairs.iter().enumerate() {
+            let pos = tails.partition_point(|&t| pairs[t].1 < bi);
+            if pos > 0 {
+                prev[k] = Some(tails[pos - 1]);
+            }
+            if pos == tails.len() {
+                tails.push(k);
+            } else {
+                tails[pos] = k;
+            }
+        }
+
+        let mut lis_anchors: Vec<(usize, usize)> = Vec::with_capacity(tails.len());
+        let mut cur = tails.last().copied();
+        while let Some(idx) = cur {
+            lis_anchors.push(pairs[idx]);
+            cur = prev[idx];
+        }
+        lis_anchors.reverse();
+
+        let mut cur_a = 0usize;
+        let mut cur_b = 0usize;
+        for (ai, bi) in lis_anchors {
+            if ai < cur_a || bi < cur_b {
+                continue;
+            }
+            let mut lo_a = ai;
+            let mut lo_b = bi;
+            while lo_a > cur_a && lo_b > cur_b && a_mid[lo_a - 1] == b_mid[lo_b - 1] {
+                lo_a -= 1;
+                lo_b -= 1;
+            }
+            let mut hi_a = ai + 1;
+            let mut hi_b = bi + 1;
+            while hi_a < a_mid.len() && hi_b < b_mid.len() && a_mid[hi_a] == b_mid[hi_b] {
+                hi_a += 1;
+                hi_b += 1;
+            }
+            emit_gap_opcodes(
+                &a_mid[cur_a..lo_a],
+                &b_mid[cur_b..lo_b],
+                prefix + cur_a,
+                prefix + cur_b,
+                &mut out,
+            );
+            push_opcode_merged(
+                &mut out,
+                Opcode {
+                    tag: OpTag::Equal,
+                    i1: prefix + lo_a,
+                    i2: prefix + hi_a,
+                    j1: prefix + lo_b,
+                    j2: prefix + hi_b,
+                },
+            );
+            cur_a = hi_a;
+            cur_b = hi_b;
+        }
+        emit_gap_opcodes(
+            &a_mid[cur_a..],
+            &b_mid[cur_b..],
+            prefix + cur_a,
+            prefix + cur_b,
+            &mut out,
+        );
+    }
+
+    if suffix > 0 {
+        push_opcode_merged(
+            &mut out,
+            Opcode {
+                tag: OpTag::Equal,
+                i1: before.len() - suffix,
+                i2: before.len(),
+                j1: after.len() - suffix,
+                j2: after.len(),
+            },
+        );
+    }
+    out
+}
+
+/// Structured post-edit hunk carrying exact shifted 1-based line coordinates
+/// and surrounding context lines from the post-edit file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PostEditHunk {
+    /// 1-based start line in pre-edit text (0 when inserting at BOF).
+    pub old_start: usize,
+    /// Number of lines replaced/removed from pre-edit text.
+    pub old_len: usize,
+    /// 1-based start line in post-edit text (for pure deletion, the surviving
+    /// line index where the deleted block sat, or 0 if file is now empty).
+    pub new_start: usize,
+    /// Number of lines in the post-edit changed span.
+    pub new_len: usize,
+    /// Shift of this hunk's start relative to its pre-edit start due to
+    /// earlier hunks (`new_j1 - old_i1`).
+    pub line_shift: isize,
+    /// Net line delta introduced by this hunk (`new_len - old_len`).
+    pub line_delta: isize,
+    /// Numbered post-edit snippet lines `(1-based line_no, is_changed, text)`.
+    pub lines: Vec<(usize, bool, String)>,
+}
+
+/// Compute grouped post-edit hunks with `context_lines` of surrounding context
+/// in the final post-edit coordinate space.
+pub fn compute_post_edit_hunks(
+    before: &str,
+    after: &str,
+    context_lines: usize,
+) -> Vec<PostEditHunk> {
+    let before_lines = split_logical_lines(before);
+    let after_lines = split_logical_lines(after);
+    let opcodes = compute_line_opcodes(&before_lines, &after_lines);
+
+    struct Group {
+        i1: usize,
+        i2: usize,
+        j1: usize,
+        j2: usize,
+        ctx_lo: usize,
+        ctx_hi: usize,
+        changed: Vec<(usize, usize)>,
+    }
+
+    let mut groups: Vec<Group> = Vec::new();
+    for op in opcodes {
+        if op.tag == OpTag::Equal {
+            continue;
+        }
+        let ctx_lo = op.j1.saturating_sub(context_lines);
+        let ctx_hi = (op.j2 + context_lines).min(after_lines.len());
+        if let Some(last) = groups.last_mut() {
+            if last.ctx_hi >= ctx_lo {
+                last.i2 = op.i2;
+                last.j2 = op.j2;
+                last.ctx_hi = last.ctx_hi.max(ctx_hi);
+                if op.j1 < op.j2 {
+                    last.changed.push((op.j1, op.j2));
+                }
+                continue;
+            }
+        }
+        let changed = if op.j1 < op.j2 {
+            vec![(op.j1, op.j2)]
+        } else {
+            Vec::new()
+        };
+        groups.push(Group {
+            i1: op.i1,
+            i2: op.i2,
+            j1: op.j1,
+            j2: op.j2,
+            ctx_lo,
+            ctx_hi,
+            changed,
+        });
+    }
+
+    groups
+        .into_iter()
+        .map(|g| {
+            let old_len = g.i2.saturating_sub(g.i1);
+            let new_len = g.j2.saturating_sub(g.j1);
+            let old_start = if old_len == 0 { g.i1 } else { g.i1 + 1 };
+            let new_start = if after_lines.is_empty() {
+                0
+            } else if new_len == 0 {
+                (g.j1 + 1).min(after_lines.len())
+            } else {
+                g.j1 + 1
+            };
+            let line_shift = (g.j1 as isize) - (g.i1 as isize);
+            let line_delta = (new_len as isize) - (old_len as isize);
+            let mut lines = Vec::with_capacity(g.ctx_hi.saturating_sub(g.ctx_lo));
+            for (offset, text) in after_lines[g.ctx_lo..g.ctx_hi].iter().enumerate() {
+                let idx = g.ctx_lo + offset;
+                let is_changed = g.changed.iter().any(|&(lo, hi)| idx >= lo && idx < hi);
+                lines.push((idx + 1, is_changed, (*text).to_owned()));
+            }
+            PostEditHunk {
+                old_start,
+                old_len,
+                new_start,
+                new_len,
+                line_shift,
+                line_delta,
+                lines,
+            }
+        })
+        .collect()
+}
+
+/// Format a compact, LLM-readable post-edit receipt showing exact shifted
+/// 1-based line numbers and a 3-line numbered context snippet around each
+/// changed hunk.
+pub fn format_post_edit_hunk_receipt(rel_path: &str, before: &str, after: &str) -> String {
+    let hunks = compute_post_edit_hunks(before, after, DIFF_CONTEXT_LINES);
+    if hunks.is_empty() {
+        return String::new();
+    }
+    let after_total = split_logical_lines(after).len();
+    let mut blocks = Vec::with_capacity(hunks.len());
+    for hunk in hunks {
+        let new_span = if hunk.new_len == 0 {
+            format!("L{} (deleted {})", hunk.new_start, hunk.old_len)
+        } else if hunk.new_len == 1 {
+            format!("L{}", hunk.new_start)
+        } else {
+            format!("L{}-{}", hunk.new_start, hunk.new_start + hunk.new_len - 1)
+        };
+        let old_part = if hunk.old_len == 0 {
+            if hunk.old_start == 0 {
+                "inserted at BOF".to_owned()
+            } else {
+                format!("inserted after L{}", hunk.old_start)
+            }
+        } else if hunk.old_len == 1 {
+            format!("was L{}", hunk.old_start)
+        } else {
+            format!(
+                "was L{}-{}",
+                hunk.old_start,
+                hunk.old_start + hunk.old_len - 1
+            )
+        };
+        let shift_part = if hunk.line_shift != 0 {
+            format!(", shifted {:+}", hunk.line_shift)
+        } else {
+            String::new()
+        };
+        let delta_part = if hunk.line_delta != 0 {
+            format!(", delta {:+}", hunk.line_delta)
+        } else {
+            String::new()
+        };
+        let mut block = format!(
+            "@@ {rel_path}:{new_span} ({old_part}{shift_part}{delta_part}; {after_total} lines) @@"
+        );
+        if hunk.lines.is_empty() {
+            block.push_str("\n  (file is now empty)");
+        } else {
+            for (line_no, is_changed, text) in hunk.lines {
+                let marker = if is_changed { '+' } else { ' ' };
+                block.push_str(&format!("\n{marker}{line_no:>4}\t{text}"));
+            }
+        }
+        blocks.push(block);
+    }
+    blocks.join("\n")
+}
+
+/// Format a compact numbered boundary snippet for a newly created file
+/// (reusing `DIFF_CONTEXT_LINES` for head/tail boundaries on longer files).
+pub fn format_created_file_snippet(rel_path: &str, after: &str) -> String {
+    let after_lines = split_logical_lines(after);
+    let total = after_lines.len();
+    if total == 0 {
+        return format!("@@ {rel_path} (created; 0 lines) @@");
+    }
+    let span = if total == 1 {
+        "L1".to_owned()
+    } else {
+        format!("L1-{total}")
+    };
+    let mut out = format!("@@ {rel_path}:{span} (created; {total} lines) @@");
+    if total <= DIFF_CONTEXT_LINES * 2 + 1 {
+        for (idx, line) in after_lines.iter().enumerate() {
+            out.push_str(&format!("\n+{:>4}\t{line}", idx + 1));
+        }
+    } else {
+        for (idx, line) in after_lines[..DIFF_CONTEXT_LINES].iter().enumerate() {
+            out.push_str(&format!("\n+{:>4}\t{line}", idx + 1));
+        }
+        let omitted = total - DIFF_CONTEXT_LINES * 2;
+        out.push_str(&format!("\n  ... ({omitted} line(s) omitted) ..."));
+        let tail_start = total - DIFF_CONTEXT_LINES;
+        for (offset, line) in after_lines[tail_start..].iter().enumerate() {
+            out.push_str(&format!("\n+{:>4}\t{line}", tail_start + offset + 1));
+        }
+    }
+    out
+}
+
+/// Format a compact shifted-line receipt for a moved/renamed file (with or
+/// without concurrent content updates).
+pub fn format_moved_file_receipt(
+    old_rel: &str,
+    new_rel: &str,
+    before: &str,
+    after: &str,
+) -> String {
+    let total = split_logical_lines(after).len();
+    let hunks = format_post_edit_hunk_receipt(new_rel, before, after);
+    if hunks.is_empty() {
+        format!("@@ {old_rel} -> {new_rel} (moved; {total} lines) @@")
+    } else {
+        format!("@@ {old_rel} -> {new_rel} (moved + updated; {total} lines) @@\n{hunks}")
+    }
+}
+
+// ── Line-Range Scoped Diff ───────────────────────────────────────────────────
+
+fn describe_duplicate_matches_with_offset(
+    content: &str,
+    search: &str,
+    context: usize,
+    max_show: usize,
+    line_offset: usize,
+) -> String {
+    let search_lines: Vec<&str> = search.split('\n').collect();
+    let n = search_lines.len();
+    let content_lines: Vec<&str> = content.split('\n').collect();
+    if n == 0 || content_lines.len() < n {
+        return String::new();
+    }
+    let mut starts: Vec<usize> = (0..=content_lines.len() - n)
+        .filter(|&i| content_lines[i..i + n] == search_lines[..])
+        .collect();
+    if starts.is_empty() && !search.is_empty() {
+        let mut seen = BTreeSet::new();
+        for (byte_pos, _) in content.match_indices(search) {
+            let ln = content[..byte_pos].bytes().filter(|&b| b == b'\n').count();
+            if ln + n <= content_lines.len() {
+                seen.insert(ln);
+            }
+        }
+        starts = seen.into_iter().collect();
+    }
+    if starts.is_empty() {
+        starts = (0..=content_lines.len() - n)
+            .filter(|&i| {
+                content_lines[i..i + n]
+                    .iter()
+                    .zip(search_lines.iter())
+                    .all(|(a, b)| a.trim() == b.trim())
+            })
+            .collect();
+    }
+    if starts.is_empty() {
+        return String::new();
+    }
+
+    let mut parts: Vec<String> = Vec::new();
+    for (idx, &start) in starts.iter().take(max_show).enumerate() {
+        let lo = start.saturating_sub(context);
+        let hi = content_lines.len().min(start + n + context);
+        let mut block = Vec::with_capacity(hi - lo);
+        for (ln, line) in content_lines[lo..hi].iter().enumerate() {
+            let abs_ln = lo + ln;
+            let marker = if abs_ln >= start && abs_ln < start + n {
+                '>'
+            } else {
+                ' '
+            };
+            block.push(format!("{marker} {}: {line}", line_offset + abs_ln + 1));
+        }
+        parts.push(format!(
+            "Match {} (line {}):\n{}",
+            idx + 1,
+            line_offset + start + 1,
+            block.join("\n")
+        ));
+    }
+    let mut out = parts.join("\n\n");
+    if starts.len() > max_show {
+        out.push_str(&format!(
+            "\n\n… and {} more match(es).",
+            starts.len() - max_show
+        ));
+    }
+    out
+}
+
+/// Run the 6-rung drift-tolerant `compute_diff` scoped strictly to the 1-based
+/// inclusive `[start_line..=end_line]` slice of `content_in`, preserving bytes
+/// and line endings outside the slice verbatim.
+pub fn compute_diff_in_line_range(
+    content_in: &str,
+    rel_path: &str,
+    search_in: &str,
+    replace: &str,
+    replace_all: bool,
+    start_line: Option<usize>,
+    end_line: Option<usize>,
+) -> Value {
+    if start_line.is_none() && end_line.is_none() {
+        return compute_diff(content_in, rel_path, search_in, replace, replace_all);
+    }
+    if start_line == Some(0) || end_line == Some(0) {
+        return json!({
+            "ok": false,
+            "action": "apply_diff",
+            "path": rel_path,
+            "error": "start_line and end_line are 1-based and must be >= 1.",
+            "errorKind": EK_INVALID_EDIT,
+        });
+    }
+    if let (Some(s), Some(e)) = (start_line, end_line) {
+        if s > e {
+            return json!({
+                "ok": false,
+                "action": "apply_diff",
+                "path": rel_path,
+                "error": format!("start_line ({s}) must be <= end_line ({e})."),
+                "errorKind": EK_INVALID_EDIT,
+            });
+        }
+    }
+
+    let ranges = line_byte_ranges(content_in);
+    let total_lines = ranges.len();
+    let s = start_line.unwrap_or(1);
+    if total_lines == 0 || s > total_lines {
+        return json!({
+            "ok": false,
+            "action": "apply_diff",
+            "path": rel_path,
+            "error": format!("start_line ({s}) exceeds file length ({total_lines} lines)."),
+            "errorKind": EK_INVALID_EDIT,
+        });
+    }
+    let e = end_line.unwrap_or(total_lines).min(total_lines);
+    let byte_lo = ranges[s - 1].0;
+    let byte_hi = ranges[e - 1].1;
+    let slice = &content_in[byte_lo..byte_hi];
+    let slice_uses_crlf = slice.contains("\r\n");
+
+    let mut outcome = compute_diff(slice, rel_path, search_in, replace, replace_all);
+    if outcome.get("ok").and_then(Value::as_bool) == Some(true) {
+        let new_slice = outcome
+            .get("new_content")
+            .and_then(Value::as_str)
+            .unwrap_or(slice);
+        let restored_slice: Cow<'_, str> =
+            if slice_uses_crlf && !new_slice.contains("\r\n") && new_slice.contains('\n') {
+                Cow::Owned(new_slice.replace('\n', "\r\n"))
+            } else {
+                Cow::Borrowed(new_slice)
+            };
+        let mut full_new =
+            String::with_capacity(byte_lo + restored_slice.len() + (content_in.len() - byte_hi));
+        full_new.push_str(&content_in[..byte_lo]);
+        full_new.push_str(&restored_slice);
+        full_new.push_str(&content_in[byte_hi..]);
+
+        if let Some(obj) = outcome.as_object_mut() {
+            obj.insert("new_content".into(), Value::String(full_new));
+            obj.insert(
+                "original_content".into(),
+                Value::String(content_in.to_owned()),
+            );
+            obj.insert("pre_edit_text".into(), Value::String(content_in.to_owned()));
+            obj.insert("old_lines".into(), json!(total_lines));
+            obj.insert("scope_start_line".into(), json!(s));
+            obj.insert("scope_end_line".into(), json!(e));
+        }
+        return outcome;
+    }
+
+    let err_kind = outcome
+        .get("errorKind")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if err_kind == EK_AMBIGUOUS_MATCH {
+        let norm_slice = normalize_crlf(slice);
+        let norm_search = normalize_crlf(search_in);
+        let locs = describe_duplicate_matches_with_offset(&norm_slice, &norm_search, 2, 5, s - 1);
+        let mut msg = format!(
+            "Search text matches multiple locations within lines {s}-{e} of {rel_path}. Narrow start_line/end_line, add surrounding lines, or set replace_all=true."
+        );
+        if !locs.is_empty() {
+            msg.push_str("\n\n");
+            msg.push_str(&locs);
+        }
+        return json!({
+            "ok": false,
+            "action": "apply_diff",
+            "path": rel_path,
+            "error": msg,
+            "errorKind": EK_AMBIGUOUS_MATCH,
+            "scope_start_line": s,
+            "scope_end_line": e,
+        });
+    }
+
+    if let Some(obj) = outcome.as_object_mut() {
+        obj.insert("scope_start_line".into(), json!(s));
+        obj.insert("scope_end_line".into(), json!(e));
+    }
+    outcome
+}
+
+// ── Dual-Format Patch Parser: Unified Diff + OpenAI/Codex V4A Grammar ────────
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PatchFormat {
+    UnifiedDiff,
+    CodexV4a,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FilePatchAction {
+    Add,
+    Delete,
+    Update { move_to: Option<String> },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedPatchHunk {
+    /// Optional 1-based `old_start` line number from `@@ -<old_start>,... @@`.
+    pub old_start: Option<usize>,
+    /// Optional semantic scope headers from Codex V4A `@@ <header>` lines.
+    pub context_headers: Vec<String>,
+    /// Expected pre-edit lines (context + removed).
+    pub old_lines: Vec<String>,
+    /// Replacement post-edit lines (context + added).
+    pub new_lines: Vec<String>,
+    /// True when terminated by Codex V4A `*** End of File`.
+    pub is_eof: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedFilePatch {
+    pub rel_path: String,
+    pub action: FilePatchAction,
+    pub hunks: Vec<ParsedPatchHunk>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedPatch {
+    pub format: PatchFormat,
+    pub files: Vec<ParsedFilePatch>,
+}
+
+/// Parse the 1-based `old_start` line number from a unified diff hunk header
+/// (`@@ -old_start[,old_len] +new_start[,new_len] @@`). Returns `None` when
+/// omitted or `0` (pure file creation).
+pub fn parse_hunk_old_start(header: &str) -> Option<usize> {
+    let rest = header.strip_prefix("@@ ")?;
+    for token in rest.split_whitespace() {
+        if let Some(old_spec) = token.strip_prefix('-') {
+            let num_part = old_spec.split(',').next()?;
+            let line = num_part.parse::<usize>().ok()?;
+            return (line >= 1).then_some(line);
+        }
+    }
+    None
+}
+
+fn is_numeric_unified_hunk_header(header: &str) -> bool {
+    let Some(rest) = header.strip_prefix("@@ ") else {
+        return false;
+    };
+    let mut saw_minus = false;
+    let mut saw_plus = false;
+    for token in rest.split_whitespace() {
+        if token == "@@" {
+            return saw_minus || saw_plus;
+        }
+        if let Some(s) = token.strip_prefix('-') {
+            if s.split(',')
+                .next()
+                .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+            {
+                saw_minus = true;
+            }
+        } else if let Some(s) = token.strip_prefix('+') {
+            if s.split(',')
+                .next()
+                .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+            {
+                saw_plus = true;
+            }
+        }
+    }
+    false
+}
+
+fn is_v4a_file_directive(line: &str) -> bool {
+    line.trim() == "*** End Patch"
+        || line.starts_with("*** Update File:")
+        || line.starts_with("*** Add File:")
+        || line.starts_with("*** Delete File:")
+}
+
+/// Parse either a standard unified diff (`--- `/`+++ `) or an OpenAI/Codex V4A
+/// patch (`*** Begin Patch` ... `*** End Patch`) into a unified AST.
+pub fn parse_patch(patch_text: &str) -> Result<ParsedPatch, String> {
+    if patch_text.trim().is_empty() {
+        return Err("apply_patch patch must not be empty".to_owned());
+    }
+    let lines: Vec<&str> = split_logical_lines(patch_text);
+    if lines.iter().any(|l| l.trim() == "*** Begin Patch") {
+        return parse_v4a_patch(&lines);
+    }
+    if lines.iter().any(|l| l.starts_with("--- ")) {
+        return parse_unified_diff(&lines);
+    }
+    if lines.iter().any(|l| {
+        l.starts_with("*** Update File:")
+            || l.starts_with("*** Add File:")
+            || l.starts_with("*** Delete File:")
+    }) {
+        return Err(
+            "malformed V4A patch: expected '*** Begin Patch' header and '*** End Patch' trailer"
+                .to_owned(),
+        );
+    }
+    Err(
+        "apply_patch found no file headers (`--- ` / `+++ ` or `*** Begin Patch` ... `*** End Patch`)"
+            .to_owned(),
+    )
+}
+
+/// Parse an OpenAI/Codex V4A patch (`*** Begin Patch` ... `*** End Patch`).
+pub fn parse_v4a_patch(lines: &[&str]) -> Result<ParsedPatch, String> {
+    let Some(begin_idx) = lines.iter().position(|l| l.trim() == "*** Begin Patch") else {
+        return Err("malformed V4A patch: missing *** Begin Patch".to_owned());
+    };
+    let mut i = begin_idx + 1;
+    let mut files: Vec<ParsedFilePatch> = Vec::new();
+    let mut saw_end = false;
+
+    while i < lines.len() {
+        let line = lines[i];
+        if line.trim() == "*** End Patch" {
+            saw_end = true;
+            break;
+        }
+        if line.trim().is_empty() {
+            i += 1;
+            continue;
+        }
+        if let Some(raw_path) = line.strip_prefix("*** Add File:") {
+            let rel_path = raw_path.trim().to_owned();
+            if rel_path.is_empty() {
+                return Err("malformed V4A patch: empty path in *** Add File:".to_owned());
+            }
+            i += 1;
+            let mut new_lines = Vec::new();
+            while i < lines.len() && !is_v4a_file_directive(lines[i]) {
+                let l = lines[i];
+                if let Some(rest) = l.strip_prefix('+') {
+                    new_lines.push(rest.to_owned());
+                } else if l.trim().is_empty()
+                    && lines
+                        .get(i + 1)
+                        .is_some_and(|next| is_v4a_file_directive(next))
+                {
+                    // Tolerate a separator blank line right before the next file directive.
+                } else {
+                    return Err(format!(
+                        "malformed V4A Add File line for {rel_path}: expected '+' prefix, got {l:?}"
+                    ));
+                }
+                i += 1;
+            }
+            files.push(ParsedFilePatch {
+                rel_path,
+                action: FilePatchAction::Add,
+                hunks: vec![ParsedPatchHunk {
+                    old_start: None,
+                    context_headers: Vec::new(),
+                    old_lines: Vec::new(),
+                    new_lines,
+                    is_eof: false,
+                }],
+            });
+            continue;
+        }
+        if let Some(raw_path) = line.strip_prefix("*** Delete File:") {
+            let rel_path = raw_path.trim().to_owned();
+            if rel_path.is_empty() {
+                return Err("malformed V4A patch: empty path in *** Delete File:".to_owned());
+            }
+            i += 1;
+            files.push(ParsedFilePatch {
+                rel_path,
+                action: FilePatchAction::Delete,
+                hunks: Vec::new(),
+            });
+            continue;
+        }
+        if let Some(raw_path) = line.strip_prefix("*** Update File:") {
+            let rel_path = raw_path.trim().to_owned();
+            if rel_path.is_empty() {
+                return Err("malformed V4A patch: empty path in *** Update File:".to_owned());
+            }
+            i += 1;
+            let mut move_to: Option<String> = None;
+            if let Some(raw_move) = lines.get(i).and_then(|l| l.strip_prefix("*** Move to:")) {
+                let dest = raw_move.trim().to_owned();
+                if dest.is_empty() {
+                    return Err(format!(
+                        "malformed V4A patch: empty path in *** Move to: for {rel_path}"
+                    ));
+                }
+                move_to = Some(dest);
+                i += 1;
+            }
+            let mut hunks: Vec<ParsedPatchHunk> = Vec::new();
+            while i < lines.len() && !is_v4a_file_directive(lines[i]) {
+                let cur = lines[i];
+                if cur.trim().is_empty() {
+                    i += 1;
+                    continue;
+                }
+                let mut old_start: Option<usize> = None;
+                let mut context_headers: Vec<String> = Vec::new();
+                if cur.starts_with("@@") {
+                    while i < lines.len() && lines[i].starts_with("@@") {
+                        let hdr = lines[i];
+                        if is_numeric_unified_hunk_header(hdr) {
+                            old_start = parse_hunk_old_start(hdr);
+                        } else if let Some(rest) = hdr.strip_prefix("@@") {
+                            let cleaned = rest.trim().strip_suffix("@@").unwrap_or(rest).trim();
+                            if !cleaned.is_empty() {
+                                context_headers.push(cleaned.to_owned());
+                            }
+                        }
+                        i += 1;
+                    }
+                } else if !cur.starts_with(' ') && !cur.starts_with('+') && !cur.starts_with('-') {
+                    return Err(format!(
+                        "malformed V4A Update File hunk for {rel_path}: unexpected line {cur:?}"
+                    ));
+                }
+
+                let mut old_lines = Vec::new();
+                let mut new_lines = Vec::new();
+                let mut is_eof = false;
+                while i < lines.len()
+                    && !lines[i].starts_with("@@")
+                    && !is_v4a_file_directive(lines[i])
+                {
+                    let l = lines[i];
+                    if l.trim() == "*** End of File" {
+                        is_eof = true;
+                        i += 1;
+                        break;
+                    }
+                    if let Some(rest) = l.strip_prefix(' ') {
+                        old_lines.push(rest.to_owned());
+                        new_lines.push(rest.to_owned());
+                    } else if let Some(rest) = l.strip_prefix('-') {
+                        old_lines.push(rest.to_owned());
+                    } else if let Some(rest) = l.strip_prefix('+') {
+                        new_lines.push(rest.to_owned());
+                    } else if l.starts_with("\\ No newline") {
+                        // Unified diff trailer; skip.
+                    } else if l.is_empty() {
+                        // Blank line inside a hunk is context unless it sits
+                        // immediately before the next directive or `@@` header.
+                        let next_is_boundary = lines.get(i + 1).is_none_or(|next| {
+                            is_v4a_file_directive(next) || next.starts_with("@@")
+                        });
+                        if !next_is_boundary {
+                            old_lines.push(String::new());
+                            new_lines.push(String::new());
+                        }
+                    } else {
+                        return Err(format!(
+                            "malformed V4A hunk line for {rel_path}: expected ' ', '+', or '-' prefix, got {l:?}"
+                        ));
+                    }
+                    i += 1;
+                }
+                if old_lines.is_empty() && new_lines.is_empty() {
+                    return Err(format!(
+                        "malformed V4A patch: empty hunk in Update File {rel_path}"
+                    ));
+                }
+                hunks.push(ParsedPatchHunk {
+                    old_start,
+                    context_headers,
+                    old_lines,
+                    new_lines,
+                    is_eof,
+                });
+            }
+            if hunks.is_empty() && move_to.is_none() {
+                return Err(format!(
+                    "malformed V4A patch: Update File {rel_path} has no hunks and no Move to directive"
+                ));
+            }
+            files.push(ParsedFilePatch {
+                rel_path,
+                action: FilePatchAction::Update { move_to },
+                hunks,
+            });
+            continue;
+        }
+        return Err(format!(
+            "malformed V4A patch: unexpected directive or line {line:?}"
+        ));
+    }
+
+    if !saw_end {
+        return Err("malformed V4A patch: missing *** End Patch".to_owned());
+    }
+    if files.is_empty() {
+        return Err("malformed V4A patch: patch contains no file operations".to_owned());
+    }
+    Ok(ParsedPatch {
+        format: PatchFormat::CodexV4a,
+        files,
+    })
+}
+
+/// Parse a standard `--- `/`+++ ` unified diff into `ParsedPatch`.
+pub fn parse_unified_diff(lines: &[&str]) -> Result<ParsedPatch, String> {
+    let mut files: Vec<ParsedFilePatch> = Vec::new();
+    let mut i = 0usize;
+    while i < lines.len() {
+        let line = lines[i];
+        if line.starts_with("--- ") {
+            let old_header = line
+                .trim_start_matches("--- ")
+                .split('\t')
+                .next()
+                .unwrap_or("")
+                .trim();
+            i += 1;
+            if i >= lines.len() || !lines[i].starts_with("+++ ") {
+                return Err("malformed unified diff: expected +++ header after ---".to_owned());
+            }
+            let new_header = lines[i]
+                .trim_start_matches("+++ ")
+                .split('\t')
+                .next()
+                .unwrap_or("")
+                .trim();
+            i += 1;
+            let is_create = old_header == "/dev/null";
+            let is_delete = new_header == "/dev/null";
+            let raw_rel = if is_delete { old_header } else { new_header };
+            let rel_path = raw_rel
+                .strip_prefix("a/")
+                .or_else(|| raw_rel.strip_prefix("b/"))
+                .unwrap_or(raw_rel)
+                .to_owned();
+            if rel_path.is_empty() || rel_path == "/dev/null" {
+                return Err("malformed unified diff: empty target file path".to_owned());
+            }
+            let mut hunks = Vec::new();
+            while i < lines.len() && !lines[i].starts_with("--- ") && !lines[i].starts_with("diff ")
+            {
+                if lines[i].starts_with("@@ ") || lines[i] == "@@" {
+                    let hdr = lines[i];
+                    let old_start = parse_hunk_old_start(hdr);
+                    let mut context_headers = Vec::new();
+                    if old_start.is_none() && !is_numeric_unified_hunk_header(hdr) {
+                        if let Some(rest) = hdr.strip_prefix("@@") {
+                            let cleaned = rest.trim().strip_suffix("@@").unwrap_or(rest).trim();
+                            if !cleaned.is_empty() {
+                                context_headers.push(cleaned.to_owned());
+                            }
+                        }
+                    }
+                    i += 1;
+                    let mut old_lines = Vec::new();
+                    let mut new_lines = Vec::new();
+                    while i < lines.len()
+                        && !lines[i].starts_with("@@ ")
+                        && lines[i] != "@@"
+                        && !lines[i].starts_with("--- ")
+                        && !lines[i].starts_with("diff ")
+                    {
+                        let l = lines[i];
+                        if let Some(rest) = l.strip_prefix(' ') {
+                            old_lines.push(rest.to_owned());
+                            new_lines.push(rest.to_owned());
+                        } else if let Some(rest) = l.strip_prefix('-') {
+                            old_lines.push(rest.to_owned());
+                        } else if let Some(rest) = l.strip_prefix('+') {
+                            new_lines.push(rest.to_owned());
+                        } else if l.starts_with("\\ No newline") {
+                            // Standard unified diff trailer; skip.
+                        } else {
+                            // Treat unprefixed blank context line safely as context.
+                            old_lines.push(l.to_owned());
+                            new_lines.push(l.to_owned());
+                        }
+                        i += 1;
+                    }
+                    hunks.push(ParsedPatchHunk {
+                        old_start,
+                        context_headers,
+                        old_lines,
+                        new_lines,
+                        is_eof: false,
+                    });
+                } else {
+                    i += 1;
+                }
+            }
+            let action = if is_create {
+                FilePatchAction::Add
+            } else if is_delete {
+                FilePatchAction::Delete
+            } else {
+                FilePatchAction::Update { move_to: None }
+            };
+            files.push(ParsedFilePatch {
+                rel_path,
+                action,
+                hunks,
+            });
+        } else {
+            i += 1;
+        }
+    }
+    if files.is_empty() {
+        return Err(
+            "apply_patch found no file headers (`--- ` / `+++ ` or `*** Begin Patch` ... `*** End Patch`)"
+                .to_owned(),
+        );
+    }
+    Ok(ParsedPatch {
+        format: PatchFormat::UnifiedDiff,
+        files,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1003,5 +2114,205 @@ mod tests {
             reindent_block(&["  foo".into(), "".into()], "  ", "    "),
             vec!["    foo".to_owned(), String::new()]
         );
+    }
+
+    #[test]
+    fn post_edit_hunk_receipt_reports_exact_shifted_lines_and_3_line_context() {
+        let mut before_lines: Vec<String> = (1..=25).map(|i| format!("line_{i:02}")).collect();
+        let before = format!("{}\n", before_lines.join("\n"));
+
+        // Hunk 1 replaces line_05 with 4 lines (+3 line shift for everything below).
+        // Hunk 2 replaces original line_20 (now post-edit line 23!) with 1 line.
+        before_lines[19] = "line_20_updated".to_owned();
+        before_lines.splice(
+            4..5,
+            [
+                "inserted_a".to_owned(),
+                "inserted_b".to_owned(),
+                "inserted_c".to_owned(),
+                "inserted_d".to_owned(),
+            ],
+        );
+        let after = format!("{}\n", before_lines.join("\n"));
+
+        let hunks = compute_post_edit_hunks(&before, &after, DIFF_CONTEXT_LINES);
+        assert_eq!(
+            hunks.len(),
+            2,
+            "distant hunks must remain distinct: {hunks:?}"
+        );
+        assert_eq!(hunks[0].old_start, 5);
+        assert_eq!(hunks[0].old_len, 1);
+        assert_eq!(hunks[0].new_start, 5);
+        assert_eq!(hunks[0].new_len, 4);
+        assert_eq!(hunks[0].line_shift, 0);
+        assert_eq!(hunks[0].line_delta, 3);
+        // 3 lines before (L2-4) + 4 changed (L5-8) + 3 lines after (L9-11) = 10 lines.
+        assert_eq!(hunks[0].lines.first().map(|l| l.0), Some(2));
+        assert_eq!(hunks[0].lines.last().map(|l| l.0), Some(11));
+
+        assert_eq!(hunks[1].old_start, 20);
+        assert_eq!(hunks[1].new_start, 23);
+        assert_eq!(hunks[1].line_shift, 3);
+        assert_eq!(hunks[1].line_delta, 0);
+        // 3 lines before (L20-22) + 1 changed (L23) + 3 lines after (L24-26) = 7 lines.
+        assert_eq!(hunks[1].lines.first().map(|l| l.0), Some(20));
+        assert_eq!(hunks[1].lines.last().map(|l| l.0), Some(26));
+
+        let receipt = format_post_edit_hunk_receipt("src/demo.rs", &before, &after);
+        assert!(
+            receipt.contains("@@ src/demo.rs:L5-8 (was L5, delta +3; 28 lines) @@"),
+            "{receipt}"
+        );
+        assert!(
+            receipt.contains("@@ src/demo.rs:L23 (was L20, shifted +3; 28 lines) @@"),
+            "{receipt}"
+        );
+        assert!(receipt.contains("+   5\tinserted_a"), "{receipt}");
+        assert!(receipt.contains("+  23\tline_20_updated"), "{receipt}");
+        assert!(receipt.contains("   20\tline_17"), "{receipt}");
+        assert!(receipt.contains("   26\tline_23"), "{receipt}");
+    }
+
+    #[test]
+    fn post_edit_hunk_receipt_merges_overlapping_context_and_handles_large_files() {
+        // Two edits 2 lines apart must merge cleanly into one continuous snippet.
+        let before = "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\n";
+        let after = "l1\nL2\nl3\nl4\nL5\nl6\nl7\nl8\n";
+        let hunks = compute_post_edit_hunks(before, after, DIFF_CONTEXT_LINES);
+        assert_eq!(hunks.len(), 1, "overlapping 3-line windows must merge");
+        assert_eq!(hunks[0].lines.len(), 8);
+
+        // Large file (2,000 lines) with distant edits exercises Patience LIS anchoring.
+        let mut big_before: Vec<String> = (1..=2_000).map(|i| format!("row_{i:04}")).collect();
+        let before_str = format!("{}\n", big_before.join("\n"));
+        big_before[9] = "row_0010_mod".to_owned();
+        big_before[1_989] = "row_1990_mod".to_owned();
+        let after_str = format!("{}\n", big_before.join("\n"));
+        let big_hunks = compute_post_edit_hunks(&before_str, &after_str, DIFF_CONTEXT_LINES);
+        assert_eq!(big_hunks.len(), 2);
+        assert_eq!(big_hunks[0].new_start, 10);
+        assert_eq!(big_hunks[1].new_start, 1990);
+    }
+
+    #[test]
+    fn compute_diff_in_line_range_disambiguates_and_preserves_crlf() {
+        let content = "fn a() {\r\n    x = 1;\r\n}\r\nfn b() {\r\n    x = 1;\r\n}\r\n";
+        // Scoped to lines 4-6 resolves the second `x = 1;` unambiguously while keeping CRLF.
+        let ok = compute_diff_in_line_range(
+            content,
+            "mod.rs",
+            "x = 1;",
+            "x = 99;",
+            false,
+            Some(4),
+            Some(6),
+        );
+        assert_eq!(ok["ok"], true, "{ok}");
+        assert_eq!(
+            ok["new_content"],
+            "fn a() {\r\n    x = 1;\r\n}\r\nfn b() {\r\n    x = 99;\r\n}\r\n"
+        );
+
+        // Still ambiguous when range covers both occurrences, reporting file-global line numbers.
+        let amb = compute_diff_in_line_range(
+            content,
+            "mod.rs",
+            "x = 1;",
+            "x = 99;",
+            false,
+            Some(1),
+            Some(6),
+        );
+        assert_eq!(amb["ok"], false);
+        assert_eq!(amb["errorKind"], EK_AMBIGUOUS_MATCH);
+        let err_msg = amb["error"].as_str().unwrap_or("");
+        assert!(
+            err_msg.contains("line 2") && err_msg.contains("line 5"),
+            "ambiguous error must report global line numbers: {err_msg}"
+        );
+
+        // Invalid ranges fail closed.
+        assert_eq!(
+            compute_diff_in_line_range(content, "mod.rs", "x", "y", false, Some(0), Some(2))["ok"],
+            false
+        );
+        assert_eq!(
+            compute_diff_in_line_range(content, "mod.rs", "x", "y", false, Some(5), Some(2))["ok"],
+            false
+        );
+        assert_eq!(
+            compute_diff_in_line_range(content, "mod.rs", "x", "y", false, Some(99), None)["ok"],
+            false
+        );
+    }
+
+    #[test]
+    fn parse_patch_handles_codex_v4a_and_unified_diff_and_rejects_malformed() {
+        let v4a = "\
+*** Begin Patch
+*** Add File: src/new_mod.rs
++pub fn greet() -> &'static str {
++    \"hi\"
++}
+*** Update File: src/old.rs
+*** Move to: src/renamed.rs
+@@ impl Engine
+@@ fn run(&self)
+     let a = 1;
+-    let b = 2;
++    let b = 3;
+*** End of File
+*** Delete File: src/dead.rs
+*** End Patch
+";
+        let parsed = parse_patch(v4a).expect("valid Codex V4A patch");
+        assert_eq!(parsed.format, PatchFormat::CodexV4a);
+        assert_eq!(parsed.files.len(), 3);
+        assert_eq!(parsed.files[0].action, FilePatchAction::Add);
+        assert_eq!(parsed.files[0].rel_path, "src/new_mod.rs");
+        assert_eq!(parsed.files[0].hunks[0].new_lines.len(), 3);
+
+        assert_eq!(
+            parsed.files[1].action,
+            FilePatchAction::Update {
+                move_to: Some("src/renamed.rs".to_owned())
+            }
+        );
+        assert_eq!(
+            parsed.files[1].hunks[0].context_headers,
+            vec!["impl Engine".to_owned(), "fn run(&self)".to_owned()]
+        );
+        assert!(parsed.files[1].hunks[0].is_eof);
+
+        assert_eq!(parsed.files[2].action, FilePatchAction::Delete);
+        assert_eq!(parsed.files[2].rel_path, "src/dead.rs");
+
+        // Malformed V4A cases fail closed.
+        for (bad, needle) in [
+            (
+                "*** Begin Patch\n*** Delete File: a.rs\n",
+                "missing *** End Patch",
+            ),
+            (
+                "*** Update File: a.rs\n@@ fn x\n-a\n+b\n",
+                "expected '*** Begin Patch'",
+            ),
+            (
+                "*** Begin Patch\n*** Add File: a.rs\nnot_prefixed\n*** End Patch\n",
+                "expected '+' prefix",
+            ),
+            (
+                "*** Begin Patch\n*** Update File: a.rs\n*** End Patch\n",
+                "no hunks and no Move to",
+            ),
+            (
+                "*** Begin Patch\n*** End Patch\n",
+                "contains no file operations",
+            ),
+        ] {
+            let err = parse_patch(bad).expect_err(&format!("expected error for {bad:?}"));
+            assert!(err.contains(needle), "expected {needle:?} in {err:?}");
+        }
     }
 }

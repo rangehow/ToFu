@@ -14,7 +14,9 @@ use super::super::storage_v2::{
     verify_worker_claim_state, worker_cancellation_requested, WorkerClaim,
 };
 use super::super::types::ToolRun;
-use super::fs_ops::{looks_binary, parse_edits, post_edit_json_note, resolve_confined_path};
+use super::fs_ops::{
+    apply_parsed_edit, looks_binary, parse_edits, post_edit_json_note, resolve_confined_path,
+};
 use super::{CancelToken, ProductionToolPort, ToolCall};
 
 pub(in crate::engine) struct Binding {
@@ -114,45 +116,17 @@ impl Binding {
         };
         let (content, output) = if let Some(edit) = &edit {
             let bytes = previous.as_deref()?;
-            if looks_binary(bytes) {
-                return None;
-            }
-            let source = std::str::from_utf8(bytes).ok()?;
-            let outcome = tofu_project::edit_text::compute_diff(
-                source,
-                path,
-                &edit.edit.target,
-                &edit.edit.replacement,
-                edit.edit.replace_all,
-            );
-            if outcome.get("ok").and_then(Value::as_bool) != Some(true) {
-                return None;
-            }
-            let next = outcome
-                .get("new_content")
-                .and_then(Value::as_str)?
-                .to_owned();
-            if next.len() > MAX_IMAGE_BYTES {
-                return None;
-            }
-            let replacements = outcome.get("count").and_then(Value::as_u64).unwrap_or(1);
-            let mut output = format!("applied {replacements} replacement(s) to {path}");
-            let lower = path.to_ascii_lowercase();
-            if lower.ends_with(".json") || lower.ends_with(".jsonc") {
-                let note = tofu_project::post_edit_checks::json_check(path, Some(source), &next);
-                let trimmed = note.trim();
-                if !trimmed.is_empty() {
-                    output.push('\n');
-                    output.push_str(trimmed);
+            match prepare_managed_edit_output(path, bytes, edit)? {
+                PreparedManagedEdit::Noop(output) => {
+                    return Some(ToolRun::Finished {
+                        output,
+                        is_error: false,
+                    });
+                }
+                PreparedManagedEdit::Updated { next_bytes, output } => {
+                    (Cow::Owned(next_bytes), output)
                 }
             }
-            if next == source {
-                return Some(ToolRun::Finished {
-                    output,
-                    is_error: false,
-                });
-            }
-            (Cow::Owned(next.into_bytes()), output)
         } else {
             if previous.is_some() && !overwrite {
                 return None;
@@ -163,14 +137,7 @@ impl Binding {
                     is_error: false,
                 });
             }
-            let mut output = format!("wrote {} bytes to {path}", supplied_content.len());
-            let prev_str = previous
-                .as_deref()
-                .and_then(|b| std::str::from_utf8(b).ok());
-            if let Some(note) = post_edit_json_note(path, prev_str, supplied_content) {
-                output.push('\n');
-                output.push_str(&note);
-            }
+            let output = prepare_managed_write_output(path, previous.as_deref(), supplied_content);
             (Cow::Borrowed(supplied_content.as_bytes()), output)
         };
         let Some(root) = tools.workspace.to_str() else {
@@ -270,6 +237,75 @@ impl Binding {
     }
 }
 
+enum PreparedManagedEdit {
+    Noop(String),
+    Updated { next_bytes: Vec<u8>, output: String },
+}
+
+fn prepare_managed_edit_output(
+    path: &str,
+    previous_bytes: &[u8],
+    edit: &super::fs_ops::ParsedEdit,
+) -> Option<PreparedManagedEdit> {
+    if looks_binary(previous_bytes) {
+        return None;
+    }
+    let source = std::str::from_utf8(previous_bytes).ok()?;
+    let Ok(applied) = apply_parsed_edit(source, edit) else {
+        return None;
+    };
+    let next = applied.new_content;
+    if next.len() > MAX_IMAGE_BYTES {
+        return None;
+    }
+    let mut output = format!("applied {} replacement(s) to {path}", applied.replacements);
+    let hunk_receipt = tofu_project::edit_text::format_post_edit_hunk_receipt(path, source, &next);
+    if !hunk_receipt.is_empty() {
+        output.push('\n');
+        output.push_str(&hunk_receipt);
+    }
+    let lower = path.to_ascii_lowercase();
+    if lower.ends_with(".json") || lower.ends_with(".jsonc") {
+        let note = tofu_project::post_edit_checks::json_check(path, Some(source), &next);
+        let trimmed = note.trim();
+        if !trimmed.is_empty() {
+            output.push('\n');
+            output.push_str(trimmed);
+        }
+    }
+    if next == source {
+        return Some(PreparedManagedEdit::Noop(output));
+    }
+    Some(PreparedManagedEdit::Updated {
+        next_bytes: next.into_bytes(),
+        output,
+    })
+}
+
+fn prepare_managed_write_output(
+    path: &str,
+    previous_bytes: Option<&[u8]>,
+    supplied_content: &str,
+) -> String {
+    let mut output = format!("wrote {} bytes to {path}", supplied_content.len());
+    let prev_str = previous_bytes.and_then(|b| std::str::from_utf8(b).ok());
+    let snippet = match prev_str {
+        Some(before) => {
+            tofu_project::edit_text::format_post_edit_hunk_receipt(path, before, supplied_content)
+        }
+        None => tofu_project::edit_text::format_created_file_snippet(path, supplied_content),
+    };
+    if !snippet.is_empty() {
+        output.push('\n');
+        output.push_str(&snippet);
+    }
+    if let Some(note) = post_edit_json_note(path, prev_str, supplied_content) {
+        output.push('\n');
+        output.push_str(&note);
+    }
+    output
+}
+
 fn acknowledged(publish: &ToolEventPublisher, kind: &'static str, fields: Value) -> bool {
     publish(kind, fields).is_some_and(|ack| ack.recv().is_ok_and(|accepted| accepted))
 }
@@ -277,5 +313,59 @@ fn acknowledged(publish: &ToolEventPublisher, kind: &'static str, fields: Value)
 fn refused(error: io::Error) -> ToolRun {
     ToolRun::RefusedBeforeEntry {
         reason: error.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn managed_file_write_emits_shifted_line_hunk_receipts_for_edits_symbols_and_writes() {
+        let source = "fn alpha() -> i32 {\n    1\n}\n\nfn beta() -> i32 {\n    1\n}\n";
+        let args = json!({
+            "path": "src/lib.rs",
+            "symbol": "beta",
+            "replacement": "fn beta() -> i32 {\n    let a = 10;\n    let b = 20;\n    a + b\n}"
+        });
+        let [edit] = parse_edits(&args).unwrap().try_into().ok().unwrap();
+        let PreparedManagedEdit::Updated { next_bytes, output } =
+            prepare_managed_edit_output("src/lib.rs", source.as_bytes(), &edit)
+                .expect("symbol edit succeeds through managed_file_write")
+        else {
+            panic!("expected Updated");
+        };
+        let next = String::from_utf8(next_bytes).unwrap();
+        assert!(next.contains("a + b"));
+        assert!(
+            output.contains("applied 1 replacement(s) to src/lib.rs")
+                && output.contains("@@ src/lib.rs:L6-8 (was L6, delta +2; 9 lines) @@")
+                && output.contains("+   6\t    let a = 10;"),
+            "managed_file_write edit receipt must contain shifted lines + 3-line context: {output}"
+        );
+
+        let overwrite_receipt = prepare_managed_write_output(
+            "src/lib.rs",
+            Some(source.as_bytes()),
+            "fn alpha() -> i32 {\n    99\n}\n\nfn beta() -> i32 {\n    1\n}\n",
+        );
+        assert!(
+            overwrite_receipt.contains("wrote")
+                && overwrite_receipt.contains("@@ src/lib.rs:L2 (was L2; 7 lines) @@")
+                && overwrite_receipt.contains("+   2\t    99"),
+            "managed_file_write overwrite receipt must include shifted diff snippet: {overwrite_receipt}"
+        );
+
+        let create_receipt = prepare_managed_write_output(
+            "src/new.rs",
+            None,
+            "pub const X: usize = 1;\npub const Y: usize = 2;\n",
+        );
+        assert!(
+            create_receipt.contains("@@ src/new.rs:L1-2 (created; 2 lines) @@")
+                && create_receipt.contains("+   1\tpub const X: usize = 1;"),
+            "managed_file_write create receipt must include created snippet: {create_receipt}"
+        );
     }
 }

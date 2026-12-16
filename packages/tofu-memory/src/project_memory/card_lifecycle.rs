@@ -216,6 +216,19 @@ impl ProjectMemoryStore {
             supersede_target = Some((old_item, old_path));
         }
 
+        // Auto-attach exact Git blob OID + SHA-256 anchors for existing
+        // `related_paths` that do not already carry an explicit file anchor.
+        let mut evidence = req.evidence;
+        let anchored_paths: HashSet<String> =
+            evidence.iter().filter_map(|a| a.path.clone()).collect();
+        for rel in &req.related_paths {
+            if !anchored_paths.contains(rel) {
+                if let Some(anchor) = self.build_repo_file_anchor(rel, None) {
+                    evidence.push(anchor);
+                }
+            }
+        }
+
         let item = ProjectMemoryItem {
             schema: PROJECT_MEMORY_SCHEMA.to_owned(),
             id: id.clone(),
@@ -236,7 +249,7 @@ impl ProjectMemoryStore {
             superseded_by: None,
             tags: req.tags,
             related_paths: req.related_paths,
-            evidence: req.evidence,
+            evidence,
             source_fingerprint: req.source_fingerprint,
             recurrence_count: 1,
             author_agent: req
@@ -690,4 +703,261 @@ impl ProjectMemoryStore {
         self.rebuild_index_and_manifest_unlocked()?;
         Ok(())
     }
+
+    /// Increment `recurrence_count` on an existing active card, merge any new
+    /// tags/paths/evidence/body details, and automatically materialize
+    /// reviewable `SKILL.md` & `AGENTS_SNIPPET.md` graduation drafts once
+    /// `recurrence_count >= 3`.
+    pub fn record_recurrence(
+        &self,
+        id: &str,
+        additional_body: Option<&str>,
+        additional_tags: &[String],
+        additional_paths: &[String],
+        additional_evidence: &[EvidenceAnchor],
+        actor: ActorClass,
+    ) -> Result<
+        (
+            ProjectMemoryItem,
+            Option<super::compaction::GraduationDraft>,
+        ),
+        ProjectMemoryError,
+    > {
+        let _guard = lock_shard_for(&self.workspace_root)
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let valid_id = validate_memory_item_id(id)?;
+        let Some((kind, path)) = self.find_item_path_unlocked(&valid_id) else {
+            return Err(ProjectMemoryError::NotFound(format!(
+                "memory {valid_id:?} not found"
+            )));
+        };
+        let raw = fs::read_to_string(&path).map_err(|e| ProjectMemoryError::Io(e.to_string()))?;
+        let mut item = parse_memory_card_markdown(&valid_id, kind, &raw);
+        if item.owner_locked && !actor.is_owner() {
+            return Err(ProjectMemoryError::ForbiddenOwnerLocked(format!(
+                "memory {valid_id:?} is owner-locked and cannot be modified by {}",
+                actor.as_str()
+            )));
+        }
+
+        if !additional_tags.is_empty() {
+            let mut merged = item.tags.clone();
+            for tag in additional_tags {
+                let clean = tag.trim().to_ascii_lowercase();
+                if !clean.is_empty() && !merged.iter().any(|t| t.eq_ignore_ascii_case(&clean)) {
+                    merged.push(clean);
+                }
+            }
+            item.tags = normalize_tags(&merged)?;
+        }
+
+        if !additional_paths.is_empty() {
+            let mut merged_paths = item.related_paths.clone();
+            for rel in additional_paths {
+                if let Ok(norm) = normalize_relative_repo_path(rel) {
+                    if !merged_paths.contains(&norm) {
+                        merged_paths.push(norm);
+                    }
+                }
+            }
+            item.related_paths = normalize_related_paths(&merged_paths)?;
+        }
+
+        for anchor in additional_evidence {
+            if let Some(ref p) = anchor.path {
+                if let Some(existing) = item
+                    .evidence
+                    .iter_mut()
+                    .find(|e| e.kind == anchor.kind && e.path.as_deref() == Some(p.as_str()))
+                {
+                    *existing = anchor.clone();
+                    continue;
+                }
+            }
+            if !item.evidence.contains(anchor) {
+                item.evidence.push(anchor.clone());
+            }
+        }
+        // Ensure every existing related_path has an up-to-date git blob anchor.
+        let anchored_paths: HashSet<String> = item
+            .evidence
+            .iter()
+            .filter_map(|e| e.path.clone())
+            .collect();
+        for rel in &item.related_paths {
+            if !anchored_paths.contains(rel) {
+                if let Some(anchor) = self.build_repo_file_anchor(rel, None) {
+                    item.evidence.push(anchor);
+                }
+            }
+        }
+
+        if let Some(extra) = additional_body.map(str::trim).filter(|s| !s.is_empty()) {
+            if !item.body.contains(extra) {
+                let candidate = format!("{}\n\n{extra}", item.body.trim_end());
+                if candidate.chars().count() <= MAX_BODY_CHARS {
+                    item.body = candidate;
+                }
+            }
+        }
+
+        let tags_joined = item.tags.join(" ");
+        check_no_secrets(&[
+            ("title", item.title.as_str()),
+            ("summary", item.summary.as_str()),
+            ("body", item.body.as_str()),
+            ("tags", tags_joined.as_str()),
+        ])?;
+
+        item.recurrence_count = item.recurrence_count.saturating_add(1);
+        item.revision = item.revision.saturating_add(1);
+        item.updated_at = now_iso_utc();
+        item.updated_by = actor;
+
+        atomic_write_text(&path, &render_memory_card_markdown(&item), None, true)
+            .map_err(ProjectMemoryError::Io)?;
+        self.rebuild_index_and_manifest_unlocked()?;
+
+        let draft = if item.recurrence_count >= super::compaction::GRADUATION_RECURRENCE_THRESHOLD {
+            Some(self.materialize_graduation_draft_for_item_unlocked(&item)?)
+        } else {
+            None
+        };
+        Ok((item, draft))
+    }
+
+    /// Materialize reviewable `SKILL.md` (`enabled: false`, `draft: true`) and
+    /// `AGENTS_SNIPPET.md` graduation drafts under `.tofu/memory/graduations/<id>/`
+    /// for all active cards with `recurrence_count >= 3`.
+    pub fn materialize_graduation_drafts(
+        &self,
+    ) -> Result<Vec<super::compaction::GraduationDraft>, ProjectMemoryError> {
+        let _guard = lock_shard_for(&self.workspace_root)
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if !self.exists() {
+            return Ok(Vec::new());
+        }
+        let items = self.scan_active_dir_items_unlocked()?;
+        let mut drafts = Vec::new();
+        for item in &items {
+            if item.is_active()
+                && item.recurrence_count >= super::compaction::GRADUATION_RECURRENCE_THRESHOLD
+            {
+                drafts.push(self.materialize_graduation_draft_for_item_unlocked(item)?);
+            }
+        }
+        Ok(drafts)
+    }
+
+    pub(crate) fn materialize_graduation_draft_for_item_unlocked(
+        &self,
+        item: &ProjectMemoryItem,
+    ) -> Result<super::compaction::GraduationDraft, ProjectMemoryError> {
+        let grad_dir = self
+            .memory_root
+            .join(super::compaction::PROJECT_MEMORY_GRADUATIONS_DIR)
+            .join(&item.id);
+        let skill_draft_path = grad_dir.join("SKILL.md");
+        let agents_snippet_path = grad_dir.join("AGENTS_SNIPPET.md");
+
+        let skill_md = render_graduation_skill_draft(item);
+        let agents_md = render_graduation_agents_snippet(item);
+        check_no_secrets(&[
+            ("graduation_skill_draft", skill_md.as_str()),
+            ("graduation_agents_snippet", agents_md.as_str()),
+        ])?;
+
+        atomic_write_text(&skill_draft_path, &skill_md, None, true)
+            .map_err(ProjectMemoryError::Io)?;
+        atomic_write_text(&agents_snippet_path, &agents_md, None, true)
+            .map_err(ProjectMemoryError::Io)?;
+
+        Ok(super::compaction::GraduationDraft {
+            memory_id: item.id.clone(),
+            title: item.title.clone(),
+            recurrence_count: item.recurrence_count,
+            skill_draft_path,
+            agents_snippet_path,
+        })
+    }
+}
+
+fn yaml_quote_inline(raw: &str) -> String {
+    let escaped = raw
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', " ");
+    format!("\"{escaped}\"")
+}
+
+fn render_graduation_skill_draft(item: &ProjectMemoryItem) -> String {
+    let mut out = String::new();
+    out.push_str("---\n");
+    out.push_str(&format!("name: {}\n", yaml_quote_inline(&item.title)));
+    let desc = if item.summary.trim().is_empty() {
+        item.title.as_str()
+    } else {
+        item.summary.as_str()
+    };
+    out.push_str(&format!("description: {}\n", yaml_quote_inline(desc)));
+    out.push_str("enabled: false\n");
+    out.push_str("draft: true\n");
+    out.push_str(&format!(
+        "source_memory_id: {}\n",
+        yaml_quote_inline(&item.id)
+    ));
+    out.push_str(&format!("recurrence_count: {}\n", item.recurrence_count));
+    if !item.tags.is_empty() {
+        out.push_str("triggers:\n");
+        for tag in &item.tags {
+            out.push_str(&format!("  - {}\n", yaml_quote_inline(tag)));
+        }
+    }
+    if !item.related_paths.is_empty() {
+        out.push_str("paths:\n");
+        for rel in &item.related_paths {
+            out.push_str(&format!("  - {}\n", yaml_quote_inline(rel)));
+        }
+    }
+    out.push_str("---\n\n");
+    out.push_str(&format!("# {} (Graduation Draft)\n\n", item.title));
+    out.push_str(&format!(
+        "> Reviewable draft auto-materialized after {} recurrences of `.tofu/memory/{}`.\n\
+         > Promote by moving to `.tofu/skills/{}/SKILL.md` and setting `enabled: true`.\n\n",
+        item.recurrence_count,
+        item.relative_file_path(),
+        item.id
+    ));
+    out.push_str(item.body.trim());
+    out.push('\n');
+    if !item.related_paths.is_empty() {
+        out.push_str("\n## Anchored Paths\n");
+        for rel in &item.related_paths {
+            out.push_str(&format!("- `{rel}`\n"));
+        }
+    }
+    out
+}
+
+fn render_graduation_agents_snippet(item: &ProjectMemoryItem) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "<!-- Reviewable AGENTS.md graduation draft from .tofu/memory/{} (recurrence_count={}) -->\n",
+        item.relative_file_path(),
+        item.recurrence_count
+    ));
+    out.push_str(&format!("- **{}**: {}", item.title, item.summary.trim()));
+    if !item.related_paths.is_empty() {
+        let paths = item
+            .related_paths
+            .iter()
+            .map(|p| format!("`{p}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        out.push_str(&format!(" (see {paths})"));
+    }
+    out.push('\n');
+    out
 }

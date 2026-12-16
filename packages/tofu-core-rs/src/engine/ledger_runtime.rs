@@ -43,8 +43,8 @@ use tofu_storage_client::{StorageError, StorageV2Client};
 
 use super::cancel::CancelToken;
 use super::ports::{
-    CompactionWorkerPort, ContextLedgerPort, LedgerFrame, LedgerTickets, ProviderPort,
-    ProviderRequest, StoreError, StreamItem,
+    CompactionWorkerPort, CompiledRoundContext, ContextLedgerPort, LedgerFrame, LedgerTickets,
+    LedgerViewWatermark, ProviderPort, ProviderRequest, StoreError, StreamItem,
 };
 use super::seal_codec::{
     format_episode_seal_prompt, format_era_rollup_prompt, validate_episode_seal,
@@ -346,6 +346,40 @@ pub struct StorageLedgerPort {
     config: LedgerStorageConfig,
 }
 
+fn parse_view_watermark(reply: &Value) -> Option<LedgerViewWatermark> {
+    let ledger_generation = reply.get("ledger_generation").and_then(Value::as_u64)?;
+    let sealed_count = reply.get("sealed_count").and_then(Value::as_u64)?;
+    let active_watermark = reply.get("active_watermark").and_then(Value::as_u64)?;
+    Some(LedgerViewWatermark {
+        ledger_generation,
+        sealed_count,
+        active_watermark,
+    })
+}
+
+fn hydrate_local_system_prompt(messages: &mut Vec<Value>, system_prompt: &str) {
+    if system_prompt.is_empty() {
+        return;
+    }
+    if let Some(first) = messages.first_mut().and_then(Value::as_object_mut) {
+        if first.get("kind").and_then(Value::as_str) == Some("system") {
+            first.insert(
+                "content".to_owned(),
+                Value::String(system_prompt.to_owned()),
+            );
+            return;
+        }
+    }
+    messages.insert(
+        0,
+        json!({
+            "kind": "system",
+            "content": system_prompt,
+            "cache_breakpoint": true,
+        }),
+    );
+}
+
 impl StorageLedgerPort {
     pub fn new(client: Arc<StorageV2Client>, config: LedgerStorageConfig) -> Self {
         Self { client, config }
@@ -359,6 +393,43 @@ impl StorageLedgerPort {
         payload.insert("b_hist_tokens".to_owned(), json!(self.config.b_hist_tokens));
         payload.insert("policy".to_owned(), json!(self.config.policy));
         payload
+    }
+
+    fn compile_view_ipc(
+        &self,
+        frame: &LedgerFrame,
+        system_prompt: &str,
+    ) -> Result<CompiledRoundContext, StoreError> {
+        // Deliberately omit `system_prompt` from the IPC payload: multi-KB
+        // system prompts never need to cross the storage socket or be echoed
+        // back in the response; hydrate locally instead.
+        let mut payload = self.frame_payload(frame);
+        payload.insert("mode".to_owned(), json!("normal"));
+        let reply = self
+            .client
+            .query(
+                "turn.ledger.compile_view",
+                Some(&payload),
+                Some(LOAD_SLICE_DEADLINE),
+                None,
+            )
+            .map_err(store_error)?;
+        let watermark = parse_view_watermark(&reply);
+        let last_span_is_l0 = reply
+            .get("last_span_is_l0")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let mut messages = reply
+            .get("messages")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        hydrate_local_system_prompt(&mut messages, system_prompt);
+        Ok(CompiledRoundContext {
+            messages,
+            watermark,
+            last_span_is_l0,
+        })
     }
 }
 
@@ -425,6 +496,11 @@ impl ContextLedgerPort for StorageLedgerPort {
                 .get("sync_fallback_era_ranges")
                 .and_then(Value::as_array)
                 .map_or(0, Vec::len),
+            view_watermark: parse_view_watermark(&reply),
+            has_recalled_attachment: reply
+                .get("has_recalled_attachment")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
         })
     }
 
@@ -433,23 +509,15 @@ impl ContextLedgerPort for StorageLedgerPort {
         frame: &LedgerFrame,
         system_prompt: &str,
     ) -> Result<Vec<Value>, StoreError> {
-        let mut payload = self.frame_payload(frame);
-        payload.insert("mode".to_owned(), json!("normal"));
-        payload.insert("system_prompt".to_owned(), json!(system_prompt));
-        let reply = self
-            .client
-            .query(
-                "turn.ledger.compile_view",
-                Some(&payload),
-                Some(LOAD_SLICE_DEADLINE),
-                None,
-            )
-            .map_err(store_error)?;
-        Ok(reply
-            .get("messages")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default())
+        Ok(self.compile_view_ipc(frame, system_prompt)?.messages)
+    }
+
+    fn compile_round_context_with_watermark(
+        &self,
+        frame: &LedgerFrame,
+        system_prompt: &str,
+    ) -> Result<CompiledRoundContext, StoreError> {
+        self.compile_view_ipc(frame, system_prompt)
     }
 
     fn fold_subframe(

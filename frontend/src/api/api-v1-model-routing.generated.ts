@@ -65,6 +65,12 @@ export type ModelRoutingIdentifierList = ReadonlyArray<ModelRoutingIdentifier>;
 
 export type ModelRoutingCapabilities = ReadonlyArray<ModelRoutingIdentifier>;
 
+export type ModelRoutingModelKind = "chat" | "image_generation" | "video_generation" | "audio_generation" | "speech_synthesis" | "speech_recognition" | "embedding" | "reranking" | "realtime" | "moderation" | "auxiliary";
+
+export type ModelRoutingServiceTier = "paid" | "subscription" | "free";
+
+export type ModelRoutingEnablementSource = "owner_explicit" | "auto_admitted" | "catalog_default";
+
 export type ModelRoutingPricing = {
   "input": number;
   "output": number;
@@ -132,6 +138,7 @@ export type ModelRoutingModel = {
   "creator_id": ModelRoutingIdentifier;
   "model_id": ModelRoutingIdentifier;
   "display_name": string;
+  "model_kind"?: ModelRoutingModelKind;
   "capabilities": ModelRoutingCapabilities;
   "context_window": number;
   "max_output_tokens"?: number;
@@ -251,8 +258,11 @@ export type ModelRoutingOffering = {
   "model"?: ModelRoutingModelRef;
   "pending_model_id"?: string;
   "enabled": boolean;
+  "enablement_source"?: ModelRoutingEnablementSource;
   "stale"?: boolean;
   "free_tier"?: boolean;
+  "service_tier"?: ModelRoutingServiceTier;
+  "model_kind"?: ModelRoutingModelKind;
   "capabilities": ModelRoutingCapabilities;
   "context_window": number;
   "max_output_tokens"?: number;
@@ -272,6 +282,7 @@ export type ModelRoutingDeployment = {
   "connection_id": ModelRoutingIdentifier;
   "wire_model_id": ModelRoutingIdentifier;
   "free_tier"?: boolean;
+  "service_tier"?: ModelRoutingServiceTier;
   "effort_wire_ids"?: {
   [key: string]: ModelRoutingIdentifier;
 };

@@ -2,7 +2,7 @@
 import { createLifecycleScope } from '../../lifecycle';
 import { createMenuItem } from '../../ui';
 import { PROVIDER_CHECK } from './glyphs';
-import { preferredProvider, type ModelPickerPorts, type PickerModel } from './types';
+import { preferredProvider, type ChannelKind, type ModelPickerPorts, type PickerModel, type ProviderOption } from './types';
 export function createProviderMenu(ports: ModelPickerPorts, select: (model: PickerModel) => void) {
   let current: { scope: ReturnType<typeof createLifecycleScope>; chip: HTMLElement; menu: HTMLElement } | null = null;
   function close() {
@@ -18,16 +18,33 @@ export function createProviderMenu(ports: ModelPickerPorts, select: (model: Pick
     current = { scope, chip, menu };
     try {
       const selected = preferredProvider(model, ports.selection());
-      // Preference targets a Provider, not one of its interchangeable Offerings.
-      const freeRaw = ports.text('modelPicker.freeBadge');
-      const freeLabel = freeRaw && freeRaw !== 'modelPicker.freeBadge' ? freeRaw : 'Free';
+      const translated = (key: string) => {
+        const value = ports.text(key);
+        return value && value !== key ? value : '';
+      };
+      const autoLabel = translated('modelPicker.autoProvider') || '自动服务商';
+      const freeLabel = translated('modelPicker.freeBadge') || 'Free';
+      const paidLabel = translated('modelPicker.paidBadge');
+      const channelLabels: Record<ChannelKind, string> = {
+        api: translated('modelPicker.channelApi'),
+        subscription: translated('modelPicker.channelSubscription'),
+        local_cli: translated('modelPicker.channelCli'),
+      };
       const coordinatorMode = Boolean(ports.isCoordinatorConversation?.());
-      const coordRaw = ports.text('modelPicker.coordinatorNativeOnly');
-      const coordLabel = coordRaw && coordRaw !== 'modelPicker.coordinatorNativeOnly' ? coordRaw : 'Standard chat only';
-      const first = new Set<string>();
-      const options = [{ provider_id: '', provider_name: '自动服务商', offering_id: '', availability: model.availability, free_tier: false, is_local_cli: false }, ...(model.provider_options || []).filter(option => {
-        if (first.has(option.provider_id)) return false; first.add(option.provider_id); return true;
-      })];
+      const coordLabel = translated('modelPicker.coordinatorNativeOnly') || 'Standard chat only';
+      // Deduplicate by (provider_id, service_tier) so one provider with both a
+      // free channel and a paid/subscription channel displays each tier clearly
+      // without duplicating identical offerings.
+      const seen = new Set<string>();
+      const options: ProviderOption[] = [
+        { provider_id: '', provider_name: autoLabel, offering_id: '', availability: model.availability, free_tier: false, is_local_cli: false },
+        ...(model.provider_options || []).filter(option => {
+          const dedupKey = `${option.provider_id}::${option.service_tier || (option.free_tier ? 'free' : '')}`;
+          if (seen.has(dedupKey)) return false;
+          seen.add(dedupKey);
+          return true;
+        }),
+      ];
       const buttons = options.map(option => {
         const cliBlocked = coordinatorMode && Boolean(option.is_local_cli);
         const unavailable = option.availability === 'no_route';
@@ -35,7 +52,9 @@ export function createProviderMenu(ports: ModelPickerPorts, select: (model: Pick
         const entry = createMenuItem({ id: option.provider_id, label: '' }, document);
         entry.classList.add('ps-dd-provider-menu-item'); entry.setAttribute('role', 'option');
         if (blocked) { entry.disabled = true; entry.setAttribute('aria-disabled', 'true'); }
-        const active = option.provider_id === selected; entry.classList.toggle('active', active);
+        const active = option.provider_id === selected
+          && (!option.provider_id || options.find(o => o.provider_id === selected) === option);
+        entry.classList.toggle('active', active);
         entry.setAttribute('aria-selected', String(active));
         const check = document.createElement('span'); check.className = 'ps-dd-provider-check'; check.setAttribute('aria-hidden', 'true');
         if (active) check.innerHTML = PROVIDER_CHECK;
@@ -46,10 +65,21 @@ export function createProviderMenu(ports: ModelPickerPorts, select: (model: Pick
           ? ports.text('mobile.depthNoRoute')
           : (option.provider_id === '' ? '优先使用 API/订阅直连；无直连时自动走本机 CLI' : option.provider_name);
         entry.append(check, label);
+        const channelText = option.provider_id && option.channel_kind ? channelLabels[option.channel_kind] : '';
+        if (channelText) {
+          const chTag = document.createElement('span');
+          chTag.className = `ps-dd-model-badge ps-dd-model-badge--channel ps-dd-model-badge--${option.channel_kind}`;
+          chTag.textContent = channelText;
+          entry.append(chTag);
+        }
         if (option.free_tier) {
           const freeTag = document.createElement('span'); freeTag.className = 'ps-dd-model-badge ps-dd-model-badge--free';
           freeTag.textContent = freeLabel;
           entry.append(freeTag);
+        } else if (option.provider_id && option.service_tier === 'paid' && paidLabel) {
+          const paidTag = document.createElement('span'); paidTag.className = 'ps-dd-model-badge ps-dd-model-badge--paid';
+          paidTag.textContent = paidLabel;
+          entry.append(paidTag);
         }
         if (option.availability === 'no_route') {
           const notice = document.createElement('span'); notice.className = 'ps-dd-provider-tag';

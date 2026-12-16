@@ -1,0 +1,1312 @@
+//! Declarative `.tofu/hooks.json` / `~/.tofu/hooks.json` lifecycle hooks.
+//!
+//! Implements the existing [`HarnessHook`] trait without duplicating agent-loop
+//! machinery:
+//! - `PreToolUse`: matched by tool name and/or path globs before effect entry;
+//!   can return `allow` or `deny` (with model-visible refusal reason).
+//! - `PostToolUse`: matched by tool name and/or path globs after tool settlement;
+//!   can return structured `feedback` and/or `additionalContext`.
+//! - `Stop`: executed when an accepted round finishes with zero tool calls;
+//!   can return `allow` or `deny` with corrective `feedback` / `additionalContext`.
+//!
+//! Wire protocol (JSON over stdin -> JSON over stdout):
+//! - Request on stdin: structured event envelope (`event`, `hook_event_name`,
+//!   `round`, `tool_name`, `tool_call_id`, `tool_input`, `paths`, `tool_output`,
+//!   `is_error`, `model`, `finish_reason`, `workspace`).
+//! - Response on stdout: JSON object with optional `decision` (`allow`/`deny`/
+//!   `block`/`approve`), `continue` (`bool`), `reason`, `feedback`,
+//!   `additionalContext` (or nested `hookSpecificOutput.{permissionDecision,additionalContext}`).
+//!   Exit code 2 with stderr/stdout message is also honored as `deny`.
+
+#![forbid(unsafe_code)]
+
+use std::collections::HashSet;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use regex::Regex;
+use serde_json::{json, Value};
+
+use super::ports::{HarnessHook, HookDecision};
+use super::tools::checkpoint_git::is_workspace_mutating_tool;
+use super::types::ToolCall;
+
+/// Fixed protocol liveness bound for one declarative hook subprocess when the
+/// rule does not declare an explicit `timeout_seconds` (`ResourceClass::Fixed`).
+pub const DEFAULT_HOOK_LIVENESS_SECS: u64 = 30;
+
+/// Supported declarative hook lifecycle events.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HookEventKind {
+    PreToolUse,
+    PostToolUse,
+    Stop,
+}
+
+impl HookEventKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::PreToolUse => "PreToolUse",
+            Self::PostToolUse => "PostToolUse",
+            Self::Stop => "Stop",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "pretooluse" | "pre_tool_use" | "before_tool" => Some(Self::PreToolUse),
+            "posttooluse" | "post_tool_use" | "after_tool" => Some(Self::PostToolUse),
+            "stop" | "on_stop" | "round_complete" => Some(Self::Stop),
+            _ => None,
+        }
+    }
+}
+
+/// Normalized decision parsed from a hook's stdout JSON / exit code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HookDecisionKind {
+    Allow,
+    Deny,
+}
+
+/// One parsed declarative hook rule loaded from `.tofu/hooks.json` or `~/.tofu/hooks.json`.
+#[derive(Debug, Clone)]
+pub struct HookRule {
+    pub event: HookEventKind,
+    pub matcher: Option<String>,
+    pub tools: Vec<String>,
+    pub paths: Vec<String>,
+    pub command: String,
+    pub args: Vec<String>,
+    pub timeout_seconds: Option<u64>,
+    pub source: PathBuf,
+}
+
+impl HookRule {
+    /// Returns true if this rule matches `tool_name` and at least one of `paths`
+    /// (when `self.paths` is non-empty).
+    pub fn matches_tool(&self, tool_name: &str, paths: &[String]) -> bool {
+        if !self.matches_tool_name(tool_name) {
+            return false;
+        }
+        if self.paths.is_empty() {
+            return true;
+        }
+        if paths.is_empty() {
+            return false;
+        }
+        paths.iter().any(|candidate| {
+            self.paths
+                .iter()
+                .any(|pattern| glob_match(pattern, candidate))
+        })
+    }
+
+    /// Returns true if this rule's tool matcher accepts `tool_name`.
+    pub fn matches_tool_name(&self, tool_name: &str) -> bool {
+        if !self.tools.is_empty() {
+            let matched = self
+                .tools
+                .iter()
+                .any(|pattern| tool_name_matches_pattern(pattern, tool_name));
+            if !matched {
+                return false;
+            }
+        }
+        match self.matcher.as_deref().map(str::trim) {
+            None | Some("") | Some("*") => true,
+            Some(expr) => expr
+                .split('|')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .any(|part| tool_name_matches_pattern(part, tool_name)),
+        }
+    }
+
+    /// Conservative check for whether a `PreToolUse` rule could intercept a
+    /// read-only tool call (used to preserve speculative read-only parallelism
+    /// when hooks only guard mutating tools).
+    pub fn could_match_readonly_tool(&self) -> bool {
+        if self.event != HookEventKind::PreToolUse {
+            return false;
+        }
+        if !self.tools.is_empty() {
+            return self.tools.iter().any(|t| !is_strictly_mutating_pattern(t));
+        }
+        match self.matcher.as_deref().map(str::trim) {
+            None | Some("") | Some("*") => true,
+            Some(expr) => expr
+                .split('|')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .any(|part| !is_strictly_mutating_pattern(part)),
+        }
+    }
+}
+
+fn is_strictly_mutating_pattern(pattern: &str) -> bool {
+    let trimmed = pattern.trim();
+    if trimmed.is_empty() || trimmed.contains(['*', '?', '[', ']', '^', '$', '(', ')']) {
+        return false;
+    }
+    is_workspace_mutating_tool(trimmed)
+}
+
+fn tool_name_matches_pattern(pattern: &str, tool_name: &str) -> bool {
+    let p = pattern.trim();
+    if p.is_empty() || p == "*" {
+        return true;
+    }
+    if p == tool_name {
+        return true;
+    }
+    if p.starts_with('^') || p.ends_with('$') || p.contains(".*") || p.contains(".+") {
+        if let Ok(re) = Regex::new(p) {
+            return re.is_match(tool_name);
+        }
+    }
+    if p.contains('*') || p.contains('?') || p.contains('{') {
+        return glob_match(p, tool_name);
+    }
+    false
+}
+
+/// Pure-Rust glob matcher supporting `*`, `**`, `?`, and `{a,b}` brace groups.
+///
+/// When `pattern` contains no `/` separator, matches both the full normalized
+/// path and its basename (so `*.rs` matches `src/lib.rs` as well as `lib.rs`).
+pub fn glob_match(pattern: &str, text: &str) -> bool {
+    let norm_pat = normalize_glob_str(pattern);
+    let norm_text = normalize_glob_str(text);
+    if norm_pat.is_empty() {
+        return norm_text.is_empty();
+    }
+    let expanded = expand_braces(&norm_pat);
+    for pat in &expanded {
+        if glob_match_segments(pat, &norm_text) {
+            return true;
+        }
+        if !pat.contains('/') {
+            if let Some(base) = norm_text.rsplit('/').next() {
+                if glob_match_segments(pat, base) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn normalize_glob_str(raw: &str) -> String {
+    let replaced = raw.trim().replace('\\', "/");
+    let stripped = replaced.strip_prefix("./").unwrap_or(&replaced);
+    stripped.to_owned()
+}
+
+fn expand_braces(pattern: &str) -> Vec<String> {
+    let Some(open) = pattern.find('{') else {
+        return vec![pattern.to_owned()];
+    };
+    let rest = &pattern[open + 1..];
+    let Some(close_rel) = rest.find('}') else {
+        return vec![pattern.to_owned()];
+    };
+    let prefix = &pattern[..open];
+    let inner = &rest[..close_rel];
+    let suffix = &rest[close_rel + 1..];
+    let mut out = Vec::new();
+    for choice in inner.split(',') {
+        let candidate = format!("{prefix}{choice}{suffix}");
+        out.extend(expand_braces(&candidate));
+    }
+    if out.is_empty() {
+        vec![pattern.to_owned()]
+    } else {
+        out
+    }
+}
+
+fn glob_match_segments(pattern: &str, text: &str) -> bool {
+    let p_segs: Vec<&str> = pattern.split('/').collect();
+    let t_segs: Vec<&str> = text.split('/').collect();
+    let mut memo = vec![vec![None; t_segs.len() + 1]; p_segs.len() + 1];
+    match_seg_rec(&p_segs, &t_segs, 0, 0, &mut memo)
+}
+
+fn match_seg_rec(
+    p_segs: &[&str],
+    t_segs: &[&str],
+    pi: usize,
+    ti: usize,
+    memo: &mut [Vec<Option<bool>>],
+) -> bool {
+    if let Some(cached) = memo[pi][ti] {
+        return cached;
+    }
+    let ans = if pi == p_segs.len() && ti == t_segs.len() {
+        true
+    } else if pi == p_segs.len() {
+        false
+    } else if p_segs[pi] == "**" {
+        // `**` matches zero or more path segments.
+        match_seg_rec(p_segs, t_segs, pi + 1, ti, memo)
+            || (ti < t_segs.len() && match_seg_rec(p_segs, t_segs, pi, ti + 1, memo))
+    } else if ti == t_segs.len() {
+        false
+    } else {
+        match_single_segment(p_segs[pi], t_segs[ti])
+            && match_seg_rec(p_segs, t_segs, pi + 1, ti + 1, memo)
+    };
+    memo[pi][ti] = Some(ans);
+    ans
+}
+
+fn match_single_segment(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_idx: Option<usize> = None;
+    let mut match_idx = 0usize;
+
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_idx = Some(pi);
+            match_idx = ti;
+            pi += 1;
+        } else if let Some(s) = star_idx {
+            pi = s + 1;
+            match_idx += 1;
+            ti = match_idx;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+/// Merged declarative hook configuration loaded from global, repo, and CLI sources.
+#[derive(Debug, Clone, Default)]
+pub struct DeclarativeHookConfig {
+    pub rules: Vec<HookRule>,
+    pub loaded_sources: Vec<PathBuf>,
+}
+
+impl DeclarativeHookConfig {
+    pub fn is_empty(&self) -> bool {
+        self.rules.is_empty()
+    }
+
+    pub fn counts(&self) -> (usize, usize, usize) {
+        let mut pre = 0usize;
+        let mut post = 0usize;
+        let mut stop = 0usize;
+        for rule in &self.rules {
+            match rule.event {
+                HookEventKind::PreToolUse => pre += 1,
+                HookEventKind::PostToolUse => post += 1,
+                HookEventKind::Stop => stop += 1,
+            }
+        }
+        (pre, post, stop)
+    }
+
+    /// Merge another config into `self`, preserving source order.
+    pub fn extend(&mut self, other: Self) {
+        self.rules.extend(other.rules);
+        for src in other.loaded_sources {
+            if !self.loaded_sources.contains(&src) {
+                self.loaded_sources.push(src);
+            }
+        }
+    }
+
+    /// Parse a single `.tofu/hooks.json` document supporting:
+    /// 1. `{ "hooks": { "PreToolUse": [...], "PostToolUse": [...], "Stop": [...] } }`
+    /// 2. Top-level `{ "PreToolUse": [...], "PostToolUse": [...], "Stop": [...] }`
+    /// 3. Flat `{ "rules": [ { "event": "PreToolUse", ... } ] }`
+    pub fn parse_json(raw: &str, source: PathBuf) -> Result<Self, String> {
+        let root: Value = serde_json::from_str(raw)
+            .map_err(|e| format!("invalid hooks JSON in {}: {e}", source.display()))?;
+        let obj = root
+            .as_object()
+            .ok_or_else(|| format!("hooks config {} must be a JSON object", source.display()))?;
+
+        let mut rules = Vec::new();
+        let events_container = obj.get("hooks").and_then(Value::as_object).unwrap_or(obj);
+
+        for (event_key, event_val) in events_container {
+            let Some(event) = HookEventKind::parse(event_key) else {
+                continue;
+            };
+            let Some(entries) = event_val.as_array() else {
+                return Err(format!(
+                    "hooks config {}: `{event_key}` must be an array",
+                    source.display()
+                ));
+            };
+            for entry in entries {
+                parse_event_entry(event, entry, &source, &mut rules)?;
+            }
+        }
+
+        if let Some(flat_rules) = obj.get("rules").and_then(Value::as_array) {
+            for entry in flat_rules {
+                let event_raw = entry
+                    .get("event")
+                    .or_else(|| entry.get("hook_event_name"))
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        format!(
+                            "hooks config {}: flat rule entry missing `event`",
+                            source.display()
+                        )
+                    })?;
+                let event = HookEventKind::parse(event_raw).ok_or_else(|| {
+                    format!(
+                        "hooks config {}: unsupported hook event {event_raw:?}",
+                        source.display()
+                    )
+                })?;
+                parse_event_entry(event, entry, &source, &mut rules)?;
+            }
+        }
+
+        Ok(Self {
+            rules,
+            loaded_sources: vec![source],
+        })
+    }
+
+    pub fn load_file(path: &Path) -> Result<Self, String> {
+        let raw = std::fs::read_to_string(path)
+            .map_err(|e| format!("failed to read hooks config {}: {e}", path.display()))?;
+        Self::parse_json(&raw, path.to_path_buf())
+    }
+
+    /// Discover declarative hooks from global `~/.tofu/hooks.json`, repo
+    /// `<workspace>/.tofu/hooks.json`, and an optional explicit `--hooks <FILE>`.
+    ///
+    /// When `auto_discover` is `false` (e.g. hermetic `MinimalCoding`), only
+    /// `explicit_path` is loaded.
+    pub fn discover(
+        workspace: &Path,
+        explicit_path: Option<&Path>,
+        auto_discover: bool,
+    ) -> Result<Self, String> {
+        let mut merged = Self::default();
+        if auto_discover {
+            for candidate in default_auto_hook_paths(workspace) {
+                if candidate.is_file() {
+                    if let Ok(cfg) = Self::load_file(&candidate) {
+                        merged.extend(cfg);
+                    }
+                }
+            }
+        }
+        if let Some(explicit) = explicit_path {
+            let cfg = Self::load_file(explicit)?;
+            merged.extend(cfg);
+        }
+        Ok(merged)
+    }
+}
+
+fn default_auto_hook_paths(workspace: &Path) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+        let trimmed = xdg.trim();
+        if !trimmed.is_empty() {
+            paths.push(PathBuf::from(trimmed).join("tofu").join("hooks.json"));
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let trimmed = home.trim();
+        if !trimmed.is_empty() {
+            let candidate = PathBuf::from(trimmed).join(".tofu").join("hooks.json");
+            if !paths.contains(&candidate) {
+                paths.push(candidate);
+            }
+        }
+    }
+    let repo_hooks = workspace.join(".tofu").join("hooks.json");
+    if !paths.contains(&repo_hooks) {
+        paths.push(repo_hooks);
+    }
+    paths
+}
+
+fn parse_string_list(val: Option<&Value>) -> Vec<String> {
+    match val {
+        Some(Value::String(s)) => {
+            let t = s.trim();
+            if t.is_empty() {
+                Vec::new()
+            } else {
+                vec![t.to_owned()]
+            }
+        }
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn parse_event_entry(
+    event: HookEventKind,
+    entry: &Value,
+    source: &Path,
+    out: &mut Vec<HookRule>,
+) -> Result<(), String> {
+    let Some(obj) = entry.as_object() else {
+        return Err(format!(
+            "hooks config {}: hook entry must be an object",
+            source.display()
+        ));
+    };
+    if obj.get("enabled").and_then(Value::as_bool) == Some(false) {
+        return Ok(());
+    }
+
+    let matcher = obj
+        .get("matcher")
+        .or_else(|| obj.get("tool"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let tools = parse_string_list(obj.get("tools"));
+    let mut paths = parse_string_list(obj.get("paths"));
+    paths.extend(parse_string_list(obj.get("path_globs")));
+    paths.extend(parse_string_list(obj.get("pathMatcher")));
+    let outer_timeout = obj
+        .get("timeout_seconds")
+        .or_else(|| obj.get("timeout"))
+        .and_then(Value::as_u64)
+        .filter(|&v| v > 0);
+
+    // Support nested `hooks: [{ type: "command", command: "...", args: [...], timeout: N }]`
+    if let Some(nested) = obj.get("hooks").and_then(Value::as_array) {
+        for item in nested {
+            let Some(item_obj) = item.as_object() else {
+                continue;
+            };
+            if item_obj.get("enabled").and_then(Value::as_bool) == Some(false) {
+                continue;
+            }
+            let Some(cmd) = item_obj
+                .get("command")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let args = parse_string_list(item_obj.get("args"));
+            let timeout = item_obj
+                .get("timeout_seconds")
+                .or_else(|| item_obj.get("timeout"))
+                .and_then(Value::as_u64)
+                .filter(|&v| v > 0)
+                .or(outer_timeout);
+            let mut item_paths = paths.clone();
+            item_paths.extend(parse_string_list(item_obj.get("paths")));
+            out.push(HookRule {
+                event,
+                matcher: matcher.clone(),
+                tools: tools.clone(),
+                paths: item_paths,
+                command: cmd.to_owned(),
+                args,
+                timeout_seconds: timeout,
+                source: source.to_path_buf(),
+            });
+        }
+        return Ok(());
+    }
+
+    if let Some(cmd) = obj
+        .get("command")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let args = parse_string_list(obj.get("args"));
+        out.push(HookRule {
+            event,
+            matcher,
+            tools,
+            paths,
+            command: cmd.to_owned(),
+            args,
+            timeout_seconds: outer_timeout,
+            source: source.to_path_buf(),
+        });
+    }
+    Ok(())
+}
+
+/// Recorded result of one executed declarative hook rule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HookFeedback {
+    pub event: HookEventKind,
+    pub tool_name: Option<String>,
+    pub tool_call_id: Option<String>,
+    pub decision: HookDecisionKind,
+    pub reason: Option<String>,
+    pub feedback: Option<String>,
+    pub additional_context: Option<String>,
+    pub command: String,
+}
+
+impl HookFeedback {
+    /// Format model-visible feedback / additionalContext block when present.
+    pub fn format_model_note(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        if let Some(fb) = self
+            .feedback
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            parts.push(format!("[Hook {} feedback]: {fb}", self.event.as_str()));
+        }
+        if let Some(ctx) = self
+            .additional_context
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            parts.push(format!(
+                "<hook_additional_context event=\"{}\">\n{ctx}\n</hook_additional_context>",
+                self.event.as_str()
+            ));
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join("\n"))
+        }
+    }
+}
+
+/// Composable [`HarnessHook`] engine executing declarative `.tofu/hooks.json` rules.
+pub struct DeclarativeHookRunner {
+    config: DeclarativeHookConfig,
+    workspace: PathBuf,
+    records: Mutex<Vec<HookFeedback>>,
+    post_tool_executed: Mutex<HashSet<String>>,
+    stop_outcomes: Mutex<Vec<HookFeedback>>,
+}
+
+impl DeclarativeHookRunner {
+    pub fn new(workspace: PathBuf, config: DeclarativeHookConfig) -> Self {
+        Self {
+            config,
+            workspace,
+            records: Mutex::new(Vec::new()),
+            post_tool_executed: Mutex::new(HashSet::new()),
+            stop_outcomes: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub fn config(&self) -> &DeclarativeHookConfig {
+        &self.config
+    }
+
+    pub fn records(&self) -> Vec<HookFeedback> {
+        self.records
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn take_stop_outcomes(&self) -> Vec<HookFeedback> {
+        let mut guard = self.stop_outcomes.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *guard)
+    }
+
+    /// Execute matching `PostToolUse` hooks once per `(round, call.id)` and
+    /// return any model-visible `feedback` / `additionalContext` to append onto
+    /// the tool output.
+    pub fn run_post_tool_and_collect_feedback(
+        &self,
+        round: u32,
+        call: &ToolCall,
+        result: &str,
+        is_error: bool,
+    ) -> Option<String> {
+        let dedup_key = format!("{round}:{}", call.id);
+        {
+            let mut seen = self
+                .post_tool_executed
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if !seen.insert(dedup_key) {
+                return None;
+            }
+        }
+        let parsed_args =
+            serde_json::from_str::<Value>(&call.arguments).unwrap_or_else(|_| json!({}));
+        let paths = extract_call_paths(&self.workspace, &parsed_args);
+
+        let mut notes = Vec::new();
+        for rule in &self.config.rules {
+            if rule.event != HookEventKind::PostToolUse || !rule.matches_tool(&call.name, &paths) {
+                continue;
+            }
+            let payload = json!({
+                "event": HookEventKind::PostToolUse.as_str(),
+                "hook_event_name": HookEventKind::PostToolUse.as_str(),
+                "round": round,
+                "tool_name": call.name,
+                "tool_call_id": call.id,
+                "tool_input": parsed_args,
+                "paths": paths,
+                "tool_output": result,
+                "is_error": is_error,
+                "workspace": self.workspace.to_string_lossy(),
+            });
+            let outcome = execute_hook_rule(
+                rule,
+                &self.workspace,
+                &payload,
+                Some(call.name.clone()),
+                Some(call.id.clone()),
+            );
+            if let Some(note) = outcome.format_model_note() {
+                notes.push(note);
+            } else if outcome.decision == HookDecisionKind::Deny {
+                if let Some(reason) = outcome.reason.as_deref().filter(|s| !s.is_empty()) {
+                    notes.push(format!("[Hook PostToolUse feedback]: {reason}"));
+                }
+            }
+            self.records
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(outcome);
+        }
+
+        if notes.is_empty() {
+            None
+        } else {
+            Some(notes.join("\n"))
+        }
+    }
+
+    /// Human-readable status summary for `/hooks` in `tofu chat`.
+    pub fn summary(&self) -> String {
+        let (pre, post, stop) = self.config.counts();
+        let sources = if self.config.loaded_sources.is_empty() {
+            "(none)".to_owned()
+        } else {
+            self.config
+                .loaded_sources
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let executed = self.records.lock().unwrap_or_else(|e| e.into_inner()).len();
+        format!(
+            "Declarative hooks: sources=[{sources}] | rules: PreToolUse={pre}, PostToolUse={post}, Stop={stop} | executions={executed}"
+        )
+    }
+}
+
+impl HarnessHook for DeclarativeHookRunner {
+    fn intercepts_readonly_speculation(&self) -> bool {
+        self.config
+            .rules
+            .iter()
+            .any(HookRule::could_match_readonly_tool)
+    }
+
+    fn before_tool(&self, round: u32, call: &ToolCall) -> HookDecision {
+        let parsed_args =
+            serde_json::from_str::<Value>(&call.arguments).unwrap_or_else(|_| json!({}));
+        let paths = extract_call_paths(&self.workspace, &parsed_args);
+
+        for rule in &self.config.rules {
+            if rule.event != HookEventKind::PreToolUse || !rule.matches_tool(&call.name, &paths) {
+                continue;
+            }
+            let payload = json!({
+                "event": HookEventKind::PreToolUse.as_str(),
+                "hook_event_name": HookEventKind::PreToolUse.as_str(),
+                "round": round,
+                "tool_name": call.name,
+                "tool_call_id": call.id,
+                "tool_input": parsed_args,
+                "paths": paths,
+                "workspace": self.workspace.to_string_lossy(),
+            });
+            let outcome = execute_hook_rule(
+                rule,
+                &self.workspace,
+                &payload,
+                Some(call.name.clone()),
+                Some(call.id.clone()),
+            );
+            let decision = if outcome.decision == HookDecisionKind::Deny {
+                let mut reason = outcome
+                    .reason
+                    .clone()
+                    .or_else(|| outcome.feedback.clone())
+                    .unwrap_or_else(|| {
+                        format!(
+                            "Blocked by PreToolUse hook `{}` ({})",
+                            rule.command,
+                            rule.source.display()
+                        )
+                    });
+                if let Some(ctx) = outcome
+                    .additional_context
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if !reason.contains(ctx) {
+                        reason.push('\n');
+                        reason.push_str(ctx);
+                    }
+                }
+                HookDecision::Refuse { reason }
+            } else {
+                HookDecision::Continue
+            };
+            self.records
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(outcome);
+            if matches!(decision, HookDecision::Refuse { .. }) {
+                return decision;
+            }
+        }
+
+        HookDecision::Continue
+    }
+
+    fn after_tool(&self, round: u32, call: &ToolCall, result: &str, is_error: bool) {
+        let _ = self.run_post_tool_and_collect_feedback(round, call, result, is_error);
+    }
+
+    fn on_round_complete(
+        &self,
+        round: u32,
+        model: &str,
+        tool_call_count: usize,
+        finish_reason: &str,
+    ) {
+        if tool_call_count > 0 {
+            return;
+        }
+        for rule in &self.config.rules {
+            if rule.event != HookEventKind::Stop {
+                continue;
+            }
+            let payload = json!({
+                "event": HookEventKind::Stop.as_str(),
+                "hook_event_name": HookEventKind::Stop.as_str(),
+                "round": round,
+                "model": model,
+                "tool_call_count": tool_call_count,
+                "finish_reason": finish_reason,
+                "workspace": self.workspace.to_string_lossy(),
+            });
+            let outcome = execute_hook_rule(rule, &self.workspace, &payload, None, None);
+            self.stop_outcomes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(outcome.clone());
+            self.records
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(outcome);
+        }
+    }
+}
+
+/// Extract normalized workspace-relative paths from a tool's JSON arguments.
+pub fn extract_call_paths(workspace: &Path, args: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let push_path = |raw: &str, out: &mut Vec<String>, seen: &mut HashSet<String>| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let candidate = Path::new(trimmed);
+        let rel = if candidate.is_absolute() {
+            candidate
+                .strip_prefix(workspace)
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| trimmed.to_owned())
+        } else {
+            trimmed.to_owned()
+        };
+        let norm = normalize_glob_str(&rel);
+        if !norm.is_empty() && seen.insert(norm.clone()) {
+            out.push(norm);
+        }
+    };
+
+    for key in [
+        "path",
+        "Path",
+        "file_path",
+        "filepath",
+        "target_file",
+        "source",
+        "from",
+        "src",
+        "destination",
+        "to",
+        "dst",
+        "cwd",
+    ] {
+        if let Some(raw) = args.get(key).and_then(Value::as_str) {
+            push_path(raw, &mut out, &mut seen);
+        }
+    }
+    if let Some(edits) = args.get("edits").and_then(Value::as_array) {
+        for item in edits {
+            if let Some(raw) = item
+                .get("path")
+                .or_else(|| item.get("Path"))
+                .or_else(|| item.get("file_path"))
+                .and_then(Value::as_str)
+            {
+                push_path(raw, &mut out, &mut seen);
+            }
+        }
+    }
+    out
+}
+
+fn execute_hook_rule(
+    rule: &HookRule,
+    workspace: &Path,
+    payload: &Value,
+    tool_name: Option<String>,
+    tool_call_id: Option<String>,
+) -> HookFeedback {
+    let timeout = Duration::from_secs(rule.timeout_seconds.unwrap_or(DEFAULT_HOOK_LIVENESS_SECS));
+    let mut cmd = if rule.args.is_empty() {
+        #[cfg(unix)]
+        {
+            let mut c = Command::new("sh");
+            c.arg("-c").arg(&rule.command);
+            c
+        }
+        #[cfg(not(unix))]
+        {
+            let mut c = Command::new("cmd");
+            c.arg("/C").arg(&rule.command);
+            c
+        }
+    } else {
+        let mut c = Command::new(&rule.command);
+        c.args(&rule.args);
+        c
+    };
+
+    if workspace.is_dir() {
+        cmd.current_dir(workspace);
+    }
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env("TOFU_HOOK_EVENT", rule.event.as_str())
+        .env("TOFU_WORKSPACE", workspace.to_string_lossy().as_ref());
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(err) => {
+            return HookFeedback {
+                event: rule.event,
+                tool_name,
+                tool_call_id,
+                decision: HookDecisionKind::Allow,
+                reason: None,
+                feedback: Some(format!("hook spawn error ({}): {err}", rule.command)),
+                additional_context: None,
+                command: rule.command.clone(),
+            };
+        }
+    };
+
+    let payload_bytes = serde_json::to_vec(payload).unwrap_or_default();
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(&payload_bytes);
+        let _ = stdin.write_all(b"\n");
+        let _ = stdin.flush();
+    }
+
+    let stdout_handle = child.stdout.take().map(|mut out| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = out.read_to_end(&mut buf);
+            String::from_utf8_lossy(&buf).into_owned()
+        })
+    });
+    let stderr_handle = child.stderr.take().map(|mut err| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = err.read_to_end(&mut buf);
+            String::from_utf8_lossy(&buf).into_owned()
+        })
+    });
+
+    let deadline = Instant::now() + timeout;
+    let mut exit_code: Option<i32> = None;
+    let mut timed_out = false;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                exit_code = status.code();
+                break;
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    timed_out = true;
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break;
+            }
+        }
+    }
+
+    let stdout_text = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr_text = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+
+    if timed_out {
+        return HookFeedback {
+            event: rule.event,
+            tool_name,
+            tool_call_id,
+            decision: HookDecisionKind::Allow,
+            reason: None,
+            feedback: Some(format!(
+                "hook `{}` timed out after {}s",
+                rule.command,
+                timeout.as_secs()
+            )),
+            additional_context: None,
+            command: rule.command.clone(),
+        };
+    }
+
+    parse_hook_response(
+        rule,
+        exit_code.unwrap_or(0),
+        &stdout_text,
+        &stderr_text,
+        tool_name,
+        tool_call_id,
+    )
+}
+
+fn parse_hook_response(
+    rule: &HookRule,
+    exit_code: i32,
+    stdout_text: &str,
+    stderr_text: &str,
+    tool_name: Option<String>,
+    tool_call_id: Option<String>,
+) -> HookFeedback {
+    let trimmed_out = stdout_text.trim();
+    let trimmed_err = stderr_text.trim();
+
+    if !trimmed_out.is_empty() {
+        if let Ok(val) = serde_json::from_str::<Value>(trimmed_out) {
+            if let Some(obj) = val.as_object() {
+                let nested = obj.get("hookSpecificOutput").and_then(Value::as_object);
+                let raw_decision = obj
+                    .get("decision")
+                    .or_else(|| obj.get("permissionDecision"))
+                    .or_else(|| nested.and_then(|n| n.get("permissionDecision")))
+                    .or_else(|| nested.and_then(|n| n.get("decision")))
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_ascii_lowercase());
+                let continue_flag = obj.get("continue").and_then(Value::as_bool);
+
+                let decision = if matches!(
+                    raw_decision.as_deref(),
+                    Some("deny" | "block" | "refuse" | "reject")
+                ) || continue_flag == Some(false)
+                    || exit_code == 2
+                {
+                    HookDecisionKind::Deny
+                } else {
+                    HookDecisionKind::Allow
+                };
+
+                let reason = obj
+                    .get("reason")
+                    .or_else(|| obj.get("stopReason"))
+                    .or_else(|| nested.and_then(|n| n.get("permissionDecisionReason")))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let feedback = obj
+                    .get("feedback")
+                    .or_else(|| obj.get("systemMessage"))
+                    .or_else(|| nested.and_then(|n| n.get("feedback")))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let additional_context = obj
+                    .get("additionalContext")
+                    .or_else(|| obj.get("additional_context"))
+                    .or_else(|| nested.and_then(|n| n.get("additionalContext")))
+                    .or_else(|| nested.and_then(|n| n.get("additional_context")))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+
+                return HookFeedback {
+                    event: rule.event,
+                    tool_name,
+                    tool_call_id,
+                    decision,
+                    reason,
+                    feedback,
+                    additional_context,
+                    command: rule.command.clone(),
+                };
+            }
+        }
+    }
+
+    // Exit code 2 follows the standard hook deny convention even without JSON stdout.
+    if exit_code == 2 {
+        let msg = if !trimmed_err.is_empty() {
+            trimmed_err.to_owned()
+        } else if !trimmed_out.is_empty() {
+            trimmed_out.to_owned()
+        } else {
+            format!("Denied by hook `{}` (exit 2)", rule.command)
+        };
+        return HookFeedback {
+            event: rule.event,
+            tool_name,
+            tool_call_id,
+            decision: HookDecisionKind::Deny,
+            reason: Some(msg),
+            feedback: None,
+            additional_context: None,
+            command: rule.command.clone(),
+        };
+    }
+
+    // Plain-text stdout on exit 0 maps cleanly to additionalContext.
+    let additional_context =
+        (exit_code == 0 && !trimmed_out.is_empty()).then(|| trimmed_out.to_owned());
+    HookFeedback {
+        event: rule.event,
+        tool_name,
+        tool_call_id,
+        decision: HookDecisionKind::Allow,
+        reason: None,
+        feedback: None,
+        additional_context,
+        command: rule.command.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_workspace(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "tofu-hooks-decl-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp workspace");
+        dir
+    }
+
+    #[test]
+    fn glob_match_handles_double_star_braces_and_basenames() {
+        assert!(glob_match("*.rs", "src/lib.rs"));
+        assert!(glob_match("*.rs", "lib.rs"));
+        assert!(glob_match("src/**/*.rs", "src/lib.rs"));
+        assert!(glob_match("src/**/*.rs", "src/a/b/mod.rs"));
+        assert!(!glob_match("src/**/*.rs", "tests/a.rs"));
+        assert!(glob_match("*.{toml,json}", "Cargo.toml"));
+        assert!(glob_match("*.{toml,json}", "config/hooks.json"));
+        assert!(!glob_match("*.{toml,json}", "src/lib.rs"));
+        assert!(glob_match("file_?.txt", "file_1.txt"));
+        assert!(!glob_match("file_?.txt", "file_12.txt"));
+    }
+
+    #[test]
+    fn pre_tool_use_deny_and_post_tool_use_feedback_and_stop_hook() {
+        let ws = temp_workspace("lifecycle");
+        let hooks_dir = ws.join(".tofu");
+        std::fs::create_dir_all(&hooks_dir).unwrap();
+        let hooks_path = hooks_dir.join("hooks.json");
+
+        // Write declarative `.tofu/hooks.json` with PreToolUse (path-filtered),
+        // PostToolUse (returning feedback + additionalContext), and Stop hook.
+        let hooks_json = json!({
+            "hooks": {
+                "PreToolUse": [
+                    {
+                        "matcher": "write_file|edit_file",
+                        "paths": ["secrets/**", "*.env"],
+                        "command": "cat >/dev/null && printf '%s\\n' '{\"decision\":\"deny\",\"reason\":\"Protected secret path blocked by policy\"}'"
+                    }
+                ],
+                "PostToolUse": [
+                    {
+                        "matcher": "edit_file",
+                        "paths": ["src/**/*.rs"],
+                        "command": "cat >/dev/null && printf '%s\\n' '{\"decision\":\"allow\",\"feedback\":\"Run cargo check after editing Rust files\",\"additionalContext\":\"Formatter rule: rustfmt required\"}'"
+                    }
+                ],
+                "Stop": [
+                    {
+                        "command": "cat >/dev/null && printf '%s\\n' '{\"decision\":\"deny\",\"feedback\":\"Verify unit tests pass before stopping\"}'"
+                    }
+                ]
+            }
+        });
+        std::fs::write(&hooks_path, hooks_json.to_string()).unwrap();
+
+        let cfg = DeclarativeHookConfig::load_file(&hooks_path).expect("load hooks.json");
+        assert_eq!(cfg.counts(), (1, 1, 1));
+        let runner = DeclarativeHookRunner::new(ws.clone(), cfg);
+
+        // PreToolUse only matches mutating tools -> keeps read-only speculation enabled!
+        assert!(!runner.intercepts_readonly_speculation());
+
+        // 1. PreToolUse denies edit_file targeting `secrets/key.txt`.
+        let blocked_call = ToolCall {
+            id: "call_deny_1".into(),
+            name: "edit_file".into(),
+            arguments: json!({"path": "secrets/key.txt"}).to_string(),
+        };
+        assert_eq!(
+            runner.before_tool(1, &blocked_call),
+            HookDecision::Refuse {
+                reason: "Protected secret path blocked by policy".into()
+            }
+        );
+
+        // 2. PreToolUse allows edit_file targeting `src/lib.rs` (non-matching path glob).
+        let allowed_call = ToolCall {
+            id: "call_ok_2".into(),
+            name: "edit_file".into(),
+            arguments: json!({"path": "src/lib.rs"}).to_string(),
+        };
+        assert_eq!(runner.before_tool(1, &allowed_call), HookDecision::Continue);
+
+        // 3. PostToolUse returns structured feedback + additionalContext once per call ID.
+        let note = runner
+            .run_post_tool_and_collect_feedback(1, &allowed_call, "Edited src/lib.rs", false)
+            .expect("PostToolUse feedback expected");
+        assert!(note.contains("Run cargo check after editing Rust files"));
+        assert!(note.contains("<hook_additional_context event=\"PostToolUse\">"));
+        assert!(note.contains("Formatter rule: rustfmt required"));
+
+        // Second invocation for same `(round, call.id)` is deduplicated (no double execution).
+        runner.after_tool(1, &allowed_call, "Edited src/lib.rs", false);
+        assert_eq!(
+            runner
+                .records()
+                .iter()
+                .filter(|r| r.event == HookEventKind::PostToolUse)
+                .count(),
+            1
+        );
+
+        // 4. Stop hook fires when tool_call_count == 0 (ignored when tool_call_count > 0).
+        runner.on_round_complete(1, "gpt-5.4", 1, "tool_calls");
+        assert!(runner.take_stop_outcomes().is_empty());
+        runner.on_round_complete(2, "gpt-5.4", 0, "stop");
+        let stops = runner.take_stop_outcomes();
+        assert_eq!(stops.len(), 1);
+        assert_eq!(stops[0].decision, HookDecisionKind::Deny);
+        assert_eq!(
+            stops[0].feedback.as_deref(),
+            Some("Verify unit tests pass before stopping")
+        );
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn hooks_stdin_json_envelope_passes_tool_input_and_exit2_denies() {
+        let ws = temp_workspace("stdin-envelope");
+        let hooks_path = ws.join("hooks.json");
+        // Verify stdin actually carries `tool_name` and `tool_input` by checking grep inside sh.
+        let hooks_json = json!({
+            "PreToolUse": [
+                {
+                    "matcher": "run_command",
+                    "command": "input=$(cat); echo \"$input\" | grep -q 'rm -rf' && { echo 'destructive command denied' >&2; exit 2; } || exit 0"
+                }
+            ]
+        });
+        std::fs::write(&hooks_path, hooks_json.to_string()).unwrap();
+        let cfg = DeclarativeHookConfig::load_file(&hooks_path).expect("load");
+        let runner = DeclarativeHookRunner::new(ws.clone(), cfg);
+
+        let bad = ToolCall {
+            id: "c1".into(),
+            name: "run_command".into(),
+            arguments: json!({"command": "rm -rf /tmp/foo"}).to_string(),
+        };
+        assert_eq!(
+            runner.before_tool(1, &bad),
+            HookDecision::Refuse {
+                reason: "destructive command denied".into()
+            }
+        );
+
+        let good = ToolCall {
+            id: "c2".into(),
+            name: "run_command".into(),
+            arguments: json!({"command": "cargo test --locked --offline"}).to_string(),
+        };
+        assert_eq!(runner.before_tool(1, &good), HookDecision::Continue);
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+}

@@ -133,10 +133,50 @@ impl<'db, 'tx> TofuDbLedgerStore<'db, 'tx> {
                         namespace,
                         maximum_bytes,
                     )?;
-                rows.push((logical.clone(), value));
                 if bytes.len() > maximum_bytes {
                     return Err(invalid_input("ledger scan row exceeds its byte bound"));
                 }
+                rows.push((logical, value));
+            }
+            if count < MAX_ENTITY_RANGE_ROWS {
+                return Ok(rows);
+            }
+            let mut next = last.encoded().to_vec();
+            next.push(0);
+            start = EntityKey::from_encoded(next)?;
+        }
+    }
+
+    fn scan_doc_bytes(
+        &mut self,
+        namespace: &str,
+        start: &EntityKey,
+        end: &EntityKey,
+        maximum_bytes: usize,
+    ) -> io::Result<Vec<(String, Vec<u8>)>> {
+        let mut rows = Vec::new();
+        let mut start = start.clone();
+        loop {
+            let page =
+                self.database
+                    .entity_scan(self.transaction, &start, end, MAX_ENTITY_RANGE_ROWS)?;
+            let Some((last, _)) = page.last() else {
+                return Ok(rows);
+            };
+            let count = page.len();
+            for (_, stored) in &page {
+                let (logical, bytes) = versioned_document::materialize_stored_document_bounded(
+                    self.database,
+                    self.transaction.tenant_id(),
+                    self.transaction.owner_user_id(),
+                    stored,
+                    namespace,
+                    maximum_bytes,
+                )?;
+                if bytes.len() > maximum_bytes {
+                    return Err(invalid_input("ledger scan row exceeds its byte bound"));
+                }
+                rows.push((logical, bytes));
             }
             if count < MAX_ENTITY_RANGE_ROWS {
                 return Ok(rows);
@@ -168,6 +208,21 @@ impl LedgerStore for TofuDbLedgerStore<'_, '_> {
         let value = serde_json::from_slice(&bytes)
             .map_err(|_| invalid_data("ledger document is not valid JSON"))?;
         Ok(Some((value, version)))
+    }
+
+    fn read_doc_bytes(
+        &mut self,
+        namespace: &str,
+        logical_key: &str,
+    ) -> io::Result<Option<(Vec<u8>, u64)>> {
+        let key = record_entity(self.transaction, namespace, logical_key)?;
+        versioned_document::get_value_with_version(
+            self.database,
+            self.transaction,
+            &key,
+            namespace,
+            logical_key,
+        )
     }
 
     fn write_doc(
@@ -219,6 +274,27 @@ impl LedgerStore for TofuDbLedgerStore<'_, '_> {
             None => prefix_end,
         };
         self.scan_docs(namespace, &start, &end, maximum_bytes)
+    }
+
+    fn scan_doc_bytes_range(
+        &mut self,
+        namespace: &str,
+        logical_prefix: &str,
+        logical_start: Option<&str>,
+        logical_end: Option<&str>,
+        maximum_bytes: usize,
+    ) -> io::Result<Vec<(String, Vec<u8>)>> {
+        let (prefix_start, prefix_end) =
+            record_prefix_range(self.transaction, namespace, logical_prefix)?;
+        let start = match logical_start {
+            Some(s) => record_entity(self.transaction, namespace, s)?,
+            None => prefix_start,
+        };
+        let end = match logical_end {
+            Some(e) => record_entity(self.transaction, namespace, e)?,
+            None => prefix_end,
+        };
+        self.scan_doc_bytes(namespace, &start, &end, maximum_bytes)
     }
 
     fn has_any_in_prefix(&mut self, namespace: &str, logical_prefix: &str) -> io::Result<bool> {

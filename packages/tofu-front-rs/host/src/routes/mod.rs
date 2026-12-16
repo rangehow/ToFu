@@ -385,6 +385,7 @@ pub struct NativeRoutes {
     cloud_drive_transport: Option<Arc<dyn resources_hub::CloudDriveTransport>>,
     remote_access_supervisor: Option<Arc<remote_access::RemoteAccessSupervisor>>,
     cloudflared_installer: Option<Arc<remote_access::CloudflaredInstaller>>,
+    remote_access_installer: Option<Arc<remote_access::RemoteAccessInstaller>>,
     oauth_reachability: Option<Arc<dyn oauth_reachability::OAuthReachability>>,
     plan_quota_network: Option<Arc<dyn plan_quota_network::PlanQuotaNetwork>>,
     resource_endpoint_probe: Option<Arc<dyn resource_endpoint_probe::ResourceEndpointProbe>>,
@@ -478,6 +479,7 @@ impl NativeRoutes {
             cloud_drive_transport: None,
             remote_access_supervisor: None,
             cloudflared_installer: None,
+            remote_access_installer: None,
             oauth_reachability: None,
             plan_quota_network: None,
             resource_endpoint_probe: None,
@@ -795,6 +797,20 @@ impl NativeRoutes {
 
     pub fn cloudflared_installer(&self) -> Option<Arc<remote_access::CloudflaredInstaller>> {
         self.cloudflared_installer.clone()
+    }
+
+    pub fn with_remote_access_installer(
+        mut self: Arc<Self>,
+        installer: Arc<remote_access::RemoteAccessInstaller>,
+    ) -> Arc<Self> {
+        Arc::get_mut(&mut self)
+            .expect("Remote access installer attaches before routes are shared")
+            .remote_access_installer = Some(installer);
+        self
+    }
+
+    pub fn remote_access_installer(&self) -> Option<Arc<remote_access::RemoteAccessInstaller>> {
+        self.remote_access_installer.clone()
     }
 
     pub fn with_oauth_reachability(

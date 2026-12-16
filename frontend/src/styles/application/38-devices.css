@@ -827,8 +827,167 @@ dialog.devices-wizard-shell { width: min(640px, calc(100vw - 2 * var(--space-4))
 
 /* Public Link & Mobile QR Connect Dialog */
 .rh-remote-dialog {
-  max-width: 42rem;
-  width: min(94vw, 42rem);
+  max-width: 44rem;
+  width: min(94vw, 44rem);
+}
+.rh-remote__hero {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2-5);
+  padding: var(--space-3-5) var(--space-4);
+  border: 1px solid var(--border-light);
+  border-radius: var(--radius);
+  background: var(--surface-elevated);
+}
+.rh-remote__hero[data-state="running"] {
+  border-color: var(--success-border);
+  background: var(--success-bg);
+}
+.rh-remote__hero[data-state="rate_limited"],
+.rh-remote__hero[data-state="needs_auth"] {
+  border-color: var(--warning-border);
+  background: var(--warning-bg);
+}
+.rh-remote__hero[data-state="error"] {
+  border-color: var(--error-border);
+  background: var(--error-bg);
+}
+.rh-remote__hero-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+.rh-remote__hero-title {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+.rh-remote__hero-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  margin-inline-start: auto;
+}
+.rh-remote__status-dot {
+  width: 0.625rem;
+  height: 0.625rem;
+  border-radius: var(--radius-pill);
+  background: var(--text-tertiary);
+  flex-shrink: 0;
+}
+.rh-remote__status-dot[data-state="running"] {
+  background: var(--success-text);
+}
+.rh-remote__status-dot[data-state="needs_auth"],
+.rh-remote__status-dot[data-state="rate_limited"] {
+  background: var(--warning-text);
+}
+.rh-remote__status-dot[data-state="error"] {
+  background: var(--error-text);
+}
+.rh-remote__hero-state {
+  font-size: var(--font-size-md);
+  color: var(--text-primary);
+}
+.rh-remote__mode-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: var(--space-0-5) var(--space-2);
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-light);
+  background: var(--bg-primary);
+  color: var(--text-secondary);
+  font-size: var(--font-size-xs);
+  line-height: 1.2;
+}
+.rh-remote__hero-url {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+.rh-remote__hero-sub {
+  margin: var(--space-0);
+  font-size: var(--font-size-sm);
+  color: var(--text-secondary);
+  line-height: var(--leading-body);
+}
+.rh-remote__steps {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+  padding-top: var(--space-1);
+  border-top: 1px solid var(--border-light);
+}
+.rh-remote__step-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: var(--space-0-5) var(--space-2);
+  border-radius: var(--radius-pill);
+  font-size: var(--font-size-xs);
+  color: var(--text-tertiary);
+  background: var(--bg-primary);
+  border: 1px solid var(--border-light);
+}
+.rh-remote__step-pill.is-current {
+  color: var(--text-primary);
+  border-color: var(--accent);
+  font-weight: var(--weight-semibold);
+}
+.rh-remote__step-pill.is-done {
+  color: var(--success-text);
+  border-color: var(--success-border);
+  background: var(--success-bg);
+}
+.rh-remote__step-arrow {
+  color: var(--text-tertiary);
+  font-size: var(--font-size-xs);
+}
+.rh-remote__section-group {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+.rh-remote__rate-limit-card {
+  border-color: var(--warning-border);
+  background: var(--warning-bg);
+  gap: var(--space-2-5);
+}
+.rh-remote__rate-limit-title {
+  color: var(--warning-text);
+}
+.rh-remote__recovery-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+.rh-remote__auth-card {
+  border-color: var(--warning-border);
+  background: var(--surface-elevated);
+  gap: var(--space-2-5);
+}
+.rh-remote__app-download-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border: 1px solid var(--border-light);
+  border-radius: var(--radius);
+  background: var(--bg-secondary);
+}
+.rh-remote__app-download-head {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-0-5);
+  font-size: var(--font-size-sm);
+}
+.rh-remote__lan-panel {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2-5);
 }
 .rh-remote__live-banner {
   align-items: center;

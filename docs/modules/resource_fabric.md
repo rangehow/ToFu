@@ -1957,40 +1957,76 @@ explicitly fenced.
 
 **Decision.** `packages/tofu-resource-fabric/src/remote_access.rs` models the
 five remote-access providers (`cloudflare_quick`, `cloudflare_named`,
-`tailscale`, `frp`, `custom_url`), log secret scrubbing, and `frpc.toml` /
-`cloudflared` release specifications.
+`tailscale`, `frp`, `custom_url`), `TunnelState::NeedsAuth`, `RemoteAccessBinary`
+(`cloudflared`, `tailscale`, `frpc`), `direct_mode`, log secret scrubbing,
+structured error classification (`classify_tunnel_logs` ->
+`quick_tunnel_rate_limited`), Tailscale auth-URL extraction, and `frpc.toml` /
+`cloudflared` / Tailscale / `frpc` release specifications.
 `packages/tofu-front-rs/host/src/routes/remote_access.rs` runs the process-local
-`RemoteAccessSupervisor` (inheriting ToFu's saved outbound proxy — including
-`socks5h://` normalized to `socks5://` for Go's proxy dialer — with
-`NO_PROXY=127.0.0.1,localhost,::1`, defaulting Cloudflare Quick Tunnels to
-campus-friendly HTTP/2, and supporting one-click atomic `cloudflared` install
-via `packages/tofu-server/src/cloudflared_install.rs`) and exposes
-`/api/v4/resources/remote-access*` including per-device revocable one-scan
-browser login QR links (`/?token=tofu_admin_...` -> `HttpOnly` cookie exchange)
-and Android `tofu://connect` QR links. Because `ResourceNetwork` uses
-`NetworkClient::exact` (which disables automatic redirects so cross-origin hops
-cannot bypass route admission), `cloudflared_install.rs` explicitly follows
-GitHub Releases `301`/`302`/`303`/`307`/`308` redirects across `github.com` and
-its release CDN up to 10 hops, re-entering outbound route admission on each hop,
-refusing non-HTTPS downgrades, credentialed URLs, and private/loopback targets,
-and validating ELF/gzip binary headers before atomic publication. A shared
-`ProtectedHosts` registry wired into `AuthGate`
-(`packages/tofu-front-rs/host/src/storage_auth.rs`) refuses `AuthMode::Open`
-bypass and `local_first_run_token()` whenever `CF-Connecting-IP`, `CF-Ray`,
-`*.trycloudflare.com`, or any active tunnel hostname is present.
+`RemoteAccessSupervisor` and exposes `/api/v4/resources/remote-access*`
+including per-device revocable one-scan browser login QR links
+(`/?token=tofu_admin_...` -> `HttpOnly` cookie exchange), Android
+`tofu://connect` QR links, LAN direct connect metadata (`lan`), and
+server-generated Tailscale mobile client download QRs (`tailscale_app_qrs`:
+official download, iOS App Store, Android Google Play — pure Rust PNG data URIs
+with zero external image dependencies).
 
-To keep remote access effortless to discover and inspect without leaving an
-active conversation, the frontend exposes the global lazy action
-`openRemoteAccess` (`frontend/src/application.ts` -> `openGlobalRemoteAccess`
-in `frontend/src/features/devices.ts`) from the main topbar
-(`#remoteAccessTopbarBtn`, live-synced with active tunnel status and URL in
-`frontend/src/features/devices-pill.ts`), the Resource Dock Quick-Peek popover,
-Settings → Network (`#settingsNetworkRemoteAccessCard`,
-`frontend/src/features/settings/network-remote-access.ts`), and the Command
-Palette (`⌘K`). Inside the console (`frontend/src/features/devices/remote_access.ts`),
-live public URL and one-scan QR controls render first above provider setup,
-Cloudflare Quick Tunnel offers one-click install-and-start when `cloudflared`
-is absent, and network/proxy errors link directly to Settings → Network.
+- **Smart proxy handling & Cloudflare Quick Tunnel 429 recovery.** The
+  supervisor inherits ToFu's saved outbound proxy (normalizing `socks5h://` to
+  `socks5://` for Go's proxy dialer, with `NO_PROXY=127.0.0.1,localhost,::1`,
+  always stripping `ALL_PROXY`/`all_proxy`, and stripping all proxy env vars
+  when `direct_mode: true`), defaulting Cloudflare Quick Tunnels to
+  campus-friendly HTTP/2. When an automatic Quick Tunnel attempt through a
+  configured or inherited outbound proxy hits Cloudflare's per-IP `status 429`
+  rate limit on `api.trycloudflare.com`, the supervisor kills that child
+  immediately to stop blind retry storms and performs exactly one direct
+  fallback attempt without proxy (`egress_mode: "direct_fallback"`). If direct
+  also hits `429` (or `direct_mode: true` hits `429`), it stops immediately with
+  structured `last_error_code: "quick_tunnel_rate_limited"` (zero arbitrary
+  retry loops or cooldown hyperparameters per Standing Principle 5).
+- **Multi-binary auto-install & zero-root userspace Tailscale.**
+  `POST /api/v4/resources/remote-access/install` accepts optional
+  `{"binary": "cloudflared" | "tailscale" | "frpc"}` (default `"cloudflared"`)
+  backed by `packages/tofu-server/src/cloudflared_install.rs` (`install_binary`)
+  using ToFu's shared `ResourceNetwork` (`docs/NETWORK.md`). Because
+  `ResourceNetwork` uses `NetworkClient::exact` (disabling automatic redirects),
+  `cloudflared_install.rs` explicitly follows HTTPS redirects across up to 10
+  hops, re-entering outbound route admission on each hop, refusing non-HTTPS
+  downgrades, credentialed URLs, and private/loopback targets, validating
+  archive/ELF headers, and atomically installing binaries into `<data_dir>/bin/`
+  (`cloudflared` from GitHub Releases, `tailscale` + `tailscaled` from
+  `https://pkgs.tailscale.com/stable/?mode=json`, and `frpc` from
+  `https://api.github.com/repos/fatedier/frp/releases/latest`). For Tailscale,
+  already-running system `tailscaled` daemons are reused automatically; when no
+  system daemon is running on Linux, the supervisor launches rootless
+  `tailscaled --tun=userspace-networking` (with a `sun_path`-safe Unix socket),
+  runs `tailscale up --accept-dns=false --hostname=tofu-home`, captures
+  `https://login.tailscale.com/...` into `TunnelState::NeedsAuth` with a
+  pure-Rust PNG QR (`auth_qr`) for phone scan authorization, and upon login
+  runs `tailscale serve --bg --tcp=<port> tcp://127.0.0.1:<port>` while
+  registering both MagicDNS and Tailscale IP hosts.
+- **Fail-closed host protection.** A shared `ProtectedHosts` registry wired into
+  `AuthGate` (`packages/tofu-front-rs/host/src/storage_auth.rs`) refuses
+  `AuthMode::Open` bypass and `local_first_run_token()` whenever
+  `CF-Connecting-IP`, `CF-Ray`, `*.trycloudflare.com`, or any active tunnel
+  hostname (including Tailscale MagicDNS and IP) is present.
+- **Two-step Hero UX & discoverability.** The frontend exposes the global lazy
+  action `openRemoteAccess` (`frontend/src/application.ts` ->
+  `openGlobalRemoteAccess` in `frontend/src/features/devices.ts`) from the main
+  topbar (`#remoteAccessTopbarBtn`, live-synced with active tunnel status and
+  URL in `frontend/src/features/devices-pill.ts`), the Resource Dock Quick-Peek
+  popover, Settings → Network (`#settingsNetworkRemoteAccessCard`,
+  `frontend/src/features/settings/network-remote-access.ts`), and the Command
+  Palette (`⌘K`). Inside the console
+  (`frontend/src/features/devices/remote_access.ts`), a top Hero Status Card
+  summarizes live state (`Running` / `Starting` / `NeedsAuth` / `RateLimited` /
+  `Error` / `Stopped`), active mode, and copyable live URL above a clear 2-step
+  flow (`1. Server Tunnel -> 2. Phone Connect`); Cloudflare 429 surfaces plain
+  7-locale guidance with one-click recovery (direct retry without proxy,
+  Cloudflare Named Tunnel, Tailscale, or LAN direct QR); missing binaries offer
+  one-click auto-install-and-start; Tailscale includes an inline mobile client
+  download QR switcher; and raw diagnostic logs stay collapsed by default in a
+  secondary drawer.
 
 **Alternatives considered.** Requiring manual reverse-proxy setup or relying on
 global `AuthMode::Private` toggle were rejected because intranet users need

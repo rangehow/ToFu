@@ -935,3 +935,52 @@ async fn gzip_negotiation_caches_compressed_assets_preserves_range_and_skips_fon
 
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[tokio::test]
+async fn apple_touch_icon_routes_never_404_with_or_without_png_and_repo_robots_exists() {
+    let root = temp_static_dir("apple-touch-icon");
+    std::fs::create_dir_all(root.join("icons")).unwrap();
+    let png_bytes = b"\x89PNG\r\n\x1a\nfake-pwa-192";
+    std::fs::write(root.join("icons/pwa-192.png"), png_bytes).unwrap();
+    let address = start_host(root.clone(), root.join("index.html")).await;
+
+    for path in ["/apple-touch-icon.png", "/apple-touch-icon-precomposed.png"] {
+        let reply = send(address, "GET", path).await;
+        assert_eq!(reply.status, 200, "GET {path}");
+        assert_eq!(
+            reply.headers.get("content-type").map(String::as_str),
+            Some("image/png"),
+            "GET {path}"
+        );
+        assert_eq!(reply.body.as_slice(), png_bytes, "GET {path}");
+
+        let head = send(address, "HEAD", path).await;
+        assert_eq!(head.status, 200, "HEAD {path}");
+        assert!(head.body.is_empty(), "HEAD {path}");
+    }
+    let _ = std::fs::remove_dir_all(root);
+
+    // Without pwa-192.png on disk, falls back to embedded SVG instead of 404.
+    let empty_root = temp_static_dir("apple-touch-icon-fallback");
+    let fallback_addr = start_host(empty_root.clone(), empty_root.join("index.html")).await;
+    for path in ["/apple-touch-icon.png", "/apple-touch-icon-precomposed.png"] {
+        let reply = send(fallback_addr, "GET", path).await;
+        assert_eq!(reply.status, 200, "fallback GET {path}");
+        assert_eq!(
+            reply.headers.get("content-type").map(String::as_str),
+            Some("image/svg+xml; charset=utf-8"),
+            "fallback GET {path}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(empty_root);
+
+    // Repository static/robots.txt exists so live deployments serve /robots.txt with 200.
+    let repo_robots = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../..")
+        .join("static/robots.txt");
+    assert!(
+        repo_robots.is_file(),
+        "expected static/robots.txt to exist at {}",
+        repo_robots.display()
+    );
+}

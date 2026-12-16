@@ -254,6 +254,39 @@ fn invalid_data(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
+fn read_array<const N: usize>(bytes: &[u8], offset: usize, message: &str) -> io::Result<[u8; N]> {
+    offset
+        .checked_add(N)
+        .and_then(|end| bytes.get(offset..end))
+        .ok_or_else(|| invalid_data(message))?
+        .try_into()
+        .map_err(|_| invalid_data(message))
+}
+
+fn read_u16_le(bytes: &[u8], offset: usize, message: &str) -> io::Result<u16> {
+    Ok(u16::from_le_bytes(read_array(bytes, offset, message)?))
+}
+
+fn read_u16_be(bytes: &[u8], offset: usize, message: &str) -> io::Result<u16> {
+    Ok(u16::from_be_bytes(read_array(bytes, offset, message)?))
+}
+
+fn read_u32_le(bytes: &[u8], offset: usize, message: &str) -> io::Result<u32> {
+    Ok(u32::from_le_bytes(read_array(bytes, offset, message)?))
+}
+
+fn read_u64_le(bytes: &[u8], offset: usize, message: &str) -> io::Result<u64> {
+    Ok(u64::from_le_bytes(read_array(bytes, offset, message)?))
+}
+
+fn read_i64_le(bytes: &[u8], offset: usize, message: &str) -> io::Result<i64> {
+    Ok(i64::from_le_bytes(read_array(bytes, offset, message)?))
+}
+
+fn read_i64_be(bytes: &[u8], offset: usize, message: &str) -> io::Result<i64> {
+    Ok(i64::from_be_bytes(read_array(bytes, offset, message)?))
+}
+
 fn conflict(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::WouldBlock, message)
 }
@@ -378,11 +411,11 @@ fn encode_retirement_queue_target(target: u64) -> io::Result<Vec<u8>> {
 fn decode_retirement_queue_target(bytes: &[u8]) -> io::Result<u64> {
     if bytes.len() != 20
         || &bytes[..8] != RETIREMENT_QUEUE_MAGIC
-        || u32::from_le_bytes(bytes[8..12].try_into().unwrap()) != VERSION
+        || read_u32_le(bytes, 8, "invalid stream retirement queue target")? != VERSION
     {
         return Err(invalid_data("invalid stream retirement queue target"));
     }
-    let target = u64::from_le_bytes(bytes[12..20].try_into().unwrap());
+    let target = read_u64_le(bytes, 12, "invalid stream retirement queue target")?;
     if target == 0 {
         return Err(invalid_data("stream retirement queue target is zero"));
     }
@@ -394,7 +427,7 @@ fn retirement_queue_task_id(key: &EntityKey) -> io::Result<String> {
     if bytes.first() != Some(&RETIREMENT_QUEUE_TAG) || bytes.len() < 3 {
         return Err(invalid_data("invalid stream retirement queue key"));
     }
-    let length = u16::from_be_bytes(bytes[1..3].try_into().unwrap()) as usize;
+    let length = read_u16_be(bytes, 1, "invalid stream retirement queue key")? as usize;
     if bytes.len() != 3 + length {
         return Err(invalid_data("invalid stream retirement queue identity"));
     }
@@ -552,8 +585,8 @@ fn decode_retention_sweep_cursor(raw: &[u8]) -> io::Result<(i64, i64)> {
     if raw.len() != 24 || &raw[..8] != RETENTION_SWEEP_MAGIC {
         return Err(invalid_data("invalid event retention sweep cursor"));
     }
-    let swept_through_ms = i64::from_be_bytes(raw[8..16].try_into().unwrap());
-    let slice_ms = i64::from_be_bytes(raw[16..24].try_into().unwrap());
+    let swept_through_ms = read_i64_be(raw, 8, "invalid event retention sweep cursor")?;
+    let slice_ms = read_i64_be(raw, 16, "invalid event retention sweep cursor")?;
     if swept_through_ms <= 0
         || !(RETENTION_SWEEP_MIN_SLICE_MS..=RETENTION_SWEEP_MAX_SLICE_MS).contains(&slice_ms)
     {
@@ -618,15 +651,15 @@ impl IndexEntry {
     fn decode(bytes: &[u8]) -> io::Result<Self> {
         if bytes.len() != 68
             || &bytes[..8] != INDEX_MAGIC
-            || u32::from_le_bytes(bytes[8..12].try_into().unwrap()) != VERSION
+            || read_u32_le(bytes, 8, "invalid indexed-stream entry")? != VERSION
         {
             return Err(invalid_data("invalid indexed-stream entry"));
         }
         let value = Self {
-            application_sequence: u64::from_le_bytes(bytes[12..20].try_into().unwrap()),
-            physical_sequence: u64::from_le_bytes(bytes[20..28].try_into().unwrap()),
-            created_at_ms: i64::from_le_bytes(bytes[28..36].try_into().unwrap()),
-            payload_digest: bytes[36..68].try_into().unwrap(),
+            application_sequence: read_u64_le(bytes, 12, "invalid indexed-stream entry")?,
+            physical_sequence: read_u64_le(bytes, 20, "invalid indexed-stream entry")?,
+            created_at_ms: read_i64_le(bytes, 28, "invalid indexed-stream entry")?,
+            payload_digest: read_array(bytes, 36, "invalid indexed-stream entry")?,
         };
         if value.physical_sequence == 0 || value.created_at_ms <= 0 {
             return Err(invalid_data("invalid indexed-stream position or clock"));
@@ -649,14 +682,14 @@ impl Metadata {
     fn decode(bytes: &[u8]) -> io::Result<Self> {
         if bytes.len() != 36
             || &bytes[..8] != META_MAGIC
-            || u32::from_le_bytes(bytes[8..12].try_into().unwrap()) != VERSION
+            || read_u32_le(bytes, 8, "invalid indexed-stream metadata")? != VERSION
         {
             return Err(invalid_data("invalid indexed-stream metadata"));
         }
         let value = Self {
-            count: u64::from_le_bytes(bytes[12..20].try_into().unwrap()),
-            minimum: u64::from_le_bytes(bytes[20..28].try_into().unwrap()),
-            maximum: u64::from_le_bytes(bytes[28..36].try_into().unwrap()),
+            count: read_u64_le(bytes, 12, "invalid indexed-stream metadata")?,
+            minimum: read_u64_le(bytes, 20, "invalid indexed-stream metadata")?,
+            maximum: read_u64_le(bytes, 28, "invalid indexed-stream metadata")?,
         };
         if value.count == 0 || value.minimum > value.maximum {
             return Err(invalid_data("inconsistent indexed-stream metadata"));
@@ -681,16 +714,16 @@ impl TypeMetadata {
     fn decode(bytes: &[u8]) -> io::Result<Self> {
         if bytes.len() != 52
             || &bytes[..8] != TYPE_META_MAGIC
-            || u32::from_le_bytes(bytes[8..12].try_into().unwrap()) != VERSION
+            || read_u32_le(bytes, 8, "invalid event type metadata")? != VERSION
         {
             return Err(invalid_data("invalid event type metadata"));
         }
         let value = Self {
-            count: u64::from_le_bytes(bytes[12..20].try_into().unwrap()),
-            first_created_at_ms: i64::from_le_bytes(bytes[20..28].try_into().unwrap()),
-            request_count: u64::from_le_bytes(bytes[28..36].try_into().unwrap()),
-            state_count: u64::from_le_bytes(bytes[36..44].try_into().unwrap()),
-            legacy_count: u64::from_le_bytes(bytes[44..52].try_into().unwrap()),
+            count: read_u64_le(bytes, 12, "invalid event type metadata")?,
+            first_created_at_ms: read_i64_le(bytes, 20, "invalid event type metadata")?,
+            request_count: read_u64_le(bytes, 28, "invalid event type metadata")?,
+            state_count: read_u64_le(bytes, 36, "invalid event type metadata")?,
+            legacy_count: read_u64_le(bytes, 44, "invalid event type metadata")?,
         };
         if value.count == 0
             || value.first_created_at_ms <= 0
@@ -732,12 +765,12 @@ impl RetentionEntry {
     fn decode(bytes: &[u8]) -> io::Result<Self> {
         if bytes.len() < 17 + 68
             || &bytes[..8] != RETENTION_MAGIC
-            || u32::from_le_bytes(bytes[8..12].try_into().unwrap()) != VERSION
+            || read_u32_le(bytes, 8, "invalid event retention entry")? != VERSION
         {
             return Err(invalid_data("invalid event retention entry"));
         }
-        let task_length = u16::from_le_bytes(bytes[12..14].try_into().unwrap()) as usize;
-        let type_length = u16::from_le_bytes(bytes[14..16].try_into().unwrap()) as usize;
+        let task_length = read_u16_le(bytes, 12, "invalid event retention entry")? as usize;
+        let type_length = read_u16_le(bytes, 14, "invalid event retention entry")? as usize;
         let kind_class = bytes[16];
         let task_end = 17_usize
             .checked_add(task_length)
@@ -775,9 +808,10 @@ fn payload_document_key(
     EntityKey::new(tenant, owner, INDEX_NAMESPACE, &bytes)
 }
 
-fn payload_logical_key(task_id: &str, sequence: u64) -> String {
+fn payload_logical_key(task_id: &str, sequence: u64) -> io::Result<String> {
     // JSON tuple retains unambiguous identity even when task IDs contain separators.
-    serde_json::to_string(&(task_id, sequence)).unwrap()
+    serde_json::to_string(&(task_id, sequence))
+        .map_err(|_| invalid_data("indexed event logical key cannot be encoded"))
 }
 
 fn materialize_event_payload<'a>(
@@ -810,7 +844,7 @@ fn materialize_event_payload<'a>(
             INDEX_NAMESPACE,
             usize::MAX,
         )?;
-        if logical_key != payload_logical_key(task_id, entry.application_sequence) {
+        if logical_key != payload_logical_key(task_id, entry.application_sequence)? {
             return Err(invalid_data(
                 "indexed event payload document identity differs",
             ));
@@ -905,7 +939,8 @@ pub(crate) fn append(
         {
             return Err(conflict("event sequence has a conflicting payload"));
         }
-        return Ok(serde_json::to_vec(&json!({"inserted": false, "task_id": request.task_id, "sequence": request.application_sequence})).unwrap());
+        return serde_json::to_vec(&json!({"inserted": false, "task_id": request.task_id, "sequence": request.application_sequence}))
+            .map_err(|_| invalid_data("event append response cannot be encoded"));
     }
     let stream_key = stream_key(tenant, owner, &request.task_id)?;
     let physical_sequence = database.transaction_stream_next_sequence(transaction, &stream_key)?;
@@ -944,7 +979,7 @@ pub(crate) fn append(
                     request.application_sequence,
                 )?,
                 namespace: INDEX_NAMESPACE.to_owned(),
-                logical_key: payload_logical_key(&request.task_id, request.application_sequence),
+                logical_key: payload_logical_key(&request.task_id, request.application_sequence)?,
                 value_json: request.payload_json.clone(),
                 expected_version: Some(0),
                 updated_at_ms: u64::try_from(request.created_at_ms)
@@ -1063,15 +1098,20 @@ pub(crate) fn append(
         database.entity_put(transaction, catalog_key, next_type.encode())?;
     }
     database.entity_put(transaction, metadata_key, metadata.encode())?;
-    Ok(serde_json::to_vec(&json!({"inserted": true, "task_id": request.task_id, "sequence": request.application_sequence})).unwrap())
+    serde_json::to_vec(&json!({"inserted": true, "task_id": request.task_id, "sequence": request.application_sequence}))
+        .map_err(|_| invalid_data("event append response cannot be encoded"))
 }
 
 fn entry_sequence(key: &EntityKey) -> io::Result<u64> {
     let bytes = key.key_bytes();
-    let sequence = bytes
-        .get(bytes.len().saturating_sub(8)..)
+    let start = bytes
+        .len()
+        .checked_sub(8)
         .ok_or_else(|| invalid_data("event index key has no sequence"))?;
-    Ok(u64::from_be_bytes(sequence.try_into().unwrap()))
+    let sequence: [u8; 8] = bytes[start..]
+        .try_into()
+        .map_err(|_| invalid_data("event index key has no sequence"))?;
+    Ok(u64::from_be_bytes(sequence))
 }
 
 pub(crate) fn prune(
@@ -1550,7 +1590,10 @@ fn type_entry_batch(
             if short || entries.len() == limit {
                 break;
             }
-            let sequence = entries.back().unwrap().0;
+            let Some((sequence, _)) = entries.back() else {
+                break;
+            };
+            let sequence = *sequence;
             if sequence == u64::MAX {
                 break;
             }
@@ -1612,10 +1655,10 @@ where
     let mut cursor = start;
     loop {
         let rows = database.entity_scan(transaction, &cursor, end, METADATA_SCAN_PAGE_ROWS)?;
-        if rows.is_empty() {
+        let Some((last_key, _)) = rows.last() else {
             return Ok(());
-        }
-        let mut next_bytes = rows.last().unwrap().0.key_bytes().to_vec();
+        };
+        let mut next_bytes = last_key.key_bytes().to_vec();
         next_bytes.push(0);
         for (key, value) in rows {
             visit(key, value)?;
@@ -2069,7 +2112,9 @@ pub(crate) fn bounds(
             // R both increase for unselected rows, so A-(R-S) stays stable.
             // Pruning unselected rows increases the revision; pruning selected
             // rows changes the scoped bounds, including empty/reinsert ABA.
-            let selected_count = result["retained_count"].as_u64().unwrap();
+            let selected_count = result["retained_count"]
+                .as_u64()
+                .ok_or_else(|| invalid_data("event scope retained count is malformed"))?;
             append_position
                 .checked_sub(whole_count - selected_count)
                 .ok_or_else(|| invalid_data("event scope append watermark is invalid"))?
@@ -2086,7 +2131,10 @@ pub(crate) fn bounds(
             result,
         ]);
         if let Some(types) = &scope {
-            identity.as_array_mut().unwrap().push(json!(types));
+            identity
+                .as_array_mut()
+                .ok_or_else(|| invalid_data("event read identity is malformed"))?
+                .push(json!(types));
         }
         let identity = serde_json::to_vec(&identity)
             .map_err(|_| invalid_data("event read identity projection failed"))?;

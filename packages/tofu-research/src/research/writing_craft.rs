@@ -39,12 +39,13 @@ fn prose_only_view(latex: &str) -> String {
     static RE_MATH_ENV: OnceLock<Regex> = OnceLock::new();
     let re_env = RE_MATH_ENV.get_or_init(|| {
         Regex::new(r"(?s)\\begin\{(?:equation|align|gather|multline|flalign|eqnarray)\*?\}.*?\\end\{(?:equation|align|gather|multline|flalign|eqnarray)\*?\}")
-            .unwrap()
+            .expect("valid static regex: math_env")
     });
     let step1 = re_env.replace_all(&no_comments, " ");
 
     static RE_DISPLAY_MATH: OnceLock<Regex> = OnceLock::new();
-    let re_disp = RE_DISPLAY_MATH.get_or_init(|| Regex::new(r"(?s)\\\[.*?\\\]").unwrap());
+    let re_disp = RE_DISPLAY_MATH
+        .get_or_init(|| Regex::new(r"(?s)\\\[.*?\\\]").expect("valid static regex: display_math"));
     let step2 = re_disp.replace_all(&step1, " ");
 
     // Strip inline $...$ (ignoring escaped \$).
@@ -221,7 +222,9 @@ pub fn lint_academic_prose(section_id: &str, latex: &str) -> Vec<String> {
 
     // 6. Unfinished placeholders.
     static RE_PLACEHOLDER: OnceLock<Regex> = OnceLock::new();
-    let re_ph = RE_PLACEHOLDER.get_or_init(|| Regex::new(r"\b(?:TBD|TODO|FIXME|XXX)\b").unwrap());
+    let re_ph = RE_PLACEHOLDER.get_or_init(|| {
+        Regex::new(r"\b(?:TBD|TODO|FIXME|XXX)\b").expect("valid static regex: placeholder")
+    });
     if let Some(m) = re_ph.find(&prose) {
         findings.push(format!(
             "unfinished placeholder {:?} found in section {section_id}",
@@ -245,7 +248,7 @@ pub fn lint_academic_prose(section_id: &str, latex: &str) -> Vec<String> {
         static RE_FILLER_TRANS: OnceLock<Regex> = OnceLock::new();
         let re_trans = RE_FILLER_TRANS.get_or_init(|| {
             Regex::new(r"\b(?:furthermore|moreover|additionally|notably|crucially|importantly)\b")
-                .unwrap()
+                .expect("valid static regex: filler_trans")
         });
         let hits = re_trans.find_iter(&lower).count();
         let rate_per_1k = (hits as f64) * 1000.0 / (words.len() as f64);
@@ -265,7 +268,8 @@ pub fn lint_academic_prose(section_id: &str, latex: &str) -> Vec<String> {
 pub fn count_prose_words(latex: &str) -> usize {
     let prose = prose_only_view(latex);
     static RE_CMD: OnceLock<Regex> = OnceLock::new();
-    let re_cmd = RE_CMD.get_or_init(|| Regex::new(r"\\[A-Za-z@]+\*?").unwrap());
+    let re_cmd = RE_CMD
+        .get_or_init(|| Regex::new(r"\\[A-Za-z@]+\*?").expect("valid static regex: latex_cmd"));
     let cleaned = re_cmd.replace_all(&prose, " ");
     cleaned
         .split_whitespace()
@@ -290,18 +294,22 @@ pub fn audit_manuscript_depth(
 
     static RE_EQ: OnceLock<Regex> = OnceLock::new();
     let re_eq = RE_EQ.get_or_init(|| {
-        Regex::new(r"\\begin\{(?:equation|align|gather|multline)\*?\}|\\\[|\$\$").unwrap()
+        Regex::new(r"\\begin\{(?:equation|align|gather|multline)\*?\}|\\\[|\$\$")
+            .expect("valid static regex: display_eq")
     });
     static RE_CITE: OnceLock<Regex> = OnceLock::new();
-    let re_cite = RE_CITE.get_or_init(|| Regex::new(r"\\cite[a-zA-Z*]*\{").unwrap());
+    let re_cite = RE_CITE
+        .get_or_init(|| Regex::new(r"\\cite[a-zA-Z*]*\{").expect("valid static regex: cite_cmd"));
     static RE_CAUSAL: OnceLock<Regex> = OnceLock::new();
     let re_causal = RE_CAUSAL.get_or_init(|| {
         Regex::new(r"(?i)\b(?:because|since|therefore|thus|due to|arises from|driven by|stems from|leads to|induces)\b")
-            .unwrap()
+            .expect("valid static regex: causal_markers")
     });
     static RE_REF: OnceLock<Regex> = OnceLock::new();
-    let re_ref =
-        RE_REF.get_or_init(|| Regex::new(r"\\(?:ref|eqref|autoref|cref|Cref)\{([^}]+)\}").unwrap());
+    let re_ref = RE_REF.get_or_init(|| {
+        Regex::new(r"\\(?:ref|eqref|autoref|cref|Cref)\{([^}]+)\}")
+            .expect("valid static regex: ref_cmd")
+    });
 
     for sec in sections {
         let sid = sec["id"].as_str().unwrap_or("").trim().to_lowercase();

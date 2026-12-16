@@ -1164,10 +1164,21 @@ fn decode_body(
     if body.len() < FIXED_BODY_BYTES || &body[..8] != MAGIC {
         return Err(invalid_data("invalid WAL record header"));
     }
-    let version = u32::from_le_bytes(body[8..12].try_into().unwrap());
-    let sequence = u64::from_le_bytes(body[12..20].try_into().unwrap());
-    let parent_hash: [u8; 32] = body[20..52].try_into().unwrap();
-    let payload_len = u32::from_le_bytes(body[52..56].try_into().unwrap()) as usize;
+    let version_bytes: [u8; 4] = body[8..12]
+        .try_into()
+        .map_err(|_| invalid_data("invalid WAL record version"))?;
+    let sequence_bytes: [u8; 8] = body[12..20]
+        .try_into()
+        .map_err(|_| invalid_data("invalid WAL record sequence"))?;
+    let parent_hash: [u8; 32] = body[20..52]
+        .try_into()
+        .map_err(|_| invalid_data("invalid WAL record parent hash"))?;
+    let payload_len_bytes: [u8; 4] = body[52..56]
+        .try_into()
+        .map_err(|_| invalid_data("invalid WAL record payload length"))?;
+    let version = u32::from_le_bytes(version_bytes);
+    let sequence = u64::from_le_bytes(sequence_bytes);
+    let payload_len = u32::from_le_bytes(payload_len_bytes) as usize;
     if version != FORMAT_VERSION || sequence != expected_sequence || parent_hash != expected_parent
     {
         return Err(invalid_data(
@@ -1178,12 +1189,17 @@ fn decode_body(
         return Err(invalid_data("invalid WAL payload length"));
     }
     let crc_offset = 56 + payload_len;
-    let stored_crc = u32::from_le_bytes(body[crc_offset..crc_offset + 4].try_into().unwrap());
+    let crc_bytes: [u8; 4] = body[crc_offset..crc_offset + 4]
+        .try_into()
+        .map_err(|_| invalid_data("invalid WAL CRC32C slice"))?;
+    let stored_crc = u32::from_le_bytes(crc_bytes);
     if crc32c::crc32c(&body[..crc_offset]) != stored_crc {
         return Err(invalid_data("WAL CRC32C mismatch"));
     }
     let hash_offset = crc_offset + 4;
-    let stored_hash: [u8; 32] = body[hash_offset..].try_into().unwrap();
+    let stored_hash: [u8; 32] = body[hash_offset..]
+        .try_into()
+        .map_err(|_| invalid_data("invalid WAL BLAKE3 slice"))?;
     if *blake3::hash(&body[..hash_offset]).as_bytes() != stored_hash {
         return Err(invalid_data("WAL BLAKE3 mismatch"));
     }
@@ -1645,7 +1661,11 @@ impl ActiveLog {
             // the accumulated durable backlog's length.
             frame.resize(body_len + 4, 0);
             std::io::Read::read_exact(&mut reader, &mut frame)?;
-            let suffix = u32::from_le_bytes(frame[body_len..].try_into().unwrap()) as usize;
+            let Ok(suffix_bytes): Result<[u8; 4], _> = frame[body_len..].try_into() else {
+                invalid_tail = true;
+                break;
+            };
+            let suffix = u32::from_le_bytes(suffix_bytes) as usize;
             if suffix != body_len {
                 invalid_tail = true;
                 break;

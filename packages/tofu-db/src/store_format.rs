@@ -115,8 +115,12 @@ impl StoreFormatManifest {
             }
             Err(error) => return Err(error),
         }
-        let slot0: &[u8; SLOT_BYTES] = bytes[..SLOT_BYTES].try_into().unwrap();
-        let slot1: &[u8; SLOT_BYTES] = bytes[SLOT_BYTES..].try_into().unwrap();
+        let slot0: &[u8; SLOT_BYTES] = bytes[..SLOT_BYTES]
+            .try_into()
+            .map_err(|_| invalid_data("store format manifest slot 0 truncated"))?;
+        let slot1: &[u8; SLOT_BYTES] = bytes[SLOT_BYTES..]
+            .try_into()
+            .map_err(|_| invalid_data("store format manifest slot 1 truncated"))?;
         let mut decoded = Vec::with_capacity(SLOT_COUNT);
         let mut unsupported: Option<io::Error> = None;
         for slot in [slot0, slot1] {
@@ -247,7 +251,12 @@ fn decode_slot(
     if expected.as_bytes() != &slot[CHECKSUM_OFFSET..] {
         return Ok(None);
     }
-    let manifest_version = u32::from_le_bytes(slot[8..12].try_into().unwrap());
+    let read_arr = |slice: &[u8]| -> io::Result<[u8; 4]> {
+        slice
+            .try_into()
+            .map_err(|_| invalid_data("store format manifest header is truncated"))
+    };
+    let manifest_version = u32::from_le_bytes(read_arr(&slot[8..12])?);
     if manifest_version > MANIFEST_VERSION {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -262,11 +271,20 @@ fn decode_slot(
     if manifest_version != MANIFEST_VERSION {
         return Ok(None);
     }
-    let generation = u64::from_le_bytes(slot[12..20].try_into().unwrap());
-    let max_loose_block_version = u32::from_le_bytes(slot[20..24].try_into().unwrap());
-    let max_segment_version = u32::from_le_bytes(slot[24..28].try_into().unwrap());
-    let block_len = u16::from_le_bytes(slot[28..30].try_into().unwrap()) as usize;
-    let segment_len = u16::from_le_bytes(slot[30..32].try_into().unwrap()) as usize;
+    let generation_bytes: [u8; 8] = slot[12..20]
+        .try_into()
+        .map_err(|_| invalid_data("store format manifest generation is truncated"))?;
+    let generation = u64::from_le_bytes(generation_bytes);
+    let max_loose_block_version = u32::from_le_bytes(read_arr(&slot[20..24])?);
+    let max_segment_version = u32::from_le_bytes(read_arr(&slot[24..28])?);
+    let block_len_bytes: [u8; 2] = slot[28..30]
+        .try_into()
+        .map_err(|_| invalid_data("store format manifest block path length is truncated"))?;
+    let segment_len_bytes: [u8; 2] = slot[30..32]
+        .try_into()
+        .map_err(|_| invalid_data("store format manifest segment path length is truncated"))?;
+    let block_len = u16::from_le_bytes(block_len_bytes) as usize;
+    let segment_len = u16::from_le_bytes(segment_len_bytes) as usize;
     if generation == 0
         || max_loose_block_version < FORMAT_VERSION
         || max_segment_version < FORMAT_VERSION

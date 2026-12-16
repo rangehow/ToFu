@@ -71,7 +71,10 @@ fn decompress_overlay_delta(payload: &[u8]) -> io::Result<Vec<u8>> {
     if payload.len() <= COMPRESSED_DELTA_HEADER_BYTES {
         return Err(invalid_data("compressed entity overlay delta is truncated"));
     }
-    let logical_len = u32::from_le_bytes(payload[4..8].try_into().unwrap()) as usize;
+    let len_bytes: [u8; 4] = payload[4..8]
+        .try_into()
+        .map_err(|_| invalid_data("compressed entity overlay delta length truncated"))?;
+    let logical_len = u32::from_le_bytes(len_bytes) as usize;
     if !(4..=crate::transaction::MAX_INLINE_BYTES).contains(&logical_len) {
         return Err(invalid_data(
             "compressed entity overlay delta logical length is outside its bound",
@@ -94,7 +97,10 @@ fn decompress_overlay_delta(payload: &[u8]) -> io::Result<Vec<u8>> {
             "compressed entity overlay delta decompressed length mismatch",
         ));
     }
-    if u32::from_le_bytes(decompressed[0..4].try_into().unwrap()) == COMPRESSED_DELTA_SENTINEL {
+    let magic_bytes: [u8; 4] = decompressed[0..4]
+        .try_into()
+        .map_err(|_| invalid_data("decompressed entity overlay delta header truncated"))?;
+    if u32::from_le_bytes(magic_bytes) == COMPRESSED_DELTA_SENTINEL {
         return Err(invalid_data(
             "compressed entity overlay delta cannot nest compression headers",
         ));
@@ -134,7 +140,10 @@ pub(crate) fn visit_overlay_delta(
     if payload.len() < 4 {
         return Err(invalid_data("entity overlay delta header is truncated"));
     }
-    if u32::from_le_bytes(payload[0..4].try_into().unwrap()) == COMPRESSED_DELTA_SENTINEL {
+    let header_bytes: [u8; 4] = payload[0..4]
+        .try_into()
+        .map_err(|_| invalid_data("entity overlay delta header is truncated"))?;
+    if u32::from_le_bytes(header_bytes) == COMPRESSED_DELTA_SENTINEL {
         let decompressed = decompress_overlay_delta(payload)?;
         return visit_raw_overlay_delta(&decompressed, visit);
     }
@@ -148,7 +157,10 @@ fn visit_raw_overlay_delta(
     if payload.len() < 4 {
         return Err(invalid_data("entity overlay delta header is truncated"));
     }
-    let count = u32::from_le_bytes(payload[0..4].try_into().unwrap()) as usize;
+    let count_bytes: [u8; 4] = payload[0..4]
+        .try_into()
+        .map_err(|_| invalid_data("entity overlay delta header is truncated"))?;
+    let count = u32::from_le_bytes(count_bytes) as usize;
     // Every row needs key-length and value-length words before any bytes.
     // Reject impossible counts from the actual payload before iterating.
     if count > (payload.len() - 4) / 8 {
@@ -193,11 +205,13 @@ pub(crate) fn decode_overlay_delta(
 }
 
 fn read_u32(payload: &[u8], offset: &mut usize) -> io::Result<u32> {
-    let bytes = payload
+    let bytes: [u8; 4] = payload
         .get(*offset..*offset + 4)
-        .ok_or_else(|| invalid_data("entity overlay delta is truncated"))?;
+        .ok_or_else(|| invalid_data("entity overlay delta is truncated"))?
+        .try_into()
+        .map_err(|_| invalid_data("entity overlay delta is truncated"))?;
     *offset += 4;
-    Ok(u32::from_le_bytes(bytes.try_into().unwrap()))
+    Ok(u32::from_le_bytes(bytes))
 }
 
 fn take<'a>(payload: &'a [u8], offset: &mut usize, len: usize) -> io::Result<&'a [u8]> {
@@ -364,7 +378,9 @@ impl<'a> OverlayCursor<'a> {
             }
             let mut visible = (first.sequence <= self.max_sequence).then_some(first.as_ref());
             while self.cursor.peek().is_some_and(|next| next.key == first.key) {
-                let next = self.cursor.next().unwrap();
+                let Some(next) = self.cursor.next() else {
+                    break;
+                };
                 if next.sequence <= self.max_sequence && (!self.reverse || visible.is_none()) {
                     visible = Some(next.as_ref());
                 }

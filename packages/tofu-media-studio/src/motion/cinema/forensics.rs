@@ -117,7 +117,7 @@ pub fn auto_detect_shots(frames: &[RgbF32]) -> Vec<ShotSpan> {
         if diffs[k] > thresh
             && diffs[k] > diffs[k - 1] * 1.8
             && diffs[k] > diffs[k + 1] * 1.8
-            && k - *cuts.last().unwrap() >= 3
+            && cuts.last().is_none_or(|&last| k - last >= 3)
         {
             cuts.push(k);
         }

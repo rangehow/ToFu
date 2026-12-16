@@ -1311,7 +1311,9 @@ pub(super) fn strip_agent_machine_tokens(text: &str) -> String {
     if !changed {
         return out;
     }
-    let blank_lines = BLANK_LINES.get_or_init(|| regex::Regex::new(r"\n{3,}").unwrap());
+    let blank_lines = BLANK_LINES.get_or_init(|| {
+        regex::Regex::new(r"\n{3,}").expect("static blank-lines regex must compile")
+    });
     blank_lines
         .replace_all(&out, "\n\n")
         .trim_matches(|ch: char| ch.is_whitespace() || matches!(ch, '\u{001c}'..='\u{001f}'))

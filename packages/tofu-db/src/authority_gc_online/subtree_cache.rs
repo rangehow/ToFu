@@ -27,7 +27,7 @@ use uuid::Uuid;
 
 #[cfg(test)]
 use crate::backup_gc::MarkMetrics;
-use crate::backup_gc::SpillMarkSet;
+use crate::backup_gc::{CandidateMarkIndex, SpillMarkSet, IDS_PER_RUN};
 use crate::block::BlockId;
 use crate::entity::CachedSubtreeSummary;
 use crate::vfs::{sync_all_barrier, sync_directory_barrier, FileKind, OpenRequest, Vfs, VfsFile};
@@ -37,7 +37,9 @@ pub(crate) const SUBTREE_CACHE_DIRECTORY: &str = "subtree-cache";
 const SUBTREE_MAGIC: &[u8; 8] = b"TDBSUB01";
 const SUBTREE_HEADER_BYTES: usize = 8 + 4 + 4;
 const SUBTREE_FOOTER_BYTES: usize = 32;
-const SHARDS: usize = u8::MAX as usize + 1;
+/// Coalesced sequential read buffer ceiling derived from the spill run size
+/// (`IDS_PER_RUN * 32` = 2 MiB; reuses `backup_gc::IDS_PER_RUN`, zero new knobs).
+const SUBTREE_COALESCE_READ_BYTES: usize = IDS_PER_RUN * 32;
 
 /// Key for one cached immutable Merkle subtree.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -46,22 +48,12 @@ pub(crate) struct SubtreeCacheKey {
     pub discover_persistent_roots: bool,
 }
 
-/// Optional per-shard index for subtrees with more IDs than shards (`> 256`),
-/// allowing `live_for_shard` to read and verify only one shard's slice instead
-/// of the entire subtree record.
-#[derive(Clone, Debug)]
-struct SubtreeShardIndex {
-    shard_starts: [u32; SHARDS + 1],
-    shard_digests: [[u8; 32]; SHARDS],
-}
-
 /// Verified read descriptor for one active subtree inside `spill.mark`.
 #[derive(Clone, Debug)]
 pub(crate) struct ActiveSubtreeRead {
     offset: u64,
     id_count: u32,
     digest: [u8; 32],
-    shard_index: Option<Arc<SubtreeShardIndex>>,
 }
 
 impl ActiveSubtreeRead {
@@ -77,12 +69,25 @@ struct CachedSubtreeEntry {
     raw_references: u64,
 }
 
-/// A newly walked, self-contained subtree ready to be persisted into
+#[derive(Clone, Debug)]
+struct CachedInternalNode {
+    summary: CachedSubtreeSummary,
+    children: Vec<SubtreeCacheKey>,
+}
+
+/// A newly walked, self-contained Level-0/1 subtree ready to be persisted into
 /// [`SubtreeMarkStore`] in one batched write/fsync at the end of `build_marks`.
 pub(crate) struct PendingSubtreeWrite {
     pub summary: CachedSubtreeSummary,
     pub block_ids: Vec<BlockId>,
     pub raw_references: u64,
+}
+
+/// A newly walked higher internal node (`level >= 2`) ready to enter the
+/// in-memory hierarchical Merkle index of [`SubtreeMarkStore`].
+pub(crate) struct PendingInternalNode {
+    pub summary: CachedSubtreeSummary,
+    pub children: Vec<SubtreeCacheKey>,
 }
 
 fn invalid_data(message: &str) -> io::Error {
@@ -111,32 +116,6 @@ fn encode_subtree_record(sorted_unique_ids: &[BlockId]) -> io::Result<(Vec<u8>, 
     Ok((encoded, digest))
 }
 
-fn build_shard_index(sorted_unique_ids: &[BlockId]) -> Option<Arc<SubtreeShardIndex>> {
-    if sorted_unique_ids.len() <= SHARDS {
-        return None;
-    }
-    let mut shard_starts = [0_u32; SHARDS + 1];
-    for id in sorted_unique_ids {
-        shard_starts[usize::from(id.0[0]) + 1] += 1;
-    }
-    for shard in 0..SHARDS {
-        shard_starts[shard + 1] += shard_starts[shard];
-    }
-    let shard_digests = std::array::from_fn(|shard| {
-        let start = shard_starts[shard] as usize;
-        let end = shard_starts[shard + 1] as usize;
-        let mut hasher = blake3::Hasher::new();
-        for id in &sorted_unique_ids[start..end] {
-            hasher.update(&id.0);
-        }
-        *hasher.finalize().as_bytes()
-    });
-    Some(Arc::new(SubtreeShardIndex {
-        shard_starts,
-        shard_digests,
-    }))
-}
-
 fn read_exact_at(file: &mut dyn VfsFile, offset: u64, bytes: &mut [u8]) -> io::Result<()> {
     file.read_exact_at(offset, bytes)
         .map_err(|error| match error.kind() {
@@ -145,10 +124,10 @@ fn read_exact_at(file: &mut dyn VfsFile, offset: u64, bytes: &mut [u8]) -> io::R
         })
 }
 
-fn decode_verified_subtree_ids(
-    encoded: &[u8],
+fn verify_subtree_payload_slice<'a>(
+    encoded: &'a [u8],
     expected: &ActiveSubtreeRead,
-) -> io::Result<Vec<BlockId>> {
+) -> io::Result<&'a [u8]> {
     let expected_len = expected.encoded_bytes() as usize;
     if encoded.len() != expected_len {
         return Err(invalid_data("subtree cache record length mismatch"));
@@ -164,29 +143,29 @@ fn decode_verified_subtree_ids(
     if blake3::hash(&encoded[..payload_end]).as_bytes() != &expected.digest {
         return Err(invalid_data("subtree cache record BLAKE3 mismatch"));
     }
-    let mut ids = Vec::with_capacity(expected.id_count as usize);
-    for chunk in encoded[SUBTREE_HEADER_BYTES..payload_end]
-        .as_chunks::<32>()
-        .0
-    {
-        let id = BlockId(*chunk);
-        if ids.last().is_some_and(|previous| *previous >= id) {
+    let payload = &encoded[SUBTREE_HEADER_BYTES..payload_end];
+    let chunks = payload.as_chunks::<32>().0;
+    for pair in chunks.windows(2) {
+        if pair[0] >= pair[1] {
             return Err(invalid_data(
                 "subtree cache record IDs are not strictly sorted",
             ));
         }
-        ids.push(id);
     }
-    Ok(ids)
+    Ok(payload)
 }
 
-/// Process-local persistent spill store for content-addressed entity subtrees.
+/// Process-local persistent spill store for content-addressed entity subtrees,
+/// paired with an in-memory hierarchical index of higher internal pages
+/// (`level >= 2`) so unchanged roots/upper branches skip in O(1) without
+/// duplicating `BlockId`s on disk.
 pub(crate) struct SubtreeMarkStore {
     instance_id: Uuid,
     directory: PathBuf,
     path: PathBuf,
     vfs: Arc<dyn Vfs>,
     entries: HashMap<SubtreeCacheKey, CachedSubtreeEntry>,
+    internal_nodes: HashMap<SubtreeCacheKey, CachedInternalNode>,
     file_len: u64,
     live_file_bytes: u64,
     dead_file_bytes: u64,
@@ -213,6 +192,7 @@ impl SubtreeMarkStore {
             path,
             vfs,
             entries: HashMap::new(),
+            internal_nodes: HashMap::new(),
             file_len: 0,
             live_file_bytes: 0,
             dead_file_bytes: 0,
@@ -232,9 +212,9 @@ impl SubtreeMarkStore {
         Arc::clone(&self.vfs)
     }
 
-    /// Look up a cached subtree. A subtree walked with `discover == true`
-    /// covers `discover == false` as well because it marks the exact same
-    /// pages and semantic references.
+    /// Look up a cached subtree or internal summary. A node walked with
+    /// `discover == true` covers `discover == false` as well because it marks
+    /// the exact same pages and semantic references.
     pub(crate) fn lookup(
         &self,
         root: BlockId,
@@ -244,6 +224,9 @@ impl SubtreeMarkStore {
             root,
             discover_persistent_roots,
         };
+        if let Some(node) = self.internal_nodes.get(&exact) {
+            return Some((exact, node.summary.clone()));
+        }
         if let Some(entry) = self.entries.get(&exact) {
             return Some((exact, entry.summary.clone()));
         }
@@ -252,11 +235,70 @@ impl SubtreeMarkStore {
                 root,
                 discover_persistent_roots: true,
             };
+            if let Some(node) = self.internal_nodes.get(&discovered) {
+                return Some((discovered, node.summary.clone()));
+            }
             if let Some(entry) = self.entries.get(&discovered) {
                 return Some((discovered, entry.summary.clone()));
             }
         }
         None
+    }
+
+    /// Expands a set of reused cache hits (which may include higher `level >= 2`
+    /// internal nodes and/or Level-0/1 leaf subtrees) into the exact active
+    /// `(leaf_keys, internal_keys)` sets, invoking `visit_internal_page` for
+    /// every skipped internal page `BlockId` so it is recorded in `delta`.
+    pub(crate) fn expand_active_keys(
+        &self,
+        reused_roots: &[SubtreeCacheKey],
+        mut visit_internal_page: impl FnMut(BlockId) -> io::Result<()>,
+    ) -> io::Result<(HashSet<SubtreeCacheKey>, HashSet<SubtreeCacheKey>)> {
+        let mut active_leaf_keys = HashSet::new();
+        let mut active_internal_keys = HashSet::new();
+        let mut stack: Vec<SubtreeCacheKey> = reused_roots.to_vec();
+        while let Some(key) = stack.pop() {
+            if let Some(node) = self.internal_nodes.get(&key) {
+                if active_internal_keys.insert(key) {
+                    visit_internal_page(node.summary.block_id)?;
+                    stack.extend(node.children.iter().copied());
+                }
+            } else if self.entries.contains_key(&key) {
+                active_leaf_keys.insert(key);
+            }
+        }
+        Ok((active_leaf_keys, active_internal_keys))
+    }
+
+    /// Inserts newly walked complete Level >= 2 internal nodes (in ascending
+    /// level order so children are always active before parents).
+    pub(crate) fn insert_internals(
+        &mut self,
+        mut pending: Vec<PendingInternalNode>,
+        active_leaf_keys: &HashSet<SubtreeCacheKey>,
+        active_internal_keys: &mut HashSet<SubtreeCacheKey>,
+    ) {
+        pending.sort_unstable_by_key(|node| node.summary.level);
+        for node in pending {
+            let key = SubtreeCacheKey {
+                root: node.summary.block_id,
+                discover_persistent_roots: node.summary.discover_persistent_roots,
+            };
+            let all_children_active = !node.children.is_empty()
+                && node.children.iter().all(|child| {
+                    active_leaf_keys.contains(child) || active_internal_keys.contains(child)
+                });
+            if !all_children_active {
+                continue;
+            }
+            active_internal_keys.insert(key);
+            self.internal_nodes
+                .entry(key)
+                .or_insert(CachedInternalNode {
+                    summary: node.summary,
+                    children: node.children,
+                });
+        }
     }
 
     pub(crate) fn active_read(&self, key: SubtreeCacheKey) -> Option<(ActiveSubtreeRead, u64)> {
@@ -293,13 +335,11 @@ impl SubtreeMarkStore {
             let (encoded, digest) = encode_subtree_record(&item.block_ids)?;
             let id_count = u32::try_from(item.block_ids.len())
                 .map_err(|_| invalid_data("subtree cache id count overflow"))?;
-            let shard_index = build_shard_index(&item.block_ids);
             let encoded_len = encoded.len() as u64;
             let read = ActiveSubtreeRead {
                 offset: next_offset,
                 id_count,
                 digest,
-                shard_index,
             };
             batch_bytes.extend_from_slice(&encoded);
             next_offset = next_offset
@@ -352,13 +392,20 @@ impl SubtreeMarkStore {
         Ok((added, written_bytes))
     }
 
-    /// Evicts cached subtrees no longer referenced by the latest completed
-    /// mark and compacts the spill file whenever dead bytes reach live bytes
-    /// (same 50% live-ratio invariant as payload segment reclamation).
-    pub(crate) fn retain_only(&mut self, active_keys: &HashSet<SubtreeCacheKey>) -> io::Result<()> {
+    /// Evicts cached subtrees and internal summaries no longer referenced by
+    /// the latest completed mark and compacts the spill file whenever dead
+    /// bytes reach live bytes (same 50% live-ratio invariant as payload
+    /// segment reclamation).
+    pub(crate) fn retain_only(
+        &mut self,
+        active_leaf_keys: &HashSet<SubtreeCacheKey>,
+        active_internal_keys: &HashSet<SubtreeCacheKey>,
+    ) -> io::Result<()> {
+        self.internal_nodes
+            .retain(|key, _| active_internal_keys.contains(key));
         let mut evicted_bytes = 0_u64;
         self.entries.retain(|key, entry| {
-            if active_keys.contains(key) {
+            if active_leaf_keys.contains(key) {
                 true
             } else {
                 evicted_bytes = evicted_bytes.saturating_add(entry.read.encoded_bytes());
@@ -486,18 +533,29 @@ impl SubtreeMarkStore {
     pub(crate) fn entry_count(&self) -> usize {
         self.entries.len()
     }
+
+    #[cfg(test)]
+    pub(crate) fn internal_entry_count(&self) -> usize {
+        self.internal_nodes.len()
+    }
 }
 
 /// Complete live mark set for one online GC epoch:
-/// - `delta`: spine pages, newly-walked incomplete subtrees, history, manifests,
-///   and WAL/publication-window block IDs;
-/// - `subtrees`: active immutable subtree descriptors inside the cross-epoch
-///   [`SubtreeMarkStore`].
+/// - `delta`: spine pages, newly-walked incomplete subtrees, history, manifests
+///   (excluding `payload_manifest_block_id`), and WAL/publication-window block IDs;
+/// - `payload_manifest_block_id`: active payload catalog root tracked separately
+///   so GC's own manifest publications never churn `mark_fingerprint`;
+/// - `subtrees`: active immutable Level-0/1 subtree descriptors inside the
+///   cross-epoch [`SubtreeMarkStore`];
+/// - `mark_fingerprint`: exact BLAKE3 digest of `(sorted active_leaf_keys, delta runs)`
+///   used by `scan_segment_window` to skip re-scanning unchanged immutable segments.
 pub(crate) struct EpochMarks {
     delta: SpillMarkSet,
+    payload_manifest_block_id: Option<BlockId>,
     subtree_spill_path: Option<PathBuf>,
     subtree_vfs: Option<Arc<dyn Vfs>>,
     active_subtrees: Vec<ActiveSubtreeRead>,
+    mark_fingerprint: [u8; 32],
     #[cfg_attr(not(test), allow(dead_code))]
     subtree_references: u64,
     #[cfg_attr(not(test), allow(dead_code))]
@@ -508,39 +566,54 @@ pub(crate) struct EpochMarks {
 }
 
 impl EpochMarks {
-    pub(crate) fn from_delta_only(delta: SpillMarkSet) -> Self {
+    pub(crate) fn from_delta_only(
+        delta: SpillMarkSet,
+        payload_manifest_block_id: Option<BlockId>,
+        mark_fingerprint: [u8; 32],
+    ) -> Self {
         Self {
             delta,
+            payload_manifest_block_id,
             subtree_spill_path: None,
             subtree_vfs: None,
             active_subtrees: Vec::new(),
+            mark_fingerprint,
             subtree_references: 0,
             subtree_new_spill_bytes: 0,
             cache_slot: None,
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         delta: SpillMarkSet,
+        payload_manifest_block_id: Option<BlockId>,
         subtree_spill_path: Option<PathBuf>,
         subtree_vfs: Option<Arc<dyn Vfs>>,
         mut active_subtrees: Vec<ActiveSubtreeRead>,
+        mark_fingerprint: [u8; 32],
         subtree_references: u64,
         subtree_new_spill_bytes: u64,
         cache_slot: Option<Arc<Mutex<Option<SubtreeMarkStore>>>>,
     ) -> Self {
         // Sort by file offset so sequential segment scans read `spill.mark` in
-        // strictly ascending file order.
+        // strictly ascending file order and coalesce adjacent records.
         active_subtrees.sort_unstable_by_key(|entry| entry.offset);
         Self {
             delta,
+            payload_manifest_block_id,
             subtree_spill_path,
             subtree_vfs,
             active_subtrees,
+            mark_fingerprint,
             subtree_references,
             subtree_new_spill_bytes,
             cache_slot,
         }
+    }
+
+    pub(crate) fn mark_fingerprint(&self) -> [u8; 32] {
+        self.mark_fingerprint
     }
 
     #[cfg(test)]
@@ -549,7 +622,8 @@ impl EpochMarks {
         Ok(MarkMetrics {
             references: delta_metrics
                 .references
-                .saturating_add(self.subtree_references),
+                .saturating_add(self.subtree_references)
+                .saturating_add(u64::from(self.payload_manifest_block_id.is_some())),
             run_count: delta_metrics.run_count,
             spill_bytes: delta_metrics
                 .spill_bytes
@@ -557,12 +631,22 @@ impl EpochMarks {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn live_for_shard(&self, shard: u8) -> io::Result<Vec<BlockId>> {
         let mut live = self.delta.live_for_shard(shard)?;
+        if let Some(manifest_id) = self.payload_manifest_block_id {
+            if manifest_id.0[0] == shard {
+                live.push(manifest_id);
+            }
+        }
         if self.active_subtrees.is_empty() {
+            live.sort_unstable();
+            live.dedup();
             return Ok(live);
         }
         let (Some(path), Some(vfs)) = (&self.subtree_spill_path, &self.subtree_vfs) else {
+            live.sort_unstable();
+            live.dedup();
             return Ok(live);
         };
         let result = (|| -> io::Result<()> {
@@ -573,44 +657,42 @@ impl EpochMarks {
                     ..OpenRequest::default()
                 },
             )?;
-            let shard_idx = usize::from(shard);
-            let mut header = [0_u8; SUBTREE_HEADER_BYTES];
             let mut bytes = Vec::new();
-            for entry in &self.active_subtrees {
-                if let Some(index) = &entry.shard_index {
-                    let start = index.shard_starts[shard_idx] as usize;
-                    let end = index.shard_starts[shard_idx + 1] as usize;
-                    if start == end {
-                        continue;
+            let mut idx = 0_usize;
+            while idx < self.active_subtrees.len() {
+                let entry = &self.active_subtrees[idx];
+                let span_start = entry.offset;
+                let mut span_end = entry.offset + entry.encoded_bytes();
+                let mut end_idx = idx + 1;
+                while end_idx < self.active_subtrees.len() {
+                    let next = &self.active_subtrees[end_idx];
+                    if next.offset != span_end {
+                        break;
                     }
-                    read_exact_at(file.as_mut(), entry.offset, &mut header)?;
-                    if header != encode_header(entry.id_count) {
-                        return Err(invalid_data("subtree cache header mismatch"));
+                    let next_len = next.encoded_bytes();
+                    if (span_end - span_start).saturating_add(next_len)
+                        > SUBTREE_COALESCE_READ_BYTES as u64
+                    {
+                        break;
                     }
-                    let slice_bytes = (end - start) * 32;
-                    bytes.resize(slice_bytes, 0);
-                    read_exact_at(
-                        file.as_mut(),
-                        entry.offset + SUBTREE_HEADER_BYTES as u64 + (start as u64) * 32,
-                        &mut bytes,
-                    )?;
-                    if blake3::hash(&bytes).as_bytes() != &index.shard_digests[shard_idx] {
-                        return Err(invalid_data("subtree cache shard BLAKE3 mismatch"));
-                    }
-                    for chunk in bytes.as_chunks::<32>().0 {
-                        live.push(BlockId(*chunk));
-                    }
-                } else {
-                    let total_len = entry.encoded_bytes() as usize;
-                    bytes.resize(total_len, 0);
-                    read_exact_at(file.as_mut(), entry.offset, &mut bytes)?;
-                    let ids = decode_verified_subtree_ids(&bytes, entry)?;
-                    for id in ids {
-                        if id.0[0] == shard {
-                            live.push(id);
+                    span_end += next_len;
+                    end_idx += 1;
+                }
+                bytes.resize((span_end - span_start) as usize, 0);
+                read_exact_at(file.as_mut(), span_start, &mut bytes)?;
+                let mut cursor = 0_usize;
+                for sub in &self.active_subtrees[idx..end_idx] {
+                    let rec_len = sub.encoded_bytes() as usize;
+                    let payload =
+                        verify_subtree_payload_slice(&bytes[cursor..cursor + rec_len], sub)?;
+                    for chunk in payload.as_chunks::<32>().0 {
+                        if chunk[0] == shard {
+                            live.push(BlockId(*chunk));
                         }
                     }
+                    cursor += rec_len;
                 }
+                idx = end_idx;
             }
             Ok(())
         })();
@@ -635,39 +717,13 @@ impl EpochMarks {
         if segments.iter().all(Vec::is_empty) {
             return Ok(());
         }
-        if self.active_subtrees.is_empty() {
-            return self.delta.retain_live_ids_per_segment(segments);
+        let mut index = CandidateMarkIndex::new(segments);
+        if let Some(manifest_id) = self.payload_manifest_block_id {
+            index.mark_if_present(manifest_id);
         }
-        // Intersect with delta marks first on a copy of each segment, then
-        // check remaining unmatched IDs against the verified active subtrees.
-        let mut retained = segments
-            .iter()
-            .map(|ids| vec![false; ids.len()])
-            .collect::<Vec<_>>();
-        let mut delta_hits = segments.to_vec();
-        self.delta.retain_live_ids_per_segment(&mut delta_hits)?;
-        let mut remaining_unmarked: Vec<usize> = segments.iter().map(Vec::len).collect();
-        for ((orig, hits), (flags, remaining)) in segments
-            .iter()
-            .zip(&delta_hits)
-            .zip(retained.iter_mut().zip(remaining_unmarked.iter_mut()))
-        {
-            let mut pos = 0_usize;
-            for hit in hits {
-                while pos < orig.len() && orig[pos] < *hit {
-                    pos += 1;
-                }
-                if pos < orig.len() && orig[pos] == *hit {
-                    if !flags[pos] {
-                        flags[pos] = true;
-                        *remaining -= 1;
-                    }
-                    pos += 1;
-                }
-            }
-        }
+        self.delta.mark_present_in_index(&mut index)?;
 
-        if remaining_unmarked.iter().any(|&rem| rem > 0) {
+        if !self.active_subtrees.is_empty() && !index.all_matched() {
             let (Some(path), Some(vfs)) = (&self.subtree_spill_path, &self.subtree_vfs) else {
                 return Err(invalid_data(
                     "subtree cache path missing for active subtrees",
@@ -681,40 +737,43 @@ impl EpochMarks {
                         ..OpenRequest::default()
                     },
                 )?;
-                let mut encoded = Vec::new();
-                for entry in &self.active_subtrees {
-                    if remaining_unmarked.iter().all(|&rem| rem == 0) {
-                        break;
-                    }
-                    let total_len = entry.encoded_bytes() as usize;
-                    encoded.resize(total_len, 0);
-                    read_exact_at(file.as_mut(), entry.offset, &mut encoded)?;
-                    let live_ids = decode_verified_subtree_ids(&encoded, entry)?;
-                    for ((block_ids, flags), remaining) in segments
-                        .iter()
-                        .zip(retained.iter_mut())
-                        .zip(remaining_unmarked.iter_mut())
-                    {
-                        if *remaining == 0 {
-                            continue;
+                let mut buf = Vec::new();
+                let mut idx = 0_usize;
+                while idx < self.active_subtrees.len() && !index.all_matched() {
+                    let first = &self.active_subtrees[idx];
+                    let span_start = first.offset;
+                    let mut span_end = first.offset + first.encoded_bytes();
+                    let mut end_idx = idx + 1;
+                    while end_idx < self.active_subtrees.len() {
+                        let next = &self.active_subtrees[end_idx];
+                        if next.offset != span_end {
+                            break;
                         }
-                        let mut candidate = 0_usize;
-                        for live_id in &live_ids {
-                            while candidate < block_ids.len() && block_ids[candidate] < *live_id {
-                                candidate += 1;
-                            }
-                            if candidate == block_ids.len() {
-                                break;
-                            }
-                            if block_ids[candidate] == *live_id {
-                                if !flags[candidate] {
-                                    flags[candidate] = true;
-                                    *remaining -= 1;
-                                }
-                                candidate += 1;
-                            }
+                        let next_len = next.encoded_bytes();
+                        if (span_end - span_start).saturating_add(next_len)
+                            > SUBTREE_COALESCE_READ_BYTES as u64
+                        {
+                            break;
+                        }
+                        span_end += next_len;
+                        end_idx += 1;
+                    }
+                    buf.resize((span_end - span_start) as usize, 0);
+                    read_exact_at(file.as_mut(), span_start, &mut buf)?;
+                    let mut cursor = 0_usize;
+                    for entry in &self.active_subtrees[idx..end_idx] {
+                        let rec_len = entry.encoded_bytes() as usize;
+                        let payload =
+                            verify_subtree_payload_slice(&buf[cursor..cursor + rec_len], entry)?;
+                        for chunk in payload.as_chunks::<32>().0 {
+                            index.mark_if_present(BlockId(*chunk));
+                        }
+                        cursor += rec_len;
+                        if index.all_matched() {
+                            break;
                         }
                     }
+                    idx = end_idx;
                 }
                 Ok(())
             })();
@@ -724,14 +783,7 @@ impl EpochMarks {
             }
         }
 
-        for (block_ids, flags) in segments.iter_mut().zip(retained) {
-            let mut index = 0_usize;
-            block_ids.retain(|_| {
-                let keep = flags[index];
-                index += 1;
-                keep
-            });
-        }
+        index.retain_matched(segments);
         Ok(())
     }
 

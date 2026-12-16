@@ -320,7 +320,8 @@ pub(crate) fn stable_clone_identity(seed: &[u8; 32], domain: &[u8], source: &str
     hasher.update(&[0]);
     hasher.update(source.as_bytes());
     let digest = hasher.finalize();
-    let mut bytes: [u8; 16] = digest.as_bytes()[..16].try_into().unwrap();
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest.as_bytes()[..16]);
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
     Uuid::from_bytes(bytes)
@@ -1597,7 +1598,10 @@ pub(crate) fn create_pair(
         &output_document,
         request.committed_at_ms,
     )?;
-    if let Some(input_attempt) = input_attempt_value.as_ref().and_then(Value::as_object) {
+    if let (Some(input_attempt_id), Some(input_attempt)) = (
+        request.input_attempt_id.as_deref(),
+        input_attempt_value.as_ref().and_then(Value::as_object),
+    ) {
         stage_created_attempt(
             database,
             transaction,
@@ -1613,7 +1617,7 @@ pub(crate) fn create_pair(
             AttemptEventAppend {
                 conversation_id: &request.conversation_id,
                 turn_id: &request.input_turn_id,
-                attempt_id: request.input_attempt_id.as_deref().unwrap(),
+                attempt_id: input_attempt_id,
                 projection_revision: 1,
                 event_type: "terminal_settlement",
                 payload: json!({"status":"completed", "settlement":submitted_settlement, "projection":input_projection}),
@@ -3806,15 +3810,11 @@ pub(super) fn collect_deletion_closure(
             let remaining = MAX_DELETE_ROWS + 1 - rows.len().min(MAX_DELETE_ROWS);
             let page_limit = remaining.min(INDEX_PAGE_ROWS);
             let lane_rows = database.entity_scan(transaction, &start, &end, page_limit)?;
-            if lane_rows.is_empty() {
+            let Some((last_key, _)) = lane_rows.last() else {
                 break;
-            }
+            };
             let row_count = lane_rows.len();
-            let continuation = after_key(
-                &lane_rows.last().unwrap().0,
-                transaction,
-                TURN_LANE_INDEX_NAMESPACE,
-            )?;
+            let continuation = after_key(last_key, transaction, TURN_LANE_INDEX_NAMESPACE)?;
             for (_, stored) in lane_rows {
                 let child = materialize_turn(database, transaction, &stored)?;
                 if let Some(maximum) = maximum_materialized_bytes {

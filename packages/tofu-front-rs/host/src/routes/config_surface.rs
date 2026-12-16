@@ -16,7 +16,7 @@
 //!   transcription-capable provider target, mirroring the transcribe POST)
 
 use crate::auth::AuthContext;
-use crate::routes::capabilities::read_features_flags;
+use crate::routes::capabilities::read_features_flags_async;
 use crate::routes::{
     now_seconds, parse_json_body, percent_decode_segment, query_param, require_owner_id,
     tenant_id_str, update_json_file_atomic, v4_bad_request, v4_conditional_read_response,
@@ -982,7 +982,7 @@ pub(crate) async fn handle(
             }
         }
         ConfigSurfaceRoute::FeaturesGet => {
-            let flags = read_features_flags(routes);
+            let flags = read_features_flags_async(&routes.config_dir()).await;
             Some(v4_conditional_read_response(
                 method,
                 headers,
@@ -1462,8 +1462,11 @@ pub(crate) async fn handle(
                 ));
             }
             let checkpoint = routes.data_dir().join(MIGRATION_CHECKPOINT_NAME);
-            if checkpoint.is_file() {
-                match std::fs::remove_file(&checkpoint) {
+            if tokio::fs::metadata(&checkpoint)
+                .await
+                .is_ok_and(|m| m.is_file())
+            {
+                match tokio::fs::remove_file(&checkpoint).await {
                     Ok(()) => {
                         return Some(v4_json_response(
                             method,

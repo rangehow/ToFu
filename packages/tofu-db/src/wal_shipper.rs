@@ -216,7 +216,10 @@ fn decode_wal_chunk(raw: &[u8]) -> io::Result<(String, Vec<WalRecord>)> {
         ));
     }
     let mut off = 8usize;
-    let uuid_len = u32::from_le_bytes(body[off..off + 4].try_into().unwrap()) as usize;
+    let uuid_len_bytes: [u8; 4] = body[off..off + 4]
+        .try_into()
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "wal chunk uuid_len truncated"))?;
+    let uuid_len = u32::from_le_bytes(uuid_len_bytes) as usize;
     off += 4;
     if off + uuid_len + 4 > body.len() {
         return Err(io::Error::new(
@@ -228,7 +231,10 @@ fn decode_wal_chunk(raw: &[u8]) -> io::Result<(String, Vec<WalRecord>)> {
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid uuid utf8"))?
         .to_owned();
     off += uuid_len;
-    let count = u32::from_le_bytes(body[off..off + 4].try_into().unwrap()) as usize;
+    let count_bytes: [u8; 4] = body[off..off + 4]
+        .try_into()
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "wal chunk count truncated"))?;
+    let count = u32::from_le_bytes(count_bytes) as usize;
     off += 4;
 
     let mut records = Vec::with_capacity(count);
@@ -239,7 +245,10 @@ fn decode_wal_chunk(raw: &[u8]) -> io::Result<(String, Vec<WalRecord>)> {
                 "wal chunk record header truncated",
             ));
         }
-        let sequence = u64::from_le_bytes(body[off..off + 8].try_into().unwrap());
+        let seq_bytes: [u8; 8] = body[off..off + 8].try_into().map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "wal chunk sequence truncated")
+        })?;
+        let sequence = u64::from_le_bytes(seq_bytes);
         off += 8;
         let mut parent_hash = [0u8; 32];
         parent_hash.copy_from_slice(&body[off..off + 32]);
@@ -247,7 +256,13 @@ fn decode_wal_chunk(raw: &[u8]) -> io::Result<(String, Vec<WalRecord>)> {
         let mut record_hash = [0u8; 32];
         record_hash.copy_from_slice(&body[off..off + 32]);
         off += 32;
-        let payload_len = u32::from_le_bytes(body[off..off + 4].try_into().unwrap()) as usize;
+        let payload_len_bytes: [u8; 4] = body[off..off + 4].try_into().map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "wal chunk payload_len truncated",
+            )
+        })?;
+        let payload_len = u32::from_le_bytes(payload_len_bytes) as usize;
         off += 4;
         if off + payload_len > body.len() {
             return Err(io::Error::new(
@@ -370,8 +385,10 @@ pub fn ship_incremental_wal(
                 .is_none_or(|sealed| from_sequence >= sealed.terminal_sequence)
     });
 
-    let (delta_records, next_wal_offset) = if can_seek_delta {
-        let start_offset = existing_wm.as_ref().unwrap().wal_byte_offset;
+    let (delta_records, next_wal_offset) = if let Some(start_offset) = can_seek_delta
+        .then(|| existing_wm.as_ref().map(|wm| wm.wal_byte_offset))
+        .flatten()
+    {
         let recovery = active.scan_from_offset(
             start_offset,
             from_sequence,
@@ -467,8 +484,8 @@ pub fn ship_incremental_wal(
     let to_sequence = delta_records
         .last()
         .map_or(from_sequence, |rec| rec.sequence);
-    if !delta_records.is_empty() {
-        let start_seq = delta_records.first().unwrap().sequence;
+    if let Some(first_rec) = delta_records.first() {
+        let start_seq = first_rec.sequence;
         let filename = format!("seq_{start_seq:020}_{to_sequence:020}.tdbwalchunk");
         let chunk_bytes = encode_wal_chunk(&authority_uuid, &delta_records);
         shipped_wal_bytes = chunk_bytes.len() as u64;

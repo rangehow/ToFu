@@ -502,13 +502,22 @@ fn print_gc_metrics(metrics: AuthorityGarbageCollectionMetrics, execute: bool) {
     );
 }
 
+fn require_arg<T>(value: Option<T>, flag: &str) -> io::Result<T> {
+    value.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("missing required CLI argument {flag}"),
+        )
+    })
+}
+
 fn run() -> io::Result<()> {
     let arguments = arguments();
     match arguments.command.as_str() {
         "certify-release-keygen" => {
             let pair = ReleaseKeyPair::generate();
-            pair.save(&arguments.key_out.unwrap())?;
-            pair.save_public(&arguments.pubkey_out.unwrap())?;
+            pair.save(&require_arg(arguments.key_out, "--key-out")?)?;
+            pair.save_public(&require_arg(arguments.pubkey_out, "--pubkey-out")?)?;
             let mut key_id = String::with_capacity(64);
             for byte in tofu_db::release_signature::key_identity(&pair.verifying_key_bytes()) {
                 write!(&mut key_id, "{byte:02x}").expect("writing to a String cannot fail");
@@ -526,9 +535,9 @@ fn run() -> io::Result<()> {
             };
             let public_key = tofu_db::release_signature::load_public_key(&pubkey_path)?;
             let verification = tofu_db::release_signature::verify_release(
-                &arguments.manifest.unwrap(),
-                &arguments.signature.unwrap(),
-                &arguments.binary.unwrap(),
+                &require_arg(arguments.manifest, "--manifest")?,
+                &require_arg(arguments.signature, "--signature")?,
+                &require_arg(arguments.binary, "--binary")?,
                 &public_key,
             )?;
             println!("{}", verification.format_line());
@@ -538,7 +547,7 @@ fn run() -> io::Result<()> {
             let key = tofu_db::at_rest::key_from_launch_environment()?;
             let manifest = tofu_db::fastpath::export(
                 &arguments.data_dir,
-                arguments.backup_dir.as_ref().unwrap(),
+                require_arg(arguments.backup_dir.as_ref(), "--backup-dir")?,
                 key,
             )?;
             println!(
@@ -560,7 +569,7 @@ fn run() -> io::Result<()> {
             let at_rest_key = tofu_db::at_rest::key_from_launch_environment()?;
             let mut config = DaemonConfig::new(
                 &arguments.data_dir,
-                arguments.owner_id.unwrap(),
+                require_arg(arguments.owner_id, "--owner-id")?,
                 arguments.tenant_id,
                 &mut auth_secret,
             )?
@@ -709,7 +718,7 @@ fn run() -> io::Result<()> {
             entities.merge_overlay_fully()?;
             let metrics = create_incremental_backup_with_key(
                 entities.writer_engine_mut()?,
-                arguments.backup_dir.as_ref().unwrap(),
+                require_arg(arguments.backup_dir.as_ref(), "--backup-dir")?,
                 at_rest_key,
             )?;
             println!(
@@ -723,7 +732,7 @@ fn run() -> io::Result<()> {
         }
         "restore" => {
             let at_rest_key = tofu_db::at_rest::key_from_launch_environment()?;
-            let backup_dir = arguments.backup_dir.as_ref().unwrap();
+            let backup_dir = require_arg(arguments.backup_dir.as_ref(), "--backup-dir")?;
             if let Some(exact) = arguments.exact_backup_manifest.as_ref() {
                 let manifest = restore_exact_backup_with_key(
                     backup_dir,
@@ -749,8 +758,8 @@ fn run() -> io::Result<()> {
         "prune-backup" => {
             let at_rest_key = tofu_db::at_rest::key_from_launch_environment()?;
             let metrics = prune_backup_with_key(
-                arguments.backup_dir.as_ref().unwrap(),
-                arguments.retain_generations.unwrap(),
+                require_arg(arguments.backup_dir.as_ref(), "--backup-dir")?,
+                require_arg(arguments.retain_generations, "--retain-generations")?,
                 at_rest_key,
             )?;
             println!(
@@ -927,8 +936,8 @@ fn run() -> io::Result<()> {
             let at_rest_key = tofu_db::at_rest::key_from_launch_environment()?;
             let mut database = AuthorityDatabase::open_with_key(&arguments.data_dir, at_rest_key)?;
             let progress = database.backfill_integration_checkout_claims(
-                arguments.tenant_id.unwrap(),
-                arguments.owner_id.unwrap(),
+                require_arg(arguments.tenant_id, "--tenant-id")?,
+                require_arg(arguments.owner_id, "--owner-id")?,
                 arguments
                     .maximum_rows
                     .unwrap_or(MAX_LEGACY_CHECKOUT_BACKFILL),
@@ -948,8 +957,8 @@ fn run() -> io::Result<()> {
             let at_rest_key = tofu_db::at_rest::key_from_launch_environment()?;
             let mut database = AuthorityDatabase::open_with_key(&arguments.data_dir, at_rest_key)?;
             let progress = database.backfill_conversation_activity_candidates(
-                arguments.tenant_id.unwrap(),
-                arguments.owner_id.unwrap(),
+                require_arg(arguments.tenant_id, "--tenant-id")?,
+                require_arg(arguments.owner_id, "--owner-id")?,
                 arguments
                     .maximum_rows
                     .unwrap_or(MAX_ACTIVITY_CANDIDATE_BACKFILL_ROWS_PER_TRANSACTION),
@@ -971,8 +980,8 @@ fn run() -> io::Result<()> {
             let mut database = AuthorityDatabase::open_with_key(&arguments.data_dir, at_rest_key)?;
             let started = Instant::now();
             let report = database.slim_conversation_storage(
-                arguments.tenant_id.unwrap(),
-                arguments.owner_id.unwrap(),
+                require_arg(arguments.tenant_id, "--tenant-id")?,
+                require_arg(arguments.owner_id, "--owner-id")?,
                 arguments.conversation_id.as_deref(),
                 arguments.execute,
             )?;

@@ -60,14 +60,15 @@ fn arg_cmd_re() -> &'static Regex {
         Regex::new(&format!(
             r"\\(?:{alts})\*?(?:\[[^\]]*\])*(?:\{{[^{{}}]*\}})*"
         ))
-        .unwrap()
+        .expect("static regex")
     })
 }
 
 fn code_cmd_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"\\(?:texttt|path|nolinkurl|lstinline|code)\*?\{[^{}]*\}").unwrap()
+        Regex::new(r"\\(?:texttt|path|nolinkurl|lstinline|code)\*?\{[^{}]*\}")
+            .expect("static regex")
     })
 }
 
@@ -78,23 +79,23 @@ fn math_env_re() -> &'static Regex {
         Regex::new(&format!(
             r"(?s)\\begin\{{({alts})\*?\}}.*?\\end\{{(?:{alts})\*?\}}"
         ))
-        .unwrap()
+        .expect("static regex")
     })
 }
 
 fn display_math_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?s)\$\$.*?\$\$|\\\[.*?\\\]|\\\(.*?\\\)").unwrap())
+    RE.get_or_init(|| Regex::new(r"(?s)\$\$.*?\$\$|\\\[.*?\\\]|\\\(.*?\\\)").expect("static regex"))
 }
 
 fn env_token_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\\(begin|end)\{([A-Za-z0-9*]+)\}").unwrap())
+    RE.get_or_init(|| Regex::new(r"\\(begin|end)\{([A-Za-z0-9*]+)\}").expect("static regex"))
 }
 
 fn tabular_begin_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\\begin\{(tabular\*?)\}").unwrap())
+    RE.get_or_init(|| Regex::new(r"\\begin\{(tabular\*?)\}").expect("static regex"))
 }
 
 /// Extract a single balanced `{...}` group starting at `start` (skipping leading whitespace).
@@ -150,7 +151,9 @@ fn strip_verb_spans(text: &str) -> String {
                 }
             }
         }
-        let ch = text[i..].chars().next().unwrap();
+        let Some(ch) = text[i..].chars().next() else {
+            break;
+        };
         out.push(ch);
         i += ch.len_utf8();
     }
@@ -332,8 +335,12 @@ fn count_tabular_columns(spec: &str) -> usize {
 fn check_tabular_columns(section_id: &str, structural: &str, errors: &mut Vec<String>) {
     let mut search_from = 0usize;
     while let Some(m) = tabular_begin_re().captures(&structural[search_from..]) {
-        let full = m.get(0).unwrap();
-        let env_name = m.get(1).unwrap().as_str();
+        let full = m.get_match();
+        let Some(env_match) = m.get(1) else {
+            search_from += full.end();
+            continue;
+        };
+        let env_name = env_match.as_str();
         let mut cursor = search_from + full.end();
         if env_name == "tabular*" {
             let Some((_, next_pos)) = extract_balanced_brace(structural, cursor) else {
@@ -539,17 +546,19 @@ pub fn latex_syntax_audit(section_id: &str, text: &str, check_balance: bool) -> 
 
 fn label_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\\label\{([^}]+)\}").unwrap())
+    RE.get_or_init(|| Regex::new(r"\\label\{([^}]+)\}").expect("static regex"))
 }
 
 fn ref_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\\(?:ref|eqref|autoref|cref|Cref)\{([^}]+)\}").unwrap())
+    RE.get_or_init(|| {
+        Regex::new(r"\\(?:ref|eqref|autoref|cref|Cref)\{([^}]+)\}").expect("static regex")
+    })
 }
 
 fn placeholder_cell_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?i)\b(?:TBD|TODO|XXX|FIXME)\b").unwrap())
+    RE.get_or_init(|| Regex::new(r"(?i)\b(?:TBD|TODO|XXX|FIXME)\b").expect("static regex"))
 }
 
 /// Verify that every promised experimental arm/ablation appears in the experiments
@@ -644,10 +653,12 @@ pub fn promise_table_ablation_audit(
 pub fn pgfplots_figure_quality_audit(figures: &[(String, String)]) -> Value {
     static LEGEND_NAME_RE: OnceLock<Regex> = OnceLock::new();
     static TINY_SCALE_RE: OnceLock<Regex> = OnceLock::new();
-    let leg_name_re = LEGEND_NAME_RE
-        .get_or_init(|| Regex::new(r"legend\s+to\s+name\s*=\s*([A-Za-z0-9_:-]+)").unwrap());
-    let tiny_scale_re = TINY_SCALE_RE
-        .get_or_init(|| Regex::new(r"(?:scale\s*=|\\scalebox\{)\s*0\.[0-5]\d*").unwrap());
+    let leg_name_re = LEGEND_NAME_RE.get_or_init(|| {
+        Regex::new(r"legend\s+to\s+name\s*=\s*([A-Za-z0-9_:-]+)").expect("static regex")
+    });
+    let tiny_scale_re = TINY_SCALE_RE.get_or_init(|| {
+        Regex::new(r"(?:scale\s*=|\\scalebox\{)\s*0\.[0-5]\d*").expect("static regex")
+    });
 
     let mut errors: Vec<String> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
@@ -763,9 +774,11 @@ pub fn pgfplots_figure_quality_audit(figures: &[(String, String)]) -> Value {
 pub fn booktabs_table_quality_audit(tables: &[(String, String)]) -> Value {
     static TABULAR_SPEC_RE: OnceLock<Regex> = OnceLock::new();
     static CAPTION_RE: OnceLock<Regex> = OnceLock::new();
-    let tab_re = TABULAR_SPEC_RE
-        .get_or_init(|| Regex::new(r"\\begin\{tabular\*?\}(?:\{[^}]*\})?\{([^}]*)\}").unwrap());
-    let cap_re = CAPTION_RE.get_or_init(|| Regex::new(r"\\caption\{([^{}]*)\}").unwrap());
+    let tab_re = TABULAR_SPEC_RE.get_or_init(|| {
+        Regex::new(r"\\begin\{tabular\*?\}(?:\{[^}]*\})?\{([^}]*)\}").expect("static regex")
+    });
+    let cap_re =
+        CAPTION_RE.get_or_init(|| Regex::new(r"\\caption\{([^{}]*)\}").expect("static regex"));
 
     let mut errors: Vec<String> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
@@ -887,10 +900,11 @@ fn xml_unescape(s: &str) -> String {
 pub fn parse_pdftotext_bbox_xml(xml: &str) -> Vec<PdfPageBoxes> {
     static PAGE_RE: OnceLock<Regex> = OnceLock::new();
     static WORD_RE: OnceLock<Regex> = OnceLock::new();
-    let page_re = PAGE_RE
-        .get_or_init(|| Regex::new(r#"<page\s+width="([0-9.]+)"\s+height="([0-9.]+)">"#).unwrap());
+    let page_re = PAGE_RE.get_or_init(|| {
+        Regex::new(r#"<page\s+width="([0-9.]+)"\s+height="([0-9.]+)">"#).expect("static regex")
+    });
     let word_re = WORD_RE.get_or_init(|| {
-        Regex::new(r#"<word\s+xMin="([0-9.eE+-]+)"\s+yMin="([0-9.eE+-]+)"\s+xMax="([0-9.eE+-]+)"\s+yMax="([0-9.eE+-]+)">([^<]*)</word>"#).unwrap()
+        Regex::new(r#"<word\s+xMin="([0-9.eE+-]+)"\s+yMin="([0-9.eE+-]+)"\s+xMax="([0-9.eE+-]+)"\s+yMax="([0-9.eE+-]+)">([^<]*)</word>"#).expect("static regex")
     });
 
     let mut pages = Vec::new();

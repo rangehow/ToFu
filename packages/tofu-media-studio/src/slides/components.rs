@@ -20,7 +20,7 @@ pub const COMPONENT_TYPES: [&str; 6] = [
 
 fn id_sanitize_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"[^A-Za-z0-9_-]+").unwrap())
+    RE.get_or_init(|| Regex::new(r"[^A-Za-z0-9_-]+").expect("valid regex"))
 }
 
 fn parse_bounds(component: &Map<String, Value>) -> RpcResult<(f64, f64, f64, f64)> {

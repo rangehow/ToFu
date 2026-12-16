@@ -400,7 +400,9 @@ pub(in crate::turn) fn append_from_witness(
     {
         return Ok(None);
     }
-    let patch = request.projection_patch.as_ref().unwrap();
+    let Some(patch) = request.projection_patch.as_ref() else {
+        return Ok(None);
+    };
     let revision = loaded.document["projectionRevision"]
         .as_u64()
         .ok_or_else(|| invalid_data("Turn frame revision is malformed"))?;
@@ -415,7 +417,13 @@ pub(in crate::turn) fn append_from_witness(
     let operations = crate::turn_projection_patch::checked_projection_patch_operations(patch)
         .map_err(|_| invalid_input("Turn projection patch is invalid"))?;
     for operation in operations {
-        let key = operation["path"][0].as_str().unwrap();
+        let Some(key) = operation
+            .get("path")
+            .and_then(|path| path.get(0))
+            .and_then(Value::as_str)
+        else {
+            return Ok(None);
+        };
 
         // A stable-segment request normalizes its *old* state before applying
         // its delta. A changed dependency invalidates the proof for next time.
@@ -428,8 +436,8 @@ pub(in crate::turn) fn append_from_witness(
         if matches!(key, "content" | "thinking" | "toolRounds") {
             witness.recovery_bytes = None;
         }
-        match operation["op"].as_str().unwrap() {
-            "set" => {
+        match operation.get("op").and_then(Value::as_str) {
+            Some("set") => {
                 let Some(field) =
                     FieldWitness::from_value(operation.get("value").unwrap_or(&Value::Null))?
                 else {
@@ -437,10 +445,10 @@ pub(in crate::turn) fn append_from_witness(
                 };
                 witness.fields.insert(key.to_owned(), field);
             }
-            "remove" => {
+            Some("remove") => {
                 witness.fields.remove(key);
             }
-            "append_text" => {
+            Some("append_text") => {
                 let Some(suffix) = operation.get("value").and_then(Value::as_str) else {
                     return Ok(None);
                 };

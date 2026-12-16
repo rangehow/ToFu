@@ -375,7 +375,7 @@ pub fn latex_content_view(text: &str) -> String {
         Regex::new(
             r"-?(?:\d+(?:\.\d*)?|\.\d+)(?:(?:pt|mm|cm|em|ex|bp|sp|pc|dd|mu|in)\b|\s*\\(?:line|text|column|paper)(?:width|height)|\s*\\(?:hsize|vsize|baselineskip|tabcolsep|arraycolsep|fill)\b)",
         )
-        .unwrap()
+        .expect("valid static regex: latex_dim")
     });
     for m in re_dim.find_iter(&work) {
         blank(m.start(), m.end());
@@ -386,25 +386,33 @@ pub fn latex_content_view(text: &str) -> String {
         Regex::new(
             r"\\(?:renewcommand\s*\{?\s*\\arraystretch\s*\}?|def\s*\\arraystretch)\s*\{[^{}]*\}",
         )
-        .unwrap()
+        .expect("valid static regex: latex_arraystretch")
     });
     for m in re_arr.find_iter(&work) {
         blank(m.start(), m.end());
     }
 
     static RE_LINEBREAK_OPT: OnceLock<Regex> = OnceLock::new();
-    let re_lb = RE_LINEBREAK_OPT.get_or_init(|| Regex::new(r"\\\\\*?\s*\[[^\]]*\]").unwrap());
+    let re_lb = RE_LINEBREAK_OPT.get_or_init(|| {
+        Regex::new(r"\\\\\*?\s*\[[^\]]*\]").expect("valid static regex: latex_linebreak_opt")
+    });
     for m in re_lb.find_iter(&work) {
         blank(m.start(), m.end());
     }
 
     // 3. Blank non-content command arguments and optional [...] brackets.
     static RE_CMD: OnceLock<Regex> = OnceLock::new();
-    let re_cmd = RE_CMD.get_or_init(|| Regex::new(r"\\([A-Za-z@]+)\*?").unwrap());
+    let re_cmd = RE_CMD
+        .get_or_init(|| Regex::new(r"\\([A-Za-z@]+)\*?").expect("valid static regex: latex_cmd"));
     let bytes = work.as_bytes();
     for caps in re_cmd.captures_iter(&work) {
-        let full = caps.get(0).unwrap();
-        let name = &caps[1];
+        let Some(full) = caps.get(0) else {
+            continue;
+        };
+        let Some(name_match) = caps.get(1) else {
+            continue;
+        };
+        let name = name_match.as_str();
         let all_args = is_non_content_command(name);
         let leading = non_content_leading_args(name);
         let mut i = full.end();
@@ -459,13 +467,15 @@ pub fn latex_content_view(text: &str) -> String {
         Regex::new(
             r"(?i)\b(?:Section|Sections|Sec\.|Secs\.|Figure|Figures|Fig\.|Figs\.|Table|Tables|Tab\.|Tabs\.|Equation|Equations|Eq\.|Eqs\.|Theorem|Thm\.|Proposition|Prop\.|Lemma|Corollary|Definition|Def\.|Algorithm|Alg\.|Appendix|App\.|Step|Steps|Stage|Stages|Phase|Part|Round|Branch|Finding|Claim|Contribution|RQ|Q)\s*~?\s*\(?\s*[A-Za-z]?\d+(?:\.\d+)*(?:\s*(?:--|–|-|and|,)\s*[A-Za-z]?\d+(?:\.\d+)*)*\s*\)?",
         )
-        .unwrap()
+        .expect("valid static regex: latex_struct_ref")
     });
     let out = re_struct.replace_all(&out, " ").into_owned();
 
     // Blank inline enumerated list markers `(1)`, `(2)`, `(3)`, `(4)`, `(5)` when followed by whitespace/`~` + letter.
     static RE_ENUM_ITEM: OnceLock<Regex> = OnceLock::new();
-    let re_enum = RE_ENUM_ITEM.get_or_init(|| Regex::new(r"\(\s*[1-5]\s*\)(?:~|\s+)").unwrap());
+    let re_enum = RE_ENUM_ITEM.get_or_init(|| {
+        Regex::new(r"\(\s*[1-5]\s*\)(?:~|\s+)").expect("valid static regex: latex_enum_item")
+    });
     let out = re_enum.replace_all(&out, " ").into_owned();
 
     // 5. Inside math mode, blank pure algebraic/indexing small constants (`0`, `1`, `2`, `-1`, `1/2`,
@@ -480,7 +490,7 @@ fn blank_algebraic_math_constants(text: &str) -> String {
         Regex::new(
             r"[\^_]\{[^{}]*\}|[\^_][0-9]|\\(?:mathcal|mathrm|text|operatorname)\{[Oo]\}\s*\(\s*[0-9]+\s*\)|(?:\b[Ll]|\\ell)\s*_?\s*[12]\b|(?:^|[^0-9.])(?:0|1|2)(?:$|[^0-9.])",
         )
-        .unwrap()
+        .expect("valid static regex: math_algebra")
     });
 
     let mut out = String::with_capacity(text.len());
@@ -494,7 +504,7 @@ fn blank_algebraic_math_constants(text: &str) -> String {
         for _ in 0..2 {
             s = re_alg
                 .replace_all(&s, |caps: &regex::Captures<'_>| {
-                    let m = caps.get(0).unwrap().as_str();
+                    let m = caps.get(0).map_or("", |mat| mat.as_str());
                     // Preserve leading/trailing boundary non-digit chars in the last branch.
                     let mut rep = String::with_capacity(m.len());
                     for ch in m.chars() {
@@ -707,10 +717,12 @@ fn extract_structured_derived_numbers(sources: &[String]) -> Vec<f64> {
     static RE_FIRST_NUM: OnceLock<Regex> = OnceLock::new();
     let re_kv = RE_KV.get_or_init(|| {
         Regex::new(r"([A-Za-z0-9][A-Za-z0-9 _/\-]{0,24}?)\s*=\s*(-?\d+(?:\.\d+)?)(?:\s*(?:±|\+/-)\s*\d+(?:\.\d+)?)?(\s*(?:GB|MB|KB|ms/token|ms/tok|ms|s|%|x|×))?")
-            .unwrap()
+            .expect("valid static regex: structured_kv")
     });
-    let re_k = RE_K_NUM.get_or_init(|| Regex::new(r"\b(\d+(?:\.\d+)?)[Kk]\b").unwrap());
-    let re_first_num = RE_FIRST_NUM.get_or_init(|| Regex::new(r"-?\d+(?:\.\d+)?").unwrap());
+    let re_k = RE_K_NUM
+        .get_or_init(|| Regex::new(r"\b(\d+(?:\.\d+)?)[Kk]\b").expect("valid static regex: k_num"));
+    let re_first_num = RE_FIRST_NUM
+        .get_or_init(|| Regex::new(r"-?\d+(?:\.\d+)?").expect("valid static regex: first_num"));
 
     let mut derived: Vec<f64> = Vec::new();
     let mut push_val = |v: f64| {
@@ -938,7 +950,8 @@ pub fn sanitize_section_latex(raw: &str, allowed_bib_keys: &HashSet<String>) -> 
     // 3. Strip leading `\section[*]{...}` and optional immediately following `\label{sec:...}`.
     static RE_LEAD_SEC: OnceLock<Regex> = OnceLock::new();
     let re_lead = RE_LEAD_SEC.get_or_init(|| {
-        Regex::new(r"^\s*\\section\*?\{[^{}]*\}\s*(?:\\label\{sec:[^{}]*\}\s*)?").unwrap()
+        Regex::new(r"^\s*\\section\*?\{[^{}]*\}\s*(?:\\label\{sec:[^{}]*\}\s*)?")
+            .expect("valid static regex: lead_section")
     });
     s = re_lead.replace(&s, "").trim().to_string();
 
@@ -954,7 +967,9 @@ pub fn sanitize_section_latex(raw: &str, allowed_bib_keys: &HashSet<String>) -> 
 
 fn sanitize_citations(text: &str, allowed_bib_keys: &HashSet<String>) -> String {
     static RE_CITE_FULL: OnceLock<Regex> = OnceLock::new();
-    let re = RE_CITE_FULL.get_or_init(|| Regex::new(r"(\\cite[a-zA-Z*]*)\{([^{}]+)\}").unwrap());
+    let re = RE_CITE_FULL.get_or_init(|| {
+        Regex::new(r"(\\cite[a-zA-Z*]*)\{([^{}]+)\}").expect("valid static regex: cite_full")
+    });
     let norm = |k: &str| -> String {
         k.chars()
             .filter(|c| c.is_ascii_alphanumeric())
@@ -994,8 +1009,11 @@ fn sanitize_citations(text: &str, allowed_bib_keys: &HashSet<String>) -> String 
 fn sanitize_markdown_outside_math(text: &str) -> String {
     static RE_MD_BOLD: OnceLock<Regex> = OnceLock::new();
     static RE_MD_CODE: OnceLock<Regex> = OnceLock::new();
-    let re_bold = RE_MD_BOLD.get_or_init(|| Regex::new(r"\*\*([^\*\n]{1,120}?)\*\*").unwrap());
-    let re_code = RE_MD_CODE.get_or_init(|| Regex::new(r"`([^`\n]{1,80}?)`").unwrap());
+    let re_bold = RE_MD_BOLD.get_or_init(|| {
+        Regex::new(r"\*\*([^\*\n]{1,120}?)\*\*").expect("valid static regex: md_bold")
+    });
+    let re_code = RE_MD_CODE
+        .get_or_init(|| Regex::new(r"`([^`\n]{1,80}?)`").expect("valid static regex: md_code"));
 
     // Process line by line, skipping full-line LaTeX comments and splitting on `$...$`.
     let mut lines_out = Vec::new();
@@ -1370,10 +1388,12 @@ fn sanitize_latex_tokens(text: &str) -> String {
 pub fn extract_symbol_and_label_registry(sections: &[Value]) -> Value {
     static RE_LABEL: OnceLock<Regex> = OnceLock::new();
     static RE_SYM: OnceLock<Regex> = OnceLock::new();
-    let re_lbl = RE_LABEL.get_or_init(|| Regex::new(r"\\label\{([^{}]+)\}").unwrap());
+    let re_lbl = RE_LABEL.get_or_init(|| {
+        Regex::new(r"\\label\{([^{}]+)\}").expect("valid static regex: latex_label")
+    });
     let re_sym = RE_SYM.get_or_init(|| {
         Regex::new(r"\\(?:mathbf|mathcal|mathbb|widehat|tilde|bar)\{[A-Za-z0-9\\]+\}(?:_\{?[A-Za-z0-9,\-]+\}?)?")
-            .unwrap()
+            .expect("valid static regex: latex_sym")
     });
 
     let mut labels: Vec<String> = Vec::new();
@@ -1415,8 +1435,10 @@ pub fn extract_symbol_and_label_registry(sections: &[Value]) -> Value {
 /// falsely pass off fabricated empirical results as sourced (`docs/DOCUMENT_PIPELINE.md`).
 pub fn extract_bib_years_corpus(bib_text: &str) -> String {
     static RE_BIB_YEAR: OnceLock<Regex> = OnceLock::new();
-    let re = RE_BIB_YEAR
-        .get_or_init(|| Regex::new(r#"(?i)\byear\s*=\s*[\{"']?\s*((?:19|20)\d{2})\b"#).unwrap());
+    let re = RE_BIB_YEAR.get_or_init(|| {
+        Regex::new(r#"(?i)\byear\s*=\s*[\{"']?\s*((?:19|20)\d{2})\b"#)
+            .expect("valid static regex: bib_year")
+    });
     let mut years: Vec<String> = re
         .captures_iter(bib_text)
         .map(|c| c[1].to_string())
@@ -1612,25 +1634,35 @@ pub fn parse_compile_logs(log_text: &str, aux_text: Option<&str>, blg_text: Opti
     static RE_MISSING_CHAR: OnceLock<Regex> = OnceLock::new();
 
     let re_over = RE_OVERFULL.get_or_init(|| {
-        Regex::new(r"(?m)^Overfull \\([hv])box \(([\d.]+)pt too \w+\)(.*)$").unwrap()
+        Regex::new(r"(?m)^Overfull \\([hv])box \(([\d.]+)pt too \w+\)(.*)$")
+            .expect("valid static regex: tex_overfull")
     });
     let re_ref = RE_UNDEF_REF.get_or_init(|| {
-        Regex::new(r"LaTeX Warning: Reference `([^']+)' on page \d+ undefined").unwrap()
+        Regex::new(r"LaTeX Warning: Reference `([^']+)' on page \d+ undefined")
+            .expect("valid static regex: tex_undef_ref")
     });
     let re_cite = RE_UNDEF_CITE.get_or_init(|| {
         Regex::new(r"(?:LaTeX|Package natbib) Warning: Citation `([^']+)' on page \d+ undefined")
-            .unwrap()
+            .expect("valid static regex: tex_undef_cite")
     });
-    let re_bib = RE_BIB_ERR.get_or_init(|| Regex::new(r"(?m)^(.*)---line \d+ of file").unwrap());
+    let re_bib = RE_BIB_ERR.get_or_init(|| {
+        Regex::new(r"(?m)^(.*)---line \d+ of file").expect("valid static regex: bib_err")
+    });
     let re_body = RE_BODY_END.get_or_init(|| {
-        Regex::new(r"\\newlabel\{tofu-pipeline-body-end\}\{\{[^}]*\}\{(\d+)\}").unwrap()
+        Regex::new(r"\\newlabel\{tofu-pipeline-body-end\}\{\{[^}]*\}\{(\d+)\}")
+            .expect("valid static regex: tex_body_end")
     });
-    let re_float_large = RE_FLOAT_LARGE
-        .get_or_init(|| Regex::new(r"(?m)^LaTeX Warning: Float too large for page.*$").unwrap());
-    let re_dup_lbl = RE_DUP_LABEL
-        .get_or_init(|| Regex::new(r"LaTeX Warning: Label `([^']+)' multiply defined").unwrap());
-    let re_missing_char =
-        RE_MISSING_CHAR.get_or_init(|| Regex::new(r"(?m)^Missing character:.*$").unwrap());
+    let re_float_large = RE_FLOAT_LARGE.get_or_init(|| {
+        Regex::new(r"(?m)^LaTeX Warning: Float too large for page.*$")
+            .expect("valid static regex: tex_float_large")
+    });
+    let re_dup_lbl = RE_DUP_LABEL.get_or_init(|| {
+        Regex::new(r"LaTeX Warning: Label `([^']+)' multiply defined")
+            .expect("valid static regex: tex_dup_label")
+    });
+    let re_missing_char = RE_MISSING_CHAR.get_or_init(|| {
+        Regex::new(r"(?m)^Missing character:.*$").expect("valid static regex: tex_missing_char")
+    });
 
     // Walk `final_pass_log` line-by-line while tracking TeX's `(...file.tex` / `)` open-file
     // stack so every `Overfull \hbox` / `\vbox` reports the exact owning `.tex` file!

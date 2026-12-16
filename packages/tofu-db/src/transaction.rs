@@ -253,9 +253,19 @@ pub fn decode_family_records(bytes: &[u8]) -> io::Result<Option<Vec<FamilyRecord
     if bytes.len() < FAMILY_HEADER_BYTES || bytes.len() > MAX_INLINE_BYTES {
         return Err(invalid_data("invalid transaction family header length"));
     }
-    let version = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
-    let count = u16::from_le_bytes(bytes[12..14].try_into().unwrap()) as usize;
-    let reserved = u16::from_le_bytes(bytes[14..16].try_into().unwrap());
+    let arr4 = |slice: &[u8]| -> io::Result<[u8; 4]> {
+        slice
+            .try_into()
+            .map_err(|_| invalid_data("transaction family header field truncated"))
+    };
+    let arr2 = |slice: &[u8]| -> io::Result<[u8; 2]> {
+        slice
+            .try_into()
+            .map_err(|_| invalid_data("transaction family header u16 truncated"))
+    };
+    let version = u32::from_le_bytes(arr4(&bytes[8..12])?);
+    let count = u16::from_le_bytes(arr2(&bytes[12..14])?) as usize;
+    let reserved = u16::from_le_bytes(arr2(&bytes[14..16])?);
     if version != FAMILY_VERSION || count == 0 || reserved != 0 {
         return Err(invalid_data("invalid transaction family header"));
     }
@@ -282,7 +292,7 @@ pub fn decode_family_records(bytes: &[u8]) -> io::Result<Option<Vec<FamilyRecord
                 "transaction family reserved bytes are nonzero",
             ));
         }
-        let payload_length = u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize;
+        let payload_length = u32::from_le_bytes(arr4(&header[4..8])?) as usize;
         if payload_length == 0 {
             return Err(invalid_data("empty transaction family record"));
         }
@@ -448,13 +458,23 @@ impl TransactionEnvelope {
         if bytes.len() < HEADER_BYTES || &bytes[..8] != MAGIC {
             return Err(invalid_data("transaction envelope magic mismatch"));
         }
-        let version = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
-        let block_count = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
-        let inline_len = u32::from_le_bytes(bytes[16..20].try_into().unwrap()) as usize;
+        let arr4 = |slice: &[u8]| -> io::Result<[u8; 4]> {
+            slice
+                .try_into()
+                .map_err(|_| invalid_data("transaction envelope u32 field truncated"))
+        };
+        let arr32 = |slice: &[u8]| -> io::Result<[u8; 32]> {
+            slice
+                .try_into()
+                .map_err(|_| invalid_data("transaction envelope block id truncated"))
+        };
+        let version = u32::from_le_bytes(arr4(&bytes[8..12])?);
+        let block_count = u32::from_le_bytes(arr4(&bytes[12..16])?) as usize;
+        let inline_len = u32::from_le_bytes(arr4(&bytes[16..20])?) as usize;
         let authority_state_update = match bytes[20] {
             0 if bytes[21..53] == [0; 32] => None,
             1 if bytes[21..53] == [0; 32] => Some(None),
-            2 => Some(Some(BlockId(bytes[21..53].try_into().unwrap()))),
+            2 => Some(Some(BlockId(arr32(&bytes[21..53])?))),
             _ => return Err(invalid_data("invalid transaction authority state update")),
         };
         if version != ENVELOPE_VERSION || inline_len > MAX_INLINE_BYTES {
@@ -475,7 +495,7 @@ impl TransactionEnvelope {
         let mut block_ids = Vec::with_capacity(block_count);
         let mut offset = HEADER_BYTES;
         for _ in 0..block_count {
-            block_ids.push(BlockId(bytes[offset..offset + 32].try_into().unwrap()));
+            block_ids.push(BlockId(arr32(&bytes[offset..offset + 32])?));
             offset += 32;
         }
         Ok(Self {
@@ -543,9 +563,19 @@ impl TransactionEnvelope {
         if bytes.len() < HEADER_BYTES || &bytes[..8] != MAGIC {
             return Err(invalid_data("transaction envelope magic mismatch"));
         }
-        let version = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
-        let block_count = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
-        let inline_len = u32::from_le_bytes(bytes[16..20].try_into().unwrap()) as usize;
+        let arr4 = |slice: &[u8]| -> io::Result<[u8; 4]> {
+            slice
+                .try_into()
+                .map_err(|_| invalid_data("transaction envelope u32 field truncated"))
+        };
+        let arr32 = |slice: &[u8]| -> io::Result<[u8; 32]> {
+            slice
+                .try_into()
+                .map_err(|_| invalid_data("transaction envelope block id truncated"))
+        };
+        let version = u32::from_le_bytes(arr4(&bytes[8..12])?);
+        let block_count = u32::from_le_bytes(arr4(&bytes[12..16])?) as usize;
+        let inline_len = u32::from_le_bytes(arr4(&bytes[16..20])?) as usize;
         if inline_len > MAX_INLINE_BYTES {
             return Err(invalid_data(
                 "unsupported or unbounded transaction envelope",
@@ -554,7 +584,7 @@ impl TransactionEnvelope {
         let authority_state_update = match bytes[20] {
             0 if bytes[21..53] == [0; 32] => None,
             1 if bytes[21..53] == [0; 32] => Some(None),
-            2 => Some(Some(BlockId(bytes[21..53].try_into().unwrap()))),
+            2 => Some(Some(BlockId(arr32(&bytes[21..53])?))),
             _ => return Err(invalid_data("invalid transaction authority state update")),
         };
         let block_bytes = block_count
@@ -594,7 +624,7 @@ impl TransactionEnvelope {
             let length_bytes = bytes
                 .get(offset..offset + 4)
                 .ok_or_else(|| invalid_data("transaction carried slot is truncated"))?;
-            let length = u32::from_le_bytes(length_bytes.try_into().unwrap());
+            let length = u32::from_le_bytes(arr4(length_bytes)?);
             offset += 4;
             if length == CARRIED_ABSENT {
                 continue;
@@ -619,7 +649,7 @@ impl TransactionEnvelope {
             let length_bytes = bytes
                 .get(offset..offset + 4)
                 .ok_or_else(|| invalid_data("transaction authority carried slot is truncated"))?;
-            let length = u32::from_le_bytes(length_bytes.try_into().unwrap());
+            let length = u32::from_le_bytes(arr4(length_bytes)?);
             offset += 4;
             if length != CARRIED_ABSENT {
                 if !matches!(authority_state_update, Some(Some(_))) {
@@ -654,8 +684,7 @@ impl TransactionEnvelope {
         // Pass 2: emit validated IDs with exact carried flags.
         let mut slot_offset = ids_end;
         for chunk in bytes[HEADER_BYTES..ids_end].as_chunks::<32>().0 {
-            let length =
-                u32::from_le_bytes(bytes[slot_offset..slot_offset + 4].try_into().unwrap());
+            let length = u32::from_le_bytes(arr4(&bytes[slot_offset..slot_offset + 4])?);
             slot_offset += 4;
             if length == CARRIED_ABSENT {
                 on_id(BlockId(*chunk), false);
@@ -681,7 +710,17 @@ impl TransactionEnvelope {
         if bytes.len() < HEADER_BYTES || &bytes[..8] != MAGIC {
             return Err(invalid_data("transaction envelope magic mismatch"));
         }
-        let version = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+        let arr4 = |slice: &[u8]| -> io::Result<[u8; 4]> {
+            slice
+                .try_into()
+                .map_err(|_| invalid_data("transaction envelope u32 field truncated"))
+        };
+        let arr32 = |slice: &[u8]| -> io::Result<[u8; 32]> {
+            slice
+                .try_into()
+                .map_err(|_| invalid_data("transaction envelope block id truncated"))
+        };
+        let version = u32::from_le_bytes(arr4(&bytes[8..12])?);
         if version == ENVELOPE_VERSION {
             let envelope = Self::decode(bytes)?;
             if let Some(ranges) = carried_ranges {
@@ -694,8 +733,8 @@ impl TransactionEnvelope {
                 "unsupported or unbounded transaction envelope",
             ));
         }
-        let block_count = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
-        let inline_len = u32::from_le_bytes(bytes[16..20].try_into().unwrap()) as usize;
+        let block_count = u32::from_le_bytes(arr4(&bytes[12..16])?) as usize;
+        let inline_len = u32::from_le_bytes(arr4(&bytes[16..20])?) as usize;
         if inline_len > MAX_INLINE_BYTES {
             return Err(invalid_data(
                 "unsupported or unbounded transaction envelope",
@@ -704,7 +743,7 @@ impl TransactionEnvelope {
         let authority_state_update = match bytes[20] {
             0 if bytes[21..53] == [0; 32] => None,
             1 if bytes[21..53] == [0; 32] => Some(None),
-            2 => Some(Some(BlockId(bytes[21..53].try_into().unwrap()))),
+            2 => Some(Some(BlockId(arr32(&bytes[21..53])?))),
             _ => return Err(invalid_data("invalid transaction authority state update")),
         };
         let ids_end = HEADER_BYTES
@@ -720,7 +759,7 @@ impl TransactionEnvelope {
         let mut block_ids = Vec::with_capacity(block_count);
         let mut offset = HEADER_BYTES;
         for _ in 0..block_count {
-            block_ids.push(BlockId(bytes[offset..offset + 32].try_into().unwrap()));
+            block_ids.push(BlockId(arr32(&bytes[offset..offset + 32])?));
             offset += 32;
         }
         let mut carried_total = 0usize;
@@ -732,7 +771,7 @@ impl TransactionEnvelope {
             let length_bytes = bytes
                 .get(offset..offset + 4)
                 .ok_or_else(|| invalid_data("transaction carried slot is truncated"))?;
-            let length = u32::from_le_bytes(length_bytes.try_into().unwrap());
+            let length = u32::from_le_bytes(arr4(length_bytes)?);
             offset += 4;
             if length == CARRIED_ABSENT {
                 if let Some(ranges) = carried_ranges.as_deref_mut() {
@@ -766,7 +805,7 @@ impl TransactionEnvelope {
             let length_bytes = bytes
                 .get(offset..offset + 4)
                 .ok_or_else(|| invalid_data("transaction authority carried slot is truncated"))?;
-            let length = u32::from_le_bytes(length_bytes.try_into().unwrap());
+            let length = u32::from_le_bytes(arr4(length_bytes)?);
             offset += 4;
             if length == CARRIED_ABSENT {
                 None

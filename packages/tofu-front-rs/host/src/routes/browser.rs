@@ -319,21 +319,19 @@ fn value_to_f64(v: Option<&Value>) -> f64 {
     }
 }
 
-fn user_key(user_id: &str) -> &str {
-    // TODO(enterprise): single-user `_local` policy bucket when no authenticated account is bound.
-    if user_id.is_empty() {
-        "_local"
-    } else {
-        user_id
-    }
+fn owner_policy_key(owner_id: i64, tenant_id: Option<&str>) -> String {
+    let user_id = owner_id.to_string();
+    tofu_browser::access::scoped_user_key(tenant_id, &user_id).unwrap_or(user_id)
 }
 
-fn read_policy_from_doc(doc: &Value, user_id: &str) -> Value {
+fn read_policy_from_doc(doc: &Value, owner_id: i64, tenant_id: Option<&str>) -> Value {
+    let user_id = owner_id.to_string();
+    let policy_key = owner_policy_key(owner_id, tenant_id);
     let row = doc
         .as_object()
         .and_then(|o| o.get("users"))
         .and_then(Value::as_object)
-        .and_then(|users| users.get(user_key(user_id)))
+        .and_then(|users| users.get(&policy_key))
         .and_then(Value::as_object);
 
     let mut denies = BTreeSet::new();
@@ -387,8 +385,9 @@ fn read_policy_from_doc(doc: &Value, user_id: &str) -> Value {
     })
 }
 
-fn load_doc(path: &Path) -> Value {
-    std::fs::read_to_string(path)
+async fn load_doc_async(path: &Path) -> Value {
+    tokio::fs::read_to_string(path)
+        .await
         .ok()
         .and_then(|text| serde_json::from_str(&text).ok())
         .unwrap_or_else(|| json!({}))
@@ -948,14 +947,10 @@ pub(crate) async fn handle(
         let Some(owner_id) = require_owner_id(principal) else {
             return Some(v4_unauthorized(method, path, request_id));
         };
-        let user_id = owner_id.to_string();
+        let tenant_id = principal.and_then(|ctx| ctx.tenant_id.as_deref());
         let file_path = store_path(routes);
-        let policy = crate::spawn_blocking(move || {
-            let doc = load_doc(&file_path);
-            read_policy_from_doc(&doc, &user_id)
-        })
-        .await
-        .unwrap_or_else(|_| json!({"read_denied_domains": [], "write_grants": []}));
+        let doc = load_doc_async(&file_path).await;
+        let policy = read_policy_from_doc(&doc, owner_id, tenant_id);
         return Some(v4_conditional_read_response(
             method, headers, &policy, request_id,
         ));
@@ -968,6 +963,7 @@ pub(crate) async fn handle(
     let Some(owner_id) = require_owner_id(principal) else {
         return Some(v4_unauthorized(method, path, request_id));
     };
+    let tenant_id = principal.and_then(|ctx| ctx.tenant_id.clone());
     let user_id = owner_id.to_string();
 
     let parsed = match parse_json_body(body, headers, false, false, Some(EXACT_FIELDS)) {
@@ -1086,7 +1082,7 @@ pub(crate) async fn handle(
                     *users_val = Value::Object(Map::new());
                 }
                 let users = users_val.as_object_mut().expect("users is object");
-                let ukey = user_key(&user_id).to_owned();
+                let ukey = owner_policy_key(owner_id, tenant_id.as_deref());
                 let row_val = users
                     .entry(ukey)
                     .or_insert_with(|| json!({"read_denied_domains": [], "write_grants": []}));
@@ -1210,7 +1206,7 @@ pub(crate) async fn handle(
                 }
 
                 let next_doc = Value::Object(root);
-                let projected = read_policy_from_doc(&next_doc, &user_id);
+                let projected = read_policy_from_doc(&next_doc, owner_id, tenant_id.as_deref());
                 if mutated {
                     Ok((Some(next_doc), projected))
                 } else {

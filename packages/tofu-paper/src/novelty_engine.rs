@@ -183,7 +183,7 @@ const FORMAL_CLAIM_CUES: &[&str] = &[
 
 fn token_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"[A-Za-z][A-Za-z0-9_-]{2,}").unwrap())
+    RE.get_or_init(|| Regex::new(r"[A-Za-z][A-Za-z0-9_-]{2,}").expect("static regex"))
 }
 
 fn content_tokens(text: &str) -> Vec<String> {

@@ -40,47 +40,55 @@ pub struct BibEntry {
 
 fn re_entry_head() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"@([A-Za-z]+)\s*[{(]\s*").unwrap())
+    RE.get_or_init(|| Regex::new(r"@([A-Za-z]+)\s*[{(]\s*").expect("static regex"))
 }
 
 fn re_entry_head_no_ws() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"@([A-Za-z]+)\s*[{(]").unwrap())
+    RE.get_or_init(|| Regex::new(r"@([A-Za-z]+)\s*[{(]").expect("static regex"))
 }
 
 fn re_bib_key_valid() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r#"^[^\s,\{\}@#%="()]+$"#).unwrap())
+    RE.get_or_init(|| Regex::new(r#"^[^\s,\{\}@#%="()]+$"#).expect("static regex"))
 }
 
 fn re_key() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^[A-Za-z0-9:_./-]{1,64}$").unwrap())
+    RE.get_or_init(|| Regex::new(r"^[A-Za-z0-9:_./-]{1,64}$").expect("static regex"))
 }
 
 fn re_arxiv_citation() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?i)^(?:arxiv:)?(\d{4}\.\d{4,5})(v\d+)?$").unwrap())
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)^(?:arxiv:)?(\d{4}\.\d{4,5})(v\d+)?$").expect("static regex")
+    })
 }
 
 fn re_openalex_id() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?i)^(?:https?://openalex\.org/)?(W\d{1,12})$").unwrap())
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)^(?:https?://openalex\.org/)?(W\d{1,12})$").expect("static regex")
+    })
 }
 
 fn re_doi_prefix() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^10\.\d{4,9}/").unwrap())
+    RE.get_or_init(|| Regex::new(r"^10\.\d{4,9}/").expect("static regex"))
 }
 
 fn re_bib_head() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"@\s*([A-Za-z]+)\s*[{(]\s*([^,\s\}]{1,256})").unwrap())
+    RE.get_or_init(|| {
+        Regex::new(r"@\s*([A-Za-z]+)\s*[{(]\s*([^,\s\}]{1,256})").expect("static regex")
+    })
 }
 
 fn re_field_head() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r#"(?i)\b(doi|title|author|year)\s*=\s*([{"']?)"#).unwrap())
+    RE.get_or_init(|| {
+        Regex::new(r#"(?i)\b(doi|title|author|year)\s*=\s*([{"']?)"#).expect("static regex")
+    })
 }
 
 fn re_cite() -> &'static Regex {
@@ -89,7 +97,7 @@ fn re_cite() -> &'static Regex {
         Regex::new(
             r"\\(?:cite|citep|citet|citealt|citealp|citeauthor|citeyear|citeyearpar|parencite|textcite|autocite|footcite|smartcite|supercite|nocite)\s*(?:\[[^\]]{0,200}\])*\s*\{([^}]{1,2000})\}",
         )
-        .unwrap()
+        .expect("static regex")
     })
 }
 
@@ -99,66 +107,68 @@ fn re_ref() -> &'static Regex {
         Regex::new(
             r"\\(?:ref|eqref|autoref|cref|Cref|vref|vpageref|pageref|nameref)\s*(?:\[[^\]]{0,200}\])?\s*\{([^}]{1,512})\}",
         )
-        .unwrap()
+        .expect("static regex")
     })
 }
 
 fn re_label() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\\label\s*\{([^}]{1,512})\}").unwrap())
+    RE.get_or_init(|| Regex::new(r"\\label\s*\{([^}]{1,512})\}").expect("static regex"))
 }
 
 fn re_bibliography() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\\bibliography\s*\{([^}]{1,512})\}").unwrap())
+    RE.get_or_init(|| Regex::new(r"\\bibliography\s*\{([^}]{1,512})\}").expect("static regex"))
 }
 
 fn re_addbibresource() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"\\addbibresource(?:\[[^\]]{0,200}\])?\s*\{([^}]{1,512})\}").unwrap()
+        Regex::new(r"\\addbibresource(?:\[[^\]]{0,200}\])?\s*\{([^}]{1,512})\}")
+            .expect("static regex")
     })
 }
 
 fn re_and_split() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\s+and\s+").unwrap())
+    RE.get_or_init(|| Regex::new(r"\s+and\s+").expect("static regex"))
 }
 
 fn re_alnum_ascii() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"[A-Za-z0-9]+").unwrap())
+    RE.get_or_init(|| Regex::new(r"[A-Za-z0-9]+").expect("static regex"))
 }
 
 fn re_non_alnum_lower() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"[^a-z0-9]+").unwrap())
+    RE.get_or_init(|| Regex::new(r"[^a-z0-9]+").expect("static regex"))
 }
 
 fn re_ws() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\s+").unwrap())
+    RE.get_or_init(|| Regex::new(r"\s+").expect("static regex"))
 }
 
 fn re_macro_param() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^#+[1-9]$").unwrap())
+    RE.get_or_init(|| Regex::new(r"^#+[1-9]$").expect("static regex"))
 }
 
 fn re_log_citation() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"Citation `([^']+)'").unwrap())
+    RE.get_or_init(|| Regex::new(r"Citation `([^']+)'").expect("static regex"))
 }
 
 fn re_log_reference() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"Reference `([^']+)'").unwrap())
+    RE.get_or_init(|| Regex::new(r"Reference `([^']+)'").expect("static regex"))
 }
 
 fn re_fielded_syntax() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?:\b(?:ti|abs|au|cat|jr|rn|id|all)\s*:)|(?:\s(?:AND|OR|ANDNOT)\s)").unwrap()
+        Regex::new(r"(?:\b(?:ti|abs|au|cat|jr|rn|id|all)\s*:)|(?:\s(?:AND|OR|ANDNOT)\s)")
+            .expect("static regex")
     })
 }
 
@@ -173,7 +183,9 @@ pub fn strip_tex_comments(text: &str) -> String {
                 i += 1;
             }
         } else {
-            let ch = text[i..].chars().next().unwrap();
+            let Some(ch) = text[i..].chars().next() else {
+                break;
+            };
             out.push(ch);
             i += ch.len_utf8();
         }
@@ -200,7 +212,7 @@ pub fn parse_bib_entries(text: &str, max_entries: usize) -> (Vec<BibEntry>, Vec<
         if matches!(entry_type.as_str(), "comment" | "preamble" | "string") {
             continue;
         }
-        let m_full = cap.get(0).unwrap();
+        let m_full = cap.get_match();
         let search_end = slice_chars_end(text, m_full.end(), 300);
         let Some(rel_comma) = text[m_full.end()..search_end].find(',') else {
             continue;
@@ -481,7 +493,12 @@ pub fn rewrite_bibtex_key(bibtex: &str, new_key: &str) -> PaperResult<String> {
             "Fetched BibTeX has no entry head",
         ));
     };
-    let m = cap.get(2).unwrap();
+    let Some(m) = cap.get(2) else {
+        return Err(PaperError::build_error(
+            "bibtex_invalid",
+            "Fetched BibTeX has no entry key",
+        ));
+    };
     let mut out = String::with_capacity(bibtex.len() + new_key.len());
     out.push_str(&bibtex[..m.start()]);
     out.push_str(new_key);
@@ -750,7 +767,7 @@ pub fn collect_bib_entries(bib_text: &str, source_file: &str) -> Vec<Value> {
         if matches!(entry_type.as_str(), "comment" | "preamble" | "string") {
             continue;
         }
-        let m_full = cap.get(0).unwrap();
+        let m_full = cap.get_match();
         let search_end = slice_chars_end(bib_text, m_full.end(), 300);
         let Some(rel_comma) = bib_text[m_full.end()..search_end].find(',') else {
             continue;
@@ -775,7 +792,7 @@ pub fn collect_bib_entries(bib_text: &str, source_file: &str) -> Vec<Value> {
             let name = fcap[1].to_ascii_lowercase();
             fields.entry(name).or_insert_with(|| {
                 let token = &fcap[2];
-                extract_field_value(body, fcap.get(0).unwrap().end(), token)
+                extract_field_value(body, fcap.get_match().end(), token)
             });
         }
         let author_raw = fields.get("author").map(String::as_str).unwrap_or("");
@@ -1067,7 +1084,7 @@ pub fn plan_append_bib_entries(
         let mut doi = String::new();
         for fcap in re_field_head().captures_iter(bibtex) {
             if fcap[1].eq_ignore_ascii_case("doi") {
-                doi = extract_field_value(bibtex, fcap.get(0).unwrap().end(), &fcap[2])
+                doi = extract_field_value(bibtex, fcap.get_match().end(), &fcap[2])
                     .trim()
                     .to_ascii_lowercase();
                 break;
@@ -1172,7 +1189,12 @@ pub fn plan_insert_cite(
     } else {
         "after"
     };
-    let at = tex_text.find(anchor).unwrap();
+    let Some(at) = tex_text.find(anchor) else {
+        return Err(PaperError::build_error(
+            "anchor_not_found",
+            format!("Anchor text does not appear in {rel}"),
+        ));
+    };
     let neighborhood = if pos_norm == "after" {
         let end = slice_chars_end(tex_text, at + anchor.len(), 160);
         &tex_text[at..end]
@@ -1244,7 +1266,7 @@ pub fn audit_citations_from_texts(
     for (path, raw) in tex_files {
         let text = strip_tex_comments(raw);
         for cap in re_cite().captures_iter(&text) {
-            let line = text[..cap.get(0).unwrap().start()]
+            let line = text[..cap.get_match().start()]
                 .bytes()
                 .filter(|&b| b == b'\n')
                 .count()
@@ -1259,7 +1281,7 @@ pub fn audit_citations_from_texts(
             }
         }
         for cap in re_ref().captures_iter(&text) {
-            let line = text[..cap.get(0).unwrap().start()]
+            let line = text[..cap.get_match().start()]
                 .bytes()
                 .filter(|&b| b == b'\n')
                 .count()
@@ -1382,34 +1404,39 @@ pub fn audit_citations_from_texts(
 
 fn re_arxiv_modern() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^(\d{4}\.\d{4,5})(v\d+)?$").unwrap())
+    RE.get_or_init(|| Regex::new(r"^(\d{4}\.\d{4,5})(v\d+)?$").expect("static regex"))
 }
 
 fn re_arxiv_legacy() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^([a-z-]+/\d{7})(v\d+)?$").unwrap())
+    RE.get_or_init(|| Regex::new(r"^([a-z-]+/\d{7})(v\d+)?$").expect("static regex"))
 }
 
 fn re_arxiv_prefixed() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?i)^arxiv\s*:\s*([a-z-]+/\d{7}|\d{4}\.\d{4,5})(v\d+)?$").unwrap()
+        Regex::new(r"(?i)^arxiv\s*:\s*([a-z-]+/\d{7}|\d{4}\.\d{4,5})(v\d+)?$")
+            .expect("static regex")
     })
 }
 
 fn re_arxiv_url_modern() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"arxiv\.org/(?:abs|pdf)/(\d{4}\.\d{4,5}(?:v\d+)?)").unwrap())
+    RE.get_or_init(|| {
+        Regex::new(r"arxiv\.org/(?:abs|pdf)/(\d{4}\.\d{4,5}(?:v\d+)?)").expect("static regex")
+    })
 }
 
 fn re_arxiv_url_legacy() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"arxiv\.org/(?:abs|pdf)/([a-z-]+/\d{7}(?:v\d+)?)").unwrap())
+    RE.get_or_init(|| {
+        Regex::new(r"arxiv\.org/(?:abs|pdf)/([a-z-]+/\d{7}(?:v\d+)?)").expect("static regex")
+    })
 }
 
 fn re_trailing_version() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?i)v\d+$").unwrap())
+    RE.get_or_init(|| Regex::new(r"(?i)v\d+$").expect("static regex"))
 }
 
 pub fn extract_arxiv_id(url_or_id: &str) -> Option<String> {
@@ -1557,7 +1584,7 @@ fn re_meta_name_first() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(r#"(?i)<meta[^>]+name=["']citation_title["'][^>]+content=["']([^"']+)["']"#)
-            .unwrap()
+            .expect("static regex")
     })
 }
 
@@ -1565,18 +1592,18 @@ fn re_meta_content_first() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(r#"(?i)<meta[^>]+content=["']([^"']+)["'][^>]+name=["']citation_title["']"#)
-            .unwrap()
+            .expect("static regex")
     })
 }
 
 fn re_html_title() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?is)<title>(.*?)</title>").unwrap())
+    RE.get_or_init(|| Regex::new(r"(?is)<title>(.*?)</title>").expect("static regex"))
 }
 
 fn re_bracket_prefix() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^\s*\[[^\]]+\]\s*").unwrap())
+    RE.get_or_init(|| Regex::new(r"^\s*\[[^\]]+\]\s*").expect("static regex"))
 }
 
 pub fn extract_title_from_abs_html(body: &str) -> String {
@@ -1633,7 +1660,7 @@ pub fn sanitized_url_basename(url_str: &str) -> String {
 
 fn re_pdf_cache_unsafe() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"[^A-Za-z0-9._-]+").unwrap())
+    RE.get_or_init(|| Regex::new(r"[^A-Za-z0-9._-]+").expect("static regex"))
 }
 
 pub fn pdf_url_cache_name(url_str: &str) -> String {
@@ -1650,17 +1677,15 @@ pub fn pdf_url_cache_name(url_str: &str) -> String {
 }
 
 pub fn title_from_pdf_url(url_str: &str) -> String {
+    static RE_SEP: OnceLock<Regex> = OnceLock::new();
     let base = sanitized_url_basename(url_str);
     let stem = if base.to_ascii_lowercase().ends_with(".pdf") {
         &base[..base.len() - 4]
     } else {
         &base
     };
-    let cleaned = Regex::new(r"[_-]+")
-        .unwrap()
-        .replace_all(stem, " ")
-        .trim()
-        .to_owned();
+    let re_sep = RE_SEP.get_or_init(|| Regex::new(r"[_-]+").expect("static regex"));
+    let cleaned = re_sep.replace_all(stem, " ").trim().to_owned();
     if cleaned.is_empty() {
         base
     } else {

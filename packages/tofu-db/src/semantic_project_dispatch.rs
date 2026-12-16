@@ -315,9 +315,12 @@ pub(super) fn compile(
                 let mut size = 0;
                 if !headless {
                     let expected = revision(&payload, "expected_revision")?;
-                    size = document(payload.get("head"), contract::HEAD_BYTES)?.len();
+                    let head_state = payload
+                        .get("head")
+                        .ok_or(SemanticExecutionError::InvalidPayload)?;
+                    size = document(Some(head_state), contract::HEAD_BYTES)?.len();
                     let head = json!({"format": contract::FORMAT, "owner": owner,
-                        "projectPath": project, "state": payload.get("head").unwrap()});
+                        "projectPath": project, "state": head_state});
                     steps.push(TransactionIrStep::VersionedDocumentPut {
                         key: record_key(tenant, owner, contract::HEADS, &project_key)?,
                         namespace: contract::HEADS.to_owned(),

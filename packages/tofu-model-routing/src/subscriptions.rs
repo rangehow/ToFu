@@ -421,22 +421,22 @@ pub fn channel_tier(provider_id: &str, plan_subscription_ids: &BTreeSet<String>)
 
 fn provider_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^[a-z0-9][a-z0-9_.-]{0,63}$").unwrap())
+    RE.get_or_init(|| Regex::new(r"^[a-z0-9][a-z0-9_.-]{0,63}$").expect("static provider regex"))
 }
 
 fn account_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^oa_[0-9a-f]{32}$").unwrap())
+    RE.get_or_init(|| Regex::new(r"^oa_[0-9a-f]{32}$").expect("static account regex"))
 }
 
 fn subject_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^[0-9a-f]{64}$").unwrap())
+    RE.get_or_init(|| Regex::new(r"^[0-9a-f]{64}$").expect("static subject regex"))
 }
 
 fn secret_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^oauth_[0-9a-f]{32}$").unwrap())
+    RE.get_or_init(|| Regex::new(r"^oauth_[0-9a-f]{32}$").expect("static secret regex"))
 }
 
 const ACCOUNT_FIELDS: &[&str] = &[

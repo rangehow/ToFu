@@ -152,8 +152,12 @@ impl PackedBlockFilter {
     /// uniform digest, so slicing two u64 words yields independent
     /// bases. The odd step guarantees a full period mod 2^k.
     fn hashes(id: BlockId) -> (u64, u64) {
-        let base = u64::from_le_bytes(id.0[0..8].try_into().unwrap());
-        let step = u64::from_le_bytes(id.0[8..16].try_into().unwrap()) | 1;
+        let base = u64::from_le_bytes([
+            id.0[0], id.0[1], id.0[2], id.0[3], id.0[4], id.0[5], id.0[6], id.0[7],
+        ]);
+        let step = u64::from_le_bytes([
+            id.0[8], id.0[9], id.0[10], id.0[11], id.0[12], id.0[13], id.0[14], id.0[15],
+        ]) | 1;
         (base, step)
     }
 
@@ -923,12 +927,14 @@ struct HistorySourceHandles {
 impl HistorySourceHandles {
     fn trim(&mut self, maximum: usize) {
         while self.entries.len() > maximum {
-            let id = self
+            let Some(id) = self
                 .entries
                 .iter()
                 .min_by_key(|(_, (_, age))| age)
                 .map(|(id, _)| *id)
-                .unwrap();
+            else {
+                break;
+            };
             self.entries.remove(&id);
         }
     }
@@ -1229,7 +1235,10 @@ fn scan_block_header(
     if &header[..8] != MAGIC {
         return Ok(0);
     }
-    let version = u32::from_le_bytes(header[8..12].try_into().unwrap());
+    let version_bytes: [u8; 4] = header[8..12]
+        .try_into()
+        .map_err(|_| invalid_data("block header version truncated"))?;
+    let version = u32::from_le_bytes(version_bytes);
     if version > supported {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -2317,6 +2326,14 @@ impl BlockStore {
         self.notify_online_gc_state_changed();
     }
 
+    /// Updates `loose_mutation_generation` for GC's own maintenance writes and
+    /// unlinks without bumping the external user-mutation signal
+    /// (`state_change_generation`) or waking a quiescent collector.
+    pub(crate) fn note_loose_mutation_quiet(&self) {
+        self.loose_mutation_generation
+            .fetch_add(1, Ordering::Release);
+    }
+
     /// O(1) in-memory fingerprint of loose-block and staging state for online
     /// GC's persistent state-change gate.
     pub(crate) fn loose_block_fingerprint(&self) -> u64 {
@@ -2339,7 +2356,10 @@ impl BlockStore {
             .len() as u64;
         hasher.update(&open_windows.to_le_bytes());
         let hash = hasher.finalize();
-        u64::from_le_bytes(hash.as_bytes()[..8].try_into().unwrap())
+        let digest = hash.as_bytes();
+        u64::from_le_bytes([
+            digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+        ])
     }
 
     /// O(1) in-memory fingerprint of the installed payload catalog, protected
@@ -2551,6 +2571,14 @@ impl BlockStore {
     /// segment. CONTROL catalog roots use this to avoid a lookup bootstrap
     /// cycle during reopen.
     pub(crate) fn put_loose(&self, payload: &[u8]) -> io::Result<BlockId> {
+        self.put_loose_with_gc_notify(payload, true)
+    }
+
+    pub(crate) fn put_loose_with_gc_notify(
+        &self,
+        payload: &[u8],
+        notify_gc: bool,
+    ) -> io::Result<BlockId> {
         let id = BlockId::for_payload(payload);
         // Before the file can appear, so no scan lists an unregistered one.
         self.note_publication_window_write(id);
@@ -2587,7 +2615,11 @@ impl BlockStore {
         sync_directory_barrier(self.vfs.as_ref(), &directory)?;
         self.blocks_written.fetch_add(1, Ordering::Relaxed);
         self.bytes_written.fetch_add(encoded_len, Ordering::Relaxed);
-        self.note_loose_mutation();
+        if notify_gc {
+            self.note_loose_mutation();
+        } else {
+            self.note_loose_mutation_quiet();
+        }
         {
             let mut pending = self
                 .pending
@@ -4258,7 +4290,10 @@ impl BlockStore {
     ) -> Result<u64, LooseWriteFailure> {
         let temporary = new_temporary_block_path(directory);
         let encoded = encoded_block(id, payload).map_err(LooseWriteFailure::Failed)?;
-        let block_version = u32::from_le_bytes(encoded[8..12].try_into().unwrap());
+        let block_version_bytes: [u8; 4] = encoded[8..12].try_into().map_err(|_| {
+            LooseWriteFailure::Failed(invalid_data("encoded block version truncated"))
+        })?;
+        let block_version = u32::from_le_bytes(block_version_bytes);
         let write_result = (|| {
             let mut file = self
                 .vfs
@@ -4690,7 +4725,10 @@ impl BlockStore {
         if &header[..8] != MAGIC {
             return Err(invalid_data("history payload source witness mismatch"));
         }
-        let version = u32::from_le_bytes(header[8..12].try_into().unwrap());
+        let version_bytes: [u8; 4] = header[8..12]
+            .try_into()
+            .map_err(|_| invalid_data("history payload source version truncated"))?;
+        let version = u32::from_le_bytes(version_bytes);
         let supported = supported_block_version();
         if version > supported {
             let authority = self.root.parent().unwrap_or(&self.root).to_path_buf();
@@ -4699,7 +4737,10 @@ impl BlockStore {
                 UnsupportedBlockFormat::loose_block(authority, source_path, version, supported),
             ));
         }
-        if u32::from_le_bytes(header[12..16].try_into().unwrap()) != source_bytes {
+        let header_len_bytes: [u8; 4] = header[12..16]
+            .try_into()
+            .map_err(|_| invalid_data("history payload source length truncated"))?;
+        if u32::from_le_bytes(header_len_bytes) != source_bytes {
             return Err(invalid_data("history payload source witness mismatch"));
         }
         let mut source_id = [0_u8; 32];
@@ -5081,7 +5122,6 @@ impl BlockStore {
         }
         if publication != installed {
             self.notify_catalog_location_wake();
-            self.notify_online_gc_state_changed();
         }
         crate::engine_log::info(
             "catalog_locations",
@@ -5633,7 +5673,17 @@ impl BlockStore {
         if &bytes[..8] != MAGIC {
             return Err(invalid_data("block magic mismatch"));
         }
-        let version = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+        let arr4 = |slice: &[u8]| -> io::Result<[u8; 4]> {
+            slice
+                .try_into()
+                .map_err(|_| invalid_data("block header field truncated"))
+        };
+        let arr32 = |slice: &[u8]| -> io::Result<[u8; 32]> {
+            slice
+                .try_into()
+                .map_err(|_| invalid_data("block footer hash truncated"))
+        };
+        let version = u32::from_le_bytes(arr4(&bytes[8..12])?);
         let supported = supported_block_version();
         if version > supported {
             let authority = self.root.parent().unwrap_or(&self.root).to_path_buf();
@@ -5647,22 +5697,21 @@ impl BlockStore {
                 ),
             ));
         }
-        let payload_len = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+        let payload_len = u32::from_le_bytes(arr4(&bytes[12..16])?) as usize;
         match version {
             FORMAT_VERSION => {
                 if HEADER_BYTES + payload_len + FOOTER_BYTES != bytes.len() {
                     return Err(invalid_data("block version or length mismatch"));
                 }
                 let crc_offset = HEADER_BYTES + payload_len;
-                let stored_crc =
-                    u32::from_le_bytes(bytes[crc_offset..crc_offset + 4].try_into().unwrap());
+                let stored_crc = u32::from_le_bytes(arr4(&bytes[crc_offset..crc_offset + 4])?);
                 let _verify = crate::fsync_stats::StageTimer::diagnostic(
                     crate::fsync_stats::STAGE_BLOCK_CONTENT_VERIFY,
                 );
                 if crc32c::crc32c(&bytes[..crc_offset]) != stored_crc {
                     return Err(invalid_data("block CRC32C mismatch"));
                 }
-                let stored_id = BlockId(bytes[crc_offset + 4..].try_into().unwrap());
+                let stored_id = BlockId(arr32(&bytes[crc_offset + 4..])?);
                 let payload = &bytes[HEADER_BYTES..crc_offset];
                 if stored_id != id || BlockId::for_payload(payload) != id {
                     return Err(invalid_data("block content hash mismatch"));
@@ -5679,20 +5728,19 @@ impl BlockStore {
                 if bytes.len() <= min_v2 {
                     return Err(invalid_data("block version or length mismatch"));
                 }
-                let chunk_count = u32::from_le_bytes(bytes[16..20].try_into().unwrap()) as usize;
+                let chunk_count = u32::from_le_bytes(arr4(&bytes[16..20])?) as usize;
                 if chunk_count != expected_chunks {
                     return Err(invalid_data("block version or length mismatch"));
                 }
                 let crc_offset = bytes.len() - FOOTER_BYTES;
-                let stored_crc =
-                    u32::from_le_bytes(bytes[crc_offset..crc_offset + 4].try_into().unwrap());
+                let stored_crc = u32::from_le_bytes(arr4(&bytes[crc_offset..crc_offset + 4])?);
                 let _verify = crate::fsync_stats::StageTimer::diagnostic(
                     crate::fsync_stats::STAGE_BLOCK_CONTENT_VERIFY,
                 );
                 if crc32c::crc32c(&bytes[..crc_offset]) != stored_crc {
                     return Err(invalid_data("block CRC32C mismatch"));
                 }
-                let stored_id = BlockId(bytes[crc_offset + 4..].try_into().unwrap());
+                let stored_id = BlockId(arr32(&bytes[crc_offset + 4..])?);
                 if stored_id != id {
                     return Err(invalid_data("block content hash mismatch"));
                 }
@@ -6263,7 +6311,14 @@ impl BlockStore {
     }
 
     pub(crate) fn install_payload_manifest(&self, manifest: PayloadManifest) -> io::Result<()> {
-        self.install_payload_manifest_inner(manifest, false)
+        self.install_payload_manifest_inner(manifest, false, true)
+    }
+
+    pub(crate) fn install_payload_manifest_from_online_gc(
+        &self,
+        manifest: PayloadManifest,
+    ) -> io::Result<()> {
+        self.install_payload_manifest_inner(manifest, false, false)
     }
 
     /// Currently installed payload catalog, cloned under the read lock. The
@@ -6281,13 +6336,14 @@ impl BlockStore {
         &self,
         manifest: PayloadManifest,
     ) -> io::Result<()> {
-        self.install_payload_manifest_inner(manifest, true)
+        self.install_payload_manifest_inner(manifest, true, false)
     }
 
     fn install_payload_manifest_inner(
         &self,
         manifest: PayloadManifest,
         defer_filter: bool,
+        notify_gc: bool,
     ) -> io::Result<()> {
         if !manifest.segments.is_empty() && self.payload_segments.is_none() {
             return Err(invalid_data(
@@ -6402,7 +6458,9 @@ impl BlockStore {
                 }
             }
             self.notify_catalog_location_wake();
-            self.notify_online_gc_state_changed();
+            if notify_gc {
+                self.notify_online_gc_state_changed();
+            }
         }
         // Coverage bookkeeping only; a poisoned lock fails every later probe.
         let replaced_meanwhile = match self.packed_filter.write() {
@@ -6519,11 +6577,7 @@ impl BlockStore {
         let Some(store) = self.payload_segments.as_ref() else {
             return Ok(0);
         };
-        let reclaimed = store.sweep_deferred_retirement_with(delay)?;
-        if reclaimed > 0 {
-            self.notify_online_gc_state_changed();
-        }
-        Ok(reclaimed)
+        store.sweep_deferred_retirement_with(delay)
     }
 
     pub(crate) fn verify_payload_segment(
@@ -6993,7 +7047,7 @@ impl BlockStore {
         }
         let removed = self.unlink_loose_noting_absent(id, absent)?;
         if !matches!(removed, LooseRemoval::Kept) {
-            self.note_loose_mutation();
+            self.note_loose_mutation_quiet();
         }
         Ok(removed)
     }

@@ -933,8 +933,11 @@ fn marked_epoch_for_test(
         redundant_copies_removed: 0,
         consolidations: 0,
         consolidated_victims: 0,
-        consolidation: None,
+        consolidations_planned: Vec::new(),
         pressure_candidates: Vec::new(),
+        mark_fingerprint: None,
+        segment_scan_cache_next: BTreeMap::new(),
+        planned_confirmed_dead_bits: BTreeMap::new(),
     };
     collector
         .build_marks(&mut epoch, &AtomicBool::new(false))

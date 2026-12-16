@@ -194,7 +194,11 @@ impl ChunkEncoder {
         let mut lease = self.lease()?;
         let compress =
             crate::request_profile::Probe::new(crate::request_profile::BLOB_CODEC_COMPRESS);
-        let compressed = lease.codec.as_mut().unwrap().compress(raw)?;
+        let compressed = lease
+            .codec
+            .as_mut()
+            .ok_or_else(|| io::Error::other("blob codec lease is empty"))?
+            .compress(raw)?;
         drop(compress);
         // Retain the lease through framing: a panic anywhere in encoding must
         // preserve the original shared encoder's fail-closed poison boundary.

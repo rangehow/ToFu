@@ -1879,7 +1879,7 @@ pub(crate) fn recover(
                 .get(..8)
                 .ok_or_else(|| invalid_data("attempt recovery key is malformed"))?
                 .try_into()
-                .unwrap(),
+                .map_err(|_| invalid_data("attempt recovery key is malformed"))?,
         );
         if index_key != recovery_index_key(transaction, created_at_ms, &attempt_id)? {
             return Err(invalid_data("attempt recovery key identity differs"));

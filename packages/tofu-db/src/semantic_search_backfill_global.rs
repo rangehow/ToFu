@@ -101,7 +101,11 @@ fn decode_global(bytes: &[u8]) -> io::Result<GlobalCheckpoint> {
         ));
     }
     let state = GlobalCheckpoint {
-        generation: u64::from_be_bytes(bytes[8..16].try_into().unwrap()),
+        generation: u64::from_be_bytes(
+            bytes[8..16]
+                .try_into()
+                .map_err(|_| invalid_data("global search backfill checkpoint is malformed"))?,
+        ),
         complete: bytes[16] == 1,
         cursor: bytes[17..].to_vec(),
     };
@@ -130,7 +134,11 @@ fn decode_owner_generation(bytes: &[u8]) -> io::Result<(u64, bool)> {
             "owner search backfill checkpoint is malformed",
         ));
     }
-    let generation = u64::from_be_bytes(bytes[8..16].try_into().unwrap());
+    let generation = u64::from_be_bytes(
+        bytes[8..16]
+            .try_into()
+            .map_err(|_| invalid_data("owner search backfill checkpoint is malformed"))?,
+    );
     if generation == 0 {
         return Err(invalid_data(
             "owner search backfill checkpoint generation is zero",

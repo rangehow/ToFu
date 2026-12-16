@@ -370,16 +370,31 @@ impl BackupManifest {
         if blake3::hash(&encoded[..digest_offset]).as_bytes() != &encoded[digest_offset..] {
             return Err(invalid_data("backup manifest BLAKE3 mismatch"));
         }
+        let arr = |slice: &[u8]| -> io::Result<[u8; 4]> {
+            slice
+                .try_into()
+                .map_err(|_| invalid_data("backup manifest header field truncated"))
+        };
+        let arr8 = |slice: &[u8]| -> io::Result<[u8; 8]> {
+            slice
+                .try_into()
+                .map_err(|_| invalid_data("backup manifest u64 field truncated"))
+        };
+        let arr32 = |slice: &[u8]| -> io::Result<[u8; 32]> {
+            slice
+                .try_into()
+                .map_err(|_| invalid_data("backup manifest digest field truncated"))
+        };
         let crc_offset = digest_offset - 4;
-        let stored_crc = u32::from_le_bytes(encoded[crc_offset..digest_offset].try_into().unwrap());
+        let stored_crc = u32::from_le_bytes(arr(&encoded[crc_offset..digest_offset])?);
         if crc32c::crc32c(&encoded[..crc_offset]) != stored_crc {
             return Err(invalid_data("backup manifest CRC32C mismatch"));
         }
-        if u32::from_le_bytes(encoded[8..12].try_into().unwrap()) != FORMAT_VERSION {
+        if u32::from_le_bytes(arr(&encoded[8..12])?) != FORMAT_VERSION {
             return Err(invalid_data("unsupported backup manifest version"));
         }
         let presence = encoded[116];
-        let stored_block = BlockId(encoded[117..149].try_into().unwrap());
+        let stored_block = BlockId(arr32(&encoded[117..149])?);
         let history_manifest_block_id = match presence {
             0 if stored_block == BlockId([0; 32]) => None,
             1 => Some(stored_block),
@@ -388,7 +403,7 @@ impl BackupManifest {
         let authority_state_root = if encoded.len() == LEGACY_MANIFEST_BYTES {
             None
         } else {
-            let stored_root = BlockId(encoded[150..182].try_into().unwrap());
+            let stored_root = BlockId(arr32(&encoded[150..182])?);
             match encoded[149] {
                 0 if stored_root == BlockId([0; 32]) => None,
                 1 if stored_root == BlockId([0; 32]) => Some(None),
@@ -396,13 +411,16 @@ impl BackupManifest {
                 _ => return Err(invalid_data("invalid backup authority root discriminant")),
             }
         };
+        let uuid_bytes: [u8; 16] = encoded[12..28]
+            .try_into()
+            .map_err(|_| invalid_data("backup manifest uuid truncated"))?;
         let manifest = Self {
-            authority_uuid: Uuid::from_bytes(encoded[12..28].try_into().unwrap()),
-            source_control_generation: u64::from_le_bytes(encoded[28..36].try_into().unwrap()),
-            durable_sequence: u64::from_le_bytes(encoded[36..44].try_into().unwrap()),
-            root_hash: encoded[44..76].try_into().unwrap(),
-            checkpoint_sequence: u64::from_le_bytes(encoded[76..84].try_into().unwrap()),
-            checkpoint_hash: encoded[84..116].try_into().unwrap(),
+            authority_uuid: Uuid::from_bytes(uuid_bytes),
+            source_control_generation: u64::from_le_bytes(arr8(&encoded[28..36])?),
+            durable_sequence: u64::from_le_bytes(arr8(&encoded[36..44])?),
+            root_hash: arr32(&encoded[44..76])?,
+            checkpoint_sequence: u64::from_le_bytes(arr8(&encoded[76..84])?),
+            checkpoint_hash: arr32(&encoded[84..116])?,
             history_manifest_block_id,
             authority_state_root,
         };
@@ -449,10 +467,15 @@ impl PrunePlan {
         {
             return Err(invalid_data("prune plan magic or length mismatch"));
         }
-        if u32::from_le_bytes(encoded[8..12].try_into().unwrap()) != FORMAT_VERSION {
+        let arr4 = |slice: &[u8]| -> io::Result<[u8; 4]> {
+            slice
+                .try_into()
+                .map_err(|_| invalid_data("prune plan header field truncated"))
+        };
+        if u32::from_le_bytes(arr4(&encoded[8..12])?) != FORMAT_VERSION {
             return Err(invalid_data("unsupported prune plan version"));
         }
-        let count = u32::from_le_bytes(encoded[12..16].try_into().unwrap()) as usize;
+        let count = u32::from_le_bytes(arr4(&encoded[12..16])?) as usize;
         let expected_current = count
             .checked_mul(MANIFEST_BYTES)
             .and_then(|bytes| PRUNE_HEADER_BYTES.checked_add(bytes))
@@ -478,7 +501,7 @@ impl PrunePlan {
             return Err(invalid_data("prune plan BLAKE3 mismatch"));
         }
         let crc_offset = digest_offset - 4;
-        let stored_crc = u32::from_le_bytes(encoded[crc_offset..digest_offset].try_into().unwrap());
+        let stored_crc = u32::from_le_bytes(arr4(&encoded[crc_offset..digest_offset])?);
         if crc32c::crc32c(&encoded[..crc_offset]) != stored_crc {
             return Err(invalid_data("prune plan CRC32C mismatch"));
         }

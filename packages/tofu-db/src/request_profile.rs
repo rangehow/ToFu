@@ -255,7 +255,10 @@ impl RequestState {
             self.sample.invalid_spans += 1;
             return;
         }
-        let frame = self.frames.pop().unwrap();
+        let Some(frame) = self.frames.pop() else {
+            self.sample.invalid_spans += 1;
+            return;
+        };
         let stage = &mut self.sample.stages[frame.stage];
         stage.calls += 1;
         stage.inclusive += elapsed;
@@ -428,7 +431,10 @@ impl HoldState {
             self.invalid_spans += 1;
             return;
         }
-        let frame = self.frames.pop().unwrap();
+        let Some(frame) = self.frames.pop() else {
+            self.invalid_spans += 1;
+            return;
+        };
         let exclusive = elapsed.saturating_sub(frame.children);
         if frame.children > elapsed {
             self.invalid_spans += 1;

@@ -121,37 +121,57 @@ fn decode(slot: &[u8; SLOT_BYTES]) -> io::Result<Option<ControlState>> {
     if expected.as_bytes() != &slot[CHECKSUM_OFFSET..] {
         return Ok(None);
     }
-    let version = u32::from_le_bytes(slot[8..12].try_into().unwrap());
+    let arr4 = |slice: &[u8]| -> io::Result<[u8; 4]> {
+        slice
+            .try_into()
+            .map_err(|_| invalid_data("CONTROL u32 field truncated"))
+    };
+    let arr8 = |slice: &[u8]| -> io::Result<[u8; 8]> {
+        slice
+            .try_into()
+            .map_err(|_| invalid_data("CONTROL u64 field truncated"))
+    };
+    let arr16 = |slice: &[u8]| -> io::Result<[u8; 16]> {
+        slice
+            .try_into()
+            .map_err(|_| invalid_data("CONTROL uuid field truncated"))
+    };
+    let arr32 = |slice: &[u8]| -> io::Result<[u8; 32]> {
+        slice
+            .try_into()
+            .map_err(|_| invalid_data("CONTROL hash field truncated"))
+    };
+    let version = u32::from_le_bytes(arr4(&slot[8..12])?);
     if version != LEGACY_CONTROL_VERSION
         && version != CONTROL_VERSION
         && version != SEALED_LOG_CONTROL_VERSION
     {
         return Err(invalid_data("unsupported CONTROL format version"));
     }
-    let generation = u64::from_le_bytes(slot[12..20].try_into().unwrap());
+    let generation = u64::from_le_bytes(arr8(&slot[12..20])?);
     if generation == 0 {
         return Ok(None);
     }
-    let durable_sequence = u64::from_le_bytes(slot[20..28].try_into().unwrap());
-    let authority_uuid = Uuid::from_bytes(slot[28..44].try_into().unwrap());
-    let root_hash = slot[44..76].try_into().unwrap();
-    let checkpoint_sequence = u64::from_le_bytes(slot[76..84].try_into().unwrap());
-    let checkpoint_hash = slot[84..116].try_into().unwrap();
-    let encoded_active_generation = u64::from_le_bytes(slot[116..124].try_into().unwrap());
+    let durable_sequence = u64::from_le_bytes(arr8(&slot[20..28])?);
+    let authority_uuid = Uuid::from_bytes(arr16(&slot[28..44])?);
+    let root_hash = arr32(&slot[44..76])?;
+    let checkpoint_sequence = u64::from_le_bytes(arr8(&slot[76..84])?);
+    let checkpoint_hash = arr32(&slot[84..116])?;
+    let encoded_active_generation = u64::from_le_bytes(arr8(&slot[116..124])?);
     let manifest_presence = slot[124];
     let history_manifest_block_id = match manifest_presence {
         0 => None,
-        1 => Some(BlockId(slot[125..157].try_into().unwrap())),
+        1 => Some(BlockId(arr32(&slot[125..157])?)),
         _ => return Err(invalid_data("invalid CONTROL history manifest presence")),
     };
-    let encoded_authority_root = BlockId(slot[158..190].try_into().unwrap());
+    let encoded_authority_root = BlockId(arr32(&slot[158..190])?);
     let authority_state_root = match slot[157] {
         0 if encoded_authority_root == BlockId([0; 32]) => None,
         1 if encoded_authority_root == BlockId([0; 32]) => Some(None),
         2 => Some(Some(encoded_authority_root)),
         _ => return Err(invalid_data("invalid CONTROL authority root discriminant")),
     };
-    let encoded_payload_manifest = BlockId(slot[191..223].try_into().unwrap());
+    let encoded_payload_manifest = BlockId(arr32(&slot[191..223])?);
     let payload_manifest_block_id = match (version, slot[190]) {
         (LEGACY_CONTROL_VERSION, 0) if encoded_payload_manifest == BlockId([0; 32]) => None,
         (CONTROL_VERSION | SEALED_LOG_CONTROL_VERSION, 0)
@@ -164,9 +184,9 @@ fn decode(slot: &[u8; SLOT_BYTES]) -> io::Result<Option<ControlState>> {
     };
     let sealed_log = match (version, slot[223]) {
         (SEALED_LOG_CONTROL_VERSION, 1) => Some(SealedLog {
-            generation: u64::from_le_bytes(slot[224..232].try_into().unwrap()),
-            terminal_sequence: u64::from_le_bytes(slot[232..240].try_into().unwrap()),
-            terminal_hash: slot[240..272].try_into().unwrap(),
+            generation: u64::from_le_bytes(arr8(&slot[224..232])?),
+            terminal_sequence: u64::from_le_bytes(arr8(&slot[232..240])?),
+            terminal_hash: arr32(&slot[240..272])?,
         }),
         (_, 0) if slot[224..272].iter().all(|byte| *byte == 0) => None,
         _ => return Err(invalid_data("invalid CONTROL sealed WAL descriptor")),
@@ -326,7 +346,7 @@ impl ControlFile {
         for index in 0..SLOT_COUNT {
             let slot: [u8; SLOT_BYTES] = bytes[index * SLOT_BYTES..(index + 1) * SLOT_BYTES]
                 .try_into()
-                .unwrap();
+                .map_err(|_| invalid_data("CONTROL slot slice length mismatch"))?;
             if let Some(state) = decode(&slot)? {
                 states.push(state);
             }

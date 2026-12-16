@@ -76,7 +76,7 @@ pub fn sha256_file(path: &Path) -> Result<String, std::io::Error> {
     Ok(hex::encode(hasher.finalize()))
 }
 
-fn asset_metadata(raw: &Value, label: &str) -> Result<Value, RpcError> {
+fn asset_metadata(raw: &Value, label: &str) -> Result<serde_json::Map<String, Value>, RpcError> {
     let license_name = py_str_or_empty(raw.get("license")).trim().to_string();
     let source_url = py_str_or_empty(raw.get("source_url")).trim().to_string();
     let attribution = py_str_or_empty(raw.get("attribution")).trim().to_string();
@@ -102,12 +102,15 @@ fn asset_metadata(raw: &Value, label: &str) -> Result<Value, RpcError> {
             "{label}: CC-BY audio requires attribution text"
         )));
     }
-    Ok(json!({
-        "title": py_str_or_empty(raw.get("title")).trim(),
-        "license": license_name,
-        "source_url": source_url,
-        "attribution": attribution,
-    }))
+    let mut meta = serde_json::Map::new();
+    meta.insert(
+        "title".to_string(),
+        json!(py_str_or_empty(raw.get("title")).trim()),
+    );
+    meta.insert("license".to_string(), json!(license_name));
+    meta.insert("source_url".to_string(), json!(source_url));
+    meta.insert("attribution".to_string(), json!(attribution));
+    Ok(meta)
 }
 
 fn resolve_local_asset(path_val: Option<&Value>, base_dir: &str) -> Result<String, RpcError> {
@@ -148,8 +151,8 @@ fn resolve_local_asset(path_val: Option<&Value>, base_dir: &str) -> Result<Strin
 fn stage_asset(
     path: &str,
     stage_dir: &str,
-    staged: &mut HashMap<String, Value>,
-) -> Result<Value, RpcError> {
+    staged: &mut HashMap<String, serde_json::Map<String, Value>>,
+) -> Result<serde_json::Map<String, Value>, RpcError> {
     let sha = sha256_file(Path::new(path))
         .map_err(|e| RpcError::value_error(format!("cannot hash audio asset {path}: {e}")))?;
     if let Some(existing) = staged.get(&sha) {
@@ -171,11 +174,13 @@ fn stage_asset(
             .map_err(|e| RpcError::value_error(format!("cannot commit staged audio asset: {e}")))?;
     }
     let bytes = std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
-    let rec = json!({
-        "asset_path": dest.to_string_lossy().into_owned(),
-        "sha256": sha,
-        "bytes": bytes,
-    });
+    let mut rec = serde_json::Map::new();
+    rec.insert(
+        "asset_path".to_string(),
+        json!(dest.to_string_lossy().into_owned()),
+    );
+    rec.insert("sha256".to_string(), json!(sha));
+    rec.insert("bytes".to_string(), json!(bytes));
     staged.insert(sha, rec.clone());
     Ok(rec)
 }
@@ -479,7 +484,7 @@ pub fn normalise_audio_plan(
     for s in scenes {
         scenes_by_id.insert(py_str_or_empty(s.get("id")), s);
     }
-    let mut staged: HashMap<String, Value> = HashMap::new();
+    let mut staged: HashMap<String, serde_json::Map<String, Value>> = HashMap::new();
     let beat_sync_mode = {
         let s = py_str_or_empty(plan_obj.get("beat_sync_mode")).to_ascii_lowercase();
         if s.is_empty() {
@@ -515,12 +520,8 @@ pub fn normalise_audio_plan(
         let staged_asset = stage_asset(&source, stage_dir, &mut staged)?;
         let meta = asset_metadata(bgm, "bgm")?;
         let mut m = serde_json::Map::new();
-        for (k, v) in staged_asset.as_object().unwrap() {
-            m.insert(k.clone(), v.clone());
-        }
-        for (k, v) in meta.as_object().unwrap() {
-            m.insert(k.clone(), v.clone());
-        }
+        m.extend(staged_asset);
+        m.extend(meta);
         m.insert(
             "gain_db".to_string(),
             json!(clamped_number(bgm.get("gain_db"), -12.0, -60.0, 6.0)),
@@ -614,12 +615,8 @@ pub fn normalise_audio_plan(
         let mut cm = serde_json::Map::new();
         cm.insert("id".to_string(), json!(cue_id));
         cm.insert("kind".to_string(), json!(kind));
-        for (k, v) in staged_asset.as_object().unwrap() {
-            cm.insert(k.clone(), v.clone());
-        }
-        for (k, v) in meta.as_object().unwrap() {
-            cm.insert(k.clone(), v.clone());
-        }
+        cm.extend(staged_asset);
+        cm.extend(meta);
         cm.insert("target_s".to_string(), json!(py_round(target, 6)));
         cm.insert("start_s".to_string(), json!(py_round(start, 6)));
         cm.insert("peak_offset_s".to_string(), json!(py_round(peak, 6)));

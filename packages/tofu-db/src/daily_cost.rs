@@ -62,8 +62,12 @@ fn read_count(
 ) -> io::Result<u64> {
     match database.entity_get(transaction, &count_key(transaction)?)? {
         None => Ok(0),
-        Some(raw) if raw.len() == 8 => Ok(u64::from_le_bytes(raw.try_into().unwrap())),
-        Some(_) => Err(invalid_data("daily-cost count is malformed")),
+        Some(raw) => {
+            let bytes: [u8; 8] = raw
+                .try_into()
+                .map_err(|_| invalid_data("daily-cost count is malformed"))?;
+            Ok(u64::from_le_bytes(bytes))
+        }
     }
 }
 

@@ -54,7 +54,7 @@ impl NativeCheckpointStore {
         maximum: usize,
     ) -> Result<(), Error> {
         let mutation = Mutation {
-            format: SCHEMA["$id"].as_str().unwrap().into(),
+            format: SCHEMA["$id"].as_str().ok_or(Error::Invalid)?.into(),
             source_uuid: db.authority_uuid().to_string(),
             authorization: authorization.clone(),
             actors: actors

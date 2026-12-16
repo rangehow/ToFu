@@ -277,10 +277,10 @@ fn scan_task_index(
         }
         let page = database.entity_scan(transaction, &start, end, page_limit)?;
         let complete = page.len() < page_limit;
-        if page.is_empty() {
+        let Some((last_key, _)) = page.last() else {
             break;
-        }
-        let successor = page.last().unwrap().0.clone().exact_range()?.1;
+        };
+        let successor = last_key.clone().exact_range()?.1;
         output.try_reserve(page.len()).map_err(|_| {
             crate::resource_exhaustion::reservation_failure("scheduler index allocation failed")
         })?;

@@ -149,6 +149,45 @@ fn conversation_stats_key(
     )
 }
 
+fn read_optional_u64(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    key: &EntityKey,
+    label: &str,
+) -> io::Result<Option<u64>> {
+    let Some(raw) = database.entity_get(transaction, key)? else {
+        return Ok(None);
+    };
+    let bytes: [u8; 8] = raw
+        .try_into()
+        .map_err(|_| invalid_data(&format!("raw archive {label} is malformed")))?;
+    Ok(Some(u64::from_le_bytes(bytes)))
+}
+
+fn owner_bytes_key(transaction: &AuthorityTransaction) -> io::Result<EntityKey> {
+    counter_key(transaction, RAW_ARCHIVE_OWNER_COUNT_NAMESPACE, b"bytes")
+}
+
+/// Decrements the per-owner stored-bytes counter when tracked for this owner
+/// (pre-upgrade owners without the `b"bytes"` key stay cleanly compatible).
+fn subtract_owner_bytes(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    removed_bytes: u64,
+    remaining_owner_count: u64,
+) -> io::Result<()> {
+    let key = owner_bytes_key(transaction)?;
+    if let Some(current) = read_optional_u64(database, transaction, &key, "owner usage")? {
+        let next = current
+            .checked_sub(removed_bytes)
+            .ok_or_else(|| invalid_data("raw archive owner usage underflow"))?;
+        write_u64(database, transaction, key, next)?;
+    } else if remaining_owner_count == 0 {
+        write_u64(database, transaction, key, 0)?;
+    }
+    Ok(())
+}
+
 fn read_conversation_stats(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,
@@ -161,13 +200,16 @@ fn read_conversation_stats(
     else {
         return Ok((0, 0));
     };
-    if raw.len() != 16 {
-        return Err(invalid_data("raw archive conversation stats are malformed"));
-    }
-    Ok((
-        u64::from_le_bytes(raw[..8].try_into().unwrap()),
-        u64::from_le_bytes(raw[8..].try_into().unwrap()),
-    ))
+    let bytes: [u8; 16] = raw
+        .try_into()
+        .map_err(|_| invalid_data("raw archive conversation stats are malformed"))?;
+    let count = u64::from_le_bytes([
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+    ]);
+    let stored = u64::from_le_bytes([
+        bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
+    ]);
+    Ok((count, stored))
 }
 
 fn write_conversation_stats(
@@ -430,10 +472,9 @@ impl ArchiveDocument {
             "details": self.summary,
         });
         if let Some(replay) = replay {
-            value
-                .as_object_mut()
-                .unwrap()
-                .insert("idempotentReplay".to_owned(), Value::Bool(replay));
+            if let Some(obj) = value.as_object_mut() {
+                obj.insert("idempotentReplay".to_owned(), Value::Bool(replay));
+            }
         }
         value
     }
@@ -680,13 +721,15 @@ fn reclaim_archive(
     retire_archive(database, transaction, identity)?;
     let owner_count_key = counter_key(transaction, RAW_ARCHIVE_OWNER_COUNT_NAMESPACE, b"count")?;
     let owner_count = read_u64(database, transaction, &owner_count_key, "owner count")?;
-    write_u64(
+    let next_owner_count = owner_count
+        .checked_sub(1)
+        .ok_or_else(|| invalid_data("raw archive owner count underflow"))?;
+    write_u64(database, transaction, owner_count_key, next_owner_count)?;
+    subtract_owner_bytes(
         database,
         transaction,
-        owner_count_key,
-        owner_count
-            .checked_sub(1)
-            .ok_or_else(|| invalid_data("raw archive owner count underflow"))?,
+        identity.stored_bytes,
+        next_owner_count,
     )?;
     let tenant_key = global_key(transaction, TENANT_USAGE_NAMESPACE, b"bytes")?;
     let tenant_usage = read_u64(database, transaction, &tenant_key, "tenant usage")?;
@@ -906,7 +949,10 @@ fn owner_ceiling_reached(
 }
 
 /// Whether a storable body exceeds the tenant budget while its Attempt still
-/// has room; a body its Attempt scrubs anyway never reclaims for bytes.
+/// has room AND retiring the putting owner's own stored bytes can actually make
+/// `requested` fit within `budget_bytes`. In multi-owner tenants, if other
+/// owners alone leave too little room for `requested`, this returns `false` so
+/// the putting owner never destroys its own oldest evidence in vain.
 fn byte_reclaim_needed(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,
@@ -925,10 +971,22 @@ fn byte_reclaim_needed(
         return Ok(false);
     }
     let tenant_key = global_key(transaction, TENANT_USAGE_NAMESPACE, b"bytes")?;
-    Ok(
-        read_u64(database, transaction, &tenant_key, "tenant usage")?.saturating_add(requested)
-            > budget_bytes,
-    )
+    let tenant_usage = read_u64(database, transaction, &tenant_key, "tenant usage")?;
+    if tenant_usage.saturating_add(requested) <= budget_bytes {
+        return Ok(false);
+    }
+    let owner_key = owner_bytes_key(transaction)?;
+    if let Some(owner_bytes) = read_optional_u64(database, transaction, &owner_key, "owner usage")?
+    {
+        if owner_bytes == 0 {
+            return Ok(false);
+        }
+        let other_owners_bytes = tenant_usage.saturating_sub(owner_bytes);
+        if other_owners_bytes.saturating_add(requested) > budget_bytes {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Retires the putting Attempt's own oldest archives while its stored bytes
@@ -1056,14 +1114,13 @@ fn reclaim_owner_oldest(
 /// the owner's oldest archives for the owner ceiling and the owner's oldest
 /// bodies for the byte budget, at most `MAX_RAW_ARCHIVES_RECLAIMED_PER_PUT` in
 /// total. Byte reclamation walks the body age index so body-less placeholders,
-/// which free nothing, never consume that bound. A body that is scrubbed anyway
-/// (free space, parts above the budget, an Attempt still above its budget)
-/// never reclaims for bytes. Whatever is still exceeded afterwards keeps the
-/// existing refusal or scrub, and the next put continues reclaiming.
-// TODO(enterprise): the byte budget is tenant-wide while reclamation only
-// retires the putting owner's archives, so another owner's usage can make this
-// owner reclaim its own oldest evidence without fitting the new body.
-// Multi-user tenants need per-owner byte budgets.
+/// which free nothing, never consume that bound, and checks per-owner stored
+/// bytes (`RAW_ARCHIVE_OWNER_COUNT_NAMESPACE / b"bytes"`) so another owner's
+/// tenant usage never causes this owner to evict its own evidence in vain. A
+/// body that is scrubbed anyway (free space, parts above the budget, an Attempt
+/// still above its budget) never reclaims for bytes. Whatever is still exceeded
+/// afterwards keeps the existing refusal or scrub, and the next put continues
+/// reclaiming.
 fn reclaim_for_put(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,
@@ -1227,7 +1284,8 @@ fn put_contents(
             ));
         }
     }
-    let requested = u64::try_from(request_blob.len() + response_blob.len()).unwrap();
+    let requested = u64::try_from(request_blob.len() + response_blob.len())
+        .map_err(|_| invalid_input("raw archive payload size overflows u64"))?;
     let space_exhausted = *available_free_bytes > 0
         && (requested > *available_free_bytes
             || *available_free_bytes - requested < *min_free_bytes);
@@ -1425,6 +1483,21 @@ fn put_contents(
         transaction.owner_user_id().to_be_bytes().to_vec(),
     )?;
     write_u64(database, transaction, owner_count_key, owner_count + 1)?;
+    let owner_usage_key = owner_bytes_key(transaction)?;
+    if let Some(current_owner_bytes) =
+        read_optional_u64(database, transaction, &owner_usage_key, "owner usage")?
+    {
+        write_u64(
+            database,
+            transaction,
+            owner_usage_key,
+            current_owner_bytes
+                .checked_add(stored_bytes)
+                .ok_or_else(|| invalid_data("raw archive owner usage overflow"))?,
+        )?;
+    } else if owner_count == 0 {
+        write_u64(database, transaction, owner_usage_key, stored_bytes)?;
+    }
     write_u64(
         database,
         transaction,
@@ -1511,7 +1584,10 @@ pub(crate) fn delete_conversation(
         if page.is_empty() {
             break;
         }
-        let mut successor = page.last().unwrap().0.key_bytes().to_vec();
+        let Some((last_key, _)) = page.last() else {
+            break;
+        };
+        let mut successor = last_key.key_bytes().to_vec();
         successor.push(0);
         cursor = owner_key(
             transaction,
@@ -1578,14 +1654,11 @@ pub(crate) fn delete_conversation(
     )?;
     let owner_key = counter_key(transaction, RAW_ARCHIVE_OWNER_COUNT_NAMESPACE, b"count")?;
     let owner_count = read_u64(database, transaction, &owner_key, "owner count")?;
-    write_u64(
-        database,
-        transaction,
-        owner_key,
-        owner_count
-            .checked_sub(expected_count)
-            .ok_or_else(|| invalid_data("raw archive owner count underflow"))?,
-    )?;
+    let next_owner_count = owner_count
+        .checked_sub(expected_count)
+        .ok_or_else(|| invalid_data("raw archive owner count underflow"))?;
+    write_u64(database, transaction, owner_key, next_owner_count)?;
+    subtract_owner_bytes(database, transaction, expected_bytes, next_owner_count)?;
     database.entity_delete(
         transaction,
         conversation_stats_key(transaction, conversation_id)?,
@@ -1668,14 +1741,11 @@ pub(crate) fn delete_attempt(
     )?;
     let owner_key = counter_key(transaction, RAW_ARCHIVE_OWNER_COUNT_NAMESPACE, b"count")?;
     let owner_count = read_u64(database, transaction, &owner_key, "owner count")?;
-    write_u64(
-        database,
-        transaction,
-        owner_key,
-        owner_count
-            .checked_sub(removed_count)
-            .ok_or_else(|| invalid_data("raw archive owner count underflow"))?,
-    )?;
+    let next_owner_count = owner_count
+        .checked_sub(removed_count)
+        .ok_or_else(|| invalid_data("raw archive owner count underflow"))?;
+    write_u64(database, transaction, owner_key, next_owner_count)?;
+    subtract_owner_bytes(database, transaction, removed_bytes, next_owner_count)?;
     let (conversation_count, conversation_bytes) =
         read_conversation_stats(database, transaction, conversation_id)?;
     let next_count = conversation_count

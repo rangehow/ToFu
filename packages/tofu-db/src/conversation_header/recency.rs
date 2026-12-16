@@ -143,8 +143,16 @@ fn decode_directory(value: &[u8]) -> io::Result<(u64, Vec<Entry>)> {
     if value.len() < 15 || !value.starts_with(VALUE_MAGIC) {
         return Err(invalid_data("conversation recency directory is malformed"));
     }
-    let live_count = u64::from_le_bytes(value[3..11].try_into().unwrap());
-    let declared = u32::from_le_bytes(value[11..15].try_into().unwrap()) as usize;
+    let live_count = u64::from_le_bytes(
+        value[3..11]
+            .try_into()
+            .map_err(|_| invalid_data("conversation recency directory is malformed"))?,
+    );
+    let declared = u32::from_le_bytes(
+        value[11..15]
+            .try_into()
+            .map_err(|_| invalid_data("conversation recency directory is malformed"))?,
+    ) as usize;
     if declared > MAX_RECENCY_DIRECTORY_ENTRIES {
         return Err(invalid_data(
             "conversation recency directory exceeds its entry bound",
@@ -158,7 +166,11 @@ fn decode_directory(value: &[u8]) -> io::Result<(u64, Vec<Entry>)> {
                 "conversation recency directory entry is truncated",
             ));
         }
-        let updated_at_ms = u64::from_le_bytes(value[offset..offset + 8].try_into().unwrap());
+        let updated_at_ms = u64::from_le_bytes(
+            value[offset..offset + 8]
+                .try_into()
+                .map_err(|_| invalid_data("conversation recency directory entry is truncated"))?,
+        );
         let id_len = value[offset + 8] as usize;
         offset += 9;
         if id_len == 0 || offset + id_len > value.len() {

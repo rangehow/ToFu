@@ -70,6 +70,23 @@ fn invalid_data(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
+fn read_array<const N: usize>(bytes: &[u8], offset: usize, message: &str) -> io::Result<[u8; N]> {
+    offset
+        .checked_add(N)
+        .and_then(|end| bytes.get(offset..end))
+        .ok_or_else(|| invalid_data(message))?
+        .try_into()
+        .map_err(|_| invalid_data(message))
+}
+
+fn read_u32_le(bytes: &[u8], offset: usize, message: &str) -> io::Result<u32> {
+    Ok(u32::from_le_bytes(read_array(bytes, offset, message)?))
+}
+
+fn read_u64_le(bytes: &[u8], offset: usize, message: &str) -> io::Result<u64> {
+    Ok(u64::from_le_bytes(read_array(bytes, offset, message)?))
+}
+
 fn validate_configuration(
     tenant_id: u64,
     owner_user_id: u64,
@@ -127,13 +144,13 @@ impl SinkEntry {
         if encoded.len() < HEADER_BYTES || !encoded.starts_with(MAGIC) {
             return Err(invalid_data("invalid logical outbox sink entry"));
         }
-        let version = u32::from_le_bytes(encoded[8..12].try_into().unwrap());
-        let tenant_id = u64::from_le_bytes(encoded[12..20].try_into().unwrap());
-        let owner_user_id = u64::from_le_bytes(encoded[20..28].try_into().unwrap());
-        let sequence = u64::from_le_bytes(encoded[28..36].try_into().unwrap());
-        let event_id = encoded[36..68].try_into().unwrap();
-        let cumulative_bytes = u64::from_le_bytes(encoded[68..76].try_into().unwrap());
-        let record_bytes = u32::from_le_bytes(encoded[76..80].try_into().unwrap()) as usize;
+        let version = read_u32_le(encoded, 8, "invalid logical outbox sink entry")?;
+        let tenant_id = read_u64_le(encoded, 12, "invalid logical outbox sink entry")?;
+        let owner_user_id = read_u64_le(encoded, 20, "invalid logical outbox sink entry")?;
+        let sequence = read_u64_le(encoded, 28, "invalid logical outbox sink entry")?;
+        let event_id: [u8; 32] = read_array(encoded, 36, "invalid logical outbox sink entry")?;
+        let cumulative_bytes = read_u64_le(encoded, 68, "invalid logical outbox sink entry")?;
+        let record_bytes = read_u32_le(encoded, 76, "invalid logical outbox sink entry")? as usize;
         if version != VERSION
             || tenant_id == 0
             || owner_user_id == 0
@@ -187,8 +204,12 @@ fn decode_transaction_entry(
             "invalid logical outbox block entry descriptor",
         ));
     }
-    let expected = usize::try_from(u64::from_le_bytes(inline[8..16].try_into().unwrap()))
-        .map_err(|_| invalid_data("logical outbox block entry length is unrepresentable"))?;
+    let expected = usize::try_from(read_u64_le(
+        inline,
+        8,
+        "invalid logical outbox block entry descriptor",
+    )?)
+    .map_err(|_| invalid_data("logical outbox block entry length is unrepresentable"))?;
     if expected <= crate::transaction::MAX_INLINE_BYTES
         || expected > HEADER_BYTES + MAX_ENCODED_LOGICAL_OUTBOX_BYTES
     {

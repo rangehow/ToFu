@@ -86,18 +86,18 @@ fn overfull_record_re() -> &'static Regex {
         Regex::new(
             r"^Overfull \\([hv])box \(([\d.]+)pt too (?:wide|high)\) (?:in (paragraph|alignment) at lines (\d+)--(\d+)|(detected) at line (\d+)|(has occurred while \\output is active))",
         )
-        .unwrap()
+        .expect("static regex")
     })
 }
 
 fn file_token_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\(|\)").unwrap())
+    RE.get_or_init(|| Regex::new(r"\(|\)").expect("static regex"))
 }
 
 fn opened_file_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r#"^"?([^\s()"]+)"#).unwrap())
+    RE.get_or_init(|| Regex::new(r#"^"?([^\s()"]+)"#).expect("static regex"))
 }
 
 fn track_files(line: &str, stack: &mut Vec<String>) {
@@ -168,33 +168,33 @@ fn file_line_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(r"^(?P<file>(?:\.{1,2}[/\\]|/|[A-Za-z]:[\\/])[^\n:()]+?):(?P<line>[1-9][0-9]*):(?P<message>.*)$")
-            .unwrap()
+            .expect("static regex")
     })
 }
 
 fn on_input_line_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\bon input line ([1-9][0-9]*)\b").unwrap())
+    RE.get_or_init(|| Regex::new(r"\bon input line ([1-9][0-9]*)\b").expect("static regex"))
 }
 
 fn log_line_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^l\.([1-9][0-9]*)\b").unwrap())
+    RE.get_or_init(|| Regex::new(r"^l\.([1-9][0-9]*)\b").expect("static regex"))
 }
 
 fn missing_file_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"File `([^']+)' not found").unwrap())
+    RE.get_or_init(|| Regex::new(r"File `([^']+)' not found").expect("static regex"))
 }
 
 fn citation_undef_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"Citation `([^']+)' .*undefined").unwrap())
+    RE.get_or_init(|| Regex::new(r"Citation `([^']+)' .*undefined").expect("static regex"))
 }
 
 fn reference_undef_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"Reference `([^']+)' .*undefined").unwrap())
+    RE.get_or_init(|| Regex::new(r"Reference `([^']+)' .*undefined").expect("static regex"))
 }
 
 pub fn diagnostic_code(severity: &str, message: &str) -> &'static str {
@@ -440,7 +440,7 @@ pub fn balanced_braces(text: &str, open_byte_pos: usize) -> (String, usize) {
 
 fn float_begin_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\\begin\{(figure\*?|table\*?)\}").unwrap())
+    RE.get_or_init(|| Regex::new(r"\\begin\{(figure\*?|table\*?)\}").expect("static regex"))
 }
 
 struct FloatBlock<'a> {
@@ -458,8 +458,11 @@ fn find_float_blocks(text: &str) -> Vec<FloatBlock<'_>> {
         let Some(caps) = float_begin_re().captures(&text[cursor..]) else {
             break;
         };
-        let full_m = caps.get(0).unwrap();
-        let env_m = caps.get(1).unwrap();
+        let full_m = caps.get_match();
+        let Some(env_m) = caps.get(1) else {
+            cursor += full_m.end();
+            continue;
+        };
         let full_start = cursor + full_m.start();
         let body_start = cursor + full_m.end();
         let env = &text[cursor + env_m.start()..cursor + env_m.end()];
@@ -484,72 +487,80 @@ fn find_float_blocks(text: &str) -> Vec<FloatBlock<'_>> {
 
 fn label_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\\label\s*\{([^{}\s]+)\}").unwrap())
+    RE.get_or_init(|| Regex::new(r"\\label\s*\{([^{}\s]+)\}").expect("static regex"))
 }
 
 fn ref_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(r"\\(?:ref|eqref|pageref|autoref|cref|Cref|vref|namecref)\s*\{([^{}]+)\}")
-            .unwrap()
+            .expect("static regex")
     })
 }
 
 fn caption_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\\caption\s*(?:\[[^\]]{0,400}\])?\s*\{").unwrap())
+    RE.get_or_init(|| Regex::new(r"\\caption\s*(?:\[[^\]]{0,400}\])?\s*\{").expect("static regex"))
 }
 
 fn hardcoded_ref_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(r"(?:Figure|Table|Section|Chapter|Appendix)\s*~\s*\d+|Fig\.?\s*~?\s*\d+")
-            .unwrap()
+            .expect("static regex")
     })
 }
 
 fn word_adj_cmd_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"\\(?:cite|citep|citet|citealt|citealp|citeauthor|citeyear|citeyearpar|parencite|textcite|autocite|footcite|ref|eqref|autoref|cref|Cref|vref)\s*(?:\[[^\]]{0,200}\])?\s*\{").unwrap()
+        Regex::new(r"\\(?:cite|citep|citet|citealt|citealp|citeauthor|citeyear|citeyearpar|parencite|textcite|autocite|footcite|ref|eqref|autoref|cref|Cref|vref)\s*(?:\[[^\]]{0,200}\])?\s*\{")
+            .expect("static regex")
     })
 }
 
 fn checks_section_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\\(section|subsection|subsubsection)\s*\*?\s*\{").unwrap())
+    RE.get_or_init(|| {
+        Regex::new(r"\\(section|subsection|subsubsection)\s*\*?\s*\{").expect("static regex")
+    })
 }
 
 fn checks_subsection_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\\subsection\s*\*?\s*\{").unwrap())
+    RE.get_or_init(|| Regex::new(r"\\subsection\s*\*?\s*\{").expect("static regex"))
 }
 
 fn checks_input_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\\(?:input|include|subfile)\s*\{").unwrap())
+    RE.get_or_init(|| Regex::new(r"\\(?:input|include|subfile)\s*\{").expect("static regex"))
 }
 
 fn todo_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"TODO|FIXME|XXX|\\todo\s*(?:\[[^\]]{0,200}\])?\s*\{").unwrap())
+    RE.get_or_init(|| {
+        Regex::new(r"TODO|FIXME|XXX|\\todo\s*(?:\[[^\]]{0,200}\])?\s*\{").expect("static regex")
+    })
 }
 
 fn includegraphics_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"\\includegraphics\s*(?:\[[^\]]{0,400}\])?\s*\{([^{}]{1,512})\}").unwrap()
+        Regex::new(r"\\includegraphics\s*(?:\[[^\]]{0,400}\])?\s*\{([^{}]{1,512})\}")
+            .expect("static regex")
     })
 }
 
 fn graphicspath_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\\graphicspath\s*\{((?:\s*\{[^{}]{0,256}\})+)\}").unwrap())
+    RE.get_or_init(|| {
+        Regex::new(r"\\graphicspath\s*\{((?:\s*\{[^{}]{0,256}\})+)\}").expect("static regex")
+    })
 }
 
 fn graphicspath_dir_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\{([^{}]{0,256})\}").unwrap())
+    RE.get_or_init(|| Regex::new(r"\{([^{}]{0,256})\}").expect("static regex"))
 }
 
 // Length-spec regexes
@@ -559,31 +570,35 @@ fn length_re() -> &'static Regex {
         Regex::new(
             r"^\s*[+-]?\s*(?P<factor>\d+(?:[.,]\d*)?|[.,]\d+)?\s*(?:(?:true\s*)?(?P<unit>pt|pc|in|bp|cm|mm|dd|cc|sp|em|ex|px|nd|nc)|(?P<register>\\[A-Za-z@]+))\s*$",
         )
-        .unwrap()
+        .expect("static regex")
     })
 }
 
 fn length_vocab_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^[\s\d.,+\-]*(?:[A-Za-z]+|\\[A-Za-z@]+)?\s*$").unwrap())
+    RE.get_or_init(|| {
+        Regex::new(r"^[\s\d.,+\-]*(?:[A-Za-z]+|\\[A-Za-z@]+)?\s*$").expect("static regex")
+    })
 }
 
 fn tabular_begin_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(r"\\begin\s*\{(tabular\*|tabularx|tabulary|tabular|longtable\*?|array)\}")
-            .unwrap()
+            .expect("static regex")
     })
 }
 
 fn minipage_begin_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\\begin\s*\{minipage\}|\\parbox").unwrap())
+    RE.get_or_init(|| Regex::new(r"\\begin\s*\{minipage\}|\\parbox").expect("static regex"))
 }
 
 fn includegraphics_opts_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\\includegraphics\s*\*?\s*\[([^\]]{0,400})\]").unwrap())
+    RE.get_or_init(|| {
+        Regex::new(r"\\includegraphics\s*\*?\s*\[([^\]]{0,400})\]").expect("static regex")
+    })
 }
 
 fn scaling_re() -> &'static Regex {
@@ -592,7 +607,7 @@ fn scaling_re() -> &'static Regex {
         Regex::new(
             r"\\(?:resizebox|scalebox|rotatebox|adjustbox)\b|\\begin\s*\{(?:adjustbox|sideways\w*|landscape)\}",
         )
-        .unwrap()
+        .expect("static regex")
     })
 }
 
@@ -652,7 +667,7 @@ fn column_widths(spec: &str, offset: usize) -> Vec<(String, String, usize)> {
 fn width_sites(text: &str) -> Vec<(String, String, usize)> {
     let mut sites = Vec::new();
     for caps in tabular_begin_re().captures_iter(text) {
-        let full = caps.get(0).unwrap();
+        let full = caps.get_match();
         let env = &caps[1];
         let mut pos = full.end();
         if matches!(env, "tabular*" | "tabularx" | "tabulary") {
@@ -679,7 +694,7 @@ fn width_sites(text: &str) -> Vec<(String, String, usize)> {
         }
     }
     for caps in includegraphics_opts_re().captures_iter(text) {
-        let full = caps.get(0).unwrap();
+        let full = caps.get_match();
         for option in caps[1].split(',') {
             if let Some((key, value)) = option.split_once('=') {
                 if key.trim() == "width" && !value.is_empty() {
@@ -739,12 +754,11 @@ fn section_spans(text: &str) -> Vec<(i64, usize, &str)> {
         .collect();
     let mut spans = Vec::new();
     for (idx, caps) in sections.iter().enumerate() {
-        let full = caps.get(0).unwrap();
-        let end = if idx + 1 < sections.len() {
-            sections[idx + 1].get(0).unwrap().start()
-        } else {
-            text.len()
-        };
+        let full = caps.get_match();
+        let end = sections
+            .get(idx + 1)
+            .map(|nxt| nxt.get_match().start())
+            .unwrap_or(text.len());
         spans.push((
             line_at(text, full.start()),
             full.end(),
@@ -797,7 +811,7 @@ pub fn run_pure_source_checks(tex_files: &[(String, String)], extra_rows: &[Valu
         for caps in includegraphics_re().captures_iter(&src.text) {
             let target = caps[1].trim();
             if !target.is_empty() && !target.contains('\\') && !target.contains("://") {
-                let line = line_at(&src.text, caps.get(0).unwrap().start());
+                let line = line_at(&src.text, caps.get_match().start());
                 includegraphics_sites.push(json!({
                     "file": src.path,
                     "line": line,
@@ -817,26 +831,24 @@ pub fn run_pure_source_checks(tex_files: &[(String, String)], extra_rows: &[Valu
             for (shown, width, pos) in width_sites(&src.text) {
                 let line = line_at(&src.text, pos);
                 let parsed = length_re().captures(&width);
-                let is_malformed = match &parsed {
-                    None => true,
-                    Some(c) => c.name("unit").is_some() && c.name("factor").is_none(),
-                };
-                if is_malformed {
-                    if parsed.is_none() && !length_vocab_re().is_match(&width) {
+                let caps = match parsed {
+                    Some(c) if !(c.name("unit").is_some() && c.name("factor").is_none()) => c,
+                    other => {
+                        if other.is_none() && !length_vocab_re().is_match(&width) {
+                            continue;
+                        }
+                        rows.push(check_row(
+                            "error",
+                            "length_malformed",
+                            &format!(
+                                "{shown} is not a TeX dimension (a number followed by a unit such as pt/cm/em or a length register such as \\linewidth); TeX either stops or inserts pt, and a corrupted width usually means a formatter rewrote the number"
+                            ),
+                            &src.path,
+                            Some(line),
+                        ));
                         continue;
                     }
-                    rows.push(check_row(
-                        "error",
-                        "length_malformed",
-                        &format!(
-                            "{shown} is not a TeX dimension (a number followed by a unit such as pt/cm/em or a length register such as \\linewidth); TeX either stops or inserts pt, and a corrupted width usually means a formatter rewrote the number"
-                        ),
-                        &src.path,
-                        Some(line),
-                    ));
-                    continue;
-                }
-                let caps = parsed.unwrap();
+                };
                 let factor_str = caps
                     .name("factor")
                     .map(|m| m.as_str().replace(',', "."))
@@ -885,7 +897,7 @@ pub fn run_pure_source_checks(tex_files: &[(String, String)], extra_rows: &[Valu
         for src in &sources {
             for caps in label_re().captures_iter(&src.text) {
                 let key = caps[1].to_string();
-                let line = line_at(&src.text, caps.get(0).unwrap().start());
+                let line = line_at(&src.text, caps.get_match().start());
                 if let Some((first_file, first_line)) = seen.get(&key) {
                     rows.push(check_row(
                         "error",
@@ -934,7 +946,7 @@ pub fn run_pure_source_checks(tex_files: &[(String, String)], extra_rows: &[Valu
                 for caps in label_re().captures_iter(b.body) {
                     let key = &caps[1];
                     if !referenced_keys.contains(key) {
-                        let abs_pos = b.body_start + caps.get(0).unwrap().start();
+                        let abs_pos = b.body_start + caps.get_match().start();
                         rows.push(check_row(
                             "warning",
                             "figure_not_referenced",
@@ -1018,7 +1030,7 @@ pub fn run_pure_source_checks(tex_files: &[(String, String)], extra_rows: &[Valu
             for (_, body_start, body) in section_spans(&src.text) {
                 if let Some(first) = checks_section_re().captures(body) {
                     if &first[1] == "subsubsection" {
-                        let abs_pos = body_start + first.get(0).unwrap().start();
+                        let abs_pos = body_start + first.get_match().start();
                         rows.push(check_row(
                             "warning",
                             "heading_level_skip",
@@ -1454,23 +1466,28 @@ const BODY_BOTTOM_EPS_BP: f64 = 3.0;
 
 fn pages_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?i)Output written on\s+\S+\s+\((\d+)\s+pages?").unwrap())
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)Output written on\s+\S+\s+\((\d+)\s+pages?").expect("static regex")
+    })
 }
 
 fn geometry_field_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?m)^\*\s*\\([A-Za-z]+)\s*=\s*(-?[\d.]+)pt").unwrap())
+    RE.get_or_init(|| {
+        Regex::new(r"(?m)^\*\s*\\([A-Za-z]+)\s*=\s*(-?[\d.]+)pt").expect("static regex")
+    })
 }
 
 fn synctex_input_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^Input:(\d+):(.+)$").unwrap())
+    RE.get_or_init(|| Regex::new(r"^Input:(\d+):(.+)$").expect("static regex"))
 }
 
 fn synctex_box_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"^[\(\[hv](\d+),(\d+):(-?\d+),(-?\d+):(-?\d+),(-?\d+),(-?\d+)").unwrap()
+        Regex::new(r"^[\(\[hv](\d+),(\d+):(-?\d+),(-?\d+):(-?\d+),(-?\d+),(-?\d+)")
+            .expect("static regex")
     })
 }
 
@@ -1768,7 +1785,7 @@ fn normpath_posix(label: &str) -> String {
         match seg {
             "" | "." => {}
             ".." => {
-                if !parts.is_empty() && *parts.last().unwrap() != ".." {
+                if parts.last().is_some_and(|&p| p != "..") {
                     parts.pop();
                 } else if !is_abs {
                     parts.push("..");
@@ -1801,7 +1818,7 @@ pub fn synctex_locate(raw: &str, build_id: &str, file: &str, line: i64) -> Value
             for &source_line in lines {
                 if let Some(b) = parsed.box_for_line(tag, source_line) {
                     let key = ((source_line - line).abs(), -source_line, tag);
-                    if best.is_none() || key < best.unwrap().0 {
+                    if best.is_none_or(|(best_key, _)| key < best_key) {
                         best = Some((key, b));
                     }
                 }
@@ -1892,7 +1909,7 @@ fn layout_section_pattern() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(r"(?m)\\(part|chapter|section|subsection|subsubsection|paragraph|subparagraph)\s*(\*?)\s*(?:\[[^\]]*\]\s*)?\{")
-            .unwrap()
+            .expect("static regex")
     })
 }
 
@@ -1932,7 +1949,7 @@ pub fn extract_braced_escaped(content: &str, open_byte_idx: usize) -> Option<(St
 pub fn iter_section_headings(text: &str) -> Vec<(i64, String, String)> {
     let mut out = Vec::new();
     for caps in layout_section_pattern().captures_iter(text) {
-        let full = caps.get(0).unwrap();
+        let full = caps.get_match();
         let title = extract_braced_escaped(text, full.end() - 1)
             .map(|(t, _)| t)
             .unwrap_or_default();
@@ -2072,7 +2089,7 @@ fn build_layout_section_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(r"\\(part|chapter|section|subsection|subsubsection|paragraph)\*?\s*(?:\[[^\]]{0,300}\])?\s*\{([^{}]{1,300})\}")
-            .unwrap()
+            .expect("static regex")
     })
 }
 
@@ -2099,7 +2116,7 @@ pub fn build_layout_compute(
             continue;
         }
         for caps in build_layout_section_re().captures_iter(&stripped) {
-            let line = line_at(&stripped, caps.get(0).unwrap().start());
+            let line = line_at(&stripped, caps.get_match().start());
             let Some(page) = parsed.page_for_line(&tags, line) else {
                 continue;
             };

@@ -221,10 +221,12 @@ fn check_dependencies(session: &Session<'_>, owner: i64, row: &Value, project_ke
                         graph.add(id, node, &scope);
                         continue;
                     }
-                    let attempt = json!({
-                        "user_id":owner,"attempt_id":attempt_id,"include_execution_config":true,
-                    });
-                    let attempt = super::read::attempt_get(session, attempt.as_object().unwrap())?;
+                    let attempt_req = Payload::from_iter([
+                        ("user_id".into(), json!(owner)),
+                        ("attempt_id".into(), json!(attempt_id)),
+                        ("include_execution_config".into(), json!(true)),
+                    ]);
+                    let attempt = super::read::attempt_get(session, &attempt_req)?;
                     let files = assignment["request"]["profile"]["mode"] == "files";
                     let marker = if files { FILE_GRANT } else { CONSULTATION };
                     if attempt["config"][marker] == request_fingerprint(&assignment["request"]) {
@@ -234,10 +236,13 @@ fn check_dependencies(session: &Session<'_>, owner: i64, row: &Value, project_ke
                         }
                         node.attempt = attempt;
                     }
-                    let turn = json!({
-                        "user_id":owner,"conversation_id":recipient,"turn_id":turn_id,"include_projection":false,
-                    });
-                    node.turn = super::read::turn_get(session, turn.as_object().unwrap())?;
+                    let turn_req = Payload::from_iter([
+                        ("user_id".into(), json!(owner)),
+                        ("conversation_id".into(), json!(recipient)),
+                        ("turn_id".into(), json!(turn_id)),
+                        ("include_projection".into(), json!(false)),
+                    ]);
+                    node.turn = super::read::turn_get(session, &turn_req)?;
                 }
             }
         }
@@ -394,7 +399,10 @@ pub(super) fn create_pair(session: &Session<'_>, payload: &Payload) -> OpResult<
     if assignment.is_segmented() {
         pair["config"][tofu_contracts::project_dispatch::SEGMENTED_GRANT_CONFIG] = Value::Bool(true);
     }
-    let mut response = super::write::create_pair(session, pair.as_object().unwrap())?;
+    let Some(pair_obj) = pair.as_object() else {
+        return fail("database_internal", "Project Turn birth request must be an object");
+    };
+    let mut response = super::write::create_pair(session, pair_obj)?;
     if response["aborted"] == true {
         return fail("database_conflict", "Project participant stopped after grant");
     }

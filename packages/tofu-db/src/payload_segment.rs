@@ -132,7 +132,10 @@ fn decompress_segment_entry(stored: &[u8]) -> io::Result<Vec<u8>> {
             "compressed payload segment block is truncated",
         ));
     }
-    let logical_len = u32::from_le_bytes(stored[..4].try_into().unwrap()) as usize;
+    let len_bytes: [u8; 4] = stored[..4]
+        .try_into()
+        .map_err(|_| invalid_data("compressed payload segment block length truncated"))?;
+    let logical_len = u32::from_le_bytes(len_bytes) as usize;
     if logical_len > MAX_BLOCK_BYTES {
         return Err(invalid_data(
             "compressed payload segment block exceeds maximum size",
@@ -188,7 +191,17 @@ impl SegmentMembershipFilter {
 
     fn position(&self, id: BlockId, round: usize) -> usize {
         let offset = round * 8;
-        (u64::from_le_bytes(id.0[offset..offset + 8].try_into().unwrap()) as usize) & self.mask
+        let word = u64::from_le_bytes([
+            id.0[offset],
+            id.0[offset + 1],
+            id.0[offset + 2],
+            id.0[offset + 3],
+            id.0[offset + 4],
+            id.0[offset + 5],
+            id.0[offset + 6],
+            id.0[offset + 7],
+        ]);
+        (word as usize) & self.mask
     }
 
     fn may_contain(&self, id: BlockId) -> bool {
@@ -919,7 +932,10 @@ fn scan_segment_header(
     if &header[..8] != HEADER_MAGIC {
         return Ok(0);
     }
-    let version = u32::from_le_bytes(header[8..12].try_into().unwrap());
+    let version_bytes: [u8; 4] = header[8..12]
+        .try_into()
+        .map_err(|_| invalid_data("payload segment header version truncated"))?;
+    let version = u32::from_le_bytes(version_bytes);
     if version > supported {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -1361,7 +1377,10 @@ fn verify_segment_framing(
     let mut header = [0_u8; HEADER_BYTES];
     file.read_exact_at(0, &mut header)?;
     if &header[..8] == HEADER_MAGIC {
-        let version = u32::from_le_bytes(header[8..12].try_into().unwrap());
+        let version_bytes: [u8; 4] = header[8..12]
+            .try_into()
+            .map_err(|_| invalid_data("payload segment header version truncated"))?;
+        let version = u32::from_le_bytes(version_bytes);
         let supported = supported_segment_version();
         if version > supported {
             return Err(io::Error::new(
@@ -1384,8 +1403,14 @@ fn verify_segment_framing(
 
     let mut trailer = [0_u8; TRAILER_BYTES];
     file.read_exact_at(file_bytes - TRAILER_BYTES as u64, &mut trailer)?;
-    let index_offset = u64::from_le_bytes(trailer[8..16].try_into().unwrap());
-    let index_bytes = u64::from_le_bytes(trailer[16..24].try_into().unwrap());
+    let index_offset_bytes: [u8; 8] = trailer[8..16]
+        .try_into()
+        .map_err(|_| invalid_data("payload segment trailer offset truncated"))?;
+    let index_bytes_arr: [u8; 8] = trailer[16..24]
+        .try_into()
+        .map_err(|_| invalid_data("payload segment trailer length truncated"))?;
+    let index_offset = u64::from_le_bytes(index_offset_bytes);
+    let index_bytes = u64::from_le_bytes(index_bytes_arr);
     let expected_index_bytes = block_count as u64 * INDEX_ENTRY_BYTES as u64;
     let expected_index_offset = (HEADER_BYTES as u64)
         .checked_add(payload_bytes)
@@ -1405,7 +1430,10 @@ fn verify_segment_framing(
     }
     let mut index = vec![0_u8; index_bytes as usize];
     file.read_exact_at(index_offset, &mut index)?;
-    let stored_crc = u32::from_le_bytes(trailer[24..28].try_into().unwrap());
+    let crc_bytes: [u8; 4] = trailer[24..28]
+        .try_into()
+        .map_err(|_| invalid_data("payload segment trailer crc truncated"))?;
+    let stored_crc = u32::from_le_bytes(crc_bytes);
     if stored_crc != crc32c::crc32c(&index)
         || trailer[28..] != trailer_digest(&header, &index, &trailer[..28])
     {
@@ -2097,7 +2125,16 @@ impl CatalogLocationTable {
     }
 
     fn prefix(block_id: BlockId) -> u64 {
-        u64::from_be_bytes(block_id.0[..8].try_into().unwrap()) & LOCATION_PREFIX_MASK
+        u64::from_be_bytes([
+            block_id.0[0],
+            block_id.0[1],
+            block_id.0[2],
+            block_id.0[3],
+            block_id.0[4],
+            block_id.0[5],
+            block_id.0[6],
+            block_id.0[7],
+        ]) & LOCATION_PREFIX_MASK
     }
 
     fn entry(block_id: BlockId, ordinal: usize, position: usize) -> u64 {
@@ -2563,8 +2600,9 @@ impl PayloadSegmentStore {
                 && compacted[compacted.len() - 2].live_blocks
                     <= compacted[compacted.len() - 1].live_blocks
             {
-                let right = compacted.pop().unwrap();
-                let left = compacted.pop().unwrap();
+                let (Some(right), Some(left)) = (compacted.pop(), compacted.pop()) else {
+                    break;
+                };
                 compacted.push(merge_location_runs(&left, &right, &mut spare_buffers));
             }
         }
@@ -2971,19 +3009,28 @@ fn encode_header(
 }
 
 fn decode_header(header: &[u8; HEADER_BYTES]) -> io::Result<(u32, Uuid, u32, u64)> {
-    let version = u32::from_le_bytes(header[8..12].try_into().unwrap());
+    let version = u32::from_le_bytes([header[8], header[9], header[10], header[11]]);
+    let header_len = u32::from_le_bytes([header[12], header[13], header[14], header[15]]);
+    let entry_len = u32::from_le_bytes([header[36], header[37], header[38], header[39]]);
     if &header[..8] != HEADER_MAGIC
         || (version != FORMAT_VERSION && version != COMPRESSED_SEGMENT_VERSION)
-        || u32::from_le_bytes(header[12..16].try_into().unwrap()) != HEADER_BYTES as u32
-        || u32::from_le_bytes(header[36..40].try_into().unwrap()) != INDEX_ENTRY_BYTES as u32
+        || header_len != HEADER_BYTES as u32
+        || entry_len != INDEX_ENTRY_BYTES as u32
     {
         return Err(invalid_data("payload segment header format mismatch"));
     }
+    let mut uuid_bytes = [0_u8; 16];
+    uuid_bytes.copy_from_slice(&header[16..32]);
+    let block_count = u32::from_le_bytes([header[32], header[33], header[34], header[35]]);
+    let payload_bytes = u64::from_le_bytes([
+        header[40], header[41], header[42], header[43], header[44], header[45], header[46],
+        header[47],
+    ]);
     Ok((
         version,
-        Uuid::from_bytes(header[16..32].try_into().unwrap()),
-        u32::from_le_bytes(header[32..36].try_into().unwrap()),
-        u64::from_le_bytes(header[40..48].try_into().unwrap()),
+        Uuid::from_bytes(uuid_bytes),
+        block_count,
+        payload_bytes,
     ))
 }
 
@@ -2999,11 +3046,22 @@ fn encode_index(entries: &[IndexEntry]) -> Vec<u8> {
 }
 
 fn decode_index_entry(encoded: &[u8; INDEX_ENTRY_BYTES]) -> IndexEntry {
+    let mut id_bytes = [0_u8; 32];
+    id_bytes.copy_from_slice(&encoded[..32]);
     IndexEntry {
-        block_id: BlockId(encoded[..32].try_into().unwrap()),
-        payload_offset: u64::from_le_bytes(encoded[32..40].try_into().unwrap()),
-        payload_len: u32::from_le_bytes(encoded[40..44].try_into().unwrap()),
-        payload_crc32c: u32::from_le_bytes(encoded[44..48].try_into().unwrap()),
+        block_id: BlockId(id_bytes),
+        payload_offset: u64::from_le_bytes([
+            encoded[32],
+            encoded[33],
+            encoded[34],
+            encoded[35],
+            encoded[36],
+            encoded[37],
+            encoded[38],
+            encoded[39],
+        ]),
+        payload_len: u32::from_le_bytes([encoded[40], encoded[41], encoded[42], encoded[43]]),
+        payload_crc32c: u32::from_le_bytes([encoded[44], encoded[45], encoded[46], encoded[47]]),
     }
 }
 

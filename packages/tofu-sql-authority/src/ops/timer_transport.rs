@@ -38,10 +38,13 @@ pub(super) fn recover(session: &Session<'_>, payload: &Payload, transport: &Valu
 }
 
 fn read_observation(session: &Session<'_>, owner: i64, request: &ModelTransportRequest) -> OpResult<(String, Value)> {
-    let payer = request.evaluation.payer.as_ref().unwrap();
+    let Some(payer) = request.evaluation.payer.as_ref() else {
+        return fail("database_protocol_error", "Timer model transport requires a payer");
+    };
     let key = format!("{owner}:{}", request.observation_key(payer));
-    let read = json!({"namespace":MODEL_TRANSPORT_NAMESPACE,"key":key});
-    let observation = records::record_get_owned(session, read.as_object().unwrap())?;
+    let read =
+        Payload::from_iter([("namespace".into(), json!(MODEL_TRANSPORT_NAMESPACE)), ("key".into(), json!(&key))]);
+    let observation = records::record_get_owned(session, &read)?;
     if !observation.is_null() && !request.observation_matches(payer, &observation["value"]) {
         return fail("database_conflict", "Timer model observation belongs to a different Worker claim");
     }
@@ -83,9 +86,11 @@ pub(super) fn recover_paid_check(session: &Session<'_>, payload: &Payload, value
         return Ok(json!({"outcome":"inactive"}));
     }
     crate::ops::identity::require_active_wallet_owner(session, &recovery.wallet, owner)?;
-    let read = json!({"namespace":MODEL_TRANSPORT_NAMESPACE,
-        "key":format!("{owner}:{}", recovery.observation_key(owner as u64, &timer_id))});
-    let record = records::record_get_owned(session, read.as_object().unwrap())?;
+    let read = Payload::from_iter([
+        ("namespace".into(), json!(MODEL_TRANSPORT_NAMESPACE)),
+        ("key".into(), json!(format!("{owner}:{}", recovery.observation_key(owner as u64, &timer_id)))),
+    ]);
+    let record = records::record_get_owned(session, &read)?;
     if record.is_null() {
         return Ok(json!({"outcome":"no_observation"}));
     }
@@ -103,7 +108,9 @@ fn execute_transport(
     authority: ModelPollAuthority,
 ) -> OpResult<Value> {
     let evaluation = &request.evaluation;
-    let payer = evaluation.payer.as_ref().unwrap();
+    let Some(payer) = evaluation.payer.as_ref() else {
+        return fail("database_protocol_error", "Timer model transport requires a payer");
+    };
     session.lock_key("timer", timer_id);
     let (observation_key, observation) = read_observation(session, owner, request)?;
     let receipt = &observation["value"];
@@ -142,7 +149,10 @@ fn execute_transport(
             };
             fields["user_id"] = json!(owner);
             fields["evaluation"] = json!(evaluation);
-            super::timer_poll_commit_inner(session, fields.as_object().unwrap(), Some(authority))?;
+            let Some(fields_obj) = fields.as_object() else {
+                return fail("database_integrity", "Paid model poll payload must be an object");
+            };
+            super::timer_poll_commit_inner(session, fields_obj, Some(authority))?;
             return Ok(json!({
                 "outcome":fields["decision"],"reason":fields["reason"],"poll_count":evaluation.poll_count + 1,
             }));
@@ -175,18 +185,21 @@ fn execute_transport(
     }
     let hold = billing::timer_model_transport_hold(session, payer, claim)?;
     let key = format!("{owner}:{}", payer.request_id);
-    let read = json!({"namespace":MODEL_TRANSPORT_NAMESPACE,"key":key});
-    let previous = records::record_get_owned(session, read.as_object().unwrap())?;
+    let read =
+        Payload::from_iter([("namespace".into(), json!(MODEL_TRANSPORT_NAMESPACE)), ("key".into(), json!(&key))]);
+    let previous = records::record_get_owned(session, &read)?;
     let entered = request.record(payer, "entered");
     if !previous.is_null() && previous["value"] != entered {
         return fail("database_conflict", "Timer transport was already closed");
     }
     let write = |phase, version| {
-        let record = json!({
-            "namespace":MODEL_TRANSPORT_NAMESPACE,"key":key,
-            "value":request.record(payer, phase),"expected_version":version,
-        });
-        records::record_put_owned(session, record.as_object().unwrap())
+        let record = Payload::from_iter([
+            ("namespace".into(), json!(MODEL_TRANSPORT_NAMESPACE)),
+            ("key".into(), json!(&key)),
+            ("value".into(), request.record(payer, phase)),
+            ("expected_version".into(), json!(version)),
+        ]);
+        records::record_put_owned(session, &record)
     };
     let outcome = if observing {
         if previous.is_null() || !hold.gated {
@@ -194,11 +207,13 @@ fn execute_transport(
         }
         let record = request.observation_record(payer);
         if observation.is_null() {
-            let write = json!({
-                "namespace":MODEL_TRANSPORT_NAMESPACE,"key":observation_key,
-                "value":record,"expected_version":0,
-            });
-            records::record_put_owned(session, write.as_object().unwrap())?;
+            let write = Payload::from_iter([
+                ("namespace".into(), json!(MODEL_TRANSPORT_NAMESPACE)),
+                ("key".into(), json!(&observation_key)),
+                ("value".into(), record),
+                ("expected_version".into(), json!(0)),
+            ]);
+            records::record_put_owned(session, &write)?;
         } else if receipt != &record {
             return fail("database_conflict", "Timer model observation was already recorded");
         }
@@ -215,12 +230,16 @@ fn execute_transport(
             billing::settle_model_check(session, payer, &invoice)?;
             "cancelled_unstarted"
         };
-        let finish = json!({
-            "task_id":evaluation_job_id(owner as u64, timer_id, evaluation.poll_count),"user_id":owner,
-            "worker_id":claim.worker_id,"fencing_token":claim.fencing_token,"terminal_status":"cancelled",
-            "now_ms":super::super::core::records::now_ms(),"replay_cursor":claim.fencing_token,
-        });
-        if worker_jobs::complete_job(session, finish.as_object().unwrap())?["ok"] != true {
+        let finish = Payload::from_iter([
+            ("task_id".into(), json!(evaluation_job_id(owner as u64, timer_id, evaluation.poll_count))),
+            ("user_id".into(), json!(owner)),
+            ("worker_id".into(), json!(&claim.worker_id)),
+            ("fencing_token".into(), json!(claim.fencing_token)),
+            ("terminal_status".into(), json!("cancelled")),
+            ("now_ms".into(), json!(super::super::core::records::now_ms())),
+            ("replay_cursor".into(), json!(claim.fencing_token)),
+        ]);
+        if worker_jobs::complete_job(session, &finish)?["ok"] != true {
             return fail("database_conflict", "Timer cancellation lost its model Worker fence");
         }
         write(outcome, previous["version"].as_u64().unwrap_or(0))?;

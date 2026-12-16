@@ -766,18 +766,24 @@ fn read_slice<'a>(bytes: &'a [u8], offset: &mut usize, len: usize) -> io::Result
 }
 
 fn read_u16_le(bytes: &[u8], offset: &mut usize) -> io::Result<usize> {
-    let raw = read_slice(bytes, offset, 2)?;
-    Ok(u16::from_le_bytes(raw.try_into().unwrap()) as usize)
+    let raw: [u8; 2] = read_slice(bytes, offset, 2)?
+        .try_into()
+        .map_err(|_| invalid_data("truncated branch u16"))?;
+    Ok(u16::from_le_bytes(raw) as usize)
 }
 
 fn read_u32_le(bytes: &[u8], offset: &mut usize) -> io::Result<u32> {
-    let raw = read_slice(bytes, offset, 4)?;
-    Ok(u32::from_le_bytes(raw.try_into().unwrap()))
+    let raw: [u8; 4] = read_slice(bytes, offset, 4)?
+        .try_into()
+        .map_err(|_| invalid_data("truncated branch u32"))?;
+    Ok(u32::from_le_bytes(raw))
 }
 
 fn read_u64_le(bytes: &[u8], offset: &mut usize) -> io::Result<u64> {
-    let raw = read_slice(bytes, offset, 8)?;
-    Ok(u64::from_le_bytes(raw.try_into().unwrap()))
+    let raw: [u8; 8] = read_slice(bytes, offset, 8)?
+        .try_into()
+        .map_err(|_| invalid_data("truncated branch u64"))?;
+    Ok(u64::from_le_bytes(raw))
 }
 
 fn decode_branch_record(bytes: &[u8]) -> io::Result<BranchRecord> {
@@ -802,8 +808,14 @@ fn decode_branch_record(bytes: &[u8]) -> io::Result<BranchRecord> {
     }
     let created_at_ms = read_u64_le(bytes, &mut offset)?;
     let updated_at_ms = read_u64_le(bytes, &mut offset)?;
-    let base_root_block_id = BlockId(read_slice(bytes, &mut offset, 32)?.try_into().unwrap());
-    let head_root_block_id = BlockId(read_slice(bytes, &mut offset, 32)?.try_into().unwrap());
+    let base_bytes: [u8; 32] = read_slice(bytes, &mut offset, 32)?
+        .try_into()
+        .map_err(|_| invalid_data("truncated branch base root"))?;
+    let head_bytes: [u8; 32] = read_slice(bytes, &mut offset, 32)?
+        .try_into()
+        .map_err(|_| invalid_data("truncated branch head root"))?;
+    let base_root_block_id = BlockId(base_bytes);
+    let head_root_block_id = BlockId(head_bytes);
 
     let branch_len = read_u16_le(bytes, &mut offset)?;
     if branch_len == 0 || branch_len > MAX_BRANCH_ID_BYTES {
@@ -895,8 +907,14 @@ pub(crate) fn is_branch_record_key(encoded: &[u8]) -> io::Result<bool> {
     if identity.len() <= BRANCH_KEY_SCOPE_PREFIX_BYTES {
         return Err(invalid_data("invalid branch record key"));
     }
-    let tenant_id = u64::from_be_bytes(identity[..8].try_into().unwrap());
-    let owner_id = u64::from_be_bytes(identity[8..16].try_into().unwrap());
+    let tenant_bytes: [u8; 8] = identity[..8]
+        .try_into()
+        .map_err(|_| invalid_data("truncated branch tenant id"))?;
+    let owner_bytes: [u8; 8] = identity[8..16]
+        .try_into()
+        .map_err(|_| invalid_data("truncated branch owner id"))?;
+    let tenant_id = u64::from_be_bytes(tenant_bytes);
+    let owner_id = u64::from_be_bytes(owner_bytes);
     if tenant_id == 0
         || owner_id == 0
         || tenant_id == AUTHORITY_INTERNAL_ID
@@ -1529,28 +1547,30 @@ fn diff_sorted_vectors(
         match (li.peek(), ri.peek()) {
             (Some((lk, _)), Some((rk, _))) => match lk.cmp(rk) {
                 Ordering::Less => {
-                    let (k, v) = li.next().unwrap();
-                    entries.push(BranchDiffEntry::Deleted {
-                        key: EntityKey::from_verified_encoded(k),
-                        old_value: v,
-                    });
+                    if let Some((k, v)) = li.next() {
+                        entries.push(BranchDiffEntry::Deleted {
+                            key: EntityKey::from_verified_encoded(k),
+                            old_value: v,
+                        });
+                    }
                 }
                 Ordering::Greater => {
-                    let (k, v) = ri.next().unwrap();
-                    entries.push(BranchDiffEntry::Added {
-                        key: EntityKey::from_verified_encoded(k),
-                        value: v,
-                    });
+                    if let Some((k, v)) = ri.next() {
+                        entries.push(BranchDiffEntry::Added {
+                            key: EntityKey::from_verified_encoded(k),
+                            value: v,
+                        });
+                    }
                 }
                 Ordering::Equal => {
-                    let (k, lv) = li.next().unwrap();
-                    let (_, rv) = ri.next().unwrap();
-                    if lv != rv {
-                        entries.push(BranchDiffEntry::Modified {
-                            key: EntityKey::from_verified_encoded(k),
-                            old_value: lv,
-                            new_value: rv,
-                        });
+                    if let (Some((k, lv)), Some((_, rv))) = (li.next(), ri.next()) {
+                        if lv != rv {
+                            entries.push(BranchDiffEntry::Modified {
+                                key: EntityKey::from_verified_encoded(k),
+                                old_value: lv,
+                                new_value: rv,
+                            });
+                        }
                     }
                 }
             },
@@ -1708,50 +1728,60 @@ fn diff_tree_roots(
     loop {
         match (left_stack.last(), right_stack.last()) {
             (None, None) => break,
-            (Some(_), None) => match left_stack.pop().unwrap() {
-                node @ DiffNode::Subtree { .. } => {
-                    expand_diff_subtree(
-                        tree,
-                        node,
-                        scope_start,
-                        scope_end,
-                        &mut left_stack,
-                        &mut stats,
-                    )?;
-                }
-                mut cursor @ DiffNode::LeafCursor { .. } => loop {
-                    let (k, v) = cursor.leaf_entry();
-                    entries.push(BranchDiffEntry::Deleted {
-                        key: EntityKey::from_verified_encoded(k.to_vec()),
-                        old_value: v.to_vec(),
-                    });
-                    if !cursor.advance_leaf() {
-                        break;
+            (Some(_), None) => {
+                let Some(node) = left_stack.pop() else {
+                    break;
+                };
+                match node {
+                    node @ DiffNode::Subtree { .. } => {
+                        expand_diff_subtree(
+                            tree,
+                            node,
+                            scope_start,
+                            scope_end,
+                            &mut left_stack,
+                            &mut stats,
+                        )?;
                     }
-                },
-            },
-            (None, Some(_)) => match right_stack.pop().unwrap() {
-                node @ DiffNode::Subtree { .. } => {
-                    expand_diff_subtree(
-                        tree,
-                        node,
-                        scope_start,
-                        scope_end,
-                        &mut right_stack,
-                        &mut stats,
-                    )?;
+                    mut cursor @ DiffNode::LeafCursor { .. } => loop {
+                        let (k, v) = cursor.leaf_entry();
+                        entries.push(BranchDiffEntry::Deleted {
+                            key: EntityKey::from_verified_encoded(k.to_vec()),
+                            old_value: v.to_vec(),
+                        });
+                        if !cursor.advance_leaf() {
+                            break;
+                        }
+                    },
                 }
-                mut cursor @ DiffNode::LeafCursor { .. } => loop {
-                    let (k, v) = cursor.leaf_entry();
-                    entries.push(BranchDiffEntry::Added {
-                        key: EntityKey::from_verified_encoded(k.to_vec()),
-                        value: v.to_vec(),
-                    });
-                    if !cursor.advance_leaf() {
-                        break;
+            }
+            (None, Some(_)) => {
+                let Some(node) = right_stack.pop() else {
+                    break;
+                };
+                match node {
+                    node @ DiffNode::Subtree { .. } => {
+                        expand_diff_subtree(
+                            tree,
+                            node,
+                            scope_start,
+                            scope_end,
+                            &mut right_stack,
+                            &mut stats,
+                        )?;
                     }
-                },
-            },
+                    mut cursor @ DiffNode::LeafCursor { .. } => loop {
+                        let (k, v) = cursor.leaf_entry();
+                        entries.push(BranchDiffEntry::Added {
+                            key: EntityKey::from_verified_encoded(k.to_vec()),
+                            value: v.to_vec(),
+                        });
+                        if !cursor.advance_leaf() {
+                            break;
+                        }
+                    },
+                }
+            }
             // Case 1: Identical content-addressed subtree on both sides -> O(1) prune!
             (
                 Some(DiffNode::Subtree { block_id: l_id, .. }),
@@ -1763,38 +1793,39 @@ fn diff_tree_roots(
             }
             // Case 2: Both tops are live leaf cursors -> exact key/value comparison.
             (Some(DiffNode::LeafCursor { .. }), Some(DiffNode::LeafCursor { .. })) => {
-                let cmp = {
-                    let (lk, _) = left_stack.last().unwrap().leaf_entry();
-                    let (rk, _) = right_stack.last().unwrap().leaf_entry();
-                    lk.cmp(rk)
+                let cmp = match (left_stack.last(), right_stack.last()) {
+                    (Some(l), Some(r)) => l.leaf_entry().0.cmp(r.leaf_entry().0),
+                    _ => break,
                 };
                 match cmp {
                     Ordering::Less => {
-                        let top = left_stack.last_mut().unwrap();
-                        let (lk, lv) = top.leaf_entry();
-                        entries.push(BranchDiffEntry::Deleted {
-                            key: EntityKey::from_verified_encoded(lk.to_vec()),
-                            old_value: lv.to_vec(),
-                        });
-                        if !top.advance_leaf() {
-                            left_stack.pop();
+                        if let Some(top) = left_stack.last_mut() {
+                            let (lk, lv) = top.leaf_entry();
+                            entries.push(BranchDiffEntry::Deleted {
+                                key: EntityKey::from_verified_encoded(lk.to_vec()),
+                                old_value: lv.to_vec(),
+                            });
+                            if !top.advance_leaf() {
+                                left_stack.pop();
+                            }
                         }
                     }
                     Ordering::Greater => {
-                        let top = right_stack.last_mut().unwrap();
-                        let (rk, rv) = top.leaf_entry();
-                        entries.push(BranchDiffEntry::Added {
-                            key: EntityKey::from_verified_encoded(rk.to_vec()),
-                            value: rv.to_vec(),
-                        });
-                        if !top.advance_leaf() {
-                            right_stack.pop();
+                        if let Some(top) = right_stack.last_mut() {
+                            let (rk, rv) = top.leaf_entry();
+                            entries.push(BranchDiffEntry::Added {
+                                key: EntityKey::from_verified_encoded(rk.to_vec()),
+                                value: rv.to_vec(),
+                            });
+                            if !top.advance_leaf() {
+                                right_stack.pop();
+                            }
                         }
                     }
                     Ordering::Equal => {
-                        {
-                            let (lk, lv) = left_stack.last().unwrap().leaf_entry();
-                            let (_, rv) = right_stack.last().unwrap().leaf_entry();
+                        if let (Some(l), Some(r)) = (left_stack.last(), right_stack.last()) {
+                            let (lk, lv) = l.leaf_entry();
+                            let (_, rv) = r.leaf_entry();
                             if lv != rv {
                                 entries.push(BranchDiffEntry::Modified {
                                     key: EntityKey::from_verified_encoded(lk.to_vec()),
@@ -1803,10 +1834,13 @@ fn diff_tree_roots(
                                 });
                             }
                         }
-                        if !left_stack.last_mut().unwrap().advance_leaf() {
+                        if left_stack.last_mut().is_some_and(|top| !top.advance_leaf()) {
                             left_stack.pop();
                         }
-                        if !right_stack.last_mut().unwrap().advance_leaf() {
+                        if right_stack
+                            .last_mut()
+                            .is_some_and(|top| !top.advance_leaf())
+                        {
                             right_stack.pop();
                         }
                     }
@@ -1816,21 +1850,23 @@ fn diff_tree_roots(
             // If Right's current key lies strictly before Left's subtree lower bound,
             // emit Right without expanding Left so Left stays intact for future pruning.
             (Some(DiffNode::Subtree { lower: l_lower, .. }), Some(DiffNode::LeafCursor { .. })) => {
-                let right_before_left = l_lower
-                    .as_deref()
-                    .is_some_and(|l_low| right_stack.last().unwrap().leaf_entry().0 < l_low);
+                let right_before_left = l_lower.as_deref().is_some_and(|l_low| {
+                    right_stack
+                        .last()
+                        .is_some_and(|top| top.leaf_entry().0 < l_low)
+                });
                 if right_before_left {
-                    let top = right_stack.last_mut().unwrap();
-                    let (rk, rv) = top.leaf_entry();
-                    entries.push(BranchDiffEntry::Added {
-                        key: EntityKey::from_verified_encoded(rk.to_vec()),
-                        value: rv.to_vec(),
-                    });
-                    if !top.advance_leaf() {
-                        right_stack.pop();
+                    if let Some(top) = right_stack.last_mut() {
+                        let (rk, rv) = top.leaf_entry();
+                        entries.push(BranchDiffEntry::Added {
+                            key: EntityKey::from_verified_encoded(rk.to_vec()),
+                            value: rv.to_vec(),
+                        });
+                        if !top.advance_leaf() {
+                            right_stack.pop();
+                        }
                     }
-                } else {
-                    let node = left_stack.pop().unwrap();
+                } else if let Some(node) = left_stack.pop() {
                     expand_diff_subtree(
                         tree,
                         node,
@@ -1843,21 +1879,23 @@ fn diff_tree_roots(
             }
             // Case 3b: Left is LeafCursor, Right is Subtree.
             (Some(DiffNode::LeafCursor { .. }), Some(DiffNode::Subtree { lower: r_lower, .. })) => {
-                let left_before_right = r_lower
-                    .as_deref()
-                    .is_some_and(|r_low| left_stack.last().unwrap().leaf_entry().0 < r_low);
+                let left_before_right = r_lower.as_deref().is_some_and(|r_low| {
+                    left_stack
+                        .last()
+                        .is_some_and(|top| top.leaf_entry().0 < r_low)
+                });
                 if left_before_right {
-                    let top = left_stack.last_mut().unwrap();
-                    let (lk, lv) = top.leaf_entry();
-                    entries.push(BranchDiffEntry::Deleted {
-                        key: EntityKey::from_verified_encoded(lk.to_vec()),
-                        old_value: lv.to_vec(),
-                    });
-                    if !top.advance_leaf() {
-                        left_stack.pop();
+                    if let Some(top) = left_stack.last_mut() {
+                        let (lk, lv) = top.leaf_entry();
+                        entries.push(BranchDiffEntry::Deleted {
+                            key: EntityKey::from_verified_encoded(lk.to_vec()),
+                            old_value: lv.to_vec(),
+                        });
+                        if !top.advance_leaf() {
+                            left_stack.pop();
+                        }
                     }
-                } else {
-                    let node = right_stack.pop().unwrap();
+                } else if let Some(node) = right_stack.pop() {
                     expand_diff_subtree(
                         tree,
                         node,
@@ -1894,26 +1932,28 @@ fn diff_tree_roots(
                     },
                 };
                 if (expand_side & 1) != 0 {
-                    let node = left_stack.pop().unwrap();
-                    expand_diff_subtree(
-                        tree,
-                        node,
-                        scope_start,
-                        scope_end,
-                        &mut left_stack,
-                        &mut stats,
-                    )?;
+                    if let Some(node) = left_stack.pop() {
+                        expand_diff_subtree(
+                            tree,
+                            node,
+                            scope_start,
+                            scope_end,
+                            &mut left_stack,
+                            &mut stats,
+                        )?;
+                    }
                 }
                 if (expand_side & 2) != 0 {
-                    let node = right_stack.pop().unwrap();
-                    expand_diff_subtree(
-                        tree,
-                        node,
-                        scope_start,
-                        scope_end,
-                        &mut right_stack,
-                        &mut stats,
-                    )?;
+                    if let Some(node) = right_stack.pop() {
+                        expand_diff_subtree(
+                            tree,
+                            node,
+                            scope_start,
+                            scope_end,
+                            &mut right_stack,
+                            &mut stats,
+                        )?;
+                    }
                 }
             }
         }

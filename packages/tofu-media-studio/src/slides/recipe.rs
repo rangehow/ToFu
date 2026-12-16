@@ -250,13 +250,13 @@ pub fn outline_candidate(
     let pages_raw = raw.get("pages").and_then(Value::as_array);
     let raw_len = pages_raw.map(Vec::len).unwrap_or(0);
     let min_pages = MIN_SLIDE_PAGES as usize;
-    if pages_raw.is_none() || raw_len < min_pages {
+    let Some(pages_slice) = pages_raw.filter(|p| p.len() >= min_pages) else {
         return Err(RpcError::new(
             "ValueError",
             format!("outline has {raw_len} pages (need ≥{MIN_SLIDE_PAGES})"),
         ));
-    }
-    let pages_val = Value::Array(pages_raw.unwrap().clone());
+    };
+    let pages_val = Value::Array(pages_slice.clone());
     let pages = normalise_slide_briefs(Some(&pages_val), maximum);
     if pages.len() < min_pages {
         return Err(RpcError::new(

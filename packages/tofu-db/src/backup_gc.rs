@@ -16,7 +16,7 @@ use crate::FORMAT_VERSION;
 const RUN_MAGIC: &[u8; 8] = b"TDBMRK01";
 const RUN_HEADER_BYTES: usize = 8 + 4 + 4;
 const RUN_FOOTER_BYTES: usize = 4 + 32;
-const IDS_PER_RUN: usize = 65_536;
+pub(crate) const IDS_PER_RUN: usize = 65_536;
 const RUN_MAX_BYTES: usize = RUN_HEADER_BYTES + IDS_PER_RUN * 32 + RUN_FOOTER_BYTES;
 /// A block ID's first byte names its loose shard.
 const SHARDS: usize = u8::MAX as usize + 1;
@@ -184,9 +184,12 @@ impl SpillMarkSet {
         let shard_digests = std::array::from_fn(|shard| {
             *blake3::hash(&encoded[shard_byte_range(&shard_starts, shard)]).as_bytes()
         });
+        let digest: [u8; 32] = encoded[encoded.len() - 32..]
+            .try_into()
+            .map_err(|_| invalid_data("backup GC run footer length mismatch"))?;
         self.runs.push(SpillRun {
             offset,
-            digest: encoded[encoded.len() - 32..].try_into().unwrap(),
+            digest,
             shard_starts,
             shard_digests,
         });
@@ -242,16 +245,47 @@ impl SpillMarkSet {
         Ok(live)
     }
 
+    pub(crate) fn run_digests(&self) -> Vec<[u8; 32]> {
+        self.runs.iter().map(|run| run.digest).collect()
+    }
+
     /// Intersect one sorted segment index with every completed mark run.
     pub(crate) fn retain_live_ids(&self, block_ids: &mut Vec<BlockId>) -> io::Result<()> {
         self.retain_live_ids_per_segment(std::slice::from_mut(block_ids))
     }
 
+    /// Probes every completed mark run against an existing [`CandidateMarkIndex`],
+    /// validating each run's header, CRC32C, BLAKE3 footer, and strict ordering.
+    pub(crate) fn mark_present_in_index(&self, index: &mut CandidateMarkIndex) -> io::Result<()> {
+        if !self.buffer.is_empty() {
+            return Err(invalid_input(
+                "GC intersection requires completed marks and bounded sorted unique ID sets",
+            ));
+        }
+        if self.runs.is_empty() || index.all_matched() {
+            return Ok(());
+        }
+        let mut file = self.open_spill()?;
+        let mut encoded = Vec::new();
+        for run in &self.runs {
+            if index.all_matched() {
+                break;
+            }
+            encoded.resize(run.encoded_bytes(), 0);
+            read_run_bytes(file.as_mut(), run.offset, &mut encoded)?;
+            let payload_slice = verify_run_and_payload_slice(&encoded, &run.digest)?;
+            for chunk in payload_slice.as_chunks::<32>().0 {
+                index.mark_if_present(BlockId(*chunk));
+            }
+        }
+        Ok(())
+    }
+
     /// Intersect each sorted segment index of one scan window with every
     /// completed mark run, reading and verifying each run once for the whole
-    /// window. At most one run is decoded at once; besides the caller's IDs,
-    /// membership costs one flag per ID, independent of the number of hash
-    /// partitions represented.
+    /// window. At most one run is decoded at once; membership uses an O(1)
+    /// chained hash index over the window's candidates so probing is O(1) per
+    /// live ID regardless of how many segments share the window.
     pub(crate) fn retain_live_ids_per_segment(
         &self,
         segments: &mut [Vec<BlockId>],
@@ -268,48 +302,10 @@ impl SpillMarkSet {
         if segments.iter().all(Vec::is_empty) {
             return Ok(());
         }
-        let mut retained = segments
-            .iter()
-            .map(|block_ids| vec![false; block_ids.len()])
-            .collect::<Vec<_>>();
-        if !self.runs.is_empty() {
-            let mut file = self.open_spill()?;
-            let mut encoded = Vec::new();
-            for run in &self.runs {
-                encoded.resize(run.encoded_bytes(), 0);
-                read_run_bytes(file.as_mut(), run.offset, &mut encoded)?;
-                let live_ids = decode_run(&encoded)?;
-                // A valid run other than the one this set wrote (a swapped or
-                // replaced region) would silently change liveness.
-                if encoded[encoded.len() - 32..] != run.digest {
-                    return Err(invalid_data("backup GC run is not the run this set wrote"));
-                }
-                for (block_ids, retained) in segments.iter().zip(&mut retained) {
-                    let mut candidate = 0;
-                    for live_id in &live_ids {
-                        while candidate < block_ids.len() && block_ids[candidate] < *live_id {
-                            candidate += 1;
-                        }
-                        if candidate == block_ids.len() {
-                            break;
-                        }
-                        if block_ids[candidate] == *live_id {
-                            retained[candidate] = true;
-                            candidate += 1;
-                        }
-                    }
-                }
-            }
-        }
+        let mut index = CandidateMarkIndex::new(segments);
+        self.mark_present_in_index(&mut index)?;
         // Keep every caller's candidate set intact if any mark read fails.
-        for (block_ids, retained) in segments.iter_mut().zip(retained) {
-            let mut index = 0;
-            block_ids.retain(|_| {
-                let keep = retained[index];
-                index += 1;
-                keep
-            });
-        }
+        index.retain_matched(segments);
         Ok(())
     }
 
@@ -373,15 +369,139 @@ fn encode_run(block_ids: &[BlockId]) -> io::Result<Vec<u8>> {
     Ok(encoded)
 }
 
-fn decode_run(encoded: &[u8]) -> io::Result<Vec<BlockId>> {
+/// Flat O(1)-probe chained hash index over one window of candidate segment
+/// `BlockId` slices. Handles duplicate `BlockId`s shared across multiple
+/// segments in the same window and performs exact 256-bit `BlockId` equality
+/// checks so probing is O(1) per live ID instead of O(segments_in_window).
+pub(crate) struct CandidateMarkIndex {
+    buckets: Vec<u32>,
+    mask: usize,
+    entries: Vec<CandidateMarkEntry>,
+    retained: Vec<Vec<bool>>,
+    remaining: usize,
+}
+
+struct CandidateMarkEntry {
+    block_id: BlockId,
+    seg_idx: u32,
+    pos: u32,
+    next: u32,
+}
+
+#[inline]
+fn mix_block_id(id: BlockId) -> usize {
+    // Mix all 32 bytes so even synthetic test IDs varying only in trailing
+    // bytes distribute uniformly across hash buckets.
+    let w0 = u64::from_le_bytes([
+        id.0[0], id.0[1], id.0[2], id.0[3], id.0[4], id.0[5], id.0[6], id.0[7],
+    ]);
+    let w1 = u64::from_le_bytes([
+        id.0[8], id.0[9], id.0[10], id.0[11], id.0[12], id.0[13], id.0[14], id.0[15],
+    ]);
+    let w2 = u64::from_le_bytes([
+        id.0[16], id.0[17], id.0[18], id.0[19], id.0[20], id.0[21], id.0[22], id.0[23],
+    ]);
+    let w3 = u64::from_le_bytes([
+        id.0[24], id.0[25], id.0[26], id.0[27], id.0[28], id.0[29], id.0[30], id.0[31],
+    ]);
+    let mut h = w0 ^ w1.rotate_left(17) ^ w2.rotate_left(31) ^ w3.rotate_left(47);
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    h ^= h >> 33;
+    h as usize
+}
+
+impl CandidateMarkIndex {
+    pub(crate) fn new(segments: &[Vec<BlockId>]) -> Self {
+        let total: usize = segments.iter().map(Vec::len).sum();
+        let bucket_count = total.saturating_mul(2).next_power_of_two().max(16);
+        let mask = bucket_count - 1;
+        let mut buckets = vec![0_u32; bucket_count];
+        let mut entries = Vec::with_capacity(total);
+        let mut retained = Vec::with_capacity(segments.len());
+        for (seg_idx, block_ids) in segments.iter().enumerate() {
+            retained.push(vec![false; block_ids.len()]);
+            for (pos, &block_id) in block_ids.iter().enumerate() {
+                let bucket = mix_block_id(block_id) & mask;
+                let next = buckets[bucket];
+                let slot = (entries.len() + 1) as u32;
+                entries.push(CandidateMarkEntry {
+                    block_id,
+                    seg_idx: seg_idx as u32,
+                    pos: pos as u32,
+                    next,
+                });
+                buckets[bucket] = slot;
+            }
+        }
+        Self {
+            buckets,
+            mask,
+            entries,
+            retained,
+            remaining: total,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn all_matched(&self) -> bool {
+        self.remaining == 0
+    }
+
+    #[inline]
+    pub(crate) fn mark_if_present(&mut self, live_id: BlockId) {
+        if self.remaining == 0 {
+            return;
+        }
+        let mut slot = self.buckets[mix_block_id(live_id) & self.mask];
+        while slot != 0 {
+            let entry = &self.entries[(slot - 1) as usize];
+            if entry.block_id == live_id {
+                let flag = &mut self.retained[entry.seg_idx as usize][entry.pos as usize];
+                if !*flag {
+                    *flag = true;
+                    self.remaining -= 1;
+                }
+            }
+            slot = entry.next;
+        }
+    }
+
+    pub(crate) fn retain_matched(self, segments: &mut [Vec<BlockId>]) {
+        for (block_ids, flags) in segments.iter_mut().zip(self.retained) {
+            let mut index = 0_usize;
+            block_ids.retain(|_| {
+                let keep = flags[index];
+                index += 1;
+                keep
+            });
+        }
+    }
+}
+
+fn verify_run_and_payload_slice<'a>(
+    encoded: &'a [u8],
+    expected_digest: &[u8; 32],
+) -> io::Result<&'a [u8]> {
     if encoded.len() < RUN_HEADER_BYTES + 32 + RUN_FOOTER_BYTES
         || encoded.len() > RUN_MAX_BYTES
         || &encoded[..8] != RUN_MAGIC
-        || u32::from_le_bytes(encoded[8..12].try_into().unwrap()) != FORMAT_VERSION
     {
         return Err(invalid_data("backup GC run header is invalid"));
     }
-    let count = u32::from_le_bytes(encoded[12..16].try_into().unwrap()) as usize;
+    let version = u32::from_le_bytes(
+        encoded[8..12]
+            .try_into()
+            .map_err(|_| invalid_data("backup GC run version length mismatch"))?,
+    );
+    if version != FORMAT_VERSION {
+        return Err(invalid_data("backup GC run header is invalid"));
+    }
+    let count = u32::from_le_bytes(
+        encoded[12..16]
+            .try_into()
+            .map_err(|_| invalid_data("backup GC run count length mismatch"))?,
+    ) as usize;
     let expected = count
         .checked_mul(32)
         .and_then(|bytes| RUN_HEADER_BYTES.checked_add(bytes))
@@ -394,20 +514,45 @@ fn decode_run(encoded: &[u8]) -> io::Result<Vec<BlockId>> {
     if blake3::hash(&encoded[..digest_offset]).as_bytes() != &encoded[digest_offset..] {
         return Err(invalid_data("backup GC run BLAKE3 mismatch"));
     }
+    // A valid run other than the one this set wrote (a swapped or replaced
+    // region) would silently change liveness.
+    if &encoded[digest_offset..] != expected_digest {
+        return Err(invalid_data("backup GC run is not the run this set wrote"));
+    }
     let crc_offset = digest_offset - 4;
-    if crc32c::crc32c(&encoded[..crc_offset])
-        != u32::from_le_bytes(encoded[crc_offset..digest_offset].try_into().unwrap())
-    {
+    let stored_crc = u32::from_le_bytes(
+        encoded[crc_offset..digest_offset]
+            .try_into()
+            .map_err(|_| invalid_data("backup GC run CRC length mismatch"))?,
+    );
+    if crc32c::crc32c(&encoded[..crc_offset]) != stored_crc {
         return Err(invalid_data("backup GC run CRC32C mismatch"));
     }
-    let mut block_ids = Vec::with_capacity(count);
-    for chunk in encoded[RUN_HEADER_BYTES..crc_offset].as_chunks::<32>().0 {
-        block_ids.push(BlockId(*chunk));
+    let payload = &encoded[RUN_HEADER_BYTES..crc_offset];
+    let chunks = payload.as_chunks::<32>().0;
+    for pair in chunks.windows(2) {
+        if pair[0] >= pair[1] {
+            return Err(invalid_data("backup GC run is not strictly sorted"));
+        }
     }
-    if block_ids.windows(2).any(|pair| pair[0] >= pair[1]) {
-        return Err(invalid_data("backup GC run is not strictly sorted"));
+    Ok(payload)
+}
+
+#[cfg(test)]
+fn decode_run(encoded: &[u8]) -> io::Result<Vec<BlockId>> {
+    if encoded.len() < 32 {
+        return Err(invalid_data("backup GC run header is invalid"));
     }
-    Ok(block_ids)
+    let expected_digest: [u8; 32] = encoded[encoded.len() - 32..]
+        .try_into()
+        .map_err(|_| invalid_data("backup GC run footer length mismatch"))?;
+    let payload = verify_run_and_payload_slice(encoded, &expected_digest)?;
+    Ok(payload
+        .as_chunks::<32>()
+        .0
+        .iter()
+        .map(|chunk| BlockId(*chunk))
+        .collect())
 }
 
 #[cfg(test)]

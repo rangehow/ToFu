@@ -13,14 +13,16 @@ use crate::slides::material::evidence_numbers_set;
 fn caption_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?i)^\s*(Figure|Fig\.|Table|图|表)\s*(\d+)[a-z]?\s*[:：.]").unwrap()
+        Regex::new(r"(?i)^\s*(Figure|Fig\.|Table|图|表)\s*(\d+)[a-z]?\s*[:：.]")
+            .expect("valid regex")
     })
 }
 
 fn reference_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?i)\b(Fig(?:ure|-\s+ure|s?\.)|Table)\s*(\d+)|(图|表)\s*(\d+)").unwrap()
+        Regex::new(r"(?i)\b(Fig(?:ure|-\s+ure|s?\.)|Table)\s*(\d+)|(图|表)\s*(\d+)")
+            .expect("valid regex")
     })
 }
 
@@ -336,9 +338,10 @@ pub fn parse_inventory(
                 let vs = crate::common::py_str(val);
                 let found = evidence_numbers_set([vs.as_str()]);
                 if found.len() == 1 {
-                    let only = found.into_iter().next().unwrap();
-                    if stated.contains(&only) && seen_nums.insert(only.display.clone()) {
-                        numbers.push(only.display);
+                    if let Some(only) = found.into_iter().next() {
+                        if stated.contains(&only) && seen_nums.insert(only.display.clone()) {
+                            numbers.push(only.display);
+                        }
                     }
                 }
             }
@@ -460,27 +463,28 @@ pub fn assign_coverage(
             .filter(|(_, p)| carries(p, &units, &numbers, "result"))
             .map(|(i, _)| i)
             .collect();
-        if !carriers.is_empty() {
+        let primary = if carriers.is_empty() {
+            None
+        } else {
             let wanted: HashSet<ExactDecimal> = numbers
                 .iter()
                 .filter_map(|n| ExactDecimal::parse(n))
                 .collect();
-            let primary = carriers
-                .into_iter()
-                .max_by_key(|&idx| {
-                    let p = &pages[idx];
-                    let pt = p
-                        .get("pageType")
-                        .and_then(Value::as_str)
-                        .unwrap_or("content");
-                    let is_content = pt == "content";
-                    let km = py_str_or_empty(p.get("key_message"));
-                    let cn = py_str_or_empty(p.get("content_notes"));
-                    let ev = evidence_numbers_set([km.as_str(), cn.as_str()]);
-                    let matches = wanted.iter().filter(|w| ev.contains(*w)).count();
-                    (is_content, matches, -(idx as isize))
-                })
-                .unwrap();
+            carriers.into_iter().max_by_key(|&idx| {
+                let p = &pages[idx];
+                let pt = p
+                    .get("pageType")
+                    .and_then(Value::as_str)
+                    .unwrap_or("content");
+                let is_content = pt == "content";
+                let km = py_str_or_empty(p.get("key_message"));
+                let cn = py_str_or_empty(p.get("content_notes"));
+                let ev = evidence_numbers_set([km.as_str(), cn.as_str()]);
+                let matches = wanted.iter().filter(|w| ev.contains(*w)).count();
+                (is_content, matches, -(idx as isize))
+            })
+        };
+        if let Some(primary) = primary {
             assigned[primary].push(json!({
                 "kind": "result",
                 "label": py_str_or_empty(entry.get("claim")),

@@ -55,6 +55,25 @@ fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
+fn read_array<const N: usize>(bytes: &[u8], offset: usize, message: &str) -> io::Result<[u8; N]> {
+    offset
+        .checked_add(N)
+        .and_then(|end| bytes.get(offset..end))
+        .ok_or_else(|| invalid(message))?
+        .try_into()
+        .map_err(|_| invalid(message))
+}
+
+fn read_u32_le(bytes: &[u8], offset: usize, message: &str) -> io::Result<u32> {
+    Ok(u32::from_le_bytes(read_array(bytes, offset, message)?))
+}
+
+fn copy_array<const N: usize>(slice: &[u8]) -> [u8; N] {
+    let mut out = [0_u8; N];
+    out.copy_from_slice(slice);
+    out
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct PayloadLocation {
     pub source: BlockId,
@@ -220,13 +239,17 @@ impl SegmentIndex {
         if bytes.len() < INDEX_HEADER_BYTES
             || bytes.len() > MAX_BLOCK_BYTES
             || &bytes[..8] != INDEX_MAGIC
-            || BlockId(bytes[12..44].try_into().unwrap()) != source
+            || BlockId(read_array(
+                bytes,
+                12,
+                "history payload index header mismatch",
+            )?) != source
         {
             return Err(invalid("history payload index header mismatch"));
         }
-        let version = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
-        let source_bytes = u32::from_le_bytes(bytes[44..48].try_into().unwrap());
-        let count = u32::from_le_bytes(bytes[48..52].try_into().unwrap()) as usize;
+        let version = read_u32_le(bytes, 8, "history payload index header mismatch")?;
+        let source_bytes = read_u32_le(bytes, 44, "history payload index header mismatch")?;
+        let count = read_u32_le(bytes, 48, "history payload index header mismatch")? as usize;
         let (header_bytes, referenced_count) = match version {
             INDEX_VERSION_V1 => (INDEX_HEADER_BYTES, 0_usize),
             INDEX_VERSION_V2 => {
@@ -235,7 +258,7 @@ impl SegmentIndex {
                 }
                 (
                     INDEX_HEADER_V2_BYTES,
-                    u32::from_le_bytes(bytes[52..56].try_into().unwrap()) as usize,
+                    read_u32_le(bytes, 52, "history payload index length mismatch")? as usize,
                 )
             }
             _ => return Err(invalid("history payload index header mismatch")),
@@ -258,9 +281,13 @@ impl SegmentIndex {
             .0
         {
             entries.push((
-                BlockId(entry[..32].try_into().unwrap()),
-                u32::from_le_bytes(entry[32..36].try_into().unwrap()),
-                u32::from_le_bytes(entry[36..40].try_into().unwrap()),
+                BlockId(read_array(
+                    entry,
+                    0,
+                    "history payload index entry mismatch",
+                )?),
+                read_u32_le(entry, 32, "history payload index entry mismatch")?,
+                read_u32_le(entry, 36, "history payload index entry mismatch")?,
             ));
         }
         let referenced_ids = if version == INDEX_VERSION_V2 {
@@ -268,7 +295,7 @@ impl SegmentIndex {
                 .as_chunks::<REFERENCED_ENTRY_BYTES>()
                 .0
                 .iter()
-                .map(|entry| BlockId(entry[..32].try_into().unwrap()))
+                .map(|entry| BlockId(*entry))
                 .collect()
         } else {
             Vec::new()
@@ -471,9 +498,9 @@ impl PageDirectory {
                 continue;
             }
             slices.push(PageSlice {
-                first_prefix: u64::from_be_bytes(
-                    bytes[start(first)..start(first) + 8].try_into().unwrap(),
-                ),
+                first_prefix: u64::from_be_bytes(copy_array(
+                    &bytes[start(first)..start(first) + 8],
+                )),
                 first_entry: first as u32,
                 crc32c: crc32c::crc32c(&bytes[start(first)..start(position)]),
             });
@@ -503,7 +530,7 @@ impl PageDirectory {
         page: &PageReference,
         id: BlockId,
     ) -> io::Result<Option<PayloadLocation>> {
-        let prefix = u64::from_be_bytes(id.0[..8].try_into().unwrap());
+        let prefix = u64::from_be_bytes(copy_array(&id.0[..8]));
         let mut slice = self
             .slices
             .partition_point(|slice| slice.first_prefix <= prefix);
@@ -708,12 +735,12 @@ fn page_entry(bytes: &[u8], position: usize) -> (BlockId, PayloadLocation) {
 fn entry_at(entries: &[u8], position: usize) -> (BlockId, PayloadLocation) {
     let entry = &entries[position * LOCATION_BYTES..(position + 1) * LOCATION_BYTES];
     (
-        BlockId(entry[..32].try_into().unwrap()),
+        BlockId(copy_array(&entry[..32])),
         PayloadLocation {
-            source: BlockId(entry[32..64].try_into().unwrap()),
-            source_bytes: u32::from_le_bytes(entry[64..68].try_into().unwrap()),
-            offset: u32::from_le_bytes(entry[68..72].try_into().unwrap()),
-            length: u32::from_le_bytes(entry[72..76].try_into().unwrap()),
+            source: BlockId(copy_array(&entry[32..64])),
+            source_bytes: u32::from_le_bytes(copy_array(&entry[64..68])),
+            offset: u32::from_le_bytes(copy_array(&entry[68..72])),
+            length: u32::from_le_bytes(copy_array(&entry[72..76])),
         },
     )
 }
@@ -723,8 +750,8 @@ fn validate_page(bytes: &[u8], reference: &PageReference) -> io::Result<()> {
         || bytes.len() != PAGE_HEADER_BYTES + reference.entries as usize * LOCATION_BYTES
         || bytes.len() > MAX_BLOCK_BYTES
         || &bytes[..8] != PAGE_MAGIC
-        || u32::from_le_bytes(bytes[8..12].try_into().unwrap()) != VERSION
-        || u32::from_le_bytes(bytes[12..16].try_into().unwrap()) != reference.entries
+        || read_u32_le(bytes, 8, "history routing page header mismatch")? != VERSION
+        || read_u32_le(bytes, 12, "history routing page header mismatch")? != reference.entries
     {
         return Err(invalid("history routing page header mismatch"));
     }
@@ -802,14 +829,15 @@ impl<'a> RunWriter<'a> {
         Ok(())
     }
     fn flush(&mut self) -> io::Result<()> {
-        if self.entries.is_empty() {
+        let (Some(&(first, _)), Some(&(last, _))) = (self.entries.first(), self.entries.last())
+        else {
             return Ok(());
-        }
+        };
         let bytes = encode_page(&self.entries)?;
         self.run.pages.push(PageReference {
             id: self.blocks.put_loose(&bytes)?,
-            first: self.entries.first().unwrap().0,
-            last: self.entries.last().unwrap().0,
+            first,
+            last,
             entries: self.entries.len() as u32,
         });
         self.run.entries += self.entries.len() as u64;
@@ -1510,17 +1538,14 @@ impl RoutingRoot {
     }
 
     pub(crate) fn decode(bytes: &[u8]) -> io::Result<Self> {
-        let version = bytes
-            .get(8..12)
-            .map(|field| u32::from_le_bytes(field.try_into().unwrap()));
-        if bytes.len() < 16
-            || bytes.len() > MAX_BLOCK_BYTES
-            || &bytes[..8] != ROOT_MAGIC
-            || !matches!(version, Some(VERSION | LAZY_ROOT_VERSION))
-        {
+        if bytes.len() < 16 || bytes.len() > MAX_BLOCK_BYTES || &bytes[..8] != ROOT_MAGIC {
             return Err(invalid("history routing root header mismatch"));
         }
-        let count = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+        let version = read_u32_le(bytes, 8, "history routing root header mismatch")?;
+        if !matches!(version, VERSION | LAZY_ROOT_VERSION) {
+            return Err(invalid("history routing root header mismatch"));
+        }
+        let count = read_u32_le(bytes, 12, "history routing root header mismatch")? as usize;
         if count > MAX_LEVELS {
             return Err(invalid("history routing root exceeds level bound"));
         }
@@ -1536,26 +1561,33 @@ impl RoutingRoot {
             *offset = end;
             Ok(result)
         }
+        fn take_array<const N: usize>(bytes: &[u8], offset: &mut usize) -> io::Result<[u8; N]> {
+            take(bytes, offset, N)?
+                .try_into()
+                .map_err(|_| invalid("history routing root is truncated"))
+        }
+        fn take_u32_le(bytes: &[u8], offset: &mut usize) -> io::Result<u32> {
+            Ok(u32::from_le_bytes(take_array(bytes, offset)?))
+        }
+        fn take_u64_le(bytes: &[u8], offset: &mut usize) -> io::Result<u64> {
+            Ok(u64::from_le_bytes(take_array(bytes, offset)?))
+        }
         for _ in 0..count {
             match take(bytes, &mut offset, 1)?[0] {
                 0 => levels.push(None),
                 1 => {
-                    let entries =
-                        u64::from_le_bytes(take(bytes, &mut offset, 8)?.try_into().unwrap());
-                    let pages = u32::from_le_bytes(take(bytes, &mut offset, 4)?.try_into().unwrap())
-                        as usize;
+                    let entries = take_u64_le(bytes, &mut offset)?;
+                    let pages = take_u32_le(bytes, &mut offset)? as usize;
                     if pages > (bytes.len() - offset) / PAGE_REFERENCE_BYTES {
                         return Err(invalid("history routing page count invalid"));
                     }
                     let mut references = Vec::with_capacity(pages);
                     for _ in 0..pages {
                         references.push(PageReference {
-                            id: BlockId(take(bytes, &mut offset, 32)?.try_into().unwrap()),
-                            first: BlockId(take(bytes, &mut offset, 32)?.try_into().unwrap()),
-                            last: BlockId(take(bytes, &mut offset, 32)?.try_into().unwrap()),
-                            entries: u32::from_le_bytes(
-                                take(bytes, &mut offset, 4)?.try_into().unwrap(),
-                            ),
+                            id: BlockId(take_array(bytes, &mut offset)?),
+                            first: BlockId(take_array(bytes, &mut offset)?),
+                            last: BlockId(take_array(bytes, &mut offset)?),
+                            entries: take_u32_le(bytes, &mut offset)?,
                         });
                     }
                     levels.push(Some(Run {
@@ -1573,7 +1605,7 @@ impl RoutingRoot {
             levels,
             verified_pages: Arc::default(),
             directories: Arc::default(),
-            holds_retired: version == Some(LAZY_ROOT_VERSION),
+            holds_retired: version == LAZY_ROOT_VERSION,
         };
         if root.encode()? != bytes {
             return Err(invalid("history routing root is not canonical"));

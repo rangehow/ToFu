@@ -363,7 +363,9 @@ fn public_item_view(
         identity.created_at_ms
     };
     let mut result = json!({"queueId":identity.id,"userId":identity.owner,"position":state.position,"kind":identity.kind,"priority":identity.priority,"timestamp":timestamp,"text":text.chars().take(2000).collect::<String>(),"hasImages":python_truthy(payload.get("images")),"hasPdfs":python_truthy(payload.get("pdfTexts")),"hasAttachments":python_truthy(payload.get("attachments")),"hasRefs":python_truthy(payload.get("convRefs")),"hasQuotes":python_truthy(payload.get("replyQuotes"))});
-    let object = result.as_object_mut().unwrap();
+    let object = result
+        .as_object_mut()
+        .ok_or_else(|| invalid_data("queue item view is malformed"))?;
     if include_documents {
         object.insert("payload".into(), Value::Object(payload.clone()));
         object.insert("config".into(), Value::Object(config.clone()));
@@ -1368,7 +1370,7 @@ pub(crate) fn execute(
                 }
                 value
                     .as_object_mut()
-                    .unwrap()
+                    .ok_or_else(|| invalid_data("autopilot marker is malformed"))?
                     .insert("armed".into(), json!(false));
                 return encode_response(&value);
             }
@@ -1834,10 +1836,13 @@ fn expired_leases(
     let found = database.entity_scan(tx, &start, &end, limit)?;
     let mut out = Vec::new();
     for (key, raw) in found {
-        if key.key_bytes().len() < 8 {
-            return Err(invalid_data("queue lease index key is malformed"));
-        }
-        let expiry = u64::from_be_bytes(key.key_bytes()[..8].try_into().unwrap());
+        let expiry_bytes: [u8; 8] = key
+            .key_bytes()
+            .get(..8)
+            .ok_or_else(|| invalid_data("queue lease index key is malformed"))?
+            .try_into()
+            .map_err(|_| invalid_data("queue lease index key is malformed"))?;
+        let expiry = u64::from_be_bytes(expiry_bytes);
         if !force && expiry >= now {
             break;
         }

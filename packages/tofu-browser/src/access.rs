@@ -51,13 +51,50 @@ const DEVTOOLS_READ_OR_LIFECYCLE_ACTIONS: &[&str] = &[
     "script_source",
 ];
 
-pub fn user_key(user_id: &str) -> String {
-    // TODO(enterprise): single-user local fallback when requests arrive without an authenticated
-    // user identity; multi-tenant deployments must always supply a positive tenant/user key.
-    if user_id.is_empty() {
-        "_local".to_owned()
+/// Canonical single-user local bucket when a caller invokes legacy single-user
+/// helpers without an authenticated user identifier.
+const PERSONAL_LOCAL_USER_KEY: &str = "_local";
+
+/// Validate and normalize an authenticated owner policy key (default-deny).
+///
+/// Rejects empty or non-positive owner identifiers so multi-tenant callers
+/// cannot accidentally share an unauthenticated fallback bucket.
+pub fn require_user_key(user_id: &str) -> Result<String, BrowserError> {
+    let trimmed = user_id.trim();
+    if !crate::dispatch::validate_dispatch_owner(trimmed) {
+        return Err(BrowserError::access_denied(
+            "Browser access policy requires an authenticated owner",
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Produce a tenant- and owner-scoped policy key for multi-tenant deployments
+/// while preserving the plain positive `owner_id` key for personal mode.
+pub fn scoped_user_key(tenant_id: Option<&str>, user_id: &str) -> Result<String, BrowserError> {
+    let owner = require_user_key(user_id)?;
+    let tenant = tenant_id.map(str::trim).unwrap_or("");
+    if tenant.is_empty() {
+        Ok(owner)
+    } else if tenant.contains(':')
+        || tenant.contains('/')
+        || tenant.contains('\\')
+        || tenant.len() > 256
+    {
+        Err(BrowserError::access_denied(
+            "Browser access policy tenant identifier is invalid",
+        ))
     } else {
-        user_id.to_owned()
+        Ok(format!("{tenant}:{owner}"))
+    }
+}
+
+pub fn user_key(user_id: &str) -> String {
+    let trimmed = user_id.trim();
+    if trimmed.is_empty() {
+        PERSONAL_LOCAL_USER_KEY.to_owned()
+    } else {
+        trimmed.to_owned()
     }
 }
 

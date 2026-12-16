@@ -120,10 +120,8 @@ fn known_venue_keys(venues_override: Option<&Map<String, Value>>) -> HashSet<Str
     }
     review_venues()
         .as_object()
-        .unwrap()
-        .keys()
-        .cloned()
-        .collect()
+        .map(|m| m.keys().cloned().collect())
+        .unwrap_or_default()
 }
 
 pub fn parse_report_lang(lang_key: &str, venues_override: Option<&Map<String, Value>>) -> Value {
@@ -210,7 +208,9 @@ pub fn make_rebuttal_lang(
 
 pub fn list_venues(venues_override: Option<&Map<String, Value>>) -> Vec<Value> {
     let default_val = review_venues();
-    let map = venues_override.unwrap_or_else(|| default_val.as_object().unwrap());
+    let Some(map) = venues_override.or_else(|| default_val.as_object()) else {
+        return Vec::new();
+    };
     map.iter()
         .map(|(k, v)| {
             json!({
@@ -229,7 +229,7 @@ fn re_protect() -> &'static Regex {
         Regex::new(
             r"(?s)```.*?```|~~~.*?~~~|`[^`\n]+`|\$\$.*?\$\$|\$[^$\n]+\$|\]\([^)]*\)|<https?://[^>\s]+>|https?://\S+",
         )
-        .unwrap()
+        .expect("static regex")
     })
 }
 
@@ -329,12 +329,12 @@ fn is_cjk_punct_or_ideograph(ch: char) -> bool {
 
 fn re_emdash() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\s*[\u{2014}\u{2015}]+\s*").unwrap())
+    RE.get_or_init(|| Regex::new(r"\s*[\u{2014}\u{2015}]+\s*").expect("static regex"))
 }
 
 fn re_endash() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\s*\u{2013}\s*").unwrap())
+    RE.get_or_init(|| Regex::new(r"\s*\u{2013}\s*").expect("static regex"))
 }
 
 fn deslop_segment(text: &str) -> String {
@@ -403,31 +403,31 @@ fn re_score_heading() -> &'static Regex {
         Regex::new(
             r"(?im)^[ \t]{0,3}#{1,6}[ \t]+.*(?:Quantitative Scores|Overall Recommendation|量化评分|总体推荐)\b.*$",
         )
-        .unwrap()
+        .expect("static regex")
     })
 }
 
 fn re_md_table_row() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^[ \t]{0,3}\|.*\|[ \t]*$").unwrap())
+    RE.get_or_init(|| Regex::new(r"^[ \t]{0,3}\|.*\|[ \t]*$").expect("static regex"))
 }
 
 fn re_md_table_delim() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(r"^[ \t]{0,3}\|?[ \t]*:?-{2,}:?[ \t]*(?:\|[ \t]*:?-{2,}:?[ \t]*)+\|?[ \t]*$")
-            .unwrap()
+            .expect("static regex")
     })
 }
 
 fn re_html_table() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?is)<table\b[^>]*>.*?</table>").unwrap())
+    RE.get_or_init(|| Regex::new(r"(?is)<table\b[^>]*>.*?</table>").expect("static regex"))
 }
 
 fn re_html_figure() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?is)<figure\b[^>]*>.*?</figure>").unwrap())
+    RE.get_or_init(|| Regex::new(r"(?is)<figure\b[^>]*>.*?</figure>").expect("static regex"))
 }
 
 pub fn strip_md_tables(text: &str) -> String {
@@ -532,7 +532,7 @@ fn mask_protected(text: &str) -> (String, Vec<String>) {
 
 fn unmask_protected(text: &str, protected: &[String]) -> String {
     static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| Regex::new(r"\x00(\d+)\x00").unwrap());
+    let re = RE.get_or_init(|| Regex::new(r"\x00(\d+)\x00").expect("static regex"));
     re.replace_all(text, |caps: &regex::Captures| {
         let idx: usize = caps[1].parse().unwrap_or(0);
         protected.get(idx).cloned().unwrap_or_default()
@@ -585,7 +585,7 @@ fn re_decision_field() -> &'static Regex {
         Regex::new(
             r"(?im)^[ \t>*_-]*\**[ \t]*(ORIGINAL_OVERALL|NEW_OVERALL|ORIGINAL_CONFIDENCE|NEW_CONFIDENCE|CHANGED|REASON)\**[ \t]*[:：][ \t]*(.*?)[ \t]*\**[ \t]*$",
         )
-        .unwrap()
+        .expect("static regex")
     })
 }
 
@@ -620,7 +620,7 @@ fn is_false_token(s: &str) -> bool {
 
 fn norm_ws_lower(s: &str) -> String {
     static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| Regex::new(r"\s+").unwrap());
+    let re = RE.get_or_init(|| Regex::new(r"\s+").expect("static regex"));
     re.replace_all(s.trim(), " ").to_lowercase()
 }
 
@@ -904,7 +904,10 @@ pub fn build_review_prompt(
     venues_override: Option<&Map<String, Value>>,
 ) -> String {
     let default_val = review_venues();
-    let venues = venues_override.unwrap_or_else(|| default_val.as_object().unwrap());
+    let empty = Map::new();
+    let venues = venues_override
+        .or_else(|| default_val.as_object())
+        .unwrap_or(&empty);
     let mut v = if venue.is_empty() {
         DEFAULT_VENUE.to_owned()
     } else {
@@ -970,7 +973,10 @@ pub fn build_rebuttal_prompt(
     venues_override: Option<&Map<String, Value>>,
 ) -> String {
     let default_val = review_venues();
-    let venues = venues_override.unwrap_or_else(|| default_val.as_object().unwrap());
+    let empty = Map::new();
+    let venues = venues_override
+        .or_else(|| default_val.as_object())
+        .unwrap_or(&empty);
     let mut v = if venue.is_empty() {
         DEFAULT_VENUE.to_owned()
     } else {
@@ -1088,27 +1094,31 @@ fn balanced_braces_tex(text: &str, open_pos: usize) -> (String, usize) {
 
 fn re_dossier_section() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\\(section|subsection|subsubsection)\s*\*?\s*\{").unwrap())
+    RE.get_or_init(|| {
+        Regex::new(r"\\(section|subsection|subsubsection)\s*\*?\s*\{").expect("static regex")
+    })
 }
 
 fn re_dossier_caption() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\\caption\s*(?:\[[^\]]{0,400}\])?\s*\{").unwrap())
+    RE.get_or_init(|| Regex::new(r"\\caption\s*(?:\[[^\]]{0,400}\])?\s*\{").expect("static regex"))
 }
 
 fn re_dossier_abstract() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?s)\\begin\{abstract\}(.*?)\\end\{abstract\}").unwrap())
+    RE.get_or_init(|| {
+        Regex::new(r"(?s)\\begin\{abstract\}(.*?)\\end\{abstract\}").expect("static regex")
+    })
 }
 
 fn re_blank_line() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\n\s*\n").unwrap())
+    RE.get_or_init(|| Regex::new(r"\n\s*\n").expect("static regex"))
 }
 
 fn re_slug() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"[^a-z0-9]+").unwrap())
+    RE.get_or_init(|| Regex::new(r"[^a-z0-9]+").expect("static regex"))
 }
 
 fn first_paragraph(body: &str) -> String {
@@ -1118,21 +1128,23 @@ fn first_paragraph(body: &str) -> String {
 }
 
 fn named_section(sources: &[(String, String)], needle: &str) -> String {
-    let pat = Regex::new(&format!("(?i){needle}")).unwrap();
+    let Ok(pat) = Regex::new(&format!("(?i){needle}")) else {
+        return String::new();
+    };
     for (_, text) in sources {
         let secs: Vec<_> = re_dossier_section()
             .captures_iter(text)
             .filter(|c| &c[1] == "section")
             .collect();
         for (idx, cap) in secs.iter().enumerate() {
-            let m = cap.get(0).unwrap();
+            let m = cap.get_match();
             let (title, _) = balanced_braces_tex(text, m.end() - 1);
             if !pat.is_match(&title) {
                 continue;
             }
             let stop = secs
                 .get(idx + 1)
-                .map(|c| c.get(0).unwrap().start())
+                .map(|c| c.get_match().start())
                 .unwrap_or(text.len());
             return text[m.end()..stop].trim().to_owned();
         }
@@ -1198,11 +1210,11 @@ pub fn build_review_dossier_from_sources(
             .filter(|c| &c[1] == "section")
             .collect();
         for (idx, cap) in secs.iter().enumerate() {
-            let m = cap.get(0).unwrap();
+            let m = cap.get_match();
             let (title, _) = balanced_braces_tex(text, m.end() - 1);
             let stop = secs
                 .get(idx + 1)
-                .map(|c| c.get(0).unwrap().start())
+                .map(|c| c.get_match().start())
                 .unwrap_or(text.len());
             let line = text[..m.start()].bytes().filter(|&b| b == b'\n').count() + 1;
             outline.push(format!(
@@ -1683,28 +1695,30 @@ fn re_oa_line() -> &'static Regex {
         Regex::new(
             r"(?im)^[ \t>*_-]*\**[ \t]*(?:overall(?:\s+assessment)?(?:\s*\(oa\))?|oa|overall rating|recommendation)\b[^\n]*",
         )
-        .unwrap()
+        .expect("static regex")
     })
 }
 
 fn re_conf_line() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?im)^[ \t>*_-]*\**[ \t]*confidence\b[^\n]*").unwrap())
+    RE.get_or_init(|| {
+        Regex::new(r"(?im)^[ \t>*_-]*\**[ \t]*confidence\b[^\n]*").expect("static regex")
+    })
 }
 
 fn re_score_pick() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"[:：]\s*\**\s*(\d+)").unwrap())
+    RE.get_or_init(|| Regex::new(r"[:：]\s*\**\s*(\d+)").expect("static regex"))
 }
 
 fn re_scale_range() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\d+\s*[\u{2013}\u{2014}-]\s*\d+").unwrap())
+    RE.get_or_init(|| Regex::new(r"\d+\s*[\u{2013}\u{2014}-]\s*\d+").expect("static regex"))
 }
 
 fn re_word_int() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\b(\d+)\b").unwrap())
+    RE.get_or_init(|| Regex::new(r"\b(\d+)\b").expect("static regex"))
 }
 
 pub fn pick_score(line: &str) -> String {

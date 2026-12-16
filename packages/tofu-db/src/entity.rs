@@ -589,11 +589,16 @@ impl EntityKey {
     }
 
     pub fn tenant_id(&self) -> u64 {
-        u64::from_be_bytes(self.0[..8].try_into().unwrap())
+        u64::from_be_bytes([
+            self.0[0], self.0[1], self.0[2], self.0[3], self.0[4], self.0[5], self.0[6], self.0[7],
+        ])
     }
 
     pub fn owner_user_id(&self) -> u64 {
-        u64::from_be_bytes(self.0[8..16].try_into().unwrap())
+        u64::from_be_bytes([
+            self.0[8], self.0[9], self.0[10], self.0[11], self.0[12], self.0[13], self.0[14],
+            self.0[15],
+        ])
     }
 
     pub(crate) fn namespace(&self) -> &str {
@@ -1491,7 +1496,10 @@ impl SnapshotPin {
             .unwrap_or(0)
             .checked_add(1)
             .ok_or_else(|| invalid_data("snapshot root reference accounting overflow"))?;
-        let count = state.snapshots.get_mut(&self.snapshot).unwrap();
+        let count = state
+            .snapshots
+            .get_mut(&self.snapshot)
+            .ok_or_else(|| invalid_data("snapshot pin is missing"))?;
         *count -= 1;
         if *count == 0 {
             state.snapshots.remove(&self.snapshot);
@@ -1839,14 +1847,16 @@ fn encode_persistent_root_pin_count(count: usize) -> io::Result<Vec<u8>> {
 fn decode_persistent_root_pin_count(encoded: &[u8]) -> io::Result<usize> {
     if encoded.len() != PERSISTENT_ROOT_PIN_COUNT_VALUE_BYTES
         || &encoded[..8] != PERSISTENT_ROOT_PIN_COUNT_MAGIC
-        || u32::from_le_bytes(encoded[8..12].try_into().unwrap())
-            != PERSISTENT_ROOT_PIN_COUNT_VERSION
+        || encoded[8..12] != PERSISTENT_ROOT_PIN_COUNT_VERSION.to_le_bytes()
     {
         return Err(invalid_data(
             "invalid persistent entity root pin count record",
         ));
     }
-    let count = usize::try_from(u64::from_le_bytes(encoded[12..20].try_into().unwrap()))
+    let count_bytes: [u8; 8] = encoded[12..20]
+        .try_into()
+        .map_err(|_| invalid_data("invalid persistent entity root pin count record"))?;
+    let count = usize::try_from(u64::from_le_bytes(count_bytes))
         .map_err(|_| invalid_data("persistent entity root pin count overflow"))?;
     if count > MAX_PERSISTENT_ENTITY_ROOT_PINS {
         return Err(invalid_data(
@@ -1886,8 +1896,14 @@ fn is_persistent_root_pin_key(encoded: &[u8]) -> io::Result<bool> {
     {
         return Err(invalid_data("invalid persistent root pin key"));
     }
-    let tenant_id = u64::from_be_bytes(identity[..8].try_into().unwrap());
-    let owner_user_id = u64::from_be_bytes(identity[8..16].try_into().unwrap());
+    let tenant_bytes: [u8; 8] = identity[..8]
+        .try_into()
+        .map_err(|_| invalid_data("invalid persistent root pin key"))?;
+    let owner_bytes: [u8; 8] = identity[8..16]
+        .try_into()
+        .map_err(|_| invalid_data("invalid persistent root pin key"))?;
+    let tenant_id = u64::from_be_bytes(tenant_bytes);
+    let owner_user_id = u64::from_be_bytes(owner_bytes);
     if tenant_id == 0
         || owner_user_id == 0
         || tenant_id == AUTHORITY_INTERNAL_ID
@@ -1925,11 +1941,14 @@ struct PersistentRootPin {
 fn decode_persistent_root_pin(encoded: &[u8]) -> io::Result<PersistentRootPin> {
     if encoded.len() != PERSISTENT_ROOT_PIN_VALUE_BYTES
         || &encoded[..8] != PERSISTENT_ROOT_PIN_MAGIC
-        || u32::from_le_bytes(encoded[8..12].try_into().unwrap()) != PERSISTENT_ROOT_PIN_VERSION
+        || encoded[8..12] != PERSISTENT_ROOT_PIN_VERSION.to_le_bytes()
     {
         return Err(invalid_data("invalid persistent entity root pin record"));
     }
-    let sequence = u64::from_le_bytes(encoded[12..20].try_into().unwrap());
+    let seq_bytes: [u8; 8] = encoded[12..20]
+        .try_into()
+        .map_err(|_| invalid_data("invalid persistent entity root pin record"))?;
+    let sequence = u64::from_le_bytes(seq_bytes);
     if sequence == 0 {
         return Err(invalid_data("persistent entity root pin has sequence zero"));
     }
@@ -2084,7 +2103,10 @@ fn read_u16(bytes: &[u8], offset: &mut usize) -> io::Result<usize> {
         .get(*offset..end)
         .ok_or_else(|| invalid_data("truncated entity page"))?;
     *offset = end;
-    Ok(u16::from_le_bytes(value.try_into().unwrap()) as usize)
+    let raw: [u8; 2] = value
+        .try_into()
+        .map_err(|_| invalid_data("truncated entity page"))?;
+    Ok(u16::from_le_bytes(raw) as usize)
 }
 
 fn take<'a>(bytes: &'a [u8], offset: &mut usize, length: usize) -> io::Result<&'a [u8]> {
@@ -2137,21 +2159,32 @@ impl RootDirectory {
     fn decode(bytes: &[u8]) -> io::Result<Self> {
         if bytes.len() < 16
             || &bytes[..8] != ROOT_DIRECTORY_MAGIC
-            || !matches!(u32::from_le_bytes(bytes[8..12].try_into().unwrap()), 1 | 2)
             || bytes[12] > 1
             || bytes[13] != 0
         {
             return Err(invalid_data("invalid entity root directory header"));
         }
-        let version = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+        let version_bytes: [u8; 4] = bytes[8..12]
+            .try_into()
+            .map_err(|_| invalid_data("invalid entity root directory header"))?;
+        let version = u32::from_le_bytes(version_bytes);
+        if !matches!(version, 1 | 2) {
+            return Err(invalid_data("invalid entity root directory header"));
+        }
         let has_base = bytes[12] == 1;
-        let count = u16::from_le_bytes(bytes[14..16].try_into().unwrap()) as usize;
+        let count_bytes: [u8; 2] = bytes[14..16]
+            .try_into()
+            .map_err(|_| invalid_data("invalid entity root directory header"))?;
+        let count = u16::from_le_bytes(count_bytes) as usize;
         if (count == 0 && version == 1) || count > MAX_ENTITY_ROOT_RANGE_MOUNTS {
             return Err(invalid_data("invalid entity root range mount count"));
         }
         let mut offset = 16;
         let base_root = if has_base {
-            Some(BlockId(take(bytes, &mut offset, 32)?.try_into().unwrap()))
+            let raw: [u8; 32] = take(bytes, &mut offset, 32)?
+                .try_into()
+                .map_err(|_| invalid_data("truncated entity root directory base root"))?;
+            Some(BlockId(raw))
         } else {
             None
         };
@@ -2159,14 +2192,22 @@ impl RootDirectory {
         for _ in 0..count {
             let start_length = read_u16(bytes, &mut offset)?;
             let end_length = read_u16(bytes, &mut offset)?;
+            let start = take(bytes, &mut offset, start_length)?.to_vec();
+            let end = take(bytes, &mut offset, end_length)?.to_vec();
+            let raw_root: [u8; 32] = take(bytes, &mut offset, 32)?
+                .try_into()
+                .map_err(|_| invalid_data("truncated entity root directory mount root"))?;
             mounts.push(RangeMount {
-                start: take(bytes, &mut offset, start_length)?.to_vec(),
-                end: take(bytes, &mut offset, end_length)?.to_vec(),
-                root: BlockId(take(bytes, &mut offset, 32)?.try_into().unwrap()),
+                start,
+                end,
+                root: BlockId(raw_root),
             });
         }
         let materialized = if version == 2 {
-            let sequence = u64::from_le_bytes(take(bytes, &mut offset, 8)?.try_into().unwrap());
+            let seq_bytes: [u8; 8] = take(bytes, &mut offset, 8)?
+                .try_into()
+                .map_err(|_| invalid_data("truncated entity root directory overlay sequence"))?;
+            let sequence = u64::from_le_bytes(seq_bytes);
             let key_len = read_u16(bytes, &mut offset)?;
             let key = if key_len == 0 {
                 None
@@ -2742,7 +2783,7 @@ pub(crate) struct CachedSubtreeSummary {
     pub discovered_roots: Vec<BlockId>,
 }
 
-/// Output metadata for one newly-walked partition subtree during an
+/// Output metadata for one newly-walked Level-0/1 leaf subtree during an
 /// incremental mark walk.
 #[derive(Clone, Debug)]
 pub(crate) struct BuiltSubtreeSummary {
@@ -2750,6 +2791,20 @@ pub(crate) struct BuiltSubtreeSummary {
     /// `true` iff every descendant page inside this subtree was walked inside
     /// this subtree's own closure (none skipped via an unrelated earlier walk
     /// in the same epoch). Only complete subtrees enter the cross-epoch cache.
+    pub complete_for_cache: bool,
+}
+
+/// Output metadata for one newly-walked higher internal page (`level >= 2`)
+/// whose children are either cached subtrees/internals or newly built nodes.
+/// Storing internal hierarchy summaries in memory while spilling only
+/// Level-0/1 leaf subtrees avoids duplicating `BlockId`s on disk and lets
+/// unchanged roots or upper branches skip in O(1) while localized writes
+/// re-walk only the single dirty `O(log_B N)` path down to one Level-1 page.
+#[derive(Clone, Debug)]
+pub(crate) struct BuiltInternalNode {
+    pub summary: CachedSubtreeSummary,
+    /// Direct child cache keys `(block_id, discover_persistent_roots)`.
+    pub children: Vec<(BlockId, bool)>,
     pub complete_for_cache: bool,
 }
 
@@ -2762,8 +2817,23 @@ pub(crate) struct IncrementalEntityGraphsWalk {
     pub skipped_pages: u64,
     /// Pages avoided specifically via cross-epoch Merkle subtree cache hits.
     pub cross_epoch_skipped_pages: u64,
-    /// Newly walked partition subtrees indexed by `owner_subtree: usize`.
+    /// Newly walked Level-0/1 leaf subtrees indexed by `owner_subtree: usize`.
     pub built_subtrees: Vec<BuiltSubtreeSummary>,
+    /// Newly walked complete Level >= 2 internal summaries for hierarchical
+    /// cross-epoch Merkle caching.
+    pub built_internals: Vec<BuiltInternalNode>,
+}
+
+enum InternalChildRef {
+    Cached(CachedSubtreeSummary),
+    LeafSubtree(usize),
+    Internal(usize),
+}
+
+struct InternalNodeDraft {
+    summary: CachedSubtreeSummary,
+    children: Vec<InternalChildRef>,
+    complete_for_cache: bool,
 }
 
 struct IncrementalDeferredLeaf {
@@ -2786,17 +2856,20 @@ fn decode_page_bounds(encoded: &[u8]) -> io::Result<(u8, Vec<u8>, Vec<u8>)> {
     ))
 }
 
-/// Cross-epoch incremental variant of [`visit_entity_page_graphs_once_batched`].
+/// Cross-epoch hierarchical incremental variant of
+/// [`visit_entity_page_graphs_once_batched`].
 ///
-/// For every entity B+Tree root of height `L >= 1`, defines the structural
-/// partition boundary at `partition_level = L.saturating_sub(2)` (zero tuning
-/// constants: at most `B²` subtrees at any tree depth, spine <= `1 + B` pages).
-/// Any partition subtree (or deferred root) already present in `lookup_cached`
-/// is verified against its level and key-range witnesses, joins its cached pin
-/// tally and deferred pin roots, and skips reading its entire subtree from
-/// disk. Missed partition subtrees are walked with the same single-batch leaf
-/// reader and attributed to `owner_subtree: Some(idx)` so the caller can spill
-/// each self-contained closure into the cross-epoch cache.
+/// Spilled reachability closures are partitioned at the structural
+/// leaf-parent boundary (`level == 1`, or `level == 0` for a single-page root),
+/// while higher internal pages (`level >= 2`) cache only their structural
+/// summary and direct child keys in memory (zero tuning hyperparameters, zero
+/// duplicate `BlockId` spills on disk).
+///
+/// Any cached node at any level (`0..=L`, including unchanged roots and range
+/// mounts) is verified against its level and key-range witnesses, joins its
+/// cached pin tally and deferred pin roots, and skips reading its entire
+/// subtree from disk in O(1). A localized write walks only the `O(log_B N)`
+/// dirty spine pages down to the affected Level-1 leaf parent(s).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn visit_entity_page_graphs_incremental<
     LookupCached,
@@ -2824,6 +2897,7 @@ where
     let mut walked_pages = 0_usize;
     let mut cross_epoch_skipped_pages = 0_u64;
     let mut built_subtrees: Vec<BuiltSubtreeSummary> = Vec::new();
+    let mut internal_drafts: Vec<InternalNodeDraft> = Vec::new();
 
     for root in roots.iter().flatten() {
         walk_entity_page_graph_incremental(
@@ -2838,6 +2912,7 @@ where
             &mut walked_pages,
             &mut cross_epoch_skipped_pages,
             &mut built_subtrees,
+            &mut internal_drafts,
         )?;
     }
     while let Some(block_id) = visits.deferred.pop() {
@@ -2853,13 +2928,89 @@ where
             &mut walked_pages,
             &mut cross_epoch_skipped_pages,
             &mut built_subtrees,
+            &mut internal_drafts,
         )?;
     }
+
+    // Deduplicate discovered roots on newly built leaf subtrees so summaries
+    // stay compact across epochs.
+    for subtree in &mut built_subtrees {
+        if subtree.summary.discovered_roots.len() > 1 {
+            let mut seen =
+                std::collections::HashSet::with_capacity(subtree.summary.discovered_roots.len());
+            subtree
+                .summary
+                .discovered_roots
+                .retain(|id| seen.insert(*id));
+        }
+    }
+
+    // Finalize higher internal nodes bottom-up (ascending B+Tree level order)
+    // so every parent aggregates the exact page count, pin tally, and
+    // discovered roots of its children.
+    let mut order: Vec<usize> = (0..internal_drafts.len()).collect();
+    order.sort_unstable_by_key(|&idx| internal_drafts[idx].summary.level);
+    let mut finalized: Vec<Option<BuiltInternalNode>> = vec![None; internal_drafts.len()];
+    for idx in order {
+        if !internal_drafts[idx].complete_for_cache {
+            continue;
+        }
+        let discover = internal_drafts[idx].summary.discover_persistent_roots;
+        let mut page_count = 1_u64;
+        let mut pin_tally = PinCatalogTally::default();
+        let mut discovered_roots = Vec::new();
+        let mut child_keys = Vec::with_capacity(internal_drafts[idx].children.len());
+        let mut all_complete = !internal_drafts[idx].children.is_empty();
+        for child in &internal_drafts[idx].children {
+            let child_summary = match child {
+                InternalChildRef::Cached(summary) => Some(summary),
+                InternalChildRef::LeafSubtree(sid) => built_subtrees[*sid]
+                    .complete_for_cache
+                    .then_some(&built_subtrees[*sid].summary),
+                InternalChildRef::Internal(cid) => finalized[*cid]
+                    .as_ref()
+                    .filter(|node| node.complete_for_cache)
+                    .map(|node| &node.summary),
+            };
+            let Some(summary) = child_summary else {
+                all_complete = false;
+                break;
+            };
+            page_count = page_count.saturating_add(summary.page_count);
+            if discover {
+                if !summary.pin_tally.is_empty() {
+                    pin_tally.join(summary.pin_tally)?;
+                }
+                discovered_roots.extend(summary.discovered_roots.iter().copied());
+            }
+            child_keys.push((summary.block_id, summary.discover_persistent_roots));
+        }
+        if !all_complete {
+            internal_drafts[idx].complete_for_cache = false;
+            continue;
+        }
+        if discovered_roots.len() > 1 {
+            let mut seen = std::collections::HashSet::with_capacity(discovered_roots.len());
+            discovered_roots.retain(|id| seen.insert(*id));
+        }
+        let mut summary = internal_drafts[idx].summary.clone();
+        summary.page_count = page_count;
+        summary.pin_tally = pin_tally;
+        summary.discovered_roots = discovered_roots;
+        finalized[idx] = Some(BuiltInternalNode {
+            summary,
+            children: child_keys,
+            complete_for_cache: true,
+        });
+    }
+    let built_internals = finalized.into_iter().flatten().collect();
+
     Ok(IncrementalEntityGraphsWalk {
         walked_pages,
         skipped_pages: visits.skipped_pages,
         cross_epoch_skipped_pages,
         built_subtrees,
+        built_internals,
     })
 }
 
@@ -2896,6 +3047,7 @@ fn walk_entity_page_graph_incremental<LookupCached, OnCachedHit, ReadBlock, Visi
     walked_pages: &mut usize,
     cross_epoch_skipped_pages: &mut u64,
     built_subtrees: &mut Vec<BuiltSubtreeSummary>,
+    internal_drafts: &mut Vec<InternalNodeDraft>,
 ) -> io::Result<()>
 where
     LookupCached: FnMut(BlockId, bool) -> Option<CachedSubtreeSummary>,
@@ -2905,22 +3057,28 @@ where
     VisitValue: FnMut(Option<usize>, &EntityKey, &[u8]) -> io::Result<()>,
 {
     visits.walks += 1;
-    let mut pending: Vec<(ReachabilityNode, Option<u32>, Option<usize>)> =
-        vec![(start, None, None)];
+    let mut pending: Vec<(ReachabilityNode, Option<u32>, Option<usize>, Option<usize>)> =
+        vec![(start, None, None, None)];
     let mut tally = PinCatalogTally::default();
     let mut metrics = EntityPageReachabilityMetrics {
         maximum_frontier: 1,
         ..EntityPageReachabilityMetrics::default()
     };
-    let mut partition_level: Option<u8> = None;
     let mut path: Vec<(BlockId, Option<u32>)> = Vec::new();
     let mut deferred: Vec<IncrementalDeferredLeaf> = Vec::new();
     let mut leaf_keys = LeafKeys::default();
     let mut deferred_tally = PinCatalogTally::default();
+    // Structural spill granularity for this root: `0` (leaves) for small trees
+    // (`height <= 2`) so localized writes skip `~98%` of pages; clamped to `1`
+    // (leaf-parent internal pages, ~50-100 leaves each) for all taller trees
+    // (`height >= 3`), preventing both million-page coarse invalidation on
+    // deep trees (`height >= 5`) and multi-million-entry leaf maps. Every
+    // ancestor level strictly above `spill_level` enters `internal_nodes`.
+    let mut spill_level: Option<u8> = None;
 
     loop {
         visits.close_finished(pending.len(), tally)?;
-        let Some((node, parent, mut owner_subtree)) = pending.pop() else {
+        let Some((node, parent, mut owner_subtree, parent_internal)) = pending.pop() else {
             if !deferred.is_empty() {
                 expand_deferred_leaves_incremental(
                     &mut deferred,
@@ -2964,17 +3122,19 @@ where
                 if let Some(sid) = owner_subtree {
                     built_subtrees[sid].complete_for_cache = false;
                 }
+                if let Some(pid) = parent_internal {
+                    internal_drafts[pid].complete_for_cache = false;
+                }
                 continue;
             }
         };
 
-        // Check cross-epoch Merkle subtree cache at root entry (for unchanged
-        // roots/mounts) or at the tree's structural partition level.
-        let at_partition = owner_subtree.is_none()
-            && first_walk
-            && (node.expected_level.is_none()
-                || (partition_level.is_some() && node.expected_level == partition_level));
-        if at_partition {
+        // Check cross-epoch hierarchical Merkle cache at every root or node
+        // outside an active spilled-subtree build (`owner_subtree.is_none()`).
+        // Level-0 children of a newly-walked Level-1 parent (`spill_level == 1`)
+        // have `owner_subtree.is_some()` so they bypass per-leaf lookups and
+        // batch through `LeafBatching`.
+        if owner_subtree.is_none() && first_walk {
             if let Some(cached) = lookup_cached(node.block_id, node.discover_persistent_roots) {
                 check_cached_witness(&node, &cached)?;
                 visits.note_walk(&node);
@@ -2993,26 +3153,12 @@ where
                 *cross_epoch_skipped_pages =
                     cross_epoch_skipped_pages.saturating_add(cached.page_count);
                 on_cached_hit(cached.block_id, cached.discover_persistent_roots)?;
-                continue;
-            }
-            if let Some(part_level) = partition_level {
-                if node.expected_level == Some(part_level) {
-                    let sid = built_subtrees.len();
-                    built_subtrees.push(BuiltSubtreeSummary {
-                        summary: CachedSubtreeSummary {
-                            block_id: node.block_id,
-                            discover_persistent_roots: node.discover_persistent_roots,
-                            level: part_level,
-                            first_key: Vec::new(),
-                            last_key: Vec::new(),
-                            page_count: 0,
-                            pin_tally: PinCatalogTally::default(),
-                            discovered_roots: Vec::new(),
-                        },
-                        complete_for_cache: true,
-                    });
-                    owner_subtree = Some(sid);
+                if let Some(pid) = parent_internal {
+                    internal_drafts[pid]
+                        .children
+                        .push(InternalChildRef::Cached(cached));
                 }
+                continue;
             }
         }
 
@@ -3023,6 +3169,30 @@ where
         }
 
         if node.expected_level == Some(0) {
+            if owner_subtree.is_none() && first_walk && spill_level == Some(0) {
+                let sid = built_subtrees.len();
+                built_subtrees.push(BuiltSubtreeSummary {
+                    summary: CachedSubtreeSummary {
+                        block_id: node.block_id,
+                        discover_persistent_roots: node.discover_persistent_roots,
+                        level: 0,
+                        first_key: Vec::new(),
+                        last_key: Vec::new(),
+                        page_count: 0,
+                        pin_tally: PinCatalogTally::default(),
+                        discovered_roots: Vec::new(),
+                    },
+                    complete_for_cache: true,
+                });
+                owner_subtree = Some(sid);
+                if let Some(pid) = parent_internal {
+                    internal_drafts[pid]
+                        .children
+                        .push(InternalChildRef::LeafSubtree(sid));
+                }
+            } else if let Some(pid) = parent_internal {
+                internal_drafts[pid].complete_for_cache = false;
+            }
             visits.note_walk(&node);
             metrics.page_count = metrics
                 .page_count
@@ -3049,18 +3219,68 @@ where
 
         let encoded = read_block(node.block_id)?;
         let discover = node.discover_persistent_roots;
+        let mut child_internal: Option<usize> = None;
+        let mut inline_leaf_sid: Option<usize> = None;
         if !encoded.starts_with(ROOT_DIRECTORY_MAGIC) {
             let (level, first_key, last_key) = decode_page_bounds(&encoded)?;
             if node.expected_level.is_none() {
-                partition_level = (level >= 1).then(|| level.saturating_sub(2));
+                spill_level = Some(level.saturating_sub(2).min(1));
             }
-            if let Some(sid) = owner_subtree {
-                let entry = &mut built_subtrees[sid];
-                if entry.summary.block_id == node.block_id {
-                    entry.summary.level = level;
-                    entry.summary.first_key = first_key;
-                    entry.summary.last_key = last_key;
+            let target_spill = spill_level.unwrap_or(1);
+            if first_walk && owner_subtree.is_none() {
+                if level <= target_spill {
+                    let sid = built_subtrees.len();
+                    built_subtrees.push(BuiltSubtreeSummary {
+                        summary: CachedSubtreeSummary {
+                            block_id: node.block_id,
+                            discover_persistent_roots: discover,
+                            level,
+                            first_key,
+                            last_key,
+                            page_count: 1,
+                            pin_tally: PinCatalogTally::default(),
+                            discovered_roots: Vec::new(),
+                        },
+                        complete_for_cache: true,
+                    });
+                    owner_subtree = Some(sid);
+                    if level == 0 {
+                        inline_leaf_sid = Some(sid);
+                    }
+                    if let Some(pid) = parent_internal {
+                        internal_drafts[pid]
+                            .children
+                            .push(InternalChildRef::LeafSubtree(sid));
+                    }
+                } else {
+                    let iid = internal_drafts.len();
+                    internal_drafts.push(InternalNodeDraft {
+                        summary: CachedSubtreeSummary {
+                            block_id: node.block_id,
+                            discover_persistent_roots: discover,
+                            level,
+                            first_key,
+                            last_key,
+                            page_count: 1,
+                            pin_tally: PinCatalogTally::default(),
+                            discovered_roots: Vec::new(),
+                        },
+                        children: Vec::new(),
+                        complete_for_cache: true,
+                    });
+                    child_internal = Some(iid);
+                    if let Some(pid) = parent_internal {
+                        internal_drafts[pid]
+                            .children
+                            .push(InternalChildRef::Internal(iid));
+                    }
                 }
+            } else if !first_walk {
+                if let Some(pid) = parent_internal {
+                    internal_drafts[pid].complete_for_cache = false;
+                }
+            } else if let Some(sid) = owner_subtree {
+                let entry = &mut built_subtrees[sid];
                 entry.summary.page_count = entry.summary.page_count.saturating_add(1);
             }
         }
@@ -3070,10 +3290,11 @@ where
             path.push((node.block_id, parent));
             Some(index)
         };
+        let mut node_tally = PinCatalogTally::default();
         expand_entity_graph_node(
             &node,
             &encoded,
-            &mut tally,
+            &mut node_tally,
             |key, value| {
                 if first_walk {
                     visit_value(owner_subtree, key, value)
@@ -3084,7 +3305,7 @@ where
             |reference| {
                 match reference {
                     EntityGraphReference::Page(child) => {
-                        pending.push((child, reached_from, owner_subtree))
+                        pending.push((child, reached_from, owner_subtree, child_internal))
                     }
                     EntityGraphReference::Root(root) => {
                         visits.deferred.push(root);
@@ -3098,6 +3319,12 @@ where
                 Ok(())
             },
         )?;
+        if !node_tally.is_empty() {
+            if let Some(sid) = inline_leaf_sid {
+                built_subtrees[sid].summary.pin_tally.join(node_tally)?;
+            }
+            tally.join(node_tally)?;
+        }
         if pending.len() > MAX_ENTITY_REACHABILITY_FRONTIER {
             return Err(invalid_input("entity reachability frontier bound exceeded"));
         }
@@ -3123,7 +3350,7 @@ fn expand_deferred_leaves_incremental<VisitPage, VisitValue>(
     visits: &mut EntityPageVisits,
     deferred_tally: &mut PinCatalogTally,
     metrics: &mut EntityPageReachabilityMetrics,
-    pending: &mut Vec<(ReachabilityNode, Option<u32>, Option<usize>)>,
+    pending: &mut Vec<(ReachabilityNode, Option<u32>, Option<usize>, Option<usize>)>,
     visit_page: &mut VisitPage,
     visit_value: &mut VisitValue,
     walked_pages: &mut usize,
@@ -3181,7 +3408,7 @@ where
             |reference| {
                 match reference {
                     EntityGraphReference::Page(child) => {
-                        pending.push((child, leaf.parent, owner_subtree))
+                        pending.push((child, leaf.parent, owner_subtree, None))
                     }
                     EntityGraphReference::Root(root) => {
                         visits.deferred.push(root);
@@ -4220,16 +4447,22 @@ impl<'a> Tree<'a> {
         }
         groups.push(current);
         if groups.len() > 1 && groups.last().is_some_and(|group| group.len() == 1) {
-            let mut tail = groups.pop().unwrap();
-            let previous = groups.last_mut().unwrap();
-            if previous.len() > MIN_INTERNAL_SPLIT_CHILDREN {
-                tail.insert(0, previous.pop().unwrap());
-                groups.push(tail);
-            } else {
-                // Three maximum-size child separators fit the format ceiling.
-                // Merging avoids stealing the only child from a preceding
-                // page when the target is smaller than two large separators.
-                previous.extend(tail);
+            if let Some(mut tail) = groups.pop() {
+                if let Some(previous) = groups.last_mut() {
+                    if previous.len() > MIN_INTERNAL_SPLIT_CHILDREN {
+                        if let Some(stolen) = previous.pop() {
+                            tail.insert(0, stolen);
+                        }
+                        groups.push(tail);
+                    } else {
+                        // Three maximum-size child separators fit the format ceiling.
+                        // Merging avoids stealing the only child from a preceding
+                        // page when the target is smaller than two large separators.
+                        previous.extend(tail);
+                    }
+                } else {
+                    groups.push(tail);
+                }
             }
         }
         let mut pages = Vec::with_capacity(groups.len());
@@ -4620,7 +4853,9 @@ impl<'a> Tree<'a> {
                     ));
                 }
                 if mounts.is_empty() {
-                    return Ok((base_root.unwrap(), written_block_ids));
+                    if let Some(base_root) = base_root {
+                        return Ok((base_root, written_block_ids));
+                    }
                 }
                 let capsule_root = self.store_directory(
                     &RootDirectory {
@@ -4654,7 +4889,12 @@ impl<'a> Tree<'a> {
             .iter()
             .map(|fragment| fragment.level)
             .max()
-            .unwrap();
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "persistent entity range snapshot is empty",
+                )
+            })?;
         for fragment in &mut fragments {
             while fragment.level < target_level {
                 let level = fragment.level + 1;
@@ -5292,7 +5532,7 @@ impl<'a> Tree<'a> {
 fn is_complete_root_record(payload: &[u8]) -> bool {
     payload.len() >= 12
         && &payload[..8] == ROOT_MAGIC
-        && u32::from_le_bytes(payload[8..12].try_into().unwrap()) == ROOT_VERSION
+        && payload[8..12] == ROOT_VERSION.to_le_bytes()
 }
 
 fn encode_root(sequence: u64, root: Option<BlockId>) -> Vec<u8> {
@@ -5313,9 +5553,7 @@ impl EntityDatabase {
         transaction: &mut EntityTransaction,
         prefix: Vec<u8>,
     ) -> io::Result<()> {
-        if prefix.len() < 17
-            || u64::from_be_bytes(prefix[..8].try_into().unwrap()) != transaction.tenant_id
-        {
+        if prefix.len() < 17 || prefix[..8] != transaction.tenant_id.to_be_bytes() {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "additional entity scope escaped its transaction tenant",
@@ -6271,12 +6509,13 @@ impl EntityDatabase {
                 let mut window_start = cursor_start.clone();
                 let mut window_end = cursor_end.clone();
                 if !exhausted {
-                    let cut = &rows.last().unwrap().0;
-                    if reverse {
-                        window_start = cut.clone();
-                    } else {
-                        window_end = cut.clone();
-                        window_end.push(0);
+                    if let Some((cut, _)) = rows.last() {
+                        if reverse {
+                            window_start = cut.clone();
+                        } else {
+                            window_end = cut.clone();
+                            window_end.push(0);
+                        }
                     }
                 }
                 {
@@ -6324,7 +6563,9 @@ impl EntityDatabase {
                                 .peek()
                                 .is_some_and(|(candidate, _)| *candidate == key)
                             {
-                                value = source.next().unwrap().1.as_ref();
+                                if let Some((_, next_value)) = source.next() {
+                                    value = next_value.as_ref();
+                                }
                             }
                         }
                         if let Some(value) = value {
@@ -6453,7 +6694,10 @@ impl EntityDatabase {
                 break;
             }
             materialized_bytes = next_bytes;
-            selected.push((key.clone(), value.value.clone().unwrap()));
+            let row_value = value.value.clone().ok_or_else(|| {
+                invalid_data("range mount consolidation encountered tombstone row")
+            })?;
+            selected.push((key.clone(), row_value));
         }
         if !candidates.is_empty() && selected.is_empty() {
             return Err(invalid_data(
@@ -6465,7 +6709,11 @@ impl EntityDatabase {
         let replacement_end = if mount_completed {
             mount.end.clone()
         } else {
-            let mut exclusive = selected.last().unwrap().0.clone();
+            let mut exclusive = selected
+                .last()
+                .ok_or_else(|| invalid_data("range mount consolidation selected no rows"))?
+                .0
+                .clone();
             exclusive.push(0);
             exclusive
         };

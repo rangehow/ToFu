@@ -45,7 +45,7 @@ pub const VISUAL_MODALITIES: [&str; 12] = [
 
 fn number_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?:\d[\d,.]*\s*%|\d+(?:\.\d+)?)").unwrap())
+    RE.get_or_init(|| Regex::new(r"(?:\d[\d,.]*\s*%|\d+(?:\.\d+)?)").expect("valid regex"))
 }
 
 fn layout_modality(layout: &str) -> &'static str {

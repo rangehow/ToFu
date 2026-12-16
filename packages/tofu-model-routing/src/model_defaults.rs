@@ -219,12 +219,13 @@ pub fn apply_model_defaults(
         Some(Value::Object(map)) if !map.is_empty() => Value::Object(map.clone()),
         _ => Value::Object(Map::new()),
     };
-    let effective_current =
-        if !current.as_object().unwrap().is_empty() && previous.iter().any(|p| p == &current) {
-            Value::Object(Map::new())
-        } else {
-            current.clone()
-        };
+    let effective_current = if current.as_object().is_some_and(|m| !m.is_empty())
+        && previous.iter().any(|p| p == &current)
+    {
+        Value::Object(Map::new())
+    } else {
+        current.clone()
+    };
     let mut m_wrap = Map::new();
     m_wrap.insert("inference_profile".into(), defaults);
     let mut o_wrap = Map::new();

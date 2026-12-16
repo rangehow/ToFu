@@ -479,7 +479,7 @@ pub(in super::super) fn compile_provider(
             });
             (
                 vec![TransactionIrStep::ProviderCreate {
-                    tenant_label: document["tenant_id"].as_str().unwrap().to_owned(),
+                    tenant_label,
                     provider_id: provider_id.to_owned(),
                     document_json: canonical_json(&document)?,
                     physical_updated_at_ms: provider_physical_milliseconds(created_at),

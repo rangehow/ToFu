@@ -837,9 +837,9 @@ async fn store_scan_with(
     Ok(all)
 }
 
-fn read_vault_hint(routes: &NativeRoutes, name: &str) -> String {
+async fn read_vault_hint(routes: &NativeRoutes, name: &str) -> String {
     let vault_path = routes.config_dir().join("credentials_vault.json");
-    let Ok(text) = std::fs::read_to_string(vault_path) else {
+    let Ok(text) = tokio::fs::read_to_string(vault_path).await else {
         return String::new();
     };
     let Ok(Value::Object(root)) = serde_json::from_str::<Value>(&text) else {
@@ -903,19 +903,19 @@ async fn handle_github_account(
         .get("poll")
         .and_then(Value::as_object)
         .unwrap_or(&empty_map);
-    let credential = account
-        .get("credential")
-        .and_then(Value::as_object)
-        .map(|c| {
+    let credential = match account.get("credential").and_then(Value::as_object) {
+        Some(c) => {
             let name = c
                 .get("name")
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_owned();
-            let hint = read_vault_hint(routes, &name);
+            let hint = read_vault_hint(routes, &name).await;
             let managed = c.get("managed").and_then(Value::as_bool).unwrap_or(false);
-            json!({"name": name, "hint": hint, "managed": managed})
-        });
+            Some(json!({"name": name, "hint": hint, "managed": managed}))
+        }
+        None => None,
+    };
     let api_base = account
         .get("apiBaseUrl")
         .and_then(Value::as_str)
@@ -1013,19 +1013,19 @@ async fn handle_bot_account(
         .get("status")
         .and_then(Value::as_object)
         .unwrap_or(&empty_map);
-    let credential = account
-        .get("credential")
-        .and_then(Value::as_object)
-        .map(|c| {
+    let credential = match account.get("credential").and_then(Value::as_object) {
+        Some(c) => {
             let name = c
                 .get("name")
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_owned();
-            let hint = read_vault_hint(routes, &name);
+            let hint = read_vault_hint(routes, &name).await;
             let managed = c.get("managed").and_then(Value::as_bool).unwrap_or(false);
-            json!({"name": name, "hint": hint, "managed": managed})
-        });
+            Some(json!({"name": name, "hint": hint, "managed": managed}))
+        }
+        None => None,
+    };
     let identity = account
         .get("identity")
         .and_then(Value::as_object)
@@ -2519,19 +2519,19 @@ async fn render_bot_account_view(
         .get("status")
         .and_then(Value::as_object)
         .unwrap_or(&empty_map);
-    let credential = account
-        .get("credential")
-        .and_then(Value::as_object)
-        .map(|c| {
+    let credential = match account.get("credential").and_then(Value::as_object) {
+        Some(c) => {
             let name = c
                 .get("name")
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_owned();
-            let hint = read_vault_hint(routes, &name);
+            let hint = read_vault_hint(routes, &name).await;
             let managed = c.get("managed").and_then(Value::as_bool).unwrap_or(false);
-            json!({"name": name, "hint": hint, "managed": managed})
-        });
+            Some(json!({"name": name, "hint": hint, "managed": managed}))
+        }
+        None => None,
+    };
     let identity = account
         .get("identity")
         .and_then(Value::as_object)
@@ -2610,19 +2610,19 @@ async fn render_github_account_view(
         .get("poll")
         .and_then(Value::as_object)
         .unwrap_or(&empty_map);
-    let credential = account
-        .get("credential")
-        .and_then(Value::as_object)
-        .map(|c| {
+    let credential = match account.get("credential").and_then(Value::as_object) {
+        Some(c) => {
             let name = c
                 .get("name")
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_owned();
-            let hint = read_vault_hint(routes, &name);
+            let hint = read_vault_hint(routes, &name).await;
             let managed = c.get("managed").and_then(Value::as_bool).unwrap_or(false);
-            json!({"name": name, "hint": hint, "managed": managed})
-        });
+            Some(json!({"name": name, "hint": hint, "managed": managed}))
+        }
+        None => None,
+    };
     let api_base = account
         .get("apiBaseUrl")
         .and_then(Value::as_str)

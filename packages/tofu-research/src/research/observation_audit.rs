@@ -455,7 +455,6 @@ pub fn verify_observations(payload: &Value, protocol: &Value) -> Map<String, Val
         .and_then(|c| c.get("baseline"))
         .and_then(Value::as_object);
 
-    let mut context_valid = method.is_some() && baseline.is_some();
     let proto_dataset = protocol_obj
         .get("dataset")
         .and_then(Value::as_str)
@@ -469,9 +468,9 @@ pub fn verify_observations(payload: &Value, protocol: &Value) -> Map<String, Val
         .and_then(Value::as_str)
         .unwrap_or("");
 
-    if context_valid {
-        let m = method.unwrap();
-        let b = baseline.unwrap();
+    let mut validation_split = false;
+    let mut baseline_fairness = false;
+    if let (Some(m), Some(b)) = (method, baseline) {
         let check_ctx = |ctx: &Map<String, Value>| -> bool {
             ctx.get("dataset").and_then(Value::as_str) == Some(proto_dataset)
                 && ctx.get("metric").and_then(Value::as_str) == Some(proto_metric)
@@ -482,64 +481,49 @@ pub fn verify_observations(payload: &Value, protocol: &Value) -> Map<String, Val
                     .unwrap_or(false)
                 && ctx.get("evaluation_partition").and_then(Value::as_str) == Some("test")
         };
-        context_valid = !proto_dataset.is_empty()
-            && !proto_metric.is_empty()
-            && !proto_baseline.is_empty()
-            && check_ctx(m)
-            && check_ctx(b);
-    }
-    if context_valid {
-        let m = method.unwrap();
-        let b = baseline.unwrap();
         let check_sys_digest = |ctx: &Map<String, Value>| -> bool {
             match ctx.get("system_digest") {
                 None => true,
                 Some(v) => v.as_str().map(is_hex64).unwrap_or(false),
             }
         };
-        context_valid = check_sys_digest(m) && check_sys_digest(b);
-    }
-    if context_valid {
-        let m = method.unwrap();
-        let b = baseline.unwrap();
         let non_empty_sys = |ctx: &Map<String, Value>| -> bool {
             ctx.get("system")
                 .and_then(Value::as_str)
                 .map(|s| !s.trim().is_empty())
                 .unwrap_or(false)
         };
-        context_valid = b.get("system").and_then(Value::as_str) == Some(proto_baseline)
+        let context_valid = !proto_dataset.is_empty()
+            && !proto_metric.is_empty()
+            && !proto_baseline.is_empty()
+            && check_ctx(m)
+            && check_ctx(b)
+            && check_sys_digest(m)
+            && check_sys_digest(b)
+            && b.get("system").and_then(Value::as_str) == Some(proto_baseline)
             && non_empty_sys(m)
             && non_empty_sys(b);
-    }
 
-    let mut validation_split = false;
-    let mut baseline_fairness = false;
-    if context_valid {
-        let m = method.unwrap();
-        let b = baseline.unwrap();
-        let p_dig = partition_digest(partitions);
-        validation_split = p_valid
-            && m.get("split_digest").and_then(Value::as_str) == Some(p_dig.as_str())
-            && b.get("split_digest").and_then(Value::as_str) == Some(p_dig.as_str());
-        let unit = m.get("budget_unit").and_then(Value::as_str);
-        let m_budget = m.get("budget").and_then(value_as_finite_f64);
-        let b_budget = b.get("budget").and_then(value_as_finite_f64);
-        baseline_fairness = unit.map(|u| !u.trim().is_empty()).unwrap_or(false)
-            && m.get("dataset_digest") == b.get("dataset_digest")
-            && m.get("split_digest") == b.get("split_digest")
-            && validation_split
-            && b.get("budget_unit").and_then(Value::as_str) == unit
-            && m_budget.map(|v| v > 0.0).unwrap_or(false)
-            && b_budget.map(|v| v > 0.0).unwrap_or(false)
-            && m_budget == b_budget;
-    }
-    if let Some(raw_scope) = protocol_obj.get("measurement_scope") {
-        match normalize_measurement_scope(raw_scope) {
-            Ok(scope) => {
-                if context_valid {
-                    let m = method.unwrap();
-                    let b = baseline.unwrap();
+        if context_valid {
+            let p_dig = partition_digest(partitions);
+            validation_split = p_valid
+                && m.get("split_digest").and_then(Value::as_str) == Some(p_dig.as_str())
+                && b.get("split_digest").and_then(Value::as_str) == Some(p_dig.as_str());
+            let unit = m.get("budget_unit").and_then(Value::as_str);
+            let m_budget = m.get("budget").and_then(value_as_finite_f64);
+            let b_budget = b.get("budget").and_then(value_as_finite_f64);
+            baseline_fairness = unit.map(|u| !u.trim().is_empty()).unwrap_or(false)
+                && m.get("dataset_digest") == b.get("dataset_digest")
+                && m.get("split_digest") == b.get("split_digest")
+                && validation_split
+                && b.get("budget_unit").and_then(Value::as_str) == unit
+                && m_budget.map(|v| v > 0.0).unwrap_or(false)
+                && b_budget.map(|v| v > 0.0).unwrap_or(false)
+                && m_budget == b_budget;
+        }
+        if let Some(raw_scope) = protocol_obj.get("measurement_scope") {
+            match normalize_measurement_scope(raw_scope) {
+                Ok(scope) if context_valid => {
                     let s_ds = scope.get("dataset_digest");
                     let s_sp = scope.get("split_digest");
                     validation_split &= m.get("dataset_digest") == s_ds
@@ -558,14 +542,11 @@ pub fn verify_observations(payload: &Value, protocol: &Value) -> Map<String, Val
                             == scope.get("candidate_digest")
                             && b.get("system_digest") == scope.get("baseline_digest");
                     }
-                } else {
+                }
+                _ => {
                     validation_split = false;
                     baseline_fairness = false;
                 }
-            }
-            Err(_) => {
-                validation_split = false;
-                baseline_fairness = false;
             }
         }
     }
@@ -622,36 +603,35 @@ pub fn verify_observations(payload: &Value, protocol: &Value) -> Map<String, Val
     }
 
     let (aligned_m, aligned_b): (Vec<Value>, Vec<Value>) = if fmt == IDENTIFIED_FORMAT {
-        let mut aligned = Vec::with_capacity(2);
-        for (field, vals) in [("method_seeds", m_vals), ("baseline_seeds", b_vals)] {
-            let Some(id_arr) = samples.get(field).and_then(Value::as_array) else {
-                checks.insert("seeds".into(), Value::Bool(false));
-                return checks;
-            };
+        let align_for = |field: &str, vals: &[Value]| -> Option<Vec<Value>> {
+            let id_arr = samples.get(field).and_then(Value::as_array)?;
             if id_arr.len() != vals.len() {
-                checks.insert("seeds".into(), Value::Bool(false));
-                return checks;
+                return None;
             }
             let mut by_seed: HashMap<i64, Value> = HashMap::with_capacity(vals.len());
             for (id_val, val) in id_arr.iter().zip(vals.iter()) {
-                let Some(s) = as_exact_i64(id_val) else {
-                    checks.insert("seeds".into(), Value::Bool(false));
-                    return checks;
-                };
+                let s = as_exact_i64(id_val)?;
                 if by_seed.insert(s, val.clone()).is_some() {
-                    checks.insert("seeds".into(), Value::Bool(false));
-                    return checks;
+                    return None;
                 }
             }
             if by_seed.len() != seed_set.len() || !seed_set.iter().all(|s| by_seed.contains_key(s))
             {
-                checks.insert("seeds".into(), Value::Bool(false));
-                return checks;
+                return None;
             }
-            aligned.push(seeds.iter().map(|s| by_seed[s].clone()).collect());
-        }
-        let mut it = aligned.into_iter();
-        (it.next().unwrap(), it.next().unwrap())
+            seeds
+                .iter()
+                .map(|s| by_seed.get(s).cloned())
+                .collect::<Option<Vec<Value>>>()
+        };
+        let (Some(am), Some(ab)) = (
+            align_for("method_seeds", m_vals),
+            align_for("baseline_seeds", b_vals),
+        ) else {
+            checks.insert("seeds".into(), Value::Bool(false));
+            return checks;
+        };
+        (am, ab)
     } else if samples.contains_key("method_seeds") || samples.contains_key("baseline_seeds") {
         checks.insert("seeds".into(), Value::Bool(false));
         return checks;

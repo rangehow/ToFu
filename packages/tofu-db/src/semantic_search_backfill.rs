@@ -55,7 +55,11 @@ fn decode(bytes: &[u8]) -> io::Result<Checkpoint> {
         return Err(invalid("search backfill checkpoint is malformed"));
     }
     let state = Checkpoint {
-        generation: u64::from_be_bytes(bytes[8..16].try_into().unwrap()),
+        generation: u64::from_be_bytes(
+            bytes[8..16]
+                .try_into()
+                .map_err(|_| invalid("search backfill checkpoint is malformed"))?,
+        ),
         complete: bytes[16] == 1,
         cursor: bytes[17..].to_vec(),
     };

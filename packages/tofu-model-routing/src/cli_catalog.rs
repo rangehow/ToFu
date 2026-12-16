@@ -671,10 +671,11 @@ pub fn reconcile_local_cli_catalog(document: &Value, input: &CliCatalogInput) ->
         }
 
         let any_free = group.entries.iter().any(|e| e.free);
-        let offering_id = if let Some(&idx) =
-            existing_off_idx_by_model.get(&(creator_id.clone(), model_id.clone()))
+        let offering_id = if let Some(oobj) = existing_off_idx_by_model
+            .get(&(creator_id.clone(), model_id.clone()))
+            .and_then(|&idx| offerings.get_mut(idx))
+            .and_then(Value::as_object_mut)
         {
-            let oobj = offerings[idx].as_object_mut().unwrap();
             let oid = py_text_or_empty(oobj.get("offering_id"));
             oobj.insert("stale".into(), Value::Bool(false));
             oobj.insert("capabilities".into(), Value::Array(off_caps));
@@ -736,13 +737,15 @@ pub fn reconcile_local_cli_catalog(document: &Value, input: &CliCatalogInput) ->
                 .iter()
                 .map(|(_, eff, _)| Value::String(eff.clone()))
                 .collect();
-            let (default_effort, default_wire) = ranked_efforts
+            let Some((default_effort, default_wire)) = ranked_efforts
                 .iter()
                 .find(|(_, eff, _)| eff == "high")
                 .or_else(|| ranked_efforts.iter().find(|(_, eff, _)| eff == "medium"))
                 .or_else(|| ranked_efforts.first())
                 .map(|(_, eff, wire)| (eff.clone(), wire.clone()))
-                .unwrap();
+            else {
+                continue;
+            };
             let dep_id = deterministic_deployment_id(subscription, &offering_id, &default_wire);
             let mut dep = json!({
                 "deployment_id": dep_id,

@@ -119,7 +119,10 @@ impl PayloadHints {
         if bytes.len() < HEADER_BYTES + CHECKSUM_BYTES || &bytes[..8] != MAGIC {
             return;
         }
-        let count = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+        let Ok(count_bytes): Result<[u8; 4], _> = bytes[8..12].try_into() else {
+            return;
+        };
+        let count = u32::from_le_bytes(count_bytes) as usize;
         if count > MAX_ENTRIES || bytes.len() != HEADER_BYTES + count * ENTRY_BYTES + CHECKSUM_BYTES
         {
             return;
@@ -129,10 +132,12 @@ impl PayloadHints {
             return;
         }
         for entry in bytes[HEADER_BYTES..end].as_chunks::<ENTRY_BYTES>().0 {
-            self.remember(
-                BlockId(entry[..32].try_into().unwrap()),
-                Uuid::from_bytes(entry[32..].try_into().unwrap()),
-            );
+            let (Ok(block_bytes), Ok(uuid_bytes)): (Result<[u8; 32], _>, Result<[u8; 16], _>) =
+                (entry[..32].try_into(), entry[32..].try_into())
+            else {
+                return;
+            };
+            self.remember(BlockId(block_bytes), Uuid::from_bytes(uuid_bytes));
         }
         self.dirty = false;
     }

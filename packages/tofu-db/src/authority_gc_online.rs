@@ -20,14 +20,15 @@ use uuid::Uuid;
 
 mod subtree_cache;
 use subtree_cache::{
-    ActiveSubtreeRead, EpochMarks, PendingSubtreeWrite, SubtreeCacheKey, SubtreeMarkStore,
-    SUBTREE_CACHE_DIRECTORY,
+    ActiveSubtreeRead, EpochMarks, PendingInternalNode, PendingSubtreeWrite, SubtreeCacheKey,
+    SubtreeMarkStore, SUBTREE_CACHE_DIRECTORY,
 };
 
 use crate::authority::{AuthorityDatabase, OnlineGcCapture};
+#[cfg(test)]
+use crate::authority_gc::MAX_AUTHORITY_GC_PAYLOAD_SEGMENTS_SCANNED;
 use crate::authority_gc::{
-    AuthorityGarbageCollectionBudget, MAX_AUTHORITY_GC_PAYLOAD_SEGMENTS_SCANNED,
-    MIN_AUTHORITY_GC_PAYLOAD_COMPACTION_BLOCKS,
+    AuthorityGarbageCollectionBudget, MIN_AUTHORITY_GC_PAYLOAD_COMPACTION_BLOCKS,
 };
 use crate::backup::visit_semantic_value_references_deferring_blob;
 use crate::backup_gc::{is_spill_entry_name, SpillMarkSet};
@@ -36,7 +37,6 @@ use crate::block::{
     BlockId, BlockRemovalMetrics, BlockStore, BlockTemporaryFileCandidate, LooseRemoval,
 };
 use crate::engine::OnlineGcMarkSnapshot;
-#[cfg(test)]
 #[cfg(test)]
 use crate::entity::visit_entity_page_graphs_once_batched;
 use crate::entity::{visit_entity_page_graphs_incremental, LeafBatching};
@@ -53,8 +53,6 @@ use crate::vfs::{sync_directory_barrier, FileKind, Vfs};
 pub const ONLINE_GC_MIN_EPOCH_INTERVAL: Duration = Duration::from_secs(120);
 /// Idle backoff cap after an epoch that reclaimed nothing.
 const ONLINE_GC_MAX_IDLE_INTERVAL: Duration = Duration::from_secs(3600);
-/// Victim cap for one pressure consolidation merge.
-const PRESSURE_CONSOLIDATION_VICTIMS: usize = 8;
 
 const WORK_DIRECTORY: &str = "authority-gc/online";
 const MARKS_DIRECTORY: &str = "marks";
@@ -107,6 +105,9 @@ fn ensure_directory(path: &Path, parent: &Path, vfs: &dyn Vfs) -> io::Result<()>
 /// and standalone [`SpillMarkSet`] (used by unit specs).
 pub(crate) trait MarkSetQuery {
     fn retain_live_ids_per_segment(&self, segments: &mut [Vec<BlockId>]) -> io::Result<()>;
+    fn mark_fingerprint(&self) -> Option<[u8; 32]> {
+        None
+    }
 }
 
 impl MarkSetQuery for SpillMarkSet {
@@ -118,6 +119,10 @@ impl MarkSetQuery for SpillMarkSet {
 impl MarkSetQuery for EpochMarks {
     fn retain_live_ids_per_segment(&self, segments: &mut [Vec<BlockId>]) -> io::Result<()> {
         EpochMarks::retain_live_ids_per_segment(self, segments)
+    }
+
+    fn mark_fingerprint(&self) -> Option<[u8; 32]> {
+        Some(EpochMarks::mark_fingerprint(self))
     }
 }
 
@@ -268,6 +273,7 @@ struct IncrementalMarkOutcome {
     cross_epoch_skipped_pages: u64,
     reused_subtrees: Vec<SubtreeCacheKey>,
     new_subtrees: Vec<PendingSubtreeWrite>,
+    new_internals: Vec<PendingInternalNode>,
 }
 
 fn mark_entity_graphs_incremental(
@@ -418,12 +424,34 @@ fn mark_entity_graphs_incremental(
         }
     }
 
+    let new_internals = if subtree_store.is_some() {
+        graphs
+            .built_internals
+            .into_iter()
+            .filter(|node| node.complete_for_cache)
+            .map(|node| PendingInternalNode {
+                summary: node.summary,
+                children: node
+                    .children
+                    .into_iter()
+                    .map(|(root, discover_persistent_roots)| SubtreeCacheKey {
+                        root,
+                        discover_persistent_roots,
+                    })
+                    .collect(),
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
     Ok(IncrementalMarkOutcome {
         walked_pages: graphs.walked_pages,
         skipped_pages: graphs.skipped_pages,
         cross_epoch_skipped_pages: graphs.cross_epoch_skipped_pages,
         reused_subtrees: reused_subtrees.into_inner(),
         new_subtrees,
+        new_internals,
     })
 }
 
@@ -554,10 +582,38 @@ struct Epoch {
     redundant_copies_removed: u64,
     consolidations: u64,
     consolidated_victims: u64,
-    consolidation: Option<ConsolidationPlan>,
+    consolidations_planned: Vec<ConsolidationPlan>,
     /// Consolidation candidates: `(reference, confirmed_retained_blocks,
     /// confirmed_dead_blocks, confirmed_live_bytes)`.
     pressure_candidates: Vec<(PayloadSegmentReference, usize, usize, u64)>,
+    /// Exact fingerprint of this epoch's live mark set (excluding
+    /// `payload_manifest_block_id`) for cross-epoch unchanged-segment skipping.
+    mark_fingerprint: Option<[u8; 32]>,
+    /// Per-segment exact scan summaries produced by this epoch, carried into
+    /// `PreviousEpoch` so unchanged immutable segments skip re-scanning in O(1)
+    /// when `mark_fingerprint` is unchanged.
+    segment_scan_cache_next: BTreeMap<Uuid, CachedSegmentScan>,
+    /// Two-mark-confirmed dead-position bitsets for planned consolidation and
+    /// rewrite victims so Phase 4 builds replacements without re-reading marks.
+    planned_confirmed_dead_bits: BTreeMap<Uuid, Vec<u8>>,
+}
+
+/// Cached immutable-segment liveness summary from the previous epoch's mark
+/// set, keyed by `(segment_id, reference witnesses)` and valid whenever
+/// `mark_fingerprint` is unchanged.
+#[derive(Clone, Debug)]
+struct CachedSegmentScan {
+    file_bytes: u64,
+    block_count: u32,
+    first_block_id: BlockId,
+    last_block_id: BlockId,
+    digest: [u8; 32],
+    dead_bits: Vec<u8>,
+    dead_blocks: usize,
+    live_blocks: usize,
+    total_dead_bytes: u64,
+    total_live_bytes: u64,
+    contains_protected_manifest: bool,
 }
 
 /// What one completed mark walked and recorded; logged once per mark
@@ -598,13 +654,14 @@ struct ConsolidationPlan {
 
 /// One catalog segment under an epoch's mark (`retained_window`).
 struct WindowSegment {
-    /// Blocks that must be retained when rewriting/consolidating this segment:
-    /// every block live in this mark PLUS any newly-dead block that was not
-    /// yet dead in the previous epoch's mark (`all \ (dead_prev ∩ dead_curr)`).
-    confirmed_retained_ids: Vec<BlockId>,
+    /// Count of blocks that must be retained when rewriting/consolidating this
+    /// segment (`all \ (dead_prev ∩ dead_curr)`).
+    confirmed_retained_blocks: usize,
     digest: [u8; 32],
     /// Current-epoch dead bitset (1 bit per segment index position).
     dead_bits: Vec<u8>,
+    /// Two-mark-confirmed dead bitset (`dead_prev ∩ dead_curr`).
+    confirmed_dead_bits: Vec<u8>,
     dead_blocks: usize,
     confirmed_dead_blocks: usize,
     confirmed_dead_bytes: u64,
@@ -616,6 +673,7 @@ struct WindowSegment {
     total_live_bytes: u64,
     /// Total currently-live blocks in this segment under this epoch's mark.
     live_blocks: usize,
+    contains_protected_manifest: bool,
 }
 
 /// A consolidation with its victims' retained blocks, ready to build.
@@ -638,6 +696,9 @@ struct PreviousEpoch {
     orphan_observation: BTreeMap<String, u64>,
     segment_dead: BTreeMap<Uuid, [u8; 32]>,
     segment_dead_bits: BTreeMap<Uuid, Vec<u8>>,
+    mark_fingerprint: Option<[u8; 32]>,
+    payload_manifest_block_id: Option<BlockId>,
+    segment_scan_cache: BTreeMap<Uuid, CachedSegmentScan>,
 }
 
 /// One run of single-file deletion holds (docs/TOFUDB_ONLINE_GC.md, "One
@@ -950,6 +1011,9 @@ impl OnlineGarbageCollector {
                 orphan_observation: BTreeMap::new(),
                 segment_dead: BTreeMap::new(),
                 segment_dead_bits: BTreeMap::new(),
+                mark_fingerprint: None,
+                payload_manifest_block_id: None,
+                segment_scan_cache: BTreeMap::new(),
             },
             subtree_store: Arc::new(Mutex::new(None)),
             settled_state: None,
@@ -1299,7 +1363,10 @@ impl OnlineGarbageCollector {
         let capture_requested = Instant::now();
         let mutation_gen_at_capture = self.state_change_generation.load(Ordering::Acquire);
         enum CaptureDecision {
-            IdleSkip,
+            IdleSkip {
+                sweep_parked: bool,
+                blocks: Arc<BlockStore>,
+            },
             Run(
                 Box<(
                     OnlineGcCapture,
@@ -1330,14 +1397,15 @@ impl OnlineGarbageCollector {
                 let database = database_guard.gc_database()?;
                 let (capture_fingerprint, catalog_segments_len, has_pinned_roots) =
                     database.online_gc_state_fingerprint()?;
-                let has_parked = database
-                    .block_store_shared()
-                    .has_parked_segment_retirements();
+                let blocks_shared = database.block_store_shared();
+                let has_parked = blocks_shared.has_parked_segment_retirements();
                 if self.settled_state.as_ref() == Some(&capture_fingerprint)
-                    && !has_parked
                     && !self.catalog_pressure_expedited(catalog_segments_len)
                 {
-                    return Ok(CaptureDecision::IdleSkip);
+                    return Ok(CaptureDecision::IdleSkip {
+                        sweep_parked: has_parked,
+                        blocks: blocks_shared,
+                    });
                 }
                 let orphan_observation_inputs = database.online_gc_orphan_observation_inputs()?;
                 // Last: a successful capture opens the relink window, which
@@ -1361,7 +1429,15 @@ impl OnlineGarbageCollector {
         };
         let (capture, orphan_observation_inputs, capture_fingerprint, has_pinned_roots) =
             match decision {
-                CaptureDecision::IdleSkip => {
+                CaptureDecision::IdleSkip {
+                    sweep_parked,
+                    blocks,
+                } => {
+                    if sweep_parked {
+                        let _ = blocks.sweep_deferred_segment_retirements(
+                            crate::payload_segment::segment_retirement_delay(),
+                        );
+                    }
                     self.settled_mutation_generation = mutation_gen_at_capture;
                     self.note_idle_epoch_skipped(capture_requested.elapsed());
                     return Ok((OnlineGarbageCollectionOutcome::EpochComplete, false));
@@ -1407,8 +1483,11 @@ impl OnlineGarbageCollector {
             redundant_copies_removed: 0,
             consolidations: 0,
             consolidated_victims: 0,
-            consolidation: None,
+            consolidations_planned: Vec::new(),
             pressure_candidates: Vec::new(),
+            mark_fingerprint: None,
+            segment_scan_cache_next: BTreeMap::new(),
+            planned_confirmed_dead_bits: BTreeMap::new(),
         };
 
         // Phase 1b: superseded segment files. Their proof is the catalog,
@@ -1484,10 +1563,12 @@ impl OnlineGarbageCollector {
         self.previous.temp_candidate = epoch.temp_candidate_next.take();
         self.previous.segment_dead = std::mem::take(&mut epoch.segment_dead_next);
         self.previous.segment_dead_bits = std::mem::take(&mut epoch.segment_dead_bits_next);
+        self.previous.mark_fingerprint = epoch.mark_fingerprint;
+        self.previous.payload_manifest_block_id = epoch.capture.snapshot.payload_manifest_block_id;
+        self.previous.segment_scan_cache = std::mem::take(&mut epoch.segment_scan_cache_next);
         if let Some(marks) = epoch.marks.take() {
             let _ = marks.cleanup();
         }
-        let has_parked_retirements = blocks.has_parked_segment_retirements();
         let catalog_expedited = self.catalog_pressure_expedited(ending_catalog_segments);
         let made_reclaim_progress = epoch.reclaimed_bytes > 0
             || epoch.reclaimed_blocks > 0
@@ -1503,14 +1584,59 @@ impl OnlineGarbageCollector {
             || segment_reclaim.newly_observed_orphans > 0
             || has_unconfirmed_temp
             || epoch.has_confirmable_segment_work
-            || has_parked_retirements
             || segment_reclaim.failure.is_some();
         let found_work = catalog_expedited || made_reclaim_progress || has_pending_confirmation;
 
-        if !catalog_expedited && !has_pending_confirmation && !made_reclaim_progress {
-            self.settled_state = Some(capture_fingerprint);
-            self.settled_has_pins = has_pinned_roots;
-            self.settled_mutation_generation = mutation_gen_at_capture;
+        // An idle authority settles as soon as no confirmable work remains —
+        // including right after GC's own consolidation/reclaim/delete pass
+        // completes with zero concurrent user writes — so GC's own manifest
+        // updates and parked segment retirements never self-trigger another
+        // full mark-and-sweep epoch. Parked retirements are swept lock-free
+        // after their reader grace expires without running an epoch.
+        let unmergeable_under_pressure = self.catalog_pressure(ending_catalog_segments)
+            && epoch.consolidations == 0
+            && epoch.rewrite_victims.is_empty();
+        let more_pressure_consolidation =
+            self.catalog_pressure(ending_catalog_segments) && epoch.consolidations > 0;
+        let can_settle = !has_pending_confirmation
+            && !more_pressure_consolidation
+            && (!catalog_expedited || unmergeable_under_pressure);
+        if can_settle {
+            if !made_reclaim_progress {
+                self.settled_state = Some(capture_fingerprint);
+                self.settled_has_pins = has_pinned_roots;
+                self.settled_mutation_generation = mutation_gen_at_capture;
+            } else if self.previous.unlinked_loose.is_empty()
+                && self.state_change_generation.load(Ordering::Acquire) == mutation_gen_at_capture
+            {
+                if let Ok(guard) = database.lock() {
+                    if let Ok(db) = guard.gc_database() {
+                        if let Ok((post_fp, post_segments, post_pins)) =
+                            db.online_gc_state_fingerprint()
+                        {
+                            let user_state_unchanged =
+                                self.state_change_generation.load(Ordering::Acquire)
+                                    == mutation_gen_at_capture
+                                    && post_fp.authority_state_root
+                                        == capture_fingerprint.authority_state_root
+                                    && post_fp.history_and_wal_digest
+                                        == capture_fingerprint.history_and_wal_digest
+                                    && post_fp.pinned_roots_digest
+                                        == capture_fingerprint.pinned_roots_digest;
+                            let post_catalog_settled = !self
+                                .catalog_pressure_expedited(post_segments)
+                                || (self.catalog_pressure(post_segments)
+                                    && epoch.consolidations == 0
+                                    && epoch.rewrite_victims.is_empty());
+                            if user_state_unchanged && post_catalog_settled {
+                                self.settled_state = Some(post_fp);
+                                self.settled_has_pins = post_pins;
+                                self.settled_mutation_generation = mutation_gen_at_capture;
+                            }
+                        }
+                    }
+                }
+            }
         }
         self.note_epoch_finished(epoch.started.elapsed(), &epoch, &segment_reclaim);
         Ok((OnlineGarbageCollectionOutcome::EpochComplete, found_work))
@@ -1690,6 +1816,7 @@ impl OnlineGarbageCollector {
             MarkShape,
             Option<(PathBuf, Arc<dyn Vfs>, Vec<ActiveSubtreeRead>, u64, u64)>,
             u64,
+            [u8; 32],
         )> {
             // Each catalogued segment index is read once here, instead of a
             // witness walk plus a verified index open per block (TraversalReader).
@@ -1724,9 +1851,6 @@ impl OnlineGarbageCollector {
                 &|block_id| live_cell.borrow_mut().insert(block_id),
             )?;
             if let Some(manifest_id) = snapshot.history_manifest_block_id {
-                live_cell.borrow_mut().insert(manifest_id)?;
-            }
-            if let Some(manifest_id) = snapshot.payload_manifest_block_id {
                 live_cell.borrow_mut().insert(manifest_id)?;
             }
             for reference in &snapshot.history_segments {
@@ -1770,31 +1894,67 @@ impl OnlineGarbageCollector {
             for block_id in &snapshot.committed_block_ids {
                 live_cell.borrow_mut().insert(*block_id)?;
             }
-            let delta_metrics = live_cell.borrow_mut().finish()?;
 
-            let (subtree_attachment, total_references, total_new_spill_bytes) =
+            // Expand reused hierarchical Merkle cache hits before finishing
+            // `delta` so every skipped Level >= 2 internal page ID is recorded
+            // in `delta` and its descendant Level-0/1 spilled subtrees remain
+            // active.
+            let (mut active_leaf_keys, mut active_internal_keys) =
+                if let Some(store) = store_guard.as_ref() {
+                    store.expand_active_keys(&graphs.reused_subtrees, |internal_id| {
+                        stopped()?;
+                        live_cell.borrow_mut().insert(internal_id)
+                    })?
+                } else {
+                    (HashSet::new(), HashSet::new())
+                };
+            let delta_metrics = live_cell.borrow_mut().finish()?;
+            let delta_run_digests = live_cell.borrow().run_digests();
+            let manifest_ref_count = u64::from(snapshot.payload_manifest_block_id.is_some());
+
+            let (subtree_attachment, total_references, total_new_spill_bytes, mark_fingerprint) =
                 if let Some(store) = store_guard.as_mut() {
                     let (appended, new_subtree_spill_bytes) =
                         store.append_batch(graphs.new_subtrees)?;
-                    let mut active_keys: HashSet<SubtreeCacheKey> =
-                        HashSet::with_capacity(graphs.reused_subtrees.len() + appended.len());
-                    for key in &graphs.reused_subtrees {
-                        active_keys.insert(*key);
-                    }
                     for (key, _, _) in &appended {
-                        active_keys.insert(*key);
+                        active_leaf_keys.insert(*key);
                     }
-                    store.retain_only(&active_keys)?;
+                    store.insert_internals(
+                        graphs.new_internals,
+                        &active_leaf_keys,
+                        &mut active_internal_keys,
+                    );
+                    store.retain_only(&active_leaf_keys, &active_internal_keys)?;
+                    let mut sorted_leaf_keys: Vec<SubtreeCacheKey> =
+                        active_leaf_keys.iter().copied().collect();
+                    sorted_leaf_keys
+                        .sort_unstable_by_key(|k| (k.root, k.discover_persistent_roots));
+                    let mut fp_hasher = blake3::Hasher::new();
+                    fp_hasher.update(b"tofu-db:online-gc:mark-fp:v1\0");
+                    fp_hasher.update(&(sorted_leaf_keys.len() as u64).to_le_bytes());
+                    for key in &sorted_leaf_keys {
+                        fp_hasher.update(&key.root.0);
+                        fp_hasher.update(&[u8::from(key.discover_persistent_roots)]);
+                    }
+                    fp_hasher.update(&(delta_run_digests.len() as u64).to_le_bytes());
+                    for digest in &delta_run_digests {
+                        fp_hasher.update(digest);
+                    }
+                    let mark_fingerprint = *fp_hasher.finalize().as_bytes();
+
                     let mut active_reads: Vec<ActiveSubtreeRead> =
-                        Vec::with_capacity(active_keys.len());
+                        Vec::with_capacity(sorted_leaf_keys.len());
                     let mut subtree_references = 0_u64;
-                    for key in &active_keys {
+                    for key in &sorted_leaf_keys {
                         if let Some((read, raw_refs)) = store.active_read(*key) {
                             active_reads.push(read);
                             subtree_references = subtree_references.saturating_add(raw_refs);
                         }
                     }
-                    let total_refs = delta_metrics.references.saturating_add(subtree_references);
+                    let total_refs = delta_metrics
+                        .references
+                        .saturating_add(subtree_references)
+                        .saturating_add(manifest_ref_count);
                     let total_spill = delta_metrics
                         .spill_bytes
                         .saturating_add(new_subtree_spill_bytes);
@@ -1807,9 +1967,22 @@ impl OnlineGarbageCollector {
                             new_subtree_spill_bytes,
                         )
                     });
-                    (attachment, total_refs, total_spill)
+                    (attachment, total_refs, total_spill, mark_fingerprint)
                 } else {
-                    (None, delta_metrics.references, delta_metrics.spill_bytes)
+                    let mut fp_hasher = blake3::Hasher::new();
+                    fp_hasher.update(b"tofu-db:online-gc:mark-fp:v1\0");
+                    fp_hasher.update(&0_u64.to_le_bytes());
+                    fp_hasher.update(&(delta_run_digests.len() as u64).to_le_bytes());
+                    for digest in &delta_run_digests {
+                        fp_hasher.update(digest);
+                    }
+                    let mark_fingerprint = *fp_hasher.finalize().as_bytes();
+                    (
+                        None,
+                        delta_metrics.references.saturating_add(manifest_ref_count),
+                        delta_metrics.spill_bytes,
+                        mark_fingerprint,
+                    )
                 };
             Ok((
                 MarkShape {
@@ -1822,11 +1995,13 @@ impl OnlineGarbageCollector {
                 },
                 subtree_attachment,
                 graphs.cross_epoch_skipped_pages,
+                mark_fingerprint,
             ))
         })();
         drop(store_guard);
         match mark_result {
-            Ok((shape, subtree_attachment, cross_epoch_skipped_pages)) => {
+            Ok((shape, subtree_attachment, cross_epoch_skipped_pages, mark_fingerprint)) => {
+                let payload_manifest_block_id = epoch.capture.snapshot.payload_manifest_block_id;
                 let epoch_marks = match subtree_attachment {
                     Some((
                         spill_path,
@@ -1836,14 +2011,20 @@ impl OnlineGarbageCollector {
                         new_subtree_spill_bytes,
                     )) => EpochMarks::new(
                         live,
+                        payload_manifest_block_id,
                         Some(spill_path),
                         Some(spill_vfs),
                         active_reads,
+                        mark_fingerprint,
                         subtree_references,
                         new_subtree_spill_bytes,
                         Some(Arc::clone(&self.subtree_store)),
                     ),
-                    None => EpochMarks::from_delta_only(live),
+                    None => EpochMarks::from_delta_only(
+                        live,
+                        payload_manifest_block_id,
+                        mark_fingerprint,
+                    ),
                 };
                 crate::engine_log::info(
                     "online_gc",
@@ -1860,6 +2041,7 @@ impl OnlineGarbageCollector {
                     ),
                 );
                 epoch.cross_epoch_skipped_pages = cross_epoch_skipped_pages;
+                epoch.mark_fingerprint = Some(mark_fingerprint);
                 epoch.marks = Some(epoch_marks);
                 Ok(shape)
             }
@@ -1944,134 +2126,175 @@ impl OnlineGarbageCollector {
         let mut holds = SingleFileHolds::new(blocks, Duration::ZERO, stop);
         let mut copies_removed = BlockRemovalMetrics::default();
         let mut victims_removed = BlockRemovalMetrics::default();
-        let result = blocks.visit_block_shards(|shard, block_ids| {
-            if stop.load(Ordering::Acquire) {
-                return Err(would_block("online GC epoch stopped"));
-            }
-            if block_ids.is_empty() {
-                return Ok(());
-            }
-            let live_for_shard = marks.live_for_shard(shard)?;
-            let previous_for_shard = match self.previous.suspects.as_ref() {
-                Some(previous) => previous.live_for_shard(shard)?,
-                None => Vec::new(),
-            };
-            // Live blocks of this shard whose loose file is a redundant
-            // copy, with the catalogued segment that holds each.
-            let mut redundant_copies = Vec::new();
-            let mut victims = Vec::new();
-            for block_id in block_ids {
+        // Batch non-empty loose shards up to `MAX_SEGMENT_BLOCKS` IDs so
+        // checking all loose files across 256 shards reads `EpochMarks` at
+        // most once (and zero times when no loose files exist) instead of
+        // scanning every small Level-1 subtree 256 separate times.
+        let mut pending_shards: Vec<(u8, Vec<BlockId>)> = Vec::new();
+        let mut pending_total = 0_usize;
+        let mut flush_batch =
+            |pending: &mut Vec<(u8, Vec<BlockId>)>, pending_len: &mut usize| -> io::Result<()> {
+                if pending.is_empty() {
+                    return Ok(());
+                }
                 if stop.load(Ordering::Acquire) {
                     return Err(would_block("online GC epoch stopped"));
                 }
-                if current_payload_manifest == Some(block_id)
-                    || live_for_shard.binary_search(&block_id).is_ok()
-                {
-                    // One exact membership probe per live block while
-                    // either of its uses is open: a block the catalog
-                    // already holds is a redundant copy; any other is a
-                    // compaction candidate once its size fits a segment,
-                    // and only compaction sizes a block.
-                    if !(copies_open || compaction_open) {
-                        continue;
+                let batch = std::mem::take(pending);
+                *pending_len = 0;
+                let mut live_batches: Vec<Vec<BlockId>> =
+                    batch.iter().map(|(_, ids)| ids.clone()).collect();
+                marks.retain_live_ids_per_segment(&mut live_batches)?;
+                for ((shard, block_ids), live_for_shard) in batch.into_iter().zip(live_batches) {
+                    if stop.load(Ordering::Acquire) {
+                        return Err(would_block("online GC epoch stopped"));
                     }
-                    if let Some(segment_id) = blocks.catalogued_payload_segment(block_id)? {
-                        if copies_open {
-                            redundant_copies.push((block_id, segment_id));
+                    let previous_for_shard = match self.previous.suspects.as_ref() {
+                        Some(previous) => previous.live_for_shard(shard)?,
+                        None => Vec::new(),
+                    };
+                    // Live blocks of this shard whose loose file is a redundant
+                    // copy, with the catalogued segment that holds each.
+                    let mut redundant_copies = Vec::new();
+                    let mut victims = Vec::new();
+                    for block_id in block_ids {
+                        if stop.load(Ordering::Acquire) {
+                            return Err(would_block("online GC epoch stopped"));
                         }
-                        continue;
-                    }
-                    if compaction_open {
-                        let block_bytes = blocks.block_file_bytes(block_id)?;
-                        if block_bytes <= compaction_byte_limit {
-                            // A block the open segment cannot take closes
-                            // it: pack that segment, then open the next.
-                            if epoch.compaction_ids.len() == MAX_SEGMENT_BLOCKS
-                                || compaction_bytes + block_bytes > compaction_byte_limit
-                            {
-                                // Any error but a stop ends compaction
-                                // only; the suspects still complete.
-                                compaction_open = match self
-                                    .pack_compaction_segment(database, epoch, blocks, stop)
-                                {
-                                    Err(error) if !stop.load(Ordering::Acquire) => {
-                                        epoch.scan_failure.get_or_insert(error);
-                                        false
-                                    }
-                                    packed => packed?,
-                                };
-                                compaction_bytes = 0;
+                        if current_payload_manifest == Some(block_id)
+                            || live_for_shard.binary_search(&block_id).is_ok()
+                        {
+                            // One exact membership probe per live block while
+                            // either of its uses is open: a block the catalog
+                            // already holds is a redundant copy; any other is a
+                            // compaction candidate once its size fits a segment,
+                            // and only compaction sizes a block.
+                            if !(copies_open || compaction_open) {
+                                continue;
+                            }
+                            if let Some(segment_id) = blocks.catalogued_payload_segment(block_id)? {
+                                if copies_open {
+                                    redundant_copies.push((block_id, segment_id));
+                                }
+                                continue;
                             }
                             if compaction_open {
-                                epoch.compaction_ids.push(block_id);
-                                compaction_bytes += block_bytes;
+                                let block_bytes = blocks.block_file_bytes(block_id)?;
+                                if block_bytes <= compaction_byte_limit {
+                                    // A block the open segment cannot take closes
+                                    // it: pack that segment, then open the next.
+                                    if epoch.compaction_ids.len() == MAX_SEGMENT_BLOCKS
+                                        || compaction_bytes + block_bytes > compaction_byte_limit
+                                    {
+                                        // Any error but a stop ends compaction
+                                        // only; the suspects still complete.
+                                        compaction_open = match self
+                                            .pack_compaction_segment(database, epoch, blocks, stop)
+                                        {
+                                            Err(error) if !stop.load(Ordering::Acquire) => {
+                                                epoch.scan_failure.get_or_insert(error);
+                                                false
+                                            }
+                                            packed => packed?,
+                                        };
+                                        compaction_bytes = 0;
+                                    }
+                                    if compaction_open {
+                                        epoch.compaction_ids.push(block_id);
+                                        compaction_bytes += block_bytes;
+                                    }
+                                }
                             }
+                            continue;
+                        }
+                        suspects_next.insert(block_id)?;
+                        // A block unlinked after `previous` was observed can be
+                        // listed again only as a fresh write, which no relink
+                        // decision records; it confirms from this scan instead.
+                        if previous_for_shard.binary_search(&block_id).is_err()
+                            || self
+                                .previous
+                                .unlinked_loose
+                                .binary_search(&block_id)
+                                .is_ok()
+                        {
+                            epoch.newly_observed_loose_suspects += 1;
+                            continue;
+                        }
+                        victims.push(block_id);
+                    }
+                    // The shard's redundant copies and confirmed victims go before
+                    // the next shard is listed, so their IDs never outgrow one
+                    // shard and no count bounds what one epoch reclaims.
+                    if !redundant_copies.is_empty() && copies_open {
+                        let before = holds.removed;
+                        let removed =
+                            self.remove_loose_copies(database, &mut holds, redundant_copies, stop);
+                        copies_removed.blocks_removed +=
+                            holds.removed.blocks_removed - before.blocks_removed;
+                        copies_removed.bytes_removed +=
+                            holds.removed.bytes_removed - before.bytes_removed;
+                        if let Err(error) = removed {
+                            if stop.load(Ordering::Acquire) {
+                                return Err(error);
+                            }
+                            // Any error but a stop ends copy removal only; the
+                            // suspects still complete.
+                            epoch.scan_failure.get_or_insert(error);
+                            copies_open = false;
                         }
                     }
-                    continue;
-                }
-                suspects_next.insert(block_id)?;
-                // A block unlinked after `previous` was observed can be
-                // listed again only as a fresh write, which no relink
-                // decision records; it confirms from this scan instead.
-                if previous_for_shard.binary_search(&block_id).is_err()
-                    || self
-                        .previous
-                        .unlinked_loose
-                        .binary_search(&block_id)
-                        .is_ok()
-                {
-                    epoch.newly_observed_loose_suspects += 1;
-                    continue;
-                }
-                victims.push(block_id);
-            }
-            // The shard's redundant copies and confirmed victims go before
-            // the next shard is listed, so their IDs never outgrow one
-            // shard and no count bounds what one epoch reclaims.
-            if !redundant_copies.is_empty() && copies_open {
-                let before = holds.removed;
-                let removed =
-                    self.remove_loose_copies(database, &mut holds, redundant_copies, stop);
-                copies_removed.blocks_removed +=
-                    holds.removed.blocks_removed - before.blocks_removed;
-                copies_removed.bytes_removed += holds.removed.bytes_removed - before.bytes_removed;
-                if let Err(error) = removed {
-                    if stop.load(Ordering::Acquire) {
-                        return Err(error);
+                    if !victims.is_empty() && victims_open {
+                        epoch.confirmed_loose_planned = true;
+                        let before = holds.removed;
+                        let deleted = self.delete_victims(
+                            database,
+                            &mut holds,
+                            victims,
+                            &mut epoch.unlinked_loose,
+                            stop,
+                        );
+                        victims_removed.blocks_removed +=
+                            holds.removed.blocks_removed - before.blocks_removed;
+                        victims_removed.bytes_removed +=
+                            holds.removed.bytes_removed - before.bytes_removed;
+                        if let Err(error) = deleted {
+                            if stop.load(Ordering::Acquire) {
+                                return Err(error);
+                            }
+                            // Any error but a stop ends victim deletion only; the
+                            // suspects still complete, and the victims it left
+                            // confirm again next epoch.
+                            epoch.scan_failure.get_or_insert(error);
+                            victims_open = false;
+                        }
                     }
-                    // Any error but a stop ends copy removal only; the
-                    // suspects still complete.
-                    epoch.scan_failure.get_or_insert(error);
-                    copies_open = false;
                 }
-            }
-            if !victims.is_empty() && victims_open {
-                epoch.confirmed_loose_planned = true;
-                let before = holds.removed;
-                let deleted = self.delete_victims(
-                    database,
-                    &mut holds,
-                    victims,
-                    &mut epoch.unlinked_loose,
-                    stop,
-                );
-                victims_removed.blocks_removed +=
-                    holds.removed.blocks_removed - before.blocks_removed;
-                victims_removed.bytes_removed += holds.removed.bytes_removed - before.bytes_removed;
-                if let Err(error) = deleted {
-                    if stop.load(Ordering::Acquire) {
-                        return Err(error);
+                Ok(())
+            };
+        let result = blocks
+            .visit_block_shards(|shard, mut block_ids| {
+                if stop.load(Ordering::Acquire) {
+                    return Err(would_block("online GC epoch stopped"));
+                }
+                if block_ids.is_empty() {
+                    return Ok(());
+                }
+                block_ids.sort_unstable();
+                block_ids.dedup();
+                for chunk in block_ids.chunks(MAX_SEGMENT_BLOCKS) {
+                    if pending_total > 0 && pending_total + chunk.len() > MAX_SEGMENT_BLOCKS {
+                        flush_batch(&mut pending_shards, &mut pending_total)?;
                     }
-                    // Any error but a stop ends victim deletion only; the
-                    // suspects still complete, and the victims it left
-                    // confirm again next epoch.
-                    epoch.scan_failure.get_or_insert(error);
-                    victims_open = false;
+                    pending_total += chunk.len();
+                    pending_shards.push((shard, chunk.to_vec()));
+                    if pending_total >= MAX_SEGMENT_BLOCKS {
+                        flush_batch(&mut pending_shards, &mut pending_total)?;
+                    }
                 }
-            }
-            Ok(())
-        });
+                Ok(())
+            })
+            .and_then(|()| flush_batch(&mut pending_shards, &mut pending_total));
         epoch.redundant_copies_removed = copies_removed.blocks_removed;
         epoch.reclaimed_blocks += victims_removed.blocks_removed;
         epoch.reclaimed_bytes += copies_removed.bytes_removed + victims_removed.bytes_removed;
@@ -2107,10 +2330,14 @@ impl OnlineGarbageCollector {
         segments_len >= self.catalog_expedite_floor
     }
 
-    /// Picks up to PRESSURE_CONSOLIDATION_VICTIMS small/dead-heavy segments
-    /// whose retained content fits the temporary budget into one merge.
+    /// Packs small/dead-heavy segments into disjoint format-bounded
+    /// replacement segments (up to `MAX_SEGMENT_BLOCKS` and `byte_limit` per
+    /// group, with zero arbitrary victim-count cap) until the projected
+    /// catalog count drops below `catalog_pressure_floor` or no further
+    /// mergeable pair exists. Eliminates the O(N^2) snowball loop of merging
+    /// a tiny fixed slice per epoch.
     fn plan_consolidation(&self, epoch: &mut Epoch, segments_len: usize) {
-        if !self.catalog_pressure(segments_len) || epoch.consolidation.is_some() {
+        if !self.catalog_pressure(segments_len) || !epoch.consolidations_planned.is_empty() {
             return;
         }
         let mut candidates: Vec<_> = epoch.pressure_candidates.clone();
@@ -2119,23 +2346,15 @@ impl OnlineGarbageCollector {
         candidates.sort_by_key(|(reference, _retained, _dead, live_bytes)| {
             (*live_bytes, reference.file_bytes)
         });
-        let mut victims = Vec::new();
-        let mut retained_bytes = 0_u64;
-        let mut retained_blocks = 0_usize;
-        // The replacement is one segment: its retained union must fit the
-        // segment format (blocks and payload bytes) and temporary budget. Use
-        // the exact measured `live_bytes` (plus segment index framing) instead
-        // of full `reference.file_bytes` so mostly-dead large segments can
-        // consolidate cleanly.
         let byte_limit = self
             .budget
             .maximum_temporary_bytes
             .min(MAX_SEGMENT_PAYLOAD_BYTES);
+        let max_victims = crate::payload_segment::MAX_DEFERRED_RETIREMENTS;
+        let mut victims = Vec::new();
+        let mut retained_bytes = 0_u64;
+        let mut retained_blocks = 0_usize;
         for (reference, retained, _, live_bytes) in candidates {
-            if victims.len() >= PRESSURE_CONSOLIDATION_VICTIMS {
-                break;
-            }
-            // A fully dead victim adds nothing to the replacement.
             let next_bytes = if retained == 0 {
                 retained_bytes
             } else {
@@ -2148,24 +2367,43 @@ impl OnlineGarbageCollector {
             victims.push(reference);
             retained_bytes = next_bytes;
             retained_blocks = next_blocks;
+            let replacement_slots = usize::from(retained_blocks > 0);
+            let projected_segments = segments_len
+                .saturating_sub(victims.len())
+                .saturating_add(replacement_slots);
+            if victims.len() >= max_victims
+                || (victims.len() >= 2 && !self.catalog_pressure(projected_segments))
+            {
+                break;
+            }
         }
         if victims.len() >= 2 {
-            // Consolidation subsumes a rewrite that shares a victim; never
+            let consolidated_ids: HashSet<Uuid> =
+                victims.iter().map(|victim| victim.segment_id).collect();
+            // Consolidation subsumes any rewrite that shares a victim; never
             // run both against the same segment in one epoch.
-            epoch.rewrite_victims.retain(|reference| {
-                !victims
-                    .iter()
-                    .any(|victim| victim.segment_id == reference.segment_id)
-            });
+            epoch
+                .rewrite_victims
+                .retain(|reference| !consolidated_ids.contains(&reference.segment_id));
             epoch.rewrite_planned = !epoch.rewrite_victims.is_empty();
-            epoch.consolidation = Some(ConsolidationPlan { victims });
+            epoch.consolidations_planned = vec![ConsolidationPlan { victims }];
         }
+        // Keep only confirmed dead bitsets needed by planned Phase-4 victims.
+        let planned_ids: HashSet<Uuid> = epoch
+            .consolidations_planned
+            .iter()
+            .flat_map(|plan| plan.victims.iter().map(|v| v.segment_id))
+            .chain(epoch.rewrite_victims.iter().map(|r| r.segment_id))
+            .collect();
+        epoch
+            .planned_confirmed_dead_bits
+            .retain(|id, _| planned_ids.contains(id));
     }
 
-    /// Each segment's retained blocks under `marks` (the installed catalog's
+    /// Each segment's liveness summary under `marks` (the installed catalog's
     /// protected manifest block always retained) and the digest of its dead
-    /// set, for at most one window of segments: one pass over the mark runs
-    /// answers the whole window, whose ID lists bound its memory.
+    /// set, for one budget-bounded batch of segments: one pass over the mark
+    /// runs answers the whole batch with O(1) hash-table probes per live ID.
     fn retained_window<M: MarkSetQuery>(
         &self,
         epoch: &Epoch,
@@ -2195,20 +2433,24 @@ impl OnlineGarbageCollector {
             .iter()
             .zip(window.into_iter().zip(retained_window).zip(lengths))
             .map(|(reference, ((block_ids, mut retained_ids), lengths))| {
+                let mut contains_protected_manifest = false;
                 if let Some(protected) = epoch
                     .capture
                     .snapshot
                     .payload_manifest_block_id
                     .filter(|id| block_ids.binary_search(id).is_ok())
                 {
+                    contains_protected_manifest = true;
                     if let Err(position) = retained_ids.binary_search(&protected) {
                         retained_ids.insert(position, protected);
                     }
                 }
                 let digest = dead_set_digest(&block_ids, &retained_ids);
                 let prev_bits = self.previous.segment_dead_bits.get(&reference.segment_id);
-                let mut dead_bits = vec![0_u8; block_ids.len().div_ceil(8)];
-                let mut confirmed_retained_ids = Vec::with_capacity(retained_ids.len());
+                let bitset_len = block_ids.len().div_ceil(8);
+                let mut dead_bits = vec![0_u8; bitset_len];
+                let mut confirmed_dead_bits = vec![0_u8; bitset_len];
+                let mut confirmed_retained_blocks = 0_usize;
                 let mut dead_blocks = 0_usize;
                 let mut live_blocks = 0_usize;
                 let mut confirmed_dead_blocks = 0_usize;
@@ -2229,7 +2471,7 @@ impl OnlineGarbageCollector {
                     if is_live_now {
                         live_blocks += 1;
                         total_live_bytes += u64::from(length);
-                        confirmed_retained_ids.push(*block_id);
+                        confirmed_retained_blocks += 1;
                         confirmed_live_bytes += u64::from(length);
                     } else {
                         dead_blocks += 1;
@@ -2241,18 +2483,20 @@ impl OnlineGarbageCollector {
                         if was_dead_prev {
                             confirmed_dead_blocks += 1;
                             confirmed_dead_bytes += u64::from(length);
+                            confirmed_dead_bits[pos >> 3] |= 1_u8 << (pos & 7);
                         } else {
                             // First-mark dead only: retain safely until confirmed
                             // dead by a second consecutive mark (rule S1).
-                            confirmed_retained_ids.push(*block_id);
+                            confirmed_retained_blocks += 1;
                             confirmed_live_bytes += u64::from(length);
                         }
                     }
                 }
                 WindowSegment {
-                    confirmed_retained_ids,
+                    confirmed_retained_blocks,
                     digest,
                     dead_bits,
+                    confirmed_dead_bits,
                     dead_blocks,
                     confirmed_dead_blocks,
                     confirmed_dead_bytes,
@@ -2260,16 +2504,61 @@ impl OnlineGarbageCollector {
                     total_dead_bytes,
                     total_live_bytes,
                     live_blocks,
+                    contains_protected_manifest,
                 }
             })
             .collect())
     }
 
-    /// Plans reclamation over the whole installed catalog, one window of
-    /// `MAX_AUTHORITY_GC_PAYLOAD_SEGMENTS_SCANNED` segments at a time: every
-    /// segment whose dead set the previous mark saw identically is a victim
-    /// (rule S1), not only one per epoch (docs/TOFUDB_ONLINE_GC.md, "Every
-    /// confirmed segment is reclaimed each epoch").
+    /// Reconstructs exact confirmed retained `BlockId`s for one planned Phase-4
+    /// victim directly from its verified segment index and the confirmed dead
+    /// bitset recorded during `scan_segment_window` (zero re-reads of
+    /// `EpochMarks`).
+    fn retained_ids_for_victim<M: MarkSetQuery>(
+        &self,
+        epoch: &Epoch,
+        blocks: &Arc<BlockStore>,
+        marks: &M,
+        reference: &PayloadSegmentReference,
+        stop: &AtomicBool,
+    ) -> io::Result<Vec<BlockId>> {
+        if stop.load(Ordering::Acquire) {
+            return Err(would_block("online GC epoch stopped"));
+        }
+        let store = blocks.payload_segment_store()?;
+        let (block_ids, _) = store.verified_index_block_ids_and_lengths(reference)?;
+        let confirmed_dead_bits = if let Some(bits) =
+            epoch.planned_confirmed_dead_bits.get(&reference.segment_id)
+        {
+            bits.clone()
+        } else {
+            let mut window =
+                self.retained_window(epoch, blocks, marks, std::slice::from_ref(reference), stop)?;
+            window
+                .pop()
+                .map(|segment| segment.confirmed_dead_bits)
+                .unwrap_or_default()
+        };
+        let protected = epoch.capture.snapshot.payload_manifest_block_id;
+        let mut retained = Vec::with_capacity(block_ids.len());
+        for (pos, block_id) in block_ids.into_iter().enumerate() {
+            let confirmed_dead = confirmed_dead_bits
+                .get(pos >> 3)
+                .is_some_and(|byte| (byte & (1_u8 << (pos & 7))) != 0);
+            if !confirmed_dead || protected == Some(block_id) {
+                retained.push(block_id);
+            }
+        }
+        Ok(retained)
+    }
+
+    /// Plans reclamation over the whole installed catalog:
+    /// 1. When `marks.mark_fingerprint()` matches the previous epoch, unchanged
+    ///    immutable segments reuse their exact cached liveness summary in O(1)
+    ///    (zero `EpochMarks` reads, zero segment index reads).
+    /// 2. Uncached segments are scanned in budget-sized batches (bounded by
+    ///    `self.budget.maximum_temporary_bytes`) using O(1) hash-table probes
+    ///    instead of re-reading the full mark spill once every 16 segments.
     fn scan_segment_window<M: MarkSetQuery>(
         &self,
         epoch: &mut Epoch,
@@ -2282,13 +2571,25 @@ impl OnlineGarbageCollector {
         };
         let manifest_segments_len = manifest.segments.len();
         let references = manifest.segments;
-        for selected in references.chunks(MAX_AUTHORITY_GC_PAYLOAD_SEGMENTS_SCANNED) {
-            let window = self.retained_window(epoch, blocks, marks, selected, stop)?;
-            for (reference, segment) in selected.iter().zip(window) {
+        let can_reuse_scan_cache = marks.mark_fingerprint().is_some()
+            && marks.mark_fingerprint() == self.previous.mark_fingerprint;
+        let curr_manifest_id = epoch.capture.snapshot.payload_manifest_block_id;
+        // `PayloadManifest` blocks are written loose, so in the normal case
+        // `catalogued_payload_segment` answers `None` in O(1) via the packed
+        // filter / location table without false-positive hash-range overlaps.
+        let curr_manifest_is_packed = match curr_manifest_id {
+            Some(id) => blocks.catalogued_payload_segment(id)?.is_some(),
+            None => false,
+        };
+
+        let mut uncached: Vec<PayloadSegmentReference> = Vec::new();
+        let record_segment =
+            |epoch: &mut Epoch, reference: &PayloadSegmentReference, segment: WindowSegment| {
                 let WindowSegment {
-                    confirmed_retained_ids,
+                    confirmed_retained_blocks,
                     digest,
                     dead_bits,
+                    confirmed_dead_bits,
                     dead_blocks: dead,
                     confirmed_dead_blocks,
                     confirmed_dead_bytes,
@@ -2296,7 +2597,24 @@ impl OnlineGarbageCollector {
                     total_dead_bytes,
                     total_live_bytes,
                     live_blocks,
+                    contains_protected_manifest,
                 } = segment;
+                epoch.segment_scan_cache_next.insert(
+                    reference.segment_id,
+                    CachedSegmentScan {
+                        file_bytes: reference.file_bytes,
+                        block_count: reference.block_count,
+                        first_block_id: reference.first_block_id,
+                        last_block_id: reference.last_block_id,
+                        digest,
+                        dead_bits: dead_bits.clone(),
+                        dead_blocks: dead,
+                        live_blocks,
+                        total_dead_bytes,
+                        total_live_bytes,
+                        contains_protected_manifest,
+                    },
+                );
                 let confirmed = confirmed_dead_blocks > 0;
                 if dead != 0 {
                     epoch.segment_dead_next.insert(reference.segment_id, digest);
@@ -2315,34 +2633,104 @@ impl OnlineGarbageCollector {
                 if unconfirmed_dead && actionable_when_confirmed {
                     epoch.has_confirmable_segment_work = true;
                 }
-                // Catalog-pressure consolidation candidates: any segment with
-                // two-mark-confirmed dead content, or a small fully-live file
-                // (nothing excluded, so no fence question at all).
-                if self.catalog_pressure(manifest_segments_len)
+                let is_pressure_candidate = self.catalog_pressure(manifest_segments_len)
                     && (confirmed
                         || (dead == 0
-                            && reference.file_bytes <= self.budget.maximum_temporary_bytes / 4))
-                {
+                            && reference.file_bytes <= self.budget.maximum_temporary_bytes / 4));
+                if is_pressure_candidate {
                     epoch.pressure_candidates.push((
                         *reference,
-                        confirmed_retained_ids.len(),
+                        confirmed_retained_blocks,
                         confirmed_dead_blocks,
                         confirmed_live_bytes,
                     ));
                 }
-                // A rewrite copies the retained live bytes to free the
-                // two-mark-confirmed dead ones, so it runs once a segment frees
-                // at least what it copies and the replacement payload fits the
-                // temporary disk budget.
-                if confirmed
-                    && (confirmed_retained_ids.is_empty()
+                let is_rewrite_victim = confirmed
+                    && (confirmed_retained_blocks == 0
                         || (confirmed_dead_bytes >= confirmed_live_bytes
-                            && confirmed_live_bytes <= self.budget.maximum_temporary_bytes))
-                {
+                            && confirmed_live_bytes <= self.budget.maximum_temporary_bytes));
+                if is_rewrite_victim {
                     epoch.rewrite_planned = true;
                     epoch.rewrite_victims.push(*reference);
                 }
+                if is_pressure_candidate || is_rewrite_victim {
+                    epoch
+                        .planned_confirmed_dead_bits
+                        .insert(reference.segment_id, confirmed_dead_bits);
+                }
+            };
+
+        for reference in &references {
+            if stop.load(Ordering::Acquire) {
+                return Err(would_block("online GC epoch stopped"));
             }
+            let cached_hit = if can_reuse_scan_cache && !curr_manifest_is_packed {
+                self.previous
+                    .segment_scan_cache
+                    .get(&reference.segment_id)
+                    .filter(|cached| {
+                        !cached.contains_protected_manifest
+                            && cached.file_bytes == reference.file_bytes
+                            && cached.block_count == reference.block_count
+                            && cached.first_block_id == reference.first_block_id
+                            && cached.last_block_id == reference.last_block_id
+                            && (cached.dead_blocks == 0
+                                || self.previous.segment_dead_bits.get(&reference.segment_id)
+                                    == Some(&cached.dead_bits))
+                    })
+            } else {
+                None
+            };
+            if let Some(cached) = cached_hit {
+                // Live set is bit-for-bit identical to the previous epoch, so
+                // every dead block from `cached.dead_bits` is now confirmed by
+                // two consecutive marks in O(1).
+                let segment = WindowSegment {
+                    confirmed_retained_blocks: cached.live_blocks,
+                    digest: cached.digest,
+                    dead_bits: cached.dead_bits.clone(),
+                    confirmed_dead_bits: cached.dead_bits.clone(),
+                    dead_blocks: cached.dead_blocks,
+                    confirmed_dead_blocks: cached.dead_blocks,
+                    confirmed_dead_bytes: cached.total_dead_bytes,
+                    confirmed_live_bytes: cached.total_live_bytes,
+                    total_dead_bytes: cached.total_dead_bytes,
+                    total_live_bytes: cached.total_live_bytes,
+                    live_blocks: cached.live_blocks,
+                    contains_protected_manifest: false,
+                };
+                record_segment(epoch, reference, segment);
+            } else {
+                uncached.push(*reference);
+            }
+        }
+
+        // Size uncached segment batches to `self.budget.maximum_temporary_bytes`
+        // (each candidate block occupies ~64 bytes across `window` +
+        // `CandidateMarkIndex`) so a full sweep reads `EpochMarks` once (or a
+        // handful of times on lean budgets) instead of `ceil(N / 16)` times.
+        const BYTES_PER_WINDOW_CANDIDATE: u64 = 64;
+        let max_blocks_per_batch = (self.budget.maximum_temporary_bytes
+            / BYTES_PER_WINDOW_CANDIDATE)
+            .max(MAX_SEGMENT_BLOCKS as u64);
+        let mut cursor = 0_usize;
+        while cursor < uncached.len() {
+            let mut end = cursor;
+            let mut batch_blocks = 0_u64;
+            while end < uncached.len() {
+                let seg_blocks = u64::from(uncached[end].block_count);
+                if end > cursor && batch_blocks.saturating_add(seg_blocks) > max_blocks_per_batch {
+                    break;
+                }
+                batch_blocks = batch_blocks.saturating_add(seg_blocks);
+                end += 1;
+            }
+            let selected = &uncached[cursor..end];
+            let window = self.retained_window(epoch, blocks, marks, selected, stop)?;
+            for (reference, segment) in selected.iter().zip(window) {
+                record_segment(epoch, reference, segment);
+            }
+            cursor = end;
         }
         self.plan_consolidation(epoch, manifest_segments_len);
         Ok(())
@@ -2406,15 +2794,16 @@ impl OnlineGarbageCollector {
         marks: &M,
         stop: &AtomicBool,
     ) -> io::Result<()> {
-        if let Some(plan) = epoch.consolidation.take() {
+        let planned_consolidations = std::mem::take(&mut epoch.consolidations_planned);
+        for plan in planned_consolidations {
             if stop.load(Ordering::Acquire) {
                 return Err(would_block("online GC epoch stopped"));
             }
-            let retained_per_victim = self
-                .retained_window(epoch, blocks, marks, &plan.victims, stop)?
-                .into_iter()
-                .map(|segment| segment.confirmed_retained_ids)
-                .collect::<Vec<_>>();
+            let mut retained_per_victim = Vec::with_capacity(plan.victims.len());
+            for victim in &plan.victims {
+                retained_per_victim
+                    .push(self.retained_ids_for_victim(epoch, blocks, marks, victim, stop)?);
+            }
             let plan = ConsolidationPlanBuild {
                 victims: plan.victims,
                 retained_per_victim,
@@ -2450,57 +2839,51 @@ impl OnlineGarbageCollector {
         }
 
         let victims = std::mem::take(&mut epoch.rewrite_victims);
-        for selected in victims.chunks(MAX_AUTHORITY_GC_PAYLOAD_SEGMENTS_SCANNED) {
-            let window = self.retained_window(epoch, blocks, marks, selected, stop)?;
-            for (reference, segment) in selected.iter().zip(window) {
-                let WindowSegment {
-                    confirmed_retained_ids,
-                    confirmed_dead_blocks,
-                    ..
-                } = segment;
-                if confirmed_dead_blocks == 0 {
-                    continue;
-                }
-                // Segment rewrite: build off-mutex, publish under one hold.
-                if stop.load(Ordering::Acquire) {
-                    return Err(would_block("online GC epoch stopped"));
-                }
-                let built =
-                    self.build_replacement_segment(blocks, reference, &confirmed_retained_ids)?;
-                let built_reference = built.as_ref().map(|built| built.1);
-                let publish = publish_under_hold(database, blocks, stop, |database| {
-                    database.online_gc_finish_segment_reclaim(
-                        reference.segment_id,
-                        reference,
-                        &confirmed_retained_ids,
-                        built_reference,
-                    )
-                });
-                match publish {
-                    Ok(metrics) => {
-                        epoch.reclaimed_bytes += metrics.retired_file_bytes;
-                        if metrics.replacement_segment_id.is_some() {
-                            epoch.segments_rewritten += 1;
-                        } else {
-                            epoch.segments_retired += 1;
-                        }
+        for reference in &victims {
+            if stop.load(Ordering::Acquire) {
+                return Err(would_block("online GC epoch stopped"));
+            }
+            let confirmed_retained_ids =
+                self.retained_ids_for_victim(epoch, blocks, marks, reference, stop)?;
+            if confirmed_retained_ids.len() == reference.block_count as usize {
+                continue;
+            }
+            // Segment rewrite: build off-mutex, publish under one hold.
+            let built =
+                self.build_replacement_segment(blocks, reference, &confirmed_retained_ids)?;
+            let built_reference = built.as_ref().map(|built| built.1);
+            let publish = publish_under_hold(database, blocks, stop, |database| {
+                database.online_gc_finish_segment_reclaim(
+                    reference.segment_id,
+                    reference,
+                    &confirmed_retained_ids,
+                    built_reference,
+                )
+            });
+            match publish {
+                Ok(metrics) => {
+                    epoch.reclaimed_bytes += metrics.retired_file_bytes;
+                    if metrics.replacement_segment_id.is_some() {
+                        epoch.segments_rewritten += 1;
+                    } else {
+                        epoch.segments_retired += 1;
                     }
-                    Err(error) => {
-                        // WouldBlock or NotFound (victim concurrently merged or
-                        // replaced by pack adoption/history promotion) proves
-                        // our replacement was never published, so discard the
-                        // built segment and continue reclaiming the remaining
-                        // victims without aborting the epoch.
-                        if matches!(
-                            error.kind(),
-                            io::ErrorKind::WouldBlock | io::ErrorKind::NotFound
-                        ) {
-                            if let Some((segment, _)) = built {
-                                self.discard_built_segment(blocks, &segment);
-                            }
-                        } else {
-                            return Err(error);
+                }
+                Err(error) => {
+                    // WouldBlock or NotFound (victim concurrently merged or
+                    // replaced by pack adoption/history promotion) proves
+                    // our replacement was never published, so discard the
+                    // built segment and continue reclaiming the remaining
+                    // victims without aborting the epoch.
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::NotFound
+                    ) {
+                        if let Some((segment, _)) = built {
+                            self.discard_built_segment(blocks, &segment);
                         }
+                    } else {
+                        return Err(error);
                     }
                 }
             }
@@ -3173,6 +3556,21 @@ impl<D: OnlineGcDatabase> OnlineGarbageCollectionDriver<D> {
                         let watch_unread = watch.as_ref().is_some_and(|w| w.is_unread());
                         if !held && !watch_unread && collector.can_sleep_quiescently(reported_pressure)
                         {
+                            // Sweep any parked segment retirements whose reader
+                            // grace elapsed lock-free without running an epoch;
+                            // if some are still within their grace window, wait
+                            // only for that delay and sweep again before parking
+                            // indefinitely at 0% CPU.
+                            let still_parked =
+                                catalog_location_store(&mut catalog_blocks, &database)
+                                    .is_some_and(|blocks| {
+                                        if blocks.has_parked_segment_retirements() {
+                                            let _ = blocks.sweep_deferred_segment_retirements(
+                                                crate::payload_segment::segment_retirement_delay(),
+                                            );
+                                        }
+                                        blocks.has_parked_segment_retirements()
+                                    });
                             // True event-driven quiescent sleep: arm the flag
                             // and re-check every wake condition before parking
                             // so no concurrent write or doorbell can be missed.
@@ -3182,7 +3580,13 @@ impl<D: OnlineGcDatabase> OnlineGarbageCollectionDriver<D> {
                                 && collector.can_sleep_quiescently(reported_pressure)
                                 && !watch.as_ref().is_some_and(|w| w.is_unread())
                             {
-                                std::thread::park();
+                                if still_parked {
+                                    std::thread::park_timeout(
+                                        crate::payload_segment::segment_retirement_delay(),
+                                    );
+                                } else {
+                                    std::thread::park();
+                                }
                             }
                             collector.quiescent.store(false, Ordering::Release);
                             continue;

@@ -138,7 +138,10 @@ fn take<'a>(input: &'a [u8], offset: &mut usize, count: usize) -> io::Result<&'a
 }
 
 fn read_u16(input: &[u8], offset: &mut usize) -> io::Result<usize> {
-    Ok(u16::from_le_bytes(take(input, offset, 2)?.try_into().unwrap()) as usize)
+    let bytes: [u8; 2] = take(input, offset, 2)?
+        .try_into()
+        .map_err(|_| invalid_data("truncated versioned document"))?;
+    Ok(u16::from_le_bytes(bytes) as usize)
 }
 
 impl<'a> Document<'a> {

@@ -187,8 +187,12 @@ fn document_key(
 fn decode_count(value: Option<Vec<u8>>) -> io::Result<u64> {
     match value {
         None => Ok(0),
-        Some(value) if value.len() == 8 => Ok(u64::from_le_bytes(value.try_into().unwrap())),
-        Some(_) => Err(invalid_data("compaction archive count is malformed")),
+        Some(value) => {
+            let bytes: [u8; 8] = value
+                .try_into()
+                .map_err(|_| invalid_data("compaction archive count is malformed"))?;
+            Ok(u64::from_le_bytes(bytes))
+        }
     }
 }
 

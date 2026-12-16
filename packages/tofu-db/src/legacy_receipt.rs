@@ -35,8 +35,14 @@ fn decode_metadata(raw: &[u8]) -> io::Result<(Uuid, u64, u64)> {
     }
     let source =
         Uuid::from_slice(&raw[8..24]).map_err(|_| invalid("invalid legacy receipt source UUID"))?;
-    let count = u64::from_le_bytes(raw[24..32].try_into().unwrap());
-    let bytes = u64::from_le_bytes(raw[32..40].try_into().unwrap());
+    let count_bytes: [u8; 8] = raw[24..32]
+        .try_into()
+        .map_err(|_| invalid("invalid legacy receipt source metadata"))?;
+    let bytes_arr: [u8; 8] = raw[32..40]
+        .try_into()
+        .map_err(|_| invalid("invalid legacy receipt source metadata"))?;
+    let count = u64::from_le_bytes(count_bytes);
+    let bytes = u64::from_le_bytes(bytes_arr);
     if source.is_nil()
         || count == 0
         || count > MAX_LEGACY_RECEIPT_ROWS

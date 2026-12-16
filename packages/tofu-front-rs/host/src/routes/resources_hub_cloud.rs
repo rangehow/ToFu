@@ -158,6 +158,8 @@ async fn resolve_confined_local_path(
 
 async fn open_local_mount_root(
     routes: &NativeRoutes,
+    principal: Option<&AuthContext>,
+    owner: i64,
     record: &CustomResourceRecord,
 ) -> Result<PathBuf, (StatusCode, &'static str, String)> {
     let Some(raw_mount) = record
@@ -197,6 +199,59 @@ async fn open_local_mount_root(
                 "mount_forbidden",
                 "Mounted storage resources cannot access Tofu server configuration directories."
                     .into(),
+            ));
+        }
+    }
+    // Enterprise multi-tenant isolation (default-deny): host-local workstation
+    // paths are permitted only for single-tenant personal requests unless the
+    // deployment explicitly configures `TOFU_TENANT_MOUNTS_ROOT` and confines
+    // the mount within `<TOFU_TENANT_MOUNTS_ROOT>/<tenant_id>/u<owner>`.
+    if let Some(tenant_id) = principal
+        .and_then(|ctx| ctx.tenant_id.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let valid_tenant = !tenant_id.contains('/')
+            && !tenant_id.contains('\\')
+            && tenant_id != "."
+            && tenant_id != ".."
+            && tenant_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+        if !valid_tenant {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "mount_forbidden",
+                "Invalid tenant scope for local filesystem mount.".into(),
+            ));
+        }
+        let Some(base_root) = std::env::var("TOFU_TENANT_MOUNTS_ROOT")
+            .ok()
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+        else {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "mount_forbidden_multitenant",
+                "Host-local filesystem mounts are disabled in multi-tenant deployments unless confined under TOFU_TENANT_MOUNTS_ROOT."
+                    .into(),
+            ));
+        };
+        let scoped_root = PathBuf::from(base_root)
+            .join(tenant_id)
+            .join(format!("u{owner}"));
+        let canonical_tenant_root = tokio::fs::canonicalize(&scoped_root).await.map_err(|_| {
+            (
+                StatusCode::FORBIDDEN,
+                "mount_forbidden_multitenant",
+                "Mounted directory is outside the caller's tenant storage root.".into(),
+            )
+        })?;
+        if !canonical_root.starts_with(&canonical_tenant_root) {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "mount_forbidden_multitenant",
+                "Mounted directory escapes the caller's tenant storage root.".into(),
             ));
         }
     }
@@ -633,10 +688,8 @@ pub(super) async fn handle_files_list(
         }
     }
 
-    // Local mounted directory fallback.
-    // TODO(enterprise): host-local filesystem mount fallback assumes single-owner workstation
-    // trust; multi-tenant deployments must disallow host paths or confine them per tenant root.
-    let root = match open_local_mount_root(routes, &record).await {
+    // Local mounted directory fallback (tenant-confined when multi-tenant).
+    let root = match open_local_mount_root(routes, principal, owner, &record).await {
         Ok(r) => r,
         Err((status, code, msg)) => {
             return v4_problem_with_code(method, status, code, &msg, path, request_id);
@@ -816,7 +869,7 @@ pub(super) async fn handle_files_read(
         }
     }
 
-    let root = match open_local_mount_root(routes, &record).await {
+    let root = match open_local_mount_root(routes, principal, owner, &record).await {
         Ok(r) => r,
         Err((status, code, msg)) => {
             return v4_problem_with_code(method, status, code, &msg, path, request_id);
@@ -997,7 +1050,7 @@ pub(super) async fn handle_files_write(
     }
 
     // Local mount path write / mkdir
-    let root = match open_local_mount_root(routes, &record).await {
+    let root = match open_local_mount_root(routes, principal, owner, &record).await {
         Ok(r) => r,
         Err((status, code, msg)) => {
             return v4_problem_with_code(method, status, code, &msg, path, request_id);
@@ -1286,7 +1339,7 @@ pub(super) async fn handle_files_import_knowledge(
     }
 
     // Local mounted directory import (single file or directory sync)
-    let root = match open_local_mount_root(routes, &record).await {
+    let root = match open_local_mount_root(routes, principal, owner, &record).await {
         Ok(r) => r,
         Err((status, code, msg)) => {
             return v4_problem_with_code(method, status, code, &msg, path, request_id);

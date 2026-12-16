@@ -256,7 +256,8 @@ fn stranded_dispatchable_entry(
     let Some(created_at_ms) = index_key
         .key_bytes()
         .get(..8)
-        .map(|bytes| u64::from_be_bytes(bytes.try_into().unwrap()))
+        .and_then(|bytes| <[u8; 8]>::try_from(bytes).ok())
+        .map(u64::from_be_bytes)
     else {
         return Ok(None);
     };

@@ -159,7 +159,7 @@ impl FastpathConfig {
         )?;
         // Reject an existing symlink leaf rather than resolving two deployments
         // onto one authority. Native restore owns the absent leaf's creation.
-        let namespace_parent = local_authority.parent().unwrap();
+        let namespace_parent = self_parent(&local_authority)?;
         if namespace_parent.exists() && fs::canonicalize(namespace_parent)? != namespace_parent {
             return Err(invalid(
                 "native fastpath namespace must not contain symlinks",
@@ -220,10 +220,11 @@ impl FastpathConfig {
         probe: bool,
     ) -> io::Result<Arc<FastpathLease>> {
         let path = self.durable_authority.join(MARKER);
+        let local_parent = self_parent(&self.local_authority)?;
+        let local_base = self_parent(local_parent)?;
         if probe
-            && crate::resource_probe::volume_class(
-                self.local_authority.parent().unwrap().parent().unwrap(),
-            ) != crate::resource_probe::VolumeClass::Local
+            && crate::resource_probe::volume_class(local_base)
+                != crate::resource_probe::VolumeClass::Local
         {
             return Err(refusal(
                 io::ErrorKind::InvalidInput,
@@ -232,9 +233,7 @@ impl FastpathConfig {
             ));
         }
         if probe {
-            require_nonvolatile_local_volume(
-                self.local_authority.parent().unwrap().parent().unwrap(),
-            )?;
+            require_nonvolatile_local_volume(local_base)?;
         }
         if path.exists() {
             let lease = acquire_lease(&self.durable_authority, &RealVfs)?;
@@ -248,7 +247,7 @@ impl FastpathConfig {
                 key.clone(),
             )?;
             if !self.local_authority.exists() || self.local_authority.join("RESTORE").exists() {
-                create_directory_durable(self.local_authority.parent().unwrap())?;
+                create_directory_durable(local_parent)?;
                 backup::restore_latest_backup_with_key(
                     &self.shadow_directory,
                     &self.local_authority,
@@ -256,7 +255,7 @@ impl FastpathConfig {
                 )?;
                 // Native restore syncs the leaf; the tier owns publication of
                 // that leaf in its namespaced parent before readiness.
-                sync_directory_barrier(&RealVfs, self.local_authority.parent().unwrap())?;
+                sync_directory_barrier(&RealVfs, local_parent)?;
             }
             let shadow_sequence =
                 validate_front(&self.local_authority, &self.shadow_directory, &marker, key)?;
@@ -288,10 +287,7 @@ impl FastpathConfig {
         // The probes are cheap; measure before the source open and corpus walk
         // so a refused candidate never pays for either.
         if probe {
-            measure_candidate(
-                &self.durable_authority,
-                self.local_authority.parent().unwrap().parent().unwrap(),
-            )?;
+            measure_candidate(&self.durable_authority, local_base)?;
         }
         let mut source = Engine::open_with_key(&self.durable_authority, key.clone())?;
         if let Some(marker) = pending.as_ref() {
@@ -318,10 +314,7 @@ impl FastpathConfig {
             0
         };
         require_capacity(&self.shadow_directory, bytes.saturating_sub(retained))?;
-        require_capacity(
-            self.local_authority.parent().unwrap().parent().unwrap(),
-            bytes,
-        )?;
+        require_capacity(local_base, bytes)?;
         if pending.is_none() {
             let marker = Marker {
                 format: FORMAT.into(),
@@ -507,7 +500,12 @@ fn publish_marker_with_vfs(path: &Path, marker: &Marker, vfs: &dyn Vfs) -> io::R
     file.write_all_at(0, &bytes)?;
     sync_all_barrier(file.as_mut())?;
     vfs.rename(&temp, path)?;
-    sync_directory_barrier(vfs, path.parent().unwrap())
+    sync_directory_barrier(vfs, self_parent(path)?)
+}
+
+fn self_parent(path: &Path) -> io::Result<&Path> {
+    path.parent()
+        .ok_or_else(|| invalid("native fastpath path has no parent directory"))
 }
 
 /// Whether `data_dir` carries the durable relocation fence. A fenced
@@ -556,7 +554,7 @@ fn create_directory_durable_with_vfs(path: &Path, vfs: &dyn Vfs) -> io::Result<(
                     && vfs.metadata(&directory)? == FileKind::Directory => {}
             Err(error) => return Err(error),
         }
-        sync_directory_barrier(vfs, directory.parent().unwrap())?;
+        sync_directory_barrier(vfs, self_parent(&directory)?)?;
         sync_directory_barrier(vfs, &directory)?;
     }
     Ok(())

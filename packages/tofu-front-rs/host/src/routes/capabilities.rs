@@ -223,7 +223,22 @@ pub(crate) fn read_features_flags(routes: &NativeRoutes) -> Map<String, Value> {
     read_features_flags_in_dir(&routes.config_dir())
 }
 
+pub(crate) async fn read_features_flags_async(config_dir: &Path) -> Map<String, Value> {
+    let features_path = config_dir.join("features.json");
+    let saved = tokio::fs::read_to_string(&features_path)
+        .await
+        .ok()
+        .and_then(|text| serde_json::from_str::<Map<String, Value>>(&text).ok());
+    resolve_features_flags(saved.as_ref())
+}
+
 fn read_features_flags_in_dir(config_dir: &Path) -> Map<String, Value> {
+    let features_path = config_dir.join("features.json");
+    let saved = read_features_file(&features_path);
+    resolve_features_flags(saved.as_ref())
+}
+
+fn resolve_features_flags(saved: Option<&Map<String, Value>>) -> Map<String, Value> {
     let env_bool = |name: &str, default: bool| -> bool {
         match std::env::var(name) {
             Ok(v) => {
@@ -242,9 +257,7 @@ fn read_features_flags_in_dir(config_dir: &Path) -> Map<String, Value> {
     let mut debug_mode = env_bool("DEBUG_MODE", false);
     let artifacts = env_bool("ARTIFACTS_ENABLED", true);
 
-    let features_path = config_dir.join("features.json");
-    let saved = read_features_file(&features_path);
-    if let Some(saved) = &saved {
+    if let Some(saved) = saved {
         if let Some(v) = saved.get("pptx_translate_enabled").and_then(Value::as_bool) {
             pptx = v;
         }

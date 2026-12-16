@@ -448,7 +448,8 @@ pub(crate) fn create(
     database.entity_put(
         transaction,
         email_claim,
-        serde_json::to_vec(&json!({"email": request.email, "user_id": request.user_id})).unwrap(),
+        serde_json::to_vec(&json!({"email": request.email, "user_id": request.user_id}))
+            .map_err(|_| invalid_data("tenant user email claim cannot be encoded"))?,
     )?;
     database.entity_put(
         transaction,

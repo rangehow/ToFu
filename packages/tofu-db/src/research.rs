@@ -122,8 +122,12 @@ fn created_index_key(
 fn decode_count(raw: Option<Vec<u8>>) -> io::Result<u64> {
     match raw {
         None => Ok(0),
-        Some(raw) if raw.len() == 8 => Ok(u64::from_le_bytes(raw.try_into().unwrap())),
-        Some(_) => Err(invalid_data("research artifact count is malformed")),
+        Some(raw) => {
+            let bytes: [u8; 8] = raw
+                .try_into()
+                .map_err(|_| invalid_data("research artifact count is malformed"))?;
+            Ok(u64::from_le_bytes(bytes))
+        }
     }
 }
 

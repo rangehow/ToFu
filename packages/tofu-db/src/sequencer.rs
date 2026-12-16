@@ -137,12 +137,12 @@ fn closed_error(state: &QueueState) -> io::Error {
     )
 }
 
-fn pop_front(state: &mut QueueState) -> Request {
-    let request = state.requests.pop_front().unwrap();
+fn pop_front(state: &mut QueueState) -> Option<Request> {
+    let request = state.requests.pop_front()?;
     state.queued_bytes -= request.transaction.resident_bytes();
     state.metrics.queued_transactions = state.requests.len();
     state.metrics.queued_bytes = state.queued_bytes;
-    request
+    Some(request)
 }
 
 fn close(shared: &Shared, terminal_error: Option<ErrorSnapshot>) {
@@ -192,8 +192,7 @@ fn terminal_error_for(shared: &Shared) -> ErrorSnapshot {
 fn first_request(shared: &Shared) -> io::Result<Option<Request>> {
     let mut guard = state(shared)?;
     loop {
-        if !guard.requests.is_empty() {
-            let request = pop_front(&mut guard);
+        if let Some(request) = pop_front(&mut guard) {
             return Ok(Some(request));
         }
         if guard.closed {
@@ -221,7 +220,9 @@ fn fill_group(shared: &Shared, group: &mut Vec<Request>, deadline: Instant) -> i
                 }
                 logical_bytes = next_logical;
                 wal_bytes = next_wal;
-                let request = pop_front(&mut guard);
+                let Some(request) = pop_front(&mut guard) else {
+                    return Ok(());
+                };
                 group.push(request);
                 break;
             }

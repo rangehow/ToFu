@@ -483,8 +483,8 @@ pub(super) fn create_pair(
         "_projectAssignmentId":birth.assignment_id, "_projectAuthorizationSource":source,
     })
     .as_object()
-    .unwrap()
-    .clone();
+    .cloned()
+    .ok_or_else(|| invalid_data("project birth input projection must be a JSON object"))?;
     pair.config = json!({
         (ADMISSION): {
             "version":1,"owner":owner,"tenant":birth.tenant,"projectPath":birth.project,
@@ -494,7 +494,10 @@ pub(super) fn create_pair(
         "model":model,"executionLimits":{
             "max_tokens":tokens, "max_model_requests":requests,"max_tool_calls":0,"deadline":deadline
         },
-    }).as_object().unwrap().clone();
+    })
+    .as_object()
+    .cloned()
+    .ok_or_else(|| invalid_data("project birth config must be a JSON object"))?;
     if let Some(limits) = file_limits {
         pair.config.remove(CONSULTATION);
         pair.config

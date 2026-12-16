@@ -921,7 +921,12 @@ fn append_event(
         if rows.len() != MAX_INTEGRATION_EVENTS_PER_PROJECT + 1 {
             return Err(invalid_data("integration event count/index mismatch"));
         }
-        database.entity_delete(tx, rows.last().unwrap().0.clone())?;
+        let oldest_key = rows
+            .last()
+            .ok_or_else(|| invalid_data("integration event count/index mismatch"))?
+            .0
+            .clone();
+        database.entity_delete(tx, oldest_key)?;
         write_u64(
             database,
             tx,
@@ -1507,10 +1512,10 @@ fn visit_queue<T>(
         EntityKey::prefix_range(tx.tenant_id(), TENANT_GLOBAL_OWNER_ID, namespace, b"")?;
     loop {
         let page = database.entity_scan(tx, &start, &end, MAX_ENTITY_RANGE_ROWS)?;
-        if page.is_empty() {
+        let Some((last_key, _)) = page.last() else {
             return Ok(None);
-        }
-        let next = page.last().unwrap().0.clone().exact_range()?.1;
+        };
+        let next = last_key.clone().exact_range()?.1;
         for (_, raw) in page {
             if let Some(value) = visit(database, tx, decode(&raw, "integration queue locator")?)? {
                 return Ok(Some(value));

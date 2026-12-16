@@ -156,7 +156,7 @@ pub(in super::super) fn compile_tenant_user(
         "tenant.user.set_status" => (
             vec![TransactionIrStep::TenantUserSetStatus {
                 user_id: required_text(&payload, "user_id", 256)?.to_owned(),
-                status: status(false)?.unwrap(),
+                status: status(false)?.ok_or(SemanticExecutionError::InvalidPayload)?,
                 slot: 0,
             }],
             TransactionIrResult::SlotOrLiteral {

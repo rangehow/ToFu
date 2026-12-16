@@ -517,8 +517,16 @@ pub(crate) fn usage(
     match raw {
         None => Ok((0, 0)),
         Some(raw) if raw.len() == 16 => {
-            let count = u64::from_be_bytes(raw[..8].try_into().unwrap());
-            let bytes = u64::from_be_bytes(raw[8..].try_into().unwrap());
+            let count = u64::from_be_bytes(
+                raw[..8]
+                    .try_into()
+                    .map_err(|_| corrupt("invalid artifact budget ledger"))?,
+            );
+            let bytes = u64::from_be_bytes(
+                raw[8..]
+                    .try_into()
+                    .map_err(|_| corrupt("invalid artifact budget ledger"))?,
+            );
             Ok((count, bytes))
         }
         _ => Err(corrupt("invalid artifact budget ledger")),

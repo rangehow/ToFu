@@ -29,17 +29,17 @@ pub const BODY_END_LABEL: &str = "tofu-pipeline-body-end";
 
 fn re_sha64() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^[0-9a-f]{64}$").unwrap())
+    RE.get_or_init(|| Regex::new(r"^[0-9a-f]{64}$").expect("valid static regex: sha64"))
 }
 
 fn re_date() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^\d{4}-\d{2}-\d{2}$").unwrap())
+    RE.get_or_init(|| Regex::new(r"^\d{4}-\d{2}-\d{2}$").expect("valid static regex: date"))
 }
 
 fn re_drive_prefix() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^[A-Za-z]:").unwrap())
+    RE.get_or_init(|| Regex::new(r"^[A-Za-z]:").expect("valid static regex: drive_prefix"))
 }
 
 fn is_truthy(v: Option<&Value>) -> bool {
@@ -466,8 +466,7 @@ fn terms_for(
         .map(ToString::to_string)
         .or_else(|| tracks.and_then(|t| t.keys().next().cloned()))
         .unwrap_or_default();
-    if has_tracks {
-        let tmap = tracks.unwrap();
+    if let Some(tmap) = tracks.filter(|t| !t.is_empty()) {
         if !tmap.contains_key(&eff_track) {
             let tkeys: Vec<String> = tmap.keys().cloned().collect();
             return Err(ResearchError::template_refused(format!(
@@ -509,25 +508,12 @@ pub fn resolve_edition(
             py_repr_str_list(&known_vec)
         )));
     }
-    let year_empty = match year {
-        None | Some(Value::Null) => true,
-        Some(Value::String(s)) => s.is_empty(),
-        _ => false,
+    let non_empty_year = match year {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if s.is_empty() => None,
+        Some(yr_val) => Some(yr_val),
     };
-    let target = if year_empty {
-        let rolling: Vec<&Value> = rows
-            .iter()
-            .filter(|r| r.get("year").is_none_or(Value::is_null))
-            .collect();
-        if rolling.is_empty() {
-            return Err(ResearchError::template_refused(format!(
-                "{venue} templates are per year: brief field \"venue_year\" is required (registry: {})",
-                describe_editions(&rows)
-            )));
-        }
-        rolling[0].clone()
-    } else {
-        let yr_val = year.unwrap();
+    let target = if let Some(yr_val) = non_empty_year {
         let yr_int: i64 = match yr_val {
             Value::Number(n) => n
                 .as_i64()
@@ -553,6 +539,18 @@ pub fn resolve_edition(
             )));
         }
         matches[0].clone()
+    } else {
+        let rolling: Vec<&Value> = rows
+            .iter()
+            .filter(|r| r.get("year").is_none_or(Value::is_null))
+            .collect();
+        if rolling.is_empty() {
+            return Err(ResearchError::template_refused(format!(
+                "{venue} templates are per year: brief field \"venue_year\" is required (registry: {})",
+                describe_editions(&rows)
+            )));
+        }
+        rolling[0].clone()
     };
 
     let mut built = target.clone();
@@ -603,12 +601,8 @@ pub fn resolve_edition(
         let built_status = built.get("status").and_then(Value::as_str);
         let built_year = built.get("year").and_then(Value::as_i64);
         let target_year = target.get("year").and_then(Value::as_i64);
-        if built_venue != target_venue
-            || built_status != Some("pinned")
-            || built_year.is_none()
-            || target_year.is_none()
-            || built_year.unwrap() >= target_year.unwrap()
-        {
+        let earlier_year = matches!((built_year, target_year), (Some(by), Some(ty)) if by < ty);
+        if built_venue != target_venue || built_status != Some("pinned") || !earlier_year {
             return Err(ResearchError::template_refused(format!(
                 "template_draft_on {} must be a pinned earlier {venue} edition",
                 py_repr_str(do_id)
@@ -661,8 +655,13 @@ pub fn strip_root(names: &[String]) -> Vec<String> {
         .map(|n| n.split('/').next().unwrap_or(""))
         .collect();
     if tops.len() == 1 && names.iter().all(|n| n.contains('/')) {
-        let root = format!("{}/", tops.into_iter().next().unwrap());
-        return names.iter().map(|n| n[root.len()..].to_string()).collect();
+        if let Some(top) = tops.into_iter().next() {
+            let root = format!("{top}/");
+            return names
+                .iter()
+                .map(|n| n.strip_prefix(&root).unwrap_or(n).to_string())
+                .collect();
+        }
     }
     names.to_vec()
 }
@@ -985,14 +984,14 @@ pub fn inject_body_end_marker(body: &str) -> String {
     static RE_CONCL: OnceLock<Regex> = OnceLock::new();
     let re_concl = RE_CONCL.get_or_init(|| {
         Regex::new(r"(?im)^\s*\\section\*?\{\s*(?:Conclusion|Conclusions|Discussion\s+and\s+Conclusion|Conclusion\s+and\s+Future\s+Work)\s*\}")
-            .unwrap()
+            .expect("valid static regex: section_conclusion")
     });
     static RE_EXEMPT: OnceLock<Regex> = OnceLock::new();
     let re_exempt = RE_EXEMPT.get_or_init(|| {
         Regex::new(
             r"(?im)^\s*(?:\\section\*?\{\s*(?:Limitations|Ethics\s+Statement|Ethical\s+Considerations|Broader\s+Impact|Reproducibility\s+Statement|Impact\s+Statement|AI\s+Disclosure\s+Statement|AI\s+Use\s+Statement|NeurIPS\s+Paper\s+Checklist|Acknowledg(?:e)?ments)\s*\}|\\appendix\b)",
         )
-        .unwrap()
+        .expect("valid static regex: section_exempt")
     });
 
     // Only treat exempt headings appearing after Conclusion (when Conclusion is present)
@@ -1473,7 +1472,8 @@ fn resolve_catalog_edition_for_label(venue_label: &str, catalogue: &Value) -> Op
         return None;
     }
     static RE_YEAR: OnceLock<Regex> = OnceLock::new();
-    let re_yr = RE_YEAR.get_or_init(|| Regex::new(r"\b(20\d{2})\b").unwrap());
+    let re_yr = RE_YEAR
+        .get_or_init(|| Regex::new(r"\b(20\d{2})\b").expect("valid static regex: venue_year"));
     if let Some(cap) = re_yr.captures(&lc) {
         if let Ok(yr) = cap[1].parse::<i64>() {
             if let Some(exact) = rows
@@ -1624,11 +1624,12 @@ pub fn audit_venue_conformance(
     static RE_TAMPER_BASE: OnceLock<Regex> = OnceLock::new();
     let re_tamper_base = RE_TAMPER_BASE.get_or_init(|| {
         Regex::new(r"\\(?:renewcommand|def)\s*\{?\s*\\baselinestretch\s*\}?|\\linespread\s*\{\s*0\.\d+\s*\}|\\addtolength\s*\{\\(?:textheight|textwidth|columnsep|oddsidemargin|evensidemargin|topmargin)\}")
-            .unwrap()
+            .expect("valid static regex: tamper_base")
     });
     static RE_NEG_VSPACE: OnceLock<Regex> = OnceLock::new();
     let re_neg_vspace = RE_NEG_VSPACE.get_or_init(|| {
-        Regex::new(r"\\vspace\*?\s*\{\s*-\s*(\d+(?:\.\d+)?)\s*(pt|mm|cm|em|ex|in)\s*\}").unwrap()
+        Regex::new(r"\\vspace\*?\s*\{\s*-\s*(\d+(?:\.\d+)?)\s*(pt|mm|cm|em|ex|in)\s*\}")
+            .expect("valid static regex: neg_vspace")
     });
     if re_tamper_base.is_match(&combined) {
         errors.push(
@@ -1672,8 +1673,10 @@ pub fn audit_venue_conformance(
     if is_submission && double_blind {
         if uses_acl_sty {
             static RE_ACL_OPT: OnceLock<Regex> = OnceLock::new();
-            let re_acl = RE_ACL_OPT
-                .get_or_init(|| Regex::new(r"\\usepackage(?:\[([^\]]*)\])?\{acl\}").unwrap());
+            let re_acl = RE_ACL_OPT.get_or_init(|| {
+                Regex::new(r"\\usepackage(?:\[([^\]]*)\])?\{acl\}")
+                    .expect("valid static regex: acl_opt")
+            });
             if let Some(cap) = re_acl.captures(&main_clean) {
                 let opts = cap.get(1).map(|m| m.as_str()).unwrap_or("");
                 let opt_tokens: Vec<&str> = opts.split(',').map(str::trim).collect();
@@ -1695,7 +1698,7 @@ pub fn audit_venue_conformance(
                 Regex::new(
                     r"(?i)\\(?:section|subsection|paragraph)\*?\{\s*Acknowledg(?:e)?ments\s*\}",
                 )
-                .unwrap()
+                .expect("valid static regex: ack_section")
             });
             if re_ack.is_match(&combined) {
                 errors.push(
@@ -1708,7 +1711,7 @@ pub fn audit_venue_conformance(
         static RE_NONANON_REPO: OnceLock<Regex> = OnceLock::new();
         let re_repo = RE_NONANON_REPO.get_or_init(|| {
             Regex::new(r"(?i)https?://(?:www\.)?(?:github\.com|gitlab\.com|huggingface\.co)/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
-                .unwrap()
+                .expect("valid static regex: nonanon_repo")
         });
         for m in re_repo.find_iter(&combined) {
             let url = m.as_str();
@@ -1727,7 +1730,7 @@ pub fn audit_venue_conformance(
         static RE_GRANT: OnceLock<Regex> = OnceLock::new();
         let re_grant = RE_GRANT.get_or_init(|| {
             Regex::new(r"(?i)\b(?:NSF\s+Grant|NSFC\s+(?:Grant|No)|Grant\s+No\.?\s*[A-Z0-9-]+|supported\s+by\s+grant)\b")
-                .unwrap()
+                .expect("valid static regex: grant_disclosure")
         });
         if let Some(m) = re_grant.find(&combined) {
             errors.push(format!(
@@ -1747,16 +1750,20 @@ pub fn audit_venue_conformance(
 
     // 5. Mandatory Limitations section & ordering (ACL / ARR)
     static RE_LIM_HDR: OnceLock<Regex> = OnceLock::new();
-    let re_lim =
-        RE_LIM_HDR.get_or_init(|| Regex::new(r"(?im)\\section(\*?)\{\s*Limitations\s*\}").unwrap());
+    let re_lim = RE_LIM_HDR.get_or_init(|| {
+        Regex::new(r"(?im)\\section(\*?)\{\s*Limitations\s*\}")
+            .expect("valid static regex: lim_hdr")
+    });
     static RE_CONCL_HDR: OnceLock<Regex> = OnceLock::new();
     let re_concl = RE_CONCL_HDR.get_or_init(|| {
         Regex::new(r"(?im)\\section\*?\{\s*(?:Conclusion|Conclusions|Conclusion\s+and\s+Future\s+Work|Discussion\s+and\s+Conclusion)\s*\}")
-            .unwrap()
+            .expect("valid static regex: concl_hdr")
     });
     static RE_BIB_START: OnceLock<Regex> = OnceLock::new();
-    let re_bib = RE_BIB_START
-        .get_or_init(|| Regex::new(r"\\bibliography\{|\\begin\{thebibliography\}").unwrap());
+    let re_bib = RE_BIB_START.get_or_init(|| {
+        Regex::new(r"\\bibliography\{|\\begin\{thebibliography\}")
+            .expect("valid static regex: bib_start")
+    });
 
     let lim_match = re_lim.captures(&combined);
     let has_limitations = lim_match.is_some();
@@ -1771,42 +1778,43 @@ pub fn audit_venue_conformance(
                 );
             }
             Some(cap) => {
-                let full = cap.get(0).unwrap();
-                let is_starred = &cap[1] == "*";
-                if !is_starred {
-                    warnings.push(
-                        "venue.acl-limitations: use unnumbered \\section*{Limitations} (per official ACL template) instead of numbered \\section{Limitations}"
-                            .to_string(),
-                    );
-                }
-                if let Some(concl_m) = re_concl.find(&combined) {
-                    if full.start() < concl_m.start() {
-                        errors.push(
-                            "venue.acl-limitations: Limitations section must appear AFTER Conclusion and BEFORE References"
+                if let Some(full) = cap.get(0) {
+                    let is_starred = cap.get(1).is_some_and(|m| m.as_str() == "*");
+                    if !is_starred {
+                        warnings.push(
+                            "venue.acl-limitations: use unnumbered \\section*{Limitations} (per official ACL template) instead of numbered \\section{Limitations}"
                                 .to_string(),
                         );
                     }
-                }
-                if let Some(bib_m) = re_bib.find(&combined) {
-                    if full.start() > bib_m.start() {
+                    if let Some(concl_m) = re_concl.find(&combined) {
+                        if full.start() < concl_m.start() {
+                            errors.push(
+                                "venue.acl-limitations: Limitations section must appear AFTER Conclusion and BEFORE References"
+                                    .to_string(),
+                            );
+                        }
+                    }
+                    if let Some(bib_m) = re_bib.find(&combined) {
+                        if full.start() > bib_m.start() {
+                            errors.push(
+                                "venue.acl-limitations: Limitations section must appear BEFORE References/Bibliography"
+                                    .to_string(),
+                            );
+                        }
+                    }
+                    // Check that Limitations does not smuggle result tables or figures past the page limit.
+                    let lim_end = combined[full.end()..]
+                        .find("\\section")
+                        .or_else(|| re_bib.find(&combined[full.end()..]).map(|m| m.start()))
+                        .map(|rel| full.end() + rel)
+                        .unwrap_or(combined.len());
+                    let lim_body = &combined[full.end()..lim_end];
+                    if lim_body.contains("\\begin{table") || lim_body.contains("\\begin{figure") {
                         errors.push(
-                            "venue.acl-limitations: Limitations section must appear BEFORE References/Bibliography"
+                            "venue.acl-limitations: Limitations section must not contain tables or figures (ACL prohibits smuggling extra experimental content into exempt space)"
                                 .to_string(),
                         );
                     }
-                }
-                // Check that Limitations does not smuggle result tables or figures past the page limit.
-                let lim_end = combined[full.end()..]
-                    .find("\\section")
-                    .or_else(|| re_bib.find(&combined[full.end()..]).map(|m| m.start()))
-                    .map(|rel| full.end() + rel)
-                    .unwrap_or(combined.len());
-                let lim_body = &combined[full.end()..lim_end];
-                if lim_body.contains("\\begin{table") || lim_body.contains("\\begin{figure") {
-                    errors.push(
-                        "venue.acl-limitations: Limitations section must not contain tables or figures (ACL prohibits smuggling extra experimental content into exempt space)"
-                            .to_string(),
-                    );
                 }
             }
         }
@@ -1816,12 +1824,12 @@ pub fn audit_venue_conformance(
     static RE_ETHICS: OnceLock<Regex> = OnceLock::new();
     let re_ethics = RE_ETHICS.get_or_init(|| {
         Regex::new(r"(?i)\\section\*?\{\s*(?:Ethics\s+Statement|Ethical\s+Considerations|Broader\s+Impact|Ethics)\s*\}")
-            .unwrap()
+            .expect("valid static regex: ethics_hdr")
     });
     static RE_REPRO: OnceLock<Regex> = OnceLock::new();
     let re_repro = RE_REPRO.get_or_init(|| {
         Regex::new(r"(?i)\b(?:hyperparameter|learning\s+rate|batch\s+size|random\s+seed|seeds|reproducib|A100|H100|V100|GPU|compute\s+budget)\b")
-            .unwrap()
+            .expect("valid static regex: repro_keywords")
     });
     let has_ethics = re_ethics.is_match(&combined);
     let has_repro = re_repro.is_match(&combined);
@@ -1842,8 +1850,10 @@ pub fn audit_venue_conformance(
 
     // 7. Float placement hygiene (orphan float / invalid two-column figure*[h] detection)
     static RE_BAD_STAR_FLOAT: OnceLock<Regex> = OnceLock::new();
-    let re_bad_star = RE_BAD_STAR_FLOAT
-        .get_or_init(|| Regex::new(r"\\begin\{(figure\*|table\*)\}\[([^\]]*)\]").unwrap());
+    let re_bad_star = RE_BAD_STAR_FLOAT.get_or_init(|| {
+        Regex::new(r"\\begin\{(figure\*|table\*)\}\[([^\]]*)\]")
+            .expect("valid static regex: bad_star_float")
+    });
     for cap in re_bad_star.captures_iter(&combined) {
         let env = &cap[1];
         let spec = &cap[2];

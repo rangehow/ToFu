@@ -917,9 +917,30 @@ async fn tenant_user_exists(
 }
 
 async fn billing_enabled_async(data_dir: std::path::PathBuf) -> bool {
-    crate::spawn_blocking(move || billing_enabled(&data_dir))
-        .await
-        .unwrap_or(true)
+    if let Ok(raw) = std::env::var("TOFU_RELAY_BILLING") {
+        if !raw.is_empty() {
+            return matches!(
+                raw.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            );
+        }
+    }
+    let relay_path = data_dir.join("config").join("relay.json");
+    if let Ok(raw) = tokio::fs::read_to_string(relay_path).await {
+        if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(&raw) {
+            if let Some(val) = obj.get("billing_enabled") {
+                return match val {
+                    Value::Bool(b) => *b,
+                    Value::Number(n) => n.as_f64().is_some_and(|f| f != 0.0),
+                    Value::String(s) => !s.is_empty(),
+                    Value::Null => false,
+                    Value::Array(a) => !a.is_empty(),
+                    Value::Object(o) => !o.is_empty(),
+                };
+            }
+        }
+    }
+    true
 }
 async fn handle_redeem(
     routes: &NativeRoutes,
@@ -1470,6 +1491,20 @@ pub(super) fn read_default_margin(data_dir: &Path) -> f64 {
     0.0
 }
 
+async fn read_default_margin_async(data_dir: std::path::PathBuf) -> f64 {
+    let pricing_path = data_dir.join("config").join("pricing.json");
+    if let Ok(text) = tokio::fs::read_to_string(&pricing_path).await {
+        if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(&text) {
+            if let Some(m) = obj.get("default_margin").and_then(Value::as_f64) {
+                if m.is_finite() && (0.0..=100.0).contains(&m) {
+                    return m;
+                }
+            }
+        }
+    }
+    0.0
+}
+
 async fn handle_get_pricing(
     routes: &NativeRoutes,
     method: &Method,
@@ -1477,14 +1512,9 @@ async fn handle_get_pricing(
     request_id: &str,
 ) -> Response<BoxBody> {
     let data_dir = routes.data_dir();
-    let ((enabled, default_margin), pdata) = tokio::join!(
-        async move {
-            crate::spawn_blocking(move || {
-                (billing_enabled(&data_dir), read_default_margin(&data_dir))
-            })
-            .await
-            .unwrap_or((true, 0.0))
-        },
+    let (enabled, default_margin, pdata) = tokio::join!(
+        billing_enabled_async(data_dir.clone()),
+        read_default_margin_async(data_dir),
         pricing::load_pricing_data(routes),
     );
     let usd_to_cny = pdata
@@ -1509,16 +1539,13 @@ async fn handle_get_pricing(
 // ── Payment webhooks & checkout (Stripe + Alipay RSA2) ───────────────
 
 async fn read_payments_settings_async(config_dir: std::path::PathBuf) -> Map<String, Value> {
-    crate::spawn_blocking(move || {
-        let p = config_dir.join("payments.json");
-        std::fs::read_to_string(&p)
-            .ok()
-            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-            .and_then(|v| v.as_object().cloned())
-            .unwrap_or_default()
-    })
-    .await
-    .unwrap_or_default()
+    let p = config_dir.join("payments.json");
+    tokio::fs::read_to_string(&p)
+        .await
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default()
 }
 
 fn stable_payment_id(prefix: &str, parts: &[&str]) -> String {

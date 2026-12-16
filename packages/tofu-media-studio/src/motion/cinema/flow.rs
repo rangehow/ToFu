@@ -135,7 +135,10 @@ pub fn compute_dense_flow(a: &GrayF32, b: &GrayF32) -> FlowField {
     }
     let pyr_a = build_pyramid(a, 4);
     let pyr_b = build_pyramid(b, pyr_a.len());
-    let mut flow = FlowField::zeros(pyr_a.last().unwrap().width, pyr_a.last().unwrap().height);
+    let Some(coarsest) = pyr_a.last() else {
+        return FlowField::zeros(a.width, a.height);
+    };
+    let mut flow = FlowField::zeros(coarsest.width, coarsest.height);
 
     for level in (0..pyr_a.len()).rev() {
         let ia = &pyr_a[level];

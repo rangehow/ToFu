@@ -475,9 +475,93 @@ pub(crate) fn verify_password_pbkdf2(password: &str, stored: &str) -> Option<boo
 }
 
 // ── Operator Credential Vault (`data/config/credentials_vault.json`) ──
-// TODO(enterprise): vault file (`credentials_vault.json`) and master key (`.secret_encryption.key`)
-// are host-global for personal deployments; multi-tenant deployments must partition secrets by
-// `(tenant_id, owner_user_id)` in a KMS-backed secret store.
+
+/// Partitioning scope for operator credential vault and envelope encryption keys.
+///
+/// Personal single-owner requests (`tenant_id: None`, `owner_user_id: None | Some(PERSONAL_USER_ID)`)
+/// map to the host config directory (`credentials_vault.json`, `.credentials_vault.key`,
+/// `.secret_encryption.key`) for zero-migration backward compatibility. Any explicit
+/// multi-tenant `tenant_id` or distinct `owner_user_id` partitions both vault store and
+/// encryption key under `config_dir/vaults/<tenant>/u<owner>/` with default-deny path validation.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct VaultScope<'a> {
+    pub(crate) tenant_id: Option<&'a str>,
+    pub(crate) owner_user_id: Option<i64>,
+}
+
+fn validate_vault_tenant_segment(raw: &str) -> Result<&str, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 128
+        || trimmed == "."
+        || trimmed == ".."
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err("invalid vault tenant_id scope".to_owned());
+    }
+    Ok(trimmed)
+}
+
+/// Resolve `(vault_store_path, vault_key_path)` for `scope` (default-deny on malformed identity).
+pub(crate) fn vault_paths_for_scope(
+    config_dir: &Path,
+    scope: VaultScope<'_>,
+) -> Result<(PathBuf, PathBuf), String> {
+    let tenant = match scope.tenant_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(t) => Some(validate_vault_tenant_segment(t)?),
+        None => None,
+    };
+    if let Some(uid) = scope.owner_user_id {
+        if uid <= 0 {
+            return Err("vault owner_user_id must be positive".to_owned());
+        }
+    }
+    let is_personal_default = tenant.is_none()
+        && matches!(
+            scope.owner_user_id,
+            None | Some(crate::auth::PERSONAL_USER_ID)
+        );
+    if is_personal_default {
+        return Ok((
+            config_dir.join("credentials_vault.json"),
+            config_dir.join(".credentials_vault.key"),
+        ));
+    }
+    let Some(uid) = scope.owner_user_id else {
+        return Err("multi-tenant vault scope requires a positive owner_user_id".to_owned());
+    };
+    let dir = config_dir
+        .join("vaults")
+        .join(tenant.unwrap_or("default"))
+        .join(format!("u{uid}"));
+    Ok((
+        dir.join("credentials_vault.json"),
+        dir.join(".credentials_vault.key"),
+    ))
+}
+
+fn secret_envelope_key_path_for_scope(
+    config_dir: &Path,
+    tenant_id: Option<&str>,
+    owner_user_id: i64,
+) -> Result<PathBuf, String> {
+    if owner_user_id <= 0 {
+        return Err("secret owner requires a positive user_id".to_owned());
+    }
+    match tenant_id.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok(config_dir.join(".secret_encryption.key")),
+        Some(raw) => {
+            let tenant = validate_vault_tenant_segment(raw)?;
+            Ok(config_dir
+                .join("vaults")
+                .join(tenant)
+                .join(format!("u{owner_user_id}"))
+                .join(".secret_encryption.key"))
+        }
+    }
+}
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 struct KeyFileStamp {
@@ -626,71 +710,7 @@ pub(crate) fn vault_set_entry(
     value: &str,
     note: Option<&str>,
 ) -> Result<Value, VaultError> {
-    let norm = vault_normalize_name(name).map_err(VaultError::BadInput)?;
-    let trimmed_val = value.trim();
-    if trimmed_val.is_empty() {
-        return Err(VaultError::BadInput(
-            "value is required (empty credentials are not stored)".to_owned(),
-        ));
-    }
-    if trimmed_val.len() > MAX_VAULT_VALUE_BYTES {
-        return Err(VaultError::BadInput(format!(
-            "value exceeds {MAX_VAULT_VALUE_BYTES} bytes"
-        )));
-    }
-    let key = load_or_create_key_file(&config_dir.join(".credentials_vault.key"))
-        .map_err(VaultError::Internal)?;
-    let ct = key
-        .encrypt(trimmed_val.as_bytes())
-        .map_err(VaultError::Internal)?;
-    let hint = vault_hint(trimmed_val);
-    let now = now_seconds();
-    let note_clean = note.map(|n| n.trim().chars().take(200).collect::<String>());
-    let store_path = config_dir.join("credentials_vault.json");
-
-    let meta = update_json_file_atomic(&store_path, Value::Null, true, |current| {
-        let mut root = match current {
-            Value::Null => {
-                let mut m = Map::new();
-                m.insert("version".to_owned(), Value::from(VAULT_STORE_VERSION));
-                m.insert("entries".to_owned(), Value::Object(Map::new()));
-                m
-            }
-            Value::Object(m) if m.get("entries").is_some_and(Value::is_object) => m,
-            _ => return Err("Invalid credential vault shape".to_owned()),
-        };
-        let entries = root
-            .get_mut("entries")
-            .and_then(Value::as_object_mut)
-            .ok_or_else(|| "Invalid credential vault shape".to_owned())?;
-        let row = entries
-            .entry(norm.clone())
-            .or_insert_with(|| json!({ "created_at": now }));
-        let row_obj = row
-            .as_object_mut()
-            .ok_or_else(|| "Invalid credential vault entry".to_owned())?;
-        if !row_obj.contains_key("created_at") {
-            row_obj.insert("created_at".to_owned(), Value::from(now));
-        }
-        row_obj.insert("ct".to_owned(), Value::String(ct));
-        row_obj.insert("hint".to_owned(), Value::String(hint));
-        if let Some(n) = note_clean {
-            row_obj.insert("note".to_owned(), Value::String(n));
-        } else {
-            row_obj
-                .entry("note".to_owned())
-                .or_insert_with(|| Value::String(String::new()));
-        }
-        row_obj.insert("updated_at".to_owned(), Value::from(now));
-        let meta = vault_meta(&norm, row_obj);
-        Ok((Some(Value::Object(root)), meta))
-    })
-    .map_err(|err| match err {
-        JsonFileError::Io(e) | JsonFileError::Corrupt(e) | JsonFileError::Mutator(e) => {
-            VaultError::Internal(e)
-        }
-    })?;
-    Ok(meta)
+    vault_set_entry_scoped(config_dir, VaultScope::default(), name, value, note)
 }
 
 pub(crate) fn vault_create_entry_unique(
@@ -855,6 +875,79 @@ pub(crate) fn vault_list_entries_raw(config_dir: &Path) -> Vec<Value> {
     parse_vault_list_text(&text)
 }
 
+pub(crate) fn vault_set_entry_scoped(
+    config_dir: &Path,
+    scope: VaultScope<'_>,
+    name: &str,
+    value: &str,
+    note: Option<&str>,
+) -> Result<Value, VaultError> {
+    let (store_path, key_path) =
+        vault_paths_for_scope(config_dir, scope).map_err(VaultError::BadInput)?;
+    let norm = vault_normalize_name(name).map_err(VaultError::BadInput)?;
+    let trimmed_val = value.trim();
+    if trimmed_val.is_empty() {
+        return Err(VaultError::BadInput(
+            "value is required (empty credentials are not stored)".to_owned(),
+        ));
+    }
+    if trimmed_val.len() > MAX_VAULT_VALUE_BYTES {
+        return Err(VaultError::BadInput(format!(
+            "value exceeds {MAX_VAULT_VALUE_BYTES} bytes"
+        )));
+    }
+    let key = load_or_create_key_file(&key_path).map_err(VaultError::Internal)?;
+    let ct = key
+        .encrypt(trimmed_val.as_bytes())
+        .map_err(VaultError::Internal)?;
+    let hint = vault_hint(trimmed_val);
+    let now = now_seconds();
+    let note_clean = note.map(|n| n.trim().chars().take(200).collect::<String>());
+    let meta = update_json_file_atomic(&store_path, Value::Null, true, |current| {
+        let mut root = match current {
+            Value::Null => {
+                let mut m = Map::new();
+                m.insert("version".to_owned(), Value::from(VAULT_STORE_VERSION));
+                m.insert("entries".to_owned(), Value::Object(Map::new()));
+                m
+            }
+            Value::Object(m) if m.get("entries").is_some_and(Value::is_object) => m,
+            _ => return Err("Invalid credential vault shape".to_owned()),
+        };
+        let entries = root
+            .get_mut("entries")
+            .and_then(Value::as_object_mut)
+            .ok_or_else(|| "Invalid credential vault shape".to_owned())?;
+        let row = entries
+            .entry(norm.clone())
+            .or_insert_with(|| json!({ "created_at": now }));
+        let row_obj = row
+            .as_object_mut()
+            .ok_or_else(|| "Invalid credential vault entry".to_owned())?;
+        if !row_obj.contains_key("created_at") {
+            row_obj.insert("created_at".to_owned(), Value::from(now));
+        }
+        row_obj.insert("ct".to_owned(), Value::String(ct));
+        row_obj.insert("hint".to_owned(), Value::String(hint));
+        if let Some(n) = note_clean {
+            row_obj.insert("note".to_owned(), Value::String(n));
+        } else {
+            row_obj
+                .entry("note".to_owned())
+                .or_insert_with(|| Value::String(String::new()));
+        }
+        row_obj.insert("updated_at".to_owned(), Value::from(now));
+        let meta = vault_meta(&norm, row_obj);
+        Ok((Some(Value::Object(root)), meta))
+    })
+    .map_err(|err| match err {
+        JsonFileError::Io(e) | JsonFileError::Corrupt(e) | JsonFileError::Mutator(e) => {
+            VaultError::Internal(e)
+        }
+    })?;
+    Ok(meta)
+}
+
 pub(crate) async fn vault_get_entry_async(
     config_dir: PathBuf,
     name: String,
@@ -984,21 +1077,30 @@ pub(crate) fn open_bound_secret(
         .ok_or_else(|| "stored secret payload is invalid".to_owned())
 }
 
-async fn load_secret_envelope_key_async(config_dir: &Path) -> Result<FernetKey, String> {
-    if let Ok(env_key) = std::env::var("TOFU_SECRET_ENCRYPTION_KEY") {
-        let trimmed = env_key.trim();
-        if !trimmed.is_empty() {
-            return FernetKey::from_b64(trimmed)
-                .map_err(|_| "TOFU_SECRET_ENCRYPTION_KEY is not a valid Fernet key".to_owned());
+async fn load_secret_envelope_key_scoped_async(
+    config_dir: &Path,
+    tenant_id: Option<&str>,
+    owner_user_id: i64,
+) -> Result<FernetKey, String> {
+    if tenant_id.is_none() {
+        if let Ok(env_key) = std::env::var("TOFU_SECRET_ENCRYPTION_KEY") {
+            let trimmed = env_key.trim();
+            if !trimmed.is_empty() {
+                return FernetKey::from_b64(trimmed).map_err(|_| {
+                    "TOFU_SECRET_ENCRYPTION_KEY is not a valid Fernet key".to_owned()
+                });
+            }
         }
     }
-    load_or_create_key_file_async(config_dir.join(".secret_encryption.key")).await
+    let key_path = secret_envelope_key_path_for_scope(config_dir, tenant_id, owner_user_id)?;
+    load_or_create_key_file_async(key_path).await
 }
 
-pub(crate) async fn seal_bound_secret_async(
+pub(crate) async fn seal_bound_secret_scoped_async(
     config_dir: &Path,
     value: &str,
     purpose: &str,
+    tenant_id: Option<&str>,
     owner_user_id: i64,
     record_id: &str,
 ) -> Result<String, String> {
@@ -1013,22 +1115,31 @@ pub(crate) async fn seal_bound_secret_async(
     if owner_user_id <= 0 {
         return Err("secret owner requires a positive user_id".to_owned());
     }
-    let envelope = sort_json_value(&json!({
-        "owner_user_id": owner_user_id,
-        "purpose": purpose,
-        "record_id": record_id,
-        "value": value,
-        "version": 1,
-    }));
+    let normalized_tenant = match tenant_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(t) => Some(validate_vault_tenant_segment(t)?),
+        None => None,
+    };
+    let mut env_obj = Map::new();
+    env_obj.insert("owner_user_id".to_owned(), Value::from(owner_user_id));
+    env_obj.insert("purpose".to_owned(), Value::String(purpose.to_owned()));
+    env_obj.insert("record_id".to_owned(), Value::String(record_id.to_owned()));
+    if let Some(tid) = normalized_tenant {
+        env_obj.insert("tenant_id".to_owned(), Value::String(tid.to_owned()));
+    }
+    env_obj.insert("value".to_owned(), Value::String(value.to_owned()));
+    env_obj.insert("version".to_owned(), Value::from(1));
+    let envelope = sort_json_value(&Value::Object(env_obj));
     let plaintext = serde_json::to_vec(&envelope).map_err(|e| e.to_string())?;
-    let key = load_secret_envelope_key_async(config_dir).await?;
+    let key =
+        load_secret_envelope_key_scoped_async(config_dir, normalized_tenant, owner_user_id).await?;
     key.encrypt(&plaintext)
 }
 
-pub(crate) async fn open_bound_secret_async(
+pub(crate) async fn open_bound_secret_scoped_async(
     config_dir: &Path,
     ciphertext: &str,
     purpose: &str,
+    tenant_id: Option<&str>,
     owner_user_id: i64,
     record_id: &str,
 ) -> Result<String, String> {
@@ -1043,7 +1154,12 @@ pub(crate) async fn open_bound_secret_async(
     if owner_user_id <= 0 {
         return Err("secret owner requires a positive user_id".to_owned());
     }
-    let key = load_secret_envelope_key_async(config_dir).await?;
+    let normalized_tenant = match tenant_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(t) => Some(validate_vault_tenant_segment(t)?),
+        None => None,
+    };
+    let key =
+        load_secret_envelope_key_scoped_async(config_dir, normalized_tenant, owner_user_id).await?;
     let raw = key
         .decrypt(ciphertext)
         .map_err(|_| "stored secret could not be decrypted".to_owned())?;
@@ -1054,10 +1170,12 @@ pub(crate) async fn open_bound_secret_async(
     let Some(obj) = envelope.as_object() else {
         return Err("stored secret ownership binding is invalid".to_owned());
     };
+    let tenant_matches = obj.get("tenant_id").and_then(Value::as_str) == normalized_tenant;
     if obj.get("version").and_then(Value::as_i64) != Some(1)
         || obj.get("purpose").and_then(Value::as_str) != Some(purpose)
         || obj.get("owner_user_id").and_then(Value::as_i64) != Some(owner_user_id)
         || obj.get("record_id").and_then(Value::as_str) != Some(record_id)
+        || !tenant_matches
     {
         return Err("stored secret ownership binding is invalid".to_owned());
     }
@@ -1065,6 +1183,34 @@ pub(crate) async fn open_bound_secret_async(
         .and_then(Value::as_str)
         .map(str::to_owned)
         .ok_or_else(|| "stored secret payload is invalid".to_owned())
+}
+
+pub(crate) async fn seal_bound_secret_async(
+    config_dir: &Path,
+    value: &str,
+    purpose: &str,
+    owner_user_id: i64,
+    record_id: &str,
+) -> Result<String, String> {
+    seal_bound_secret_scoped_async(config_dir, value, purpose, None, owner_user_id, record_id).await
+}
+
+pub(crate) async fn open_bound_secret_async(
+    config_dir: &Path,
+    ciphertext: &str,
+    purpose: &str,
+    owner_user_id: i64,
+    record_id: &str,
+) -> Result<String, String> {
+    open_bound_secret_scoped_async(
+        config_dir,
+        ciphertext,
+        purpose,
+        None,
+        owner_user_id,
+        record_id,
+    )
+    .await
 }
 
 /// Touch `<config_dir>/model_routing_secrets.<uid>.stamp` so secret consumers

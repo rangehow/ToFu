@@ -69,22 +69,20 @@ fn cancel(session: &Session<'_>, owner: u64, payload: &Payload) -> OpResult<Valu
     let Some(pointer_key) = waits::pending_key(owner, &value["device"]["key"], &value["conversationId"]) else {
         return fail("database_integrity", "Invalid desktop wait pending key");
     };
-    let pointer_query = json!({"namespace":PENDING, "key":pointer_key});
-    let pointer = record_get_owned(session, pointer_query.as_object().unwrap())?;
+    let pointer_query = Payload::from_iter([("namespace".into(), json!(PENDING)), ("key".into(), json!(&pointer_key))]);
+    let pointer = record_get_owned(session, &pointer_query)?;
     if !pointer.is_null() && !waits::record_matches(owner, PENDING, &pointer_key, &pointer["value"]) {
         return fail("database_integrity", "Desktop wait pending pointer does not match its owner and key");
     }
 
     let receipt = record_put_owned(session, payload)?;
     if pointer["value"]["waitId"] == value["waitId"] {
-        let deleted = record_delete_owned(
-            session,
-            json!({
-                "namespace":PENDING, "key":pointer_key, "expected_version":pointer["version"],
-            })
-            .as_object()
-            .unwrap(),
-        )?;
+        let delete_query = Payload::from_iter([
+            ("namespace".into(), json!(PENDING)),
+            ("key".into(), json!(&pointer_key)),
+            ("expected_version".into(), pointer["version"].clone()),
+        ]);
+        let deleted = record_delete_owned(session, &delete_query)?;
         if deleted["deleted"] != true {
             return fail("database_conflict", "Desktop wait pending pointer changed");
         }
@@ -159,18 +157,18 @@ fn registration_error(reason: waits::RegistrationRejection) -> crate::error::Fai
 }
 
 fn get(session: &Session<'_>, namespace: &str, key: &str) -> OpResult<Value> {
-    record_get_owned(session, json!({"namespace":namespace,"key":key}).as_object().unwrap())
+    let query = Payload::from_iter([("namespace".into(), json!(namespace)), ("key".into(), json!(key))]);
+    record_get_owned(session, &query)
 }
 
 fn put(session: &Session<'_>, namespace: &str, key: &str, value: &Value, version: u64) -> OpResult<Value> {
-    record_put_owned(
-        session,
-        json!({
-            "namespace":namespace,"key":key,"value":value,"expected_version":version,
-        })
-        .as_object()
-        .unwrap(),
-    )
+    let body = Payload::from_iter([
+        ("namespace".into(), json!(namespace)),
+        ("key".into(), json!(key)),
+        ("value".into(), value.clone()),
+        ("expected_version".into(), json!(version)),
+    ]);
+    record_put_owned(session, &body)
 }
 
 fn deliver(session: &Session<'_>, owner: u64, payload: &Payload) -> OpResult<Value> {
@@ -199,14 +197,12 @@ fn deliver(session: &Session<'_>, owner: u64, payload: &Payload) -> OpResult<Val
     {
         return Err(forbidden());
     }
-    let credential = credential_get(
-        session,
-        json!({
-            "owner_user_id":owner,"tenant_id":"","credential_id":request.credential_id,
-        })
-        .as_object()
-        .unwrap(),
-    )?;
+    let cred_query = Payload::from_iter([
+        ("owner_user_id".into(), json!(owner)),
+        ("tenant_id".into(), json!("")),
+        ("credential_id".into(), json!(&request.credential_id)),
+    ]);
+    let credential = credential_get(session, &cred_query)?;
     if !request.permits_credential(&credential, now_ms) {
         return Err(forbidden());
     }
@@ -289,14 +285,12 @@ fn deliver(session: &Session<'_>, owner: u64, payload: &Payload) -> OpResult<Val
     };
 
     put(session, WAITS, &pending.key, &pending.wait, pending.version)?;
-    let deleted = record_delete_owned(
-        session,
-        json!({
-            "namespace":PENDING,"key":pending.pointer_key,"expected_version":pending.pointer_version,
-        })
-        .as_object()
-        .unwrap(),
-    )?;
+    let delete_query = Payload::from_iter([
+        ("namespace".into(), json!(PENDING)),
+        ("key".into(), json!(&pending.pointer_key)),
+        ("expected_version".into(), json!(pending.pointer_version)),
+    ]);
+    let deleted = record_delete_owned(session, &delete_query)?;
     if deleted["deleted"] != true {
         return fail("database_conflict", "Desktop wake pending pointer changed");
     }
@@ -325,14 +319,12 @@ fn usable_bridge(
     if binding_version(&reverse, owner, &observation.credential_id, &observation.agent_id).is_none() {
         return Ok(false);
     }
-    let credential = credential_get(
-        session,
-        json!({
-            "owner_user_id":owner,"tenant_id":"","credential_id":observation.credential_id,
-        })
-        .as_object()
-        .unwrap(),
-    )?;
+    let cred_query = Payload::from_iter([
+        ("owner_user_id".into(), json!(owner)),
+        ("tenant_id".into(), json!("")),
+        ("credential_id".into(), json!(&observation.credential_id)),
+    ]);
+    let credential = credential_get(session, &cred_query)?;
     Ok(observation.permits_credential(&credential, now_ms))
 }
 

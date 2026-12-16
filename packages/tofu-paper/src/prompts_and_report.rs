@@ -77,7 +77,7 @@ pub fn length_continuation_prompt(ui_lang: &str) -> &'static str {
 
 fn re_fence() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^\s*(`{3,}|~{3,})(.*)$").unwrap())
+    RE.get_or_init(|| Regex::new(r"^\s*(`{3,}|~{3,})(.*)$").expect("static regex"))
 }
 
 fn is_thematic_break(line: &str) -> bool {
@@ -108,32 +108,38 @@ fn is_thematic_break(line: &str) -> bool {
 
 fn re_structural_line() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^\s*(?:#|\||>|[-*+]\s|\d+[.)]\s|!\[|<|\$\$)").unwrap())
+    RE.get_or_init(|| {
+        Regex::new(r"^\s*(?:#|\||>|[-*+]\s|\d+[.)]\s|!\[|<|\$\$)").expect("static regex")
+    })
 }
 
 fn re_leading_decoration() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^[^\w\u{4e00}-\u{9fff}]+").unwrap())
+    RE.get_or_init(|| Regex::new(r"^[^\w\u{4e00}-\u{9fff}]+").expect("static regex"))
 }
 
 fn closing_remark_res() -> &'static [Regex] {
     static RES: OnceLock<Vec<Regex>> = OnceLock::new();
     RES.get_or_init(|| {
         vec![
-            Regex::new(r"(?i)^(?:please )?let me know\b").unwrap(),
-            Regex::new(r"(?i)^i hope (?:this|that|it|the above)\b.*\b(?:help|useful)").unwrap(),
-            Regex::new(r"(?i)^hope (?:this|that|it) helps").unwrap(),
-            Regex::new(r"(?i)^feel free to (?:ask|reach|let|contact)").unwrap(),
+            Regex::new(r"(?i)^(?:please )?let me know\b").expect("static regex"),
+            Regex::new(r"(?i)^i hope (?:this|that|it|the above)\b.*\b(?:help|useful)")
+                .expect("static regex"),
+            Regex::new(r"(?i)^hope (?:this|that|it) helps").expect("static regex"),
+            Regex::new(r"(?i)^feel free to (?:ask|reach|let|contact)").expect("static regex"),
             Regex::new(
                 r"(?i)^if you (?:have|need) any (?:further |other |more |additional )?(?:questions|clarification|help)",
             )
-            .unwrap(),
-            Regex::new(r"(?i)^if you(?:'d| would) like (?:me )?to\b").unwrap(),
-            Regex::new(r"(?i)^is there anything else").unwrap(),
-            Regex::new(r"^希望[^。！!\n]*帮助").unwrap(),
-            Regex::new(r"^(?:如|若)果?(?:你|您)?还?(?:有|对)[^。\n]*(?:问题|疑问)").unwrap(),
-            Regex::new(r"^(?:如|若)果?(?:你|您)?(?:需要|想|希望)[^。\n]*(?:告诉我|随时|欢迎)").unwrap(),
-            Regex::new(r"^欢迎(?:随时|继续|进一步)?(?:提问|交流|讨论|告诉我)").unwrap(),
+            .expect("static regex"),
+            Regex::new(r"(?i)^if you(?:'d| would) like (?:me )?to\b").expect("static regex"),
+            Regex::new(r"(?i)^is there anything else").expect("static regex"),
+            Regex::new(r"^希望[^。！!\n]*帮助").expect("static regex"),
+            Regex::new(r"^(?:如|若)果?(?:你|您)?还?(?:有|对)[^。\n]*(?:问题|疑问)")
+                .expect("static regex"),
+            Regex::new(r"^(?:如|若)果?(?:你|您)?(?:需要|想|希望)[^。\n]*(?:告诉我|随时|欢迎)")
+                .expect("static regex"),
+            Regex::new(r"^欢迎(?:随时|继续|进一步)?(?:提问|交流|讨论|告诉我)")
+                .expect("static regex"),
         ]
     })
 }
@@ -163,25 +169,25 @@ odot oplus otimes circ star ast quad qquad underbrace overbrace"
 
 fn re_latex_command() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\\([A-Za-z]+)").unwrap())
+    RE.get_or_init(|| Regex::new(r"\\([A-Za-z]+)").expect("static regex"))
 }
 
 fn re_math_script() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"[_^]\{").unwrap())
+    RE.get_or_init(|| Regex::new(r"[_^]\{").expect("static regex"))
 }
 
 fn re_code_signal() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(r#"[$|"';#@`\n]|::|->|=>|==|!=|&&|\\\\|://|\[\^|\(\?|~/|\w:\\|\w\.[A-Za-z_]"#)
-            .unwrap()
+            .expect("static regex")
     })
 }
 
 fn re_backtick_run() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"`+").unwrap())
+    RE.get_or_init(|| Regex::new(r"`+").expect("static regex"))
 }
 
 fn fence_map(lines: &[String]) -> (Vec<bool>, Option<usize>) {
@@ -196,13 +202,14 @@ fn fence_map(lines: &[String]) -> (Vec<bool>, Option<usize>) {
             if let Some(c) = cap {
                 let marker = &c[1];
                 let info = &c[2];
-                let ch = marker.chars().next().unwrap();
-                if !(ch == '`' && info.contains('`')) {
-                    open_char = ch;
-                    open_len = marker.len();
-                    open_idx = Some(i);
-                    flags.push(true);
-                    continue;
+                if let Some(ch) = marker.chars().next() {
+                    if !(ch == '`' && info.contains('`')) {
+                        open_char = ch;
+                        open_len = marker.len();
+                        open_idx = Some(i);
+                        flags.push(true);
+                        continue;
+                    }
                 }
             }
             flags.push(false);
@@ -263,7 +270,9 @@ fn unwrap_outer_markdown_fence(lines: &mut Vec<String>) -> bool {
     if info != "markdown" && info != "md" {
         return false;
     }
-    let ch = opener[1].chars().next().unwrap();
+    let Some(ch) = opener[1].chars().next() else {
+        return false;
+    };
     let len = opener[1].len();
     for j in (first + 1..lines.len()).rev() {
         if let Some(closer) = re_fence().captures(&lines[j]) {
@@ -454,32 +463,34 @@ pub struct RequiredSection {
 
 fn re_section_heading() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^ {0,3}(#{1,6})[ \t]+(.+?)[ \t]*#*[ \t]*$").unwrap())
+    RE.get_or_init(|| {
+        Regex::new(r"^ {0,3}(#{1,6})[ \t]+(.+?)[ \t]*#*[ \t]*$").expect("static regex")
+    })
 }
 
 fn re_fence_start() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^ {0,3}(`{3,}|~{3,})").unwrap())
+    RE.get_or_init(|| Regex::new(r"^ {0,3}(`{3,}|~{3,})").expect("static regex"))
 }
 
 fn re_stem_cut() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\s*[(（:：—–]|\s+-\s+").unwrap())
+    RE.get_or_init(|| Regex::new(r"\s*[(（:：—–]|\s+-\s+").expect("static regex"))
 }
 
 fn re_display_heading_tail() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\s*[(（][^()（）]*[)）]\s*$").unwrap())
+    RE.get_or_init(|| Regex::new(r"\s*[(（][^()（）]*[)）]\s*$").expect("static regex"))
 }
 
 fn re_leading_num() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^\d+[.)、]\s*").unwrap())
+    RE.get_or_init(|| Regex::new(r"^\d+[.)、]\s*").expect("static regex"))
 }
 
 fn re_non_word_or_underscore() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"[\W_]+").unwrap())
+    RE.get_or_init(|| Regex::new(r"[\W_]+").expect("static regex"))
 }
 
 pub fn section_headings_from_prompt(template: &str) -> PaperResult<Vec<String>> {
@@ -720,11 +731,10 @@ pub fn insert_repaired_sections(
 
     let repair_headings: Vec<_> = scan_headings(repair_text, &sections)
         .into_iter()
-        .filter(|h| h.3.is_some())
+        .filter_map(|(start, end, level, idx_opt)| idx_opt.map(|idx| (start, end, level, idx)))
         .collect();
     let mut bodies: HashMap<usize, String> = HashMap::new();
-    for (pos, &(_start, end, _level, idx_opt)) in repair_headings.iter().enumerate() {
-        let idx = idx_opt.unwrap();
+    for (pos, &(_start, end, _level, idx)) in repair_headings.iter().enumerate() {
         if !missing_set.contains(&idx) || bodies.contains_key(&idx) {
             continue;
         }
@@ -764,7 +774,8 @@ pub fn insert_repaired_sections(
     }
 
     static RE_TRAILING_HR: OnceLock<Regex> = OnceLock::new();
-    let re_hr = RE_TRAILING_HR.get_or_init(|| Regex::new(r"(?:^|\n)\s*---\s*$").unwrap());
+    let re_hr =
+        RE_TRAILING_HR.get_or_init(|| Regex::new(r"(?:^|\n)\s*---\s*$").expect("static regex"));
 
     let mut out = report.to_owned();
     for (offset, blocks) in insertions.into_iter().rev() {
@@ -795,72 +806,79 @@ pub fn insert_repaired_sections(
 fn re_img_protect() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?s)```.*?```|~~~.*?~~~|`[^`\n]+`|\$\$.*?\$\$|\$[^$\n]+\$").unwrap()
+        Regex::new(r"(?s)```.*?```|~~~.*?~~~|`[^`\n]+`|\$\$.*?\$\$|\$[^$\n]+\$")
+            .expect("static regex")
     })
 }
 
 fn re_inline_img() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"!\[([^\]]*)\]\([^)]*\)").unwrap())
+    RE.get_or_init(|| Regex::new(r"!\[([^\]]*)\]\([^)]*\)").expect("static regex"))
 }
 
 fn re_inline_img_nonempty() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"!\[([^\]]*)\]\(([^)]+)\)").unwrap())
+    RE.get_or_init(|| Regex::new(r"!\[([^\]]*)\]\(([^)]+)\)").expect("static regex"))
 }
 
 fn re_ref_img() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"!\[([^\]]*)\]\[([^\]]*)\]").unwrap())
+    RE.get_or_init(|| Regex::new(r"!\[([^\]]*)\]\[([^\]]*)\]").expect("static regex"))
 }
 
 fn re_shortcut_img() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"!\[([^\]]*)\]").unwrap())
+    RE.get_or_init(|| Regex::new(r"!\[([^\]]*)\]").expect("static regex"))
 }
 
 fn re_link_def() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^\s*\[([^\]]+)\]:\s*(\S+)").unwrap())
+    RE.get_or_init(|| Regex::new(r"^\s*\[([^\]]+)\]:\s*(\S+)").expect("static regex"))
 }
 
 fn re_img_url_ext() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?i)\.(?:png|jpe?g|gif|webp|svg|bmp|tiff?|avif)(?:[?#]|$)").unwrap()
+        Regex::new(r"(?i)\.(?:png|jpe?g|gif|webp|svg|bmp|tiff?|avif)(?:[?#]|$)")
+            .expect("static regex")
     })
 }
 
 fn re_raw_html_tag() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r#"</?[A-Za-z][A-Za-z0-9:-]*(?:\s(?:"[^"]*"|'[^']*'|[^>])*)?/?>"#).unwrap()
+        Regex::new(r#"</?[A-Za-z][A-Za-z0-9:-]*(?:\s(?:"[^"]*"|'[^']*'|[^>])*)?/?>"#)
+            .expect("static regex")
     })
 }
 
 fn re_valid_img_scheme() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^(?:https?://|/|data:|#)").unwrap())
+    RE.get_or_init(|| Regex::new(r"^(?:https?://|/|data:|#)").expect("static regex"))
 }
 
 fn re_already_embedded() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"!\[[^\]]*\]\(/api/paper/images/").unwrap())
+    RE.get_or_init(|| Regex::new(r"!\[[^\]]*\]\(/api/paper/images/").expect("static regex"))
 }
 
 fn re_fig_cap() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?i)^\s*(?:Figure|Fig\.?|图)\s*\.?\s*(\d+)").unwrap())
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)^\s*(?:Figure|Fig\.?|图)\s*\.?\s*(\d+)").expect("static regex")
+    })
 }
 
 fn re_tab_cap() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?i)^\s*(?:Table|Tab\.?|表)\s*\.?\s*(\d+)").unwrap())
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)^\s*(?:Table|Tab\.?|表)\s*\.?\s*(\d+)").expect("static regex")
+    })
 }
 
 fn re_para_sep() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\n\n+").unwrap())
+    RE.get_or_init(|| Regex::new(r"\n\n+").expect("static regex"))
 }
 
 pub fn inject_images_into_report(
@@ -943,7 +961,7 @@ pub fn inject_images_into_report(
 
         let s5 = re_raw_html_tag().replace_all(&s4, "").into_owned();
         static RE_UNMASK: OnceLock<Regex> = OnceLock::new();
-        let re_u = RE_UNMASK.get_or_init(|| Regex::new(r"\x00(\d+)\x00").unwrap());
+        let re_u = RE_UNMASK.get_or_init(|| Regex::new(r"\x00(\d+)\x00").expect("static regex"));
         return re_u
             .replace_all(&s5, |caps: &regex::Captures| {
                 let idx: usize = caps[1].parse().unwrap_or(0);
@@ -1119,18 +1137,19 @@ pub fn inject_images_into_report(
 fn re_paper_card_title() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?im)^\|\s*\*{0,2}\s*(?:Title|标题)\s*\*{0,2}\s*\|\s*(.+?)\s*\|").unwrap()
+        Regex::new(r"(?im)^\|\s*\*{0,2}\s*(?:Title|标题)\s*\*{0,2}\s*\|\s*(.+?)\s*\|")
+            .expect("static regex")
     })
 }
 
 fn re_md_link() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\[([^\]]+)\]\([^)]*\)").unwrap())
+    RE.get_or_init(|| Regex::new(r"\[([^\]]+)\]\([^)]*\)").expect("static regex"))
 }
 
 fn re_arxiv_title_prefix() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?i)^arxiv[:\s]").unwrap())
+    RE.get_or_init(|| Regex::new(r"(?i)^arxiv[:\s]").expect("static regex"))
 }
 
 pub fn extract_title_from_report(report_md: &str) -> String {
@@ -1185,19 +1204,15 @@ pub fn ensure_title_heading_with_fallback(report_md: &str, fallback_title: &str)
     }
     static RE_H1_LINE: OnceLock<Regex> = OnceLock::new();
     static RE_H1_START: OnceLock<Regex> = OnceLock::new();
-    let re_h1_line = RE_H1_LINE.get_or_init(|| Regex::new(r"(?m)^\s*#\s+(.+?)\s*$").unwrap());
-    let re_h1_start = RE_H1_START.get_or_init(|| Regex::new(r"^\s*#\s+\S").unwrap());
+    let re_h1_line =
+        RE_H1_LINE.get_or_init(|| Regex::new(r"(?m)^\s*#\s+(.+?)\s*$").expect("static regex"));
+    let re_h1_start = RE_H1_START.get_or_init(|| Regex::new(r"^\s*#\s+\S").expect("static regex"));
 
     // Python uses re.match(..., re.MULTILINE) which anchors at position 0!
-    let existing_h1 = if let Some(c) = re_h1_line.captures(report_md) {
-        if c.get(0).unwrap().start() == 0 {
-            Some((c.get(0).unwrap().end(), c[1].trim().to_owned()))
-        } else {
-            None
-        }
-    } else {
-        None
-    };
+    let existing_h1 = re_h1_line.captures(report_md).and_then(|c| {
+        let m = c.get_match();
+        (m.start() == 0).then(|| (m.end(), c[1].trim().to_owned()))
+    });
     let has_h1 = re_h1_start.is_match(report_md);
 
     let card_title = extract_title_from_report(report_md);
@@ -1232,7 +1247,7 @@ pub fn join_length_continuation(prefix: &str, continuation: &str) -> String {
         return continuation[last_line.len()..].to_owned();
     }
     static RE_WS: OnceLock<Regex> = OnceLock::new();
-    let re_ws = RE_WS.get_or_init(|| Regex::new(r"\s+").unwrap());
+    let re_ws = RE_WS.get_or_init(|| Regex::new(r"\s+").expect("static regex"));
     for m in re_ws.find_iter(last_line) {
         let tail = &last_line[m.end()..];
         if !tail.is_empty() && continuation.starts_with(tail) {

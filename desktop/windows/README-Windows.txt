@@ -1,5 +1,9 @@
-Tofu Desktop for Windows (Portable Bundle)
-==========================================
+Tofu Desktop for Windows (Native Rust Portable Bundle)
+======================================================
+
+This is the standalone native Rust portable ZIP (`Tofu-<version>-windows-x86_64.zip`).
+It has ZERO Python runtime, ZERO NSIS/Inno wizard installers, and ZERO external DLL
+dependencies. Do NOT use legacy `Tofu-Setup-*.exe` installers from older releases.
 
 Quick Start / 快速开始
 ----------------------

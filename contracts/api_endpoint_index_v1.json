@@ -2000,6 +2000,28 @@
       ]
     },
     {
+      "method": "POST",
+      "path": "/api/v4/auth/owner-credentials",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Set or reset the personal owner login email and password",
+      "tags": [
+        "auth"
+      ],
+      "scope": "admin",
+      "public": false,
+      "requiredScopes": [
+        "admin"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/meta.rs",
+      "handler": "post_owner_credentials",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/meta.rs",
+        "packages/tofu-front-rs/host/src/routes/owner_auth.rs"
+      ]
+    },
+    {
       "method": "GET",
       "path": "/api/v4/automations/actions",
       "transport": "http",

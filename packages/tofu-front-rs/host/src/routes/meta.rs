@@ -5,6 +5,7 @@
 //! - `POST` `/api/v4/boot/retry` (mirrors `packages/tofu-front-rs/host/src/routes`)
 //! - `GET` / `HEAD` `/api/v4/auth/mode` (mirrors `packages/tofu-front-rs/host/src/routes`)
 //! - `PUT` `/api/v4/auth/mode` (mirrors `packages/tofu-front-rs/host/src/routes`)
+//! - `POST` `/api/v4/auth/owner-credentials` (owner-authenticated personal email/password set & reset)
 //!
 //! The OpenAPI response and minimum client builds use the same embedded
 //! `contracts/api_v4.yaml`. `schemaVersion` comes
@@ -16,11 +17,11 @@ use crate::auth_mode::{AuthMode, AuthModeState};
 use crate::routes::{
     json_bytes_response, now_millis, now_seconds, parse_json_body, require_str,
     update_json_file_atomic, v4_bad_request, v4_conditional_read_response, v4_envelope_json,
-    v4_forbidden, v4_internal_error, v4_json_response, v4_problem_with_code, v4_storage_problem,
-    v4_unauthorized, JsonFileError, NativeRoutes,
+    v4_forbidden, v4_internal_error, v4_json_response, v4_json_response_with_headers,
+    v4_problem_with_code, v4_storage_problem, v4_unauthorized, JsonFileError, NativeRoutes,
 };
 use crate::BoxBody;
-use http::{HeaderMap, Method, Response, StatusCode};
+use http::{header, HeaderMap, HeaderValue, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use std::sync::OnceLock;
 
@@ -122,6 +123,7 @@ fn api_v4_contract() -> &'static ApiV4MetaContract {
 
 pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
     (*method == Method::PUT && path == "/api/v4/auth/mode")
+        || (*method == Method::POST && path == "/api/v4/auth/owner-credentials")
         || (*method == Method::POST && path == "/api/v4/boot/retry")
 }
 
@@ -156,10 +158,16 @@ pub(crate) async fn handle(
             request_id,
         )),
         (&Method::GET | &Method::HEAD, "/api/v4/auth/mode") => {
-            Some(handle_auth_mode(routes, method, headers, request_id).await)
+            Some(handle_auth_mode(routes, method, headers, principal, request_id).await)
         }
         (&Method::PUT, "/api/v4/auth/mode") => Some(
             handle_put_auth_mode(routes, method, path, headers, body, principal, request_id).await,
+        ),
+        (&Method::POST, "/api/v4/auth/owner-credentials") => Some(
+            handle_post_owner_credentials(
+                routes, method, path, headers, body, principal, request_id,
+            )
+            .await,
         ),
         _ => None,
     }
@@ -242,11 +250,13 @@ async fn build_auth_mode_payload(
     routes: &NativeRoutes,
     method: &Method,
     headers: &HeaderMap,
+    principal: Option<&AuthContext>,
     state: &AuthModeState,
     request_id: &str,
 ) -> Result<Value, Response<BoxBody>> {
     let owner_state = crate::routes::owner_auth::state(routes);
     let owner_setup_available = crate::routes::owner_auth::setup_available(routes, headers);
+    let owner_authenticated = crate::routes::owner_auth::is_authenticated_owner(principal);
     let mut query_payload = Map::new();
     query_payload.insert("owner_user_id".to_owned(), Value::from(PERSONAL_USER_ID));
     query_payload.insert("tenant_id".to_owned(), Value::String(String::new()));
@@ -270,7 +280,7 @@ async fn build_auth_mode_payload(
     let since_value = serde_json::Number::from_f64(state.since)
         .map(Value::Number)
         .unwrap_or_else(|| json!(0.0));
-    Ok(json!({
+    let mut payload = json!({
         "descriptions": {
             "multi-user": DESC_MULTI_USER,
             "open": DESC_OPEN,
@@ -289,20 +299,117 @@ async fn build_auth_mode_payload(
         "set_by": state.set_by,
         "since": since_value,
         "source": state.source,
-    }))
+    });
+    if owner_authenticated {
+        if let Some(obj) = payload.as_object_mut() {
+            let email = match &owner_state {
+                crate::routes::owner_auth::OwnerAuthState::Ready(record) => {
+                    Value::String(record.email.clone())
+                }
+                _ => Value::Null,
+            };
+            obj.insert("owner_email".to_owned(), email);
+            obj.insert("owner_credentials_manageable".to_owned(), Value::Bool(true));
+        }
+    }
+    Ok(payload)
 }
 
 async fn handle_auth_mode(
     routes: &NativeRoutes,
     method: &Method,
     headers: &HeaderMap,
+    principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Response<BoxBody> {
     let state = resolved_auth_mode_state(routes);
-    match build_auth_mode_payload(routes, method, headers, &state, request_id).await {
+    match build_auth_mode_payload(routes, method, headers, principal, &state, request_id).await {
         Ok(data) => v4_conditional_read_response(method, headers, &data, request_id),
         Err(resp) => resp,
     }
+}
+
+async fn handle_post_owner_credentials(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let Some(ctx) = principal else {
+        return v4_unauthorized(method, path, request_id);
+    };
+    if !crate::routes::owner_auth::is_authenticated_owner(Some(ctx)) {
+        return v4_forbidden(
+            method,
+            "Owner credential management requires an authenticated owner administrator session.",
+            path,
+            request_id,
+        );
+    }
+    let parsed = match parse_json_body(body, headers, false, false, Some(&["email", "password"])) {
+        Ok(map) => map,
+        Err(detail) => return v4_bad_request(method, &detail, path, request_id),
+    };
+    let supplied_email = match parsed.get("email") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_ascii_lowercase())
+            }
+        }
+        Some(_) => return v4_bad_request(method, "email must be a string", path, request_id),
+    };
+    let resolved_email = match supplied_email {
+        Some(email) => {
+            if !crate::routes::owner_auth::valid_email(&email) {
+                return v4_bad_request(method, "Invalid email", path, request_id);
+            }
+            email
+        }
+        None => match crate::routes::owner_auth::state(routes) {
+            crate::routes::owner_auth::OwnerAuthState::Ready(existing) => existing.email,
+            _ => return v4_bad_request(method, "Invalid email", path, request_id),
+        },
+    };
+    let password = match parsed.get("password").and_then(Value::as_str) {
+        Some(pw) => pw,
+        None => return v4_bad_request(method, "password is required", path, request_id),
+    };
+    if let Some(problem) = crate::routes::owner_auth::password_problem(password) {
+        return v4_bad_request(method, problem, path, request_id);
+    }
+    let password_hash = match crate::routes::owner_auth::hash(password).await {
+        Ok(hash) => hash,
+        Err(message) => return v4_internal_error(method, &message, path, request_id),
+    };
+    let record =
+        match crate::routes::owner_auth::upsert(routes, &resolved_email, &password_hash).await {
+            Ok(record) => record,
+            Err(message) => return v4_internal_error(method, &message, path, request_id),
+        };
+    v4_json_response_with_headers(
+        method,
+        StatusCode::OK,
+        &json!({
+            "owner_email": record.email,
+            "owner_password_configured": true,
+            "owner_password_invalid": false,
+            "owner_setup_available": false,
+            "updated_at": record.updated_at,
+        }),
+        request_id,
+        Some("no-store"),
+        &[(
+            header::REFERRER_POLICY,
+            HeaderValue::from_static("no-referrer"),
+        )],
+    )
 }
 
 async fn handle_put_auth_mode(
@@ -386,7 +493,8 @@ async fn handle_put_auth_mode(
         set_by,
         source: "file",
     };
-    match build_auth_mode_payload(routes, method, headers, &new_state, request_id).await {
+    match build_auth_mode_payload(routes, method, headers, principal, &new_state, request_id).await
+    {
         Ok(data) => v4_json_response(method, StatusCode::OK, &data, request_id),
         Err(resp) => resp,
     }

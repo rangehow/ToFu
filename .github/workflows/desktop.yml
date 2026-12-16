@@ -103,11 +103,27 @@ jobs:
             if [[ "${host_arch}" != "${{ matrix.asset_arch }}" && -f "dist/Tofu-${version}-macos-${host_arch}.dmg" ]]; then
               mv "dist/Tofu-${version}-macos-${host_arch}.dmg" "dist/Tofu-${version}-macos-${{ matrix.asset_arch }}.dmg"
               (cd dist && shasum -a 256 "Tofu-${version}-macos-${{ matrix.asset_arch }}.dmg" > "Tofu-${version}-macos-${{ matrix.asset_arch }}.dmg.sha256")
+              if [[ -f "dist/Tofu-${version}-macos-${host_arch}.dmg.attestation.json" ]]; then
+                node -e '
+                  const fs = require("node:fs");
+                  const [src, dst, fname, arch] = process.argv.slice(1);
+                  const doc = JSON.parse(fs.readFileSync(src, "utf8"));
+                  doc.filename = fname;
+                  doc.arch = arch;
+                  doc.label = `macOS (${arch}) DMG`;
+                  fs.writeFileSync(dst, JSON.stringify(doc, null, 2) + "\n");
+                  fs.unlinkSync(src);
+                ' "dist/Tofu-${version}-macos-${host_arch}.dmg.attestation.json" \
+                  "dist/Tofu-${version}-macos-${{ matrix.asset_arch }}.dmg.attestation.json" \
+                  "Tofu-${version}-macos-${{ matrix.asset_arch }}.dmg" \
+                  "${{ matrix.asset_arch }}"
+              fi
             fi
             asset="Tofu-${version}-macos-${{ matrix.asset_arch }}.dmg"
           fi
           [[ -f "dist/${asset}" ]] || { echo "missing dist/${asset}" >&2; exit 1; }
           [[ -f "dist/${asset}.sha256" ]] || { echo "missing dist/${asset}.sha256" >&2; exit 1; }
+          [[ -f "dist/${asset}.attestation.json" ]] || { echo "missing dist/${asset}.attestation.json" >&2; exit 1; }
           echo "asset=${asset}" >> "${GITHUB_OUTPUT}"
           echo "version=${version}" >> "${GITHUB_OUTPUT}"
 
@@ -115,14 +131,43 @@ jobs:
         run: |
           set -euo pipefail
           asset="dist/${{ steps.collect.outputs.asset }}"
+          node - "${asset}" <<'NODE'
+          const fs = require("node:fs");
+          const crypto = require("node:crypto");
+          const assetPath = process.argv[2];
+          const att = JSON.parse(fs.readFileSync(`${assetPath}.attestation.json`, "utf8"));
+          if (att.runtime_kind !== "rust-native") {
+            throw new Error(`unexpected runtime_kind: ${att.runtime_kind}`);
+          }
+          if (!["zip", "dmg", "tar.gz", "deb"].includes(att.format)) {
+            throw new Error(`unexpected format: ${att.format}`);
+          }
+          const actualSha = crypto.createHash("sha256").update(fs.readFileSync(assetPath)).digest("hex");
+          if (actualSha !== String(att.sha256 || "").toLowerCase()) {
+            throw new Error(`attestation sha256 mismatch: expected=${att.sha256} actual=${actualSha}`);
+          }
+          if (!att.server_commit || att.server_commit === "unknown") {
+            throw new Error("missing server_commit in attestation");
+          }
+          NODE
           smoke_dir="$(mktemp -d)"
           trap 'rm -rf "$smoke_dir"' EXIT
 
           if [[ "${{ matrix.asset_os }}" == "windows" ]]; then
             zip_win="$(cygpath -w "$asset")"
             out_win="$(cygpath -w "$smoke_dir")"
-            powershell -NoProfile -NonInteractive -Command \
-              "Expand-Archive -LiteralPath '$zip_win' -DestinationPath '$out_win' -Force"
+            powershell -NoProfile -NonInteractive -Command "
+              \$ErrorActionPreference = 'Stop'
+              Expand-Archive -LiteralPath '$zip_win' -DestinationPath '$out_win' -Force
+              \$errs = \$null
+              [void][System.Management.Automation.Language.Parser]::ParseFile((Join-Path '$out_win' 'Create-Tofu-Shortcut.ps1'), [ref]\$null, [ref]\$errs)
+              if (\$errs -and \$errs.Count -gt 0) { throw \$errs[0].Message }
+            "
+            [[ -s "$smoke_dir/README-Windows.txt" ]] || { echo "missing README-Windows.txt" >&2; exit 1; }
+            if find "$smoke_dir" \( -name '_internal' -o -iname '*.bmp' -o -iname '*.nsi' \) | grep -q .; then
+              echo "forbidden legacy installer/BMP artifact found in Windows ZIP" >&2
+              exit 1
+            fi
             node scripts/frontend_bundle_digest.mjs --project "$smoke_dir" --quiet
             "$smoke_dir/Tofu.exe" --help >/dev/null
             "$smoke_dir/bin/tofu.exe" version --json >/dev/null

@@ -24,10 +24,17 @@ $ErrorActionPreference = "Stop"
 
 $BundleRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 $LauncherExe = Join-Path $BundleRoot "Tofu.exe"
+$ServerExe = Join-Path $BundleRoot "bin\tofu-server.exe"
 $NodeExe = Join-Path $BundleRoot "bin\tofu-node.exe"
+$CustomIcon = Join-Path $BundleRoot "static\icons\tofu.ico"
 
-if (-not $Remove -and -not (Test-Path -LiteralPath $LauncherExe)) {
-    throw "Tofu.exe not found beside this script ($LauncherExe). Extract the full ZIP before running."
+if (-not $Remove) {
+    if (-not (Test-Path -LiteralPath $LauncherExe)) {
+        throw "Tofu.exe not found beside this script ($LauncherExe). Extract the full ZIP before running."
+    }
+    if (-not (Test-Path -LiteralPath $ServerExe)) {
+        throw "bin\tofu-server.exe not found beside Tofu.exe. Extract the full ZIP archive (not just one file) before running."
+    }
 }
 
 # Default to both Desktop and Start Menu shortcuts when neither flag is specified.
@@ -69,7 +76,11 @@ function New-TofuShortcut([string]$LinkPath) {
     $Shortcut.TargetPath = $LauncherExe
     $Shortcut.WorkingDirectory = $BundleRoot
     $Shortcut.Description = "Tofu Desktop"
-    $Shortcut.IconLocation = "$LauncherExe,0"
+    if (Test-Path -LiteralPath $CustomIcon) {
+        $Shortcut.IconLocation = "$CustomIcon,0"
+    } else {
+        $Shortcut.IconLocation = "$LauncherExe,0"
+    }
     $Shortcut.Save()
     Write-Host "Created shortcut: $LinkPath -> $LauncherExe"
 }

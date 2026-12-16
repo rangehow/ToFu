@@ -11,7 +11,7 @@
 //! The file is a security boundary: a present but unreadable/invalid document
 //! fails closed rather than reopening first-run setup.
 
-use crate::auth::{ADMIN_SCOPE, PERSONAL_USER_ID};
+use crate::auth::{AuthContext, ADMIN_SCOPE, PERSONAL_USER_ID};
 use crate::auth_mode::{browser_request_is_cross_site, AuthMode};
 use crate::routes::fernet::{hash_password_pbkdf2, verify_password_pbkdf2};
 use crate::routes::{
@@ -232,6 +232,87 @@ pub(crate) async fn save(
     Ok(record)
 }
 
+/// Whether the caller is the authenticated personal owner with administrator
+/// privileges (either local-admin on loopback in `open` mode or an active
+/// owner-scoped admin session/token).
+pub(crate) fn is_authenticated_owner(principal: Option<&AuthContext>) -> bool {
+    // TODO(enterprise): scope owner credential management by tenant_id + account identity
+    // when multi-tenant self-service replaces single-owner `owner_auth.json`.
+    principal.is_some_and(|ctx| {
+        ctx.owner_user_id == Some(PERSONAL_USER_ID) && ctx.has_scope(ADMIN_SCOPE)
+    })
+}
+
+/// Persist or rotate the personal-owner verifier for an already-authenticated
+/// owner (e.g., from Settings → Network on localhost or an active admin
+/// session). Atomically writes `<data>/config/owner_auth.json` with mode `0600`
+/// and recovers cleanly even if a previous file was corrupt.
+pub(crate) async fn upsert(
+    routes: &NativeRoutes,
+    email: &str,
+    password_hash: &str,
+) -> Result<OwnerAuthRecord, String> {
+    upsert_at(config_path(routes), email, password_hash).await
+}
+
+async fn upsert_at(
+    path: PathBuf,
+    email: &str,
+    password_hash: &str,
+) -> Result<OwnerAuthRecord, String> {
+    let email = email.trim().to_ascii_lowercase();
+    if !valid_email(&email) {
+        return Err("Invalid email".to_owned());
+    }
+    if password_hash.is_empty()
+        || !password_hash.starts_with("pbkdf2$")
+        || password_hash.len() > 512
+    {
+        return Err("Invalid password verifier".to_owned());
+    }
+    let email_owned = email.clone();
+    let hash_owned = password_hash.to_owned();
+    let now = now_seconds();
+    crate::spawn_blocking(move || {
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if !meta.file_type().is_file() => {
+                return Err("owner auth path is not a regular file".to_owned());
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.to_string()),
+        }
+        update_json_file_atomic(&path, json!({}), false, |current| {
+            let preserved_created_at = current
+                .as_object()
+                .and_then(|obj| obj.get("created_at"))
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(now);
+            let document = json!({
+                "version": 1,
+                "email": email_owned,
+                "password_hash": hash_owned,
+                "created_at": preserved_created_at,
+                "updated_at": now,
+            });
+            let record = OwnerAuthRecord {
+                email: email_owned.clone(),
+                password_hash: hash_owned.clone(),
+                created_at: preserved_created_at,
+                updated_at: now,
+            };
+            Ok::<_, String>((Some(document), record))
+        })
+        .map_err(|error| match error {
+            JsonFileError::Io(message) | JsonFileError::Corrupt(message) => message,
+            JsonFileError::Mutator(message) => message,
+        })
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
 /// Hash a password off the async worker threads.
 pub(crate) async fn hash(password: &str) -> Result<String, String> {
     let password = password.to_owned();
@@ -385,5 +466,49 @@ mod tests {
         let hash = hash_password_pbkdf2("correct horse battery").unwrap();
         assert!(verify_password_pbkdf2("correct horse battery", &hash).unwrap());
         assert!(!verify_password_pbkdf2("wrong password", &hash).unwrap());
+    }
+
+    #[tokio::test]
+    async fn upsert_creates_updates_and_recovers_corrupt_owner_auth_atomically() {
+        let dir = temp_dir();
+        let path = dir.join(OWNER_AUTH_FILE);
+        let first_hash = hash_password_pbkdf2("initial secret 1").unwrap();
+        let first = upsert_at(path.clone(), "Owner@Example.COM", &first_hash)
+            .await
+            .unwrap();
+        assert_eq!(first.email, "owner@example.com");
+        assert!(
+            matches!(state_at(&path), OwnerAuthState::Ready(ref r) if r.email == "owner@example.com")
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // Updating preserves created_at and replaces the password verifier.
+        let second_hash = hash_password_pbkdf2("rotated secret 2").unwrap();
+        let second = upsert_at(path.clone(), "new-owner@example.com", &second_hash)
+            .await
+            .unwrap();
+        assert_eq!(second.email, "new-owner@example.com");
+        assert_eq!(second.created_at, first.created_at);
+        let OwnerAuthState::Ready(loaded) = state_at(&path) else {
+            panic!("expected ready state");
+        };
+        assert!(verify_password_pbkdf2("rotated secret 2", &loaded.password_hash).unwrap());
+        assert!(!verify_password_pbkdf2("initial secret 1", &loaded.password_hash).unwrap());
+
+        // Recovering a corrupted owner_auth.json succeeds for an authenticated owner.
+        std::fs::write(&path, b"{corrupt").unwrap();
+        assert!(matches!(state_at(&path), OwnerAuthState::Invalid(_)));
+        let recovered = upsert_at(path.clone(), "recovered@example.com", &second_hash)
+            .await
+            .unwrap();
+        assert_eq!(recovered.email, "recovered@example.com");
+        assert!(matches!(state_at(&path), OwnerAuthState::Ready(_)));
+
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

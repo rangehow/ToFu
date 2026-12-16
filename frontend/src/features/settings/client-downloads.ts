@@ -7,7 +7,7 @@ import {escapeHtml} from '../../html-safety';
 import {t} from '../../i18n';
 import {currentSettingsReadSession, type SettingsReadSession} from './panel-read-session';
 
-interface DesktopDownloadPick {
+export interface DesktopDownloadPick {
   url?: string;
   arch?: string;
   os?: string;
@@ -16,11 +16,34 @@ interface DesktopDownloadPick {
   size?: number;
   version?: string;
   older_than_server?: boolean;
+  format?: string;
+  runtime_kind?: string;
+  sha256?: string;
+  server_commit?: string;
+  build_fingerprint?: string;
+  source?: string;
 }
 
-interface DesktopStatus {
+export interface RejectedDesktopDownload {
+  os?: string;
+  filename?: string;
+  version?: string;
+  source?: string;
+  reason?: string;
+  legacy?: boolean;
+}
+
+export interface DesktopStatus {
   download_url?: string;
   downloads?: DesktopDownloadPick[];
+  rejected_downloads?: RejectedDesktopDownload[];
+  distribution_status?:
+    | 'ready'
+    | 'outdated'
+    | 'legacy_quarantined'
+    | 'invalid_artifacts'
+    | 'unavailable';
+  visitor_os?: string;
   server_version?: string;
   installers_refreshing?: boolean;
 }
@@ -124,20 +147,58 @@ function stgDesktopOsIcon(osKey: string | undefined): string {
     '<rect x="3" y="4" width="18" height="13" rx="2"/><path d="M9 21h6"/><path d="M12 17v4"/></svg>';
 }
 
-function stgDownloadLinks(d: DesktopStatus | null, arch: string): string {
+function isZhUi(): boolean {
+  const docLang = typeof document !== 'undefined' ? (document.documentElement?.lang || '') : '';
+  const navLang = typeof navigator !== 'undefined' ? (navigator.language || '') : '';
+  const lang = (docLang || navLang || 'zh').toLowerCase();
+  return lang.startsWith('zh');
+}
+
+function formatDownloadBadge(pick: DesktopDownloadPick, zh: boolean): string {
+  const fmt = (pick.format || '').toLowerCase();
+  const isNative = pick.runtime_kind === 'rust-native';
+  if (fmt === 'zip') {
+    return isNative
+      ? (zh ? '原生 Rust · 绿色便携 ZIP' : 'Native Rust · Portable ZIP')
+      : 'Portable ZIP';
+  }
+  if (fmt === 'dmg') return isNative ? (zh ? '原生 Rust · DMG' : 'Native Rust · DMG') : 'DMG';
+  if (fmt === 'tar.gz') return isNative ? (zh ? '原生 Rust · TAR.GZ' : 'Native Rust · TAR.GZ') : 'TAR.GZ';
+  if (fmt === 'deb') return isNative ? (zh ? '原生 Rust · DEB' : 'Native Rust · DEB') : 'DEB';
+  return isNative ? (zh ? '原生 Rust' : 'Native Rust') : '';
+}
+
+export function stgDownloadLinks(d: DesktopStatus | null, arch: string): string {
   const page = ((d && d.download_url) || '').trim();
   const picks = (d && Array.isArray(d.downloads)) ? d.downloads : [];
+  const rejected = (d && Array.isArray(d.rejected_downloads)) ? d.rejected_downloads : [];
   const want = stgArchMatch(arch);
+  const zh = isZhUi();
   let html = '';
   let older: DesktopDownloadPick | null = null;
+  let hasWindowsZip = false;
   if (picks.length) {
     html += '<div class="stg-mobile-rows stg-desktop-downloads">';
     for (const rawPick of picks) {
       const p = rawPick || {};
       if (!p.url) continue;
       if (p.older_than_server && !older) older = p;
-      const facts = [p.version ? 'v' + p.version : '', stgFmtDlSize(p.size)]
-        .filter(Boolean).join(' · ');
+      if (p.os === 'windows' && (p.format === 'zip' || (p.filename || '').toLowerCase().endsWith('.zip'))) {
+        hasWindowsZip = true;
+      }
+      const badge = formatDownloadBadge(p, zh);
+      const shortSha = typeof p.sha256 === 'string' && p.sha256.length >= 12
+        ? 'SHA-256 ' + p.sha256.slice(0, 8) + '…'
+        : '';
+      const facts = [
+        p.version ? 'v' + p.version : '',
+        badge,
+        stgFmtDlSize(p.size),
+        shortSha,
+      ].filter(Boolean).join(' · ');
+      const titleParts = [p.filename || ''];
+      if (p.sha256) titleParts.push('SHA-256: ' + p.sha256);
+      if (p.server_commit) titleParts.push('commit: ' + p.server_commit.slice(0, 12));
       // The recommendation matters only when there IS a choice, and is
       // shown only when the browser itself said which chip this is — the
       // label already names the arch, so a quiet badge replaces the old
@@ -146,16 +207,20 @@ function stgDownloadLinks(d: DesktopStatus | null, arch: string): string {
       html += '<a class="stg-mobile-row stg-desktop-row" href="' +
         escapeHtml(stgResolveDlUrl(p.url)) +
         '" target="_blank" rel="noopener noreferrer" title="' +
-        escapeHtml(p.filename || '') + '">' +
+        escapeHtml(titleParts.filter(Boolean).join(' · ')) + '">' +
         '<span class="stg-mobile-platform" aria-hidden="true">' +
           stgDesktopOsIcon(p.os) + '</span>' +
         '<span class="stg-desktop-details">' +
           '<span class="stg-mobile-name">' + escapeHtml(p.label || p.arch || '') + '</span>' +
-          (facts || rec
+          (facts || rec || p.older_than_server
             ? '<span class="stg-desktop-meta">' +
               (facts ? '<span class="stg-mobile-version">' + escapeHtml(facts) + '</span>' : '') +
               (rec ? '<span class="stg-desktop-rec">' +
                 escapeHtml(stgDlT('settings.desktopRecommend', '推荐')) + '</span>' : '') +
+              (p.older_than_server
+                ? '<span class="stg-desktop-rec">' +
+                  escapeHtml(zh ? '旧于服务器' : 'Older than server') + '</span>'
+                : '') +
               '</span>'
             : '') +
         '</span><span class="stg-mobile-get">' +
@@ -164,6 +229,32 @@ function stgDownloadLinks(d: DesktopStatus | null, arch: string): string {
           '</span></span></a>';
     }
     html += '</div>';
+    if (hasWindowsZip) {
+      const tip = zh
+        ? '提示：Windows 已升级为原生 Rust 绿色便携 ZIP（无 Python/NSIS 安装向导），请解压全部文件后直接双击 Tofu.exe 启动。'
+        : 'Tip: Windows ships as a native Rust portable ZIP (no legacy NSIS/Python wizard). Extract the full archive and double-click Tofu.exe.';
+      html += '<p class="settings-desc" style="margin:6px 0 0">' + escapeHtml(tip) + '</p>';
+    }
+  } else {
+    const serverVer = d?.server_version || '?';
+    const legacyRejected = rejected.filter((r) => r && r.legacy);
+    if (d?.distribution_status === 'legacy_quarantined' || legacyRejected.length > 0) {
+      const names = legacyRejected.map((r) => r.filename).filter(Boolean).join(', ');
+      const warn = zh
+        ? `⚠️ 已自动拦截旧版安装包${names ? `（${names}）` : ''}：该文件属于旧架构 Python/NSIS 安装器，存在 BMP 资源打不开与运行时不兼容问题。当前服务器（v${serverVer}）仅分发通过校验的原生 Rust 绿色便携包（Windows 请获取 Tofu-${serverVer}-windows-x86_64.zip，解压即用，请勿运行旧版 Tofu-Setup-*.exe）。`
+        : `⚠️ Blocked legacy pre-Rust installer${names ? ` (${names})` : ''}: legacy Python/NSIS installers have broken BMP wizard resources and an incompatible runtime. Server v${serverVer} only distributes verified native Rust bundles (on Windows, download Tofu-${serverVer}-windows-x86_64.zip instead of legacy Tofu-Setup-*.exe).`;
+      html += '<p class="stg-desktop-older">' + escapeHtml(warn) + '</p>';
+    } else if (rejected.length > 0) {
+      const warn = zh
+        ? `⚠️ 检测到本地暂存桌面包未通过完整性校验（SHA-256 或归档头异常），已停止提供下载。请通过下方「查看全部下载」获取 v${serverVer} 原生 Rust 发布包。`
+        : `⚠️ Local desktop package failed integrity attestation (SHA-256 or archive header check) and was withheld. Use "View all downloads" below for verified v${serverVer} native Rust bundles.`;
+      html += '<p class="stg-desktop-older">' + escapeHtml(warn) + '</p>';
+    } else if (d?.visitor_os === 'windows') {
+      const info = zh
+        ? `当前服务器尚未本地暂存 v${serverVer} 的原生 Rust Windows 绿色便携包（Tofu-${serverVer}-windows-x86_64.zip）。点击下方「查看全部下载」时请认准原生 Rust ZIP 便携包，避免下载旧版本遗留的 Tofu-Setup-*.exe。`
+        : `No local native Rust Windows portable ZIP (Tofu-${serverVer}-windows-x86_64.zip) is staged on this server yet. On Releases below, choose the native Rust ZIP bundle and avoid older pre-Rust Tofu-Setup-*.exe installers.`;
+      html += '<p class="stg-desktop-older">' + escapeHtml(info) + '</p>';
+    }
   }
   if (older) {
     const note = d?.installers_refreshing

@@ -13,6 +13,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -51,12 +52,13 @@ use super::memory_index::{
 };
 use super::memory_store::MemoryStore;
 use super::ports::{
-    ApprovalGatePort, ContextLedgerPort, EventSink, HarnessHook, HookDecision, LedgerFrame,
-    LedgerTickets, NullEventSink, PreparedHumanGuidance, ProviderPort, ProviderRequest, StoreError,
-    ToolEventPublisher, ToolPort, WorkingFactInput,
+    ApprovalGatePort, CompactionWorkerPort, ContextLedgerPort, EventSink, HarnessHook,
+    HookDecision, LedgerFrame, LedgerTickets, NullEventSink, PreparedHumanGuidance, ProviderPort,
+    ProviderRequest, StoreError, ToolEventPublisher, ToolPort, WorkingFactInput,
 };
 use super::provider_wire::{
-    HttpStreamingTransport, ResilientStreamingProvider, RetryBackoffConfig, WireEndpointTarget,
+    model_supports_vision, HttpStreamingTransport, ResilientStreamingProvider, RetryBackoffConfig,
+    WireEndpointTarget,
 };
 use super::redaction::ExactValueRedactor;
 use super::serve::resource_context;
@@ -584,6 +586,10 @@ pub struct StandaloneRunConfig {
     /// Optional default wall-clock timeout applied to `run_command` calls that
     /// do not pass an explicit `timeout_seconds` argument.
     pub default_command_timeout: Option<std::time::Duration>,
+    /// Explicit override for whether the active model/provider accepts
+    /// multimodal vision images from `read_file` (`None` auto-detects via
+    /// [`model_supports_vision`]).
+    pub supports_vision: Option<bool>,
 }
 
 impl StandaloneRunConfig {
@@ -623,6 +629,7 @@ impl StandaloneRunConfig {
             checkpoint_store_root: None,
             sandbox_mode: super::tools::os_sandbox::SandboxMode::Workspace,
             default_command_timeout: None,
+            supports_vision: None,
         }
     }
 }
@@ -690,6 +697,9 @@ struct InMemoryLedgerState {
 /// post-sweep prefixes remain byte-identical again.
 pub struct InMemoryContextLedgerPort {
     state: Mutex<InMemoryLedgerState>,
+    compaction_generation: AtomicU64,
+    sealed_episodes: AtomicU64,
+    sealed_eras: AtomicU64,
 }
 
 impl InMemoryContextLedgerPort {
@@ -700,7 +710,22 @@ impl InMemoryContextLedgerPort {
                 config,
                 seen_groups: HashMap::new(),
             }),
+            compaction_generation: AtomicU64::new(0),
+            sealed_episodes: AtomicU64::new(0),
+            sealed_eras: AtomicU64::new(0),
         }
+    }
+
+    pub fn compaction_generation(&self) -> u64 {
+        self.compaction_generation.load(Ordering::Acquire)
+    }
+
+    pub fn sealed_episodes_count(&self) -> u64 {
+        self.sealed_episodes.load(Ordering::Acquire)
+    }
+
+    pub fn sealed_eras_count(&self) -> u64 {
+        self.sealed_eras.load(Ordering::Acquire)
     }
 
     pub fn update_config(&self, config: LedgerStorageConfig) {
@@ -733,6 +758,180 @@ impl InMemoryContextLedgerPort {
             frame.owner_user_id, frame.conversation_id, frame.frame_id
         );
         guard.seen_groups.retain(|k, _| !k.starts_with(&prefix));
+        self.sealed_episodes.store(0, Ordering::Release);
+        self.sealed_eras.store(0, Ordering::Release);
+        self.compaction_generation.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Deterministically seal one `soft_seal_ticket` (and any chained follow-up
+    /// `soft_seal_ticket` / `era_rollup_ticket` emitted by `turn.compaction.seal_episode`)
+    /// directly against the in-memory ledger store without network I/O.
+    pub fn seal_soft_episode_ticket(
+        &self,
+        frame: &LedgerFrame,
+        ticket: &Value,
+    ) -> Result<usize, StoreError> {
+        let mut sealed = 0usize;
+        let mut next_ticket = Some(ticket.clone());
+        let mut pending_eras: Vec<Value> = Vec::new();
+        let owner = LedgerOwner {
+            owner_user_id: frame.owner_user_id,
+            conversation_id: frame.conversation_id.clone(),
+            frame_id: FrameId(frame.frame_id),
+        };
+
+        while let Some(current) = next_ticket.take() {
+            let Some(range) = current.get("seal_seq_range").and_then(Value::as_array) else {
+                break;
+            };
+            let (Some(seq_start), Some(seq_end)) = (
+                range.first().and_then(Value::as_u64),
+                range.get(1).and_then(Value::as_u64),
+            ) else {
+                break;
+            };
+            let expected_prev = current
+                .get("expected_prev_sealed_seq")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+
+            let reply = {
+                let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let prev_projected = load_ledger_meta(&mut guard.store, &owner)
+                    .map(|m| (m.projected_sealed_seq, m.saved_l0_start_group))
+                    .ok();
+                let mut payload = Self::frame_payload(&guard.config, frame);
+                payload.insert("expected_prev_sealed_seq".to_owned(), json!(expected_prev));
+                payload.insert("covered_seq_range".to_owned(), json!([seq_start, seq_end]));
+                payload.insert("fallback_deterministic".to_owned(), json!(true));
+                payload.insert("created_at_ms".to_owned(), json!(now_unix_ms()));
+                let op = parse_ledger_op(
+                    "turn.compaction.seal_episode",
+                    &payload,
+                    frame.owner_user_id,
+                )
+                .map_err(|e| ledger_io_err("parse seal_episode", e))?
+                .ok_or_else(|| StoreError {
+                    code: "in_memory_ledger_error".into(),
+                    message: "turn.compaction.seal_episode unsupported".into(),
+                    transient: false,
+                    not_dispatched: false,
+                })?;
+                match op.execute_on(&mut guard.store) {
+                    Ok(reply) => {
+                        if let Some((prev_proj, prev_l0)) = prev_projected {
+                            if let Ok(after) = load_ledger_meta(&mut guard.store, &owner) {
+                                if after.projected_sealed_seq > prev_proj
+                                    || after.saved_l0_start_group > prev_l0
+                                {
+                                    self.compaction_generation.fetch_add(1, Ordering::AcqRel);
+                                }
+                            }
+                        }
+                        reply
+                    }
+                    Err(err)
+                        if err.kind() == std::io::ErrorKind::AlreadyExists
+                            || err.to_string().contains("stale") =>
+                    {
+                        break;
+                    }
+                    Err(err) => return Err(ledger_io_err("execute seal_episode", err)),
+                }
+            };
+
+            sealed += 1;
+            self.sealed_episodes.fetch_add(1, Ordering::AcqRel);
+            if let Some(era_t) = reply.get("era_rollup_ticket").filter(|v| !v.is_null()) {
+                pending_eras.push(era_t.clone());
+            }
+            if let Some(follow_up) = reply.get("soft_seal_ticket").filter(|v| !v.is_null()) {
+                let next_expected = follow_up
+                    .get("expected_prev_sealed_seq")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                if next_expected > expected_prev {
+                    next_ticket = Some(follow_up.clone());
+                }
+            }
+        }
+
+        for era_ticket in pending_eras {
+            let _ = self.seal_era_rollup_ticket(frame, &era_ticket);
+        }
+        Ok(sealed)
+    }
+
+    /// Deterministically seal one `era_rollup_ticket` (and any chained follow-up
+    /// `era_rollup_ticket`) against the in-memory ledger store.
+    pub fn seal_era_rollup_ticket(
+        &self,
+        frame: &LedgerFrame,
+        ticket: &Value,
+    ) -> Result<usize, StoreError> {
+        let mut sealed = 0usize;
+        let mut next_ticket = Some(ticket.clone());
+        while let Some(current) = next_ticket.take() {
+            let Some(range) = current.get("episode_range").and_then(Value::as_array) else {
+                break;
+            };
+            let (Some(ep_start), Some(ep_end)) = (
+                range.first().and_then(Value::as_u64),
+                range.get(1).and_then(Value::as_u64),
+            ) else {
+                break;
+            };
+            let expected_prev = current
+                .get("expected_prev_era_covered_ep")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+
+            let reply = {
+                let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut payload = Self::frame_payload(&guard.config, frame);
+                payload.insert(
+                    "expected_prev_era_covered_ep".to_owned(),
+                    json!(expected_prev),
+                );
+                payload.insert(
+                    "covered_episode_range".to_owned(),
+                    json!([ep_start, ep_end]),
+                );
+                payload.insert("fallback_deterministic".to_owned(), json!(true));
+                payload.insert("created_at_ms".to_owned(), json!(now_unix_ms()));
+                let op = parse_ledger_op("turn.compaction.seal_era", &payload, frame.owner_user_id)
+                    .map_err(|e| ledger_io_err("parse seal_era", e))?
+                    .ok_or_else(|| StoreError {
+                        code: "in_memory_ledger_error".into(),
+                        message: "turn.compaction.seal_era unsupported".into(),
+                        transient: false,
+                        not_dispatched: false,
+                    })?;
+                match op.execute_on(&mut guard.store) {
+                    Ok(reply) => reply,
+                    Err(err)
+                        if err.kind() == std::io::ErrorKind::AlreadyExists
+                            || err.to_string().contains("stale") =>
+                    {
+                        break;
+                    }
+                    Err(err) => return Err(ledger_io_err("execute seal_era", err)),
+                }
+            };
+
+            sealed += 1;
+            self.sealed_eras.fetch_add(1, Ordering::AcqRel);
+            if let Some(follow_up) = reply.get("era_rollup_ticket").filter(|v| !v.is_null()) {
+                let next_expected = follow_up
+                    .get("expected_prev_era_covered_ep")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                if next_expected > expected_prev {
+                    next_ticket = Some(follow_up.clone());
+                }
+            }
+        }
+        Ok(sealed)
     }
 
     /// Inspect current [`FrameMeta`] watermarks & frozen tombstones (used by
@@ -838,7 +1037,9 @@ impl ContextLedgerPort for InMemoryContextLedgerPort {
                 not_dispatched: false,
             })?;
         op.execute_on(&mut guard.store)
-            .map(|_| ())
+            .map(|_| {
+                self.compaction_generation.fetch_add(1, Ordering::AcqRel);
+            })
             .map_err(|e| ledger_io_err("execute settle_cold_resume", e))
     }
 
@@ -859,6 +1060,15 @@ impl ContextLedgerPort for InMemoryContextLedgerPort {
         if let Some(cached) = guard.seen_groups.get(&dedup_key) {
             return Ok(cached.clone());
         }
+
+        let owner = LedgerOwner {
+            owner_user_id: frame.owner_user_id,
+            conversation_id: frame.conversation_id.clone(),
+            frame_id: FrameId(frame.frame_id),
+        };
+        let prev_meta = load_ledger_meta(&mut guard.store, &owner)
+            .map(|m| (m.projected_sealed_seq, m.saved_l0_start_group))
+            .ok();
 
         let sub_groups = split_bootstrap_span_groups(spans, group_token);
         let mut tickets = LedgerTickets::default();
@@ -894,6 +1104,13 @@ impl ContextLedgerPort for InMemoryContextLedgerPort {
                 .get("sync_fallback_era_ranges")
                 .and_then(Value::as_array)
                 .map_or(0, Vec::len);
+        }
+        if let Some((prev_proj, prev_l0)) = prev_meta {
+            if let Ok(after) = load_ledger_meta(&mut guard.store, &owner) {
+                if after.projected_sealed_seq > prev_proj || after.saved_l0_start_group > prev_l0 {
+                    self.compaction_generation.fetch_add(1, Ordering::AcqRel);
+                }
+            }
         }
         guard.seen_groups.insert(dedup_key, tickets.clone());
         Ok(tickets)
@@ -964,6 +1181,16 @@ impl ContextLedgerPort for InMemoryContextLedgerPort {
     }
 }
 
+impl CompactionWorkerPort for InMemoryContextLedgerPort {
+    fn enqueue_soft_episode(&self, frame: &LedgerFrame, ticket: &Value) -> bool {
+        self.seal_soft_episode_ticket(frame, ticket).is_ok()
+    }
+
+    fn enqueue_era_rollup(&self, frame: &LedgerFrame, ticket: &Value) -> bool {
+        self.seal_era_rollup_ticket(frame, ticket).is_ok()
+    }
+}
+
 /// Thin standalone [`ToolPort`] adapter wrapping [`ProductionToolPort`] so
 /// `recall_span` and `rule_board` execute directly against the in-memory
 /// [`InMemoryContextLedgerPort`] while every workspace tool delegates verbatim
@@ -971,10 +1198,25 @@ impl ContextLedgerPort for InMemoryContextLedgerPort {
 struct StandaloneLedgerToolPort {
     inner: ProductionToolPort,
     ledger: Arc<InMemoryContextLedgerPort>,
+    read_tracker: Arc<Mutex<ReadFileTracker>>,
     frame: LedgerFrame,
+    seen_compaction_gen: AtomicU64,
 }
 
 impl StandaloneLedgerToolPort {
+    fn sync_compaction_epoch(&self) {
+        let current = self.ledger.compaction_generation();
+        let prev = self.seen_compaction_gen.load(Ordering::Acquire);
+        if current != prev
+            && self
+                .seen_compaction_gen
+                .compare_exchange(prev, current, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            self.inner.on_context_compacted();
+        }
+    }
+
     fn maybe_run_ledger_tool(
         &self,
         call: &ToolCall,
@@ -1062,6 +1304,7 @@ impl ToolPort for StandaloneLedgerToolPort {
         publish: ToolEventPublisher,
         cancel: &CancelToken,
     ) -> ToolRun {
+        self.sync_compaction_epoch();
         if let Some(res) = self.maybe_run_ledger_tool(call, None, cancel) {
             return res;
         }
@@ -1078,6 +1321,7 @@ impl ToolPort for StandaloneLedgerToolPort {
         publish: ToolEventPublisher,
         cancel: &CancelToken,
     ) -> ToolRun {
+        self.sync_compaction_epoch();
         if let Some(res) = self.maybe_run_ledger_tool(call, None, cancel) {
             return res;
         }
@@ -1101,6 +1345,7 @@ impl ToolPort for StandaloneLedgerToolPort {
         publish: ToolEventPublisher,
         cancel: &CancelToken,
     ) -> ToolRun {
+        self.sync_compaction_epoch();
         if let Some(res) = self.maybe_run_ledger_tool(call, parsed_args, cancel) {
             return res;
         }
@@ -1178,6 +1423,7 @@ impl ToolPort for StandaloneLedgerToolPort {
     }
 
     fn run(&self, call: &ToolCall, cancel: &CancelToken) -> ToolRun {
+        self.sync_compaction_epoch();
         if let Some(res) = self.maybe_run_ledger_tool(call, None, cancel) {
             return res;
         }
@@ -1190,6 +1436,7 @@ impl ToolPort for StandaloneLedgerToolPort {
         parsed_args: Option<&Value>,
         cancel: &CancelToken,
     ) -> ToolRun {
+        self.sync_compaction_epoch();
         if let Some(res) = self.maybe_run_ledger_tool(call, parsed_args, cancel) {
             return res;
         }
@@ -1197,6 +1444,7 @@ impl ToolPort for StandaloneLedgerToolPort {
     }
 
     fn run_in_round(&self, call: &ToolCall, round: u32, cancel: &CancelToken) -> ToolRun {
+        self.sync_compaction_epoch();
         if let Some(res) = self.maybe_run_ledger_tool(call, None, cancel) {
             return res;
         }
@@ -1210,6 +1458,7 @@ impl ToolPort for StandaloneLedgerToolPort {
         round: u32,
         cancel: &CancelToken,
     ) -> ToolRun {
+        self.sync_compaction_epoch();
         if let Some(res) = self.maybe_run_ledger_tool(call, parsed_args, cancel) {
             return res;
         }
@@ -1222,7 +1471,18 @@ impl ToolPort for StandaloneLedgerToolPort {
     }
 
     fn drain_pending_tool_images(&self) -> Vec<(String, super::types::MessageImage)> {
-        self.inner.drain_pending_tool_images()
+        let mut images = self.inner.drain_pending_tool_images();
+        if let Ok(mut tracker) = self.read_tracker.lock() {
+            images.extend(tracker.drain_staged_images());
+        }
+        images
+    }
+
+    fn discard_pending_tool_images(&self) {
+        self.inner.discard_pending_tool_images();
+        if let Ok(mut tracker) = self.read_tracker.lock() {
+            tracker.clear_staged_images();
+        }
     }
 
     fn drain_mcp_catalog_delta(&self) -> Option<super::ports::McpCatalogTailNotice> {
@@ -1274,6 +1534,12 @@ impl ShadowGitCheckpointHook {
 }
 
 impl HarnessHook for ShadowGitCheckpointHook {
+    /// Only workspace-mutating tools trigger a shadow-git checkpoint; read-only
+    /// calls keep full streaming speculative parallelism (`false`).
+    fn intercepts_readonly_speculation(&self) -> bool {
+        false
+    }
+
     fn before_tool(&self, _round: u32, call: &ToolCall) -> HookDecision {
         if !is_workspace_mutating_tool(&call.name) {
             return HookDecision::Continue;
@@ -1908,6 +2174,14 @@ impl AgentRunner {
             }
             None => (None, None),
         };
+        let vision_enabled = self
+            .config
+            .supports_vision
+            .unwrap_or_else(|| model_supports_vision(&self.config.model, target_profile.as_ref()));
+        if let Ok(mut tracker) = self.read_tracker.lock() {
+            tracker.set_vision_enabled(vision_enabled);
+            tracker.clear_staged_images();
+        }
         let target = WireEndpointTarget {
             wire_model_id,
             base_url: self.config.provider_url.clone(),
@@ -1970,10 +2244,13 @@ impl AgentRunner {
         inner_tools.seed_read_paths_from_messages(&messages);
 
         let ledger_frame = self.ledger_frame();
+        let initial_compaction_gen = self.ledger.compaction_generation();
         let tools = StandaloneLedgerToolPort {
             inner: inner_tools,
             ledger: Arc::clone(&self.ledger),
+            read_tracker: Arc::clone(&self.read_tracker),
             frame: ledger_frame.clone(),
+            seen_compaction_gen: AtomicU64::new(initial_compaction_gen),
         };
 
         let store = MemoryStore::new();
@@ -2071,7 +2348,7 @@ impl AgentRunner {
             emit_round_usage: true,
             ledger: Some(LedgerBinding {
                 port: self.ledger.as_ref() as &dyn ContextLedgerPort,
-                worker: None,
+                worker: Some(self.ledger.as_ref() as &dyn CompactionWorkerPort),
                 conversation_id: self.config.conversation_id.clone(),
                 frame_id: 0,
                 append_initial: true,
@@ -2177,5 +2454,352 @@ impl AgentRunner {
             pre_turn_checkpoint,
             workspace_checkpoint,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::Engine as _;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
+
+    fn temp_workspace(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "tofu-agent-runner-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp workspace");
+        dir
+    }
+
+    fn spawn_mock_openai(
+        responses: Vec<String>,
+    ) -> (String, Arc<Mutex<Vec<Value>>>, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback mock");
+        let addr = listener.local_addr().unwrap();
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let captured_bg = Arc::clone(&captured);
+        let handle = thread::spawn(move || {
+            for body_sse in responses {
+                let (mut stream, _) = listener.accept().expect("accept request");
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                let header_end;
+                loop {
+                    let n = stream.read(&mut buf).expect("read header");
+                    if n == 0 {
+                        header_end = raw.len();
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = pos + 4;
+                        break;
+                    }
+                }
+                let headers = String::from_utf8_lossy(&raw[..header_end]);
+                let content_len = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                while raw.len() < header_end + content_len {
+                    let n = stream.read(&mut buf).expect("read body");
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                }
+                let req_json: Value =
+                    serde_json::from_slice(&raw[header_end..]).unwrap_or_else(|_| Value::Null);
+                captured_bg.lock().unwrap().push(req_json);
+
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{body_sse}"
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        (format!("http://{addr}/v1"), captured, handle)
+    }
+
+    fn sse_tool_call(id: &str, name: &str, args: &Value) -> String {
+        let c1 = json!({
+            "id": format!("chatcmpl-{id}"),
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": "test-model",
+            "choices": [{
+                "index": 0,
+                "delta": {
+                    "role": "assistant",
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": id,
+                        "type": "function",
+                        "function": {
+                            "name": name,
+                            "arguments": args.to_string()
+                        }
+                    }]
+                },
+                "finish_reason": null
+            }]
+        });
+        let c2 = json!({
+            "id": format!("chatcmpl-{id}"),
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": "test-model",
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]
+        });
+        format!("data: {c1}\n\ndata: {c2}\n\ndata: [DONE]\n\n")
+    }
+
+    fn sse_final_text(text: &str) -> String {
+        let c1 = json!({
+            "id": "chatcmpl-final",
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": "test-model",
+            "choices": [{
+                "index": 0,
+                "delta": {"role": "assistant", "content": text},
+                "finish_reason": null
+            }]
+        });
+        let c2 = json!({
+            "id": "chatcmpl-final",
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": "test-model",
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]
+        });
+        format!("data: {c1}\n\ndata: {c2}\n\ndata: [DONE]\n\n")
+    }
+
+    #[test]
+    fn in_memory_context_ledger_seals_soft_seal_tickets_and_adopts_episodes() {
+        let cfg = LedgerStorageConfig {
+            b_hist_tokens: 4096,
+            policy: "coding_react".to_owned(),
+        };
+        let ledger = InMemoryContextLedgerPort::new(cfg);
+        let frame = LedgerFrame {
+            owner_user_id: 1,
+            conversation_id: "conv-seal-unit".into(),
+            frame_id: 0,
+        };
+
+        // Append enough TurnGroups with tool payloads so L0 sweeps into L1 and
+        // emits a soft_seal_ticket, then verify CompactionWorkerPort seals it.
+        let mut saw_ticket = false;
+        for step in 1..=24u32 {
+            let big_body = format!(
+                "step-{step:02}: inspected src/module_{step:02}.rs with diagnostic payload {}",
+                "alpha_beta_gamma ".repeat(65)
+            );
+            let spans = vec![
+                json!({
+                    "role": "assistant",
+                    "content_text": format!("Checking module_{step:02}.rs"),
+                    "tool_calls": [{
+                        "id": format!("call_{step}"),
+                        "name": "read_file",
+                        "arguments_json": format!("{{\"path\":\"src/module_{step:02}.rs\"}}")
+                    }]
+                }),
+                json!({
+                    "role": "tool_result",
+                    "tool_call_id": format!("call_{step}"),
+                    "tool_name": "read_file",
+                    "is_error": false,
+                    "content_text": big_body
+                }),
+            ];
+            let tickets = ledger
+                .append_round_group(&frame, &format!("att:r{step}"), &spans)
+                .expect("append group");
+            if let Some(ticket) = tickets.soft_seal.as_ref() {
+                saw_ticket = true;
+                assert!(
+                    ledger.enqueue_soft_episode(&frame, ticket),
+                    "enqueue_soft_episode must seal soft_seal_ticket cleanly"
+                );
+            }
+            if let Some(era_ticket) = tickets.era_rollup.as_ref() {
+                assert!(ledger.enqueue_era_rollup(&frame, era_ticket));
+            }
+        }
+
+        assert!(saw_ticket, "expected at least one soft_seal_ticket to fire");
+        assert!(
+            ledger.sealed_episodes_count() >= 1,
+            "expected sealed episodes >= 1, got {}",
+            ledger.sealed_episodes_count()
+        );
+        let meta = ledger.frame_meta(&frame).expect("frame meta");
+        assert!(meta.latest_episode_id >= 1, "meta={meta:?}");
+        assert!(meta.latest_sealed_seq > 0, "meta={meta:?}");
+        assert!(
+            meta.projected_sealed_seq > 0,
+            "subsequent sweeps must adopt staged sealed episodes into projected_sealed_seq: {meta:?}"
+        );
+        // Lossless recall_span still retrieves archived original span text.
+        let recalled = ledger
+            .recall_span(&frame, &json!({"seq_start": 1, "seq_end": 2}))
+            .expect("recall archived span");
+        assert!(
+            recalled.contains("module_01.rs"),
+            "recall_span must retain lossless original span text: {recalled}"
+        );
+    }
+
+    #[test]
+    fn agent_runner_wires_l1_ledger_sealing_worker_end_to_end() {
+        let ws = temp_workspace("ledger-seal-e2e");
+        // Write 14 distinct files so each read_file round produces fresh un-deduped
+        // spans that cross the tight context window's L0 high-water mark and emit
+        // soft_seal_tickets inside `AgentRunner::run_turn`.
+        let mut responses = Vec::new();
+        for i in 1..=14usize {
+            let fname = format!("mod_{i:02}.txt");
+            let content = format!(
+                "file {fname} header\n{}",
+                (0..40)
+                    .map(|line| format!("line_{i:02}_{line:02} = compute_metric_{i}({line});\n"))
+                    .collect::<String>()
+            );
+            std::fs::write(ws.join(&fname), content).unwrap();
+            responses.push(sse_tool_call(
+                &format!("call_read_{i}"),
+                "read_file",
+                &json!({"path": fname}),
+            ));
+        }
+        responses.push(sse_final_text("All modules inspected."));
+
+        let (base_url, _captured, server) = spawn_mock_openai(responses);
+        let mut cfg =
+            StandaloneRunConfig::new(ws.clone(), "gpt-5.4".into(), base_url, "sk-test".into());
+        cfg.context_window = Some(8_192);
+        cfg.max_tokens = 1_024;
+        cfg.auto_checkpoint = false;
+
+        let runner = AgentRunner::new(cfg);
+        let cancel = CancelToken::new();
+        let result = runner
+            .run_turn(
+                &[Message::text(Role::User, "Inspect all 14 modules")],
+                None,
+                None,
+                &cancel,
+            )
+            .expect("agent turn succeeds");
+        server.join().unwrap();
+
+        assert_eq!(result.output, "All modules inspected.");
+        let frame = runner.ledger_frame();
+        let meta = runner
+            .context_ledger()
+            .frame_meta(&frame)
+            .expect("ledger frame meta");
+        assert!(
+            runner.context_ledger().sealed_episodes_count() >= 1
+                || meta.latest_episode_id >= 1,
+            "AgentRunner must wire CompactionWorkerPort so L1 spans actually seal (sealed={}, meta={meta:?})",
+            runner.context_ledger().sealed_episodes_count()
+        );
+        assert!(meta.latest_sealed_seq > 0, "meta={meta:?}");
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn agent_runner_read_file_vision_attaches_image_for_vision_model_and_omits_for_text_only() {
+        let ws = temp_workspace("vision-e2e");
+        // Valid 1x1 PNG bytes.
+        let png_bytes = base64::engine::general_purpose::STANDARD
+            .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")
+            .unwrap();
+        std::fs::write(ws.join("chart.png"), &png_bytes).unwrap();
+
+        // 1. Vision-capable model (`gpt-5.4`) receives `image_url` data URI on Round 2.
+        let (url_vis, cap_vis, srv_vis) = spawn_mock_openai(vec![
+            sse_tool_call("c_img_1", "read_file", &json!({"path": "chart.png"})),
+            sse_final_text("Saw the 1x1 PNG."),
+        ]);
+        let mut cfg_vis =
+            StandaloneRunConfig::new(ws.clone(), "gpt-5.4".into(), url_vis, "sk-test".into());
+        cfg_vis.auto_checkpoint = false;
+        let runner_vis = AgentRunner::new(cfg_vis);
+        let cancel = CancelToken::new();
+        let res_vis = runner_vis
+            .run_turn(
+                &[Message::text(Role::User, "Read chart.png")],
+                None,
+                None,
+                &cancel,
+            )
+            .expect("vision turn succeeds");
+        srv_vis.join().unwrap();
+        assert_eq!(res_vis.output, "Saw the 1x1 PNG.");
+        let reqs_vis = cap_vis.lock().unwrap();
+        assert_eq!(reqs_vis.len(), 2);
+        let round2_wire = reqs_vis[1].to_string();
+        assert!(
+            round2_wire.contains("data:image/png;base64,") && round2_wire.contains("\"image_url\""),
+            "vision model must receive multimodal image_url block on Round 2: {round2_wire}"
+        );
+
+        // 2. Text-only model (`deepseek-v4.1-flash`) receives clean metadata without `image_url`.
+        let (url_txt, cap_txt, srv_txt) = spawn_mock_openai(vec![
+            sse_tool_call("c_img_2", "read_file", &json!({"path": "chart.png"})),
+            sse_final_text("Checked metadata."),
+        ]);
+        let mut cfg_txt = StandaloneRunConfig::new(
+            ws.clone(),
+            "deepseek-v4.1-flash".into(),
+            url_txt,
+            "sk-test".into(),
+        );
+        cfg_txt.auto_checkpoint = false;
+        let runner_txt = AgentRunner::new(cfg_txt);
+        let res_txt = runner_txt
+            .run_turn(
+                &[Message::text(Role::User, "Read chart.png")],
+                None,
+                None,
+                &cancel,
+            )
+            .expect("text-only turn succeeds");
+        srv_txt.join().unwrap();
+        assert_eq!(res_txt.output, "Checked metadata.");
+        let reqs_txt = cap_txt.lock().unwrap();
+        assert_eq!(reqs_txt.len(), 2);
+        let round2_txt_wire = reqs_txt[1].to_string();
+        assert!(
+            !round2_txt_wire.contains("data:image/png;base64,")
+                && !round2_txt_wire.contains("\"image_url\""),
+            "text-only model must NOT receive multimodal image_url blocks: {round2_txt_wire}"
+        );
+        assert!(
+            round2_txt_wire.contains("image/png") && round2_txt_wire.contains("1x1"),
+            "text-only model must receive clean image metadata: {round2_txt_wire}"
+        );
+
+        let _ = std::fs::remove_dir_all(&ws);
     }
 }

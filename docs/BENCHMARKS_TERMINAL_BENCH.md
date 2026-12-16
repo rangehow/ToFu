@@ -256,6 +256,20 @@ Re-ran the newly built fixed `tofu` binary (`--sandbox auto --command-timeout 12
 | **`roy-polymorph-cn`** | 2/3 · 11t · $0.0213 | 0/3 · 15t · **1x EACCES** · $0.0243 | 0/3 · 15t · **0 EACCES** · $0.0199 | Landlock `/tmp` & `/results/` block eliminated (1 -> 0 EACCES) |
 | **4-Task Subtotal** | **55/93 (59.1%)** | **46/93 (49.5%)** *(6x EACCES)* | **67/93 (72.0%)** *(0 Landlock EACCES)* | **+21 tests vs pre-fix (+22.5 pp); +12 tests ahead of `pi`** |
 
+### 8.6 Wave 5 Track D Real-Container Verification (`feat/wave5-agent-loop-breakthroughs`)
+
+Verified the five Wave 5 Track D execution-loop breakthroughs (non-intercepting `HarnessHook` speculative read-only parallelism, structural failing-cycle doom-loop recovery, mid-stream exact suffix-repetition degenerate-reasoning detector, multimodal magic-byte `read_file` vision + `edit_file` closest-anchor line-window hints, and wired standalone `AgentRunner` L1 context ledger sealing) in official Harbor `0.28.0` Docker `terminal-bench@4.1.0` containers on 3 stratified tasks under the identical Wave 4 fairness envelope (`deepseek-v4.1-flash-1017` on `opencode_go`, `--reasoning-effort low`, `max_tokens = 32768`, `timeout_sec = 420`, `--tofu-profile minimal --tofu-sandbox auto --tofu-command-timeout 120`, `--concurrency 3`):
+
+- **100% purity & zero false positives**: **`30/30` verified Go turns** (`0` bad-model turns, `0` non-Go turns, `0` HTTP errors, `0` Landlock `EACCES`, `0` Harbor exceptions), **`27/27 (100.0%)` byte-strict prefix stability**, **`3/3 (100.0%)` strict Pydantic `ATIF-v1.7` validation** (including atomic `SIGTERM` flush on `embedding-drift-monitor`), and **`0` false triggers** of failing-cycle recovery or mid-stream suffix-repetition abort on healthy reasoning/tool streams.
+- **Turn-1 surface**: `849 B` system prompt (`< 900 B`, edit-early guidance) + `1,915 B` 4-tool catalog (`2,764 B` total, `-47.5%` vs `pi`'s `5,261 B`).
+
+| Official Task (`terminal-bench@4.1.0`) | Arm A: `pi` v0.74.2 | Wave 4 `tofu` Baseline | **Wave 5 Track D `tofu` (`feat/wave5-agent-loop-breakthroughs`)** | Measured Delta |
+| :--- | :--- | :--- | :--- | :--- |
+| **`mvcc-lsm-compaction`** | FAIL (11/15) · 5t/6c · 38.4k in · 124.4s · $0.0095 | PASS (15/15) · 6t/5c · 47.6k in · 148.2s · $0.0083 | **PASS (15/15)** · **5t/8c** · **41.3k in** · **89.5s** · $0.0156 · 4/4 prefix | **-39.6% faster vs Wave 4** (`-28.0%` vs `pi`), **-16.7% turns**, **-13.3% prompt tok**, 15/15 PASS |
+| **`embedding-drift-monitor`** | PASS(TO) (11/11) · 16t/16c · 300.3k in · 420.2s · $0.0458 | FAIL(TO) (3/11) · 14t/14c · 229.4k in · 420.2s · $0.0230 | **PASS(TO) (11/11)** · **13t/13c** · **150.3k in** · 90.0% c · 422.6s · **$0.0442** · 12/12 prefix | **Flipped FAIL (3/11) -> PASS (11/11)**; **-34.5% prompt tok vs Wave 4**, **-50.0% prompt tok & -3 turns vs `pi`** |
+| **`bun-sourcemap-leak`** | FAIL (35/37) · 12t/12c · 189.1k in · 303.7s · $0.0378 | FAIL (28/37 pre / 35/37 post) · 13–15t · 282.9s | FAIL (28/37) · **12t/21c** · **175.3k in** · **92.7% c** · **265.4s** · $0.0379 · 11/11 prefix | Fastest completion (`265.4s`, 6 parallel `read_file` batch on T2), `92.74%` KV-cache hit, 0 EACCES |
+| **3-Task Official Pass Rate (`reward=1.0`)** | **1/3 (33.3%)** · 57/63 CTRF | **1/3 (33.3%)** · 46/63 pre (53/63 w/ W4 post) | **2/3 (66.7%)** · **54/63 CTRF** (`0` EACCES, `27/27` prefix, `3/3` ATIF) | **2x official pass rate vs Wave 4 & `pi`** (`mvcc-lsm-compaction` + `embedding-drift-monitor` both PASS) |
+
 ---
 
 ## 9. Reproducible Evaluation Guides

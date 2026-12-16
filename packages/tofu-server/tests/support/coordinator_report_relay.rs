@@ -548,9 +548,11 @@ fn verify_live_consumption(
     let mut first = receive_round(provider, resident, log);
     let input = read_request(&mut first);
     assert!(
-        input["messages"].as_array().unwrap().iter().any(|message| {
-            message["role"] == "user" && message["content"] == "Check the local fixture."
-        }),
+        input["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|message| user_message_delivers(message, "Check the local fixture.")),
         "{input}"
     );
     let commit = |command_id: &str, body: &str| {

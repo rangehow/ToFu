@@ -192,11 +192,13 @@ fn exercise(
     let responder = thread::spawn(move || {
         let mut prerequisite = Some(proceed);
         let mut handlers = Vec::new();
-        for _ in 0..(3 + if predecessor.releases() {
+        let mut remaining = 3 + if predecessor.releases() {
             successors.len()
         } else {
             0
-        }) {
+        };
+        while remaining > 0 {
+            remaining -= 1;
             let (socket, _) = provider.accept().unwrap();
             socket
                 .set_read_timeout(Some(HTTP_RESPONSE_TIMEOUT))
@@ -294,14 +296,50 @@ fn exercise(
                     "stop",
                 );
             } else {
-                assert!(request["tools"]
-                    .as_array()
-                    .unwrap()
+                let searched_spawn = messages
                     .iter()
-                    .any(|tool| tool["function"]["name"] == "spawn_agents"
-                        && tool["function"]["parameters"]["properties"]["agents"]["items"]
-                            ["properties"]["depends_on"]["type"]
-                            == "array"));
+                    .find(|m| m["role"] == "tool" && m["tool_call_id"] == "search-spawn-agents")
+                    .and_then(|m| m["content"].as_str())
+                    .and_then(|s| serde_json::from_str::<Value>(s).ok());
+                let eager_schema = request["tools"].as_array().and_then(|tools| {
+                    tools
+                        .iter()
+                        .find(|tool| tool["function"]["name"] == "spawn_agents")
+                        .map(|tool| tool["function"]["parameters"].clone())
+                });
+                let spawn_params = if let Some(params) = eager_schema {
+                    params
+                } else if let Some(doc) = searched_spawn {
+                    doc["items"]
+                        .as_array()
+                        .and_then(|items| items.iter().find(|i| i["name"] == "spawn_agents"))
+                        .and_then(|item| item.get("arguments_schema").cloned())
+                        .unwrap_or_else(|| panic!("search_tools missed spawn_agents: {doc}"))
+                } else {
+                    assert!(
+                        request["tools"].as_array().is_some_and(|tools| {
+                            tools
+                                .iter()
+                                .any(|t| t["function"]["name"] == "search_tools")
+                                && tools.iter().any(|t| t["function"]["name"] == "execute")
+                        }),
+                        "missing spawn_agents and search_tools/execute on parent wire"
+                    );
+                    remaining += 1;
+                    send(
+                        &mut wire,
+                        json!({"tool_calls":[{"index":0,"id":"search-spawn-agents","type":"function",
+                        "function":{"name":"search_tools","arguments":"{\"query\":\"spawn_agents\"}"}}]}),
+                        "tool_calls",
+                    );
+                    continue;
+                };
+                assert_eq!(
+                    spawn_params["properties"]["agents"]["items"]["properties"]["depends_on"]
+                        ["type"],
+                    "array",
+                    "spawn_agents schema missing depends_on array: {spawn_params}"
+                );
                 let mut agents: Vec<Value> = successors.iter().map(|(agent, objective)|
                     json!({"agent_id":agent,"role":"analyst","objective":objective,"depends_on":["first"]})
                 ).collect();

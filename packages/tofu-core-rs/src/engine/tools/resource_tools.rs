@@ -311,6 +311,7 @@ impl ProductionToolPort {
                         signal: None,
                         timed_out: output.timed_out,
                         cancelled: output.cancelled,
+                        interrupted: false,
                         backgrounded: false,
                         background_command_id: None,
                         error_kind: output.error.as_ref().map(|_| "node_command_failed".into()),

@@ -2895,3 +2895,138 @@ fn nested_agents_md_discovered_lazily_once_per_turn_across_read_edit_and_patch()
 
     let _ = fs::remove_dir_all(&ws);
 }
+
+#[test]
+fn ptc_read_file_never_returns_context_dedup_stub_or_poisons_llm_dedup() {
+    let ws = std::env::temp_dir().join(format!(
+        "tofu-ptc-read-dedup-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(
+        ws.join("metrics.txt"),
+        "METRIC_KEY=99\ncandidate=A\nstatus=ready\n",
+    )
+    .unwrap();
+    let mut port = ProductionToolPort::new(ws.clone(), 7, "task-ptc-dedup", None, None);
+    port.enforce_read_before_edit = true;
+    let cancel = CancelToken::new();
+
+    // 1. First PTC program reads metrics.txt.
+    let prog1 = r#"
+const text = await tools.read_file({ path: "metrics.txt" });
+return { hasMetric: text.includes("METRIC_KEY=99") };
+"#;
+    let ToolRun::Finished {
+        output: out1,
+        is_error: false,
+    } = port.run(
+        &ToolCall {
+            id: "ptc-1".into(),
+            name: "execute".into(),
+            arguments: json!({"input": prog1}).to_string(),
+        },
+        &cancel,
+    )
+    else {
+        panic!("first PTC execute failed");
+    };
+    let parsed1: Value = serde_json::from_str(&out1).unwrap();
+    assert_eq!(parsed1["result"]["hasMetric"], json!(true), "{parsed1}");
+
+    // 2. Second PTC program reading the same file must still receive real contents
+    //    (never `[unchanged: ..., already in context]`) so tools.observe triggers.
+    let prog2 = r#"
+const text = await tools.read_file({ path: "metrics.txt" });
+if (text.includes("candidate=A")) {
+  tools.observe("need user choice", { candidate: "A" });
+}
+return { skipped: true };
+"#;
+    let ToolRun::Finished {
+        output: out2,
+        is_error: false,
+    } = port.run(
+        &ToolCall {
+            id: "ptc-2".into(),
+            name: "execute".into(),
+            arguments: json!({"input": prog2}).to_string(),
+        },
+        &cancel,
+    )
+    else {
+        panic!("second PTC execute failed");
+    };
+    let parsed2: Value = serde_json::from_str(&out2).unwrap();
+    assert_eq!(parsed2["status"], json!("observe"), "{parsed2}");
+    assert_eq!(
+        parsed2["stats"]["outcome"],
+        json!("needs_model"),
+        "{parsed2}"
+    );
+
+    // 3. Direct LLM read_file after PTC reads must STILL return full file content
+    //    (PTC child reads never entered LLM context), whereas a second direct LLM
+    //    read_file deduplicates cleanly.
+    let ToolRun::Finished {
+        output: direct1,
+        is_error: false,
+    } = port.run(
+        &ToolCall {
+            id: "direct-1".into(),
+            name: "read_file".into(),
+            arguments: json!({"path": "metrics.txt"}).to_string(),
+        },
+        &cancel,
+    )
+    else {
+        panic!("first direct read_file failed");
+    };
+    assert!(
+        direct1.contains("candidate=A") && !direct1.contains("[unchanged:"),
+        "direct read after PTC must return actual contents: {direct1}"
+    );
+    let ToolRun::Finished {
+        output: direct2,
+        is_error: false,
+    } = port.run(
+        &ToolCall {
+            id: "direct-2".into(),
+            name: "read_file".into(),
+            arguments: json!({"path": "metrics.txt"}).to_string(),
+        },
+        &cancel,
+    )
+    else {
+        panic!("second direct read_file failed");
+    };
+    assert!(
+        direct2.contains("[unchanged:"),
+        "second direct LLM read_file should still deduplicate: {direct2}"
+    );
+
+    // 4. Subsequent PTC read_file AFTER direct LLM read_file must STILL receive
+    //    real contents (the JS sandbox cannot inspect LLM conversation history).
+    let ToolRun::Finished {
+        output: out3,
+        is_error: false,
+    } = port.run(
+        &ToolCall {
+            id: "ptc-3".into(),
+            name: "execute".into(),
+            arguments: json!({"input": prog2}).to_string(),
+        },
+        &cancel,
+    )
+    else {
+        panic!("third PTC execute failed");
+    };
+    let parsed3: Value = serde_json::from_str(&out3).unwrap();
+    assert_eq!(parsed3["status"], json!("observe"), "{parsed3}");
+
+    let _ = fs::remove_dir_all(&ws);
+}

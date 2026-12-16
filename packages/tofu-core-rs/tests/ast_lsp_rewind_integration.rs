@@ -18,8 +18,16 @@ use tofu_core_rs::engine::tools::checkpoint_git::{
     tool_workspace_checkpoint, tool_workspace_diff, tool_workspace_rewind,
 };
 use tofu_core_rs::engine::tools::fs_ops::FileEditMutex;
-use tofu_core_rs::engine::tools::lsp::{tool_code_symbols, tool_code_symbols_with_server_command};
-use tofu_core_rs::engine::tools::repo_map::{index_workspace_ast, tool_repo_map};
+use tofu_core_rs::engine::tools::lsp::{
+    discover_lsp_server_with_tmp_roots, is_session_warm_or_spawning, post_edit_instant_diagnostics,
+    post_edit_lsp_status, prune_lsp_sessions, register_warm_session_with_command,
+    tool_code_symbols, tool_code_symbols_with_server_command, PostEditLspStatus,
+};
+use tofu_core_rs::engine::tools::repo_map::{
+    ast_cache_parse_count, index_workspace_ast, prune_ast_caches, search_workspace_symbols,
+    tool_repo_map,
+};
+use tofu_core_rs::engine::tools::search::tool_grep_search;
 use tofu_core_rs::engine::tools::surface::{
     advertise_role_tools, deferred_role_tool_specs, reconcile_turn_tool_surface_with_deferred,
     ToolSurfaceOptions,
@@ -750,4 +758,744 @@ fn shadow_git_handles_binary_exec_bits_selective_rewind_and_production_port_read
     let _ = fs::remove_dir_all(&data_root);
     let _ = fs::remove_dir_all(&empty_ws);
     let _ = fs::remove_dir_all(&empty_store);
+}
+
+// ── 4. Wave 7 Track C: LSP 3.17 Pull, $/progress, Cross-File Delta, Retention & Hybrid Search ──
+
+#[cfg(unix)]
+#[test]
+fn w7_lsp317_pull_diagnostics_progress_readiness_and_timed_out_distinction() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let ws = temp_dir("tofu-w7-lsp317-pull");
+    fs::create_dir_all(ws.join("src")).unwrap();
+    let lib_rs = ws.join("src/lib.rs");
+    fs::write(&lib_rs, "pub fn add(a: i32, b: i32) -> i32 { a + b }\n").unwrap();
+
+    // Marker file controls whether mock LSP is still indexing (`$/progress` active) or ready.
+    let ready_marker = ws.join(".indexing_done");
+    let end_sent_marker = ws.join(".progress_end_sent");
+    let server_script = ws.join("mock_lsp317_pull.sh");
+    let script = format!(
+        r#"#!/bin/sh
+READY="{ready}"
+END_SENT="{end_sent}"
+PROGRESS_ENDED=0
+send_msg() {{
+  body="$1"
+  len=$(printf '%s' "$body" | wc -c | tr -d ' ')
+  printf 'Content-Length: %s\r\n\r\n%s' "$len" "$body"
+}}
+read_msg() {{
+  cl=""
+  while IFS= read -r line; do
+    line=$(printf '%s' "$line" | tr -d '\r')
+    if [ -z "$line" ]; then
+      break
+    fi
+    case "$line" in
+      Content-Length:*|content-length:*)
+        cl=$(printf '%s' "${{line#*:}}" | tr -d ' ')
+        ;;
+    esac
+  done
+  if [ -z "$cl" ]; then
+    return 1
+  fi
+  head -c "$cl"
+}}
+extract_id() {{
+  printf '%s' "$1" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p'
+}}
+while body=$(read_msg); do
+  id=$(extract_id "$body")
+  case "$body" in
+    *'"method":"initialize"'*)
+      # Advertise LSP 3.17 pull diagnostics AND start active $/progress workDone token
+      # BEFORE initialize reply so client knows indexing is in flight immediately.
+      send_msg '{{"jsonrpc":"2.0","method":"$/progress","params":{{"token":"cargo-index","value":{{"kind":"begin","title":"Indexing workspace"}}}}}}'
+      send_msg "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"capabilities\":{{\"diagnosticProvider\":{{\"identifier\":\"mock-rustc\",\"interFileDependencies\":true,\"workspaceDiagnostics\":false}}}}}}}}"
+      ;;
+    *'"method":"textDocument/didSave"'*)
+      if [ "$PROGRESS_ENDED" = "0" ] && [ -f "$READY" ]; then
+        send_msg '{{"jsonrpc":"2.0","method":"$/progress","params":{{"token":"cargo-index","value":{{"kind":"end"}}}}}}'
+        PROGRESS_ENDED=1
+        printf 'done' > "$END_SENT"
+      fi
+      ;;
+    *'"method":"textDocument/diagnostic"'*)
+      if grep -q "BROKEN_TYPE" "{lib_path}"; then
+        send_msg "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"kind\":\"full\",\"resultId\":\"r-err\",\"items\":[{{\"range\":{{\"start\":{{\"line\":0,\"character\":36}},\"end\":{{\"line\":0,\"character\":47}}}},\"severity\":1,\"message\":\"mismatched types: expected i32, found &str\"}}]}}}}"
+      else
+        send_msg "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"kind\":\"full\",\"resultId\":\"r-ok\",\"items\":[]}}}}"
+      fi
+      ;;
+  esac
+done
+"#,
+        ready = ready_marker.display(),
+        end_sent = end_sent_marker.display(),
+        lib_path = lib_rs.display(),
+    );
+    fs::write(&server_script, script).unwrap();
+    fs::set_permissions(&server_script, fs::Permissions::from_mode(0o755)).unwrap();
+
+    register_warm_session_with_command(&ws, &lib_rs, server_script.to_str().unwrap(), &[])
+        .expect("register pull mock LSP");
+
+    // 1. While `$/progress` is active, status MUST be `Indexing` (NEVER `WarmClean`!).
+    let st_indexing = post_edit_lsp_status(&ws, &lib_rs);
+    assert_eq!(
+        st_indexing,
+        PostEditLspStatus::Indexing,
+        "indexing LSP must NEVER masquerade as WarmClean"
+    );
+
+    // Even while indexing, syntax errors in `post_edit_instant_diagnostics` are still caught
+    // via instant in-process AST / cold compiler fallback!
+    fs::write(&lib_rs, "pub fn add(a: i32) -> i32 { let = 5; }\n").unwrap();
+    let fallback_diag = post_edit_instant_diagnostics(&ws, &lib_rs)
+        .expect("while LSP is indexing, cold rustfmt/AST check must still catch syntax errors");
+    assert!(
+        fallback_diag.contains("error") || fallback_diag.contains("expected"),
+        "{fallback_diag}"
+    );
+
+    // 2. Finish indexing (`$/progress` end), write semantic error (valid syntax, bad type),
+    // and verify LSP 3.17 `textDocument/diagnostic` pull returns exact error WITHOUT sleeping!
+    fs::write(&ready_marker, "ready").unwrap();
+    fs::write(&lib_rs, "pub fn add(a: i32) -> i32 { BROKEN_TYPE }\n").unwrap();
+    // Deliver one `didSave` so mock server emits `$/progress` end, then wait for the
+    // mock script's pipe frame to be ingested before timing deterministic pull.
+    let _ = post_edit_lsp_status(&ws, &lib_rs);
+    let wait_deadline = Instant::now() + std::time::Duration::from_secs(2);
+    while !end_sent_marker.is_file() && Instant::now() < wait_deadline {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(
+        end_sent_marker.is_file(),
+        "mock server did not send $/progress end"
+    );
+    // Allow reader thread to process the already-flushed $/progress end frame.
+    let mut st_err = PostEditLspStatus::Indexing;
+    let mut pull_elapsed = std::time::Duration::ZERO;
+    while Instant::now() < wait_deadline {
+        let t_pull = Instant::now();
+        st_err = post_edit_lsp_status(&ws, &lib_rs);
+        pull_elapsed = t_pull.elapsed();
+        if st_err != PostEditLspStatus::Indexing {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    match st_err {
+        PostEditLspStatus::WarmDiagnostics(msg) => {
+            assert!(
+                msg.contains("mismatched types: expected i32, found &str"),
+                "expected exact pull diagnostic, got: {msg}"
+            );
+        }
+        other => panic!("expected WarmDiagnostics from LSP 3.17 pull, got {other:?}"),
+    }
+    assert!(
+        pull_elapsed.as_millis() < 350,
+        "deterministic LSP 3.17 pull must NOT hit legacy 450ms sleep (elapsed={}ms)",
+        pull_elapsed.as_millis()
+    );
+
+    // 3. Fix the semantic error -> deterministic pull confirms `WarmClean`!
+    fs::write(&lib_rs, "pub fn add(a: i32, b: i32) -> i32 { a + b }\n").unwrap();
+    let t_clean = Instant::now();
+    let st_clean = post_edit_lsp_status(&ws, &lib_rs);
+    assert_eq!(st_clean, PostEditLspStatus::WarmClean);
+    assert!(
+        t_clean.elapsed().as_millis() < 350,
+        "clean LSP 3.17 pull must return immediately without sleeping"
+    );
+
+    // 4. Silent push-only server (no `diagnosticProvider`, never sends `publishDiagnostics`)
+    // MUST return `TimedOut`, NEVER `WarmClean`!
+    let ws_silent = temp_dir("tofu-w7-lsp-silent");
+    fs::create_dir_all(ws_silent.join("src")).unwrap();
+    let silent_rs = ws_silent.join("src/silent.rs");
+    fs::write(&silent_rs, "pub fn ok() {}\n").unwrap();
+    let silent_script = ws_silent.join("mock_silent_lsp.sh");
+    fs::write(
+        &silent_script,
+        r#"#!/bin/sh
+send_msg() {
+  body="$1"
+  len=$(printf '%s' "$body" | wc -c | tr -d ' ')
+  printf 'Content-Length: %s\r\n\r\n%s' "$len" "$body"
+}
+read_msg() {
+  cl=""
+  while IFS= read -r line; do
+    line=$(printf '%s' "$line" | tr -d '\r')
+    if [ -z "$line" ]; then break; fi
+    case "$line" in
+      Content-Length:*|content-length:*) cl=$(printf '%s' "${line#*:}" | tr -d ' ') ;;
+    esac
+  done
+  if [ -z "$cl" ]; then return 1; fi
+  head -c "$cl"
+}
+extract_id() { printf '%s' "$1" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p'; }
+while body=$(read_msg); do
+  id=$(extract_id "$body")
+  case "$body" in
+    *'"method":"initialize"'*)
+      send_msg "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"capabilities\":{}}}"
+      ;;
+  esac
+done
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&silent_script, fs::Permissions::from_mode(0o755)).unwrap();
+    register_warm_session_with_command(
+        &ws_silent,
+        &silent_rs,
+        silent_script.to_str().unwrap(),
+        &[],
+    )
+    .expect("register silent push-only mock LSP");
+    let st_timeout = post_edit_lsp_status(&ws_silent, &silent_rs);
+    assert_eq!(
+        st_timeout,
+        PostEditLspStatus::TimedOut,
+        "silent push-only server must return TimedOut, NEVER WarmClean"
+    );
+
+    let _ = fs::remove_dir_all(&ws);
+    let _ = fs::remove_dir_all(&ws_silent);
+    let _ = prune_lsp_sessions(None);
+}
+
+#[cfg(unix)]
+#[test]
+fn w7_cross_file_diagnostics_delta_surfaces_broken_caller_in_edit_file_result() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // Part A: LSP 3.17 pull (`relatedDocuments` + `workspace/diagnostic`) wired through full
+    // `ProductionToolPort` `read_file` -> `edit_file`!
+    let ws = temp_dir("tofu-w7-crossfile-pull");
+    fs::create_dir_all(ws.join("src")).unwrap();
+    let file_a = ws.join("src/api.rs");
+    let file_b = ws.join("src/caller.rs");
+    let file_c = ws.join("src/preexisting.rs");
+    fs::write(&file_a, "pub fn compute(x: i32) -> i32 { x + 1 }\n").unwrap();
+    fs::write(&file_b, "pub fn run() -> i32 { crate::api::compute(1) }\n").unwrap();
+    fs::write(&file_c, "pub fn legacy() { let unused = 1; }\n").unwrap();
+
+    let canon_a = fs::canonicalize(&file_a).unwrap();
+    let canon_b = fs::canonicalize(&file_b).unwrap();
+    let canon_c = fs::canonicalize(&file_c).unwrap();
+    let uri_b = format!("file://{}", canon_b.display());
+    let uri_c = format!("file://{}", canon_c.display());
+
+    let pull_script = ws.join("mock_crossfile_pull.sh");
+    let script_a = format!(
+        r#"#!/bin/sh
+send_msg() {{
+  body="$1"
+  len=$(printf '%s' "$body" | wc -c | tr -d ' ')
+  printf 'Content-Length: %s\r\n\r\n%s' "$len" "$body"
+}}
+read_msg() {{
+  cl=""
+  while IFS= read -r line; do
+    line=$(printf '%s' "$line" | tr -d '\r')
+    if [ -z "$line" ]; then break; fi
+    case "$line" in
+      Content-Length:*|content-length:*) cl=$(printf '%s' "${{line#*:}}" | tr -d ' ') ;;
+    esac
+  done
+  if [ -z "$cl" ]; then return 1; fi
+  head -c "$cl"
+}}
+extract_id() {{ printf '%s' "$1" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p'; }}
+while body=$(read_msg); do
+  id=$(extract_id "$body")
+  case "$body" in
+    *'"method":"initialize"'*)
+      # Pre-seed File C with a pre-existing warning BEFORE any edit happens.
+      send_msg "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{{\"uri\":\"{uri_c}\",\"diagnostics\":[{{\"range\":{{\"start\":{{\"line\":0,\"character\":22}},\"end\":{{\"line\":0,\"character\":28}}}},\"severity\":2,\"message\":\"unused variable: pre_existing_noise\"}}]}}}}"
+      send_msg "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"capabilities\":{{\"diagnosticProvider\":{{\"interFileDependencies\":true,\"workspaceDiagnostics\":true}}}}}}}}"
+      ;;
+    *'"method":"textDocument/diagnostic"'*)
+      if grep -q "y: i32" "{file_a_path}"; then
+        # File A itself is valid, but File B broke because compute() now takes 2 args!
+        send_msg "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"kind\":\"full\",\"items\":[],\"relatedDocuments\":{{\"{uri_b}\":{{\"kind\":\"full\",\"items\":[{{\"range\":{{\"start\":{{\"line\":0,\"character\":22}},\"end\":{{\"line\":0,\"character\":43}}}},\"severity\":1,\"message\":\"this function takes 2 arguments but 1 argument was supplied\"}}]}}}}}}}}"
+      else
+        send_msg "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"kind\":\"full\",\"items\":[]}}}}"
+      fi
+      ;;
+    *'"method":"workspace/diagnostic"'*)
+      # Re-emit File C's unchanged pre-existing warning; delta filter must suppress it!
+      send_msg "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"items\":[{{\"uri\":\"{uri_c}\",\"kind\":\"full\",\"items\":[{{\"range\":{{\"start\":{{\"line\":0,\"character\":22}},\"end\":{{\"line\":0,\"character\":28}}}},\"severity\":2,\"message\":\"unused variable: pre_existing_noise\"}}]}}]}}}}"
+      ;;
+  esac
+done
+"#,
+        uri_b = uri_b,
+        uri_c = uri_c,
+        file_a_path = canon_a.display(),
+    );
+    fs::write(&pull_script, script_a).unwrap();
+    fs::set_permissions(&pull_script, fs::Permissions::from_mode(0o755)).unwrap();
+
+    register_warm_session_with_command(&ws, &file_a, pull_script.to_str().unwrap(), &[])
+        .expect("register cross-file pull mock LSP");
+
+    let port = ProductionToolPort::new(ws.clone(), 1, "turn-w7-crossfile", None, None);
+    let cancel = CancelToken::new();
+    let invoke = |name: &str, args: Value| -> (String, bool) {
+        let call = ToolCall {
+            id: format!("call-w7-{name}"),
+            name: name.to_owned(),
+            arguments: args.to_string(),
+        };
+        match port.run(&call, &cancel) {
+            ToolRun::Finished { output, is_error } => (output, is_error),
+            other => panic!("unexpected ToolRun: {other:?}"),
+        }
+    };
+
+    let (read_out, read_err) = invoke("read_file", json!({"path": "src/api.rs"}));
+    assert!(!read_err, "{read_out}");
+
+    // Edit File A's function signature (File A remains valid Rust; File B breaks!)
+    let (edit_out, edit_err) = invoke(
+        "edit_file",
+        json!({
+            "path": "src/api.rs",
+            "old_text": "pub fn compute(x: i32) -> i32 { x + 1 }",
+            "new_text": "pub fn compute(x: i32, y: i32) -> i32 { x + y }"
+        }),
+    );
+    assert!(!edit_err, "{edit_out}");
+    assert!(
+        edit_out.contains("[LSP Cross-File Diagnostics"),
+        "edit_file must immediately surface cross-file diagnostics header:\n{edit_out}"
+    );
+    assert!(
+        edit_out.contains("src/caller.rs:1:23: [error] this function takes 2 arguments but 1 argument was supplied"),
+        "edit_file must include broken File B caller error:\n{edit_out}"
+    );
+    assert!(
+        !edit_out.contains("pre_existing_noise"),
+        "unchanged pre-existing File C warning must NOT be falsely reported in delta:\n{edit_out}"
+    );
+
+    // Part B: Push-only LSP publishing File B error into `guard.diagnostics` before File A clean push.
+    let ws_push = temp_dir("tofu-w7-crossfile-push");
+    fs::create_dir_all(ws_push.join("src")).unwrap();
+    let pa = ws_push.join("src/a.rs");
+    let pb = ws_push.join("src/b.rs");
+    fs::write(&pa, "pub struct Config { pub port: u16 }\n").unwrap();
+    fs::write(&pb, "pub fn p(c: Config) -> u16 { c.port }\n").unwrap();
+    let uri_pa = format!("file://{}", fs::canonicalize(&pa).unwrap().display());
+    let uri_pb = format!("file://{}", fs::canonicalize(&pb).unwrap().display());
+
+    let push_script = ws_push.join("mock_crossfile_push.sh");
+    fs::write(
+        &push_script,
+        format!(
+            r#"#!/bin/sh
+send_msg() {{
+  body="$1"
+  len=$(printf '%s' "$body" | wc -c | tr -d ' ')
+  printf 'Content-Length: %s\r\n\r\n%s' "$len" "$body"
+}}
+read_msg() {{
+  cl=""
+  while IFS= read -r line; do
+    line=$(printf '%s' "$line" | tr -d '\r')
+    if [ -z "$line" ]; then break; fi
+    case "$line" in
+      Content-Length:*|content-length:*) cl=$(printf '%s' "${{line#*:}}" | tr -d ' ') ;;
+    esac
+  done
+  if [ -z "$cl" ]; then return 1; fi
+  head -c "$cl"
+}}
+extract_id() {{ printf '%s' "$1" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p'; }}
+while body=$(read_msg); do
+  id=$(extract_id "$body")
+  case "$body" in
+    *'"method":"initialize"'*)
+      send_msg "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"capabilities\":{{}}}}}}"
+      ;;
+    *'"method":"textDocument/didSave"'*)
+      send_msg "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{{\"uri\":\"{uri_pb}\",\"diagnostics\":[{{\"range\":{{\"start\":{{\"line\":0,\"character\":31}},\"end\":{{\"line\":0,\"character\":35}}}},\"severity\":1,\"message\":\"no field 'port' on type 'Config'\"}}]}}}}"
+      send_msg "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{{\"uri\":\"{uri_pa}\",\"diagnostics\":[]}}}}"
+      ;;
+  esac
+done
+"#
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&push_script, fs::Permissions::from_mode(0o755)).unwrap();
+    register_warm_session_with_command(&ws_push, &pa, push_script.to_str().unwrap(), &[])
+        .expect("register push-only cross-file mock LSP");
+
+    fs::write(&pa, "pub struct Config { pub bind_port: u16 }\n").unwrap();
+    let push_diag = post_edit_instant_diagnostics(&ws_push, &pa)
+        .expect("push-only cross-file delta must surface File B error");
+    assert!(
+        push_diag.contains("src/b.rs:1:32: [error] no field 'port' on type 'Config'"),
+        "{push_diag}"
+    );
+
+    let _ = fs::remove_dir_all(&ws);
+    let _ = fs::remove_dir_all(&ws_push);
+    let _ = prune_lsp_sessions(None);
+}
+
+#[cfg(unix)]
+#[test]
+fn w7_lsp_discovery_cold_checks_and_deleted_worktree_retention_cleanup() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let ws = temp_dir("tofu-w7-discovery-cold");
+    let make_exec = |p: &Path| {
+        if let Some(parent) = p.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(p, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(p, fs::Permissions::from_mode(0o755)).unwrap();
+    };
+
+    // 1. Repo-local discovery: `node_modules/.bin/typescript-language-server`, `.venv/bin/basedpyright-langserver`,
+    // plus `tofu.toolchains.json` bin paths (`zls`, `jdtls`).
+    let ts_bin = ws.join("node_modules/.bin/typescript-language-server");
+    let py_bin = ws.join(".venv/bin/basedpyright-langserver");
+    let tc_root = ws.join("custom_toolchains");
+    let zls_bin = tc_root.join("bin/zls");
+    let jdtls_bin = tc_root.join("bin/jdtls");
+    make_exec(&ts_bin);
+    make_exec(&py_bin);
+    make_exec(&zls_bin);
+    make_exec(&jdtls_bin);
+    fs::write(
+        ws.join("tofu.toolchains.json"),
+        json!({
+            "version": 1,
+            "toolchains": {
+                "zig-local": {
+                    "location": tc_root.to_string_lossy(),
+                    "install": "echo installed",
+                    "path": ["bin"],
+                    "env": {"TOFU_TEST_TC": "1"}
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let (found_ts, ts_args) =
+        discover_lsp_server_with_tmp_roots(&ws, &ws.join("app.tsx"), &[]).unwrap();
+    assert_eq!(
+        fs::canonicalize(&found_ts).unwrap(),
+        fs::canonicalize(&ts_bin).unwrap()
+    );
+    assert_eq!(ts_args, vec!["--stdio"]);
+
+    let (found_py, py_args) =
+        discover_lsp_server_with_tmp_roots(&ws, &ws.join("main.py"), &[]).unwrap();
+    assert_eq!(
+        fs::canonicalize(&found_py).unwrap(),
+        fs::canonicalize(&py_bin).unwrap()
+    );
+    assert_eq!(py_args, vec!["--stdio"]);
+
+    // When `typescript-language-server` is removed, repo-local `vtsls` is discovered next.
+    fs::remove_file(&ts_bin).unwrap();
+    let vtsls_bin = ws.join("node_modules/.bin/vtsls");
+    make_exec(&vtsls_bin);
+    let (found_vtsls, vtsls_args) =
+        discover_lsp_server_with_tmp_roots(&ws, &ws.join("app.ts"), &[]).unwrap();
+    assert_eq!(
+        fs::canonicalize(&found_vtsls).unwrap(),
+        fs::canonicalize(&vtsls_bin).unwrap()
+    );
+    assert_eq!(vtsls_args, vec!["--stdio"]);
+
+    // When `basedpyright-langserver` is removed, repo-local `ruff` -> `ruff server` is discovered.
+    fs::remove_file(&py_bin).unwrap();
+    let ruff_bin = ws.join(".venv/bin/ruff");
+    make_exec(&ruff_bin);
+    let (found_ruff, ruff_args) =
+        discover_lsp_server_with_tmp_roots(&ws, &ws.join("main.py"), &[]).unwrap();
+    assert_eq!(
+        fs::canonicalize(&found_ruff).unwrap(),
+        fs::canonicalize(&ruff_bin).unwrap()
+    );
+    assert_eq!(ruff_args, vec!["server"]);
+
+    // `tofu.toolchains.json` resolves `zls` and `jdtls`.
+    let (found_zls, _) =
+        discover_lsp_server_with_tmp_roots(&ws, &ws.join("build.zig"), &[]).unwrap();
+    assert_eq!(
+        fs::canonicalize(&found_zls).unwrap(),
+        fs::canonicalize(&zls_bin).unwrap()
+    );
+    let (found_jdtls, _) =
+        discover_lsp_server_with_tmp_roots(&ws, &ws.join("Main.java"), &[]).unwrap();
+    assert_eq!(
+        fs::canonicalize(&found_jdtls).unwrap(),
+        fs::canonicalize(&jdtls_bin).unwrap()
+    );
+
+    // 2. Pure-Rust TOML / YAML / JSON + CcdbCache C/C++ + cold Rust syntax diagnostics.
+    let bad_toml = ws.join("Cargo.toml");
+    fs::write(&bad_toml, "[package]\nname = \"demo\"\nname = \"dup\"\n").unwrap();
+    let toml_diag = post_edit_instant_diagnostics(&ws, &bad_toml).expect("invalid TOML caught");
+    assert!(toml_diag.contains("TOML CHECK"), "{toml_diag}");
+    fs::write(
+        &bad_toml,
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    assert!(post_edit_instant_diagnostics(&ws, &bad_toml).is_none());
+
+    let bad_yaml = ws.join("config.yaml");
+    fs::write(&bad_yaml, "service:\n\tport: 8080\n").unwrap();
+    let yaml_diag = post_edit_instant_diagnostics(&ws, &bad_yaml).expect("invalid YAML caught");
+    assert!(yaml_diag.contains("YAML CHECK"), "{yaml_diag}");
+    fs::write(&bad_yaml, "service:\n  port: 8080\n").unwrap();
+    assert!(post_edit_instant_diagnostics(&ws, &bad_yaml).is_none());
+
+    // C/C++ with `compile_commands.json` (`CcdbCache` + `gcc`/`clang -fsyntax-only`)
+    let inc_dir = ws.join("custom_inc");
+    fs::create_dir_all(&inc_dir).unwrap();
+    fs::write(inc_dir.join("defs.h"), "typedef int my_val_t;\n").unwrap();
+    let c_file = ws.join("src/widget.c");
+    fs::create_dir_all(ws.join("src")).unwrap();
+    fs::write(
+        &c_file,
+        "#include \"defs.h\"\nmy_val_t ok(void) { return 42; }\n",
+    )
+    .unwrap();
+    let canon_ws = fs::canonicalize(&ws).unwrap();
+    let canon_c = fs::canonicalize(&c_file).unwrap();
+    fs::write(
+        ws.join("compile_commands.json"),
+        json!([{
+            "directory": canon_ws.to_string_lossy(),
+            "file": canon_c.to_string_lossy(),
+            "arguments": ["cc", "-I", inc_dir.to_string_lossy(), "-c", canon_c.to_string_lossy()]
+        }])
+        .to_string(),
+    )
+    .unwrap();
+    // Valid C file using custom `-I` from `compile_commands.json` -> clean!
+    assert!(
+        post_edit_instant_diagnostics(&ws, &c_file).is_none(),
+        "valid C file with compile_commands.json include path must pass cleanly"
+    );
+    // Syntax-broken C file -> caught by `CcdbCache` `-fsyntax-only`!
+    fs::write(
+        &c_file,
+        "#include \"defs.h\"\nmy_val_t broken(void) { return 42 }\n",
+    )
+    .unwrap();
+    let c_diag = post_edit_instant_diagnostics(&ws, &c_file).expect("broken C file must be caught");
+    assert!(
+        c_diag.contains("COMPILE CHECK") || c_diag.contains("expected"),
+        "{c_diag}"
+    );
+
+    // 3. `ResourceClass::Retention` cleanup: deleting a worktree reaps its LSP child process!
+    let wt = temp_dir("tofu-w7-deleted-wt");
+    let wt_rs = wt.join("lib.rs");
+    fs::write(&wt_rs, "pub fn ping() {}\n").unwrap();
+    let pid_file = temp_dir("tofu-w7-pid-store").join("child.pid");
+    let wt_script = wt.join("mock_wt_lsp.sh");
+    fs::write(
+        &wt_script,
+        format!(
+            r#"#!/bin/sh
+echo "$$" > "{pid}"
+send_msg() {{
+  body="$1"
+  len=$(printf '%s' "$body" | wc -c | tr -d ' ')
+  printf 'Content-Length: %s\r\n\r\n%s' "$len" "$body"
+}}
+read_msg() {{
+  cl=""
+  while IFS= read -r line; do
+    line=$(printf '%s' "$line" | tr -d '\r')
+    if [ -z "$line" ]; then break; fi
+    case "$line" in
+      Content-Length:*|content-length:*) cl=$(printf '%s' "${{line#*:}}" | tr -d ' ') ;;
+    esac
+  done
+  if [ -z "$cl" ]; then return 1; fi
+  head -c "$cl"
+}}
+extract_id() {{ printf '%s' "$1" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p'; }}
+while body=$(read_msg); do
+  id=$(extract_id "$body")
+  case "$body" in
+    *'"method":"initialize"'*)
+      send_msg "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"capabilities\":{{}}}}}}"
+      ;;
+  esac
+done
+"#,
+            pid = pid_file.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&wt_script, fs::Permissions::from_mode(0o755)).unwrap();
+
+    register_warm_session_with_command(&wt, &wt_rs, wt_script.to_str().unwrap(), &[])
+        .expect("register deleted-worktree mock LSP");
+    assert!(is_session_warm_or_spawning(&wt, &wt_rs));
+    let child_pid: u32 = fs::read_to_string(&pid_file)
+        .expect("child pid recorded")
+        .trim()
+        .parse()
+        .expect("valid pid");
+
+    // Delete the worktree directory and trigger retention prune.
+    fs::remove_dir_all(&wt).unwrap();
+    let evicted = prune_lsp_sessions(None);
+    assert!(
+        evicted >= 1,
+        "deleted worktree LSP session must be evicted by prune_lsp_sessions"
+    );
+    assert!(!is_session_warm_or_spawning(&wt, &wt_rs));
+    // Verify the OS process was terminated and reaped (no orphan child!).
+    let alive = Command::new("kill")
+        .args(["-0", &child_pid.to_string()])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    assert!(!alive, "evicted LSP child pid {child_pid} must be reaped");
+
+    let _ = fs::remove_dir_all(&ws);
+    if let Some(p) = pid_file.parent() {
+        let _ = fs::remove_dir_all(p);
+    }
+}
+
+#[test]
+fn w7_incremental_ast_cache_and_hybrid_symbol_search_top3_under_10ms() {
+    let ws = temp_dir("tofu-w7-inc-ast-hybrid");
+    fs::create_dir_all(ws.join("src/auth")).unwrap();
+    fs::create_dir_all(ws.join("src/billing")).unwrap();
+    fs::create_dir_all(ws.join("src/storage")).unwrap();
+    fs::create_dir_all(ws.join("src/routing")).unwrap();
+
+    fs::write(
+        ws.join("src/auth/jwt_verifier.rs"),
+        "/// Validates Ed25519 bearer JWT token signatures and clock skew claims.\npub fn verifyJwtBearerToken(token: &str, clock_skew_secs: u64) -> bool {\n    !token.is_empty() && clock_skew_secs < 300\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("src/auth/oauth_pkce.ts"),
+        "/** Exchanges OAuth PKCE verifier challenge for a refreshed bearer token. */\nexport function exchangePkceAuthorizationCode(verifier: string): string {\n  return verifier;\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("src/billing/proration.py"),
+        "def compute_seat_proration_invoice(seats: int, days_remaining: int) -> int:\n    \"\"\"Compute prorated monthly invoice charge for workspace seats.\"\"\"\n    return seats * days_remaining\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("src/storage/wal_compactor.rs"),
+        "/// Compacts append-only write-ahead log segments and updates checkpoint fences.\npub struct WalSegmentCompactor {}\nimpl WalSegmentCompactor {\n    pub fn compact_wal_segments(&self, epoch: u64) -> u64 { epoch + 1 }\n}\n",
+    )
+    .unwrap();
+    for i in 0..8 {
+        fs::write(
+            ws.join(format!("src/routing/handler_{i}.rs")),
+            format!(
+                "/// HTTP route handler shard {i}.\npub fn dispatch_route_shard_{i}(req_id: u64) -> u64 {{ req_id + {i} }}\n"
+            ),
+        )
+        .unwrap();
+    }
+
+    let canon = fs::canonicalize(&ws).unwrap();
+
+    // 1. Cold pass parses all 12 files.
+    let indexed1 = index_workspace_ast(&canon, &canon, None);
+    assert_eq!(indexed1.len(), 12);
+    assert_eq!(ast_cache_parse_count(&ws), 12);
+
+    // 2. Warm repeat pass parses strictly 0 files!
+    let indexed2 = index_workspace_ast(&canon, &canon, None);
+    assert_eq!(indexed2.len(), 12);
+    assert_eq!(ast_cache_parse_count(&ws), 12);
+
+    // 3. Edit strictly 1 file -> re-parses strictly 1 file!
+    fs::write(
+        ws.join("src/routing/handler_5.rs"),
+        "/// Rate-limits burst webhook deliveries with token bucket refill.\npub fn enforce_webhook_token_bucket(tenant_id: &str) -> bool { !tenant_id.is_empty() }\n",
+    )
+    .unwrap();
+    let indexed3 = index_workspace_ast(&canon, &canon, None);
+    assert_eq!(indexed3.len(), 12);
+    assert_eq!(
+        ast_cache_parse_count(&ws),
+        13,
+        "editing 1 file must re-parse strictly 1 file"
+    );
+
+    // 4. `tofu-harness-index` HybridIndex symbol/semantic search returns top-3 exact spans in <10ms!
+    let t0 = Instant::now();
+    let (out, is_err) = tool_grep_search(
+        &ws,
+        &json!({
+            "query": "verify jwt bearer token signature",
+            "mode": "semantic",
+            "max_results": 3
+        }),
+    );
+    let warm_search_elapsed = t0.elapsed();
+    assert!(!is_err, "{out}");
+    let top3_lines: Vec<&str> = out.lines().collect();
+    assert!(
+        top3_lines
+            .iter()
+            .take(3)
+            .any(|l| l.contains("src/auth/jwt_verifier.rs:2-4")
+                && l.contains("verifyJwtBearerToken")),
+        "expected exact span in top-3:\n{out}"
+    );
+    assert!(
+        warm_search_elapsed.as_millis() < 10,
+        "warm HybridIndex symbol search should run in <10ms, took {:?}",
+        warm_search_elapsed
+    );
+
+    // Also verify the freshly edited 1-file symbol is immediately searchable in top-3!
+    let hits = search_workspace_symbols(&canon, &canon, "webhook token bucket", None, 3).unwrap();
+    assert!(!hits.is_empty());
+    assert_eq!(hits[0].rel, "src/routing/handler_5.rs");
+    assert_eq!(hits[0].name, "enforce_webhook_token_bucket");
+    assert_eq!(hits[0].start_line, 2);
+
+    // Verify camelCase/snake_case cross-language symbol retrieval in `symbol` mode.
+    let (ts_out, ts_err) = tool_grep_search(
+        &ws,
+        &json!({"query": "exchange pkce authorization code", "mode": "symbol", "max_results": 3}),
+    );
+    assert!(!ts_err, "{ts_out}");
+    assert!(
+        ts_out.contains("src/auth/oauth_pkce.ts:2-4")
+            && ts_out.contains("exchangePkceAuthorizationCode"),
+        "{ts_out}"
+    );
+
+    let _ = fs::remove_dir_all(&ws);
+    assert!(prune_ast_caches() >= 1);
 }

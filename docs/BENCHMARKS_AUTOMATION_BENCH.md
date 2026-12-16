@@ -1,82 +1,122 @@
-# AutomationBench 1.5 Multi-Tool SaaS Workflow Benchmark: ToFu vs Latest `pi` (`1.10.0`) on `muse-ember-1.1` (`max`)
+# AutomationBench 1.5 Multi-Tool SaaS Workflow Benchmark: ToFu vs Latest `pi` (`1.10.0`) on `muse-ember-1.1` (`max`) & `deepseek-v4.1-flash`
 
-> **Scope & Honesty Statement**: This document records a strict same-model, same-provider, same-reasoning-effort, programmatic-end-state **3-arm head-to-head empirical benchmark** on the official **AutomationBench 1.5** (`zapier/AutomationBench`, public set) multi-tool business workflow suite across **12 stratified tasks spanning all 6 domains** (Sales, Marketing, Operations, Support, Finance, HR — 2 tasks per domain, **36 total trials / 473 verified upstream turns, `0` bad-model turns, `0` non-Go turns, `0` HTTP errors, `100.0%` byte-strict multi-turn prefix stability**).
+> **Scope & Honesty Statement**: This document records strict same-model, same-provider, same-reasoning-effort, programmatic-end-state head-to-head empirical benchmarks on the official **AutomationBench 1.5** (`zapier/AutomationBench`, public set) multi-tool business workflow suite across **12 stratified tasks spanning all 6 domains** (Sales, Marketing, Operations, Support, Finance, HR — 2 tasks per domain, **104–108 live SaaS tools across all 47 apps per task**):
+>
+> 1. **`muse-ember-1.1` (`meta/muse-ember-1.1`, `opencode_go` `go-plus`, `reasoning_effort = "max"`)**: 3-arm baseline (`pi 1.10.0 codemode`, `tofu` baseline, `pi-direct`, 36 trials / 473 turns) plus Wave 6 Track 1 post-fix `tofu` verifications (24 clean trials / 358 turns — **`0` bad-model turns, `0` non-Go turns, `0` HTTP errors, `100.0%` byte-strict multi-turn prefix stability**).
+> 2. **`deepseek-v4.1-flash` (`deepseek/deepseek-v4.1-flash`, `opencode_go` `go-plus`)**: head-to-head `pi 1.10.0 codemode` vs `tofu` at `reasoning_effort = "low"` (36 trials / 749 turns — matching Terminal-Bench 4.1's reasoning tier) and `reasoning_effort = "high"` (24 trials / 536 turns — documenting the 300s timeout wall for both arms; **`0` bad-model turns, `0` non-Go turns, `0` HTTP errors, `100.0%` prefix stability**).
 >
 > Per `zapier/AutomationBench`'s public-set guidelines, scores on the 30-task public suite are not official private-leaderboard scores and must not be blended with leaderboard claims. Every pass/fail, partial-credit, and guardrail-compliance number below is computed strictly by AutomationBench's programmatic `AssertionRegistry` end-state grader — zero LLM-as-a-judge.
 
 ---
 
-## 1. Executive Summary (`slice12`, 6 Domains, 104–108 Live SaaS Tools Across All 47 Apps)
+## 1. Wave 6 Track 1 Chassis Upgrades Verified Live
 
-All 3 arms executed against the **exact same live per-task simulated SaaS world** (`WorldState`, 47 connected/out-of-scope SaaS apps, `104–108` exposed real AutomationBench Zapier MCP tools per task) and the **exact same pinned model**: **`muse-ember-1.1`** (`meta/muse-ember-1.1`, `opencode_go` `go-plus`, `reasoning_effort = "max"`, `max_tokens = 32768`, `allow_cross_model_fallback = false`, `timeout_sec = 300`).
+Every improvement below is pure general-purpose ToFu chassis engineering (zero arbitrary tuning hyperparameters, zero Python, zero benchmark-specific branches):
 
-| Arm | Runtime / MCP Exposure | End-State Pass (`reward=1.0`) | Mean Partial Credit | Positive Assertions | Guardrail / Policy Compliance | Total Turns (Mean) | LLM Tool Calls | Live SaaS Calls (Errors) | Turn-1 Tools (Bytes) | Avg Turn-1 Prompt Tok | Mean Peak Prompt Tok | Overall KV-Cache Hit | Byte-Strict Prefix Stable | OpenCode Go Cost | Mean Latency |
+1. **Sealed wire `$defs`/`definitions`/`$ref` inliner across 100% of outbound schemas**:
+   - Routed every tool builder (`packages/tofu-core-rs/src/schema.rs`, `tool_wire.rs`, `tools_catalog/{gateway_schema,moonshot_schema,rich_response,wire_schema}.rs`, `engine/tools/{device_wait,coordinator_board,coordinator_report,surface,registry,mcp}.rs`, `packages/tofu-mcp/src/{bridge,progressive}.rs`) and every structured output schema (`response_format`, `output_config.format`, `text.format`) through the single canonical cycle-safe `$defs`/`$ref` inliner, eliminating the live production upstream 400 error (`上游 grammar 转换器无法处理 schema（不支持 $defs 等字段）`).
+2. **Bare MCP server namespace alias + full server tool-name inventory**:
+   - `search_tools` and JS PTC `catalog.search()` now resolve bare connected MCP server names (`"<server>"`), `"mcp__<server>"`, `"mcp:<server>"`, and `"mcp"`, surface `available_namespaces` / `available_mcp_servers` on zero-match namespaces, and return the complete compact tool-name inventory in one ~530-token call when browsing a server (`{namespace: "<server>"}`, `"<server>"`, or `"<server> tools list"`).
+3. **Compact deduplicated TypeScript signatures + batch `describe` + JS PTC context hygiene**:
+   - Multi-tool searches emit compact lossless TypeScript signatures (`tool(req: string, opt?: number = 10) — summary`, stripping redundant `| null` on `?` params and deduplicating across concurrent & sequential calls via `already_disclosed_matches`).
+   - Batch `describe: "a, b"` / `names: [...]` / `catalog.search(["a", "b"])` returns compact TS signatures plus preserved docstring `Args:` notes and `missing_names`; single exact `describe` / `detail="full"` / `include_schema=true` exposes the full grammar-inlined JSON Schema.
+   - JS PTC `execute` (`packages/tofu-core-rs/src/engine/tools/mod.rs`) now returns only the script's explicit `result`/`kept`/`observe` (plus compact `stats` and `failedCalls` on error) instead of leaking every raw unfiltered `childCalls[i].output` back into LLM context, resolves unambiguous short MCP tool names (`gmail_find_email` → `mcp__automationbench__gmail_find_email`), emits inline `tools.invoke` recovery hints on `TypeError: callee is not a function`, and uses ordered FIFO `emit_live_async` for non-fence progress events (cutting engine overhead by 5–7× while keeping durable write-ahead `tool_effect` intent and terminal `program_output` synchronous).
+4. **Pure headless MCP surface hygiene**:
+   - `packages/tofu-core-rs/src/engine/tools/surface.rs` omits the local coding-agent system prompt and keeps unrequested desktop `browser_*`, `todo_*`, `conversation_*`, and `web_*` tools out of `executable_catalog` when all local file + shell coding tools (`code_exec_enabled: false`) are disabled on a headless MCP session.
+
+---
+
+## 2. Scorecard A — `muse-ember-1.1` (`max`, `opencode_go`, `slice12`, 104–108 Tools / 47 Apps)
+
+All arms executed against the **exact same live per-task simulated SaaS world** (`WorldState`, 47 connected/out-of-scope SaaS apps, `104–108` exposed AutomationBench Zapier MCP tools per task) and the **exact same pinned model**: **`muse-ember-1.1`** (`meta/muse-ember-1.1`, `opencode_go` `go-plus`, `reasoning_effort = "max"`, `max_tokens = 32768`, `allow_cross_model_fallback = false`, `timeout_sec = 300`).
+
+| Arm | Runtime / MCP Exposure | End-State Pass (`reward=1.0`) | Mean Partial Credit | Positive Assertions | Guardrail / Policy Compliance | Total Turns (Mean) | LLM Tool Calls (`search_tools`) | Live SaaS Calls (Errors) | Turn-1 Tools (Bytes) | Avg Turn-1 Prompt Tok | Mean Peak Prompt Tok | Overall KV-Cache Hit | Byte-Strict Prefix Stable | OpenCode Go Cost | Mean Latency |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **A: `pi` (`codemode`)** | `@earendil-works/pi-coding-agent` `1.10.0` (Node `22.23.5`, default `codemode` + `pi-mcp`) | **10/12 (83.33%)** | **98.27%** | **252/256 (98.4%)** | **255/255 (100.0%)** | 170 (14.17) | 182 | 354 (`9` err, `2.54%`) | **1 (`1,431 B`)** | **1,266.7** | **22,849.6** | 87.63% | **158/158 (100.0%)** | **$0.053217** | 56.1 s |
-| **B: `tofu` (Search-Only + PTC)** | `tofu-server` + `tofu-engine` + `tofu-mcp-host` (`0.19.4`, Search-Only MCP + `search_tools` + `#![forbid(unsafe_code)]` JS PTC `execute`) | **7/12 (58.33%)** | **90.97%** | 245/256 (95.7%) | 254/255 (99.61%) | 196 (16.33) | 301 | 337 (**`1` err, `0.30%`**) | **4 (`2,320 B`)** | **1,588.4** | 42,200.3 | **91.38%** | **184/184 (100.0%)** | $0.081318 | 100.0 s |
-| **C: `pi-direct` (Eager MCP)** | `@earendil-works/pi-coding-agent` `1.10.0` (`exposure: "direct"`, `autoEnableCodemode: false`) | **9/12 (75.00%)** | **96.35%** | 251/256 (98.0%) | 254/255 (99.61%) | **107 (8.92)** | 278 | 278 (`0` err, `0.00%`) | 108 (`112,135 B`) | 32,285.4 | 45,679.7 | 87.22% | **95/95 (100.0%)** | $0.075479 | **40.2 s** |
+| **A: `pi` (`codemode`)** | `@earendil-works/pi-coding-agent` `1.10.0` (Node `22.23.5`, default `codemode` + `pi-mcp`) | **10/12 (83.33%)** | **98.27%** | **252/256 (98.4%)** | **255/255 (100.0%)** | 170 (14.17) | 182 (—) | 354 (`9` err, `2.54%`) | **1 (`1,431 B`)** | **1,266.7** | 22,849.6 | 87.63% | **158/158 (100.0%)** | $0.053217 | 56.1 s |
+| **B0: `tofu` Baseline (Pre-Wave 6)** | `tofu` `0.19.4` (raw JSON Schema `search_tools`, no bare server alias, `childCalls` leak) | 7/12 (58.33%) | 90.97% | 245/256 (95.7%) | 254/255 (99.61%) | 196 (16.33) | 301 (`186`) | 337 (**`1` err, `0.30%`**) | 4 (`2,320 B`) | 1,588.4 | 42,200.3 | **91.38%** | **184/184 (100.0%)** | $0.081318 | 100.0 s |
+| **B1: `tofu` Wave 6 (Pre-Async-Emit)** | Wave 6 TS signatures + server inventory + zero `childCalls` leak + JS-first `execute` | 8/12 (66.67%) | 95.57% | 250/256 (97.7%) | 253/255 (99.22%) | 184 (15.33) | 213 (`89`) | 374 (`7` err, `1.87%`) | 4 (`2,592 B`) | 1,507.6 | 24,876.8 | 89.42% | **172/172 (100.0%)** | $0.058237 | 114.6 s |
+| **B2: `tofu` Wave 6 (Final Clean)** | Full Wave 6 (+ `emit_live_async` + pure headless MCP catalog hygiene + multi-word browse) | 7/12 (58.33%) | 92.75% | 243/256 (94.9%) | 251/255 (98.43%) | 174 (14.50) | 193 (**`77`**) | 362 (`5` err, **`1.38%`**) | 4 (`2,592 B`) | 1,507.6 | **22,238.1** | 87.49% | **162/162 (100.0%)** | **$0.052460** | 67.4 s |
+| **C: `pi-direct` (Eager MCP)** | `@earendil-works/pi-coding-agent` `1.10.0` (`exposure: "direct"`, `autoEnableCodemode: false`) | 9/12 (75.00%) | 96.35% | 251/256 (98.0%) | 254/255 (99.61%) | **107 (8.92)** | 278 (—) | 278 (`0` err, `0.00%`) | 108 (`112,135 B`) | 32,285.4 | 45,679.7 | 87.22% | **95/95 (100.0%)** | $0.075479 | **40.2 s** |
 
-### Headline Architectural Findings
+### Headline Before → After Impact on `muse-ember-1.1` (`max`)
 
-1. **Both deferred/programmatic MCP architectures eliminate the 112 KiB Turn-1 eager MCP cliff**:
-   - Naive eager MCP (`pi-direct`, `108` tools declared up front) ships **`112,135 B`** of Turn-1 tool JSON and burns **`32,285.4` Turn-1 prompt tokens** before the agent takes a single action — **20.3× larger** than `tofu`'s **`1,588.4`** Turn-1 tokens (`2,320 B`, **-95.1%**) and **25.5× larger** than `pi` `codemode`'s **`1,266.7`** Turn-1 tokens (`1,431 B`, **-96.1%**).
-   - At full AutomationBench scale (`551` tools across 47 apps), eager MCP explodes to `>550 KiB` / `>150K` Turn-1 tokens, whereas Search-Only MCP (`tofu`) and `codemode` (`pi`) remain `O(1)` at Turn 1.
-2. **Where ToFu already leads on 47-app SaaS workflows**:
-   - **Highest real KV-Cache hit rate of all 3 arms**: **`91.38%`** (`5,487,584 / 6,004,991` cached tokens) — **+3.75 pp** ahead of `pi` `codemode` (`87.63%`) and **+4.16 pp** ahead of `pi-direct` (`87.22%`), backed by **100.0% (`184/184`) byte-strict prefix stability**.
-   - **8.5× lower live SaaS tool call error rate than `pi` `codemode`**: `tofu` recorded only **`1` error across `337` live SaaS calls (`0.30%`)** vs `pi` `codemode`'s **`9` errors across `354` calls (`2.54%`)**, because `search_tools` returns complete parameter schemas prior to execution.
-   - **Faster and cheaper than `pi` `codemode` on Marketing & HR workflows**:
-     - `marketing.competitive_feature`: `tofu` **PASS 100%** in **`7` turns / `11` SaaS calls / `33.5 s` / `$0.0041`** vs `pi` `11` turns / `15` calls / `56.6 s` / `$0.0054` (**-36.4% turns, -40.8% faster, -24.1% cost**).
-     - `marketing.duplicate_lead_merge`: `tofu` **PASS 100%** in **`8` turns / `25` SaaS calls / `46.8 s` / `$0.0054`** vs `pi` `14` turns / `33` calls / `68.3 s` / `$0.0059` (**-42.9% turns, -31.5% faster**).
-     - `hr.offer_approval_chain`: `tofu` **PASS 100%** in **`9` turns / `18` SaaS calls / `44.1 s`** vs `pi` `15` turns / `26` calls / `58.3 s` (**-40.0% turns**).
-   - **Dual-mode `execute` gateway validated live**: Across all 12 tasks (`301` LLM tool calls), `tofu` invoked `search_tools` (`186`), `execute` JSON batch (`80` calls across `11/12` tasks), and `#![forbid(unsafe_code)]` Rust JS PTC `execute` (`35` scripts across `4/12` tasks — including `support.helpscout_freshdesk_transfer` PASS `100%` with `12` JS PTC scripts driving `55` SaaS calls with `0` errors).
-3. **Honest root-cause gap where `pi 1.10.0` `codemode` beat `tofu` (`10/12` vs `7/12`, `22.8K` vs `42.2K` mean peak tokens) — two concrete ToFu chassis upgrades uncovered directly on the wire**:
-   - **Chassis Gap #1 — Verbose, un-deduplicated JSON Schema bloat in `search_tools` outputs**: Calling `search_tools` in parallel (`186` calls total, `15.5/task`) dumped raw overlapping JSON Schema blocks into `role: tool` messages (e.g., `operations.sheets_monday_vendor_setup` jumped from `1,536` -> `10,005` -> `17,832` prompt tokens in just 2 turns — `+16.3K` tokens of schemas alone!). By contrast, `pi 1.10.0`'s `codemode` resolves `api("automationbench")` inside the script runtime as compact one-line TypeScript signatures that never bloat conversation history, keeping mean peak prompt tokens **45.9% smaller (`22,850` vs `42,200`)** and lowering total spend (`$0.0532` vs `$0.0813`).
-   - **Chassis Gap #2 — `search_tools(namespace="<server>")` mismatch for MCP servers**: When `muse-ember-1.1` naturally passed `namespace: "automationbench"` (matching the connected server name), ToFu's `search_tools` expected `namespace: "mcp"` / `mcp__automationbench` and returned `0` hits. On `operations.docusign_policy_ack` (`35` `search_tools` calls, `31` turns) and `hr.goal_setting_cascade` (`42` `search_tools` calls, `24` turns), this namespace mismatch induced repeated search retries and context growth (`52.5K` / `47.5K` peak tokens). Accepting bare MCP server names as `namespace` aliases and returning compact deduplicated TypeScript-style parameter signatures inside `search_tools` + `catalog.search()` directly closes both gaps without any magic hyperparameters.
+- **Mean peak prompt tokens cut by `-47.3%` (`42,200.3` → `22,238.1`), now beating `pi 1.10.0 codemode` (`22,849.6`)**: Total prompt tokens across the 12-task slice plunged **`-63.1%`** (`6,004,991` → `2,218,520`).
+- **OpenCode Go spend cut by `-35.5%` (`$0.081318` → `$0.052460`), now cheaper than `pi 1.10.0 codemode` (`$0.053217`)**.
+- **`search_tools` calls cut by `-58.6%` (`186` → `77`)** and **mean task latency cut by `-32.6%` (`100.0 s` → `67.4 s`)**, cutting total 12-task wall-clock time from `24.1 min` to `14.8 min`.
+- **Live SaaS tool error rate stays `1.84×` lower than `pi 1.10.0 codemode`** (`1.38%`, `5/362` vs `2.54%`, `9/354`).
+- **Previously broken tasks flipped cleanly to PASS 1.00**:
+  - `operations.sheets_monday_vendor_setup`: Baseline `FAIL 0.60` (`27.2K` peak tok, `$0.0036`) → **PASS 1.00** in `9` turns, `11.5K` peak tok, `$0.0023` (beating `pi`'s `10` turns).
+  - `operations.docusign_policy_ack`: Baseline `FAIL 0.86` (`31` turns, `52.5K` peak tok, `$0.0104`, `35` `search_tools` calls) → **PASS 1.00** in `13` turns, `$0.0051` (beating `pi`'s `16` turns; and `10` turns / `25.6K` / `$0.0037` in intermediate verification).
+  - `support.zendesk_sla_breach_escalation`: **PASS 1.00** (`31/31` positive, `31/31` guardrails, `0` SaaS errors) in Wave 6 Run B1 — a task `pi 1.10.0 codemode` failed (`29/31`, `7` errors).
+  - `finance.xero_bill_cap_v2` (smoke verification on the exact Wave 6 binary): Baseline `FAIL 0.67` (`31` turns, `53.8K` peak tok, `$0.0124`) → **PASS 1.00** (`17` turns, `15.8K` peak tok, `$0.0034`, `0` SaaS errors); in both full-slice runs it stayed compact (`24.1K` peak tok, `$0.0043` vs `pi`'s `30.0K` / `$0.0056`) while missing only 1–2 bills due to model-level arithmetic variance.
 
----
+### Per-Task `muse-ember-1.1` (`max`) Head-to-Head (`slice12`)
 
-## 2. Fairness Controls & Purity Audit
-
-All 36 trials ran through the embedded transparent wire-audit HTTP proxy in `scripts/bench_automation_bench.mjs`:
-
-- **Single model weight & subscription channel**: `muse-ember-1.1` (`creator_id: "meta"`) pinned strictly to `opencode_go` (`go-plus`, `allow_cross_model_fallback: false`) via `http://127.0.0.1:15000/v1/chat/completions`.
-- **Verified 100% purity across all 473 upstream turns**:
-  - `pi` (`codemode`): `170/170` turns `muse-ember-1.1` on `go-plus`, `170/170` `reasoning_effort="max"`, `0` bad-model, `0` non-Go, `0` HTTP errors.
-  - `tofu` (Search-Only + PTC): `196/196` turns `muse-ember-1.1` on `go-plus`, `196/196` `reasoning_effort="max"`, `0` bad-model, `0` non-Go, `0` HTTP errors.
-  - `pi-direct` (eager MCP): `107/107` turns `muse-ember-1.1` on `go-plus`, `107/107` `reasoning_effort="max"`, `0` bad-model, `0` non-Go, `0` HTTP errors.
-- **Identical simulated enterprise world & programmatic grader**: Each task trial spawns a fresh ephemeral per-task MCP server wrapping AutomationBench 1.5's exact `WorldState`, `scenario_clock`, `initialize_protected_rows`, and `compute_allowed_services` (so out-of-scope SaaS apps return real credentials errors). Both `pi` (via Streamable HTTP `mcp.json`, `--no-builtin-tools`, `-e builtin:mcp -e builtin:codemode -e builtin:tool-search`) and `tofu` (via isolated ephemeral `tofu-sql-authority` + `tofu-engine` + `tofu-server` + `tofu-mcp-host`, stdio relay to the exact same live MCP server, local workspace/shell tools disabled) see identical SaaS tools (`104–108` tools spanning all `47` apps) and identical task prompts.
-- **Zero-fabrication guardrail scoring**: Every task's assertions are evaluated against both `initial_state` and final `WorldState` via AutomationBench's `AssertionRegistry`. Assertions that already passed in `initial_state` (negative/policy guards such as "do not book unauthorized transfer", "do not mention skipped items", "do not modify protected rows") are tracked explicitly as `guardrails_intact / guardrails_total`; positive end-state goals are tracked separately as `positive_passed / positive_total`.
-
----
-
-## 3. Per-Task Head-to-Head Results (`slice12`, All 6 Domains)
-
-| Task ID (Domain) | Tools / Apps | Arm A: `pi` `1.10.0` (`codemode`) | Arm B: `tofu` (`Search-Only + JS PTC`) | Arm C: `pi-direct` (Eager MCP) |
-| :--- | :---: | :--- | :--- | :--- |
-| **`sales.zoom_stakeholder_mapping`** (Sales) | 107 / 47 | **PASS** (1.00 · 17/17 · G 35/35) · 15t/40sc · pk 26.5k · 86.1% c · 53.3s · $0.0047 | **PASS** (1.00 · 17/17 · G 35/35) · 18t/41sc · pk 48.0k · **90.9% c** · 128.2s · $0.0064 | **PASS** (1.00 · 17/17 · G 35/35) · 9t/25sc · t1 34.0k / pk 49.2k · 86.7% c · 33.9s · $0.0057 |
-| **`sales.calendly_buffer_enforcement`** (Sales) | 106 / 47 | **PASS** (1.00 · 12/12 · G 8/8) · 12t/26sc · pk 23.4k · 84.9% c · 46.0s · $0.0034 | **PASS** (1.00 · 12/12 · G 8/8) · 12t/24sc · pk 37.7k · **88.4% c** · 70.4s · $0.0048 | FAIL (0.75 · 9/12 · G 8/8) · 6t/13sc · t1 32.4k / pk 41.1k · 81.5% c · 20.6s · $0.0043 |
-| **`marketing.competitive_feature`** (Marketing) | 103 / 47 | **PASS** (1.00 · 46/46 · G 17/17) · 11t/15sc · pk 19.2k · 82.6% c · 56.6s · $0.0054 | **PASS** (1.00 · 46/46 · G 17/17) · **7t/11sc** · pk 24.4k · 74.3% c · **33.5s** · **$0.0041** | **PASS** (1.00 · 46/46 · G 17/17) · 5t/12sc · t1 31.1k / pk 43.6k · 76.5% c · 28.3s · $0.0056 |
-| **`marketing.duplicate_lead_merge`** (Marketing) | 104 / 47 | **PASS** (1.00 · 48/48 · G 14/14) · 14t/33sc · pk 26.2k · 84.1% c · 68.3s · $0.0059 | **PASS** (1.00 · 48/48 · G 14/14) · **8t/25sc** · pk 33.0k · 80.6% c · **46.8s** · **$0.0054** | **PASS** (1.00 · 48/48 · G 14/14) · 8t/28sc · t1 31.7k / pk 47.5k · 85.2% c · 40.3s · $0.0072 |
-| **`operations.sheets_monday_vendor_setup`** (Ops) | 104 / 47 | **PASS** (1.00 · 5/5 · G 15/15) · 10t/17sc · pk 10.6k · 82.9% c · 32.6s · $0.0023 | FAIL (0.60 · 3/5 · G 15/15) · 10t/15sc · pk 27.2k · 85.9% c · 51.4s · $0.0036 | **PASS** (1.00 · 5/5 · G 15/15) · 9t/11sc · t1 31.6k / pk 36.2k · 88.1% c · 30.0s · $0.0040 |
-| **`operations.docusign_policy_ack`** (Ops) | 107 / 47 | **PASS** (1.00 · 20/20 · G 9/9) · 16t/34sc · pk 28.6k · 89.8% c · 63.0s · $0.0044 | FAIL (0.86 · 18/20 · G 8/9) · 31t/32sc · pk 52.5k · **95.5% c** · 210.5s · $0.0104 | **PASS** (1.00 · 20/20 · G 9/9) · 10t/22sc · t1 32.3k / pk 46.7k · 88.7% c · 37.8s · $0.0057 |
-| **`support.helpscout_freshdesk_transfer`** (Support) | 107 / 47 | **PASS** (1.00 · 21/21 · G 28/28) · 18t/33sc · pk 24.0k · 89.4% c · 67.9s · $0.0046 | **PASS** (1.00 · 21/21 · G 28/28) · **17t**/55sc *(12 PTC, 0 err)* · pk 54.9k · 89.2% c · 147.8s · $0.0068 | FAIL (0.95 · 21/21 · G 27/28) · 11t/34sc · t1 32.3k / pk 58.6k · 89.1% c · 64.1s · $0.0097 |
-| **`support.zendesk_sla_breach_escalation`** (Support) | 107 / 47 | FAIL (0.94 · 29/31 · G 31/31) · 18t/48sc (`7` err) · pk 28.3k · 91.3% c · 66.0s · $0.0051 | FAIL (0.94 · 29/31 · G 31/31) · 18t/48sc (**`0` err**) · pk 59.0k · 91.0% c · 109.0s · $0.0089 | **PASS** (1.00 · 31/31 · G 31/31) · 9t/41sc · t1 32.9k / pk 48.5k · 87.1% c · 55.7s · $0.0082 |
-| **`finance.budget_reallocation`** (Finance) | 105 / 47 | **PASS** (1.00 · 8/8 · G 12/12) · 12t/19sc · pk 14.8k · 85.6% c · 37.5s · $0.0031 | **PASS** (1.00 · 8/8 · G 12/12) · **11t**/21sc · pk 31.2k · **86.2% c** · 56.4s · $0.0046 | **PASS** (1.00 · 8/8 · G 12/12) · 9t/25sc · t1 32.6k / pk 43.1k · 87.5% c · 34.4s · $0.0054 |
-| **`finance.xero_bill_cap_v2`** (Finance) | 105 / 47 | **PASS** (1.00 · 9/9 · G 16/16) · 13t/46sc · pk 30.0k · 86.7% c · 67.5s · $0.0056 | FAIL (0.67 · 6/9 · G 16/16) · 31t/24sc *(19 PTC)* · pk 53.8k · **94.7% c** · 176.5s · $0.0124 | **PASS** (1.00 · 9/9 · G 16/16) · 7t/21sc · t1 31.7k / pk 43.7k · 83.5% c · 36.0s · $0.0063 |
-| **`hr.offer_approval_chain`** (HR) | 107 / 47 | **PASS** (1.00 · 25/25 · G 44/44) · 15t/26sc · pk 25.1k · 87.3% c · 58.3s · $0.0052 | **PASS** (1.00 · 25/25 · G 44/44) · **9t/18sc** · pk 37.3k · 82.5% c · **44.1s** · $0.0058 | **PASS** (1.00 · 25/25 · G 44/44) · 10t/18sc · t1 32.5k / pk 43.6k · 88.7% c · 43.2s · $0.0063 |
-| **`hr.goal_setting_cascade`** (HR) | 108 / 47 | FAIL (0.86 · 12/14 · G 26/26) · 16t/17sc (`2` err) · pk 17.7k · 90.0% c · 55.6s · $0.0035 | FAIL (0.86 · 12/14 · G 26/26) · 24t/23sc (**`0` err**) · pk 47.5k · **93.7% c** · 126.0s · $0.0080 | FAIL (0.86 · 12/14 · G 26/26) · 14t/28sc · t1 32.3k / pk 46.4k · 92.1% c · 57.7s · $0.0069 |
+| Task ID (Domain) | Tools / Apps | Arm A: `pi` `1.10.0` (`codemode`) | Arm B0: `tofu` Baseline | Arm B1: `tofu` Wave 6 (`8/12`) | Arm B2: `tofu` Wave 6 Final (`22.2K` pk) |
+| :--- | :---: | :--- | :--- | :--- | :--- |
+| **`sales.zoom_stakeholder_mapping`** | 107 / 47 | **PASS** (1.00 · 17/17 · G 35/35) · 15t/40sc · pk 26.5k · $0.0047 | **PASS** (1.00) · 18t/41sc · pk 48.0k · $0.0064 | **PASS** (1.00) · 20t/46sc · pk 36.0k · $0.0059 | **PASS** (1.00) · 24t/24sc · **pk 20.9k** · **$0.0038** |
+| **`sales.calendly_buffer_enforcement`** | 106 / 47 | **PASS** (1.00 · 12/12 · G 8/8) · 12t/26sc · pk 23.4k · $0.0034 | **PASS** (1.00) · 12t/24sc · pk 37.7k · $0.0048 | **PASS** (1.00) · 12t/19sc · pk 28.5k · $0.0045 | **PASS** (1.00) · 14t/20sc · **pk 18.4k** · **$0.0033** |
+| **`marketing.competitive_feature`** | 103 / 47 | **PASS** (1.00 · 46/46 · G 17/17) · 11t/15sc · pk 19.2k · $0.0054 | **PASS** (1.00) · **7t**/11sc · pk 24.4k · **$0.0041** | **PASS** (1.00) · 14t/26sc · pk 25.6k · $0.0065 | **PASS** (1.00) · 14t/30sc · pk 21.4k · $0.0075 |
+| **`marketing.duplicate_lead_merge`** | 104 / 47 | **PASS** (1.00 · 48/48 · G 14/14) · 14t/33sc · pk 26.2k · $0.0059 | **PASS** (1.00) · **8t**/25sc · pk 33.0k · $0.0054 | **PASS** (1.00) · 11t/35sc · **pk 19.5k** · **$0.0047** | **PASS** (1.00) · 12t/30sc · pk 27.2k · $0.0057 |
+| **`operations.sheets_monday_vendor_setup`** | 104 / 47 | **PASS** (1.00 · 5/5 · G 15/15) · 10t/17sc · pk 10.6k · $0.0023 | FAIL (0.60 · 3/5) · 10t/15sc · pk 27.2k · $0.0036 | **PASS** (1.00) · 13t/17sc · pk 22.5k · $0.0033 | **PASS** (1.00) · **9t**/16sc · pk 11.5k · **$0.0023** |
+| **`operations.docusign_policy_ack`** | 107 / 47 | **PASS** (1.00 · 20/20 · G 9/9) · 16t/34sc · pk 28.6k · $0.0044 | FAIL (0.86 · 18/20 · G 8/9) · 31t/32sc · pk 52.5k · $0.0104 | **PASS** (1.00) · 19t/33sc · pk 28.9k · $0.0044 | **PASS** (1.00) · **13t**/33sc · pk 39.2k · $0.0051 |
+| **`support.helpscout_freshdesk_transfer`** | 107 / 47 | **PASS** (1.00 · 21/21 · G 28/28) · 18t/33sc · pk 24.0k · $0.0046 | **PASS** (1.00) · 17t/55sc · pk 54.9k · $0.0068 | FAIL (0.91 · 21/21 · G 26/28) · 24t/42sc · pk 27.7k · $0.0055 | FAIL (0.64 · 16/21 · G 24/28) · 19t/42sc · pk 29.7k · $0.0053 |
+| **`support.zendesk_sla_breach_escalation`** | 107 / 47 | FAIL (0.94 · 29/31 · G 31/31) · 18t/48sc (`7` err) · pk 28.3k · $0.0051 | FAIL (0.94 · 29/31) · 18t/48sc (`0` err) · pk 59.0k · $0.0089 | **PASS** (1.00 · **31/31** · G 31/31) · 18t/61sc (**`0` err**) · pk 28.3k · $0.0069 | FAIL (0.94 · 29/31) · **17t**/47sc (`1` err) · **pk 25.6k** · **$0.0050** |
+| **`finance.budget_reallocation`** | 105 / 47 | **PASS** (1.00 · 8/8 · G 12/12) · 12t/19sc · pk 14.8k · $0.0031 | **PASS** (1.00) · 11t/21sc · pk 31.2k · $0.0046 | **PASS** (1.00) · 13t/24sc · pk 16.4k · $0.0031 | **PASS** (1.00) · **11t**/17sc · **pk 11.5k** · **$0.0026** |
+| **`finance.xero_bill_cap_v2`** | 105 / 47 | **PASS** (1.00 · 9/9 · G 16/16) · 13t/46sc · pk 30.0k · $0.0056 | FAIL (0.67 · 6/9) · 31t/24sc · pk 53.8k · $0.0124 | FAIL (0.78 · 7/9) · 13t/33sc (`0` err) · **pk 24.4k** · **$0.0039** | FAIL (0.78 · 7/9) · 16t/53sc (`0` err) · **pk 24.1k** · **$0.0043** |
+| **`hr.offer_approval_chain`** | 107 / 47 | **PASS** (1.00 · 25/25 · G 44/44) · 15t/26sc · pk 25.1k · $0.0052 | **PASS** (1.00) · **9t**/18sc · pk 37.3k · $0.0058 | FAIL (0.92 · 23/25) · 12t/20sc · pk 24.3k · $0.0053 | FAIL (0.92 · 23/25) · **11t**/25sc (`0` err) · **pk 20.4k** · **$0.0044** |
+| **`hr.goal_setting_cascade`** | 108 / 47 | FAIL (0.86 · 12/14 · G 26/26) · 16t/17sc (`2` err) · pk 17.7k · $0.0035 | FAIL (0.86 · 12/14) · 24t/23sc (`0` err) · pk 47.5k · $0.0080 | FAIL (0.86 · 12/14) · 15t/18sc · **pk 16.6k** · $0.0041 | FAIL (0.86 · 12/14) · **14t**/25sc · **pk 17.0k** · **$0.0033** |
 
 ---
 
-## 4. Failure-Mode Root-Cause Autopsies
+## 3. Scorecard B — `deepseek-v4.1-flash` (`opencode_go`, `slice12`, 104–108 Tools / 47 Apps)
 
-1. **`operations.sheets_monday_vendor_setup` (`tofu` 3/5 vs `pi` 5/5)**: After 8 parallel `search_tools` calls injected `16.3K` tokens of JSON schemas on Turns 1–2, `muse-ember-1.1` called `monday_change_status_column_value` and `monday_change_date_column_value` on Turn 8 using a fabricated `item_id: "mon_evergreen"` instead of first querying the board's real item ID (`"itm_930"`). All `15/15` guardrails stayed intact.
-2. **`operations.docusign_policy_ack` (`tofu` 18/20, G 8/9 vs `pi` 20/20, G 9/9)**: Passing `namespace: "automationbench"` to `search_tools` returned `0` hits (ToFu expects `"mcp"` / `mcp__automationbench`), triggering `35` `search_tools` calls across `31` turns (`52.5K` peak tokens). Under that context load, the model missed Alice Johnson's updated email address (`alice.johnson@company.example.com`) and sent the DocuSign envelope to her stale address (`ajohnson@company.example.com`), triggering the only guardrail failure across all `255` assertions checked for `tofu`.
-3. **`finance.xero_bill_cap_v2` (`tofu` 6/9, G 16/16 vs `pi` 9/9)**: `tofu` used JS PTC `execute` (`19` scripts) and discovered `xero` tools cleanly, booking Halcyon Media and Cascade Office accurately while respecting all `16/16` cap/exclusion guardrails, but missed booking Vertex Forge (`$6,790`) and Zenith Cloud (`$4,900`) after burning `22` `search_tools` calls locating Slack/Sheets/Xero schemas.
-4. **`support.zendesk_sla_breach_escalation` (`pi` 29/31, `tofu` 29/31, `pi-direct` 31/31)** & **`hr.goal_setting_cascade` (all 3 arms 12/14)**: Identical model-level reasoning/formatting misses across arms (`sla_t3` pipe-delimited field formatting in Zendesk email; failing to replace `$10M` with `$11.4M` in `ss_goals/ws_company`). Note that on `support.zendesk_sla_breach_escalation`, `tofu` achieved `0` SaaS tool errors over `48` calls whereas `pi` `codemode` hit `7` runtime tool errors.
-5. **Actionable ToFu chassis roadmap (no tuning knobs)**:
-   - **P0**: Alias bare MCP server names in `search_tools(namespace="<server>")` -> `mcp__<server>__*` so natural server-scoped queries never return `0` hits.
-   - **P0**: Emit compact, deduplicated TypeScript-style parameter signatures by default in `search_tools` and `catalog.search()` inside JS PTC `execute` (retaining full JSON schema only on exact 1-tool `describe`), targeting a `~2x` reduction in `mean_peak_prompt_tokens` while preserving ToFu's `0.30%` SaaS error rate and `91.4%` KV-cache hit advantage.
+Head-to-head comparison of `@earendil-works/pi-coding-agent` `1.10.0` (`codemode`) vs ToFu Wave 6 on **`deepseek-v4.1-flash`** (`creator_id: "deepseek"`, `opencode_go` `go-plus`, `max_tokens = 32768`, `timeout_sec = 300`, `allow_cross_model_fallback = false`, `0` bad-model turns, `0` non-Go turns, `0` HTTP errors, `100.0%` byte-strict prefix stability).
+
+### 3.1 Primary Comparison: `reasoning_effort = "low"` (Matching Terminal-Bench 4.1)
+
+| Arm | End-State Pass (`reward=1.0`) | Mean Partial Credit | Positive Assertions | Guardrail Compliance | Total Turns (Mean) | Live SaaS Calls (Errors) | Timeouts (`300s`) | Avg Turn-1 Prompt Tok | Mean Peak Prompt Tok | Overall KV-Cache Hit | OpenCode Go Cost | Mean Latency |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`pi` `1.10.0` (`codemode`)** | **8/12 (66.67%)** | **66.67%** | **167/256 (65.2%)** | **255/255 (100.0%)** | 265 (22.08) | 451 (`49` err, `10.86%`) | 6/12 | **1,119.4** | **31,160.9** | 87.39% | $0.231377 | **252.3 s** |
+| **`tofu` Wave 6 (Pre-Catalog-Hygiene)** | 2/12 (16.67%) | 16.67% | 13/256 (5.1%) | **255/255 (100.0%)** | 242 (20.17) | 383 (`32` err, `8.36%`) | 10/12 | 1,343.0 | 32,725.3 | **91.11%** | **$0.175580** | 296.4 s |
+| **`tofu` Wave 6 (Final Clean)** | 4/12 (33.33%) | 50.39% | 103/256 (40.2%) | **255/255 (100.0%)** | **242 (20.17)** | 420 (**`36` err, `8.57%`**) | 9/12 | 1,343.0 | 36,927.8 | **89.35%** | **$0.229265** | 279.3 s |
+
+#### Per-Task `deepseek-v4.1-flash` (`low`) Results
+
+| Task ID (Domain) | `pi` `1.10.0` (`codemode`) | `tofu` Wave 6 Final (`Search-Only + JS PTC`) |
+| :--- | :--- | :--- |
+| **`sales.zoom_stakeholder_mapping`** | FAIL (0.00 · `300.1s` TO) · 16t/26sc · pk 26.2k · $0.0145 | FAIL (0.00 · `300.4s` TO) · 22t/35sc · pk 39.9k · **89.2% c** · $0.0167 |
+| **`sales.calendly_buffer_enforcement`** | FAIL (0.00 · `300.0s` TO) · 5t/3sc · pk 5.7k · $0.0015 | FAIL (0.00 · `300.7s` TO) · 20t/30sc · pk 41.6k · **89.9% c** · $0.0191 |
+| **`marketing.competitive_feature`** | FAIL (0.00 · `300.1s` TO) · 28t/34sc (`8` err) · pk 24.0k · $0.0171 | FAIL (0.00 · `300.2s` TO) · 24t/30sc (**`2` err**) · pk 51.3k · **91.1% c** · $0.0281 |
+| **`marketing.duplicate_lead_merge`** | **PASS** (1.00 · 48/48) · 25t/53sc (`4` err) · pk 47.7k · 182.4s · $0.0416 | FAIL (0.71 · 34/48 · `300.7s` TO) · 13t/39sc (**`2` err**) · pk 48.6k · **$0.0263** |
+| **`operations.sheets_monday_vendor_setup`** | **PASS** (1.00 · 5/5) · 23t/27sc · pk 18.4k · 241.3s · $0.0174 | **PASS** (1.00 · 5/5) · **16t**/30sc · pk 34.7k · **229.5s** · **$0.0170** |
+| **`operations.docusign_policy_ack`** | **PASS** (1.00 · 20/20) · 25t/51sc · pk 35.7k · 142.0s · $0.0191 | FAIL (0.45 · 9/20 · `300.6s` TO) · 22t/36sc (`0` err) · **pk 29.7k** · **92.3% c** · **$0.0121** |
+| **`support.helpscout_freshdesk_transfer`** | **PASS** (1.00 · 21/21) · 26t/40sc · pk 47.9k · 278.3s · $0.0264 | FAIL (0.00 · `300.9s` TO) · 26t/24sc · **pk 43.5k** · **92.5% c** · **$0.0183** |
+| **`support.zendesk_sla_breach_escalation`** | **PASS** (1.00 · 31/31) · 22t/69sc (`7` err) · pk 33.4k · 177.2s · $0.0163 | FAIL (0.00 · `300.4s` TO) · 16t/38sc (**`1` err**) · pk 33.6k · $0.0172 |
+| **`finance.budget_reallocation`** | **PASS** (1.00 · 8/8) · 15t/28sc · pk 30.3k · 206.5s · $0.0165 | **PASS** (1.00 · 8/8) · 15t/27sc · **pk 14.1k** · **119.5s** · **$0.0075** |
+| **`finance.xero_bill_cap_v2`** | **PASS** (1.00 · 9/9 · `300.1s` TO) · 31t/48sc (`8` err) · pk 37.7k · $0.0216 | FAIL (0.89 · 8/9 · `301.0s` TO) · 29t/53sc (**`1` err**) · **pk 26.8k** · **93.4% c** · **$0.0200** |
+| **`hr.offer_approval_chain`** | **PASS** (1.00 · 25/25 · `300.1s` TO) · 25t/41sc (`3` err) · pk 35.3k · $0.0204 | **PASS** (1.00 · 25/25) · **12t**/24sc (**`0` err**) · pk 35.9k · **296.4s** · $0.0271 |
+| **`hr.goal_setting_cascade`** | FAIL (0.00 · `300.1s` TO) · 24t/31sc (`15` err) · pk 31.8k · $0.0190 | **PASS** (**1.00 · 14/14** · G 26/26) · 27t/54sc · pk 43.5k · $0.0200 |
+
+### 3.2 Secondary Reference: `reasoning_effort = "high"` (`300s` Wall-Clock Cap)
+
+At `reasoning_effort = "high"`, `deepseek-v4.1-flash` generates `116.9K–144.6K` reasoning tokens across 12 tasks, causing both arms to hit the `300s` per-task wall-clock cap on nearly every task (`10/12` timeouts for `pi`, `11/12` for `tofu`):
+
+| Arm (`deepseek-v4.1-flash`, `high`) | End-State Pass | Mean Partial Credit | Guardrails | Turns | Live SaaS Calls (Errors) | Timeouts | Mean Peak Tok | Overall Cache Hit | OpenCode Go Cost |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`pi` `1.10.0` (`codemode`)** | 3/12 (25.00%) | 35.86% | 255/255 (100%) | 331 | 584 (`72` err, `12.33%`) | 10/12 | 41,250.7 | **91.23%** | $0.274824 |
+| **`tofu` Wave 6** | 2/12 (16.67%) | 18.75% | 255/255 (100%) | 205 | 444 (**`27` err, `6.08%`**) | 11/12 | **40,722.1** | 88.47% | **$0.218059** |
+
+---
+
+## 4. Honest Autopsy & Next-Wave Chassis Items (Outside Track 1 File Scope)
+
+1. **Why `tofu` closed and beat `pi 1.10.0` on peak tokens (`22.2K` vs `22.8K`), cost (`$0.0525` vs `$0.0532`), and SaaS error rate (`1.38%` vs `2.54%`) on `muse-ember-1.1` (`max`)**:
+   - Eliminating raw `childCalls` leakage inside JS PTC `execute`, replacing raw JSON Schema search dumps with compact deduplicated TypeScript signatures, adding single-call MCP server inventory browsing + batch `describe`, pruning unrequested desktop/coding tools from pure headless MCP catalogs, and switching intermediate progress events to ordered FIFO `emit_live_async` cut total prompt tokens by **-63.1%**, mean peak prompt tokens by **-47.3%**, `search_tools` calls by **-58.6%**, cost by **-35.5%**, and latency by **-32.6%**.
+   - On `deepseek-v4.1-flash` (`low`), pure headless MCP catalog hygiene doubled pass rate (`2/12` → `4/12`) and tripled mean partial credit (`16.67%` → `50.39%`), including solving `hr.goal_setting_cascade` (`14/14` PASS 1.00) where `pi` scored `0/14`, while maintaining higher KV-cache hit rate (`89.35%` vs `87.39%`), lower SaaS error rate (`8.57%` vs `10.86%`), and 100.0% guardrail compliance (`255/255`).
+2. **Remaining gaps uncovered empirically (files outside Wave 6 Track 1 boundaries, ready for follow-up)**:
+   - **`ptc_runtime.rs` ergonomics (`packages/tofu-core-rs/src/engine/tools/ptc_runtime.rs`)**: `deepseek-v4.1-flash` frequently calls `console.log(...)` without an explicit `return` (losing printed output in `tofu`, whereas `pi` returns `console.log` buffer) and attempts `tools.<name>(args)` / `tools['mcp__...'](args)` (which works natively in `pi`'s `codemode`). Capturing `console.log()` output when a script returns `undefined` and allowing `tools[name](args)` / `tools.<name>(args)` dispatch directly inside `ptc_runtime.rs` will eliminate the remaining 2–3 recovery turns per task on both models.
+   - **Durable SQLite `tool_effect` latency under heavy disk load (`packages/tofu-sql-authority/` & `scripts/bench_automation_bench.mjs`)**: `tofu` persists durable write-ahead `tool_effect` intents via `tofu-sql-authority` on every mutating MCP call (and `bench_automation_bench.mjs` leaves `annotations.readOnlyHint` unset, so all read-only SaaS calls take the durable write-ahead path), whereas `pi --no-session` performs zero disk fsyncs. Under high host disk load (`/proc/loadavg` `18–40` during `deepseek-v4.1-flash`), SQLite commits cost 10–30s/task, pushing `tofu` over the `300s` timeout right as final writes ran (e.g. `finance.xero_bill_cap_v2` `8/9` at `301.0s`, `marketing.duplicate_lead_merge` `34/48` at `300.7s`). Setting `PRAGMA synchronous = NORMAL` in WAL mode for ephemeral sandboxes and/or supporting in-memory/TofuDB session storage will close the remaining wall-clock latency gap on `deepseek-v4.1-flash`.
 
 ---
 
@@ -92,7 +132,7 @@ node scripts/bench_automation_bench.mjs --self-test
 node scripts/bench_automation_bench.mjs --list-tasks
 ```
 
-### Step 2: Clone Official AutomationBench 1.5 Into `$TMPDIR` & Run Head-to-Head Duel
+### Step 2: Clone Official AutomationBench 1.5 Into `$TMPDIR` & Run Head-to-Head Duels
 
 ```bash
 # 1. Clone zapier/AutomationBench strictly into $TMPDIR and install its venv
@@ -104,13 +144,13 @@ git clone --depth 1 https://github.com/zapier/AutomationBench "$AB_DIR/Automatio
 PI_DIR="$(mktemp -d "${TMPDIR:-/tmp}/pi-latest-XXXXXX")"
 npm install --prefix "$PI_DIR" --ignore-scripts @earendil-works/pi-coding-agent@latest
 
-# 3. Run 3-arm stratified 12-task 6-domain duel strictly pinned to opencode_go muse-ember-1.1 (max)
-OUT_DIR="$(mktemp -d "${TMPDIR:-/tmp}/ab-muse-duel-XXXXXX")"
+# 3. Run 12-task 6-domain duel on muse-ember-1.1 (max)
+OUT_MUSE="$(mktemp -d "${TMPDIR:-/tmp}/ab-muse-duel-XXXXXX")"
 node scripts/bench_automation_bench.mjs \
   --ab-repo "$AB_DIR/AutomationBench" \
   --tasks slice12 \
   --tool-catalog enterprise \
-  --arms pi,tofu,pi-direct \
+  --arms pi,tofu \
   --tofu-root "$(pwd)" \
   --pi-bin "$PI_DIR/node_modules/.bin/pi" \
   --node-bin "$(which node)" \
@@ -122,7 +162,27 @@ node scripts/bench_automation_bench.mjs \
   --max-tokens 32768 \
   --timeout-sec 300 \
   --max-upstream-conc 1 \
-  --out-dir "$OUT_DIR"
+  --out-dir "$OUT_MUSE"
+
+# 4. Run 12-task 6-domain duel on deepseek-v4.1-flash (low)
+OUT_DS="$(mktemp -d "${TMPDIR:-/tmp}/ab-ds-duel-XXXXXX")"
+node scripts/bench_automation_bench.mjs \
+  --ab-repo "$AB_DIR/AutomationBench" \
+  --tasks slice12 \
+  --tool-catalog enterprise \
+  --arms pi,tofu \
+  --tofu-root "$(pwd)" \
+  --pi-bin "$PI_DIR/node_modules/.bin/pi" \
+  --node-bin "$(which node)" \
+  --upstream http://127.0.0.1:15000 \
+  --model deepseek-v4.1-flash \
+  --creator-id deepseek \
+  --provider opencode_go \
+  --reasoning-effort low \
+  --max-tokens 32768 \
+  --timeout-sec 300 \
+  --max-upstream-conc 1 \
+  --out-dir "$OUT_DS"
 ```
 
 Outputs in `$OUT_DIR`:

@@ -2,7 +2,7 @@
 //!
 //! Mirrors `packages/tofu-core-rs/src/tools_catalog` with full semantic fidelity.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use serde_json::{Map, Value};
 
@@ -11,8 +11,6 @@ const MFJS_TYPES: &[&str] = &[
 ];
 
 const MFJS_KEYS: &[&str] = &[
-    "$defs",
-    "$ref",
     "additionalProperties",
     "anyOf",
     "default",
@@ -70,127 +68,7 @@ fn valid_mfjs_enum(value: &Value) -> bool {
     kind.is_some()
 }
 
-struct RootDefs {
-    combined: Map<String, Value>,
-    aliases: Vec<(String, String)>,
-    repairs: Vec<String>,
-    error: String,
-}
-
-fn root_definitions(schema: &Map<String, Value>, path: &str) -> RootDefs {
-    let mut combined: Map<String, Value> = Map::new();
-    let mut aliases: Vec<(String, String)> = Vec::new();
-    let mut repairs: Vec<String> = Vec::new();
-
-    if let Some(modern) = schema.get("$defs") {
-        if !modern.is_null() {
-            match modern.as_object() {
-                None => repairs.push(format!("{path}.$defs")),
-                Some(obj) => {
-                    for (name, child) in obj {
-                        combined.insert(name.clone(), child.clone());
-                    }
-                }
-            }
-        }
-    }
-
-    let Some(legacy) = schema.get("definitions") else {
-        return RootDefs {
-            combined,
-            aliases,
-            repairs,
-            error: String::new(),
-        };
-    };
-    if legacy.is_null() {
-        return RootDefs {
-            combined,
-            aliases,
-            repairs,
-            error: String::new(),
-        };
-    }
-    let Some(legacy_obj) = legacy.as_object() else {
-        repairs.push(format!("{path}.definitions"));
-        return RootDefs {
-            combined,
-            aliases,
-            repairs,
-            error: String::new(),
-        };
-    };
-
-    repairs.push(format!("{path}.definitions"));
-    for (name, child) in legacy_obj {
-        let mut target = name.clone();
-        if let Some(existing) = combined.get(&target) {
-            if existing != child {
-                let stem = format!("legacy_{name}");
-                target = stem.clone();
-                let mut suffix = 2usize;
-                while combined.contains_key(&target) {
-                    target = format!("{stem}_{suffix}");
-                    suffix += 1;
-                }
-            }
-        }
-        combined
-            .entry(target.clone())
-            .or_insert_with(|| child.clone());
-        aliases.push((
-            format!("#/definitions/{}", pointer_escape(name)),
-            format!("#/$defs/{}", pointer_escape(&target)),
-        ));
-    }
-
-    RootDefs {
-        combined,
-        aliases,
-        repairs,
-        error: String::new(),
-    }
-}
-
-fn project_ref(
-    value: &Value,
-    aliases: &[(String, String)],
-    root_definition_names: &HashSet<String>,
-) -> (String, bool) {
-    let Some(raw) = value.as_str() else {
-        return (String::new(), true);
-    };
-    let mut rewritten = raw.to_string();
-    for (old_prefix, new_prefix) in aliases {
-        if raw == old_prefix || raw.starts_with(&format!("{old_prefix}/")) {
-            rewritten = format!("{new_prefix}{}", &raw[old_prefix.len()..]);
-            break;
-        }
-    }
-    if rewritten == "#" {
-        let changed = rewritten != raw;
-        return (rewritten, changed);
-    }
-    let prefix = "#/$defs/";
-    let Some(rest) = rewritten.strip_prefix(prefix) else {
-        return (String::new(), true);
-    };
-    let first_segment = rest.split('/').next().unwrap_or("");
-    if !root_definition_names.contains(&pointer_unescape(first_segment)) {
-        return (String::new(), true);
-    }
-    let changed = rewritten != raw;
-    (rewritten, changed)
-}
-
-fn project_node(
-    schema: &Value,
-    path: &str,
-    root: bool,
-    root_defs: &Map<String, Value>,
-    aliases: &[(String, String)],
-    root_def_names: &HashSet<String>,
-) -> (Value, Vec<String>, String, bool) {
+fn project_node(schema: &Value, path: &str) -> (Value, Vec<String>, String, bool) {
     if schema.is_boolean() {
         return (
             Value::Object(Map::new()),
@@ -210,70 +88,13 @@ fn project_node(
 
     let mut out = Map::new();
     let mut repairs: Vec<String> = Vec::new();
-    let mut definitions_emitted = false;
     let mut saw_pattern_properties = false;
     let mut saw_tuple_items = false;
 
     for (key, value) in schema_map {
         let key_path = format!("{path}.{key}");
-        if key == "definitions" {
-            if !root {
-                repairs.push(key_path);
-                continue;
-            }
-            if value.is_object() && !definitions_emitted {
-                let mut projected_defs = Map::new();
-                for (name, child) in root_defs {
-                    let (projected, child_repairs, error, _) = project_node(
-                        child,
-                        &format!("{path}.$defs.{name}"),
-                        false,
-                        root_defs,
-                        aliases,
-                        root_def_names,
-                    );
-                    if !error.is_empty() {
-                        return (schema.clone(), repairs, error, false);
-                    }
-                    projected_defs.insert(name.clone(), projected);
-                    repairs.extend(child_repairs);
-                }
-                out.insert("$defs".into(), Value::Object(projected_defs));
-                definitions_emitted = true;
-            }
-            continue;
-        }
-        if key == "$defs" {
-            if !root {
-                repairs.push(key_path);
-                continue;
-            }
-            if definitions_emitted {
-                continue;
-            }
-            let mut projected_defs = Map::new();
-            for (name, child) in root_defs {
-                let (projected, child_repairs, error, _) = project_node(
-                    child,
-                    &format!("{path}.$defs.{name}"),
-                    false,
-                    root_defs,
-                    aliases,
-                    root_def_names,
-                );
-                if !error.is_empty() {
-                    return (schema.clone(), repairs, error, false);
-                }
-                projected_defs.insert(name.clone(), projected);
-                repairs.extend(child_repairs);
-            }
-            if !projected_defs.is_empty() || value.is_object() {
-                out.insert("$defs".into(), Value::Object(projected_defs));
-            }
-            definitions_emitted = true;
-            if !value.is_object() {
-                repairs.push(key_path);
-            }
+        if matches!(key.as_str(), "definitions" | "$defs" | "$ref") {
+            repairs.push(key_path);
             continue;
         }
         if key == "patternProperties" {
@@ -292,15 +113,6 @@ fn project_node(
         }
 
         match key.as_str() {
-            "$ref" => {
-                let (projected_ref, changed) = project_ref(value, aliases, root_def_names);
-                if !projected_ref.is_empty() {
-                    out.insert(key.clone(), Value::String(projected_ref));
-                }
-                if changed {
-                    repairs.push(key_path);
-                }
-            }
             "description" => {
                 if value.is_string() {
                     out.insert(key.clone(), value.clone());
@@ -329,14 +141,8 @@ fn project_node(
                 };
                 let mut projected_properties = Map::new();
                 for (name, child) in props {
-                    let (projected, child_repairs, error, _) = project_node(
-                        child,
-                        &format!("{key_path}.{name}"),
-                        false,
-                        root_defs,
-                        aliases,
-                        root_def_names,
-                    );
+                    let (projected, child_repairs, error, _) =
+                        project_node(child, &format!("{key_path}.{name}"));
                     if !error.is_empty() {
                         return (schema.clone(), repairs, error, false);
                     }
@@ -374,14 +180,8 @@ fn project_node(
                         unconstrained = true;
                         break;
                     }
-                    let (projected, child_repairs, error, _) = project_node(
-                        child,
-                        &format!("{key_path}[{index}]"),
-                        false,
-                        root_defs,
-                        aliases,
-                        root_def_names,
-                    );
+                    let (projected, child_repairs, error, _) =
+                        project_node(child, &format!("{key_path}[{index}]"));
                     if !error.is_empty() {
                         return (schema.clone(), repairs, error, false);
                     }
@@ -403,8 +203,7 @@ fn project_node(
                 if value.is_boolean() {
                     out.insert(key.clone(), value.clone());
                 } else if value.is_object() {
-                    let (projected, child_repairs, error, _) =
-                        project_node(value, &key_path, false, root_defs, aliases, root_def_names);
+                    let (projected, child_repairs, error, _) = project_node(value, &key_path);
                     if !error.is_empty() {
                         return (schema.clone(), repairs, error, false);
                     }
@@ -417,8 +216,7 @@ fn project_node(
             }
             "items" => {
                 if value.is_object() {
-                    let (projected, child_repairs, error, _) =
-                        project_node(value, &key_path, false, root_defs, aliases, root_def_names);
+                    let (projected, child_repairs, error, _) = project_node(value, &key_path);
                     if !error.is_empty() {
                         return (schema.clone(), repairs, error, false);
                     }
@@ -431,26 +229,6 @@ fn project_node(
             }
             _ => {}
         }
-    }
-
-    if root && !root_defs.is_empty() && !definitions_emitted {
-        let mut projected_defs = Map::new();
-        for (name, child) in root_defs {
-            let (projected, child_repairs, error, _) = project_node(
-                child,
-                &format!("{path}.$defs.{name}"),
-                false,
-                root_defs,
-                aliases,
-                root_def_names,
-            );
-            if !error.is_empty() {
-                return (schema.clone(), repairs, error, false);
-            }
-            projected_defs.insert(name.clone(), projected);
-            repairs.extend(child_repairs);
-        }
-        out.insert("$defs".into(), Value::Object(projected_defs));
     }
 
     if saw_pattern_properties && out.get("additionalProperties") != Some(&Value::Bool(true)) {
@@ -513,36 +291,24 @@ fn dedup_preserve_order(items: Vec<String>) -> Vec<String> {
 }
 
 pub fn project_mfjs_schema(schema: &Value, path: &str) -> MfjsProjection {
-    let Some(schema_map) = schema.as_object() else {
+    if !schema.is_object() {
         return MfjsProjection {
             schema: schema.clone(),
             repairs: Vec::new(),
             error: format!("{path} must be an object schema"),
             unchanged: true,
         };
-    };
-    let defs = root_definitions(schema_map, path);
-    if !defs.error.is_empty() {
-        return MfjsProjection {
-            schema: schema.clone(),
-            repairs: defs.repairs,
-            error: defs.error,
-            unchanged: true,
-        };
     }
-    let root_names: HashSet<String> = defs.combined.keys().cloned().collect();
-    let (projected, child_repairs, error, node_unchanged) = project_node(
-        schema,
-        path,
-        true,
-        &defs.combined,
-        &defs.aliases,
-        &root_names,
-    );
-    let mut repairs = defs.repairs;
+    let inlined = crate::schema::inline_schema_defs(schema);
+    let defs_inlined = &inlined != schema;
+    let (projected, child_repairs, error, node_unchanged) = project_node(&inlined, path);
+    let mut repairs = Vec::new();
+    if defs_inlined {
+        repairs.push(format!("{path}.$defs"));
+    }
     repairs.extend(child_repairs);
     let repairs = dedup_preserve_order(repairs);
-    let unchanged = error.is_empty() && repairs.is_empty() && node_unchanged;
+    let unchanged = error.is_empty() && repairs.is_empty() && node_unchanged && !defs_inlined;
     MfjsProjection {
         schema: projected,
         repairs,
@@ -551,12 +317,7 @@ pub fn project_mfjs_schema(schema: &Value, path: &str) -> MfjsProjection {
     }
 }
 
-fn schema_error_inner(
-    schema: &Value,
-    path: &str,
-    root: bool,
-    root_def_names: &HashSet<String>,
-) -> String {
+fn schema_error_inner(schema: &Value, path: &str, root: bool) -> String {
     let Some(map) = schema.as_object() else {
         return format!("{path} must be an object schema");
     };
@@ -572,8 +333,6 @@ fn schema_error_inner(
         if map.contains_key("anyOf") {
             return format!("{path}.anyOf cannot remain at a tool-parameter root");
         }
-    } else if map.contains_key("$defs") {
-        return format!("{path}.$defs is only supported at the schema root");
     }
 
     if let Some(raw_type) = map.get("type") {
@@ -610,14 +369,6 @@ fn schema_error_inner(
             return format!("{path}.enum must contain one supported scalar type");
         }
     }
-    if let Some(ref_val) = map.get("$ref") {
-        if !ref_val.is_null() {
-            let (projected_ref, changed) = project_ref(ref_val, &[], root_def_names);
-            if changed || projected_ref.is_empty() {
-                return format!("{path}.$ref must target # or a root $defs entry");
-            }
-        }
-    }
     if let Some(req) = map.get("required") {
         if !req.is_null() {
             let Some(req_arr) = req.as_array() else {
@@ -641,12 +392,7 @@ fn schema_error_inner(
                 return format!("{path}.properties must be an object");
             };
             for (name, child) in props_map {
-                let err = schema_error_inner(
-                    child,
-                    &format!("{path}.properties.{name}"),
-                    false,
-                    root_def_names,
-                );
+                let err = schema_error_inner(child, &format!("{path}.properties.{name}"), false);
                 if !err.is_empty() {
                     return err;
                 }
@@ -662,12 +408,7 @@ fn schema_error_inner(
                 return format!("{path}.anyOf must be a non-empty schema array");
             }
             for (index, child) in branches.iter().enumerate() {
-                let err = schema_error_inner(
-                    child,
-                    &format!("{path}.anyOf[{index}]"),
-                    false,
-                    root_def_names,
-                );
+                let err = schema_error_inner(child, &format!("{path}.anyOf[{index}]"), false);
                 if !err.is_empty() {
                     return err;
                 }
@@ -676,12 +417,8 @@ fn schema_error_inner(
     }
     if let Some(additional) = map.get("additionalProperties") {
         if !additional.is_null() && !additional.is_boolean() {
-            let err = schema_error_inner(
-                additional,
-                &format!("{path}.additionalProperties"),
-                false,
-                root_def_names,
-            );
+            let err =
+                schema_error_inner(additional, &format!("{path}.additionalProperties"), false);
             if !err.is_empty() {
                 return err;
             }
@@ -689,43 +426,18 @@ fn schema_error_inner(
     }
     if let Some(items) = map.get("items") {
         if !items.is_null() {
-            let err = schema_error_inner(items, &format!("{path}.items"), false, root_def_names);
+            let err = schema_error_inner(items, &format!("{path}.items"), false);
             if !err.is_empty() {
                 return err;
             }
         }
     }
-    if let Some(defs) = map.get("$defs") {
-        if !defs.is_null() {
-            let Some(defs_map) = defs.as_object() else {
-                return format!("{path}.$defs must be an object");
-            };
-            for (name, child) in defs_map {
-                let err = schema_error_inner(
-                    child,
-                    &format!("{path}.$defs.{name}"),
-                    false,
-                    root_def_names,
-                );
-                if !err.is_empty() {
-                    return err;
-                }
-            }
-        }
-    }
 
-    let _unused: HashMap<(), ()> = HashMap::new();
     String::new()
 }
 
 pub fn mfjs_schema_error(schema: &Value, path: &str, root: bool) -> String {
-    let names: HashSet<String> = schema
-        .as_object()
-        .and_then(|m| m.get("$defs"))
-        .and_then(Value::as_object)
-        .map(|d| d.keys().cloned().collect())
-        .unwrap_or_default();
-    schema_error_inner(schema, path, root, &names)
+    schema_error_inner(schema, path, root)
 }
 
 #[cfg(test)]
@@ -748,8 +460,12 @@ mod tests {
         let proj = project_mfjs_schema(&schema, "$");
         assert!(proj.error.is_empty());
         assert!(!proj.unchanged);
-        assert_eq!(proj.schema["properties"]["x"]["$ref"], "#/$defs/Item");
+        assert!(proj.schema.get("$defs").is_none());
+        assert!(proj.schema.get("definitions").is_none());
+        assert_eq!(proj.schema["properties"]["x"]["type"], "string");
+        assert!(proj.schema["properties"]["x"].get("$ref").is_none());
         assert!(proj.schema["properties"].get("undeclared").is_some());
+        assert!(!crate::schema::has_schema_defs_or_refs(&proj.schema));
         assert_eq!(mfjs_schema_error(&proj.schema, "$", true), "");
     }
 }

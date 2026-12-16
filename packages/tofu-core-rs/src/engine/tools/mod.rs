@@ -3736,17 +3736,66 @@ impl ProductionToolPort {
         catalog
     }
 
-    fn search_tools_value(&self, args: &Value) -> Value {
+    pub(super) fn search_tools_value_with_catalog(&self, args: &Value, catalog: &[Value]) -> Value {
+        self.search_tools_value_inner(args, catalog, true)
+    }
+
+    fn search_tools_value_inner(
+        &self,
+        args: &Value,
+        catalog: &[Value],
+        record_disclosed: bool,
+    ) -> Value {
         use crate::tools_catalog::{gateway_schema, gateway_search, tool_lifecycle};
 
-        let query = args.get("query").and_then(Value::as_str).unwrap_or("");
-        let namespace = args.get("namespace").and_then(Value::as_str).unwrap_or("");
-        let limit = args.get("limit").and_then(Value::as_i64);
-        let cursor = args.get("cursor").and_then(Value::as_str).unwrap_or("");
+        let owned_describe: String;
+        let (query, namespace, limit, cursor, detail, include_schema, describe) =
+            if let Some(shorthand) = args.as_str() {
+                (shorthand, "", None, "", "", false, "")
+            } else if let Some(arr) = args.as_array() {
+                owned_describe = arr
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                ("", "", None, "", "", false, owned_describe.as_str())
+            } else {
+                let raw_desc = args.get("describe").and_then(Value::as_str).unwrap_or("");
+                let names_joined = args
+                    .get("names")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    })
+                    .unwrap_or_default();
+                let desc_slice = if !raw_desc.trim().is_empty() {
+                    raw_desc
+                } else {
+                    owned_describe = names_joined;
+                    owned_describe.as_str()
+                };
+                (
+                    args.get("query").and_then(Value::as_str).unwrap_or(""),
+                    args.get("namespace").and_then(Value::as_str).unwrap_or(""),
+                    args.get("limit").and_then(Value::as_i64),
+                    args.get("cursor").and_then(Value::as_str).unwrap_or(""),
+                    args.get("detail").and_then(Value::as_str).unwrap_or(""),
+                    args.get("include_schema")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    desc_slice,
+                )
+            };
 
-        let catalog = self.effective_search_catalog();
         let mut namespace_by_name = Map::new();
-        for spec in &catalog {
+        for spec in catalog {
             if let Some(name) = spec["function"]["name"].as_str() {
                 namespace_by_name.insert(
                     name.to_owned(),
@@ -3755,26 +3804,84 @@ impl ProductionToolPort {
             }
         }
         let empty_map = Map::new();
-        let disclosed_snapshot = self
-            .disclosed_tools
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_default();
 
-        let mut res = gateway_search::search_executable_catalog(&gateway_search::SearchRequest {
-            catalog: &catalog,
-            query,
-            namespace,
-            limit,
-            cursor,
-            namespace_by_name: &namespace_by_name,
-            search_text_by_name: &empty_map,
-            contract_documents_by_name: &empty_map,
-            visible_names: &self.wire_visible_names,
-            disclosed_names: &disclosed_snapshot,
-            execution_gateway: gateway_schema::EXECUTE_NAME,
-            pre_resolved_alias: None,
-        });
+        // Hold `disclosed_tools` across the fast in-memory BM25 search + insert so
+        // concurrent parallel `search_tools` calls in the same turn never emit
+        // duplicate signatures for overlapping hits. In-script `catalog.search(...)`
+        // uses an empty disclosed set because only the script's explicit `return`
+        // enters the LLM conversation history.
+        let mut disclosed_cinema = false;
+        let mut disclosed_slides = false;
+        let mut disclosed_paper = false;
+        let mut res = if record_disclosed {
+            let mut disclosed_guard = self
+                .disclosed_tools
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let res = gateway_search::search_executable_catalog(&gateway_search::SearchRequest {
+                catalog,
+                query,
+                namespace,
+                limit,
+                cursor,
+                detail,
+                include_schema,
+                describe,
+                namespace_by_name: &namespace_by_name,
+                search_text_by_name: &empty_map,
+                contract_documents_by_name: &empty_map,
+                visible_names: &self.wire_visible_names,
+                disclosed_names: &disclosed_guard,
+                execution_gateway: gateway_schema::EXECUTE_NAME,
+                pre_resolved_alias: None,
+            });
+            if let Some(items) = res.get("items").and_then(Value::as_array) {
+                for item in items {
+                    if let Some(name) = item.get("name").and_then(Value::as_str) {
+                        disclosed_guard.insert(name.to_owned());
+                        match surface::tool_namespace_for_name(name).as_str() {
+                            "cinema" => disclosed_cinema = true,
+                            "slides" => disclosed_slides = true,
+                            "paper" => disclosed_paper = true,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            res
+        } else {
+            let empty_disclosed = std::collections::HashSet::new();
+            let res = gateway_search::search_executable_catalog(&gateway_search::SearchRequest {
+                catalog,
+                query,
+                namespace,
+                limit,
+                cursor,
+                detail,
+                include_schema,
+                describe,
+                namespace_by_name: &namespace_by_name,
+                search_text_by_name: &empty_map,
+                contract_documents_by_name: &empty_map,
+                visible_names: &self.wire_visible_names,
+                disclosed_names: &empty_disclosed,
+                execution_gateway: gateway_schema::EXECUTE_NAME,
+                pre_resolved_alias: None,
+            });
+            if let Some(items) = res.get("items").and_then(Value::as_array) {
+                for item in items {
+                    if let Some(name) = item.get("name").and_then(Value::as_str) {
+                        match surface::tool_namespace_for_name(name).as_str() {
+                            "cinema" => disclosed_cinema = true,
+                            "slides" => disclosed_slides = true,
+                            "paper" => disclosed_paper = true,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            res
+        };
 
         // Surface explicit availability note if user disabled the queried tool.
         if !self.disabled_rules.is_empty() {
@@ -3782,8 +3889,13 @@ impl ProductionToolPort {
                 .iter()
                 .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_owned())))
                 .collect();
+            let avail_query = if !describe.trim().is_empty() {
+                describe
+            } else {
+                query
+            };
             let avail = tool_lifecycle::disabled_tool_search_availability(
-                query,
+                avail_query,
                 namespace,
                 &self.disabled_rules,
                 &self.disabled_rules,
@@ -3796,26 +3908,6 @@ impl ProductionToolPort {
             }
         }
 
-        // Record disclosed tools into per-task `_toolDisclosureState` and attach
-        // self-guiding workflow playbooks whenever cinema, slides, or paper tools are discovered.
-        let mut disclosed_cinema = false;
-        let mut disclosed_slides = false;
-        let mut disclosed_paper = false;
-        if let Some(items) = res.get("items").and_then(Value::as_array) {
-            if let Ok(mut guard) = self.disclosed_tools.lock() {
-                for item in items {
-                    if let Some(name) = item.get("name").and_then(Value::as_str) {
-                        guard.insert(name.to_owned());
-                        match surface::tool_namespace_for_name(name).as_str() {
-                            "cinema" => disclosed_cinema = true,
-                            "slides" => disclosed_slides = true,
-                            "paper" => disclosed_paper = true,
-                            _ => {}
-                        }
-                    }
-                }
-            }
-        }
         if disclosed_cinema || disclosed_slides || disclosed_paper {
             let mut guides = Vec::new();
             if disclosed_paper {
@@ -3832,6 +3924,53 @@ impl ProductionToolPort {
             }
         }
         res
+    }
+
+    fn search_tools_value(&self, args: &Value) -> Value {
+        let catalog = self.effective_search_catalog();
+        self.search_tools_value_inner(args, &catalog, true)
+    }
+
+    fn search_tools_value_ptc(&self, args: &Value) -> Value {
+        let catalog = self.effective_search_catalog();
+        self.search_tools_value_inner(args, &catalog, false)
+    }
+
+    /// Resolve an unambiguous short MCP tail name (e.g. `gmail_find_email`) or
+    /// server-qualified name (`automationbench.gmail_find_email`) to its canonical
+    /// `mcp__<server>__<tool>` executable catalog name. Fail-closed on ambiguity.
+    fn resolve_gateway_child_tool_name(&self, raw_name: &str) -> String {
+        let trimmed = raw_name.trim();
+        if trimmed.is_empty()
+            || self.tool_schemas.contains_key(trimmed)
+            || self.client_tools.contains_key(trimmed)
+            || trimmed.starts_with("mcp__")
+            || route_for_tool(trimmed).is_some()
+        {
+            return trimmed.to_owned();
+        }
+        let catalog = self.effective_search_catalog();
+        let mut namespace_by_name = Map::new();
+        for spec in &catalog {
+            if let Some(name) = spec["function"]["name"].as_str() {
+                let ns = crate::tools_catalog::gateway_search::mcp_server_name(name);
+                let val = if ns.is_empty() {
+                    surface::tool_namespace_for_name(name)
+                } else {
+                    ns.to_lowercase()
+                };
+                namespace_by_name.insert(name.to_owned(), Value::String(val));
+            }
+        }
+        let (resolved, _, _) = crate::tools_catalog::gateway_search::resolve_catalog_name_detail(
+            trimmed,
+            &catalog,
+            &namespace_by_name,
+            None,
+            None,
+            &[],
+        );
+        resolved.unwrap_or_else(|| trimmed.to_owned())
     }
 
     fn run_search_tools(&self, args: &Value) -> ToolRun {
@@ -3857,6 +3996,22 @@ impl ProductionToolPort {
         rx.recv().unwrap_or(false)
     }
 
+    /// Enqueue a non-fence live progress/completion event on the ordered FIFO
+    /// session channel without blocking the child executor on an intermediate
+    /// storage flush. Durable write-ahead `tool_effect` intents and terminal
+    /// gateway completion (`program_output` / batch completion) still call
+    /// blocking [`Self::emit_live`], guaranteeing both crash safety and FIFO
+    /// drain ordering before `execute` returns.
+    fn emit_live_async(
+        publish: Option<&super::ports::ToolEventPublisher>,
+        kind: &'static str,
+        fields: Value,
+    ) {
+        if let Some(p) = publish {
+            let _ = p(kind, fields);
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn invoke_gateway_child_live(
         &self,
@@ -3872,6 +4027,8 @@ impl ProductionToolPort {
         publish: Option<&super::ports::ToolEventPublisher>,
         cancel: &CancelToken,
     ) -> ptc_runtime::PtcChildOutcome {
+        let resolved_child_name = self.resolve_gateway_child_tool_name(child_name);
+        let child_name = resolved_child_name.as_str();
         let child_round_num = self.gateway_child_round_seq.fetch_add(1, Ordering::SeqCst);
         let child_call_id = supplied_call_id
             .map(str::trim)
@@ -3924,7 +4081,7 @@ impl ProductionToolPort {
         if let Some(pid) = parent_program_call_id {
             start_obj.insert("programCallId".into(), json!(pid));
         }
-        let _ = Self::emit_live(publish, "tool_start", Value::Object(start_obj));
+        Self::emit_live_async(publish, "tool_start", Value::Object(start_obj));
 
         let child_call = ToolCall {
             id: child_call_id.clone(),
@@ -4044,7 +4201,7 @@ impl ProductionToolPort {
             if let Some(pid) = parent_program_call_id {
                 settlement_obj.insert("programCallId".into(), json!(pid));
             }
-            let _ = Self::emit_live(publish, "tool_effect", Value::Object(settlement_obj));
+            Self::emit_live_async(publish, "tool_effect", Value::Object(settlement_obj));
         }
 
         let t_end = super::serve::now_unix_ms() as f64;
@@ -4095,7 +4252,7 @@ impl ProductionToolPort {
                 res_obj.insert("rejection".into(), rej.clone());
                 res_obj.insert("_rejected".into(), rej.clone());
             }
-            let _ = Self::emit_live(publish, "tool_result", Value::Object(res_obj));
+            Self::emit_live_async(publish, "tool_result", Value::Object(res_obj));
         }
 
         let mut comp_obj = Map::new();
@@ -4121,7 +4278,11 @@ impl ProductionToolPort {
             comp_obj.insert("rejection".into(), rej.clone());
             comp_obj.insert("_rejected".into(), rej.clone());
         }
-        let _ = Self::emit_live(publish, "tool_complete", Value::Object(comp_obj));
+        if parent_program_call_id.is_some() {
+            Self::emit_live_async(publish, "tool_complete", Value::Object(comp_obj));
+        } else {
+            let _ = Self::emit_live(publish, "tool_complete", Value::Object(comp_obj));
+        }
 
         ptc_runtime::PtcChildOutcome {
             call_id: child_call_id,
@@ -4324,7 +4485,7 @@ impl ProductionToolPort {
                 "maxResultBytes": ptc_runtime::PTC_MAX_RESULT_BYTES,
                 "maxSourceBytes": ptc_runtime::PTC_MAX_SOURCE_BYTES,
             });
-            let _ = Self::emit_live(
+            Self::emit_live_async(
                 publish.as_ref(),
                 "program_start",
                 json!({
@@ -4355,7 +4516,8 @@ impl ProductionToolPort {
             }
             impl ptc_runtime::PtcHostBridge for PortPtcBridge<'_> {
                 fn is_read_only(&self, tool_name: &str) -> bool {
-                    self.port.effect_class(tool_name) == EffectClass::ReadOnly
+                    let resolved = self.port.resolve_gateway_child_tool_name(tool_name);
+                    self.port.effect_class(&resolved) == EffectClass::ReadOnly
                 }
                 fn invoke_tool(
                     &self,
@@ -4384,7 +4546,7 @@ impl ProductionToolPort {
                         }
                         (guard.0.clone(), guard.1.clone())
                     };
-                    let _ = ProductionToolPort::emit_live(
+                    ProductionToolPort::emit_live_async(
                         self.publish,
                         "program_progress",
                         json!({
@@ -4401,7 +4563,7 @@ impl ProductionToolPort {
                     outcome
                 }
                 fn search_catalog(&self, args: &Value) -> Value {
-                    self.port.search_tools_value(args)
+                    self.port.search_tools_value_ptc(args)
                 }
             }
 
@@ -4445,8 +4607,56 @@ impl ProductionToolPort {
             );
             drop(publish);
             let is_error = outcome.status == "error";
+            // Model-facing PTC tool result: return ONLY what the script explicitly
+            // returned/observed/kept (plus compact failed call summaries on error),
+            // never re-dumping every successful child call's raw unfiltered output
+            // back into the LLM context window. Live UI events already received all
+            // child call receipts and telemetry above.
+            let mut model_payload = Map::new();
+            model_payload.insert("status".into(), Value::String(outcome.status.to_owned()));
+            if let Some(reason) = &outcome.observe_reason {
+                model_payload.insert("reason".into(), Value::String(reason.clone()));
+                model_payload.insert("data".into(), outcome.value.clone());
+            } else if let Some(err) = &outcome.error {
+                model_payload.insert("error".into(), Value::String(err.clone()));
+                if err.contains("is not a function")
+                    || err.contains("tools.parallel")
+                    || err.contains("tools.callMany")
+                {
+                    model_payload.insert(
+                        "hint".into(),
+                        Value::String(
+                            "Call tools via await tools.invoke(name, args) (not tools[name](args)); batch parallel calls with await Promise.all([tools.invoke(n1, a1), ...]) or await tools.parallel([{name, arguments}])."
+                                .into(),
+                        ),
+                    );
+                }
+            } else {
+                model_payload.insert("result".into(), outcome.value.clone());
+            }
+            if !outcome.kept.is_empty() {
+                model_payload.insert("kept".into(), Value::Array(outcome.kept.clone()));
+            }
+            model_payload.insert(
+                "stats".into(),
+                json!({
+                    "outcome": outcome.stats.outcome,
+                    "tool_calls": outcome.stats.tool_calls,
+                }),
+            );
+            if is_error {
+                let failed_calls: Vec<Value> = outcome
+                    .child_calls
+                    .iter()
+                    .filter(|c| c.get("is_error").and_then(Value::as_bool) == Some(true))
+                    .cloned()
+                    .collect();
+                if !failed_calls.is_empty() {
+                    model_payload.insert("failedCalls".into(), Value::Array(failed_calls));
+                }
+            }
             return ToolRun::Finished {
-                output: outcome.to_json().to_string(),
+                output: Value::Object(model_payload).to_string(),
                 is_error,
             };
         }
@@ -4473,9 +4683,10 @@ impl ProductionToolPort {
                 )
             })
             .collect();
-        let all_readonly = parsed_calls
-            .iter()
-            .all(|(name, _, _)| self.effect_class(name) == EffectClass::ReadOnly);
+        let all_readonly = parsed_calls.iter().all(|(name, _, _)| {
+            let resolved = self.resolve_gateway_child_tool_name(name);
+            self.effect_class(&resolved) == EffectClass::ReadOnly
+        });
         let run_parallel = execution != "sequential" && all_readonly && parsed_calls.len() > 1;
         let pub_ref = publish.as_ref();
 

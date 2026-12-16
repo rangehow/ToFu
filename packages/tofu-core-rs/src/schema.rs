@@ -805,6 +805,66 @@ pub fn inline_schema_defs(schema: &Value) -> Value {
     expand_schema_node(schema, &mut scope, &mut resolving)
 }
 
+/// Compile a schema fragment `schema` extracted from an enclosing contract
+/// document `root` (whose top-level `$defs` / `definitions` provide the target
+/// pointers for `#/$defs/...` and `#/definitions/...` references).
+///
+/// Always emits a self-contained, grammar-compatible JSON Schema with zero
+/// `$defs`, `definitions`, `$ref`, or stripped `$`-meta-fields.
+pub fn inline_schema_defs_with_root(schema: &Value, root: &Value) -> Value {
+    if !schema_node_needs_inline(schema) {
+        return schema.clone();
+    }
+    let mut defs_layers = Vec::new();
+    let mut legacy_layers = Vec::new();
+    if let Some(root_map) = root.as_object() {
+        if let Some(Value::Object(d)) = root_map.get("$defs") {
+            defs_layers.push(d);
+        }
+        if let Some(Value::Object(d)) = root_map.get("definitions") {
+            legacy_layers.push(d);
+        }
+    }
+    let mut scope = DefsScope {
+        root,
+        defs_layers,
+        legacy_layers,
+    };
+    let mut resolving = vec!["#".to_owned()];
+    expand_schema_node(schema, &mut scope, &mut resolving)
+}
+
+/// Compile any `$defs`/`definitions`/`$ref` inside an OpenAI or flat tool
+/// definition's `function.parameters`, `parameters`, or `input_schema` using
+/// the canonical [`inline_schema_defs`] compiler (fast no-op when clean).
+pub fn inline_tool_definition_defs(tool: &Value) -> Value {
+    let Some(map) = tool.as_object() else {
+        return tool.clone();
+    };
+    if let Some(Value::Object(func)) = map.get("function") {
+        if let Some(params) = func.get("parameters") {
+            if schema_node_needs_inline(params) {
+                let mut out_tool = map.clone();
+                let mut out_func = func.clone();
+                out_func.insert("parameters".to_owned(), inline_schema_defs(params));
+                out_tool.insert("function".to_owned(), Value::Object(out_func));
+                return Value::Object(out_tool);
+            }
+        }
+        return tool.clone();
+    }
+    for key in ["parameters", "input_schema"] {
+        if let Some(params) = map.get(key) {
+            if schema_node_needs_inline(params) {
+                let mut out_tool = map.clone();
+                out_tool.insert(key.to_owned(), inline_schema_defs(params));
+                return Value::Object(out_tool);
+            }
+        }
+    }
+    tool.clone()
+}
+
 fn inline_schema_defs_map(schema: &Msg) -> Msg {
     let wrapped = Value::Object(schema.clone());
     if !schema_node_needs_inline(&wrapped) {
@@ -824,8 +884,8 @@ pub fn sanitize_structured_output_schema(schema: &Value) -> Value {
 }
 
 /// Sanitize an OpenAI / Responses `response_format` object in place, compiling
-/// any embedded `json_schema.schema` or top-level `schema` through
-/// [`sanitize_structured_output_schema`].
+/// any embedded `json_schema.schema`, `format.schema`, or top-level `schema`
+/// through [`sanitize_structured_output_schema`].
 pub fn sanitize_response_format(response_format: &Value) -> Value {
     let Value::Object(map) = response_format else {
         return response_format.clone();
@@ -839,6 +899,14 @@ pub fn sanitize_response_format(response_format: &Value) -> Value {
             );
         }
     }
+    if let Some(Value::Object(fmt)) = out.get_mut("format") {
+        if let Some(inner_schema) = fmt.get("schema").cloned() {
+            fmt.insert(
+                "schema".to_owned(),
+                sanitize_structured_output_schema(&inner_schema),
+            );
+        }
+    }
     if let Some(top_schema) = out.get("schema").cloned() {
         out.insert(
             "schema".to_owned(),
@@ -846,6 +914,29 @@ pub fn sanitize_response_format(response_format: &Value) -> Value {
         );
     }
     Value::Object(out)
+}
+
+/// Sanitize every structured-output schema container (`response_format`,
+/// `output_config.format`, `text.format`) present on an outbound provider
+/// request body so no `$defs`/`definitions`/`$ref` ever reaches an upstream
+/// grammar compiler.
+pub fn sanitize_body_response_schemas(body: &mut Msg) {
+    if let Some(rf) = body.get("response_format").cloned() {
+        let sanitized = sanitize_response_format(&rf);
+        if sanitized != rf {
+            body.insert("response_format".to_owned(), sanitized);
+        }
+    }
+    for container in ["output_config", "text"] {
+        if let Some(Value::Object(obj)) = body.get_mut(container) {
+            if let Some(fmt) = obj.get("format").cloned() {
+                let sanitized = sanitize_response_format(&fmt);
+                if sanitized != fmt {
+                    obj.insert("format".to_owned(), sanitized);
+                }
+            }
+        }
+    }
 }
 
 // ── Kimi applicator normalization ─────────────────────────────────────────

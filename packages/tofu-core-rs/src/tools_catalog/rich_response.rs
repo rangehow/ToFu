@@ -1,41 +1,10 @@
-//! Rich-response tool declaration builder and JSON Schema `$ref` expansion.
+//! Rich-response tool declaration builder and canonical JSON Schema `$defs`/`$ref` inlining.
 
-use serde_json::{json, Map, Value};
-
-fn expand_schema_refs(val: &Value, defs: &Map<String, Value>) -> Value {
-    match val {
-        Value::Array(arr) => {
-            Value::Array(arr.iter().map(|i| expand_schema_refs(i, defs)).collect())
-        }
-        Value::Object(obj) => {
-            if let Some(ref_str) = obj.get("$ref").and_then(Value::as_str) {
-                if let Some(key) = ref_str.rsplit('/').next() {
-                    if let Some(target) = defs.get(key) {
-                        return expand_schema_refs(target, defs);
-                    }
-                }
-            }
-            let mut out = Map::new();
-            for (k, v) in obj {
-                if matches!(k.as_str(), "$defs" | "$id" | "$schema") {
-                    continue;
-                }
-                out.insert(k.clone(), expand_schema_refs(v, defs));
-            }
-            Value::Object(out)
-        }
-        other => other.clone(),
-    }
-}
+use serde_json::{json, Value};
 
 /// Build the OpenAI-style function tool declarations for rich-response publishing.
 pub fn rich_response_build_tools(raw_schema: &Value) -> Value {
-    let empty = Map::new();
-    let defs = raw_schema
-        .get("$defs")
-        .and_then(Value::as_object)
-        .unwrap_or(&empty);
-    let expanded = expand_schema_refs(raw_schema, defs);
+    let expanded = crate::schema::inline_schema_defs(raw_schema);
     json!([
         {
             "type": "function",

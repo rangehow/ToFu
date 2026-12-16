@@ -79,7 +79,7 @@ pub fn search_tools_schema() -> Value {
         "type": "function",
         "function": {
             "name": SEARCH_TOOLS_NAME,
-            "description": "Find task-available tools absent from this request. This only finds tools. To use a result, call `execute` with its exact `name` and `arguments` matching the returned `arguments_schema`.",
+            "description": "Discover hidden tools. Pass namespace alone (e.g. MCP server) first for a compact full tool-name list, then describe (comma-separated names) for exact TS signatures & arg notes, or query for BM25 search. Or call catalog.search(...) inside execute.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -91,21 +91,38 @@ pub fn search_tools_schema() -> Value {
                     "namespace": {
                         "type": "string",
                         "maxLength": LOCAL_TOOL_SEARCH_MAX_NAMESPACE_CHARS,
-                        "description": "Optional namespace from an earlier result. Omit if unsure.",
+                        "description": "Namespace or MCP server (<server>, mcp__<server>, mcp).",
+                    },
+                    "describe": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": LOCAL_TOOL_SEARCH_MAX_QUERY_CHARS,
+                        "description": "Exact or comma-separated tool names.",
+                    },
+                    "names": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "maxItems": LOCAL_TOOL_SEARCH_MAX_LIMIT,
                     },
                     "limit": {
                         "type": "integer",
                         "minimum": 1,
                         "maximum": LOCAL_TOOL_SEARCH_MAX_LIMIT,
                         "default": LOCAL_TOOL_SEARCH_DEFAULT_LIMIT,
-                        "description": format!("Max results per call (1\u{2013}{LOCAL_TOOL_SEARCH_MAX_LIMIT})."),
                     },
                     "cursor": {
                         "type": "string",
                         "maxLength": LOCAL_TOOL_SEARCH_MAX_CURSOR_CHARS,
                     },
+                    "detail": {
+                        "type": "string",
+                        "enum": ["compact", "full"],
+                        "default": "compact",
+                    },
+                    "include_schema": {
+                        "type": "boolean",
+                    },
                 },
-                "required": ["query"],
                 "additionalProperties": false,
             },
         },
@@ -198,7 +215,7 @@ pub fn execute_program_schema() -> Value {
 /// Full JavaScript Programmatic Tool Calling (PTC) host API manual, disclosed
 /// on demand (e.g., via `search_tools` / explicit PTC disclosure) rather than
 /// eagerly pasted into every Turn's Round-0 wire `execute` tool description.
-pub const PTC_PROGRAM_MANUAL: &str = "In JavaScript, no imports/timers/files/processes/network; external effects use tools.*. Host APIs: await tools.invoke(name,args) runs NEW calls and stops on failure; await tools.call(name,args) returns a receipt: check .status, then await tools.value(receipt); tools.callMany(calls,execution) and tools.parallel(calls); Promise.all batches sibling calls; tools.result(...), tools.inputs(...), tools.keep(...), tools.observe(reason,data) (ends the program), tools.parseJSON(text), catalog.search(...). programInput is metadata, NOT a global; paste programInput.read. jsonType=type, not coverage. Return JSON, never console.log. Limits: 32 KiB source, 16 calls/reads/queries/keeps, 1 MiB inputs. This is not a shell executor.";
+pub const PTC_PROGRAM_MANUAL: &str = "In JavaScript, no imports/timers/files/processes/network; external effects use tools.*. Only what you return enters context, so filter/join/count in JS (never console.log). Discovery inside JS: await catalog.search({namespace}) lists all tool names in an MCP server; await catalog.search(\"query\") or catalog.search({query, namespace}) returns compact TypeScript signatures; await catalog.search({describe: \"a, b\"}) or catalog.search([\"a\", \"b\"]) describes exact tools with arg notes. Invocation: await tools.invoke(name, args) accepts exact or unambiguous short MCP tool names and throws on failure; await tools.call(name, args) returns a receipt ({status, output}) decoded via await tools.value(receipt); Promise.all([...]), tools.parallel(calls), and tools.callMany(calls, execution) batch sibling calls; tools.keep(value), tools.observe(reason, data) (ends program), tools.parseJSON(text) (BigInt-safe). programInput is metadata, NOT a global. Limits: 32 KiB source, 16 calls/searches/keeps, 1 MiB result. Not a shell executor.";
 
 pub fn execute_schema(include_program: bool) -> Value {
     let mut action = execute_tools_schema(false);
@@ -216,7 +233,7 @@ pub fn execute_schema(include_program: bool) -> Value {
                     "type": "string",
                     "minLength": 1,
                     "description": if include_program {
-                        "Raw JSON batch or async JS body (tools.invoke/call/parallel, return JSON; not a shell). Mutually exclusive with calls."
+                        "An async JS body (filter/count in JS: catalog.search, tools.invoke/parallel; return JSON) or JSON batch."
                     } else {
                         "Raw JSON batch {\"calls\":[...]}. Mutually exclusive with calls."
                     },
@@ -224,7 +241,7 @@ pub fn execute_schema(include_program: bool) -> Value {
             );
         }
         let description = if include_program {
-            "Run discovered or batched tools via `calls` (array of {name, arguments}) or `input` (JSON batch or async JS using await tools.invoke(name, args); call search_tools(query=\"execute\") for full JS API). Permissions and approvals apply."
+            "Execute via async JS in input (preferred for filtering/counting — only return enters context: await catalog.search({namespace}|q|[names]), await tools.invoke(name,args)) or calls ([{name,arguments}]). search_tools(query=\"execute\") for JS API."
         } else {
             "Run discovered or batched tools via `calls` (array of {name, arguments}) or `input` (raw JSON batch). Use search_tools to discover hidden tool schemas. Permissions and approvals apply."
         };
@@ -1160,39 +1177,46 @@ pub fn normalize_provider_tool_schema(
             true,
         );
     }
-    let Some(params_map) = parameters.and_then(Value::as_object) else {
+    let Some(params_val) = parameters.filter(|v| v.is_object()) else {
         return (tool.clone(), Vec::new(), String::new(), true);
     };
 
-    // Inline all `$defs`/`definitions`/`$ref` upfront so neither standard
-    // providers nor Kimi MFJS projection ever re-emit `$defs`/`$ref` to strict
-    // upstream grammar converters.
-    let inlined_params = crate::schema::inline_schema_defs(&Value::Object(params_map.clone()));
-    let defs_inlined = inlined_params.as_object() != Some(params_map);
-    let effective_params = inlined_params.as_object().unwrap_or(params_map);
+    // Compile `$defs`/`definitions`/`$ref` inline through the single canonical
+    // grammar-compatible schema compiler before root projection or MFJS.
+    let inlined_val = crate::schema::inline_schema_defs(params_val);
+    let defs_changed = &inlined_val != params_val;
+    let Some(inlined_map) = inlined_val.as_object() else {
+        return (tool.clone(), Vec::new(), String::new(), true);
+    };
 
     let (root_val, mut repairs, err, root_unchanged) =
-        project_moonshot_root_object(effective_params, path);
-    if defs_inlined {
+        project_moonshot_root_object(inlined_map, path);
+    if defs_changed {
         repairs.insert(0, format!("{path}.$defs"));
     }
     if !err.is_empty() {
         return (tool.clone(), repairs, err, true);
     }
     let mut normalized = root_val;
-    let mut unchanged = root_unchanged && !defs_inlined;
+    let mut unchanged = root_unchanged && !defs_changed;
 
     if kimi {
-        if let Some(norm_obj) = normalized.as_object() {
-            let (nested_val, nested_repairs, nested_err, nested_unchanged) =
-                normalize_provider_schema_anyof_types(norm_obj, path);
-            repairs.extend(nested_repairs);
-            if !nested_err.is_empty() {
-                return (tool.clone(), repairs, nested_err, true);
-            }
-            normalized = nested_val;
-            unchanged = unchanged && nested_unchanged;
+        let Some(norm_obj) = normalized.as_object() else {
+            return (
+                tool.clone(),
+                repairs,
+                format!("{path} must be an object schema"),
+                true,
+            );
+        };
+        let (nested_val, nested_repairs, nested_err, nested_unchanged) =
+            normalize_provider_schema_anyof_types(norm_obj, path);
+        repairs.extend(nested_repairs);
+        if !nested_err.is_empty() {
+            return (tool.clone(), repairs, nested_err, true);
         }
+        normalized = nested_val;
+        unchanged = unchanged && nested_unchanged;
 
         let proj = project_mfjs_schema(&normalized, path);
         repairs.extend(proj.repairs);

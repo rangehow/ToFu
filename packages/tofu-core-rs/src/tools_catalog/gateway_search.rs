@@ -5,7 +5,7 @@
 //!
 //! Mirrors the search & call-normalization half of `packages/tofu-core-rs/src/tools_catalog`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::OnceLock;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -36,27 +36,6 @@ const SEARCH_NOTICE: &str =
 const DISCLOSED_OMITTED_HINT: &str =
     " Tools already disclosed by earlier searches in this task are omitted from results — call them through execute_tools by exact name, or search the exact name to see the schema again.";
 
-const SEARCH_SCHEMA_KEYS: &[&str] = &[
-    "type",
-    "enum",
-    "const",
-    "default",
-    "required",
-    "additionalProperties",
-    "minimum",
-    "maximum",
-    "exclusiveMinimum",
-    "exclusiveMaximum",
-    "minLength",
-    "maxLength",
-    "minItems",
-    "maxItems",
-    "uniqueItems",
-    "format",
-    "pattern",
-    "nullable",
-];
-
 fn name_shaped_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"^[a-z][a-z0-9_]+$").expect("valid regex"))
@@ -82,6 +61,16 @@ fn json_obj_prefix_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r#"^\{\s*""#).expect("valid regex"))
 }
 
+pub fn mcp_server_name(name: &str) -> &str {
+    let Some(rest) = name.strip_prefix("mcp__") else {
+        return "";
+    };
+    match rest.split_once("__") {
+        Some((server, _)) if !server.is_empty() => server,
+        _ => "",
+    }
+}
+
 pub fn mcp_tail_name(name: &str) -> &str {
     let Some(rest) = name.strip_prefix("mcp__") else {
         return "";
@@ -90,6 +79,52 @@ pub fn mcp_tail_name(name: &str) -> &str {
         Some((_, tail)) => tail,
         None => "",
     }
+}
+
+/// Normalize a user/model-supplied MCP namespace filter into its bare MCP server
+/// alias (e.g. `"automationbench"`, `"mcp__automationbench"`,
+/// `"mcp__automationbench__"`, `"mcp:automationbench"`, `"mcp_automationbench"`
+/// all yield `"automationbench"`).
+pub fn normalize_mcp_namespace_alias(raw_namespace: &str) -> String {
+    let lower = raw_namespace.trim().to_lowercase();
+    if lower.is_empty() || lower == "mcp" {
+        return lower;
+    }
+    if let Some(rest) = lower.strip_prefix("mcp__") {
+        let stripped = rest
+            .strip_suffix("__*")
+            .or_else(|| rest.strip_suffix("__"))
+            .unwrap_or(rest)
+            .trim_matches('_');
+        return stripped.to_owned();
+    }
+    if let Some(rest) = lower.strip_prefix("mcp:") {
+        return rest.trim().trim_matches(':').to_owned();
+    }
+    if let Some(rest) = lower.strip_prefix("mcp_") {
+        return rest.trim_matches('_').to_owned();
+    }
+    lower
+}
+
+fn namespace_matches_tool(ns_filter: &str, tool_name: &str, tool_ns: &str) -> bool {
+    if ns_filter.is_empty() {
+        return true;
+    }
+    if ns_filter == "mcp" {
+        return tool_ns == "mcp" || tool_name.starts_with("mcp__");
+    }
+    if tool_ns == ns_filter {
+        return true;
+    }
+    let srv = mcp_server_name(tool_name).to_lowercase();
+    if !srv.is_empty() {
+        let alias = normalize_mcp_namespace_alias(ns_filter);
+        if !alias.is_empty() && alias == srv {
+            return true;
+        }
+    }
+    false
 }
 
 pub fn cursor_encode(offset: usize) -> String {
@@ -114,10 +149,10 @@ pub fn cursor_decode(cursor: &str) -> Result<usize, &'static str> {
 
 pub fn search_execution_notice(execution_gateway: &str) -> &'static str {
     if execution_gateway == EXECUTE_NAME {
-        return "Call execute with the exact retrieved name and arguments matching arguments_schema, using a JSON calls batch.";
+        return "Call execute with the exact retrieved name and arguments matching its signature/schema, using a JSON calls batch or async JS program. Pass an exact name, describe, detail=\"full\", or include_schema=true for full JSON Schema.";
     }
     if execution_gateway == EXECUTE_PROGRAM_NAME {
-        return "Use execute_program with code calling await tools.invoke(name, arguments), using the exact retrieved name and arguments matching arguments_schema.";
+        return "Use execute_program with code calling await tools.invoke(name, arguments), using the exact retrieved name and arguments matching its signature/schema.";
     }
     SEARCH_NOTICE
 }
@@ -204,75 +239,479 @@ fn bounded_summary(value: &str, limit: usize) -> String {
     format!("{}\u{2026}", prefix.trim_end())
 }
 
-fn compact_arguments_schema(schema: &Value, include_descriptions: bool, depth: usize) -> Value {
-    let Some(map) = schema.as_object() else {
-        return if depth == 0 {
-            json!({"type": "object", "properties": {}})
-        } else {
-            json!({})
-        };
+fn is_js_identifier(key: &str) -> bool {
+    let mut chars = key.chars();
+    let Some(first) = chars.next() else {
+        return false;
     };
-    if depth > 8 {
-        return if depth == 0 {
-            json!({"type": "object", "properties": {}})
-        } else {
-            json!({})
-        };
+    (first.is_ascii_alphabetic() || first == '_' || first == '$')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+}
+
+fn format_ts_literal(value: &Value) -> String {
+    match value {
+        Value::String(s) => serde_json::to_string(s).unwrap_or_else(|_| format!("\"{s}\"")),
+        Value::Number(n) => n.to_string(),
+        Value::Bool(b) => b.to_string(),
+        Value::Null => "null".to_owned(),
+        other => serde_json::to_string(other).unwrap_or_else(|_| "unknown".to_owned()),
     }
-    let mut out = Map::new();
-    for (k, v) in map {
-        if SEARCH_SCHEMA_KEYS.contains(&k.as_str()) {
-            out.insert(k.clone(), v.clone());
+}
+
+fn format_ts_array(map: &Map<String, Value>) -> String {
+    if let Some(prefix) = map
+        .get("prefixItems")
+        .and_then(Value::as_array)
+        .filter(|arr| !arr.is_empty())
+    {
+        let elems: Vec<String> = prefix.iter().map(format_ts_type).collect();
+        return format!("[{}]", elems.join(", "));
+    }
+    match map.get("items") {
+        Some(Value::Array(tuple)) if !tuple.is_empty() => {
+            let elems: Vec<String> = tuple.iter().map(format_ts_type).collect();
+            format!("[{}]", elems.join(", "))
         }
-    }
-    if include_descriptions {
-        if let Some(desc) = map
-            .get("description")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        {
-            out.insert(
-                "description".into(),
-                Value::String(bounded_summary(desc, 180)),
-            );
-        }
-    }
-    if let Some(props) = map.get("properties").and_then(Value::as_object) {
-        let mut out_props = Map::new();
-        for (name, val) in props {
-            if val.is_object() {
-                out_props.insert(
-                    name.clone(),
-                    compact_arguments_schema(val, include_descriptions, depth + 1),
-                );
+        Some(item_schema) => {
+            let elem = format_ts_type(item_schema);
+            if elem.contains(" | ") || elem.contains(" & ") {
+                format!("({elem})[]")
+            } else {
+                format!("{elem}[]")
             }
         }
-        out.insert("properties".into(), Value::Object(out_props));
+        None => "unknown[]".to_owned(),
     }
-    if let Some(items) = map.get("items").filter(|v| v.is_object()) {
-        out.insert(
-            "items".into(),
-            compact_arguments_schema(items, include_descriptions, depth + 1),
-        );
-    }
-    for choice_key in ["oneOf", "anyOf", "allOf"] {
-        if let Some(choices) = map.get(choice_key).and_then(Value::as_array) {
-            let compacted: Vec<Value> = choices
-                .iter()
-                .take(16)
-                .filter(|c| c.is_object())
-                .map(|c| compact_arguments_schema(c, include_descriptions, depth + 1))
-                .collect();
-            out.insert(choice_key.into(), Value::Array(compacted));
+}
+
+fn format_ts_object(map: &Map<String, Value>) -> String {
+    let props = map.get("properties").and_then(Value::as_object);
+    let required: HashSet<&str> = map
+        .get("required")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+
+    let mut fields: Vec<String> = Vec::new();
+    if let Some(pm) = props {
+        // Emit required fields first, then optional fields, preserving schema order within each group.
+        for req_pass in [true, false] {
+            for (k, v) in pm {
+                let is_req = required.contains(k.as_str());
+                if is_req != req_pass {
+                    continue;
+                }
+                let key_repr = if is_js_identifier(k) {
+                    k.clone()
+                } else {
+                    serde_json::to_string(k).unwrap_or_else(|_| format!("\"{k}\""))
+                };
+                let ty = format_ts_type(v);
+                if is_req {
+                    fields.push(format!("{key_repr}: {ty}"));
+                } else {
+                    fields.push(format!("{key_repr}?: {ty}"));
+                }
+            }
         }
     }
-    if depth == 0 {
-        out.entry("type".to_string())
-            .or_insert_with(|| Value::String("object".into()));
-        out.entry("properties".to_string())
-            .or_insert_with(|| Value::Object(Map::new()));
+
+    if let Some(ap) = map.get("additionalProperties").filter(|v| v.is_object()) {
+        let val_ty = format_ts_type(ap);
+        if fields.is_empty() {
+            return format!("Record<string, {val_ty}>");
+        }
+        fields.push(format!("[key: string]: {val_ty}"));
     }
-    Value::Object(out)
+
+    if fields.is_empty() {
+        return "Record<string, unknown>".to_owned();
+    }
+    format!("{{ {} }}", fields.join(", "))
+}
+
+fn format_ts_single_type(ty: &str, map: &Map<String, Value>) -> String {
+    match ty {
+        "string" => "string".to_owned(),
+        "integer" => "integer".to_owned(),
+        "number" => "number".to_owned(),
+        "boolean" => "boolean".to_owned(),
+        "null" => "null".to_owned(),
+        "array" => format_ts_array(map),
+        "object" => format_ts_object(map),
+        _ => "unknown".to_owned(),
+    }
+}
+
+fn push_unique_str(out: &mut Vec<String>, item: String) {
+    if !item.is_empty() && !out.iter().any(|existing| existing == &item) {
+        out.push(item);
+    }
+}
+
+/// Losslessly compile an already-inlined JSON Schema node into a compact
+/// TypeScript type expression (preserving literals, enums, unions, nested
+/// object shapes, required vs optional fields, arrays, tuples, and records).
+pub fn format_ts_type(schema: &Value) -> String {
+    match schema {
+        Value::Bool(true) => return "unknown".to_owned(),
+        Value::Bool(false) => return "never".to_owned(),
+        Value::Object(_) => {}
+        _ => return "unknown".to_owned(),
+    }
+    let Some(map) = schema.as_object() else {
+        return "unknown".to_owned();
+    };
+    let nullable = map.get("nullable").and_then(Value::as_bool) == Some(true);
+
+    if let Some(constant) = map.get("const") {
+        let lit = format_ts_literal(constant);
+        return if nullable && !constant.is_null() {
+            format!("{lit} | null")
+        } else {
+            lit
+        };
+    }
+
+    if let Some(enum_vals) = map
+        .get("enum")
+        .and_then(Value::as_array)
+        .filter(|arr| !arr.is_empty())
+    {
+        let mut parts: Vec<String> = Vec::with_capacity(enum_vals.len());
+        for v in enum_vals {
+            push_unique_str(&mut parts, format_ts_literal(v));
+        }
+        if nullable {
+            push_unique_str(&mut parts, "null".to_owned());
+        }
+        return parts.join(" | ");
+    }
+
+    for union_key in ["anyOf", "oneOf"] {
+        if let Some(branches) = map
+            .get(union_key)
+            .and_then(Value::as_array)
+            .filter(|arr| !arr.is_empty())
+        {
+            let mut parts: Vec<String> = Vec::with_capacity(branches.len());
+            for branch in branches {
+                if branch == &Value::Bool(false) {
+                    continue;
+                }
+                push_unique_str(&mut parts, format_ts_type(branch));
+            }
+            if nullable {
+                push_unique_str(&mut parts, "null".to_owned());
+            }
+            if !parts.is_empty() {
+                return parts.join(" | ");
+            }
+        }
+    }
+
+    if let Some(branches) = map
+        .get("allOf")
+        .and_then(Value::as_array)
+        .filter(|arr| !arr.is_empty())
+    {
+        let all_objects = branches.iter().all(|b| {
+            b.as_object().is_some_and(|bm| {
+                bm.get("type")
+                    .and_then(Value::as_str)
+                    .is_none_or(|t| t == "object")
+                    && (bm.contains_key("properties") || bm.is_empty())
+            })
+        });
+        if all_objects {
+            let mut merged_props = map
+                .get("properties")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            let mut merged_req: Vec<Value> = map
+                .get("required")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            for branch in branches {
+                if let Some(bm) = branch.as_object() {
+                    if let Some(bp) = bm.get("properties").and_then(Value::as_object) {
+                        for (k, v) in bp {
+                            merged_props.insert(k.clone(), v.clone());
+                        }
+                    }
+                    if let Some(br) = bm.get("required").and_then(Value::as_array) {
+                        for item in br {
+                            if !merged_req.iter().any(|x| x == item) {
+                                merged_req.push(item.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            let mut merged = Map::new();
+            merged.insert("type".into(), Value::String("object".into()));
+            if !merged_props.is_empty() {
+                merged.insert("properties".into(), Value::Object(merged_props));
+            }
+            if !merged_req.is_empty() {
+                merged.insert("required".into(), Value::Array(merged_req));
+            }
+            let obj = format_ts_object(&merged);
+            return if nullable {
+                format!("{obj} | null")
+            } else {
+                obj
+            };
+        }
+        let mut parts: Vec<String> = Vec::with_capacity(branches.len());
+        for branch in branches {
+            push_unique_str(&mut parts, format_ts_type(branch));
+        }
+        if !parts.is_empty() {
+            let joined = parts.join(" & ");
+            return if nullable {
+                format!("({joined}) | null")
+            } else {
+                joined
+            };
+        }
+    }
+
+    match map.get("type") {
+        Some(Value::Array(types)) if !types.is_empty() => {
+            let mut parts: Vec<String> = Vec::with_capacity(types.len());
+            for ty in types {
+                if let Some(ty_str) = ty.as_str() {
+                    push_unique_str(&mut parts, format_ts_single_type(ty_str, map));
+                }
+            }
+            if nullable {
+                push_unique_str(&mut parts, "null".to_owned());
+            }
+            if parts.is_empty() {
+                "unknown".to_owned()
+            } else {
+                parts.join(" | ")
+            }
+        }
+        Some(Value::String(ty_str)) => {
+            let base = format_ts_single_type(ty_str, map);
+            if nullable && base != "null" && !base.contains(" | null") {
+                format!("{base} | null")
+            } else {
+                base
+            }
+        }
+        _ => {
+            let base = if map.contains_key("properties") || map.contains_key("additionalProperties")
+            {
+                format_ts_object(map)
+            } else if map.contains_key("items") || map.contains_key("prefixItems") {
+                format_ts_array(map)
+            } else {
+                "unknown".to_owned()
+            };
+            if nullable && base != "null" && !base.contains(" | null") {
+                format!("{base} | null")
+            } else {
+                base
+            }
+        }
+    }
+}
+
+fn strip_mcp_description_prefix(desc: &str) -> &str {
+    let trimmed = desc.trim();
+    if let Some(rest) = trimmed.strip_prefix("[MCP:") {
+        if let Some((_, after)) = rest.split_once(']') {
+            return after.trim_start();
+        }
+    }
+    trimmed
+}
+
+fn brief_signature_description(desc: &str) -> String {
+    let cleaned = strip_mcp_description_prefix(desc);
+    if cleaned.is_empty() {
+        return String::new();
+    }
+    // Extract the leading summary paragraph before redundant docstring Args:/Parameters:/Returns: blocks.
+    let mut head_lines: Vec<&str> = Vec::new();
+    for line in cleaned.lines() {
+        let trimmed = line.trim();
+        if !head_lines.is_empty()
+            && (trimmed.eq_ignore_ascii_case("args:")
+                || trimmed.eq_ignore_ascii_case("arguments:")
+                || trimmed.eq_ignore_ascii_case("parameters:")
+                || trimmed.eq_ignore_ascii_case("returns:"))
+        {
+            break;
+        }
+        if !trimmed.is_empty() {
+            head_lines.push(trimmed);
+        }
+    }
+    let summary_src = if head_lines.is_empty() {
+        cleaned.to_owned()
+    } else {
+        head_lines.join(" ")
+    };
+    bounded_summary(&summary_src, 240)
+}
+
+fn extract_docstring_arg_notes(desc: &str) -> Option<String> {
+    let cleaned = strip_mcp_description_prefix(desc);
+    let mut in_args = false;
+    let mut entries: Vec<String> = Vec::new();
+    for line in cleaned.lines() {
+        let trimmed = line.trim();
+        if !in_args {
+            if trimmed.eq_ignore_ascii_case("args:")
+                || trimmed.eq_ignore_ascii_case("arguments:")
+                || trimmed.eq_ignore_ascii_case("parameters:")
+            {
+                in_args = true;
+            }
+            continue;
+        }
+        if trimmed.eq_ignore_ascii_case("returns:")
+            || trimmed.eq_ignore_ascii_case("raises:")
+            || trimmed.eq_ignore_ascii_case("example:")
+            || trimmed.eq_ignore_ascii_case("examples:")
+        {
+            break;
+        }
+        if trimmed.is_empty() {
+            continue;
+        }
+        let is_new_param = trimmed
+            .split_once(':')
+            .is_some_and(|(lhs, _)| !lhs.is_empty() && !lhs.contains(' ') && lhs.len() <= 48);
+        if is_new_param {
+            entries.push(trimmed.to_owned());
+        } else if let Some(last) = entries.last_mut() {
+            last.push(' ');
+            last.push_str(trimmed);
+        }
+    }
+    if entries.is_empty() {
+        None
+    } else {
+        Some(entries.join(" | "))
+    }
+}
+
+/// Strip trailing ` | null` on optional (`?`) TypeScript parameters where
+/// omitting the parameter already expresses nullability, while keeping real
+/// multi-type unions like `integer | string` intact.
+fn simplify_optional_ts_type(ty: String) -> String {
+    if ty == "null" {
+        return ty;
+    }
+    let parts: Vec<&str> = ty
+        .split(" | ")
+        .map(str::trim)
+        .filter(|part| !part.is_empty() && *part != "null")
+        .collect();
+    if parts.is_empty() {
+        ty
+    } else {
+        parts.join(" | ")
+    }
+}
+
+/// Compile a tool's parameter schema and description into a compact, lossless
+/// TypeScript-style signature:
+/// `tool_name(param1: string, param2?: number, opts?: { a: "x" | "y" }) — brief description`.
+pub fn format_ts_tool_signature(name: &str, params_schema: &Value, description: &str) -> String {
+    let inlined = crate::schema::inline_schema_defs(params_schema);
+    let mut params_rendered: Vec<String> = Vec::new();
+    if let Some(map) = inlined.as_object() {
+        let required: HashSet<&str> = map
+            .get("required")
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        if let Some(props) = map.get("properties").and_then(Value::as_object) {
+            for req_pass in [true, false] {
+                for (param_name, param_schema) in props {
+                    let is_req = required.contains(param_name.as_str());
+                    if is_req != req_pass {
+                        continue;
+                    }
+                    let raw_ty = format_ts_type(param_schema);
+                    let ty = if is_req {
+                        raw_ty
+                    } else {
+                        simplify_optional_ts_type(raw_ty)
+                    };
+                    let default_suffix = if !is_req {
+                        match param_schema.as_object().and_then(|o| o.get("default")) {
+                            Some(def @ (Value::Bool(_) | Value::Number(_) | Value::String(_))) => {
+                                format!(" = {}", format_ts_literal(def))
+                            }
+                            _ => String::new(),
+                        }
+                    } else {
+                        String::new()
+                    };
+                    if is_req {
+                        params_rendered.push(format!("{param_name}: {ty}"));
+                    } else {
+                        params_rendered.push(format!("{param_name}?: {ty}{default_suffix}"));
+                    }
+                }
+            }
+        }
+    }
+    let brief = brief_signature_description(description);
+    if brief.is_empty() {
+        format!("{name}({})", params_rendered.join(", "))
+    } else {
+        format!("{name}({}) \u{2014} {brief}", params_rendered.join(", "))
+    }
+}
+
+fn is_namespace_browse_query_for_ns(qlower: &str, ns_filter: &str) -> bool {
+    let trimmed = qlower.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let ns_norm = normalize_mcp_namespace_alias(ns_filter);
+    trimmed.split_whitespace().all(|tok| {
+        let clean = tok.trim_matches(|c: char| {
+            !c.is_ascii_alphanumeric() && c != '_' && c != ':' && c != '-' && c != '*'
+        });
+        matches!(
+            clean,
+            "" | "*"
+                | "all"
+                | "list"
+                | "tools"
+                | "tool"
+                | "inventory"
+                | "available"
+                | "mcp"
+                | "server"
+        ) || (!ns_norm.is_empty() && normalize_mcp_namespace_alias(clean) == ns_norm)
+    })
+}
+
+fn split_describe_names(describe_text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for raw in describe_text.split([',', '\n', ';']) {
+        let trimmed = raw.trim().trim_start_matches('+');
+        if trimmed.is_empty() {
+            continue;
+        }
+        if seen.insert(trimmed.to_lowercase()) {
+            out.push(trimmed.to_owned());
+        }
+    }
+    out
 }
 
 fn wants_ptc_program_manual(qlower: &str) -> bool {
@@ -337,6 +776,9 @@ pub struct SearchRequest<'a> {
     pub namespace: &'a str,
     pub limit: Option<i64>,
     pub cursor: &'a str,
+    pub detail: &'a str,
+    pub include_schema: bool,
+    pub describe: &'a str,
     pub namespace_by_name: &'a Map<String, Value>,
     pub search_text_by_name: &'a Map<String, Value>,
     pub contract_documents_by_name: &'a Map<String, Value>,
@@ -347,11 +789,18 @@ pub struct SearchRequest<'a> {
 }
 
 pub fn search_executable_catalog(req: &SearchRequest<'_>) -> Value {
-    let query_text = req.query.trim();
-    if query_text.is_empty() {
+    let describe_text = req.describe.trim();
+    let describe_mode = !describe_text.is_empty();
+    let query_text = if describe_mode {
+        describe_text
+    } else {
+        req.query.trim()
+    };
+    let raw_ns = req.namespace.trim();
+    if query_text.is_empty() && raw_ns.is_empty() {
         return json!({
             "status": "error",
-            "error": {"code": "invalid_query", "message": "query must be non-empty"},
+            "error": {"code": "invalid_query", "message": "query, describe, or namespace must be non-empty"},
         });
     }
     if query_text.chars().count() > LOCAL_TOOL_SEARCH_MAX_QUERY_CHARS {
@@ -364,6 +813,10 @@ pub fn search_executable_catalog(req: &SearchRequest<'_>) -> Value {
             },
         });
     }
+    let detail_norm = req.detail.trim().to_ascii_lowercase();
+    let explicit_full =
+        req.include_schema || matches!(detail_norm.as_str(), "full" | "exact" | "schema");
+    let explicit_compact = detail_norm == "compact";
     let wanted = req
         .limit
         .unwrap_or(LOCAL_TOOL_SEARCH_DEFAULT_LIMIT as i64)
@@ -378,7 +831,7 @@ pub fn search_executable_catalog(req: &SearchRequest<'_>) -> Value {
         }
     };
 
-    let mut ns_filter = req.namespace.trim().to_lowercase();
+    let mut ns_filter = raw_ns.to_lowercase();
     if ns_filter.chars().count() > LOCAL_TOOL_SEARCH_MAX_NAMESPACE_CHARS {
         return json!({
             "status": "error",
@@ -398,34 +851,34 @@ pub fn search_executable_catalog(req: &SearchRequest<'_>) -> Value {
     }
 
     let indexed_catalog = catalog_index(req.catalog);
+    let connected_mcp_servers: BTreeSet<String> = indexed_catalog
+        .keys()
+        .filter(|n| !is_gateway_tool_name(n))
+        .map(|n| mcp_server_name(n).to_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+
     let ns_of = |name: &str| -> String {
-        req.namespace_by_name
+        let explicit = req
+            .namespace_by_name
             .get(name)
             .and_then(Value::as_str)
+            .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or("general")
-            .to_lowercase()
+            .map(str::to_lowercase);
+        let mcp_srv = mcp_server_name(name).to_lowercase();
+        match explicit {
+            Some(ns) if !mcp_srv.is_empty() && (ns == "mcp" || ns == "general") => mcp_srv,
+            Some(ns) => ns,
+            None if !mcp_srv.is_empty() => mcp_srv,
+            None => "general".to_owned(),
+        }
     };
 
     if !ns_filter.is_empty() && ns_filter != "mcp" {
-        let available_namespaces: HashSet<String> = indexed_catalog
-            .keys()
-            .filter(|n| !is_gateway_tool_name(n))
-            .map(|n| ns_of(n))
-            .collect();
-        if !available_namespaces.contains(&ns_filter) {
-            let candidate = ns_filter
-                .strip_prefix("mcp__")
-                .or_else(|| ns_filter.strip_prefix("mcp_"))
-                .unwrap_or("");
-            if !candidate.is_empty() {
-                let prefix_check = format!("mcp__{candidate}__");
-                if indexed_catalog.keys().any(|name| {
-                    name.to_lowercase().starts_with(&prefix_check) && ns_of(name) == candidate
-                }) {
-                    ns_filter = candidate.to_string();
-                }
-            }
+        let alias = normalize_mcp_namespace_alias(&ns_filter);
+        if !alias.is_empty() && connected_mcp_servers.contains(&alias) {
+            ns_filter = alias;
         }
     }
 
@@ -451,16 +904,232 @@ pub fn search_executable_catalog(req: &SearchRequest<'_>) -> Value {
         .filter(|n| disclosed_cf.contains(&n.to_lowercase()) && !visible_name_set.contains(*n))
         .cloned()
         .collect();
-    let hidden_name_set: HashSet<String> = visible_name_set
-        .union(&disclosed_name_set)
-        .cloned()
-        .collect();
 
     let name_case: HashMap<String, String> = indexed_catalog
         .keys()
         .filter(|n| !is_gateway_tool_name(n))
         .map(|n| (n.to_lowercase(), n.clone()))
         .collect();
+
+    // Mode 1: Full compact namespace / connected MCP server tool-name inventory.
+    // Triggered by `namespace` with empty/wildcard query OR a bare query matching a
+    // connected MCP server name (e.g. `catalog.search("automationbench")` or
+    // `search_tools({namespace: "automationbench"})`). Gives complete visibility in
+    // one ~500-token response without pagination blindness.
+    let browse_ns_target: Option<String> = if !describe_mode {
+        if !ns_filter.is_empty() && is_namespace_browse_query_for_ns(&qlower, &ns_filter) {
+            Some(ns_filter.clone())
+        } else if ns_filter.is_empty() && !qlower.is_empty() {
+            let alias = normalize_mcp_namespace_alias(&qlower);
+            if !alias.is_empty() && connected_mcp_servers.contains(&alias) {
+                Some(alias)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    if let Some(target_ns) = browse_ns_target {
+        let mut matched_names: Vec<String> = indexed_catalog
+            .keys()
+            .filter(|n| !is_gateway_tool_name(n) && !visible_name_set.contains(*n))
+            .filter(|n| namespace_matches_tool(&target_ns, n, &ns_of(n)))
+            .cloned()
+            .collect();
+        matched_names.sort();
+        if !matched_names.is_empty() {
+            let single_mcp_server = {
+                let first_srv = mcp_server_name(&matched_names[0]).to_lowercase();
+                if !first_srv.is_empty()
+                    && matched_names
+                        .iter()
+                        .all(|n| mcp_server_name(n).eq_ignore_ascii_case(&first_srv))
+                {
+                    Some(mcp_server_name(&matched_names[0]).to_owned())
+                } else {
+                    None
+                }
+            };
+            let mut out = Map::new();
+            out.insert("status".into(), Value::String("ok".into()));
+            out.insert("namespace".into(), Value::String(target_ns.clone()));
+            out.insert("detail_level".into(), Value::String("inventory".into()));
+            out.insert(
+                "total".into(),
+                Value::Number((matched_names.len() as u64).into()),
+            );
+            out.insert("items".into(), Value::Array(Vec::new()));
+            out.insert(
+                "execute_with".into(),
+                Value::String(req.execution_gateway.to_string()),
+            );
+            out.insert("next_cursor".into(), Value::Null);
+            if let Some(srv) = single_mcp_server {
+                let prefix = format!("mcp__{srv}__");
+                let short_names: Vec<Value> = matched_names
+                    .iter()
+                    .map(|n| Value::String(mcp_tail_name(n).to_owned()))
+                    .collect();
+                out.insert("prefix".into(), Value::String(prefix.clone()));
+                out.insert("tool_names".into(), Value::Array(short_names));
+                out.insert(
+                    "notice".into(),
+                    Value::String(format!(
+                        "All {} tools in MCP server '{srv}' (invoke via {} by short name or '{prefix}<name>'). Pass describe: \"name1, name2\" or names: [...] to inspect parameter signatures and arg notes.",
+                        matched_names.len(),
+                        req.execution_gateway
+                    )),
+                );
+            } else {
+                out.insert(
+                    "tool_names".into(),
+                    Value::Array(matched_names.iter().cloned().map(Value::String).collect()),
+                );
+                out.insert(
+                    "notice".into(),
+                    Value::String(format!(
+                        "All {} tools in namespace '{target_ns}'. Pass describe: \"name1, name2\" or names: [...] to inspect parameter signatures.",
+                        matched_names.len()
+                    )),
+                );
+            }
+            return Value::Object(out);
+        }
+    }
+
+    // Mode 2: Multi-tool batch `describe` (comma-separated or `names: [...]`).
+    // Resolves exact or unambiguous short MCP tool names in one single round trip,
+    // returning compact TypeScript signatures + concise docstring `notes` (and full
+    // grammar-inlined JSON Schema only when explicitly requested via `detail="full"`
+    // or `include_schema=true`).
+    if describe_mode {
+        let requested_tokens = split_describe_names(describe_text);
+        if requested_tokens.len() > 1 {
+            let emit_full_schema = explicit_full && !explicit_compact;
+            let mut items: Vec<Value> = Vec::with_capacity(requested_tokens.len());
+            let mut missing_names: Vec<String> = Vec::new();
+            let mut ambiguous_names: Vec<Value> = Vec::new();
+            let mut seen_resolved: HashSet<String> = HashSet::new();
+
+            for token in &requested_tokens {
+                let tok_low = token.to_lowercase();
+                let mut resolved = name_case.get(&tok_low).cloned();
+                if resolved.is_none() {
+                    let mut tail_matches: Vec<String> = name_case
+                        .values()
+                        .filter(|name| {
+                            mcp_tail_name(name).to_lowercase() == tok_low
+                                && (ns_filter.is_empty()
+                                    || namespace_matches_tool(&ns_filter, name, &ns_of(name)))
+                        })
+                        .cloned()
+                        .collect();
+                    tail_matches.sort();
+                    tail_matches.dedup();
+                    if tail_matches.len() == 1 {
+                        resolved = Some(tail_matches.remove(0));
+                    } else if tail_matches.len() > 1 {
+                        ambiguous_names.push(json!({
+                            "requested": token,
+                            "candidates": tail_matches,
+                        }));
+                        continue;
+                    }
+                }
+                let Some(exact_name) = resolved else {
+                    missing_names.push(token.clone());
+                    continue;
+                };
+                if !seen_resolved.insert(exact_name.clone()) {
+                    continue;
+                }
+                let Some(tool_ref) = indexed_catalog.get(&exact_name) else {
+                    missing_names.push(token.clone());
+                    continue;
+                };
+                let fn_obj = tool_ref
+                    .get("function")
+                    .and_then(Value::as_object)
+                    .or_else(|| tool_ref.as_object());
+                let desc = fn_obj
+                    .and_then(|f| f.get("description"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let raw_arguments_schema = fn_obj
+                    .and_then(|f| f.get("parameters"))
+                    .filter(|v| !v.is_null() && !v.as_object().is_some_and(Map::is_empty))
+                    .cloned()
+                    .unwrap_or_else(|| json!({"type": "object", "properties": {}}));
+                let arguments_schema = crate::schema::inline_schema_defs(&raw_arguments_schema);
+                let signature = format_ts_tool_signature(&exact_name, &arguments_schema, desc);
+
+                let mut item = Map::new();
+                item.insert("name".into(), Value::String(exact_name.clone()));
+                item.insert("namespace".into(), Value::String(ns_of(&exact_name)));
+                item.insert("signature".into(), Value::String(signature));
+                if let Some(notes) = extract_docstring_arg_notes(desc) {
+                    item.insert("notes".into(), Value::String(notes));
+                }
+                if emit_full_schema {
+                    item.insert("arguments_schema".into(), arguments_schema);
+                    item.insert("detail_level".into(), Value::String("full".into()));
+                }
+                items.push(Value::Object(item));
+            }
+
+            let mut out = Map::new();
+            out.insert("status".into(), Value::String("ok".into()));
+            out.insert("query".into(), Value::String(query_text.to_string()));
+            out.insert(
+                "namespace".into(),
+                if ns_filter.is_empty() {
+                    Value::Null
+                } else {
+                    Value::String(ns_filter.clone())
+                },
+            );
+            out.insert(
+                "detail_level".into(),
+                Value::String((if emit_full_schema { "full" } else { "describe" }).into()),
+            );
+            out.insert("total".into(), Value::Number((items.len() as u64).into()));
+            out.insert("items".into(), Value::Array(items));
+            if !missing_names.is_empty() {
+                out.insert(
+                    "missing_names".into(),
+                    Value::Array(missing_names.iter().cloned().map(Value::String).collect()),
+                );
+            }
+            if !ambiguous_names.is_empty() {
+                out.insert("ambiguous_names".into(), Value::Array(ambiguous_names));
+            }
+            out.insert(
+                "execute_with".into(),
+                Value::String(req.execution_gateway.to_string()),
+            );
+            out.insert("next_cursor".into(), Value::Null);
+            let notice = if missing_names.is_empty() {
+                format!(
+                    "Invoke any described tool via {} with matching arguments.",
+                    req.execution_gateway
+                )
+            } else {
+                format!(
+                    "Not found in this task's catalog: {}. Invoke matched tools via {}.",
+                    missing_names.join(", "),
+                    req.execution_gateway
+                )
+            };
+            out.insert("notice".into(), Value::String(notice));
+            return Value::Object(out);
+        }
+    }
+
+    let requested_full_schema = (describe_mode && !explicit_compact) || explicit_full;
 
     let mut exact_lookup_name: Option<String> = name_case.get(&qlower).cloned();
     let mut legacy_lookup_name = String::new();
@@ -510,22 +1179,29 @@ pub fn search_executable_catalog(req: &SearchRequest<'_>) -> Value {
         tool: &'a Value,
         ns: String,
         terms: Vec<String>,
+        already_disclosed: bool,
     }
 
     let mut docs: Vec<DocEntry<'_>> = Vec::new();
     for (name, tool) in &indexed_catalog {
-        if is_gateway_tool_name(name) || hidden_name_set.contains(name) {
+        if is_gateway_tool_name(name) || visible_name_set.contains(name) {
             continue;
+        }
+        let is_disclosed = disclosed_name_set.contains(name);
+        if is_disclosed
+            && !requested_full_schema
+            && exact_lookup_name.as_deref() != Some(name.as_str())
+        {
+            // Keep disclosed tools indexed separately so we can surface compact
+            // name-only `already_disclosed_matches` without re-emitting their
+            // signatures or schemas.
         }
         let fn_obj = tool
             .get("function")
             .and_then(Value::as_object)
             .or_else(|| tool.as_object());
         let ns = ns_of(name);
-        if !ns_filter.is_empty()
-            && ns != ns_filter
-            && !(ns_filter == "mcp" && name.starts_with("mcp__"))
-        {
+        if !namespace_matches_tool(&ns_filter, name, &ns) {
             continue;
         }
         let prop_names: String = fn_obj
@@ -568,6 +1244,7 @@ pub fn search_executable_catalog(req: &SearchRequest<'_>) -> Value {
             tool,
             ns,
             terms,
+            already_disclosed: is_disclosed,
         });
     }
 
@@ -650,9 +1327,7 @@ pub fn search_executable_catalog(req: &SearchRequest<'_>) -> Value {
         let namespace_exists = indexed_catalog
             .keys()
             .filter(|n| !is_gateway_tool_name(n))
-            .any(|name| {
-                ns_of(name) == ns_filter || (ns_filter == "mcp" && name.starts_with("mcp__"))
-            });
+            .any(|name| namespace_matches_tool(&ns_filter, name, &ns_of(name)));
         if !ns_filter.is_empty()
             && !namespace_exists
             && missing_name.is_empty()
@@ -671,8 +1346,20 @@ pub fn search_executable_catalog(req: &SearchRequest<'_>) -> Value {
                 "available_namespaces".into(),
                 Value::Array(available.iter().cloned().map(Value::String).collect()),
             );
+            let servers: Vec<String> = connected_mcp_servers.iter().cloned().collect();
+            if !servers.is_empty() {
+                out.insert(
+                    "available_mcp_servers".into(),
+                    Value::Array(servers.iter().cloned().map(Value::String).collect()),
+                );
+            }
+            let server_hint = if servers.is_empty() {
+                String::new()
+            } else {
+                format!(" (connected MCP servers: {})", servers.join(", "))
+            };
             notice.push_str(&format!(
-                " No tool in this task's catalog lives under namespace '{ns_filter}' — available namespaces: {}. Re-run the search without the namespace filter, or use one of these.",
+                " No tool in this task's catalog lives under namespace '{ns_filter}' — available namespaces: {}{server_hint}. Re-run the search without the namespace filter, or use one of these.",
                 available.join(", ")
             ));
         }
@@ -698,6 +1385,7 @@ pub fn search_executable_catalog(req: &SearchRequest<'_>) -> Value {
         name: String,
         tool: &'a Value,
         ns: String,
+        already_disclosed: bool,
     }
 
     let mut scored: Vec<ScoredRow<'_>> = Vec::new();
@@ -741,7 +1429,7 @@ pub fn search_executable_catalog(req: &SearchRequest<'_>) -> Value {
             score += 12.0;
         }
         if score > 0.0 {
-            if !ns_filter.is_empty() && doc.ns == ns_filter {
+            if !ns_filter.is_empty() && namespace_matches_tool(&ns_filter, &doc.name, &doc.ns) {
                 score += 2.0;
             }
             scored.push(ScoredRow {
@@ -750,6 +1438,7 @@ pub fn search_executable_catalog(req: &SearchRequest<'_>) -> Value {
                 name: doc.name.clone(),
                 tool: doc.tool,
                 ns: doc.ns.clone(),
+                already_disclosed: doc.already_disclosed,
             });
         }
     }
@@ -764,6 +1453,25 @@ pub fn search_executable_catalog(req: &SearchRequest<'_>) -> Value {
     if let Some(ref exact) = exact_lookup_name {
         scored.retain(|row| &row.name == exact);
     }
+
+    // Deduplicate across prior disclosures in compact mode: omit already-disclosed
+    // tools from `items` (so signatures never repeat) and instead record their exact
+    // names in `already_disclosed_matches` so the model knows they are already available.
+    let mut already_disclosed_matches: Vec<String> = Vec::new();
+    if !requested_full_schema && exact_lookup_name.is_none() {
+        let mut fresh: Vec<ScoredRow<'_>> = Vec::with_capacity(scored.len());
+        for row in scored {
+            if row.already_disclosed {
+                if !already_disclosed_matches.contains(&row.name) {
+                    already_disclosed_matches.push(row.name);
+                }
+            } else {
+                fresh.push(row);
+            }
+        }
+        scored = fresh;
+    }
+
     if !already_disclosed_name.is_empty()
         && !scored.iter().any(|row| row.name == already_disclosed_name)
     {
@@ -777,6 +1485,7 @@ pub fn search_executable_catalog(req: &SearchRequest<'_>) -> Value {
                     name: already_disclosed_name.clone(),
                     tool: disclosed_tool,
                     ns,
+                    already_disclosed: true,
                 },
             );
         }
@@ -789,8 +1498,12 @@ pub fn search_executable_catalog(req: &SearchRequest<'_>) -> Value {
         &[]
     };
 
+    let mut seen_item_names: HashSet<String> = HashSet::with_capacity(page_slice.len());
     let mut items: Vec<Value> = Vec::with_capacity(page_slice.len());
     for row in page_slice {
+        if !seen_item_names.insert(row.name.clone()) {
+            continue;
+        }
         let owned_tool;
         let tool_ref: &Value = if row.name == "run_command" {
             let proj =
@@ -818,13 +1531,14 @@ pub fn search_executable_catalog(req: &SearchRequest<'_>) -> Value {
             .as_ref()
             .and_then(Value::as_object)
             .or(raw_contract);
-        let detailed = exact_lookup_name.as_deref() == Some(row.name.as_str());
+        let is_exact_hit = exact_lookup_name.as_deref() == Some(row.name.as_str());
+        let emit_full_schema = is_exact_hit || requested_full_schema;
         let desc = fn_obj
             .and_then(|f| f.get("description"))
             .and_then(Value::as_str)
             .unwrap_or("");
         let summary = bounded_summary(desc, 240);
-        let arguments_schema = contract
+        let raw_arguments_schema = contract
             .and_then(|c| c.get("arguments_schema"))
             .filter(|v| !v.is_null() && !v.as_object().is_some_and(Map::is_empty))
             .or_else(|| {
@@ -834,30 +1548,31 @@ pub fn search_executable_catalog(req: &SearchRequest<'_>) -> Value {
             })
             .cloned()
             .unwrap_or_else(|| json!({"type": "object", "properties": {}}));
+        // Always compile `$defs`/`definitions`/`$ref` inline so neither TS signatures
+        // nor full `arguments_schema` ever emit unresolved `$ref` / `$defs`.
+        let arguments_schema = crate::schema::inline_schema_defs(&raw_arguments_schema);
+        let signature = format_ts_tool_signature(&row.name, &arguments_schema, desc);
 
-        let score_rounded = ((-row.neg_score) * 1_000_000.0).round() / 1_000_000.0;
         let mut item = Map::new();
         item.insert("name".into(), Value::String(row.name.clone()));
         item.insert("namespace".into(), Value::String(row.ns.clone()));
-        item.insert("summary".into(), Value::String(summary.clone()));
-        item.insert(
-            "arguments_schema".into(),
-            if detailed {
-                arguments_schema
-            } else {
-                compact_arguments_schema(&arguments_schema, false, 0)
-            },
-        );
-        item.insert("score".into(), json!(score_rounded));
-        item.insert(
-            "detail_level".into(),
-            Value::String((if detailed { "exact" } else { "compact" }).into()),
-        );
+        item.insert("signature".into(), Value::String(signature));
 
-        let declared = contract
-            .and_then(|c| c.get("decoded_result_schema"))
-            .or_else(|| tool_ref.get("decoded_result_schema"));
-        if detailed {
+        if emit_full_schema {
+            let score_rounded = ((-row.neg_score) * 1_000_000.0).round() / 1_000_000.0;
+            item.insert("summary".into(), Value::String(summary.clone()));
+            if let Some(notes) = extract_docstring_arg_notes(desc) {
+                item.insert("notes".into(), Value::String(notes));
+            }
+            item.insert("arguments_schema".into(), arguments_schema);
+            item.insert("score".into(), json!(score_rounded));
+            item.insert(
+                "detail_level".into(),
+                Value::String((if is_exact_hit { "exact" } else { "full" }).into()),
+            );
+            let declared = contract
+                .and_then(|c| c.get("decoded_result_schema"))
+                .or_else(|| tool_ref.get("decoded_result_schema"));
             if let Some(decl_val) = declared.filter(|v| !v.is_null()) {
                 if let Ok(cloned) = clone_decoded_result_schema(decl_val) {
                     item.insert("decoded_result_schema".into(), cloned);
@@ -885,7 +1600,7 @@ pub fn search_executable_catalog(req: &SearchRequest<'_>) -> Value {
                         .unwrap_or(false),
                 ),
             );
-            if detailed {
+            if emit_full_schema {
                 let help_src = cm
                     .get("help")
                     .and_then(Value::as_str)
@@ -912,6 +1627,13 @@ pub fn search_executable_catalog(req: &SearchRequest<'_>) -> Value {
         &already_disclosed_name,
         req.execution_gateway,
     );
+    let top_detail_level = if requested_full_schema {
+        "full"
+    } else if exact_lookup_name.is_some() {
+        "exact"
+    } else {
+        "compact"
+    };
     let mut out = Map::new();
     out.insert("status".into(), Value::String("ok".into()));
     out.insert("query".into(), Value::String(query_text.to_string()));
@@ -923,7 +1645,23 @@ pub fn search_executable_catalog(req: &SearchRequest<'_>) -> Value {
             Value::String(ns_filter.clone())
         },
     );
+    out.insert(
+        "detail_level".into(),
+        Value::String(top_detail_level.into()),
+    );
     out.insert("items".into(), Value::Array(items));
+    if !already_disclosed_matches.is_empty() {
+        out.insert(
+            "already_disclosed_matches".into(),
+            Value::Array(
+                already_disclosed_matches
+                    .iter()
+                    .cloned()
+                    .map(Value::String)
+                    .collect(),
+            ),
+        );
+    }
     out.insert(
         "execute_with".into(),
         Value::String(req.execution_gateway.to_string()),
@@ -959,7 +1697,13 @@ pub fn search_executable_catalog(req: &SearchRequest<'_>) -> Value {
             Value::String(already_disclosed_name.clone()),
         );
     }
-    if scored.is_empty() && !disclosed_name_set.is_empty() {
+    if scored.is_empty() && !already_disclosed_matches.is_empty() {
+        notice = format!(
+            "All matching tools were already disclosed earlier in this task ({}). Call them directly via {} by exact name, or pass describe=\"<tool_name>\" / include_schema=true to inspect their full JSON Schema.",
+            already_disclosed_matches.join(", "),
+            req.execution_gateway
+        );
+    } else if scored.is_empty() && !disclosed_name_set.is_empty() {
         notice.push_str(&disclosed_omitted_hint(req.execution_gateway));
     }
     if !legacy_lookup_name.is_empty() {
@@ -1108,15 +1852,17 @@ pub fn resolve_catalog_name_detail(
     let mut candidates: HashSet<String> = HashSet::new();
     for sep in ["::", "/", "."] {
         if let Some((ns, tail)) = attempted.rsplit_once(sep) {
-            let ns_low = ns.to_lowercase();
+            let ns_low = normalize_mcp_namespace_alias(&ns.to_lowercase());
+            let tail_low = tail.to_lowercase();
             for name in index.keys() {
-                if name == tail {
+                if name.to_lowercase() == tail_low || mcp_tail_name(name).to_lowercase() == tail_low
+                {
                     let known_ns = namespace_by_name
                         .get(name)
                         .and_then(Value::as_str)
                         .unwrap_or("")
                         .to_lowercase();
-                    if known_ns == ns_low {
+                    if namespace_matches_tool(&ns_low, name, &known_ns) {
                         candidates.insert(name.clone());
                     }
                 }
@@ -1892,6 +2638,9 @@ mod tests {
             namespace: "",
             limit: Some(5),
             cursor: "",
+            detail: "",
+            include_schema: false,
+            describe: "",
             namespace_by_name: &empty_map,
             search_text_by_name: &empty_map,
             contract_documents_by_name: &empty_map,
@@ -1902,7 +2651,12 @@ mod tests {
         };
         let res = search_executable_catalog(&req);
         assert_eq!(res["status"], "ok");
+        assert_eq!(res["detail_level"], "compact");
         assert_eq!(res["items"][0]["name"], "memory_search");
+        assert!(res["items"][0]["signature"]
+            .as_str()
+            .is_some_and(|s| s.contains("memory_search(query: string)")));
+        assert!(res["items"][0].get("arguments_schema").is_none());
     }
 
     #[test]

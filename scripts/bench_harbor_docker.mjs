@@ -68,7 +68,9 @@ function parseArgs(argv) {
     tofuCommandTimeout: 120,
     tofuArmTag: "tofu",
     model: "deepseek-v4.1-flash-1017",
+    creatorId: "",
     provider: "opencode_go",
+    piVersion: "1.10.0",
     reasoningEffort: "low",
     maxTokens: 32768,
     timeoutSec: 420,
@@ -99,7 +101,9 @@ function parseArgs(argv) {
     else if (a === "--tofu-command-timeout") opts.tofuCommandTimeout = Number(next());
     else if (a === "--tofu-arm-tag") opts.tofuArmTag = next();
     else if (a === "--model") opts.model = next();
+    else if (a === "--creator-id") opts.creatorId = next();
     else if (a === "--provider") opts.provider = next();
+    else if (a === "--pi-version") opts.piVersion = next();
     else if (a === "--reasoning-effort") opts.reasoningEffort = next();
     else if (a === "--max-tokens") opts.maxTokens = Number(next());
     else if (a === "--timeout-sec") opts.timeoutSec = Number(next());
@@ -127,7 +131,9 @@ function parseArgs(argv) {
           "  --tofu-command-timeout <sec>   ToFu --command-timeout default per-command cap (0 to omit, default: 120)",
           "  --tofu-arm-tag <tag>           Wire log tag for tofu arm (default: tofu)",
           "  --model <id>                   Pinned model ID (default: deepseek-v4.1-flash-1017)",
+          "  --creator-id <id>              Optional model creator ID hint (auto-inferred if omitted)",
           "  --provider <id>                Pinned provider ID (default: opencode_go)",
+          "  --pi-version <ver>             Pi version label for Harbor metadata (default: 1.10.0)",
           "  --reasoning-effort <lvl>       Reasoning effort for both arms (default: low)",
           "  --max-tokens <n>               Max output tokens per round for both arms (default: 32768)",
           "  --timeout-sec <n>              Hard per-task wall-clock timeout in seconds (default: 420)",
@@ -145,6 +151,26 @@ function parseArgs(argv) {
     }
   }
   return opts;
+}
+
+export function inferCreatorId(model, explicitCreatorId = "") {
+  if (explicitCreatorId) return explicitCreatorId;
+  const m = String(model || "").toLowerCase();
+  if (m.startsWith("deepseek")) return "deepseek";
+  if (m.startsWith("muse-") || m.startsWith("llama")) return "meta";
+  if (m.startsWith("claude")) return "anthropic";
+  if (m.startsWith("gpt-") || m.startsWith("o1") || m.startsWith("o3") || m.startsWith("o4")) return "openai";
+  if (m.startsWith("gemini")) return "google";
+  if (m.startsWith("glm-")) return "zhipu";
+  if (m.startsWith("qwen")) return "alibaba";
+  if (m.startsWith("kimi")) return "moonshot";
+  if (m.startsWith("minimax")) return "minimax";
+  if (m.startsWith("grok")) return "xai";
+  return "";
+}
+
+export function normalizeExpectedModelBase(expectedModel) {
+  return String(expectedModel || "").replace(/-\d{4}$/, "");
 }
 
 function sha256(input) {
@@ -295,7 +321,7 @@ export function startWireProxy(opts, logDir) {
             const parsed = JSON.parse(resp.body.toString("utf8"));
             const gotModel = String(parsed?.model || "");
             const gotBilling = parsed?.usage?.opencode?.billing_source || null;
-            const baseModel = String(expectedModel || "").replace(/-\d{4}$/, "");
+            const baseModel = normalizeExpectedModelBase(expectedModel);
             if (!gotBilling || (baseModel && !gotModel.includes(baseModel))) {
               wrongModelFallback = true;
               console.error(`[wire-proxy] rejected fallback (attempt ${attempt}): model=${gotModel} billing=${gotBilling}`);
@@ -359,11 +385,12 @@ export function startWireProxy(opts, logDir) {
 
         if (opts.model) parsedReq.model = opts.model;
         if (opts.provider) {
+          const creatorId = inferCreatorId(opts.model, opts.creatorId);
           parsedReq.preferred_provider_id = opts.provider;
           parsedReq.tofu = {
             ...(parsedReq.tofu || {}),
             preferred_provider_id: opts.provider,
-            creator_id: "deepseek",
+            ...(creatorId ? { creator_id: creatorId } : {}),
             allow_cross_model_fallback: false,
           };
         }
@@ -688,7 +715,7 @@ class PiBenchAgent(BaseInstalledAgent):
     @override
     def name() -> str: return "pi-bench"
     @override
-    def version(self) -> str | None: return self._version or "0.74.2"
+    def version(self) -> str | None: return self._version or os.environ.get("PI_BENCH_VERSION", "1.10.0")
     @override
     async def install(self, environment: BaseEnvironment) -> None:
         tar_path = Path(os.environ["PI_RUNTIME_TAR"]).resolve()
@@ -711,19 +738,20 @@ class PiBenchAgent(BaseInstalledAgent):
             "baseUrl": f"{os.environ['WIRE_PROXY_BASE_URL'].rstrip('/')}/s/{arm}/{task}/{sess}/v1",
             "api": "openai-completions", "apiKey": "harbor-local",
             "compat": {"supportsDeveloperRole": False, "supportsReasoningEffort": True, "maxTokensField": "max_tokens"},
-            "models": [{"id": model, "name": model, "reasoning": True, "input": ["text"], "contextWindow": 1000000, "maxTokens": max_tokens, "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0}}],
+            "models": [{"id": model, "name": model, "reasoning": True, "thinkingLevelMap": {"minimal": "minimal", "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "max"}, "input": ["text"], "contextWindow": 1048576, "maxTokens": max_tokens, "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0}}],
         }}}
         with tempfile.TemporaryDirectory() as td:
             (Path(td) / "instruction.txt").write_text(instruction, encoding="utf-8")
             (Path(td) / "models.json").write_text(json.dumps(models, indent=2), encoding="utf-8")
-            await environment.exec("mkdir -p /logs/agent/pi-config", user="root")
+            await environment.exec("mkdir -p /logs/agent/pi-config && chmod 0777 /logs/agent/pi-config", user="root")
             await environment.upload_file(Path(td) / "instruction.txt", "/logs/agent/instruction.txt")
             await environment.upload_file(Path(td) / "models.json", "/logs/agent/pi-config/models.json")
+            await environment.exec("chmod 0644 /logs/agent/instruction.txt /logs/agent/pi-config/models.json", user="root")
         inner = (
-            f"PI_CODING_AGENT_DIR=/logs/agent/pi-config PATH=\\"/opt/harbor-pi/bin:$PATH\\" "
+            f"PI_OFFLINE=1 PI_CODING_AGENT_DIR=/logs/agent/pi-config PATH=\\"/opt/harbor-pi/bin:$PATH\\" "
             f"exec /opt/harbor-pi/bin/node /opt/harbor-pi/node_modules/.bin/pi -p --mode json "
             f"--provider tofu-bench --model {shlex.quote(model)} --thinking {shlex.quote(reasoning)} "
-            f"--no-extensions --no-skills --no-prompt-templates --no-themes --no-context-files --offline --no-session "
+            f"--no-extensions --no-mcp --no-skills --no-prompt-templates --no-themes --no-context-files --no-session "
             f"< /logs/agent/instruction.txt > /logs/agent/pi.jsonl 2> /logs/agent/pi.stderr"
         )
         t0 = time.monotonic()
@@ -814,14 +842,16 @@ function detectBridgeGateway(useSgDocker) {
   return (r.stdout || "").trim() || "172.17.0.1";
 }
 
-function summarizeWireSession(wirePath) {
+function summarizeWireSession(wirePath, expectedModel = "deepseek-v4.1-flash-1017") {
   if (!wirePath || !fs.existsSync(wirePath)) return null;
   const rows = fs.readFileSync(wirePath, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l));
   if (rows.length === 0) return null;
   const t1 = rows[0];
+  const baseModel = normalizeExpectedModelBase(expectedModel);
   let totalPrompt = 0, totalCached = 0, totalComp = 0, totalReason = 0;
   let laterPrompt = 0, laterCached = 0, prefixStable = 0, followTurns = 0;
   let toolCalls = 0, permDenied = 0, badModel = 0, nonGo = 0, httpErr = 0, allowance = 0;
+  let reasoningSentCount = 0;
   for (let i = 0; i < rows.length; i++) {
     const r = rows[i];
     totalPrompt += r.prompt_tokens || 0;
@@ -829,7 +859,8 @@ function summarizeWireSession(wirePath) {
     totalComp += r.completion_tokens || 0;
     totalReason += r.reasoning_tokens || 0;
     allowance += r.opencode_allowance || 0;
-    if (!String(r.resp_model || "").includes("deepseek-v4.1-flash")) badModel++;
+    if (r.wire_reasoning_effort != null) reasoningSentCount++;
+    if (baseModel && !String(r.resp_model || "").includes(baseModel)) badModel++;
     if (!r.opencode_billing_source) nonGo++;
     if (!r.http_status || r.http_status >= 400 || r.error) httpErr++;
     if (i > 0) {
@@ -850,6 +881,9 @@ function summarizeWireSession(wirePath) {
     turn1_sys_bytes: t1.system_bytes || 0,
     turn1_tools_count: t1.tools_count || 0,
     turn1_tools_bytes: t1.tools_bytes || 0,
+    turn1_raw_request_bytes: t1.raw_request_bytes || 0,
+    wire_reasoning_effort_turns: reasoningSentCount,
+    wire_reasoning_effort_t1: t1.wire_reasoning_effort ?? null,
     total_prompt_tokens: totalPrompt,
     total_cached_tokens: totalCached,
     total_completion_tokens: totalComp,
@@ -866,6 +900,151 @@ function summarizeWireSession(wirePath) {
   };
 }
 
+export function aggregateDuelSummary(opts, taskIds, jobsDir, wireDir) {
+  const summary = {
+    generated_at: new Date().toISOString(),
+    model: opts.model,
+    creator_id: inferCreatorId(opts.model, opts.creatorId),
+    provider: opts.provider,
+    reasoning_effort: opts.reasoningEffort,
+    max_tokens: opts.maxTokens,
+    timeout_sec: opts.timeoutSec,
+    tasks: taskIds,
+    arms: {},
+  };
+  for (const arm of opts.arms) {
+    const wireArmTag = arm === "pi" ? "pi" : opts.tofuArmTag;
+    const jobDir = path.join(jobsDir, `arm-${arm}`);
+    const perTask = {};
+    let solved = 0, ctrfPassed = 0, ctrfTotal = 0, atifValid = 0, atifChecked = 0, timedOutCount = 0;
+    let totalTurns = 0, totalTools = 0, totalPrompt = 0, totalCached = 0, laterPrompt = 0, laterCached = 0;
+    let totalComp = 0, totalReason = 0, prefixStable = 0, followTurns = 0, permDenied = 0;
+    let badModel = 0, nonGo = 0, httpErr = 0, allowance = 0, t1PromptSum = 0, t1Count = 0;
+    let t1SysBytes = 0, t1ToolsBytes = 0, t1ToolsCount = 0, totalElapsedMs = 0, exceptions = 0;
+    const trialEntries = fs.existsSync(jobDir)
+      ? fs.readdirSync(jobDir, { withFileTypes: true }).filter((d) => d.isDirectory())
+      : [];
+    for (const taskId of taskIds) {
+      const trialDirEntry = trialEntries.find((d) => d.name === taskId || d.name.startsWith(`${taskId}__`));
+      const trialDir = trialDirEntry ? path.join(jobDir, trialDirEntry.name) : null;
+      let reward = null, exception = null, ctrf = null, runMeta = null;
+      if (trialDir) {
+        const resPath = path.join(trialDir, "result.json");
+        if (fs.existsSync(resPath)) {
+          try {
+            const r = JSON.parse(fs.readFileSync(resPath, "utf8"));
+            reward = r?.verifier_result?.rewards?.reward ?? null;
+            exception = r?.exception_info ?? null;
+          } catch {}
+        }
+        const ctrfPath = path.join(trialDir, "verifier", "ctrf.json");
+        if (fs.existsSync(ctrfPath)) {
+          try {
+            const c = JSON.parse(fs.readFileSync(ctrfPath, "utf8"));
+            const s = c?.results?.summary || {};
+            ctrf = { passed: s.passed || 0, failed: s.failed || 0, tests: s.tests || 0 };
+          } catch {}
+        }
+        const metaPath = path.join(trialDir, "agent", "run_meta.json");
+        if (fs.existsSync(metaPath)) {
+          try {
+            runMeta = JSON.parse(fs.readFileSync(metaPath, "utf8"));
+          } catch {}
+        }
+      }
+      const sessId = runMeta?.session_id;
+      let wirePath = sessId ? path.join(wireDir, wireArmTag, taskId, sessId, "wire.jsonl") : null;
+      if (!wirePath || !fs.existsSync(wirePath)) {
+        const taskWireRoot = path.join(wireDir, wireArmTag, taskId);
+        if (fs.existsSync(taskWireRoot)) {
+          const sessions = fs.readdirSync(taskWireRoot).sort();
+          const lastSess = sessions[sessions.length - 1];
+          if (lastSess) wirePath = path.join(taskWireRoot, lastSess, "wire.jsonl");
+        }
+      }
+      const wire = summarizeWireSession(wirePath, opts.model);
+      if (reward === 1 || reward === 1.0) solved++;
+      if (exception) exceptions++;
+      if (ctrf) {
+        ctrfPassed += ctrf.passed;
+        ctrfTotal += ctrf.tests;
+      }
+      if (runMeta?.timed_out) timedOutCount++;
+      if (runMeta?.elapsed_ms) totalElapsedMs += runMeta.elapsed_ms;
+      if (runMeta?.atif) {
+        atifChecked++;
+        if (runMeta.atif.valid) atifValid++;
+      }
+      if (wire) {
+        totalTurns += wire.turns;
+        totalTools += wire.tool_calls;
+        totalPrompt += wire.total_prompt_tokens;
+        totalCached += wire.total_cached_tokens;
+        laterPrompt += Math.max(0, wire.total_prompt_tokens - wire.turn1_prompt_tokens);
+        // Recompute Turn-2+ cached accurately from wire rows
+        const rows = fs.readFileSync(wirePath, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l));
+        for (let i = 1; i < rows.length; i++) laterCached += rows[i].cached_tokens || 0;
+        totalComp += wire.total_completion_tokens;
+        totalReason += wire.total_reasoning_tokens;
+        prefixStable += wire.prefix_stable_turns;
+        followTurns += wire.total_follow_turns;
+        permDenied += wire.permission_denied_results;
+        badModel += wire.bad_model_turns;
+        nonGo += wire.non_go_turns;
+        httpErr += wire.http_error_turns;
+        allowance += wire.opencode_allowance_sum;
+        t1PromptSum += wire.turn1_prompt_tokens;
+        t1Count++;
+        t1SysBytes = wire.turn1_sys_bytes;
+        t1ToolsBytes = wire.turn1_tools_bytes;
+        t1ToolsCount = wire.turn1_tools_count;
+      }
+      perTask[taskId] = { reward, exception, ctrf, run_meta: runMeta, wire };
+    }
+    const turnsList = Object.values(perTask).map((t) => t.wire?.turns || 0).sort((a, b) => a - b);
+    const mid = Math.floor(turnsList.length / 2);
+    const medianTurns = turnsList.length === 0 ? 0 : turnsList.length % 2 === 1 ? turnsList[mid] : Number(((turnsList[mid - 1] + turnsList[mid]) / 2).toFixed(2));
+    summary.arms[arm] = {
+      tasks_count: taskIds.length,
+      solved,
+      solve_rate_pct: taskIds.length ? Number(((solved / taskIds.length) * 100).toFixed(2)) : 0,
+      ctrf_passed: ctrfPassed,
+      ctrf_total: ctrfTotal,
+      ctrf_pass_rate_pct: ctrfTotal ? Number(((ctrfPassed / ctrfTotal) * 100).toFixed(2)) : 0,
+      timed_out_count: timedOutCount,
+      exceptions,
+      atif_valid: atifValid,
+      atif_checked: atifChecked,
+      total_turns: totalTurns,
+      mean_turns: taskIds.length ? Number((totalTurns / taskIds.length).toFixed(2)) : 0,
+      median_turns: medianTurns,
+      total_tool_calls: totalTools,
+      mean_tool_calls: taskIds.length ? Number((totalTools / taskIds.length).toFixed(2)) : 0,
+      turn1_sys_bytes: t1SysBytes,
+      turn1_tools_count: t1ToolsCount,
+      turn1_tools_bytes: t1ToolsBytes,
+      avg_turn1_prompt_tokens: t1Count ? Number((t1PromptSum / t1Count).toFixed(1)) : 0,
+      total_prompt_tokens: totalPrompt,
+      total_cached_tokens: totalCached,
+      total_completion_tokens: totalComp,
+      total_reasoning_tokens: totalReason,
+      overall_cache_hit_pct: totalPrompt ? Number(((totalCached / totalPrompt) * 100).toFixed(2)) : 0,
+      turn2plus_cache_hit_pct: laterPrompt ? Number(((laterCached / laterPrompt) * 100).toFixed(2)) : 0,
+      prefix_stable_turns: prefixStable,
+      total_follow_turns: followTurns,
+      prefix_stable_pct: followTurns ? Number(((prefixStable / followTurns) * 100).toFixed(2)) : 100,
+      permission_denied_results: permDenied,
+      bad_model_turns: badModel,
+      non_go_turns: nonGo,
+      http_error_turns: httpErr,
+      opencode_allowance_sum: Number(allowance.toFixed(6)),
+      sum_task_elapsed_sec: Number((totalElapsedMs / 1000).toFixed(1)),
+      per_task: perTask,
+    };
+  }
+  return summary;
+}
+
 async function runSelfTest() {
   const tmp = fs.mkdtempSync(path.join(process.env.TMPDIR || os.tmpdir(), "tofu-harbor-selftest-"));
   try {
@@ -879,7 +1058,7 @@ async function runSelfTest() {
     if (!adapterSrc.includes("class TofuBenchAgent") || !adapterSrc.includes("Trajectory.model_validate_json") || !adapterSrc.includes("exec /usr/local/bin/tofu run")) {
       throw new Error("ephemeral Harbor adapter template missing required invariants");
     }
-    // 3. Validate wire proxy + strict model pin + byte-strict prefix stability + SSE bridge against mock upstream
+    // 3. Validate wire proxy + strict model pin + creator_id auto-inference + byte-strict prefix stability + SSE bridge against mock upstream
     let mockTurn = 0;
     const mockUpstream = http.createServer(async (req, res) => {
       const chunks = [];
@@ -889,11 +1068,15 @@ async function runSelfTest() {
         res.writeHead(400, { "content-type": "application/json" });
         return res.end(JSON.stringify({ error: { message: "missing allow_cross_model_fallback=false" } }));
       }
+      if (body.tofu?.creator_id !== "meta") {
+        res.writeHead(400, { "content-type": "application/json" });
+        return res.end(JSON.stringify({ error: { message: `expected creator_id=meta, got ${body.tofu?.creator_id}` } }));
+      }
       mockTurn++;
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify({
         id: `mock-${mockTurn}`,
-        model: "deepseek-v4.1-flash",
+        model: "muse-ember-1.1",
         choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", reasoning_content: "ok", content: "done" } }],
         usage: {
           prompt_tokens: mockTurn === 1 ? 1000 : 1200,
@@ -908,21 +1091,21 @@ async function runSelfTest() {
     const upPort = mockUpstream.address().port;
     const wireDir = path.join(tmp, "wire");
     const proxy = await startWireProxy(
-      { upstream: `http://127.0.0.1:${upPort}`, model: "deepseek-v4.1-flash-1017", provider: "opencode_go", maxUpstreamConc: 2 },
+      { upstream: `http://127.0.0.1:${upPort}`, model: "muse-ember-1.1", creatorId: "", provider: "opencode_go", maxUpstreamConc: 2 },
       wireDir,
     );
     try {
       const base = `http://127.0.0.1:${proxy.port}/s/tofu/mock-task/sess-1/v1/chat/completions`;
       const m1 = [{ role: "system", content: "sys" }, { role: "user", content: "hi" }];
-      const r1 = await fetch(base, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ model: "deepseek-v4.1-flash-1017", stream: true, messages: m1, tools: [] }) });
+      const r1 = await fetch(base, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ model: "muse-ember-1.1", reasoning_effort: "max", stream: true, messages: m1, tools: [] }) });
       const sse1 = await r1.text();
       if (!sse1.includes("data: [DONE]") || !sse1.includes('"reasoning_content":"ok"')) {
         throw new Error(`unexpected SSE bridge output: ${sse1}`);
       }
       const m2 = [...m1, { role: "assistant", content: "done" }, { role: "user", content: "next" }];
-      await (await fetch(base, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ model: "deepseek-v4.1-flash-1017", stream: false, messages: m2, tools: [] }) })).text();
-      const s = summarizeWireSession(path.join(wireDir, "tofu", "mock-task", "sess-1", "wire.jsonl"));
-      if (!s || s.turns !== 2 || s.prefix_stable_turns !== 1 || s.total_follow_turns !== 1 || s.bad_model_turns !== 0 || s.non_go_turns !== 0) {
+      await (await fetch(base, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ model: "muse-ember-1.1", reasoning_effort: "max", stream: false, messages: m2, tools: [] }) })).text();
+      const s = summarizeWireSession(path.join(wireDir, "tofu", "mock-task", "sess-1", "wire.jsonl"), "muse-ember-1.1");
+      if (!s || s.turns !== 2 || s.prefix_stable_turns !== 1 || s.total_follow_turns !== 1 || s.bad_model_turns !== 0 || s.non_go_turns !== 0 || s.wire_reasoning_effort_turns !== 2 || s.wire_reasoning_effort_t1 !== "max") {
         throw new Error(`unexpected wire summary: ${JSON.stringify(s)}`);
       }
     } finally {
@@ -1022,19 +1205,33 @@ async function main() {
         TOFU_BENCH_COMMAND_TIMEOUT: String(opts.tofuCommandTimeout || 0),
         TOFU_BENCH_ARM_TAG: isPi ? "pi" : opts.tofuArmTag,
         PI_BENCH_ARM_TAG: "pi",
+        PI_BENCH_VERSION: opts.piVersion,
         BENCH_MODEL: opts.model,
         BENCH_REASONING_EFFORT: opts.reasoningEffort,
         BENCH_MAX_TOKENS: String(opts.maxTokens),
         BENCH_AGENT_TIMEOUT_SEC: String(opts.timeoutSec),
         OPENAI_API_KEY: "harbor-local",
       };
+      const armStart = Date.now();
       await new Promise((resolve) => {
         const child = opts.useSgDocker
           ? spawn("sg", ["docker", "-c", harborArgs.map(shQuote).join(" ")], { env, stdio: "inherit" })
           : spawn(harborArgs[0], harborArgs.slice(1), { env, stdio: "inherit" });
         child.on("close", resolve);
       });
+      fs.writeFileSync(
+        path.join(opts.outDir, `arm-${arm}-wallclock.json`),
+        JSON.stringify({ arm, wall_clock_sec: Number(((Date.now() - armStart) / 1000).toFixed(1)) }, null, 2),
+      );
     }
+    const summary = aggregateDuelSummary(opts, taskIds, jobsDir, wireDir);
+    for (const arm of opts.arms) {
+      const wcPath = path.join(opts.outDir, `arm-${arm}-wallclock.json`);
+      if (fs.existsSync(wcPath) && summary.arms[arm]) {
+        summary.arms[arm].job_wall_clock_sec = JSON.parse(fs.readFileSync(wcPath, "utf8")).wall_clock_sec;
+      }
+    }
+    fs.writeFileSync(path.join(opts.outDir, "duel_summary.json"), JSON.stringify(summary, null, 2));
   } finally {
     proxy.server.close();
     fs.rmSync(scratch, { recursive: true, force: true });

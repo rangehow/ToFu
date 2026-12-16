@@ -20,6 +20,7 @@
 import { request } from '../../api/transport';
 import { featureRegistry } from '../../feature-registry';
 import { escapeHtml } from '../../html-safety';
+import { t } from '../../i18n';
 import type {
   ModelRoutingInferenceProfile,
   ModelRoutingMediaPricing,
@@ -143,6 +144,7 @@ let _stgModelCatalogQuery = '';
 
 let _autoDiscoveryStatus: AutoDiscoveryStatus | null = null;
 let _autoDiscoveryLoaded = false;
+let _autoDiscoveryLoadFailed = false;
 let _autoDiscoveryBusy = false;
 let _autoDiscoveryToggleBusy = false;
 let _autoDiscoveryNotice = '';
@@ -150,12 +152,14 @@ let _autoDiscoveryError = '';
 let _autoDiscoveryGeneration = 0;
 
 function formatShortCatalogVersion(status: AutoDiscoveryStatus | null): string {
-  if (!status) return '内置目录';
+  if (!status) return t('modelCatalog.cloud.sourceBuiltin');
   if (status.source === 'cloud_overlay' && status.catalog_version) {
     return status.catalog_version;
   }
   const digest = typeof status.catalog_digest === 'string' ? status.catalog_digest.slice(0, 8) : '';
-  return digest ? `内置 (${digest})` : '内置目录';
+  return digest
+    ? `${t('modelCatalog.cloud.sourceBuiltin')} (${digest})`
+    : t('modelCatalog.cloud.sourceBuiltin');
 }
 
 function formatDiscoveryCounts(
@@ -169,19 +173,25 @@ function formatDiscoveryCounts(
   },
 ): string {
   const parts: string[] = [
-    `发现 ${counts.discovered} 个新模型`,
-    `认证升级 ${counts.upgraded + counts.confirmed} 个`,
+    t('modelCatalog.autoDiscovery.summary', {
+      discovered: counts.discovered,
+      upgraded: counts.upgraded + counts.confirmed,
+      version: counts.version,
+    }),
   ];
-  if (counts.surfaced > 0) parts.push(`新增精选供应 ${counts.surfaced} 个`);
-  if (counts.scanned > 0) parts.push(`扫描 ${counts.scanned} 个服务商`);
-  parts.push(`云目录版本 ${counts.version}`);
+  if (counts.surfaced > 0) {
+    parts.push(t('modelCatalog.autoDiscovery.surfaced', { count: counts.surfaced }));
+  }
+  if (counts.scanned > 0) {
+    parts.push(t('modelCatalog.autoDiscovery.scanned', { count: counts.scanned }));
+  }
   return parts.join(' · ');
 }
 
 function formatEpochShort(epochSeconds: number | null | undefined): string {
   if (!epochSeconds || !Number.isFinite(epochSeconds)) return '';
   try {
-    return new Date(epochSeconds * 1000).toLocaleString(undefined, {
+    return new Date(epochSeconds * 1000).toLocaleString(document.documentElement.lang || undefined, {
       month: '2-digit',
       day: '2-digit',
       hour: '2-digit',
@@ -194,15 +204,18 @@ function formatEpochShort(epochSeconds: number | null | undefined): string {
 
 async function fetchAutoDiscoveryStatus(): Promise<void> {
   const generation = ++_autoDiscoveryGeneration;
+  _autoDiscoveryLoadFailed = false;
   try {
     const status = await request<AutoDiscoveryStatus>(CATALOG_STATUS_PATH);
     if (generation !== _autoDiscoveryGeneration) return;
     _autoDiscoveryStatus = status || null;
     _autoDiscoveryLoaded = true;
+    _autoDiscoveryLoadFailed = false;
     renderAutoDiscoveryStrip();
   } catch {
     if (generation !== _autoDiscoveryGeneration) return;
     _autoDiscoveryLoaded = true;
+    _autoDiscoveryLoadFailed = true;
     renderAutoDiscoveryStrip();
   }
 }
@@ -220,12 +233,15 @@ async function toggleAutoDiscoveryPreference(enabled: boolean): Promise<void> {
     });
     if (generation !== _autoDiscoveryGeneration) return;
     if (result?.status) _autoDiscoveryStatus = result.status;
+    _autoDiscoveryLoadFailed = false;
     _autoDiscoveryNotice = enabled
-      ? '已开启自动发现新模型：启动与每日检测将自动同步新上线模型。'
-      : '已关闭自动发现新模型：仅在手动点击同步时拉取新模型。';
+      ? t('modelCatalog.autoDiscovery.enabledNotice')
+      : t('modelCatalog.autoDiscovery.disabledNotice');
   } catch (error) {
     if (generation !== _autoDiscoveryGeneration) return;
-    _autoDiscoveryError = error instanceof Error ? error.message : String(error || '设置更新失败');
+    _autoDiscoveryError = error instanceof Error && error.message
+      ? error.message
+      : t('modelCatalog.autoDiscovery.toggleFailed');
   } finally {
     if (generation === _autoDiscoveryGeneration) {
       _autoDiscoveryToggleBusy = false;
@@ -249,6 +265,7 @@ async function triggerOneClickDiscoverAndSync(): Promise<void> {
     if (generation !== _autoDiscoveryGeneration) return;
     if (result?.status) _autoDiscoveryStatus = result.status;
     _autoDiscoveryLoaded = true;
+    _autoDiscoveryLoadFailed = false;
     const version = formatShortCatalogVersion(result?.status ?? _autoDiscoveryStatus);
     _autoDiscoveryNotice = formatDiscoveryCounts({
       discovered: Number(result?.discovered_models ?? 0),
@@ -266,7 +283,9 @@ async function triggerOneClickDiscoverAndSync(): Promise<void> {
     }
   } catch (error) {
     if (generation !== _autoDiscoveryGeneration) return;
-    _autoDiscoveryError = error instanceof Error ? error.message : String(error || '发现与同步失败');
+    _autoDiscoveryError = error instanceof Error && error.message
+      ? error.message
+      : t('modelCatalog.autoDiscovery.syncFailed');
   } finally {
     if (generation === _autoDiscoveryGeneration) {
       _autoDiscoveryBusy = false;
@@ -287,7 +306,7 @@ function renderAutoDiscoveryStrip(): void {
   if (!bar) {
     bar = document.createElement('section');
     bar.id = 'stgModelAutoDiscoveryBar';
-    bar.className = 'stg-mc-cloud-bar';
+    bar.className = 'stg-mc-cloud-bar stg-mc-autodiscovery-bar';
     list.parentElement?.insertBefore(bar, list);
   }
   bar.replaceChildren();
@@ -295,6 +314,9 @@ function renderAutoDiscoveryStrip(): void {
   const status = _autoDiscoveryStatus;
   const enabled = status?.auto_discovery_enabled !== false;
   const isCloud = status?.source === 'cloud_overlay';
+  bar.dataset.state = !_autoDiscoveryLoaded
+    ? 'loading'
+    : (_autoDiscoveryError || _autoDiscoveryLoadFailed || status?.last_error) ? 'error' : 'ready';
 
   const main = document.createElement('div');
   main.className = 'stg-mc-cloud-main';
@@ -304,35 +326,37 @@ function renderAutoDiscoveryStrip(): void {
 
   const title = document.createElement('strong');
   title.className = 'stg-mc-cloud-title';
-  title.textContent = '自动发现新模型';
+  title.textContent = t('modelCatalog.autoDiscovery.title');
   titleRow.appendChild(title);
 
   const toggleLabel = document.createElement('label');
-  toggleLabel.style.cssText = 'display:inline-flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;user-select:none;';
+  toggleLabel.className = 'stg-mc-auto-toggle';
   const toggleInput = document.createElement('input');
   toggleInput.type = 'checkbox';
   toggleInput.checked = enabled;
   toggleInput.disabled = _autoDiscoveryToggleBusy || _autoDiscoveryBusy;
-  toggleInput.setAttribute('aria-label', '自动发现新模型');
+  toggleInput.setAttribute('aria-label', t('modelCatalog.autoDiscovery.title'));
   toggleInput.addEventListener('change', () => {
     void toggleAutoDiscoveryPreference(toggleInput.checked);
   });
   const toggleText = document.createElement('span');
-  toggleText.textContent = enabled ? '已开启' : '已关闭';
+  toggleText.textContent = enabled
+    ? t('modelCatalog.autoDiscovery.enabled')
+    : t('modelCatalog.autoDiscovery.disabled');
   toggleLabel.append(toggleInput, toggleText);
   titleRow.appendChild(toggleLabel);
 
   const versionPill = document.createElement('span');
   versionPill.className = `stg-mc-cloud-pill ${isCloud ? 'is-cloud' : 'is-builtin'}`;
   versionPill.textContent = isCloud
-    ? `云目录 ${status?.catalog_version || '—'}`
+    ? t('modelCatalog.cloud.sourceCloud', { version: status?.catalog_version || '—' })
     : formatShortCatalogVersion(status);
   titleRow.appendChild(versionPill);
 
   if (isCloud && status?.signature_verified) {
     const verified = document.createElement('span');
     verified.className = 'stg-mc-cloud-pill is-verified';
-    verified.textContent = 'Ed25519 已验签';
+    verified.textContent = t('modelCatalog.cloud.verifiedBadge');
     titleRow.appendChild(verified);
   }
 
@@ -341,12 +365,19 @@ function renderAutoDiscoveryStrip(): void {
   const meta = document.createElement('span');
   meta.className = 'stg-mc-cloud-meta';
   const metaParts: string[] = [];
-  if (status) {
+  if (!_autoDiscoveryLoaded) {
+    metaParts.push(t('modelCatalog.autoDiscovery.loading'));
+  } else if (status) {
     if (typeof status.model_count === 'number' && typeof status.pricing_count === 'number') {
-      metaParts.push(`${status.model_count} 个目录模型 · ${status.pricing_count} 条官方报价`);
+      metaParts.push(t('modelCatalog.cloud.countsDetail', {
+        models: status.model_count,
+        pricing: status.pricing_count,
+      }));
     }
     const lastTime = formatEpochShort(status.last_live_discovery_at ?? status.synced_at);
-    if (lastTime) metaParts.push(`上次检测 ${lastTime}`);
+    if (lastTime) {
+      metaParts.push(t('modelCatalog.autoDiscovery.lastChecked', { time: lastTime }));
+    }
     const sum = status.last_discovery_summary;
     if (sum?.ran_at && !_autoDiscoveryNotice) {
       metaParts.push(formatDiscoveryCounts({
@@ -359,7 +390,7 @@ function renderAutoDiscoveryStrip(): void {
       }));
     }
   } else {
-    metaParts.push('启动自动对齐内置目录 + 定时扫描已连接服务商 /models + 公开元数据补全');
+    metaParts.push(t('modelCatalog.autoDiscovery.subtitle'));
   }
   meta.textContent = metaParts.join(' · ');
   main.appendChild(meta);
@@ -367,12 +398,25 @@ function renderAutoDiscoveryStrip(): void {
   if (_autoDiscoveryNotice) {
     const notice = document.createElement('span');
     notice.className = 'stg-mc-cloud-notice';
+    notice.setAttribute('role', 'status');
     notice.textContent = _autoDiscoveryNotice;
     main.appendChild(notice);
   } else if (_autoDiscoveryError) {
     const err = document.createElement('span');
     err.className = 'stg-mc-cloud-error';
+    err.setAttribute('role', 'alert');
     err.textContent = _autoDiscoveryError;
+    main.appendChild(err);
+  } else if (_autoDiscoveryLoadFailed) {
+    const err = document.createElement('span');
+    err.className = 'stg-mc-cloud-error';
+    err.setAttribute('role', 'status');
+    err.textContent = t('modelCatalog.autoDiscovery.statusFailed');
+    main.appendChild(err);
+  } else if (status?.last_error) {
+    const err = document.createElement('span');
+    err.className = 'stg-mc-cloud-error';
+    err.textContent = status.last_error;
     main.appendChild(err);
   }
 
@@ -380,12 +424,21 @@ function renderAutoDiscoveryStrip(): void {
   syncBtn.type = 'button';
   syncBtn.className = 'stg-mc-cloud-sync-btn';
   syncBtn.disabled = _autoDiscoveryBusy;
-  syncBtn.textContent = _autoDiscoveryBusy ? '正在发现 & 同步…' : '立即发现 & 同步新模型';
+  syncBtn.setAttribute('aria-busy', _autoDiscoveryBusy ? 'true' : 'false');
+  syncBtn.textContent = _autoDiscoveryBusy
+    ? t('modelCatalog.autoDiscovery.syncing')
+    : t('modelCatalog.autoDiscovery.syncNow');
   syncBtn.addEventListener('click', () => {
     void triggerOneClickDiscoverAndSync();
   });
 
   bar.append(main, syncBtn);
+}
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('tofu:language-change', () => {
+    renderAutoDiscoveryStrip();
+  });
 }
 
 function refreshModelAutoDiscoveryBar(): void {

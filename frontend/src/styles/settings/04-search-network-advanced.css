@@ -654,6 +654,9 @@
   align-items: center;
   gap: var(--space-2);
 }
+#settingsTab_network .stg-remote-access-heading {
+  margin: var(--space-0);
+}
 #settingsTab_network .stg-remote-access-dot {
   width: var(--space-2);
   height: var(--space-2);
@@ -669,13 +672,25 @@
 }
 #settingsTab_network .stg-remote-access-url {
   display: flex;
-  align-items: center;
-  flex-wrap: wrap;
+  flex-direction: column;
+  align-items: stretch;
   gap: var(--space-2);
   margin-top: var(--space-1);
 }
 #settingsTab_network .stg-remote-access-url[hidden] {
   display: none;
+}
+#settingsTab_network .stg-remote-access-url-actions,
+#settingsTab_network .stg-remote-access-url-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  width: 100%;
+}
+#settingsTab_network .stg-remote-access-bare-hint {
+  margin: var(--space-0);
+  font-size: var(--font-size-xs);
 }
 #settingsTab_network .stg-remote-access-url code {
   max-width: 100%;
@@ -693,8 +708,66 @@
   display: flex;
   align-items: center;
 }
+#settingsTab_network .stg-owner-auth-card {
+  margin-top: var(--space-3);
+  flex-direction: column;
+  align-items: stretch;
+}
+#settingsTab_network .stg-owner-auth-card[data-auth-state="configured"] .stg-owner-auth-dot {
+  background: var(--success-text);
+}
+#settingsTab_network .stg-owner-auth-card[data-auth-state="invalid"],
+#settingsTab_network .stg-owner-auth-card[data-auth-state="error"] {
+  border-color: var(--warning-border);
+}
+#settingsTab_network .stg-owner-auth-card[data-auth-state="invalid"] .stg-owner-auth-dot,
+#settingsTab_network .stg-owner-auth-card[data-auth-state="error"] .stg-owner-auth-dot {
+  background: var(--warning-text);
+}
+#settingsTab_network .stg-owner-auth-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-3);
+}
+#settingsTab_network .stg-owner-auth-hint {
+  font-size: var(--font-size-xs);
+}
+#settingsTab_network .stg-owner-auth-form {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  margin-top: var(--space-2);
+  padding-top: var(--space-2);
+  border-top: 1px solid var(--border-light);
+}
+#settingsTab_network .stg-owner-auth-form[hidden] {
+  display: none;
+}
+#settingsTab_network .stg-owner-auth-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: var(--space-2);
+}
+#settingsTab_network .stg-owner-auth-fields > input {
+  margin-block: var(--space-0);
+  height: var(--control-h-md);
+  box-sizing: border-box;
+}
+#settingsTab_network .stg-owner-auth-submit-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+#settingsTab_network .stg-owner-auth-msg {
+  margin: var(--space-0);
+  font-size: var(--font-size-xs);
+  color: var(--error-text);
+}
 @media (max-width: 620px) {
-  #settingsTab_network .stg-remote-access-card {
+  #settingsTab_network .stg-remote-access-card,
+  #settingsTab_network .stg-owner-auth-head {
     flex-direction: column;
   }
 }

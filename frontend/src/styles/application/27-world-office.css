@@ -379,6 +379,16 @@
 .w-progress { position: relative; flex: 1; height: 0.4em; border-radius: var(--radius-pill); overflow: hidden; background: var(--office-sunk); }
 .w-progress::before { content: ''; position: absolute; inset: 0 auto 0 0; width: calc(var(--done, 0) * 100%); border-radius: inherit; background: var(--office-good); }
 .w-meter .w-meta { flex: none; font-variant-numeric: tabular-nums; }
+.w-now-chips { display: flex; flex-wrap: wrap; gap: var(--space-1-5); margin-top: var(--space-2); }
+.w-now-chip {
+  display: inline-flex; align-items: center; padding: var(--space-0) var(--space-2);
+  border-radius: var(--radius-pill); border: var(--control-edge-inset) solid var(--office-line);
+  background: var(--office-sunk); color: var(--office-ink-muted);
+  font-size: var(--font-size-xs); font-weight: var(--weight-semibold);
+  font-variant-numeric: tabular-nums; line-height: 1.6; white-space: nowrap;
+}
+.w-now-chip[data-tone="active"] { color: var(--office-accent); border-color: var(--office-accent); }
+.w-now-chip[data-tone="done"] { background: var(--office-good-bg); color: var(--office-good); border-color: transparent; }
 .w-tasks-fold { margin-top: var(--space-3); }
 .w-tasks-summary { color: var(--office-ink-muted); font-size: var(--font-size-md); font-weight: 650; cursor: pointer; }
 .w-tasks { display: grid; gap: var(--space-2); margin: var(--space-3) 0 0; padding: 0; list-style: none; }

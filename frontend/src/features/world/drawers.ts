@@ -782,7 +782,14 @@ export function createOfficeDrawer(ports: DrawerPorts) {
         const startedAt = Number(c.started_at || c.startedAt || 0);
         const top = el('span', 'w-harness-top', btn);
         el('code', 'w-cmd-label', top).textContent = cmdLabel;
-        el('span', 'w-kind', top).textContent = String(c.status || 'running');
+        const rawStatus = String(c.status || 'running').toLowerCase();
+        const statusLabel = rawStatus === 'running' ? t('toolCard.status.running')
+          : rawStatus === 'queued' ? t('toolCard.status.queued')
+          : rawStatus === 'completed' ? t('toolCard.status.completed')
+          : rawStatus === 'failed' ? t('toolCard.status.failed')
+          : rawStatus === 'cancelled' ? t('toolCard.status.cancelled')
+          : String(c.status || 'running');
+        el('span', 'w-kind', top).textContent = statusLabel;
         const meta = el('small', 'w-meta', btn);
         meta.textContent = [convTitle, startedAt > 0 ? ago(startedAt, view.now) : ''].filter(Boolean).join(' · ');
         btn.addEventListener('click', () => {

@@ -462,31 +462,78 @@ function taskGroup(className: string, label: string, buildRows: () => HTMLLIElem
   return fold;
 }
 
-function countPrunableTasks(
+export interface PrunableTaskItem {
+  title: string;
+  category: 'completed' | 'cancelled' | 'orphaned' | 'stale';
+  detail?: string;
+}
+
+export interface CoordinatorProgressPruneBreakdown {
+  /** Total tasks archived by the 1-click prune call (completed + cancelled + orphaned). */
+  total: number;
+  completed: number;
+  cancelled: number;
+  orphaned: number;
+  /** Stalled in_progress tasks that are not explicitly orphaned (e.g. ended/delivered/ready_to_dispatch). */
+  stale: number;
+  /** Tasks that will be moved from the live board into durable task history on 1-click prune. */
+  items: PrunableTaskItem[];
+  /** Stalled in_progress items surfaced for visibility alongside archivable items. */
+  staleItems: PrunableTaskItem[];
+}
+
+export function analyzePrunableTasks(
   tasks: readonly CoordinatorProgressTask[],
   keys: readonly string[],
   evidenceByKey?: Map<string, ProgressEvidenceRow>,
-): number {
-  let count = 0;
+  say: (text: string) => string = text => text,
+): CoordinatorProgressPruneBreakdown {
+  let completed = 0;
+  let cancelled = 0;
+  let orphaned = 0;
+  let stale = 0;
+  const items: PrunableTaskItem[] = [];
+  const staleItems: PrunableTaskItem[] = [];
   tasks.forEach((task, index) => {
-    if (task.status === 'completed' || task.status === 'cancelled') {
-      count += 1;
+    const title = say(task.title);
+    if (task.status === 'completed') {
+      completed += 1;
+      items.push({ title, category: 'completed' });
+      return;
+    }
+    if (task.status === 'cancelled') {
+      cancelled += 1;
+      items.push({ title, category: 'cancelled', detail: task.reason ? say(task.reason) : undefined });
       return;
     }
     if (task.status === 'in_progress') {
       const key = keys[index];
       const evidence = key ? evidenceByKey?.get(key) : undefined;
       if (evidence && (evidence.phase === 'orphaned' || evidence.live === false)) {
-        count += 1;
+        orphaned += 1;
+        items.push({ title, category: 'orphaned', detail: orphanReasonText(evidence.failureReason) });
+      } else if (evidence && STALLED_IN_PROGRESS_PHASES.has(evidence.phase)) {
+        stale += 1;
+        staleItems.push({ title, category: 'stale' });
       }
     }
   });
-  return count;
+  return {
+    total: completed + cancelled + orphaned,
+    completed,
+    cancelled,
+    orphaned,
+    stale,
+    items,
+    staleItems,
+  };
 }
 
 export function createCoordinatorProgress(ports: CoordinatorProgressPorts): CoordinatorProgressCard {
   let finishedOpen = ports.finishedOpen, original = false, earlierOpen = false, droppedOpen = false;
+  let prunePreviewOpen = false;
   let pruning = false;
+  let pruneFeedback: { tone: 'success' | 'info' | 'warning'; text: string; boardRevision?: number } | null = null;
   const workersOpen = new Set<string>();
   let last: [CoordinatorProgressView, CoordinatorProgressActions] | null = null;
   let deliverables: TaskDeliverables | null = null;
@@ -711,7 +758,13 @@ export function createCoordinatorProgress(ports: CoordinatorProgressPorts): Coor
 
       const evidenceByKey = view.progressEvidence
         ? new Map(view.progressEvidence.map(row => [row.taskKey, row])) : undefined;
-      const prunableCount = countPrunableTasks(board.tasks, keys, evidenceByKey);
+      const pruneBreakdown = analyzePrunableTasks(board.tasks, keys, evidenceByKey, say);
+      const prunableCount = pruneBreakdown.total;
+      const canPrune = Boolean(actionPorts.prune || view.projectPath);
+      if (pruneFeedback && pruneFeedback.boardRevision !== undefined
+        && board.revision > pruneFeedback.boardRevision) {
+        pruneFeedback = null;
+      }
       const groups = taskGroups(board.tasks, keys, say, collectTaskWorkers(view), actionPorts.openWorker, evidenceByKey);
       const seenAssignments = new Set<string>();
       const receipts = view.workEvidence ? [view.workEvidence, ...(view.workEvidence.additionalRequests ?? [])]
@@ -731,9 +784,101 @@ export function createCoordinatorProgress(ports: CoordinatorProgressPorts): Coor
         scope: view.workEvidence.scope, coverage: view.workEvidence.coverage,
         requestId: view.workEvidence.requestId, sourceTurnId: view.workEvidence.sourceTurnId,
       }, view.workEvidence.requestId));
-      contentNodes.push(...groups.nodes, coverage);
+
+      const hygieneNodes: Node[] = [];
+      if (canPrune && (prunableCount > 0 || pruneBreakdown.stale > 0 || pruneFeedback)) {
+        const hygiene = document.createElement('div');
+        hygiene.className = 'coordinator-progress-hygiene';
+        hygiene.dataset.prunableCount = String(prunableCount);
+        if (prunableCount > 0 || pruneBreakdown.stale > 0) {
+          const chips = document.createElement('div');
+          chips.className = 'coordinator-progress-hygiene-chips';
+          const addChip = (kind: PrunableTaskItem['category'], labelText: string) => {
+            const chip = document.createElement('span');
+            chip.className = 'coordinator-progress-hygiene-chip';
+            chip.dataset.hygieneKind = kind;
+            chip.textContent = labelText;
+            chips.append(chip);
+          };
+          if (pruneBreakdown.completed > 0) {
+            addChip('completed', t('coordinatorProgress.pruneCount.completed', { count: pruneBreakdown.completed }));
+          }
+          if (pruneBreakdown.cancelled > 0) {
+            addChip('cancelled', t('coordinatorProgress.pruneCount.cancelled', { count: pruneBreakdown.cancelled }));
+          }
+          if (pruneBreakdown.orphaned > 0) {
+            addChip('orphaned', t('coordinatorProgress.pruneCount.orphaned', { count: pruneBreakdown.orphaned }));
+          }
+          if (pruneBreakdown.stale > 0) {
+            addChip('stale', t('coordinatorProgress.pruneCount.stale', { count: pruneBreakdown.stale }));
+          }
+          hygiene.append(chips);
+        }
+
+        if (pruneBreakdown.items.length > 0) {
+          const preview = document.createElement('details');
+          preview.className = 'coordinator-progress-prune-preview';
+          preview.open = prunePreviewOpen;
+          preview.addEventListener('toggle', () => { prunePreviewOpen = preview.open; });
+          const summary = createDisclosureSummary(
+            document,
+            t('coordinatorProgress.prunePreviewToggle', { count: pruneBreakdown.items.length }),
+          );
+          preview.append(summary);
+
+          const previewBody = document.createElement('div');
+          previewBody.className = 'coordinator-progress-prune-preview-body';
+          const note = document.createElement('p');
+          note.className = 'coordinator-progress-prune-preview-note';
+          note.textContent = t('coordinatorProgress.prunePreviewNote');
+          previewBody.append(note);
+
+          const previewList = document.createElement('ul');
+          previewList.className = 'coordinator-progress-prune-preview-list';
+          for (const item of pruneBreakdown.items) {
+            const li = document.createElement('li');
+            li.className = 'coordinator-progress-prune-preview-item';
+            li.dataset.hygieneKind = item.category;
+            const kindPill = document.createElement('span');
+            kindPill.className = 'coordinator-progress-prune-preview-kind';
+            kindPill.textContent = item.category === 'orphaned'
+              ? t('coordinatorProgress.status.orphaned')
+              : item.category === 'stale'
+                ? t('coordinatorProgress.status.stalled')
+                : t(STATUS_LABEL[item.category]);
+            const titleEl = document.createElement('span');
+            titleEl.className = 'coordinator-progress-prune-preview-title';
+            titleEl.textContent = item.title;
+            li.append(kindPill, titleEl);
+            if (item.detail) {
+              const detailEl = document.createElement('span');
+              detailEl.className = 'coordinator-progress-prune-preview-detail';
+              detailEl.textContent = item.detail;
+              li.append(detailEl);
+            }
+            previewList.append(li);
+          }
+          previewBody.append(previewList);
+          preview.append(previewBody);
+          hygiene.append(preview);
+        }
+
+        if (pruneFeedback) {
+          const feedbackBadge = document.createElement('div');
+          feedbackBadge.className = 'coordinator-progress-prune-feedback';
+          feedbackBadge.dataset.tone = pruneFeedback.tone;
+          feedbackBadge.setAttribute('role', 'status');
+          const msg = document.createElement('span');
+          msg.textContent = pruneFeedback.text;
+          feedbackBadge.append(msg);
+          hygiene.append(feedbackBadge);
+        }
+        hygieneNodes.push(hygiene);
+      }
+
+      contentNodes.push(...groups.nodes, ...hygieneNodes, coverage);
       translated ||= groups.translated;
-      if (prunableCount > 0 && (actionPorts.prune || view.projectPath)) {
+      if (prunableCount > 0 && canPrune) {
         const pruneButton = createButton({
           label: t('coordinatorProgress.pruneAction'),
           size: 'sm',
@@ -761,15 +906,21 @@ export function createCoordinatorProgress(ports: CoordinatorProgressPorts): Coor
                 );
               if (result && typeof result.pruned_count === 'number') {
                 if (result.pruned_count > 0) {
-                  toast(
-                    t('coordinatorProgress.prunedToast', {
-                      count: result.pruned_count,
-                      remaining: result.remaining_count,
-                    }),
-                    { variant: 'success' },
-                  );
+                  const message = t('coordinatorProgress.prunedToast', {
+                    count: result.pruned_count,
+                    remaining: result.remaining_count,
+                  });
+                  toast(message, { variant: 'success' });
+                  pruneFeedback = {
+                    tone: 'success',
+                    text: message,
+                    boardRevision: typeof result.revision === 'number' ? result.revision : board.revision,
+                  };
+                  prunePreviewOpen = false;
                 } else {
-                  toast(t('coordinatorProgress.pruneNone'), { variant: 'info' });
+                  const message = t('coordinatorProgress.pruneNone');
+                  toast(message, { variant: 'info' });
+                  pruneFeedback = { tone: 'info', text: message, boardRevision: board.revision };
                 }
               }
               if (!actionPorts.prune) actionPorts.retry();
@@ -778,17 +929,34 @@ export function createCoordinatorProgress(ports: CoordinatorProgressPorts): Coor
                 ? error.message
                 : t('coordinatorProgress.pruneFailed');
               toast(detail, { variant: 'warning' });
+              pruneFeedback = { tone: 'warning', text: detail, boardRevision: board.revision };
             } finally {
               pruning = false;
               pruneButton.disabled = false;
               pruneButton.removeAttribute('aria-busy');
+              if (pruneFeedback && last && last[0].kind === 'board' && last[0].board === board) {
+                let badge = card.querySelector<HTMLElement>('.coordinator-progress-prune-feedback');
+                const hygieneHost = card.querySelector<HTMLElement>('.coordinator-progress-hygiene');
+                if (hygieneHost) {
+                  if (!badge) {
+                    badge = document.createElement('div');
+                    badge.className = 'coordinator-progress-prune-feedback';
+                    badge.setAttribute('role', 'status');
+                    hygieneHost.append(badge);
+                  }
+                  badge.dataset.tone = pruneFeedback.tone;
+                  badge.textContent = pruneFeedback.text;
+                }
+              }
             }
           },
         });
         pruneButton.dataset.action = 'prune-board';
+        pruneButton.dataset.pruneCount = String(prunableCount);
         pruneButton.disabled = pruning;
         if (pruning) pruneButton.setAttribute('aria-busy', 'true');
         pruneButton.setAttribute('aria-label', t('coordinatorProgress.pruneActionAria', { count: prunableCount }));
+        pruneButton.title = t('coordinatorProgress.pruneActionAria', { count: prunableCount });
         commandNodes.push(pruneButton);
       }
     }

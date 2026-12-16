@@ -83,6 +83,23 @@ export interface CustomHeaderSpec {
   showProjectBrain?: boolean;
 }
 
+const DELIVERY_STATE_KEYS = {
+  delivered: 'toolCard.delivery.delivered',
+  published: 'toolCard.report.published',
+  pending: 'toolCard.delivery.pending',
+  working: 'toolCard.delivery.working',
+  blocked: 'toolCard.delivery.blocked',
+  held: 'toolCard.delivery.held',
+} as const satisfies Record<string, I18nKey>;
+
+function localizedDeliveryState(state: string): string {
+  const clean = state.trim().toLowerCase();
+  if (Object.prototype.hasOwnProperty.call(DELIVERY_STATE_KEYS, clean)) {
+    return t(DELIVERY_STATE_KEYS[clean as keyof typeof DELIVERY_STATE_KEYS]);
+  }
+  return state;
+}
+
 const VERDICT_ICON: Record<Verdict, string> = { met: '✓', unmet: '✕', unknown: '?', unreviewed: '○' };
 const VERDICT_KEYS = {
   met: 'world.brief.check.met', unmet: 'world.brief.check.unmet', unknown: 'world.brief.check.unknown', unreviewed: 'world.brief.check.unreviewed',
@@ -412,6 +429,26 @@ export function createPanel(ports: PanelPorts) {
     const label = t('world.team.board', { done: board.done, total: board.total });
     bar.setAttribute('aria-label', label);
     el('span', 'w-meta', meter).textContent = label;
+    const activeCount = board.tasks.filter(task => task.status === 'in_progress').length;
+    const pendingCount = board.tasks.length - activeCount;
+    if (activeCount > 0 || pendingCount > 0 || board.done > 0) {
+      const chips = el('div', 'w-now-chips', card);
+      if (activeCount > 0) {
+        const chip = el('span', 'w-now-chip', chips);
+        chip.dataset.tone = 'active';
+        chip.textContent = t('coordinatorProgress.sidebar.active', { count: activeCount });
+      }
+      if (pendingCount > 0) {
+        const chip = el('span', 'w-now-chip', chips);
+        chip.dataset.tone = 'pending';
+        chip.textContent = t('coordinatorProgress.sidebar.pending', { count: pendingCount });
+      }
+      if (board.done > 0) {
+        const chip = el('span', 'w-now-chip', chips);
+        chip.dataset.tone = 'done';
+        chip.textContent = t('coordinatorProgress.pruneCount.completed', { count: board.done });
+      }
+    }
     if (!board.tasks.length) return;
     // The open tasks fold under the summary, so the timeline stays in view however long the board is.
     const fold = el('details', 'w-tasks-fold', card);
@@ -460,9 +497,11 @@ export function createPanel(ports: PanelPorts) {
           meta.dataset.delivery = brief.delivery.status;
           if (facts.length) meta.append(' · ');
           meta.append(brief.delivery.status === 'blocked'
-            ? t('world.brief.deliveryBlocked', { reason: brief.delivery.reason || brief.delivery.status })
-            : t('world.brief.deliveryState', { state: brief.delivery.status }), ' ');
-          el('code', '', meta).textContent = brief.delivery.checkpoint.slice(0, 10);
+            ? t('world.brief.deliveryBlocked', { reason: brief.delivery.reason || localizedDeliveryState(brief.delivery.status) })
+            : t('world.brief.deliveryState', { state: localizedDeliveryState(brief.delivery.status) }), ' ');
+          const sha = el('code', '', meta);
+          sha.textContent = brief.delivery.checkpoint.slice(0, 10);
+          sha.title = brief.delivery.checkpoint;
         }
       }
     }

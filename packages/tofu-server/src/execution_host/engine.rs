@@ -98,6 +98,14 @@ pub trait EnginePortsFactory: Send + Sync {
     /// Optional hook invoked after a Turn settles so conversation watch
     /// subscribers wake immediately in standalone `NativeExecutionHost` mode.
     fn on_turn_settled(&self, _task: &StartRequest, _outcome: &SessionOutcome) {}
+
+    /// Optional turn-boundary shadow-git checkpoint hook for workspace-bearing turns.
+    fn shadow_checkpoint_hook(
+        &self,
+        _task: &StartRequest,
+    ) -> Option<Arc<tofu_core_rs::engine::tools::checkpoint_git::TurnShadowCheckpointHook>> {
+        None
+    }
 }
 
 /// Opaque prepared launch payload built unlocked before admission locks are
@@ -254,6 +262,11 @@ impl CoreSessionLauncher {
                 Some(BUILTIN_SCHEMAS.get_or_init(builtin_tool_schemas))
             }
         };
+        let shadow_checkpoint = self.factory.shadow_checkpoint_hook(task);
+        let mut hooks: Vec<Arc<dyn tofu_core_rs::engine::ports::HarnessHook>> = Vec::new();
+        if let Some(ref hook) = shadow_checkpoint {
+            hooks.push(Arc::clone(hook) as Arc<dyn tofu_core_rs::engine::ports::HarnessHook>);
+        }
         let runtime = RuntimeOptions {
             context_budget: ports.context_budget.clone(),
             scheduled_summary: None,
@@ -266,6 +279,7 @@ impl CoreSessionLauncher {
             ledger,
             require_action_on_open_work,
             omit_trace_history: true,
+            hooks,
             ..Default::default()
         };
         let mut messages = task.messages.clone();
@@ -285,6 +299,10 @@ impl CoreSessionLauncher {
             &runtime,
             &cancel,
         );
+        if let Some(ref hook) = shadow_checkpoint {
+            let summary = (!outcome.content.trim().is_empty()).then_some(outcome.content.as_str());
+            let _ = hook.finalize_turn(summary);
+        }
         self.factory.on_turn_settled(task, &outcome);
         Ok(report_from_outcome(task, &outcome, control.event_count()))
     }
@@ -1307,5 +1325,159 @@ mod tests {
             .expect("fallback launch_prepared succeeds");
         assert_eq!(factory.ports_calls.load(Ordering::SeqCst), 2);
         assert_eq!(fallback_report.content, "prepared answer");
+    }
+
+    #[test]
+    fn core_session_launcher_records_shadow_git_checkpoints_for_workspace_turn() {
+        use tofu_core_rs::engine::tools::checkpoint_git::{
+            DiffCompareTarget, ShadowGitCheckpointService, TurnShadowCheckpointHook,
+            WorkspaceCheckpointPort,
+        };
+
+        let ws = tempfile::tempdir().unwrap();
+        let store = tempfile::tempdir().unwrap();
+        std::fs::write(
+            ws.path().join("app.rs"),
+            "fn main() { println!(\"v1\"); }\n",
+        )
+        .unwrap();
+
+        struct TwoRoundProvider {
+            round: AtomicUsize,
+        }
+        impl ProviderPort for TwoRoundProvider {
+            fn stream(
+                &self,
+                _req: &ProviderRequest,
+                _on_item: &mut dyn FnMut(tofu_core_rs::engine::ports::StreamItem),
+                _cancel: &CancelToken,
+            ) -> ProviderOutcome {
+                let n = self.round.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    ProviderOutcome::Completed {
+                        text: String::new(),
+                        tool_calls: vec![ToolCall {
+                            id: "call-write-1".into(),
+                            name: "write_file".into(),
+                            arguments: json!({
+                                "path": "app.rs",
+                                "content": "fn main() { println!(\"v2\"); }\n"
+                            })
+                            .to_string(),
+                        }],
+                        finish_reason: "tool_calls".into(),
+                        usage: json!({}),
+                        reasoning_blocks: Vec::new(),
+                    }
+                } else {
+                    ProviderOutcome::Completed {
+                        text: "Updated app.rs to print v2".into(),
+                        tool_calls: Vec::new(),
+                        finish_reason: "stop".into(),
+                        usage: json!({}),
+                        reasoning_blocks: Vec::new(),
+                    }
+                }
+            }
+        }
+
+        struct FsWriteTool {
+            ws: std::path::PathBuf,
+        }
+        impl ToolPort for FsWriteTool {
+            fn effect_class(&self, _name: &str) -> EffectClass {
+                EffectClass::Mutating
+            }
+            fn run(&self, call: &ToolCall, _cancel: &CancelToken) -> ToolRun {
+                let args: Value = serde_json::from_str(&call.arguments).unwrap_or_default();
+                let rel = args["path"].as_str().unwrap_or("");
+                let content = args["content"].as_str().unwrap_or("");
+                std::fs::write(self.ws.join(rel), content).unwrap();
+                ToolRun::Finished {
+                    output: "ok".into(),
+                    is_error: false,
+                }
+            }
+        }
+
+        struct CheckpointFactory {
+            ws: std::path::PathBuf,
+            service: ShadowGitCheckpointService,
+        }
+        impl EnginePortsFactory for CheckpointFactory {
+            fn ports(&self, _task: &StartRequest) -> Result<EnginePorts, HostError> {
+                Ok(EnginePorts {
+                    provider: Arc::new(TwoRoundProvider {
+                        round: AtomicUsize::new(0),
+                    }),
+                    tools: Arc::new(FsWriteTool {
+                        ws: self.ws.clone(),
+                    }),
+                    store: Arc::new(MemoryStore::new()),
+                    redactor: Arc::new(ExactValueRedactor::new(std::iter::empty::<(&str, &str)>())),
+                    ledger: None,
+                    compaction: None,
+                    context_budget: None,
+                    artifact_offloader: None,
+                    tool_schemas: None,
+                })
+            }
+
+            fn shadow_checkpoint_hook(
+                &self,
+                task: &StartRequest,
+            ) -> Option<Arc<TurnShadowCheckpointHook>> {
+                Some(Arc::new(TurnShadowCheckpointHook::new(
+                    self.ws.clone(),
+                    self.service.clone(),
+                    task.identity.turn_id.clone(),
+                )))
+            }
+        }
+
+        let service = ShadowGitCheckpointService::new(Some(store.path().to_path_buf()));
+        let factory = Arc::new(CheckpointFactory {
+            ws: ws.path().to_path_buf(),
+            service: service.clone(),
+        });
+        let launcher = CoreSessionLauncher::new(factory);
+        let mut req = sample_request();
+        req.identity.turn_id = "turn-checkpoint-1".into();
+        let control = TaskControl::new(req.identity.clone());
+        let report = launcher
+            .launch(&req, control, CancelToken::new(), Arc::new(NullEventSink))
+            .expect("launch succeeds");
+        assert_eq!(report.terminal, "done");
+
+        let checkpoints = service.list_checkpoints(ws.path()).unwrap();
+        assert_eq!(
+            checkpoints.len(),
+            2,
+            "expected pre-turn + post-turn checkpoints"
+        );
+        let pre = &checkpoints[0];
+        let post = &checkpoints[1];
+        assert_eq!(pre.turn_id.as_deref(), Some("turn-checkpoint-1"));
+        assert_eq!(post.turn_id.as_deref(), Some("turn-checkpoint-1"));
+        assert_eq!(post.parent_id.as_deref(), Some(pre.id.as_str()));
+        assert_eq!(post.summary.as_deref(), Some("Updated app.rs to print v2"));
+        assert_eq!(post.changed_files, 1);
+        assert_eq!(post.insertions, 1);
+        assert_eq!(post.deletions, 1);
+
+        let diff = service
+            .diff_checkpoint_target(ws.path(), &post.id, DiffCompareTarget::Parent, &[])
+            .unwrap();
+        assert!(diff.has_changes);
+        assert!(diff.unified_patch.contains("v2"));
+
+        // Branch & rewind back to pre-turn restores v1 while keeping a branch checkpoint for v2.
+        let rw = service
+            .branch_and_rewind(ws.path(), &pre.id, true, Some("save-v2"), &[], false)
+            .unwrap();
+        assert!(rw.branch_checkpoint.is_some());
+        assert!(std::fs::read_to_string(ws.path().join("app.rs"))
+            .unwrap()
+            .contains("v1"));
     }
 }

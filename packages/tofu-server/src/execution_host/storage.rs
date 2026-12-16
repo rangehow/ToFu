@@ -1062,13 +1062,44 @@ impl NativeEnginePortsFactory {
     }
 
     fn workspace(&self, task: &StartRequest) -> PathBuf {
+        self.explicit_workspace(task)
+            .unwrap_or_else(|| self.config.data_root.clone())
+    }
+
+    /// Resolve an explicit workspace directory configured on `task` (returning
+    /// `None` for non-workspace chats that only fall back to `data_root`).
+    pub fn explicit_workspace(&self, task: &StartRequest) -> Option<PathBuf> {
         task.context
             .get("workspace")
+            .or_else(|| task.context.get("projectPath"))
+            .or_else(|| task.context.get("project_path"))
             .or_else(|| task.context.get("workingDir"))
             .and_then(Value::as_str)
+            .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(PathBuf::from)
+    }
+
+    /// Authoritative shadow-git checkpoint store root shared with `tofu-front-host`
+    /// (`routes.data_dir()`) and `tofu-engine serve` (`ctx.data_root`).
+    pub fn checkpoint_store_root(&self) -> PathBuf {
+        self.public_page_data_dir
+            .clone()
+            .or_else(|| {
+                self.model_routing_config_dir
+                    .as_ref()
+                    .and_then(|dir| dir.parent().map(Path::to_path_buf))
+            })
             .unwrap_or_else(|| self.config.data_root.clone())
+    }
+
+    /// Return the shared shadow-git checkpoint service bound to this host's data root.
+    pub fn checkpoint_service(
+        &self,
+    ) -> tofu_core_rs::engine::tools::checkpoint_git::ShadowGitCheckpointService {
+        tofu_core_rs::engine::tools::checkpoint_git::ShadowGitCheckpointService::new(Some(
+            self.checkpoint_store_root(),
+        ))
     }
 
     fn store(&self, task: &StartRequest) -> Result<Arc<dyn DurableStore>, HostError> {
@@ -1250,6 +1281,28 @@ impl EnginePortsFactory for NativeEnginePortsFactory {
 
     fn human_gates(&self) -> Option<&Arc<PendingHumanGateRegistry>> {
         Some(&self.human_gates)
+    }
+
+    fn shadow_checkpoint_hook(
+        &self,
+        task: &StartRequest,
+    ) -> Option<Arc<tofu_core_rs::engine::tools::checkpoint_git::TurnShadowCheckpointHook>> {
+        if task.context.get("headlessCheckpoint").is_some()
+            || task.context.get("plannerMode") == Some(&Value::Bool(true))
+        {
+            return None;
+        }
+        let ws = self.explicit_workspace(task)?;
+        if !ws.is_dir() {
+            return None;
+        }
+        Some(Arc::new(
+            tofu_core_rs::engine::tools::checkpoint_git::TurnShadowCheckpointHook::new(
+                ws,
+                self.checkpoint_service(),
+                task.identity.turn_id.clone(),
+            ),
+        ))
     }
 
     fn on_turn_settled(

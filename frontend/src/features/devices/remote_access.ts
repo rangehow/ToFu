@@ -6,7 +6,7 @@
  * FRP (`frpc`), or an existing custom public URL—always with token auth
  * enforced and 1-scan mobile QR login + instant revocation.
  */
-import { resolvePath } from '../../api/transport';
+import { request as transportRequest, resolvePath } from '../../api/transport';
 import { t } from '../../i18n';
 import { createAlert, createButton, createDialog, createSpinner, toast } from '../../ui';
 import type { DevicesClient } from './client';
@@ -82,6 +82,10 @@ export interface RemoteAccessStatus {
   local_port: number;
   auth_mode: string;
   tunnel_auth_enforced: boolean;
+  owner_email?: string | null;
+  owner_password_configured?: boolean;
+  owner_password_invalid?: boolean;
+  owner_setup_available?: boolean;
   mobile_tokens: MobileTokenSummary[];
   connect?: ConnectPayload | null;
 }
@@ -181,6 +185,20 @@ export function openRemoteAccess(
   let latestMobileLink: MobileLinkResult | null = null;
   let qrTab: 'browser' | 'app' = 'browser';
 
+  // Owner public-access credentials inline editor state
+  let credFormOpen = false;
+  let credEmailInput = '';
+  let credPasswordInput = '';
+  let credConfirmInput = '';
+  let credError = '';
+  let credSaving = false;
+
+  function isZhUi(): boolean {
+    const docLang = typeof document !== 'undefined' ? (document.documentElement?.lang || '') : '';
+    const navLang = typeof navigator !== 'undefined' ? (navigator.language || '') : '';
+    return (docLang || navLang || 'zh').toLowerCase().startsWith('zh');
+  }
+
   function clearPoll(): void {
     if (pollTimer !== null) {
       window.clearTimeout(pollTimer);
@@ -196,6 +214,9 @@ export function openRemoteAccess(
     frpPortInput = String(next.config.frp_server_port ?? 7000);
     frpDomainInput = next.config.frp_custom_domain ?? '';
     frpRemotePortInput = next.config.frp_remote_port ? String(next.config.frp_remote_port) : '';
+    if (next.owner_email && !credEmailInput.trim()) {
+      credEmailInput = next.owner_email;
+    }
   }
 
   async function load(syncForm = false): Promise<void> {
@@ -322,7 +343,7 @@ export function openRemoteAccess(
     }
   }
 
-  async function handleMintMobileLink(): Promise<void> {
+  async function handleMintMobileLink(copyImmediately = false): Promise<void> {
     if (!client.mintMobileLink) return;
     busy = true;
     error = '';
@@ -335,12 +356,72 @@ export function openRemoteAccess(
         ...(activeUrl ? { url: activeUrl } : {}),
       });
       qrTab = 'browser';
-      toast(t('devicesPage.remote.mobileQrReady'), { variant: 'success' });
+      if (copyImmediately && latestMobileLink?.login_url) {
+        copyWithToast(latestMobileLink.login_url);
+      } else {
+        toast(t('devicesPage.remote.mobileQrReady'), { variant: 'success' });
+      }
       await load(false);
     } catch (err) {
       error = err instanceof Error ? err.message : String(err);
     } finally {
       busy = false;
+      if (!controller.signal.aborted) render();
+    }
+  }
+
+  async function handleSaveOwnerCredentials(): Promise<void> {
+    const zh = isZhUi();
+    const email = credEmailInput.trim();
+    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      credError = zh ? '请输入有效的邮箱地址。' : 'Enter a valid email address.';
+      render();
+      return;
+    }
+    if (credPasswordInput.length < 8) {
+      credError = zh ? '密码至少需要 8 个字符。' : 'Password must be at least 8 characters.';
+      render();
+      return;
+    }
+    if (credPasswordInput !== credConfirmInput) {
+      credError = zh ? '两次输入的密码不一致。' : 'Passwords do not match.';
+      render();
+      return;
+    }
+    credSaving = true;
+    credError = '';
+    render();
+    try {
+      const updated = await transportRequest<{ owner_email?: string }>('/api/v4/auth/owner-credentials', {
+        method: 'POST',
+        json: { email, password: credPasswordInput },
+        onError: 'throw',
+      });
+      if (status) {
+        status = {
+          ...status,
+          owner_email: updated?.owner_email || email.toLowerCase(),
+          owner_password_configured: true,
+          owner_password_invalid: false,
+          owner_setup_available: false,
+        };
+      }
+      credEmailInput = updated?.owner_email || email.toLowerCase();
+      credPasswordInput = '';
+      credConfirmInput = '';
+      credFormOpen = false;
+      toast(
+        zh
+          ? `公网登录账号已更新：${credEmailInput}`
+          : `Public login credentials updated for ${credEmailInput}`,
+        { variant: 'success' },
+      );
+      onChanged?.();
+      await load(false);
+    } catch (err) {
+      credError = err instanceof Error ? err.message : String(err);
+    } finally {
+      credSaving = false;
       if (!controller.signal.aborted) render();
     }
   }
@@ -540,9 +621,133 @@ export function openRemoteAccess(
     return box;
   }
 
+  function renderOwnerCredentials(st: RemoteAccessStatus): HTMLElement {
+    const zh = isZhUi();
+    const sec = el('div', 'rh-colab__step rh-remote__owner-auth');
+    const configured = st.owner_password_configured === true;
+    const invalid = st.owner_password_invalid === true;
+    const email = (st.owner_email || '').trim();
+
+    const header = el('div', 'rh-colab__runtime-row');
+    const copy = el('div', 'rh-colab__runtime-info');
+    copy.append(el('strong', '', zh ? '公网访问账号与密码' : 'Public Access Credentials'));
+
+    const statusLine = el('span', 'devices-muted');
+    if (invalid) {
+      statusLine.textContent = zh
+        ? '⚠️ 账号密码文件损坏，请点击右侧立即重置。'
+        : '⚠️ Owner credentials file is damaged. Reset your account password now.';
+    } else if (configured) {
+      if (email) {
+        statusLine.append(
+          document.createTextNode(zh ? '公网登录账号：' : 'Public login account: '),
+          el('code', '', email),
+          document.createTextNode(zh ? '（已设置密码）' : ' (password configured)'),
+        );
+      } else {
+        statusLine.textContent = zh
+          ? '已设置公网登录密码（可在此直接修改/重置）'
+          : 'Public login password configured (update or reset below)';
+      }
+    } else {
+      statusLine.textContent = zh
+        ? '尚未设置公网登录账号密码（本地免密，公网访问必须登录）'
+        : 'No public login email/password set yet (local is open; public tunnel requires login)';
+    }
+    copy.append(statusLine);
+
+    const toggleLabel = credFormOpen
+      ? (zh ? '收起' : 'Hide')
+      : (configured || invalid
+        ? (zh ? '修改/重置密码' : 'Change / Reset Password')
+        : (zh ? '立即设置账号密码' : 'Set Account & Password'));
+
+    header.append(
+      copy,
+      createButton({
+        label: toggleLabel,
+        variant: configured && !invalid ? 'secondary' : 'primary',
+        size: 'sm',
+        disabled: credSaving,
+        onClick: () => {
+          credFormOpen = !credFormOpen;
+          credError = '';
+          if (credFormOpen && email && !credEmailInput.trim()) {
+            credEmailInput = email;
+          }
+          render();
+        },
+      }),
+    );
+    sec.append(header);
+
+    if (credFormOpen) {
+      if (credError) {
+        sec.append(createAlert({ variant: 'error', title: credError }).el);
+      }
+      const emailField = el('label', 'rh-colab__field');
+      emailField.append(el('span', 'rh-colab__field-label', zh ? '公网登录邮箱' : 'Login Email'));
+      const emailIn = document.createElement('input');
+      emailIn.type = 'email';
+      emailIn.className = 'rh-colab__input';
+      emailIn.placeholder = 'you@example.com';
+      emailIn.value = credEmailInput;
+      emailIn.addEventListener('input', () => { credEmailInput = emailIn.value; });
+      emailField.append(emailIn);
+
+      const pwField = el('label', 'rh-colab__field');
+      pwField.append(el('span', 'rh-colab__field-label', zh ? '新密码（至少 8 位）' : 'New Password (min 8 chars)'));
+      const pwIn = document.createElement('input');
+      pwIn.type = 'password';
+      pwIn.className = 'rh-colab__input';
+      pwIn.placeholder = zh ? '输入新密码' : 'Enter new password';
+      pwIn.value = credPasswordInput;
+      pwIn.addEventListener('input', () => { credPasswordInput = pwIn.value; });
+      pwField.append(pwIn);
+
+      const confirmField = el('label', 'rh-colab__field');
+      confirmField.append(el('span', 'rh-colab__field-label', zh ? '确认新密码' : 'Confirm Password'));
+      const confirmIn = document.createElement('input');
+      confirmIn.type = 'password';
+      confirmIn.className = 'rh-colab__input';
+      confirmIn.placeholder = zh ? '再输入一次新密码' : 'Repeat new password';
+      confirmIn.value = credConfirmInput;
+      confirmIn.addEventListener('input', () => { credConfirmInput = confirmIn.value; });
+      confirmField.append(confirmIn);
+
+      const formActions = el('div', 'rh-colab__actions');
+      formActions.append(
+        createButton({
+          label: credSaving
+            ? (zh ? '保存中…' : 'Saving…')
+            : (zh ? '保存账号密码' : 'Save Credentials'),
+          variant: 'primary',
+          size: 'sm',
+          disabled: credSaving,
+          onClick: () => { void handleSaveOwnerCredentials(); },
+        }),
+        createButton({
+          label: zh ? '取消' : 'Cancel',
+          variant: 'ghost',
+          size: 'sm',
+          disabled: credSaving,
+          onClick: () => {
+            credFormOpen = false;
+            credError = '';
+            render();
+          },
+        }),
+      );
+      sec.append(emailField, pwField, confirmField, formActions);
+    }
+
+    return sec;
+  }
+
   function renderMobileConnect(st: RemoteAccessStatus): HTMLElement | null {
     const publicUrl = st.connect?.url || st.runtime.public_url;
     if (!publicUrl) return null;
+    const zh = isZhUi();
 
     const section = el('div', 'rh-colab__step rh-remote__qr-card');
     section.append(
@@ -550,17 +755,69 @@ export function openRemoteAccess(
       el('p', 'rh-colab__lead', t('devicesPage.remote.mobileConnectLead')),
     );
 
-    const urlRow = el('div', 'rh-colab__copy-row');
-    urlRow.append(
-      el('code', 'rh-colab__uri', publicUrl),
+    // Primary one-click passwordless actions directly above the bare public URL.
+    const primaryActions = el('div', 'rh-colab__actions');
+    const reuseExisting = Boolean(
+      latestMobileLink?.login_url && latestMobileLink.url === publicUrl,
+    );
+    primaryActions.append(
       createButton({
-        label: t('devicesPage.wizard.copy'),
+        label: zh
+          ? '复制免密登录链接（推荐，打开即进）'
+          : 'Copy Passwordless Login Link (Recommended)',
+        variant: 'primary',
+        size: 'sm',
+        disabled: busy,
+        onClick: () => {
+          if (reuseExisting && latestMobileLink?.login_url) {
+            copyWithToast(latestMobileLink.login_url);
+          } else {
+            void handleMintMobileLink(true);
+          }
+        },
+      }),
+      createButton({
+        label: zh ? '扫码免密登录' : 'Show Passwordless QR',
         variant: 'secondary',
         size: 'sm',
-        onClick: () => copyWithToast(publicUrl),
+        disabled: busy,
+        onClick: () => {
+          qrTab = 'browser';
+          if (!reuseExisting) {
+            void handleMintMobileLink(false);
+          } else {
+            render();
+          }
+        },
       }),
     );
-    section.append(urlRow);
+    section.append(primaryActions);
+
+    const urlRow = el('div', 'rh-colab__copy-row');
+    const bareCode = el('code', 'rh-colab__uri', publicUrl);
+    bareCode.title = zh
+      ? '直接打开裸公网地址需要输入 ToFu 账号密码；推荐优先使用上方免密登录链接'
+      : 'Opening the bare public URL asks for your ToFu password; prefer the passwordless link above';
+    const bareCopyBtn = createButton({
+      label: t('devicesPage.wizard.copy'),
+      variant: 'ghost',
+      size: 'sm',
+      onClick: () => copyWithToast(publicUrl),
+    });
+    bareCopyBtn.title = zh
+      ? '裸链接需账号密码登录；免密请点上方「复制免密登录链接」'
+      : 'Bare URL requires ToFu account password; use the passwordless link button above for 1-click sign-in';
+    urlRow.append(bareCode, bareCopyBtn);
+    section.append(
+      urlRow,
+      el(
+        'p',
+        'devices-muted',
+        zh
+          ? '说明：直接访问上方裸地址需要输入下方配置的 ToFu 账号密码；使用「复制免密登录链接」或「扫码免密登录」可直接免密进入。'
+          : 'Note: Visiting the bare URL above prompts for your ToFu email & password. Use the passwordless link or QR code to enter directly.',
+      ),
+    );
 
     const tabs = el('div', 'rh-colab__mode-tabs');
     tabs.append(
@@ -765,6 +1022,9 @@ export function openRemoteAccess(
     // card immediately at the top so daily viewing and phone scanning require zero scrolling.
     const mobileCard = renderMobileConnect(status);
     if (mobileCard) body.append(mobileCard);
+
+    // Public-access owner credentials status & inline password set/reset panel.
+    body.append(renderOwnerCredentials(status));
 
     // Provider selector pills & configuration
     const providerBar = el('div', 'rh-colab__spec-pills');

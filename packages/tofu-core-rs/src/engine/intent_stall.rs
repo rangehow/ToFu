@@ -36,6 +36,9 @@
 
 use std::borrow::Cow;
 
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
 use super::types::{Message, Role, ToolCall};
 use crate::pyjson::py_blank;
 
@@ -464,6 +467,158 @@ pub fn stall_decision(inputs: &StallInputs<'_>) -> StallDecision {
             record: build_stall_nudge_record(inputs),
         })),
         (false, reason) => StallDecision::Settle { reason },
+    }
+}
+
+/// Exact structural fingerprint of one settled tool call used for
+/// zero-hyperparameter failing-cycle detection (`(tool_name, canonical_args_sha256, is_error)`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolCallFingerprint {
+    pub tool_name: String,
+    pub canonical_args_sha256: [u8; 32],
+    pub is_error: bool,
+}
+
+impl ToolCallFingerprint {
+    pub fn new(tool_name: impl Into<String>, arguments: &str, is_error: bool) -> Self {
+        Self {
+            tool_name: tool_name.into(),
+            canonical_args_sha256: canonical_tool_args_sha256(arguments),
+            is_error,
+        }
+    }
+}
+
+/// Exact failing-cycle match detected at the tail of settled tool history.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FailingCycleMatch {
+    /// Minimal cycle period (`1` = identical failing repeat, `2` = 2-cycle
+    /// failing oscillation, `3` = 3-cycle failing oscillation).
+    pub period: usize,
+    /// Total consecutive full periods matching at the tail (`>= 2`).
+    pub repetitions: usize,
+    /// Ordered tool names participating in one period of the cycle.
+    pub cycle_tools: Vec<String>,
+}
+
+/// Deterministic SHA-256 over canonicalized JSON arguments (with object keys
+/// recursively sorted and length-prefixed so semantically identical calls with
+/// different key order or whitespace hash identically). Non-JSON arguments fall
+/// back to hashing the trimmed raw text.
+pub fn canonical_tool_args_sha256(arguments: &str) -> [u8; 32] {
+    fn hash_value(val: &Value, hasher: &mut Sha256) {
+        match val {
+            Value::Null => hasher.update(b"null"),
+            Value::Bool(true) => hasher.update(b"true"),
+            Value::Bool(false) => hasher.update(b"false"),
+            Value::Number(n) => {
+                hasher.update(b"num:");
+                hasher.update(n.to_string().as_bytes());
+            }
+            Value::String(s) => {
+                hasher.update(b"str:");
+                hasher.update((s.len() as u64).to_be_bytes());
+                hasher.update(s.as_bytes());
+            }
+            Value::Array(items) => {
+                hasher.update(b"arr:[");
+                hasher.update((items.len() as u64).to_be_bytes());
+                for item in items {
+                    hash_value(item, hasher);
+                    hasher.update(b",");
+                }
+                hasher.update(b"]");
+            }
+            Value::Object(map) => {
+                let mut keys: Vec<&str> = map.keys().map(String::as_str).collect();
+                keys.sort_unstable();
+                hasher.update(b"obj:{");
+                hasher.update((keys.len() as u64).to_be_bytes());
+                for key in keys {
+                    hasher.update((key.len() as u64).to_be_bytes());
+                    hasher.update(key.as_bytes());
+                    hasher.update(b":");
+                    hash_value(&map[key], hasher);
+                    hasher.update(b",");
+                }
+                hasher.update(b"}");
+            }
+        }
+    }
+
+    let mut hasher = Sha256::new();
+    if let Ok(parsed) = serde_json::from_str::<Value>(arguments) {
+        hasher.update(b"json:");
+        hash_value(&parsed, &mut hasher);
+    } else {
+        hasher.update(b"raw:");
+        hasher.update(arguments.trim().as_bytes());
+    }
+    hasher.finalize().into()
+}
+
+/// Detect an exact structural failing cycle of minimal period `1`, `2`, or `3`
+/// at the tail of `history`.
+///
+/// A cycle matches iff the trailing `2 * p` calls form an exact repeat `C · C`
+/// on `(tool_name, canonical_args_sha256, is_error)` where every call in `C`
+/// failed (`is_error == true`). Any intervening succeeding tool call or changed
+/// argument breaks the cycle immediately (zero false positives on edit-retest
+/// progress).
+pub fn detect_failing_cycle(history: &[ToolCallFingerprint]) -> Option<FailingCycleMatch> {
+    let n = history.len();
+    if n < 2 || !history[n - 1].is_error {
+        return None;
+    }
+    for period in 1usize..=3 {
+        if n < 2 * period {
+            continue;
+        }
+        let cycle = &history[n - period..n];
+        if !cycle.iter().all(|entry| entry.is_error) {
+            continue;
+        }
+        if &history[n - 2 * period..n - period] != cycle {
+            continue;
+        }
+        let mut repetitions = 2usize;
+        let mut cursor = n - 2 * period;
+        while cursor >= period && &history[cursor - period..cursor] == cycle {
+            repetitions += 1;
+            cursor -= period;
+        }
+        return Some(FailingCycleMatch {
+            period,
+            repetitions,
+            cycle_tools: cycle.iter().map(|entry| entry.tool_name.clone()).collect(),
+        });
+    }
+    None
+}
+
+/// Crisp, actionable recovery suffix appended to a failing tool result when
+/// [`detect_failing_cycle`] catches a verbatim failing repeat or oscillation.
+pub fn format_failing_cycle_recovery_suffix(cycle: &FailingCycleMatch) -> String {
+    if cycle.period == 1 {
+        let tool = cycle
+            .cycle_tools
+            .first()
+            .map(String::as_str)
+            .unwrap_or("tool");
+        format!(
+            "\n\n[SYSTEM: REPEATED FAILING CALL DETECTED]\n\
+             The exact same `{tool}` call has failed {} times in a row with identical arguments.\n\
+             Stop repeating this call: inspect the root error above, verify actual workspace state, or switch strategy.",
+            cycle.repetitions
+        )
+    } else {
+        let chain = cycle.cycle_tools.join(" -> ");
+        format!(
+            "\n\n[SYSTEM: FAILING TOOL CYCLE DETECTED]\n\
+             The exact {}-step failing sequence ({chain}) has repeated {} times with identical arguments.\n\
+             Break the loop: inspect the root error above, check current workspace state, and change your arguments or strategy.",
+            cycle.period, cycle.repetitions
+        )
     }
 }
 

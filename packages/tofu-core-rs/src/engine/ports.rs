@@ -348,11 +348,19 @@ pub trait ToolPort: Send + Sync {
     }
 
     /// Drain any verified images staged by visual inspection or cinema tools
-    /// (`inspect_image`, `inspect_video`, contact sheets) during the just-finished
-    /// tool batch so the session can inject a synthetic meta user message carrying
-    /// the images (compatible with OpenAI Chat / OpenCode Go / Responses / Anthropic / Gemini).
+    /// (`inspect_image`, `inspect_video`, contact sheets, `read_file` on images)
+    /// during the just-finished tool batch so the session can inject a synthetic
+    /// meta user message carrying the images (compatible with OpenAI Chat /
+    /// OpenCode Go / Responses / Anthropic / Gemini).
     fn drain_pending_tool_images(&self) -> Vec<(String, super::types::MessageImage)> {
         Vec::new()
+    }
+
+    /// Discard any staged tool images produced by speculative read-only calls
+    /// whose provider stream was cancelled, dropped, or length-truncated before
+    /// settlement so they never leak into a later round.
+    fn discard_pending_tool_images(&self) {
+        let _ = self.drain_pending_tool_images();
     }
 
     /// Drain any mid-turn MCP tool catalog delta (`notifications/tools/list_changed`)
@@ -391,6 +399,18 @@ pub enum HookDecision {
 /// without duplicating loop logic. Attach via
 /// [`super::session::RuntimeOptions::with_hook`].
 pub trait HarnessHook: Send + Sync {
+    /// Returns `true` when this hook's [`Self::before_tool`] can refuse, mutate
+    /// external state on, or must observe read-only tool calls *before* they
+    /// begin executing.
+    ///
+    /// Hooks that only intercept mutating tools (e.g. `ShadowGitCheckpointHook`)
+    /// or only observe settled results in [`Self::after_tool`] /
+    /// [`Self::on_round_complete`] keep the default `false`, preserving full
+    /// streaming speculative read-only parallelism in [`super::session`].
+    fn intercepts_readonly_speculation(&self) -> bool {
+        false
+    }
+
     /// Invoked immediately before a tool call enters effect planning/execution.
     fn before_tool(&self, _round: u32, _call: &ToolCall) -> HookDecision {
         HookDecision::Continue

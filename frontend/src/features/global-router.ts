@@ -204,14 +204,27 @@ export function createGlobalRouterEntry(ports: GlobalRouterPorts, hosts: GlobalR
   });
 
   // One passive read so the card and header can identify an existing router;
-  // failure only means the header stays hidden until the card is used.
-  const readGeneration = ensuredGeneration;
-  ports.read(reading.signal).then(next => {
-    if (ensuredGeneration === readGeneration) adopt(next);
-  }, () => undefined);
+  // if it fails transiently at boot, recover() retries once connectivity returns.
+  let passiveReadPending = false;
+  function readPassive() {
+    if (!alive || passiveReadPending) return;
+    passiveReadPending = true;
+    const readGeneration = ensuredGeneration;
+    ports.read(reading.signal).then(next => {
+      if (ensuredGeneration === readGeneration) adopt(next);
+    }, () => undefined).finally(() => {
+      passiveReadPending = false;
+    });
+  }
+  readPassive();
 
   return {
     refresh,
+    /** Retry passive router discovery when an earlier boot read failed before home settled. */
+    recover() {
+      if (!alive || home) return;
+      readPassive();
+    },
     /** The router home path ('' until a read answers); a Project Router there is this router. */
     home: () => home,
     /** The bound router conversation the card and header mark ('' unless available). */

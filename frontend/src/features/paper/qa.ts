@@ -9,6 +9,7 @@ import type { PaperSaveScope } from './library';
 import { createButton } from '../../ui/button';
 import { moveRetainedNodeBefore } from '../../conversation/ui/rich-card-reconciliation';
 import { decoratePaperEvidence, destroyPaperEvidence } from './evidence';
+import { clearLitContainer, html, safeLitRender, unsafeHTML } from './lit-render';
 import {
   applyPaperToolRoundEvent,
   ensurePaperHeadlessSession,
@@ -214,36 +215,39 @@ export function renderPaperQA(): void {
 
   const messages = history();
   if (messages.length === 0) {
-    container.innerHTML = '<div class="paper-qa-empty"><div class="paper-qa-empty-icon">'
-      + `${icon('messageCircle', 32)}</div>`
-      + `<p>${escape(translate('paper.qaEmptyTitle'))}</p>`
-      + `<p class="paper-qa-hint">${escape(translate('paper.qaEmptyHint'))}</p></div>`;
-    const starters = document.createElement('div');
-    starters.className = 'paper-qa-starters';
-    for (const [label, question] of [
+    const starterPairs = [
       ['paper.qaStarterProblem', 'paper.workbenchQuestionProblem'],
       ['paper.qaStarterMethod', 'paper.workbenchQuestionMethod'],
       ['paper.qaStarterEvidence', 'paper.workbenchQuestionEvidence'],
       ['paper.qaStarterLimits', 'paper.workbenchQuestionLimits'],
-    ] as const) {
-      const card = document.createElement('div');
-      card.className = 'paper-qa-starter';
-      const hint = document.createElement('p');
-      hint.textContent = translate(question);
-      card.append(createButton({
-        label: translate(label),
-        variant: 'secondary',
-        onClick: () => paperAskQuestion(translate(question)),
-      }), hint);
-      starters.append(card);
-    }
-    container.firstElementChild?.append(starters);
+    ] as const;
+    safeLitRender(
+      html`<div class="paper-qa-empty">
+        <div class="paper-qa-empty-icon">${unsafeHTML(icon('messageCircle', 32))}</div>
+        <p>${translate('paper.qaEmptyTitle')}</p>
+        <p class="paper-qa-hint">${translate('paper.qaEmptyHint')}</p>
+        <div class="paper-qa-starters">
+          ${starterPairs.map(([label, question]) => {
+            const btn = createButton({
+              label: translate(label),
+              variant: 'secondary',
+              onClick: () => paperAskQuestion(translate(question)),
+            });
+            return html`<div class="paper-qa-starter">
+              ${btn}
+              <p>${translate(question)}</p>
+            </div>`;
+          })}
+        </div>
+      </div>`,
+      container,
+    );
     restoreFocus();
     return;
   }
 
   const first = container.firstElementChild;
-  if (first && !first.classList.contains('paper-qa-msg')) container.innerHTML = '';
+  if (first && !first.classList.contains('paper-qa-msg')) clearLitContainer(container);
   const nearBottom = container.scrollHeight - container.scrollTop
     - container.clientHeight < 80;
   let changed = false;
@@ -293,6 +297,15 @@ export function renderPaperQA(): void {
 }
 
 const activeMessages = new Set<QAMessage>();
+let pendingSendTimer: number | null = null;
+
+function scheduleSendQuestion(): void {
+  if (pendingSendTimer != null) window.clearTimeout(pendingSendTimer);
+  pendingSendTimer = window.setTimeout(() => {
+    pendingSendTimer = null;
+    void sendPaperQuestion();
+  }, 100);
+}
 
 /** Fold a task event into the current assistant message using the shared Paper tool reducer. */
 export function applyQAEvent(
@@ -505,7 +518,7 @@ export async function sendPaperQuestion(): Promise<void> {
     assistant.status = 'error';
     assistant.content += '\n\n' + icon('alertTriangle', 14) + ' '
       + `${translate('paper.qaError', 'Error')}: `
-      + errorMessage(error, 'Q&A failed');
+      + errorMessage(error, translate('paper.qaFailed', 'Q&A failed'));
     renderPaperQA();
     console.warn('[Paper:QA] failed:', error);
   } finally {
@@ -526,7 +539,7 @@ export function paperAskQuestion(value: string): void {
   if (!input) return;
   input.value = text;
   input.focus();
-  window.setTimeout(() => { void sendPaperQuestion(); }, 100);
+  scheduleSendQuestion();
 }
 
 export function quotePaperSelection(): void {
@@ -551,10 +564,10 @@ export function askAboutPaperSelection(): void {
   const state = globals();
   if (state._paperActiveTab !== 'qa') state._switchPaperTab?.('qa');
   state._setPaperMobileView?.('reader');
-  input.value = `> ${text.replace(/\n/g, '\n> ')}\n\nExplain this part of the paper.`;
+  input.value = `> ${text.replace(/\n/g, '\n> ')}\n\n${translate('paper.qaExplainSelection', 'Explain this part of the paper.')}`;
   selection.removeAllRanges();
   hidePaperQuoteBar();
-  window.setTimeout(() => { void sendPaperQuestion(); }, 100);
+  scheduleSendQuestion();
 }
 
 export function hidePaperQuoteBar(): void {
@@ -604,17 +617,22 @@ export function handlePaperTextSelection(): void {
 
 export function destroyPaperQA(): void {
   destroyPaperEvidence();
+  if (pendingSendTimer != null) {
+    window.clearTimeout(pendingSendTimer);
+    pendingSendTimer = null;
+  }
   const state = globals();
-  state._paperQAAbortRequested = activeMessages.size > 0;
-  activeMessages.forEach((message) => {
+  const snapshot = [...activeMessages];
+  activeMessages.clear();
+  state._paperQAAbortRequested = snapshot.length > 0;
+  for (const message of snapshot) {
     paperDetachPush(message);
     message._qaWake?.();
     const taskId = message._qaTaskId;
     if (taskId && state.Api?.paper?.qaAbort) {
       void state.Api.paper.qaAbort(taskId).catch(() => undefined);
     }
-  });
-  activeMessages.clear();
+  }
 }
 
 export function installPaperQAGlobals(): void {

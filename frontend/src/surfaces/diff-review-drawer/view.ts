@@ -1,5 +1,7 @@
 /**
- * Pure declarative lit-html view for the Interactive Files Changed Review Drawer.
+ * Pure declarative lit-html view for the Interactive Files Changed Review Drawer
+ * with Shadow-Git Checkpoint Timeline, per-file Revert, and Branch & Rewind controls.
+ *
  * Zero innerHTML/unsafeHTML: every syntax span and word-diff mark is projected
  * via typed DiffTextSpan models.
  */
@@ -9,6 +11,11 @@ import type {
   DiffRowModel,
   DiffTextSpan,
 } from '../../conversation/presentation/diff-highlight';
+import {
+  formatCheckpointTime,
+  type CheckpointCompareMode,
+  type WorkspaceCheckpointRecord,
+} from './checkpoints';
 
 export interface DiffFileReviewEntry {
   readonly id: string;
@@ -22,6 +29,28 @@ export interface DiffFileReviewEntry {
   readonly sourceEl?: HTMLElement | null;
 }
 
+export type PendingCheckpointAction =
+  | {
+      readonly kind: 'revert-file';
+      readonly checkpointId: string;
+      readonly checkpointLabel: string;
+      readonly path: string;
+    }
+  | {
+      readonly kind: 'rewind';
+      readonly checkpointId: string;
+      readonly checkpointLabel: string;
+      readonly branch: boolean;
+      readonly branchLabel: string;
+    };
+
+export interface DrawerFeedbackBanner {
+  readonly tone: 'success' | 'error';
+  readonly message: string;
+  readonly undoCheckpointId?: string | null;
+  readonly undoCheckpointLabel?: string | null;
+}
+
 export interface DiffReviewDrawerViewProps {
   readonly lang: string;
   readonly files: readonly DiffFileReviewEntry[];
@@ -30,6 +59,18 @@ export interface DiffReviewDrawerViewProps {
   readonly activeFileId: string;
   readonly expandAllContext: boolean;
   readonly copiedPath: string | null;
+  // Shadow-git checkpoint timeline state
+  readonly checkpointsEnabled: boolean;
+  readonly checkpointsLoading: boolean;
+  readonly diffLoading: boolean;
+  readonly actionBusy: boolean;
+  readonly checkpoints: readonly WorkspaceCheckpointRecord[];
+  readonly selectedCheckpointId: string | null;
+  readonly compareMode: CheckpointCompareMode;
+  readonly diffFromLabel: string | null;
+  readonly diffToLabel: string | null;
+  readonly pendingAction: PendingCheckpointAction | null;
+  readonly feedback: DrawerFeedbackBanner | null;
 }
 
 export interface DiffReviewDrawerViewPorts {
@@ -39,6 +80,16 @@ export interface DiffReviewDrawerViewPorts {
   readonly onToggleExpandContext: () => void;
   readonly onJumpToTurn: (entry: DiffFileReviewEntry) => void;
   readonly onClose: () => void;
+  readonly onSelectCheckpoint: (checkpointId: string) => void;
+  readonly onChangeCompareMode: (mode: CheckpointCompareMode) => void;
+  readonly onRefreshCheckpoints: () => void;
+  readonly onRequestRevertFile: (path: string) => void;
+  readonly onRequestRewind: (branch: boolean) => void;
+  readonly onBranchLabelInput: (value: string) => void;
+  readonly onConfirmPendingAction: () => void;
+  readonly onCancelPendingAction: () => void;
+  readonly onUndoSafetyCheckpoint: (checkpointId: string) => void;
+  readonly onDismissFeedback: () => void;
 }
 
 function splitPath(fullPath: string): { name: string; dir: string } {
@@ -105,6 +156,252 @@ function renderHunkItem(item: DiffHunkItem, expandAll: boolean, isZh: boolean): 
   `;
 }
 
+function renderTimelineSection(
+  props: DiffReviewDrawerViewProps,
+  ports: DiffReviewDrawerViewPorts,
+  isZh: boolean,
+): TemplateResult | typeof nothing {
+  if (!props.checkpointsEnabled && !props.checkpointsLoading) return nothing;
+  if (!props.checkpointsLoading && props.checkpoints.length === 0) return nothing;
+
+  const selected = props.checkpoints.find((c) => c.id === props.selectedCheckpointId) ?? null;
+  const ordered = props.checkpoints.slice().reverse();
+
+  return html`
+    <section class="drd-timeline" aria-label=${isZh ? '时光机检查点时间线' : 'Shadow-Git Checkpoint Timeline'}>
+      <div class="drd-timeline-bar">
+        <div class="drd-timeline-heading">
+          <span class="drd-timeline-title">${isZh ? '检查点时间线' : 'Checkpoint Timeline'}</span>
+          <span class="drd-summary-pill">
+            ${props.checkpointsLoading
+              ? (isZh ? '加载中…' : 'Loading…')
+              : `${props.checkpoints.length} ${isZh ? '个快照' : (props.checkpoints.length === 1 ? 'snapshot' : 'snapshots')}`}
+          </span>
+          ${props.diffFromLabel && props.diffToLabel
+            ? html`
+                <span class="drd-compare-range" title=${`${props.diffFromLabel} → ${props.diffToLabel}`}>
+                  ${props.diffFromLabel} → ${props.diffToLabel}
+                </span>
+              `
+            : nothing}
+        </div>
+        <div class="drd-timeline-controls">
+          <div class="drd-segmented" role="group" aria-label=${isZh ? '差异对比范围' : 'Diff comparison mode'}>
+            <button
+              type="button"
+              class="drd-btn"
+              data-drd-compare="parent"
+              aria-pressed=${props.compareMode === 'parent' ? 'true' : 'false'}
+              ?disabled=${props.actionBusy}
+              @click=${() => ports.onChangeCompareMode('parent')}
+            >
+              ${isZh ? '本轮变更' : 'Turn diff'}
+            </button>
+            <button
+              type="button"
+              class="drd-btn"
+              data-drd-compare="workspace"
+              aria-pressed=${props.compareMode === 'workspace' ? 'true' : 'false'}
+              ?disabled=${props.actionBusy}
+              @click=${() => ports.onChangeCompareMode('workspace')}
+            >
+              ${isZh ? '对比当前工作区' : 'vs Live'}
+            </button>
+          </div>
+          ${selected
+            ? html`
+                <button
+                  type="button"
+                  class="drd-btn drd-btn--primary"
+                  data-drd-action="branch-rewind"
+                  ?disabled=${props.actionBusy}
+                  @click=${() => ports.onRequestRewind(true)}
+                >
+                  ${isZh ? '分支并回退' : 'Branch & Rewind'}
+                </button>
+                <button
+                  type="button"
+                  class="drd-btn drd-btn--danger"
+                  data-drd-action="rewind"
+                  ?disabled=${props.actionBusy}
+                  @click=${() => ports.onRequestRewind(false)}
+                >
+                  ${isZh ? '回退工作区' : 'Rewind'}
+                </button>
+              `
+            : nothing}
+          <button
+            type="button"
+            class="drd-btn"
+            data-drd-action="refresh-checkpoints"
+            ?disabled=${props.checkpointsLoading || props.actionBusy}
+            @click=${() => ports.onRefreshCheckpoints()}
+          >
+            ${isZh ? '刷新' : 'Refresh'}
+          </button>
+        </div>
+      </div>
+
+      <div class="drd-timeline-strip" role="listbox" aria-label=${isZh ? '选择检查点' : 'Select checkpoint'}>
+        ${ordered.map((cp) => {
+          const isSelected = cp.id === props.selectedCheckpointId;
+          const timeText = formatCheckpointTime(cp.timestampMs, props.lang);
+          return html`
+            <button
+              type="button"
+              role="option"
+              class="drd-cp-chip"
+              data-checkpoint-id=${cp.id}
+              aria-selected=${isSelected ? 'true' : 'false'}
+              aria-current=${isSelected ? 'true' : 'false'}
+              title=${cp.summary ? `${cp.label}: ${cp.summary}` : cp.label}
+              @click=${() => ports.onSelectCheckpoint(cp.id)}
+            >
+              <span class="drd-cp-top">
+                <span class="drd-cp-label">${cp.label}</span>
+                ${cp.turnId ? html`<span class="drd-action-badge">${cp.turnId}</span>` : nothing}
+              </span>
+              ${cp.summary
+                ? html`<span class="drd-cp-summary">${cp.summary}</span>`
+                : nothing}
+              <span class="drd-cp-meta">
+                <span>${timeText || cp.id}</span>
+                <span>${cp.changedFiles} ${isZh ? '文件' : (cp.changedFiles === 1 ? 'file' : 'files')}</span>
+                ${cp.insertions > 0 ? html`<span class="drd-stat-add">+${cp.insertions}</span>` : nothing}
+                ${cp.deletions > 0 ? html`<span class="drd-stat-del">-${cp.deletions}</span>` : nothing}
+              </span>
+            </button>
+          `;
+        })}
+      </div>
+    </section>
+  `;
+}
+
+function renderConfirmationBar(
+  pending: PendingCheckpointAction | null,
+  actionBusy: boolean,
+  ports: DiffReviewDrawerViewPorts,
+  isZh: boolean,
+): TemplateResult | typeof nothing {
+  if (!pending) return nothing;
+
+  const isRevert = pending.kind === 'revert-file';
+  const isBranch = pending.kind === 'rewind' && pending.branch;
+  const heading = isRevert
+    ? (isZh
+        ? `确认将文件 ${pending.path} 恢复至检查点 ${pending.checkpointLabel}？`
+        : `Restore ${pending.path} to checkpoint ${pending.checkpointLabel}?`)
+    : isBranch
+      ? (isZh
+          ? `确认分支保存当前状态并回退工作区至 ${pending.checkpointLabel}？`
+          : `Branch current workspace and rewind to ${pending.checkpointLabel}?`)
+      : (isZh
+          ? `确认直接回退整个工作区至检查点 ${pending.checkpointLabel}？`
+          : `Rewind entire workspace directly to ${pending.checkpointLabel}?`);
+
+  const safetyNote = isRevert
+    ? (isZh
+        ? '系统会先自动保存一个安全快照，可随时一键撤销。'
+        : 'A safety snapshot of the current workspace will be created first so you can undo in one click.')
+    : isBranch
+      ? (isZh
+          ? '将先创建当前工作区的分支快照再执行回退，零工作丢失，可随时切回。'
+          : 'Your current live workspace will be snapshotted as a branch checkpoint before rewinding — zero work lost.')
+      : (isZh
+          ? '直接回退不会先保存未提交快照；如需保留当前状态请使用“分支并回退”。'
+          : 'Direct rewind will overwrite current working files without creating a branch snapshot first.');
+
+  return html`
+    <div class="drd-confirm-bar" role="alertdialog" aria-label=${isZh ? '确认操作' : 'Confirm workspace action'}>
+      <div class="drd-confirm-copy">
+        <strong class="drd-confirm-title">${heading}</strong>
+        <span class="drd-confirm-note">${safetyNote}</span>
+        ${pending.kind === 'rewind' && pending.branch
+          ? html`
+              <input
+                type="text"
+                class="drd-branch-input"
+                data-drd-branch-input
+                .value=${pending.branchLabel}
+                placeholder=${isZh ? '可选分支快照名称…' : 'Optional branch snapshot label…'}
+                aria-label=${isZh ? '分支快照名称' : 'Branch snapshot label'}
+                @input=${(e: Event) => ports.onBranchLabelInput((e.target as HTMLInputElement).value)}
+              />
+            `
+          : nothing}
+      </div>
+      <div class="drd-confirm-actions">
+        <button
+          type="button"
+          class="drd-btn"
+          data-drd-action="cancel-action"
+          ?disabled=${actionBusy}
+          @click=${() => ports.onCancelPendingAction()}
+        >
+          ${isZh ? '取消' : 'Cancel'}
+        </button>
+        <button
+          type="button"
+          class=${isBranch || isRevert ? 'drd-btn drd-btn--primary' : 'drd-btn drd-btn--danger'}
+          data-drd-action="confirm-action"
+          ?disabled=${actionBusy}
+          @click=${() => ports.onConfirmPendingAction()}
+        >
+          ${actionBusy
+            ? (isZh ? '执行中…' : 'Applying…')
+            : isRevert
+              ? (isZh ? '确认恢复文件' : 'Confirm Revert File')
+              : isBranch
+                ? (isZh ? '确认分支并回退' : 'Confirm Branch & Rewind')
+                : (isZh ? '确认直接回退' : 'Confirm Rewind')}
+        </button>
+      </div>
+    </div>
+  `;
+}
+
+function renderFeedbackBanner(
+  feedback: DrawerFeedbackBanner | null,
+  actionBusy: boolean,
+  ports: DiffReviewDrawerViewPorts,
+  isZh: boolean,
+): TemplateResult | typeof nothing {
+  if (!feedback) return nothing;
+  const toneClass = feedback.tone === 'error' ? 'drd-banner--error' : 'drd-banner--success';
+  return html`
+    <div class=${`drd-banner ${toneClass}`} role="status">
+      <span class="drd-banner-msg">${feedback.message}</span>
+      <div class="drd-banner-actions">
+        ${feedback.undoCheckpointId
+          ? html`
+              <button
+                type="button"
+                class="drd-btn drd-btn--primary"
+                data-drd-action="undo-safety"
+                data-undo-checkpoint-id=${feedback.undoCheckpointId}
+                ?disabled=${actionBusy}
+                @click=${() => ports.onUndoSafetyCheckpoint(feedback.undoCheckpointId!)}
+              >
+                ${isZh
+                  ? `撤销（恢复 ${feedback.undoCheckpointLabel || feedback.undoCheckpointId}）`
+                  : `Undo (Restore ${feedback.undoCheckpointLabel || feedback.undoCheckpointId})`}
+              </button>
+            `
+          : nothing}
+        <button
+          type="button"
+          class="drd-btn"
+          data-drd-action="dismiss-banner"
+          @click=${() => ports.onDismissFeedback()}
+        >
+          ${isZh ? '知道了' : 'Dismiss'}
+        </button>
+      </div>
+    </div>
+  `;
+}
+
 export function renderDiffReviewDrawerView(
   props: DiffReviewDrawerViewProps,
   ports: DiffReviewDrawerViewPorts,
@@ -119,6 +416,9 @@ export function renderDiffReviewDrawerView(
     ? (activeFile.root ? `${activeFile.root}:${activeFile.path}` : activeFile.path)
     : '';
   const isCopied = Boolean(activeFile && props.copiedPath === displayPath);
+  const canRevertFile = Boolean(
+    activeFile && props.checkpointsEnabled && props.selectedCheckpointId,
+  );
 
   return html`
     <div class="drd-shell">
@@ -153,6 +453,10 @@ export function renderDiffReviewDrawerView(
         </div>
       </header>
 
+      ${renderTimelineSection(props, ports, isZh)}
+      ${renderConfirmationBar(props.pendingAction, props.actionBusy, ports, isZh)}
+      ${renderFeedbackBanner(props.feedback, props.actionBusy, ports, isZh)}
+
       <div class="drd-body">
         <aside class="drd-tree" aria-label=${isZh ? '变更文件树' : 'Changed files tree'}>
           <div class="drd-filter-bar">
@@ -166,91 +470,108 @@ export function renderDiffReviewDrawerView(
             />
           </div>
           <div class="drd-file-list" role="navigation">
-            ${props.filteredFiles.length === 0
-              ? html`<div class="drd-empty">${isZh ? '没有匹配的变更文件' : 'No matching changed files'}</div>`
-              : props.filteredFiles.map((file) => {
-                  const full = file.root ? `${file.root}:${file.path}` : file.path;
-                  const { name, dir } = splitPath(full);
-                  const selected = activeFile?.id === file.id;
-                  return html`
-                    <button
-                      type="button"
-                      class="drd-file-item"
-                      data-file-id=${file.id}
-                      aria-current=${selected ? 'true' : 'false'}
-                      @click=${() => ports.onSelectFile(file.id)}
-                    >
-                      <span class="drd-file-row-top">
-                        <span class="drd-file-name" title=${full}>${name}</span>
-                        <span class="drd-action-badge">${file.action || 'edit'}</span>
-                      </span>
-                      ${dir ? html`<span class="drd-file-dir" title=${dir}>${dir}</span>` : nothing}
-                      <span class="drd-file-meta">
-                        ${file.additions > 0 ? html`<span class="drd-stat-add">+${file.additions}</span>` : nothing}
-                        ${file.deletions > 0 ? html`<span class="drd-stat-del">-${file.deletions}</span>` : nothing}
-                        ${file.items.length === 0
-                          ? html`<span>${isZh ? '无行内差异' : 'receipt only'}</span>`
-                          : nothing}
-                      </span>
-                    </button>
-                  `;
-                })}
+            ${props.diffLoading
+              ? html`<div class="drd-empty">${isZh ? '正在加载检查点差异…' : 'Loading checkpoint diff…'}</div>`
+              : props.filteredFiles.length === 0
+                ? html`<div class="drd-empty">${isZh ? '没有匹配的变更文件' : 'No matching changed files'}</div>`
+                : props.filteredFiles.map((file) => {
+                    const full = file.root ? `${file.root}:${file.path}` : file.path;
+                    const { name, dir } = splitPath(full);
+                    const selected = activeFile?.id === file.id;
+                    return html`
+                      <button
+                        type="button"
+                        class="drd-file-item"
+                        data-file-id=${file.id}
+                        aria-current=${selected ? 'true' : 'false'}
+                        @click=${() => ports.onSelectFile(file.id)}
+                      >
+                        <span class="drd-file-row-top">
+                          <span class="drd-file-name" title=${full}>${name}</span>
+                          <span class="drd-action-badge">${file.action || 'edit'}</span>
+                        </span>
+                        ${dir ? html`<span class="drd-file-dir" title=${dir}>${dir}</span>` : nothing}
+                        <span class="drd-file-meta">
+                          ${file.additions > 0 ? html`<span class="drd-stat-add">+${file.additions}</span>` : nothing}
+                          ${file.deletions > 0 ? html`<span class="drd-stat-del">-${file.deletions}</span>` : nothing}
+                          ${file.items.length === 0
+                            ? html`<span>${isZh ? '无行内差异' : 'receipt only'}</span>`
+                            : nothing}
+                        </span>
+                      </button>
+                    `;
+                  })}
           </div>
         </aside>
 
         <section class="drd-stage" aria-label=${isZh ? '差异视图' : 'Diff view'}>
-          ${activeFile
-            ? html`
-                <div class="drd-stage-header">
-                  <span class="drd-stage-path" title=${displayPath}>${displayPath}</span>
-                  <div class="drd-stage-actions">
-                    <button
-                      type="button"
-                      class="drd-btn"
-                      data-drd-action="copy-path"
-                      @click=${() => ports.onCopyPath(displayPath)}
-                    >
-                      ${isCopied
-                        ? (isZh ? '已复制路径' : 'Copied')
-                        : (isZh ? '复制路径' : 'Copy path')}
-                    </button>
-                    ${activeFile.sourceEl?.isConnected
-                      ? html`
-                          <button
-                            type="button"
-                            class="drd-btn"
-                            data-drd-action="jump-turn"
-                            @click=${() => ports.onJumpToTurn(activeFile)}
-                          >
-                            ${isZh ? '定位到对话' : 'Reveal in chat'}
-                          </button>
-                        `
-                      : nothing}
+          ${props.diffLoading
+            ? html`<div class="drd-empty">${isZh ? '正在计算权威 Shadow-Git 差异…' : 'Computing authoritative shadow-git diff…'}</div>`
+            : activeFile
+              ? html`
+                  <div class="drd-stage-header">
+                    <span class="drd-stage-path" title=${displayPath}>${displayPath}</span>
+                    <div class="drd-stage-actions">
+                      ${canRevertFile
+                        ? html`
+                            <button
+                              type="button"
+                              class="drd-btn drd-btn--danger"
+                              data-drd-action="revert-file"
+                              ?disabled=${props.actionBusy}
+                              @click=${() => ports.onRequestRevertFile(activeFile.path)}
+                            >
+                              ${isZh ? '恢复此文件' : 'Revert file'}
+                            </button>
+                          `
+                        : nothing}
+                      <button
+                        type="button"
+                        class="drd-btn"
+                        data-drd-action="copy-path"
+                        @click=${() => ports.onCopyPath(displayPath)}
+                      >
+                        ${isCopied
+                          ? (isZh ? '已复制路径' : 'Copied')
+                          : (isZh ? '复制路径' : 'Copy path')}
+                      </button>
+                      ${activeFile.sourceEl?.isConnected
+                        ? html`
+                            <button
+                              type="button"
+                              class="drd-btn"
+                              data-drd-action="jump-turn"
+                              @click=${() => ports.onJumpToTurn(activeFile)}
+                            >
+                              ${isZh ? '定位到对话' : 'Reveal in chat'}
+                            </button>
+                          `
+                        : nothing}
+                    </div>
                   </div>
-                </div>
-                <div class="drd-diff-scroll">
-                  ${activeFile.items.length > 0
-                    ? html`
-                        <div class="drd-diff-table">
-                          ${activeFile.items.map((item) => renderHunkItem(item, props.expandAllContext, isZh))}
-                        </div>
-                      `
-                    : html`
-                        <div class="drd-empty">
-                          ${isZh
-                            ? '此文件记录来自变更摘要，无行内 Diff 块可展示。'
-                            : 'Recorded in file-change receipt with no inline diff block.'}
-                        </div>
-                      `}
-                </div>
-              `
-            : html`
-                <div class="drd-empty">
-                  ${isZh
-                    ? '当前对话暂无可审查的文件变更。'
-                    : 'No file changes recorded in the active conversation yet.'}
-                </div>
-              `}
+                  <div class="drd-diff-scroll">
+                    ${activeFile.items.length > 0
+                      ? html`
+                          <div class="drd-diff-table">
+                            ${activeFile.items.map((item) => renderHunkItem(item, props.expandAllContext, isZh))}
+                          </div>
+                        `
+                      : html`
+                          <div class="drd-empty">
+                            ${isZh
+                              ? '此文件记录来自变更摘要，无行内 Diff 块可展示。'
+                              : 'Recorded in file-change receipt with no inline diff block.'}
+                          </div>
+                        `}
+                  </div>
+                `
+              : html`
+                  <div class="drd-empty">
+                    ${isZh
+                      ? '当前对话暂无可审查的文件变更。'
+                      : 'No file changes recorded in the active conversation yet.'}
+                  </div>
+                `}
         </section>
       </div>
 
@@ -261,7 +582,7 @@ export function renderDiffReviewDrawerView(
           <kbd class="drd-kbd">c</kbd> ${isZh ? '复制路径' : 'copy path'} ·
           <kbd class="drd-kbd">Esc</kbd> ${isZh ? '关闭' : 'close'}
         </span>
-        <span>${isZh ? '词级高亮 · 语法着色' : 'Word-level diff · Syntax highlight'}</span>
+        <span>${isZh ? 'Shadow-Git 时光机 · 词级高亮 · 语法着色' : 'Shadow-Git Time-Travel · Word-level diff · Syntax highlight'}</span>
       </footer>
     </div>
   `;

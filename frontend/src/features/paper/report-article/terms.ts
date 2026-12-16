@@ -1,6 +1,7 @@
 /** Decorate one mention per glossary row/section; never traverse code, links or math. */
 import type { GlossaryEntry } from './contracts';
 import { glossaryAliases } from './aliases';
+import { safeLitRender, unsafeHTML } from '../lit-render';
 interface GlossaryMatch { row: number; def: string; defHtml: string; analogy: string }
 interface Pick { idx: number; len: number; text: string; def: string; defHtml: string; analogy: string }
 function escapeRegExp(s: string): string { return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }
@@ -82,7 +83,7 @@ export function decorateGlossaryTerms(article: HTMLElement, glossary: readonly G
       }
       let defBody = document.createElement('span');
       defBody.className = 'paper-term-card-def';
-      if (pk.defHtml) defBody.innerHTML = pk.defHtml;
+      if (pk.defHtml) safeLitRender(unsafeHTML(pk.defHtml), defBody);
       else defBody.textContent = pk.def;
       card.appendChild(defBody);
       span.appendChild(card);

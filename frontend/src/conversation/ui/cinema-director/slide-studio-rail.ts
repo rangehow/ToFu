@@ -2,8 +2,9 @@
  * - Miniature scaled sandboxed slide canvas previews (real HTML+SVG slides, lazy loaded)
  * - Page management toolbar (+ Add, Duplicate, Delete)
  * - HTML5 drag-and-drop & accessible up/down page reordering
+ * - Declarative `lit-html` rendering preserving thumbnail iframe identity across updates
  */
-import { escapeHtml } from "../../../html-safety";
+import { html, nothing, repeat, safeLitRender } from "./lit-render";
 import { t } from "../../../i18n";
 import type { DeckManifest, SlideStudioApi } from "./studio-types";
 
@@ -20,6 +21,8 @@ export interface RailRenderArgs {
   onMovePage(fromPage: number, toPage: number): void;
 }
 
+const draggingState = new WeakMap<HTMLElement, { fromPage: number }>();
+
 export function renderSlideRail(args: RailRenderArgs): void {
   const { railEl, manifest, currentPage, convId, deckPath, iframeRev, pageRevFor, busy, api } = args;
   const pages = manifest.pages || [];
@@ -30,94 +33,142 @@ export function renderSlideRail(args: RailRenderArgs): void {
   const scale = thumbW / deckW;
   const thumbH = Math.round(deckH * scale);
 
-  const pageToolbar = editable
-    ? `<div class="slide-studio-rail-toolbar">`
-      + `<button type="button" class="cinema-btn cinema-btn-secondary slide-rail-btn" data-studio-action="add-page"${busy ? " disabled" : ""}>${escapeHtml(t("slideStudio.addPage"))}</button>`
-      + `<button type="button" class="cinema-btn cinema-btn-secondary slide-rail-btn" data-studio-action="duplicate-page"${busy ? " disabled" : ""}>${escapeHtml(t("slideStudio.duplicatePage"))}</button>`
-      + `<button type="button" class="cinema-btn cinema-btn-secondary slide-rail-btn" data-studio-action="delete-page"${busy || pages.length <= 1 ? " disabled" : ""}>${escapeHtml(t("slideStudio.deletePage"))}</button>`
-      + `</div>`
-    : "";
-
-  const listHtml = pages
-    .map((pg, idx) => {
-      const pNum = pg.page || idx + 1;
-      const pRev = pageRevFor ? pageRevFor(pNum) : iframeRev;
-      const isCur = pNum === currentPage;
-      const hasNotes = Boolean((pg.notes || "").trim());
-      const thumbUrl = api.cinemaSlidesPageHtmlUrl
-        ? api.cinemaSlidesPageHtmlUrl(convId, deckPath, pNum, pRev)
-        : "";
-      const previewFrame = thumbUrl
-        ? `<div class="slide-studio-thumb-preview" style="width:${thumbW}px;height:${thumbH}px">`
-          + `<iframe class="slide-studio-thumb-iframe" sandbox="allow-same-origin" loading="lazy" tabindex="-1"`
-          + ` aria-hidden="true" data-thumb-rev="${pRev}" src="${escapeHtml(thumbUrl)}"`
-          + ` style="width:${deckW}px;height:${deckH}px;transform:scale(${scale.toFixed(4)})"></iframe>`
-          + `</div>`
-        : "";
-      const reorderControls = editable && pages.length > 1
-        ? `<span class="slide-studio-thumb-reorder">`
-          + `<button type="button" class="slide-reorder-btn" data-studio-action="move-page-up" data-page="${pNum}"${pNum <= 1 || busy ? " disabled" : ""} aria-label="Move slide ${pNum} up">↑</button>`
-          + `<button type="button" class="slide-reorder-btn" data-studio-action="move-page-down" data-page="${pNum}"${pNum >= pages.length || busy ? " disabled" : ""} aria-label="Move slide ${pNum} down">↓</button>`
-          + `</span>`
-        : "";
-      const meta = [pg.layout || "", hasNotes ? t("slideStudio.notesBadge") : ""]
-        .filter(Boolean)
-        .join(" · ");
-      return `<div class="slide-studio-thumb-wrap${isCur ? " active" : ""}"`
-        + ` data-thumb-page="${pNum}"${editable ? ` draggable="true"` : ""}>`
-        + `<button type="button" class="slide-studio-thumb${isCur ? " active" : ""}"`
-        + ` data-studio-action="select-page" data-page="${pNum}">`
-        + previewFrame
-        + `<span class="slide-studio-thumb-foot">`
-        + `<span class="slide-studio-thumb-num">${pNum}</span>`
-        + `<span class="slide-studio-thumb-body">`
-        + `<span class="slide-studio-thumb-title">${escapeHtml(pg.title || t("slideStudio.pageNum", { page: String(pNum) }))}</span>`
-        + (meta ? `<span class="slide-studio-thumb-meta">${escapeHtml(meta)}</span>` : "")
-        + `</span></span></button>`
-        + reorderControls
-        + `</div>`;
-    })
-    .join("");
+  let drag = draggingState.get(railEl);
+  if (!drag) {
+    drag = { fromPage: 0 };
+    draggingState.set(railEl, drag);
+  }
+  const dragRef = drag;
 
   railEl.dataset.railEditable = editable ? "1" : "0";
   railEl.dataset.railDeckDim = `${deckW}x${deckH}`;
-  railEl.innerHTML =
-    pageToolbar
-    + `<div class="slide-studio-rail-list">${listHtml || `<div class="cinema-drawer-empty">${escapeHtml(t("slideStudio.noElements"))}</div>`}</div>`;
 
-  if (editable) {
-    let draggingFrom = 0;
-    railEl.querySelectorAll<HTMLElement>("[data-thumb-page]").forEach((card) => {
-      card.addEventListener("dragstart", (ev) => {
-        draggingFrom = Number(card.dataset.thumbPage || "0");
-        card.classList.add("dragging");
-        ev.dataTransfer?.setData("text/plain", String(draggingFrom));
-      });
-      card.addEventListener("dragend", () => {
-        draggingFrom = 0;
-        railEl.querySelectorAll(".drag-over, .dragging").forEach((n) => {
-          n.classList.remove("drag-over", "dragging");
-        });
-      });
-      card.addEventListener("dragover", (ev) => {
-        if (!draggingFrom) return;
-        ev.preventDefault();
-        card.classList.add("drag-over");
-      });
-      card.addEventListener("dragleave", () => {
-        card.classList.remove("drag-over");
-      });
-      card.addEventListener("drop", (ev) => {
-        ev.preventDefault();
-        card.classList.remove("drag-over");
-        const toPage = Number(card.dataset.thumbPage || "0");
-        const fromPage = draggingFrom || Number(ev.dataTransfer?.getData("text/plain") || "0");
-        if (fromPage >= 1 && toPage >= 1 && fromPage !== toPage) {
-          args.onMovePage(fromPage, toPage);
-        }
-      });
-    });
-  }
+  safeLitRender(
+    html`
+      ${editable
+        ? html`<div class="slide-studio-rail-toolbar">
+            <button type="button" class="cinema-btn cinema-btn-secondary slide-rail-btn" data-studio-action="add-page" ?disabled=${busy}>${t("slideStudio.addPage")}</button>
+            <button type="button" class="cinema-btn cinema-btn-secondary slide-rail-btn" data-studio-action="duplicate-page" ?disabled=${busy}>${t("slideStudio.duplicatePage")}</button>
+            <button type="button" class="cinema-btn cinema-btn-secondary slide-rail-btn" data-studio-action="delete-page" ?disabled=${busy || pages.length <= 1}>${t("slideStudio.deletePage")}</button>
+          </div>`
+        : nothing}
+      <div class="slide-studio-rail-list">
+        ${pages.length
+          ? repeat(
+              pages,
+              (pg, idx) => pg.page || idx + 1,
+              (pg, idx) => {
+                const pNum = pg.page || idx + 1;
+                const pRev = pageRevFor ? pageRevFor(pNum) : iframeRev;
+                const isCur = pNum === currentPage;
+                const hasNotes = Boolean((pg.notes || "").trim());
+                const thumbUrl = api.cinemaSlidesPageHtmlUrl
+                  ? api.cinemaSlidesPageHtmlUrl(convId, deckPath, pNum, pRev)
+                  : "";
+                const meta = [pg.layout || "", hasNotes ? t("slideStudio.notesBadge") : ""]
+                  .filter(Boolean)
+                  .join(" · ");
+                return html`<div
+                  class=${`slide-studio-thumb-wrap${isCur ? " active" : ""}`}
+                  data-thumb-page=${pNum}
+                  draggable=${editable ? "true" : nothing}
+                  @dragstart=${editable
+                    ? (ev: DragEvent) => {
+                        const card = ev.currentTarget as HTMLElement;
+                        dragRef.fromPage = Number(card.dataset.thumbPage || "0");
+                        card.classList.add("dragging");
+                        ev.dataTransfer?.setData("text/plain", String(dragRef.fromPage));
+                      }
+                    : nothing}
+                  @dragend=${editable
+                    ? () => {
+                        dragRef.fromPage = 0;
+                        railEl.querySelectorAll(".drag-over, .dragging").forEach((n) => {
+                          n.classList.remove("drag-over", "dragging");
+                        });
+                      }
+                    : nothing}
+                  @dragover=${editable
+                    ? (ev: DragEvent) => {
+                        if (!dragRef.fromPage) return;
+                        ev.preventDefault();
+                        (ev.currentTarget as HTMLElement).classList.add("drag-over");
+                      }
+                    : nothing}
+                  @dragleave=${editable
+                    ? (ev: DragEvent) => {
+                        (ev.currentTarget as HTMLElement).classList.remove("drag-over");
+                      }
+                    : nothing}
+                  @drop=${editable
+                    ? (ev: DragEvent) => {
+                        ev.preventDefault();
+                        const card = ev.currentTarget as HTMLElement;
+                        card.classList.remove("drag-over");
+                        const toPage = Number(card.dataset.thumbPage || "0");
+                        const fromPage = dragRef.fromPage || Number(ev.dataTransfer?.getData("text/plain") || "0");
+                        if (fromPage >= 1 && toPage >= 1 && fromPage !== toPage) {
+                          args.onMovePage(fromPage, toPage);
+                        }
+                      }
+                    : nothing}
+                >
+                  <button
+                    type="button"
+                    class=${`slide-studio-thumb${isCur ? " active" : ""}`}
+                    data-studio-action="select-page"
+                    data-page=${pNum}
+                  >
+                    ${thumbUrl
+                      ? html`<div class="slide-studio-thumb-preview" style=${`width:${thumbW}px;height:${thumbH}px`}>
+                          <iframe
+                            class="slide-studio-thumb-iframe"
+                            sandbox="allow-same-origin"
+                            loading="lazy"
+                            tabindex="-1"
+                            aria-hidden="true"
+                            data-thumb-rev=${pRev}
+                            src=${thumbUrl}
+                            style=${`width:${deckW}px;height:${deckH}px;transform:scale(${scale.toFixed(4)})`}
+                          ></iframe>
+                        </div>`
+                      : nothing}
+                    <span class="slide-studio-thumb-foot">
+                      <span class="slide-studio-thumb-num">${pNum}</span>
+                      <span class="slide-studio-thumb-body">
+                        <span class="slide-studio-thumb-title">${pg.title || t("slideStudio.pageNum", { page: String(pNum) })}</span>
+                        ${meta ? html`<span class="slide-studio-thumb-meta">${meta}</span>` : nothing}
+                      </span>
+                    </span>
+                  </button>
+                  ${editable && pages.length > 1
+                    ? html`<span class="slide-studio-thumb-reorder">
+                        <button
+                          type="button"
+                          class="slide-reorder-btn"
+                          data-studio-action="move-page-up"
+                          data-page=${pNum}
+                          ?disabled=${pNum <= 1 || busy}
+                          aria-label=${t("slideStudio.moveSlideUpAria", { page: pNum })}
+                        >↑</button>
+                        <button
+                          type="button"
+                          class="slide-reorder-btn"
+                          data-studio-action="move-page-down"
+                          data-page=${pNum}
+                          ?disabled=${pNum >= pages.length || busy}
+                          aria-label=${t("slideStudio.moveSlideDownAria", { page: pNum })}
+                        >↓</button>
+                      </span>`
+                    : nothing}
+                </div>`;
+              },
+            )
+          : html`<div class="cinema-drawer-empty">${t("slideStudio.noElements")}</div>`}
+      </div>
+    `,
+    railEl,
+  );
 }
 
 /** Update rail buttons, selection, card text, and ONLY modified slide iframes in-place.
@@ -141,7 +192,6 @@ export function syncSlideRailInPlace(args: RailRenderArgs): boolean {
     if (Number(wraps[idx].dataset.thumbPage || "0") !== pNum) return false;
   }
 
-  // Toggle toolbar button disabled states in-place.
   const addBtn = railEl.querySelector<HTMLButtonElement>('[data-studio-action="add-page"]');
   if (addBtn) addBtn.disabled = busy;
   const dupBtn = railEl.querySelector<HTMLButtonElement>('[data-studio-action="duplicate-page"]');
@@ -167,21 +217,6 @@ export function syncSlideRailInPlace(args: RailRenderArgs): boolean {
     const titleEl = wrap.querySelector<HTMLElement>(".slide-studio-thumb-title");
     const nextTitle = pg.title || t("slideStudio.pageNum", { page: String(pNum) });
     if (titleEl && titleEl.textContent !== nextTitle) titleEl.textContent = nextTitle;
-
-    const hasNotes = Boolean((pg.notes || "").trim());
-    const meta = [pg.layout || "", hasNotes ? t("slideStudio.notesBadge") : ""].filter(Boolean).join(" · ");
-    const bodyEl = wrap.querySelector<HTMLElement>(".slide-studio-thumb-body");
-    let metaEl = wrap.querySelector<HTMLElement>(".slide-studio-thumb-meta");
-    if (meta) {
-      if (!metaEl && bodyEl) {
-        metaEl = wrap.ownerDocument.createElement("span");
-        metaEl.className = "slide-studio-thumb-meta";
-        bodyEl.appendChild(metaEl);
-      }
-      if (metaEl && metaEl.textContent !== meta) metaEl.textContent = meta;
-    } else if (metaEl) {
-      metaEl.remove();
-    }
 
     const iframe = wrap.querySelector<HTMLIFrameElement>(".slide-studio-thumb-iframe");
     if (iframe && api.cinemaSlidesPageHtmlUrl) {

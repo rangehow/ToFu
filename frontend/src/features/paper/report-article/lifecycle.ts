@@ -1,4 +1,5 @@
 /** Mounted article interactions and scroll-spy. Repaint/ready/exit release each host scope. */
+import { featureRegistry } from '../../../feature-registry';
 import { createLifecycleScope } from '../../../lifecycle';
 import { positionGlossaryCard } from './figures';
 import { scrollReportElement } from './headings';
@@ -11,7 +12,7 @@ export function releaseReportArticle(host: HTMLElement): void {
   release?.();
 }
 export function destroyReportArticles(): void {
-  for (const host of mounted.keys()) releaseReportArticle(host);
+  for (const host of [...mounted.keys()]) releaseReportArticle(host);
 }
 export function mountReportArticle(host: HTMLElement, article: HTMLElement, ports: ArticlePorts): void {
   releaseReportArticle(host);
@@ -27,6 +28,35 @@ export function mountReportArticle(host: HTMLElement, article: HTMLElement, port
   scope.listen(article, 'focusin', position);
   scope.listen(host, 'click', event => {
     if (!current()) return;
+    const refineBtn = target(event)?.closest<HTMLButtonElement>('[data-paper-figure-refine]');
+    if (refineBtn && article.contains(refineBtn)) {
+      event.preventDefault();
+      event.stopPropagation();
+      const figure = refineBtn.closest('figure');
+      const img = figure?.querySelector<HTMLImageElement>('img');
+      if (img?.src) {
+        const caption = figure?.querySelector('figcaption')?.textContent?.trim() || img.alt || '';
+        const payload = {
+          modality: 'image' as const,
+          assetUrl: img.src,
+          name: caption.slice(0, 60) || 'Paper figure',
+          prompt: caption,
+          sourceStudio: 'paper' as const,
+        };
+        const registry = featureRegistry as unknown as Record<string, unknown>;
+        if (registry.paperMode && typeof registry.exitPaperMode === 'function') {
+          (registry.exitPaperMode as () => void)();
+        }
+        if (typeof registry._openInMediaStudio === 'function') {
+          (registry._openInMediaStudio as (p: typeof payload) => void)(payload);
+        } else {
+          void import('../../media-studio/composer-bar').then(({ openAssetInMediaStudio }) => {
+            openAssetInMediaStudio(payload);
+          });
+        }
+      }
+      return;
+    }
     const image = target(event)?.closest<HTMLImageElement>('img');
     if (image && article.contains(image)) { ports.openImage(image.src); return; }
     const link = target(event)?.closest<HTMLAnchorElement>('.paper-report-toc a[data-target]');

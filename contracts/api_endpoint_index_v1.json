@@ -2000,6 +2000,28 @@
       ]
     },
     {
+      "method": "POST",
+      "path": "/api/v4/auth/owner-credentials",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Set or reset the personal owner login email and password",
+      "tags": [
+        "auth"
+      ],
+      "scope": "admin",
+      "public": false,
+      "requiredScopes": [
+        "admin"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/meta.rs",
+      "handler": "post_owner_credentials",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/meta.rs",
+        "packages/tofu-front-rs/host/src/routes/owner_auth.rs"
+      ]
+    },
+    {
       "method": "GET",
       "path": "/api/v4/automations/actions",
       "transport": "http",
@@ -4515,6 +4537,90 @@
       "nativeOwner": [
         "packages/tofu-front-rs/host/src/routes/conversations.rs",
         "packages/tofu-front-rs/host/src/routes/conversations_ext.rs"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v4/conversations/<conv_id>/checkpoints",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "List shadow-git turn checkpoints with changed-file stats",
+      "tags": [
+        "conversations"
+      ],
+      "scope": "conversations",
+      "public": false,
+      "requiredScopes": [
+        "conversations"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/workspace_checkpoints.rs",
+      "handler": "list_conversation_checkpoints",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/workspace_checkpoints.rs"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v4/conversations/<conv_id>/checkpoints/<checkpoint_id>/diff",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Compute authoritative unified diff for a shadow-git checkpoint",
+      "tags": [
+        "conversations"
+      ],
+      "scope": "conversations",
+      "public": false,
+      "requiredScopes": [
+        "conversations"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/workspace_checkpoints.rs",
+      "handler": "diff_conversation_checkpoint",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/workspace_checkpoints.rs"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v4/conversations/<conv_id>/checkpoints/<checkpoint_id>/revert-file",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Restore a single workspace-confined file from a shadow-git checkpoint",
+      "tags": [
+        "conversations"
+      ],
+      "scope": "conversations",
+      "public": false,
+      "requiredScopes": [
+        "conversations"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/workspace_checkpoints.rs",
+      "handler": "revert_conversation_checkpoint_file",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/workspace_checkpoints.rs"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v4/conversations/<conv_id>/checkpoints/<checkpoint_id>/rewind",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Rewind workspace to a shadow-git checkpoint (with optional branch snapshot)",
+      "tags": [
+        "conversations"
+      ],
+      "scope": "conversations",
+      "public": false,
+      "requiredScopes": [
+        "conversations"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/workspace_checkpoints.rs",
+      "handler": "rewind_conversation_checkpoint",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/workspace_checkpoints.rs"
       ]
     },
     {

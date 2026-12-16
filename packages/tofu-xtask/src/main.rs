@@ -48,6 +48,7 @@
 //! `tofu-xtask native-proof <engine-wire|sql-wire>` verifies a clean Git snapshot.
 //! `tofu-xtask server-test-authority` prints the local standalone authority path.
 //! `tofu-xtask android-check-proot <ANDROID_NATIVE_DIR> [BUILD_DIR]` checks Android proot ELF packages.
+//! `tofu-xtask build-musl [--dist] [--bin NAME]... [--verify-only] [--docker-verify] [--json]` builds and verifies 100% static Linux musl ELF binaries.
 
 mod android_proot;
 mod api_v1;
@@ -69,6 +70,7 @@ mod oauth;
 mod output;
 mod package_map;
 mod policy_and_abi;
+mod portable_musl;
 mod project_contracts;
 mod retired_tests;
 mod schema_ts;
@@ -483,7 +485,7 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
             Err("architecture takes no flags".into())
         }
         Some("architecture") => Ok(Command::Architecture),
-        _ => Err("usage: tofu-xtask [--root DIR] <contracts|retired-tests|package-map|docs-paths|architecture|native-proof|server-test-authority|android-check-proot>".into()),
+        _ => Err("usage: tofu-xtask [--root DIR] <contracts|retired-tests|package-map|docs-paths|architecture|native-proof|server-test-authority|android-check-proot|build-musl>".into()),
     }
 }
 
@@ -517,6 +519,9 @@ fn run() -> Result<ExitCode, String> {
     }
     if args.first().is_some_and(|arg| arg == "catalog-bundle") {
         return model_catalog_bundle::run_cli(&args[1..], &resolve_root(explicit)?);
+    }
+    if args.first().is_some_and(|arg| arg == "build-musl") {
+        return portable_musl::run(&args[1..], &resolve_root(explicit)?);
     }
     let command = parse_args(&args)?;
     let root = resolve_root(explicit)?;

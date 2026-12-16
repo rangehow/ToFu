@@ -3142,7 +3142,6 @@ dependencies = [
  "tofu-search-native",
  "tokio",
  "toml",
- "ureq",
  "webpki-roots 1.0.12",
 ]
 
@@ -3252,6 +3251,7 @@ dependencies = [
  "regex",
  "ring",
  "rustix",
+ "rustls",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -3262,6 +3262,7 @@ dependencies = [
  "tofu-contracts",
  "url",
  "uuid",
+ "webpki-roots 1.0.12",
  "zstd",
  "zune-jpeg",
 ]

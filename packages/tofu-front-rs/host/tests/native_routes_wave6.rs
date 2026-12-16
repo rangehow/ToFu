@@ -1976,34 +1976,46 @@ async fn active_timer_cancellation_is_native_and_owner_scoped() {
 }
 
 #[tokio::test]
-async fn desktop_status_offers_the_latest_downloadable_windows_installer() {
+async fn desktop_status_offers_only_attested_rust_native_windows_zip_and_quarantines_legacy_exe() {
     let dir = unique_scratch_dir("desktop_download");
     let dist = dir.join("desktop_dist");
     std::fs::create_dir(&dist).unwrap();
-    let asset = |filename, version, source, kind| {
-        json!({"filename": filename, "os": "windows", "arch": "x86_64",
-            "label": "Windows installer", "size": 9, "version": version,
-            "source": source, "kind": kind})
-    };
-    let built = "Tofu-Setup-0.19.10-win64.exe";
-    let mirrored = "Tofu-Setup-0.19.9-win64.exe";
-    let missing = "Tofu-Setup-0.19.11-win64.exe";
-    let node = "tofu-node-0.19.12.exe";
+    let built_zip = "Tofu-0.19.10-windows-x86_64.zip";
+    let mirrored_zip = "Tofu-0.19.9-windows-x86_64.zip";
+    let missing_zip = "Tofu-0.19.11-windows-x86_64.zip";
+    let legacy_exe = "Tofu-Setup-0.19.4-win64.exe";
+    let node_exe = "tofu-node-0.19.12.exe";
+
+    let built_bytes = b"PK\x03\x04rust-native-zip-0.19.10";
+    let mirrored_bytes = b"PK\x03\x04rust-native-zip-0.19.9";
+    let legacy_bytes = b"MZ\x90\x00NullsoftInst-legacy-0.19.4";
+    std::fs::write(dist.join(built_zip), built_bytes).unwrap();
+    std::fs::write(dist.join(mirrored_zip), mirrored_bytes).unwrap();
+    std::fs::write(dist.join(legacy_exe), legacy_bytes).unwrap();
+    std::fs::write(dist.join(node_exe), b"node-bin").unwrap();
+
     let manifest = dist.join("manifest.json");
+    // Phase 1: ONLY legacy pre-Rust 0.19.4 .exe exists -> must be quarantined, never advertised!
     std::fs::write(
         &manifest,
         json!({"artifacts": {
-            built: asset(built, "0.19.10", "built", "full"),
-            mirrored: asset(mirrored, "0.19.9", "mirrored", "full"),
-            missing: asset(missing, "0.19.11", "mirrored", "full"),
-            node: asset(node, "0.19.12", "built", "node")
+            legacy_exe: {
+                "filename": legacy_exe,
+                "os": "windows",
+                "arch": "x86_64",
+                "label": "Windows installer",
+                "size": legacy_bytes.len(),
+                "sha256": sha256_hex(legacy_bytes),
+                "version": "0.19.4",
+                "source": "built",
+                "kind": "full",
+                "git_sha": "1880948ba7768a67495ce621f5603ff2573113dc"
+            }
         }})
         .to_string(),
     )
     .unwrap();
-    for filename in [built, mirrored, node] {
-        std::fs::write(dist.join(filename), b"installer").unwrap();
-    }
+
     let srv = spawn_host(
         Wave6MockStore::new(),
         AuthMode::Private,
@@ -2015,25 +2027,146 @@ async fn desktop_status_offers_the_latest_downloadable_windows_installer() {
         ("Authorization", "Bearer tofu_admin_1"),
         ("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"),
     ];
+    let quarantined = send(srv.addr, "GET", "/api/v4/desktop/status", &headers).await;
+    assert_eq!(quarantined.status, 200);
+    let qbody = quarantined.json();
+    assert_eq!(qbody["data"]["downloads"], json!([]), "{qbody}");
+    assert_eq!(qbody["data"]["distribution_status"], "legacy_quarantined");
+    let rejected = qbody["data"]["rejected_downloads"].as_array().unwrap();
+    assert_eq!(rejected.len(), 1);
+    assert_eq!(rejected[0]["filename"], legacy_exe);
+    assert_eq!(rejected[0]["reason"], "legacy_pre_rust_installer");
+    assert_eq!(rejected[0]["legacy"], true);
+
+    // Direct download of quarantined legacy .exe fails closed with 410 Gone.
+    let blocked_dl = send(
+        srv.addr,
+        "GET",
+        &format!("/api/v4/desktop/download/{legacy_exe}"),
+        &headers,
+    )
+    .await;
+    assert_eq!(blocked_dl.status, 410);
+    assert_eq!(blocked_dl.json()["code"], "legacy_artifact_quarantined");
+
+    // Phase 2: Attested rust-native ZIPs added alongside legacy .exe -> ONLY attested ZIP served.
+    std::fs::write(
+        &manifest,
+        json!({"artifacts": {
+            built_zip: {
+                "filename": built_zip,
+                "os": "windows",
+                "arch": "x86_64",
+                "label": "Windows (x64) portable ZIP",
+                "size": built_bytes.len(),
+                "sha256": sha256_hex(built_bytes),
+                "version": "0.19.10",
+                "source": "built",
+                "kind": "full",
+                "runtime_kind": "rust-native",
+                "format": "zip",
+                "server_commit": "deadbeef1234",
+                "build_fingerprint": "rust-native:0.19.10:deadbeef1234"
+            },
+            mirrored_zip: {
+                "filename": mirrored_zip,
+                "os": "windows",
+                "arch": "x86_64",
+                "label": "Windows (x64) portable ZIP",
+                "size": mirrored_bytes.len(),
+                "sha256": sha256_hex(mirrored_bytes),
+                "version": "0.19.9",
+                "source": "mirrored",
+                "kind": "full",
+                "runtime_kind": "rust-native",
+                "format": "zip"
+            },
+            missing_zip: {
+                "filename": missing_zip,
+                "os": "windows",
+                "arch": "x86_64",
+                "label": "Windows (x64) portable ZIP",
+                "size": 12,
+                "sha256": "a".repeat(64),
+                "version": "0.19.11",
+                "source": "mirrored",
+                "kind": "full",
+                "runtime_kind": "rust-native",
+                "format": "zip"
+            },
+            legacy_exe: {
+                "filename": legacy_exe,
+                "os": "windows",
+                "arch": "x86_64",
+                "label": "Windows installer",
+                "size": legacy_bytes.len(),
+                "sha256": sha256_hex(legacy_bytes),
+                "version": "0.19.4",
+                "source": "built",
+                "kind": "full"
+            },
+            node_exe: {
+                "filename": node_exe,
+                "os": "windows",
+                "arch": "x86_64",
+                "label": "Tofu Node",
+                "size": 8,
+                "version": "0.19.12",
+                "source": "built",
+                "kind": "node"
+            }
+        }})
+        .to_string(),
+    )
+    .unwrap();
+
     let status = send(srv.addr, "GET", "/api/v4/desktop/status", &headers).await;
     assert_eq!(status.status, 200);
     let body = status.json();
     let downloads = body["data"]["downloads"].as_array().unwrap();
     assert_eq!(downloads.len(), 1, "{body}");
-    let path = format!("/api/v4/desktop/download/{built}");
-    assert_eq!(downloads[0]["filename"], built);
+    let path = format!("/api/v4/desktop/download/{built_zip}");
+    assert_eq!(downloads[0]["filename"], built_zip);
     assert!(downloads[0]["url"].as_str().unwrap().ends_with(&path));
     assert_eq!(downloads[0]["source"], "built");
     assert_eq!(downloads[0]["hosted"], "server");
+    assert_eq!(downloads[0]["runtime_kind"], "rust-native");
+    assert_eq!(downloads[0]["format"], "zip");
+    assert_eq!(downloads[0]["sha256"], sha256_hex(built_bytes));
+    assert_eq!(downloads[0]["server_commit"], "deadbeef1234");
+    assert_eq!(body["data"]["distribution_status"], "ready");
+
     let download = send(srv.addr, "GET", &path, &headers).await;
     assert_eq!(download.status, 200);
-    assert_eq!(download.body, b"installer");
+    assert_eq!(download.body, built_bytes);
+
+    // POST /api/v4/desktop/build reports honest external_workflow execution metadata.
+    let build_start = send_body(
+        srv.addr,
+        "POST",
+        "/api/v4/desktop/build",
+        &[
+            ("Authorization", "Bearer tofu_admin_1"),
+            ("Content-Type", "application/json"),
+        ],
+        br#"{"os":"windows"}"#,
+    )
+    .await;
+    assert_eq!(build_start.status, 202);
+    let bs = build_start.json();
+    assert_eq!(bs["data"]["state"], "queued");
+    assert_eq!(bs["data"]["execution_mode"], "external_workflow");
+    assert_eq!(bs["data"]["in_process_builder"], false);
+    assert_eq!(bs["data"]["expected_format"], "zip");
+    assert_eq!(bs["data"]["runtime_kind"], "rust-native");
+    assert!(bs["data"]["note"].as_str().unwrap().contains("desktop.yml"));
 
     std::fs::remove_file(manifest).unwrap();
     let fallback = send(srv.addr, "GET", "/api/v4/desktop/status", &headers).await;
     assert_eq!(fallback.status, 200);
     let body = fallback.json();
     assert_eq!(body["data"]["downloads"], json!([]));
+    assert_eq!(body["data"]["distribution_status"], "unavailable");
     assert!(body["data"]["download_url"]
         .as_str()
         .unwrap()
@@ -2048,6 +2181,12 @@ async fn desktop_status_and_download_support_windows_zip_and_aarch64_normalizati
     let x64_zip = "Tofu-0.20.0-windows-x86_64.zip";
     let arm_zip = "Tofu-0.20.0-windows-aarch64.zip";
     let legacy_exe = "Tofu-Setup-0.19.10-win64.exe";
+    let x64_bytes = b"PK\x03\x04x64";
+    let arm_bytes = b"PK\x03\x04arm64";
+    let legacy_bytes = b"MZlegacy";
+    std::fs::write(dist.join(x64_zip), x64_bytes).unwrap();
+    std::fs::write(dist.join(arm_zip), arm_bytes).unwrap();
+    std::fs::write(dist.join(legacy_exe), legacy_bytes).unwrap();
     std::fs::write(
         dist.join("manifest.json"),
         json!({"artifacts": {
@@ -2058,7 +2197,11 @@ async fn desktop_status_and_download_support_windows_zip_and_aarch64_normalizati
                 "label": "Windows (x64) portable ZIP",
                 "version": "0.20.0",
                 "source": "built",
-                "kind": "full"
+                "kind": "full",
+                "runtime_kind": "rust-native",
+                "format": "zip",
+                "size": x64_bytes.len(),
+                "sha256": sha256_hex(x64_bytes)
             },
             arm_zip: {
                 "filename": arm_zip,
@@ -2067,7 +2210,11 @@ async fn desktop_status_and_download_support_windows_zip_and_aarch64_normalizati
                 "label": "Windows (ARM64) portable ZIP",
                 "version": "0.20.0",
                 "source": "built",
-                "kind": "full"
+                "kind": "full",
+                "runtime_kind": "rust-native",
+                "format": "zip",
+                "size": arm_bytes.len(),
+                "sha256": sha256_hex(arm_bytes)
             },
             legacy_exe: {
                 "filename": legacy_exe,
@@ -2076,15 +2223,14 @@ async fn desktop_status_and_download_support_windows_zip_and_aarch64_normalizati
                 "label": "Windows installer",
                 "version": "0.19.10",
                 "source": "mirrored",
-                "kind": "full"
+                "kind": "full",
+                "size": legacy_bytes.len(),
+                "sha256": sha256_hex(legacy_bytes)
             }
         }})
         .to_string(),
     )
     .unwrap();
-    std::fs::write(dist.join(x64_zip), b"PK\x03\x04x64").unwrap();
-    std::fs::write(dist.join(arm_zip), b"PK\x03\x04arm64").unwrap();
-    std::fs::write(dist.join(legacy_exe), b"MZlegacy").unwrap();
 
     let srv = spawn_host(
         Wave6MockStore::new(),
@@ -2106,6 +2252,8 @@ async fn desktop_status_and_download_support_windows_zip_and_aarch64_normalizati
     assert_eq!(arm_downloads.len(), 1, "{arm_body}");
     assert_eq!(arm_downloads[0]["arch"], "arm64");
     assert_eq!(arm_downloads[0]["filename"], arm_zip);
+    assert_eq!(arm_downloads[0]["runtime_kind"], "rust-native");
+    assert_eq!(arm_downloads[0]["format"], "zip");
 
     let zip_resp = send(
         srv.addr,
@@ -2119,7 +2267,7 @@ async fn desktop_status_and_download_support_windows_zip_and_aarch64_normalizati
         zip_resp.headers.get("content-type").map(String::as_str),
         Some("application/zip")
     );
-    assert_eq!(zip_resp.body, b"PK\x03\x04arm64");
+    assert_eq!(zip_resp.body, arm_bytes);
 
     let x64_headers = [
         ("Authorization", "Bearer tofu_admin_1"),
@@ -2129,12 +2277,13 @@ async fn desktop_status_and_download_support_windows_zip_and_aarch64_normalizati
     assert_eq!(x64_status.status, 200);
     let x64_body = x64_status.json();
     let x64_downloads = x64_body["data"]["downloads"].as_array().unwrap();
-    assert_eq!(x64_downloads.len(), 2, "{x64_body}");
-    let names: Vec<&str> = x64_downloads
-        .iter()
-        .filter_map(|row| row["filename"].as_str())
-        .collect();
-    assert_eq!(names, vec![legacy_exe, x64_zip]);
+    // Legacy .exe is quarantined; ONLY the attested rust-native portable ZIP is advertised.
+    assert_eq!(x64_downloads.len(), 1, "{x64_body}");
+    assert_eq!(x64_downloads[0]["filename"], x64_zip);
+    assert_eq!(
+        x64_body["data"]["rejected_downloads"][0]["filename"],
+        legacy_exe
+    );
 }
 
 #[tokio::test]

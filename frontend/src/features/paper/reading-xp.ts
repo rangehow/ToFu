@@ -1,6 +1,6 @@
 import { featureRegistry } from '../../feature-registry';
-import { escapeHtml as escape } from '../../html-safety';
 import type { I18nKey } from '../../i18n';
+import { html, nothing, safeLitRender, unsafeHTML, type TemplateResult } from './lit-render';
 type JsonObject = Record<string, unknown>;
 
 interface XPView extends JsonObject {
@@ -156,58 +156,82 @@ export function paperXpSet(
   }
 }
 
-function refLink(reference: PaperReference | null | undefined): string {
-  if (!reference?.arxiv_id) return '';
-  const url = reference.abs_url || `https://arxiv.org/abs/${reference.arxiv_id}`;
+function refLinkTemplate(reference: PaperReference | null | undefined): TemplateResult | typeof nothing {
+  if (!reference?.arxiv_id) return nothing;
+  const rawUrl = reference.abs_url || `https://arxiv.org/abs/${reference.arxiv_id}`;
+  const url = /^https?:\/\//i.test(rawUrl) ? rawUrl : `https://arxiv.org/abs/${reference.arxiv_id}`;
   const title = reference.title || reference.arxiv_id;
-  return ` (<a href="${escape(url)}" target="_blank" rel="noopener">`
-    + `${escape(title)}</a>)`;
+  return html` (<a href=${url} target="_blank" rel="noopener">${title}</a>)`;
 }
 
-function card(className: string, icon: string, title: string, inner: string): string {
-  return `<div class="paper-xp-card ${className}" role="note">`
-    + `<div class="paper-xp-card-head">${icon}`
-    + `<span class="paper-xp-card-title">${escape(title)}</span></div>`
-    + `<div class="paper-xp-card-body">${inner}</div></div>`;
+function renderCardElement(
+  doc: Document,
+  className: string,
+  icon: string,
+  title: string,
+  body: TemplateResult,
+): HTMLElement {
+  const cardEl = doc.createElement('div');
+  cardEl.className = `paper-xp-card ${className}`;
+  cardEl.setAttribute('role', 'note');
+  safeLitRender(
+    html`<div class="paper-xp-card-head">
+        ${icon}<span class="paper-xp-card-title">${title}</span>
+      </div>
+      <div class="paper-xp-card-body">${body}</div>`,
+    cardEl,
+  );
+  return cardEl;
 }
 
-function connectionCard(item: ConnectionItem): string {
-  const body = `<div class="paper-xp-conn">${escape(item.text || '')}`
-    + `${refLink(item.paper)}</div>`;
-  return card(
-    'xp-conn', '🔗',
+function connectionCardElement(doc: Document, item: ConnectionItem): HTMLElement {
+  return renderCardElement(
+    doc,
+    'xp-conn',
+    '🔗',
     translate('paper.xpConnTitle', 'Connections to your reading'),
-    body,
+    html`<div class="paper-xp-conn">${item.text || ''}${refLinkTemplate(item.paper)}</div>`,
   );
 }
 
-function actionButton(
+function actionButtonTemplate(
   kind: 'debate' | 'ideate',
   text: string,
   key: I18nKey,
   fallback: string,
-): string {
-  return `<button type="button" class="paper-xp-act xp-act-${kind}"`
-    + ` data-text="${escape(text)}">${escape(translate(key, fallback))}</button>`;
+): TemplateResult {
+  return html`<button
+    type="button"
+    class=${`paper-xp-act xp-act-${kind}`}
+    data-text=${text}
+  >${translate(key, fallback)}</button>`;
 }
 
-function provocationCard(item: ProvocationItem | string): string {
+function provocationCardElement(doc: Document, item: ProvocationItem | string): HTMLElement {
   const text = typeof item === 'string' ? item : item.text || '';
-  return card(
-    'xp-prov', '💭', translate('paper.xpProvTitle', 'Pause and think'),
-    `<div class="paper-xp-prov">${escape(text)}</div>`
-      + '<div class="paper-xp-actions">'
-      + `${actionButton('debate', text, 'paper.xpDebate', 'Debate this')}</div>`,
+  return renderCardElement(
+    doc,
+    'xp-prov',
+    '💭',
+    translate('paper.xpProvTitle', 'Pause and think'),
+    html`<div class="paper-xp-prov">${text}</div>
+      <div class="paper-xp-actions">
+        ${actionButtonTemplate('debate', text, 'paper.xpDebate', 'Debate this')}
+      </div>`,
   );
 }
 
-function openProblemCard(item: OpenProblemItem): string {
+function openProblemCardElement(doc: Document, item: OpenProblemItem): HTMLElement {
   const text = item.text || '';
-  return card(
-    'xp-open', '🧭', translate('paper.xpOpenTitle', 'Worth your Monday'),
-    `<div class="paper-xp-open">${escape(text)}${refLink(item.grounded_by)}</div>`
-      + '<div class="paper-xp-actions">'
-      + `${actionButton('ideate', text, 'paper.xpIdeate', 'Turn into a proposal')}</div>`,
+  return renderCardElement(
+    doc,
+    'xp-open',
+    '🧭',
+    translate('paper.xpOpenTitle', 'Worth your Monday'),
+    html`<div class="paper-xp-open">${text}${refLinkTemplate(item.grounded_by)}</div>
+      <div class="paper-xp-actions">
+        ${actionButtonTemplate('ideate', text, 'paper.xpIdeate', 'Turn into a proposal')}
+      </div>`,
   );
 }
 
@@ -223,7 +247,7 @@ export function paperXpDistribute(article: Element, view: XPView): void {
   const items = payload?.items;
   clearInsightNodes(article);
   if (!items) return;
-  const chinese = globals()._i18nLang === 'zh';
+  const doc = article.ownerDocument;
   const headings = article.querySelectorAll<HTMLElement>('h2, h3');
   const connections = Array.isArray(items.connections) ? items.connections : [];
   const endConnections: ConnectionItem[] = [];
@@ -231,7 +255,7 @@ export function paperXpDistribute(article: Element, view: XPView): void {
     if (!item?.text?.trim()) return;
     const index = typeof item.anchor_idx === 'number' ? item.anchor_idx : null;
     if (index != null && headings[index]) {
-      headings[index].insertAdjacentHTML('afterend', connectionCard(item));
+      headings[index].insertAdjacentElement('afterend', connectionCardElement(doc, item));
     } else {
       endConnections.push(item);
     }
@@ -245,23 +269,22 @@ export function paperXpDistribute(article: Element, view: XPView): void {
     const index = typeof item === 'object' && typeof item.anchor_idx === 'number'
       ? item.anchor_idx : null;
     if (index != null && headings[index]) {
-      headings[index].insertAdjacentHTML('afterend', provocationCard(item));
+      headings[index].insertAdjacentElement('afterend', provocationCardElement(doc, item));
     } else {
       endProvocations.push(text);
     }
   });
 
-  const labels = chinese
-    ? {
-      section: '## 💡 洞见与灵感', thesis: '这篇论文的赌注',
-      connections: '与你读过的工作的联系', opinion: '一个观点',
-      open: '值得你周一动手的开放问题', provocations: '挑衅式追问',
-    }
-    : {
-      section: '## 💡 Insight & Ideas', thesis: 'The Bet',
-      connections: 'Connections to Your Reading', opinion: 'A Take',
-      open: 'Open Problems Worth Your Monday', provocations: 'Provocations',
-    };
+  const labels = {
+    section: translate('paper.xpSectionTitle', '## 💡 Insight & Ideas'),
+    thesis: translate('paper.xpThesisTitle', 'The Bet'),
+    connections: translate('paper.xpConnTitle', 'Connections to your reading'),
+    opinion: translate('paper.xpOpinionTitle', 'A Take'),
+    open: translate('paper.xpOpenTitle', 'Worth your Monday'),
+    provocations: translate('paper.xpProvocationsHeading', 'Provocations'),
+    takeawayPrefix: translate('paper.xpKeyTakeawayPrefix', '> Key takeaway: '),
+    recapBet: translate('paper.xpRecapBetLabel', 'The bet'),
+  };
   const thesis = (items.thesis || '').trim();
   const opinion = (items.opinion || '').trim();
   const openProblems = (Array.isArray(items.open_problems)
@@ -276,7 +299,7 @@ export function paperXpDistribute(article: Element, view: XPView): void {
     if (thesis) {
       markdown.push(
         `### ${labels.thesis}`, '',
-        `${chinese ? '> 关键结论：' : '> Key takeaway: '}${thesis}`, '',
+        `${labels.takeawayPrefix}${thesis}`, '',
       );
     }
     if (endConnections.length) {
@@ -292,67 +315,79 @@ export function paperXpDistribute(article: Element, view: XPView): void {
       markdown.push('');
     }
     if (opinion) markdown.push(`### ${labels.opinion}`, '', opinion, '');
-    const section = document.createElement('div');
+    const section = doc.createElement('div');
     section.className = 'paper-xp-section';
     const render = globals().renderMarkdown;
-    section.innerHTML = typeof render === 'function'
-      ? render(markdown.join('\n')) : escape(markdown.join('\n'));
+    const mdSource = markdown.join('\n');
+    safeLitRender(
+      html`${typeof render === 'function' ? unsafeHTML(render(mdSource)) : mdSource}`,
+      section,
+    );
     if (openProblems.length) {
-      const title = document.createElement('h3');
+      const title = doc.createElement('h3');
       title.textContent = labels.open;
       section.appendChild(title);
       openProblems.forEach((item) => {
-        section.insertAdjacentHTML('beforeend', openProblemCard(item));
+        section.appendChild(openProblemCardElement(doc, item));
       });
     }
     if (endProvocations.length) {
-      const title = document.createElement('h3');
+      const title = doc.createElement('h3');
       title.textContent = labels.provocations;
       section.appendChild(title);
       endProvocations.forEach((item) => {
-        section.insertAdjacentHTML('beforeend', provocationCard(item));
+        section.appendChild(provocationCardElement(doc, item));
       });
     }
     article.appendChild(section);
   }
 
   if (thesis || connections.length || openProblems.length) {
-    const rows: string[] = [];
-    if (thesis) {
-      rows.push('<div class="paper-xp-recap-row"><b>'
-        + `${escape(chinese ? '赌注' : 'The bet')}:</b> ${escape(thesis)}</div>`);
-    }
-    connections.slice(0, 2).forEach((item) => {
-      rows.push(`<div class="paper-xp-recap-row">🔗 ${escape(item.text || '')}</div>`);
-    });
-    if (openProblems.length) {
-      rows.push('<div class="paper-xp-recap-row">🧭 '
-        + `${escape(openProblems[0].text || '')}</div>`);
-    }
-    const recap = document.createElement('div');
+    const recap = doc.createElement('div');
     recap.className = 'paper-xp-recap';
     recap.setAttribute('role', 'note');
-    recap.innerHTML = '<div class="paper-xp-recap-head">📦 '
-      + `${escape(translate('paper.xpRecapTitle', 'What you are taking away'))}</div>`
-      + rows.join('');
+    safeLitRender(
+      html`<div class="paper-xp-recap-head">
+          📦 ${translate('paper.xpRecapTitle', 'What you are taking away')}
+        </div>
+        ${thesis
+          ? html`<div class="paper-xp-recap-row"><b>${labels.recapBet}:</b> ${thesis}</div>`
+          : nothing}
+        ${connections.slice(0, 2).map((item) => html`<div class="paper-xp-recap-row">🔗 ${item.text || ''}</div>`)}
+        ${openProblems.length
+          ? html`<div class="paper-xp-recap-row">🧭 ${openProblems[0].text || ''}</div>`
+          : nothing}`,
+      recap,
+    );
     article.appendChild(recap);
   }
 }
 
-function checkpointCard(item: CheckpointItem): string {
+function checkpointCardElement(doc: Document, item: CheckpointItem): HTMLElement {
   const title = translate('paper.xpCheckpointTitle', 'Checkpoint');
   const hint = translate('paper.xpFlipHint', 'tap to reveal the answer');
-  return '<div class="paper-xp-flip" role="button" tabindex="0" '
-    + `aria-label="${escape(item.question || '')}">`
-    + '<div class="paper-xp-flip-face paper-xp-flip-front">'
-    + '<div class="paper-xp-card-head">🧠'
-    + `<span class="paper-xp-card-title">${escape(title)}</span>`
-    + `<span class="paper-xp-flip-hint">${escape(hint)}</span></div>`
-    + `<div class="paper-xp-flip-q">${escape(item.question || '')}</div></div>`
-    + '<div class="paper-xp-flip-face paper-xp-flip-back">'
-    + '<div class="paper-xp-card-head">✅'
-    + `<span class="paper-xp-card-title">${escape(title)}</span></div>`
-    + `<div class="paper-xp-flip-a">${escape(item.answer || '')}</div></div></div>`;
+  const flip = doc.createElement('div');
+  flip.className = 'paper-xp-flip';
+  flip.setAttribute('role', 'button');
+  flip.setAttribute('tabindex', '0');
+  flip.setAttribute('aria-label', item.question || '');
+  safeLitRender(
+    html`<div class="paper-xp-flip-face paper-xp-flip-front">
+        <div class="paper-xp-card-head">
+          🧠<span class="paper-xp-card-title">${title}</span>
+          <span class="paper-xp-flip-hint">${hint}</span>
+        </div>
+        <div class="paper-xp-flip-q">${item.question || ''}</div>
+      </div>
+      <div class="paper-xp-flip-face paper-xp-flip-back">
+        <div class="paper-xp-card-head">
+          ✅<span class="paper-xp-card-title">${title}</span>
+        </div>
+        <div class="paper-xp-flip-a">${item.answer || ''}</div>
+      </div>`,
+    flip,
+  );
+  return flip;
 }
 
 /** Insert checkpoint cards immediately before the next section heading. */
@@ -360,6 +395,7 @@ export function paperXpDistributeCheckpoints(article: Element, view: XPView): vo
   const payload = paperXpGet<CheckpointPayload>(view, '_xpCheckpoints');
   article.querySelectorAll('.paper-xp-flip').forEach((node) => node.remove());
   if (!Array.isArray(payload?.items) || !payload.items.length) return;
+  const doc = article.ownerDocument;
   const headings = article.querySelectorAll<HTMLElement>('h2, h3');
   payload.items.forEach((item) => {
     const index = item?.anchor_idx;
@@ -368,8 +404,9 @@ export function paperXpDistributeCheckpoints(article: Element, view: XPView): vo
     while (boundary && !/^H[23]$/.test(boundary.tagName || '')) {
       boundary = boundary.nextElementSibling;
     }
-    if (boundary) boundary.insertAdjacentHTML('beforebegin', checkpointCard(item));
-    else article.insertAdjacentHTML('beforeend', checkpointCard(item));
+    const cardEl = checkpointCardElement(doc, item);
+    if (boundary) boundary.insertAdjacentElement('beforebegin', cardEl);
+    else article.appendChild(cardEl);
   });
 }
 

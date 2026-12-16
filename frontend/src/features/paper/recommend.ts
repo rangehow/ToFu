@@ -5,6 +5,7 @@ import type { I18nKey } from '../../i18n';
 import { scheduleAnimationFrame } from '../../conversation/ui/animation-frame-scheduler';
 import { reconcileRichCardHtml } from '../../conversation/ui/rich-card-reconciliation';
 import { createButton, createDisclosureSummary } from '../../ui';
+import { html, nothing, safeLitRender, unsafeHTML, type TemplateResult } from './lit-render';
 import {
   observePaperTask,
   paperDetachPush,
@@ -355,10 +356,107 @@ export function applyRecommendEvent(
 export function renderRecommendError(): void {
   const viewer = document.getElementById('paperPdfViewer');
   if (!viewer) return;
-  viewer.innerHTML = '<div class="paper-error">'
-    + escape(translate('paper.recommendFailed'))
-    + '<br><button data-tofu-action="_showPaperLanding()" class="paper-retry-btn">'
-    + escape(translate('paper.searchBack')) + '</button></div>';
+  safeLitRender(
+    html`<div class="paper-error">
+      ${translate('paper.recommendFailed')}<br />
+      <button type="button" data-tofu-action="_showPaperLanding()" class="paper-retry-btn">
+        ${translate('paper.searchBack')}
+      </button>
+    </div>`,
+    viewer,
+  );
+}
+
+function recCardInnerTemplate(card: RecommendCard, index: number): TemplateResult {
+  const authors = Array.isArray(card.authors) ? card.authors.map(String) : [];
+  const authorText = authors.slice(0, 4).join(', ')
+    + (authors.length > 4 ? ' et al.' : '');
+  return html`<div class="paper-result-num">${index + 1}</div>
+    <div class="paper-result-body">
+      <div class="paper-result-title">${unsafeHTML(inlineMath(card.title || card.arxiv_id))}</div>
+      ${card.why
+        ? html`<div class="paper-result-why">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polyline points="20 6 9 17 4 12"></polyline>
+            </svg>
+            <span>${card.why}</span>
+          </div>`
+        : nothing}
+      ${authorText ? html`<div class="paper-result-authors">${authorText}</div>` : nothing}
+      ${card.summary
+        ? html`<div class="paper-result-summary">${unsafeHTML(inlineMath(card.summary))}</div>`
+        : nothing}
+      <div class="paper-result-meta">
+        ${card.venue ? html`<span class="paper-card-venue">${card.venue}</span>` : nothing}
+        ${card.primary_category
+          ? html`<span class="paper-card-cat">${card.primary_category}</span>`
+          : nothing}
+        ${card.published ? html`<span class="paper-card-date">${card.published}</span>` : nothing}
+        <span class="paper-card-id">arXiv:${card.arxiv_id || ''}</span>
+      </div>
+    </div>
+    <div class="paper-result-arrow">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <polyline points="9 18 15 12 9 6"></polyline>
+      </svg>
+    </div>`;
+}
+
+function recSkeletonInnerTemplate(): TemplateResult {
+  return html`<div class="paper-result-num ui-skeleton paper-rec-sk-num"></div>
+    <div class="paper-result-body">
+      <div class="ui-skeleton ui-skeleton--text paper-rec-sk-title"></div>
+      <div class="ui-skeleton ui-skeleton--text paper-rec-sk-why"></div>
+      <div class="ui-skeleton ui-skeleton--text paper-rec-sk-meta"></div>
+    </div>`;
+}
+
+function recCorrectionTemplate(
+  correction: RecommendCorrection | null,
+  t = translate,
+): TemplateResult | typeof nothing {
+  if (!correction?.note) return nothing;
+  const paper = correction.paper;
+  return html`<div class="paper-correction" role="note">
+    <div class="paper-correction-icon">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <circle cx="12" cy="12" r="10"></circle>
+        <line x1="12" y1="8" x2="12" y2="12"></line>
+        <line x1="12" y1="16" x2="12.01" y2="16"></line>
+      </svg>
+    </div>
+    <div class="paper-correction-body">
+      <div class="paper-correction-title">${t('paper.correctionTitle')}</div>
+      <div class="paper-correction-note">${correction.note}</div>
+      ${paper?.arxiv_id
+        ? html`<div
+            class="paper-correction-offer paper-result-card"
+            role="button"
+            tabindex="0"
+            @click=${() => openRecommendCorrection()}
+            @keydown=${(event: KeyboardEvent) => {
+              if (event.key === 'Enter' || event.key === ' ') {
+                event.preventDefault();
+                openRecommendCorrection();
+              }
+            }}
+          >
+            <div class="paper-result-body">
+              <div class="paper-correction-offer-label">${t('paper.correctionActual')}</div>
+              <div class="paper-result-title">${unsafeHTML(inlineMath(paper.title || paper.arxiv_id))}</div>
+              <div class="paper-result-meta">
+                <span class="paper-card-id">arXiv:${paper.arxiv_id}</span>
+              </div>
+            </div>
+            <div class="paper-result-arrow">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polyline points="9 18 15 12 9 6"></polyline>
+              </svg>
+            </div>
+          </div>`
+        : nothing}
+    </div>
+  </div>`;
 }
 
 export function recCardInnerHtml(card: RecommendCard, index: number): string {
@@ -446,26 +544,45 @@ export function paintRecommendNow(): void {
     : 0;
   let shell = viewer.querySelector<HTMLElement>('.paper-search[data-rec-shell]');
   if (!shell) {
-    const header = '<div class="paper-search-head">'
-      + '<button class="paper-search-back" data-tofu-action="_showPaperLanding()" title="'
-      + escape(translate('paper.searchBack')) + '">'
-      + '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="19" y1="12" x2="5" y2="12"/><polyline points="12 19 5 12 12 5"/></svg></button>'
-      + '<div class="paper-search-head-text"><div class="paper-search-head-title">'
-      + escape(translate('paper.recommendTitle')) + '</div>'
-      + '<div class="paper-search-head-q">“' + escape(stream.description)
-      + '”</div></div></div>';
     // Results lead; the research timeline follows as a disclosure so a long
     // search log never pushes the cards below the fold.
-    viewer.innerHTML = '<div class="paper-search" data-rec-shell="1">' + header
-      + '<div class="paper-rec-status" data-rec-status>'
-      + '<span class="paper-rec-status-text" data-rec-status-text tabindex="-1"'
-      + ' role="status" aria-live="polite"></span></div>'
-      + '<div class="paper-rec-banner" data-rec-banner></div>'
-      + '<div class="paper-search-hint" data-rec-hint hidden>'
-      + escape(translate('paper.recommendHint')) + '</div>'
-      + '<div class="paper-result-list" data-rec-list aria-live="polite" aria-relevant="additions"></div>'
-      + '<details class="paper-rec-research" data-rec-research hidden>'
-      + '<div class="paper-report-tools paper-rec-tools" data-rec-tools></div></details></div>';
+    safeLitRender(
+      html`<div class="paper-search" data-rec-shell="1">
+        <div class="paper-search-head">
+          <button
+            type="button"
+            class="paper-search-back"
+            data-tofu-action="_showPaperLanding()"
+            title=${translate('paper.searchBack')}
+          >
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <line x1="19" y1="12" x2="5" y2="12"></line>
+              <polyline points="12 19 5 12 12 5"></polyline>
+            </svg>
+          </button>
+          <div class="paper-search-head-text">
+            <div class="paper-search-head-title">${translate('paper.recommendTitle')}</div>
+            <div class="paper-search-head-q">“${stream.description}”</div>
+          </div>
+        </div>
+        <div class="paper-rec-status" data-rec-status>
+          <span
+            class="paper-rec-status-text"
+            data-rec-status-text
+            tabindex="-1"
+            role="status"
+            aria-live="polite"
+          ></span>
+        </div>
+        <div class="paper-rec-banner" data-rec-banner></div>
+        <div class="paper-search-hint" data-rec-hint hidden>${translate('paper.recommendHint')}</div>
+        <div class="paper-result-list" data-rec-list aria-live="polite" aria-relevant="additions"></div>
+        <details class="paper-rec-research" data-rec-research hidden>
+          <div class="paper-report-tools paper-rec-tools" data-rec-tools></div>
+        </details>
+      </div>`,
+      viewer,
+    );
     shell = viewer.querySelector<HTMLElement>('.paper-search[data-rec-shell]');
     const stop = createButton({
       label: translate('paper.recommendStop'),
@@ -494,22 +611,32 @@ export function paintRecommendNow(): void {
   const listElement = shell.querySelector<HTMLElement>('[data-rec-list]');
   if (!statusElement || !statusTextElement || !bannerElement || !listElement) return;
 
-  let statusHtml = '';
+  let statusSig = '';
+  let statusSpin = false;
+  let statusLabel = '';
   if (stopped) {
-    statusHtml = escape(translate('paper.recommendStopped'));
+    statusLabel = translate('paper.recommendStopped');
+    statusSig = `stopped:${statusLabel}`;
   } else if (!stream.interpreted && stream.status !== 'error') {
-    const text = stream.researchCount > 0
+    statusSpin = true;
+    statusLabel = stream.researchCount > 0
       ? translate('paper.recommendResearching').replace('{n}', String(stream.researchCount))
       : translate('paper.recommendInterpreting');
-    statusHtml = '<span class="paper-rec-spin"></span>' + escape(text);
+    statusSig = `spin:${statusLabel}`;
   } else if (stream.status === 'running' && grounded < slots) {
-    statusHtml = '<span class="paper-rec-spin"></span>'
-      + escape(translate('paper.recommendGrounding')
-        .replace('{n}', String(grounded)).replace('{total}', String(slots)));
+    statusSpin = true;
+    statusLabel = translate('paper.recommendGrounding')
+      .replace('{n}', String(grounded)).replace('{total}', String(slots));
+    statusSig = `spin:${statusLabel}`;
   }
-  if (statusTextElement._recSig !== statusHtml) {
-    statusTextElement.innerHTML = statusHtml;
-    statusTextElement._recSig = statusHtml;
+  if (statusTextElement._recSig !== statusSig) {
+    safeLitRender(
+      statusLabel
+        ? html`${statusSpin ? html`<span class="paper-rec-spin"></span>` : nothing}${statusLabel}`
+        : nothing,
+      statusTextElement,
+    );
+    statusTextElement._recSig = statusSig;
   }
   if (stopElement) {
     const showStop = running && (!stream.interpreted || grounded < slots);
@@ -519,7 +646,7 @@ export function paintRecommendNow(): void {
     }
     stopElement.hidden = !showStop;
   }
-  statusElement.hidden = !statusHtml;
+  statusElement.hidden = !statusLabel;
 
   if (toolsElement && researchElement) {
     const render = globals().renderToolRoundsHTML;
@@ -550,10 +677,12 @@ export function paintRecommendNow(): void {
     }
   }
 
-  const banner = recCorrectionHtml(stream.correction);
-  if (bannerElement._recSig !== banner) {
-    bannerElement.innerHTML = banner;
-    bannerElement._recSig = banner;
+  const bannerSig = stream.correction?.note
+    ? `${stream.correction.note}::${stream.correction.paper?.arxiv_id ?? ''}`
+    : '';
+  if (bannerElement._recSig !== bannerSig) {
+    safeLitRender(recCorrectionTemplate(stream.correction), bannerElement);
+    bannerElement._recSig = bannerSig;
   }
   if (hintElement) hintElement.hidden = grounded === 0;
   while (listElement.children.length > slots) listElement.lastElementChild?.remove();
@@ -574,6 +703,7 @@ export function paintRecommendNow(): void {
       node.setAttribute('tabindex', '0');
       node.setAttribute('data-idx', String(index));
       node.setAttribute('data-status', status);
+      node.removeAttribute('aria-hidden');
       node.onclick = () => openRecommendResult(index);
       node.onkeydown = (event: KeyboardEvent) => {
         if (event.key === 'Enter' || event.key === ' ') {
@@ -581,7 +711,7 @@ export function paintRecommendNow(): void {
           openRecommendResult(index);
         }
       };
-      node.innerHTML = recCardInnerHtml(card, index);
+      safeLitRender(recCardInnerTemplate(card, index), node);
     } else {
       node.className = 'paper-result-card paper-rec-card paper-rec-skeleton';
       node.removeAttribute('role');
@@ -590,17 +720,17 @@ export function paintRecommendNow(): void {
       node.setAttribute('aria-hidden', 'true');
       node.onclick = null;
       node.onkeydown = null;
-      node.innerHTML = recSkeletonInnerHtml();
+      safeLitRender(recSkeletonInnerTemplate(), node);
     }
     node._recSig = signature;
   }
   const existingEmpty = shell.querySelector('.paper-search-empty');
-  const showEmpty = stream.status === 'done' && grounded === 0 && !banner;
+  const showEmpty = stream.status === 'done' && grounded === 0 && !bannerSig;
   if (showEmpty && !existingEmpty) {
-    listElement.insertAdjacentHTML(
-      'afterend', '<div class="paper-search-empty">'
-        + escape(translate('paper.recommendNoResults')) + '</div>',
-    );
+    const emptyEl = viewer.ownerDocument.createElement('div');
+    emptyEl.className = 'paper-search-empty';
+    emptyEl.textContent = translate('paper.recommendNoResults');
+    listElement.insertAdjacentElement('afterend', emptyEl);
   } else if (!showEmpty) existingEmpty?.remove();
 }
 

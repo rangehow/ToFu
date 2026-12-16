@@ -315,3 +315,52 @@ fn manager_and_application_probes_resolve_url_and_surface_errors() {
 
     fs::remove_dir_all(&project).expect("remove project dir");
 }
+
+#[test]
+fn tray_command_propagates_supervisor_port_and_logs_dir() {
+    let project = PathBuf::from("/opt/tofu-workspace");
+    let binary = PathBuf::from("/opt/tofu-workspace/bin/tofu-node");
+    let logs = PathBuf::from("/opt/tofu-workspace/logs");
+    let cmd = build_tray_command(
+        &project,
+        &binary,
+        "http://127.0.0.1:15000",
+        "secret-tok",
+        15042,
+        &logs,
+    );
+    let args: Vec<String> = cmd
+        .get_args()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        args,
+        vec!["--tray", "--local-server", "http://127.0.0.1:15000"]
+    );
+    let envs: std::collections::BTreeMap<String, Option<String>> = cmd
+        .get_envs()
+        .map(|(k, v)| {
+            (
+                k.to_string_lossy().into_owned(),
+                v.map(|val| val.to_string_lossy().into_owned()),
+            )
+        })
+        .collect();
+    assert_eq!(
+        envs.get("TOFU_PROJECT_PATH").and_then(|v| v.as_deref()),
+        Some("/opt/tofu-workspace")
+    );
+    assert_eq!(
+        envs.get("TOFU_DESKTOP_AGENT_TOKEN")
+            .and_then(|v| v.as_deref()),
+        Some("secret-tok")
+    );
+    assert_eq!(
+        envs.get("TOFU_SUPERVISOR_PORT").and_then(|v| v.as_deref()),
+        Some("15042")
+    );
+    assert_eq!(
+        envs.get("TOFU_LOGS_DIR").and_then(|v| v.as_deref()),
+        Some("/opt/tofu-workspace/logs")
+    );
+}

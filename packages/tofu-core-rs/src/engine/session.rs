@@ -45,8 +45,9 @@ use super::cost::TurnUsageTotals;
 use super::events::Emitter;
 use super::fallback::{auto_retry_turn, FailureKind, FallbackDecision, FallbackState};
 use super::intent_stall::{
-    delivered_answer, is_silent_turn, paragraph_separator, parse_end_turn_reason, stall_decision,
-    StallDecision, StallInputs, ToolResultMeta, ToolRoundOutcome,
+    delivered_answer, detect_failing_cycle, format_failing_cycle_recovery_suffix, is_silent_turn,
+    paragraph_separator, parse_end_turn_reason, stall_decision, StallDecision, StallInputs,
+    ToolCallFingerprint, ToolResultMeta, ToolRoundOutcome,
 };
 use super::ports::{
     ApprovalDecision, ApprovalGatePort, CompactionWorkerPort, ContextLedgerPort, DurableStore,
@@ -269,6 +270,9 @@ enum RoundEnd {
         backoff_s: f64,
         kind: String,
     },
+    /// The stream was aborted mid-flight after verbatim runaway suffix
+    /// repetition; inject a concise recovery steer and continue next round.
+    RecoverRepetition,
     Failed {
         finish_reason: String,
         kind: String,
@@ -330,6 +334,8 @@ struct Loop<'a> {
     bounded_tool_receipt_error: Option<StoreError>,
     tool_call_meta: HashMap<String, CompactToolMeta>,
     tool_outcome_order: Vec<String>,
+    tool_call_fingerprints: Vec<ToolCallFingerprint>,
+    consecutive_repetition_aborts: u32,
     trace: SessionOutcome,
 }
 
@@ -456,6 +462,8 @@ pub fn run_with_runtime(
         bounded_tool_receipt_error: None,
         tool_call_meta: HashMap::new(),
         tool_outcome_order: Vec::new(),
+        tool_call_fingerprints: Vec::new(),
+        consecutive_repetition_aborts: 0,
         trace: SessionOutcome {
             kind: TerminalKind::Error,
             terminal_committed: false,
@@ -613,6 +621,28 @@ impl Loop<'_> {
                                "kind": kind, "contentEpoch": round}),
                     );
                     (self.ports.pause)(backoff_s);
+                }
+                RoundEnd::RecoverRepetition => {
+                    canonical_text_retry = false;
+                    let before = self.history.len();
+                    let mut recovery_msg = Message::text(
+                        Role::User,
+                        "[SYSTEM: STREAM ABORTED — REPETITIVE OUTPUT DETECTED]\n\
+                         Your previous response entered a verbatim repetition loop and was stopped mid-stream.\n\
+                         Do not repeat prior thoughts; state one concise next step and immediately invoke the needed tool (or give your concise final answer).",
+                    );
+                    recovery_msg.is_meta = true;
+                    self.history.push(std::sync::Arc::new(recovery_msg));
+                    if let Err(error) = self.append_ledger_delta_tagged(
+                        before,
+                        &format!("{}:{round}:repetition_recovery", self.config.attempt_id),
+                    ) {
+                        return self.settle_storage_failure(&error);
+                    }
+                    self.emit(
+                        "round_end",
+                        json!({"roundNum": round, "reason": "degenerate_repetition"}),
+                    );
                 }
                 RoundEnd::Answer {
                     text,
@@ -1324,9 +1354,14 @@ impl Loop<'_> {
             let provider = self.ports.provider;
             let tools = self.ports.tools;
             let cancel = self.cancel;
+            let hooks_intercept_readonly = self
+                .runtime
+                .hooks
+                .iter()
+                .any(|hook| hook.intercepts_readonly_speculation());
             let enable_spec = !planner_text_only
                 && self.runtime.enable_streaming_tool_exec
-                && self.runtime.hooks.is_empty()
+                && !hooks_intercept_readonly
                 && attempt == 0
                 && self.tool_limit.is_none();
             let enable_repair = self.runtime.enable_tool_input_repair;
@@ -1553,12 +1588,16 @@ impl Loop<'_> {
                     spec_cancel.cancel("speculative_discarded");
                 }
                 let mut pre_map: PreExecutedMap = HashMap::new();
+                let had_spec = !spec_handles.is_empty();
                 for handle in spec_handles {
                     if let Ok((id, name, args, run)) = handle.join() {
                         if keep_spec {
                             pre_map.insert(id, (name, args, run));
                         }
                     }
+                }
+                if !keep_spec && had_spec {
+                    tools.discard_pending_tool_images();
                 }
                 (outcome, pre_map, facts_returned)
             });
@@ -1709,6 +1748,17 @@ impl Loop<'_> {
             if let ProviderOutcome::Dropped { detail, .. } = outcome {
                 self.discard_announced_tools(round, &announced);
                 self.reset_live_text(round, &streamed, &streamed_thinking);
+                if detail.starts_with(super::provider_wire::DEGENERATE_REPETITION_PREFIX) {
+                    if self.consecutive_repetition_aborts == 0 {
+                        self.consecutive_repetition_aborts = 1;
+                        return RoundEnd::RecoverRepetition;
+                    }
+                    return RoundEnd::Failed {
+                        finish_reason: "error".to_owned(),
+                        kind: "degenerate_repetition".to_owned(),
+                        detail,
+                    };
+                }
                 let kind = "premature_close";
                 let Some(backoff_s) = self.turn_retry(kind) else {
                     return RoundEnd::Failed {
@@ -1744,6 +1794,7 @@ impl Loop<'_> {
             }
             match self.fallback.on_outcome(python_round, &outcome) {
                 FallbackDecision::Accept { .. } => {
+                    self.consecutive_repetition_aborts = 0;
                     let ProviderOutcome::Completed {
                         text,
                         tool_calls,
@@ -2951,15 +3002,27 @@ impl Loop<'_> {
         }
         let staged_images = self.ports.tools.drain_pending_tool_images();
         if !staged_images.is_empty() {
+            let active_model = self.fallback.model_for_request(false);
+            let supports_vision = super::provider_wire::model_supports_vision(active_model, None);
             let mut captions = Vec::with_capacity(staged_images.len());
             let mut images = Vec::with_capacity(staged_images.len());
             for (caption, img) in staged_images {
                 captions.push(caption);
-                images.push(img);
+                if supports_vision {
+                    images.push(img);
+                }
             }
+            let content = if supports_vision {
+                format!("[Visual inspection output]\n{}", captions.join("\n"))
+            } else {
+                format!(
+                    "[Visual inspection output (active model `{active_model}` is text-only; image bytes omitted)]\n{}",
+                    captions.join("\n")
+                )
+            };
             self.history.push(std::sync::Arc::new(Message {
                 role: Role::User,
-                content: format!("[Visual inspection output]\n{}", captions.join("\n")),
+                content,
                 images,
                 is_meta: true,
                 ..Message::default()
@@ -3255,9 +3318,22 @@ impl Loop<'_> {
             self.tool_outcome_order.push(call.id.clone());
         }
         self.tool_call_meta.insert(call.id.clone(), compact);
+        let mut model_result = result.clone();
+        if !is_cancelled && !result_is_interrupted {
+            self.tool_call_fingerprints.push(ToolCallFingerprint::new(
+                &call.name,
+                &call.arguments,
+                is_error,
+            ));
+            if is_error {
+                if let Some(cycle) = detect_failing_cycle(&self.tool_call_fingerprints) {
+                    model_result.push_str(&format_failing_cycle_recovery_suffix(&cycle));
+                }
+            }
+        }
         self.history.push(std::sync::Arc::new(Message::tool_result(
             &call.id,
-            result.clone(),
+            model_result,
         )));
         self.trace.tools.push(ToolRecord {
             round,
@@ -4511,6 +4587,9 @@ mod streaming_delta_tests {
             rounds_seen: Mutex<Vec<(u32, usize, String)>>,
         }
         impl HarnessHook for AuditAndBlockHook {
+            fn intercepts_readonly_speculation(&self) -> bool {
+                true
+            }
             fn before_tool(&self, _round: u32, call: &ToolCall) -> HookDecision {
                 if call.name == "forbidden_tool" {
                     HookDecision::Refuse {
@@ -4743,6 +4822,8 @@ mod streaming_delta_tests {
             bounded_tool_receipt_error: None,
             tool_call_meta: HashMap::new(),
             tool_outcome_order: Vec::new(),
+            tool_call_fingerprints: Vec::new(),
+            consecutive_repetition_aborts: 0,
             trace: SessionOutcome {
                 kind: TerminalKind::Error,
                 terminal_committed: false,
@@ -4989,5 +5070,538 @@ mod streaming_delta_tests {
                 .any(|m| m.content.contains("TURN1_EPHEMERAL_MARKER")),
             "Turn 2 must NOT replay Turn 1's ephemeral <system_turn_context>"
         );
+    }
+
+    #[test]
+    fn speculative_readonly_runs_in_parallel_with_non_intercepting_hook_and_respects_intercepting_hook(
+    ) {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        struct MutatingOnlyHook {
+            after_count: AtomicUsize,
+            rounds_count: AtomicUsize,
+        }
+        impl HarnessHook for MutatingOnlyHook {
+            // Default `intercepts_readonly_speculation() == false`.
+            fn after_tool(&self, _round: u32, _call: &ToolCall, _result: &str, _is_error: bool) {
+                self.after_count.fetch_add(1, Ordering::SeqCst);
+            }
+            fn on_round_complete(
+                &self,
+                _round: u32,
+                _model: &str,
+                _tool_call_count: usize,
+                _finish_reason: &str,
+            ) {
+                self.rounds_count.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        struct BlockingReadOnlyHook;
+        impl HarnessHook for BlockingReadOnlyHook {
+            fn intercepts_readonly_speculation(&self) -> bool {
+                true
+            }
+            fn before_tool(&self, _round: u32, call: &ToolCall) -> HookDecision {
+                if call.name == "blocked_read" {
+                    HookDecision::Refuse {
+                        reason: "blocked by readonly-intercepting hook".into(),
+                    }
+                } else {
+                    HookDecision::Continue
+                }
+            }
+        }
+
+        struct SpeculativeProbeTools {
+            started: Arc<(Mutex<usize>, Condvar)>,
+            runs: AtomicUsize,
+        }
+        impl ToolPort for SpeculativeProbeTools {
+            fn effect_class(&self, _name: &str) -> EffectClass {
+                EffectClass::ReadOnly
+            }
+            fn run(&self, call: &ToolCall, _cancel: &CancelToken) -> ToolRun {
+                self.runs.fetch_add(1, Ordering::SeqCst);
+                let (lock, cv) = &*self.started;
+                let mut count = lock.lock().unwrap();
+                *count += 1;
+                cv.notify_all();
+                ToolRun::Finished {
+                    output: format!("ok:{}", call.id),
+                    is_error: false,
+                }
+            }
+        }
+
+        struct StreamingWaitProvider {
+            round: AtomicUsize,
+            started: Arc<(Mutex<usize>, Condvar)>,
+            observed_spec_during_stream: AtomicBool,
+            call_names: Vec<String>,
+        }
+        impl ProviderPort for StreamingWaitProvider {
+            fn stream(
+                &self,
+                _request: &ProviderRequest,
+                on_item: &mut dyn FnMut(StreamItem),
+                _cancel: &CancelToken,
+            ) -> ProviderOutcome {
+                let r = self.round.fetch_add(1, Ordering::SeqCst);
+                if r == 0 {
+                    let calls: Vec<ToolCall> = self
+                        .call_names
+                        .iter()
+                        .enumerate()
+                        .map(|(i, name)| ToolCall {
+                            id: format!("spec_{i}"),
+                            name: name.clone(),
+                            arguments: "{}".into(),
+                        })
+                        .collect();
+                    for call in &calls {
+                        on_item(StreamItem::ToolCall(call.clone()));
+                    }
+                    // Wait briefly while still inside the provider stream to prove
+                    // speculative read-only execution started BEFORE stream completion.
+                    let (lock, cv) = &*self.started;
+                    let guard = lock.lock().unwrap();
+                    let (guard, _) = cv
+                        .wait_timeout_while(guard, Duration::from_millis(500), |c| *c < calls.len())
+                        .unwrap();
+                    if *guard == calls.len() {
+                        self.observed_spec_during_stream
+                            .store(true, Ordering::SeqCst);
+                    }
+                    ProviderOutcome::Completed {
+                        text: String::new(),
+                        tool_calls: calls,
+                        finish_reason: "tool_calls".into(),
+                        usage: json!({}),
+                        reasoning_blocks: Vec::new(),
+                    }
+                } else {
+                    ProviderOutcome::Completed {
+                        text: "done".into(),
+                        tool_calls: Vec::new(),
+                        finish_reason: "stop".into(),
+                        usage: json!({}),
+                        reasoning_blocks: Vec::new(),
+                    }
+                }
+            }
+        }
+
+        let cfg = SessionConfig {
+            task_id: "t-spec-hook".into(),
+            attempt_id: "a-spec-hook".into(),
+            turn_id: "turn-spec-hook".into(),
+            owner_user_id: 1,
+            primary_model: "gpt-5.4".into(),
+            fallback_model: None,
+            resumed_accepted_model: None,
+            auto_turn_retry_max: 0,
+        };
+        let redactor = super::super::redaction::ExactValueRedactor::default();
+        let cancel = CancelToken::new();
+
+        // Case 1: Non-intercepting hook preserves streaming speculative read-only parallelism.
+        let started1 = Arc::new((Mutex::new(0usize), Condvar::new()));
+        let tools1 = SpeculativeProbeTools {
+            started: Arc::clone(&started1),
+            runs: AtomicUsize::new(0),
+        };
+        let provider1 = StreamingWaitProvider {
+            round: AtomicUsize::new(0),
+            started: Arc::clone(&started1),
+            observed_spec_during_stream: AtomicBool::new(false),
+            call_names: vec!["read_file".into(), "glob".into()],
+        };
+        let hook1 = Arc::new(MutatingOnlyHook {
+            after_count: AtomicUsize::new(0),
+            rounds_count: AtomicUsize::new(0),
+        });
+        let store1 = super::super::memory_store::MemoryStore::default();
+        let sink1 = super::super::ports::NullEventSink;
+        let ports1 = Ports {
+            provider: &provider1,
+            tools: &tools1,
+            store: &store1,
+            sink: &sink1,
+            redactor: &redactor,
+            pause: &|_| {},
+        };
+        let rt1 = RuntimeOptions {
+            enable_streaming_tool_exec: true,
+            ..Default::default()
+        }
+        .with_hook(Arc::clone(&hook1) as Arc<dyn HarnessHook>);
+        let out1 = run_with_runtime(
+            &cfg,
+            vec![Message::text(Role::User, "inspect")],
+            String::new(),
+            &ports1,
+            &rt1,
+            &cancel,
+        );
+        assert_eq!(out1.kind, TerminalKind::Done);
+        assert!(
+            provider1.observed_spec_during_stream.load(Ordering::SeqCst),
+            "read-only tools must execute speculatively during streaming with non-intercepting hook attached"
+        );
+        assert_eq!(
+            tools1.runs.load(Ordering::SeqCst),
+            2,
+            "speculatively pre-executed calls must be reused without double execution"
+        );
+        assert_eq!(hook1.after_count.load(Ordering::SeqCst), 2);
+        assert_eq!(hook1.rounds_count.load(Ordering::SeqCst), 2);
+
+        // Case 2: Hook returning `intercepts_readonly_speculation() == true` disables speculation
+        // so refused read-only tools never execute before `before_tool`.
+        let started2 = Arc::new((Mutex::new(0usize), Condvar::new()));
+        let tools2 = SpeculativeProbeTools {
+            started: Arc::clone(&started2),
+            runs: AtomicUsize::new(0),
+        };
+        let provider2 = StreamingWaitProvider {
+            round: AtomicUsize::new(0),
+            started: Arc::clone(&started2),
+            observed_spec_during_stream: AtomicBool::new(false),
+            call_names: vec!["blocked_read".into()],
+        };
+        let store2 = super::super::memory_store::MemoryStore::default();
+        let ports2 = Ports {
+            provider: &provider2,
+            tools: &tools2,
+            store: &store2,
+            sink: &sink1,
+            redactor: &redactor,
+            pause: &|_| {},
+        };
+        let rt2 = RuntimeOptions {
+            enable_streaming_tool_exec: true,
+            ..Default::default()
+        }
+        .with_hook(Arc::new(BlockingReadOnlyHook));
+        let out2 = run_with_runtime(
+            &cfg,
+            vec![Message::text(Role::User, "blocked")],
+            String::new(),
+            &ports2,
+            &rt2,
+            &cancel,
+        );
+        assert_eq!(out2.kind, TerminalKind::Done);
+        assert!(
+            !provider2.observed_spec_during_stream.load(Ordering::SeqCst),
+            "readonly-intercepting hook must disable speculative execution"
+        );
+        assert_eq!(
+            tools2.runs.load(Ordering::SeqCst),
+            0,
+            "refused read-only tool must never enter execution"
+        );
+    }
+
+    #[test]
+    fn session_injects_failing_cycle_recovery_suffix_and_skips_on_valid_progress() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CycleProvider {
+            step: AtomicUsize,
+            seen_tool_results: Mutex<Vec<String>>,
+            script: Vec<Vec<ToolCall>>,
+        }
+        impl ProviderPort for CycleProvider {
+            fn stream(
+                &self,
+                request: &ProviderRequest,
+                _on_item: &mut dyn FnMut(StreamItem),
+                _cancel: &CancelToken,
+            ) -> ProviderOutcome {
+                if let Some(last_tool) =
+                    request.messages.iter().rev().find(|m| m.role == Role::Tool)
+                {
+                    self.seen_tool_results
+                        .lock()
+                        .unwrap()
+                        .push(last_tool.content.clone());
+                }
+                let idx = self.step.fetch_add(1, Ordering::SeqCst);
+                if let Some(calls) = self.script.get(idx) {
+                    ProviderOutcome::Completed {
+                        text: String::new(),
+                        tool_calls: calls.clone(),
+                        finish_reason: "tool_calls".into(),
+                        usage: json!({}),
+                        reasoning_blocks: Vec::new(),
+                    }
+                } else {
+                    ProviderOutcome::Completed {
+                        text: "recovered [END_TURN: done]".into(),
+                        tool_calls: Vec::new(),
+                        finish_reason: "stop".into(),
+                        usage: json!({}),
+                        reasoning_blocks: Vec::new(),
+                    }
+                }
+            }
+        }
+
+        struct ScriptedToolPort;
+        impl ToolPort for ScriptedToolPort {
+            fn effect_class(&self, _name: &str) -> EffectClass {
+                EffectClass::ReadOnly
+            }
+            fn run(&self, call: &ToolCall, _cancel: &CancelToken) -> ToolRun {
+                if call.name == "edit_file" {
+                    ToolRun::Finished {
+                        output: "applied 1 replacement".into(),
+                        is_error: false,
+                    }
+                } else {
+                    ToolRun::Finished {
+                        output: "exit 1: assertion failed".into(),
+                        is_error: true,
+                    }
+                }
+            }
+        }
+
+        let cfg = SessionConfig {
+            task_id: "t-cycle".into(),
+            attempt_id: "a-cycle".into(),
+            turn_id: "turn-cycle".into(),
+            owner_user_id: 1,
+            primary_model: "gpt-5.4".into(),
+            fallback_model: None,
+            resumed_accepted_model: None,
+            auto_turn_retry_max: 0,
+        };
+        let redactor = super::super::redaction::ExactValueRedactor::default();
+        let sink = super::super::ports::NullEventSink;
+        let cancel = CancelToken::new();
+
+        // 1. Repeated identical failing call (with reordered JSON keys) triggers recovery suffix.
+        let p_cycle = CycleProvider {
+            step: AtomicUsize::new(0),
+            seen_tool_results: Mutex::new(Vec::new()),
+            script: vec![
+                vec![ToolCall {
+                    id: "c1".into(),
+                    name: "run_command".into(),
+                    arguments: r#"{"command":"pytest","cwd":"."}"#.into(),
+                }],
+                vec![ToolCall {
+                    id: "c2".into(),
+                    name: "run_command".into(),
+                    arguments: r#"{"cwd":".","command":"pytest"}"#.into(),
+                }],
+            ],
+        };
+        let store1 = super::super::memory_store::MemoryStore::default();
+        let out1 = run(
+            &cfg,
+            vec![Message::text(Role::User, "fix tests")],
+            &Ports {
+                provider: &p_cycle,
+                tools: &ScriptedToolPort,
+                store: &store1,
+                sink: &sink,
+                redactor: &redactor,
+                pause: &|_| {},
+            },
+            &cancel,
+        );
+        assert_eq!(out1.kind, TerminalKind::Done);
+        let seen1 = p_cycle.seen_tool_results.lock().unwrap();
+        assert_eq!(seen1.len(), 2);
+        assert!(
+            !seen1[0].contains("REPEATED FAILING CALL DETECTED"),
+            "first failure must not trigger cycle suffix: {}",
+            seen1[0]
+        );
+        assert!(
+            seen1[1].contains("REPEATED FAILING CALL DETECTED"),
+            "second identical failure must inject recovery suffix: {}",
+            seen1[1]
+        );
+
+        // 2. Intervening successful `edit_file` between identical failing `run_command`s does NOT trigger.
+        let p_progress = CycleProvider {
+            step: AtomicUsize::new(0),
+            seen_tool_results: Mutex::new(Vec::new()),
+            script: vec![
+                vec![ToolCall {
+                    id: "p1".into(),
+                    name: "run_command".into(),
+                    arguments: r#"{"command":"pytest"}"#.into(),
+                }],
+                vec![ToolCall {
+                    id: "p2".into(),
+                    name: "edit_file".into(),
+                    arguments: r#"{"path":"a.py","target":"x","replacement":"y"}"#.into(),
+                }],
+                vec![ToolCall {
+                    id: "p3".into(),
+                    name: "run_command".into(),
+                    arguments: r#"{"command":"pytest"}"#.into(),
+                }],
+            ],
+        };
+        let store2 = super::super::memory_store::MemoryStore::default();
+        let out2 = run(
+            &cfg,
+            vec![Message::text(Role::User, "fix tests")],
+            &Ports {
+                provider: &p_progress,
+                tools: &ScriptedToolPort,
+                store: &store2,
+                sink: &sink,
+                redactor: &redactor,
+                pause: &|_| {},
+            },
+            &cancel,
+        );
+        assert_eq!(out2.kind, TerminalKind::Done);
+        assert!(
+            p_progress
+                .seen_tool_results
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|msg| !msg.contains("REPEATED FAILING CALL DETECTED")
+                    && !msg.contains("FAILING TOOL CYCLE DETECTED")),
+            "valid edit-retest progress must never trigger failing-cycle suffix"
+        );
+    }
+
+    #[test]
+    fn session_recovers_from_mid_stream_degenerate_repetition_abort_on_next_round() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct RepetitionProvider {
+            step: AtomicUsize,
+            always_repeat: bool,
+            seen_recovery_prompt: Mutex<bool>,
+        }
+        impl ProviderPort for RepetitionProvider {
+            fn stream(
+                &self,
+                request: &ProviderRequest,
+                on_item: &mut dyn FnMut(StreamItem),
+                _cancel: &CancelToken,
+            ) -> ProviderOutcome {
+                let s = self.step.fetch_add(1, Ordering::SeqCst);
+                if request
+                    .messages
+                    .iter()
+                    .any(|m| m.content.contains("REPETITIVE OUTPUT DETECTED"))
+                {
+                    *self.seen_recovery_prompt.lock().unwrap() = true;
+                }
+                if s == 0 || self.always_repeat {
+                    on_item(StreamItem::Thinking("Wait, let me check. ".repeat(10)));
+                    ProviderOutcome::Dropped {
+                        partial_text: String::new(),
+                        detail: format!(
+                            "{}: channel=thinking period_bytes=20 repetitions=52 span_bytes=1040",
+                            super::super::provider_wire::DEGENERATE_REPETITION_PREFIX
+                        ),
+                    }
+                } else {
+                    on_item(StreamItem::Text("Recovered cleanly.".into()));
+                    ProviderOutcome::Completed {
+                        text: "Recovered cleanly.".into(),
+                        tool_calls: Vec::new(),
+                        finish_reason: "stop".into(),
+                        usage: json!({}),
+                        reasoning_blocks: Vec::new(),
+                    }
+                }
+            }
+        }
+
+        struct NoopTools;
+        impl ToolPort for NoopTools {
+            fn effect_class(&self, _name: &str) -> EffectClass {
+                EffectClass::ReadOnly
+            }
+            fn run(&self, _call: &ToolCall, _cancel: &CancelToken) -> ToolRun {
+                ToolRun::Finished {
+                    output: String::new(),
+                    is_error: false,
+                }
+            }
+        }
+
+        let cfg = SessionConfig {
+            task_id: "t-rep".into(),
+            attempt_id: "a-rep".into(),
+            turn_id: "turn-rep".into(),
+            owner_user_id: 1,
+            primary_model: "deepseek-v4.1-flash".into(),
+            fallback_model: None,
+            resumed_accepted_model: None,
+            auto_turn_retry_max: 0,
+        };
+        let redactor = super::super::redaction::ExactValueRedactor::default();
+        let sink = super::super::ports::NullEventSink;
+        let cancel = CancelToken::new();
+
+        // 1. Single mid-stream degenerate repetition recovers cleanly on the next round.
+        let p_recover = RepetitionProvider {
+            step: AtomicUsize::new(0),
+            always_repeat: false,
+            seen_recovery_prompt: Mutex::new(false),
+        };
+        let store1 = super::super::memory_store::MemoryStore::default();
+        let out1 = run(
+            &cfg,
+            vec![Message::text(Role::User, "solve")],
+            &Ports {
+                provider: &p_recover,
+                tools: &NoopTools,
+                store: &store1,
+                sink: &sink,
+                redactor: &redactor,
+                pause: &|_| {},
+            },
+            &cancel,
+        );
+        assert_eq!(out1.kind, TerminalKind::Done);
+        assert_eq!(out1.content, "Recovered cleanly.");
+        assert!(*p_recover.seen_recovery_prompt.lock().unwrap());
+        assert!(out1
+            .events
+            .iter()
+            .any(|e| e["type"] == "round_end" && e["reason"] == "degenerate_repetition"));
+
+        // 2. Back-to-back degenerate repetition aborts settle cleanly instead of infinite looping.
+        let p_stuck = RepetitionProvider {
+            step: AtomicUsize::new(0),
+            always_repeat: true,
+            seen_recovery_prompt: Mutex::new(false),
+        };
+        let store2 = super::super::memory_store::MemoryStore::default();
+        let out2 = run(
+            &cfg,
+            vec![Message::text(Role::User, "solve")],
+            &Ports {
+                provider: &p_stuck,
+                tools: &NoopTools,
+                store: &store2,
+                sink: &sink,
+                redactor: &redactor,
+                pause: &|_| {},
+            },
+            &cancel,
+        );
+        assert_eq!(out2.kind, TerminalKind::Done);
+        assert_eq!(out2.finish_reason.as_deref(), Some("error"));
+        assert_eq!(out2.error_kind.as_deref(), Some("degenerate_repetition"));
+        assert_eq!(out2.request_count, 2);
     }
 }

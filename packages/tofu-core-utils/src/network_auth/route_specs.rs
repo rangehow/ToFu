@@ -91,6 +91,55 @@ impl ProxyEnvironment {
             bypass_domains: lookup("PROXY_BYPASS_DOMAINS"),
         }
     }
+
+    /// Resolve the single ambient proxy URL for `destination`, respecting
+    /// loopback isolation, `NO_PROXY`, and `PROXY_BYPASS_DOMAINS`.
+    ///
+    /// Returns `Ok(None)` when `destination` should connect directly.
+    pub fn resolve_proxy(&self, destination: &Url) -> Result<Option<Url>, RoutePolicyError> {
+        let scheme = match destination.scheme() {
+            "https" | "wss" | "ssh" => "https",
+            "http" | "ws" => "http",
+            _ => return Err(RoutePolicyError::InvalidDestination),
+        };
+        let host = normalize_host(
+            destination
+                .host_str()
+                .ok_or(RoutePolicyError::InvalidDestination)?,
+        );
+        if is_local(&host) {
+            return Ok(None);
+        }
+        let port = destination.port_or_known_default();
+        if self
+            .no_proxy
+            .as_ref()
+            .is_some_and(|rules| matches_no_proxy(&host, port, rules))
+        {
+            return Ok(None);
+        }
+        if self.bypass_domains.as_ref().is_some_and(|raw| {
+            let list: Vec<Value> = raw
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| Value::String(s.to_owned()))
+                .collect();
+            !list.is_empty() && host_matches_bypass(&host, &Value::Array(list))
+        }) {
+            return Ok(None);
+        }
+        let raw_proxy = if scheme == "http" {
+            self.http.as_ref()
+        } else {
+            self.https.as_ref()
+        }
+        .or(self.all.as_ref());
+        match raw_proxy {
+            Some(proxy) => Ok(Some(parse_proxy(proxy)?)),
+            None => Ok(None),
+        }
+    }
 }
 
 struct PoolEntry {

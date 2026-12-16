@@ -1,27 +1,57 @@
 /**
- * Interactive Files Changed Review Drawer — lazy declarative lit-html surface.
+ * Interactive Files Changed Review Drawer — lazy declarative lit-html surface
+ * upgraded with Shadow-Git Time-Travel Checkpoint Timeline, authoritative diff
+ * rendering, per-file Revert, and Branch & Rewind undo safety.
  *
- * Responsibility: right-docked top-layer review drawer aggregating changed
- * files and inline diffs across the active conversation (or a specific turn),
- * with fuzzy file-tree filtering, word-level + syntax-highlighted hunks,
- * collapsible context folds, and one-click path copy. Zero startup bundle cost.
+ * Zero startup bundle cost.
  */
 import './surface.css';
 import { defineSurface, type SurfaceHandle } from '../runtime';
 import { buildStructuredDiffHunks } from '../../conversation/presentation/diff-highlight';
 import {
+  checkpointDiffToReviewEntries,
+  createHttpCheckpointClient,
+  resolveActiveConvId,
+  type CheckpointCompareMode,
+  type WorkspaceCheckpointClient,
+  type WorkspaceCheckpointRecord,
+} from './checkpoints';
+import {
   renderDiffReviewDrawerView,
   type DiffFileReviewEntry,
+  type DiffReviewDrawerViewPorts,
   type DiffReviewDrawerViewProps,
+  type DrawerFeedbackBanner,
+  type PendingCheckpointAction,
 } from './view';
 
 export type { DiffFileReviewEntry } from './view';
+export type {
+  CheckpointCompareMode,
+  WorkspaceCheckpointClient,
+  WorkspaceCheckpointDiffFile,
+  WorkspaceCheckpointDiffResponse,
+  WorkspaceCheckpointFileStat,
+  WorkspaceCheckpointListResponse,
+  WorkspaceCheckpointRecord,
+  WorkspaceRevertFileResponse,
+  WorkspaceRewindResponse,
+} from './checkpoints';
+export {
+  checkpointDiffToReviewEntries,
+  createHttpCheckpointClient,
+  parseUnifiedPatchToHunkItems,
+  resolveActiveConvId,
+} from './checkpoints';
 
 export interface DiffReviewDrawerPorts {
   readonly document?: Document;
   readonly lang?: () => string;
+  readonly convId?: string;
   readonly turnId?: string;
   readonly files?: readonly DiffFileReviewEntry[];
+  readonly checkpointClient?: WorkspaceCheckpointClient;
+  readonly fetchImpl?: typeof fetch;
   readonly copyText?: (text: string) => Promise<void> | void;
   readonly onClose?: () => void;
 }
@@ -159,14 +189,7 @@ export function filterReviewFiles(
 
 const diffReviewDrawerSurface = defineSurface<
   DiffReviewDrawerViewProps,
-  {
-    onFilterInput: (value: string) => void;
-    onSelectFile: (id: string) => void;
-    onCopyPath: (path: string) => void;
-    onToggleExpandContext: () => void;
-    onJumpToTurn: (entry: DiffFileReviewEntry) => void;
-    onClose: () => void;
-  }
+  DiffReviewDrawerViewPorts
 >({
   id: 'diff-review-drawer',
   owner: 'frontend/src/surfaces/diff-review-drawer/index.ts',
@@ -193,21 +216,43 @@ export function openDiffReviewDrawer(ports: DiffReviewDrawerPorts = {}): () => v
   closeDiffReviewDrawer();
 
   const lang = ports.lang?.() || (typeof doc !== 'undefined' ? doc.documentElement.lang : '') || 'en';
-  const files = ports.files ? Array.from(ports.files) : collectChangedFilesFromDocument(doc, ports.turnId);
+  const isZh = lang === 'zh';
+  const domFiles = ports.files ? Array.from(ports.files) : collectChangedFilesFromDocument(doc, ports.turnId);
+  const convId = ports.convId?.trim() || resolveActiveConvId(doc) || null;
+  const checkpointClient = convId
+    ? (ports.checkpointClient ?? createHttpCheckpointClient(ports.fetchImpl))
+    : null;
 
   const dialog = doc.createElement('dialog');
   dialog.className = 'drd-dialog';
-  dialog.setAttribute('aria-label', lang === 'zh' ? '变更文件审查' : 'Files Changed Review');
+  dialog.setAttribute('aria-label', isZh ? '变更文件审查' : 'Files Changed Review');
   const host = doc.createElement('div');
   dialog.appendChild(host);
   doc.body.appendChild(dialog);
 
+  let files: DiffFileReviewEntry[] = domFiles;
   let filterQuery = '';
   let filteredFiles = filterReviewFiles(files, filterQuery);
   let activeFileId = filteredFiles[0]?.id ?? '';
   let expandAllContext = false;
   let copiedPath: string | null = null;
   let closed = false;
+
+  // Shadow-git checkpoint timeline state
+  let checkpointsEnabled = false;
+  let checkpointsLoading = Boolean(checkpointClient);
+  let diffLoading = false;
+  let actionBusy = false;
+  let checkpoints: WorkspaceCheckpointRecord[] = [];
+  let selectedCheckpointId: string | null = null;
+  let compareMode: CheckpointCompareMode = 'parent';
+  let diffFromLabel: string | null = null;
+  let diffToLabel: string | null = null;
+  let pendingAction: PendingCheckpointAction | null = null;
+  let feedback: DrawerFeedbackBanner | null = null;
+
+  let loadEpoch = 0;
+  let activeAbort: AbortController | null = null;
 
   const paint = (): void => {
     if (closed) return;
@@ -219,7 +264,194 @@ export function openDiffReviewDrawer(ports: DiffReviewDrawerPorts = {}): () => v
       activeFileId,
       expandAllContext,
       copiedPath,
+      checkpointsEnabled,
+      checkpointsLoading,
+      diffLoading,
+      actionBusy,
+      checkpoints,
+      selectedCheckpointId,
+      compareMode,
+      diffFromLabel,
+      diffToLabel,
+      pendingAction,
+      feedback,
     });
+  };
+
+  const applyFiles = (nextFiles: DiffFileReviewEntry[]): void => {
+    files = nextFiles;
+    filteredFiles = filterReviewFiles(files, filterQuery);
+    if (!filteredFiles.some((f) => f.id === activeFileId)) {
+      activeFileId = filteredFiles[0]?.id ?? '';
+    }
+  };
+
+  const loadCheckpointDiff = async (
+    checkpointId: string,
+    mode: CheckpointCompareMode,
+    epoch: number,
+  ): Promise<void> => {
+    if (!checkpointClient || !convId || closed) return;
+    diffLoading = true;
+    selectedCheckpointId = checkpointId;
+    compareMode = mode;
+    paint();
+    try {
+      const cp = checkpoints.find((c) => c.id === checkpointId);
+      const diff = await checkpointClient.getCheckpointDiff(
+        convId,
+        checkpointId,
+        mode,
+        activeAbort?.signal,
+      );
+      if (closed || epoch !== loadEpoch) return;
+      diffLoading = false;
+      diffFromLabel = diff.fromId;
+      diffToLabel = diff.toLabel;
+      applyFiles(checkpointDiffToReviewEntries(diff, cp?.turnId));
+      paint();
+    } catch (error: unknown) {
+      if (closed || epoch !== loadEpoch) return;
+      diffLoading = false;
+      const msg = error instanceof Error ? error.message : String(error);
+      feedback = {
+        tone: 'error',
+        message: isZh ? `加载差异失败：${msg}` : `Failed to load checkpoint diff: ${msg}`,
+      };
+      paint();
+    }
+  };
+
+  const loadCheckpoints = async (preferCheckpointId?: string | null): Promise<void> => {
+    if (!checkpointClient || !convId || closed) return;
+    activeAbort?.abort();
+    activeAbort = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    loadEpoch += 1;
+    const epoch = loadEpoch;
+    checkpointsLoading = true;
+    paint();
+
+    try {
+      const list = await checkpointClient.listCheckpoints(convId, activeAbort?.signal);
+      if (closed || epoch !== loadEpoch) return;
+      checkpointsLoading = false;
+      checkpoints = Array.from(list.checkpoints ?? []);
+      checkpointsEnabled = Boolean(list.hasWorkspace && checkpoints.length > 0);
+      if (!checkpointsEnabled) {
+        selectedCheckpointId = null;
+        diffFromLabel = null;
+        diffToLabel = null;
+        applyFiles(domFiles);
+        paint();
+        return;
+      }
+
+      const preferred = (preferCheckpointId && checkpoints.find((c) => c.id === preferCheckpointId)?.id)
+        || (selectedCheckpointId && checkpoints.find((c) => c.id === selectedCheckpointId)?.id)
+        || (ports.turnId && checkpoints.slice().reverse().find((c) => c.turnId === ports.turnId)?.id)
+        || checkpoints[checkpoints.length - 1]?.id
+        || null;
+
+      if (preferred) {
+        await loadCheckpointDiff(preferred, compareMode, epoch);
+      } else {
+        paint();
+      }
+    } catch (error: unknown) {
+      if (closed || epoch !== loadEpoch) return;
+      checkpointsLoading = false;
+      // Preserve DOM-collected diffs seamlessly if checkpoint endpoint is unavailable.
+      if (!checkpointsEnabled) {
+        applyFiles(domFiles);
+      }
+      const msg = error instanceof Error ? error.message : String(error);
+      feedback = {
+        tone: 'error',
+        message: isZh ? `检查点列表不可用：${msg}` : `Checkpoint timeline unavailable: ${msg}`,
+      };
+      paint();
+    }
+  };
+
+  const executeRevertFile = async (checkpointId: string, path: string): Promise<void> => {
+    if (!checkpointClient || !convId || closed) return;
+    actionBusy = true;
+    feedback = null;
+    paint();
+    try {
+      const result = await checkpointClient.revertFile(convId, checkpointId, path, { branch: true });
+      if (closed) return;
+      actionBusy = false;
+      pendingAction = null;
+      const safety = result.safetyCheckpoint;
+      feedback = {
+        tone: 'success',
+        message: isZh
+          ? `已将 ${result.path} 恢复至检查点 ${result.checkpointId}。`
+          : `Reverted ${result.path} to checkpoint ${result.checkpointId}.`,
+        undoCheckpointId: safety?.id ?? null,
+        undoCheckpointLabel: safety?.label ?? null,
+      };
+      await loadCheckpoints(checkpointId);
+    } catch (error: unknown) {
+      if (closed) return;
+      actionBusy = false;
+      const msg = error instanceof Error ? error.message : String(error);
+      feedback = {
+        tone: 'error',
+        message: isZh ? `恢复文件失败：${msg}` : `Revert file failed: ${msg}`,
+      };
+      paint();
+    }
+  };
+
+  const executeRewind = async (
+    checkpointId: string,
+    branch: boolean,
+    branchLabel?: string,
+    isUndo = false,
+  ): Promise<void> => {
+    if (!checkpointClient || !convId || closed) return;
+    actionBusy = true;
+    feedback = null;
+    paint();
+    try {
+      const result = await checkpointClient.rewind(convId, checkpointId, {
+        branch,
+        branchLabel,
+      });
+      if (closed) return;
+      actionBusy = false;
+      pendingAction = null;
+      const branchCp = result.branchCheckpoint;
+      const touched = result.restored.length + result.removed.length;
+      feedback = {
+        tone: 'success',
+        message: isUndo
+          ? (isZh
+              ? `已撤销并恢复至安全快照 ${result.checkpointId}（更新 ${touched} 个文件）。`
+              : `Restored safety snapshot ${result.checkpointId} (${touched} file${touched === 1 ? '' : 's'} updated).`)
+          : branch && branchCp
+            ? (isZh
+                ? `已分支保存 ${branchCp.label} 并回退至 ${result.checkpointId}（更新 ${touched} 个文件）。`
+                : `Branched ${branchCp.label} and rewound to ${result.checkpointId} (${touched} file${touched === 1 ? '' : 's'} updated).`)
+            : (isZh
+                ? `已回退工作区至 ${result.checkpointId}（更新 ${touched} 个文件）。`
+                : `Rewound workspace to ${result.checkpointId} (${touched} file${touched === 1 ? '' : 's'} updated).`),
+        undoCheckpointId: isUndo ? null : (branchCp?.id ?? null),
+        undoCheckpointLabel: isUndo ? null : (branchCp?.label ?? null),
+      };
+      await loadCheckpoints(result.checkpointId);
+    } catch (error: unknown) {
+      if (closed) return;
+      actionBusy = false;
+      const msg = error instanceof Error ? error.message : String(error);
+      feedback = {
+        tone: 'error',
+        message: isZh ? `回退工作区失败：${msg}` : `Rewind failed: ${msg}`,
+      };
+      paint();
+    }
   };
 
   const copyPath = (path: string): void => {
@@ -235,6 +467,7 @@ export function openDiffReviewDrawer(ports: DiffReviewDrawerPorts = {}): () => v
   const cleanup = (): void => {
     if (closed) return;
     closed = true;
+    activeAbort?.abort();
     dialog.removeEventListener('keydown', onKeyDown);
     dialog.removeEventListener('click', onBackdropClick);
     dialog.removeEventListener('close', onNativeClose);
@@ -256,6 +489,11 @@ export function openDiffReviewDrawer(ports: DiffReviewDrawerPorts = {}): () => v
 
     if (e.key === 'Escape') {
       e.preventDefault();
+      if (pendingAction && !actionBusy) {
+        pendingAction = null;
+        paint();
+        return;
+      }
       cleanup();
       return;
     }
@@ -299,6 +537,17 @@ export function openDiffReviewDrawer(ports: DiffReviewDrawerPorts = {}): () => v
       activeFileId,
       expandAllContext,
       copiedPath,
+      checkpointsEnabled,
+      checkpointsLoading,
+      diffLoading,
+      actionBusy,
+      checkpoints,
+      selectedCheckpointId,
+      compareMode,
+      diffFromLabel,
+      diffToLabel,
+      pendingAction,
+      feedback,
     },
     {
       onFilterInput: (value) => {
@@ -327,6 +576,79 @@ export function openDiffReviewDrawer(ports: DiffReviewDrawerPorts = {}): () => v
         }
       },
       onClose: cleanup,
+      onSelectCheckpoint: (checkpointId) => {
+        if (checkpointId === selectedCheckpointId && !diffLoading) return;
+        pendingAction = null;
+        loadEpoch += 1;
+        void loadCheckpointDiff(checkpointId, compareMode, loadEpoch);
+      },
+      onChangeCompareMode: (mode) => {
+        if (mode === compareMode) return;
+        compareMode = mode;
+        if (selectedCheckpointId) {
+          loadEpoch += 1;
+          void loadCheckpointDiff(selectedCheckpointId, compareMode, loadEpoch);
+        } else {
+          paint();
+        }
+      },
+      onRefreshCheckpoints: () => {
+        void loadCheckpoints(selectedCheckpointId);
+      },
+      onRequestRevertFile: (path) => {
+        if (!selectedCheckpointId) return;
+        const cp = checkpoints.find((c) => c.id === selectedCheckpointId);
+        pendingAction = {
+          kind: 'revert-file',
+          checkpointId: selectedCheckpointId,
+          checkpointLabel: cp?.label || selectedCheckpointId,
+          path,
+        };
+        paint();
+      },
+      onRequestRewind: (branch) => {
+        if (!selectedCheckpointId) return;
+        const cp = checkpoints.find((c) => c.id === selectedCheckpointId);
+        pendingAction = {
+          kind: 'rewind',
+          checkpointId: selectedCheckpointId,
+          checkpointLabel: cp?.label || selectedCheckpointId,
+          branch,
+          branchLabel: branch ? `before-rewind-${selectedCheckpointId}` : '',
+        };
+        paint();
+      },
+      onBranchLabelInput: (value) => {
+        if (pendingAction?.kind === 'rewind') {
+          pendingAction = { ...pendingAction, branchLabel: value };
+          paint();
+        }
+      },
+      onConfirmPendingAction: () => {
+        if (!pendingAction || actionBusy) return;
+        if (pendingAction.kind === 'revert-file') {
+          void executeRevertFile(pendingAction.checkpointId, pendingAction.path);
+        } else {
+          void executeRewind(
+            pendingAction.checkpointId,
+            pendingAction.branch,
+            pendingAction.branchLabel || undefined,
+            false,
+          );
+        }
+      },
+      onCancelPendingAction: () => {
+        pendingAction = null;
+        paint();
+      },
+      onUndoSafetyCheckpoint: (checkpointId) => {
+        if (actionBusy) return;
+        void executeRewind(checkpointId, false, undefined, true);
+      },
+      onDismissFeedback: () => {
+        feedback = null;
+        paint();
+      },
     },
   );
 
@@ -345,5 +667,10 @@ export function openDiffReviewDrawer(ports: DiffReviewDrawerPorts = {}): () => v
   }
 
   activeDrawer = { dialog, handle, cleanup };
+
+  if (checkpointClient && convId) {
+    void loadCheckpoints();
+  }
+
   return cleanup;
 }

@@ -1,11 +1,48 @@
-//! Direct installer links for desktop status, backed by the download manifest.
+//! Direct installer links for desktop status, backed by the attested download manifest.
 
 use super::{load_desktop_dist_manifest, resolve_dist_artifact};
 use crate::routes::percent_encode_component;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
-use std::path::Path;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashMap};
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::UNIX_EPOCH;
 use tofu_core_utils::self_update::parse_semver;
+
+pub(super) const RUNTIME_KIND_RUST_NATIVE: &str = "rust-native";
+
+#[derive(Clone, Debug)]
+pub(super) struct ValidatedArtifact {
+    pub(super) path: PathBuf,
+    pub(super) size: u64,
+    pub(super) os: &'static str,
+    pub(super) arch: &'static str,
+    pub(super) format: &'static str,
+    pub(super) sha256: String,
+    pub(super) server_commit: Option<String>,
+    pub(super) build_fingerprint: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct ArtifactRejection {
+    pub(super) code: &'static str,
+    pub(super) legacy: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct DownloadsInspection {
+    pub(super) downloads: Vec<Value>,
+    pub(super) rejected_downloads: Vec<Value>,
+    pub(super) distribution_status: &'static str,
+}
+
+fn sha256_cache() -> &'static Mutex<HashMap<PathBuf, (u64, u128, String)>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, (u64, u128, String)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 fn normalize_arch(raw: &str) -> Option<&'static str> {
     match raw.trim().to_ascii_lowercase().as_str() {
@@ -13,6 +50,266 @@ fn normalize_arch(raw: &str) -> Option<&'static str> {
         "x86_64" | "amd64" | "x64" => Some("x86_64"),
         _ => None,
     }
+}
+
+fn normalize_os(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "windows" => Some("windows"),
+        "macos" | "darwin" => Some("macos"),
+        "linux" => Some("linux"),
+        _ => None,
+    }
+}
+
+fn infer_supported_format(filename: &str) -> Option<&'static str> {
+    let lower = filename.to_ascii_lowercase();
+    if lower.ends_with(".tar.gz") {
+        Some("tar.gz")
+    } else if lower.ends_with(".zip") {
+        Some("zip")
+    } else if lower.ends_with(".dmg") {
+        Some("dmg")
+    } else if lower.ends_with(".deb") {
+        Some("deb")
+    } else {
+        None
+    }
+}
+
+fn format_allowed_for_os(os: &str, format: &str) -> bool {
+    matches!(
+        (os, format),
+        ("windows", "zip") | ("macos", "dmg") | ("linux", "tar.gz" | "deb")
+    )
+}
+
+fn normalize_sha256(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(trimmed.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+fn validate_archive_magic(path: &Path, format: &str, size: u64) -> bool {
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let mut header = [0u8; 8];
+    let read_len = file.read(&mut header).unwrap_or(0);
+    match format {
+        "zip" => read_len >= 4 && (&header[..4] == b"PK\x03\x04" || &header[..4] == b"PK\x05\x06"),
+        "tar.gz" => read_len >= 2 && header[0] == 0x1f && header[1] == 0x8b,
+        "deb" => read_len >= 8 && &header[..8] == b"!<arch>\n",
+        "dmg" => {
+            if size >= 512 && file.seek(SeekFrom::End(-512)).is_ok() {
+                let mut koly = [0u8; 4];
+                if file.read_exact(&mut koly).is_ok() && &koly == b"koly" {
+                    return true;
+                }
+            }
+            // UDIF / compressed DMG headers (zlib, bzip2, xz, lzfse)
+            let is_zlib = read_len >= 2
+                && header[0] == 0x78
+                && matches!(header[1], 0x01 | 0x5e | 0x9c | 0xda);
+            let is_bz2 = read_len >= 3 && &header[..3] == b"BZh";
+            let is_xz = read_len >= 6 && &header[..6] == b"\xfd7zXZ\x00";
+            let is_lzfse = read_len >= 3 && &header[..3] == b"bvx";
+            is_zlib || is_bz2 || is_xz || is_lzfse
+        }
+        _ => false,
+    }
+}
+
+fn file_sha256_cached(path: &Path, size: u64) -> Option<String> {
+    let mtime_nanos = fs::symlink_metadata(path)
+        .ok()
+        .and_then(|meta| meta.modified().ok())
+        .and_then(|ts| ts.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let key = path.to_path_buf();
+    if let Ok(guard) = sha256_cache().lock() {
+        if let Some((cached_size, cached_mtime, digest)) = guard.get(&key) {
+            if *cached_size == size && *cached_mtime == mtime_nanos {
+                return Some(digest.clone());
+            }
+        }
+    }
+    let mut file = File::open(path).ok()?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 65_536];
+    loop {
+        let n = file.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest = hex::encode(hasher.finalize());
+    if let Ok(mut guard) = sha256_cache().lock() {
+        guard.insert(key, (size, mtime_nanos, digest.clone()));
+    }
+    Some(digest)
+}
+
+pub(super) fn validate_manifest_artifact(
+    dir: &Path,
+    filename: &str,
+    entry: &Value,
+) -> Result<ValidatedArtifact, ArtifactRejection> {
+    if entry["filename"].as_str() != Some(filename)
+        || entry["kind"].as_str().unwrap_or("full") != "full"
+    {
+        return Err(ArtifactRejection {
+            code: "invalid_manifest_entry",
+            legacy: false,
+        });
+    }
+    let Some(os) = entry["os"].as_str().and_then(normalize_os) else {
+        return Err(ArtifactRejection {
+            code: "unsupported_os",
+            legacy: false,
+        });
+    };
+    let Some(arch) = entry["arch"].as_str().and_then(normalize_arch) else {
+        return Err(ArtifactRejection {
+            code: "unsupported_arch",
+            legacy: false,
+        });
+    };
+
+    let lower_name = filename.to_ascii_lowercase();
+    let is_legacy_exe = lower_name.ends_with(".exe");
+    let runtime_kind = entry
+        .get("runtime_kind")
+        .and_then(Value::as_str)
+        .map(str::trim);
+    if runtime_kind != Some(RUNTIME_KIND_RUST_NATIVE) {
+        return Err(ArtifactRejection {
+            code: if is_legacy_exe {
+                "legacy_pre_rust_installer"
+            } else {
+                "unattested_runtime"
+            },
+            legacy: true,
+        });
+    }
+
+    let Some(inferred_format) = infer_supported_format(filename) else {
+        return Err(ArtifactRejection {
+            code: if is_legacy_exe {
+                "legacy_pre_rust_installer"
+            } else {
+                "unsupported_format"
+            },
+            legacy: is_legacy_exe,
+        });
+    };
+    if let Some(declared_format) = entry.get("format").and_then(Value::as_str) {
+        if declared_format.trim().to_ascii_lowercase() != inferred_format {
+            return Err(ArtifactRejection {
+                code: "format_mismatch",
+                legacy: false,
+            });
+        }
+    }
+    if !format_allowed_for_os(os, inferred_format) {
+        return Err(ArtifactRejection {
+            code: "unsupported_os_format",
+            legacy: false,
+        });
+    }
+
+    let Some(expected_sha256) = entry
+        .get("sha256")
+        .and_then(Value::as_str)
+        .and_then(normalize_sha256)
+    else {
+        return Err(ArtifactRejection {
+            code: "missing_or_invalid_sha256",
+            legacy: false,
+        });
+    };
+    if let Some(release_sha) = entry.get("release_sha256").and_then(Value::as_str) {
+        let Some(norm_release) = normalize_sha256(release_sha) else {
+            return Err(ArtifactRejection {
+                code: "checksum_mismatch",
+                legacy: false,
+            });
+        };
+        if norm_release != expected_sha256 {
+            return Err(ArtifactRejection {
+                code: "checksum_mismatch",
+                legacy: false,
+            });
+        }
+    }
+
+    let Some((path, size)) = resolve_dist_artifact(dir, filename) else {
+        return Err(ArtifactRejection {
+            code: "missing_file",
+            legacy: false,
+        });
+    };
+    if size == 0 {
+        return Err(ArtifactRejection {
+            code: "empty_file",
+            legacy: false,
+        });
+    }
+    if let Some(declared_size) = entry.get("size").and_then(Value::as_u64) {
+        if declared_size != size {
+            return Err(ArtifactRejection {
+                code: "size_mismatch",
+                legacy: false,
+            });
+        }
+    }
+    if !validate_archive_magic(&path, inferred_format, size) {
+        return Err(ArtifactRejection {
+            code: "corrupt_archive_header",
+            legacy: false,
+        });
+    }
+    let Some(actual_sha256) = file_sha256_cached(&path, size) else {
+        return Err(ArtifactRejection {
+            code: "checksum_unreadable",
+            legacy: false,
+        });
+    };
+    if actual_sha256 != expected_sha256 {
+        return Err(ArtifactRejection {
+            code: "checksum_mismatch",
+            legacy: false,
+        });
+    }
+
+    let server_commit = entry
+        .get("server_commit")
+        .or_else(|| entry.get("git_sha"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let build_fingerprint = entry
+        .get("build_fingerprint")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    Ok(ValidatedArtifact {
+        path,
+        size,
+        os,
+        arch,
+        format: inferred_format,
+        sha256: expected_sha256,
+        server_commit,
+        build_fingerprint,
+    })
 }
 
 pub(super) fn visitor_arch(user_agent: &str, hint: &str) -> &'static str {
@@ -34,6 +331,130 @@ pub(super) fn visitor_arch(user_agent: &str, hint: &str) -> &'static str {
     }
 }
 
+pub(super) fn inspect_downloads(
+    dir: &Path,
+    os: &str,
+    preferred_arch: &str,
+    server_url: &str,
+    server_version: &str,
+) -> DownloadsInspection {
+    if os.is_empty() {
+        return DownloadsInspection {
+            downloads: Vec::new(),
+            rejected_downloads: Vec::new(),
+            distribution_status: "unavailable",
+        };
+    }
+    let preferred_arch = normalize_arch(preferred_arch).unwrap_or(preferred_arch);
+    let manifest = load_desktop_dist_manifest(dir);
+    let Some(artifacts) = manifest.get("artifacts").and_then(Value::as_object) else {
+        return DownloadsInspection {
+            downloads: Vec::new(),
+            rejected_downloads: Vec::new(),
+            distribution_status: "unavailable",
+        };
+    };
+    let server_version = parse_semver(server_version);
+    let mut selections = BTreeMap::new();
+    let mut rejected = Vec::new();
+    for (filename, entry) in artifacts {
+        if entry["os"].as_str().and_then(normalize_os) != Some(os)
+            || entry["kind"].as_str().unwrap_or("full") != "full"
+        {
+            continue;
+        }
+        let validated = match validate_manifest_artifact(dir, filename, entry) {
+            Ok(v) => v,
+            Err(rej) => {
+                // Only report missing files if they weren't merely un-fetched optional mirrors,
+                // while always surfacing quarantined legacy or integrity-failed artifacts.
+                if rej.code != "missing_file" {
+                    rejected.push(json!({
+                        "os": os,
+                        "filename": filename,
+                        "version": entry["version"].as_str().unwrap_or_default(),
+                        "source": entry["source"].as_str().unwrap_or("mirrored"),
+                        "reason": rej.code,
+                        "legacy": rej.legacy,
+                    }));
+                }
+                continue;
+            }
+        };
+
+        let version = entry["version"].as_str().unwrap_or_default();
+        let parsed_version = parse_semver(version);
+        let source = entry["source"].as_str().unwrap_or("mirrored");
+        let fetched_at = entry["fetched_at"]
+            .as_f64()
+            .or_else(|| entry["built_at"].as_f64())
+            .unwrap_or_default();
+        let rank = (parsed_version, source == "built", fetched_at);
+        let key = (validated.arch, validated.format);
+        if selections
+            .get(&key)
+            .is_some_and(|(current, _)| *current >= rank)
+        {
+            continue;
+        }
+        let mut row = json!({
+            "os": validated.os,
+            "arch": validated.arch,
+            "label": entry["label"],
+            "filename": filename,
+            "url": format!("{server_url}/api/v4/desktop/download/{}", percent_encode_component(filename)),
+            "hosted": "server",
+            "version": version,
+            "older_than_server": parsed_version.zip(server_version).is_some_and(|(asset, server)| asset < server),
+            "size": validated.size,
+            "source": source,
+            "kind": "full",
+            "runtime_kind": RUNTIME_KIND_RUST_NATIVE,
+            "format": validated.format,
+            "sha256": validated.sha256,
+        });
+        if let Some(commit) = validated.server_commit {
+            row["server_commit"] = json!(commit);
+        }
+        if let Some(fp) = validated.build_fingerprint {
+            row["build_fingerprint"] = json!(fp);
+        }
+        selections.insert(key, (rank, row));
+    }
+    let has_preferred = selections.keys().any(|(arch, _)| *arch == preferred_arch);
+    let downloads: Vec<Value> = selections
+        .into_iter()
+        .filter(|((arch, _), _)| !has_preferred || *arch == preferred_arch)
+        .map(|(_, (_, row))| row)
+        .collect();
+
+    let distribution_status = if !downloads.is_empty() {
+        if downloads
+            .iter()
+            .any(|row| row["older_than_server"] == false)
+        {
+            "ready"
+        } else {
+            "outdated"
+        }
+    } else if !rejected.is_empty() {
+        if rejected.iter().any(|row| row["legacy"] == true) {
+            "legacy_quarantined"
+        } else {
+            "invalid_artifacts"
+        }
+    } else {
+        "unavailable"
+    };
+
+    DownloadsInspection {
+        downloads,
+        rejected_downloads: rejected,
+        distribution_status,
+    }
+}
+
+#[cfg(test)]
 pub(super) fn downloads(
     dir: &Path,
     os: &str,
@@ -41,66 +462,7 @@ pub(super) fn downloads(
     server_url: &str,
     server_version: &str,
 ) -> Vec<Value> {
-    if os.is_empty() {
-        return Vec::new();
-    }
-    let preferred_arch = normalize_arch(preferred_arch).unwrap_or(preferred_arch);
-    let manifest = load_desktop_dist_manifest(dir);
-    let Some(artifacts) = manifest.get("artifacts").and_then(Value::as_object) else {
-        return Vec::new();
-    };
-    let server_version = parse_semver(server_version);
-    let mut selections = BTreeMap::new();
-    for (filename, entry) in artifacts {
-        if entry["os"].as_str() != Some(os)
-            || entry["filename"].as_str() != Some(filename)
-            || entry["kind"].as_str().unwrap_or("full") != "full"
-        {
-            continue;
-        }
-        let Some(arch) = entry["arch"].as_str().and_then(normalize_arch) else {
-            continue;
-        };
-        let Some((_, extension)) = filename.rsplit_once('.') else {
-            continue;
-        };
-        let extension = extension.to_ascii_lowercase();
-        let Some((_, size)) = resolve_dist_artifact(dir, filename) else {
-            continue;
-        };
-        let version = entry["version"].as_str().unwrap_or_default();
-        let parsed_version = parse_semver(version);
-        let source = entry["source"].as_str().unwrap_or("mirrored");
-        let fetched_at = entry["fetched_at"].as_f64().unwrap_or_default();
-        let rank = (parsed_version, source == "built", fetched_at);
-        let key = (arch, extension);
-        if selections
-            .get(&key)
-            .is_some_and(|(current, _)| *current >= rank)
-        {
-            continue;
-        }
-        let row = json!({
-            "os": os,
-            "arch": arch,
-            "label": entry["label"],
-            "filename": filename,
-            "url": format!("{server_url}/api/v4/desktop/download/{}", percent_encode_component(filename)),
-            "hosted": "server",
-            "version": version,
-            "older_than_server": parsed_version.zip(server_version).is_some_and(|(asset, server)| asset < server),
-            "size": size,
-            "source": source,
-            "kind": "full",
-        });
-        selections.insert(key, (rank, row));
-    }
-    let has_preferred = selections.keys().any(|(arch, _)| *arch == preferred_arch);
-    selections
-        .into_iter()
-        .filter(|((arch, _), _)| !has_preferred || *arch == preferred_arch)
-        .map(|(_, (_, row))| row)
-        .collect()
+    inspect_downloads(dir, os, preferred_arch, server_url, server_version).downloads
 }
 
 #[cfg(test)]
@@ -108,6 +470,10 @@ mod tests {
     use super::*;
     use crate::routes::guess_mime_type;
     use std::fs;
+
+    fn sha256_of(bytes: &[u8]) -> String {
+        hex::encode(Sha256::digest(bytes))
+    }
 
     fn write_manifest(dir: &Path, artifacts: Value) {
         fs::write(
@@ -129,15 +495,18 @@ mod tests {
     }
 
     #[test]
-    fn downloads_normalizes_windows_aarch64_zip_and_keeps_legacy_exe() {
+    fn downloads_accepts_attested_rust_native_zips_and_quarantines_legacy_exe() {
         let dir = tempfile::tempdir().unwrap();
         let x64_zip = "Tofu-0.20.0-windows-x86_64.zip";
         let arm_zip = "Tofu-0.20.0-windows-aarch64.zip";
-        let legacy_exe = "Tofu-Setup-0.19.10-win64.exe";
+        let legacy_exe = "Tofu-Setup-0.20.0-win64.exe";
+        let x64_bytes = b"PK\x03\x04zip-x64".as_slice();
+        let arm_bytes = b"PK\x03\x04zip-arm64".as_slice();
+        let exe_bytes = b"MZ\x90\x00NullsoftInst-legacy".as_slice();
         for (name, bytes) in [
-            (x64_zip, b"zip-x64".as_slice()),
-            (arm_zip, b"zip-arm64".as_slice()),
-            (legacy_exe, b"exe-x64".as_slice()),
+            (x64_zip, x64_bytes),
+            (arm_zip, arm_bytes),
+            (legacy_exe, exe_bytes),
         ] {
             fs::write(dir.path().join(name), bytes).unwrap();
         }
@@ -151,7 +520,13 @@ mod tests {
                     "label": "Windows (x64) portable ZIP",
                     "version": "0.20.0",
                     "source": "built",
-                    "kind": "full"
+                    "kind": "full",
+                    "runtime_kind": "rust-native",
+                    "format": "zip",
+                    "size": x64_bytes.len(),
+                    "sha256": sha256_of(x64_bytes),
+                    "server_commit": "abcdef123456",
+                    "build_fingerprint": "fp-win-x64"
                 },
                 arm_zip: {
                     "filename": arm_zip,
@@ -160,21 +535,29 @@ mod tests {
                     "label": "Windows (ARM64) portable ZIP",
                     "version": "0.20.0",
                     "source": "built",
-                    "kind": "full"
+                    "kind": "full",
+                    "runtime_kind": "rust-native",
+                    "format": "zip",
+                    "size": arm_bytes.len(),
+                    "sha256": sha256_of(arm_bytes),
+                    "server_commit": "abcdef123456"
                 },
                 legacy_exe: {
                     "filename": legacy_exe,
                     "os": "windows",
                     "arch": "amd64",
                     "label": "Windows installer",
-                    "version": "0.19.10",
-                    "source": "mirrored",
-                    "kind": "full"
+                    "version": "0.20.0",
+                    "source": "built",
+                    "kind": "full",
+                    "size": exe_bytes.len(),
+                    "sha256": sha256_of(exe_bytes),
+                    "git_sha": "1880948ba7768a67495ce621f5603ff2573113dc"
                 }
             }),
         );
 
-        // ARM64 visitor (via normalized arch or raw aarch64) gets the normalized arm64 .zip.
+        // ARM64 visitor (via normalized arch or raw aarch64) gets the attested arm64 .zip.
         for preferred in ["arm64", "aarch64"] {
             let rows = downloads(
                 dir.path(),
@@ -186,43 +569,151 @@ mod tests {
             assert_eq!(rows.len(), 1);
             assert_eq!(rows[0]["arch"], "arm64");
             assert_eq!(rows[0]["filename"], arm_zip);
+            assert_eq!(rows[0]["runtime_kind"], "rust-native");
+            assert_eq!(rows[0]["format"], "zip");
+            assert_eq!(rows[0]["sha256"], sha256_of(arm_bytes));
             assert_eq!(
                 rows[0]["url"],
                 format!("https://home.example/api/v4/desktop/download/{arm_zip}")
             );
-            assert_eq!(rows[0]["size"], 9);
+            assert_eq!(rows[0]["size"], arm_bytes.len());
             assert_eq!(rows[0]["older_than_server"], false);
         }
 
-        // x86_64 visitor receives both the portable .zip and legacy .exe for x86_64.
-        let x64_rows = downloads(
+        // x86_64 visitor receives ONLY the attested portable .zip; legacy .exe is quarantined.
+        let x64_inspection = inspect_downloads(
             dir.path(),
             "windows",
             "x86_64",
             "https://home.example",
             "0.20.0",
         );
-        assert_eq!(x64_rows.len(), 2);
-        assert_eq!(x64_rows[0]["filename"], legacy_exe);
-        assert_eq!(x64_rows[0]["arch"], "x86_64");
-        assert_eq!(x64_rows[0]["older_than_server"], true);
-        assert_eq!(x64_rows[1]["filename"], x64_zip);
-        assert_eq!(x64_rows[1]["arch"], "x86_64");
-        assert_eq!(x64_rows[1]["older_than_server"], false);
+        assert_eq!(x64_inspection.distribution_status, "ready");
+        assert_eq!(x64_inspection.downloads.len(), 1);
+        assert_eq!(x64_inspection.downloads[0]["filename"], x64_zip);
+        assert_eq!(x64_inspection.downloads[0]["arch"], "x86_64");
+        assert_eq!(x64_inspection.downloads[0]["format"], "zip");
+        assert_eq!(x64_inspection.downloads[0]["runtime_kind"], "rust-native");
+        assert_eq!(
+            x64_inspection.downloads[0]["build_fingerprint"],
+            "fp-win-x64"
+        );
+        assert_eq!(x64_inspection.downloads[0]["older_than_server"], false);
+        assert_eq!(x64_inspection.rejected_downloads.len(), 1);
+        assert_eq!(x64_inspection.rejected_downloads[0]["filename"], legacy_exe);
+        assert_eq!(
+            x64_inspection.rejected_downloads[0]["reason"],
+            "legacy_pre_rust_installer"
+        );
+        assert_eq!(x64_inspection.rejected_downloads[0]["legacy"], true);
 
-        // Unknown visitor arch receives all normalized Windows artifacts.
+        // Unknown visitor arch receives ONLY the two attested Windows ZIPs (never the legacy .exe).
         let all_rows = downloads(dir.path(), "windows", "", "https://home.example", "0.20.0");
-        assert_eq!(all_rows.len(), 3);
+        assert_eq!(all_rows.len(), 2);
         assert_eq!(all_rows[0]["arch"], "arm64");
         assert_eq!(all_rows[0]["filename"], arm_zip);
+        assert_eq!(all_rows[1]["arch"], "x86_64");
+        assert_eq!(all_rows[1]["filename"], x64_zip);
 
         // Download MIME types serve portable Windows zips as application/zip.
         assert_eq!(guess_mime_type(x64_zip), "application/zip");
         assert_eq!(guess_mime_type(arm_zip), "application/zip");
-        assert_eq!(
-            guess_mime_type(legacy_exe),
-            "application/vnd.microsoft.portable-executable"
+    }
+
+    #[test]
+    fn unattested_pre_rust_0_19_4_exe_is_quarantined_never_advertised_as_current() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy_exe = "Tofu-Setup-0.19.4-win64.exe";
+        let exe_bytes = b"MZ\x90\x00NullsoftInst-2026-11-26";
+        fs::write(dir.path().join(legacy_exe), exe_bytes).unwrap();
+        write_manifest(
+            dir.path(),
+            json!({
+                legacy_exe: {
+                    "os": "windows",
+                    "arch": "x86_64",
+                    "label": "Windows installer",
+                    "filename": legacy_exe,
+                    "size": exe_bytes.len(),
+                    "sha256": sha256_of(exe_bytes),
+                    "source": "built",
+                    "version": "0.19.4",
+                    "kind": "full",
+                    "fetched_at": 1795696535.5,
+                    "git_sha": "1880948ba7768a67495ce621f5603ff2573113dc"
+                }
+            }),
         );
+
+        let inspected = inspect_downloads(
+            dir.path(),
+            "windows",
+            "x86_64",
+            "http://localhost:15000",
+            "0.19.4",
+        );
+        assert!(inspected.downloads.is_empty());
+        assert_eq!(inspected.distribution_status, "legacy_quarantined");
+        assert_eq!(inspected.rejected_downloads.len(), 1);
+        assert_eq!(inspected.rejected_downloads[0]["filename"], legacy_exe);
+        assert_eq!(
+            inspected.rejected_downloads[0]["reason"],
+            "legacy_pre_rust_installer"
+        );
+    }
+
+    #[test]
+    fn tampered_sha256_or_bad_zip_magic_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let bad_sha = "Tofu-0.19.4-windows-x86_64.zip";
+        let bad_magic = "Tofu-0.19.4-windows-aarch64.zip";
+        let good_zip_bytes = b"PK\x03\x04valid-zip-header";
+        let html_bytes = b"<html>404 not a zip</html>";
+        fs::write(dir.path().join(bad_sha), good_zip_bytes).unwrap();
+        fs::write(dir.path().join(bad_magic), html_bytes).unwrap();
+        write_manifest(
+            dir.path(),
+            json!({
+                bad_sha: {
+                    "filename": bad_sha,
+                    "os": "windows",
+                    "arch": "x86_64",
+                    "label": "Windows (x64) portable ZIP",
+                    "version": "0.19.4",
+                    "source": "built",
+                    "kind": "full",
+                    "runtime_kind": "rust-native",
+                    "format": "zip",
+                    "size": good_zip_bytes.len(),
+                    "sha256": "0".repeat(64)
+                },
+                bad_magic: {
+                    "filename": bad_magic,
+                    "os": "windows",
+                    "arch": "aarch64",
+                    "label": "Windows (ARM64) portable ZIP",
+                    "version": "0.19.4",
+                    "source": "built",
+                    "kind": "full",
+                    "runtime_kind": "rust-native",
+                    "format": "zip",
+                    "size": html_bytes.len(),
+                    "sha256": sha256_of(html_bytes)
+                }
+            }),
+        );
+
+        let inspected =
+            inspect_downloads(dir.path(), "windows", "", "https://home.example", "0.19.4");
+        assert!(inspected.downloads.is_empty());
+        assert_eq!(inspected.distribution_status, "invalid_artifacts");
+        let reasons: BTreeMap<&str, &str> = inspected
+            .rejected_downloads
+            .iter()
+            .filter_map(|row| Some((row["filename"].as_str()?, row["reason"].as_str()?)))
+            .collect();
+        assert_eq!(reasons.get(bad_sha), Some(&"checksum_mismatch"));
+        assert_eq!(reasons.get(bad_magic), Some(&"corrupt_archive_header"));
     }
 
     #[test]
@@ -230,8 +721,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let older = "Tofu-0.19.9-windows-arm64.zip";
         let newer = "Tofu-0.20.0-windows-aarch64.zip";
-        fs::write(dir.path().join(older), b"old").unwrap();
-        fs::write(dir.path().join(newer), b"new").unwrap();
+        let old_bytes = b"PK\x03\x04old";
+        let new_bytes = b"PK\x03\x04new";
+        fs::write(dir.path().join(older), old_bytes).unwrap();
+        fs::write(dir.path().join(newer), new_bytes).unwrap();
         write_manifest(
             dir.path(),
             json!({
@@ -242,7 +735,10 @@ mod tests {
                     "label": "Windows ARM64",
                     "version": "0.19.9",
                     "source": "built",
-                    "kind": "full"
+                    "kind": "full",
+                    "runtime_kind": "rust-native",
+                    "format": "zip",
+                    "sha256": sha256_of(old_bytes)
                 },
                 newer: {
                     "filename": newer,
@@ -251,7 +747,10 @@ mod tests {
                     "label": "Windows ARM64",
                     "version": "0.20.0",
                     "source": "mirrored",
-                    "kind": "full"
+                    "kind": "full",
+                    "runtime_kind": "rust-native",
+                    "format": "zip",
+                    "sha256": sha256_of(new_bytes)
                 }
             }),
         );

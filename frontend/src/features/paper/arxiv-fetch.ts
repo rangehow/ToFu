@@ -1,6 +1,7 @@
 import { readSSEStream } from '../../core/sse-reader';
 import { featureRegistry } from '../../feature-registry';
-import { escapeHtml as escape } from '../../html-safety';
+import { t } from '../../i18n';
+import { html, safeLitRender } from './lit-render';
 type JsonObject = Record<string, unknown>;
 
 interface PaperEntry extends JsonObject { id: string }
@@ -205,16 +206,27 @@ export async function fetchArxivPaper(
     state._renderPaperLibrary?.();
     const viewer = document.getElementById('paperPdfViewer');
     if (viewer) {
-      viewer.innerHTML = '<div class="paper-error">Failed: ' + escape(message(error))
-        + '<br><button data-tofu-action="_showPaperLanding()" class="paper-retry-btn">'
-        + 'Try Again</button></div>';
+      safeLitRender(
+        html`<div class="paper-error">
+          ${t('paper.fetchFailed', { error: message(error) })}<br />
+          <button
+            type="button"
+            data-tofu-action="_showPaperLanding()"
+            class="paper-retry-btn"
+          >${t('paper.retry')}</button>
+        </div>`,
+        viewer,
+      );
     }
   } finally {
+    if (activeArxivAbort === abortController) activeArxivAbort = null;
     if (isCurrent(generation)) state._paperLoading = false;
   }
 }
 
 export function destroyArxivFetch(): void {
+  activeArxivAbort?.abort();
+  activeArxivAbort = null;
   const state = globals();
   state._arxivFetchGeneration = (state._arxivFetchGeneration ?? 0) + 1;
   state._paperLoading = false;

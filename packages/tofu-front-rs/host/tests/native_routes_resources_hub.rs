@@ -1122,7 +1122,8 @@ async fn remote_access_custom_url_protected_hosts_and_mobile_qr_flow() {
         .unwrap()
         .starts_with("data:image/png;base64,"));
 
-    // 3. Status lists the issued mobile credential and Hub shows live Remote Access card.
+    // 3. Status lists the issued mobile credential, exposes non-secret owner auth state,
+    //    and Hub shows live Remote Access card.
     let (status, st) = send(
         &routes,
         Method::GET,
@@ -1138,6 +1139,44 @@ async fn remote_access_custom_url_protected_hosts_and_mobile_qr_flow() {
         st["data"]["mobile_tokens"][0]["name"],
         "Mobile / Remote Access · My iPhone"
     );
+    assert_eq!(st["data"]["owner_password_configured"], false);
+    assert!(st["data"]["owner_email"].is_null());
+    assert!(st["data"].get("password_hash").is_none());
+
+    // After configuring owner credentials, remote-access status exposes owner_email (never password_hash).
+    let (cred_status, cred_resp) = send(
+        &routes,
+        Method::POST,
+        "/api/v4/auth/owner-credentials",
+        None,
+        &admin,
+        Some(json!({
+            "email": "Owner@Campus.Edu",
+            "password": "campus-secret-password"
+        })),
+    )
+    .await;
+    assert_eq!(cred_status, StatusCode::OK);
+    assert_eq!(cred_resp["data"]["owner_email"], "owner@campus.edu");
+    assert_eq!(cred_resp["data"]["owner_password_configured"], true);
+    assert!(cred_resp["data"].get("password_hash").is_none());
+
+    let (status_after, st_after) = send(
+        &routes,
+        Method::GET,
+        "/api/v4/resources/remote-access",
+        None,
+        &admin,
+        None,
+    )
+    .await;
+    assert_eq!(status_after, StatusCode::OK);
+    assert_eq!(st_after["data"]["owner_email"], "owner@campus.edu");
+    assert_eq!(st_after["data"]["owner_password_configured"], true);
+    assert_eq!(st_after["data"]["owner_password_invalid"], false);
+    assert!(!serde_json::to_string(&st_after)
+        .unwrap()
+        .contains("pbkdf2$"));
 
     let (status, hub) = send(
         &routes,

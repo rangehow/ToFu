@@ -174,11 +174,17 @@ pub fn summary_selection_details(value: Option<&Value>) -> Value {
         let Some(t) = tier else {
             return json!({});
         };
-        if !(admission_only || (valid_evidence && score_num.is_some()))
-            || elig < 1
-            || !(0..=5).contains(&t)
-            || !ceiling_ok
-        {
+        let score_val = if admission_only {
+            Value::Null
+        } else if valid_evidence {
+            let Some(score_num) = score_num else {
+                return json!({});
+            };
+            json!(score_num)
+        } else {
+            return json!({});
+        };
+        if elig < 1 || !(0..=5).contains(&t) || !ceiling_ok {
             return json!({});
         }
         return json!({
@@ -186,7 +192,7 @@ pub fn summary_selection_details(value: Option<&Value>) -> Value {
             "metric": metric,
             "match": m,
             "ranking": ranking,
-            "score": if admission_only { Value::Null } else { json!(score_num.unwrap()) },
+            "score": score_val,
             "eligibleRoutes": elig,
             "resourceTier": t,
             "qualityTier": short_text(obj.get("qualityTier"), 30),
@@ -197,7 +203,9 @@ pub fn summary_selection_details(value: Option<&Value>) -> Value {
     let source = obj.get("source").and_then(Value::as_str).unwrap_or("");
     let metric = obj.get("metric").and_then(Value::as_str).unwrap_or("");
     let m = obj.get("match").and_then(Value::as_str).unwrap_or("");
-    let score_num = strict_nonneg_finite(score);
+    let Some(score_num) = strict_nonneg_finite(score) else {
+        return json!({});
+    };
     let Some(elig) = eligible else {
         return json!({});
     };
@@ -205,7 +213,6 @@ pub fn summary_selection_details(value: Option<&Value>) -> Value {
         || metric != "intelligence"
         || m != "exact"
         || ranking != "cost_asc_aa_desc"
-        || score_num.is_none()
         || elig < 1
     {
         return json!({});
@@ -217,7 +224,7 @@ pub fn summary_selection_details(value: Option<&Value>) -> Value {
     json!({
         "source": "Artificial Analysis",
         "metric": "intelligence",
-        "score": score_num.unwrap(),
+        "score": score_num,
         "match": "exact",
         "ranking": "cost_asc_aa_desc",
         "eligibleRoutes": elig,

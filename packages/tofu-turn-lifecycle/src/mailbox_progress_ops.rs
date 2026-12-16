@@ -504,19 +504,15 @@ pub fn build_wake_payload(p: &Value) -> Value {
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    if pending.is_empty() {
+    let Some(newest) = pending.iter().max_by(|a, b| {
+        let ta = a.get("submittedAt").and_then(Value::as_i64).unwrap_or(0);
+        let tb = b.get("submittedAt").and_then(Value::as_i64).unwrap_or(0);
+        let ia = a.get("id").and_then(Value::as_str).unwrap_or("");
+        let ib = b.get("id").and_then(Value::as_str).unwrap_or("");
+        (ta, ia).cmp(&(tb, ib))
+    }) else {
         return Value::Null;
-    }
-    let newest = pending
-        .iter()
-        .max_by(|a, b| {
-            let ta = a.get("submittedAt").and_then(Value::as_i64).unwrap_or(0);
-            let tb = b.get("submittedAt").and_then(Value::as_i64).unwrap_or(0);
-            let ia = a.get("id").and_then(Value::as_str).unwrap_or("");
-            let ib = b.get("id").and_then(Value::as_str).unwrap_or("");
-            (ta, ia).cmp(&(tb, ib))
-        })
-        .unwrap();
+    };
     let newest_id = newest.get("id").and_then(Value::as_str).unwrap_or("");
     let newest_sender = newest.get("sender").and_then(Value::as_str).unwrap_or("");
     let key_json = serde_json::to_string(&json!([owner, recipient, newest_id])).unwrap_or_default();

@@ -54,11 +54,13 @@ pub(super) async fn draft(
     };
     let (row, direction) = match parsed.get("source_task_id") {
         Some(Value::String(task)) if valid_task_id(task) => {
-            let lookup = json!({"namespace":RUNS_NAMESPACE,"key":format!("{owner}:{task}")});
-            let row = match routes
-                .query("record.get", lookup.as_object().unwrap().clone())
-                .await
-            {
+            let mut lookup = Map::new();
+            lookup.insert(
+                "namespace".to_owned(),
+                Value::String(RUNS_NAMESPACE.to_owned()),
+            );
+            lookup.insert("key".to_owned(), Value::String(format!("{owner}:{task}")));
+            let row = match routes.query("record.get", lookup).await {
                 Ok(row) if row.is_null() => {
                     return v4_not_found(
                         method,

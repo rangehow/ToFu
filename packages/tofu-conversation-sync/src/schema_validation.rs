@@ -403,15 +403,13 @@ fn try_compile_tagged_one_of(
             let has_sibling_union_or_ref = tag_schema.is_some_and(|ts| {
                 ts.contains_key("$ref") || ts.contains_key("oneOf") || ts.contains_key("anyOf")
             });
-            if !is_req
-                || tag.is_none()
-                || has_sibling_union_or_ref
-                || branches.contains_key(tag.unwrap())
-            {
+            let Some(tag) =
+                tag.filter(|t| is_req && !has_sibling_union_or_ref && !branches.contains_key(*t))
+            else {
                 ok = false;
                 break;
-            }
-            branches.insert(tag.unwrap().to_owned(), check.clone());
+            };
+            branches.insert(tag.to_owned(), check.clone());
         }
         if ok {
             return Some(CompiledNode::TaggedOneOf {
@@ -1022,15 +1020,15 @@ fn validate_value_inner(
             }
             Vec::new()
         }
-        Some("integer") | Some("number") => {
-            let integer = kind == Some("integer");
+        Some(num_kind @ ("integer" | "number")) => {
+            let integer = num_kind == "integer";
             let parsed = if integer {
                 is_integer_value(value)
             } else {
                 as_sentinel_number(value)
             };
             let Some(num) = parsed else {
-                return vec![format!("{path}: expected {}", kind.unwrap())];
+                return vec![format!("{path}: expected {num_kind}")];
             };
             if let Some(min) = schema.get("minimum").and_then(as_sentinel_number) {
                 if parsed_lt(&num, &min) {

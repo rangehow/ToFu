@@ -651,7 +651,14 @@ pub async fn handle(
             let mut needs_watchdog_check = false;
 
             for report in reports {
-                let r_obj = report.as_object().unwrap();
+                let Some(r_obj) = report.as_object() else {
+                    return Some(v4_bad_request(
+                        method,
+                        "Invalid browserReportUpload: expected object",
+                        path,
+                        request_id,
+                    ));
+                };
                 let r_type = r_obj.get("type").and_then(Value::as_str).unwrap_or("");
                 let r_url = r_obj.get("url").and_then(Value::as_str).unwrap_or("");
                 if r_type != "crash" || !same_origin(r_url, origin_header, host) {

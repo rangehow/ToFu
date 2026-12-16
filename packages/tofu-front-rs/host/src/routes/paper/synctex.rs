@@ -236,7 +236,7 @@ fn normpath_posix_synctex(label: &str) -> String {
         match seg {
             "" | "." => {}
             ".." => {
-                if !parts.is_empty() && *parts.last().unwrap() != ".." {
+                if parts.last().is_some_and(|&p| p != "..") {
                     parts.pop();
                 } else if !is_abs {
                     parts.push("..");
@@ -269,7 +269,7 @@ pub(super) fn synctex_locate_json(raw: &str, build_id: &str, file: &str, line: i
             for &source_line in lines {
                 if let Some(b) = parsed.box_for_line(tag, source_line) {
                     let key = ((source_line - line).abs(), -source_line, tag);
-                    if best.is_none() || key < best.unwrap().0 {
+                    if best.is_none_or(|(best_key, _)| key < best_key) {
                         best = Some((key, b));
                     }
                 }

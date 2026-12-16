@@ -654,7 +654,7 @@ fn parse_subagent_roster(args: &Value) -> Result<Vec<ParsedSubagentSpec>, String
                 ));
             }
             if uniq_deps.insert(dep.as_str()) {
-                *in_degree.get_mut(spec.agent_id.as_str()).unwrap() += 1;
+                *in_degree.entry(spec.agent_id.as_str()).or_insert(0) += 1;
                 dependents
                     .entry(dep.as_str())
                     .or_default()
@@ -671,10 +671,11 @@ fn parse_subagent_roster(args: &Value) -> Result<Vec<ParsedSubagentSpec>, String
         visited += 1;
         if let Some(children) = dependents.get(node) {
             for &child in children {
-                let deg = in_degree.get_mut(child).unwrap();
-                *deg -= 1;
-                if *deg == 0 {
-                    queue.push_back(child);
+                if let Some(deg) = in_degree.get_mut(child) {
+                    *deg = deg.saturating_sub(1);
+                    if *deg == 0 {
+                        queue.push_back(child);
+                    }
                 }
             }
         }

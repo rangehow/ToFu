@@ -2986,14 +2986,26 @@ pub(super) async fn handle_watch_events_sse(
     let once = query_param_bool(query, "once", false);
 
     if *method == Method::HEAD {
-        return Response::builder()
-            .status(StatusCode::OK)
-            .header(CONTENT_TYPE, "text/event-stream; charset=utf-8")
-            .header(CACHE_CONTROL, "no-cache")
-            .header("X-Accel-Buffering", "no")
-            .header("X-Request-Id", request_id)
-            .body(full_body(Bytes::new()))
-            .unwrap();
+        let mut response = Response::new(full_body(Bytes::new()));
+        *response.status_mut() = StatusCode::OK;
+        response.headers_mut().insert(
+            CONTENT_TYPE,
+            http::header::HeaderValue::from_static("text/event-stream; charset=utf-8"),
+        );
+        response.headers_mut().insert(
+            CACHE_CONTROL,
+            http::header::HeaderValue::from_static("no-cache"),
+        );
+        response.headers_mut().insert(
+            http::header::HeaderName::from_static("x-accel-buffering"),
+            http::header::HeaderValue::from_static("no"),
+        );
+        if let Ok(val) = http::header::HeaderValue::from_str(request_id) {
+            response
+                .headers_mut()
+                .insert(http::header::HeaderName::from_static("x-request-id"), val);
+        }
+        return response;
     }
 
     let (tx, rx) = mpsc::channel::<Bytes>(32);

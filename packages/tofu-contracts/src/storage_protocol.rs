@@ -383,25 +383,18 @@ impl Message {
                 if message.schema_id == 0 || message.payload.len() > MAX_PAYLOAD_BYTES {
                     return Err(invalid_input("invalid storage.v2 response bound"));
                 }
-                match message.status {
-                    0 if message.error_code.is_none()
-                        && message.error_message.is_none()
-                        && !message.retryable => {}
-                    0 => return Err(invalid_input("successful response carries error fields")),
-                    _ if message.payload.is_empty()
-                        && message.error_code.is_some()
-                        && message.error_message.is_some() =>
-                    {
-                        validate_text(
-                            message.error_code.as_deref().unwrap(),
-                            MAX_ERROR_CODE_BYTES,
-                            "error code",
-                        )?;
-                        validate_text(
-                            message.error_message.as_deref().unwrap(),
-                            MAX_ERROR_MESSAGE_BYTES,
-                            "error message",
-                        )?;
+                match (
+                    message.status,
+                    message.error_code.as_deref(),
+                    message.error_message.as_deref(),
+                ) {
+                    (0, None, None) if !message.retryable => {}
+                    (0, _, _) => {
+                        return Err(invalid_input("successful response carries error fields"));
+                    }
+                    (_, Some(error_code), Some(error_message)) if message.payload.is_empty() => {
+                        validate_text(error_code, MAX_ERROR_CODE_BYTES, "error code")?;
+                        validate_text(error_message, MAX_ERROR_MESSAGE_BYTES, "error message")?;
                     }
                     _ => return Err(invalid_input("invalid failed response envelope")),
                 }
@@ -1456,6 +1449,12 @@ impl<'a> Decoder<'a> {
         Ok(value)
     }
 
+    fn take_array<const N: usize>(&mut self) -> io::Result<[u8; N]> {
+        self.take(N)?
+            .try_into()
+            .map_err(|_| invalid("truncated storage.v2 MessagePack"))
+    }
+
     fn uint(&mut self) -> io::Result<u64> {
         let marker = self.byte()?;
         match marker {
@@ -1467,19 +1466,19 @@ impl<'a> Decoder<'a> {
                     .ok_or_else(|| invalid("non-canonical MessagePack integer"))
             }
             0xcd => {
-                let value = u16::from_be_bytes(self.take(2)?.try_into().unwrap()) as u64;
+                let value = u16::from_be_bytes(self.take_array()?) as u64;
                 (value > u8::MAX as u64)
                     .then_some(value)
                     .ok_or_else(|| invalid("non-canonical MessagePack integer"))
             }
             0xce => {
-                let value = u32::from_be_bytes(self.take(4)?.try_into().unwrap()) as u64;
+                let value = u32::from_be_bytes(self.take_array()?) as u64;
                 (value > u16::MAX as u64)
                     .then_some(value)
                     .ok_or_else(|| invalid("non-canonical MessagePack integer"))
             }
             0xcf => {
-                let value = u64::from_be_bytes(self.take(8)?.try_into().unwrap());
+                let value = u64::from_be_bytes(self.take_array()?);
                 (value > u32::MAX as u64)
                     .then_some(value)
                     .ok_or_else(|| invalid("non-canonical MessagePack integer"))
@@ -1503,7 +1502,7 @@ impl<'a> Decoder<'a> {
         let length = if (0x90..=0x9f).contains(&marker) {
             (marker & 0x0f) as usize
         } else if marker == 0xdc {
-            let length = u16::from_be_bytes(self.take(2)?.try_into().unwrap()) as usize;
+            let length = u16::from_be_bytes(self.take_array()?) as usize;
             if length <= 15 {
                 return Err(invalid("non-canonical MessagePack array"));
             }
@@ -1524,14 +1523,14 @@ impl<'a> Decoder<'a> {
         let length = match marker {
             0xc4 => self.byte()? as usize,
             0xc5 => {
-                let value = u16::from_be_bytes(self.take(2)?.try_into().unwrap()) as usize;
+                let value = u16::from_be_bytes(self.take_array()?) as usize;
                 if value <= u8::MAX as usize {
                     return Err(invalid("non-canonical MessagePack binary"));
                 }
                 value
             }
             0xc6 => {
-                let value = u32::from_be_bytes(self.take(4)?.try_into().unwrap()) as usize;
+                let value = u32::from_be_bytes(self.take_array()?) as usize;
                 if value <= u16::MAX as usize {
                     return Err(invalid("non-canonical MessagePack binary"));
                 }
@@ -1559,14 +1558,14 @@ impl<'a> Decoder<'a> {
                     value
                 }
                 0xda => {
-                    let value = u16::from_be_bytes(self.take(2)?.try_into().unwrap()) as usize;
+                    let value = u16::from_be_bytes(self.take_array()?) as usize;
                     if value <= u8::MAX as usize {
                         return Err(invalid("non-canonical MessagePack string"));
                     }
                     value
                 }
                 0xdb => {
-                    let value = u32::from_be_bytes(self.take(4)?.try_into().unwrap()) as usize;
+                    let value = u32::from_be_bytes(self.take_array()?) as usize;
                     if value <= u16::MAX as usize {
                         return Err(invalid("non-canonical MessagePack string"));
                     }

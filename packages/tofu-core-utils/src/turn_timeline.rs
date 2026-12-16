@@ -115,7 +115,7 @@ fn compaction_secret_re() -> &'static Regex {
         Regex::new(
             r#"(?ix)(?:authorization(?:\\?["'])?\s*:|bearer\s+|(?:api[_-]?(?:key|secret)|(?:access|refresh)[_-]?token|token|password|secret)(?:\\?["'])?\s*[:=]|https?://[^/\s:@]+:[^/\s@]+@)"#,
         )
-        .unwrap()
+        .expect("valid static regex: compaction_secret_re")
     })
 }
 
@@ -436,7 +436,7 @@ fn eviction_index(entries: &[Map<String, Value>]) -> usize {
         if rank == 0 {
             return idx;
         }
-        if best_rank.is_none() || rank < best_rank.unwrap() {
+        if best_rank.is_none_or(|best| rank < best) {
             best_idx = idx;
             best_rank = Some(rank);
         }

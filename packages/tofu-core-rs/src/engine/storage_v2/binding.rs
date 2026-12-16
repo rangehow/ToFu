@@ -1254,7 +1254,10 @@ impl StorageV2DurableStore {
                 .map(|event| self.prepare_record(event, terminal))
                 .collect::<Result<Vec<_>, _>>()?;
             let payload = if entries.len() == 1 {
-                entries.into_iter().next().unwrap()
+                entries
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| refused("Prepared single turn event entry is missing"))?
             } else {
                 if terminal.is_some() || events.iter().any(|e| e["type"] == "tool_effect") {
                     return Err(refused("Barrier events cannot join a structural batch"));

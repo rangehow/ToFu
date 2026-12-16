@@ -250,12 +250,10 @@ fn validate_capabilities(result: &Value) -> StorageResult<Binding> {
         return Err(invalid());
     }
     let available = object["available"].as_bool().ok_or_else(invalid)?;
-    let maximum = match &object["maximum_response_bytes"] {
-        Value::Number(number) if number.is_u64() && number.as_u64() > Some(0) => {
-            number.as_u64().unwrap()
-        }
-        _ => return Err(invalid()),
-    };
+    let maximum = object["maximum_response_bytes"]
+        .as_u64()
+        .filter(|value| *value > 0)
+        .ok_or_else(invalid)?;
     let runtime_id = object["runtime_id"].as_str().ok_or_else(invalid)?;
     let canonical = uuid::Uuid::parse_str(runtime_id)
         .map(|parsed| parsed.hyphenated().to_string() == runtime_id)

@@ -662,7 +662,7 @@ fn strip_regex_like_ymd(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let b = s.as_bytes();
     let mut i = 0;
-    while i < b.len() {
+    while let Some(ch) = s[i..].chars().next() {
         if b[i..].starts_with(b"20")
             && i + 4 < b.len()
             && b[i + 2].is_ascii_digit()
@@ -680,7 +680,6 @@ fn strip_regex_like_ymd(s: &str) -> String {
                 }
             }
         }
-        let ch = s[i..].chars().next().unwrap();
         out.push(ch);
         i += ch.len_utf8();
     }
@@ -690,7 +689,7 @@ fn strip_regex_like_ymd(s: &str) -> String {
 fn strip_cjk_md(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut i = 0;
-    while i < s.len() {
+    while let Some(ch) = s[i..].chars().next() {
         if s.as_bytes()[i].is_ascii_digit() {
             if let Some((_, mlen)) = parse_uint_prefix(&s[i..], 2) {
                 let after_m = &s[i + mlen..];
@@ -723,7 +722,6 @@ fn strip_cjk_md(s: &str) -> String {
                 }
             }
         }
-        let ch = s[i..].chars().next().unwrap();
         out.push(ch);
         i += ch.len_utf8();
     }
@@ -734,7 +732,7 @@ fn strip_slash_md(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let b = s.as_bytes();
     let mut i = 0;
-    while i < b.len() {
+    while let Some(ch) = s[i..].chars().next() {
         if b[i].is_ascii_digit() && (i == 0 || (!b[i - 1].is_ascii_digit() && b[i - 1] != b'/')) {
             if let Some((_, mlen)) = parse_uint_prefix(&s[i..], 2) {
                 let sep = i + mlen;
@@ -750,7 +748,6 @@ fn strip_slash_md(s: &str) -> String {
                 }
             }
         }
-        let ch = s[i..].chars().next().unwrap();
         out.push(ch);
         i += ch.len_utf8();
     }
@@ -760,7 +757,7 @@ fn strip_slash_md(s: &str) -> String {
 fn strip_days_later_cjk(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut i = 0;
-    while i < s.len() {
+    while let Some(ch) = s[i..].chars().next() {
         if s.as_bytes()[i].is_ascii_digit() {
             let mut j = i;
             while j < s.len() && s.as_bytes()[j].is_ascii_digit() {
@@ -774,7 +771,6 @@ fn strip_days_later_cjk(s: &str) -> String {
                 continue;
             }
         }
-        let ch = s[i..].chars().next().unwrap();
         out.push(ch);
         i += ch.len_utf8();
     }
@@ -821,7 +817,9 @@ fn strip_in_n_days(s: &str) -> String {
                 }
             }
         }
-        let ch = s[i..].chars().next().unwrap();
+        let Some(ch) = s.get(i..).and_then(|rest| rest.chars().next()) else {
+            break;
+        };
         out.push(ch);
         i += ch.len_utf8();
     }
@@ -846,7 +844,9 @@ fn strip_word_icase(s: &str, word: &str) -> String {
             i = end;
             continue;
         }
-        let ch = s[i..].chars().next().unwrap();
+        let Some(ch) = s.get(i..).and_then(|rest| rest.chars().next()) else {
+            break;
+        };
         out.push(ch);
         i += ch.len_utf8();
     }
@@ -941,7 +941,9 @@ fn strip_en_weekday(s: &str) -> String {
                 continue;
             }
         }
-        let ch = s[i..].chars().next().unwrap();
+        let Some(ch) = s.get(i..).and_then(|rest| rest.chars().next()) else {
+            break;
+        };
         out.push(ch);
         i += ch.len_utf8();
     }
@@ -1450,8 +1452,7 @@ fn scrub_qualifiers(text: &str) -> String {
     // Strip [一..十\d]\s*星级?
     let mut buf = String::with_capacity(out.len());
     let mut i = 0;
-    while i < out.len() {
-        let ch = out[i..].chars().next().unwrap();
+    while let Some(ch) = out[i..].chars().next() {
         if ch.is_ascii_digit() || cn_num(ch).is_some() {
             let after = &out[i + ch.len_utf8()..];
             let ws = after.len() - after.trim_start().len();
@@ -1473,7 +1474,7 @@ fn scrub_qualifiers(text: &str) -> String {
     // Strip \d+\s*大\s*\d+\s*小
     let mut buf2 = String::with_capacity(out.len());
     i = 0;
-    while i < out.len() {
+    while let Some(ch) = out[i..].chars().next() {
         if out.as_bytes()[i].is_ascii_digit() {
             let mut j = i;
             while j < out.len() && out.as_bytes()[j].is_ascii_digit() {
@@ -1499,7 +1500,6 @@ fn scrub_qualifiers(text: &str) -> String {
                 }
             }
         }
-        let ch = out[i..].chars().next().unwrap();
         buf2.push(ch);
         i += ch.len_utf8();
     }
@@ -1507,12 +1507,10 @@ fn scrub_qualifiers(text: &str) -> String {
     // Strip [一..十\d]+\s*(?:个)?\s*(?:成人|大人|儿童|小孩|孩子|晚|夜)
     let mut buf3 = String::with_capacity(out.len());
     i = 0;
-    while i < out.len() {
-        let ch = out[i..].chars().next().unwrap();
+    while let Some(ch) = out[i..].chars().next() {
         if ch.is_ascii_digit() || cn_num(ch).is_some() {
             let mut j = i;
-            while j < out.len() {
-                let c = out[j..].chars().next().unwrap();
+            while let Some(c) = out[j..].chars().next() {
                 if c.is_ascii_digit() || cn_num(c).is_some() {
                     j += c.len_utf8();
                 } else {
@@ -1589,7 +1587,9 @@ fn scrub_qualifiers(text: &str) -> String {
                 continue;
             }
         }
-        let ch = out[i..].chars().next().unwrap();
+        let Some(ch) = out.get(i..).and_then(|rest| rest.chars().next()) else {
+            break;
+        };
         buf4.push(ch);
         i += ch.len_utf8();
     }

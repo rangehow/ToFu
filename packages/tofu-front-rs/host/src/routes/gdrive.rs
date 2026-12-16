@@ -21,7 +21,7 @@ use super::{
 use crate::auth::{AuthContext, ADMIN_SCOPE};
 use crate::BoxBody;
 use http::{header, HeaderMap, HeaderValue, Method, Response, StatusCode};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use std::{future::Future, io, pin::Pin};
 use tofu_resource_fabric::gdrive::{
     self, Authorization, DriveAccessScope, Grant, GrantTokens, OAuthClient, OAuthClientConfig,
@@ -85,10 +85,11 @@ async fn load(
     routes: &NativeRoutes,
     owner: i64,
 ) -> Result<(Authorization, i64), RouteStorageError> {
-    let request = json!({"namespace": NAMESPACE, "key": owner.to_string(), "user_id": owner});
-    let row = routes
-        .query("record.get", request.as_object().unwrap().clone())
-        .await?;
+    let mut request = Map::new();
+    request.insert("namespace".to_owned(), Value::String(NAMESPACE.to_owned()));
+    request.insert("key".to_owned(), Value::String(owner.to_string()));
+    request.insert("user_id".to_owned(), Value::from(owner));
+    let row = routes.query("record.get", request).await?;
     if row.is_null() {
         return Ok((Authorization::default(), 0));
     }
@@ -107,13 +108,17 @@ async fn save(
     revision: i64,
     record: &Authorization,
 ) -> Result<(), RouteStorageError> {
-    let request = json!({
-        "namespace": NAMESPACE, "key": owner.to_string(), "user_id": owner,
-        "expected_version": revision, "value": record,
-    });
-    routes
-        .command("record.put", request.as_object().unwrap().clone(), None)
-        .await?;
+    let mut request = Map::new();
+    request.insert("namespace".to_owned(), Value::String(NAMESPACE.to_owned()));
+    request.insert("key".to_owned(), Value::String(owner.to_string()));
+    request.insert("user_id".to_owned(), Value::from(owner));
+    request.insert("expected_version".to_owned(), Value::from(revision));
+    request.insert(
+        "value".to_owned(),
+        serde_json::to_value(record)
+            .map_err(|_| storage_error("Invalid Google Drive authorization record."))?,
+    );
+    routes.command("record.put", request, None).await?;
     Ok(())
 }
 

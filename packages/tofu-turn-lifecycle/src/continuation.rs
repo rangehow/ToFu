@@ -515,12 +515,12 @@ pub fn board_task_line(
     } else {
         None
     };
-    let dead_dependency = if known && phases.is_some() && kind == "blocked_by_dependency" {
-        blocker_obj.and_then(|b| {
+    let dead_dependency = if known && kind == "blocked_by_dependency" {
+        phases.zip(blocker_obj).and_then(|(phases, b)| {
             dead_dependency_note(
                 b,
                 assignment_ids.unwrap_or(&empty_set),
-                phases.unwrap(),
+                phases,
                 revisions.unwrap_or(&empty_rev),
             )
         })
@@ -968,22 +968,23 @@ pub fn replay_wake_inputs_apply(
         }
         let parts = plain_parts.get(idx).and_then(|p| p.as_ref());
         let following = reply.take();
-        let valid_pair = parts.is_some()
-            && following.is_some_and(|f| {
-                f.get("parentTurnId") == turn.get("turnId") && f.get("laneId") == turn.get("laneId")
-            });
-        if !valid_pair {
+        let (Some((brief, shared, workers)), Some(following)) = (parts, following) else {
+            seen_shared.clear();
+            seen_workers.clear();
+            continue;
+        };
+        if following.get("parentTurnId") != turn.get("turnId")
+            || following.get("laneId") != turn.get("laneId")
+        {
             seen_shared.clear();
             seen_workers.clear();
             continue;
         }
-        let following = following.unwrap();
         let f_tid = following.get("turnId").and_then(Value::as_str);
         if f_tid == target_turn_id || !undispatched_wake_reply(following) {
             seen_shared.clear();
             seen_workers.clear();
         }
-        let (brief, shared, workers) = parts.unwrap();
         let drop_shared = seen_shared.contains(shared);
         let drop_workers = seen_workers.contains(&(brief.clone(), workers.clone()));
         if (!shared.is_empty() && drop_shared) || (!workers.is_empty() && drop_workers) {

@@ -902,14 +902,14 @@ async fn load_config(
     routes: &NativeRoutes,
     owner: i64,
 ) -> Result<(RemoteAccessConfig, i64), RouteStorageError> {
-    let request = json!({
-        "namespace": CONFIG_NAMESPACE,
-        "key": owner.to_string(),
-        "user_id": owner,
-    });
-    let row = routes
-        .query("record.get", request.as_object().unwrap().clone())
-        .await?;
+    let mut request = Map::new();
+    request.insert(
+        "namespace".to_owned(),
+        Value::String(CONFIG_NAMESPACE.to_owned()),
+    );
+    request.insert("key".to_owned(), Value::String(owner.to_string()));
+    request.insert("user_id".to_owned(), Value::from(owner));
+    let row = routes.query("record.get", request).await?;
     if row.is_null() {
         return Ok((RemoteAccessConfig::default(), 0));
     }
@@ -924,16 +924,27 @@ async fn save_config(
     version: i64,
     cfg: &RemoteAccessConfig,
 ) -> Result<(), RouteStorageError> {
-    let request = json!({
-        "namespace": CONFIG_NAMESPACE,
-        "key": owner.to_string(),
-        "user_id": owner,
-        "expected_version": version,
-        "value": cfg,
-    });
-    routes
-        .command("record.put", request.as_object().unwrap().clone(), None)
-        .await?;
+    let mut request = Map::new();
+    request.insert(
+        "namespace".to_owned(),
+        Value::String(CONFIG_NAMESPACE.to_owned()),
+    );
+    request.insert("key".to_owned(), Value::String(owner.to_string()));
+    request.insert("user_id".to_owned(), Value::from(owner));
+    request.insert("expected_version".to_owned(), Value::from(version));
+    request.insert(
+        "value".to_owned(),
+        serde_json::to_value(cfg).map_err(|_| {
+            RouteStorageError::new(
+                "database_internal",
+                "Could not serialize remote access config",
+                false,
+                None,
+                None,
+            )
+        })?,
+    );
+    routes.command("record.put", request, None).await?;
     Ok(())
 }
 

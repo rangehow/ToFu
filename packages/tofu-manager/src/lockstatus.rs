@@ -31,29 +31,36 @@ pub fn pid_is_server(pid: i64) -> bool {
 /// `read_lock_status` for the worker data directory resolved by [`crate::datapaths`].
 pub fn read_lock_status(project: &Path, worker_data_directory: &Path) -> Object {
     let lock_path = worker_data_directory.join(".server.lock");
-    let mut result = json!({
-        "projectPath": project.to_string_lossy(),
-        "running": false, "pid": null, "host": null, "sameHost": null,
-        "lockPresent": lock_path.is_file(), "stale": false,
-        "processStartTime": null, "processStartedAt": null, "processCwd": null,
-        "projectMatches": null, "cmdline": null, "externalOwner": null,
-    });
-    let map = result.as_object_mut().unwrap();
-    if !map["lockPresent"].as_bool().unwrap_or(false) {
-        return map.clone();
+    let lock_present = lock_path.is_file();
+    let mut map = Object::new();
+    map.insert("projectPath".into(), json!(project.to_string_lossy()));
+    map.insert("running".into(), Value::Bool(false));
+    map.insert("pid".into(), Value::Null);
+    map.insert("host".into(), Value::Null);
+    map.insert("sameHost".into(), Value::Null);
+    map.insert("lockPresent".into(), Value::Bool(lock_present));
+    map.insert("stale".into(), Value::Bool(false));
+    map.insert("processStartTime".into(), Value::Null);
+    map.insert("processStartedAt".into(), Value::Null);
+    map.insert("processCwd".into(), Value::Null);
+    map.insert("projectMatches".into(), Value::Null);
+    map.insert("cmdline".into(), Value::Null);
+    map.insert("externalOwner".into(), Value::Null);
+    if !lock_present {
+        return map;
     }
     let Ok(text) = std::fs::read_to_string(&lock_path) else {
         map.insert("stale".into(), json!(true));
-        return map.clone();
+        return map;
     };
     let entry = text.lines().next().unwrap_or("").trim().to_owned();
     let Some((raw_pid, host)) = entry.split_once('@') else {
         map.insert("stale".into(), json!(true));
-        return map.clone();
+        return map;
     };
     if raw_pid.is_empty() || !raw_pid.chars().all(|c| c.is_ascii_digit()) {
         map.insert("stale".into(), json!(true));
-        return map.clone();
+        return map;
     }
     let pid: i64 = raw_pid.parse().unwrap_or(0);
     let here = procfs::hostname();
@@ -91,14 +98,14 @@ pub fn read_lock_status(project: &Path, worker_data_directory: &Path) -> Object 
         json!(procfs::env_value(pid, "TOFU_MANAGED_BY")),
     );
     if map.get("sameHost") == Some(&json!(false)) {
-        return map.clone();
+        return map;
     }
     if pid_is_server(pid) {
         map.insert("running".into(), json!(true));
     } else {
         map.insert("stale".into(), json!(true));
     }
-    map.clone()
+    map
 }
 
 fn try_flock(file: &File) -> bool {
@@ -174,13 +181,15 @@ pub fn legacy_storage_lease_owner(cmdline: &str) -> (&'static str, String) {
 pub fn read_storage_lease_status(data_dir: &Path) -> Object {
     let lock_path = data_dir.join(".storage-sidecar.lock");
     let lease_path = data_dir.join(".storage-sidecar-lease.json");
-    let mut result = json!({
-        "held": false, "kind": null, "label": null, "pid": null, "host": null,
-        "startedAt": null, "ageSeconds": null, "holderVerified": false,
-    })
-    .as_object()
-    .unwrap()
-    .clone();
+    let mut result = Object::new();
+    result.insert("held".into(), Value::Bool(false));
+    result.insert("kind".into(), Value::Null);
+    result.insert("label".into(), Value::Null);
+    result.insert("pid".into(), Value::Null);
+    result.insert("host".into(), Value::Null);
+    result.insert("startedAt".into(), Value::Null);
+    result.insert("ageSeconds".into(), Value::Null);
+    result.insert("holderVerified".into(), Value::Bool(false));
     if !lock_path.is_file() {
         return result;
     }
@@ -217,12 +226,11 @@ pub fn read_storage_lease_status(data_dir: &Path) -> Object {
         .take(120)
         .collect();
     let same_host = !host.is_empty() && host == procfs::hostname();
-    let alive = pid
-        .map(|pid| same_host && procfs::pid_is_alive(pid))
-        .unwrap_or(false);
-    if alive {
+    let alive_pid = pid.filter(|&pid| same_host && procfs::pid_is_alive(pid));
+    let alive = alive_pid.is_some();
+    if let Some(pid) = alive_pid {
         let (inferred_kind, inferred_label) =
-            legacy_storage_lease_owner(&procfs::cmdline(pid.unwrap()).unwrap_or_default());
+            legacy_storage_lease_owner(&procfs::cmdline(pid).unwrap_or_default());
         if kind.is_empty() || inferred_kind == "offline_maintenance" {
             kind = inferred_kind.to_owned();
             label = inferred_label;

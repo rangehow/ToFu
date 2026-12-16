@@ -156,20 +156,22 @@ pub(super) async fn save(
     next["updated_at"] = json!(updated_at);
     let ready = readiness(&next).map_err(|_| Error::Integrity)?;
     let hash = stored.paper_hash;
-    let request = json!({
-        "user_id":owner,"paper_hash":hash,"lang":lang,"expected_revision":expected_revision,
-        "workspace":next,"updated_at":updated_at,
-    });
+    let mut request = Map::new();
+    request.insert("user_id".to_owned(), Value::from(owner));
+    request.insert("paper_hash".to_owned(), Value::String(hash.clone()));
+    request.insert("lang".to_owned(), Value::String(lang.to_owned()));
+    request.insert(
+        "expected_revision".to_owned(),
+        Value::from(expected_revision),
+    );
+    request.insert("workspace".to_owned(), next.clone());
+    request.insert("updated_at".to_owned(), Value::from(updated_at));
     let nonce = random_hex(16).map_err(|_| Error::Integrity)?;
     let receipt = format!("research.workspace.draft:{hash}:{expected_revision}:{nonce}");
     let committed =
         |row: &Value| row["revision"].as_i64() == Some(next_revision) && row["workspace"] == next;
     match routes
-        .command(
-            "research.workspace.put",
-            request.as_object().unwrap().clone(),
-            Some(receipt),
-        )
+        .command("research.workspace.put", request, Some(receipt))
         .await
     {
         Ok(row) if committed(&row) => {}

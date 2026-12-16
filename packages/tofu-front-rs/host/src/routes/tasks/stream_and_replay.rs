@@ -322,6 +322,29 @@ pub(super) async fn handle_task_events(
     .await
 }
 
+fn sse_bytes_response(body: Bytes, request_id: &str) -> Response<BoxBody> {
+    let mut response = Response::new(full_body(body));
+    *response.status_mut() = StatusCode::OK;
+    response.headers_mut().insert(
+        CONTENT_TYPE,
+        http::header::HeaderValue::from_static("text/event-stream; charset=utf-8"),
+    );
+    response.headers_mut().insert(
+        CACHE_CONTROL,
+        http::header::HeaderValue::from_static("no-cache"),
+    );
+    response.headers_mut().insert(
+        http::header::HeaderName::from_static("x-accel-buffering"),
+        http::header::HeaderValue::from_static("no"),
+    );
+    if let Ok(val) = http::header::HeaderValue::from_str(request_id) {
+        response
+            .headers_mut()
+            .insert(http::header::HeaderName::from_static("x-request-id"), val);
+    }
+    response
+}
+
 enum TaskEventSnapshot {
     Native(DurableSnapshot),
     Legacy(DurableSnapshot),
@@ -338,9 +361,20 @@ async fn read_headless_event_snapshot(
     owner: i64,
     cursor: i64,
 ) -> Result<Option<TaskEventSnapshot>, RouteStorageError> {
-    let raw = routes.query(tofu_contracts::headless_client_sqlite::REPLAY_PAGE_OPERATION, json!({
-        "key":task_id,"user_id":owner,"cursor":cursor,"limit":DURABLE_CHAT_REPLAY_FETCH_LIMIT,
-    }).as_object().unwrap().clone()).await?;
+    let mut payload = Map::new();
+    payload.insert("key".to_owned(), Value::String(task_id.to_owned()));
+    payload.insert("user_id".to_owned(), Value::from(owner));
+    payload.insert("cursor".to_owned(), Value::from(cursor));
+    payload.insert(
+        "limit".to_owned(),
+        Value::from(DURABLE_CHAT_REPLAY_FETCH_LIMIT),
+    );
+    let raw = routes
+        .query(
+            tofu_contracts::headless_client_sqlite::REPLAY_PAGE_OPERATION,
+            payload,
+        )
+        .await?;
     if raw.is_null() {
         return Ok(None);
     }
@@ -700,16 +734,7 @@ pub(in crate::routes) async fn handle_task_stream(
     }
 
     if *method == Method::HEAD {
-        return Some(
-            Response::builder()
-                .status(StatusCode::OK)
-                .header(CONTENT_TYPE, "text/event-stream; charset=utf-8")
-                .header(CACHE_CONTROL, "no-cache")
-                .header("X-Accel-Buffering", "no")
-                .header("X-Request-Id", request_id)
-                .body(full_body(Bytes::new()))
-                .unwrap(),
-        );
+        return Some(sse_bytes_response(Bytes::new(), request_id));
     }
 
     // Fast path for terminal tasks with small replay windows: emit directly without spawning.
@@ -759,16 +784,10 @@ pub(in crate::routes) async fn handle_task_stream(
                     if !saw_terminal_event {
                         sse_out.push_str(&synthesize_terminal_sse_line(&snapshot));
                     }
-                    return Some(
-                        Response::builder()
-                            .status(StatusCode::OK)
-                            .header(CONTENT_TYPE, "text/event-stream; charset=utf-8")
-                            .header(CACHE_CONTROL, "no-cache")
-                            .header("X-Accel-Buffering", "no")
-                            .header("X-Request-Id", request_id)
-                            .body(full_body(Bytes::from(sse_out.into_bytes())))
-                            .unwrap(),
-                    );
+                    return Some(sse_bytes_response(
+                        Bytes::from(sse_out.into_bytes()),
+                        request_id,
+                    ));
                 }
             }
         }

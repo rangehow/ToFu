@@ -20,12 +20,19 @@ pub fn reconstruct_snapshot_messages(messages: &[Value]) -> Vec<Value> {
     let (mut clean, _, _) = fields::strip_non_api_fields_messages(messages, true);
     let (updates, _, _) = messages::plan_strip_empty_text_blocks(&clean);
     for update in updates {
-        let index = update["index"].as_u64().expect("generated update index") as usize;
+        let Some(index) = update["index"].as_u64().map(|idx| idx as usize) else {
+            continue;
+        };
+        let Some(obj) = clean.get_mut(index).and_then(Value::as_object_mut) else {
+            continue;
+        };
         match update["action"].as_str() {
             Some("pop_content") => {
-                clean[index].as_object_mut().unwrap().remove("content");
+                obj.remove("content");
             }
-            Some("set_content") => clean[index]["content"] = update["content"].clone(),
+            Some("set_content") => {
+                obj.insert("content".to_owned(), update["content"].clone());
+            }
             _ => {}
         }
     }

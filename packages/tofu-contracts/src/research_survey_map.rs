@@ -358,9 +358,12 @@ pub fn map_frontier(task: &str, run: &Value) -> Option<Phase> {
 pub fn synthesis_input(task: &str, run: &Value) -> Option<Value> {
     let request = admission(task, run)?;
     let state: State = serde_json::from_value(Phase::Map.retained(run).clone()).ok()?;
-    (retained_batches(run)?.is_empty()
-        && covered_map_prefix(&request, &state, 0)? == request.seed_arxiv_ids.len())
-    .then(|| state.settlement.unwrap().response["map_summary"].clone())
+    if !retained_batches(run)?.is_empty()
+        || covered_map_prefix(&request, &state, 0)? != request.seed_arxiv_ids.len()
+    {
+        return None;
+    }
+    Some(state.settlement?.response["map_summary"].clone())
 }
 
 /// Read an acknowledged synthesis and the original mapped evidence scope.

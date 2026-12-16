@@ -322,8 +322,8 @@ fn strip_inline_code(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'`' {
+    while let Some(ch) = text[i..].chars().next() {
+        if ch == '`' {
             let run_start = i;
             let mut k = 0;
             while i < bytes.len() && bytes[i] == b'`' {
@@ -331,10 +331,9 @@ fn strip_inline_code(text: &str) -> String {
                 k += 1;
             }
             // Now `i` is the first byte after the opening backtick run (which is not '`', or EOF).
-            if i < bytes.len() {
+            if let Some(first_after) = text[i..].chars().next() {
                 // Advance past the one `[^`]` character (handle multi-byte UTF-8 char).
-                let ch_len = text[i..].chars().next().map(char::len_utf8).unwrap_or(1);
-                let search_from = i + ch_len;
+                let search_from = i + first_after.len_utf8();
                 let needle = "`".repeat(k);
                 if let Some(rel_pos) = text[search_from..].find(&needle) {
                     out.push(' ');
@@ -345,7 +344,6 @@ fn strip_inline_code(text: &str) -> String {
             // No closing match: emit the opening backticks literally and continue from `i`.
             out.push_str(&text[run_start..i]);
         } else {
-            let ch = text[i..].chars().next().unwrap();
             out.push(ch);
             i += ch.len_utf8();
         }

@@ -362,23 +362,26 @@ pub fn build_coordination_public(p: &Value) -> Value {
 }
 
 pub fn prepare_coordination_provision(p: &Value) -> Result<Value, RpcError> {
-    let title = p.get("title").and_then(Value::as_str);
-    let valid_title = title.is_some_and(|t| !t.trim().is_empty() && t.chars().count() <= 160);
-    if !valid_title {
+    let Some(title) = p
+        .get("title")
+        .and_then(Value::as_str)
+        .filter(|t| !t.trim().is_empty() && t.chars().count() <= 160)
+    else {
         return Err(crate::error::value("title must contain 1–160 characters"));
-    }
-    let command_id = p.get("command_id").and_then(Value::as_str);
-    let valid_cmd = command_id.is_some_and(|c| (1..=256).contains(&c.chars().count()));
-    if !valid_cmd {
+    };
+    let Some(command_id) = p
+        .get("command_id")
+        .and_then(Value::as_str)
+        .filter(|c| (1..=256).contains(&c.chars().count()))
+    else {
         return Err(crate::error::value("A provision command id is required"));
-    }
+    };
     let key = req_str(p, "key");
     let path = req_str(p, "path");
     let revision = p.get("revision").and_then(Value::as_i64).unwrap_or(0);
     let prov_setting = req_str(p, "provision_setting");
-    let identity = sha256_hex(format!("{key}\0{revision}\0{}", command_id.unwrap()).as_bytes())
-        [..32]
-        .to_owned();
+    let identity =
+        sha256_hex(format!("{key}\0{revision}\0{command_id}").as_bytes())[..32].to_owned();
     let conversation_id = format!("coordinator-{identity}");
     let mut marker = Map::new();
     marker.insert("projectPath".to_owned(), Value::String(path.to_owned()));
@@ -394,7 +397,7 @@ pub fn prepare_coordination_provision(p: &Value) -> Result<Value, RpcError> {
     Ok(json!({
         "identity": identity,
         "conversation_id": conversation_id,
-        "trimmed_title": title.unwrap().trim(),
+        "trimmed_title": title.trim(),
         "marker": Value::Object(marker),
         "create_settings": Value::Object(create_settings),
     }))

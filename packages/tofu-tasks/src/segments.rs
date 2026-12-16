@@ -527,15 +527,15 @@ impl NotePlacement {
                 .filter(|v| is_truthy(Some(*v)))
                 .map(|v| v.to_string()),
         );
-        if !self.scope_maxima.contains_key(&scope_key) {
-            if self.thresholds.is_none() {
-                self.thresholds = Some(self.blocks.iter().map(note_anchor_threshold).collect());
-            }
-            let base = self.thresholds.as_ref().unwrap();
+        let blocks = &self.blocks;
+        let thresholds = &mut self.thresholds;
+        let maxima = self.scope_maxima.entry(scope_key).or_insert_with(|| {
+            let base = thresholds
+                .get_or_insert_with(|| blocks.iter().map(note_anchor_threshold).collect());
             let has_scope = is_truthy(note_attempt) || is_truthy(note_task);
             let mut running = Vec::with_capacity(base.len());
             let mut cur_max = AnchorThreshold::Never;
-            for (block, &thr) in self.blocks.iter().zip(base.iter()) {
+            for (block, &thr) in blocks.iter().zip(base.iter()) {
                 let eff = if has_scope
                     && outside_note_scope(
                         block.get("attemptId"),
@@ -552,9 +552,8 @@ impl NotePlacement {
                 }
                 running.push(cur_max);
             }
-            self.scope_maxima.insert(scope_key.clone(), running);
-        }
-        let maxima = self.scope_maxima.get(&scope_key).unwrap();
+            running
+        });
         match lr {
             None => maxima.partition_point(|&m| m < AnchorThreshold::Always),
             Some(r) => maxima.partition_point(|&m| m <= AnchorThreshold::Round(r)),
@@ -681,13 +680,9 @@ pub fn merge_injected_note_segments(
             }
         }
 
-        if placement.is_none() {
-            placement = Some(NotePlacement::new(segs_opt.take().unwrap()));
-        }
-        placement
-            .as_mut()
-            .unwrap()
-            .place(Value::Object(note_seg), lr);
+        let target = placement
+            .get_or_insert_with(|| NotePlacement::new(segs_opt.take().unwrap_or_default()));
+        target.place(Value::Object(note_seg), lr);
     }
     match placement {
         Some(p) => p.merged(),

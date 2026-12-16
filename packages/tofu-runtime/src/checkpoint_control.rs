@@ -262,13 +262,14 @@ impl Registry {
             }
             return b.snapshot_bytes.checked_add(headroom()).ok_or_else(invalid);
         }
+        let capability_id = p.capability_id.ok_or_else(invalid)?;
         let entries = self
             .entries
             .lock()
             .map_err(|_| io::Error::other("checkpoint capability registry poisoned"))?;
         Ok(entries
             .live
-            .get(&p.capability_id.unwrap())
+            .get(&capability_id)
             .map_or(headroom(), |entry| entry.response_bytes))
     }
     pub fn execute<R: CheckpointControlRuntime>(
@@ -382,12 +383,13 @@ impl Registry {
                 Err(error) => Err(error),
             }
         } else {
+            let capability_id = id.ok_or_else(invalid)?;
             let lease = {
                 let mut entries = self
                     .entries
                     .lock()
                     .map_err(|_| io::Error::other("checkpoint capability registry poisoned"))?;
-                let entry = entries.live.get(&id.unwrap()).cloned();
+                let entry = entries.live.get(&capability_id).cloned();
                 if let Some(digest) = entry.as_ref().and_then(|entry| entry.group_digest.as_ref()) {
                     entries.groups.remove(digest.as_ref());
                 }
@@ -397,10 +399,13 @@ impl Registry {
                 None => Err(Error::Ineligible),
                 Some(entry) => match operation {
                     "load" => entry.lease.load(),
-                    "begin" => entry.lease.begin(p.round.unwrap()).map(|_| None),
+                    "begin" => entry
+                        .lease
+                        .begin(p.round.ok_or_else(invalid)?)
+                        .map(|_| None),
                     "complete" | "pending" => {
-                        let state =
-                            serde_json::from_str(p.state.unwrap().get()).map_err(|_| invalid())?;
+                        let raw_state = p.state.ok_or_else(invalid)?;
+                        let state = serde_json::from_str(raw_state.get()).map_err(|_| invalid())?;
                         if operation == "pending" {
                             entry.lease.pending(&state).map(|_| None)
                         } else {
@@ -411,13 +416,13 @@ impl Registry {
                     "release" => entry.lease.release().map(|_| None),
                     "finish" => {
                         use crate::task::TaskStatus;
-                        let status = match p.status.as_deref().unwrap() {
-                            "done" => TaskStatus::Done,
-                            "error" => TaskStatus::Error,
-                            "aborted" => TaskStatus::Aborted,
+                        let status = match p.status.as_deref() {
+                            Some("done") => TaskStatus::Done,
+                            Some("error") => TaskStatus::Error,
+                            Some("aborted") => TaskStatus::Aborted,
                             _ => return Err(invalid()),
                         };
-                        let candidate = (status, p.suspended.unwrap());
+                        let candidate = (status, p.suspended.ok_or_else(invalid)?);
                         let mut frozen = entry
                             .finish
                             .lock()
@@ -436,7 +441,7 @@ impl Registry {
                                 io::Error::other("checkpoint capability registry poisoned")
                             })?
                             .live
-                            .remove(&id.unwrap());
+                            .remove(&capability_id);
                         Ok(None)
                     }
                     _ => return Err(invalid()),

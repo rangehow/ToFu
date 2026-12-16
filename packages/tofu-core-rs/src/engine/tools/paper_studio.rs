@@ -1651,7 +1651,10 @@ fn run_paper_audit(workspace: &Path, args: &Value) -> Result<String, String> {
     }
     let mut tables_vec: Vec<(String, String)> = Vec::new();
     let mut float_labels: Vec<String> = Vec::new();
-    let re_lbl = regex::Regex::new(r"\\label\{([^{}]+)\}").unwrap();
+    static RE_LBL: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re_lbl = RE_LBL.get_or_init(|| {
+        regex::Regex::new(r"\\label\{([^{}]+)\}").expect("valid static regex: latex_label")
+    });
     let tables_dir = project_dir.join("tables");
     if tables_dir.is_dir() {
         if let Ok(entries) = std::fs::read_dir(&tables_dir) {

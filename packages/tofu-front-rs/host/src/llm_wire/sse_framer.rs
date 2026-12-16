@@ -336,13 +336,14 @@ impl SseFramer {
                         if valid_up_to > 0 {
                             let prefix =
                                 std::str::from_utf8(&self.active_decode_buf[..valid_up_to])
-                                    .unwrap()
-                                    .to_owned();
-                            self.active_decode_buf.drain(..valid_up_to);
-                            self.active_decode_consumed += valid_up_to;
-                            self.active_text = prefix;
-                            self.active_text_pos = 0;
-                            continue;
+                                    .map(str::to_owned);
+                            if let Ok(prefix) = prefix {
+                                self.active_decode_buf.drain(..valid_up_to);
+                                self.active_decode_consumed += valid_up_to;
+                                self.active_text = prefix;
+                                self.active_text_pos = 0;
+                                continue;
+                            }
                         }
                         if err.error_len().is_none() {
                             // Unexpected end of UTF-8 sequence at end of slice.

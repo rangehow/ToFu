@@ -616,11 +616,29 @@ pub(super) async fn detach_desktop_tokens(
         )
     })?;
     let key_id = detach.credential_id.as_str();
-    let payload = json!({"namespace": RECORDS, "user_id":owner, (DETACH):detach});
+    let detach_value = serde_json::to_value(&detach).map_err(|_| {
+        v4_storage_problem(
+            method,
+            &RouteStorageError::new(
+                "database_internal",
+                "Could not serialize desktop token detachment",
+                false,
+                None,
+                None,
+            ),
+            path,
+            request_id,
+            false,
+        )
+    })?;
+    let mut payload = Map::new();
+    payload.insert("namespace".to_owned(), Value::String(RECORDS.to_owned()));
+    payload.insert("user_id".to_owned(), Value::from(owner));
+    payload.insert(DETACH.to_owned(), detach_value);
     let receipt = match routes
         .command(
             "record.put",
-            payload.as_object().unwrap().clone(),
+            payload,
             Some(format!("desktop.token.detach:{owner}:{key_id}:{suffix}")),
         )
         .await

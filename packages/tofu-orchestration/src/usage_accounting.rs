@@ -443,14 +443,16 @@ fn sum_costs(costs: &[Map<String, Value>], source: &str) -> Option<Map<String, V
     let mut out = Map::new();
     for &key in COST_AMOUNTS {
         if costs.iter().all(|row| row.contains_key(key)) {
-            let all_ints = costs.iter().all(|row| row[key].as_i64().is_some());
-            if all_ints {
-                let sum: i64 = costs.iter().map(|row| row[key].as_i64().unwrap()).sum();
+            if let Some(sum) = costs.iter().try_fold(0i64, |acc, row| {
+                row.get(key)
+                    .and_then(Value::as_i64)
+                    .and_then(|n| acc.checked_add(n))
+            }) {
                 out.insert(key.to_string(), json!(sum));
             } else {
                 let sum: f64 = costs
                     .iter()
-                    .map(|row| row[key].as_f64().unwrap_or(0.0))
+                    .map(|row| row.get(key).and_then(Value::as_f64).unwrap_or(0.0))
                     .sum();
                 out.insert(key.to_string(), json!(sum));
             }

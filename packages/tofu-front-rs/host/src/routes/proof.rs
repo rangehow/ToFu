@@ -687,14 +687,14 @@ pub async fn handle(
                 request_id,
             ));
         };
-        if !bundle_val.is_object() {
+        let Some(bundle_obj) = bundle_val.as_object() else {
             return Some(v4_bad_request(
                 method,
                 "bundle must be an object",
                 path,
                 request_id,
             ));
-        }
+        };
         let serialized_len = serde_json::to_string(bundle_val)
             .map(|s| s.len())
             .unwrap_or(usize::MAX);
@@ -740,7 +740,6 @@ pub async fn handle(
         }
         checks["schema"] = Value::Bool(true);
 
-        let bundle_obj = bundle_val.as_object().unwrap();
         let mut without_id = bundle_obj.clone();
         without_id.remove("bundleId");
         let expected_id = canonical_sha256_digest(&Value::Object(without_id));
@@ -762,7 +761,21 @@ pub async fn handle(
         checks["bundleId"] = Value::Bool(true);
 
         if owner_matches {
-            let evidence = bundle_obj["evidence"].as_array().unwrap();
+            let Some(evidence) = bundle_obj.get("evidence").and_then(Value::as_array) else {
+                return Some(v4_json_response(
+                    method,
+                    StatusCode::OK,
+                    &json!({
+                        "verification": {
+                            "verdict": "tampered",
+                            "verificationScope": scope,
+                            "checks": checks,
+                            "reasons": ["schema-invalid:evidence must be an array"],
+                        }
+                    }),
+                    request_id,
+                ));
+            };
             let mut matched: i64 = 0;
             let mut mismatched: Vec<Value> = Vec::new();
             let mut unavailable: Vec<Value> = Vec::new();

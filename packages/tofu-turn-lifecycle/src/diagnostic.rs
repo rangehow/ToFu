@@ -103,14 +103,13 @@ pub fn diagnostic_payload(
         if val.is_null() {
             continue;
         }
-        let n = strict_i64(val);
-        if !allowed.contains(&name) || n.is_none_or(|v| v < 0) {
+        let Some(n) = strict_i64(val).filter(|&v| v >= 0 && allowed.contains(&name)) else {
             return Err(crate::error::bad_request(
                 format!("invalid {name} for {kind} diagnostic read"),
                 Some(name.to_owned()),
             ));
-        }
-        result.insert(name.to_owned(), Value::from(n.unwrap()));
+        };
+        result.insert(name.to_owned(), Value::from(n));
     }
     if !source_token.is_null() {
         let valid_hex64 = source_token.as_str().is_some_and(|s| {

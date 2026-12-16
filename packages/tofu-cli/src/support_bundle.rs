@@ -245,7 +245,7 @@ fn redact_query_secrets(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
-    while i < bytes.len() {
+    while let Some(ch) = text[i..].chars().next() {
         if matches!(bytes[i], b'?' | b'&') {
             let rest_lower = &lower[i + 1..];
             if let Some(param) = PARAMS.iter().find(|p| rest_lower.starts_with(**p)) {
@@ -267,7 +267,6 @@ fn redact_query_secrets(text: &str) -> String {
                 }
             }
         }
-        let ch = text[i..].chars().next().unwrap();
         out.push(ch);
         i += ch.len_utf8();
     }
@@ -304,7 +303,7 @@ fn redact_auth_headers_and_named(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
-    while i < bytes.len() {
+    while let Some(ch) = text[i..].chars().next() {
         let at_word_start = i == 0 || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_';
         if at_word_start {
             if let Some(name) = NAMED.iter().find(|n| {
@@ -374,7 +373,6 @@ fn redact_auth_headers_and_named(text: &str) -> String {
                 }
             }
         }
-        let ch = text[i..].chars().next().unwrap();
         out.push(ch);
         i += ch.len_utf8();
     }
@@ -405,7 +403,7 @@ fn redact_raw_secret_tokens(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
-    while i < bytes.len() {
+    while let Some(ch) = text[i..].chars().next() {
         let word_start = i == 0 || !is_token_byte(bytes[i - 1]);
         if word_start {
             let mut matched = false;
@@ -448,7 +446,6 @@ fn redact_raw_secret_tokens(text: &str) -> String {
                 continue;
             }
         }
-        let ch = text[i..].chars().next().unwrap();
         out.push(ch);
         i += ch.len_utf8();
     }

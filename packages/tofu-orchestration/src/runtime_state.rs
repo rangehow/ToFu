@@ -160,21 +160,15 @@ fn verified_state_change(entry: &Value, name: &str) -> bool {
     let Some(results) = obj.get("results").and_then(Value::as_array) else {
         return false;
     };
-    if results.is_empty() {
+    let [only_result] = results.as_slice() else {
+        return false;
+    };
+    let Some(meta) = only_result.as_object() else {
+        return false;
+    };
+    if failed_receipt(meta) {
         return false;
     }
-    for meta in results {
-        let Some(m) = meta.as_object() else {
-            return false;
-        };
-        if failed_receipt(m) {
-            return false;
-        }
-    }
-    if results.len() != 1 {
-        return false;
-    }
-    let meta = results[0].as_object().unwrap();
     if meta.get("writeOk").and_then(Value::as_bool) != Some(true) {
         return false;
     }

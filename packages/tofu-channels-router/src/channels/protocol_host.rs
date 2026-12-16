@@ -501,7 +501,14 @@ impl StdioAdapterHost {
             account: config.account_config,
             core_features: CORE_FEATURES.iter().map(|s| (*s).to_owned()).collect(),
         };
-        let raw_init = host.call_raw("initialize", serde_json::to_value(init_params).unwrap())?;
+        let init_value = serde_json::to_value(init_params).map_err(|err| {
+            RpcError::protocol(
+                -32603,
+                format!("Failed encoding InitializeParams: {err}"),
+                None,
+            )
+        })?;
+        let raw_init = host.call_raw("initialize", init_value)?;
         let init: InitializeResult = serde_json::from_value(raw_init).map_err(|err| {
             RpcError::protocol(
                 -32602,
@@ -548,7 +555,10 @@ impl StdioAdapterHost {
 
     pub fn start(&self, checkpoint: Option<Value>) -> Result<(), RpcError> {
         let params = StartParams { checkpoint };
-        let _ = self.call_raw("start", serde_json::to_value(params).unwrap())?;
+        let params_value = serde_json::to_value(params).map_err(|err| {
+            RpcError::protocol(-32603, format!("Failed encoding StartParams: {err}"), None)
+        })?;
+        let _ = self.call_raw("start", params_value)?;
         Ok(())
     }
 
@@ -612,7 +622,10 @@ impl StdioAdapterHost {
                 None,
             ));
         }
-        let val = self.call_raw("lookup", serde_json::to_value(query).unwrap())?;
+        let query_value = serde_json::to_value(query).map_err(|err| {
+            RpcError::protocol(-32603, format!("Failed encoding LookupQuery: {err}"), None)
+        })?;
+        let val = self.call_raw("lookup", query_value)?;
         serde_json::from_value(val)
             .map_err(|err| RpcError::protocol(-32602, format!("Invalid LookupResult: {err}"), None))
     }
@@ -625,7 +638,10 @@ impl StdioAdapterHost {
                 None,
             ));
         }
-        let val = self.call_raw("history", serde_json::to_value(query).unwrap())?;
+        let query_value = serde_json::to_value(query).map_err(|err| {
+            RpcError::protocol(-32603, format!("Failed encoding HistoryQuery: {err}"), None)
+        })?;
+        let val = self.call_raw("history", query_value)?;
         serde_json::from_value(val)
             .map_err(|err| RpcError::protocol(-32602, format!("Invalid HistoryPage: {err}"), None))
     }

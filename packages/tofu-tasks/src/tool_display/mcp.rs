@@ -209,9 +209,12 @@ pub(crate) fn mcp_arg_suffix(ao: &Map<String, Value>) -> String {
             .map(value_to_py_str)
             .unwrap_or_else(|| "?".to_string());
         container = truncate_ellipsis(&format!("{owner}/{repo}"), MCP_SEG_MAX);
-    } else if is_truthy(ao.get("cluster")) && is_truthy(ao.get("namespace")) {
-        let cluster = value_to_py_str(ao.get("cluster").unwrap());
-        let ns = value_to_py_str(ao.get("namespace").unwrap());
+    } else if let (Some(cluster_val), Some(ns_val)) = (
+        ao.get("cluster").filter(|v| is_truthy(Some(*v))),
+        ao.get("namespace").filter(|v| is_truthy(Some(*v))),
+    ) {
+        let cluster = value_to_py_str(cluster_val);
+        let ns = value_to_py_str(ns_val);
         container = truncate_ellipsis(&format!("{cluster}/{ns}"), MCP_SEG_MAX);
     } else {
         for key in MCP_CONTAINER_KEYS {
@@ -342,16 +345,14 @@ pub(crate) fn format_mcp_start(tool_name: &str, args: &Map<String, Value>) -> St
             .map(|(p, is_del)| format!("• {}{p}", if *is_del { "− " } else { "" }))
             .collect::<Vec<_>>()
             .join("\n");
-        let container =
-            if is_truthy(effective_args.get("owner")) && is_truthy(effective_args.get("repo")) {
-                format!(
-                    "{}/{}",
-                    value_to_py_str(effective_args.get("owner").unwrap()),
-                    value_to_py_str(effective_args.get("repo").unwrap())
-                )
-            } else {
-                String::new()
-            };
+        let container = if let (Some(owner), Some(repo)) = (
+            effective_args.get("owner").filter(|v| is_truthy(Some(*v))),
+            effective_args.get("repo").filter(|v| is_truthy(Some(*v))),
+        ) {
+            format!("{}/{}", value_to_py_str(owner), value_to_py_str(repo))
+        } else {
+            String::new()
+        };
         let scope = if container.is_empty() {
             String::new()
         } else {

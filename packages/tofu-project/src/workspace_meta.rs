@@ -1117,12 +1117,15 @@ pub fn receipt_decode_write(
         && obj.contains_key("file_receipts_version")
         && obj.contains_key("output")
         && obj.contains_key("file_changes");
-    let changes_opt = obj.get("file_changes").and_then(Value::as_array);
+    let Some(changes) = obj.get("file_changes").and_then(Value::as_array) else {
+        return Err(ProjectError::FileReceipt(
+            "Invalid project write receipt envelope".into(),
+        ));
+    };
     if !ver_ok
         || !keys_ok
-        || changes_opt.is_none()
-        || changes_opt.unwrap().len() > max_files_per_command
-        || !changes_opt.unwrap().iter().all(valid_file_commit)
+        || changes.len() > max_files_per_command
+        || !changes.iter().all(valid_file_commit)
     {
         return Err(ProjectError::FileReceipt(
             "Invalid project write receipt envelope".into(),
@@ -1133,14 +1136,19 @@ pub fn receipt_decode_write(
         requested.insert(receipt_relative_path(rp)?);
     }
     let mut files = Vec::new();
-    for entry in changes_opt.unwrap() {
+    for entry in changes {
+        let Some(entry_obj) = entry.as_object() else {
+            return Err(ProjectError::FileReceipt(
+                "Invalid project write receipt envelope".into(),
+            ));
+        };
         let path = receipt_relative_path(&entry["path"])?;
         if !requested.contains(&path) {
             return Err(ProjectError::FileReceipt(
                 "Project write receipt is outside the requested write set".into(),
             ));
         }
-        let mut obj = entry.as_object().unwrap().clone();
+        let mut obj = entry_obj.clone();
         obj.insert("path".into(), Value::String(path));
         files.push(Value::Object(obj));
     }
@@ -1355,22 +1363,23 @@ pub fn da_project_acceptance(row: &Value, current_command: Option<&str>) -> Valu
         .unwrap_or("");
     let (status, reason) = if rec["checkpointRevision"].as_str() != Some(checkpoint_sha) {
         ("stale", "checkpoint_changed")
-    } else if current_command.is_none() {
-        ("unverified", "current_policy_unavailable")
-    } else if rec["commandDigest"].as_str()
-        != Some(da_command_digest(current_command.unwrap()).as_str())
-    {
-        ("stale", "criteria_changed")
-    } else if rec["outcome"].as_str() != Some("passed") {
-        ("failed", "checks_failed")
-    } else if rec["scope"].as_str() != Some("configured_checks")
-        || rec["checks"]
-            .as_array()
-            .is_some_and(|arr| arr.iter().any(|c| c["outcome"].as_str() != Some("passed")))
-    {
-        ("unverified", "project_checks_missing")
     } else {
-        ("verified", "exact_candidate_checked")
+        match current_command {
+            None => ("unverified", "current_policy_unavailable"),
+            Some(cmd) if rec["commandDigest"].as_str() != Some(da_command_digest(cmd).as_str()) => {
+                ("stale", "criteria_changed")
+            }
+            Some(_) if rec["outcome"].as_str() != Some("passed") => ("failed", "checks_failed"),
+            Some(_)
+                if rec["scope"].as_str() != Some("configured_checks")
+                    || rec["checks"].as_array().is_some_and(|arr| {
+                        arr.iter().any(|c| c["outcome"].as_str() != Some("passed"))
+                    }) =>
+            {
+                ("unverified", "project_checks_missing")
+            }
+            Some(_) => ("verified", "exact_candidate_checked"),
+        }
     };
     json!({
         "status": status,

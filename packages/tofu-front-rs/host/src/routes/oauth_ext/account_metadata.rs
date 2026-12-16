@@ -123,13 +123,16 @@ pub(super) async fn handle(
             .filter(|row| row["account_id"] == account_id)
             .count()
             != 1
-            || document["provider_accesses"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .filter(|row| row["provider_id"] == KIMI_PLAN)
-                .count()
-                != 1
+            || document
+                .get("provider_accesses")
+                .and_then(Value::as_array)
+                .is_none_or(|accesses| {
+                    accesses
+                        .iter()
+                        .filter(|row| row["provider_id"] == KIMI_PLAN)
+                        .count()
+                        != 1
+                })
         {
             return Some(invalid_document());
         }

@@ -316,10 +316,10 @@ pub async fn handle_rpc_request(runtime: &SearchRuntime, req: &Value) -> Option<
     let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
 
     // Notifications (no `id`) receive no response.
-    if id.is_none() || method.starts_with("notifications/") {
+    if method.starts_with("notifications/") {
         return None;
     }
-    let id_val = id.unwrap();
+    let id_val = id?;
 
     match method {
         "initialize" => {

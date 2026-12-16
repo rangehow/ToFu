@@ -42,7 +42,7 @@ use tofu_model_routing::catalog_overlay::{
 };
 use tofu_model_routing::upstream_metadata::extract_upstream_model_metadata;
 
-use crate::auth::AuthContext;
+use crate::auth::{AuthContext, PERSONAL_USER_ID};
 use crate::routes::http_client::{
     request_bytes, request_bytes_public_validated_redirects, validate_public_https_fetch_url_async,
 };
@@ -51,6 +51,7 @@ use crate::routes::providers_ext::{
     commit_candidate_document, decrypt_credential_secret_from_store, extract_string_headers,
     load_authority_document, merge_header_pairs, provider_templates_doc, DecryptedCredential,
 };
+use crate::routes::AuthMode;
 use crate::routes::{
     now_seconds, parse_json_body, require_owner_id, sha256_hex, v4_bad_request,
     v4_conditional_read_response, v4_json_response, v4_problem_with_code, v4_unauthorized,
@@ -70,7 +71,6 @@ const MAX_PROVIDER_LIST_BYTES: usize = 4 * 1024 * 1024;
 const MAX_PUBLIC_REGISTRY_BYTES: usize = 16 * 1024 * 1024;
 const DEFAULT_MODELS_DEV_URL: &str = "https://models.dev/api.json";
 const DEFAULT_OPENROUTER_MODELS_URL: &str = "https://openrouter.ai/api/v1/models";
-const CODEX_MODELS_CLIENT_VERSION: &str = "0.100.0";
 const AUTO_DISCOVERY_STATE_FILE: &str = "model_auto_discovery_state.json";
 const PUBLIC_METADATA_CACHE_FILE: &str = "public_model_metadata_cache.json";
 
@@ -316,8 +316,7 @@ fn owner_state_key(owner: i64, tenant_id: &str) -> String {
 
 fn write_json_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("create {}: {e}", parent.display()))?;
+        std::fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
     }
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let mut tmp = tempfile::NamedTempFile::new_in(parent)
@@ -421,58 +420,116 @@ pub(crate) fn build_active_catalog_snapshot(routes: &NativeRoutes) -> Arc<Builti
     snap
 }
 
-fn codex_cache_fingerprint(config_dir: &Path) -> String {
-    let path = config_dir.join("oauth").join("codex_models_cache.json");
-    match std::fs::metadata(&path) {
-        Ok(meta) => {
-            let mtime = meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map_or(0, |d| d.as_secs());
-            format!("{}:{mtime}", meta.len())
-        }
-        Err(_) => "none".to_owned(),
+fn can_use_host_oauth_files_for_owner(routes: &NativeRoutes, owner: i64, tenant_id: &str) -> bool {
+    owner == PERSONAL_USER_ID
+        && (tenant_id.is_empty() || tenant_id == "1" || tenant_id == "default")
+        && matches!(
+            routes.auth_mode_state().mode,
+            AuthMode::Open | AuthMode::Private
+        )
+}
+
+fn host_codex_models_cache_path() -> Option<PathBuf> {
+    env_non_empty("CODEX_HOME")
+        .map(PathBuf::from)
+        .or_else(|| env_non_empty("HOME").map(|h| PathBuf::from(h).join(".codex")))
+        .map(|dir| dir.join("models_cache.json"))
+}
+
+fn codex_cache_paths_ordered(config_dir: &Path, allow_host_files: bool) -> Vec<PathBuf> {
+    let mut candidates: Vec<(u64, PathBuf)> = Vec::new();
+    let app_cache = config_dir.join("oauth").join("codex_models_cache.json");
+    if let Ok(meta) = std::fs::metadata(&app_cache) {
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_secs());
+        candidates.push((mtime, app_cache));
     }
+    if allow_host_files {
+        if let Some(host_cache) = host_codex_models_cache_path() {
+            if let Ok(meta) = std::fs::metadata(&host_cache) {
+                let mtime = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map_or(0, |d| d.as_secs());
+                candidates.push((mtime, host_cache));
+            }
+        }
+    }
+    // Prefer the freshest cache first so newer Codex CLI launches immediately
+    // supply authoritative metadata before falling back to older caches.
+    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    candidates.into_iter().map(|(_, p)| p).collect()
+}
+
+fn codex_cache_fingerprint(config_dir: &Path, allow_host_files: bool) -> String {
+    let paths = codex_cache_paths_ordered(config_dir, allow_host_files);
+    if paths.is_empty() {
+        return "none".to_owned();
+    }
+    paths
+        .into_iter()
+        .map(|path| match std::fs::metadata(&path) {
+            Ok(meta) => {
+                let mtime = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map_or(0, |d| d.as_secs());
+                format!("{}:{mtime}", meta.len())
+            }
+            Err(_) => "none".to_owned(),
+        })
+        .collect::<Vec<_>>()
+        .join("|")
 }
 
 /// Build curated model specs for `oauth_codex` by combining any cached live
-/// `codex_models_cache.json` entries with `tofu_oauth::cloaking::codex_tier_models`
-/// so newly shipped models (such as `gpt-6.3-astra`) always surface even when a
-/// local disk cache predates their launch.
-fn load_codex_curated_specs(config_dir: &Path, plan: &str) -> Vec<CuratedOfferingSpec> {
+/// `codex_models_cache.json` (plus fresher host `~/.codex/models_cache.json`
+/// when host OAuth files are allowed for the personal owner) with
+/// `tofu_oauth::cloaking::codex_tier_models` so newly shipped models (such as
+/// `gpt-6.3-astra`) always surface even when a local disk cache predates launch.
+fn load_codex_curated_specs(
+    config_dir: &Path,
+    plan: &str,
+    allow_host_files: bool,
+) -> Vec<CuratedOfferingSpec> {
     let mut specs: Vec<CuratedOfferingSpec> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
 
-    let cache_path = config_dir.join("oauth").join("codex_models_cache.json");
-    if let Ok(bytes) = std::fs::read(&cache_path) {
-        if let Ok(parsed) = serde_json::from_slice::<Value>(&bytes) {
-            if let Some(raw_models) = parsed.get("models").and_then(Value::as_array) {
-                for entry in raw_models {
-                    if entry.get("supported_in_api").and_then(Value::as_bool) == Some(false)
-                        || entry.get("visibility").and_then(Value::as_str) == Some("hide")
-                    {
-                        continue;
+    for cache_path in codex_cache_paths_ordered(config_dir, allow_host_files) {
+        if let Ok(bytes) = std::fs::read(&cache_path) {
+            if let Ok(parsed) = serde_json::from_slice::<Value>(&bytes) {
+                if let Some(raw_models) = parsed.get("models").and_then(Value::as_array) {
+                    for entry in raw_models {
+                        if entry.get("supported_in_api").and_then(Value::as_bool) == Some(false)
+                            || entry.get("visibility").and_then(Value::as_str) == Some("hide")
+                        {
+                            continue;
+                        }
+                        let Some(meta) = extract_upstream_model_metadata(entry) else {
+                            continue;
+                        };
+                        let lower = meta.raw_id.to_ascii_lowercase();
+                        if lower.is_empty() || !seen.insert(lower) {
+                            continue;
+                        }
+                        let provenance = meta.provenance().to_owned();
+                        specs.push(CuratedOfferingSpec {
+                            creator_id: "openai".to_owned(),
+                            model_id: meta.raw_id.clone(),
+                            wire_model_id: meta.raw_id.clone(),
+                            display_name: meta.display_name,
+                            capabilities: meta.capabilities,
+                            context_window: meta.context_window,
+                            max_output_tokens: meta.max_output_tokens,
+                            inference_profile: meta.inference_profile,
+                            metadata_provenance: Some(provenance),
+                        });
                     }
-                    let Some(meta) = extract_upstream_model_metadata(entry) else {
-                        continue;
-                    };
-                    let lower = meta.raw_id.to_ascii_lowercase();
-                    if lower.is_empty() || !seen.insert(lower) {
-                        continue;
-                    }
-                    let provenance = meta.provenance().to_owned();
-                    specs.push(CuratedOfferingSpec {
-                        creator_id: "openai".to_owned(),
-                        model_id: meta.raw_id.clone(),
-                        wire_model_id: meta.raw_id.clone(),
-                        display_name: meta.display_name,
-                        capabilities: meta.capabilities,
-                        context_window: meta.context_window,
-                        max_output_tokens: meta.max_output_tokens,
-                        inference_profile: meta.inference_profile,
-                        metadata_provenance: Some(provenance),
-                    });
                 }
             }
         }
@@ -565,8 +622,9 @@ pub(crate) async fn ensure_owner_builtin_catalog_reconciled(
     tenant_id: &str,
 ) {
     let config_dir = routes.config_dir();
+    let allow_host_files = can_use_host_oauth_files_for_owner(routes, owner, tenant_id);
     let snapshot = build_active_catalog_snapshot(routes);
-    let codex_stamp = codex_cache_fingerprint(&config_dir);
+    let codex_stamp = codex_cache_fingerprint(&config_dir, allow_host_files);
     let cache_key = (config_dir.clone(), owner, tenant_id.to_owned());
 
     if let Ok(guard) = reconciled_digest_cache().read() {
@@ -599,9 +657,15 @@ pub(crate) async fn ensure_owner_builtin_catalog_reconciled(
 
     let dummy_method = Method::GET;
     let dummy_path = "/api/v4/model-routing";
-    let Ok((current_rev, current_doc)) =
-        load_authority_document(routes, &dummy_method, dummy_path, "auto-reconcile", owner, tenant_id)
-            .await
+    let Ok((current_rev, current_doc)) = load_authority_document(
+        routes,
+        &dummy_method,
+        dummy_path,
+        "auto-reconcile",
+        owner,
+        tenant_id,
+    )
+    .await
     else {
         return;
     };
@@ -617,7 +681,7 @@ pub(crate) async fn ensure_owner_builtin_catalog_reconciled(
 
     let inputs = crate::routes::model_routing::projection_inputs(routes);
     let plan = detect_codex_plan(routes, &current_doc);
-    let codex_curated = load_codex_curated_specs(&config_dir, &plan);
+    let codex_curated = load_codex_curated_specs(&config_dir, &plan, allow_host_files);
     let mut candidate = current_doc.clone();
     let report = match reconcile_document_with_builtin_and_curated_scoped(
         &mut candidate,
@@ -707,7 +771,11 @@ fn public_registry_sources() -> Vec<(String, String, bool)> {
         return out;
     }
     vec![
-        (DEFAULT_MODELS_DEV_URL.to_owned(), "models_dev".to_owned(), false),
+        (
+            DEFAULT_MODELS_DEV_URL.to_owned(),
+            "models_dev".to_owned(),
+            false,
+        ),
         (
             DEFAULT_OPENROUTER_MODELS_URL.to_owned(),
             "openrouter".to_owned(),
@@ -785,7 +853,10 @@ async fn fetch_public_registry_source(
         });
     }
     if !(200..300).contains(&resp.status) {
-        return Err(format!("public metadata registry returned HTTP {}", resp.status));
+        return Err(format!(
+            "public metadata registry returned HTTP {}",
+            resp.status
+        ));
     }
     Ok(FetchOutcome::Updated {
         body: resp.body,
@@ -836,7 +907,10 @@ async fn load_or_refresh_public_metadata_index(
                     cache_dirty = true;
                 }
             }
-            Ok(FetchOutcome::Updated { body, etag: new_etag }) => {
+            Ok(FetchOutcome::Updated {
+                body,
+                etag: new_etag,
+            }) => {
                 if let Ok(parsed) = serde_json::from_slice::<Value>(&body) {
                     cache.sources.insert(
                         url.clone(),
@@ -1027,6 +1101,8 @@ async fn fetch_live_provider_models(
     owner: i64,
     tenant_id: &str,
     target: &LiveProviderDiscoveryTarget,
+    document: Option<&Map<String, Value>>,
+    allow_host_files: bool,
 ) -> Result<Vec<Value>, String> {
     let is_codex = target.provider_id == "oauth_codex"
         || target.base_url.contains("chatgpt.com/backend-api/codex");
@@ -1064,11 +1140,28 @@ async fn fetch_live_provider_models(
     let mut models_url = format!("{}/models", target.base_url);
 
     if is_codex {
-        let local_codex = read_local_token(routes, "codex");
+        // Resolve the real owner-scoped Codex bearer (host `~/.codex/auth.json`
+        // for personal owner, or encrypted owner-scoped OAuth vault secret —
+        // matching `oauth_live_quota::resolve_codex_bearer`).
+        let resolved_oauth = crate::routes::oauth_live_quota::resolve_codex_bearer_for_owner(
+            routes,
+            owner,
+            tenant_id,
+            allow_host_files,
+            document,
+        )
+        .await;
+        let local_codex = if allow_host_files {
+            read_local_token(routes, "codex")
+        } else {
+            None
+        };
         let bearer = if !decrypted.oauth.is_empty() {
             decrypted.oauth.clone()
         } else if !decrypted.api_key.is_empty() {
             decrypted.api_key.clone()
+        } else if let Some(ref resolved) = resolved_oauth {
+            resolved.access_token.clone()
         } else {
             local_codex
                 .as_ref()
@@ -1081,19 +1174,32 @@ async fn fetch_live_provider_models(
         if bearer.is_empty() {
             return Err("codex oauth access token unavailable".to_owned());
         }
-        models_url = format!(
-            "{}/models?client_version={CODEX_MODELS_CLIENT_VERSION}",
-            target.base_url
-        );
+        let (client_version, user_agent) =
+            tofu_oauth::cloaking::resolve_codex_client_identity_from_env();
+        models_url = format!("{}/models?client_version={client_version}", target.base_url);
+        req_headers.retain(|(k, _)| {
+            !k.eq_ignore_ascii_case("authorization")
+                && !k.eq_ignore_ascii_case("user-agent")
+                && !k.eq_ignore_ascii_case("originator")
+                && !k.eq_ignore_ascii_case("chatgpt-account-id")
+        });
         req_headers.push(("Authorization".to_owned(), format!("Bearer {bearer}")));
-        if let Some(acct) = local_codex
+        req_headers.push(("User-Agent".to_owned(), user_agent));
+        req_headers.push(("originator".to_owned(), "codex_cli_rs".to_owned()));
+        let acct = resolved_oauth
             .as_ref()
-            .and_then(|t| t.get("account_id"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            req_headers.push(("chatgpt-account-id".to_owned(), acct.to_owned()));
+            .and_then(|r| r.chatgpt_account_id.clone())
+            .or_else(|| {
+                local_codex
+                    .as_ref()
+                    .and_then(|t| t.get("account_id"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            });
+        if let Some(acct) = acct {
+            req_headers.push(("chatgpt-account-id".to_owned(), acct));
         }
     } else {
         let token = if !decrypted.api_key.is_empty() {
@@ -1102,13 +1208,19 @@ async fn fetch_live_provider_models(
             decrypted.oauth.clone()
         } else if target.provider_id == "oauth_claude" {
             read_local_token(routes, "claude")
-                .and_then(|t| t.get("access_token").and_then(Value::as_str).map(str::to_owned))
+                .and_then(|t| {
+                    t.get("access_token")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                })
                 .unwrap_or_default()
         } else {
             String::new()
         };
         let is_gemini_native = (target.protocol == "gemini"
-            || target.base_url.contains("generativelanguage.googleapis.com"))
+            || target
+                .base_url
+                .contains("generativelanguage.googleapis.com"))
             && !target.base_url.ends_with("/openai");
         let is_anthropic =
             target.protocol == "anthropic" || target.protocol == "anthropic_messages";
@@ -1210,9 +1322,15 @@ pub(crate) async fn run_full_owner_auto_discovery(
     let dummy_method = Method::POST;
     let dummy_path = "/api/v4/model-routing/catalog/sync";
 
-    let Ok((current_rev, current_doc)) =
-        load_authority_document(routes, &dummy_method, dummy_path, "auto-discover", owner, tenant_id)
-            .await
+    let Ok((current_rev, current_doc)) = load_authority_document(
+        routes,
+        &dummy_method,
+        dummy_path,
+        "auto-discover",
+        owner,
+        tenant_id,
+    )
+    .await
     else {
         return outcome;
     };
@@ -1224,10 +1342,11 @@ pub(crate) async fn run_full_owner_auto_discovery(
     }
 
     let owner_state = load_auto_discovery_state(&config_dir, owner, tenant_id);
+    let allow_host_files = can_use_host_oauth_files_for_owner(routes, owner, tenant_id);
     let snapshot = build_active_catalog_snapshot(routes);
     let inputs = crate::routes::model_routing::projection_inputs(routes);
     let plan = detect_codex_plan(routes, &current_doc);
-    let codex_curated = load_codex_curated_specs(&config_dir, &plan);
+    let codex_curated = load_codex_curated_specs(&config_dir, &plan, allow_host_files);
 
     let mut candidate = current_doc.clone();
     if let Some(cloud_ov) = newly_synced_cloud_overlay {
@@ -1272,7 +1391,16 @@ pub(crate) async fn run_full_owner_auto_discovery(
 
         for target in &targets {
             outcome.providers_scanned += 1;
-            match fetch_live_provider_models(routes, owner, tenant_id, target).await {
+            match fetch_live_provider_models(
+                routes,
+                owner,
+                tenant_id,
+                target,
+                candidate.as_object(),
+                allow_host_files,
+            )
+            .await
+            {
                 Ok(rows) if !rows.is_empty() => {
                     if let Ok(disc) = apply_live_discovered_models(
                         &mut candidate,
@@ -1356,7 +1484,7 @@ pub(crate) async fn run_full_owner_auto_discovery(
         };
     });
     if let Ok(mut guard) = reconciled_digest_cache().write() {
-        let codex_stamp = codex_cache_fingerprint(&config_dir);
+        let codex_stamp = codex_cache_fingerprint(&config_dir, allow_host_files);
         guard.insert(
             (config_dir, owner, tenant_id.to_owned()),
             (snapshot.digest.clone(), codex_stamp),
@@ -2642,8 +2770,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn startup_builtin_reconciliation_upgrades_opencode_pending_and_surfaces_astra_and_ds1214()
-    {
+    async fn startup_builtin_reconciliation_upgrades_opencode_pending_and_surfaces_astra_and_ds1214(
+    ) {
         let _guard = ENV_LOCK.lock().await;
         clear_catalog_overlay();
         clear_pricing_overlay();
@@ -2857,7 +2985,8 @@ mod tests {
             http::HeaderValue::from_static("application/json"),
         );
 
-        let body = serde_json::to_vec(&json!({ "discover_providers": true, "force": true })).unwrap();
+        let body =
+            serde_json::to_vec(&json!({ "discover_providers": true, "force": true })).unwrap();
         let resp = handle_post_catalog_sync(
             &routes,
             &Method::POST,
@@ -2875,7 +3004,10 @@ mod tests {
         assert_eq!(payload["data"]["changed"], json!(true));
         assert!(payload["data"]["discovered_models"].as_u64().unwrap() >= 1);
         assert_eq!(payload["data"]["providers_scanned"], json!(1));
-        assert_eq!(payload["data"]["status"]["auto_discovery_enabled"], json!(true));
+        assert_eq!(
+            payload["data"]["status"]["auto_discovery_enabled"],
+            json!(true)
+        );
 
         let stored_doc = store.document.lock().unwrap().clone();
         let future_model = stored_doc["models"]
@@ -2884,7 +3016,10 @@ mod tests {
             .iter()
             .find(|m| m["creator_id"] == "openai" && m["model_id"] == "gpt-6.9-future")
             .expect("gpt-6.9-future discovered");
-        assert_eq!(future_model["registration_state"], json!("pending_metadata"));
+        assert_eq!(
+            future_model["registration_state"],
+            json!("pending_metadata")
+        );
         assert_eq!(
             future_model["metadata_provenance"],
             json!("upstream_reported")
@@ -2945,7 +3080,10 @@ mod tests {
         .await;
         assert_eq!(toggle_resp.status(), StatusCode::OK);
         let toggle_json = read_body_json(toggle_resp).await;
-        assert_eq!(toggle_json["data"]["sync_outcome"], json!("settings_updated"));
+        assert_eq!(
+            toggle_json["data"]["sync_outcome"],
+            json!("settings_updated")
+        );
         assert_eq!(
             toggle_json["data"]["status"]["auto_discovery_enabled"],
             json!(false)

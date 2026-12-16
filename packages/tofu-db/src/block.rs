@@ -991,6 +991,13 @@ pub struct BlockStore {
     bytes_written: AtomicU64,
     blocks_staged: AtomicU64,
     bytes_staged: AtomicU64,
+    /// Monotonic counter bumped on every physical loose/temp/manifest mutation
+    /// so online GC's O(1) persistent state-change gate detects any mutation
+    /// without scanning loose shards.
+    loose_mutation_generation: AtomicU64,
+    /// Event-driven wakeup signal registered by the online GC driver so real
+    /// mutations immediately wake a quiescent collector without periodic polls.
+    online_gc_change_signal: Mutex<Option<crate::authority_gc_online::OnlineGcStateChangeSignal>>,
     relink_fence: Mutex<RelinkFence>,
     publication_windows: Mutex<PublicationWindows>,
     /// Pre-built payload segments created outside the authority mutex (DB-5
@@ -1908,6 +1915,8 @@ impl BlockStore {
             bytes_written: AtomicU64::new(0),
             blocks_staged: AtomicU64::new(0),
             bytes_staged: AtomicU64::new(0),
+            loose_mutation_generation: AtomicU64::new(0),
+            online_gc_change_signal: Mutex::new(None),
             relink_fence: Mutex::new(RelinkFence::default()),
             publication_windows: Mutex::new(PublicationWindows::default()),
             external_protected_segments: Mutex::new(BTreeSet::new()),
@@ -2012,6 +2021,8 @@ impl BlockStore {
             bytes_written: AtomicU64::new(0),
             blocks_staged: AtomicU64::new(0),
             bytes_staged: AtomicU64::new(0),
+            loose_mutation_generation: AtomicU64::new(0),
+            online_gc_change_signal: Mutex::new(None),
             relink_fence: Mutex::new(RelinkFence::default()),
             publication_windows: Mutex::new(PublicationWindows::default()),
             external_protected_segments: Mutex::new(BTreeSet::new()),
@@ -2265,6 +2276,8 @@ impl BlockStore {
         let window = windows.next;
         windows.next += 1;
         windows.open.insert(window, seed.into_iter().collect());
+        drop(windows);
+        self.note_loose_mutation();
         window
     }
 
@@ -2274,6 +2287,107 @@ impl BlockStore {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .open
             .remove(&window);
+        self.note_loose_mutation();
+    }
+
+    pub(crate) fn set_online_gc_change_signal(
+        &self,
+        signal: crate::authority_gc_online::OnlineGcStateChangeSignal,
+    ) {
+        *self
+            .online_gc_change_signal
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(signal);
+    }
+
+    pub(crate) fn notify_online_gc_state_changed(&self) {
+        let signal = self
+            .online_gc_change_signal
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(signal) = signal {
+            signal.notify();
+        }
+    }
+
+    pub(crate) fn note_loose_mutation(&self) {
+        self.loose_mutation_generation
+            .fetch_add(1, Ordering::Release);
+        self.notify_online_gc_state_changed();
+    }
+
+    /// O(1) in-memory fingerprint of loose-block and staging state for online
+    /// GC's persistent state-change gate.
+    pub(crate) fn loose_block_fingerprint(&self) -> u64 {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"tofu-db:online-gc:loose-fp:v1\0");
+        hasher.update(
+            &self
+                .loose_mutation_generation
+                .load(Ordering::Acquire)
+                .to_le_bytes(),
+        );
+        hasher.update(&self.blocks_written.load(Ordering::Acquire).to_le_bytes());
+        hasher.update(&self.blocks_staged.load(Ordering::Acquire).to_le_bytes());
+        hasher.update(&(self.pending_count.load(Ordering::Acquire) as u64).to_le_bytes());
+        let open_windows = self
+            .publication_windows
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .open
+            .len() as u64;
+        hasher.update(&open_windows.to_le_bytes());
+        let hash = hasher.finalize();
+        u64::from_le_bytes(hash.as_bytes()[..8].try_into().unwrap())
+    }
+
+    /// O(1) in-memory fingerprint of the installed payload catalog, protected
+    /// segments, and parked segment retirements.
+    pub(crate) fn payload_manifest_fingerprint(&self) -> io::Result<([u8; 32], usize)> {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"tofu-db:online-gc:payload-fp:v1\0");
+        hasher.update(
+            &self
+                .installed_payload_catalog_publication
+                .load(Ordering::Acquire)
+                .to_le_bytes(),
+        );
+        let segments_len = {
+            let manifest = self
+                .payload_manifest
+                .read()
+                .map_err(|_| io::Error::other("payload manifest lock was poisoned"))?;
+            match manifest.as_ref() {
+                Some(manifest) => {
+                    hasher.update(&(manifest.segments.len() as u64).to_le_bytes());
+                    for seg in &manifest.segments {
+                        hasher.update(seg.segment_id.as_bytes());
+                        hasher.update(&seg.file_bytes.to_le_bytes());
+                    }
+                    manifest.segments.len()
+                }
+                None => {
+                    hasher.update(&0_u64.to_le_bytes());
+                    0
+                }
+            }
+        };
+        let mut protected = self.protected_segment_ids()?;
+        protected.sort_unstable();
+        protected.dedup();
+        hasher.update(&(protected.len() as u64).to_le_bytes());
+        for seg_id in protected {
+            hasher.update(seg_id.as_bytes());
+        }
+        Ok((*hasher.finalize().as_bytes(), segments_len))
+    }
+
+    pub(crate) fn has_parked_segment_retirements(&self) -> bool {
+        self.payload_segments
+            .as_ref()
+            .and_then(|store| store.deferred_retirement_ids().ok())
+            .is_some_and(|ids| !ids.is_empty())
     }
 
     /// Every block an open publication window holds, for one online-GC
@@ -2416,6 +2530,7 @@ impl BlockStore {
         };
         self.blocks_written.fetch_add(1, Ordering::Relaxed);
         self.bytes_written.fetch_add(encoded_len, Ordering::Relaxed);
+        self.note_loose_mutation();
         Ok(true)
     }
 
@@ -2472,6 +2587,7 @@ impl BlockStore {
         sync_directory_barrier(self.vfs.as_ref(), &directory)?;
         self.blocks_written.fetch_add(1, Ordering::Relaxed);
         self.bytes_written.fetch_add(encoded_len, Ordering::Relaxed);
+        self.note_loose_mutation();
         {
             let mut pending = self
                 .pending
@@ -4965,6 +5081,7 @@ impl BlockStore {
         }
         if publication != installed {
             self.notify_catalog_location_wake();
+            self.notify_online_gc_state_changed();
         }
         crate::engine_log::info(
             "catalog_locations",
@@ -6285,6 +6402,7 @@ impl BlockStore {
                 }
             }
             self.notify_catalog_location_wake();
+            self.notify_online_gc_state_changed();
         }
         // Coverage bookkeeping only; a poisoned lock fails every later probe.
         let replaced_meanwhile = match self.packed_filter.write() {
@@ -6401,7 +6519,11 @@ impl BlockStore {
         let Some(store) = self.payload_segments.as_ref() else {
             return Ok(0);
         };
-        store.sweep_deferred_retirement_with(delay)
+        let reclaimed = store.sweep_deferred_retirement_with(delay)?;
+        if reclaimed > 0 {
+            self.notify_online_gc_state_changed();
+        }
+        Ok(reclaimed)
     }
 
     pub(crate) fn verify_payload_segment(
@@ -6772,6 +6894,7 @@ impl BlockStore {
             self.vfs.as_ref(),
             candidate.path.parent().expect("validated shard parent"),
         )?;
+        self.note_loose_mutation();
         Ok(file_bytes)
     }
 
@@ -6840,6 +6963,7 @@ impl BlockStore {
             }
             if removed_file {
                 self.sync_block_shard(ids[0])?;
+                self.note_loose_mutation();
             }
         }
         Ok(metrics)
@@ -6867,7 +6991,11 @@ impl BlockStore {
             pending.remove(id);
             self.sync_pending_count(&pending);
         }
-        self.unlink_loose_noting_absent(id, absent)
+        let removed = self.unlink_loose_noting_absent(id, absent)?;
+        if !matches!(removed, LooseRemoval::Kept) {
+            self.note_loose_mutation();
+        }
+        Ok(removed)
     }
 
     /// Makes the unlinks in `id`'s shard directory, and in the overflow leaves

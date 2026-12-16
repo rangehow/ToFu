@@ -49,6 +49,7 @@ use crate::execution_host::compaction_worker::{
 use crate::execution_host::engine::{EnginePorts, EnginePortsFactory};
 use crate::execution_host::error::HostError;
 use crate::execution_host::ops::StartRequest;
+use crate::execution_host::storage_fence::StorageReadinessFence;
 use tofu_front_host::push::hub::PushHub;
 
 mod headless;
@@ -88,6 +89,7 @@ pub struct NativeEnginePortsFactory {
     paid_headless_admitter: Option<Arc<PaidHeadlessAdmitter>>,
     compaction_pool: std::sync::OnceLock<Arc<ResidentCompactionWorker>>,
     push_hub: Option<Arc<PushHub>>,
+    storage_fence: Arc<StorageReadinessFence>,
     pending_lifecycle_tails: Mutex<
         HashMap<
             String,
@@ -120,6 +122,7 @@ impl NativeEnginePortsFactory {
             paid_headless_admitter: None,
             compaction_pool: std::sync::OnceLock::new(),
             push_hub: None,
+            storage_fence: StorageReadinessFence::shared(),
             pending_lifecycle_tails: Mutex::new(HashMap::new()),
         }
     }
@@ -322,6 +325,17 @@ impl NativeEnginePortsFactory {
     pub fn with_push_hub(mut self, push_hub: Arc<PushHub>) -> Self {
         self.push_hub = Some(push_hub);
         self
+    }
+
+    /// Attach a shared storage readiness/drain fence used by background
+    /// storage pollers (such as DAG lease pulse threads) spawned by this factory.
+    pub fn with_storage_readiness_fence(mut self, fence: Arc<StorageReadinessFence>) -> Self {
+        self.storage_fence = fence;
+        self
+    }
+
+    pub fn storage_readiness_fence(&self) -> Arc<StorageReadinessFence> {
+        Arc::clone(&self.storage_fence)
     }
 
     fn model_routing_config_dir(&self) -> PathBuf {
@@ -1697,12 +1711,13 @@ impl EnginePortsFactory for NativeEnginePortsFactory {
                 i64::try_from(task.identity.owner_user_id),
             ) {
                 tools = tools.with_dag_pulse(
-                    crate::execution_host::dag_pulse::DispatchLeasePulse::start(
+                    crate::execution_host::dag_pulse::DispatchLeasePulse::start_with_fence(
                         Arc::clone(client),
                         owner,
                         project.to_owned(),
                         node_id.to_owned(),
                         task.identity.conversation_id.clone(),
+                        Arc::clone(&self.storage_fence),
                     ),
                 );
             }

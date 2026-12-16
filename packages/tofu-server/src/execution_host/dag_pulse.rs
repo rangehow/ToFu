@@ -23,6 +23,26 @@ use tofu_core_rs::engine::tools::{DagPulseSink, ToolStepPulse};
 use tofu_project::topology_tracker::{record_worker_step_heartbeat, DagTaskNode, TaskNodeState};
 use tofu_storage_client::StorageV2Client;
 
+use crate::execution_host::storage_fence::{
+    FenceDecision, StorageReadinessFence, TransientFailureAction,
+};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PulseError {
+    Storage { code: String, message: String },
+    Other(String),
+}
+
+impl std::fmt::Display for PulseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PulseError::Storage { message, .. } | PulseError::Other(message) => {
+                f.write_str(message)
+            }
+        }
+    }
+}
+
 /// Same bound as the API-side CAS publisher.
 const MAX_HEAD_CAS_RETRIES: usize = 8;
 
@@ -89,7 +109,7 @@ fn read_node(
     owner: i64,
     project_path: &str,
     id: &str,
-) -> Result<Option<(i64, Value)>, String> {
+) -> Result<Option<(i64, Value)>, PulseError> {
     let mut query = payload(owner, project_path);
     query.insert(
         "collection".to_owned(),
@@ -98,7 +118,10 @@ fn read_node(
     query.insert("id".to_owned(), Value::String(id.to_owned()));
     let raw = client
         .query("project.dispatch.get", Some(&query), None, None)
-        .map_err(|error| format!("get task node {id}: {}", error.message))?;
+        .map_err(|error| PulseError::Storage {
+            code: error.code,
+            message: format!("get task node {id}: {}", error.message),
+        })?;
     if raw.is_null() {
         return Ok(None);
     }
@@ -137,7 +160,7 @@ fn heartbeat_once(
     tool_name: Option<String>,
     touched_files_delta: u32,
     now_ms: i64,
-) -> Result<bool, String> {
+) -> Result<bool, PulseError> {
     for attempt in 1..=MAX_HEAD_CAS_RETRIES {
         let Some((version, value)) = read_node(client, owner, project_path, node_id)? else {
             return Ok(false);
@@ -149,7 +172,8 @@ fn heartbeat_once(
             tool_name.clone(),
             touched_files_delta,
             now_ms,
-        )?
+        )
+        .map_err(PulseError::Other)?
         else {
             return Ok(false);
         };
@@ -162,7 +186,7 @@ fn heartbeat_once(
                 "id": plan.node_id,
                 "expected_version": plan.expected_version,
                 "value": serde_json::to_value(&plan.node)
-                    .map_err(|error| format!("serialize node: {error}"))?,
+                    .map_err(|error| PulseError::Other(format!("serialize node: {error}")))?,
             }]),
         );
         match client.command("project.dispatch.commit", Some(&commit), None, None) {
@@ -171,9 +195,16 @@ fn heartbeat_once(
                 std::thread::sleep(std::time::Duration::from_millis(3 * attempt as u64));
             }
             Err(error) if error.code == "database_conflict" => {
-                return Err("lease heartbeat CAS did not converge".to_owned());
+                return Err(PulseError::Other(
+                    "lease heartbeat CAS did not converge".to_owned(),
+                ));
             }
-            Err(error) => return Err(format!("lease heartbeat commit: {}", error.message)),
+            Err(error) => {
+                return Err(PulseError::Storage {
+                    code: error.code,
+                    message: format!("lease heartbeat commit: {}", error.message),
+                });
+            }
         }
     }
     Ok(false)
@@ -194,6 +225,24 @@ impl DispatchLeasePulse {
         node_id: String,
         conversation_id: String,
     ) -> Arc<Self> {
+        Self::start_with_fence(
+            client,
+            owner_user_id,
+            project_path,
+            node_id,
+            conversation_id,
+            StorageReadinessFence::shared(),
+        )
+    }
+
+    pub fn start_with_fence(
+        client: Arc<StorageV2Client>,
+        owner_user_id: i64,
+        project_path: String,
+        node_id: String,
+        conversation_id: String,
+        storage_fence: Arc<StorageReadinessFence>,
+    ) -> Arc<Self> {
         let (tx, rx): (Sender<(String, u32)>, Receiver<(String, u32)>) = mpsc::channel();
         let thread_conversation = conversation_id.clone();
         let tx = match std::thread::Builder::new()
@@ -206,6 +255,7 @@ impl DispatchLeasePulse {
                     project_path,
                     node_id,
                     thread_conversation,
+                    storage_fence,
                 )
             }) {
             Ok(_) => Some(tx),
@@ -243,6 +293,7 @@ impl DispatchLeasePulse {
             delta,
             now_ms(),
         )
+        .map_err(|error| error.to_string())
     }
 }
 
@@ -253,27 +304,80 @@ fn drain_pulses(
     project_path: String,
     node_id: String,
     conversation_id: String,
+    fence: Arc<StorageReadinessFence>,
 ) {
+    drain_pulses_with(
+        rx,
+        &fence,
+        |tool, delta| {
+            heartbeat_once(
+                &client,
+                owner_user_id,
+                &project_path,
+                &node_id,
+                &conversation_id,
+                Some(tool.to_owned()),
+                delta,
+                now_ms(),
+            )
+            .map(|_| ())
+        },
+        |msg| eprintln!("{msg}"),
+    );
+}
+
+fn drain_pulses_with<Publish, Log>(
+    rx: Receiver<(String, u32)>,
+    fence: &StorageReadinessFence,
+    mut publish: Publish,
+    mut log: Log,
+) where
+    Publish: FnMut(&str, u32) -> Result<(), PulseError>,
+    Log: FnMut(&str),
+{
     while let Ok((first_tool, first_delta)) = rx.recv() {
         // Coalesce a burst: keep the last tool name and sum the touched-file
         // deltas across every pulse in the batch so no file edit is lost.
         let mut last = first_tool;
         let mut total_delta = first_delta;
-        while let Ok((next_tool, next_delta)) = rx.try_recv() {
-            last = next_tool;
-            total_delta = total_delta.saturating_add(next_delta);
-        }
-        if let Err(error) = heartbeat_once(
-            &client,
-            owner_user_id,
-            &project_path,
-            &node_id,
-            &conversation_id,
-            Some(last),
-            total_delta,
-            now_ms(),
-        ) {
-            eprintln!("tofu-server execution_host: DAG lease pulse failed: {error}");
+        loop {
+            while let Ok((next_tool, next_delta)) = rx.try_recv() {
+                last = next_tool;
+                total_delta = total_delta.saturating_add(next_delta);
+            }
+            if fence.wait_until_ready() == FenceDecision::Draining {
+                return;
+            }
+            match publish(&last, total_delta) {
+                Ok(()) => {
+                    fence.mark_ready();
+                    break;
+                }
+                Err(PulseError::Storage { code, message }) => {
+                    match fence.report_transient_failure(&code, &message) {
+                        Some(TransientFailureAction::LogOnceAndWait { generation }) => {
+                            log(&format!(
+                                "tofu-server execution_host: storage unavailable during DAG lease pulse \
+                                 (reconnect window {generation}); suspending until ready: {message}"
+                            ));
+                        }
+                        Some(TransientFailureAction::WaitSilently { .. }) => {}
+                        Some(TransientFailureAction::Draining) => return,
+                        None => {
+                            log(&format!(
+                                "tofu-server execution_host: DAG lease pulse failed: {message}"
+                            ));
+                            break;
+                        }
+                    }
+                }
+                Err(PulseError::Other(message)) => {
+                    log(&format!(
+                        "tofu-server execution_host: DAG lease pulse failed: {message}"
+                    ));
+                    break;
+                }
+            }
         }
     }
 }
@@ -418,5 +522,92 @@ mod tests {
             touched_files_delta_for_pulse(&pulse("grep_search", false)),
             0
         );
+    }
+
+    #[test]
+    fn drain_pulses_suspends_during_storage_restart_and_coalesces_until_ready() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Mutex;
+
+        let fence = StorageReadinessFence::shared();
+        let (tx, rx) = mpsc::channel();
+        let storage_down = Arc::new(AtomicBool::new(true));
+        let delivered = Arc::new(Mutex::new(Vec::<(String, u32)>::new()));
+        let logs = Arc::new(Mutex::new(Vec::<String>::new()));
+
+        let f_worker = Arc::clone(&fence);
+        let down_worker = Arc::clone(&storage_down);
+        let del_worker = Arc::clone(&delivered);
+        let logs_worker = Arc::clone(&logs);
+        let worker = std::thread::spawn(move || {
+            drain_pulses_with(
+                rx,
+                &f_worker,
+                |tool, delta| {
+                    if down_worker.load(Ordering::SeqCst) {
+                        Err(PulseError::Storage {
+                            code: "database_unavailable".to_owned(),
+                            message: "storage.v2 transport closed before dispatch".to_owned(),
+                        })
+                    } else {
+                        del_worker.lock().unwrap().push((tool.to_owned(), delta));
+                        Ok(())
+                    }
+                },
+                |msg| logs_worker.lock().unwrap().push(msg.to_owned()),
+            );
+        });
+
+        tx.send(("edit_file".to_owned(), 1)).unwrap();
+        while !matches!(
+            fence.state(),
+            crate::execution_host::storage_fence::StorageReadinessState::Reconnecting { .. }
+        ) {
+            std::thread::yield_now();
+        }
+        // Additional tool pulses during outage coalesce without spinning or logging.
+        tx.send(("write_file".to_owned(), 1)).unwrap();
+        tx.send(("apply_patch".to_owned(), 1)).unwrap();
+
+        storage_down.store(false, Ordering::SeqCst);
+        fence.mark_ready();
+        drop(tx);
+        worker.join().unwrap();
+
+        assert_eq!(
+            *delivered.lock().unwrap(),
+            vec![("apply_patch".to_owned(), 3)],
+            "pulses queued during outage must coalesce into one commit on recovery"
+        );
+        assert_eq!(
+            logs.lock().unwrap().len(),
+            1,
+            "storage restart outage must emit exactly one transition log"
+        );
+    }
+
+    #[test]
+    fn drain_pulses_exits_quietly_when_fence_drains() {
+        use std::sync::Mutex;
+
+        let fence = StorageReadinessFence::shared();
+        fence.begin_drain("planned_shutdown");
+        let (tx, rx) = mpsc::channel();
+        let logs = Arc::new(Mutex::new(Vec::<String>::new()));
+
+        let f_worker = Arc::clone(&fence);
+        let logs_worker = Arc::clone(&logs);
+        let worker = std::thread::spawn(move || {
+            drain_pulses_with(
+                rx,
+                &f_worker,
+                |_, _| panic!("must not call storage while draining"),
+                |msg| logs_worker.lock().unwrap().push(msg.to_owned()),
+            );
+        });
+
+        tx.send(("write_file".to_owned(), 1)).unwrap();
+        worker.join().unwrap();
+        assert!(logs.lock().unwrap().is_empty());
     }
 }

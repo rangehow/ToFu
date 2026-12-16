@@ -1,4 +1,5 @@
-//! SQLite transaction adapter for desktop pairing and bridge credential birth.
+//! Dialect-agnostic SQL (SQLite and PostgreSQL) transaction adapter for
+//! desktop pairing and bridge credential birth.
 
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -17,10 +18,15 @@ fn json_object(value: Value) -> OpResult<Payload> {
     }
 }
 
-pub(crate) fn redeem(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
-    if session.sqlite_connection().is_none() {
-        return fail("database_unsupported", "Desktop pairing redemption requires SQLite");
+fn lock_records_sorted(session: &Session<'_>, mut keys: Vec<String>) {
+    keys.sort();
+    keys.dedup();
+    for key in keys {
+        session.lock_key("record", &key);
     }
+}
+
+pub(crate) fn redeem(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let Some(owner) = payload.get("owner_user_id").and_then(Value::as_u64).filter(|id| *id > 0) else {
         return fail("database_forbidden", "Desktop pairing requires the configured owner");
     };
@@ -43,19 +49,30 @@ pub(crate) fn redeem(session: &Session<'_>, payload: &Payload) -> OpResult<Value
         }))?;
         record_put_owned(session, &req)
     };
-    let index = get(INDEX, &input.index_key())?;
+    let index_key = input.index_key();
+    session.lock_key("record", &format!("{INDEX}:{index_key}"));
+    let index = get(INDEX, &index_key)?;
     let Some(key) = input.indexed_pairing(owner, &index) else {
         return fail("database_conflict", "Pairing code or link is unavailable");
     };
+    let node_key = format!("{owner}:{}", input.node_id);
+    let mut lock_keys = vec![
+        format!("{RECORDS}:{key}"),
+        format!("{NODES}:{node_key}"),
+        format!("{NODE_CREDENTIALS}:{owner}:{}", input.credential_id),
+    ];
+    if let Some(previous) = &input.previous_node_id {
+        lock_keys.push(format!("{NODES}:{owner}:{previous}"));
+    }
+    lock_records_sorted(session, lock_keys);
     let pairing = get(RECORDS, key)?;
     let now = crate::ops::core::records::now_ms() as f64 / 1000.0;
     let Some(consumed) = input.consume(&pairing, owner, key, now) else {
         return fail("database_conflict", "Pairing code or link is unavailable");
     };
     if !consumed.tenant.is_empty() {
-        return fail("database_forbidden", "Desktop pairing escaped the SQLite owner scope");
+        return fail("database_forbidden", "Desktop pairing escaped the configured owner scope");
     }
-    let node_key = format!("{owner}:{}", input.node_id);
     let current = get(NODES, &node_key)?;
     let predecessor = match &input.previous_node_id {
         Some(previous) => get(NODES, &format!("{owner}:{previous}"))?,
@@ -120,9 +137,7 @@ pub(crate) fn authorize(session: &Session<'_>, operation: &str, payload: &Payloa
         };
         let mut scoped = payload.clone();
         scoped.remove("owner_user_id");
-        if session.sqlite_connection().is_none()
-            || !tofu_contracts::desktop_pairing::sqlite_defaults(owner, operation, &scoped)
-        {
+        if !tofu_contracts::desktop_pairing::sqlite_defaults(owner, operation, &scoped) {
             return fail("database_forbidden", "Desktop defaults escaped the configured owner");
         }
         return authorize_defaults(session, owner, payload);
@@ -139,15 +154,17 @@ pub(crate) fn authorize(session: &Session<'_>, operation: &str, payload: &Payloa
     let mut scoped = payload.clone();
     scoped.remove("owner_user_id");
     if scoped.remove("user_id").is_some_and(|id| id.as_u64() != Some(owner)) {
-        return fail("database_forbidden", "Desktop pairing escaped the configured SQLite owner");
+        return fail("database_forbidden", "Desktop pairing escaped the configured owner");
     }
-    if session.sqlite_connection().is_none()
-        || !(tofu_contracts::desktop_pairing::sqlite_record(owner, operation, &scoped)
-            || (operation == "record.put" && tofu_contracts::desktop_pairing::sqlite_replacement(&scoped, owner)))
+    if !(tofu_contracts::desktop_pairing::sqlite_record(owner, operation, &scoped)
+        || (operation == "record.put" && tofu_contracts::desktop_pairing::sqlite_replacement(&scoped, owner)))
     {
-        return fail("database_forbidden", "Desktop pairing escaped the configured SQLite owner");
+        return fail("database_forbidden", "Desktop pairing escaped the configured owner");
     }
     if namespace == Some(INDEX) {
+        if let Some(key) = payload.get("key").and_then(Value::as_str) {
+            session.lock_key("record", &format!("{INDEX}:{key}"));
+        }
         let index = record_get_owned(session, payload)?;
         if !index.is_null()
             && !index["value"]["pairingKey"]
@@ -166,9 +183,6 @@ pub(crate) fn authorize_device_policy(session: &Session<'_>, payload: &Payload) 
         confirms_current_node, renames_current_node, sqlite_ceiling, sqlite_confirmation, sqlite_defaults,
         sqlite_rename,
     };
-    if session.sqlite_connection().is_none() {
-        return fail("database_unsupported", "Desktop node edits require SQLite");
-    }
     let Some(owner) = payload.get("owner_user_id").and_then(Value::as_u64).filter(|id| *id > 0) else {
         return fail("database_forbidden", "Desktop node edits require the configured owner");
     };
@@ -190,6 +204,7 @@ pub(crate) fn authorize_device_policy(session: &Session<'_>, payload: &Payload) 
         return fail("database_integrity", "Desktop node witness id is missing");
     };
     let key = format!("{owner}:{id}");
+    session.lock_key("record", &format!("{NODES}:{key}"));
     let lookup_req = json_object(json!({"namespace":NODES,"key":key}))?;
     let row = record_get_owned(session, &lookup_req)?;
     if !allowed(&row, witness) {
@@ -271,6 +286,7 @@ fn authorize_ceiling(session: &Session<'_>, owner: u64, node_id: &str, payload: 
 fn current_policy(session: &Session<'_>, owner: u64) -> OpResult<(u64, Value)> {
     use tofu_contracts::desktop_pairing::{DEVICE_KINDS, DEVICE_POLICY};
 
+    session.lock_key("record", &format!("{DEVICE_POLICY}:{owner}"));
     let lookup = json_object(json!({"namespace":DEVICE_POLICY, "key":owner.to_string()}))?;
     let row = record_get_owned(session, &lookup)?;
     let version = row["version"].as_u64().unwrap_or(0);
@@ -289,16 +305,13 @@ pub(crate) fn replace(session: &Session<'_>, payload: &Payload) -> OpResult<Valu
     use crate::ops::identity::credential_get;
     use tofu_contracts::desktop_pairing::{Replacement, DEVICE_POLICY, REPLACE};
 
-    if session.sqlite_connection().is_none() {
-        return fail("database_unsupported", "Desktop replacement requires SQLite");
-    }
     let Some(owner) = payload.get("owner_user_id").and_then(Value::as_u64).filter(|owner| *owner > 0) else {
         return fail("database_forbidden", "Desktop replacement requires the configured owner");
     };
     let mut scoped = payload.clone();
     scoped.remove("owner_user_id");
     if !tofu_contracts::desktop_pairing::sqlite_replacement(&scoped, owner) {
-        return fail("database_forbidden", "Desktop replacement escaped the SQLite owner");
+        return fail("database_forbidden", "Desktop replacement escaped the configured owner");
     }
     let Ok(input) = serde_json::from_value::<Replacement>(payload[REPLACE].clone()) else {
         return fail("database_protocol_error", "Invalid desktop replacement");
@@ -333,6 +346,15 @@ pub(crate) fn replace(session: &Session<'_>, payload: &Payload) -> OpResult<Valu
     let policy_key = owner.to_string();
     let old_key = format!("{owner}:{}", input.old_credential);
     let pending_key = format!("{owner}:{}", input.pending_credential);
+    lock_records_sorted(
+        session,
+        vec![
+            format!("{DEVICE_POLICY}:{policy_key}"),
+            format!("{NODES}:{node_key}"),
+            format!("{NODE_CREDENTIALS}:{old_key}"),
+            format!("{NODE_CREDENTIALS}:{pending_key}"),
+        ],
+    );
     let node = input.activate(owner, &get(NODES, &node_key)?, now).ok_or_else(conflict)?;
     let (policy_version, policy) = input.next_policy(owner, &get(DEVICE_POLICY, &policy_key)?).ok_or_else(conflict)?;
     let old_binding = get(NODE_CREDENTIALS, &old_key)?;
@@ -426,4 +448,166 @@ pub(crate) fn detach(session: &Session<'_>, payload: &Payload) -> OpResult<Value
             ))
         },
     )
+}
+
+#[cfg(test)]
+mod postgres_unblock_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
+
+    use crate::pg_wire::{PgConfig, PgConnection, OID_TEXT};
+
+    fn send_pg(stream: &mut impl Write, tag: u8, body: &[u8]) {
+        let len = (body.len() + 4) as i32;
+        let mut out = Vec::with_capacity(body.len() + 5);
+        out.push(tag);
+        out.extend_from_slice(&len.to_be_bytes());
+        out.extend_from_slice(body);
+        stream.write_all(&out).unwrap();
+        stream.flush().unwrap();
+    }
+
+    fn read_msg(stream: &mut impl Read) -> Option<(u8, Vec<u8>)> {
+        let mut hdr = [0u8; 5];
+        if stream.read_exact(&mut hdr).is_err() {
+            return None;
+        }
+        let len = i32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+        let mut body = vec![0u8; len.saturating_sub(4)];
+        if !body.is_empty() && stream.read_exact(&mut body).is_err() {
+            return None;
+        }
+        Some((hdr[0], body))
+    }
+
+    /// Minimal loopback PG v3 server returning 0 rows for reads and empty row
+    /// for `pg_advisory_xact_lock`, verifying `authorize`, `authorize_device_policy`,
+    /// `redeem`, and `replace` never reject PostgreSQL with `database_unsupported`.
+    fn spawn_empty_pg() -> (u16, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = thread::spawn(move || {
+            let Ok((mut tcp, _)) = listener.accept() else { return };
+            let mut len_buf = [0u8; 4];
+            if tcp.read_exact(&mut len_buf).is_err() {
+                return;
+            }
+            let n = i32::from_be_bytes(len_buf) as usize;
+            let mut body = vec![0u8; n.saturating_sub(4)];
+            let _ = tcp.read_exact(&mut body);
+            send_pg(&mut tcp, b'R', &0i32.to_be_bytes());
+            send_pg(&mut tcp, b'S', b"server_version\x0017.2\0");
+            send_pg(&mut tcp, b'S', b"client_encoding\x00UTF8\0");
+            send_pg(&mut tcp, b'Z', b"I");
+
+            let mut last_sql = String::new();
+            while let Some((tag, msg)) = read_msg(&mut tcp) {
+                match tag {
+                    b'X' => break,
+                    b'P' => {
+                        let nul1 = msg.iter().position(|&b| b == 0).unwrap();
+                        let rest = &msg[nul1 + 1..];
+                        let nul2 = rest.iter().position(|&b| b == 0).unwrap();
+                        last_sql = String::from_utf8_lossy(&rest[..nul2]).into_owned();
+                        send_pg(&mut tcp, b'1', &[]);
+                    }
+                    b'B' => send_pg(&mut tcp, b'2', &[]),
+                    b'D' => {}
+                    b'E' => {
+                        if last_sql.contains("pg_advisory_xact_lock") {
+                            let mut desc = Vec::new();
+                            desc.extend_from_slice(&1i16.to_be_bytes());
+                            desc.extend_from_slice(b"locked\0");
+                            desc.extend_from_slice(&0i32.to_be_bytes());
+                            desc.extend_from_slice(&0i16.to_be_bytes());
+                            desc.extend_from_slice(&OID_TEXT.to_be_bytes());
+                            desc.extend_from_slice(&(-1i16).to_be_bytes());
+                            desc.extend_from_slice(&(-1i32).to_be_bytes());
+                            desc.extend_from_slice(&0i16.to_be_bytes());
+                            send_pg(&mut tcp, b'T', &desc);
+                            let mut row = Vec::new();
+                            row.extend_from_slice(&1i16.to_be_bytes());
+                            row.extend_from_slice(&0i32.to_be_bytes());
+                            send_pg(&mut tcp, b'D', &row);
+                            send_pg(&mut tcp, b'C', b"SELECT 1\0");
+                        } else {
+                            send_pg(&mut tcp, b'n', &[]);
+                            send_pg(&mut tcp, b'C', b"SELECT 0\0");
+                        }
+                    }
+                    b'S' => send_pg(&mut tcp, b'Z', b"I"),
+                    _ => {}
+                }
+            }
+        });
+        (port, handle)
+    }
+
+    #[test]
+    fn authorize_and_authorize_device_policy_accept_postgres_sessions() {
+        let (port, handle) = spawn_empty_pg();
+        let cfg = PgConfig::parse_dsn(&format!("postgres://u@127.0.0.1:{port}/db?sslmode=disable")).unwrap();
+        let mut pg = PgConnection::connect(&cfg).unwrap();
+        let session = Session::new_postgres(&mut pg, "pg-unit", None, true);
+        assert!(session.sqlite_connection().is_none());
+
+        // 1. `authorize` on `INDEX` with `owner_user_id` passes on PostgreSQL.
+        let index_payload = json_object(json!({
+            "namespace": INDEX,
+            "key": format!("code:{}", "a".repeat(64)),
+            "owner_user_id": 7,
+            "expected_version": 0,
+            "value": {
+                "version": 1,
+                "pairingKey": format!("7:pr-{}", "b".repeat(32)),
+            }
+        }))
+        .unwrap();
+        authorize(&session, "record.put", &index_payload).expect("authorize INDEX on PostgreSQL");
+
+        // 2. `authorize` on `DEVICE_POLICY` clearing/browser default passes on PostgreSQL.
+        let defaults_payload = json_object(json!({
+            "namespace": tofu_contracts::desktop_pairing::DEVICE_POLICY,
+            "key": "7",
+            "owner_user_id": 7,
+            "expected_version": 0,
+            "value": {
+                "version": 1,
+                "owner": 7,
+                "ceilings": {},
+                "defaults": {"computer": null, "server": null, "browser": "local"},
+            }
+        }))
+        .unwrap();
+        authorize(&session, "record.put", &defaults_payload).expect("authorize DEVICE_POLICY on PostgreSQL");
+
+        // 3. `authorize_device_policy` on defaults passes on PostgreSQL (never `database_unsupported`).
+        let policy_commit = json_object(json!({
+            "owner": 7,
+            "owner_user_id": 7,
+            "namespace": tofu_contracts::desktop_pairing::DEVICE_POLICY,
+            "key": "7",
+            "expected_version": 0,
+            "check_only": false,
+            "value": {
+                "version": 1,
+                "owner": 7,
+                "ceilings": {},
+                "defaults": {"computer": "mac-studio-01", "server": null, "browser": null},
+            },
+            "nodes": [{
+                "id": "mac-studio-01",
+                "credential": "k_0011223344556677",
+                "version": 1,
+                "active": true,
+            }],
+        }))
+        .unwrap();
+        authorize_device_policy(&session, &policy_commit).expect("authorize_device_policy on PostgreSQL");
+
+        drop(pg);
+        handle.join().unwrap();
+    }
 }

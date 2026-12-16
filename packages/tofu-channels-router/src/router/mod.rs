@@ -10,7 +10,13 @@ pub mod portfolio;
 pub mod relay_forwarding;
 pub mod role_policy;
 pub mod scoped_directive;
+pub mod sweep_fence;
 pub mod watchdog;
+
+pub use sweep_fence::{
+    is_storage_restart_error, GuardedSweepResult, RouterSweepFence, SweepErrorAction,
+    SweepFenceState, SweepGateOutcome,
+};
 
 use serde_json::Value;
 

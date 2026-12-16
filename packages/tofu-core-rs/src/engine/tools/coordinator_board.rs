@@ -64,7 +64,7 @@ pub(in crate::engine) fn specification() -> &'static Value {
             "type": "function",
             "function": {
                 "name": NAME,
-                "description": "Read or update this Coordinator's durable task board. Use changes for exact-title edits, or read the complete board before replacing tasks.",
+                "description": "Read or update this Coordinator's durable task board. Use changes for exact-title edits, remove_titles in patch mode to remove obsolete rows, prune_terminal=true to archive all completed/cancelled rows into durable task history in one call, prune_orphaned_dispatches=true to clear verified dead/missing active_dispatch rows, or read={} before replacing tasks.",
                 "parameters": parameters,
             },
         })
@@ -167,6 +167,222 @@ pub(super) fn execute(
         Ok(output) => result(output),
         Err(tool_run) => tool_run,
     }
+}
+
+fn collect_orphaned_active_dispatch_ids(
+    ctx: &StorageToolContext<'_>,
+    scope: &tofu_contracts::coordinator_report::ReportScope,
+    old_board: &Value,
+) -> HashSet<String> {
+    let mut candidate_ids: HashSet<String> = HashSet::new();
+    if let Some(tasks) = old_board.get("tasks").and_then(Value::as_array) {
+        for task in tasks {
+            let status = task.get("status").and_then(Value::as_str).unwrap_or("");
+            if !matches!(status, "pending" | "in_progress") {
+                continue;
+            }
+            if task.pointer("/blocker/kind").and_then(Value::as_str) == Some("active_dispatch") {
+                if let Some(aid) = task
+                    .pointer("/blocker/assignmentId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    candidate_ids.insert(aid.to_owned());
+                }
+            }
+        }
+    }
+    if candidate_ids.is_empty() {
+        return HashSet::new();
+    }
+
+    let (jobs_available, live_tasks, live_convs) =
+        match super::coordination_runtime::list_active_conversation_jobs(
+            ctx.client,
+            scope.owner,
+            None,
+        ) {
+            Ok(jobs) => {
+                let mut tasks_set = HashSet::new();
+                let mut convs_set = HashSet::new();
+                for job in &jobs {
+                    if let Some(tid) = super::coordination_runtime::job_task_id(job) {
+                        tasks_set.insert(tid.to_owned());
+                    }
+                    if let Some(cid) = super::coordination_runtime::job_conversation_id(job) {
+                        convs_set.insert(cid.to_owned());
+                    }
+                }
+                (true, tasks_set, convs_set)
+            }
+            Err(_) => (false, HashSet::new(), HashSet::new()),
+        };
+
+    let norm_project = super::coordination_runtime::normalize_project_path(&scope.project_path);
+    let mut orphaned = HashSet::new();
+
+    for aid in candidate_ids {
+        // 1. Check canonical `project.worker.assignment.v1`.
+        if let Ok(Some((_, doc, _))) =
+            super::coordination_runtime::find_assignment(ctx.client, scope.owner, &aid)
+        {
+            let doc_project = super::coordination_runtime::normalize_project_path(
+                doc["project_path"].as_str().unwrap_or(""),
+            );
+            if doc_project == norm_project
+                || doc["parent_conversation_id"].as_str() == Some(scope.coordinator_id.as_str())
+            {
+                let status = doc["status"].as_str().unwrap_or("");
+                if matches!(
+                    status,
+                    "completed"
+                        | "done"
+                        | "failed"
+                        | "cancelled"
+                        | "aborted"
+                        | "revoked"
+                        | "rejected"
+                ) {
+                    orphaned.insert(aid);
+                    continue;
+                }
+                let worker_conv = doc["worker_conversation_id"].as_str().unwrap_or("");
+                let task_id = doc["task_id"].as_str().unwrap_or("");
+                let attempt_id = doc["attempt_id"].as_str().unwrap_or("");
+                let derived_task = if task_id.is_empty() && !attempt_id.is_empty() {
+                    format!("conversation-attempt:{attempt_id}")
+                } else {
+                    task_id.to_owned()
+                };
+                let is_live = (!derived_task.is_empty() && live_tasks.contains(&derived_task))
+                    || (!worker_conv.is_empty() && live_convs.contains(worker_conv));
+                if is_live || !jobs_available {
+                    continue;
+                }
+                // Check if the worker conversation still has a queued turn waiting to drain.
+                let has_queued = !worker_conv.is_empty()
+                    && ctx
+                        .client
+                        .query(
+                            "queue.list",
+                            json!({"user_id": scope.owner, "conv_id": worker_conv}).as_object(),
+                            None,
+                            None,
+                        )
+                        .ok()
+                        .and_then(|v| v.as_array().map(|a| !a.is_empty()))
+                        .unwrap_or(false);
+                if has_queued {
+                    continue;
+                }
+                if status == "waiting_dependencies" {
+                    // Keep waiting_dependencies if any prerequisite assignment is still live.
+                    let has_live_dep =
+                        doc.get("waiting_on")
+                            .and_then(Value::as_array)
+                            .is_some_and(|deps| {
+                                deps.iter().filter_map(Value::as_str).any(|dep_id| {
+                                    super::coordination_runtime::find_assignment(
+                                        ctx.client,
+                                        scope.owner,
+                                        dep_id,
+                                    )
+                                    .ok()
+                                    .flatten()
+                                    .is_some_and(
+                                        |(_, dep_doc, _)| {
+                                            let dconv = dep_doc["worker_conversation_id"]
+                                                .as_str()
+                                                .unwrap_or("");
+                                            let dtask = dep_doc["task_id"].as_str().unwrap_or("");
+                                            (!dtask.is_empty() && live_tasks.contains(dtask))
+                                                || (!dconv.is_empty() && live_convs.contains(dconv))
+                                        },
+                                    )
+                                })
+                            });
+                    if has_live_dep {
+                        continue;
+                    }
+                }
+                orphaned.insert(aid);
+                continue;
+            }
+        }
+
+        // 2. Check canonical `project.dispatch` (`assignments` and `task_nodes` collections).
+        if let Ok(row) = super::coordination_runtime::project_dispatch_get(
+            ctx.client,
+            scope.owner,
+            &scope.project_path,
+            "assignments",
+            &aid,
+        ) {
+            if let Some(val) = row.get("value").filter(|v| v.is_object()) {
+                if val.pointer("/grant/revoked").and_then(Value::as_bool) == Some(true)
+                    || val.get("canonicalDelivery").and_then(Value::as_bool) == Some(true)
+                {
+                    orphaned.insert(aid);
+                    continue;
+                }
+                let recipient = val
+                    .pointer("/request/recipientId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let attempt_id = val
+                    .pointer("/execution/attemptId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let task_id = if attempt_id.is_empty() {
+                    String::new()
+                } else {
+                    format!("conversation-attempt:{attempt_id}")
+                };
+                let is_live = (!task_id.is_empty() && live_tasks.contains(&task_id))
+                    || (!recipient.is_empty() && live_convs.contains(recipient));
+                if is_live || !jobs_available {
+                    continue;
+                }
+                orphaned.insert(aid);
+                continue;
+            }
+        }
+        if let Ok(row) = super::coordination_runtime::project_dispatch_get(
+            ctx.client,
+            scope.owner,
+            &scope.project_path,
+            "task_nodes",
+            &aid,
+        ) {
+            if let Some(val) = row.get("value").filter(|v| v.is_object()) {
+                let st = val.get("status").and_then(Value::as_str).unwrap_or("");
+                if matches!(
+                    st,
+                    "completed" | "done" | "failed" | "cancelled" | "aborted" | "revoked"
+                ) {
+                    orphaned.insert(aid);
+                    continue;
+                }
+                let worker_conv = val
+                    .get("workerConversationId")
+                    .or_else(|| val.get("worker_conversation_id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let is_live = !worker_conv.is_empty() && live_convs.contains(worker_conv);
+                if is_live || !jobs_available {
+                    continue;
+                }
+                orphaned.insert(aid);
+                continue;
+            }
+        }
+
+        // 3. Verified missing from both `project.worker.assignment.v1` and `project.dispatch`.
+        orphaned.insert(aid);
+    }
+
+    orphaned
 }
 
 fn run(
@@ -276,8 +492,18 @@ fn run(
         progress::check_board_patch_conflict(before, old_board, args)
             .map_err(|error| reject(error.message))?;
     }
-    let mut board =
-        progress::board_from_update(old_board, args).map_err(|error| reject(error.message))?;
+    let orphaned_ids = if args
+        .get("prune_orphaned_dispatches")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        Some(collect_orphaned_active_dispatch_ids(ctx, scope, old_board))
+    } else {
+        None
+    };
+    let (mut board, patch_summary) =
+        progress::board_from_update_with_orphans(old_board, args, orphaned_ids.as_ref())
+            .map_err(|error| reject(error.message))?;
     static BOARD_SCHEMA: OnceLock<Value> = OnceLock::new();
     let schema = BOARD_SCHEMA
         .get_or_init(|| expand_schema(contract::contract()["$defs"]["progressRequest"].clone()));
@@ -387,15 +613,16 @@ fn run(
                 }
             }
             if !verified {
-                return Err(reject(
-                    "Assignment blockers require a verified current project assignment",
-                ));
+                let task_title = check.get("title").and_then(Value::as_str).unwrap_or("");
+                return Err(reject(format!(
+                    "Assignment blockers require a verified current project assignment (task '{task_title}', assignment '{aid}')"
+                )));
             }
         }
     }
     if board["summary"] == old_board["summary"] && board["tasks"] == old_board["tasks"] {
         adopt(checklist, old_board);
-        return Ok(receipt(false, old_board));
+        return Ok(receipt(false, old_board, &patch_summary));
     }
 
     let now = SystemTime::now()
@@ -540,7 +767,7 @@ fn run(
         *observed = Some(board.clone());
     }
     adopt(checklist, &board);
-    Ok(receipt(true, &board))
+    Ok(receipt(true, &board, &patch_summary))
 }
 
 fn adopt(checklist: &Mutex<Vec<Value>>, board: &Value) {
@@ -549,12 +776,542 @@ fn adopt(checklist: &Mutex<Vec<Value>>, board: &Value) {
         plan["todos"].as_array().cloned().unwrap_or_default();
 }
 
-fn receipt(changed: bool, board: &Value) -> Value {
+fn receipt(changed: bool, board: &Value, patch_summary: &progress::BoardPatchSummary) -> Value {
     let mut plan = progress::plan_from_board(board);
     plan["boardRef"] = json!({"tool":NAME});
-    json!({
+    let mut out = json!({
         "changed":changed, "task_count":board["tasks"].as_array().map_or(0, Vec::len),
         "plan":crate::tools_catalog::todo::render_todo_snapshot(&plan, "Progress"),
         "next_step":"Shown to the human above this chat and kept as your checklist.",
-    })
+    });
+    if !patch_summary.removed_titles.is_empty() {
+        out["pruned_count"] = json!(patch_summary.removed_titles.len());
+        out["pruned_terminal"] = json!(patch_summary.pruned_terminal);
+        out["pruned_orphaned"] = json!(patch_summary.pruned_orphaned);
+        out["removed_titles"] = json!(patch_summary.removed_titles);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+    use std::io::{BufRead, BufReader, PipeWriter};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::thread::{self, JoinHandle};
+    use tofu_db::daemon::{serve_supervised, DaemonConfig};
+    use tofu_db::engine::Engine;
+    use tofu_storage_client::{ClientConfig, KnownCredentialRedactor, StorageV2Client};
+
+    use super::super::coordination_runtime::{
+        binding_key, enqueue_live_turn, normalize_project_path, record_put,
+        COORDINATION_BINDING_NAMESPACE, WORKER_ASSIGNMENT_NAMESPACE,
+    };
+    use super::super::tool_role_policy::SessionRole;
+    use super::super::ProductionToolPort;
+    use crate::engine::ports::ToolPort;
+    use crate::engine::types::ToolCall;
+
+    const TENANT_ID: u64 = 1;
+    const AUTH_SECRET: &[u8] = b"coordinator-board-hygiene-test-secret-01234";
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+
+    struct TestDb {
+        _root: PathBuf,
+        lease: Option<PipeWriter>,
+        worker: Option<JoinHandle<()>>,
+        port: u16,
+        owner: u64,
+    }
+
+    impl TestDb {
+        fn start(label: &str, owner: u64) -> Self {
+            let id = SEQ.fetch_add(1, Ordering::Relaxed);
+            let root = std::env::temp_dir().join(format!(
+                "tofu-coord-board-{label}-{}-{id}",
+                std::process::id()
+            ));
+            let db_dir = root.join("db");
+            std::fs::create_dir_all(&db_dir).unwrap();
+            drop(Engine::initialize(&db_dir).unwrap());
+            let config =
+                DaemonConfig::new(&db_dir, owner, Some(TENANT_ID), &mut AUTH_SECRET.to_vec())
+                    .unwrap();
+            let (reader, lease) = std::io::pipe().unwrap();
+            let (ready, mut writer) = std::io::pipe().unwrap();
+            let worker = thread::spawn(move || {
+                serve_supervised(config, reader, &mut writer).unwrap();
+            });
+            let mut line = String::new();
+            BufReader::new(ready).read_line(&mut line).unwrap();
+            let readiness: Value = serde_json::from_str(&line).unwrap();
+            Self {
+                _root: root,
+                lease: Some(lease),
+                worker: Some(worker),
+                port: readiness["port"].as_u64().unwrap() as u16,
+                owner,
+            }
+        }
+
+        fn client(&self) -> Arc<StorageV2Client> {
+            let client = Arc::new(
+                StorageV2Client::new(ClientConfig::new(
+                    "127.0.0.1",
+                    self.port,
+                    AUTH_SECRET,
+                    self.owner,
+                    Some(TENANT_ID),
+                ))
+                .unwrap(),
+            );
+            client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
+            client
+        }
+    }
+
+    impl Drop for TestDb {
+        fn drop(&mut self) {
+            self.lease.take();
+            if let Some(worker) = self.worker.take() {
+                let _ = worker.join();
+            }
+        }
+    }
+
+    fn create_conv(client: &StorageV2Client, owner: u64, conv_id: &str, project_path: &str) {
+        let now_ms = 1_750_000_000_000u64;
+        client
+            .command(
+                "conversation.create",
+                json!({
+                    "conv_id": conv_id,
+                    "user_id": owner,
+                    "title": format!("Test {conv_id}"),
+                    "created_at": now_ms,
+                    "updated_at": now_ms,
+                    "settings": {
+                        "model": "test-model",
+                        "projectPath": project_path,
+                    },
+                })
+                .as_object(),
+                Some(&format!("create:{conv_id}")),
+                None,
+            )
+            .unwrap();
+    }
+
+    fn start_live_attempt(
+        client: &StorageV2Client,
+        owner: u64,
+        conv_id: &str,
+        project_path: &str,
+        worker_id: &str,
+    ) -> (String, String, String, u64) {
+        let mut cfg = serde_json::Map::new();
+        cfg.insert("model".into(), json!("test-model"));
+        cfg.insert("projectPath".into(), json!(project_path));
+        enqueue_live_turn(
+            client,
+            owner,
+            conv_id,
+            "Run hygiene check",
+            "virtual_user",
+            cfg,
+            None,
+            None,
+            false,
+            false,
+            &format!("enqueue:{conv_id}"),
+        )
+        .unwrap();
+        let turns = client
+            .query(
+                "turn.list",
+                json!({"conversation_id": conv_id, "user_id": owner, "include_projection": false})
+                    .as_object(),
+                None,
+                None,
+            )
+            .unwrap();
+        let reply = turns
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["kind"] == json!("reply"))
+            .unwrap();
+        let turn_id = reply["turnId"].as_str().unwrap().to_owned();
+        let attempt_id = reply["currentAttemptId"].as_str().unwrap().to_owned();
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let mut claimed = None;
+        for round in 0..8 {
+            let claim = client
+                .command(
+                    "worker_job.claim_next",
+                    json!({
+                        "user_id": owner,
+                        "task_kinds": ["conversation-attempt"],
+                        "worker_id": worker_id,
+                        "lease_ms": 300_000,
+                        "now_ms": now_ms + round,
+                    })
+                    .as_object(),
+                    Some(&format!("claim:{conv_id}:{round}")),
+                    None,
+                )
+                .unwrap();
+            if claim["payload"]["conversationId"] == json!(conv_id) {
+                claimed = Some(claim);
+                break;
+            }
+        }
+        let claim = claimed.expect("claimed worker job");
+        let task_id = claim["taskId"].as_str().unwrap().to_owned();
+        let fence = claim["fencingToken"].as_u64().unwrap();
+        client
+            .command(
+                "turn.attempt.start",
+                json!({
+                    "user_id": owner,
+                    "attempt_id": attempt_id,
+                    "task_id": task_id,
+                    "worker_claim": {"worker_id": worker_id, "fencing_token": fence},
+                })
+                .as_object(),
+                Some(&format!("start:{conv_id}")),
+                None,
+            )
+            .unwrap();
+        (turn_id, attempt_id, task_id, fence)
+    }
+
+    fn call_board(port: &ProductionToolPort, args: Value) -> (bool, Value) {
+        let call = ToolCall {
+            id: format!("call-{}", SEQ.fetch_add(1, Ordering::Relaxed)),
+            name: NAME.to_owned(),
+            arguments: args.to_string(),
+        };
+        let cancel = CancelToken::new();
+        match port.run(&call, &cancel) {
+            ToolRun::Finished { output, is_error } => (
+                is_error,
+                serde_json::from_str(&output).unwrap_or_else(|_| json!({ "raw": output })),
+            ),
+            ToolRun::RefusedBeforeEntry { reason } => (true, json!({ "refused": reason })),
+            other => panic!("unexpected ToolRun: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn coordinator_board_patch_remove_prune_terminal_and_orphans_on_350_task_board() {
+        let owner = 501u64;
+        let db = TestDb::start("hygiene-350", owner);
+        let client = db.client();
+        let proj_dir = db._root.join("project-350");
+        std::fs::create_dir_all(&proj_dir).unwrap();
+        let proj_str = normalize_project_path(&proj_dir.to_string_lossy());
+
+        create_conv(&client, owner, "coord-350", &proj_str);
+        create_conv(&client, owner, "worker-live-350", &proj_str);
+        let bkey = binding_key(owner, &proj_str);
+        let binding_rec = record_put(
+            &client,
+            owner,
+            COORDINATION_BINDING_NAMESPACE,
+            &bkey,
+            json!({
+                "owner": owner,
+                "user_id": owner,
+                "projectPath": proj_str,
+                "conversationId": "coord-350",
+                "lifecycleState": "active",
+            }),
+            None,
+            "bind-350",
+        )
+        .unwrap();
+        let binding_rev = binding_rec["version"].as_u64().unwrap();
+
+        let (coord_turn, coord_attempt, coord_task, coord_fence) =
+            start_live_attempt(&client, owner, "coord-350", &proj_str, "coord-worker");
+        let (_w_turn, _w_attempt, live_worker_task, _w_fence) =
+            start_live_attempt(&client, owner, "worker-live-350", &proj_str, "live-worker");
+
+        // 1. Live worker assignment (has an active running job in worker_job.active.list).
+        record_put(
+            &client,
+            owner,
+            WORKER_ASSIGNMENT_NAMESPACE,
+            &format!("{owner}:aid-live"),
+            json!({
+                "assignment_id": "aid-live",
+                "project_path": proj_str,
+                "parent_conversation_id": "coord-350",
+                "worker_conversation_id": "worker-live-350",
+                "task_id": live_worker_task,
+                "status": "running",
+            }),
+            None,
+            "assign-live",
+        )
+        .unwrap();
+        // 2. Terminal assignment (`status: "completed"`).
+        record_put(
+            &client,
+            owner,
+            WORKER_ASSIGNMENT_NAMESPACE,
+            &format!("{owner}:aid-ended"),
+            json!({
+                "assignment_id": "aid-ended",
+                "project_path": proj_str,
+                "parent_conversation_id": "coord-350",
+                "worker_conversation_id": "worker-ended-350",
+                "task_id": "conversation-attempt:ended",
+                "status": "completed",
+            }),
+            None,
+            "assign-ended",
+        )
+        .unwrap();
+        // 3. Zombie assignment that exists when written, then disappears from storage.
+        record_put(
+            &client,
+            owner,
+            WORKER_ASSIGNMENT_NAMESPACE,
+            &format!("{owner}:aid-zombie"),
+            json!({
+                "assignment_id": "aid-zombie",
+                "project_path": proj_str,
+                "parent_conversation_id": "coord-350",
+                "worker_conversation_id": "worker-zombie-350",
+                "task_id": "conversation-attempt:zombie",
+                "status": "running",
+            }),
+            None,
+            "assign-zombie",
+        )
+        .unwrap();
+
+        let scope = tofu_contracts::coordinator_report::ReportScope {
+            owner,
+            project_path: proj_str.clone(),
+            coordinator_id: "coord-350".to_owned(),
+            binding_revision: binding_rev,
+        };
+        let port = ProductionToolPort::new(proj_dir.clone(), owner, coord_task, None, None)
+            .with_storage(Arc::clone(&client), "coord-350".to_owned())
+            .with_data_root(db._root.clone())
+            .with_session_role(SessionRole::ProjectCoordinatorL1)
+            .with_coordinator_report(Binding {
+                accepts_files: false,
+                accepts_board_updates: true,
+                accepts_board_deadlines: false,
+                scope: scope.clone(),
+                turn_id: coord_turn,
+                attempt_id: coord_attempt,
+                worker_claim: tofu_contracts::coordinator_report::WorkerClaim {
+                    worker_id: "coord-worker".to_owned(),
+                    fencing_token: coord_fence,
+                },
+            });
+
+        // Seed a realistic 350-task board:
+        // 250 completed + 40 cancelled + 29 pending + 1 live + 1 ended + 1 zombie + 28 manual in_progress = 350.
+        let mut initial_tasks = Vec::with_capacity(350);
+        for i in 0..250 {
+            initial_tasks.push(json!({"title": format!("Completed #{i}"), "status": "completed"}));
+        }
+        for i in 0..40 {
+            initial_tasks.push(json!({
+                "title": format!("Cancelled #{i}"),
+                "status": "cancelled",
+                "reason": "superseded",
+            }));
+        }
+        for i in 0..29 {
+            initial_tasks.push(json!({
+                "title": format!("Pending #{i}"),
+                "status": "pending",
+                "blocker": {"kind": "next_action", "action": format!("Run step {i}")},
+            }));
+        }
+        initial_tasks.push(json!({
+            "title": "Live worker task",
+            "status": "in_progress",
+            "blocker": {"kind": "active_dispatch", "assignmentId": "aid-live"},
+        }));
+        initial_tasks.push(json!({
+            "title": "Ended dispatch task",
+            "status": "in_progress",
+            "blocker": {"kind": "active_dispatch", "assignmentId": "aid-ended"},
+        }));
+        initial_tasks.push(json!({
+            "title": "Zombie dispatch task",
+            "status": "in_progress",
+            "blocker": {"kind": "active_dispatch", "assignmentId": "aid-zombie"},
+        }));
+        for i in 0..28 {
+            initial_tasks.push(json!({
+                "title": format!("Manual in progress #{i}"),
+                "status": "in_progress",
+                "progress": "active locally",
+            }));
+        }
+        assert_eq!(initial_tasks.len(), 350);
+        let (is_err, res) = call_board(
+            &port,
+            json!({"summary": "350-task bloated board", "tasks": initial_tasks}),
+        );
+        assert!(!is_err, "seeding 350-task board must succeed: {res}");
+        assert_eq!(res["task_count"], json!(350));
+
+        // Delete `aid-zombie` from storage so it becomes an orphaned missing-assignment row.
+        client
+            .command(
+                "record.delete",
+                json!({
+                    "namespace": WORKER_ASSIGNMENT_NAMESPACE,
+                    "key": format!("{owner}:aid-zombie"),
+                    "user_id": owner,
+                })
+                .as_object(),
+                Some("delete-zombie-assignment"),
+                None,
+            )
+            .unwrap();
+
+        // A. Editing an unrelated task OR closing a stale-blocker task must NOT be blocked
+        //    by the existing row carrying expired/missing `aid-zombie` or `aid-ended`!
+        let (is_err, res) = call_board(
+            &port,
+            json!({
+                "changes": [
+                    {"title": "Ended dispatch task", "status": "completed"},
+                    {"title": "Pending #0", "progress": "still queued"},
+                ],
+            }),
+        );
+        assert!(
+            !is_err,
+            "closing/editing rows while another row holds a missing assignment blocker must succeed: {res}"
+        );
+
+        // B. Newly adding a bogus `active_dispatch` blocker MUST still be rejected with task & id!
+        let (is_err, res) = call_board(
+            &port,
+            json!({
+                "changes": [{
+                    "title": "Pending #1",
+                    "status": "in_progress",
+                    "blocker": {"kind": "active_dispatch", "assignmentId": "aid-bogus-nonexistent"},
+                }],
+            }),
+        );
+        assert!(is_err, "new bogus active_dispatch blocker must be rejected");
+        let err_text = res.to_string();
+        assert!(
+            err_text.contains("Pending #1") && err_text.contains("aid-bogus-nonexistent"),
+            "rejection should name task title and assignment id: {err_text}"
+        );
+
+        // C. Slightly misspelled title omitting `status` must fail with closest-title suggestion
+        //    instead of silently duplicating a row.
+        let (is_err, res) = call_board(
+            &port,
+            json!({"changes": [{"title": "Live worker tsk", "progress": "typo"}]}),
+        );
+        assert!(is_err, "misspelled title without status must fail");
+        assert!(
+            res.to_string().contains("Live worker task"),
+            "error must suggest closest board title: {res}"
+        );
+
+        // D. Single tiny patch call prunes all 291 terminal rows + 1 verified orphan + 1 explicit
+        //    remove_titles row while keeping the genuinely LIVE worker & all 28 manual rows!
+        let (is_err, res) = call_board(
+            &port,
+            json!({
+                "prune_terminal": true,
+                "prune_orphaned_dispatches": true,
+                "remove_titles": ["Pending #28"],
+                "summary": "Cleaned 350-task board in one call",
+            }),
+        );
+        assert!(
+            !is_err,
+            "one-call patch prune on 350-task board must succeed: {res}"
+        );
+        assert_eq!(res["changed"], json!(true));
+        assert_eq!(res["pruned_terminal"], json!(291));
+        assert_eq!(res["pruned_orphaned"], json!(1));
+        assert_eq!(res["pruned_count"], json!(293));
+        assert_eq!(res["task_count"], json!(57)); // 28 pending + 1 live + 28 manual
+
+        // Read back the board and verify exact survivors.
+        let (is_err, view) = call_board(&port, json!({"read": {}}));
+        assert!(!is_err, "reading cleaned board must succeed: {view}");
+        let surviving_titles: HashSet<String> = view["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["title"].as_str().map(str::to_owned))
+            .collect();
+        assert_eq!(surviving_titles.len(), 57);
+        assert!(
+            surviving_titles.contains("Live worker task"),
+            "genuinely live worker row must NEVER be pruned"
+        );
+        assert!(!surviving_titles.contains("Zombie dispatch task"));
+        assert!(!surviving_titles.contains("Ended dispatch task"));
+        assert!(!surviving_titles.contains("Pending #28"));
+        assert!(!surviving_titles.contains("Completed #0"));
+        assert!(!surviving_titles.contains("Cancelled #0"));
+
+        // Verify 100% of durable task history (all 350 tasks) is preserved in storage!
+        let history_prefix = task_history::scope_prefix(&json!(scope));
+        let mut history_keys = HashSet::new();
+        let mut after: Option<String> = None;
+        loop {
+            let mut q = json!({
+                "namespace": contract::history_namespace(),
+                "prefix": history_prefix,
+                "user_id": owner,
+                "limit": 200,
+            });
+            if let Some(ref cursor) = after {
+                q["after_key"] = json!(cursor);
+            }
+            let page = client
+                .query("record.list", q.as_object(), None, None)
+                .unwrap();
+            let rows = page.as_array().unwrap();
+            for row in rows {
+                if let Some(t) = row["value"]["title"].as_str() {
+                    history_keys.insert(t.to_owned());
+                }
+            }
+            if rows.len() < 200 {
+                break;
+            }
+            after = rows
+                .last()
+                .and_then(|r| r["key"].as_str())
+                .map(str::to_owned);
+        }
+        assert_eq!(
+            history_keys.len(),
+            350,
+            "100% of all 350 tasks must survive in durable task_history after pruning"
+        );
+        assert!(history_keys.contains("Completed #0"));
+        assert!(history_keys.contains("Cancelled #39"));
+        assert!(history_keys.contains("Zombie dispatch task"));
+        assert!(history_keys.contains("Pending #28"));
+    }
 }

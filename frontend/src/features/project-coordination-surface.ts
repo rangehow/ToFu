@@ -7,7 +7,8 @@
 import { createButton } from '../ui';
 import { t } from '../i18n';
 import { apiFailure, isTransientApiFailure } from '../api/errors';
-import type { CoordinatorProgressCard, CoordinatorProgressView } from './coordinator-progress';
+import { request as transportRequest } from '../api/transport';
+import type { CoordinatorProgressCard, CoordinatorProgressPruneResult, CoordinatorProgressView } from './coordinator-progress';
 import { coordinatorProgressHeadline, coordinatorProgressText } from './coordinator-progress-summary';
 import type { CoordinatorProgressBoard, CoordinatorReportState } from '../api/project-coordination.generated';
 import { coordinationText } from './project-coordination-board';
@@ -543,9 +544,28 @@ export function createProjectCoordinationSurface(ports: {
           if (boardSig !== renderedBoard) {
             renderedBoard = boardSig;
             const view: CoordinatorProgressView = progressUnavailable ? { kind: 'unavailable' }
-              : progressBoard ? { kind: 'board', board: progressBoard, translation, taskKeys: progress?.taskKeys, workEvidence, progressEvidence }
+              : progressBoard ? {
+                  kind: 'board', board: progressBoard, translation, taskKeys: progress?.taskKeys,
+                  workEvidence, progressEvidence, projectPath: scope.path,
+                }
                 : { kind: 'empty' };
-            boardCard.card.render(view, { history, retry: invalidate, openWorker: navigate });
+            const prune = async (): Promise<CoordinatorProgressPruneResult> => {
+              const payload = {
+                path: scope.path,
+                prune_completed: true,
+                prune_cancelled: true,
+                prune_orphaned_dispatches: true,
+              };
+              const result = scope.progress?.prune
+                ? await scope.progress.prune(payload)
+                : await transportRequest<CoordinatorProgressPruneResult>(
+                  '/api/v4/project/coordination/progress/prune',
+                  { method: 'POST', json: payload, onError: 'throw' },
+                );
+              invalidate();
+              return result;
+            };
+            boardCard.card.render(view, { history, retry: invalidate, openWorker: navigate, prune });
           }
           if (progressBoard && progressBoard.revision !== shownBoardRevision) {
             const first = shownBoardRevision === 0;

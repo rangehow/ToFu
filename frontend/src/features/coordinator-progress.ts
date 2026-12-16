@@ -27,8 +27,9 @@
  * Worker model) stays attached, and the fold, scroll and focus survive live
  * board updates.
  */
-import { createButton, createDisclosureSummary } from '../ui';
+import { createButton, createDisclosureSummary, toast } from '../ui';
 import { t } from '../i18n';
+import { request as transportRequest } from '../api/transport';
 import type {
   CoordinatorProgressBoard, CoordinatorProgressTask, CoordinatorProgressTranslation, CoordinatorProgressState,
 } from '../api/project-coordination.generated';
@@ -54,11 +55,23 @@ function protocolDetails(payload: object, requestId?: string | null): HTMLDetail
   return details;
 }
 
+export interface CoordinatorProgressPruneResult {
+  pruned_count: number;
+  pruned_completed: number;
+  pruned_cancelled: number;
+  pruned_orphans: number;
+  remaining_count: number;
+  revision: number;
+  removed_titles: string[];
+}
+
 export type CoordinatorProgressView =
   | { kind: 'board'; board: CoordinatorProgressBoard; translation?: CoordinatorProgressTranslation;
       /** History identity of each board task, in board order (progressState.taskKeys). */
       taskKeys?: readonly string[]; workEvidence?: CoordinatorProgressState['workEvidence'];
-      progressEvidence?: CoordinatorProgressState['progressEvidence'] }
+      progressEvidence?: CoordinatorProgressState['progressEvidence'];
+      /** Project path owning this board; enables the direct 1-click owner prune fallback. */
+      projectPath?: string }
   | { kind: 'empty' }
   | { kind: 'unavailable' };
 
@@ -178,6 +191,8 @@ export interface CoordinatorProgressActions {
   history(): void;
   retry(): void;
   openWorker?(conversationId: string): void;
+  /** Owner-triggered 1-click cleanup of finished and orphaned board rows (preserving full history). */
+  prune?(): Promise<CoordinatorProgressPruneResult | void>;
 }
 
 export interface CoordinatorProgressCard {
@@ -447,8 +462,31 @@ function taskGroup(className: string, label: string, buildRows: () => HTMLLIElem
   return fold;
 }
 
+function countPrunableTasks(
+  tasks: readonly CoordinatorProgressTask[],
+  keys: readonly string[],
+  evidenceByKey?: Map<string, ProgressEvidenceRow>,
+): number {
+  let count = 0;
+  tasks.forEach((task, index) => {
+    if (task.status === 'completed' || task.status === 'cancelled') {
+      count += 1;
+      return;
+    }
+    if (task.status === 'in_progress') {
+      const key = keys[index];
+      const evidence = key ? evidenceByKey?.get(key) : undefined;
+      if (evidence && (evidence.phase === 'orphaned' || evidence.live === false)) {
+        count += 1;
+      }
+    }
+  });
+  return count;
+}
+
 export function createCoordinatorProgress(ports: CoordinatorProgressPorts): CoordinatorProgressCard {
   let finishedOpen = ports.finishedOpen, original = false, earlierOpen = false, droppedOpen = false;
+  let pruning = false;
   const workersOpen = new Set<string>();
   let last: [CoordinatorProgressView, CoordinatorProgressActions] | null = null;
   let deliverables: TaskDeliverables | null = null;
@@ -673,6 +711,7 @@ export function createCoordinatorProgress(ports: CoordinatorProgressPorts): Coor
 
       const evidenceByKey = view.progressEvidence
         ? new Map(view.progressEvidence.map(row => [row.taskKey, row])) : undefined;
+      const prunableCount = countPrunableTasks(board.tasks, keys, evidenceByKey);
       const groups = taskGroups(board.tasks, keys, say, collectTaskWorkers(view), actionPorts.openWorker, evidenceByKey);
       const seenAssignments = new Set<string>();
       const receipts = view.workEvidence ? [view.workEvidence, ...(view.workEvidence.additionalRequests ?? [])]
@@ -694,6 +733,64 @@ export function createCoordinatorProgress(ports: CoordinatorProgressPorts): Coor
       }, view.workEvidence.requestId));
       contentNodes.push(...groups.nodes, coverage);
       translated ||= groups.translated;
+      if (prunableCount > 0 && (actionPorts.prune || view.projectPath)) {
+        const pruneButton = createButton({
+          label: t('coordinatorProgress.pruneAction'),
+          size: 'sm',
+          variant: 'ghost',
+          onClick: async () => {
+            if (pruning) return;
+            pruning = true;
+            pruneButton.disabled = true;
+            pruneButton.setAttribute('aria-busy', 'true');
+            try {
+              const result = actionPorts.prune
+                ? await actionPorts.prune()
+                : await transportRequest<CoordinatorProgressPruneResult>(
+                  '/api/v4/project/coordination/progress/prune',
+                  {
+                    method: 'POST',
+                    json: {
+                      path: view.projectPath,
+                      prune_completed: true,
+                      prune_cancelled: true,
+                      prune_orphaned_dispatches: true,
+                    },
+                    onError: 'throw',
+                  },
+                );
+              if (result && typeof result.pruned_count === 'number') {
+                if (result.pruned_count > 0) {
+                  toast(
+                    t('coordinatorProgress.prunedToast', {
+                      count: result.pruned_count,
+                      remaining: result.remaining_count,
+                    }),
+                    { variant: 'success' },
+                  );
+                } else {
+                  toast(t('coordinatorProgress.pruneNone'), { variant: 'info' });
+                }
+              }
+              if (!actionPorts.prune) actionPorts.retry();
+            } catch (error) {
+              const detail = error instanceof Error && error.message
+                ? error.message
+                : t('coordinatorProgress.pruneFailed');
+              toast(detail, { variant: 'warning' });
+            } finally {
+              pruning = false;
+              pruneButton.disabled = false;
+              pruneButton.removeAttribute('aria-busy');
+            }
+          },
+        });
+        pruneButton.dataset.action = 'prune-board';
+        pruneButton.disabled = pruning;
+        if (pruning) pruneButton.setAttribute('aria-busy', 'true');
+        pruneButton.setAttribute('aria-label', t('coordinatorProgress.pruneActionAria', { count: prunableCount }));
+        commandNodes.push(pruneButton);
+      }
     }
     if (view.kind === 'empty') {
       const groups = taskGroups([], [], text => text, new Map());

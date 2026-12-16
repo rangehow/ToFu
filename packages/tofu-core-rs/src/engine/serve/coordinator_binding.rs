@@ -21,7 +21,9 @@ use super::read_turn_record;
 /// 1. the Turn's own explicit scope (`_coordinatorReportScope`), which must match the
 ///    executor config verbatim;
 /// 2. the project's `project.coordination.binding.v1` record for the Turn's
-///    `projectPath`, when it names *this* conversation as the bound Coordinator.
+///    `projectPath` (or the conversation's durable `settings.projectPath` when an
+///    unattributed wake omitted `projectPath` from `config`), when it names *this*
+///    conversation as the bound Coordinator.
 ///
 /// An unattributed attempt config is authorised only while the Turn record proves it is
 /// the live main-lane attempt (`currentAttemptId` is this attempt); worker and DAG-node
@@ -81,46 +83,127 @@ pub(crate) fn resolve_scope_with_turn(
         };
     }
 
-    let project = config
+    let mut candidate_projects: Vec<String> = Vec::new();
+    let push_project_candidate = |out: &mut Vec<String>, raw: &str| {
+        let trimmed = raw.trim().trim_end_matches('/');
+        if !trimmed.is_empty() && !out.iter().any(|p| p == trimmed) {
+            out.push(trimmed.to_owned());
+        }
+        let norm = super::super::tools::coordination_runtime::normalize_project_path(raw);
+        let norm_trimmed = norm.trim_end_matches('/');
+        if !norm_trimmed.is_empty() && !out.iter().any(|p| p == norm_trimmed) {
+            out.push(norm_trimmed.to_owned());
+        }
+    };
+    if let Some(project) = config
         .get("projectPath")
         .or_else(|| config.get("workspace"))
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|path| !path.is_empty());
-    let Some(project) = project else {
+        .filter(|path| !path.is_empty())
+    {
+        push_project_candidate(&mut candidate_projects, project);
+    }
+    // Fallback when an unattributed wake (e.g. control_conversation, queue drain,
+    // or external CLI) omitted `projectPath` from `attempt_config`: read the
+    // conversation's durable `settings.projectPath` so a bound Coordinator never
+    // loses its board/report/dispatch authority.
+    if candidate_projects.is_empty() {
+        let conv_query = json!({
+            "conv_id": conversation_id,
+            "user_id": owner,
+            "derive_messages": false,
+        });
+        if let Ok(doc) = client.query("conversation.get", conv_query.as_object(), None, None) {
+            let settings = doc
+                .get("settings")
+                .or_else(|| doc.pointer("/metadata/settings"))
+                .and_then(Value::as_object);
+            if let Some(settings) = settings {
+                let unavailable = settings.get("archived").and_then(Value::as_bool) == Some(true)
+                    || settings.get("readOnly").and_then(Value::as_bool) == Some(true);
+                if unavailable {
+                    return Err(format!(
+                        "conversation {conversation_id}, turn {turn_id}, attempt {attempt_id}: \
+                         conversation is archived or readOnly and cannot hold Coordinator authority."
+                    ));
+                }
+                if let Some(proj) = settings
+                    .get("projectPath")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    push_project_candidate(&mut candidate_projects, proj);
+                }
+            }
+        }
+    }
+    if candidate_projects.is_empty() {
         return Err(format!(
             "conversation {conversation_id}, turn {turn_id}, attempt {attempt_id}: the attempt \
-             config carries no projectPath, so no Coordinator binding can be resolved. {}",
+             config and conversation settings carry no projectPath, so no Coordinator binding can \
+             be resolved. {}",
             how_to_bind(owner, conversation_id, "the project path", None)
         ));
+    }
+
+    let mut found: Option<(String, String, Value, u64)> = None;
+    let mut last_read_err: Option<(String, String, String)> = None;
+    for candidate in &candidate_projects {
+        let digest = format!("{:x}", Sha256::digest(candidate.as_bytes()));
+        let key = format!("{owner}:{digest}");
+        let query = json!({
+            "namespace": COORDINATION_BINDING_NAMESPACE,
+            "key": key,
+            "user_id": owner,
+        });
+        match client.query("record.get", query.as_object(), None, None) {
+            Ok(row) => {
+                if let Some(version) = row["version"].as_u64().filter(|v| *v > 0) {
+                    found = Some((candidate.clone(), key, row, version));
+                    break;
+                }
+            }
+            Err(error) => {
+                last_read_err = Some((candidate.clone(), key, error.message));
+            }
+        }
+    }
+    let (project_path, row, version) = match found {
+        Some((p, _k, r, v)) => (p, r, v),
+        None => {
+            if let Some((p, k, msg)) = last_read_err {
+                return Err(format!(
+                    "conversation {conversation_id}, turn {turn_id}, attempt {attempt_id}: \
+                     {COORDINATION_BINDING_NAMESPACE} key {k} for project {p} could not be \
+                     read ({msg}). {}",
+                    how_to_bind(owner, conversation_id, &p, None)
+                ));
+            }
+            let primary = &candidate_projects[0];
+            let digest = format!("{:x}", Sha256::digest(primary.as_bytes()));
+            let key = format!("{owner}:{digest}");
+            return Err(format!(
+                "conversation {conversation_id}, turn {turn_id}, attempt {attempt_id}: no live \
+                 {COORDINATION_BINDING_NAMESPACE} record exists for project {primary} (looked up \
+                 key {key}). {}",
+                how_to_bind(owner, conversation_id, primary, None)
+            ));
+        }
     };
-    let project_path = project.trim_end_matches('/');
-    let digest = format!("{:x}", Sha256::digest(project_path.as_bytes()));
-    let key = format!("{owner}:{digest}");
-    let query = json!({
-        "namespace": COORDINATION_BINDING_NAMESPACE,
-        "key": key,
-        "user_id": owner,
-    });
-    let row = client
-        .query("record.get", query.as_object(), None, None)
-        .map_err(|error| {
-            format!(
-                "conversation {conversation_id}, turn {turn_id}, attempt {attempt_id}: \
-                 {COORDINATION_BINDING_NAMESPACE} key {key} for project {project_path} could not be \
-                 read ({}). {}",
-                error.message,
-                how_to_bind(owner, conversation_id, project_path, None)
-            )
-        })?;
-    let Some(version) = row["version"].as_u64().filter(|version| *version > 0) else {
+    let project_path = project_path.as_str();
+    let availability = row["value"]
+        .get("availability")
+        .and_then(Value::as_str)
+        .unwrap_or("available");
+    if availability != "available" {
         return Err(format!(
-            "conversation {conversation_id}, turn {turn_id}, attempt {attempt_id}: no live \
-             {COORDINATION_BINDING_NAMESPACE} record exists for project {project_path} (looked up \
-             key {key}). {}",
+            "conversation {conversation_id}, turn {turn_id}, attempt {attempt_id}: project \
+             {project_path} Coordinator binding is {availability:?} (binding revision {version}). {}",
             how_to_bind(owner, conversation_id, project_path, None)
         ));
-    };
+    }
     let bound = row["value"]["conversationId"].as_str().unwrap_or_default();
     if bound != conversation_id {
         return Err(format!(
@@ -198,6 +281,71 @@ pub(crate) fn resolve_scope_with_turn(
          board. Retry from the live Turn of conversation {conversation_id}. {}",
         how_to_bind(owner, conversation_id, project_path, None)
     ))
+}
+
+/// Re-read the project's `project.coordination.binding.v1` record to reconcile a
+/// mid-turn binding revision bump (e.g., reaffirmation or metadata touch while
+/// the exact same conversation stays bound).
+///
+/// Returns `Ok(Some(refreshed))` ONLY when the live binding still binds the exact
+/// same `(owner, project_path, coordinator_id)` with `availability == "available"`
+/// at a different positive `version`. Returns `Ok(None)` when the revision is
+/// unchanged, and `Err(diagnostic)` when the binding is missing, unavailable, or
+/// now belongs to another conversation.
+pub(crate) fn refresh_live_binding_scope(
+    client: &StorageV2Client,
+    scope: &ReportScope,
+) -> Result<Option<ReportScope>, String> {
+    let project_path = scope.project_path.trim().trim_end_matches('/');
+    let digest = format!("{:x}", Sha256::digest(project_path.as_bytes()));
+    let key = format!("{}:{digest}", scope.owner);
+    let query = json!({
+        "namespace": COORDINATION_BINDING_NAMESPACE,
+        "key": key,
+        "user_id": scope.owner,
+    });
+    let row = client
+        .query("record.get", query.as_object(), None, None)
+        .map_err(|err| format!("failed to read live Coordinator binding: {}", err.message))?;
+    let Some(version) = row["version"].as_u64().filter(|v| *v > 0) else {
+        return Err(format!(
+            "project {project_path} has no active Coordinator binding"
+        ));
+    };
+    let val = &row["value"];
+    let availability = val
+        .get("availability")
+        .and_then(Value::as_str)
+        .unwrap_or("available");
+    if availability != "available" {
+        return Err(format!(
+            "project {project_path} Coordinator binding is {availability:?} (revision {version})"
+        ));
+    }
+    let bound_conv = val["conversationId"].as_str().unwrap_or_default();
+    if bound_conv != scope.coordinator_id {
+        return Err(format!(
+            "project {project_path} is now bound to {bound_conv:?}, not {:?} (revision {version})",
+            scope.coordinator_id
+        ));
+    }
+    let stored_owner = val
+        .get("user_id")
+        .and_then(Value::as_u64)
+        .or_else(|| val.get("owner").and_then(Value::as_u64));
+    if stored_owner != Some(scope.owner)
+        || val["projectPath"].as_str().map(|s| s.trim_end_matches('/')) != Some(project_path)
+    {
+        return Err(format!(
+            "project {project_path} binding ownership/path no longer matches scope (revision {version})"
+        ));
+    }
+    if version == scope.binding_revision {
+        return Ok(None);
+    }
+    let mut refreshed = scope.clone();
+    refreshed.binding_revision = version;
+    Ok(Some(refreshed))
 }
 
 /// The exact storage write that binds `conversation_id` as the project's Coordinator.

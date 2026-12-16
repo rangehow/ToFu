@@ -362,8 +362,88 @@ pub fn idle_evidence_inputs(
     (running, settled)
 }
 
+/// Find up to 3 closest existing board titles to `needle` for actionable
+/// mismatch recovery when a `changes[]` or `remove_titles` item does not match
+/// an exact title. Uses deterministic token + substring overlap (zero tuning
+/// hyperparameters).
+pub fn closest_board_titles(tasks: &[Value], needle: &str) -> Vec<String> {
+    let needle_norm = collapse_ws(needle).to_lowercase();
+    if needle_norm.is_empty() {
+        return Vec::new();
+    }
+    let needle_tokens: HashSet<&str> = needle_norm
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|s| s.chars().count() >= 2)
+        .collect();
+    let needle_chars: HashSet<char> = needle_norm.chars().filter(|c| !c.is_whitespace()).collect();
+    let mut scored: Vec<(usize, usize, String)> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for task in tasks {
+        let Some(title) = task.get("title").and_then(Value::as_str) else {
+            continue;
+        };
+        if !seen.insert(title.to_owned()) {
+            continue;
+        }
+        let cand_norm = collapse_ws(title).to_lowercase();
+        let mut score = 0usize;
+        if cand_norm.contains(&needle_norm) || needle_norm.contains(&cand_norm) {
+            score += 100;
+        }
+        let cand_tokens: HashSet<&str> = cand_norm
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|s| s.chars().count() >= 2)
+            .collect();
+        let shared_tokens = needle_tokens.intersection(&cand_tokens).count();
+        score += shared_tokens * 20;
+        if shared_tokens == 0 && score == 0 {
+            let cand_chars: HashSet<char> =
+                cand_norm.chars().filter(|c| !c.is_whitespace()).collect();
+            let shared_chars = needle_chars.intersection(&cand_chars).count();
+            // Require meaningful multi-character overlap (e.g., CJK or typo titles)
+            // so unrelated short strings like "T1" vs "BrandNew" return no false hit.
+            if shared_chars >= 3 && shared_chars * 2 >= needle_chars.len().min(cand_chars.len()) {
+                score += shared_chars;
+            }
+        }
+        if score > 0 {
+            let len_diff = cand_norm
+                .chars()
+                .count()
+                .abs_diff(needle_norm.chars().count());
+            scored.push((score, len_diff, title.to_owned()));
+        }
+    }
+    scored.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    scored.into_iter().take(3).map(|(_, _, t)| t).collect()
+}
+
+/// Summary of rows pruned or removed during a patch-mode `update_task_progress` call.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BoardPatchSummary {
+    pub removed_titles: Vec<String>,
+    pub pruned_terminal: usize,
+    pub pruned_orphaned: usize,
+    pub removed_explicit: usize,
+}
+
 /// Validate `coordinator_progress::board_from_update`.
 pub fn board_from_update(previous: &Value, arguments: &Value) -> Result<Value, RpcError> {
+    board_from_update_with_orphans(previous, arguments, None).map(|(board, _)| board)
+}
+
+/// Apply `update_task_progress` arguments against `previous`, optionally pruning
+/// open `active_dispatch` rows whose `assignmentId` is in `orphaned_assignment_ids`
+/// (verified missing or terminal against authoritative live worker state).
+pub fn board_from_update_with_orphans(
+    previous: &Value,
+    arguments: &Value,
+    orphaned_assignment_ids: Option<&HashSet<String>>,
+) -> Result<(Value, BoardPatchSummary), RpcError> {
     let args = arguments
         .as_object()
         .ok_or_else(|| crate::error::value("arguments must be an object"))?;
@@ -372,7 +452,10 @@ pub fn board_from_update(previous: &Value, arguments: &Value) -> Result<Value, R
             .get("summary")
             .cloned()
             .ok_or_else(|| crate::error::value("summary is required"))?;
-        return Ok(json!({"summary": summary, "tasks": tasks}));
+        return Ok((
+            json!({"summary": summary, "tasks": tasks}),
+            BoardPatchSummary::default(),
+        ));
     }
     if previous.is_null() && !args.contains_key("summary") {
         return Err(crate::error::value(
@@ -400,73 +483,220 @@ pub fn board_from_update(previous: &Value, arguments: &Value) -> Result<Value, R
             }
         }
     }
-    let changes = args
-        .get("changes")
-        .and_then(Value::as_array)
-        .ok_or_else(|| crate::error::value("changes must be an array"))?;
-    let mut seen: HashSet<String> = HashSet::new();
-    for change in changes {
-        let ch = change
-            .as_object()
-            .ok_or_else(|| crate::error::value("change must be an object"))?;
-        let title = ch
-            .get("title")
-            .and_then(Value::as_str)
-            .ok_or_else(|| crate::error::value("change title is required"))?;
-        if !seen.insert(title.to_owned()) {
-            return Err(crate::error::value(format!(
-                "specify one change per title: {}",
-                py_repr_str(title)
-            )));
-        }
-        match positions.get(title) {
-            None => {
-                if !ch.contains_key("status") {
-                    return Err(crate::error::value(format!(
-                        "new task {} needs status; to edit a task, use its exact title",
-                        py_repr_str(title)
-                    )));
-                }
-                let mut new_task = Map::new();
-                for (k, v) in ch {
-                    if k != "reason" || !v.is_null() {
-                        new_task.insert(k.clone(), v.clone());
-                    }
-                }
-                tasks.push(Value::Object(new_task));
-            }
-            Some(None) => {
+    if let Some(changes_val) = args.get("changes") {
+        let changes = changes_val
+            .as_array()
+            .ok_or_else(|| crate::error::value("changes must be an array"))?;
+        let mut seen: HashSet<String> = HashSet::new();
+        for change in changes {
+            let ch = change
+                .as_object()
+                .ok_or_else(|| crate::error::value("change must be an object"))?;
+            let title = ch
+                .get("title")
+                .and_then(Value::as_str)
+                .ok_or_else(|| crate::error::value("change title is required"))?;
+            if !seen.insert(title.to_owned()) {
                 return Err(crate::error::value(format!(
-                    "title {} is ambiguous; use a complete replacement to distinguish the tasks",
+                    "specify one change per title: {}",
                     py_repr_str(title)
                 )));
             }
-            Some(Some(idx)) => {
-                let old = tasks[*idx].as_object().cloned().unwrap_or_default();
-                let mut updated = old.clone();
-                for (k, v) in ch {
-                    updated.insert(k.clone(), v.clone());
+            match positions.get(title) {
+                None => {
+                    if !ch.contains_key("status") {
+                        let closest = closest_board_titles(&tasks, title);
+                        let hint = if closest.is_empty() {
+                            String::new()
+                        } else {
+                            let listed = closest
+                                .iter()
+                                .map(|t| py_repr_str(t))
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            format!("; closest existing titles: {listed}")
+                        };
+                        return Err(crate::error::value(format!(
+                            "new task {} needs status; to edit a task, use its exact title{hint}",
+                            py_repr_str(title)
+                        )));
+                    }
+                    let mut new_task = Map::new();
+                    for (k, v) in ch {
+                        if (k != "reason" && k != "blocker") || !v.is_null() {
+                            new_task.insert(k.clone(), v.clone());
+                        }
+                    }
+                    tasks.push(Value::Object(new_task));
                 }
-                let status_changed = updated.get("status") != old.get("status");
-                if updated.get("reason").is_some_and(Value::is_null)
-                    || (!ch.contains_key("reason") && status_changed)
-                {
-                    updated.remove("reason");
+                Some(None) => {
+                    return Err(crate::error::value(format!(
+                        "title {} is ambiguous; use a complete replacement to distinguish the tasks",
+                        py_repr_str(title)
+                    )));
                 }
-                if updated.get("blocker").is_some_and(Value::is_null)
-                    || (!ch.contains_key("blocker") && status_changed)
-                {
-                    updated.remove("blocker");
+                Some(Some(idx)) => {
+                    let old = tasks[*idx].as_object().cloned().unwrap_or_default();
+                    let mut updated = old.clone();
+                    for (k, v) in ch {
+                        updated.insert(k.clone(), v.clone());
+                    }
+                    let status_changed = updated.get("status") != old.get("status");
+                    if updated.get("reason").is_some_and(Value::is_null)
+                        || (!ch.contains_key("reason") && status_changed)
+                    {
+                        updated.remove("reason");
+                    }
+                    if updated.get("blocker").is_some_and(Value::is_null)
+                        || (!ch.contains_key("blocker") && status_changed)
+                    {
+                        updated.remove("blocker");
+                    }
+                    tasks[*idx] = Value::Object(updated);
                 }
-                tasks[*idx] = Value::Object(updated);
             }
         }
     }
+
+    let mut patch_summary = BoardPatchSummary::default();
+
+    // 1. Optional prune_orphaned_dispatches: remove open rows whose active_dispatch
+    //    assignment is verified missing or terminal (never touches live workers).
+    let prune_orphans = args
+        .get("prune_orphaned_dispatches")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if prune_orphans {
+        if let Some(orphans) = orphaned_assignment_ids {
+            let mut kept = Vec::with_capacity(tasks.len());
+            for task in tasks {
+                let status = task.get("status").and_then(Value::as_str).unwrap_or("");
+                let is_orphaned_dispatch = OPEN_TASK_STATUSES.contains(&status)
+                    && task
+                        .get("blocker")
+                        .and_then(Value::as_object)
+                        .filter(|b| {
+                            b.get("kind").and_then(Value::as_str) == Some("active_dispatch")
+                        })
+                        .and_then(|b| b.get("assignmentId"))
+                        .and_then(Value::as_str)
+                        .is_some_and(|aid| orphans.contains(aid));
+                if is_orphaned_dispatch {
+                    if let Some(title) = task.get("title").and_then(Value::as_str) {
+                        patch_summary.removed_titles.push(title.to_owned());
+                    }
+                    patch_summary.pruned_orphaned += 1;
+                } else {
+                    kept.push(task);
+                }
+            }
+            tasks = kept;
+        }
+    }
+
+    // 2. Optional prune_terminal / prune_statuses: archive completed/cancelled rows
+    //    off the active board in one call while preserving 100% of task_history.
+    let mut prune_status_set: HashSet<&str> = HashSet::new();
+    if args
+        .get("prune_terminal")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        prune_status_set.insert("completed");
+        prune_status_set.insert("cancelled");
+    }
+    if let Some(arr) = args.get("prune_statuses").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(st) = item.as_str() {
+                if matches!(st, "completed" | "cancelled") {
+                    prune_status_set.insert(st);
+                } else {
+                    return Err(crate::error::value(format!(
+                        "prune_statuses only supports terminal statuses 'completed' or 'cancelled', got {}",
+                        py_repr_str(st)
+                    )));
+                }
+            }
+        }
+    }
+    if !prune_status_set.is_empty() {
+        let mut kept = Vec::with_capacity(tasks.len());
+        for task in tasks {
+            let status = task.get("status").and_then(Value::as_str).unwrap_or("");
+            if prune_status_set.contains(status) {
+                if let Some(title) = task.get("title").and_then(Value::as_str) {
+                    patch_summary.removed_titles.push(title.to_owned());
+                }
+                patch_summary.pruned_terminal += 1;
+            } else {
+                kept.push(task);
+            }
+        }
+        tasks = kept;
+    }
+
+    // 3. Optional patch-mode remove_titles: remove exact titles in O(K) tokens.
+    if let Some(rem_val) = args.get("remove_titles") {
+        let rem_arr = rem_val
+            .as_array()
+            .ok_or_else(|| crate::error::value("remove_titles must be an array"))?;
+        let mut to_remove: HashMap<String, usize> = HashMap::new();
+        for item in rem_arr {
+            let title = item
+                .as_str()
+                .ok_or_else(|| crate::error::value("remove_titles entries must be strings"))?;
+            *to_remove.entry(title.to_owned()).or_insert(0) += 1;
+        }
+        if !to_remove.is_empty() {
+            let already_pruned: HashSet<String> =
+                patch_summary.removed_titles.iter().cloned().collect();
+            let mut kept = Vec::with_capacity(tasks.len());
+            for task in tasks {
+                let title = task.get("title").and_then(Value::as_str).unwrap_or("");
+                if let Some(remaining) = to_remove.get_mut(title) {
+                    if *remaining > 0 {
+                        *remaining -= 1;
+                        patch_summary.removed_titles.push(title.to_owned());
+                        patch_summary.removed_explicit += 1;
+                        continue;
+                    }
+                }
+                kept.push(task);
+            }
+            let unmatched: Vec<String> = to_remove
+                .into_iter()
+                .filter(|(title, rem)| *rem > 0 && !already_pruned.contains(title))
+                .map(|(title, _)| title)
+                .collect();
+            if !unmatched.is_empty() {
+                let mut sorted_unmatched = unmatched;
+                sorted_unmatched.sort();
+                let first = &sorted_unmatched[0];
+                let closest = closest_board_titles(&kept, first);
+                let hint = if closest.is_empty() {
+                    String::new()
+                } else {
+                    let listed = closest
+                        .iter()
+                        .map(|t| py_repr_str(t))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!("; closest existing titles: {listed}")
+                };
+                return Err(crate::error::value(format!(
+                    "remove_titles title {} was not found on the current board{hint}",
+                    py_repr_str(first)
+                )));
+            }
+            tasks = kept;
+        }
+    }
+
     let summary = match args.get("summary") {
         Some(s) => s.clone(),
         None => previous.get("summary").cloned().unwrap_or(Value::Null),
     };
-    Ok(json!({"summary": summary, "tasks": tasks}))
+    Ok((json!({"summary": summary, "tasks": tasks}), patch_summary))
 }
 
 pub fn board_texts(board: &Value) -> Vec<String> {
@@ -925,6 +1155,24 @@ pub fn check_board_patch_conflict(
             }
         }
     }
+    if let Some(removals) = request.get("remove_titles").and_then(Value::as_array) {
+        let mut checked: HashSet<&str> = HashSet::new();
+        for item in removals {
+            let Some(title) = item.as_str() else {
+                continue;
+            };
+            if !checked.insert(title) {
+                continue;
+            }
+            let old = find_unique_task(before, title)?;
+            let new = find_unique_task(current, title)?;
+            if let (Some(old_t), Some(new_t)) = (old, new) {
+                if old_t != new_t {
+                    return Err(crate::error::task_board_changed("TaskBoardChanged"));
+                }
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1268,5 +1516,79 @@ mod tests {
             ),
             Err(crate::error::task_board_changed("TaskBoardChanged"))
         );
+    }
+
+    #[test]
+    fn patch_mode_remove_titles_prune_terminal_prune_orphans_and_title_suggestions_work() {
+        let mut tasks = Vec::new();
+        for i in 0..250 {
+            tasks.push(
+                json!({"title": format!("Done task {i}"), "status": "completed", "progress": "ok"}),
+            );
+        }
+        for i in 0..40 {
+            tasks.push(json!({"title": format!("Old cancel {i}"), "status": "cancelled", "reason": "obsolete"}));
+        }
+        for i in 0..8 {
+            tasks.push(json!({
+                "title": format!("Review r{} custom1: RSI project stories", i + 1),
+                "status": "in_progress",
+                "blocker": {"kind": "active_dispatch", "assignmentId": format!("asgn-orphan-{i}")}
+            }));
+        }
+        tasks.push(json!({
+            "title": "Live worker task",
+            "status": "in_progress",
+            "blocker": {"kind": "active_dispatch", "assignmentId": "asgn-live-1"}
+        }));
+        tasks.push(json!({
+            "title": "Duplicate cleanup row",
+            "status": "pending",
+            "blocker": {"kind": "next_action", "action": "run check"}
+        }));
+        let prev = json!({"summary": "300 tasks", "tasks": tasks});
+        let orphans: HashSet<String> = (0..8).map(|i| format!("asgn-orphan-{i}")).collect();
+
+        // Single tiny call prunes 290 terminal + 8 orphaned + 1 explicit title while keeping live worker!
+        let (next, summary) = board_from_update_with_orphans(
+            &prev,
+            &json!({
+                "prune_terminal": true,
+                "prune_orphaned_dispatches": true,
+                "remove_titles": ["Duplicate cleanup row"],
+                "summary": "Clean board with 1 live task"
+            }),
+            Some(&orphans),
+        )
+        .unwrap();
+        assert_eq!(summary.pruned_terminal, 290);
+        assert_eq!(summary.pruned_orphaned, 8);
+        assert_eq!(summary.removed_explicit, 1);
+        assert_eq!(summary.removed_titles.len(), 299);
+        assert_eq!(next["tasks"].as_array().unwrap().len(), 1);
+        assert_eq!(next["tasks"][0]["title"], "Live worker task");
+        assert_eq!(next["summary"], "Clean board with 1 live task");
+
+        // Closest title suggestions when changes[] omits status on a shortened title.
+        let err = board_from_update(
+            &prev,
+            &json!({"changes": [{"title": "Review r1: RSI project stories", "progress": "done"}]}),
+        )
+        .unwrap_err();
+        assert!(
+            err.message.contains("closest existing titles:")
+                && err
+                    .message
+                    .contains("Review r1 custom1: RSI project stories"),
+            "expected closest title hint, got: {}",
+            err.message
+        );
+
+        // prune_statuses selectively removes only cancelled while keeping completed.
+        let (only_cancel, s2) =
+            board_from_update_with_orphans(&prev, &json!({"prune_statuses": ["cancelled"]}), None)
+                .unwrap();
+        assert_eq!(s2.pruned_terminal, 40);
+        assert_eq!(only_cancel["tasks"].as_array().unwrap().len(), 260);
     }
 }

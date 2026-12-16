@@ -298,3 +298,26 @@ it('does not let an older passive unbound read erase a successfully ensured main
     expect(view.hidden).toBe(false);
   } finally { entry.destroy(); finish(unbound); }
 });
+
+it('retries passive router discovery via recover() after a transient boot read failure', async () => {
+  const { ports, entry, view, setActive } = setup(new Error('boot race'));
+  const readMock = vi.mocked(ports.read);
+  try {
+    await settle();
+    expect(entry.home()).toBe('');
+    expect(entry.conversationId()).toBe('');
+    readMock.mockResolvedValueOnce(available);
+    entry.recover();
+    await settle();
+    expect(entry.home()).toBe('/data/router/1');
+    expect(entry.conversationId()).toBe('coordinator-router');
+    setActive('coordinator-router');
+    entry.refresh();
+    expect(view.hidden).toBe(false);
+    // Calling recover() once home is known is a no-op (zero extra fetches).
+    const callsAfterRecover = readMock.mock.calls.length;
+    entry.recover();
+    await settle();
+    expect(readMock.mock.calls.length).toBe(callsAfterRecover);
+  } finally { entry.destroy(); }
+});

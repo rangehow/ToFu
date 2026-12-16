@@ -56,6 +56,8 @@ export interface ContextMeterSnapshot {
   sessionCostUsd?: number | null;
   /** Latest settled compaction archive summary for this conversation, if any. */
   latestCompaction?: ContextMeterLatestCompaction | null;
+  /** Recorded working-facts count; button stays hidden when absent or zero so ordinary chats stay uncluttered. */
+  workingFactsCount?: number | null;
 }
 export interface ContextMeterOptions {
   host: HTMLElement;
@@ -219,7 +221,9 @@ export function createContextMeter(options: ContextMeterOptions) {
     if (current && current.convId !== snapshot.convId) { disclosure.close(false); closeLiveSummary(); retireFacts(); }
     current = snapshot;
     text(facts, tt('workingFacts.title', 'Current basis'));
-    setStableHidden(facts, !options.workingFacts); facts.disabled = !snapshot.convId;
+    const hasWorkingFacts = typeof snapshot.workingFactsCount === 'number' && snapshot.workingFactsCount > 0;
+    setStableHidden(facts, !options.workingFacts || !hasWorkingFacts);
+    facts.disabled = !snapshot.convId || !hasWorkingFacts;
     const context = tt('conversationBar.context', 'Context');
     const unknown = tt('conversationBar.unknown', 'Unknown');
     const estimated = tt('conversationBar.estimated', 'Estimated');

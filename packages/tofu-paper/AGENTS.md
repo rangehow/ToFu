@@ -8,7 +8,7 @@ review/report, podcast, terminology/translation, research pipeline, Overleaf
 operations, and the shared hardened LaTeX compiler (`src/build_runner/`).
 
 Entry points: `src/bib_citations.rs`, `src/build_runner/`, `harvest_pipeline.rs`, `paper_build.rs`,
-`overleaf_*`, `pdf_fidelity.rs`, `review.rs`, `podcast.rs`, `prompts_and_report.rs`,
+`overleaf_*`, `pdf_fidelity.rs`, `project_overview.rs`, `review.rs`, `podcast.rs`, `prompts_and_report.rs`,
 `research_pipeline.rs`, `terminology.rs`, `tex_diagnostics.rs`, `rpc.rs`.
 
 ## Boundaries

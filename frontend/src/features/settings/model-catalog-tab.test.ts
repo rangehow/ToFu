@@ -131,5 +131,25 @@ describe('Settings -> Models Auto-Discovery strip', () => {
     reg._refreshModelAutoDiscoveryBar?.();
     await settle();
     expect(bar.dataset.state).toBe('error');
+
+    // Refresh with builtin_with_live_registries + last_error: null renders ready with zero error
+    mockRequest.mockResolvedValueOnce({
+      source: 'builtin',
+      feed_status: 'builtin_with_live_registries',
+      feed_configured: false,
+      catalog_version: null,
+      catalog_digest: '802c6b40d7215c66',
+      signature_verified: false,
+      model_count: 359,
+      pricing_count: 236,
+      last_error: null,
+      auto_discovery_enabled: true,
+    });
+    reg._refreshModelAutoDiscoveryBar?.();
+    await settle();
+    expect(bar.dataset.state).toBe('ready');
+    expect(bar.querySelector('.stg-mc-cloud-error')).toBeNull();
+    expect(bar.querySelector('.stg-mc-cloud-pill.is-builtin')?.textContent)
+      .toContain('modelCatalog.cloud.sourceBuiltinLive');
   });
 });

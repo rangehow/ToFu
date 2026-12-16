@@ -3963,6 +3963,17 @@ Forensic static analysis, production `logs/frontend.log` (`11,323ms` / `7,010ms`
 
 **Alternatives rejected:** Debouncing layout reads or adding heuristic render cutoffs would violate Principle 5 and mask root causes; disabling `content-visibility: auto` globally would sacrifice scroll performance on long transcripts; using external browser drivers or Python would violate the zero-Python / zero-external-dep constraint.
 
+## Paper-Centric Project Showcase & Paper Mode Fast-Read Bridge (2026-12-16)
+
+**Problem:** Paper-iteration projects in `#/world` and the Project Coordinator canvas showed only raw task progress without surfacing the paper cover, figures, vitality metrics, or a fastest path to read the manuscript; meanwhile Paper Mode (`#/paper`) lacked direct project switching, a structured project Fast-Read Guide rail, and direct toolbar page navigation.
+
+**Decision:**
+- **Visual-first Project Showcase (`frontend/src/features/paper/project-paper-showcase.ts`, `frontend/src/styles/application/03-paper-project-showcase.css`):** Mounts via minimal hooks at the top of `#/world` (`frontend/src/features/world/panel.ts`) and Project Coordinator (`frontend/src/features/project-coordination-surface.ts`) ONLY when `overview.is_paper_project === true`, staying completely detached for non-paper projects (`attachTo` leaves zero extra DOM nodes). Renders a `pdf.js` Page-1 cover preview, compile status pill, quick figure strip, vitality badges, multi-manuscript switcher, 5-step interactive Fast-Read Guide, and direct "Open in Paper Mode" / "Open PDF" CTAs.
+- **Bidirectional Project ↔ Paper Mode Bridge (`frontend/src/features/paper/project-bridge.ts`, `frontend/src/features/paper/project-overview-client.ts`, `frontend/src/features/paper/session.ts`, `frontend/src/features/paper/library.ts`):** Supports 1-click deep-link handoffs from any Project Showcase step/figure directly to the exact PDF page, Fast-Read Guide sub-tab, or LaTeX source line in Paper Mode, plus a "Project Papers" quick-switcher at the top of `#paperLibraryList`.
+- **Built-in Fast-Read Guide & PDF Reader Polish (`frontend/src/features/paper/fast-read-guide.ts`, `frontend/src/features/paper/workbench.ts`, `frontend/src/features/paper/pdf-viewer.ts`, `frontend/src/styles/application/03-paper-workbench.css`):** Adds a 4-view Fast-Read Guide rail (Reading Path with completion tracking, Section Outline, Figures & Tables Gallery with filter, Checks & Review issues) plus an inline LaTeX Source Inspector (`GET /api/v4/paper/project-asset`), native PDF outline/destination jumping for standalone library PDFs, dynamic `< [page] / total >` toolbar navigation with NaN/clamp zoom guards, and complete 7-locale i18n coverage.
+
+**Alternatives rejected:** Rendering showcase cards inside the Coordinator progress card would bloat non-paper coordination DOM and break `.coordinator-progress` ordering invariants; introducing a separate Paper Project viewer route would duplicate PDF/Q&A/Report/Review machinery instead of converging on Paper Mode (`AGENTS.md` Principle 4).
+
 ## Human-Readable Resource Center & Chat Action Decluttering (2026-12-16)
 
 **Problem:**

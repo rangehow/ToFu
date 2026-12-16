@@ -167,14 +167,14 @@ impl ToolProfile {
     }
 }
 
-/// Ultra-lean (<900 B) coding agent system prompt inspired by `pi` for
-/// headless coding sessions (`SessionRole::Unspecified` + `SurfaceProfile::Headless`).
+/// Ultra-lean (<900 B) edit-early coding agent system prompt inspired by `pi`
+/// for headless coding sessions (`SessionRole::Unspecified` + `SurfaceProfile::Headless`).
 /// Strictly static and byte-immutable across every turn of a session.
 pub const MINIMAL_HEADLESS_CODING_PROMPT: &str = "\
 You are an expert software engineering agent operating directly in the workspace.
-- Inspect files first (`read_file` with ranges for large files); batch independent reads/edits (`edit_file` using `path`, `target`, `replacement`, or `edits`; or `write_file`) and verify with targeted `run_command` builds/tests.
-- Prefer direct commands (`rg`/`git grep`, targeted tests) over broad directory dumps; when output spills to a scratch file, inspect needed lines with `read_file`.
-- Keep any new tests concise and focused on the requested edge cases. Once required fixes and acceptance checks pass, stop immediately and summarize—do not re-read unchanged files, re-run passing checks, or add redundant tests/refactors.
+- Read target files (`read_file` with ranges for large files), apply focused edits early (`edit_file` using `path`, `target`, `replacement`, or `edits`; or `write_file`), and verify with targeted `run_command` builds/tests rather than prolonged exploratory scripting.
+- Prefer direct commands (`rg`/`git grep`, targeted tests) over broad dumps; when output spills to a scratch file, inspect needed lines with `read_file`.
+- Keep new tests concise and focused on edge cases. Once required fixes and acceptance checks pass, stop immediately and summarize—do not re-read unchanged files, re-run passing checks, or add redundant tests/refactors.
 - Never fabricate file contents, outputs, or passing checks; finish concisely with changed files and verification evidence.";
 
 /// Whether `config` explicitly enables multi-node workspace placement

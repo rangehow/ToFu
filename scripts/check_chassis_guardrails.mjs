@@ -46,14 +46,137 @@ export function isProductionRustFile(relPosixPath) {
     base === "test_support.rs" ||
     base === "test_helpers.rs" ||
     base === "fixtures.rs" ||
+    base.startsWith("tests_") ||
+    base.startsWith("test_") ||
     base.endsWith("_tests.rs") ||
     base.endsWith("_test.rs") ||
+    base.endsWith("_test_support.rs") ||
+    base.endsWith("_test_helpers.rs") ||
     base.startsWith("generated_") ||
     base.endsWith("_generated.rs")
   ) {
     return false;
   }
   return segments.includes("src");
+}
+
+function maskCommentsOnly(source) {
+  const n = source.length;
+  const out = new Array(n);
+  let i = 0;
+  while (i < n) {
+    const ch = source[i];
+    const next = i + 1 < n ? source[i + 1] : "";
+    if (ch === "/" && next === "/") {
+      while (i < n && source[i] !== "\n") {
+        out[i] = " ";
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      let depth = 1;
+      out[i] = " ";
+      out[i + 1] = " ";
+      i += 2;
+      while (i < n && depth > 0) {
+        if (source[i] === "/" && source[i + 1] === "*") {
+          depth += 1;
+          out[i] = " ";
+          out[i + 1] = " ";
+          i += 2;
+        } else if (source[i] === "*" && source[i + 1] === "/") {
+          depth -= 1;
+          out[i] = " ";
+          out[i + 1] = " ";
+          i += 2;
+        } else {
+          out[i] = source[i] === "\n" ? "\n" : " ";
+          i += 1;
+        }
+      }
+      continue;
+    }
+    out[i] = ch;
+    i += 1;
+  }
+  return out.join("");
+}
+
+function isCfgTestAttributeBody(attrBody) {
+  const compact = attrBody.replace(/\s+/g, "");
+  if (!compact.startsWith("cfg(") || !compact.endsWith(")")) {
+    return false;
+  }
+  const inner = compact.slice(4, -1);
+  if (inner.includes("not(test)")) return false;
+  return /(^|[(,])test($|[),])/.test(inner);
+}
+
+/**
+ * Identify out-of-line Rust source files within a crate's `src/` tree that are
+ * referenced exclusively by `#[cfg(test)]` / `#[cfg(all(..., test, ...))]`
+ * module declarations (including `#[path = "..."]`), never by a non-test `mod`.
+ */
+export function findCfgTestOnlyModuleFiles(root, crateSrcRelFiles) {
+  const fileSet = new Set(crateSrcRelFiles);
+  const cfgTestTargets = new Set();
+  const nonTestTargets = new Set();
+  const modDeclRe =
+    /((?:#\[[^\]]*\]\s*)*)(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*;/g;
+
+  for (const relPath of crateSrcRelFiles) {
+    if (!relPath.endsWith(".rs")) continue;
+    const raw = fs.readFileSync(path.join(root, relPath), "utf8");
+    const noComments = maskCommentsOnly(raw);
+    const dir = path.posix.dirname(relPath);
+    const stem = path.posix.basename(relPath, ".rs");
+
+    for (const match of noComments.matchAll(modDeclRe)) {
+      const attrsText = match[1] ?? "";
+      const modName = match[2];
+      let hasCfgTest = false;
+      let explicitPath = null;
+      for (const attr of attrsText.matchAll(/#\[([^\]]*)\]/g)) {
+        const body = attr[1];
+        if (isCfgTestAttributeBody(body)) {
+          hasCfgTest = true;
+        }
+        const pathMatch = body.match(/^\s*path\s*=\s*"([^"]+)"\s*$/);
+        if (pathMatch) {
+          explicitPath = pathMatch[1];
+        }
+      }
+
+      const candidates = [];
+      if (explicitPath) {
+        candidates.push(path.posix.normalize(path.posix.join(dir, explicitPath)));
+      } else if (stem === "lib" || stem === "main" || stem === "mod") {
+        candidates.push(path.posix.normalize(path.posix.join(dir, `${modName}.rs`)));
+        candidates.push(path.posix.normalize(path.posix.join(dir, modName, "mod.rs")));
+      } else {
+        candidates.push(path.posix.normalize(path.posix.join(dir, stem, `${modName}.rs`)));
+        candidates.push(path.posix.normalize(path.posix.join(dir, stem, modName, "mod.rs")));
+      }
+
+      for (const candidate of candidates) {
+        if (!fileSet.has(candidate)) continue;
+        if (hasCfgTest) {
+          cfgTestTargets.add(candidate);
+        } else {
+          nonTestTargets.add(candidate);
+        }
+      }
+    }
+  }
+
+  const excluded = new Set();
+  for (const relPath of cfgTestTargets) {
+    if (!nonTestTargets.has(relPath)) {
+      excluded.add(relPath);
+    }
+  }
+  return excluded;
 }
 
 function isIdentChar(ch) {
@@ -513,7 +636,11 @@ export function measureWorkspace(root) {
 
   for (const crate of crates) {
     const srcDir = path.join(root, crate.relPath, "src");
-    const files = walkFiles(srcDir, root).filter(isProductionRustFile);
+    const allSrcFiles = walkFiles(srcDir, root);
+    const cfgTestOnlyFiles = findCfgTestOnlyModuleFiles(root, allSrcFiles);
+    const files = allSrcFiles.filter(
+      (relPath) => isProductionRustFile(relPath) && !cfgTestOnlyFiles.has(relPath),
+    );
     let unwrapTotal = 0;
     let lockTotal = 0;
     const crateUnwraps = [];

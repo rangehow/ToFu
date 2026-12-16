@@ -33,6 +33,18 @@ const HTTP_RESPONSE_TIMEOUT: Duration = Duration::from_secs(10);
 const HTTP_FIXTURE_RESPONSE_GUARD: Duration = Duration::from_secs(120);
 const PAUSED_STORAGE_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// Checks that a wire `user` message delivers `expected` verbatim, either alone
+/// or immediately after a well-formed Layer-4 ephemeral `<system_turn_context>`
+/// block merged by canonical same-role coalescing.
+fn user_message_delivers(message: &Value, expected: &str) -> bool {
+    message["role"] == "user"
+        && message["content"].as_str().is_some_and(|content| {
+            content == expected
+                || (content.starts_with("<system_turn_context ")
+                    && content.ends_with(&format!("</system_turn_context>\n\n{expected}")))
+        })
+}
+
 struct PausedStorageCommand {
     operation: &'static str,
     kind: Option<&'static str>,

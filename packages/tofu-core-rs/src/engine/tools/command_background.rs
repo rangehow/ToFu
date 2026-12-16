@@ -1305,6 +1305,7 @@ impl Prepared {
             signal: None,
             timed_out: false,
             cancelled: !accepted && launch_error.is_none(),
+            interrupted: false,
             backgrounded: accepted,
             background_command_id: accepted.then_some(command_id),
             error_kind: (!accepted).then(|| {
@@ -1510,7 +1511,8 @@ impl Completion {
                 exit_code: status.code(),
                 signal: status.signal(),
                 timed_out,
-                cancelled: interrupted,
+                cancelled: false,
+                interrupted,
                 backgrounded: false,
                 background_command_id: None,
                 error_kind: None,
@@ -1582,7 +1584,8 @@ impl Completion {
             exit_code: status.code(),
             signal,
             timed_out,
-            cancelled: interrupted,
+            cancelled: false,
+            interrupted,
             backgrounded: false,
             background_command_id: None,
             error_kind: None,
@@ -1616,7 +1619,7 @@ pub(super) fn receipt_payload(
     timestamp: u64,
 ) -> Value {
     let mut status_fields = json!({"timedOut":outcome.timed_out});
-    if outcome.cancelled {
+    if outcome.cancelled || outcome.interrupted {
         status_fields["interrupted"] = json!(true);
     }
     if let Some(code) = outcome.exit_code {
@@ -1824,7 +1827,8 @@ mod tests {
             exit_code: Some(0),
             signal: None,
             timed_out: false,
-            cancelled: true,
+            cancelled: false,
+            interrupted: true,
             backgrounded: false,
             background_command_id: None,
             error_kind: None,

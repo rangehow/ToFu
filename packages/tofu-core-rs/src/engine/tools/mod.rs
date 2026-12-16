@@ -1341,37 +1341,7 @@ impl ToolPort for ProductionToolPort {
         round: u32,
         cancel: &CancelToken,
     ) -> ToolRun {
-        #[cfg(unix)]
-        if call.name == "read_files" {
-            let owned;
-            let args = match parsed_args {
-                Some(v) => Some(v),
-                None => {
-                    owned = serde_json::from_str::<Value>(&call.arguments).ok();
-                    owned.as_ref()
-                }
-            };
-            if let Some(args) = args {
-                if args["bind_sources"] == true {
-                    let run = self.run_bound_file_read(round, call, args, cancel);
-                    if let Some(scope) = &self.working_files {
-                        scope.tools.stage(round, call, &run);
-                    }
-                    return run;
-                }
-            }
-        }
-        let _round = self.registry.as_ref().and_then(|registry| {
-            (call.name == "run_command")
-                .then(|| registry.bind_command_round(&self.task_id, &call.id, round))
-                .flatten()
-        });
-        let run = self.run_parsed(call, parsed_args, cancel);
-        #[cfg(unix)]
-        if let Some(scope) = &self.working_files {
-            scope.tools.stage(round, call, &run);
-        }
-        run
+        self.run_in_round_parsed_with_dedup(call, parsed_args, round, false, cancel)
     }
 
     fn requires_live_events(&self, name: &str) -> bool {
@@ -1645,9 +1615,7 @@ impl ToolPort for ProductionToolPort {
         parsed_args: Option<&Value>,
         cancel: &CancelToken,
     ) -> ToolRun {
-        let run = self.run_inner(call, parsed_args, cancel);
-        self.pulse_tool_completion(call, &run);
-        run
+        self.run_parsed_with_dedup(call, parsed_args, false, cancel)
     }
 
     fn drain_pending_subframe_folds(&self) -> Vec<(u64, String)> {
@@ -1912,10 +1880,64 @@ impl ProductionToolPort {
         None
     }
 
+    fn run_in_round_parsed_with_dedup(
+        &self,
+        call: &ToolCall,
+        parsed_args: Option<&Value>,
+        round: u32,
+        mark_read_seen_only: bool,
+        cancel: &CancelToken,
+    ) -> ToolRun {
+        #[cfg(unix)]
+        if call.name == "read_files" {
+            let owned;
+            let args = match parsed_args {
+                Some(v) => Some(v),
+                None => {
+                    owned = serde_json::from_str::<Value>(&call.arguments).ok();
+                    owned.as_ref()
+                }
+            };
+            if let Some(args) = args {
+                if args["bind_sources"] == true {
+                    let run = self.run_bound_file_read(round, call, args, cancel);
+                    if let Some(scope) = &self.working_files {
+                        scope.tools.stage(round, call, &run);
+                    }
+                    return run;
+                }
+            }
+        }
+        let _round = self.registry.as_ref().and_then(|registry| {
+            (call.name == "run_command")
+                .then(|| registry.bind_command_round(&self.task_id, &call.id, round))
+                .flatten()
+        });
+        let run = self.run_parsed_with_dedup(call, parsed_args, mark_read_seen_only, cancel);
+        #[cfg(unix)]
+        if let Some(scope) = &self.working_files {
+            scope.tools.stage(round, call, &run);
+        }
+        run
+    }
+
+    fn run_parsed_with_dedup(
+        &self,
+        call: &ToolCall,
+        parsed_args: Option<&Value>,
+        mark_read_seen_only: bool,
+        cancel: &CancelToken,
+    ) -> ToolRun {
+        let run = self.run_inner(call, parsed_args, mark_read_seen_only, cancel);
+        self.pulse_tool_completion(call, &run);
+        run
+    }
+
     fn run_inner(
         &self,
         call: &ToolCall,
         parsed_args: Option<&Value>,
+        mark_read_seen_only: bool,
         cancel: &CancelToken,
     ) -> ToolRun {
         if let Some(refused) = self.check_tool_admission(call, cancel) {
@@ -2359,6 +2381,7 @@ impl ProductionToolPort {
                         tracker: &self.read_files_seen,
                         call_id: &call.id,
                         compaction_epoch: self.compaction_epoch.load(Ordering::Acquire),
+                        mark_seen_only: mark_read_seen_only,
                     };
                     let (mut output, is_error) = fs_ops::tool_read_file_with_dedup(
                         root,
@@ -3957,6 +3980,7 @@ impl ProductionToolPort {
                     child_round_num,
                     llm_round_i64,
                     &child_op_id,
+                    source == "execute_program",
                     publish,
                     cancel,
                 )
@@ -3967,6 +3991,7 @@ impl ProductionToolPort {
                 child_round_num,
                 llm_round_i64,
                 &child_op_id,
+                source == "execute_program",
                 publish,
                 cancel,
             )
@@ -4107,12 +4132,14 @@ impl ProductionToolPort {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn dispatch_gateway_child(
         &self,
         child_call: &ToolCall,
         child_round_num: u64,
         llm_round_i64: i64,
         child_op_id: &str,
+        mark_read_seen_only: bool,
         publish: Option<&super::ports::ToolEventPublisher>,
         cancel: &CancelToken,
     ) -> ToolRun {
@@ -4170,7 +4197,13 @@ impl ProductionToolPort {
                         })
                         .flatten()
                 });
-        self.run_in_round(child_call, child_round_num as u32, cancel)
+        self.run_in_round_parsed_with_dedup(
+            child_call,
+            None,
+            child_round_num as u32,
+            mark_read_seen_only,
+            cancel,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]

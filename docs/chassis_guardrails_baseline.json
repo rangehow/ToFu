@@ -14,7 +14,7 @@
     "tofu-conversation-sync": 0,
     "tofu-core-rs": 0,
     "tofu-core-utils": 0,
-    "tofu-db": 54,
+    "tofu-db": 0,
     "tofu-engine-e2e": 0,
     "tofu-front-host": 0,
     "tofu-harness-index": 0,
@@ -56,9 +56,9 @@
     "tofu-compaction": 16,
     "tofu-contracts": 15,
     "tofu-conversation-sync": 10,
-    "tofu-core-rs": 73,
+    "tofu-core-rs": 66,
     "tofu-core-utils": 18,
-    "tofu-db": 978,
+    "tofu-db": 619,
     "tofu-engine-e2e": 0,
     "tofu-front-host": 51,
     "tofu-harness-index": 0,
@@ -87,6 +87,6 @@
     "tofu-tasks": 12,
     "tofu-trading": 0,
     "tofu-turn-lifecycle": 25,
-    "tofu-xtask": 13
+    "tofu-xtask": 6
   }
 }

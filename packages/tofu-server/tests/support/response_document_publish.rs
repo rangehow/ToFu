@@ -66,7 +66,7 @@ fn verify_publication(root: PathBuf, connection: Value) {
     let address = provider.local_addr().unwrap();
     let (created, received) = mpsc::channel();
     let mock = thread::spawn(move || {
-        for round in 0..2 {
+        let receive = || {
             let (socket, _) = provider.accept().unwrap();
             socket
                 .set_read_timeout(Some(Duration::from_secs(10)))
@@ -84,24 +84,66 @@ fn verify_publication(root: PathBuf, connection: Value) {
             }
             let mut body = vec![0; length];
             request.read_exact(&mut body).unwrap();
-            created
-                .send(serde_json::from_slice::<Value>(&body).unwrap())
-                .unwrap();
-            let delta = if round == 0 {
-                json!({"tool_calls":[
-                    {"index":0,"id":"publish-good","type":"function","function":{"name":"publish_response_file","arguments":"{\"path\":\"result.txt\"}"}},
-                    {"index":1,"id":"publish-link","type":"function","function":{"name":"publish_response_file","arguments":"{\"path\":\"outside.txt\"}"}},
-                    {"index":2,"id":"publish-shared-inode","type":"function","function":{"name":"publish_response_file","arguments":"{\"path\":\"shared-inode.txt\"}"}}
-                ]})
-            } else {
-                json!({"content":"Published result.txt. The other files could not be published.\n[END_TURN: done]"})
-            };
-            let end = if round == 0 { "tool_calls" } else { "stop" };
+            let parsed: Value = serde_json::from_slice(&body).unwrap();
+            (request, parsed)
+        };
+        let reply = |request: &mut BufReader<TcpStream>, delta: Value, end: &str| {
             let chunk = json!({"choices":[{"index":0,"delta":delta,"finish_reason":end}],
                 "usage":{"prompt_tokens":8,"completion_tokens":2,"total_tokens":10}});
             let stream = format!("data: {chunk}\n\ndata: [DONE]\n\n");
-            write!(request.get_mut(), "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{stream}",stream.len()).unwrap();
-        }
+            write!(
+                request.get_mut(),
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{stream}",
+                stream.len()
+            )
+            .unwrap();
+        };
+
+        let (mut req0, body0) = receive();
+        let eager = body0["tools"].as_array().is_some_and(|tools| {
+            tools
+                .iter()
+                .any(|tool| tool["function"]["name"] == "publish_response_file")
+        });
+        let (mut publish_req, first_body) = if eager {
+            (req0, body0)
+        } else {
+            assert!(
+                body0["tools"].as_array().is_some_and(|tools| {
+                    tools
+                        .iter()
+                        .any(|t| t["function"]["name"] == "search_tools")
+                        && tools.iter().any(|t| t["function"]["name"] == "execute")
+                }),
+                "missing search_tools/execute gateway on Round-0 wire: {body0}"
+            );
+            reply(
+                &mut req0,
+                json!({"tool_calls":[{
+                    "index":0,"id":"search-publish-file","type":"function",
+                    "function":{"name":"search_tools","arguments":"{\"query\":\"publish_response_file\"}"}
+                }]}),
+                "tool_calls",
+            );
+            receive()
+        };
+        created.send(first_body).unwrap();
+        reply(
+            &mut publish_req,
+            json!({"tool_calls":[
+                {"index":0,"id":"publish-good","type":"function","function":{"name":"publish_response_file","arguments":"{\"path\":\"result.txt\"}"}},
+                {"index":1,"id":"publish-link","type":"function","function":{"name":"publish_response_file","arguments":"{\"path\":\"outside.txt\"}"}},
+                {"index":2,"id":"publish-shared-inode","type":"function","function":{"name":"publish_response_file","arguments":"{\"path\":\"shared-inode.txt\"}"}}
+            ]}),
+            "tool_calls",
+        );
+        let (mut final_req, second_body) = receive();
+        created.send(second_body).unwrap();
+        reply(
+            &mut final_req,
+            json!({"content":"Published result.txt. The other files could not be published.\n[END_TURN: done]"}),
+            "stop",
+        );
     });
 
     let log_path = root.join("publish-resident.stderr");
@@ -137,11 +179,28 @@ fn verify_publication(root: PathBuf, connection: Value) {
             })
     };
     let first = next("tool call");
-    assert!(first["tools"]
+    let discovered_via_wire = first["tools"]
         .as_array()
         .unwrap()
         .iter()
-        .any(|tool| tool["function"]["name"] == "publish_response_file"));
+        .any(|tool| tool["function"]["name"] == "publish_response_file");
+    let discovered_via_search = first["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["role"] == "tool" && m["tool_call_id"] == "search-publish-file")
+        .and_then(|m| m["content"].as_str())
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        .and_then(|doc| doc["items"].as_array().cloned())
+        .is_some_and(|items| {
+            items
+                .iter()
+                .any(|item| item["name"] == "publish_response_file")
+        });
+    assert!(
+        discovered_via_wire || discovered_via_search,
+        "publish_response_file must be advertised eagerly or discoverable via search_tools: {first}"
+    );
     let second = next("tool receipt");
     let results = second["messages"].as_array().unwrap();
     let tool_result = |id| {

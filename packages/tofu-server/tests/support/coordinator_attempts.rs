@@ -329,7 +329,7 @@ fn run_successor(
         .is_some_and(|content| content.contains(UNPUBLISHED_DRAFT))));
     assert!(messages
         .iter()
-        .any(|message| message["role"] == "user" && message["content"] == MESSAGE));
+        .any(|message| user_message_delivers(message, MESSAGE)));
     assert_eq!(
         messages.iter().any(|message| {
             message["role"] == "tool"

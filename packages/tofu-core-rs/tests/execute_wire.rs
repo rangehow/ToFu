@@ -67,17 +67,27 @@ fn all_function_protocols_project_one_execute_at_the_first_legacy_position() {
             assert!(properties.get("code").is_none());
             let description = function["description"].as_str().unwrap();
             assert_eq!(
-                description.contains("JavaScript for data-dependent work"),
+                description.contains("async JS"),
                 tier == "program",
-                "{protocol}/{tier}"
+                "{protocol}/{tier}: {description}"
             );
             assert_eq!(
-                parameters["properties"]["input"]["description"]
-                    .as_str()
-                    .unwrap()
-                    .contains("JavaScript is disabled"),
+                description.contains("raw JSON batch"),
                 tier == "batch",
-                "{protocol}/{tier}"
+                "{protocol}/{tier}: {description}"
+            );
+            let input_desc = parameters["properties"]["input"]["description"]
+                .as_str()
+                .unwrap();
+            assert_eq!(
+                input_desc.contains("async JS body"),
+                tier == "program",
+                "{protocol}/{tier}: {input_desc}"
+            );
+            assert_eq!(
+                input_desc.contains("Raw JSON batch {\"calls\":[...]}"),
+                tier == "batch",
+                "{protocol}/{tier}: {input_desc}"
             );
         }
     }

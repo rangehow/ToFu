@@ -332,7 +332,7 @@ fn verify_retained_deadline(
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(|message| { message["role"] == "user" && message["content"] == witness }),
+                .any(|message| user_message_delivers(message, witness)),
             "{request}"
         );
         send(
@@ -617,7 +617,7 @@ fn verify(sqlite: bool, exercise: ReportExercise) {
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(|message| { message["role"] == "user" && message["content"] == instruction }),
+                .any(|message| user_message_delivers(message, instruction)),
             "{request}"
         );
         if commitment_due {
@@ -852,8 +852,9 @@ fn verify(sqlite: bool, exercise: ReportExercise) {
         let (mut wire, fresh) = receive();
         let messages = fresh["messages"].as_array().unwrap();
         assert!(
-            messages.iter().any(|message| message["role"] == "user"
-                && message["content"] == "Check the next project step."),
+            messages
+                .iter()
+                .any(|message| user_message_delivers(message, "Check the next project step.")),
             "{messages:?}"
         );
         assert!(

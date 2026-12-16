@@ -718,7 +718,9 @@ fn run_roster_with_poll(
             PollProbe::Immediate | PollProbe::Wait | PollProbe::CrossResidentStop => 7,
             PollProbe::CrossResident => 8,
         };
-        for _ in 0..offered.len() + 2 + poll_requests {
+        let mut remaining = offered.len() + 2 + poll_requests;
+        while remaining > 0 {
+            remaining -= 1;
             let (socket, _) = provider.accept().unwrap();
             socket
                 .set_read_timeout(Some(HTTP_RESPONSE_TIMEOUT))
@@ -884,12 +886,41 @@ fn run_roster_with_poll(
                     );
                 }
             } else {
-                assert!(
-                    request["tools"].as_array().is_some_and(|tools| tools
+                let searched_spawn = current_turn
+                    .iter()
+                    .find(|m| m["role"] == "tool" && m["tool_call_id"] == "search-spawn-agents")
+                    .and_then(|m| m["content"].as_str())
+                    .and_then(|s| serde_json::from_str::<Value>(s).ok());
+                let eager_spawn = request["tools"].as_array().is_some_and(|tools| {
+                    tools
                         .iter()
-                        .any(|t| t["function"]["name"] == "spawn_agents")),
-                    "Ordinary parent request did not advertise its native Swarm tool"
-                );
+                        .any(|t| t["function"]["name"] == "spawn_agents")
+                });
+                if !eager_spawn && searched_spawn.is_none() {
+                    assert!(
+                        request["tools"].as_array().is_some_and(|tools| {
+                            tools.iter().any(|t| t["function"]["name"] == "search_tools")
+                                && tools.iter().any(|t| t["function"]["name"] == "execute")
+                        }),
+                        "Ordinary parent request advertised neither spawn_agents nor search_tools/execute"
+                    );
+                    remaining += 1;
+                    send(
+                        &mut wire,
+                        json!({"tool_calls":[{"index":0,"id":"search-spawn-agents","type":"function",
+                        "function":{"name":"search_tools","arguments":"{\"query\":\"spawn_agents\"}"}}]}),
+                        "tool_calls",
+                    );
+                    continue;
+                }
+                if let Some(doc) = searched_spawn {
+                    assert!(
+                        doc["items"]
+                            .as_array()
+                            .is_some_and(|items| items.iter().any(|i| i["name"] == "spawn_agents")),
+                        "Ordinary parent search_tools did not discover native Swarm tool: {doc}"
+                    );
+                }
                 publish.send(("parent", request)).unwrap();
                 let roster: Vec<Value> = offered
                     .iter()

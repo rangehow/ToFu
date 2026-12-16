@@ -304,12 +304,12 @@ impl ApiStoragePort for StorageV2ApiPort {
         operation: &str,
         payloads: Vec<Map<String, Value>>,
     ) -> Result<Vec<Value>, RouteStorageError> {
-        let requests: Vec<_> = payloads
-            .into_iter()
-            .map(|payload| (operation.to_owned(), Some(payload)))
+        let requests: Vec<(&str, Option<&Map<String, Value>>)> = payloads
+            .iter()
+            .map(|payload| (operation, Some(payload)))
             .collect();
         self.client
-            .query_many(&requests, None)
+            .query_many_refs(&requests, None)
             .into_iter()
             .map(|result| result.map_err(RouteStorageError::from_storage_error))
             .collect()
@@ -320,12 +320,12 @@ impl ApiStoragePort for StorageV2ApiPort {
         operation: &str,
         payloads: Vec<Map<String, Value>>,
     ) -> Vec<Result<Value, RouteStorageError>> {
-        let requests: Vec<_> = payloads
-            .into_iter()
-            .map(|payload| (operation.to_owned(), Some(payload)))
+        let requests: Vec<(&str, Option<&Map<String, Value>>)> = payloads
+            .iter()
+            .map(|payload| (operation, Some(payload)))
             .collect();
         self.client
-            .query_many(&requests, None)
+            .query_many_refs(&requests, None)
             .into_iter()
             .map(|result| result.map_err(RouteStorageError::from_storage_error))
             .collect()
@@ -361,12 +361,12 @@ impl ApiStoragePort for StorageV2ApiPort {
         payloads: &'a [Map<String, Value>],
     ) -> Option<StorageFuture<'a, Vec<Value>>> {
         Some(Box::pin(async move {
-            let requests: Vec<_> = payloads
+            let requests: Vec<(&str, Option<&Map<String, Value>>)> = payloads
                 .iter()
-                .map(|payload| (operation.to_owned(), Some(payload.clone())))
+                .map(|payload| (operation, Some(payload)))
                 .collect();
             self.client
-                .query_many_async(&requests, None)
+                .query_many_refs_async(&requests, None)
                 .await
                 .into_iter()
                 .map(|result| result.map_err(RouteStorageError::from_storage_error))
@@ -381,12 +381,12 @@ impl ApiStoragePort for StorageV2ApiPort {
     ) -> Option<Pin<Box<dyn Future<Output = Vec<Result<Value, RouteStorageError>>> + Send + 'a>>>
     {
         Some(Box::pin(async move {
-            let requests: Vec<_> = payloads
+            let requests: Vec<(&str, Option<&Map<String, Value>>)> = payloads
                 .iter()
-                .map(|payload| (operation.to_owned(), Some(payload.clone())))
+                .map(|payload| (operation, Some(payload)))
                 .collect();
             self.client
-                .query_many_async(&requests, None)
+                .query_many_refs_async(&requests, None)
                 .await
                 .into_iter()
                 .map(|result| result.map_err(RouteStorageError::from_storage_error))

@@ -16,7 +16,7 @@
 
 use crate::push::client::{PushClient, Stream};
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use tokio::sync::mpsc;
 
@@ -88,6 +88,7 @@ pub struct PushHub {
     draining: AtomicBool,
     generation: AtomicU64,
     has_observers: AtomicBool,
+    client_count: AtomicUsize,
     meta: Mutex<HubMeta>,
     owners: RwLock<HashMap<String, Arc<Mutex<OwnerPushState>>>>,
     observers: Mutex<Vec<mpsc::UnboundedSender<PushEventEnvelope>>>,
@@ -201,6 +202,7 @@ impl PushHub {
         let shard = self.get_or_create_owner_shard(&owner);
         let mut state = shard.lock().unwrap_or_else(|poison| poison.into_inner());
         state.sockets.insert(id, client);
+        self.client_count.fetch_add(1, Ordering::Release);
         Ok(id)
     }
 
@@ -212,7 +214,7 @@ impl PushHub {
     }
 
     pub fn client_count(&self) -> usize {
-        self.meta().socket_owners.len()
+        self.client_count.load(Ordering::Acquire)
     }
 
     pub fn subscribe(&self, id: SocketId, channel: &str, task_id: &str) -> Option<MirrorChange> {
@@ -289,6 +291,7 @@ impl PushHub {
         let Some(owner) = meta.socket_owners.remove(&id) else {
             return Vec::new();
         };
+        self.client_count.fetch_sub(1, Ordering::Release);
         let Some(shard) = self.owner_shard(&owner) else {
             return Vec::new();
         };
@@ -361,6 +364,25 @@ impl PushHub {
         latest_value_key: Option<&str>,
         text: Arc<str>,
     ) -> usize {
+        self.deliver_lazy(channel, task_id, owner_user_id, latest_value_key, || text)
+    }
+
+    /// Deliver one lazily-encoded frame to this hub's subscribers of
+    /// `(channel, taskId)` and `(channel, "*")` owned by `owner_user_id`.
+    /// `build_frame` is evaluated ONLY when at least one subscriber socket or
+    /// registered hub observer matches, keeping unsubscribed deliveries
+    /// allocation-free.
+    pub fn deliver_lazy<F>(
+        &self,
+        channel: &str,
+        task_id: &str,
+        owner_user_id: &str,
+        latest_value_key: Option<&str>,
+        build_frame: F,
+    ) -> usize
+    where
+        F: FnOnce() -> Arc<str>,
+    {
         let owner = owner_user_id.trim();
         if owner.is_empty() {
             eprintln!("[Push] rejected ownerless frame channel={channel} task={task_id}");
@@ -369,92 +391,118 @@ impl PushHub {
         if self.draining.load(Ordering::Acquire) {
             return 0;
         }
-        self.notify_observers(channel, task_id, owner, &text);
-        let Some(shard) = self.owner_shard(owner) else {
+        let has_observers = self.has_observers.load(Ordering::Acquire);
+        if !has_observers && self.client_count.load(Ordering::Acquire) == 0 {
             return 0;
-        };
-        let targets = {
-            let state = shard.lock().unwrap_or_else(|poison| poison.into_inner());
-            let Some(channel_subs) = state.subscriptions.get(channel) else {
-                return 0;
-            };
-            let exact = channel_subs.get(task_id).filter(|set| !set.is_empty());
-            let wild = if task_id == "*" {
-                None
-            } else {
-                channel_subs.get("*").filter(|set| !set.is_empty())
-            };
-            match (exact, wild) {
-                (None, None) => DeliveryTargets::None,
-                (Some(set), None) | (None, Some(set)) => {
-                    if set.len() == 1 {
-                        let id = *set.iter().next().expect("non-empty bucket");
-                        match state.sockets.get(&id) {
-                            Some(client) => DeliveryTargets::One(Arc::clone(client)),
-                            None => DeliveryTargets::None,
-                        }
-                    } else {
-                        let mut out = Vec::with_capacity(set.len());
-                        for id in set {
-                            if let Some(client) = state.sockets.get(id) {
-                                out.push(Arc::clone(client));
-                            }
-                        }
-                        if out.is_empty() {
-                            DeliveryTargets::None
-                        } else if out.len() == 1 {
-                            DeliveryTargets::One(out.pop().expect("single client"))
-                        } else {
-                            DeliveryTargets::Many(out)
-                        }
+        }
+        let targets = match self.owner_shard(owner) {
+            None => DeliveryTargets::None,
+            Some(shard) => {
+                let state = shard.lock().unwrap_or_else(|poison| poison.into_inner());
+                let Some(channel_subs) = state.subscriptions.get(channel) else {
+                    if !has_observers {
+                        return 0;
                     }
-                }
-                (Some(exact_set), Some(wild_set)) => {
-                    if exact_set.len() == 1 && wild_set.len() == 1 {
-                        let a = *exact_set.iter().next().expect("non-empty exact");
-                        let b = *wild_set.iter().next().expect("non-empty wild");
-                        if a == b {
-                            match state.sockets.get(&a) {
+                    drop(state);
+                    let text = build_frame();
+                    self.notify_observers(channel, task_id, owner, &text);
+                    return 0;
+                };
+                let exact = channel_subs.get(task_id).filter(|set| !set.is_empty());
+                let wild = if task_id == "*" {
+                    None
+                } else {
+                    channel_subs.get("*").filter(|set| !set.is_empty())
+                };
+                match (exact, wild) {
+                    (None, None) => DeliveryTargets::None,
+                    (Some(set), None) | (None, Some(set)) => {
+                        if set.len() == 1 {
+                            match set.iter().next().and_then(|id| state.sockets.get(id)) {
                                 Some(client) => DeliveryTargets::One(Arc::clone(client)),
                                 None => DeliveryTargets::None,
                             }
                         } else {
-                            let mut out = Vec::with_capacity(2);
-                            if let Some(c) = state.sockets.get(&a) {
-                                out.push(Arc::clone(c));
-                            }
-                            if let Some(c) = state.sockets.get(&b) {
-                                out.push(Arc::clone(c));
-                            }
-                            match out.len() {
-                                0 => DeliveryTargets::None,
-                                1 => DeliveryTargets::One(out.pop().expect("single client")),
-                                _ => DeliveryTargets::Many(out),
-                            }
-                        }
-                    } else {
-                        let mut out = Vec::with_capacity(exact_set.len() + wild_set.len());
-                        for id in exact_set {
-                            if let Some(client) = state.sockets.get(id) {
-                                out.push(Arc::clone(client));
-                            }
-                        }
-                        for id in wild_set {
-                            if !exact_set.contains(id) {
+                            let mut out = Vec::with_capacity(set.len());
+                            for id in set {
                                 if let Some(client) = state.sockets.get(id) {
                                     out.push(Arc::clone(client));
                                 }
                             }
+                            match out.len() {
+                                0 => DeliveryTargets::None,
+                                1 => match out.pop() {
+                                    Some(client) => DeliveryTargets::One(client),
+                                    None => DeliveryTargets::None,
+                                },
+                                _ => DeliveryTargets::Many(out),
+                            }
                         }
-                        match out.len() {
-                            0 => DeliveryTargets::None,
-                            1 => DeliveryTargets::One(out.pop().expect("single client")),
-                            _ => DeliveryTargets::Many(out),
+                    }
+                    (Some(exact_set), Some(wild_set)) => {
+                        if exact_set.len() == 1 && wild_set.len() == 1 {
+                            let Some(&a) = exact_set.iter().next() else {
+                                return 0;
+                            };
+                            let Some(&b) = wild_set.iter().next() else {
+                                return 0;
+                            };
+                            if a == b {
+                                match state.sockets.get(&a) {
+                                    Some(client) => DeliveryTargets::One(Arc::clone(client)),
+                                    None => DeliveryTargets::None,
+                                }
+                            } else {
+                                let mut out = Vec::with_capacity(2);
+                                if let Some(c) = state.sockets.get(&a) {
+                                    out.push(Arc::clone(c));
+                                }
+                                if let Some(c) = state.sockets.get(&b) {
+                                    out.push(Arc::clone(c));
+                                }
+                                match out.len() {
+                                    0 => DeliveryTargets::None,
+                                    1 => match out.pop() {
+                                        Some(client) => DeliveryTargets::One(client),
+                                        None => DeliveryTargets::None,
+                                    },
+                                    _ => DeliveryTargets::Many(out),
+                                }
+                            }
+                        } else {
+                            let mut out = Vec::with_capacity(exact_set.len() + wild_set.len());
+                            for id in exact_set {
+                                if let Some(client) = state.sockets.get(id) {
+                                    out.push(Arc::clone(client));
+                                }
+                            }
+                            for id in wild_set {
+                                if !exact_set.contains(id) {
+                                    if let Some(client) = state.sockets.get(id) {
+                                        out.push(Arc::clone(client));
+                                    }
+                                }
+                            }
+                            match out.len() {
+                                0 => DeliveryTargets::None,
+                                1 => match out.pop() {
+                                    Some(client) => DeliveryTargets::One(client),
+                                    None => DeliveryTargets::None,
+                                },
+                                _ => DeliveryTargets::Many(out),
+                            }
                         }
                     }
                 }
             }
         };
+        if !has_observers && matches!(targets, DeliveryTargets::None) {
+            return 0;
+        }
+        let text = build_frame();
+        if has_observers {
+            self.notify_observers(channel, task_id, owner, &text);
+        }
         let deliver_one =
             |client: &PushClient, stream: &Stream, frame: Arc<str>| match latest_value_key {
                 Some(key) if !key.is_empty() => client.enqueue_latest(stream, key, frame),
@@ -511,6 +559,7 @@ impl PushHub {
             meta.generation += 1;
             self.generation.store(meta.generation, Ordering::Release);
             meta.socket_owners.clear();
+            self.client_count.store(0, Ordering::Release);
             let mut owners = self
                 .owners
                 .write()
@@ -744,5 +793,69 @@ mod tests {
         hub.unregister(b);
         assert_eq!(hub.owners.read().unwrap().len(), 0);
         assert_eq!(hub.subscription_buckets(), 0);
+        assert_eq!(hub.client_count(), 0);
+    }
+
+    #[test]
+    fn deliver_lazy_skips_frame_builder_when_unsubscribed_and_updates_atomic_client_count() {
+        let hub = PushHub::new();
+        assert_eq!(hub.client_count(), 0);
+
+        let mut built = 0usize;
+        assert_eq!(
+            hub.deliver_lazy("chat", "t1", "1", None, || {
+                built += 1;
+                Arc::from("should-not-build")
+            }),
+            0
+        );
+        assert_eq!(built, 0);
+
+        let (a, ca) = socket(&hub, "1");
+        assert_eq!(hub.client_count(), 1);
+        hub.subscribe(a, "chat", "t1");
+
+        // Unsubscribed task under the same connected owner must NOT run builder.
+        assert_eq!(
+            hub.deliver_lazy("chat", "t2", "1", None, || {
+                built += 1;
+                Arc::from("unused")
+            }),
+            0
+        );
+        assert_eq!(built, 0);
+
+        // Subscribed task evaluates builder exactly once.
+        assert_eq!(
+            hub.deliver_lazy("chat", "t1", "1", None, || {
+                built += 1;
+                Arc::from("delivered")
+            }),
+            1
+        );
+        assert_eq!(built, 1);
+        assert_eq!(drained(&ca), ["delivered"]);
+
+        // Registered observer triggers builder even with zero matching sockets.
+        let (obs_tx, mut obs_rx) = mpsc::unbounded_channel();
+        hub.register_observer(obs_tx);
+        assert_eq!(
+            hub.deliver_lazy("chat", "t-other", "2", None, || {
+                built += 1;
+                Arc::from("for-observer")
+            }),
+            0
+        );
+        assert_eq!(built, 2);
+        let env = obs_rx.try_recv().expect("observer received frame");
+        assert_eq!(&*env.payload, "for-observer");
+
+        hub.unregister(a);
+        assert_eq!(hub.client_count(), 0);
+        let (b, _) = socket(&hub, "2");
+        assert_eq!(hub.client_count(), 1);
+        hub.reset();
+        assert_eq!(hub.client_count(), 0);
+        let _ = b;
     }
 }

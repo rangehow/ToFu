@@ -106,20 +106,43 @@ function readText(file) {
   return buffer === null ? null : buffer.toString("utf8");
 }
 
-function sha256File(file) {
+function fileCacheKey(file) {
   try {
-    return crypto.createHash("sha256").update(fs.readFileSync(file)).digest("hex");
+    const stat = fs.statSync(file);
+    if (typeof stat.ino === "number" && stat.ino > 0) {
+      return `ino:${stat.dev}:${stat.ino}`;
+    }
+    return `path:${path.resolve(file)}`;
   } catch {
-    return "";
+    return null;
   }
 }
 
-function sizeOf(file) {
-  try {
-    return fs.statSync(file).size;
-  } catch {
-    return 0;
-  }
+// Per-invocation `(dev, ino)` single-read file cache: hardlinked binaries
+// (e.g. `tofu-engine` -> `tofu-server`) and repeated hash + literal passes
+// read and SHA-256 each distinct inode at most once.
+function createFileReadCache() {
+  const byKey = new Map();
+  return {
+    inspect(file) {
+      const key = fileCacheKey(file);
+      if (key === null) {
+        return { exists: false, size: 0, sha256: "", bytes: null };
+      }
+      if (byKey.has(key)) return byKey.get(key);
+      try {
+        const bytes = fs.readFileSync(file);
+        const sha256 = crypto.createHash("sha256").update(bytes).digest("hex");
+        const entry = { exists: true, size: bytes.length, sha256, bytes };
+        byKey.set(key, entry);
+        return entry;
+      } catch {
+        const missing = { exists: false, size: 0, sha256: "", bytes: null };
+        byKey.set(key, missing);
+        return missing;
+      }
+    },
+  };
 }
 
 function git(project, args, options) {
@@ -968,13 +991,15 @@ function resolveArtifact(project, relative, targetDir) {
 
 function measureArtifacts(project, plan, options) {
   const targetDir = (options && options.targetDir) || "";
+  const fileCache = (options && options.fileCache) || createFileReadCache();
   return plan.artifacts.map((entry) => {
     const kind = entry.kind || "file";
     const file = resolveArtifact(project, entry.path, targetDir);
     if (kind === "tree") {
       return { role: entry.role, path: entry.path, kind, file, sha256: "", size: 0 };
     }
-    return { role: entry.role, path: entry.path, kind, file, sha256: sha256File(file), size: sizeOf(file) };
+    const inspected = fileCache.inspect(file);
+    return { role: entry.role, path: entry.path, kind, file, sha256: inspected.sha256, size: inspected.size };
   });
 }
 
@@ -986,7 +1011,8 @@ function verifyArtifacts(options) {
   const plan = options.plan || {};
   const revision = String(options.revision || "").trim().toLowerCase();
   const workspace = loadWorkspace(project);
-  const measured = measureArtifacts(project, plan, options);
+  const fileCache = createFileReadCache();
+  const measured = measureArtifacts(project, plan, { ...options, fileCache });
   // WHICH SOURCES the literals come from. `own` (the default) is the package
   // that defines the `[[bin]]`: that code is what this binary is the compilation
   // of, and the strings it reaches are linked into it. `closure` widens to every
@@ -1083,7 +1109,7 @@ function verifyArtifacts(options) {
           + `[${deriveDirs.join(", ")}] for ${closure.binary}: this build cannot prove its bytes belong to ${revision.slice(0, 12)}`,
       });
     } else {
-      const bytes = readFileQuiet(artifact.file) || Buffer.alloc(0);
+      const bytes = fileCache.inspect(artifact.file).bytes || Buffer.alloc(0);
       let absent = 0;
       for (const candidate of derived.literals) {
         const present = bytes.includes(Buffer.from(candidate.literal, "utf8"));
@@ -1172,7 +1198,8 @@ function coverage(options) {
   const receipts = listReceipts(receiptsDir)
     .map((file) => ({ file, document: readReceipt(file) }))
     .filter((entry) => entry.document);
-  const measured = measureArtifacts(project, plan, options);
+  const fileCache = createFileReadCache();
+  const measured = measureArtifacts(project, plan, { ...options, fileCache });
   const roles = [];
   const failures = [];
 
@@ -1235,7 +1262,7 @@ function coverage(options) {
     // The receipt's literals are re-checked against the bytes that are on disk
     // right now: a receipt covers a sha256, and this is the proof that the file
     // really has it AND that the tree's own literals are in it.
-    const bytes = readFileQuiet(artifact.file) || Buffer.alloc(0);
+    const bytes = fileCache.inspect(artifact.file).bytes || Buffer.alloc(0);
     const recorded = Array.isArray(covering.document.verification && covering.document.verification.binaries)
       ? covering.document.verification.binaries.find((entry) => String(entry.role) === artifact.role)
       : null;

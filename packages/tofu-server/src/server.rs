@@ -55,7 +55,15 @@ pub async fn run_serve(config: ServerConfig, logger: Arc<Logger>) -> Result<(), 
     let channel_supervisor = tofu_front_host::routes::channels::supervisor::start(Arc::clone(
         &composition.native_routes,
     ));
-    match composition.host.bootstrap_personal_admin_key().await {
+    let (admin_key_result, _) = tokio::join!(
+        composition.host.bootstrap_personal_admin_key(),
+        recover_orphaned_turns_on_boot(
+            &composition.native_routes,
+            composition.storage_owner_id,
+            &logger,
+        ),
+    );
+    match admin_key_result {
         Ok(Some(token)) => {
             let url = local_login_url(local, &token);
             println!("\u{1f511} Personal admin key minted (first boot)");
@@ -75,12 +83,6 @@ pub async fn run_serve(config: ServerConfig, logger: Arc<Logger>) -> Result<(), 
             &[("minted", "false".to_owned()), ("error", error)],
         ),
     }
-    recover_orphaned_turns_on_boot(
-        &composition.native_routes,
-        composition.storage_owner_id,
-        &logger,
-    )
-    .await;
     composition.lifecycle.transition(LifecycleState::Ready);
 
     let report = composition.boot_report();
@@ -145,15 +147,35 @@ pub async fn run_serve(config: ServerConfig, logger: Arc<Logger>) -> Result<(), 
         let _ = shutdown_tx.send(());
     });
 
-    let reaped_fg = tofu_core_rs::engine::tools::command::sweep_orphaned_foreground_commands(
-        &composition.data_dir,
-    );
-    if reaped_fg > 0 {
-        logger.info(
-            "server.foreground_orphan_sweep",
-            &[("reaped", reaped_fg.to_string())],
-        );
-    }
+    // Run foreground orphan sweep off the critical listener accept path so
+    // filesystem traversal / process-quiescence checks never stall boot accept.
+    // `sweep_orphaned_foreground_commands` skips records owned by `my_pid` or
+    // any live parent process, so running concurrently with `serve` is safe.
+    let foreground_orphan_sweep = {
+        let data_dir = composition.data_dir.clone();
+        let logger = Arc::clone(&logger);
+        tokio::spawn(async move {
+            match tokio::task::spawn_blocking(move || {
+                tofu_core_rs::engine::tools::command::sweep_orphaned_foreground_commands(&data_dir)
+            })
+            .await
+            {
+                Ok(reaped_fg) if reaped_fg > 0 => {
+                    logger.info(
+                        "server.foreground_orphan_sweep",
+                        &[("reaped", reaped_fg.to_string())],
+                    );
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    logger.warn(
+                        "server.foreground_orphan_sweep.failed",
+                        &[("detail", error.to_string())],
+                    );
+                }
+            }
+        })
+    };
 
     let host = Arc::clone(&composition.host);
     let composition = Arc::new(composition);
@@ -206,6 +228,7 @@ pub async fn run_serve(config: ServerConfig, logger: Arc<Logger>) -> Result<(), 
     stop_billing_reaper.cancel();
     #[cfg(unix)]
     stop_knowledge.cancel();
+    let _ = foreground_orphan_sweep.await;
     let _ = timer_recovery.await;
     let _ = billing_reaper.await;
     #[cfg(unix)]

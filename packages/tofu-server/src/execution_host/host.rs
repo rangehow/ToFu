@@ -6,7 +6,7 @@
 //! live control planes and compact settled receipts; durable task state and
 //! events remain with the composed `DurableStore`/`EventSink` owners.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -47,6 +47,34 @@ struct ActiveTask {
     join: Option<std::thread::JoinHandle<()>>,
 }
 
+/// Default `ResourceClass::Retention` TTL for in-memory settled task receipts
+/// (matches `TOFU_CHAT_TASK_TERMINAL_TTL_SECONDS` in `contracts/resource_policy_v1.json`).
+const DEFAULT_SETTLED_RETENTION_TTL_SECONDS: u64 = 600;
+/// Bounded `ResourceClass::Retention` capacity for in-memory settled receipts.
+/// Eviction is strictly retention-only (durable storage owns authoritative
+/// terminal records) and never limits active tasks.
+const DEFAULT_SETTLED_RETENTION_MAX_ENTRIES: usize = 4096;
+
+#[derive(Clone, Copy, Debug)]
+struct SettledRetentionPolicy {
+    ttl_ms: u64,
+    max_entries: usize,
+}
+
+impl SettledRetentionPolicy {
+    fn from_env() -> Self {
+        let ttl_secs = std::env::var("TOFU_CHAT_TASK_TERMINAL_TTL_SECONDS")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<u64>().ok())
+            .filter(|secs| *secs > 0)
+            .unwrap_or(DEFAULT_SETTLED_RETENTION_TTL_SECONDS);
+        Self {
+            ttl_ms: ttl_secs.saturating_mul(1_000),
+            max_entries: DEFAULT_SETTLED_RETENTION_MAX_ENTRIES,
+        }
+    }
+}
+
 struct SettledTask {
     owner_user_id: u64,
     conversation_id: String,
@@ -58,6 +86,7 @@ struct SettledTask {
     status: TaskStatus,
     report: SessionReport,
     last_activity_at_ms: u64,
+    retention_gen: u64,
 }
 
 trait OwnedConversationTask {
@@ -99,6 +128,10 @@ impl<T: OwnedConversationTask> TaskTable<T> {
             by_id: HashMap::new(),
             by_owner_conv: HashMap::new(),
         }
+    }
+
+    fn len(&self) -> usize {
+        self.by_id.len()
     }
 
     fn get(&self, task_id: &str) -> Option<&T> {
@@ -167,6 +200,127 @@ impl<T: OwnedConversationTask> TaskTable<T> {
     }
 }
 
+/// Bounded `ResourceClass::Retention` cache over `TaskTable<SettledTask>`.
+/// Evicts settled rows once they age past `policy.ttl_ms` or exceed
+/// `policy.max_entries` (oldest-first) so long-running daemons never leak
+/// memory or bloat `snapshot_owned()`.
+struct SettledTable {
+    table: TaskTable<SettledTask>,
+    order: VecDeque<(u64, String, u64)>,
+    next_gen: u64,
+    policy: SettledRetentionPolicy,
+}
+
+impl SettledTable {
+    fn new(policy: SettledRetentionPolicy) -> Self {
+        Self {
+            table: TaskTable::new(),
+            order: VecDeque::new(),
+            next_gen: 0,
+            policy,
+        }
+    }
+
+    fn get(&self, task_id: &str) -> Option<&SettledTask> {
+        self.table.get(task_id)
+    }
+
+    fn remove(&mut self, task_id: &str) -> Option<SettledTask> {
+        let removed = self.table.remove(task_id);
+        self.prune_dead_front();
+        removed
+    }
+
+    fn owner_task_ids(&self, owner_user_id: u64) -> impl Iterator<Item = &str> {
+        self.table.owner_task_ids(owner_user_id)
+    }
+
+    fn conversation_task_ids(
+        &self,
+        owner_user_id: u64,
+        conversation_id: &str,
+    ) -> Option<&BTreeSet<String>> {
+        self.table
+            .conversation_task_ids(owner_user_id, conversation_id)
+    }
+
+    fn insert(&mut self, task_id: String, mut entry: SettledTask, now_ms: u64) {
+        self.evict_expired(now_ms);
+        if self.policy.max_entries == 0 {
+            self.table.remove(&task_id);
+            return;
+        }
+        self.next_gen = self.next_gen.wrapping_add(1);
+        let gen = self.next_gen;
+        entry.retention_gen = gen;
+        let finished_at_ms = entry.finished_at_ms;
+        self.table.insert(task_id.clone(), entry);
+        self.order.push_back((gen, task_id, finished_at_ms));
+        self.evict_overflow();
+    }
+
+    fn evict_expired(&mut self, now_ms: u64) {
+        while let Some((gen, task_id, finished_at_ms)) = self.order.front() {
+            let is_live = self
+                .table
+                .get(task_id.as_str())
+                .is_some_and(|entry| entry.retention_gen == *gen);
+            if !is_live {
+                self.order.pop_front();
+                continue;
+            }
+            if now_ms.saturating_sub(*finished_at_ms) >= self.policy.ttl_ms {
+                let Some((_, expired_id, _)) = self.order.pop_front() else {
+                    break;
+                };
+                self.table.remove(&expired_id);
+            } else {
+                break;
+            }
+        }
+        self.compact_order_if_sparse();
+    }
+
+    fn evict_overflow(&mut self) {
+        while self.table.len() > self.policy.max_entries {
+            let Some((gen, task_id, _)) = self.order.pop_front() else {
+                break;
+            };
+            if self
+                .table
+                .get(&task_id)
+                .is_some_and(|entry| entry.retention_gen == gen)
+            {
+                self.table.remove(&task_id);
+            }
+        }
+        self.compact_order_if_sparse();
+    }
+
+    fn prune_dead_front(&mut self) {
+        while let Some((gen, task_id, _)) = self.order.front() {
+            let is_live = self
+                .table
+                .get(task_id.as_str())
+                .is_some_and(|entry| entry.retention_gen == *gen);
+            if is_live {
+                break;
+            }
+            self.order.pop_front();
+        }
+    }
+
+    fn compact_order_if_sparse(&mut self) {
+        if self.order.len() > self.table.len().saturating_mul(2).saturating_add(64) {
+            self.order.retain(|(gen, task_id, _)| {
+                self.table
+                    .get(task_id.as_str())
+                    .is_some_and(|entry| entry.retention_gen == *gen)
+            });
+        }
+    }
+}
+
 type SettlementObserver = dyn Fn(&StartRequest, &SessionReport) + Send + Sync;
 
 struct HostInner {
@@ -177,7 +331,8 @@ struct HostInner {
     sink: Arc<dyn EventSink>,
     admission: Mutex<()>,
     active: Mutex<TaskTable<ActiveTask>>,
-    settled: Mutex<TaskTable<SettledTask>>,
+    settled: Mutex<SettledTable>,
+    settled_retention: SettledRetentionPolicy,
     shutting_down: AtomicBool,
     compact_settled_reports: AtomicBool,
     storage_fence: Arc<StorageReadinessFence>,
@@ -266,6 +421,7 @@ impl NativeExecutionHost {
     }
 
     pub fn with_event_sink(launcher: Arc<dyn SessionLauncher>, sink: Arc<dyn EventSink>) -> Self {
+        let settled_retention = SettledRetentionPolicy::from_env();
         Self {
             inner: Arc::new(HostInner {
                 launcher,
@@ -275,7 +431,8 @@ impl NativeExecutionHost {
                 sink,
                 admission: Mutex::new(()),
                 active: Mutex::new(TaskTable::new()),
-                settled: Mutex::new(TaskTable::new()),
+                settled: Mutex::new(SettledTable::new(settled_retention)),
+                settled_retention,
                 shutting_down: AtomicBool::new(false),
                 compact_settled_reports: AtomicBool::new(false),
                 storage_fence: StorageReadinessFence::shared(),
@@ -325,18 +482,34 @@ impl NativeExecutionHost {
     }
 
     /// Attach a shared storage readiness/drain fence so host shutdown
-    /// (`cancel_active`) cleanly drains every background poller sharing it.
+    /// (`cancel_active` / `shutdown`) cleanly drains every background poller
+    /// sharing it, while preserving any previously attached settlement,
+    /// command, and human-gate registries.
     pub fn with_storage_readiness_fence(self, fence: Arc<StorageReadinessFence>) -> Self {
+        let settlement = OnceLock::new();
+        if let Some(observer) = self.inner.settlement.get() {
+            let _ = settlement.set(Arc::clone(observer));
+        }
+        let commands = OnceLock::new();
+        if let Some(registry) = self.inner.commands.get() {
+            let _ = commands.set(Arc::clone(registry));
+        }
+        let human_gates = OnceLock::new();
+        if let Some(gates) = self.inner.human_gates.get() {
+            let _ = human_gates.set(Arc::clone(gates));
+        }
+        let settled_retention = self.inner.settled_retention;
         Self {
             inner: Arc::new(HostInner {
                 launcher: Arc::clone(&self.inner.launcher),
-                settlement: OnceLock::new(),
-                commands: OnceLock::new(),
-                human_gates: OnceLock::new(),
+                settlement,
+                commands,
+                human_gates,
                 sink: Arc::clone(&self.inner.sink),
                 admission: Mutex::new(()),
                 active: Mutex::new(TaskTable::new()),
-                settled: Mutex::new(TaskTable::new()),
+                settled: Mutex::new(SettledTable::new(settled_retention)),
+                settled_retention,
                 shutting_down: AtomicBool::new(self.inner.shutting_down.load(Ordering::SeqCst)),
                 compact_settled_reports: AtomicBool::new(
                     self.inner.compact_settled_reports.load(Ordering::Relaxed),
@@ -429,7 +602,8 @@ impl NativeExecutionHost {
             };
         }
         drop(active);
-        let settled = self.inner.settled.lock().unwrap_or_else(|e| e.into_inner());
+        let mut settled = self.inner.settled.lock().unwrap_or_else(|e| e.into_inner());
+        settled.evict_expired(now_unix_ms());
         match settled.get(task_id) {
             Some(entry) if entry.owner_user_id == owner_user_id => Ok(()),
             _ => Err(HostError::TaskNotFound {
@@ -471,7 +645,8 @@ impl NativeExecutionHost {
             }
         }
         {
-            let settled = self.inner.settled.lock().unwrap_or_else(|e| e.into_inner());
+            let mut settled = self.inner.settled.lock().unwrap_or_else(|e| e.into_inner());
+            settled.evict_expired(now_unix_ms());
             for task_id in settled.owner_task_ids(owner_user_id) {
                 let Some(entry) = settled.get(task_id) else {
                     continue;
@@ -498,9 +673,9 @@ impl NativeExecutionHost {
         Value::Array(rows)
     }
 
-    /// Abort the active task bound to one worker conversation. The DAG stores
-    /// the worker conversation id, not the task id, so the dispatch effect port
-    /// needs this identity-resolving entry point.
+    /// Abort every active non-terminal task bound to one worker conversation.
+    /// The DAG stores the worker conversation id, not the task id, so the
+    /// dispatch effect port needs this identity-resolving entry point.
     pub fn abort_conversation(
         &self,
         owner_user_id: u64,
@@ -510,35 +685,60 @@ impl NativeExecutionHost {
         if owner_user_id == 0 {
             return Err(HostError::UnauthorizedOwner);
         }
-        let found: Option<(String, Arc<TaskControl>)> = {
+        let active_tasks: Vec<(String, Arc<TaskControl>)> = {
             let active = self.inner.active.lock().unwrap_or_else(|e| e.into_inner());
             active
                 .conversation_task_ids(owner_user_id, conversation_id)
-                .and_then(|ids| ids.iter().next())
-                .and_then(|task_id| {
-                    active
-                        .get(task_id)
-                        .map(|entry| (task_id.clone(), Arc::clone(&entry.control)))
+                .map(|ids| {
+                    ids.iter()
+                        .filter_map(|task_id| {
+                            active
+                                .get(task_id)
+                                .map(|entry| (task_id.clone(), Arc::clone(&entry.control)))
+                        })
+                        .collect()
                 })
+                .unwrap_or_default()
         };
-        if let Some((task_id, control)) = found {
-            if control.status().is_terminal() {
+        if !active_tasks.is_empty() {
+            let reason = if reason.trim().is_empty() {
+                "dag_abort"
+            } else {
+                reason.trim()
+            };
+            let mut first_task_id: Option<String> = None;
+            let mut accepted_task_id: Option<String> = None;
+            let mut any_non_terminal = false;
+            let mut any_accepted = false;
+            for (task_id, control) in active_tasks {
+                if first_task_id.is_none() {
+                    first_task_id = Some(task_id.clone());
+                }
+                if control.status().is_terminal() {
+                    continue;
+                }
+                any_non_terminal = true;
+                if control.cancel(reason) {
+                    any_accepted = true;
+                    if accepted_task_id.is_none() {
+                        accepted_task_id = Some(task_id);
+                    }
+                }
+            }
+            let task_id = accepted_task_id
+                .or(first_task_id)
+                .unwrap_or_else(|| conversation_id.to_owned());
+            if !any_non_terminal {
                 return Ok(AbortReceipt {
                     task_id,
                     accepted: false,
                     already_cancelled: false,
                 });
             }
-            let reason = if reason.trim().is_empty() {
-                "dag_abort"
-            } else {
-                reason.trim()
-            };
-            let accepted = control.cancel(reason);
             return Ok(AbortReceipt {
                 task_id,
-                accepted,
-                already_cancelled: !accepted,
+                accepted: any_accepted,
+                already_cancelled: !any_accepted,
             });
         }
         let settled = self.inner.settled.lock().unwrap_or_else(|e| e.into_inner());
@@ -781,7 +981,19 @@ impl ExecutionHostPort for NativeExecutionHost {
                 thread_control.finish(report.clone());
                 if let Some(inner) = Weak::upgrade(&weak) {
                     if let Some(observer) = inner.settlement.get() {
-                        observer(&thread_request, &report);
+                        if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
+                            observer(&thread_request, &report);
+                        })) {
+                            let detail = payload
+                                .downcast_ref::<&str>()
+                                .copied()
+                                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                                .unwrap_or("non-string panic payload");
+                            eprintln!(
+                                "[tofu-exec-host] settlement observer panicked for task {}: {}",
+                                thread_key, detail
+                            );
+                        }
                     }
                     let status = report.status();
                     let mut stored_report = report;
@@ -793,6 +1005,7 @@ impl ExecutionHostPort for NativeExecutionHost {
                         stored_report.tools.clear();
                         stored_report.tools.shrink_to_fit();
                     }
+                    let finished_at_ms = now_unix_ms();
                     let mut settled = inner.settled.lock().unwrap_or_else(|e| e.into_inner());
                     let mut active = inner.active.lock().unwrap_or_else(|e| e.into_inner());
                     if active
@@ -810,11 +1023,13 @@ impl ExecutionHostPort for NativeExecutionHost {
                             kind: thread_kind,
                             meta_extra: thread_meta,
                             created_at_ms: thread_created_at_ms,
-                            finished_at_ms: now_unix_ms(),
+                            finished_at_ms,
                             status,
                             report: stored_report,
                             last_activity_at_ms: thread_control.last_activity_at_ms(),
+                            retention_gen: 0,
                         },
+                        finished_at_ms,
                     );
                 }
             });
@@ -1191,7 +1406,8 @@ impl ExecutionHostPort for NativeExecutionHost {
             });
         }
         drop(active);
-        let settled = self.inner.settled.lock().unwrap_or_else(|e| e.into_inner());
+        let mut settled = self.inner.settled.lock().unwrap_or_else(|e| e.into_inner());
+        settled.evict_expired(now_unix_ms());
         match settled.get(task_id) {
             Some(entry) if entry.owner_user_id == owner_user_id => Ok(TaskSnapshot {
                 task_id: task_id.to_owned(),
@@ -1209,6 +1425,7 @@ impl ExecutionHostPort for NativeExecutionHost {
     }
 
     fn shutdown(&self, reason: &str) -> usize {
+        self.inner.storage_fence.begin_drain(reason);
         let mut handles = Vec::new();
         let mut controls = Vec::new();
         {
@@ -1817,5 +2034,183 @@ mod conversation_abort_tests {
         // Owner 8's task on the same conversation id remains running.
         assert_eq!(host.status(8, "task-owner8").unwrap().status, "running");
         let _ = host.shutdown("test_done");
+    }
+
+    #[test]
+    fn panicking_settlement_observer_never_wedges_task_in_active() {
+        struct QuickLauncher;
+        impl SessionLauncher for QuickLauncher {
+            fn launch(
+                &self,
+                task: &StartRequest,
+                _control: Arc<TaskControl>,
+                _cancel: CancelToken,
+                _sink: Arc<dyn EventSink>,
+            ) -> Result<SessionReport, HostError> {
+                Ok(SessionReport {
+                    task_id: task.identity.task_id.clone(),
+                    attempt_id: task.identity.attempt_id.clone(),
+                    terminal: "done",
+                    terminal_committed: true,
+                    finish_reason: Some("stop".to_owned()),
+                    content: "ok".to_owned(),
+                    error_kind: None,
+                    error_detail: None,
+                    requests: 1,
+                    tools: Vec::new(),
+                    published_events: 1,
+                })
+            }
+        }
+
+        let host =
+            NativeExecutionHost::with_event_sink(Arc::new(QuickLauncher), Arc::new(NullEventSink));
+        host.observe_settlements(Arc::new(|_, _| {
+            panic!("simulated observer failure");
+        }));
+
+        host.start(request("conv-panic-observer")).expect("start");
+        let report = wait_for_terminal(&host, 7, "dag-conv-panic-observer", Duration::from_secs(5))
+            .expect("wait succeeds")
+            .expect("report ready");
+        assert_eq!(report.terminal, "done");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while host
+            .inner
+            .active
+            .lock()
+            .unwrap()
+            .get("dag-conv-panic-observer")
+            .is_some()
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "task stayed wedged in active after observer panic"
+            );
+            std::thread::yield_now();
+        }
+        assert!(host
+            .inner
+            .settled
+            .lock()
+            .unwrap()
+            .get("dag-conv-panic-observer")
+            .is_some());
+    }
+
+    #[test]
+    fn settled_retention_evicts_by_capacity_and_ttl() {
+        let mut table = SettledTable::new(SettledRetentionPolicy {
+            ttl_ms: 1_000,
+            max_entries: 2,
+        });
+        let make_row = |task_id: &str, finished_at_ms: u64| SettledTask {
+            owner_user_id: 7,
+            conversation_id: "conv-ret".to_owned(),
+            attempt_id: "att-1".to_owned(),
+            kind: "native-turn".to_owned(),
+            meta_extra: Map::new(),
+            created_at_ms: finished_at_ms,
+            finished_at_ms,
+            status: TaskStatus::Completed,
+            report: SessionReport {
+                task_id: task_id.to_owned(),
+                attempt_id: "att-1".to_owned(),
+                terminal: "done",
+                terminal_committed: true,
+                finish_reason: Some("stop".to_owned()),
+                content: String::new(),
+                error_kind: None,
+                error_detail: None,
+                requests: 1,
+                tools: Vec::new(),
+                published_events: 0,
+            },
+            last_activity_at_ms: finished_at_ms,
+            retention_gen: 0,
+        };
+
+        table.insert("t-1".into(), make_row("t-1", 100), 100);
+        table.insert("t-2".into(), make_row("t-2", 200), 200);
+        table.insert("t-3".into(), make_row("t-3", 300), 300);
+
+        // Capacity cap evicts oldest (t-1) while retaining t-2 and t-3.
+        assert!(table.get("t-1").is_none());
+        assert!(table.get("t-2").is_some());
+        assert!(table.get("t-3").is_some());
+
+        // TTL eviction drops t-2 at now=1200 (age 1000 >= 1000) while keeping t-3 (age 900).
+        table.evict_expired(1_200);
+        assert!(table.get("t-2").is_none());
+        assert!(table.get("t-3").is_some());
+
+        // At now=1300, t-3 expires as well.
+        table.evict_expired(1_300);
+        assert!(table.get("t-3").is_none());
+        assert_eq!(table.owner_task_ids(7).count(), 0);
+    }
+
+    #[test]
+    fn with_storage_readiness_fence_preserves_attached_registries_and_shutdown_drains_fence() {
+        use crate::execution_host::storage_fence::StorageReadinessState;
+
+        let commands = ActiveTurnRegistry::new();
+        let human_gates = PendingHumanGateRegistry::new();
+        let fence = StorageReadinessFence::shared();
+        let host = NativeExecutionHost::with_event_sink(
+            Arc::new(BlockingLauncher::new()),
+            Arc::new(NullEventSink),
+        )
+        .with_command_registry(Arc::clone(&commands))
+        .with_human_gates(Arc::clone(&human_gates));
+        host.observe_settlements(Arc::new(|_, _| {}));
+
+        let host = host.with_storage_readiness_fence(Arc::clone(&fence));
+        assert!(host.inner.settlement.get().is_some());
+        assert!(host.inner.commands.get().is_some());
+        assert!(host.inner.human_gates.get().is_some());
+
+        assert!(!matches!(
+            fence.state(),
+            StorageReadinessState::Draining { .. }
+        ));
+        let _ = host.shutdown("test_shutdown");
+        assert!(matches!(
+            fence.state(),
+            StorageReadinessState::Draining { .. }
+        ));
+    }
+
+    #[test]
+    fn abort_conversation_cancels_all_non_terminal_tasks_on_conversation() {
+        let entered = Arc::new(std::sync::Barrier::new(3));
+        let host = NativeExecutionHost::with_event_sink(
+            Arc::new(BlockingLauncher::with_barrier(Arc::clone(&entered))),
+            Arc::new(NullEventSink),
+        );
+
+        let mut r1 = request("conv-multi");
+        r1.identity.task_id = "task-a".into();
+        let mut r2 = request("conv-multi");
+        r2.identity.task_id = "task-b".into();
+        host.start(r1).expect("start task-a");
+        host.start(r2).expect("start task-b");
+        entered.wait();
+
+        let receipt = host
+            .abort_conversation(7, "conv-multi", "stop_all")
+            .expect("abort all tasks on conversation");
+        assert!(receipt.accepted);
+
+        // Both tasks must settle as aborted, not only the first lexicographic ID.
+        let rep_a = wait_for_terminal(&host, 7, "task-a", Duration::from_secs(5))
+            .expect("wait task-a")
+            .expect("task-a settled");
+        let rep_b = wait_for_terminal(&host, 7, "task-b", Duration::from_secs(5))
+            .expect("wait task-b")
+            .expect("task-b settled");
+        assert_eq!(rep_a.status(), TaskStatus::Aborted);
+        assert_eq!(rep_b.status(), TaskStatus::Aborted);
     }
 }

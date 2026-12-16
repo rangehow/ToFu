@@ -26,6 +26,11 @@
 CARGO ?= cargo
 TOFU ?= $(CARGO) run --quiet --locked -p tofu-cli --bin tofu --
 RUST_TEST = $(CARGO) test --locked --offline --no-fail-fast
+# Run `target/debug/tofu-xtask` directly when executable and newer than its
+# exact transitive workspace dependency closure (`Cargo.toml`, `Cargo.lock`,
+# `packages/tofu-xtask`, `packages/tofu-api-contracts`, `packages/tofu-bytes-util`),
+# falling back to `cargo run` whenever missing or stale (fail-closed).
+XTASK_RUN = sh -eu -c 'bin="$${CARGO_TARGET_DIR:-target}/debug/tofu-xtask"; if [ -x "$$bin" ] && out="$$(find Cargo.toml Cargo.lock packages/tofu-xtask packages/tofu-api-contracts packages/tofu-bytes-util -newer "$$bin" -print -quit)" && [ -z "$$out" ]; then exec "$$bin" "$$@"; else exec $(CARGO) run --quiet --locked --offline -p tofu-xtask -- "$$@"; fi' _
 
 .PHONY: help status verify-live ship ship-plan deploy deploy-frontend build-native build-dist build-portable-cli build-portable-dist verify-portable-cli desktop-bundle check-rust-locks test test-behavior test-full test-native test-unit test-api test-api-core test-server test-execution-host test-engine test-storage test-tofudb test-sql-authority test-project test-contracts test-contract-wiring test-tool-presentation-contract test-mcp test-trading test-runtime-ops test-harness-index test-chaos test-engine-recovery test-storage-recovery test-slow test-visual test-e2e test-skill-runtime test-source-bound build-frontend-tools test-frontend test-sdk test-all test-coverage lint clippy fmt healthcheck stop ci smoke contracts contracts-check package-map package-map-check package-map-baseline docs-paths docs-paths-baseline docs-paths-check architecture-check guardrails-check guardrails-baseline retired-tests-check
 
@@ -37,13 +42,13 @@ status: ## Check running server/manager/frontend vs current Git checkout
 	@bash scripts/deploy_local.sh --status
 
 verify-live: ## Boot isolated ephemeral live server, run smoke + restart continuity + probes (safe in worktrees)
-	@$(CARGO) run --quiet --locked --offline -p tofu-xtask -- verify-live $(VERIFY_ARGS)
+	@$(XTASK_RUN) verify-live $(VERIFY_ARGS)
 
 ship: ## Smart minimal Cargo-graph build, publish, restart, post-restart smoke & live probes (auto-rollback)
-	@$(CARGO) run --quiet --locked --offline -p tofu-xtask -- ship $(SHIP_ARGS)
+	@$(XTASK_RUN) ship $(SHIP_ARGS)
 
 ship-plan: ## Dry-run: print exact minimal build vs reuse plan against the live server
-	@$(CARGO) run --quiet --locked --offline -p tofu-xtask -- ship --plan $(SHIP_ARGS)
+	@$(XTASK_RUN) ship --plan $(SHIP_ARGS)
 
 deploy: ## Build frontend + incremental Rust binaries, publish, reload & smoke-test
 	@bash scripts/deploy_local.sh
@@ -80,13 +85,13 @@ build-dist: ## Build LTO-optimized multicall distribution binaries into target/d
 		-p tofu-node --bin tofu-node
 
 build-portable-cli: ## Build & verify 100% static x86_64-unknown-linux-musl `tofu` binary (zero GLIBC)
-	@$(CARGO) run --quiet --locked --offline -p tofu-xtask -- build-musl --bin tofu $(MUSL_ARGS)
+	@$(XTASK_RUN) build-musl --bin tofu $(MUSL_ARGS)
 
 build-portable-dist: ## Build & verify LTO-optimized static x86_64-unknown-linux-musl `tofu` binary
-	@$(CARGO) run --quiet --locked --offline -p tofu-xtask -- build-musl --dist --bin tofu $(MUSL_ARGS)
+	@$(XTASK_RUN) build-musl --dist --bin tofu $(MUSL_ARGS)
 
 verify-portable-cli: ## Verify static ELF + real multi-distro Docker execution (alpine, ubuntu:20.04, ubuntu:22.04)
-	@$(CARGO) run --quiet --locked --offline -p tofu-xtask -- build-musl --verify-only --docker-verify --bin tofu $(MUSL_ARGS)
+	@$(XTASK_RUN) build-musl --verify-only --docker-verify --bin tofu $(MUSL_ARGS)
 
 desktop-bundle: ## Build the native desktop archive (and .deb on Debian/Ubuntu)
 	bash scripts/build_desktop_bundle.sh
@@ -107,13 +112,13 @@ check-rust-locks: ## Verify the unified root Cargo.lock offline for the local ho
 # concurrently onto ephemeral RAM tmpfs (keeping `tofu-db::lib` `fastpath::` on
 # real disk) and pipelines feature-isolated `--then` groups without Cargo's
 # serial one-binary-at-a-time loop or hardcoded thread caps.
-RUST_TEST_PARALLEL = $(CARGO) run --quiet --locked --offline -p tofu-xtask -- test-parallel
+RUST_TEST_PARALLEL = $(XTASK_RUN) test-parallel
 
 test: ## Run the fast core workspace tests (CLI, manager, runtime, contracts, fabric)
 	$(RUST_TEST_PARALLEL) -p tofu-cli -p tofu-manager -p tofu-runtime -p tofu-agent-runtime -p tofu-resource-fabric -p tofu-process-identity -p tofu-contracts
 
 test-behavior: ## Run behavior-based tests strictly covering changed files and their impact graph
-	$(CARGO) run --quiet --locked --offline -p tofu-xtask -- test-behavior $(BEHAVIOR_ARGS)
+	$(XTASK_RUN) test-behavior $(BEHAVIOR_ARGS)
 
 test-full: check-rust-locks ## Run ALL crates in the unified Cargo workspace
 	$(RUST_TEST_PARALLEL) --with-server-test-authority -p tofu-db --then --workspace --exclude tofu-db
@@ -238,8 +243,8 @@ test-coverage: ## Run the recorded line/function coverage floors for contract an
 		--fail-under-lines 60 --fail-under-functions 48
 
 test-source-bound: ## Build and verify the native engine and SQL binaries from a clean Git snapshot
-	@$(CARGO) run --quiet --locked --offline -p tofu-xtask -- native-proof engine-wire
-	@$(CARGO) run --quiet --locked --offline -p tofu-xtask -- native-proof sql-wire
+	@$(XTASK_RUN) native-proof engine-wire
+	@$(XTASK_RUN) native-proof sql-wire
 
 build-frontend-tools:
 	@true
@@ -252,31 +257,31 @@ test-sdk: ## Build and test the public TypeScript SDK
 	npm --prefix clients/typescript test
 
 contracts: ## Generate all Rust/TS/Kotlin/Swift/C/JSON contract artifacts and golden fixtures
-	$(CARGO) run --locked --offline -p tofu-xtask -- contracts
+	$(XTASK_RUN) contracts
 
 contracts-check: ## Check all generated contract artifacts and golden fixtures
-	$(CARGO) run --locked --offline -p tofu-xtask -- contracts --check
+	$(XTASK_RUN) contracts --check
 
 package-map: ## Generate docs/PACKAGE_MAP.md from first-party Cargo manifests
-	$(CARGO) run --locked --offline -p tofu-xtask -- package-map
+	$(XTASK_RUN) package-map
 
 package-map-check: ## Check docs/PACKAGE_MAP.md freshness and crate owner guides
-	$(CARGO) run --locked --offline -p tofu-xtask -- package-map --check
+	$(XTASK_RUN) package-map --check
 
 package-map-baseline: ## Accept the current crates without an owner guide
-	$(CARGO) run --locked --offline -p tofu-xtask -- package-map --write-guides-baseline
+	$(XTASK_RUN) package-map --write-guides-baseline
 
 docs-paths: ## Report stale repository paths in tracked Markdown
-	$(CARGO) run --locked --offline -p tofu-xtask -- docs-paths
+	$(XTASK_RUN) docs-paths
 
 docs-paths-baseline: ## Tighten docs/stale_paths_baseline.json to the current stale counts
-	$(CARGO) run --locked --offline -p tofu-xtask -- docs-paths --write-baseline
+	$(XTASK_RUN) docs-paths --write-baseline
 
 docs-paths-check: ## Check the docs path baseline and catalog references
-	$(CARGO) run --locked --offline -p tofu-xtask -- docs-paths --check
+	$(XTASK_RUN) docs-paths --check
 
 architecture-check: ## Verify the normal dependency graph and storage-engine boundary
-	$(CARGO) run --locked --offline -p tofu-xtask -- architecture
+	$(XTASK_RUN) architecture
 
 guardrails-check: ## Enforce production lock-poison/unwrap ratchets, resource policy coverage, and zero-Python gate
 	node scripts/check_chassis_guardrails.mjs
@@ -286,10 +291,10 @@ guardrails-baseline: ## Tighten docs/chassis_guardrails_baseline.json to current
 	node scripts/check_chassis_guardrails.mjs --write-baseline
 
 bench: ## Run the pure-Rust reproducible benchmark suite (release profile)
-	$(CARGO) run --locked --offline -p tofu-xtask -- bench --release
+	$(XTASK_RUN) bench --release
 
 retired-tests-check: ## Verify the deleted-Python-test coverage ledger against Git history
-	$(CARGO) run --locked --offline -p tofu-xtask -- retired-tests --git
+	$(XTASK_RUN) retired-tests --git
 
 lint: fmt ## Formatting gate across the entire workspace
 

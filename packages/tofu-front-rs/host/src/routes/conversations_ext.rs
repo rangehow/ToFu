@@ -990,8 +990,7 @@ impl NativeRoutes {
             }
         }
 
-        let mut results = Vec::with_capacity(owners.len());
-        for owner in owners {
+        let recoveries = owners.into_iter().map(|owner| async move {
             let mut total_recovered = 0usize;
             let mut err_out: Option<crate::routes::RouteStorageError> = None;
             for batch in 0..128usize {
@@ -1018,11 +1017,11 @@ impl NativeRoutes {
                 }
             }
             match err_out {
-                Some(error) => results.push((owner, Err(error))),
-                None => results.push((owner, Ok(total_recovered))),
+                Some(error) => (owner, Err(error)),
+                None => (owner, Ok(total_recovered)),
             }
-        }
-        results
+        });
+        futures_util::future::join_all(recoveries).await
     }
 }
 
@@ -1249,5 +1248,70 @@ mod tests {
             *exec.aborted.lock().unwrap(),
             vec![(7, "conversation-attempt:att".to_owned())]
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn recover_orphaned_turns_on_boot_runs_owners_concurrently_in_order() {
+        use std::sync::Condvar;
+        use std::time::Duration;
+
+        struct ConcurrentRecoverStore {
+            state: Mutex<(usize, bool)>,
+            ready: Condvar,
+        }
+
+        impl ApiStoragePort for ConcurrentRecoverStore {
+            fn query(
+                &self,
+                operation: &str,
+                _payload: &Map<String, Value>,
+            ) -> Result<Value, RouteStorageError> {
+                assert_eq!(operation, "tenant.user.list");
+                Ok(json!([{"id": 10}, {"id": 20}, {"id": 30}]))
+            }
+
+            fn command(
+                &self,
+                operation: &str,
+                payload: &Map<String, Value>,
+                command_id: Option<&str>,
+            ) -> Result<Value, RouteStorageError> {
+                assert_eq!(operation, "turn.recover");
+                assert!(command_id.is_some());
+                let uid = payload["user_id"].as_i64().unwrap();
+                {
+                    let mut guard = self.state.lock().unwrap();
+                    guard.0 += 1;
+                    if guard.0 >= 2 {
+                        guard.1 = true;
+                        self.ready.notify_all();
+                    } else {
+                        let (g, _) = self
+                            .ready
+                            .wait_timeout_while(guard, Duration::from_secs(5), |s| !s.1)
+                            .unwrap();
+                        guard = g;
+                    }
+                    guard.0 = guard.0.saturating_sub(1);
+                }
+                Ok(json!({"recovered": uid / 10, "remaining": 0}))
+            }
+        }
+
+        let store = Arc::new(ConcurrentRecoverStore {
+            state: Mutex::new((0, false)),
+            ready: Condvar::new(),
+        });
+        let routes = NativeRoutes::with_store(store.clone());
+        let results = routes.recover_orphaned_turns_on_boot(Some(10)).await;
+        assert!(
+            store.state.lock().unwrap().1,
+            "boot recovery must overlap independent owner turn.recover calls"
+        );
+        let summary: Vec<(i64, usize)> = results
+            .into_iter()
+            .map(|(owner, res)| (owner, res.unwrap()))
+            .collect();
+        assert_eq!(summary, vec![(10, 1), (20, 2), (30, 3)]);
     }
 }

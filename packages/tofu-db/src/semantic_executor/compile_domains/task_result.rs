@@ -78,9 +78,11 @@ pub(in super::super) fn compile_task_result(
                 .get("expected_version")
                 .and_then(Value::as_u64)
                 .ok_or(SemanticExecutionError::InvalidPayload)?;
-            let value = payload
+            let value_raw = payload
                 .get("value")
-                .and_then(Value::as_object)
+                .ok_or(SemanticExecutionError::InvalidPayload)?;
+            let value = value_raw
+                .as_object()
                 .ok_or(SemanticExecutionError::InvalidPayload)?;
             if value.get("user_id").and_then(Value::as_u64) != Some(admitted.request.owner_id) {
                 return Err(SemanticExecutionError::AuthorityScopeMismatch);
@@ -160,7 +162,7 @@ pub(in super::super) fn compile_task_result(
                 None | Some(Value::Null) if !cache_settings_requested => {}
                 _ => return Err(SemanticExecutionError::InvalidPayload),
             }
-            let value_json = canonical_json(&Value::Object(value.clone()))?;
+            let value_json = canonical_json(value_raw)?;
             if value_json.len() > MAX_TASK_RESULT_DOCUMENT_BYTES {
                 return Err(SemanticExecutionError::PayloadTooLarge);
             }
@@ -207,7 +209,7 @@ pub(in super::super) fn compile_task_result(
         tofu_contracts::headless_client_sqlite::REPLAY_PAGE_OPERATION => {
             let owner = owner(true)?;
             let request: tofu_contracts::headless_client_sqlite::ReplayPage =
-                serde_json::from_value(Value::Object(payload.clone()))
+                serde_json::from_slice(&admitted.request.payload)
                     .map_err(|_| SemanticExecutionError::InvalidPayload)?;
             if !request.valid_for(owner) {
                 return Err(SemanticExecutionError::InvalidPayload);

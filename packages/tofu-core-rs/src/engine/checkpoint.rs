@@ -282,6 +282,137 @@ pub fn message_json(message: &Message) -> Value {
     Value::Object(object)
 }
 
+/// Incremental per-message serialized JSON and spaced byte-length cache for
+/// round checkpoints.
+///
+/// Keyed by `Arc<Message>` pointer identity (immune to ABA and in-place
+/// mutation because the cache holds an `Arc<Message>` reference to every cached
+/// entry) so round `k` only serializes newly appended messages and verifies
+/// `MAX_CHECKPOINT_VIEW_BYTES` in O(delta).
+#[derive(Debug, Default)]
+pub struct CheckpointMessageCache {
+    entries: Vec<(std::sync::Arc<Message>, Value, usize)>,
+    items_byte_sum: usize,
+    serialized_count: usize,
+}
+
+impl CheckpointMessageCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Total number of individual messages serialized across all calls to this
+    /// cache (monotonically incremented only for newly serialized messages).
+    pub fn serialized_count(&self) -> usize {
+        self.serialized_count
+    }
+
+    pub fn cached_len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Synchronize the cached prefix with `view` by `Arc::ptr_eq`, serializing
+    /// only new/changed suffix messages and returning the exact
+    /// `byte_len_spaced` of `Value::Array(post_messages)`.
+    pub fn sync_prefix(&mut self, view: &[std::sync::Arc<Message>]) -> usize {
+        let common = self
+            .entries
+            .iter()
+            .zip(view.iter())
+            .take_while(|((cached, _, _), current)| std::sync::Arc::ptr_eq(cached, current))
+            .count();
+        if common < self.entries.len() {
+            for (_, _, len) in self.entries.drain(common..) {
+                self.items_byte_sum = self.items_byte_sum.saturating_sub(len);
+            }
+        }
+        for message in &view[common..] {
+            let encoded = message_json(message);
+            let len = byte_len_spaced(&encoded);
+            self.items_byte_sum = self.items_byte_sum.saturating_add(len);
+            self.entries
+                .push((std::sync::Arc::clone(message), encoded, len));
+            self.serialized_count = self.serialized_count.saturating_add(1);
+        }
+        if self.entries.is_empty() {
+            2
+        } else {
+            2usize
+                .saturating_add(self.items_byte_sum)
+                .saturating_add(2usize.saturating_mul(self.entries.len().saturating_sub(1)))
+        }
+    }
+
+    fn materialize_post_messages(&self) -> Value {
+        Value::Array(
+            self.entries
+                .iter()
+                .map(|(_, value, _)| value.clone())
+                .collect(),
+        )
+    }
+}
+
+/// Incremental variant of [`build_checkpoint`] backed by [`CheckpointMessageCache`]
+/// so round `k` serializes only newly appended messages while returning a
+/// byte-identical checkpoint payload.
+pub fn build_checkpoint_cached(
+    input: &CheckpointInput<std::sync::Arc<Message>>,
+    abort_reason: Option<&str>,
+    cache: &mut CheckpointMessageCache,
+) -> Result<Value, NotSaved> {
+    if !input.includes_current_run {
+        return Err(NotSaved::InputMessagesOnly);
+    }
+    let mut messages = input.messages;
+    let restart_settled = abort_reason.is_some_and(is_pause);
+    if restart_settled && !input.repeatable_cut_call_ids.is_empty() {
+        let &(start, end) = tool_round_spans(messages)
+            .last()
+            .ok_or(NotSaved::RestartCutBatchNotLast)?;
+        let announced: BTreeSet<&str> = messages[start]
+            .tool_calls
+            .iter()
+            .map(|c| c.id.as_str())
+            .collect();
+        let cut: BTreeSet<&str> = input
+            .repeatable_cut_call_ids
+            .iter()
+            .map(String::as_str)
+            .collect();
+        if end != messages.len() || announced != cut {
+            return Err(NotSaved::RestartCutBatchNotLast);
+        }
+        messages = &messages[..start];
+    }
+    let (view, _) = rewind_slice(messages).ok_or(NotSaved::NoProtocolBoundary)?;
+    if view.is_empty() || view.len() > MAX_CHECKPOINT_MESSAGES {
+        return Err(NotSaved::MessageCountOutOfBounds);
+    }
+    let total_bytes = cache.sync_prefix(view);
+    if total_bytes > MAX_CHECKPOINT_VIEW_BYTES {
+        return Err(NotSaved::OverContinuationBytes);
+    }
+    if input.unverified_inbox_delivery || input.turn_id.is_empty() {
+        return Err(NotSaved::NoResumeWitness);
+    }
+    let held_rounds = view.iter().filter(|m| m.role == Role::Tool).count();
+    Ok(json!({
+        "status": "completed",
+        "implementation": CHECKPOINT_IMPLEMENTATION,
+        "trigger": "checkpoint",
+        "turnId": input.turn_id,
+        "attemptId": input.attempt_id,
+        "resumeWitness": {
+            "version": 1,
+            "turnId": input.turn_id,
+            "toolRoundCount": held_rounds,
+            "executionDigest": resume_execution_digest(input.content, input.thinking),
+        },
+        "postMessages": cache.materialize_post_messages(),
+    }))
+}
+
 /// `preserve_suspended_working_view` for an uncompacted view: the payload
 /// for `DurableStore::save_checkpoint`, or why none is saved.
 /// `abort_reason` is the cancel reason (`None` while running).
@@ -781,5 +912,69 @@ mod tests {
                 ResumeDecision::Skip { .. }
             ));
         }
+    }
+
+    #[test]
+    fn incremental_checkpoint_cache_only_serializes_new_messages_and_matches_exact_payload() {
+        let mut history: Vec<std::sync::Arc<Message>> =
+            base().into_iter().map(std::sync::Arc::new).collect();
+        let mut cache = CheckpointMessageCache::new();
+
+        fn make_input<'a>(
+            msgs: &'a [std::sync::Arc<Message>],
+        ) -> CheckpointInput<'a, std::sync::Arc<Message>> {
+            CheckpointInput {
+                turn_id: "turn-inc",
+                attempt_id: "att-inc",
+                messages: msgs,
+                includes_current_run: true,
+                unverified_inbox_delivery: false,
+                repeatable_cut_call_ids: &[],
+                content: "partial",
+                thinking: "",
+            }
+        }
+
+        // Round 1: initial 4 messages serialized.
+        let c1 = build_checkpoint_cached(&make_input(&history), None, &mut cache).unwrap();
+        let ref1 = build_checkpoint(&make_input(&history), None).unwrap();
+        assert_eq!(c1, ref1);
+        assert_eq!(cache.serialized_count(), 4);
+
+        // Round 2..=10: appending 2 messages per round serializes ONLY the 2 new messages each round!
+        for r in 2..=10u32 {
+            let cid = format!("c{r}");
+            history.push(std::sync::Arc::new(assistant_calls(&[cid.as_str()])));
+            history.push(std::sync::Arc::new(Message::tool_result(
+                &cid,
+                format!("body {r}"),
+            )));
+            let ck = build_checkpoint_cached(&make_input(&history), None, &mut cache).unwrap();
+            let refk = build_checkpoint(&make_input(&history), None).unwrap();
+            assert_eq!(
+                ck, refk,
+                "round {r} cached checkpoint must match exact reference"
+            );
+            assert_eq!(
+                cache.serialized_count(),
+                history.len(),
+                "round {r} must serialize only newly appended messages"
+            );
+        }
+
+        // Prefix invalidation on compaction/replacement re-serializes only replaced tail.
+        let replaced = std::sync::Arc::new(Message::text(Role::User, "compacted summary"));
+        let mut compacted = vec![history[0].clone(), replaced];
+        compacted.push(history[history.len() - 2].clone());
+        compacted.push(history[history.len() - 1].clone());
+        let before_count = cache.serialized_count();
+        let cc = build_checkpoint_cached(&make_input(&compacted), None, &mut cache).unwrap();
+        let refc = build_checkpoint(&make_input(&compacted), None).unwrap();
+        assert_eq!(cc, refc);
+        assert_eq!(
+            cache.serialized_count(),
+            before_count + 3,
+            "prefix element 0 stays cached while 3 diverged suffix elements serialize"
+        );
     }
 }

@@ -587,8 +587,8 @@ fn extract_markdown_links(excerpt: &str) -> Vec<String> {
     let mut out = Vec::new();
     let bytes = excerpt.as_bytes();
     let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'[' {
+    while let Some(ch) = excerpt[i..].chars().next() {
+        if ch == '[' {
             let start = i;
             i += 1;
             let label_start = i;
@@ -621,7 +621,6 @@ fn extract_markdown_links(excerpt: &str) -> Vec<String> {
                 }
             }
         } else {
-            let ch = excerpt[i..].chars().next().unwrap();
             i += ch.len_utf8();
         }
     }

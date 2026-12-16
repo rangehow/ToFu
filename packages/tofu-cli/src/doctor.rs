@@ -711,7 +711,11 @@ pub fn tofudb_backup_status(
         project.join("data/backups/tofudb/closed"),
     ];
     let now = timing::now();
-    let mut best: Option<(f64, PathBuf, Option<String>, Option<u64>, &'static str)> = None;
+    // Track recovery points at millisecond precision (`u64`) so filesystem
+    // sub-millisecond `mtime` nanoseconds never outrank an authoritative
+    // `LAST_EPOCH` `finished_unix_ms` recorded during the same millisecond
+    // (which would otherwise drop `durableSequence`).
+    let mut best: Option<(u64, PathBuf, Option<String>, Option<u64>, &'static str)> = None;
     let mut seen = HashSet::new();
     let mut snapshot_count = 0usize;
 
@@ -729,15 +733,15 @@ pub fn tofudb_backup_status(
                     if let Ok(meta) = fs::symlink_metadata(&path) {
                         if meta.file_type().is_file() {
                             snapshot_count += 1;
-                            let mtime = meta
+                            let mtime_ms = meta
                                 .modified()
                                 .ok()
                                 .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                                .map(|d| d.as_secs_f64())
-                                .unwrap_or(0.0);
-                            if best.as_ref().is_none_or(|cur| mtime > cur.0) {
+                                .map(|d| d.as_millis() as u64)
+                                .unwrap_or(0);
+                            if best.as_ref().is_none_or(|cur| mtime_ms > cur.0) {
                                 best = Some((
-                                    mtime,
+                                    mtime_ms,
                                     closed_dir.clone(),
                                     Some(path.to_string_lossy().into_owned()),
                                     None,
@@ -759,22 +763,33 @@ pub fn tofudb_backup_status(
                     .map(str::to_owned);
                 let manifest_exists = manifest.as_deref().is_some_and(|p| Path::new(p).is_file());
                 if outcome == "published" && manifest_exists {
-                    let finished_ts = parsed
+                    let finished_ms = parsed
                         .get("finished_unix_ms")
                         .and_then(Value::as_u64)
-                        .map(|ms| ms as f64 / 1000.0)
-                        .filter(|ts| ts.is_finite() && *ts > 0.0)
+                        .filter(|&ms| ms > 0)
                         .or_else(|| {
                             fs::metadata(&last_epoch_path)
                                 .ok()
                                 .and_then(|m| m.modified().ok())
                                 .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                                .map(|d| d.as_secs_f64())
+                                .map(|d| d.as_millis() as u64)
+                                .filter(|&ms| ms > 0)
                         });
-                    if let Some(ts) = finished_ts {
+                    if let Some(ts_ms) = finished_ms {
                         let seq = parsed.get("durable_sequence").and_then(Value::as_u64);
-                        if best.as_ref().is_none_or(|cur| ts >= cur.0) {
-                            best = Some((ts, closed_dir.clone(), manifest, seq, "last-epoch"));
+                        let same_manifest = best
+                            .as_ref()
+                            .and_then(|cur| cur.2.as_deref())
+                            .zip(manifest.as_deref())
+                            .is_some_and(|(cur_path, epoch_path)| {
+                                canonical_path(Path::new(cur_path))
+                                    == canonical_path(Path::new(epoch_path))
+                            });
+                        if best
+                            .as_ref()
+                            .is_none_or(|cur| ts_ms >= cur.0 || same_manifest)
+                        {
+                            best = Some((ts_ms, closed_dir.clone(), manifest, seq, "last-epoch"));
                         }
                     }
                 }
@@ -782,16 +797,15 @@ pub fn tofudb_backup_status(
         }
     }
 
-    let age_hours = best
-        .as_ref()
-        .map(|item| ((now - item.0).max(0.0) / 3600.0 * 100.0).round() / 100.0);
+    let best_secs = best.as_ref().map(|item| item.0 as f64 / 1000.0);
+    let age_hours = best_secs.map(|ts| ((now - ts).max(0.0) / 3600.0 * 100.0).round() / 100.0);
     json!({
         "backend": "tofudb",
         "snapshotCount": snapshot_count,
         "storeDir": best.as_ref().map(|b| b.1.to_string_lossy().into_owned()),
         "latestManifest": best.as_ref().and_then(|b| b.2.clone()),
         "durableSequence": best.as_ref().and_then(|b| b.3),
-        "latestRecoveryPoint": best.as_ref().map(|b| b.0),
+        "latestRecoveryPoint": best_secs,
         "latestRecoveryPointSource": best.as_ref().map(|b| b.4),
         "latestAgeHours": age_hours,
         "maxAgeHours": max_age_hours,

@@ -1178,6 +1178,9 @@ pub(super) async fn handle_coordination_report_links(
     let mut linked = Vec::new();
     let mut unlinked = Vec::new();
 
+    // Validate every link entry upfront and batch `turn.get` reads (no N+1).
+    let mut parsed_links: Vec<(&str, Vec<String>)> = Vec::with_capacity(links.len());
+    let mut turn_payloads: Vec<Map<String, Value>> = Vec::with_capacity(links.len());
     for entry in links {
         let turn_id = entry
             .as_object()
@@ -1187,23 +1190,6 @@ pub(super) async fn handle_coordination_report_links(
         let Some(turn_id) = turn_id else {
             return v4_bad_request(method, "each link needs a turnId", path, request_id);
         };
-        let mut tq = Map::new();
-        tq.insert(
-            "conversation_id".to_owned(),
-            Value::String(coord_id.clone()),
-        );
-        tq.insert("turn_id".to_owned(), Value::String(turn_id.to_owned()));
-        tq.insert("user_id".to_owned(), Value::from(owner));
-        tq.insert("include_projection".to_owned(), Value::Bool(false));
-        let is_report = match routes.query("turn.get", tq).await {
-            Ok(turn) => coordinator_report::is_report_turn(&turn),
-            Err(err) if err.code == "database_not_found" => false,
-            Err(err) => return v4_storage_problem(method, &err, path, request_id, false),
-        };
-        if !is_report {
-            unlinked.push(json!({"turnId": turn_id, "reason": "not a report of this lead"}));
-            continue;
-        }
         let titles: Vec<String> = match entry.as_object().and_then(|o| o.get("tasks")) {
             Some(Value::String(s)) => vec![s.clone()],
             Some(Value::Array(arr)) => arr
@@ -1213,10 +1199,58 @@ pub(super) async fn handle_coordination_report_links(
                 .collect(),
             _ => Vec::new(),
         };
+        let mut tq = Map::new();
+        tq.insert(
+            "conversation_id".to_owned(),
+            Value::String(coord_id.clone()),
+        );
+        tq.insert("turn_id".to_owned(), Value::String(turn_id.to_owned()));
+        tq.insert("user_id".to_owned(), Value::from(owner));
+        tq.insert("include_projection".to_owned(), Value::Bool(false));
+        turn_payloads.push(tq);
+        parsed_links.push((turn_id, titles));
+    }
+
+    let turn_results = if turn_payloads.is_empty() {
+        Vec::new()
+    } else {
+        routes.query_many_results("turn.get", turn_payloads).await
+    };
+
+    // Resolve tasks for report turns and collect candidate `record.get` probes
+    // so existence checks run in one batched `query_many_results` call.
+    struct PendingLinkPut<'a> {
+        turn_id: &'a str,
+        tkey: String,
+        ttitle: String,
+        full_key: String,
+    }
+    let mut pending_puts: Vec<PendingLinkPut<'_>> = Vec::new();
+    let mut record_payloads: Vec<Map<String, Value>> = Vec::new();
+    let mut link_outcomes: Vec<(&str, Vec<Value>, Vec<String>)> = Vec::new();
+
+    for ((turn_id, titles), turn_result) in parsed_links.into_iter().zip(turn_results) {
+        let is_report = match turn_result {
+            Ok(turn) => coordinator_report::is_report_turn(&turn),
+            Err(err) if err.code == "database_not_found" => false,
+            Err(err) => return v4_storage_problem(method, &err, path, request_id, false),
+        };
+        if !is_report {
+            unlinked.push(json!({"turnId": turn_id, "reason": "not a report of this lead"}));
+            continue;
+        }
         let (tasks, missing) = resolve_report_tasks_pure(&known_tasks, &titles);
         for task in &tasks {
-            let tkey = task.get("key").and_then(Value::as_str).unwrap_or("");
-            let ttitle = task.get("title").and_then(Value::as_str).unwrap_or("");
+            let tkey = task
+                .get("key")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let ttitle = task
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
             let full_key = format!("{prefix}{turn_id}:{tkey}");
             let mut get_p = Map::new();
             get_p.insert(
@@ -1225,53 +1259,75 @@ pub(super) async fn handle_coordination_report_links(
             );
             get_p.insert("key".to_owned(), Value::String(full_key.clone()));
             get_p.insert("user_id".to_owned(), Value::from(owner));
-            let exists = match routes.query("record.get", get_p).await {
-                Ok(Value::Object(_)) => true,
-                Ok(Value::Null) => false,
-                Ok(_) => {
-                    return project_error_response(
-                        method,
-                        path,
-                        request_id,
-                        integrity_err("Invalid report link record").into(),
-                    );
-                }
-                Err(err) if err.code == "database_not_found" => false,
-                Err(err) => return v4_storage_problem(method, &err, path, request_id, false),
-            };
-            if !exists {
-                let mut put_p = Map::new();
-                put_p.insert(
-                    "namespace".to_owned(),
-                    Value::String(coordinator_report::link_namespace().to_owned()),
+            record_payloads.push(get_p);
+            pending_puts.push(PendingLinkPut {
+                turn_id,
+                tkey,
+                ttitle,
+                full_key,
+            });
+        }
+        link_outcomes.push((turn_id, tasks, missing));
+    }
+
+    let record_results = if record_payloads.is_empty() {
+        Vec::new()
+    } else {
+        routes
+            .query_many_results("record.get", record_payloads)
+            .await
+    };
+
+    for (item, existing) in pending_puts.into_iter().zip(record_results) {
+        let exists = match existing {
+            Ok(Value::Object(_)) => true,
+            Ok(Value::Null) => false,
+            Ok(_) => {
+                return project_error_response(
+                    method,
+                    path,
+                    request_id,
+                    integrity_err("Invalid report link record").into(),
                 );
-                put_p.insert("key".to_owned(), Value::String(full_key));
-                put_p.insert("user_id".to_owned(), Value::from(owner));
-                put_p.insert(
-                    "value".to_owned(),
-                    json!({
-                        "owner": owner,
-                        "projectPath": project,
-                        "coordinatorId": coord_id,
-                        "reportTurnId": turn_id,
-                        "task": {"key": tkey, "title": ttitle},
-                        "linkedAt": now_millis(),
-                    }),
-                );
-                put_p.insert("expected_version".to_owned(), Value::from(0));
-                let cmd_id = format!(
-                    "coordinator-report-link:{}",
-                    random_hex(16).unwrap_or_else(|_| now_millis().to_string())
-                );
-                match routes.command("record.put", put_p, Some(cmd_id)).await {
-                    Ok(_) => {}
-                    Err(err) if err.code == "database_conflict" => {}
-                    Err(err) => {
-                        return v4_storage_problem(method, &err, path, request_id, false);
-                    }
+            }
+            Err(err) if err.code == "database_not_found" => false,
+            Err(err) => return v4_storage_problem(method, &err, path, request_id, false),
+        };
+        if !exists {
+            let mut put_p = Map::new();
+            put_p.insert(
+                "namespace".to_owned(),
+                Value::String(coordinator_report::link_namespace().to_owned()),
+            );
+            put_p.insert("key".to_owned(), Value::String(item.full_key));
+            put_p.insert("user_id".to_owned(), Value::from(owner));
+            put_p.insert(
+                "value".to_owned(),
+                json!({
+                    "owner": owner,
+                    "projectPath": project,
+                    "coordinatorId": coord_id,
+                    "reportTurnId": item.turn_id,
+                    "task": {"key": item.tkey, "title": item.ttitle},
+                    "linkedAt": now_millis(),
+                }),
+            );
+            put_p.insert("expected_version".to_owned(), Value::from(0));
+            let cmd_id = format!(
+                "coordinator-report-link:{}",
+                random_hex(16).unwrap_or_else(|_| now_millis().to_string())
+            );
+            match routes.command("record.put", put_p, Some(cmd_id)).await {
+                Ok(_) => {}
+                Err(err) if err.code == "database_conflict" => {}
+                Err(err) => {
+                    return v4_storage_problem(method, &err, path, request_id, false);
                 }
             }
         }
+    }
+
+    for (turn_id, tasks, missing) in link_outcomes {
         if !tasks.is_empty() {
             linked.push(json!({"turnId": turn_id, "tasks": tasks}));
         }
@@ -1483,6 +1539,7 @@ async fn load_dispatch_assignment_records(
                         "limit".to_owned(),
                         json!(PROGRESS_EVIDENCE_ASSIGNMENT_LIMIT),
                     ),
+                    ("include_value".to_owned(), json!(true)),
                 ]),
             )
             .await
@@ -2031,9 +2088,11 @@ pub(super) async fn handle_coordination_progress(
     request_id: &str,
 ) -> Option<Response<BoxBody>> {
     use tofu_turn_lifecycle::continuation::{
-        phase_for_unlinked, progress_stalled_and_unverified, unknown_work_evidence,
+        phase_for_unlinked_with_questions, progress_stalled_and_unverified,
+        progress_wait_key_buckets, unknown_work_evidence,
     };
     use tofu_turn_lifecycle::mailbox_progress_ops::finalize_progress_read_state;
+    use tofu_turn_lifecycle::progress::{classify_pending_wait_kind, summarize_wait_diagnostics};
 
     let owner = match require_scope_owner(method, path, principal, "conversations", request_id) {
         Ok(id) => id,
@@ -2116,11 +2175,17 @@ pub(super) async fn handle_coordination_progress(
         .and_then(|p| p.tenant_id.as_deref())
         .map(|s| Value::String(s.to_owned()))
         .unwrap_or(Value::Null);
-    let (active_by_task, active_by_conv) = if evidence_allowed {
-        load_active_worker_jobs(routes, owner).await
-    } else {
-        (HashMap::new(), HashMap::new())
-    };
+    let ((active_by_task, active_by_conv), (open_questions, active_question_ids), history_links) = tokio::join!(
+        async {
+            if evidence_allowed {
+                load_active_worker_jobs(routes, owner).await
+            } else {
+                (HashMap::new(), HashMap::new())
+            }
+        },
+        load_coordinator_open_questions(routes, owner, &state.binding.conversation_id),
+        load_history_last_assignments(routes, owner, &project, &state.binding),
+    );
     let assignments = if evidence_allowed {
         load_progress_assignments(
             routes,
@@ -2135,8 +2200,6 @@ pub(super) async fn handle_coordination_progress(
     } else {
         Vec::new()
     };
-    let history_links =
-        load_history_last_assignments(routes, owner, &project, &state.binding).await;
 
     let board_key_set: HashSet<&str> = task_keys.iter().map(String::as_str).collect();
     let assignment_by_id: HashMap<&str, &ProgressAssignmentRow> = assignments
@@ -2232,6 +2295,16 @@ pub(super) async fn handle_coordination_progress(
         unknown_work_evidence()
     };
 
+    let live_assignment_ids: HashSet<String> = assignments
+        .iter()
+        .filter(|a| a.live)
+        .map(|a| a.assignment_id.clone())
+        .collect();
+    let dependency_phases: HashMap<String, String> = assignments
+        .iter()
+        .map(|a| (a.assignment_id.clone(), a.phase.clone()))
+        .collect();
+
     // Build progressEvidence rows in board order.
     let mut projected_rows = Vec::with_capacity(tasks.len());
     for (task, tkey) in tasks.iter().zip(task_keys.iter()) {
@@ -2240,11 +2313,16 @@ pub(super) async fn handle_coordination_progress(
             .and_then(Value::as_str)
             .unwrap_or("pending");
         let is_open = matches!(status, "pending" | "in_progress");
+        let blocker_kind = task
+            .get("blocker")
+            .and_then(|b| b.get("kind"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
 
         let linked: Option<(&str, &'static str)> =
             if let Some(a) = board_key_link.get(tkey.as_str()) {
                 Some((a.assignment_id.as_str(), "board_key"))
-            } else if task["blocker"]["kind"].as_str() == Some("active_dispatch") {
+            } else if blocker_kind == "active_dispatch" {
                 task["blocker"]["assignmentId"]
                     .as_str()
                     .filter(|s| !s.is_empty())
@@ -2258,6 +2336,7 @@ pub(super) async fn handle_coordination_progress(
         let mut row = Map::new();
         row.insert("taskKey".to_owned(), Value::String(tkey.clone()));
         row.insert("status".to_owned(), Value::String(status.to_owned()));
+        let resolved_phase: String;
         if let Some((aid, source)) = linked {
             row.insert("assignmentId".to_owned(), Value::String(aid.to_owned()));
             row.insert("source".to_owned(), Value::String(source.to_owned()));
@@ -2275,12 +2354,24 @@ pub(super) async fn handle_coordination_progress(
                 (p, false, None)
             } else if let Some(a) = resolved {
                 (a.phase.as_str(), a.live, a.failure_reason.as_deref())
-            } else if evidence_allowed && status == "in_progress" && source == "active_dispatch" {
+            } else if evidence_allowed && is_open && source == "active_dispatch" {
                 ("orphaned", false, Some("assignment_not_found"))
+            } else if status == "pending"
+                && source == "history"
+                && blocker_kind != "active_dispatch"
+            {
+                // A pending row whose blocker is a typed wait/decision/action (not
+                // active_dispatch) should classify its current wait phase instead of
+                // masking it as `unknown` from an older historical assignment.
+                let unlinked = phase_for_unlinked_with_questions(task, Some(&active_question_ids));
+                let reason =
+                    (unlinked == "dangling_decision").then_some("question_not_found_or_resolved");
+                (unlinked, false, reason)
             } else {
                 ("unknown", false, None)
             };
-            row.insert("phase".to_owned(), Value::String(phase.to_owned()));
+            resolved_phase = phase.to_owned();
+            row.insert("phase".to_owned(), Value::String(resolved_phase.clone()));
             row.insert("live".to_owned(), Value::Bool(is_live));
             if let Some(reason) = failure_reason.filter(|s| !s.is_empty()) {
                 row.insert("failureReason".to_owned(), Value::String(reason.to_owned()));
@@ -2297,11 +2388,54 @@ pub(super) async fn handle_coordination_progress(
                 }
             }
         } else {
-            row.insert(
-                "phase".to_owned(),
-                Value::String(phase_for_unlinked(task).to_owned()),
-            );
+            let phase = phase_for_unlinked_with_questions(task, Some(&active_question_ids));
+            resolved_phase = phase.to_owned();
+            row.insert("phase".to_owned(), Value::String(resolved_phase.clone()));
             row.insert("live".to_owned(), Value::Bool(false));
+            if phase == "dangling_decision" {
+                row.insert(
+                    "failureReason".to_owned(),
+                    Value::String("question_not_found_or_resolved".to_owned()),
+                );
+            }
+        }
+
+        if status == "pending" {
+            let wait_kind = classify_pending_wait_kind(
+                task,
+                Some(&active_question_ids),
+                if evidence_allowed {
+                    Some(&live_assignment_ids)
+                } else {
+                    None
+                },
+                if evidence_allowed {
+                    Some(&dependency_phases)
+                } else {
+                    None
+                },
+                Some(resolved_phase.as_str()),
+            );
+            row.insert(
+                "waitKind".to_owned(),
+                Value::String(wait_kind.as_str().to_owned()),
+            );
+            if blocker_kind == "needs_owner_decision" {
+                if let Some(qid) = task
+                    .get("blocker")
+                    .and_then(|b| b.get("questionId"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    row.insert("questionId".to_owned(), Value::String(qid.to_owned()));
+                }
+            }
+        } else if status == "in_progress" && resolved_phase == "orphaned" {
+            row.insert(
+                "waitKind".to_owned(),
+                Value::String("orphaned_dispatch".to_owned()),
+            );
         }
         projected_rows.push(Value::Object(row));
     }
@@ -2337,6 +2471,23 @@ pub(super) async fn handle_coordination_progress(
         data.insert("progressEvidence".to_owned(), Value::Array(rows.clone()));
         let (stalled, unverified) = progress_stalled_and_unverified(rows);
         let orphaned = tofu_turn_lifecycle::continuation::progress_orphaned(rows);
+        let (dangling_decisions, recheckable_waits, terminal_limits) =
+            progress_wait_key_buckets(rows);
+        let wait_diag = summarize_wait_diagnostics(
+            &tasks,
+            Some(rows),
+            Some(&active_question_ids),
+            if evidence_allowed {
+                Some(&live_assignment_ids)
+            } else {
+                None
+            },
+            if evidence_allowed {
+                Some(&dependency_phases)
+            } else {
+                None
+            },
+        );
         data.insert(
             "stalledTaskKeys".to_owned(),
             Value::Array(stalled.into_iter().map(Value::String).collect()),
@@ -2346,10 +2497,24 @@ pub(super) async fn handle_coordination_progress(
             Value::Array(orphaned.into_iter().map(Value::String).collect()),
         );
         data.insert(
+            "danglingDecisionTaskKeys".to_owned(),
+            Value::Array(dangling_decisions.into_iter().map(Value::String).collect()),
+        );
+        data.insert(
+            "recheckableWaitTaskKeys".to_owned(),
+            Value::Array(recheckable_waits.into_iter().map(Value::String).collect()),
+        );
+        data.insert(
+            "terminalLimitTaskKeys".to_owned(),
+            Value::Array(terminal_limits.into_iter().map(Value::String).collect()),
+        );
+        data.insert("waitDiagnostics".to_owned(), wait_diag.to_json());
+        data.insert(
             "unverifiedTaskKeys".to_owned(),
             Value::Array(unverified.into_iter().map(Value::String).collect()),
         );
     }
+    data.insert("openQuestions".to_owned(), Value::Array(open_questions));
     if let Some(idle) = finalized.get("idleTaskKeys").and_then(Value::as_array) {
         data.insert("idleTaskKeys".to_owned(), Value::Array(idle.clone()));
     }

@@ -158,16 +158,16 @@ pub fn split_cold_rounds_counts(
     round_costs: Option<&[i64]>,
 ) -> (usize, usize) {
     let hot_cap = hot_rounds.max(1);
-    if hot_budget_tokens.is_none() {
+    let Some(budget_tokens) = hot_budget_tokens else {
         if round_count <= hot_cap {
             return (0, round_count);
         }
         return (round_count - hot_cap, hot_cap);
-    }
+    };
     if round_count == 0 {
         return (0, 0);
     }
-    let budget = hot_budget_tokens.unwrap().max(1);
+    let budget = budget_tokens.max(1);
     let mut spent = base_tokens.max(0);
     let mut keep_count = 0usize;
     let tail_start = round_count.saturating_sub(hot_cap);
@@ -280,9 +280,9 @@ pub fn plan_cross_turn_tail_indices(
         .filter(|(_, m)| is_request_message(m))
         .map(|(i, _)| i)
         .collect();
-    if live_starts.is_empty() {
+    let Some(&last_live_start) = live_starts.last() else {
         return (messages.len(), Vec::new(), Vec::new());
-    }
+    };
     let starts: Vec<usize> = messages
         .iter()
         .enumerate()
@@ -334,9 +334,11 @@ pub fn plan_cross_turn_tail_indices(
     }
 
     let mut prefix: Vec<i64> = Vec::with_capacity(shells.len() + 1);
-    prefix.push(0);
+    let mut running_prefix = 0i64;
+    prefix.push(running_prefix);
     for &c in &shells {
-        prefix.push(*prefix.last().unwrap() + c);
+        running_prefix += c;
+        prefix.push(running_prefix);
     }
 
     let turn_start = |index: usize| -> usize {
@@ -348,14 +350,14 @@ pub fn plan_cross_turn_tail_indices(
         }
     };
 
-    let mut floor = *live_starts.last().unwrap();
+    let mut floor = last_live_start;
     for &(start, _) in &protected {
         floor = floor.min(turn_start(start));
     }
 
     // Replicate `_split_cold_rounds` stateful `round_cost` closure walking backwards from `candidates[-INTRA_TURN_HOT_ROUNDS:]`
     let mut shell_start = floor;
-    let base_tokens = *prefix.last().unwrap() - prefix[floor];
+    let base_tokens = running_prefix - prefix[floor];
     let budget = budget_tokens.max(1);
     let mut spent = base_tokens.max(0);
     let mut keep_count = 0usize;

@@ -1001,8 +1001,9 @@ fn read_single_file(
             if complete {
                 out.push_str(&format!("[Showing lines 1-{shown_lines} of {total_lines}]"));
             } else {
+                let next_line = shown_lines.saturating_add(1);
                 out.push_str(&format!(
-                    "[Showing lines 1-{shown_lines} of {total_lines}; {total_bytes} bytes total — pass start_line/end_line to read more]"
+                    "[Showing lines 1-{shown_lines} of {total_lines}; {total_bytes} bytes total — next start_line={next_line}; pass start_line/end_line to read more]"
                 ));
             }
             (out, complete)
@@ -1039,8 +1040,9 @@ fn read_single_file(
             }
             let start_1 = start_idx + 1;
             if line_truncated || byte_truncated {
+                let next_line = shown_end.saturating_add(1);
                 out.push_str(&format!(
-                    "[Showing lines {start_1}-{shown_end} of {total_lines}; truncated at byte limit {max_bytes}]"
+                    "[Showing lines {start_1}-{shown_end} of {total_lines}; truncated at byte limit {max_bytes} — next start_line={next_line}]"
                 ));
             } else {
                 out.push_str(&format!(
@@ -1106,6 +1108,44 @@ pub(super) fn tool_read_file_with_dedup(
     (out.text, out.is_error)
 }
 
+fn format_directory_read_error(rel: &str, resolved: &Path) -> String {
+    let Ok(read_dir) = fs::read_dir(resolved) else {
+        return format!("Error reading {rel}: path is a directory");
+    };
+    let mut entries: Vec<String> = Vec::new();
+    for entry in read_dir.flatten() {
+        let mut name = entry.file_name().to_string_lossy().into_owned();
+        if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+            name.push('/');
+        }
+        entries.push(name);
+    }
+    entries.sort();
+    if entries.is_empty() {
+        return format!("Error reading {rel}: path is a directory (empty)");
+    }
+    let total = entries.len();
+    let mut listing = String::new();
+    let mut shown = 0usize;
+    for name in entries.iter().take(DEFAULT_READ_MAX_LINES) {
+        let line = format!("  {name}\n");
+        if listing.len() + line.len() > DEFAULT_READ_MAX_BYTES && !listing.is_empty() {
+            break;
+        }
+        listing.push_str(&line);
+        shown += 1;
+    }
+    let listing_trimmed = listing.trim_end_matches('\n');
+    let suffix = if shown < total {
+        format!(" (showing {shown} of {total})")
+    } else {
+        format!(" ({total})")
+    };
+    format!(
+        "Error reading {rel}: path is a directory. Entries{suffix}:\n{listing_trimmed}\nPass a specific file path to `read_file`."
+    )
+}
+
 fn tool_read_file_multimodal_with(
     workspace: &Path,
     args: &Value,
@@ -1122,7 +1162,7 @@ fn tool_read_file_multimodal_with(
             let metadata =
                 fs::metadata(&resolved).map_err(|err| format!("Error reading {rel}: {err}"))?;
             if metadata.is_dir() {
-                return Err(format!("Error reading {rel}: path is a directory"));
+                return Err(format_directory_read_error(rel, &resolved));
             }
             let (bytes, truncated) = read_bounded_bytes(&resolved, read_cap)
                 .map_err(|err| format!("Error reading {rel}: {err}"))?;
@@ -1422,6 +1462,36 @@ fn write_local_file(
 pub(super) struct ParsedEdit {
     pub(super) rel_path: String,
     pub(super) edit: TextEdit,
+    pub(super) start_line: Option<usize>,
+    pub(super) end_line: Option<usize>,
+    pub(super) symbol: Option<String>,
+    pub(super) has_target: bool,
+}
+
+fn parse_optional_line_arg(
+    obj: &Value,
+    keys: &[&str],
+    label: &str,
+) -> Result<Option<usize>, String> {
+    for &key in keys {
+        if let Some(val) = obj.get(key) {
+            if val.is_null() {
+                continue;
+            }
+            let Some(n) = val.as_u64().and_then(|v| usize::try_from(v).ok()) else {
+                return Err(format!(
+                    "edit_file {label} must be a positive 1-based integer"
+                ));
+            };
+            if n == 0 {
+                return Err(
+                    "edit_file start_line and end_line are 1-based and must be >= 1".to_owned(),
+                );
+            }
+            return Ok(Some(n));
+        }
+    }
+    Ok(None)
 }
 
 fn parse_edit_entry(default_path: Option<&str>, obj: &Value) -> Result<ParsedEdit, String> {
@@ -1439,18 +1509,52 @@ fn parse_edit_entry(default_path: Option<&str>, obj: &Value) -> Result<ParsedEdi
         .or(default_path)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "edit_file requires path".to_owned())?;
-    let target = obj
+    let start_line =
+        parse_optional_line_arg(obj, &["start_line", "startLine", "StartLine"], "start_line")?;
+    let end_line = parse_optional_line_arg(obj, &["end_line", "endLine", "EndLine"], "end_line")?;
+    if let (Some(s), Some(e)) = (start_line, end_line) {
+        if s > e {
+            return Err(format!(
+                "edit_file start_line ({s}) must be <= end_line ({e})"
+            ));
+        }
+    }
+    let symbol = match obj.get("symbol").or_else(|| obj.get("Symbol")) {
+        Some(val) if !val.is_null() => {
+            let Some(raw) = val.as_str() else {
+                return Err("edit_file symbol must be a non-empty string".to_owned());
+            };
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err("edit_file symbol must not be empty".to_owned());
+            }
+            Some(trimmed.to_owned())
+        }
+        _ => None,
+    };
+    let raw_target = obj
         .get("anchor")
         .or_else(|| obj.get("target"))
         .or_else(|| obj.get("Target"))
         .or_else(|| obj.get("old_str"))
         .or_else(|| obj.get("old_text"))
         .or_else(|| obj.get("old_string"))
-        .and_then(Value::as_str)
-        .ok_or_else(|| "edit_file requires anchor/target/old_str/old_text/old_string".to_owned())?;
-    if target.is_empty() {
-        return Err("edit_file target must not be empty".to_owned());
-    }
+        .and_then(Value::as_str);
+    let (target, has_target) = match raw_target {
+        Some(t) => {
+            if t.is_empty() {
+                return Err("edit_file target must not be empty".to_owned());
+            }
+            (t.to_owned(), true)
+        }
+        None if symbol.is_some() => (String::new(), false),
+        None => {
+            return Err(
+                "edit_file requires anchor/target/old_str/old_text/old_string (or symbol)"
+                    .to_owned(),
+            );
+        }
+    };
     let replacement = obj
         .get("content")
         .or_else(|| obj.get("replacement"))
@@ -1470,10 +1574,14 @@ fn parse_edit_entry(default_path: Option<&str>, obj: &Value) -> Result<ParsedEdi
     Ok(ParsedEdit {
         rel_path: rel_path.to_owned(),
         edit: TextEdit {
-            target: target.to_owned(),
+            target,
             replacement: replacement.to_owned(),
             replace_all,
         },
+        start_line,
+        end_line,
+        symbol,
+        has_target,
     })
 }
 
@@ -1501,6 +1609,13 @@ pub fn tool_edit_file(
         if edits.iter().any(|edit| edit.rel_path != uri) {
             return ToolRun::RefusedBeforeEntry {
                 reason: "Use one logical workspace file per edit call.".into(),
+            };
+        }
+        if edits.iter().any(|edit| {
+            edit.symbol.is_some() || edit.start_line.is_some() || edit.end_line.is_some()
+        }) {
+            return ToolRun::RefusedBeforeEntry {
+                reason: "start_line/end_line/symbol scoping is supported for local workspace files only.".into(),
             };
         }
         return registered_mutate(WorkspaceMutationRequest {
@@ -1726,11 +1841,13 @@ pub fn find_closest_anchor_window(file_text: &str, target: &str) -> Option<Close
     })
 }
 
-fn format_edit_not_found_error(rel_path: &str, file_text: &str, target: &str) -> String {
-    let total_lines = file_text.split('\n').count();
-    let mut msg = format!(
-        "Error editing {rel_path} [match_not_found]: target not found in {rel_path} ({total_lines} lines)."
-    );
+fn append_closest_anchor_hint(
+    msg: &mut String,
+    file_text: &str,
+    target: &str,
+    total_lines: usize,
+    guidance: &str,
+) {
     if let Some(hint) = find_closest_anchor_window(file_text, target) {
         let pct = (hint.similarity * 100.0).round() as u32;
         msg.push_str(&format!(
@@ -1750,17 +1867,413 @@ fn format_edit_not_found_error(rel_path: &str, file_text: &str, target: &str) ->
         let read_start = hint.start_line.saturating_sub(3).max(1);
         let read_end = hint.end_line.saturating_add(3).min(total_lines);
         msg.push_str(&format!(
-            "\nInspect lines {read_start}-{read_end} with `read_file` or copy the exact lines above into `target`."
+            "\nInspect lines {read_start}-{read_end} with `read_file` or {guidance}."
         ));
+    } else {
+        msg.push_str(" Use `read_file` to inspect exact lines before retrying.");
+    }
+}
+
+fn format_edit_not_found_error(
+    rel_path: &str,
+    file_text: &str,
+    target: &str,
+    scope: Option<(usize, usize)>,
+) -> String {
+    let total_lines = tofu_project::edit_text::split_logical_lines(file_text)
+        .len()
+        .max(1);
+    let mut msg = match scope {
+        Some((s, e)) => format!(
+            "Error editing {rel_path} [match_not_found]: target not found in lines {s}-{e} of {rel_path} ({total_lines} lines total)."
+        ),
+        None => format!(
+            "Error editing {rel_path} [match_not_found]: target not found in {rel_path} ({total_lines} lines)."
+        ),
+    };
+    append_closest_anchor_hint(
+        &mut msg,
+        file_text,
+        target,
+        total_lines,
+        "copy the exact lines above into `target`",
+    );
+    msg
+}
+
+fn format_patch_hunk_not_found_error(
+    rel_path: &str,
+    hunk_num: usize,
+    file_text: &str,
+    old_block: &str,
+    reason: &str,
+) -> String {
+    let total_lines = tofu_project::edit_text::split_logical_lines(file_text)
+        .len()
+        .max(1);
+    let mut msg = format!(
+        "Error applying patch to {rel_path} [hunk_not_found]: hunk {hunk_num} failed: {reason} ({total_lines} lines)."
+    );
+    if !old_block.trim().is_empty() {
+        append_closest_anchor_hint(
+            &mut msg,
+            file_text,
+            old_block,
+            total_lines,
+            "update the patch hunk to match the exact lines above",
+        );
     } else {
         msg.push_str(" Use `read_file` to inspect exact lines before retrying.");
     }
     msg
 }
 
+// ── Fail-Closed AST Symbol Targeting Helpers ─────────────────────────────────
+
+fn normalize_symbol_separators(s: &str) -> String {
+    s.trim().replace("::", ".")
+}
+
+/// Extract `Type::method` shorthand from Rust trait-impl qualified names
+/// formatted as `<Type as Trait>::method`.
+fn rust_trait_impl_shorthand(qname: &str) -> Option<String> {
+    let rest = qname.strip_prefix('<')?;
+    let (ty, after_as) = rest.split_once(" as ")?;
+    let (_, member) = after_as.split_once(">::")?;
+    Some(format!("{}::{}", ty.trim(), member.trim()))
+}
+
+fn format_symbol_candidates(candidates: &[&super::ast_parser::SymbolNode]) -> String {
+    if candidates.is_empty() {
+        return "  (no AST symbols found)".to_owned();
+    }
+    candidates
+        .iter()
+        .map(|s| {
+            format!(
+                "  - {} {} (L{}-L{})",
+                s.kind.label(),
+                s.qualified_name,
+                s.start_line,
+                s.end_line
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn match_ast_symbol_candidates<'a>(
+    parsed: &'a super::ast_parser::ParsedFile,
+    query: &str,
+    scope_lines: Option<(usize, usize)>,
+) -> (
+    Vec<&'a super::ast_parser::SymbolNode>,
+    Vec<&'a super::ast_parser::SymbolNode>,
+) {
+    let pool: Vec<&super::ast_parser::SymbolNode> = parsed
+        .symbols
+        .iter()
+        .filter(|sym| match scope_lines {
+            Some((lo, hi)) => sym.start_line <= hi && sym.end_line >= lo,
+            None => true,
+        })
+        .collect();
+    let q = query.trim();
+    if q.is_empty() {
+        return (Vec::new(), pool);
+    }
+    let q_norm = normalize_symbol_separators(q);
+
+    // Tier 1: exact `qualified_name` match.
+    let t1: Vec<_> = pool
+        .iter()
+        .copied()
+        .filter(|sym| sym.qualified_name == q)
+        .collect();
+    if !t1.is_empty() {
+        return (t1, pool);
+    }
+
+    // Tier 2: separator-normalized `qualified_name` (`::` <-> `.`) or Rust
+    // `<Type as Trait>::method` -> `Type::method` shorthand.
+    let t2: Vec<_> = pool
+        .iter()
+        .copied()
+        .filter(|sym| {
+            normalize_symbol_separators(&sym.qualified_name) == q_norm
+                || rust_trait_impl_shorthand(&sym.qualified_name)
+                    .is_some_and(|sh| normalize_symbol_separators(&sh) == q_norm)
+        })
+        .collect();
+    if !t2.is_empty() {
+        return (t2, pool);
+    }
+
+    // Tier 3: qualified suffix match on a segment boundary (e.g. `Engine::run`
+    // matching `tofu::Engine::run`).
+    if q_norm.contains('.') {
+        let suffix = format!(".{q_norm}");
+        let t3: Vec<_> = pool
+            .iter()
+            .copied()
+            .filter(|sym| {
+                normalize_symbol_separators(&sym.qualified_name).ends_with(&suffix)
+                    || rust_trait_impl_shorthand(&sym.qualified_name)
+                        .is_some_and(|sh| normalize_symbol_separators(&sh).ends_with(&suffix))
+            })
+            .collect();
+        if !t3.is_empty() {
+            return (t3, pool);
+        }
+    }
+
+    // Tier 4: exact short symbol name (preferring non-Impl declarations over
+    // bare `impl Type` blocks when both share `name == Type`).
+    let t4_all: Vec<_> = pool.iter().copied().filter(|sym| sym.name == q).collect();
+    if !t4_all.is_empty() {
+        let non_impl: Vec<_> = t4_all
+            .iter()
+            .copied()
+            .filter(|sym| sym.kind != super::ast_parser::SymbolKind::Impl)
+            .collect();
+        if !non_impl.is_empty() {
+            return (non_impl, pool);
+        }
+        return (t4_all, pool);
+    }
+
+    (Vec::new(), pool)
+}
+
+fn resolve_ast_symbol<'a>(
+    parsed: &'a super::ast_parser::ParsedFile,
+    rel_path: &str,
+    query: &str,
+    scope_lines: Option<(usize, usize)>,
+) -> Result<&'a super::ast_parser::SymbolNode, String> {
+    let (matches, pool) = match_ast_symbol_candidates(parsed, query, scope_lines);
+    match matches.len() {
+        1 => Ok(matches[0]),
+        0 => {
+            let scope_note = match scope_lines {
+                Some((lo, hi)) => format!(" within lines {lo}-{hi}"),
+                None => String::new(),
+            };
+            Err(format!(
+                "Error editing {rel_path} [symbol_not_found]: symbol {query:?} not found{scope_note} in {rel_path}. Available symbols:\n{}",
+                format_symbol_candidates(&pool)
+            ))
+        }
+        n => Err(format!(
+            "Error editing {rel_path} [symbol_ambiguous]: symbol {query:?} is ambiguous ({n} matches) in {rel_path}:\n{}\nPass a qualified symbol name (e.g. `Struct::method`) or narrow with `start_line`/`end_line`.",
+            format_symbol_candidates(&matches)
+        )),
+    }
+}
+
+fn replace_symbol_span(
+    source: &str,
+    sym: &super::ast_parser::SymbolNode,
+    replacement: &str,
+) -> Result<String, String> {
+    if sym.start_byte > sym.end_byte
+        || sym.end_byte > source.len()
+        || !source.is_char_boundary(sym.start_byte)
+        || !source.is_char_boundary(sym.end_byte)
+    {
+        return Err(format!(
+            "AST symbol span {}..{} is out of bounds for file length {}",
+            sym.start_byte,
+            sym.end_byte,
+            source.len()
+        ));
+    }
+
+    let line_start = source[..sym.start_byte].rfind('\n').map_or(0, |nl| nl + 1);
+    let after = &source[sym.end_byte..];
+    let next_nl = after.find('\n');
+    let tail_on_line = match next_nl {
+        Some(idx) => after[..idx].strip_suffix('\r').unwrap_or(&after[..idx]),
+        None => after,
+    };
+    let line_end_with_nl = match next_nl {
+        Some(idx) => sym.end_byte + idx + 1,
+        None => source.len(),
+    };
+    let prefix_ws_only = source[line_start..sym.start_byte]
+        .bytes()
+        .all(|b| b == b' ' || b == b'\t');
+    let suffix_ws_only = tail_on_line.bytes().all(|b| b == b' ' || b == b'\t');
+
+    let uses_crlf = source.contains("\r\n");
+    let rep_lf = replacement.replace("\r\n", "\n");
+
+    let (splice_lo, splice_hi, body) = if prefix_ws_only && suffix_ws_only {
+        if rep_lf.is_empty() {
+            (line_start, line_end_with_nl, String::new())
+        } else {
+            let trimmed_eol = if next_nl.is_some() {
+                rep_lf.strip_suffix('\n').unwrap_or(&rep_lf)
+            } else {
+                rep_lf.as_str()
+            };
+            let base_indent = &source[line_start..sym.start_byte];
+            let first_non_empty = trimmed_eol.split('\n').find(|l| !l.trim().is_empty());
+            let indented = if !base_indent.is_empty()
+                && first_non_empty.is_some_and(|l| !l.starts_with(base_indent))
+            {
+                trimmed_eol
+                    .split('\n')
+                    .map(|line| {
+                        if line.trim().is_empty() {
+                            line.to_owned()
+                        } else {
+                            format!("{base_indent}{line}")
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            } else {
+                trimmed_eol.to_owned()
+            };
+            let final_body = if uses_crlf {
+                indented.replace('\n', "\r\n")
+            } else {
+                indented
+            };
+            (line_start, sym.end_byte, final_body)
+        }
+    } else {
+        let final_body = if uses_crlf {
+            rep_lf.replace('\n', "\r\n")
+        } else {
+            rep_lf
+        };
+        (sym.start_byte, sym.end_byte, final_body)
+    };
+
+    let mut out = String::with_capacity(splice_lo + body.len() + (source.len() - splice_hi));
+    out.push_str(&source[..splice_lo]);
+    out.push_str(&body);
+    out.push_str(&source[splice_hi..]);
+    Ok(out)
+}
+
+pub(super) struct AppliedEdit {
+    pub(super) new_content: String,
+    pub(super) replacements: usize,
+}
+
+/// Apply one parsed edit (exact/drift-tolerant, optional `start_line`/`end_line`
+/// scope, or fail-closed AST `symbol` target) to an in-memory file buffer.
+/// Shared by `fs_ops::edit_local_files` and `managed_file_write::Binding::run`.
+pub(super) fn apply_parsed_edit(source: &str, edit: &ParsedEdit) -> Result<AppliedEdit, String> {
+    let total_lines = tofu_project::edit_text::split_logical_lines(source).len();
+    let explicit_scope = match (edit.start_line, edit.end_line) {
+        (None, None) => None,
+        (s, e) => {
+            let lo = s.unwrap_or(1);
+            if total_lines == 0 || lo > total_lines {
+                return Err(format!(
+                    "Error editing {} [invalid-edit]: start_line ({lo}) exceeds file length ({total_lines} lines).",
+                    edit.rel_path
+                ));
+            }
+            let hi = e.unwrap_or(total_lines).min(total_lines);
+            Some((lo, hi))
+        }
+    };
+
+    if let Some(symbol_query) = &edit.symbol {
+        let Some(parsed) =
+            super::ast_parser::parse_file_for_path(Path::new(&edit.rel_path), source)
+        else {
+            return Err(format!(
+                "Error editing {} [symbol_unsupported]: AST symbol targeting is not supported for '{}' (unsupported language extension). Use `target` with optional `start_line`/`end_line` instead.",
+                edit.rel_path, edit.rel_path
+            ));
+        };
+        let sym = resolve_ast_symbol(&parsed, &edit.rel_path, symbol_query, explicit_scope)?;
+        if !edit.has_target {
+            let new_content = replace_symbol_span(source, sym, &edit.edit.replacement)
+                .map_err(|err| format!("Error editing {}: {err}", edit.rel_path))?;
+            return Ok(AppliedEdit {
+                new_content,
+                replacements: 1,
+            });
+        }
+        // Both `symbol` AND `target` supplied: scope `target` diff strictly to the symbol's lines.
+        let outcome = tofu_project::edit_text::compute_diff_in_line_range(
+            source,
+            &edit.rel_path,
+            &edit.edit.target,
+            &edit.edit.replacement,
+            edit.edit.replace_all,
+            Some(sym.start_line),
+            Some(sym.end_line),
+        );
+        return finalize_diff_outcome(source, edit, outcome, Some((sym.start_line, sym.end_line)));
+    }
+
+    let outcome = tofu_project::edit_text::compute_diff_in_line_range(
+        source,
+        &edit.rel_path,
+        &edit.edit.target,
+        &edit.edit.replacement,
+        edit.edit.replace_all,
+        edit.start_line,
+        edit.end_line,
+    );
+    finalize_diff_outcome(source, edit, outcome, explicit_scope)
+}
+
+fn finalize_diff_outcome(
+    source: &str,
+    edit: &ParsedEdit,
+    outcome: Value,
+    scope: Option<(usize, usize)>,
+) -> Result<AppliedEdit, String> {
+    if outcome.get("ok").and_then(Value::as_bool) != Some(true) {
+        let err_msg = outcome
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("edit target not found");
+        let err_kind = outcome
+            .get("errorKind")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if matches!(err_kind, Some("match-not-found" | "match_not_found")) {
+            return Err(format_edit_not_found_error(
+                &edit.rel_path,
+                source,
+                &edit.edit.target,
+                scope,
+            ));
+        }
+        let detail = match err_kind {
+            Some(kind) => format!("Error editing {} [{kind}]: {err_msg}", edit.rel_path),
+            None => format!("Error editing {}: {err_msg}", edit.rel_path),
+        };
+        return Err(detail);
+    }
+    let next = outcome
+        .get("new_content")
+        .and_then(Value::as_str)
+        .unwrap_or(source)
+        .to_owned();
+    let count = outcome.get("count").and_then(Value::as_u64).unwrap_or(1) as usize;
+    Ok(AppliedEdit {
+        new_content: next,
+        replacements: count,
+    })
+}
+
 /// Apply single- or multi-file edits under sorted per-path mutexes using the
 /// 6-rung drift-tolerant matching ladder (`tofu_project::edit_text::compute_diff`),
-/// atomic rollback on partial multi-file write failure, and post-edit JSON checks.
+/// optional `start_line`/`end_line` scoping, fail-closed AST `symbol` targeting,
+/// atomic rollback on partial multi-file write failure, shifted-line post-edit
+/// hunk receipts, and post-edit JSON checks.
 fn edit_local_files(
     workspace: &Path,
     mutex: &FileEditMutex,
@@ -1831,50 +2344,25 @@ fn edit_local_files(
             originals.insert(path.clone(), text.clone());
             buffers.insert(path.clone(), text);
         }
-        let current = buffers.get_mut(path).expect("loaded above");
-        let outcome = tofu_project::edit_text::compute_diff(
-            current,
-            &edit.rel_path,
-            &edit.edit.target,
-            &edit.edit.replacement,
-            edit.edit.replace_all,
-        );
-        if outcome.get("ok").and_then(Value::as_bool) != Some(true) {
-            let err_msg = outcome
-                .get("error")
-                .and_then(Value::as_str)
-                .unwrap_or("edit target not found");
-            let err_kind = outcome
-                .get("errorKind")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            if matches!(err_kind, Some("match-not-found" | "match_not_found")) {
-                return (
-                    format_edit_not_found_error(&edit.rel_path, current, &edit.edit.target),
-                    true,
-                );
-            }
-            let detail = match err_kind {
-                Some(kind) => format!("Error editing {} [{kind}]: {err_msg}", edit.rel_path),
-                None => format!("Error editing {}: {err_msg}", edit.rel_path),
-            };
-            return (detail, true);
-        }
-        let next = outcome
-            .get("new_content")
-            .and_then(Value::as_str)
-            .unwrap_or(current.as_str())
-            .to_owned();
-        let count = outcome.get("count").and_then(Value::as_u64).unwrap_or(1) as usize;
-        *current = next;
-        total_replacements += count;
+        let Some(current) = buffers.get_mut(path) else {
+            return (
+                format!("Error editing {}: internal buffer missing", edit.rel_path),
+                true,
+            );
+        };
+        let applied = match apply_parsed_edit(current, edit) {
+            Ok(applied) => applied,
+            Err(detail) => return (detail, true),
+        };
+        *current = applied.new_content;
+        total_replacements += applied.replacements;
     }
 
     // Atomically publish each modified file in deterministic sorted path order.
     // On partial IO failure when `atomic=true`, roll back previously written files.
     let ordered_paths: BTreeSet<PathBuf> = buffers.keys().cloned().collect();
     let mut published: Vec<PathBuf> = Vec::with_capacity(ordered_paths.len());
+    let mut hunk_receipts: Vec<String> = Vec::new();
     let mut post_notes: Vec<String> = Vec::new();
     for path in &ordered_paths {
         let updated = &buffers[path];
@@ -1898,6 +2386,13 @@ fn edit_local_files(
         }
         published.push(path.clone());
         let rel = workspace_relative_display(workspace, path);
+        if let Some(orig) = originals.get(path) {
+            let snippet =
+                tofu_project::edit_text::format_post_edit_hunk_receipt(&rel, orig, updated);
+            if !snippet.is_empty() {
+                hunk_receipts.push(snippet);
+            }
+        }
         if let Some(note) =
             post_edit_json_note(&rel, originals.get(path).map(String::as_str), updated)
         {
@@ -1905,12 +2400,15 @@ fn edit_local_files(
         }
     }
 
-    let summary_target = if ordered_paths.len() == 1 {
-        workspace_relative_display(workspace, ordered_paths.iter().next().unwrap())
-    } else {
-        format!("{} files", ordered_paths.len())
+    let summary_target = match (ordered_paths.len(), ordered_paths.iter().next()) {
+        (1, Some(only_path)) => workspace_relative_display(workspace, only_path),
+        (n, _) => format!("{n} files"),
     };
     let mut receipt = format!("applied {total_replacements} replacement(s) to {summary_target}");
+    if !hunk_receipts.is_empty() {
+        receipt.push('\n');
+        receipt.push_str(&hunk_receipts.join("\n"));
+    }
     if !post_notes.is_empty() {
         receipt.push('\n');
         receipt.push_str(&post_notes.join("\n"));
@@ -2005,21 +2503,6 @@ pub fn tool_move_file(workspace: &Path, mutex: &FileEditMutex, args: &Value) -> 
     }
 }
 
-/// Parse the 1-based `old_start` line number from a unified diff hunk header
-/// (`@@ -old_start[,old_len] +new_start[,new_len] @@`). Returns `None` when
-/// omitted or `0` (pure file creation).
-fn parse_hunk_old_start(header: &str) -> Option<usize> {
-    let rest = header.strip_prefix("@@ ")?;
-    for token in rest.split_whitespace() {
-        if let Some(old_spec) = token.strip_prefix('-') {
-            let num_part = old_spec.split(',').next()?;
-            let line = num_part.parse::<usize>().ok()?;
-            return (line >= 1).then_some(line);
-        }
-    }
-    None
-}
-
 /// Find unique closest index in `candidates` to `expected` (returns `Err` when
 /// two candidates tie for minimum distance).
 fn pick_closest_hunk_start(candidates: &[usize], expected: isize) -> Result<usize, Vec<usize>> {
@@ -2042,11 +2525,266 @@ fn pick_closest_hunk_start(candidates: &[usize], expected: isize) -> Result<usiz
     }
 }
 
-/// Execute `apply_patch`: applies a unified diff (single or multi-file `--- a/...` /
-/// `+++ b/...` with `@@ -l,c +l,c @@` hunks) strictly inside `workspace` with
-/// line-anchor disambiguation, drift-tolerant fallback via
-/// `tofu_project::edit_text::compute_diff`, all-or-nothing hunk validation,
-/// and atomic multi-file rollback under `FileEditMutex`.
+fn is_ident_byte(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_'
+}
+
+fn line_matches_header_token_bounded(line: &str, header: &str) -> bool {
+    let lt = line.trim();
+    let ht = header.trim();
+    if ht.is_empty() {
+        return false;
+    }
+    let starts_ident = ht.chars().next().is_some_and(is_ident_byte);
+    let ends_ident = ht.chars().last().is_some_and(is_ident_byte);
+    let mut search_from = 0usize;
+    while let Some(rel) = lt[search_from..].find(ht) {
+        let start = search_from + rel;
+        let end = start + ht.len();
+        let left_ok = !starts_ident || lt[..start].chars().last().is_none_or(|c| !is_ident_byte(c));
+        let right_ok = !ends_ident || lt[end..].chars().next().is_none_or(|c| !is_ident_byte(c));
+        if left_ok && right_ok {
+            return true;
+        }
+        if let Some(ch) = lt[start..].chars().next() {
+            search_from = start + ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    false
+}
+
+/// For non-AST config/markdown files (e.g. `[section]` or `## Heading`), bound
+/// a header's scope at the next column-0 sibling header line when one exists.
+fn infer_non_ast_section_end(file_lines: &[String], anchor: usize, win_hi: usize) -> usize {
+    let hdr = file_lines.get(anchor).map(String::as_str).unwrap_or("");
+    let is_ini_section = hdr.starts_with('[') && hdr.trim_end().ends_with(']');
+    let md_hashes = hdr.bytes().take_while(|&b| b == b'#').count();
+    let is_md_heading = md_hashes > 0 && hdr.as_bytes().get(md_hashes) == Some(&b' ');
+    if !is_ini_section && !is_md_heading {
+        return win_hi;
+    }
+    for (offset, line) in file_lines[(anchor + 1)..win_hi].iter().enumerate() {
+        let idx = anchor + 1 + offset;
+        if is_ini_section && line.starts_with('[') && line.trim_end().ends_with(']') {
+            return idx;
+        }
+        if is_md_heading {
+            let h = line.bytes().take_while(|&b| b == b'#').count();
+            if h > 0 && h <= md_hashes && line.as_bytes().get(h) == Some(&b' ') {
+                return idx;
+            }
+        }
+    }
+    win_hi
+}
+
+/// Resolve one or more stacked semantic `@@ <header>` lines into 0-based
+/// `[lo..hi]` scope windows inside `file_lines`, using AST symbol spans when
+/// available and exact/token-bounded header matching otherwise.
+fn resolve_patch_context_scopes(
+    file_lines: &[String],
+    rel_path: &str,
+    headers: &[String],
+    search_cursor: usize,
+    parsed_ast: &mut Option<Option<super::ast_parser::ParsedFile>>,
+) -> Result<Vec<(usize, usize)>, String> {
+    if headers.is_empty() {
+        return Ok(vec![(0, file_lines.len())]);
+    }
+    if parsed_ast.is_none() {
+        let joined = file_lines.join("\n");
+        *parsed_ast = Some(super::ast_parser::parse_file_for_path(
+            Path::new(rel_path),
+            &joined,
+        ));
+    }
+    let ast_opt = parsed_ast.as_ref().and_then(|o| o.as_ref());
+
+    let mut windows: Vec<(usize, usize)> = vec![(0, file_lines.len())];
+    for (h_idx, header) in headers.iter().enumerate() {
+        let h_trim = header.trim();
+        let mut next_windows: Vec<(usize, usize)> = Vec::new();
+        // Prefer searching at/after `search_cursor` on the first header for
+        // sequential V4A hunks, falling back to full window if unmatched.
+        let search_passes: &[bool] =
+            if h_idx == 0 && search_cursor > 0 && search_cursor < file_lines.len() {
+                &[true, false]
+            } else {
+                &[false]
+            };
+
+        for &respect_cursor in search_passes {
+            next_windows.clear();
+            for &(win_lo, win_hi) in &windows {
+                let scan_lo = if respect_cursor {
+                    win_lo.max(search_cursor)
+                } else {
+                    win_lo
+                };
+                if scan_lo >= win_hi {
+                    continue;
+                }
+                // 1. Exact trimmed line matches first, then token-bounded containment.
+                let mut matched_lines: Vec<usize> = (scan_lo..win_hi)
+                    .filter(|&idx| file_lines[idx].trim() == h_trim)
+                    .collect();
+                if matched_lines.is_empty() {
+                    matched_lines = (scan_lo..win_hi)
+                        .filter(|&idx| line_matches_header_token_bounded(&file_lines[idx], h_trim))
+                        .collect();
+                }
+
+                if !matched_lines.is_empty() {
+                    for line_idx in matched_lines {
+                        let line_1 = line_idx + 1;
+                        let ast_span = ast_opt.and_then(|parsed| {
+                            parsed
+                                .symbols
+                                .iter()
+                                .filter(|s| s.start_line == line_1 || s.name_line == line_1)
+                                .max_by_key(|s| s.end_line.saturating_sub(s.start_line))
+                                .map(|s| {
+                                    (
+                                        s.start_line.saturating_sub(1).max(win_lo),
+                                        s.end_line.min(win_hi),
+                                    )
+                                })
+                        });
+                        let span = ast_span.unwrap_or_else(|| {
+                            (
+                                line_idx,
+                                infer_non_ast_section_end(file_lines, line_idx, win_hi),
+                            )
+                        });
+                        if !next_windows.contains(&span) {
+                            next_windows.push(span);
+                        }
+                    }
+                } else if let Some(parsed) = ast_opt {
+                    // 2. Semantic AST symbol header fallback (e.g. `@@ Engine::run`).
+                    let (syms, _) =
+                        match_ast_symbol_candidates(parsed, h_trim, Some((scan_lo + 1, win_hi)));
+                    for sym in syms {
+                        let span = (
+                            sym.start_line.saturating_sub(1).max(win_lo),
+                            sym.end_line.min(win_hi),
+                        );
+                        if !next_windows.contains(&span) {
+                            next_windows.push(span);
+                        }
+                    }
+                }
+            }
+            if !next_windows.is_empty() {
+                break;
+            }
+        }
+
+        if next_windows.is_empty() {
+            return Err(header.clone());
+        }
+        windows = next_windows;
+    }
+    Ok(windows)
+}
+
+/// Find candidate `(start_idx, replacement_lines)` matches for a patch hunk inside
+/// scoped `[lo..hi]` windows using a 3-rung precision ladder:
+/// 1) exact lines, 2) trailing-whitespace trimmed, 3) uniform indent offset.
+fn find_hunk_candidates_in_scopes(
+    file_lines: &[String],
+    old_lines: &[String],
+    new_lines: &[String],
+    scopes: &[(usize, usize)],
+    is_eof: bool,
+) -> Vec<(usize, Vec<String>)> {
+    let old_len = old_lines.len();
+    if old_len == 0 || file_lines.len() < old_len {
+        return Vec::new();
+    }
+    let eof_pos = file_lines.len() - old_len;
+
+    let collect_positions = |scopes: &[(usize, usize)]| -> Vec<usize> {
+        let mut seen = BTreeSet::new();
+        for &(lo, hi) in scopes {
+            let capped_hi = hi.min(file_lines.len());
+            if capped_hi < lo + old_len {
+                continue;
+            }
+            let max_s = capped_hi - old_len;
+            if is_eof {
+                if eof_pos >= lo && eof_pos <= max_s {
+                    seen.insert(eof_pos);
+                }
+            } else {
+                for idx in lo..=max_s {
+                    seen.insert(idx);
+                }
+            }
+        }
+        seen.into_iter().collect()
+    };
+
+    let positions = collect_positions(scopes);
+
+    // Rung 1: exact line match.
+    let exact: Vec<(usize, Vec<String>)> = positions
+        .iter()
+        .copied()
+        .filter(|&idx| file_lines[idx..idx + old_len] == old_lines[..])
+        .map(|idx| (idx, new_lines.to_vec()))
+        .collect();
+    if !exact.is_empty() {
+        return exact;
+    }
+
+    // Rung 2: trailing-whitespace trimmed match.
+    let trim_end: Vec<(usize, Vec<String>)> = positions
+        .iter()
+        .copied()
+        .filter(|&idx| {
+            file_lines[idx..idx + old_len]
+                .iter()
+                .zip(old_lines.iter())
+                .all(|(a, b)| a.trim_end() == b.trim_end())
+        })
+        .map(|idx| (idx, new_lines.to_vec()))
+        .collect();
+    if !trim_end.is_empty() {
+        return trim_end;
+    }
+
+    // Rung 3: uniform indent offset match (reindenting `new_lines` cleanly).
+    let mut indented: Vec<(usize, Vec<String>)> = Vec::new();
+    for &idx in &positions {
+        let window = &file_lines[idx..idx + old_len];
+        if let Some((removed, added)) =
+            tofu_project::edit_text::uniform_indent_offset(old_lines, window, false)
+        {
+            if !removed.is_empty()
+                && new_lines
+                    .iter()
+                    .any(|l| !l.trim().is_empty() && !l.starts_with(removed.as_str()))
+            {
+                continue;
+            }
+            let rep = tofu_project::edit_text::reindent_block(new_lines, &removed, &added);
+            indented.push((idx, rep));
+        }
+    }
+    indented
+}
+
+/// Execute `apply_patch`: applies BOTH standard unified diffs (`--- a/...` /
+/// `+++ b/...` with `@@ -l,c +l,c @@` hunks) AND OpenAI/Codex V4A patches
+/// (`*** Begin Patch` / `*** Update File:` / `*** Add File:` / `*** Delete File:` /
+/// `*** Move to:` / semantic `@@ <header>` / `*** End of File` / `*** End Patch`)
+/// strictly inside `workspace` with line/semantic-header disambiguation,
+/// drift-tolerant fallback, closest-anchor recovery hints on hunk mismatch,
+/// shifted-line post-edit hunk receipts, and atomic multi-file rollback under
+/// `FileEditMutex`.
 pub fn tool_apply_patch(workspace: &Path, mutex: &FileEditMutex, args: &Value) -> (String, bool) {
     let (output, is_error, _) = tool_apply_patch_with_paths(workspace, mutex, args);
     (output, is_error)
@@ -2057,6 +2795,8 @@ pub(super) fn tool_apply_patch_with_paths(
     mutex: &FileEditMutex,
     args: &Value,
 ) -> (String, bool, Vec<(String, PathBuf)>) {
+    use tofu_project::edit_text::{FilePatchAction, PatchFormat};
+
     let Some(patch_text) = args
         .get("patch")
         .or_else(|| args.get("diff"))
@@ -2064,411 +2804,525 @@ pub(super) fn tool_apply_patch_with_paths(
     else {
         return ("Error: apply_patch requires patch".into(), true, Vec::new());
     };
-    if patch_text.trim().is_empty() {
-        return (
-            "Error: apply_patch patch must not be empty".into(),
-            true,
-            Vec::new(),
-        );
-    }
+    let parsed_patch = match tofu_project::edit_text::parse_patch(patch_text) {
+        Ok(p) => p,
+        Err(err) => return (format!("Error: {err}"), true, Vec::new()),
+    };
 
-    struct Hunk {
-        old_start: Option<usize>,
-        old_lines: Vec<String>,
-        new_lines: Vec<String>,
+    // Resolve and confine EVERY source and Move-to destination path before locking.
+    struct ResolvedFileOp {
+        src_target: PathBuf,
+        move_dest: Option<(String, PathBuf)>,
     }
-    struct FilePatch {
-        rel_path: String,
-        is_create: bool,
-        is_delete: bool,
-        hunks: Vec<Hunk>,
-    }
-
-    let mut file_patches: Vec<FilePatch> = Vec::new();
-    let lines: Vec<&str> = patch_text.lines().collect();
-    let mut i = 0;
-    while i < lines.len() {
-        let line = lines[i];
-        if line.starts_with("--- ") {
-            let old_header = line
-                .trim_start_matches("--- ")
-                .split('\t')
-                .next()
-                .unwrap_or("")
-                .trim();
-            i += 1;
-            if i >= lines.len() || !lines[i].starts_with("+++ ") {
-                return (
-                    "Error: malformed unified diff: expected +++ header after ---".into(),
-                    true,
-                    Vec::new(),
-                );
-            }
-            let new_header = lines[i]
-                .trim_start_matches("+++ ")
-                .split('\t')
-                .next()
-                .unwrap_or("")
-                .trim();
-            i += 1;
-            let is_create = old_header == "/dev/null";
-            let is_delete = new_header == "/dev/null";
-            let raw_rel = if is_delete { old_header } else { new_header };
-            let rel_path = raw_rel
-                .strip_prefix("a/")
-                .or_else(|| raw_rel.strip_prefix("b/"))
-                .unwrap_or(raw_rel)
-                .to_owned();
-            if rel_path.is_empty() || rel_path == "/dev/null" {
-                return (
-                    "Error: malformed unified diff: empty target file path".into(),
-                    true,
-                    Vec::new(),
-                );
-            }
-            let mut hunks = Vec::new();
-            while i < lines.len() && !lines[i].starts_with("--- ") && !lines[i].starts_with("diff ")
-            {
-                if lines[i].starts_with("@@ ") {
-                    let old_start = parse_hunk_old_start(lines[i]);
-                    i += 1;
-                    let mut old_lines = Vec::new();
-                    let mut new_lines = Vec::new();
-                    while i < lines.len()
-                        && !lines[i].starts_with("@@ ")
-                        && !lines[i].starts_with("--- ")
-                        && !lines[i].starts_with("diff ")
-                    {
-                        let l = lines[i];
-                        if let Some(rest) = l.strip_prefix(' ') {
-                            old_lines.push(rest.to_owned());
-                            new_lines.push(rest.to_owned());
-                        } else if let Some(rest) = l.strip_prefix('-') {
-                            old_lines.push(rest.to_owned());
-                        } else if let Some(rest) = l.strip_prefix('+') {
-                            new_lines.push(rest.to_owned());
-                        } else if l.starts_with("\\ No newline") {
-                            // Standard unified diff trailer; skip.
-                        } else {
-                            // Treat unprefixed blank context line safely as context.
-                            old_lines.push(l.to_owned());
-                            new_lines.push(l.to_owned());
-                        }
-                        i += 1;
-                    }
-                    hunks.push(Hunk {
-                        old_start,
-                        old_lines,
-                        new_lines,
-                    });
-                } else {
-                    i += 1;
-                }
-            }
-            file_patches.push(FilePatch {
-                rel_path,
-                is_create,
-                is_delete,
-                hunks,
-            });
-        } else {
-            i += 1;
-        }
-    }
-
-    if file_patches.is_empty() {
-        return (
-            "Error: apply_patch found no file headers (`--- ` / `+++ `)".into(),
-            true,
-            Vec::new(),
-        );
-    }
-
-    let mut resolved_paths = Vec::with_capacity(file_patches.len());
-    for fp in &file_patches {
-        match resolve_confined_path(workspace, &fp.rel_path) {
-            Ok(p) => resolved_paths.push(p),
+    let mut resolved_ops: Vec<ResolvedFileOp> = Vec::with_capacity(parsed_patch.files.len());
+    let mut lock_paths: Vec<PathBuf> = Vec::with_capacity(parsed_patch.files.len());
+    for fp in &parsed_patch.files {
+        let src_target = match resolve_confined_path(workspace, &fp.rel_path) {
+            Ok(p) => p,
             Err(err) => {
                 return (
                     format!("Error applying patch to {}: {err}", fp.rel_path),
                     true,
                     Vec::new(),
-                )
+                );
+            }
+        };
+        lock_paths.push(src_target.clone());
+        let move_dest = if let FilePatchAction::Update {
+            move_to: Some(dest_rel),
+        } = &fp.action
+        {
+            match resolve_confined_path(workspace, dest_rel) {
+                Ok(dest_target) => {
+                    lock_paths.push(dest_target.clone());
+                    Some((dest_rel.clone(), dest_target))
+                }
+                Err(err) => {
+                    return (
+                        format!("Error applying patch to {dest_rel}: {err}"),
+                        true,
+                        Vec::new(),
+                    );
+                }
+            }
+        } else {
+            None
+        };
+        resolved_ops.push(ResolvedFileOp {
+            src_target,
+            move_dest,
+        });
+    }
+
+    let _guard = mutex.lock_paths(&lock_paths);
+
+    // Snapshot immutable preimages for EVERY touched path (including Move-to destinations)
+    // and seed mutable in-memory `working` buffers.
+    let mut preimages: HashMap<PathBuf, Option<Vec<u8>>> = HashMap::new();
+    let mut working: HashMap<PathBuf, Option<Vec<u8>>> = HashMap::new();
+    let mut snapshot_path = |rel_hint: &str, path: &PathBuf| -> Result<(), String> {
+        if preimages.contains_key(path) {
+            return Ok(());
+        }
+        let snap = if path.exists() {
+            if path.is_dir() {
+                return Err(format!(
+                    "Error reading {rel_hint} for apply_patch: path is a directory"
+                ));
+            }
+            match fs::read(path) {
+                Ok(bytes) => Some(bytes),
+                Err(err) => {
+                    return Err(format!("Error reading {rel_hint} for apply_patch: {err}"));
+                }
+            }
+        } else {
+            None
+        };
+        preimages.insert(path.clone(), snap.clone());
+        working.insert(path.clone(), snap);
+        Ok(())
+    };
+
+    for (fp, op) in parsed_patch.files.iter().zip(resolved_ops.iter()) {
+        if let Err(err) = snapshot_path(&fp.rel_path, &op.src_target) {
+            return (err, true, Vec::new());
+        }
+        if let Some((dest_rel, dest_target)) = &op.move_dest {
+            if let Err(err) = snapshot_path(dest_rel, dest_target) {
+                return (err, true, Vec::new());
             }
         }
     }
 
-    let _guard = mutex.lock_paths(&resolved_paths);
-    let mut preimages: HashMap<PathBuf, Option<Vec<u8>>> = HashMap::new();
-    let mut writes: Vec<(String, PathBuf, Option<String>)> = Vec::with_capacity(file_patches.len());
+    enum FileOutcome {
+        Created {
+            rel: String,
+            target: PathBuf,
+        },
+        Updated {
+            rel: String,
+            target: PathBuf,
+        },
+        Deleted {
+            rel: String,
+            target: PathBuf,
+        },
+        Moved {
+            old_rel: String,
+            new_rel: String,
+            old_target: PathBuf,
+            new_target: PathBuf,
+            before_text: String,
+        },
+    }
 
-    for (fp, target) in file_patches.iter().zip(resolved_paths.iter()) {
-        if !preimages.contains_key(target) {
-            let snap = if target.exists() {
-                if target.is_dir() {
+    let mut outcomes: Vec<FileOutcome> = Vec::with_capacity(parsed_patch.files.len());
+    let mut file_ops_to_publish: Vec<(String, PathBuf, Option<Vec<u8>>)> = Vec::new();
+
+    for (fp, op) in parsed_patch.files.iter().zip(resolved_ops.iter()) {
+        let target = &op.src_target;
+        match &fp.action {
+            FilePatchAction::Delete => {
+                if parsed_patch.format == PatchFormat::CodexV4a
+                    && working.get(target).and_then(|o| o.as_ref()).is_none()
+                {
                     return (
                         format!(
-                            "Error reading {} for apply_patch: path is a directory",
+                            "Error deleting {} during apply_patch: file does not exist",
                             fp.rel_path
                         ),
                         true,
                         Vec::new(),
                     );
                 }
-                match fs::read(target) {
-                    Ok(bytes) => Some(bytes),
-                    Err(err) => {
-                        return (
-                            format!("Error reading {} for apply_patch: {err}", fp.rel_path),
-                            true,
-                            Vec::new(),
-                        )
-                    }
-                }
-            } else {
-                None
-            };
-            preimages.insert(target.clone(), snap);
-        }
-
-        if fp.is_delete {
-            writes.push((fp.rel_path.clone(), target.clone(), None));
-            continue;
-        }
-
-        let raw_current = if fp.is_create && preimages[target].is_none() {
-            String::new()
-        } else {
-            let Some(bytes) = preimages[target].as_ref() else {
-                return (
-                    format!(
-                        "Error reading {} for apply_patch: file does not exist",
-                        fp.rel_path
-                    ),
-                    true,
-                    Vec::new(),
-                );
-            };
-            if looks_binary(bytes) {
-                return (
-                    format!(
-                        "Error applying patch to {}: refusing to patch binary file",
-                        fp.rel_path
-                    ),
-                    true,
-                    Vec::new(),
-                );
+                working.insert(target.clone(), None);
+                file_ops_to_publish.push((fp.rel_path.clone(), target.clone(), None));
+                outcomes.push(FileOutcome::Deleted {
+                    rel: fp.rel_path.clone(),
+                    target: target.clone(),
+                });
             }
-            match String::from_utf8(bytes.clone()) {
-                Ok(s) => s,
-                Err(_) => {
+            FilePatchAction::Add => {
+                let existing = working.get(target).and_then(|o| o.as_ref());
+                if parsed_patch.format == PatchFormat::CodexV4a && existing.is_some() {
                     return (
                         format!(
-                            "Error applying patch to {}: file is not valid UTF-8",
+                            "Error applying patch to {}: file already exists (use *** Update File: to modify)",
                             fp.rel_path
                         ),
                         true,
                         Vec::new(),
-                    )
-                }
-            }
-        };
-
-        let uses_crlf = raw_current.contains("\r\n");
-        let norm_current = if uses_crlf {
-            raw_current.replace("\r\n", "\n")
-        } else {
-            raw_current
-        };
-        let trailing_newline = norm_current.ends_with('\n') || fp.is_create;
-        let body_without_trail = norm_current.strip_suffix('\n').unwrap_or(&norm_current);
-        let mut file_lines: Vec<String> =
-            if body_without_trail.is_empty() && norm_current.is_empty() {
-                Vec::new()
-            } else {
-                body_without_trail.split('\n').map(str::to_owned).collect()
-            };
-
-        let mut line_offset: isize = 0;
-        for (h_idx, hunk) in fp.hunks.iter().enumerate() {
-            let old_len = hunk.old_lines.len();
-            let new_len = hunk.new_lines.len();
-            if old_len == 0 {
-                let insert_at = match hunk.old_start {
-                    Some(start) if !file_lines.is_empty() => ((start as isize - 1) + line_offset)
-                        .clamp(0, file_lines.len() as isize)
-                        as usize,
-                    _ => file_lines.len(),
-                };
-                file_lines.splice(insert_at..insert_at, hunk.new_lines.iter().cloned());
-                line_offset += new_len as isize;
-                continue;
-            }
-
-            let exact_starts: Vec<usize> = if file_lines.len() >= old_len {
-                (0..=file_lines.len() - old_len)
-                    .filter(|&idx| file_lines[idx..idx + old_len] == hunk.old_lines[..])
-                    .collect()
-            } else {
-                Vec::new()
-            };
-
-            if exact_starts.len() == 1 {
-                let pos = exact_starts[0];
-                file_lines.splice(pos..pos + old_len, hunk.new_lines.iter().cloned());
-                line_offset += new_len as isize - old_len as isize;
-                continue;
-            }
-
-            if exact_starts.len() > 1 {
-                let Some(old_start) = hunk.old_start else {
-                    let lines_list: Vec<String> =
-                        exact_starts.iter().map(|i| (i + 1).to_string()).collect();
-                    return (
-                        format!(
-                            "Error applying patch to {}: hunk {} is ambiguous (matches {} locations at lines {}); include a `@@ -<line>,... @@` line anchor or more surrounding context",
-                            fp.rel_path,
-                            h_idx + 1,
-                            exact_starts.len(),
-                            lines_list.join(", ")
-                        ),
-                        true,
-                        Vec::new(),
                     );
-                };
-                let expected = (old_start as isize - 1) + line_offset;
-                match pick_closest_hunk_start(&exact_starts, expected) {
-                    Ok(pos) => {
-                        file_lines.splice(pos..pos + old_len, hunk.new_lines.iter().cloned());
-                        line_offset += new_len as isize - old_len as isize;
-                        continue;
-                    }
-                    Err(tied) => {
-                        let lines_list: Vec<String> =
-                            tied.iter().map(|i| (i + 1).to_string()).collect();
+                }
+                let mut file_lines: Vec<String> = Vec::new();
+                if let Some(bytes) = existing {
+                    if looks_binary(bytes) {
                         return (
                             format!(
-                                "Error applying patch to {}: hunk {} is ambiguous (equidistant matches at lines {} for anchor line {old_start})",
-                                fp.rel_path,
-                                h_idx + 1,
-                                lines_list.join(", ")
+                                "Error applying patch to {}: refusing to patch binary file",
+                                fp.rel_path
                             ),
                             true,
                             Vec::new(),
                         );
                     }
-                }
-            }
-
-            // Drift-tolerant fallback via `tofu_project::edit_text::compute_diff`
-            // (handles trailing whitespace, CRLF, and uniform indentation drift).
-            let old_block = hunk.old_lines.join("\n");
-            let new_block = hunk.new_lines.join("\n");
-            let joined = file_lines.join("\n");
-            let outcome = tofu_project::edit_text::compute_diff(
-                &joined,
-                &fp.rel_path,
-                &old_block,
-                &new_block,
-                false,
-            );
-            if outcome.get("ok").and_then(Value::as_bool) == Some(true) {
-                let updated = outcome
-                    .get("new_content")
-                    .and_then(Value::as_str)
-                    .unwrap_or(&joined);
-                file_lines = if updated.is_empty() {
-                    Vec::new()
-                } else {
-                    updated.split('\n').map(str::to_owned).collect()
-                };
-                line_offset += new_len as isize - old_len as isize;
-                continue;
-            }
-
-            // If drift-tolerant matching found multiple ambiguous locations AND
-            // a line anchor is present, disambiguate among drift-matched windows
-            // (trailing whitespace or uniform indent offset) closest to the anchor.
-            if outcome.get("errorKind").and_then(Value::as_str) == Some("ambiguous_match") {
-                if let Some(old_start) = hunk.old_start {
-                    let drift_starts: Vec<usize> = if file_lines.len() >= old_len {
-                        (0..=file_lines.len() - old_len)
-                            .filter(|&idx| {
-                                let window = &file_lines[idx..idx + old_len];
-                                let trim_eq = window
-                                    .iter()
-                                    .zip(hunk.old_lines.iter())
-                                    .all(|(a, b)| a.trim_end() == b.trim_end());
-                                trim_eq
-                                    || tofu_project::edit_text::uniform_indent_offset(
-                                        &hunk.old_lines,
-                                        window,
-                                        false,
-                                    )
-                                    .is_some()
-                            })
-                            .collect()
-                    } else {
-                        Vec::new()
+                    let Ok(raw) = String::from_utf8(bytes.clone()) else {
+                        return (
+                            format!(
+                                "Error applying patch to {}: file is not valid UTF-8",
+                                fp.rel_path
+                            ),
+                            true,
+                            Vec::new(),
+                        );
                     };
-                    let expected = (old_start as isize - 1) + line_offset;
-                    if let Ok(pos) = pick_closest_hunk_start(&drift_starts, expected) {
-                        let slice_text = file_lines[pos..pos + old_len].join("\n");
-                        let local = tofu_project::edit_text::compute_diff(
-                            &slice_text,
+                    let norm = raw.replace("\r\n", "\n");
+                    let body = norm.strip_suffix('\n').unwrap_or(&norm);
+                    if !(body.is_empty() && norm.is_empty()) {
+                        file_lines = body.split('\n').map(str::to_owned).collect();
+                    }
+                }
+                for hunk in &fp.hunks {
+                    file_lines.extend(hunk.new_lines.iter().cloned());
+                }
+                let mut rebuilt = file_lines.join("\n");
+                if !rebuilt.is_empty() && !rebuilt.ends_with('\n') {
+                    rebuilt.push('\n');
+                }
+                let bytes = rebuilt.into_bytes();
+                working.insert(target.clone(), Some(bytes.clone()));
+                file_ops_to_publish.push((fp.rel_path.clone(), target.clone(), Some(bytes)));
+                outcomes.push(FileOutcome::Created {
+                    rel: fp.rel_path.clone(),
+                    target: target.clone(),
+                });
+            }
+            FilePatchAction::Update { .. } => {
+                let Some(bytes) = working.get(target).and_then(|o| o.as_ref()) else {
+                    return (
+                        format!(
+                            "Error reading {} for apply_patch: file does not exist",
+                            fp.rel_path
+                        ),
+                        true,
+                        Vec::new(),
+                    );
+                };
+                if looks_binary(bytes) {
+                    return (
+                        format!(
+                            "Error applying patch to {}: refusing to patch binary file",
+                            fp.rel_path
+                        ),
+                        true,
+                        Vec::new(),
+                    );
+                }
+                let raw_current = match String::from_utf8(bytes.clone()) {
+                    Ok(s) => s,
+                    Err(_) => {
+                        return (
+                            format!(
+                                "Error applying patch to {}: file is not valid UTF-8",
+                                fp.rel_path
+                            ),
+                            true,
+                            Vec::new(),
+                        );
+                    }
+                };
+                let before_snapshot_str = raw_current.clone();
+                let uses_crlf = raw_current.contains("\r\n");
+                let norm_current = if uses_crlf {
+                    raw_current.replace("\r\n", "\n")
+                } else {
+                    raw_current
+                };
+                let trailing_newline = norm_current.ends_with('\n');
+                let body_without_trail = norm_current.strip_suffix('\n').unwrap_or(&norm_current);
+                let mut file_lines: Vec<String> =
+                    if body_without_trail.is_empty() && norm_current.is_empty() {
+                        Vec::new()
+                    } else {
+                        body_without_trail.split('\n').map(str::to_owned).collect()
+                    };
+
+                let mut line_offset: isize = 0;
+                let mut search_cursor: usize = 0;
+                let mut parsed_ast: Option<Option<super::ast_parser::ParsedFile>> = None;
+
+                for (h_idx, hunk) in fp.hunks.iter().enumerate() {
+                    let old_len = hunk.old_lines.len();
+                    let new_len = hunk.new_lines.len();
+                    let scopes = match resolve_patch_context_scopes(
+                        &file_lines,
+                        &fp.rel_path,
+                        &hunk.context_headers,
+                        search_cursor,
+                        &mut parsed_ast,
+                    ) {
+                        Ok(s) => s,
+                        Err(missing_header) => {
+                            let joined = file_lines.join("\n");
+                            let hint_target = if hunk.old_lines.is_empty() {
+                                missing_header.clone()
+                            } else {
+                                hunk.old_lines.join("\n")
+                            };
+                            return (
+                                format_patch_hunk_not_found_error(
+                                    &fp.rel_path,
+                                    h_idx + 1,
+                                    &joined,
+                                    &hint_target,
+                                    &format!("semantic header '@@ {missing_header}' not found"),
+                                ),
+                                true,
+                                Vec::new(),
+                            );
+                        }
+                    };
+
+                    if old_len == 0 {
+                        let insert_at = if !hunk.context_headers.is_empty() {
+                            if scopes.len() != 1 {
+                                let lines_list: Vec<String> =
+                                    scopes.iter().map(|(lo, _)| (lo + 1).to_string()).collect();
+                                return (
+                                    format!(
+                                        "Error applying patch to {}: hunk {} semantic header is ambiguous (matches {} locations at lines {})",
+                                        fp.rel_path,
+                                        h_idx + 1,
+                                        scopes.len(),
+                                        lines_list.join(", ")
+                                    ),
+                                    true,
+                                    Vec::new(),
+                                );
+                            }
+                            (scopes[0].0 + 1).min(file_lines.len())
+                        } else if hunk.is_eof {
+                            file_lines.len()
+                        } else {
+                            match hunk.old_start {
+                                Some(start) if !file_lines.is_empty() => ((start as isize - 1)
+                                    + line_offset)
+                                    .clamp(0, file_lines.len() as isize)
+                                    as usize,
+                                _ => file_lines.len(),
+                            }
+                        };
+                        file_lines.splice(insert_at..insert_at, hunk.new_lines.iter().cloned());
+                        line_offset += new_len as isize;
+                        search_cursor = insert_at + new_len;
+                        parsed_ast = None;
+                        continue;
+                    }
+
+                    let candidates = find_hunk_candidates_in_scopes(
+                        &file_lines,
+                        &hunk.old_lines,
+                        &hunk.new_lines,
+                        &scopes,
+                        hunk.is_eof,
+                    );
+
+                    if candidates.len() == 1 {
+                        let (pos, rep_lines) =
+                            candidates.into_iter().next().unwrap_or((0, Vec::new()));
+                        let rep_len = rep_lines.len();
+                        file_lines.splice(pos..pos + old_len, rep_lines);
+                        line_offset += rep_len as isize - old_len as isize;
+                        search_cursor = pos + rep_len;
+                        parsed_ast = None;
+                        continue;
+                    }
+
+                    if candidates.len() > 1 {
+                        let starts: Vec<usize> = candidates.iter().map(|(p, _)| *p).collect();
+                        let Some(old_start) = hunk.old_start else {
+                            let lines_list: Vec<String> =
+                                starts.iter().map(|i| (i + 1).to_string()).collect();
+                            return (
+                                format!(
+                                    "Error applying patch to {}: hunk {} is ambiguous (matches {} locations at lines {}); include a `@@ -<line>,... @@` / semantic `@@ <header>` anchor or more surrounding context",
+                                    fp.rel_path,
+                                    h_idx + 1,
+                                    starts.len(),
+                                    lines_list.join(", ")
+                                ),
+                                true,
+                                Vec::new(),
+                            );
+                        };
+                        let expected = (old_start as isize - 1) + line_offset;
+                        match pick_closest_hunk_start(&starts, expected) {
+                            Ok(pos) => {
+                                let rep_lines = candidates
+                                    .into_iter()
+                                    .find_map(|(p, r)| (p == pos).then_some(r))
+                                    .unwrap_or_else(|| hunk.new_lines.clone());
+                                let rep_len = rep_lines.len();
+                                file_lines.splice(pos..pos + old_len, rep_lines);
+                                line_offset += rep_len as isize - old_len as isize;
+                                search_cursor = pos + rep_len;
+                                parsed_ast = None;
+                                continue;
+                            }
+                            Err(tied) => {
+                                let lines_list: Vec<String> =
+                                    tied.iter().map(|i| (i + 1).to_string()).collect();
+                                return (
+                                    format!(
+                                        "Error applying patch to {}: hunk {} is ambiguous (equidistant matches at lines {} for anchor line {old_start})",
+                                        fp.rel_path,
+                                        h_idx + 1,
+                                        lines_list.join(", ")
+                                    ),
+                                    true,
+                                    Vec::new(),
+                                );
+                            }
+                        }
+                    }
+
+                    // Final drift-tolerant fallback via `compute_diff` (handles
+                    // unicode-escape / smart-punctuation drift within resolved scope).
+                    let old_block = hunk.old_lines.join("\n");
+                    let new_block = hunk.new_lines.join("\n");
+                    let joined = file_lines.join("\n");
+                    let mut applied_via_fallback = false;
+                    if !hunk.is_eof && scopes.len() == 1 {
+                        let (lo, hi) = scopes[0];
+                        let (scope_start, scope_end) = if lo == 0 && hi == file_lines.len() {
+                            (None, None)
+                        } else {
+                            (Some(lo + 1), Some(hi.max(lo + 1)))
+                        };
+                        let outcome = tofu_project::edit_text::compute_diff_in_line_range(
+                            &joined,
                             &fp.rel_path,
                             &old_block,
                             &new_block,
                             false,
+                            scope_start,
+                            scope_end,
                         );
-                        if local.get("ok").and_then(Value::as_bool) == Some(true) {
-                            let updated_slice = local
+                        if outcome.get("ok").and_then(Value::as_bool) == Some(true) {
+                            let updated = outcome
                                 .get("new_content")
                                 .and_then(Value::as_str)
-                                .unwrap_or(&slice_text);
-                            let replacement_lines: Vec<String> = if updated_slice.is_empty() {
+                                .unwrap_or(&joined);
+                            file_lines = if updated.is_empty() {
                                 Vec::new()
                             } else {
-                                updated_slice.split('\n').map(str::to_owned).collect()
+                                updated.split('\n').map(str::to_owned).collect()
                             };
-                            let rep_len = replacement_lines.len();
-                            file_lines.splice(pos..pos + old_len, replacement_lines);
-                            line_offset += rep_len as isize - old_len as isize;
-                            continue;
+                            line_offset += new_len as isize - old_len as isize;
+                            parsed_ast = None;
+                            applied_via_fallback = true;
+                        } else if matches!(
+                            outcome.get("errorKind").and_then(Value::as_str),
+                            Some("ambiguous-match" | "ambiguous_match")
+                        ) {
+                            let detail = outcome
+                                .get("error")
+                                .and_then(Value::as_str)
+                                .unwrap_or("hunk is ambiguous");
+                            return (
+                                format!(
+                                    "Error applying patch to {}: hunk {} failed: {detail}",
+                                    fp.rel_path,
+                                    h_idx + 1
+                                ),
+                                true,
+                                Vec::new(),
+                            );
                         }
                     }
+                    if applied_via_fallback {
+                        continue;
+                    }
+
+                    let reason = if hunk.is_eof {
+                        "hunk marked '*** End of File' did not match end of file"
+                    } else if !hunk.context_headers.is_empty() {
+                        "hunk did not match within semantic @@ scope"
+                    } else {
+                        "hunk did not match file contents"
+                    };
+                    return (
+                        format_patch_hunk_not_found_error(
+                            &fp.rel_path,
+                            h_idx + 1,
+                            &joined,
+                            &old_block,
+                            reason,
+                        ),
+                        true,
+                        Vec::new(),
+                    );
+                }
+
+                let mut rebuilt = file_lines.join("\n");
+                if trailing_newline && !rebuilt.is_empty() && !rebuilt.ends_with('\n') {
+                    rebuilt.push('\n');
+                }
+                if uses_crlf {
+                    rebuilt = rebuilt.replace('\n', "\r\n");
+                }
+                let rebuilt_bytes = rebuilt.into_bytes();
+
+                if let Some((dest_rel, dest_target)) = &op.move_dest {
+                    if dest_target != target {
+                        working.insert(target.clone(), None);
+                        working.insert(dest_target.clone(), Some(rebuilt_bytes.clone()));
+                        // Write destination first, then delete source so rollback always restores both.
+                        file_ops_to_publish.push((
+                            dest_rel.clone(),
+                            dest_target.clone(),
+                            Some(rebuilt_bytes),
+                        ));
+                        file_ops_to_publish.push((fp.rel_path.clone(), target.clone(), None));
+                        outcomes.push(FileOutcome::Moved {
+                            old_rel: fp.rel_path.clone(),
+                            new_rel: dest_rel.clone(),
+                            old_target: target.clone(),
+                            new_target: dest_target.clone(),
+                            before_text: before_snapshot_str,
+                        });
+                    } else {
+                        working.insert(target.clone(), Some(rebuilt_bytes.clone()));
+                        file_ops_to_publish.push((
+                            fp.rel_path.clone(),
+                            target.clone(),
+                            Some(rebuilt_bytes),
+                        ));
+                        outcomes.push(FileOutcome::Updated {
+                            rel: fp.rel_path.clone(),
+                            target: target.clone(),
+                        });
+                    }
+                } else {
+                    working.insert(target.clone(), Some(rebuilt_bytes.clone()));
+                    file_ops_to_publish.push((
+                        fp.rel_path.clone(),
+                        target.clone(),
+                        Some(rebuilt_bytes),
+                    ));
+                    outcomes.push(FileOutcome::Updated {
+                        rel: fp.rel_path.clone(),
+                        target: target.clone(),
+                    });
                 }
             }
-
-            let detail = outcome
-                .get("error")
-                .and_then(Value::as_str)
-                .unwrap_or("hunk did not match file contents");
-            return (
-                format!(
-                    "Error applying patch to {}: hunk {} failed: {detail}",
-                    fp.rel_path,
-                    h_idx + 1
-                ),
-                true,
-                Vec::new(),
-            );
         }
-
-        let mut rebuilt = file_lines.join("\n");
-        if trailing_newline && !rebuilt.is_empty() && !rebuilt.ends_with('\n') {
-            rebuilt.push('\n');
-        }
-        if uses_crlf {
-            rebuilt = rebuilt.replace('\n', "\r\n");
-        }
-        writes.push((fp.rel_path.clone(), target.clone(), Some(rebuilt)));
     }
 
-    // Publish every modified/created/deleted file atomically; on any partial I/O
+    // Publish every modified/created/deleted/moved file atomically; on any partial I/O
     // failure, roll back every previously published path to its exact preimage.
-    let mut published: Vec<PathBuf> = Vec::with_capacity(writes.len());
-    let mut applied_files: Vec<String> = Vec::with_capacity(writes.len());
+    let mut published: Vec<PathBuf> = Vec::with_capacity(file_ops_to_publish.len());
     let mut modified_paths: Vec<(String, PathBuf)> = Vec::new();
     let mut post_notes: Vec<String> = Vec::new();
 
@@ -2485,11 +3339,11 @@ pub(super) fn tool_apply_patch_with_paths(
         }
     };
 
-    for (rel_hint, target, maybe_content) in writes {
+    for (rel_hint, target, maybe_bytes) in file_ops_to_publish {
         let rel = workspace_relative_display(workspace, &target);
-        match maybe_content {
-            Some(content) => {
-                if let Err(err) = atomic_write_file(&target, content.as_bytes()) {
+        match maybe_bytes {
+            Some(bytes) => {
+                if let Err(err) = atomic_write_file(&target, &bytes) {
                     rollback(&published, &preimages);
                     let suffix = if published.is_empty() {
                         String::new()
@@ -2508,9 +3362,11 @@ pub(super) fn tool_apply_patch_with_paths(
                 let before_text = preimages
                     .get(&target)
                     .and_then(|opt| opt.as_deref())
-                    .and_then(|bytes| std::str::from_utf8(bytes).ok());
-                if let Some(note) = post_edit_json_note(&rel, before_text, &content) {
-                    post_notes.push(note);
+                    .and_then(|b| std::str::from_utf8(b).ok());
+                if let Ok(content_str) = std::str::from_utf8(&bytes) {
+                    if let Some(note) = post_edit_json_note(&rel, before_text, content_str) {
+                        post_notes.push(note);
+                    }
                 }
                 modified_paths.push((rel_hint, target.clone()));
             }
@@ -2535,8 +3391,76 @@ pub(super) fn tool_apply_patch_with_paths(
                 }
             }
         }
-        published.push(target);
-        applied_files.push(rel);
+        if !published.contains(&target) {
+            published.push(target);
+        }
+    }
+
+    let mut applied_files: Vec<String> = Vec::with_capacity(outcomes.len());
+    let mut hunk_receipts: Vec<String> = Vec::with_capacity(outcomes.len());
+    for outcome in outcomes {
+        match outcome {
+            FileOutcome::Created { rel, target } => {
+                let display = workspace_relative_display(workspace, &target);
+                let after_str = working
+                    .get(&target)
+                    .and_then(|o| o.as_deref())
+                    .and_then(|b| std::str::from_utf8(b).ok())
+                    .unwrap_or("");
+                let snippet = tofu_project::edit_text::format_created_file_snippet(&rel, after_str);
+                if !snippet.is_empty() {
+                    hunk_receipts.push(snippet);
+                }
+                applied_files.push(display);
+            }
+            FileOutcome::Updated { rel, target } => {
+                let display = workspace_relative_display(workspace, &target);
+                let before_str = preimages
+                    .get(&target)
+                    .and_then(|o| o.as_deref())
+                    .and_then(|b| std::str::from_utf8(b).ok())
+                    .unwrap_or("");
+                let after_str = working
+                    .get(&target)
+                    .and_then(|o| o.as_deref())
+                    .and_then(|b| std::str::from_utf8(b).ok())
+                    .unwrap_or("");
+                let snippet = tofu_project::edit_text::format_post_edit_hunk_receipt(
+                    &rel, before_str, after_str,
+                );
+                if !snippet.is_empty() {
+                    hunk_receipts.push(snippet);
+                }
+                applied_files.push(display);
+            }
+            FileOutcome::Deleted { rel, target } => {
+                let display = workspace_relative_display(workspace, &target);
+                hunk_receipts.push(format!("@@ {rel} (deleted) @@"));
+                applied_files.push(display);
+            }
+            FileOutcome::Moved {
+                old_rel,
+                new_rel,
+                old_target,
+                new_target,
+                before_text,
+            } => {
+                let old_display = workspace_relative_display(workspace, &old_target);
+                let new_display = workspace_relative_display(workspace, &new_target);
+                let after_str = working
+                    .get(&new_target)
+                    .and_then(|o| o.as_deref())
+                    .and_then(|b| std::str::from_utf8(b).ok())
+                    .unwrap_or("");
+                hunk_receipts.push(tofu_project::edit_text::format_moved_file_receipt(
+                    &old_rel,
+                    &new_rel,
+                    &before_text,
+                    after_str,
+                ));
+                applied_files.push(format!("{old_display} -> {new_display}"));
+            }
+        }
     }
 
     let mut receipt = format!(
@@ -2544,6 +3468,10 @@ pub(super) fn tool_apply_patch_with_paths(
         applied_files.len(),
         applied_files.join(", ")
     );
+    if !hunk_receipts.is_empty() {
+        receipt.push('\n');
+        receipt.push_str(&hunk_receipts.join("\n"));
+    }
     if !post_notes.is_empty() {
         receipt.push('\n');
         receipt.push_str(&post_notes.join("\n"));
@@ -3066,7 +3994,9 @@ mod behavioral_tests {
         assert!(!err, "{limited}");
         assert!(limited.contains("  10\tline-10: payload"));
         assert!(
-            limited.contains("[Showing lines 10-10 of 20; truncated at byte limit 40]"),
+            limited.contains(
+                "[Showing lines 10-10 of 20; truncated at byte limit 40 — next start_line=11]"
+            ),
             "{limited}"
         );
 
@@ -3090,6 +4020,7 @@ mod behavioral_tests {
         assert!(!big_out.contains("row-801"));
         assert!(
             big_out.contains("[Showing lines 1-800 of 850;")
+                && big_out.contains("next start_line=801")
                 && big_out.contains("pass start_line/end_line to read more]"),
             "{big_out}"
         );
@@ -3726,6 +4657,594 @@ pub fn compute_checksum(buf: &[u8]) -> u32 {
         assert!(
             !miss.contains("Closest match near lines"),
             "unrelated target must not emit bogus anchor: {miss}"
+        );
+    }
+
+    #[test]
+    fn read_file_on_directory_returns_error_with_sorted_listing() {
+        let ws = TempWorkspace::new("dir-read");
+        fs::create_dir_all(ws.path().join("pkg/sub")).unwrap();
+        fs::write(ws.path().join("pkg/b.py"), "b").unwrap();
+        fs::write(ws.path().join("pkg/a.py"), "a").unwrap();
+        fs::create_dir_all(ws.path().join("empty_dir")).unwrap();
+
+        let (out, is_err) = tool_read_file(ws.path(), &json!({"path": "pkg"}));
+        assert!(is_err, "directory read must remain an error: {out}");
+        assert!(
+            out.contains("path is a directory"),
+            "directory read must preserve canonical error message: {out}"
+        );
+        let pos_a = out.find("a.py").expect("listing includes a.py");
+        let pos_b = out.find("b.py").expect("listing includes b.py");
+        let pos_sub = out.find("sub/").expect("listing marks subdirs with /");
+        assert!(
+            pos_a < pos_b && pos_b < pos_sub,
+            "entries must be sorted: {out}"
+        );
+
+        let (empty_out, empty_err) = tool_read_file(ws.path(), &json!({"path": "empty_dir"}));
+        assert!(empty_err);
+        assert!(
+            empty_out.contains("path is a directory (empty)"),
+            "{empty_out}"
+        );
+    }
+
+    #[test]
+    fn edit_file_line_range_scoping_and_shifted_line_diff_receipt() {
+        let ws = TempWorkspace::new("edit-range-receipt");
+        let mutex = FileEditMutex::new();
+        let src = (1..=20)
+            .map(|i| match i {
+                3 => "    let val = 1;".to_owned(),
+                15 => "    let val = 1;".to_owned(),
+                _ => format!("// line {i:02}"),
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        fs::write(ws.path().join("dup.rs"), &src).unwrap();
+
+        // 1. Line-range scoping resolves ambiguous short snippet in 1 call!
+        let ToolRun::Finished {
+            output,
+            is_error: false,
+        } = tool_edit_file(
+            ws.path(),
+            &mutex,
+            &json!({
+                "path": "dup.rs",
+                "start_line": 14,
+                "end_line": 16,
+                "target": "let val = 1;",
+                "replacement": "let val = 100;\n    let extra_1 = 101;\n    let extra_2 = 102;"
+            }),
+            |_| panic!("local edit"),
+        )
+        else {
+            panic!("expected scoped edit success");
+        };
+        assert!(
+            output.contains("applied 1 replacement(s) to dup.rs"),
+            "{output}"
+        );
+        assert!(
+            output.contains("@@ dup.rs:L15-17 (was L15, delta +2; 22 lines) @@"),
+            "receipt must include exact post-edit line span & delta: {output}"
+        );
+        assert!(
+            output.contains("  12\t// line 12"),
+            "must include 3-line context before: {output}"
+        );
+        assert!(output.contains("+  15\t    let val = 100;"), "{output}");
+        assert!(output.contains("+  17\t    let extra_2 = 102;"), "{output}");
+        assert!(
+            output.contains("  20\t// line 18"),
+            "must show shifted post-edit line numbers after: {output}"
+        );
+
+        let after_first = fs::read_to_string(ws.path().join("dup.rs")).unwrap();
+        let lines: Vec<&str> = after_first.lines().collect();
+        assert_eq!(
+            lines[2], "    let val = 1;",
+            "line 3 occurrence must stay untouched"
+        );
+        assert_eq!(lines[14], "    let val = 100;");
+
+        // 2. Multi-edit where edit 1 expands line 3 (+2 lines) and edit 2 edits line 21 (was 19)
+        //    emits exact final shifted coordinates for BOTH hunks!
+        let ToolRun::Finished {
+            output: multi_out,
+            is_error: false,
+        } = tool_edit_file(
+            ws.path(),
+            &mutex,
+            &json!({
+                "path": "dup.rs",
+                "edits": [
+                    {
+                        "start_line": 2,
+                        "end_line": 4,
+                        "target": "let val = 1;",
+                        "replacement": "let val = 10;\n    let val_b = 11;\n    let val_c = 12;"
+                    },
+                    {
+                        "target": "// line 19",
+                        "replacement": "// line 19 edited"
+                    }
+                ]
+            }),
+            |_| panic!("local edit"),
+        )
+        else {
+            panic!("expected multi_edit success");
+        };
+        assert!(
+            multi_out.contains("@@ dup.rs:L3-5 (was L3, delta +2; 24 lines) @@"),
+            "{multi_out}"
+        );
+        assert!(
+            multi_out.contains("@@ dup.rs:L23 (was L21, shifted +2; 24 lines) @@"),
+            "second hunk must report exact shifted post-edit line L23: {multi_out}"
+        );
+
+        // 3. Target missing inside requested line range attaches full-file closest anchor hint!
+        let ToolRun::Finished {
+            output: miss_out,
+            is_error: true,
+        } = tool_edit_file(
+            ws.path(),
+            &mutex,
+            &json!({
+                "path": "dup.rs",
+                "start_line": 1,
+                "end_line": 3,
+                "target": "let val = 100;",
+                "replacement": "let val = 200;"
+            }),
+            |_| panic!("local edit"),
+        )
+        else {
+            panic!("expected scoped miss error");
+        };
+        assert!(miss_out.contains("not found in lines 1-3"), "{miss_out}");
+        assert!(
+            miss_out.contains("Closest match near lines 17–17")
+                && miss_out.contains("let val = 100;"),
+            "scoped miss must still attach full-file closest-anchor hint: {miss_out}"
+        );
+    }
+
+    #[test]
+    fn edit_file_ast_symbol_targeting_replaces_cleanly_and_fails_closed_with_candidates() {
+        let ws = TempWorkspace::new("edit-ast-symbol");
+        let mutex = FileEditMutex::new();
+        let rs_src = "\
+/// Leading doc comment must be preserved.
+pub struct Engine {
+    pub factor: i32,
+}
+
+impl Engine {
+    pub fn compute(&self, x: i32) -> i32 {
+        x * self.factor
+    }
+
+    pub fn helper(&self) -> i32 {
+        let base = 1;
+        base
+    }
+}
+
+pub struct Other;
+impl Other {
+    pub fn helper(&self) -> i32 {
+        let base = 1;
+        base
+    }
+}
+";
+        fs::write(ws.path().join("engine.rs"), rs_src).unwrap();
+
+        // 1. Replace whole method via `Struct::method` without transcribing old body;
+        //    unindented replacement automatically inherits enclosing 4-space indent!
+        let ToolRun::Finished {
+            output,
+            is_error: false,
+        } = tool_edit_file(
+            ws.path(),
+            &mutex,
+            &json!({
+                "path": "engine.rs",
+                "symbol": "Engine::compute",
+                "replacement": "pub fn compute(&self, x: i32) -> i32 {\n    let doubled = x * 2;\n    doubled * self.factor\n}"
+            }),
+            |_| panic!("local edit"),
+        )
+        else {
+            panic!("expected symbol replacement success");
+        };
+        assert!(
+            output.contains("applied 1 replacement(s) to engine.rs"),
+            "{output}"
+        );
+        assert!(
+            output.contains("@@ engine.rs:L8-9 (was L8, delta +1; 24 lines) @@")
+                && output.contains("   7\t    pub fn compute(&self, x: i32) -> i32 {")
+                && output.contains("+   8\t        let doubled = x * 2;"),
+            "symbol edit receipt must show minimal shifted hunk + 3-line context: {output}"
+        );
+        let after = fs::read_to_string(ws.path().join("engine.rs")).unwrap();
+        assert!(
+            after.contains("    pub fn compute(&self, x: i32) -> i32 {\n        let doubled = x * 2;\n        doubled * self.factor\n    }"),
+            "unindented replacement must inherit method indentation cleanly:\n{after}"
+        );
+        assert!(after.contains("/// Leading doc comment must be preserved."));
+
+        // 2. Replace whole struct via `symbol: "Engine"` (must NOT collide with `impl Engine`),
+        //    preserving leading `///` doc comment.
+        let ToolRun::Finished {
+            output: struct_out,
+            is_error: false,
+        } = tool_edit_file(
+            ws.path(),
+            &mutex,
+            &json!({
+                "path": "engine.rs",
+                "symbol": "Engine",
+                "replacement": "pub struct Engine {\n    pub factor: i64,\n}"
+            }),
+            |_| panic!("local edit"),
+        )
+        else {
+            panic!("expected struct symbol replacement");
+        };
+        assert!(struct_out.contains("pub factor: i64"), "{struct_out}");
+        let after_struct = fs::read_to_string(ws.path().join("engine.rs")).unwrap();
+        assert!(after_struct.contains("/// Leading doc comment must be preserved.\npub struct Engine {\n    pub factor: i64,\n}"));
+
+        // 3. Symbol + target disambiguates `let base = 1;` strictly inside `Other::helper`
+        //    (leaving `Engine::helper`'s identical line untouched)!
+        let ToolRun::Finished {
+            output: scoped_sym_out,
+            is_error: false,
+        } = tool_edit_file(
+            ws.path(),
+            &mutex,
+            &json!({
+                "path": "engine.rs",
+                "symbol": "Other::helper",
+                "target": "let base = 1;",
+                "replacement": "let base = 42;"
+            }),
+            |_| panic!("local edit"),
+        )
+        else {
+            panic!("expected symbol-scoped target edit");
+        };
+        assert!(
+            scoped_sym_out.contains("let base = 42;"),
+            "{scoped_sym_out}"
+        );
+        let after_scoped = fs::read_to_string(ws.path().join("engine.rs")).unwrap();
+        assert_eq!(
+            after_scoped.matches("let base = 1;").count(),
+            1,
+            "Engine::helper must remain untouched:\n{after_scoped}"
+        );
+        assert_eq!(
+            after_scoped.matches("let base = 42;").count(),
+            1,
+            "Other::helper must be updated:\n{after_scoped}"
+        );
+
+        // 4. Ambiguous short symbol (`helper` on both `Engine` and `Other`) MUST reject fail-closed with candidate list!
+        let ToolRun::Finished {
+            output: amb_out,
+            is_error: true,
+        } = tool_edit_file(
+            ws.path(),
+            &mutex,
+            &json!({
+                "path": "engine.rs",
+                "symbol": "helper",
+                "replacement": "pub fn helper(&self) -> i32 { 9 }"
+            }),
+            |_| panic!("local edit"),
+        )
+        else {
+            panic!("expected fail-closed ambiguous symbol refusal");
+        };
+        assert!(
+            amb_out.contains("[symbol_ambiguous]")
+                && amb_out.contains("Engine::helper")
+                && amb_out.contains("Other::helper"),
+            "ambiguous symbol error must list all candidates: {amb_out}"
+        );
+
+        // 5. Unmatched symbol MUST reject fail-closed with available symbols!
+        let ToolRun::Finished {
+            output: miss_out,
+            is_error: true,
+        } = tool_edit_file(
+            ws.path(),
+            &mutex,
+            &json!({
+                "path": "engine.rs",
+                "symbol": "Engine::does_not_exist",
+                "replacement": "fn nope() {}"
+            }),
+            |_| panic!("local edit"),
+        )
+        else {
+            panic!("expected fail-closed unmatched symbol refusal");
+        };
+        assert!(
+            miss_out.contains("[symbol_not_found]")
+                && miss_out.contains("Engine::compute")
+                && miss_out.contains("Engine::helper"),
+            "unmatched symbol error must list available symbols: {miss_out}"
+        );
+
+        // 6. Python class method supports BOTH `Pipeline.build` and `Pipeline::build`!
+        fs::write(
+            ws.path().join("pipe.py"),
+            "class Pipeline:\n    def build(self):\n        return 1\n",
+        )
+        .unwrap();
+        let ToolRun::Finished {
+            output: py_out,
+            is_error: false,
+        } = tool_edit_file(
+            ws.path(),
+            &mutex,
+            &json!({
+                "path": "pipe.py",
+                "symbol": "Pipeline::build",
+                "replacement": "    def build(self):\n        return 99"
+            }),
+            |_| panic!("local edit"),
+        )
+        else {
+            panic!("expected python symbol replacement");
+        };
+        assert!(py_out.contains("return 99"), "{py_out}");
+        assert_eq!(
+            fs::read_to_string(ws.path().join("pipe.py")).unwrap(),
+            "class Pipeline:\n    def build(self):\n        return 99\n"
+        );
+
+        // 7. Unsupported extension fails closed cleanly.
+        fs::write(ws.path().join("notes.txt"), "plain text\n").unwrap();
+        let ToolRun::Finished {
+            output: unsup_out,
+            is_error: true,
+        } = tool_edit_file(
+            ws.path(),
+            &mutex,
+            &json!({
+                "path": "notes.txt",
+                "symbol": "plain",
+                "replacement": "other"
+            }),
+            |_| panic!("local edit"),
+        )
+        else {
+            panic!("expected unsupported extension refusal");
+        };
+        assert!(unsup_out.contains("[symbol_unsupported]"), "{unsup_out}");
+    }
+
+    #[test]
+    fn apply_patch_codex_v4a_full_matrix_add_update_delete_move_crlf_rollback_and_hints() {
+        let ws = TempWorkspace::new("patch-v4a");
+        let mutex = FileEditMutex::new();
+
+        // Prepare files:
+        // - `dup.rs`: two functions with identical body (`fn alpha` and `fn beta`) + CRLF endings
+        // - `legacy.rs`: will be updated AND moved via `*** Move to: modern/service.rs`
+        // - `trash.txt`: will be deleted via `*** Delete File:`
+        fs::write(
+            ws.path().join("dup.rs"),
+            "fn alpha() {\r\n    let v = 1;\r\n    println!(\"{v}\");\r\n}\r\n\r\nfn beta() {\r\n    let v = 1;\r\n    println!(\"{v}\");\r\n}\r\n",
+        )
+        .unwrap();
+        fs::write(
+            ws.path().join("legacy.rs"),
+            "pub fn version() -> &'static str {\n    \"v1\"\n}\n",
+        )
+        .unwrap();
+        fs::write(ws.path().join("trash.txt"), "obsolete\n").unwrap();
+
+        // 1. Multi-file Codex V4A patch exercising Add, Update (with semantic `@@ fn beta()`
+        //    and CRLF preservation), Move to + Update, and Delete in one atomic transaction!
+        let v4a_patch = "\
+*** Begin Patch
+*** Add File: created/hello.rs
++pub fn hello() -> i32 {
++    42
++}
+*** Update File: dup.rs
+@@ fn beta()
+     let v = 1;
+-    println!(\"{v}\");
++    let doubled = v * 2;
++    println!(\"{doubled}\");
+*** Update File: legacy.rs
+*** Move to: modern/service.rs
+@@ fn version
+-    \"v1\"
++    \"v2\"
+*** Delete File: trash.txt
+*** End Patch
+";
+        let (msg, is_err) = tool_apply_patch(ws.path(), &mutex, &json!({"patch": v4a_patch}));
+        assert!(!is_err, "Codex V4A patch failed: {msg}");
+        assert!(msg.contains("applied patch to 4 file(s)"), "{msg}");
+        assert!(
+            msg.contains("@@ created/hello.rs:L1-3 (created; 3 lines) @@"),
+            "receipt must include created file snippet: {msg}"
+        );
+        assert!(
+            msg.contains("@@ dup.rs:L8-9 (was L8, delta +1; 10 lines) @@"),
+            "receipt must include exact shifted post-edit hunk for dup.rs: {msg}"
+        );
+        assert!(
+            msg.contains("@@ legacy.rs -> modern/service.rs (moved + updated; 3 lines) @@"),
+            "receipt must include move receipt: {msg}"
+        );
+        assert!(msg.contains("@@ trash.txt (deleted) @@"), "{msg}");
+
+        // Verify disk contents + CRLF preservation + move deletion + file deletion!
+        assert_eq!(
+            fs::read_to_string(ws.path().join("created/hello.rs")).unwrap(),
+            "pub fn hello() -> i32 {\n    42\n}\n"
+        );
+        let dup_after = fs::read_to_string(ws.path().join("dup.rs")).unwrap();
+        assert!(
+            dup_after.contains("fn alpha() {\r\n    let v = 1;\r\n    println!(\"{v}\");\r\n}"),
+            "fn alpha must remain untouched with CRLF: {dup_after:?}"
+        );
+        assert!(
+            dup_after.contains("fn beta() {\r\n    let v = 1;\r\n    let doubled = v * 2;\r\n    println!(\"{doubled}\");\r\n}"),
+            "fn beta must be updated with CRLF preserved: {dup_after:?}"
+        );
+        assert!(
+            !ws.path().join("legacy.rs").exists(),
+            "moved source must be removed"
+        );
+        assert_eq!(
+            fs::read_to_string(ws.path().join("modern/service.rs")).unwrap(),
+            "pub fn version() -> &'static str {\n    \"v2\"\n}\n"
+        );
+        assert!(
+            !ws.path().join("trash.txt").exists(),
+            "deleted file must be removed"
+        );
+
+        // 2. Hunk mismatch in V4A (AND unified diff) attaches `find_closest_anchor_window`
+        //    numbered recovery hints for 1-turn self-correction!
+        let bad_v4a = "\
+*** Begin Patch
+*** Update File: dup.rs
+@@ fn beta()
+     let v = 1;
+-    let double_typo = v * 2;
++    let doubled = v * 3;
+*** End Patch
+";
+        let (hint_msg, hint_err) = tool_apply_patch(ws.path(), &mutex, &json!({"patch": bad_v4a}));
+        assert!(hint_err, "mismatched V4A hunk must fail");
+        assert!(
+            hint_msg.contains("[hunk_not_found]")
+                && hint_msg.contains("Closest match near lines")
+                && hint_msg.contains("let doubled = v * 2;")
+                && hint_msg.contains("`read_file`"),
+            "apply_patch mismatch must attach closest-anchor numbered recovery hint: {hint_msg}"
+        );
+
+        // 3. Atomic multi-file rollback for Codex V4A including Move-to!
+        //    File 1 updates `created/hello.rs`, File 2 moves `modern/service.rs -> moved2.rs`,
+        //    File 3 fails to create under regular file `blocker`.
+        //    On failure, `created/hello.rs` AND `modern/service.rs` MUST be restored verbatim
+        //    and `moved2.rs` MUST NOT exist!
+        fs::write(ws.path().join("blocker"), "not-a-dir").unwrap();
+        let rb_v4a = "\
+*** Begin Patch
+*** Update File: created/hello.rs
+@@ pub fn hello
+-    42
++    999
+*** Update File: modern/service.rs
+*** Move to: moved2.rs
+@@ fn version
+-    \"v2\"
++    \"v3\"
+*** Add File: blocker/impossible.rs
++fn boom() {}
+*** End Patch
+";
+        let (rb_msg, rb_err) = tool_apply_patch(ws.path(), &mutex, &json!({"patch": rb_v4a}));
+        assert!(rb_err && rb_msg.contains("rolled back"), "{rb_msg}");
+        assert_eq!(
+            fs::read_to_string(ws.path().join("created/hello.rs")).unwrap(),
+            "pub fn hello() -> i32 {\n    42\n}\n",
+            "file 1 must roll back to exact preimage"
+        );
+        assert_eq!(
+            fs::read_to_string(ws.path().join("modern/service.rs")).unwrap(),
+            "pub fn version() -> &'static str {\n    \"v2\"\n}\n",
+            "moved source file must be restored on rollback"
+        );
+        assert!(
+            !ws.path().join("moved2.rs").exists(),
+            "moved destination file must be removed on rollback"
+        );
+
+        // 4. Path escape via V4A `*** Move to:` is refused before locking/mutating!
+        let escape_v4a = "\
+*** Begin Patch
+*** Update File: modern/service.rs
+*** Move to: ../outside.rs
+*** End Patch
+";
+        let (esc_msg, esc_err) = tool_apply_patch(ws.path(), &mutex, &json!({"patch": escape_v4a}));
+        assert!(
+            esc_err && esc_msg.contains("escapes workspace root"),
+            "{esc_msg}"
+        );
+        assert!(ws.path().join("modern/service.rs").exists());
+
+        // 5. Unified diff hunk mismatch also attaches `find_closest_anchor_window` numbered recovery hint!
+        let bad_unified = "\
+--- a/dup.rs
++++ b/dup.rs
+@@ -6,3 +6,3 @@
+ fn beta() {
+-    let v = 999;
++    let v = 2;
+";
+        let (u_hint, u_err) = tool_apply_patch(ws.path(), &mutex, &json!({"patch": bad_unified}));
+        assert!(u_err, "mismatched unified diff hunk must fail");
+        assert!(
+            u_hint.contains("[hunk_not_found]")
+                && u_hint.contains("Closest match near lines")
+                && u_hint.contains("let v = 1;")
+                && u_hint.contains("`read_file`"),
+            "unified diff mismatch must attach closest-anchor recovery hint: {u_hint}"
+        );
+
+        // 6. Codex V4A `*** End of File` anchor and uniform indent drift work cleanly!
+        let indent_v4a = "\
+*** Begin Patch
+*** Update File: created/hello.rs
+@@ pub fn hello
+-42
++84
+*** End Patch
+";
+        let (ind_msg, ind_err) = tool_apply_patch(ws.path(), &mutex, &json!({"patch": indent_v4a}));
+        assert!(!ind_err, "uniform indent drift V4A must apply: {ind_msg}");
+        assert_eq!(
+            fs::read_to_string(ws.path().join("created/hello.rs")).unwrap(),
+            "pub fn hello() -> i32 {\n    84\n}\n"
+        );
+
+        let eof_v4a = "\
+*** Begin Patch
+*** Update File: created/hello.rs
+@@
+-    84
++    128
+ }
+*** End of File
+*** End Patch
+";
+        let (eof_msg, eof_err) = tool_apply_patch(ws.path(), &mutex, &json!({"patch": eof_v4a}));
+        assert!(!eof_err, "EOF-anchored V4A hunk must apply: {eof_msg}");
+        assert_eq!(
+            fs::read_to_string(ws.path().join("created/hello.rs")).unwrap(),
+            "pub fn hello() -> i32 {\n    128\n}\n"
         );
     }
 }

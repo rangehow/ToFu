@@ -117,14 +117,19 @@ that is rigorous instead of a vibe check.
 - Sections delegating to `\input` children suppress the single-subsection
   heuristic instead of guessing across files.
 
+## Paper-centric project overview & Fast-Read Guide
+
+**Problem:** Paper-iteration projects previously rendered the same task-board chrome as general coding projects, forcing the user to dig through logs or manually open files to see the manuscript's rendered state, figures, or the fastest path to understand what changed and what still blocks submission.
+
+**Decision:**
+- `packages/tofu-paper/src/project_overview.rs` provides a pure-Rust, symlink-refusing, read-only scanner (`scan_paper_project_overview`) that auto-detects paper-centric projects without any manual toggle. It discovers LaTeX manuscripts (`\documentclass`, excluding test/fixture subtrees), expands `\input`/`\include`/`\subfile` trees, resolves compiled PDFs/logs/SyncTeX and retained `paper_build` hints, parses title/authors/venue/abstract/sections/figures/tables/citations, merges deterministic source/citation checks with `paper_review`/`paper_check` receipts and recent Git/mtime diffs, and emits a 5-step `reading_guide` (`problem_and_claims`, `method_and_figures`, `results_and_tables`, `recent_iteration`, `open_review_items`) carrying exact `section_anchor`, `source_file`, `line`, and `page_hint` coordinates.
+- `packages/tofu-front-rs/host/src/routes/paper/project_overview.rs` publishes three authenticated read-only routes registered in `packages/tofu-api-contracts/src/route_registry/paper_and_research.rs` and `contracts/api_v1.paths.yaml`:
+  - `GET /api/v4/projects/{project_id}/paper-overview` (deterministic `ETag`/`304 Not Modified`, owner/tenant authorization seam)
+  - `GET /api/v4/paper/projects` (active paper-iteration project summaries for the Paper Mode quick-switcher)
+  - `GET /api/v4/paper/project-asset` (path-confined, symlink-refusing PDF/figure/source serving with MIME allowlist, `X-Content-Type-Options: nosniff`, SVG sandbox CSP, and HTTP `Range` 206 support)
+
+**Alternatives considered:** Requiring a manual project-type flag adds friction and goes stale; generating reading guides via an LLM hop on every project open adds latency, cost, and nondeterminism compared to deterministic manuscript extraction backed by SyncTeX and check receipts.
+
 ## Verification
 
-`python3 -m the test suite tests/ -x -q` covers every rule
-(fires + stays quiet), graphics resolution, poppler parsing and absence,
-report shape, dossier budget/content, scaffold slugs, and the handler
-against a tmp project root. the owning crate's test suite covers the
-length rule (corrupted, malformed, valid and unjudgeable widths, scaled
-floats), the overfull parser, build diagnostics, `run_tex_checks`, and real
-pdfTeX compiles of a corrupted column and of valid wide layouts (skipped
-without `pdflatex` on PATH). Regression neighbors:
-the owning crate's test suite.
+`cargo test --locked --offline -p tofu-paper` and `cargo test --locked --offline -p tofu-front-host --test paper_project_overview_route` cover every source rule, graphics resolution, poppler parsing and absence, report shape, dossier budget/content, scaffold slugs, paper-project auto-detection (single/multi-manuscript and non-paper code repo suppression), ETag/304 conditional reads, authz fail-closed 401, and confined Range asset serving. Regression neighbors: `packages/tofu-paper/` and `packages/tofu-front-rs/host/tests/`.

@@ -10,20 +10,211 @@
 //!   landed commits `[c_1, ..., c_N]`, [`bisect_first_bad_commit`] pinpoints the exact
 //!   first failing commit in `<= ceil(log2(N))` runs and can automatically emit and
 //!   apply a clean `git revert --no-edit <culprit>` so `main` stays permanently green.
-//! - **Integration Radar (`IntegrationRadar`)**: Process-wide, thread-safe live
-//!   file-touch registry keyed by canonical project root. Whenever two parallel
-//!   workers/lanes modify the same relative path inside a rolling window, it emits
-//!   a structured [`PathOverlapAlert`] immediately — before merge-time conflicts occur.
+//! - **Integration Radar (`IntegrationRadar`)**: Cross-process, lock-free live
+//!   file-touch registry keyed by canonical project root and backed by an
+//!   atomic per-actor journal under `<git-common-dir>/tofu-radar/`. Whenever
+//!   two parallel workers/lanes (in-process or across separate OS processes and
+//!   linked worktrees) modify the same relative path inside a rolling window,
+//!   it emits a structured [`PathOverlapAlert`] immediately — before merge-time
+//!   conflicts occur.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 const DEFAULT_RADAR_TTL_MS: u64 = 30 * 60 * 1000;
+const RADAR_JOURNAL_DIRNAME: &str = "tofu-radar";
+
+static RADAR_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn radar_key_hash(input: &str) -> String {
+    let digest = Sha256::digest(input.as_bytes());
+    let mut out = String::with_capacity(32);
+    for byte in &digest[..16] {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct RadarTouchRecord {
+    actor: String,
+    path: String,
+    ts_ms: u64,
+    pid: u32,
+}
+
+/// Resolve `<git-common-dir>/tofu-radar` in pure Rust without spawning `git`.
+/// Works for a canonical git common dir (`canonical_repo_key`), a normal repo
+/// checkout (`.git/` directory), or a linked git worktree (`.git` file with
+/// `gitdir:` + `commondir`). Returns `None` for non-git synthetic keys so
+/// pure in-memory callers and benchmarks incur zero filesystem I/O.
+fn resolve_radar_journal_dir(project_root: &str) -> Option<PathBuf> {
+    let p = Path::new(project_root);
+    if p.join("HEAD").is_file() && p.join("objects").is_dir() {
+        return Some(p.join(RADAR_JOURNAL_DIRNAME));
+    }
+    let dot_git = p.join(".git");
+    if dot_git.is_dir() && dot_git.join("HEAD").is_file() {
+        let canon = std::fs::canonicalize(&dot_git).unwrap_or(dot_git);
+        return Some(canon.join(RADAR_JOURNAL_DIRNAME));
+    }
+    if dot_git.is_file() {
+        if let Ok(raw) = std::fs::read_to_string(&dot_git) {
+            if let Some(rest) = raw.trim().strip_prefix("gitdir:") {
+                let raw_dir = rest.trim();
+                let gitdir = if Path::new(raw_dir).is_absolute() {
+                    PathBuf::from(raw_dir)
+                } else {
+                    p.join(raw_dir)
+                };
+                if let Ok(common_rel) = std::fs::read_to_string(gitdir.join("commondir")) {
+                    let common_rel = common_rel.trim();
+                    if !common_rel.is_empty() {
+                        let common = if Path::new(common_rel).is_absolute() {
+                            PathBuf::from(common_rel)
+                        } else {
+                            gitdir.join(common_rel)
+                        };
+                        let canon = std::fs::canonicalize(&common).unwrap_or(common);
+                        return Some(canon.join(RADAR_JOURNAL_DIRNAME));
+                    }
+                }
+                if gitdir.join("HEAD").is_file() {
+                    let canon = std::fs::canonicalize(&gitdir).unwrap_or(gitdir);
+                    return Some(canon.join(RADAR_JOURNAL_DIRNAME));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn write_radar_journal_touch(
+    radar_dir: &Path,
+    actor: &str,
+    rel_path: &str,
+    now_ms: u64,
+) -> std::io::Result<()> {
+    let path_dir = radar_dir.join(radar_key_hash(rel_path));
+    std::fs::create_dir_all(&path_dir)?;
+    let record = RadarTouchRecord {
+        actor: actor.to_owned(),
+        path: rel_path.to_owned(),
+        ts_ms: now_ms,
+        pid: std::process::id(),
+    };
+    let payload = serde_json::to_vec(&record)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+    let seq = RADAR_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = path_dir.join(format!(".tmp-{}-{seq}.json", std::process::id()));
+    let final_path = path_dir.join(format!("{}.json", radar_key_hash(actor)));
+    if let Err(err) = std::fs::write(&tmp_path, &payload) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(&tmp_path, &final_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn scan_radar_journal_path_overlaps(
+    radar_dir: &Path,
+    actor: &str,
+    rel_path: &str,
+    cutoff_ms: u64,
+) -> Vec<String> {
+    let path_dir = radar_dir.join(radar_key_hash(rel_path));
+    let Ok(entries) = std::fs::read_dir(&path_dir) else {
+        return Vec::new();
+    };
+    let mut actors = Vec::new();
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        if name.starts_with('.') || !name.ends_with(".json") {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(raw) = std::fs::read(&path) else {
+            continue;
+        };
+        let Ok(record) = serde_json::from_slice::<RadarTouchRecord>(&raw) else {
+            continue;
+        };
+        if record.ts_ms < cutoff_ms {
+            let _ = std::fs::remove_file(&path);
+            continue;
+        }
+        if record.path == rel_path && record.actor != actor {
+            actors.push(record.actor);
+        }
+    }
+    actors
+}
+
+fn clear_actor_in_radar_journal(radar_dir: &Path, actor: &str) {
+    let Ok(subdirs) = std::fs::read_dir(radar_dir) else {
+        return;
+    };
+    let target_name = format!("{}.json", radar_key_hash(actor));
+    for subdir in subdirs.flatten() {
+        let candidate = subdir.path().join(&target_name);
+        if candidate.is_file() {
+            let _ = std::fs::remove_file(&candidate);
+        }
+    }
+}
+
+fn scan_all_radar_journal_live(
+    radar_dir: &Path,
+    cutoff_ms: u64,
+) -> BTreeMap<String, BTreeSet<String>> {
+    let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let Ok(subdirs) = std::fs::read_dir(radar_dir) else {
+        return out;
+    };
+    for subdir in subdirs.flatten() {
+        let Ok(files) = std::fs::read_dir(subdir.path()) else {
+            continue;
+        };
+        for file in files.flatten() {
+            let file_name = file.file_name();
+            let Some(name) = file_name.to_str() else {
+                continue;
+            };
+            if name.starts_with('.') || !name.ends_with(".json") {
+                continue;
+            }
+            let path = file.path();
+            let Ok(raw) = std::fs::read(&path) else {
+                continue;
+            };
+            let Ok(record) = serde_json::from_slice::<RadarTouchRecord>(&raw) else {
+                continue;
+            };
+            if record.ts_ms < cutoff_ms {
+                let _ = std::fs::remove_file(&path);
+                continue;
+            }
+            if !record.path.is_empty() && !record.actor.is_empty() {
+                out.entry(record.path).or_default().insert(record.actor);
+            }
+        }
+    }
+    out
+}
 
 fn now_unix_ms() -> u64 {
     SystemTime::now()
@@ -60,10 +251,13 @@ struct RadarState {
     /// Nested maps allow borrowed `&str` lookups with zero `String` allocations
     /// on repeated touches of existing project/path/actor keys.
     touches: HashMap<String, HashMap<String, BTreeMap<String, u64>>>,
+    /// Cached `<git-common-dir>/tofu-radar` directory per `project_root` key
+    /// (`None` for non-git synthetic keys so benchmarks/tests incur zero disk I/O).
+    radar_dirs: HashMap<String, Option<PathBuf>>,
 }
 
-/// Process-wide Integration Radar tracking concurrent file edits across sibling
-/// worktree lanes in the same project.
+/// Process-wide and cross-process Integration Radar tracking concurrent file
+/// edits across sibling worktree lanes in the same project.
 #[derive(Default)]
 pub struct IntegrationRadar {
     state: Mutex<RadarState>,
@@ -73,6 +267,22 @@ impl IntegrationRadar {
     pub fn global() -> &'static Self {
         static GLOBAL: OnceLock<IntegrationRadar> = OnceLock::new();
         GLOBAL.get_or_init(IntegrationRadar::default)
+    }
+
+    fn cached_radar_dir(&self, proj: &str) -> Option<PathBuf> {
+        {
+            let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(cached) = guard.radar_dirs.get(proj) {
+                return cached.clone();
+            }
+        }
+        let resolved = resolve_radar_journal_dir(proj);
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        guard
+            .radar_dirs
+            .entry(proj.to_owned())
+            .or_insert_with(|| resolved.clone())
+            .clone()
     }
 
     /// Resolve a worktree or project directory to its common Git repository root
@@ -137,6 +347,17 @@ impl IntegrationRadar {
             return None;
         }
         let cutoff = now_ms.saturating_sub(ttl_ms);
+
+        // Cross-process lock-free journal: write our own atomic per-actor touch
+        // FIRST, then scan sibling actors for the same relative path under
+        // `<git-common-dir>/tofu-radar/<path_hash>/`.
+        let journal_overlaps = if let Some(radar_dir) = self.cached_radar_dir(proj) {
+            let _ = write_radar_journal_touch(&radar_dir, actor, rel, now_ms);
+            scan_radar_journal_path_overlaps(&radar_dir, actor, rel, cutoff)
+        } else {
+            Vec::new()
+        };
+
         let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
         let proj_map = match guard.touches.get_mut(proj) {
             Some(map) => map,
@@ -148,26 +369,29 @@ impl IntegrationRadar {
         };
         entry.retain(|_, ts| *ts >= cutoff);
 
-        // Fast path: when zero or one live actor exists and any single live
-        // actor is the caller, there is no overlap (zero Vec / String allocs).
-        if entry.is_empty() {
-            entry.insert(actor.to_owned(), now_ms);
-            return None;
-        }
-        if entry.len() == 1 {
-            if let Some(ts) = entry.get_mut(actor) {
-                *ts = now_ms;
+        // Fast path: when no external journal overlap exists and zero or one
+        // live in-memory actor exists (and any single live actor is the caller),
+        // there is no overlap (zero Vec / String allocs).
+        if journal_overlaps.is_empty() {
+            if entry.is_empty() {
+                entry.insert(actor.to_owned(), now_ms);
                 return None;
+            }
+            if entry.len() == 1 {
+                if let Some(ts) = entry.get_mut(actor) {
+                    *ts = now_ms;
+                    return None;
+                }
             }
         }
 
-        let mut overlapping: Vec<String> = Vec::with_capacity(entry.len());
+        let mut overlapping_set: BTreeSet<String> = journal_overlaps.into_iter().collect();
         let mut actor_present = false;
         for other in entry.keys() {
             if other.as_str() == actor {
                 actor_present = true;
             } else {
-                overlapping.push(other.clone());
+                overlapping_set.insert(other.clone());
             }
         }
         if actor_present {
@@ -177,50 +401,95 @@ impl IntegrationRadar {
         } else {
             entry.insert(actor.to_owned(), now_ms);
         }
-        if overlapping.is_empty() {
+        if overlapping_set.is_empty() {
             None
         } else {
             Some(PathOverlapAlert {
                 project_root: proj.to_owned(),
                 relative_path: rel.to_owned(),
                 actor_id: actor.to_owned(),
-                overlapping_actors: overlapping,
+                overlapping_actors: overlapping_set.into_iter().collect(),
                 detected_at_ms: now_ms,
             })
         }
     }
 
-    /// Remove all tracked touches owned by a finished/landed `actor_id`.
+    /// Remove all tracked touches owned by a finished/landed `actor_id` both
+    /// in-memory and in every known cross-process `<git-common-dir>/tofu-radar/`
+    /// journal.
     pub fn clear_actor(&self, actor_id: &str) {
-        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        guard.touches.retain(|_, paths| {
-            paths.retain(|_, actors| {
-                actors.remove(actor_id);
-                !actors.is_empty()
+        let radar_dirs: Vec<PathBuf> = {
+            let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            guard.touches.retain(|_, paths| {
+                paths.retain(|_, actors| {
+                    actors.remove(actor_id);
+                    !actors.is_empty()
+                });
+                !paths.is_empty()
             });
-            !paths.is_empty()
-        });
+            guard
+                .radar_dirs
+                .values()
+                .filter_map(|opt| opt.clone())
+                .collect()
+        };
+        for radar_dir in radar_dirs {
+            clear_actor_in_radar_journal(&radar_dir, actor_id);
+        }
     }
 
-    /// Snapshot all currently overlapping paths inside `project_root`.
-    pub fn active_overlaps(&self, project_root: &str) -> Vec<(String, Vec<String>)> {
-        let cutoff = now_unix_ms().saturating_sub(DEFAULT_RADAR_TTL_MS);
-        let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let Some(paths) = guard.touches.get(project_root) else {
-            return Vec::new();
-        };
-        let mut out = Vec::new();
-        for (rel, actors) in paths {
-            let live: Vec<String> = actors
-                .iter()
-                .filter(|(_, ts)| **ts >= cutoff)
-                .map(|(a, _)| a.clone())
-                .collect();
-            if live.len() > 1 {
-                out.push((rel.clone(), live));
+    /// Remove all tracked touches owned by `actor_id` inside `project_root`
+    /// (both in-memory and in `<git-common-dir>/tofu-radar/` even if this
+    /// process has not previously recorded a touch for `project_root`).
+    pub fn clear_actor_in(&self, project_root: &str, actor_id: &str) {
+        let proj = project_root.trim();
+        let actor = actor_id.trim();
+        if proj.is_empty() || actor.is_empty() {
+            return;
+        }
+        {
+            let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(paths) = guard.touches.get_mut(proj) {
+                paths.retain(|_, actors| {
+                    actors.remove(actor);
+                    !actors.is_empty()
+                });
             }
         }
-        out.sort_by(|a, b| a.0.cmp(&b.0));
+        if let Some(radar_dir) = self.cached_radar_dir(proj) {
+            clear_actor_in_radar_journal(&radar_dir, actor);
+        }
+    }
+
+    /// Snapshot all currently overlapping paths inside `project_root`, merging
+    /// in-memory touches with the cross-process `<git-common-dir>/tofu-radar/`
+    /// journal.
+    pub fn active_overlaps(&self, project_root: &str) -> Vec<(String, Vec<String>)> {
+        let cutoff = now_unix_ms().saturating_sub(DEFAULT_RADAR_TTL_MS);
+        let mut merged: BTreeMap<String, BTreeSet<String>> =
+            if let Some(radar_dir) = self.cached_radar_dir(project_root) {
+                scan_all_radar_journal_live(&radar_dir, cutoff)
+            } else {
+                BTreeMap::new()
+            };
+        {
+            let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(paths) = guard.touches.get(project_root) {
+                for (rel, actors) in paths {
+                    for (actor, ts) in actors {
+                        if *ts >= cutoff {
+                            merged.entry(rel.clone()).or_default().insert(actor.clone());
+                        }
+                    }
+                }
+            }
+        }
+        let mut out = Vec::new();
+        for (rel, actors) in merged {
+            if actors.len() > 1 {
+                out.push((rel, actors.into_iter().collect()));
+            }
+        }
         out
     }
 }
@@ -382,7 +651,7 @@ pub fn verify_and_bisect_green_spine(
         .rev()
         .collect();
 
-    if window.is_empty() {
+    let Some(tip) = window.last() else {
         return GreenSpineReport {
             repo_root: repo_str,
             check_command: config.check_command.clone(),
@@ -398,7 +667,7 @@ pub fn verify_and_bisect_green_spine(
             revert_commit_sha: None,
             error: None,
         };
-    }
+    };
 
     let probe_dir = std::env::temp_dir().join(format!(
         "tofu-green-spine-{}-{}",
@@ -406,7 +675,6 @@ pub fn verify_and_bisect_green_spine(
         now_unix_ms()
     ));
     let probe_str = probe_dir.to_string_lossy().into_owned();
-    let tip = window.last().unwrap();
     let added = Command::new("git")
         .args(["worktree", "add", "--detach", &probe_str, tip])
         .current_dir(repo_root)
@@ -642,5 +910,125 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cross_process_radar_child_helper() {
+        let Ok(worktree) = std::env::var("TOFU_RADAR_CHILD_WORKTREE") else {
+            return;
+        };
+        let actor = std::env::var("TOFU_RADAR_CHILD_ACTOR").unwrap_or_else(|_| "proc-a".into());
+        let rel = std::env::var("TOFU_RADAR_CHILD_PATH").unwrap_or_else(|_| "src/shared.rs".into());
+        let repo_key = IntegrationRadar::canonical_repo_key(Path::new(&worktree));
+        let radar = IntegrationRadar::default();
+        let _ = radar.record_touch(&repo_key, &actor, &rel);
+    }
+
+    #[test]
+    fn cross_process_radar_detects_path_overlap_across_separate_os_processes_and_worktrees() {
+        let root = std::env::temp_dir().join(format!(
+            "tofu-radar-xproc-{}-{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        let repo = root.join("repo");
+        let wt_a = root.join("wt-a");
+        let wt_b = root.join("wt-b");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&repo).unwrap();
+
+        let git = |cwd: &Path, args: &[&str]| {
+            let status = Command::new("git")
+                .args(args)
+                .current_dir(cwd)
+                .env("GIT_AUTHOR_NAME", "ToFu")
+                .env("GIT_AUTHOR_EMAIL", "tofu@example.com")
+                .env("GIT_COMMITTER_NAME", "ToFu")
+                .env("GIT_COMMITTER_EMAIL", "tofu@example.com")
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+        git(&repo, &["init", "-b", "main"]);
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(repo.join("src/shared.rs"), "pub fn v() -> u32 { 1 }\n").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-m", "init"]);
+        git(
+            &repo,
+            &["worktree", "add", "-b", "lane-a", &wt_a.to_string_lossy()],
+        );
+        git(
+            &repo,
+            &["worktree", "add", "-b", "lane-b", &wt_b.to_string_lossy()],
+        );
+
+        let key_a = IntegrationRadar::canonical_repo_key(&wt_a);
+        let key_b = IntegrationRadar::canonical_repo_key(&wt_b);
+        assert_eq!(
+            key_a, key_b,
+            "linked worktrees must share the same git-common-dir canonical key"
+        );
+
+        // Spawn a genuinely separate OS process to record worker-proc-a's touch in wt-a!
+        let exe = std::env::current_exe().expect("test binary path");
+        let child = Command::new(exe)
+            .args([
+                "--exact",
+                "green_spine::tests::cross_process_radar_child_helper",
+                "--nocapture",
+            ])
+            .env("TOFU_RADAR_CHILD_WORKTREE", &wt_a)
+            .env("TOFU_RADAR_CHILD_ACTOR", "worker-proc-a")
+            .env("TOFU_RADAR_CHILD_PATH", "src/shared.rs")
+            .output()
+            .expect("spawn child OS process");
+        assert!(
+            child.status.success(),
+            "child process failed: {}",
+            String::from_utf8_lossy(&child.stderr)
+        );
+
+        // Verify the lock-free journal directory exists inside `<git-common-dir>/tofu-radar/`.
+        let radar_dir = Path::new(&key_a).join(RADAR_JOURNAL_DIRNAME);
+        assert!(
+            radar_dir.is_dir(),
+            "journal must be written under <git-common-dir>/tofu-radar/"
+        );
+
+        // Parent OS process with a brand-new empty IntegrationRadar immediately
+        // detects `path_overlap` in wt-b!
+        let radar_b = IntegrationRadar::default();
+        let alert = radar_b
+            .record_touch(&key_b, "worker-proc-b", "./src/shared.rs")
+            .expect("must detect cross-process path_overlap from separate OS process");
+        assert_eq!(alert.relative_path, "src/shared.rs");
+        assert_eq!(alert.actor_id, "worker-proc-b");
+        assert_eq!(alert.overlapping_actors, vec!["worker-proc-a".to_owned()]);
+        assert!(alert.format_advisory().contains("path_overlap"));
+
+        // A third brand-new radar instance observes both actors via `active_overlaps`.
+        let radar_observer = IntegrationRadar::default();
+        let active = radar_observer.active_overlaps(&key_b);
+        assert_eq!(
+            active,
+            vec![(
+                "src/shared.rs".to_owned(),
+                vec!["worker-proc-a".to_owned(), "worker-proc-b".to_owned()]
+            )]
+        );
+
+        // Clearing `worker-proc-a` removes its journal record so `worker-proc-b`
+        // no longer sees an overlap.
+        radar_observer.clear_actor_in(&key_b, "worker-proc-a");
+        let radar_after = IntegrationRadar::default();
+        assert!(
+            radar_after
+                .record_touch(&key_b, "worker-proc-b", "src/shared.rs")
+                .is_none(),
+            "overlap must clear once sibling actor is cleared from journal"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

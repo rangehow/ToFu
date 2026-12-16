@@ -14,10 +14,13 @@
 //!   present, exact-value redaction otherwise.
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use tofu_core_rs::engine::context::{
     estimate_tool_schemas_tokens, ArtifactOffloadPort, ContextBudgetConfig,
     DEFAULT_MAX_INLINE_TOOL_CHARS,
@@ -43,12 +46,12 @@ use tofu_core_rs::wire::Protocol;
 use tofu_storage_client::StorageV2Client;
 
 use crate::execution_host::compaction_worker::{
-    push_compaction_event_hook, ClientCompactionStorage, LedgerStorageConfig,
+    push_compaction_event_hook, ClientCompactionStorage, CompactionSummarizer, LedgerStorageConfig,
     ProviderCompactionSummarizer, ResidentCompactionWorker, StorageLedgerPort,
 };
 use crate::execution_host::engine::{EnginePorts, EnginePortsFactory};
 use crate::execution_host::error::HostError;
-use crate::execution_host::ops::StartRequest;
+use crate::execution_host::ops::{StartRequest, TaskIdentity};
 use crate::execution_host::storage_fence::StorageReadinessFence;
 use tofu_front_host::push::hub::PushHub;
 
@@ -107,6 +110,284 @@ struct SearchHosts {
     clients: Mutex<HashMap<u64, Arc<McpHostClient>>>,
 }
 
+/// Lightweight routing metadata captured at turn start so background archival
+/// compaction can lazily construct its `ProviderCompactionSummarizer` ONLY when
+/// an actual L2/L3 compaction ticket fires — never paying OAuth/routing RPCs or
+/// cloning `StartRequest.messages` / `provider.tools` on normal turns.
+struct LazyCompactionSpec {
+    config: NativeEngineConfig,
+    model_routing_config_dir: PathBuf,
+    client: Arc<StorageV2Client>,
+    identity: TaskIdentity,
+    model: String,
+    fallback_model: Option<String>,
+    explicit_model: Option<String>,
+    working_dir: String,
+    fallback_context: Value,
+}
+
+impl LazyCompactionSpec {
+    fn capture(
+        factory: &NativeEnginePortsFactory,
+        task: &StartRequest,
+        client: &Arc<StorageV2Client>,
+    ) -> Self {
+        let explicit_model = task
+            .context
+            .get("compactionModel")
+            .or_else(|| task.context.get("compaction_model"))
+            .or_else(|| task.context.get("summaryModel"))
+            .or_else(|| task.context.get("summary_model"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let working_dir = factory.workspace(task).to_string_lossy().into_owned();
+        let mut fallback_ctx = serde_json::Map::new();
+        if !working_dir.is_empty() {
+            fallback_ctx.insert("workingDir".to_owned(), Value::String(working_dir.clone()));
+        }
+        for key in [
+            "headlessRoute",
+            "taskKind",
+            "kind",
+            "dagNodeId",
+            "dagCoordinatorWake",
+        ] {
+            if let Some(val) = task.context.get(key) {
+                fallback_ctx.insert(key.to_owned(), val.clone());
+            }
+        }
+        if task.context.get("headlessCheckpoint").is_some() {
+            // Only presence is checked by `provider_with_owner_route`.
+            fallback_ctx.insert("headlessCheckpoint".to_owned(), Value::Bool(true));
+        }
+        let mut provider_meta = serde_json::Map::new();
+        if let Some(provider_obj) = task.context.get("provider").and_then(Value::as_object) {
+            for key in [
+                "baseUrl",
+                "base_url",
+                "apiKey",
+                "api_key",
+                "protocol",
+                "vendor",
+                "providerId",
+                "provider_id",
+                "wireModel",
+                "extraHeaders",
+                "temperature",
+            ] {
+                if let Some(val) = provider_obj.get(key) {
+                    provider_meta.insert(key.to_owned(), val.clone());
+                }
+            }
+        }
+        provider_meta.insert("maxTokens".to_owned(), json!(2048));
+        fallback_ctx.insert("provider".to_owned(), Value::Object(provider_meta));
+
+        Self {
+            config: factory.config.clone(),
+            model_routing_config_dir: factory.model_routing_config_dir(),
+            client: Arc::clone(client),
+            identity: task.identity.clone(),
+            model: task.model.clone(),
+            fallback_model: task.fallback_model.clone(),
+            explicit_model,
+            working_dir,
+            fallback_context: Value::Object(fallback_ctx),
+        }
+    }
+
+    fn resolve(self) -> Option<Arc<ProviderCompactionSummarizer>> {
+        let tenant = self
+            .client
+            .tenant_id()
+            .map(|id| id.to_string())
+            .unwrap_or_default();
+        let config_dir = self.model_routing_config_dir.clone();
+        let oauth = tofu_core_rs::engine::oauth::OAuthTokenManager::new(
+            Arc::new(Arc::clone(&self.client)),
+            Arc::new(tofu_core_rs::engine::oauth::RustlsOAuthRefreshTransport {
+                web_config: Default::default(),
+            }),
+            tofu_core_rs::engine::provider_routing::SecretKeySource::ConfigDir(config_dir.clone()),
+        );
+        let resolver =
+            StorageProviderResolver::for_storage_client(Arc::clone(&self.client), config_dir)
+                .with_oauth_manager(oauth);
+        let cheap = if let Some(model) = self.explicit_model.as_deref() {
+            let lookup = RouteLookup {
+                tenant_id: tenant.clone(),
+                ..RouteLookup::for_model(self.identity.owner_user_id, model)
+            };
+            resolver
+                .resolve_all(&lookup)
+                .ok()
+                .filter(|routes| !routes.is_empty())
+                .map(|routes| (model.to_owned(), routes))
+        } else {
+            resolver
+                .resolve_cheap_compaction_routes_vs_main(
+                    self.identity.owner_user_id,
+                    &tenant,
+                    Some(&self.model),
+                )
+                .ok()
+                .flatten()
+        };
+        let (summary_model, summary_provider): (
+            String,
+            Arc<dyn tofu_core_rs::engine::ports::ProviderPort>,
+        ) = if let Some((cheap_model, routes)) = cheap {
+            let targets: Vec<WireEndpointTarget> = routes
+                .into_iter()
+                .map(|route| {
+                    let cap = route.max_output_tokens.unwrap_or(2048).min(2048);
+                    WireEndpointTarget::from_resolved(route, cap)
+                })
+                .collect();
+            static SHARED_COMPACTION_TRANSPORT: OnceLock<
+                Result<Arc<HttpStreamingTransport>, String>,
+            > = OnceLock::new();
+            let transport = SHARED_COMPACTION_TRANSPORT
+                .get_or_init(|| {
+                    HttpStreamingTransport::new()
+                        .map(Arc::new)
+                        .map_err(|error| format!("compaction transport: {error:?}"))
+                })
+                .clone()
+                .ok()?;
+            (
+                cheap_model.clone(),
+                Arc::new(ResilientStreamingProvider {
+                    routes: HashMap::from([(cheap_model, targets)]),
+                    transport,
+                    retry: RetryBackoffConfig {
+                        max_retries_per_endpoint: 0,
+                        max_total_attempts: 1,
+                        ..RetryBackoffConfig::default()
+                    },
+                    temperature: None,
+                    tools: None,
+                    reasoning: None,
+                    lineage: format!("{}:compaction", self.identity.conversation_id),
+                    working_dir: self.working_dir,
+                    trace_id: format!("native-{}-ledger-compaction", self.identity.attempt_id),
+                    sleep_fn: None,
+                    circuit_breaker: None,
+                    wire_extras: None,
+                    oauth_manager: None,
+                }),
+            )
+        } else {
+            // Fall back to the task's own already-admitted route, stripping
+            // tools and reasoning/thinking effort so JSON sealing never
+            // pays reasoning-token overhead, without ever cloning messages.
+            let mut fallback_identity = self.identity.clone();
+            fallback_identity.conversation_id =
+                format!("{}:compaction", self.identity.conversation_id);
+            let summary_task = StartRequest {
+                identity: fallback_identity,
+                model: self.model.clone(),
+                fallback_model: self.fallback_model,
+                auto_turn_retry_max: 0,
+                messages: Vec::new(),
+                content: String::new(),
+                base_revision: 0,
+                context: self.fallback_context,
+            };
+            let fallback_factory = NativeEnginePortsFactory::new(self.config)
+                .with_model_routing_config_dir(self.model_routing_config_dir);
+            let provider = fallback_factory
+                .provider_with_tools(&summary_task, false)
+                .ok()?;
+            (self.model, provider)
+        };
+        let owner = self.identity.owner_user_id;
+        let conv = self.identity.conversation_id;
+        let task_id = self.identity.task_id;
+        let usage_client = self.client;
+        Some(Arc::new(
+            ProviderCompactionSummarizer::new(summary_provider, summary_model).with_usage_hook(
+                Arc::new(move |used_model, usage| {
+                    let prompt = usage
+                        .get("prompt_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let completion = usage
+                        .get("completion_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let ts_ms = now_unix_ms();
+                    let record_key = format!("u{owner}:{conv}:{ts_ms}");
+                    let put_payload = json!({
+                        "namespace": "compaction_usage_v1",
+                        "key": record_key,
+                        "value": {
+                            "ownerUserId": owner,
+                            "conversationId": conv,
+                            "taskId": task_id,
+                            "model": used_model,
+                            "promptTokens": prompt,
+                            "completionTokens": completion,
+                            "recordedAtMs": ts_ms,
+                        },
+                    });
+                    let nonce = next_command_nonce();
+                    let payload_hash = payload_hash_prefix(&put_payload);
+                    let cmd_id =
+                        format!("compaction-usage:{task_id}:{ts_ms}:{nonce}:{payload_hash}");
+                    let _ = usage_client.command(
+                        "record.put",
+                        put_payload.as_object(),
+                        Some(&cmd_id),
+                        None,
+                    );
+                }),
+            ),
+        ))
+    }
+}
+
+/// Defers compaction provider/OAuth/route resolution behind a `OnceLock` so it
+/// executes ONLY if and when an archival compaction ticket actually fires.
+struct LazyCompactionSummarizer {
+    spec: Mutex<Option<LazyCompactionSpec>>,
+    resolved: OnceLock<Option<Arc<ProviderCompactionSummarizer>>>,
+}
+
+impl LazyCompactionSummarizer {
+    fn new(spec: LazyCompactionSpec) -> Self {
+        Self {
+            spec: Mutex::new(Some(spec)),
+            resolved: OnceLock::new(),
+        }
+    }
+
+    fn resolve(&self) -> Option<&Arc<ProviderCompactionSummarizer>> {
+        self.resolved
+            .get_or_init(|| {
+                let spec = self
+                    .spec
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .take()?;
+                spec.resolve()
+            })
+            .as_ref()
+    }
+}
+
+impl CompactionSummarizer for LazyCompactionSummarizer {
+    fn summarize_episode(&self, prompt: &str, covered: (u64, u64)) -> Option<Value> {
+        self.resolve()?.summarize_episode(prompt, covered)
+    }
+
+    fn summarize_era(&self, prompt: &str, covered: (u64, u64)) -> Option<Value> {
+        self.resolve()?.summarize_era(prompt, covered)
+    }
+}
+
 impl NativeEnginePortsFactory {
     pub fn new(config: NativeEngineConfig) -> Self {
         Self {
@@ -138,160 +419,17 @@ impl NativeEnginePortsFactory {
         })
     }
 
-    /// Build a non-reasoning, tool-free provider for background L2/L3 ledger
-    /// compaction, preferring an explicit `compactionModel` or the owner's
-    /// declared `"cheap"` model tier before falling back to the task's route.
+    /// Build a lazy, non-reasoning, tool-free compaction summarizer handle for
+    /// background L2/L3 ledger compaction. Route/OAuth resolution runs inside a
+    /// `OnceLock` only on the first actual archival compaction ticket.
     fn compaction_summarizer(
         &self,
         task: &StartRequest,
         client: &Arc<StorageV2Client>,
-    ) -> Result<Arc<ProviderCompactionSummarizer>, HostError> {
-        let tenant = client
-            .tenant_id()
-            .map(|id| id.to_string())
-            .unwrap_or_default();
-        let explicit = task
-            .context
-            .get("compactionModel")
-            .or_else(|| task.context.get("compaction_model"))
-            .or_else(|| task.context.get("summaryModel"))
-            .or_else(|| task.context.get("summary_model"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let config_dir = self.model_routing_config_dir();
-        let oauth = tofu_core_rs::engine::oauth::OAuthTokenManager::new(
-            Arc::new(Arc::clone(client)),
-            Arc::new(tofu_core_rs::engine::oauth::RustlsOAuthRefreshTransport {
-                web_config: Default::default(),
-            }),
-            tofu_core_rs::engine::provider_routing::SecretKeySource::ConfigDir(config_dir.clone()),
-        );
-        let resolver = StorageProviderResolver::for_storage_client(Arc::clone(client), config_dir)
-            .with_oauth_manager(oauth);
-        let cheap = if let Some(model) = explicit {
-            let lookup = RouteLookup {
-                tenant_id: tenant.clone(),
-                ..RouteLookup::for_model(task.identity.owner_user_id, model)
-            };
-            resolver
-                .resolve_all(&lookup)
-                .ok()
-                .filter(|routes| !routes.is_empty())
-                .map(|routes| (model.to_owned(), routes))
-        } else {
-            resolver
-                .resolve_cheap_compaction_routes_vs_main(
-                    task.identity.owner_user_id,
-                    &tenant,
-                    Some(&task.model),
-                )
-                .ok()
-                .flatten()
-        };
-        let (summary_model, summary_provider): (
-            String,
-            Arc<dyn tofu_core_rs::engine::ports::ProviderPort>,
-        ) = if let Some((cheap_model, routes)) = cheap {
-            let targets: Vec<WireEndpointTarget> = routes
-                .into_iter()
-                .map(|route| {
-                    let cap = route.max_output_tokens.unwrap_or(2048).min(2048);
-                    WireEndpointTarget::from_resolved(route, cap)
-                })
-                .collect();
-            static SHARED_COMPACTION_TRANSPORT: std::sync::OnceLock<
-                Result<Arc<HttpStreamingTransport>, String>,
-            > = std::sync::OnceLock::new();
-            let transport = SHARED_COMPACTION_TRANSPORT
-                .get_or_init(|| {
-                    HttpStreamingTransport::new()
-                        .map(Arc::new)
-                        .map_err(|error| format!("compaction transport: {error:?}"))
-                })
-                .clone()
-                .map_err(|detail| HostError::LaunchFailed { detail })?;
-            (
-                cheap_model.clone(),
-                Arc::new(ResilientStreamingProvider {
-                    routes: HashMap::from([(cheap_model, targets)]),
-                    transport,
-                    retry: RetryBackoffConfig {
-                        max_retries_per_endpoint: 0,
-                        max_total_attempts: 1,
-                        ..RetryBackoffConfig::default()
-                    },
-                    temperature: None,
-                    tools: None,
-                    reasoning: None,
-                    lineage: format!("{}:compaction", task.identity.conversation_id),
-                    working_dir: self.workspace(task).to_string_lossy().into_owned(),
-                    trace_id: format!("native-{}-ledger-compaction", task.identity.attempt_id),
-                    sleep_fn: None,
-                    circuit_breaker: None,
-                    wire_extras: None,
-                    oauth_manager: None,
-                }),
-            )
-        } else {
-            // Fall back to the task's own already-admitted route, stripping
-            // tools and reasoning/thinking effort so JSON sealing never
-            // pays reasoning-token overhead.
-            let mut summary_task = task.clone();
-            summary_task.identity.conversation_id =
-                format!("{}:compaction", task.identity.conversation_id);
-            if let Some(provider_obj) = summary_task
-                .context
-                .as_object_mut()
-                .and_then(|ctx| ctx.get_mut("provider"))
-                .and_then(Value::as_object_mut)
-            {
-                provider_obj.remove("reasoning");
-                provider_obj.insert("maxTokens".to_owned(), json!(2048));
-            }
-            let provider = self.provider_with_tools(&summary_task, false)?;
-            (task.model.clone(), provider)
-        };
-        let owner = task.identity.owner_user_id;
-        let conv = task.identity.conversation_id.clone();
-        let task_id = task.identity.task_id.clone();
-        let usage_client = Arc::clone(client);
-        Ok(Arc::new(
-            ProviderCompactionSummarizer::new(summary_provider, summary_model).with_usage_hook(
-                Arc::new(move |used_model, usage| {
-                    let prompt = usage
-                        .get("prompt_tokens")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0);
-                    let completion = usage
-                        .get("completion_tokens")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0);
-                    let ts_ms = now_unix_ms();
-                    let record_key = format!("u{owner}:{conv}:{ts_ms}");
-                    let put_payload = json!({
-                        "namespace": "compaction_usage_v1",
-                        "key": record_key,
-                        "value": {
-                            "ownerUserId": owner,
-                            "conversationId": conv,
-                            "taskId": task_id,
-                            "model": used_model,
-                            "promptTokens": prompt,
-                            "completionTokens": completion,
-                            "recordedAtMs": ts_ms,
-                        },
-                    });
-                    let cmd_id = format!("compaction-usage:{task_id}:{ts_ms}");
-                    let _ = usage_client.command(
-                        "record.put",
-                        put_payload.as_object(),
-                        Some(&cmd_id),
-                        None,
-                    );
-                }),
-            ),
-        ))
+    ) -> Arc<dyn CompactionSummarizer> {
+        Arc::new(LazyCompactionSummarizer::new(LazyCompactionSpec::capture(
+            self, task, client,
+        )))
     }
 
     pub fn install_router_project(&self, factory: Arc<RouterProjectFactory>) {
@@ -981,7 +1119,11 @@ impl NativeEnginePortsFactory {
                                 "value": projection.next_baseline,
                                 "expected_version": expected_ver,
                             });
-                            let cmd_id = format!("tool-baseline:{}", task.identity.attempt_id);
+                            let cmd_id = tool_baseline_command_id(
+                                &task.identity.attempt_id,
+                                expected_ver,
+                                &projection.next_baseline,
+                            );
                             let _ = client.command(
                                 "record.put",
                                 put_p.as_object(),
@@ -1204,7 +1346,12 @@ impl NativeEnginePortsFactory {
     }
 }
 
-fn ledger_config(task: &StartRequest, role: SessionRole, frame_id: u64) -> LedgerStorageConfig {
+fn ledger_config(
+    task: &StartRequest,
+    role: SessionRole,
+    frame_id: u64,
+    tool_tokens: u64,
+) -> LedgerStorageConfig {
     let window = task
         .context
         .get("contextWindow")
@@ -1221,13 +1368,6 @@ fn ledger_config(task: &StartRequest, role: SessionRole, frame_id: u64) -> Ledge
                 .map(tofu_core_rs::engine::agent_runner::default_turn_max_tokens)
                 .unwrap_or(4096)
         });
-    let tool_tokens = tofu_core_rs::engine::context::estimate_tool_schemas_tokens(
-        task.context
-            .get("provider")
-            .and_then(|p| p.get("tools"))
-            .and_then(Value::as_array)
-            .map(Vec::as_slice),
-    );
     let system_tokens: u64 = task
         .messages
         .iter()
@@ -1631,7 +1771,11 @@ impl EnginePortsFactory for NativeEnginePortsFactory {
                         "updatedAtMs": now,
                     },
                 });
-                let cmd_id = format!("channel-outbox-wake:{owner}:{now}");
+                let nonce = next_command_nonce();
+                let cmd_id = format!(
+                    "channel-outbox-wake:{owner}:{now}:{}:{nonce}",
+                    std::process::id()
+                );
                 let _ =
                     client_ref.command("record.put", wake_payload.as_object(), Some(&cmd_id), None);
             }));
@@ -1778,7 +1922,14 @@ impl EnginePortsFactory for NativeEnginePortsFactory {
         if let Some((proj, disclosed)) = lifecycle_projection {
             tools = tools.with_lifecycle_projection(&proj, &disclosed);
         }
-        let config = ledger_config(task, role, frame_id);
+        let tool_schema_tokens = estimate_tool_schemas_tokens(
+            task.context
+                .get("provider")
+                .and_then(|p| p.get("tools"))
+                .and_then(Value::as_array)
+                .map(Vec::as_slice),
+        );
+        let config = ledger_config(task, role, frame_id, tool_schema_tokens);
         // The unified context ledger (`turn.ledger.*` / `turn.compaction.*` /
         // `turn.frame.fold` / `turn.rule_board.mutate`) runs through the shared
         // `tofu-compaction::context_ledger` engine on TofuDB, SQLite, and
@@ -1788,7 +1939,7 @@ impl EnginePortsFactory for NativeEnginePortsFactory {
                 // One process-wide compaction pool shared across all tasks on
                 // this host; each task holds only a lightweight scoped handle
                 // whose Drop never blocks or stops in-flight archival seals.
-                let summarizer = self.compaction_summarizer(task, client)?;
+                let summarizer = self.compaction_summarizer(task, client);
                 let compaction_events = self.push_hub.as_ref().map(|hub| {
                     push_compaction_event_hook(Arc::clone(hub), task.identity.owner_user_id)
                 });
@@ -1845,13 +1996,7 @@ impl EnginePortsFactory for NativeEnginePortsFactory {
                 let mut cfg =
                     ContextBudgetConfig::new(&task.identity.conversation_id, window, max_output)
                         .with_model(task.model.clone(), provider_id);
-                cfg.tool_schema_tokens = estimate_tool_schemas_tokens(
-                    task.context
-                        .get("provider")
-                        .and_then(|p| p.get("tools"))
-                        .and_then(Value::as_array)
-                        .map(Vec::as_slice),
-                );
+                cfg.tool_schema_tokens = tool_schema_tokens;
                 cfg.max_inline_tool_chars = task
                     .context
                     .get("maxInlineToolChars")
@@ -1915,6 +2060,30 @@ fn config_dir(data_root: &Path) -> PathBuf {
     } else {
         data_root.to_path_buf()
     }
+}
+
+static COMMAND_ID_NONCE: AtomicU64 = AtomicU64::new(1);
+
+fn next_command_nonce() -> u64 {
+    COMMAND_ID_NONCE.fetch_add(1, AtomicOrdering::Relaxed)
+}
+
+fn payload_hash_prefix(value: &Value) -> String {
+    let mut hasher = Sha256::new();
+    if let Ok(bytes) = serde_json::to_vec(value) {
+        hasher.update(&bytes);
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(16);
+    for byte in &digest[..8] {
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
+fn tool_baseline_command_id(attempt_id: &str, expected_ver: u64, next_baseline: &Value) -> String {
+    let payload_hash = payload_hash_prefix(next_baseline);
+    format!("tool-baseline:{attempt_id}:{expected_ver}:{payload_hash}")
 }
 
 fn now_unix_ms() -> u64 {
@@ -2052,5 +2221,68 @@ mod tests {
         assert!(proj.wire_extras.contains_key("_executable_tool_catalog"));
         assert!(proj.wire_extras.contains_key("_tool_wire_catalog"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lazy_compaction_summarizer_defers_resolution_and_strips_messages_and_tools() {
+        let cfg = ClientConfig::new("127.0.0.1", 1, b"0123456789abcdef0123456789abcdef", 7, None);
+        let client = Arc::new(StorageV2Client::new(cfg).unwrap());
+        let dir = std::env::temp_dir().join(format!("tofu-lazy-compaction-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let factory = NativeEnginePortsFactory::new(NativeEngineConfig {
+            data_root: dir.clone(),
+            storage_client: Some(Arc::clone(&client)),
+            default_provider_base_url: Some("http://127.0.0.1:1/v1".into()),
+            default_provider_api_key: Some("k".into()),
+            default_protocol: Some("openai".into()),
+        });
+        let task = StartRequest {
+            identity: TaskIdentity {
+                owner_user_id: 7,
+                task_id: "t-lazy".into(),
+                conversation_id: "conv-lazy".into(),
+                turn_id: "turn-1".into(),
+                attempt_id: "att-1".into(),
+            },
+            model: "gpt-4.1".into(),
+            fallback_model: Some("gpt-4.1-mini".into()),
+            auto_turn_retry_max: 0,
+            messages: vec![tofu_core_rs::engine::types::Message::text(
+                tofu_core_rs::engine::types::Role::User,
+                "large prompt body that must never be cloned into compaction spec",
+            )],
+            content: "large assistant body".into(),
+            base_revision: 0,
+            context: json!({
+                "provider": {
+                    "baseUrl": "http://127.0.0.1:1/v1",
+                    "reasoning": {"effort": "high"},
+                    "tools": [{"type": "function", "function": {"name": "read_file"}}]
+                }
+            }),
+        };
+        let spec = LazyCompactionSpec::capture(&factory, &task, &client);
+        assert!(spec.fallback_context["provider"].get("tools").is_none());
+        assert!(spec.fallback_context["provider"].get("reasoning").is_none());
+        assert_eq!(spec.fallback_context["provider"]["maxTokens"], 2048);
+
+        let lazy = LazyCompactionSummarizer::new(spec);
+        // Resolution must remain uninitialized until a compaction ticket runs.
+        assert!(lazy.resolved.get().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tool_baseline_command_id_changes_with_payload_or_version_and_is_idempotent() {
+        let b1 = json!({"tools": ["read_file"]});
+        let b2 = json!({"tools": ["read_file", "write_file"]});
+        let id_a = tool_baseline_command_id("att-1", 0, &b1);
+        let id_a_repeat = tool_baseline_command_id("att-1", 0, &b1);
+        let id_b = tool_baseline_command_id("att-1", 0, &b2);
+        let id_v1 = tool_baseline_command_id("att-1", 1, &b1);
+        assert_eq!(id_a, id_a_repeat);
+        assert_ne!(id_a, id_b);
+        assert_ne!(id_a, id_v1);
+        assert_ne!(next_command_nonce(), next_command_nonce());
     }
 }

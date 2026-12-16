@@ -1,18 +1,23 @@
-//! Pure-Rust lazy JSON-RPC 2.0 LSP client & `code_symbols` tool.
+//! Pure-Rust lazy JSON-RPC 2.0 LSP 3.17 client & `code_symbols` tool.
 //!
-//! Spawns language servers on demand when installed on PATH (`rust-analyzer`,
-//! `typescript-language-server`, `pyright-langserver`, `gopls`, `clangd`),
-//! maintains per-`(canonical_workspace, language)` sessions, feeds live
-//! `textDocument/publishDiagnostics` feedback after `edit_file`/`write_file`,
-//! supports semantic refactoring (`rename` with atomic confined `WorkspaceEdit`,
-//! `code_action`) and call-graph traversal (`call_hierarchy_incoming`,
-//! `call_hierarchy_outgoing`), and seamlessly falls back to pure-Rust AST
-//! code intelligence (`ast_parser.rs` + `repo_map.rs`) when no LSP binary is
-//! installed.
+//! Discovers language servers from repo-local toolchains (`node_modules/.bin`,
+//! `.venv/bin`, `venv/bin`, `.cargo/bin`), `tofu.toolchains.json` bin paths,
+//! and system `PATH` (`rust-analyzer`, `typescript-language-server`, `vtsls`,
+//! `basedpyright-langserver`, `pyright-langserver`, `ruff server`, `gopls`,
+//! `clangd`, `zls`, `jdtls`).
+//!
+//! Tracks `$/progress` workDone readiness, executes deterministic LSP 3.17
+//! `textDocument/diagnostic` pull (with `relatedDocuments` & `workspace/diagnostic`
+//! support), surfaces workspace-wide newly-introduced cross-file diagnostics
+//! deltas on edits, runs pure-Rust TOML/YAML/JSON + `CcdbCache` C/C++ + fast
+//! cold compiler/syntax fallbacks when no warm LSP confirmed clean, reaps idle
+//! and deleted-worktree LSP sessions under `ResourceClass::Retention` hygiene,
+//! and falls back seamlessly to pure-Rust AST intelligence (`ast_parser.rs` +
+//! `repo_map.rs`).
 
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -27,7 +32,7 @@ use serde_json::{json, Map, Value};
 use super::ast_parser::{
     check_syntax_for_path, extract_doc_comment, parse_file, Language, SymbolNode,
 };
-use super::command::execute_native_program_with_env;
+use super::command::{default_toolchain_tmp_roots, execute_native_program_with_env};
 use super::fs_ops::{
     atomic_write_file, looks_binary, resolve_confined_path, workspace_relative_display,
     FileEditMutex,
@@ -35,8 +40,12 @@ use super::fs_ops::{
 use super::repo_map::{index_workspace_ast, IndexedSourceFile};
 use crate::engine::cancel::CancelToken;
 
+/// Protocol liveness deadline for JSON-RPC requests and push-only diagnostic updates.
 const LSP_REQUEST_TIMEOUT: Duration = Duration::from_millis(2500);
-const LSP_DIAGNOSTIC_WAIT: Duration = Duration::from_millis(450);
+/// `ResourceClass::Retention` idle sweep period aligned with `TOFU_EXECUTOR_IDLE_SECONDS`
+/// (`contracts/resource_policy_v1.json`). Evict-only hygiene; never caps active work.
+const DEFAULT_LSP_IDLE_RETENTION: Duration = Duration::from_secs(600);
+const RETENTION_SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum LspLang {
@@ -45,6 +54,8 @@ enum LspLang {
     Python,
     Go,
     Cpp,
+    Zig,
+    Java,
 }
 
 impl LspLang {
@@ -61,7 +72,11 @@ impl LspLang {
             }
             Some("py" | "pyi") => Some(Self::Python),
             Some("go") => Some(Self::Go),
-            Some("c" | "cc" | "cpp" | "cxx" | "h" | "hh" | "hpp" | "hxx") => Some(Self::Cpp),
+            Some("c" | "cc" | "cpp" | "cxx" | "c++" | "h" | "hh" | "hpp" | "hxx" | "h++") => {
+                Some(Self::Cpp)
+            }
+            Some("zig" | "zon") => Some(Self::Zig),
+            Some("java") => Some(Self::Java),
             _ => None,
         }
     }
@@ -73,16 +88,27 @@ impl LspLang {
             Self::Python => "python",
             Self::Go => "go",
             Self::Cpp => "cpp",
+            Self::Zig => "zig",
+            Self::Java => "java",
         }
     }
 
-    fn server_command(self) -> (&'static str, &'static [&'static str]) {
+    fn server_candidates(self) -> &'static [(&'static str, &'static [&'static str])] {
         match self {
-            Self::Rust => ("rust-analyzer", &[]),
-            Self::TypeScript => ("typescript-language-server", &["--stdio"]),
-            Self::Python => ("pyright-langserver", &["--stdio"]),
-            Self::Go => ("gopls", &[]),
-            Self::Cpp => ("clangd", &[]),
+            Self::Rust => &[("rust-analyzer", &[])],
+            Self::TypeScript => &[
+                ("typescript-language-server", &["--stdio"]),
+                ("vtsls", &["--stdio"]),
+            ],
+            Self::Python => &[
+                ("basedpyright-langserver", &["--stdio"]),
+                ("pyright-langserver", &["--stdio"]),
+                ("ruff", &["server"]),
+            ],
+            Self::Go => &[("gopls", &[])],
+            Self::Cpp => &[("clangd", &[])],
+            Self::Zig => &[("zls", &[])],
+            Self::Java => &[("jdtls", &[])],
         }
     }
 }
@@ -96,11 +122,210 @@ pub struct LspDiagnostic {
     pub raw: Value,
 }
 
+#[derive(Debug, Clone, Default)]
+struct LspCapabilities {
+    document_symbol: bool,
+    definition: bool,
+    references: bool,
+    workspace_symbol: bool,
+    hover: bool,
+    rename: bool,
+    prepare_rename: bool,
+    code_action: bool,
+    code_action_resolve: bool,
+    call_hierarchy: bool,
+    diagnostic_provider: bool,
+    inter_file_dependencies: bool,
+    workspace_diagnostics: bool,
+    diagnostic_identifier: Option<String>,
+}
+
+fn provider_enabled(val: &Value) -> bool {
+    match val {
+        Value::Bool(b) => *b,
+        Value::Object(_) => true,
+        _ => false,
+    }
+}
+
+impl LspCapabilities {
+    fn update_from_server_capabilities(&mut self, caps: &Value) {
+        if let Some(v) = caps.get("documentSymbolProvider") {
+            self.document_symbol = provider_enabled(v);
+        }
+        if let Some(v) = caps.get("definitionProvider") {
+            self.definition = provider_enabled(v);
+        }
+        if let Some(v) = caps.get("referencesProvider") {
+            self.references = provider_enabled(v);
+        }
+        if let Some(v) = caps.get("workspaceSymbolProvider") {
+            self.workspace_symbol = provider_enabled(v);
+        }
+        if let Some(v) = caps.get("hoverProvider") {
+            self.hover = provider_enabled(v);
+        }
+        if let Some(v) = caps.get("renameProvider") {
+            self.rename = provider_enabled(v);
+            self.prepare_rename = v
+                .get("prepareProvider")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+        }
+        if let Some(v) = caps.get("codeActionProvider") {
+            self.code_action = provider_enabled(v);
+            self.code_action_resolve = v
+                .get("resolveProvider")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+        }
+        if let Some(v) = caps.get("callHierarchyProvider") {
+            self.call_hierarchy = provider_enabled(v);
+        }
+        if let Some(v) = caps.get("diagnosticProvider") {
+            self.update_from_diagnostic_provider(v);
+        }
+    }
+
+    fn apply_dynamic_registration(&mut self, method: &str, opts: Option<&Value>) {
+        match method {
+            "textDocument/documentSymbol" => self.document_symbol = true,
+            "textDocument/definition" => self.definition = true,
+            "textDocument/references" => self.references = true,
+            "workspace/symbol" => self.workspace_symbol = true,
+            "textDocument/hover" => self.hover = true,
+            "textDocument/rename" => {
+                self.rename = true;
+                if let Some(o) = opts {
+                    self.prepare_rename = o
+                        .get("prepareProvider")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(self.prepare_rename);
+                }
+            }
+            "textDocument/codeAction" => {
+                self.code_action = true;
+                if let Some(o) = opts {
+                    self.code_action_resolve = o
+                        .get("resolveProvider")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(self.code_action_resolve);
+                }
+            }
+            "textDocument/prepareCallHierarchy" => self.call_hierarchy = true,
+            "textDocument/diagnostic" => {
+                if let Some(o) = opts {
+                    self.update_from_diagnostic_provider(o);
+                } else {
+                    self.diagnostic_provider = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn apply_dynamic_unregistration(&mut self, method: &str) {
+        match method {
+            "textDocument/documentSymbol" => self.document_symbol = false,
+            "textDocument/definition" => self.definition = false,
+            "textDocument/references" => self.references = false,
+            "workspace/symbol" => self.workspace_symbol = false,
+            "textDocument/hover" => self.hover = false,
+            "textDocument/rename" => {
+                self.rename = false;
+                self.prepare_rename = false;
+            }
+            "textDocument/codeAction" => {
+                self.code_action = false;
+                self.code_action_resolve = false;
+            }
+            "textDocument/prepareCallHierarchy" => self.call_hierarchy = false,
+            "textDocument/diagnostic" => {
+                self.diagnostic_provider = false;
+                self.workspace_diagnostics = false;
+                self.inter_file_dependencies = false;
+                self.diagnostic_identifier = None;
+            }
+            _ => {}
+        }
+    }
+
+    fn update_from_diagnostic_provider(&mut self, val: &Value) {
+        match val {
+            Value::Bool(enabled) => {
+                self.diagnostic_provider = *enabled;
+                if !enabled {
+                    self.inter_file_dependencies = false;
+                    self.workspace_diagnostics = false;
+                    self.diagnostic_identifier = None;
+                }
+            }
+            Value::Object(obj) => {
+                self.diagnostic_provider = true;
+                self.inter_file_dependencies = obj
+                    .get("interFileDependencies")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                self.workspace_diagnostics = obj
+                    .get("workspaceDiagnostics")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                self.diagnostic_identifier = obj
+                    .get("identifier")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+            }
+            _ => {}
+        }
+    }
+}
+
 struct LspSharedState {
     pending: HashMap<i64, Value>,
     diagnostics: HashMap<String, (u64, Vec<LspDiagnostic>)>,
+    diag_result_ids: HashMap<String, String>,
     diag_epoch: u64,
+    active_progress_tokens: HashSet<String>,
+    server_quiescent: Option<bool>,
+    capabilities: LspCapabilities,
     closed: bool,
+}
+
+impl LspSharedState {
+    fn is_indexing(&self) -> bool {
+        !self.active_progress_tokens.is_empty() || self.server_quiescent == Some(false)
+    }
+}
+
+enum LspRpcError {
+    ServerError {
+        code: i64,
+        message: String,
+        raw: Value,
+    },
+    TimedOut(String),
+    Closed,
+    Transport(String),
+}
+
+impl LspRpcError {
+    fn to_string_message(&self, method: &str) -> String {
+        match self {
+            Self::ServerError { raw, .. } => format!("LSP {method} error: {raw}"),
+            Self::TimedOut(msg) => msg.clone(),
+            Self::Closed => "LSP server exited".to_owned(),
+            Self::Transport(msg) => msg.clone(),
+        }
+    }
+}
+
+enum PullDiagOutcome {
+    Pulled,
+    Unsupported,
+    Indexing,
+    TimedOut,
+    Closed,
 }
 
 struct LspSession {
@@ -110,6 +335,7 @@ struct LspSession {
     doc_versions: Mutex<HashMap<String, i64>>,
     state: Arc<(Mutex<LspSharedState>, Condvar)>,
     initialized: Mutex<bool>,
+    last_active: Mutex<Instant>,
 }
 
 fn write_lsp_frame(stdin: &Mutex<ChildStdin>, msg: &Value) -> Result<(), String> {
@@ -162,8 +388,18 @@ fn build_server_request_reply(method: &str, params: Option<&Value>, id: Value) -
 
 impl LspSession {
     fn spawn(workspace: &Path, lang: LspLang) -> Result<Arc<Self>, String> {
-        let (bin, args) = lang.server_command();
-        Self::spawn_command(workspace, bin, args, lang.language_id())
+        let tmp_roots = default_toolchain_tmp_roots(&BTreeMap::new());
+        let (bin, args, env_updates) = discover_lsp_server_for_lang(workspace, lang, &tmp_roots)
+            .ok_or_else(|| format!("no LSP server binary installed for {}", lang.language_id()))?;
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let bin_str = bin.to_string_lossy();
+        Self::spawn_command_with_env(
+            workspace,
+            &bin_str,
+            &arg_refs,
+            lang.language_id(),
+            &env_updates,
+        )
     }
 
     fn spawn_command(
@@ -172,12 +408,26 @@ impl LspSession {
         args: &[&str],
         lang_id: &str,
     ) -> Result<Arc<Self>, String> {
-        let mut child = Command::new(bin)
-            .args(args)
+        Self::spawn_command_with_env(workspace, bin, args, lang_id, &BTreeMap::new())
+    }
+
+    fn spawn_command_with_env(
+        workspace: &Path,
+        bin: &str,
+        args: &[&str],
+        lang_id: &str,
+        extra_env: &BTreeMap<String, String>,
+    ) -> Result<Arc<Self>, String> {
+        let mut cmd = Command::new(bin);
+        cmd.args(args)
             .current_dir(workspace)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::null());
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        let mut child = cmd
             .spawn()
             .map_err(|e| format!("failed spawning {bin}: {e}"))?;
         let stdin = child
@@ -194,7 +444,11 @@ impl LspSession {
             Mutex::new(LspSharedState {
                 pending: HashMap::new(),
                 diagnostics: HashMap::new(),
+                diag_result_ids: HashMap::new(),
                 diag_epoch: 0,
+                active_progress_tokens: HashSet::new(),
+                server_quiescent: None,
+                capabilities: LspCapabilities::default(),
                 closed: false,
             }),
             Condvar::new(),
@@ -213,45 +467,101 @@ impl LspSession {
             doc_versions: Mutex::new(HashMap::new()),
             state,
             initialized: Mutex::new(false),
+            last_active: Mutex::new(Instant::now()),
         });
         session.initialize(workspace)?;
         Ok(session)
     }
 
+    fn touch(&self) {
+        let mut last = self.last_active.lock().unwrap_or_else(|e| e.into_inner());
+        *last = Instant::now();
+    }
+
+    fn idle_duration(&self) -> Duration {
+        self.last_active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .elapsed()
+    }
+
+    fn is_indexing(&self) -> bool {
+        self.state
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_indexing()
+    }
+
+    fn capabilities(&self) -> LspCapabilities {
+        self.state
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .capabilities
+            .clone()
+    }
+
+    fn supports_pull_diagnostics(&self) -> bool {
+        self.capabilities().diagnostic_provider
+    }
+
     fn send_json(&self, msg: &Value) -> Result<(), String> {
+        self.touch();
         write_lsp_frame(&self.stdin, msg)
     }
 
-    fn request(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, String> {
+    fn request_raw(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, LspRpcError> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         self.send_json(&json!({
             "jsonrpc": "2.0",
             "id": id,
             "method": method,
             "params": params,
-        }))?;
+        }))
+        .map_err(LspRpcError::Transport)?;
         let (lock, cv) = &*self.state;
         let deadline = Instant::now() + timeout;
         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if let Some(resp) = guard.pending.remove(&id) {
                 if let Some(err) = resp.get("error") {
-                    return Err(format!("LSP {method} error: {err}"));
+                    let code = err.get("code").and_then(Value::as_i64).unwrap_or(0);
+                    let message = err
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    return Err(LspRpcError::ServerError {
+                        code,
+                        message,
+                        raw: err.clone(),
+                    });
                 }
                 return Ok(resp.get("result").cloned().unwrap_or(Value::Null));
             }
             if guard.closed {
-                return Err("LSP server exited".into());
+                return Err(LspRpcError::Closed);
             }
             let now = Instant::now();
             if now >= deadline {
-                return Err(format!("LSP {method} timed out"));
+                return Err(LspRpcError::TimedOut(format!("LSP {method} timed out")));
             }
             let (g, _) = cv
                 .wait_timeout(guard, deadline - now)
                 .unwrap_or_else(|e| e.into_inner());
             guard = g;
         }
+    }
+
+    fn request(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, String> {
+        self.request_raw(method, params, timeout)
+            .map_err(|err| err.to_string_message(method))
     }
 
     fn notify(&self, method: &str, params: Value) -> Result<(), String> {
@@ -264,20 +574,30 @@ impl LspSession {
 
     fn initialize(&self, workspace: &Path) -> Result<(), String> {
         let root_uri = path_to_file_uri(workspace);
-        let _ = self.request(
+        let init_result = self.request(
             "initialize",
             json!({
                 "processId": std::process::id(),
                 "rootUri": root_uri,
                 "capabilities": {
+                    "window": {
+                        "workDoneProgress": true
+                    },
                     "workspace": {
                         "workspaceEdit": {
                             "documentChanges": true,
                             "resourceOperations": ["create", "rename", "delete"]
+                        },
+                        "diagnostics": {
+                            "refreshSupport": true
                         }
                     },
                     "textDocument": {
                         "publishDiagnostics": {},
+                        "diagnostic": {
+                            "dynamicRegistration": false,
+                            "relatedDocumentSupport": true
+                        },
                         "documentSymbol": {"hierarchicalDocumentSymbolSupport": true},
                         "hover": {"contentFormat": ["plaintext", "markdown"]},
                         "rename": {"prepareSupport": true},
@@ -301,16 +621,20 @@ impl LspSession {
                     }
                 }
             }),
-            Duration::from_millis(2500),
+            LSP_REQUEST_TIMEOUT,
         )?;
-        self.notify("initialized", json!({}))?;
-        if let Ok(mut init) = self.initialized.lock() {
-            *init = true;
+        if let Some(caps) = init_result.get("capabilities") {
+            let mut guard = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
+            guard.capabilities.update_from_server_capabilities(caps);
         }
+        self.notify("initialized", json!({}))?;
+        let mut init = self.initialized.lock().unwrap_or_else(|e| e.into_inner());
+        *init = true;
         Ok(())
     }
 
     fn sync_document(&self, path: &Path, lang: LspLang, text: &str) -> Result<String, String> {
+        self.touch();
         let uri = path_to_file_uri(path);
         let mut versions = self.doc_versions.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(ver) = versions.get_mut(&uri) {
@@ -356,28 +680,148 @@ impl LspSession {
         Ok(uri)
     }
 
-    fn wait_diagnostics(&self, uri: &str, since_epoch: u64, wait: Duration) -> Vec<LspDiagnostic> {
+    /// Deterministic LSP 3.17 `textDocument/diagnostic` pull (with `relatedDocuments`
+    /// and optional `workspace/diagnostic` ingestion into `state.diagnostics`).
+    fn pull_document_diagnostics(&self, uri: &str, pull_workspace: bool) -> PullDiagOutcome {
+        let (supports_pull, identifier, workspace_diags, prev_result_id, indexing, closed) = {
+            let guard = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                guard.capabilities.diagnostic_provider,
+                guard.capabilities.diagnostic_identifier.clone(),
+                guard.capabilities.workspace_diagnostics,
+                guard.diag_result_ids.get(uri).cloned(),
+                guard.is_indexing(),
+                guard.closed,
+            )
+        };
+        if closed {
+            return PullDiagOutcome::Closed;
+        }
+        if indexing {
+            return PullDiagOutcome::Indexing;
+        }
+        if !supports_pull {
+            return PullDiagOutcome::Unsupported;
+        }
+
+        let mut params = Map::new();
+        params.insert("textDocument".to_owned(), json!({"uri": uri}));
+        if let Some(ref ident) = identifier {
+            params.insert("identifier".to_owned(), Value::String(ident.clone()));
+        }
+        if let Some(prev) = prev_result_id {
+            params.insert("previousResultId".to_owned(), Value::String(prev));
+        }
+
+        match self.request_raw(
+            "textDocument/diagnostic",
+            Value::Object(params),
+            LSP_REQUEST_TIMEOUT,
+        ) {
+            Ok(result) => {
+                let (lock, cv) = &*self.state;
+                let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                ingest_document_diagnostic_report(&mut guard, uri, &result);
+                if let Some(related) = result.get("relatedDocuments").and_then(Value::as_object) {
+                    for (other_uri, report) in related {
+                        ingest_document_diagnostic_report(&mut guard, other_uri, report);
+                    }
+                }
+                cv.notify_all();
+                drop(guard);
+
+                if pull_workspace && workspace_diags && !self.is_indexing() {
+                    let prev_ids: Vec<Value> = {
+                        let guard = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
+                        guard
+                            .diag_result_ids
+                            .iter()
+                            .map(|(u, v)| json!({"uri": u, "value": v}))
+                            .collect()
+                    };
+                    let mut ws_params = Map::new();
+                    ws_params.insert("previousResultIds".to_owned(), Value::Array(prev_ids));
+                    if let Some(ref ident) = identifier {
+                        ws_params.insert("identifier".to_owned(), Value::String(ident.clone()));
+                    }
+                    if let Ok(ws_res) = self.request_raw(
+                        "workspace/diagnostic",
+                        Value::Object(ws_params),
+                        LSP_REQUEST_TIMEOUT,
+                    ) {
+                        if let Some(items) = ws_res.get("items").and_then(Value::as_array) {
+                            let (lock, cv) = &*self.state;
+                            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            for item in items {
+                                if let Some(item_uri) = item.get("uri").and_then(Value::as_str) {
+                                    ingest_document_diagnostic_report(&mut guard, item_uri, item);
+                                }
+                            }
+                            cv.notify_all();
+                        }
+                    }
+                }
+
+                PullDiagOutcome::Pulled
+            }
+            Err(LspRpcError::ServerError { code, message, .. }) => {
+                if code == -32601 || is_lsp_method_unsupported(&message) {
+                    let mut guard = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.capabilities.diagnostic_provider = false;
+                    return PullDiagOutcome::Unsupported;
+                }
+                if code == -32802 || code == -32801 || self.is_indexing() {
+                    return PullDiagOutcome::Indexing;
+                }
+                PullDiagOutcome::TimedOut
+            }
+            Err(LspRpcError::TimedOut(_)) => {
+                if self.is_indexing() {
+                    PullDiagOutcome::Indexing
+                } else {
+                    PullDiagOutcome::TimedOut
+                }
+            }
+            Err(LspRpcError::Closed | LspRpcError::Transport(_)) => PullDiagOutcome::Closed,
+        }
+    }
+
+    /// Wait on `Condvar` for a push-only server to publish fresh diagnostics for `uri`,
+    /// returning immediately when fresh diagnostics arrive, indexing begins, or the server closes.
+    fn wait_push_diagnostics(
+        &self,
+        uri: &str,
+        since_epoch: u64,
+        wait: Duration,
+    ) -> PushWaitOutcome {
         let (lock, cv) = &*self.state;
         let deadline = Instant::now() + wait;
         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         loop {
-            if let Some((ep, diags)) = guard.diagnostics.get(uri) {
-                if *ep > since_epoch {
-                    return diags.clone();
-                }
-            }
             if guard.closed {
-                break;
+                return PushWaitOutcome::Closed;
+            }
+            if guard.is_indexing() {
+                return PushWaitOutcome::Indexing;
+            }
+            if let Some((ep, _)) = guard.diagnostics.get(uri) {
+                if *ep > since_epoch {
+                    return PushWaitOutcome::Updated;
+                }
             }
             let now = Instant::now();
             if now >= deadline {
-                break;
+                return PushWaitOutcome::TimedOut;
             }
             let (g, _) = cv
                 .wait_timeout(guard, deadline - now)
                 .unwrap_or_else(|e| e.into_inner());
             guard = g;
         }
+    }
+
+    fn cached_diagnostics_for_uri(&self, uri: &str) -> Vec<LspDiagnostic> {
+        let guard = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
         guard
             .diagnostics
             .get(uri)
@@ -403,6 +847,93 @@ impl LspSession {
 
     fn is_closed(&self) -> bool {
         self.state.0.lock().map(|g| g.closed).unwrap_or(true)
+    }
+}
+
+enum PushWaitOutcome {
+    Updated,
+    Indexing,
+    TimedOut,
+    Closed,
+}
+
+fn parse_lsp_diagnostics_array(arr: &[Value]) -> Vec<LspDiagnostic> {
+    let mut parsed = Vec::new();
+    for item in arr {
+        let sev = match item.get("severity").and_then(Value::as_u64) {
+            Some(1) => "error",
+            Some(2) => "warning",
+            Some(3) => "info",
+            _ => "hint",
+        };
+        let line = item
+            .pointer("/range/start/line")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            + 1;
+        let col = item
+            .pointer("/range/start/character")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            + 1;
+        let message = item
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .lines()
+            .next()
+            .unwrap_or("")
+            .to_owned();
+        if !message.is_empty() {
+            parsed.push(LspDiagnostic {
+                line,
+                col,
+                severity: sev,
+                message,
+                raw: item.clone(),
+            });
+        }
+    }
+    parsed
+}
+
+fn ingest_document_diagnostic_report(guard: &mut LspSharedState, uri: &str, report: &Value) {
+    if let Some(result_id) = report.get("resultId").and_then(Value::as_str) {
+        if !result_id.is_empty() {
+            guard
+                .diag_result_ids
+                .insert(uri.to_owned(), result_id.to_owned());
+        }
+    }
+    let kind = report.get("kind").and_then(Value::as_str).unwrap_or("full");
+    match kind {
+        "unchanged" => {
+            guard.diag_epoch = guard.diag_epoch.saturating_add(1);
+            let ep = guard.diag_epoch;
+            if let Some(entry) = guard.diagnostics.get_mut(uri) {
+                entry.0 = ep;
+            } else {
+                guard.diagnostics.insert(uri.to_owned(), (ep, Vec::new()));
+            }
+        }
+        _ => {
+            let parsed = report
+                .get("items")
+                .and_then(Value::as_array)
+                .map(|arr| parse_lsp_diagnostics_array(arr))
+                .unwrap_or_default();
+            guard.diag_epoch = guard.diag_epoch.saturating_add(1);
+            let ep = guard.diag_epoch;
+            guard.diagnostics.insert(uri.to_owned(), (ep, parsed));
+        }
+    }
+}
+
+fn progress_token_key(val: &Value) -> Option<String> {
+    match val {
+        Value::String(s) if !s.is_empty() => Some(format!("s:{s}")),
+        Value::Number(n) => Some(format!("n:{n}")),
+        _ => None,
     }
 }
 
@@ -463,6 +994,43 @@ fn read_lsp_loop(
         let method = msg.get("method").and_then(Value::as_str);
         let has_id = msg.get("id").is_some_and(|v| !v.is_null());
         if let (Some(method), true) = (method, has_id) {
+            if method == "client/registerCapability" {
+                if let Some(regs) = msg
+                    .pointer("/params/registrations")
+                    .and_then(Value::as_array)
+                {
+                    let (lock, cv) = &*state;
+                    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    for reg in regs {
+                        if let Some(reg_method) = reg.get("method").and_then(Value::as_str) {
+                            guard
+                                .capabilities
+                                .apply_dynamic_registration(reg_method, reg.get("registerOptions"));
+                        }
+                    }
+                    cv.notify_all();
+                }
+            } else if method == "client/unregisterCapability" {
+                if let Some(unregs) = msg
+                    .pointer("/params/unregisterations")
+                    .and_then(Value::as_array)
+                {
+                    let (lock, cv) = &*state;
+                    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    for unreg in unregs {
+                        if let Some(unreg_method) = unreg.get("method").and_then(Value::as_str) {
+                            guard
+                                .capabilities
+                                .apply_dynamic_unregistration(unreg_method);
+                        }
+                    }
+                    cv.notify_all();
+                }
+            } else if method == "workspace/diagnostic/refresh" {
+                let (lock, _) = &*state;
+                let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                guard.diag_result_ids.clear();
+            }
             let req_id = msg.get("id").cloned().unwrap_or(Value::Null);
             let reply = build_server_request_reply(method, msg.get("params"), req_id);
             let _ = write_lsp_frame(&stdin, &reply);
@@ -478,49 +1046,37 @@ fn read_lsp_loop(
         } else if method == Some("textDocument/publishDiagnostics") {
             if let Some(params) = msg.get("params") {
                 if let Some(uri) = params.get("uri").and_then(Value::as_str) {
-                    let mut parsed = Vec::new();
-                    if let Some(arr) = params.get("diagnostics").and_then(Value::as_array) {
-                        for item in arr {
-                            let sev = match item.get("severity").and_then(Value::as_u64) {
-                                Some(1) => "error",
-                                Some(2) => "warning",
-                                Some(3) => "info",
-                                _ => "hint",
-                            };
-                            let line = item
-                                .pointer("/range/start/line")
-                                .and_then(Value::as_u64)
-                                .unwrap_or(0)
-                                + 1;
-                            let col = item
-                                .pointer("/range/start/character")
-                                .and_then(Value::as_u64)
-                                .unwrap_or(0)
-                                + 1;
-                            let message = item
-                                .get("message")
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .lines()
-                                .next()
-                                .unwrap_or("")
-                                .to_owned();
-                            if !message.is_empty() {
-                                parsed.push(LspDiagnostic {
-                                    line,
-                                    col,
-                                    severity: sev,
-                                    message,
-                                    raw: item.clone(),
-                                });
-                            }
-                        }
-                    }
-                    guard.diag_epoch += 1;
+                    let parsed = params
+                        .get("diagnostics")
+                        .and_then(Value::as_array)
+                        .map(|arr| parse_lsp_diagnostics_array(arr))
+                        .unwrap_or_default();
+                    guard.diag_epoch = guard.diag_epoch.saturating_add(1);
                     let ep = guard.diag_epoch;
                     guard.diagnostics.insert(uri.to_owned(), (ep, parsed));
                     cv.notify_all();
                 }
+            }
+        } else if method == Some("$/progress") {
+            if let Some(params) = msg.get("params") {
+                if let Some(tok) = params.get("token").and_then(progress_token_key) {
+                    match params.pointer("/value/kind").and_then(Value::as_str) {
+                        Some("begin" | "report") => {
+                            guard.active_progress_tokens.insert(tok);
+                            cv.notify_all();
+                        }
+                        Some("end") => {
+                            guard.active_progress_tokens.remove(&tok);
+                            cv.notify_all();
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        } else if method == Some("experimental/serverStatus") {
+            if let Some(quiescent) = msg.pointer("/params/quiescent").and_then(Value::as_bool) {
+                guard.server_quiescent = Some(quiescent);
+                cv.notify_all();
             }
         }
     }
@@ -634,11 +1190,71 @@ impl Drop for SpawnFlightGuard {
     }
 }
 
+fn ensure_lsp_retention_sweeper() {
+    static STARTED: OnceLock<()> = OnceLock::new();
+    let _ = STARTED.get_or_init(|| {
+        let _ = thread::Builder::new()
+            .name("tofu-lsp-retention".to_owned())
+            .spawn(|| loop {
+                thread::sleep(RETENTION_SWEEP_INTERVAL);
+                let _ = prune_lsp_sessions(Some(DEFAULT_LSP_IDLE_RETENTION));
+            });
+    });
+}
+
+/// `ResourceClass::Retention` hygiene sweep for pooled LSP sessions:
+/// evicts and terminates (via `LspSession::drop`) any session whose:
+/// 1. workspace/worktree root directory no longer exists on disk,
+/// 2. child process has already exited (`is_closed()`), or
+/// 3. idle duration meets or exceeds `idle_retention` (when supplied).
+///
+/// Evict-only hygiene: never caps or refuses active work (Principle 3).
+pub fn prune_lsp_sessions(idle_retention: Option<Duration>) -> usize {
+    let mut evicted: Vec<Arc<LspSession>> = Vec::new();
+    let mut removed_slots = 0usize;
+    {
+        let mut pool = lsp_pool().lock().unwrap_or_else(|e| e.into_inner());
+        let stale_keys: Vec<(PathBuf, LspLang)> = pool
+            .iter()
+            .filter_map(|(key, slot)| {
+                let root_deleted = !key.0.is_dir();
+                match slot {
+                    PoolSlot::Ready(sess) => {
+                        let idle_expired =
+                            idle_retention.is_some_and(|max_idle| sess.idle_duration() >= max_idle);
+                        (root_deleted || sess.is_closed() || idle_expired).then(|| key.clone())
+                    }
+                    PoolSlot::Spawning(_) => root_deleted.then(|| key.clone()),
+                }
+            })
+            .collect();
+        for key in stale_keys {
+            if let Some(slot) = pool.remove(&key) {
+                removed_slots += 1;
+                if let PoolSlot::Ready(sess) = slot {
+                    evicted.push(sess);
+                }
+            }
+        }
+    }
+    if let Ok(mut counts) = warm_trigger_counts().lock() {
+        counts.retain(|(root, _), _| root.is_dir());
+    }
+    // Drop evicted sessions strictly outside `lsp_pool()` lock so `child.kill()`/`wait()` never
+    // blocks concurrent LSP lookups.
+    drop(evicted);
+    removed_slots
+}
+
 fn get_warm_session(canonical_root: &Path, lang: LspLang) -> Option<Arc<LspSession>> {
+    let _ = prune_lsp_sessions(Some(DEFAULT_LSP_IDLE_RETENTION));
     let mut pool = lsp_pool().lock().ok()?;
     let key = (canonical_root.to_path_buf(), lang);
     match pool.get(&key) {
-        Some(PoolSlot::Ready(sess)) if !sess.is_closed() => Some(Arc::clone(sess)),
+        Some(PoolSlot::Ready(sess)) if !sess.is_closed() => {
+            sess.touch();
+            Some(Arc::clone(sess))
+        }
         Some(PoolSlot::Ready(_)) => {
             pool.remove(&key);
             None
@@ -648,6 +1264,7 @@ fn get_warm_session(canonical_root: &Path, lang: LspLang) -> Option<Arc<LspSessi
 }
 
 fn get_or_spawn_session(canonical_root: &Path, lang: LspLang) -> Option<Arc<LspSession>> {
+    let _ = prune_lsp_sessions(Some(DEFAULT_LSP_IDLE_RETENTION));
     let key = (canonical_root.to_path_buf(), lang);
     let waiter_to_join: Option<SpawnWaiter>;
     let my_waiter: SpawnWaiter;
@@ -655,6 +1272,7 @@ fn get_or_spawn_session(canonical_root: &Path, lang: LspLang) -> Option<Arc<LspS
         let mut pool = lsp_pool().lock().ok()?;
         match pool.get(&key) {
             Some(PoolSlot::Ready(sess)) if !sess.is_closed() => {
+                sess.touch();
                 return Some(Arc::clone(sess));
             }
             Some(PoolSlot::Spawning(existing)) => {
@@ -686,6 +1304,7 @@ fn get_or_spawn_session(canonical_root: &Path, lang: LspLang) -> Option<Arc<LspS
     if let Ok(mut pool) = lsp_pool().lock() {
         match &spawned {
             Some(sess) => {
+                ensure_lsp_retention_sweeper();
                 pool.insert(key, PoolSlot::Ready(Arc::clone(sess)));
             }
             None => {
@@ -706,26 +1325,204 @@ fn get_or_spawn_session(canonical_root: &Path, lang: LspLang) -> Option<Arc<LspS
     spawned
 }
 
-fn find_binary_on_path(bin: &str) -> Option<PathBuf> {
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn find_binary_in_dirs(bin: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
+    if Path::new(bin).is_absolute() {
+        let p = PathBuf::from(bin);
+        return is_executable_file(&p).then_some(p);
+    }
+    for dir in dirs {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
         let candidate = dir.join(bin);
-        if candidate.is_file() {
+        if is_executable_file(&candidate) {
             return Some(candidate);
         }
         #[cfg(windows)]
         {
-            let exe = dir.join(format!("{bin}.exe"));
-            if exe.is_file() {
-                return Some(exe);
+            for ext in ["exe", "cmd", "bat", "com"] {
+                let with_ext = dir.join(format!("{bin}.{ext}"));
+                if is_executable_file(&with_ext) {
+                    return Some(with_ext);
+                }
             }
         }
     }
     None
 }
 
-fn binary_on_path(bin: &str) -> bool {
-    find_binary_on_path(bin).is_some()
+struct WorkspaceToolchainSearch {
+    repo_local_dirs: Vec<PathBuf>,
+    tc_prepend_dirs: Vec<PathBuf>,
+    system_path_dirs: Vec<PathBuf>,
+    tc_append_dirs: Vec<PathBuf>,
+    env_updates: BTreeMap<String, String>,
+}
+
+impl WorkspaceToolchainSearch {
+    fn collect(workspace: &Path, tmp_roots: &[String]) -> Self {
+        let mut repo_local_dirs = vec![
+            workspace.join("node_modules").join(".bin"),
+            workspace.join(".venv").join("bin"),
+            workspace.join("venv").join("bin"),
+            workspace.join(".cargo").join("bin"),
+        ];
+        #[cfg(windows)]
+        {
+            repo_local_dirs.push(workspace.join(".venv").join("Scripts"));
+            repo_local_dirs.push(workspace.join("venv").join("Scripts"));
+        }
+        repo_local_dirs.retain(|d| d.is_dir());
+
+        let mut tc_prepend_dirs = Vec::new();
+        let mut tc_append_dirs = Vec::new();
+        let mut env_updates = BTreeMap::new();
+        let root_str = workspace.to_string_lossy();
+        if let Ok(Some(Value::Object(reg))) =
+            tofu_project::toolchains_core::load_registry(Some(root_str.as_ref()), tmp_roots)
+        {
+            for (_name, spec) in reg {
+                let loc = spec.get("location").and_then(Value::as_str).unwrap_or("");
+                if loc.is_empty() || !Path::new(loc).is_dir() {
+                    continue;
+                }
+                if let Some(arr) = spec.get("path").and_then(Value::as_array) {
+                    for item in arr {
+                        if let Some(rel) = item.as_str() {
+                            let joined =
+                                PathBuf::from(tofu_project::shlex_compat::posix_join(loc, rel));
+                            if joined.is_dir() {
+                                tc_prepend_dirs.push(joined);
+                            }
+                        }
+                    }
+                }
+                if let Some(arr) = spec.get("path_append").and_then(Value::as_array) {
+                    for item in arr {
+                        if let Some(rel) = item.as_str() {
+                            let joined =
+                                PathBuf::from(tofu_project::shlex_compat::posix_join(loc, rel));
+                            if joined.is_dir() {
+                                tc_append_dirs.push(joined);
+                            }
+                        }
+                    }
+                }
+                if let Some(env_obj) = spec.get("env").and_then(Value::as_object) {
+                    for (k, v) in env_obj {
+                        if let Some(vs) = v.as_str() {
+                            env_updates.insert(k.clone(), vs.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+
+        let system_path_dirs: Vec<PathBuf> = std::env::var_os("PATH")
+            .map(|p| std::env::split_paths(&p).collect())
+            .unwrap_or_default();
+
+        // Build augmented PATH so spawned servers & compilers see repo-local + toolchain bins.
+        let mut seen = HashSet::new();
+        let mut combined_dirs = Vec::new();
+        for dir in repo_local_dirs
+            .iter()
+            .chain(tc_prepend_dirs.iter())
+            .chain(system_path_dirs.iter())
+            .chain(tc_append_dirs.iter())
+        {
+            if seen.insert(dir.clone()) {
+                combined_dirs.push(dir.clone());
+            }
+        }
+        if let Ok(joined_path) = std::env::join_paths(&combined_dirs) {
+            env_updates.insert(
+                "PATH".to_owned(),
+                joined_path.to_string_lossy().into_owned(),
+            );
+        }
+
+        Self {
+            repo_local_dirs,
+            tc_prepend_dirs,
+            system_path_dirs,
+            tc_append_dirs,
+            env_updates,
+        }
+    }
+
+    fn find_binary(&self, bin: &str) -> Option<PathBuf> {
+        find_binary_in_dirs(bin, &self.repo_local_dirs)
+            .or_else(|| find_binary_in_dirs(bin, &self.tc_prepend_dirs))
+            .or_else(|| find_binary_in_dirs(bin, &self.system_path_dirs))
+            .or_else(|| find_binary_in_dirs(bin, &self.tc_append_dirs))
+    }
+
+    fn discover_for_lang(&self, lang: LspLang) -> Option<(PathBuf, Vec<String>)> {
+        let candidates = lang.server_candidates();
+        for tier in [
+            &self.repo_local_dirs,
+            &self.tc_prepend_dirs,
+            &self.system_path_dirs,
+            &self.tc_append_dirs,
+        ] {
+            for &(bin, args) in candidates {
+                if let Some(found) = find_binary_in_dirs(bin, tier) {
+                    return Some((found, args.iter().map(|s| (*s).to_owned()).collect()));
+                }
+            }
+        }
+        None
+    }
+}
+
+fn discover_lsp_server_for_lang(
+    workspace: &Path,
+    lang: LspLang,
+    tmp_roots: &[String],
+) -> Option<(PathBuf, Vec<String>, BTreeMap<String, String>)> {
+    let tc = WorkspaceToolchainSearch::collect(workspace, tmp_roots);
+    let (bin, args) = tc.discover_for_lang(lang)?;
+    Some((bin, args, tc.env_updates))
+}
+
+/// Discover the preferred LSP server binary and arguments for `(workspace, file)`,
+/// checking repo-local toolchains (`node_modules/.bin`, `.venv/bin`, `venv/bin`,
+/// `.cargo/bin`), `tofu.toolchains.json` bin paths, and system `PATH`.
+pub fn discover_lsp_server(workspace: &Path, file: &Path) -> Option<(PathBuf, Vec<String>)> {
+    let tmp_roots = default_toolchain_tmp_roots(&BTreeMap::new());
+    discover_lsp_server_with_tmp_roots(workspace, file, &tmp_roots)
+}
+
+/// Same as [`discover_lsp_server`] with explicit disallowed temporary root prefixes
+/// for `tofu.toolchains.json` validation (used by deterministic tests).
+pub fn discover_lsp_server_with_tmp_roots(
+    workspace: &Path,
+    file: &Path,
+    tmp_roots: &[String],
+) -> Option<(PathBuf, Vec<String>)> {
+    let lang = LspLang::from_path(file)?;
+    let root = fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+    let (bin, args, _) = discover_lsp_server_for_lang(&root, lang, tmp_roots)?;
+    Some((bin, args))
 }
 
 fn warm_trigger_counts() -> &'static Mutex<HashMap<(PathBuf, LspLang), u64>> {
@@ -781,6 +1578,7 @@ pub fn register_warm_session_with_command(
     let canonical_root = fs::canonicalize(workspace)
         .map_err(|err| format!("cannot canonicalize workspace: {err}"))?;
     let session = LspSession::spawn_command(&canonical_root, bin, args, lang.language_id())?;
+    ensure_lsp_retention_sweeper();
     let mut pool = lsp_pool()
         .lock()
         .map_err(|_| "LSP pool lock poisoned".to_owned())?;
@@ -798,6 +1596,7 @@ pub fn warm_session_async(workspace: &Path, edited_file: &Path) {
     let Ok(canonical_root) = fs::canonicalize(workspace) else {
         return;
     };
+    let _ = prune_lsp_sessions(Some(DEFAULT_LSP_IDLE_RETENTION));
     if let Ok(mut counts) = warm_trigger_counts().lock() {
         *counts.entry((canonical_root.clone(), lang)).or_insert(0) += 1;
     }
@@ -812,8 +1611,8 @@ pub fn warm_session_async(workspace: &Path, edited_file: &Path) {
             _ => {}
         }
     }
-    let (bin, _) = lang.server_command();
-    if !binary_on_path(bin) {
+    let tmp_roots = default_toolchain_tmp_roots(&BTreeMap::new());
+    if discover_lsp_server_for_lang(&canonical_root, lang, &tmp_roots).is_none() {
         return;
     }
     let _ = thread::Builder::new()
@@ -826,16 +1625,116 @@ pub fn warm_session_async(workspace: &Path, edited_file: &Path) {
 /// Outcome of querying a warm LSP server after a file mutation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PostEditLspStatus {
-    /// A warm LSP session checked the file and reported errors/warnings.
+    /// A warm LSP session checked the file (and/or workspace) and reported errors/warnings.
     WarmDiagnostics(String),
-    /// A warm LSP session checked the file and reported zero errors/warnings.
+    /// A warm LSP session completed checking and reported zero errors/warnings.
     WarmClean,
+    /// A warm LSP session is actively indexing (`$/progress` workDone in flight or non-quiescent)
+    /// and must NEVER masquerade as `WarmClean`.
+    Indexing,
+    /// A warm LSP session did not deliver fresh diagnostics before the protocol liveness deadline.
+    TimedOut,
     /// No warm LSP session was ready yet for this `(workspace, file_language)`.
     NotWarm,
 }
 
+type DiagFingerprint = (u64, u64, &'static str, String);
+
+fn diag_fingerprint(d: &LspDiagnostic) -> DiagFingerprint {
+    (d.line, d.col, d.severity, d.message.clone())
+}
+
+fn uri_to_confined_rel(canonical_root: &Path, uri: &str) -> Option<String> {
+    let rest = uri.strip_prefix("file://")?;
+    let decoded = percent_decode_uri_path(rest);
+    if decoded.is_empty() {
+        return None;
+    }
+    let candidate = PathBuf::from(&decoded);
+    let resolved = fs::canonicalize(&candidate).unwrap_or(candidate);
+    if !resolved.starts_with(canonical_root) {
+        return None;
+    }
+    Some(workspace_relative_display(canonical_root, &resolved))
+}
+
+fn collect_cross_file_delta(
+    guard: &LspSharedState,
+    canonical_root: &Path,
+    edited_uri: &str,
+    since_epoch: u64,
+    pre_other: &HashMap<String, HashSet<DiagFingerprint>>,
+) -> Vec<(String, u64, u64, &'static str, String)> {
+    let mut newly_introduced = Vec::new();
+    for (other_uri, (ep, diags)) in &guard.diagnostics {
+        if other_uri == edited_uri || *ep <= since_epoch {
+            continue;
+        }
+        let Some(other_rel) = uri_to_confined_rel(canonical_root, other_uri) else {
+            continue;
+        };
+        let prev_set = pre_other.get(other_uri);
+        for d in diags {
+            if !matches!(d.severity, "error" | "warning") {
+                continue;
+            }
+            let fp = diag_fingerprint(d);
+            if prev_set.is_some_and(|set| set.contains(&fp)) {
+                continue;
+            }
+            newly_introduced.push((
+                other_rel.clone(),
+                d.line,
+                d.col,
+                d.severity,
+                d.message.clone(),
+            ));
+        }
+    }
+    newly_introduced.sort();
+    newly_introduced.dedup();
+    newly_introduced
+}
+
+fn format_post_edit_lsp_report(
+    edited_rel: &str,
+    edited_diags: &[LspDiagnostic],
+    cross_file_new: &[(String, u64, u64, &'static str, String)],
+) -> Option<String> {
+    let important_edited: Vec<&LspDiagnostic> = edited_diags
+        .iter()
+        .filter(|d| matches!(d.severity, "error" | "warning"))
+        .collect();
+    if important_edited.is_empty() && cross_file_new.is_empty() {
+        return None;
+    }
+    let mut sections = Vec::new();
+    if !important_edited.is_empty() {
+        let mut block = format!("[LSP Diagnostics for {edited_rel}]");
+        for d in important_edited {
+            block.push_str(&format!(
+                "\n  {}:{}: [{}] {}",
+                d.line, d.col, d.severity, d.message
+            ));
+        }
+        sections.push(block);
+    }
+    if !cross_file_new.is_empty() {
+        let mut block =
+            format!("[LSP Cross-File Diagnostics (newly introduced after editing {edited_rel})]");
+        for (other_rel, line, col, sev, msg) in cross_file_new {
+            block.push_str(&format!("\n  {other_rel}:{line}:{col}: [{sev}] {msg}"));
+        }
+        sections.push(block);
+    }
+    Some(sections.join("\n"))
+}
+
 /// Check a warm LSP session for post-edit diagnostics without spawning a cold
-/// server synchronously.
+/// server synchronously. Uses deterministic LSP 3.17 `textDocument/diagnostic`
+/// pull (plus `relatedDocuments` & `workspace/diagnostic`) when advertised,
+/// tracks `$/progress` workDone readiness, and surfaces newly-introduced
+/// workspace-wide cross-file diagnostics deltas.
 pub fn post_edit_lsp_status(workspace: &Path, edited_file: &Path) -> PostEditLspStatus {
     let Some(lang) = LspLang::from_path(edited_file) else {
         return PostEditLspStatus::NotWarm;
@@ -843,33 +1742,122 @@ pub fn post_edit_lsp_status(workspace: &Path, edited_file: &Path) -> PostEditLsp
     let Ok(canonical_root) = fs::canonicalize(workspace) else {
         return PostEditLspStatus::NotWarm;
     };
+    let canonical_file =
+        fs::canonicalize(edited_file).unwrap_or_else(|_| edited_file.to_path_buf());
     let Some(session) = get_warm_session(&canonical_root, lang) else {
         return PostEditLspStatus::NotWarm;
     };
-    let Ok(text) = fs::read_to_string(edited_file) else {
-        return PostEditLspStatus::WarmClean;
-    };
-    let since = session.state.0.lock().map(|g| g.diag_epoch).unwrap_or(0);
-    let Ok(uri) = session.sync_document(edited_file, lang, &text) else {
+    let Ok(text) = fs::read_to_string(&canonical_file) else {
         return PostEditLspStatus::NotWarm;
     };
-    let diags = session.wait_diagnostics(&uri, since, LSP_DIAGNOSTIC_WAIT);
-    let important: Vec<&LspDiagnostic> = diags
-        .iter()
-        .filter(|d| matches!(d.severity, "error" | "warning"))
-        .collect();
-    if important.is_empty() {
-        return PostEditLspStatus::WarmClean;
+
+    let edited_uri = path_to_file_uri(&canonical_file);
+    let edited_rel = workspace_relative_display(&canonical_root, &canonical_file);
+
+    // Snapshot pre-edit epoch and all other workspace files' diagnostics BEFORE syncing.
+    let (since_epoch, pre_other) = {
+        let guard = session.state.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pre_map: HashMap<String, HashSet<DiagFingerprint>> = HashMap::new();
+        for (u, (_, diags)) in &guard.diagnostics {
+            if u != &edited_uri {
+                let fps: HashSet<DiagFingerprint> = diags
+                    .iter()
+                    .filter(|d| matches!(d.severity, "error" | "warning"))
+                    .map(diag_fingerprint)
+                    .collect();
+                pre_map.insert(u.clone(), fps);
+            }
+        }
+        (guard.diag_epoch, pre_map)
+    };
+
+    let Ok(uri) = session.sync_document(&canonical_file, lang, &text) else {
+        return PostEditLspStatus::NotWarm;
+    };
+
+    // Never masquerade an actively indexing server as `WarmClean`.
+    if session.is_indexing() {
+        return PostEditLspStatus::Indexing;
     }
-    let rel = workspace_relative_display(&canonical_root, edited_file);
-    let mut out = format!("[LSP Diagnostics for {rel}]");
-    for d in important {
-        out.push_str(&format!(
-            "\n  {}:{}: [{}] {}",
-            d.line, d.col, d.severity, d.message
-        ));
+
+    // 1. Prefer deterministic LSP 3.17 pull diagnostics when supported by the server.
+    match session.pull_document_diagnostics(&uri, true) {
+        PullDiagOutcome::Pulled => {
+            let guard = session.state.0.lock().unwrap_or_else(|e| e.into_inner());
+            let edited_diags = guard
+                .diagnostics
+                .get(&uri)
+                .map(|(_, d)| d.clone())
+                .unwrap_or_default();
+            let cross_file_new =
+                collect_cross_file_delta(&guard, &canonical_root, &uri, since_epoch, &pre_other);
+            let still_indexing = guard.is_indexing();
+            drop(guard);
+
+            if let Some(report) =
+                format_post_edit_lsp_report(&edited_rel, &edited_diags, &cross_file_new)
+            {
+                return PostEditLspStatus::WarmDiagnostics(report);
+            }
+            if still_indexing {
+                return PostEditLspStatus::Indexing;
+            }
+            return PostEditLspStatus::WarmClean;
+        }
+        PullDiagOutcome::Indexing => return PostEditLspStatus::Indexing,
+        PullDiagOutcome::Closed => return PostEditLspStatus::NotWarm,
+        PullDiagOutcome::TimedOut => {
+            let guard = session.state.0.lock().unwrap_or_else(|e| e.into_inner());
+            let cross_file_new =
+                collect_cross_file_delta(&guard, &canonical_root, &uri, since_epoch, &pre_other);
+            if let Some(report) = format_post_edit_lsp_report(&edited_rel, &[], &cross_file_new) {
+                return PostEditLspStatus::WarmDiagnostics(report);
+            }
+            return PostEditLspStatus::TimedOut;
+        }
+        PullDiagOutcome::Unsupported => {
+            // Fall through to push-only Condvar wait below.
+        }
     }
-    PostEditLspStatus::WarmDiagnostics(out)
+
+    // 2. Push-only fallback: wake immediately on fresh `publishDiagnostics`, indexing, or exit.
+    match session.wait_push_diagnostics(&uri, since_epoch, LSP_REQUEST_TIMEOUT) {
+        PushWaitOutcome::Updated => {
+            let guard = session.state.0.lock().unwrap_or_else(|e| e.into_inner());
+            let edited_diags = guard
+                .diagnostics
+                .get(&uri)
+                .map(|(_, d)| d.clone())
+                .unwrap_or_default();
+            let cross_file_new =
+                collect_cross_file_delta(&guard, &canonical_root, &uri, since_epoch, &pre_other);
+            let still_indexing = guard.is_indexing();
+            drop(guard);
+
+            if let Some(report) =
+                format_post_edit_lsp_report(&edited_rel, &edited_diags, &cross_file_new)
+            {
+                return PostEditLspStatus::WarmDiagnostics(report);
+            }
+            if still_indexing {
+                return PostEditLspStatus::Indexing;
+            }
+            PostEditLspStatus::WarmClean
+        }
+        PushWaitOutcome::Indexing => PostEditLspStatus::Indexing,
+        PushWaitOutcome::Closed => PostEditLspStatus::NotWarm,
+        PushWaitOutcome::TimedOut => {
+            // Even if the edited file itself didn't trigger a fresh push (e.g. edited file was
+            // already clean), check if a newly-introduced cross-file error arrived.
+            let guard = session.state.0.lock().unwrap_or_else(|e| e.into_inner());
+            let cross_file_new =
+                collect_cross_file_delta(&guard, &canonical_root, &uri, since_epoch, &pre_other);
+            if let Some(report) = format_post_edit_lsp_report(&edited_rel, &[], &cross_file_new) {
+                return PostEditLspStatus::WarmDiagnostics(report);
+            }
+            PostEditLspStatus::TimedOut
+        }
+    }
 }
 
 /// If a warm LSP server exists for this `(workspace, file_language)`, sync the
@@ -878,7 +1866,10 @@ pub fn post_edit_lsp_status(workspace: &Path, edited_file: &Path) -> PostEditLsp
 pub fn post_edit_lsp_diagnostics(workspace: &Path, edited_file: &Path) -> Option<String> {
     match post_edit_lsp_status(workspace, edited_file) {
         PostEditLspStatus::WarmDiagnostics(out) => Some(out),
-        PostEditLspStatus::WarmClean | PostEditLspStatus::NotWarm => None,
+        PostEditLspStatus::WarmClean
+        | PostEditLspStatus::Indexing
+        | PostEditLspStatus::TimedOut
+        | PostEditLspStatus::NotWarm => None,
     }
 }
 
@@ -893,10 +1884,114 @@ fn format_ast_syntax_diagnostics(
     out
 }
 
-fn native_script_syntax_diagnostics(
+fn run_program_with_stdin_timeout(
+    bin: &Path,
+    args: &[String],
+    cwd: &Path,
+    extra_env: &BTreeMap<String, String>,
+    stdin_bytes: &[u8],
+    timeout: Duration,
+) -> Option<(i64, String, String)> {
+    let mut cmd = Command::new(bin);
+    cmd.args(args)
+        .current_dir(cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    let mut child = cmd.spawn().ok()?;
+    let mut child_stdin = child.stdin.take();
+    let child_stdout = child.stdout.take();
+    let child_stderr = child.stderr.take();
+
+    let input_owned = stdin_bytes.to_vec();
+    let stdin_handle = thread::spawn(move || {
+        if let Some(mut sin) = child_stdin.take() {
+            let _ = sin.write_all(&input_owned);
+            let _ = sin.flush();
+        }
+    });
+    let stdout_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut out) = child_stdout {
+            let _ = out.read_to_end(&mut buf);
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    });
+    let stderr_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut err) = child_stderr {
+            let _ = err.read_to_end(&mut buf);
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    let _ = stdin_handle.join();
+    let stdout = stdout_handle.join().unwrap_or_default();
+    let stderr = stderr_handle.join().unwrap_or_default();
+    let st = status?;
+    let code = st.code().map(i64::from).unwrap_or(1);
+    Some((code, stdout, stderr))
+}
+
+fn config_syntax_diagnostics(edited_file: &Path, rel: &str, text: &str) -> Option<String> {
+    let ext = edited_file
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)?;
+    let note = match ext.as_str() {
+        "toml" => tofu_project::post_edit_checks::toml_check(rel, None, text),
+        "yaml" | "yml" => tofu_project::post_edit_checks::yaml_check(rel, None, text),
+        "json" | "jsonc" => tofu_project::post_edit_checks::json_check(rel, None, text),
+        _ => return None,
+    };
+    (!note.trim().is_empty()).then(|| format!("[Diagnostics for {rel}]\n  [error] {note}"))
+}
+
+fn find_nearest_tsconfig(edited_file: &Path, canonical_root: &Path) -> Option<PathBuf> {
+    let mut cur = edited_file.parent()?;
+    loop {
+        let candidate = cur.join("tsconfig.json");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        if cur == canonical_root {
+            break;
+        }
+        match cur.parent() {
+            Some(parent) if parent != cur && parent.starts_with(canonical_root) => cur = parent,
+            _ => break,
+        }
+    }
+    None
+}
+
+fn native_cold_syntax_diagnostics(
     workspace: &Path,
     edited_file: &Path,
     rel: &str,
+    text: &str,
 ) -> Option<String> {
     let ext = edited_file
         .extension()
@@ -905,10 +2000,154 @@ fn native_script_syntax_diagnostics(
 
     static PYCACHE_SEQ: AtomicI64 = AtomicI64::new(1);
     let cancel = CancelToken::new();
+    let tmp_roots = default_toolchain_tmp_roots(&BTreeMap::new());
+    let tc = WorkspaceToolchainSearch::collect(workspace, &tmp_roots);
+
+    // C / C++ via `tofu_project::post_edit_checks` (`CcdbCache` + `compile_commands.json` + `-fsyntax-only`).
+    if let Some(c_cmd) =
+        tofu_project::post_edit_checks::build_c_syntax_check_command(edited_file, workspace)
+    {
+        let compiler_path = tc.find_binary(&c_cmd.compiler).or_else(|| {
+            c_cmd
+                .fallback_compilers
+                .iter()
+                .find_map(|c| tc.find_binary(c))
+        })?;
+        let (code, _stdout, stderr) = run_program_with_stdin_timeout(
+            &compiler_path,
+            &c_cmd.args,
+            &c_cmd.cwd,
+            &tc.env_updates,
+            text.as_bytes(),
+            LSP_REQUEST_TIMEOUT,
+        )?;
+        let diags = tofu_project::post_edit_checks::classify_c_diagnostics(&stderr, code)?;
+        if diags.is_empty() {
+            return None;
+        }
+        let compiler_disp = compiler_path.to_string_lossy();
+        let warning =
+            tofu_project::post_edit_checks::format_c_warning(rel, &compiler_disp, &diags, true);
+        if warning.is_empty() {
+            return None;
+        }
+        return Some(format!("[Diagnostics for {rel}]\n  [error] {warning}"));
+    }
 
     match ext.as_str() {
+        "rs" => {
+            let rustfmt = tc.find_binary("rustfmt")?;
+            let args = vec!["--edition".to_owned(), "2021".to_owned()];
+            let (code, _stdout, stderr) = run_program_with_stdin_timeout(
+                &rustfmt,
+                &args,
+                workspace,
+                &tc.env_updates,
+                text.as_bytes(),
+                LSP_REQUEST_TIMEOUT,
+            )?;
+            if code == 0 {
+                return None;
+            }
+            let err_lines: Vec<String> = stderr
+                .lines()
+                .map(str::trim)
+                .filter(|l| l.starts_with("error") || l.contains("--> <stdin>:"))
+                .map(|l| format!("  [error] {}", l.replace("<stdin>", rel)))
+                .collect();
+            (!err_lines.is_empty())
+                .then(|| format!("[Diagnostics for {rel}]\n{}", err_lines.join("\n")))
+        }
+        "go" => {
+            let gofmt = tc.find_binary("gofmt")?;
+            let mut cmd = Command::new(gofmt);
+            cmd.arg("-e").arg(edited_file).current_dir(workspace);
+            let output = execute_native_program_with_env(
+                &mut cmd,
+                tc.env_updates.clone(),
+                LSP_REQUEST_TIMEOUT,
+                &cancel,
+            )
+            .ok()?;
+            if output.status.success() {
+                return None;
+            }
+            let raw = String::from_utf8_lossy(&output.stderr);
+            let summary = summarize_native_syntax_error(&raw, edited_file, rel);
+            (!summary.is_empty()).then(|| format!("[Diagnostics for {rel}]\n{summary}"))
+        }
+        "ts" | "tsx" | "mts" | "cts" => {
+            let tsc = tc.find_binary("tsc")?;
+            let mut cmd = Command::new(tsc);
+            let tsconfig = find_nearest_tsconfig(edited_file, workspace);
+            if let Some(ref cfg) = tsconfig {
+                cmd.args(["--noEmit", "--pretty", "false", "-p"])
+                    .arg(cfg)
+                    .current_dir(workspace);
+            } else {
+                cmd.args([
+                    "--noEmit",
+                    "--pretty",
+                    "false",
+                    "--allowJs",
+                    "--jsx",
+                    "react-jsx",
+                    "--target",
+                    "es2022",
+                    "--module",
+                    "esnext",
+                    "--moduleResolution",
+                    "bundler",
+                ])
+                .arg(edited_file)
+                .current_dir(workspace);
+            }
+            let output = execute_native_program_with_env(
+                &mut cmd,
+                tc.env_updates.clone(),
+                LSP_REQUEST_TIMEOUT,
+                &cancel,
+            )
+            .ok()?;
+            if output.status.success() {
+                return None;
+            }
+            let combined = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let abs_str = edited_file.to_string_lossy();
+            let file_name = edited_file
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(rel);
+            let standalone = tsconfig.is_none();
+            let filtered: Vec<String> = combined
+                .lines()
+                .map(str::trim)
+                .filter(|line| {
+                    if !line.contains(": error TS") {
+                        return false;
+                    }
+                    if standalone
+                        && (line.contains("error TS2307:")
+                            || line.contains("error TS2792:")
+                            || line.contains("Cannot find module"))
+                    {
+                        return false;
+                    }
+                    line.contains(rel)
+                        || line.contains(abs_str.as_ref())
+                        || line.starts_with(file_name)
+                })
+                .map(|line| format!("  [error] {}", line.replace(abs_str.as_ref(), rel)))
+                .collect();
+            (!filtered.is_empty())
+                .then(|| format!("[Diagnostics for {rel}]\n{}", filtered.join("\n")))
+        }
         "py" | "pyi" => {
-            let py = find_binary_on_path("python3")?;
+            let py = tc.find_binary("python3")?;
             let seq = PYCACHE_SEQ.fetch_add(1, Ordering::Relaxed);
             let pycache_tmp =
                 std::env::temp_dir().join(format!("tofu-pycheck-{}-{seq}", std::process::id()));
@@ -919,7 +2158,7 @@ fn native_script_syntax_diagnostics(
                 .arg("py_compile")
                 .arg(edited_file)
                 .current_dir(workspace);
-            let mut extra_env = BTreeMap::new();
+            let mut extra_env = tc.env_updates;
             extra_env.insert(
                 "PYTHONPYCACHEPREFIX".to_owned(),
                 pycache_tmp.to_string_lossy().into_owned(),
@@ -937,12 +2176,12 @@ fn native_script_syntax_diagnostics(
             (!summary.is_empty()).then(|| format!("[Diagnostics for {rel}]\n{summary}"))
         }
         "js" | "mjs" | "cjs" => {
-            let node = find_binary_on_path("node")?;
+            let node = tc.find_binary("node")?;
             let mut cmd = Command::new(node);
             cmd.arg("--check").arg(edited_file).current_dir(workspace);
             let output = execute_native_program_with_env(
                 &mut cmd,
-                BTreeMap::new(),
+                tc.env_updates,
                 LSP_REQUEST_TIMEOUT,
                 &cancel,
             )
@@ -964,12 +2203,12 @@ fn native_script_syntax_diagnostics(
         }
         "sh" | "bash" => {
             let shell_name = if ext == "bash" { "bash" } else { "sh" };
-            let shell = find_binary_on_path(shell_name)?;
+            let shell = tc.find_binary(shell_name)?;
             let mut cmd = Command::new(shell);
             cmd.arg("-n").arg(edited_file).current_dir(workspace);
             let output = execute_native_program_with_env(
                 &mut cmd,
-                BTreeMap::new(),
+                tc.env_updates,
                 LSP_REQUEST_TIMEOUT,
                 &cancel,
             )
@@ -1003,23 +2242,24 @@ fn summarize_native_syntax_error(stderr: &str, edited_file: &Path, rel: &str) ->
 }
 
 /// Zero-cold-start post-edit diagnostics pipeline:
-/// 1. Query any warm LSP session (already pre-warmed by `read_file`); return
-///    live semantic diagnostics immediately if present.
-/// 2. On cold LSP miss, trigger non-blocking `warm_session_async`.
+/// 1. Query any warm LSP session (already pre-warmed by `read_file`) using
+///    deterministic LSP 3.17 pull diagnostics + `$/progress` readiness +
+///    workspace-wide cross-file delta; return live semantic diagnostics immediately.
+/// 2. Run pure-Rust TOML / YAML / JSON validators (in-process, <1ms).
 /// 3. Run sub-millisecond in-process AST structural syntax verification
 ///    (`ast_parser::check_syntax_for_path`) across all supported languages.
-/// 4. When no warm LSP checked the file and in-process AST found no errors,
-///    fall back to fast native syntax validation (`python3 -m py_compile`,
-///    `node --check`, `sh -n` / `bash -n`) if the interpreter exists on `PATH`.
+/// 4. On `NotWarm` miss (after structural syntax checks pass), trigger non-blocking
+///    `warm_session_async`.
+/// 5. Whenever no warm LSP confirmed `WarmClean` (`NotWarm`, `Indexing`, or
+///    `TimedOut`), run fast native compiler/syntax validation (`CcdbCache`
+///    `clang`/`gcc -fsyntax-only`, `rustfmt`, `gofmt`, `tsc`, `python3 -m py_compile`,
+///    `node --check`, `sh -n` / `bash -n`).
 pub fn post_edit_instant_diagnostics(workspace: &Path, edited_file: &Path) -> Option<String> {
     let lsp_status = post_edit_lsp_status(workspace, edited_file);
     if let PostEditLspStatus::WarmDiagnostics(diag) = lsp_status {
         return Some(diag);
     }
-    let warm_checked = matches!(lsp_status, PostEditLspStatus::WarmClean);
-    if !warm_checked {
-        warm_session_async(workspace, edited_file);
-    }
+    let warm_clean = matches!(lsp_status, PostEditLspStatus::WarmClean);
 
     let bytes = fs::read(edited_file).ok()?;
     if looks_binary(&bytes) {
@@ -1029,13 +2269,21 @@ pub fn post_edit_instant_diagnostics(workspace: &Path, edited_file: &Path) -> Op
     let canonical_root = fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
     let rel = workspace_relative_display(&canonical_root, edited_file);
 
+    if let Some(cfg_diag) = config_syntax_diagnostics(edited_file, &rel, &text) {
+        return Some(cfg_diag);
+    }
+
     let ast_diags = check_syntax_for_path(edited_file, &text);
     if !ast_diags.is_empty() {
         return Some(format_ast_syntax_diagnostics(&rel, &ast_diags));
     }
 
-    if !warm_checked {
-        return native_script_syntax_diagnostics(&canonical_root, edited_file, &rel);
+    if matches!(lsp_status, PostEditLspStatus::NotWarm) {
+        warm_session_async(workspace, edited_file);
+    }
+
+    if !warm_clean {
+        return native_cold_syntax_diagnostics(&canonical_root, edited_file, &rel, &text);
     }
     None
 }
@@ -1552,24 +2800,31 @@ fn apply_workspace_edit(
         }
     }
 
-    // Post-edit LSP sync & diagnostics when a live session is active.
+    // Post-edit LSP sync & deterministic pull diagnostics (zero arbitrary per-file sleeps).
     let mut diag_notes: Vec<String> = Vec::new();
     if let Some(sess) = session {
+        let mut synced_uris: Vec<(&str, String)> = Vec::new();
         for (rel, path) in &touched {
             if let (Some(lang), Ok(text)) = (LspLang::from_path(path), fs::read_to_string(path)) {
-                let since = sess.state.0.lock().map(|g| g.diag_epoch).unwrap_or(0);
                 if let Ok(uri) = sess.sync_document(path, lang, &text) {
-                    let diags = sess.wait_diagnostics(&uri, since, Duration::from_millis(250));
-                    for d in diags
-                        .iter()
-                        .filter(|d| matches!(d.severity, "error" | "warning"))
-                    {
-                        diag_notes.push(format!(
-                            "  {rel}:{}:{}: [{}] {}",
-                            d.line, d.col, d.severity, d.message
-                        ));
-                    }
+                    synced_uris.push((rel.as_str(), uri));
                 }
+            }
+        }
+        let pull_supported = sess.supports_pull_diagnostics();
+        for (rel, uri) in synced_uris {
+            if pull_supported {
+                let _ = sess.pull_document_diagnostics(&uri, false);
+            }
+            let diags = sess.cached_diagnostics_for_uri(&uri);
+            for d in diags
+                .iter()
+                .filter(|d| matches!(d.severity, "error" | "warning"))
+            {
+                diag_notes.push(format!(
+                    "  {rel}:{}:{}: [{}] {}",
+                    d.line, d.col, d.severity, d.message
+                ));
             }
         }
     }
@@ -1802,24 +3057,58 @@ fn dispatch_live_lsp_action(
     query: &str,
     args: &Value,
 ) -> Option<(String, bool, Vec<(String, PathBuf)>)> {
+    let caps = session.capabilities();
     let pos = json!({
         "line": line.saturating_sub(1),
         "character": col.saturating_sub(1)
     });
     match action {
         "diagnostics" => {
-            let diags = session.wait_diagnostics(uri, since_epoch, Duration::from_millis(1200));
-            if diags.is_empty() {
-                return Some(("No LSP diagnostics reported.".into(), false, Vec::new()));
+            let outcome = match session.pull_document_diagnostics(uri, true) {
+                PullDiagOutcome::Pulled => PushWaitOutcome::Updated,
+                PullDiagOutcome::Indexing => PushWaitOutcome::Indexing,
+                PullDiagOutcome::TimedOut => PushWaitOutcome::TimedOut,
+                PullDiagOutcome::Closed => PushWaitOutcome::Closed,
+                PullDiagOutcome::Unsupported => {
+                    session.wait_push_diagnostics(uri, since_epoch, LSP_REQUEST_TIMEOUT)
+                }
+            };
+            match outcome {
+                PushWaitOutcome::Indexing => Some((
+                    "LSP server is still indexing; try again shortly (or inspect static checks)."
+                        .into(),
+                    false,
+                    Vec::new(),
+                )),
+                PushWaitOutcome::Closed => None,
+                PushWaitOutcome::Updated | PushWaitOutcome::TimedOut => {
+                    let diags = session.cached_diagnostics_for_uri(uri);
+                    if diags.is_empty() {
+                        if matches!(outcome, PushWaitOutcome::TimedOut) {
+                            return Some((
+                                "LSP diagnostics timed out before server published fresh results."
+                                    .into(),
+                                false,
+                                Vec::new(),
+                            ));
+                        }
+                        return Some(("No LSP diagnostics reported.".into(), false, Vec::new()));
+                    }
+                    let rel = workspace_relative_display(canonical_root, file);
+                    let lines: Vec<String> = diags
+                        .into_iter()
+                        .map(|d| {
+                            format!("{rel}:{}:{}: [{}] {}", d.line, d.col, d.severity, d.message)
+                        })
+                        .collect();
+                    Some((lines.join("\n"), false, Vec::new()))
+                }
             }
-            let rel = workspace_relative_display(canonical_root, file);
-            let lines: Vec<String> = diags
-                .into_iter()
-                .map(|d| format!("{rel}:{}:{}: [{}] {}", d.line, d.col, d.severity, d.message))
-                .collect();
-            Some((lines.join("\n"), false, Vec::new()))
         }
         "document_symbol" => {
+            if !caps.document_symbol {
+                return None;
+            }
             if let Ok(res) = session.request(
                 "textDocument/documentSymbol",
                 json!({"textDocument": {"uri": uri}}),
@@ -1833,6 +3122,9 @@ fn dispatch_live_lsp_action(
             None
         }
         "goto_definition" => {
+            if !caps.definition {
+                return None;
+            }
             if let Ok(res) = session.request(
                 "textDocument/definition",
                 json!({"textDocument": {"uri": uri}, "position": pos}),
@@ -1846,6 +3138,9 @@ fn dispatch_live_lsp_action(
             None
         }
         "references" => {
+            if !caps.references {
+                return None;
+            }
             if let Ok(res) = session.request(
                 "textDocument/references",
                 json!({
@@ -1863,6 +3158,9 @@ fn dispatch_live_lsp_action(
             None
         }
         "hover" => {
+            if !caps.hover {
+                return None;
+            }
             if let Ok(res) = session.request(
                 "textDocument/hover",
                 json!({"textDocument": {"uri": uri}, "position": pos}),
@@ -1876,6 +3174,9 @@ fn dispatch_live_lsp_action(
             None
         }
         "workspace_symbol" => {
+            if !caps.workspace_symbol {
+                return None;
+            }
             if let Ok(res) = session.request(
                 "workspace/symbol",
                 json!({"query": query}),
@@ -1889,28 +3190,33 @@ fn dispatch_live_lsp_action(
             None
         }
         "rename" => {
+            if !caps.rename {
+                return None;
+            }
             let new_name = match validate_new_name(args) {
                 Ok(n) => n,
                 Err(err) => return Some((err, true, Vec::new())),
             };
             let apply = args.get("apply").and_then(Value::as_bool).unwrap_or(true);
-            // 1. Optional prepareRename gate
-            match session.request(
-                "textDocument/prepareRename",
-                json!({"textDocument": {"uri": uri}, "position": pos}),
-                LSP_REQUEST_TIMEOUT,
-            ) {
-                Ok(Value::Null) => {
-                    return Some((
-                        "Error: symbol at position cannot be renamed (LSP prepareRename returned null)".into(),
-                        true,
-                        Vec::new(),
-                    ));
+            // 1. Optional prepareRename gate (LSP 3.17: only invoke when advertised)
+            if caps.prepare_rename {
+                match session.request(
+                    "textDocument/prepareRename",
+                    json!({"textDocument": {"uri": uri}, "position": pos}),
+                    LSP_REQUEST_TIMEOUT,
+                ) {
+                    Ok(Value::Null) => {
+                        return Some((
+                            "Error: symbol at position cannot be renamed (LSP prepareRename returned null)".into(),
+                            true,
+                            Vec::new(),
+                        ));
+                    }
+                    Err(err) if !is_lsp_method_unsupported(&err) => {
+                        return Some((format!("Error preparing rename: {err}"), true, Vec::new()));
+                    }
+                    _ => {}
                 }
-                Err(err) if !is_lsp_method_unsupported(&err) => {
-                    return Some((format!("Error preparing rename: {err}"), true, Vec::new()));
-                }
-                _ => {}
             }
             // 2. Semantic rename returning WorkspaceEdit
             match session.request(
@@ -1942,10 +3248,14 @@ fn dispatch_live_lsp_action(
                         )),
                     }
                 }
+                Err(err) if is_lsp_method_unsupported(&err) => None,
                 Err(err) => Some((format!("Error running LSP rename: {err}"), true, Vec::new())),
             }
         }
         "code_action" => {
+            if !caps.code_action {
+                return None;
+            }
             let start_line_0 = line.saturating_sub(1);
             let start_char_0 = col.saturating_sub(1);
             let end_line_0 = end_line.saturating_sub(1).max(start_line_0);
@@ -1968,6 +3278,7 @@ fn dispatch_live_lsp_action(
                 LSP_REQUEST_TIMEOUT,
             ) {
                 Ok(v) => v,
+                Err(err) if is_lsp_method_unsupported(&err) => return None,
                 Err(err) => {
                     return Some((
                         format!("Error querying LSP codeAction: {err}"),
@@ -2009,7 +3320,9 @@ fn dispatch_live_lsp_action(
                     .and_then(Value::as_str)
                     .unwrap_or("(untitled)");
                 let mut resolved_action = chosen.clone();
-                if resolved_action.get("edit").is_none_or(Value::is_null) {
+                if resolved_action.get("edit").is_none_or(Value::is_null)
+                    && caps.code_action_resolve
+                {
                     if let Ok(resolved) = session.request(
                         "codeAction/resolve",
                         resolved_action.clone(),
@@ -2052,6 +3365,9 @@ fn dispatch_live_lsp_action(
             Some((format_code_actions(actions), false, Vec::new()))
         }
         "call_hierarchy_incoming" | "call_hierarchy_outgoing" => {
+            if !caps.call_hierarchy {
+                return None;
+            }
             let prep = match session.request(
                 "textDocument/prepareCallHierarchy",
                 json!({"textDocument": {"uri": uri}, "position": pos}),
@@ -2774,13 +4090,12 @@ fn dispatch_ast_fallback(
                 if !seen_sites.insert((occ.name.clone(), occ.line, occ.col)) {
                     continue;
                 }
-                if let Some(defs) = defs_by_name.get(occ.name.as_str()) {
-                    let chosen = defs
-                        .iter()
+                if let Some(chosen) = defs_by_name.get(occ.name.as_str()).and_then(|defs| {
+                    defs.iter()
                         .find(|(r, _)| *r == target_rel)
                         .or_else(|| defs.first())
                         .copied()
-                        .unwrap();
+                }) {
                     outgoing.push(format!(
                         "{}:{}:{} {} (called at {target_rel}:L{}:{})",
                         chosen.0,
@@ -2811,15 +4126,27 @@ fn dispatch_ast_fallback(
         }
         "diagnostics" => {
             if let Some(file) = resolved_file {
-                let lower = file.to_string_lossy().to_ascii_lowercase();
-                if lower.ends_with(".json") || lower.ends_with(".jsonc") {
-                    if let Ok(text) = fs::read_to_string(file) {
-                        let rel = workspace_relative_display(canonical_root, file);
-                        let note = tofu_project::post_edit_checks::json_check(&rel, None, &text);
-                        if !note.trim().is_empty() {
-                            return (note, false, Vec::new());
+                if let Ok(bytes) = fs::read(file) {
+                    if !looks_binary(&bytes) {
+                        if let Ok(text) = String::from_utf8(bytes) {
+                            let rel = workspace_relative_display(canonical_root, file);
+                            if let Some(cfg_diag) = config_syntax_diagnostics(file, &rel, &text) {
+                                return (cfg_diag, false, Vec::new());
+                            }
+                            let ast_diags = check_syntax_for_path(file, &text);
+                            if !ast_diags.is_empty() {
+                                return (
+                                    format_ast_syntax_diagnostics(&rel, &ast_diags),
+                                    false,
+                                    Vec::new(),
+                                );
+                            }
+                            if let Some(native_diag) =
+                                native_cold_syntax_diagnostics(canonical_root, file, &rel, &text)
+                            {
+                                return (native_diag, false, Vec::new());
+                            }
                         }
-                        return ("No JSON diagnostics reported.".into(), false, Vec::new());
                     }
                 }
             }

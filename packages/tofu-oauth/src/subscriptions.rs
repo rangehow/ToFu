@@ -42,7 +42,9 @@ const MAX_TIER_CHARS: usize = 128;
 
 fn provider_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^[a-z0-9][a-z0-9_.-]{0,63}$").unwrap())
+    RE.get_or_init(|| {
+        Regex::new(r"^[a-z0-9][a-z0-9_.-]{0,63}$").expect("valid static regex: provider_re")
+    })
 }
 
 #[derive(Clone, Copy, Debug)]

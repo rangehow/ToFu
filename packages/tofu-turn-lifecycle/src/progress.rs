@@ -147,6 +147,264 @@ pub fn task_is_limit(task: &Value) -> bool {
         })
 }
 
+/// True when a `pending` task declares an actionable external resource wait
+/// (`needs_external_resource` without `unavailable: true`).
+pub fn task_is_actionable_external_wait(task: &Value) -> bool {
+    if task.get("status").and_then(Value::as_str) != Some("pending") {
+        return false;
+    }
+    task.get("blocker")
+        .and_then(Value::as_object)
+        .is_some_and(|b| {
+            b.get("kind").and_then(Value::as_str) == Some("needs_external_resource")
+                && b.get("unavailable") != Some(&Value::Bool(true))
+        })
+}
+
+/// True when a `pending` task claims `needs_owner_decision` whose `questionId`
+/// is missing or does NOT match any active live `openQuestions` entry.
+pub fn task_is_dangling_decision(task: &Value, active_question_ids: &HashSet<String>) -> bool {
+    if task.get("status").and_then(Value::as_str) != Some("pending") {
+        return false;
+    }
+    let Some(blocker) = task.get("blocker").and_then(Value::as_object) else {
+        return false;
+    };
+    if blocker.get("kind").and_then(Value::as_str) != Some("needs_owner_decision") {
+        return false;
+    }
+    let qid = blocker
+        .get("questionId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    qid.is_empty() || !active_question_ids.contains(qid)
+}
+
+/// Structured wait classification for an open `pending` board row (or orphaned
+/// `active_dispatch` row). Single source of truth shared across progress reads,
+/// batched coordination summaries, Watchdog stall detection, and revive logic.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PendingWaitKind {
+    ReadyToDispatch,
+    ActiveDispatch,
+    OrphanedDispatch,
+    Dependency,
+    OwnerDecision,
+    DanglingDecision,
+    ExternalResource,
+    TerminalLimit,
+    Unclassified,
+}
+
+impl PendingWaitKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ReadyToDispatch => "ready_to_dispatch",
+            Self::ActiveDispatch => "active_dispatch",
+            Self::OrphanedDispatch => "orphaned_dispatch",
+            Self::Dependency => "dependency",
+            Self::OwnerDecision => "owner_decision",
+            Self::DanglingDecision => "dangling_decision",
+            Self::ExternalResource => "external_resource",
+            Self::TerminalLimit => "terminal_limit",
+            Self::Unclassified => "unclassified",
+        }
+    }
+
+    pub fn is_revivable(self) -> bool {
+        matches!(
+            self,
+            Self::ReadyToDispatch
+                | Self::DanglingDecision
+                | Self::OrphanedDispatch
+                | Self::ExternalResource
+        )
+    }
+}
+
+pub fn classify_pending_wait_kind(
+    task: &Value,
+    active_question_ids: Option<&HashSet<String>>,
+    running_assignment_ids: Option<&HashSet<String>>,
+    dependency_phases: Option<&HashMap<String, String>>,
+    evidence_phase: Option<&str>,
+) -> PendingWaitKind {
+    let Some(blocker) = task.get("blocker").and_then(Value::as_object) else {
+        return PendingWaitKind::Unclassified;
+    };
+    let kind = blocker.get("kind").and_then(Value::as_str).unwrap_or("");
+    match kind {
+        "needs_external_resource" => {
+            if blocker.get("unavailable") == Some(&Value::Bool(true))
+                || evidence_phase == Some("limit")
+            {
+                PendingWaitKind::TerminalLimit
+            } else {
+                PendingWaitKind::ExternalResource
+            }
+        }
+        "needs_owner_decision" => {
+            let qid = blocker
+                .get("questionId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if evidence_phase == Some("dangling_decision") || qid.is_empty() {
+                PendingWaitKind::DanglingDecision
+            } else if let Some(active_qs) = active_question_ids {
+                if active_qs.contains(qid) {
+                    PendingWaitKind::OwnerDecision
+                } else {
+                    PendingWaitKind::DanglingDecision
+                }
+            } else {
+                PendingWaitKind::OwnerDecision
+            }
+        }
+        "active_dispatch" => {
+            let aid = blocker
+                .get("assignmentId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if aid.is_empty() || matches!(evidence_phase, Some("orphaned" | "ended" | "delivered"))
+            {
+                PendingWaitKind::OrphanedDispatch
+            } else if let Some(running) = running_assignment_ids {
+                if running.contains(aid) {
+                    PendingWaitKind::ActiveDispatch
+                } else {
+                    PendingWaitKind::OrphanedDispatch
+                }
+            } else {
+                PendingWaitKind::ActiveDispatch
+            }
+        }
+        "blocked_by_dependency" => {
+            let aid = blocker
+                .get("assignmentId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if let Some(dep_phases) = dependency_phases {
+                if dep_phases
+                    .get(aid)
+                    .is_some_and(|p| DEAD_DEPENDENCY_PHASES.contains(&p.as_str()))
+                {
+                    return PendingWaitKind::ReadyToDispatch;
+                }
+            }
+            PendingWaitKind::Dependency
+        }
+        "next_action" => {
+            let action = blocker.get("action").and_then(Value::as_str).unwrap_or("");
+            if evidence_phase == Some("idle") || generic_action(action) {
+                PendingWaitKind::Unclassified
+            } else {
+                PendingWaitKind::ReadyToDispatch
+            }
+        }
+        _ => PendingWaitKind::Unclassified,
+    }
+}
+
+/// Structured read-time wait diagnostics matching `progressWaitDiagnostics`
+/// in `contracts/project_coordination_v1.schema.json`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WaitDiagnostics {
+    pub ready_to_dispatch: usize,
+    pub owner_decision: usize,
+    pub dangling_decision: usize,
+    pub external_resource: usize,
+    pub terminal_limit: usize,
+    pub orphaned_dispatch: usize,
+    pub dependency: usize,
+    pub active_dispatch: usize,
+    pub unclassified: usize,
+}
+
+impl WaitDiagnostics {
+    pub fn actionable_revive_count(&self) -> usize {
+        self.ready_to_dispatch
+            + self.dangling_decision
+            + self.orphaned_dispatch
+            + self.external_resource
+    }
+
+    pub fn to_json(&self) -> Value {
+        json!({
+            "readyToDispatch": self.ready_to_dispatch,
+            "ownerDecision": self.owner_decision,
+            "danglingDecision": self.dangling_decision,
+            "externalResource": self.external_resource,
+            "terminalLimit": self.terminal_limit,
+            "orphanedDispatch": self.orphaned_dispatch,
+            "dependency": self.dependency,
+            "activeDispatch": self.active_dispatch,
+            "unclassified": self.unclassified,
+            "actionableReviveCount": self.actionable_revive_count(),
+        })
+    }
+}
+
+pub fn summarize_wait_diagnostics(
+    tasks: &[Value],
+    evidence_rows: Option<&[Value]>,
+    active_question_ids: Option<&HashSet<String>>,
+    running_assignment_ids: Option<&HashSet<String>>,
+    dependency_phases: Option<&HashMap<String, String>>,
+) -> WaitDiagnostics {
+    let mut diag = WaitDiagnostics::default();
+    for (idx, task) in tasks.iter().enumerate() {
+        let status = task.get("status").and_then(Value::as_str).unwrap_or("");
+        let ev_phase = evidence_rows
+            .and_then(|rows| rows.get(idx))
+            .and_then(|row| row.get("phase"))
+            .and_then(Value::as_str);
+        if status == "in_progress" {
+            let orphaned_by_phase = ev_phase == Some("orphaned");
+            let orphaned_by_live_set = !orphaned_by_phase
+                && running_assignment_ids.is_some_and(|running| {
+                    task.get("blocker")
+                        .and_then(Value::as_object)
+                        .filter(|b| {
+                            b.get("kind").and_then(Value::as_str) == Some("active_dispatch")
+                        })
+                        .and_then(|b| b.get("assignmentId"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .is_some_and(|aid| aid.is_empty() || !running.contains(aid))
+                });
+            if orphaned_by_phase || orphaned_by_live_set {
+                diag.orphaned_dispatch += 1;
+            }
+            continue;
+        }
+        if status != "pending" {
+            continue;
+        }
+        match classify_pending_wait_kind(
+            task,
+            active_question_ids,
+            running_assignment_ids,
+            dependency_phases,
+            ev_phase,
+        ) {
+            PendingWaitKind::ReadyToDispatch => diag.ready_to_dispatch += 1,
+            PendingWaitKind::ActiveDispatch => diag.active_dispatch += 1,
+            PendingWaitKind::OrphanedDispatch => diag.orphaned_dispatch += 1,
+            PendingWaitKind::Dependency => diag.dependency += 1,
+            PendingWaitKind::OwnerDecision => diag.owner_decision += 1,
+            PendingWaitKind::DanglingDecision => diag.dangling_decision += 1,
+            PendingWaitKind::ExternalResource => diag.external_resource += 1,
+            PendingWaitKind::TerminalLimit => diag.terminal_limit += 1,
+            PendingWaitKind::Unclassified => diag.unclassified += 1,
+        }
+    }
+    diag
+}
+
 pub fn task_is_idle(
     task: &Value,
     running_assignment_ids: &HashSet<String>,
@@ -427,6 +685,7 @@ pub fn closest_board_titles(tasks: &[Value], needle: &str) -> Vec<String> {
 pub struct BoardPatchSummary {
     pub removed_titles: Vec<String>,
     pub pruned_terminal: usize,
+    pub pruned_limits: usize,
     pub pruned_orphaned: usize,
     pub removed_explicit: usize,
 }
@@ -628,6 +887,28 @@ pub fn board_from_update_with_orphans(
                     patch_summary.removed_titles.push(title.to_owned());
                 }
                 patch_summary.pruned_terminal += 1;
+            } else {
+                kept.push(task);
+            }
+        }
+        tasks = kept;
+    }
+
+    // 2b. Optional prune_limits: archive terminal external limits
+    //     (needs_external_resource with unavailable: true) off the active board
+    //     while preserving 100% of durable task_history.
+    let prune_limits = args
+        .get("prune_limits")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if prune_limits {
+        let mut kept = Vec::with_capacity(tasks.len());
+        for task in tasks {
+            if task_is_limit(&task) {
+                if let Some(title) = task.get("title").and_then(Value::as_str) {
+                    patch_summary.removed_titles.push(title.to_owned());
+                }
+                patch_summary.pruned_limits += 1;
             } else {
                 kept.push(task);
             }
@@ -1590,5 +1871,219 @@ mod tests {
                 .unwrap();
         assert_eq!(s2.pruned_terminal, 40);
         assert_eq!(only_cancel["tasks"].as_array().unwrap().len(), 260);
+    }
+
+    #[test]
+    fn wait_kind_classification_dangling_decisions_terminal_limits_and_prune_limits_work() {
+        let active_qs = HashSet::from(["hg_live_1".to_owned()]);
+        let running = HashSet::from(["asgn-live".to_owned()]);
+        let dep_phases = HashMap::from([
+            ("asgn-dep-live".to_owned(), "active".to_owned()),
+            ("asgn-dep-done".to_owned(), "delivered".to_owned()),
+        ]);
+
+        let tasks = vec![
+            json!({
+                "title": "Ready work",
+                "status": "pending",
+                "blocker": {"kind": "next_action", "action": "run benchmark"}
+            }),
+            json!({
+                "title": "Real owner decision",
+                "status": "pending",
+                "blocker": {"kind": "needs_owner_decision", "questionId": "hg_live_1", "question": "Ship v2?"}
+            }),
+            json!({
+                "title": "Fabricated decision id",
+                "status": "pending",
+                "blocker": {"kind": "needs_owner_decision", "questionId": "stop-then-resume-compute-2026-12-12", "question": "Resume?"}
+            }),
+            json!({
+                "title": "Actionable GPU wait",
+                "status": "pending",
+                "blocker": {"kind": "needs_external_resource", "resource": "GPU 0", "check": "nvidia-smi", "ownerAction": "Wait for slot"}
+            }),
+            json!({
+                "title": "Terminal external limit",
+                "status": "pending",
+                "blocker": {"kind": "needs_external_resource", "resource": "H100 cluster", "check": "sinfo", "unavailable": true, "limit": "unbenchmarked"}
+            }),
+            json!({
+                "title": "Pending zombie dispatch",
+                "status": "pending",
+                "blocker": {"kind": "active_dispatch", "assignmentId": "asgn-dead"}
+            }),
+            json!({
+                "title": "Pending live dispatch",
+                "status": "pending",
+                "blocker": {"kind": "active_dispatch", "assignmentId": "asgn-live"}
+            }),
+            json!({
+                "title": "Live dependency wait",
+                "status": "pending",
+                "blocker": {"kind": "blocked_by_dependency", "assignmentId": "asgn-dep-live", "revision": 1}
+            }),
+            json!({
+                "title": "Settled dependency ready",
+                "status": "pending",
+                "blocker": {"kind": "blocked_by_dependency", "assignmentId": "asgn-dep-done", "revision": 1}
+            }),
+            json!({
+                "title": "Unclassified legacy pending",
+                "status": "pending"
+            }),
+        ];
+
+        assert_eq!(
+            classify_pending_wait_kind(
+                &tasks[0],
+                Some(&active_qs),
+                Some(&running),
+                Some(&dep_phases),
+                None
+            ),
+            PendingWaitKind::ReadyToDispatch
+        );
+        assert_eq!(
+            classify_pending_wait_kind(
+                &tasks[1],
+                Some(&active_qs),
+                Some(&running),
+                Some(&dep_phases),
+                None
+            ),
+            PendingWaitKind::OwnerDecision
+        );
+        assert_eq!(
+            classify_pending_wait_kind(
+                &tasks[2],
+                Some(&active_qs),
+                Some(&running),
+                Some(&dep_phases),
+                None
+            ),
+            PendingWaitKind::DanglingDecision
+        );
+        assert!(task_is_dangling_decision(&tasks[2], &active_qs));
+        assert!(!task_is_dangling_decision(&tasks[1], &active_qs));
+        assert_eq!(
+            classify_pending_wait_kind(
+                &tasks[3],
+                Some(&active_qs),
+                Some(&running),
+                Some(&dep_phases),
+                None
+            ),
+            PendingWaitKind::ExternalResource
+        );
+        assert!(task_is_actionable_external_wait(&tasks[3]));
+        assert!(!task_is_actionable_external_wait(&tasks[4]));
+        assert_eq!(
+            classify_pending_wait_kind(
+                &tasks[4],
+                Some(&active_qs),
+                Some(&running),
+                Some(&dep_phases),
+                None
+            ),
+            PendingWaitKind::TerminalLimit
+        );
+        assert_eq!(
+            classify_pending_wait_kind(
+                &tasks[5],
+                Some(&active_qs),
+                Some(&running),
+                Some(&dep_phases),
+                None
+            ),
+            PendingWaitKind::OrphanedDispatch
+        );
+        assert_eq!(
+            classify_pending_wait_kind(
+                &tasks[6],
+                Some(&active_qs),
+                Some(&running),
+                Some(&dep_phases),
+                None
+            ),
+            PendingWaitKind::ActiveDispatch
+        );
+        assert_eq!(
+            classify_pending_wait_kind(
+                &tasks[7],
+                Some(&active_qs),
+                Some(&running),
+                Some(&dep_phases),
+                None
+            ),
+            PendingWaitKind::Dependency
+        );
+        assert_eq!(
+            classify_pending_wait_kind(
+                &tasks[8],
+                Some(&active_qs),
+                Some(&running),
+                Some(&dep_phases),
+                None
+            ),
+            PendingWaitKind::ReadyToDispatch
+        );
+        assert_eq!(
+            classify_pending_wait_kind(
+                &tasks[9],
+                Some(&active_qs),
+                Some(&running),
+                Some(&dep_phases),
+                None
+            ),
+            PendingWaitKind::Unclassified
+        );
+
+        let diag = summarize_wait_diagnostics(
+            &tasks,
+            None,
+            Some(&active_qs),
+            Some(&running),
+            Some(&dep_phases),
+        );
+        assert_eq!(diag.ready_to_dispatch, 2);
+        assert_eq!(diag.owner_decision, 1);
+        assert_eq!(diag.dangling_decision, 1);
+        assert_eq!(diag.external_resource, 1);
+        assert_eq!(diag.terminal_limit, 1);
+        assert_eq!(diag.orphaned_dispatch, 1);
+        assert_eq!(diag.active_dispatch, 1);
+        assert_eq!(diag.dependency, 1);
+        assert_eq!(diag.unclassified, 1);
+        assert_eq!(diag.actionable_revive_count(), 5);
+
+        // prune_limits archives ONLY unavailable terminal limits, and prune_orphaned_dispatches
+        // archives pending zombie active_dispatch while keeping live pending active_dispatch.
+        let prev = json!({"summary": "Mixed pending", "tasks": tasks});
+        let orphans = HashSet::from(["asgn-dead".to_owned()]);
+        let (next, summary) = board_from_update_with_orphans(
+            &prev,
+            &json!({"prune_limits": true, "prune_orphaned_dispatches": true}),
+            Some(&orphans),
+        )
+        .unwrap();
+        assert_eq!(summary.pruned_limits, 1);
+        assert_eq!(summary.pruned_orphaned, 1);
+        assert!(summary
+            .removed_titles
+            .contains(&"Terminal external limit".to_owned()));
+        assert!(summary
+            .removed_titles
+            .contains(&"Pending zombie dispatch".to_owned()));
+        let kept_titles: Vec<&str> = next["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["title"].as_str())
+            .collect();
+        assert!(kept_titles.contains(&"Actionable GPU wait"));
+        assert!(kept_titles.contains(&"Pending live dispatch"));
+        assert!(!kept_titles.contains(&"Terminal external limit"));
+        assert!(!kept_titles.contains(&"Pending zombie dispatch"));
     }
 }

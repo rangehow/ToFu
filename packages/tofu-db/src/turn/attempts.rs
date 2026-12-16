@@ -450,7 +450,7 @@ pub(super) fn update_attempt_turn_lifecycle(
             key: loaded.key.clone(),
             namespace: DOCUMENT_IDENTITY.to_owned(),
             logical_key: turn_logical_key(conversation_id, &turn_id),
-            value_json: serde_json::to_vec(&Value::Object(document.clone()))
+            value_json: serde_json::to_vec(&document)
                 .map_err(|_| invalid_data("turn cannot be encoded"))?,
             expected_version: Some(loaded.physical_version),
             updated_at_ms: committed_at_ms,
@@ -1095,7 +1095,7 @@ fn stage_attempt_turn_transition(
             key: key.clone(),
             namespace: DOCUMENT_IDENTITY.to_owned(),
             logical_key: turn_logical_key(conversation_id, turn_id),
-            value_json: serde_json::to_vec(&Value::Object(document.clone()))
+            value_json: serde_json::to_vec(&document)
                 .map_err(|_| invalid_data("turn cannot be encoded"))?,
             expected_version: Some(physical_version),
             updated_at_ms: committed_at_ms,
@@ -2608,13 +2608,12 @@ fn attended_recovery_checkpoint(
             "retainedToolRoundPositions":(0..count).collect::<Vec<_>>(),
             "content":"","thinking":"","segments":[],
         });
-        if !anchor.is_empty() && Value::Object(anchor.clone()) != canonical {
+        if !anchor.is_empty() && canonical.as_object() != Some(anchor) {
             return Err(unavailable());
         }
-        *anchor = canonical
-            .as_object()
-            .expect("checkpoint anchor object")
-            .clone();
+        if let Value::Object(canonical_map) = canonical {
+            *anchor = canonical_map;
+        }
     }
     Ok(archive_id)
 }
@@ -3408,7 +3407,7 @@ pub(crate) fn attempt_create(
             key: attempt_key(transaction, &request.conversation_id, &request.attempt_id)?,
             namespace: "generation_attempts".to_owned(),
             logical_key: request.attempt_id.clone(),
-            value_json: serde_json::to_vec(&Value::Object(attempt_document.clone()))
+            value_json: serde_json::to_vec(&attempt_document)
                 .map_err(|_| invalid_input("attempt cannot be encoded"))?,
             expected_version: Some(0),
             updated_at_ms: request.committed_at_ms,

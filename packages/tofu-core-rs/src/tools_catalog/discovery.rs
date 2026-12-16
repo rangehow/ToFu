@@ -982,8 +982,9 @@ impl StickyExposureCache {
                 now.duration_since(*touched).as_secs_f64() > STICKY_TTL_SECONDS
             });
             if expired {
-                let removed = self.order.pop_front().unwrap();
-                self.entries.remove(&removed);
+                if let Some(removed) = self.order.pop_front() {
+                    self.entries.remove(&removed);
+                }
             } else {
                 break;
             }

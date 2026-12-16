@@ -108,6 +108,48 @@ impl WholeBlobCache {
             self.capacity.store(capacity, Ordering::Relaxed);
         }
     }
+    /// Removes whole-blob certificates whose manifest block has been proven
+    /// dead by GC, releasing both manifest and chunk `Arc<Vec<u8>>` handles.
+    pub(super) fn evict_blocks(&self, ids: &[BlockId]) {
+        if ids.is_empty() {
+            return;
+        }
+        if let Ok(read) = self.state.read() {
+            if read.entries.is_empty() {
+                return;
+            }
+        } else {
+            return;
+        }
+        let Ok(mut state_guard) = self.state.write() else {
+            return;
+        };
+        let state = &mut *state_guard;
+        let mut removed_any = false;
+        for id in ids {
+            if let Some(removed) = state.entries.remove(id) {
+                state.payload_bytes = state.payload_bytes.saturating_sub(removed.charge);
+                removed_any = true;
+            }
+        }
+        if !removed_any {
+            return;
+        }
+        if state.entries.is_empty() {
+            state.clear_records();
+        } else {
+            if state.clock.len() > state.entries.len().saturating_mul(2) {
+                let entries = &state.entries;
+                state.clock.retain(|id| entries.contains_key(id));
+                if state.clock.capacity() > state.clock.len().saturating_mul(2) {
+                    state.clock.shrink_to_fit();
+                }
+            }
+            if state.entries.capacity() > state.entries.len().saturating_mul(4) {
+                state.entries.shrink_to_fit();
+            }
+        }
+    }
     pub(super) fn enabled_for(&self, logical: u64) -> bool {
         logical >= MINIMUM_LOGICAL_BYTES
             && self.capacity.load(Ordering::Relaxed) > BASE_BYTES + ENTRY_BYTES

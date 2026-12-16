@@ -1661,6 +1661,7 @@ async function fetchJson(url) {
 
   const runningDigest = health?.codeFingerprint?.digest || "(unreachable)";
   const releaseDigest = releaseManifest.sha256 || "(none)";
+  const tofuDbDigest = sha256(path.join(project, "target/release/tofu-db"));
   const runningRev = sup?.workerRuntime?.sourceRevision || sup?.lastRestart?.serverSourceRevision || "(unknown)";
   const mainBundle = viteManifest["frontend/src/main.ts"]?.file || "(missing)";
   const viteBuiltAt = (() => {
@@ -1673,6 +1674,7 @@ async function fetchJson(url) {
   console.log(`Server (${serverUrl}): ${health?.ok ? `UP (pid=${health.pid}, bootId=${(health.bootId || "").slice(0, 12)})` : `DOWN (${health._error || health._httpStatus})`}`);
   console.log(`Running revision:   ${String(runningRev).slice(0, 12)} ${runningRev === head ? "[MATCHES HEAD]" : "[DRIFTED — run make ship]"}`);
   console.log(`Running binary:     ${String(runningDigest).slice(0, 12)} (release current: ${String(releaseDigest).slice(0, 12)})`);
+  console.log(`TofuDB binary:      ${tofuDbDigest ? tofuDbDigest.slice(0, 12) : "(missing)"} (target/release/tofu-db)`);
   console.log(`Manager (${supervisorUrl}): ${sup?.ok ? `UP (pid=${sup.managerPid}, observed=${sup.observed})` : `DOWN (${sup._error || sup._httpStatus})`}`);
   console.log(`Frontend bundle:    ${mainBundle} (built ${viteBuiltAt})${health?.frontend?.state ? ` [live: ${health.frontend.state}]` : ""}`);
   if (runningRev !== head || runningDigest !== releaseDigest) {

@@ -164,4 +164,62 @@ describe('model catalog cloud sync bar and 3-tier provenance rendering', () => {
     expect(upstreamCard.querySelector('.stg-mc-prov-pill--upstream')).not.toBeNull();
     expect(pendingCard.querySelector('.stg-mc-prov-pill--pending')).not.toBeNull();
   });
+
+  it('renders builtin_with_live_registries cleanly with zero red error when default cloud feed is unpublished', async () => {
+    apiMocks.fetchCatalogSyncStatus.mockResolvedValueOnce({
+      source: 'builtin',
+      feed_status: 'builtin_with_live_registries',
+      feed_configured: false,
+      catalog_version: null,
+      published_at: null,
+      synced_at: null,
+      etag: null,
+      feed_url: 'https://github.com/rangehow/ToFu/releases/latest/download/model-catalog-bundle.json',
+      verified_key_id: null,
+      signature_verified: false,
+      supported_schema_version: 1,
+      model_count: 359,
+      pricing_count: 236,
+      last_error: null,
+    });
+    apiMocks.syncCloudCatalog.mockResolvedValueOnce({
+      sync_outcome: 'builtin_with_live_registries',
+      changed: false,
+      discovered_models: 0,
+      upgraded_models: 0,
+      confirmed_offerings: 0,
+      revision: null,
+      status: {
+        source: 'builtin',
+        feed_status: 'builtin_with_live_registries',
+        feed_configured: false,
+        catalog_version: null,
+        published_at: null,
+        synced_at: null,
+        etag: null,
+        feed_url: 'https://github.com/rangehow/ToFu/releases/latest/download/model-catalog-bundle.json',
+        verified_key_id: null,
+        signature_verified: false,
+        supported_schema_version: 1,
+        model_count: 359,
+        pricing_count: 236,
+        last_error: null,
+      },
+    });
+
+    renderModelCatalogPanel(sampleDoc());
+    await vi.waitFor(() => {
+      expect(document.querySelector('.stg-mc-cloud-pill.is-builtin')?.textContent)
+        .toBe('modelCatalog.cloud.sourceBuiltinLive');
+    });
+    expect(document.querySelector('.stg-mc-cloud-error')).toBeNull();
+
+    const syncBtn = document.querySelector<HTMLButtonElement>('.stg-mc-cloud-sync-btn')!;
+    syncBtn.click();
+    await vi.waitFor(() => {
+      expect(document.querySelector('.stg-mc-cloud-notice')?.textContent)
+        .toBe('modelCatalog.cloud.builtinLiveNotice');
+    });
+    expect(document.querySelector('.stg-mc-cloud-error')).toBeNull();
+  });
 });

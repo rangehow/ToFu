@@ -1501,8 +1501,10 @@ pub fn parse_gateway_json(
         payload.get("status"),
         None | Some(JsonValue::Null) | Some(JsonValue::Int(0))
     );
-    let data = payload.get("data").filter(|d| d.as_object().is_some());
-    if !status_ok || data.is_none() {
+    let Some(data) = payload
+        .get("data")
+        .filter(|d| status_ok && d.as_object().is_some())
+    else {
         let status_str = match payload.get("status") {
             Some(JsonValue::Int(n)) => n.to_string(),
             Some(JsonValue::Str(s)) => s.clone(),
@@ -1512,8 +1514,7 @@ pub fn parse_gateway_json(
             "gateway status {status_str}: {}",
             safe_gateway_msg(payload.get("message"), api_key)
         ));
-    }
-    let data = data.unwrap();
+    };
     let code = data.get("code");
     if matches!(code, Some(JsonValue::Int(1029))) {
         return Ok(None);

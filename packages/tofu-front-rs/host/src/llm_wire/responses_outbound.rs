@@ -195,8 +195,8 @@ pub fn responses_text_format(response_format: &Value) -> Result<Option<Value>, R
         }
         return Ok(Some(Value::Object(out)));
     }
-    if matches!(kind, Some("json_object" | "text")) && obj.len() == 1 {
-        return Ok(Some(json!({"type": kind.unwrap()})));
+    if let Some(k @ ("json_object" | "text")) = kind.filter(|_| obj.len() == 1) {
+        return Ok(Some(json!({"type": k})));
     }
     Err(pce("response_format_unrepresentable"))
 }
@@ -242,13 +242,11 @@ pub fn custom_execute_tools(source: &[Value], converted: &[Value]) -> Vec<Value>
             let is_custom = func.is_some_and(|f| {
                 f.get("name").and_then(Value::as_str) == Some("execute")
                     && f.get("x-tofu-freeform").and_then(Value::as_bool) == Some(true)
-            }) && wire
+            });
+            if let Some(w) = wire
                 .as_object()
-                .and_then(|w| w.get("type"))
-                .and_then(Value::as_str)
-                == Some("function");
-            if is_custom {
-                let w = wire.as_object().unwrap();
+                .filter(|w| is_custom && w.get("type").and_then(Value::as_str) == Some("function"))
+            {
                 let mut custom = Map::new();
                 custom.insert("type".to_owned(), Value::String("custom".to_owned()));
                 custom.insert(
@@ -428,13 +426,16 @@ pub fn build_function_call_items(
 
         if let Some(caller) = tc_obj.get("caller") {
             if let Some(caller_obj) = caller.as_object() {
-                if caller_obj.get("type").and_then(Value::as_str) == Some("multi_agent")
-                    && caller_obj
+                let agent_name = (caller_obj.get("type").and_then(Value::as_str)
+                    == Some("multi_agent"))
+                .then(|| {
+                    caller_obj
                         .get("agent_name")
                         .and_then(Value::as_str)
-                        .is_some_and(|s| !s.is_empty())
-                {
-                    let agent_name = caller_obj["agent_name"].as_str().unwrap().to_owned();
+                        .filter(|s| !s.is_empty())
+                })
+                .flatten();
+                if let Some(agent_name) = agent_name {
                     fc.insert("agent".to_owned(), json!({"agent_name": agent_name}));
                 } else {
                     fc.insert("caller".to_owned(), Value::Object(caller_obj.clone()));
@@ -1306,8 +1307,7 @@ pub fn responses_out_messages_to_input(
         }
 
         if role == "tool" {
-            let content_list = content.and_then(Value::as_array);
-            let has_images = content_list.is_some_and(|arr| {
+            let image_content = content.and_then(Value::as_array).filter(|arr| {
                 arr.iter().any(|b| {
                     b.as_object()
                         .and_then(|o| o.get("type"))
@@ -1315,9 +1315,9 @@ pub fn responses_out_messages_to_input(
                         == Some("image_url")
                 })
             });
-            let mut output = if has_images {
+            let has_images = image_content.is_some();
+            let mut output = if let Some(content_list) = image_content {
                 let parts: Vec<Value> = content_list
-                    .unwrap()
                     .iter()
                     .map(|block| {
                         let btype = block

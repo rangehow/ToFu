@@ -8,8 +8,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde_json::{json, Value};
 
 use super::inspect::{
-    build_frontend_bundle, git_head, measure_frontend_bundle, sha256_bytes, sha256_file,
-    target_dir, LIVE_DIGEST_TIMEOUT,
+    build_frontend_bundle, git_head, hash_files_dedup, measure_frontend_bundle, sha256_bytes,
+    short_hash, target_dir, LIVE_DIGEST_TIMEOUT,
 };
 use super::planner::ShipPlan;
 use super::probe::{http_get_json, http_request, tail_lines};
@@ -50,6 +50,7 @@ pub(super) fn build_verify_plan_json(
     engine_bin: &Path,
     engine_sha: &str,
     sql_bin: &Path,
+    tofu_db_bin: Option<&Path>,
     manager_bin: Option<&Path>,
 ) -> Value {
     let multicall_engine = !server_sha.is_empty() && server_sha == engine_sha;
@@ -68,6 +69,9 @@ pub(super) fn build_verify_plan_json(
         command_argv.extend(["-p", "tofu-core-rs", "--bin", "tofu-engine"]);
     }
     command_argv.extend(["-p", "tofu-sql-authority", "--bin", "tofu-sql-authority"]);
+    if tofu_db_bin.is_some() {
+        command_argv.extend(["-p", "tofu-db", "--bin", "tofu-db"]);
+    }
     if manager_bin.is_some() {
         command_argv.extend(["-p", "tofu-manager", "--bin", "tofu-manager"]);
     }
@@ -76,6 +80,9 @@ pub(super) fn build_verify_plan_json(
         json!({"role": "engine", "path": engine_bin.to_string_lossy(), "kind": "file"}),
         json!({"role": "sql-authority", "path": sql_bin.to_string_lossy(), "kind": "file"}),
     ];
+    if let Some(db) = tofu_db_bin {
+        artifacts.push(json!({"role": "tofu-db", "path": db.to_string_lossy(), "kind": "file"}));
+    }
     if let Some(mgr) = manager_bin {
         artifacts.push(json!({"role": "manager", "path": mgr.to_string_lossy(), "kind": "file"}));
     }
@@ -196,36 +203,26 @@ pub(super) fn verify_release_bytes(
     })
 }
 
-pub(super) fn build_provenance_json(
+pub(super) fn build_provenance_json_with_digests(
     head_at_start: &str,
     head_at_finish: &str,
     cargo_args: &[String],
-    server_bin: &Path,
-    engine_bin: &Path,
-    sql_bin: &Path,
-    manager_bin: Option<&Path>,
+    file_artifacts: &[(&str, &Path, &str, u64)],
     frontend_info: &Value,
     binding: &ByteBindingProof,
-) -> Result<Value, String> {
-    let mut artifacts = Vec::new();
-    let mut add_file = |role: &str, path: &Path| -> Result<(), String> {
-        let sha = sha256_file(path)?;
-        let size = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-        artifacts.push(json!({
-            "role": role,
-            "path": path.to_string_lossy(),
-            "kind": "file",
-            "sha256": sha,
-            "size": size,
-        }));
-        Ok(())
-    };
-    add_file("server", server_bin)?;
-    add_file("engine", engine_bin)?;
-    add_file("sql-authority", sql_bin)?;
-    if let Some(mgr) = manager_bin {
-        add_file("manager", mgr)?;
-    }
+) -> Value {
+    let mut artifacts: Vec<Value> = file_artifacts
+        .iter()
+        .map(|(role, path, sha, size)| {
+            json!({
+                "role": role,
+                "path": path.to_string_lossy(),
+                "kind": "file",
+                "sha256": sha,
+                "size": size,
+            })
+        })
+        .collect();
 
     let manifest_sha = frontend_info
         .get("manifestSha256")
@@ -273,7 +270,7 @@ pub(super) fn build_provenance_json(
         command.join(" ")
     };
 
-    Ok(json!({
+    json!({
         "provider": "tofu-xtask-ship",
         "command": command_str,
         "locked": true,
@@ -298,7 +295,48 @@ pub(super) fn build_provenance_json(
             "entries": entries,
             "entryChunk": entry_chunk,
         },
-    }))
+    })
+}
+
+#[allow(dead_code)]
+pub(super) fn build_provenance_json(
+    head_at_start: &str,
+    head_at_finish: &str,
+    cargo_args: &[String],
+    server_bin: &Path,
+    engine_bin: &Path,
+    sql_bin: &Path,
+    tofu_db_bin: Option<&Path>,
+    manager_bin: Option<&Path>,
+    frontend_info: &Value,
+    binding: &ByteBindingProof,
+) -> Result<Value, String> {
+    let mut entries: Vec<(&str, &Path)> = vec![
+        ("server", server_bin),
+        ("engine", engine_bin),
+        ("sql-authority", sql_bin),
+    ];
+    if let Some(db) = tofu_db_bin {
+        entries.push(("tofu-db", db));
+    }
+    if let Some(mgr) = manager_bin {
+        entries.push(("manager", mgr));
+    }
+    let paths: Vec<&Path> = entries.iter().map(|(_, path)| *path).collect();
+    let digests = hash_files_dedup(&paths)?;
+    let file_artifacts: Vec<(&str, &Path, &str, u64)> = entries
+        .iter()
+        .zip(digests.iter())
+        .map(|((role, path), (sha, size))| (*role, *path, sha.as_str(), *size))
+        .collect();
+    Ok(build_provenance_json_with_digests(
+        head_at_start,
+        head_at_finish,
+        cargo_args,
+        &file_artifacts,
+        frontend_info,
+        binding,
+    ))
 }
 
 pub(super) fn poll_live_digest(
@@ -335,12 +373,12 @@ pub(super) fn poll_live_digest(
     }
     Err(format!(
         "server at {server_url} did not report digest {} within {}s (last seen: {})",
-        &expected_sha[..expected_sha.len().min(12)],
+        short_hash(expected_sha),
         LIVE_DIGEST_TIMEOUT.as_secs(),
         if last_seen.is_empty() {
             "none"
         } else {
-            &last_seen[..last_seen.len().min(12)]
+            short_hash(&last_seen)
         }
     ))
 }
@@ -615,6 +653,7 @@ pub(super) struct ActivatedRelease {
     pub(super) release_dir_s: String,
     pub(super) prev_slot: Option<PathBuf>,
     pub(super) expected_server_sha: String,
+    pub(super) tofu_db_sha: String,
     pub(super) expected_manifest_sha: String,
     pub(super) live_pid: u32,
     pub(super) live_boot_id: String,
@@ -700,8 +739,8 @@ pub(super) fn build_and_activate_release(
     if head_at_finish != head_at_start {
         return Err(format!(
             "HEAD moved during build ({} -> {}); re-run `make ship` so published bytes match one clean tree",
-            &head_at_start[..12],
-            &head_at_finish[..12]
+            short_hash(head_at_start),
+            short_hash(&head_at_finish)
         ));
     }
 
@@ -716,7 +755,10 @@ pub(super) fn build_and_activate_release(
     let link_multicall_alias = |alias: &str| -> Result<(), String> {
         let server_path = release_dir.join("tofu-server");
         if !server_path.is_file() {
-            return Ok(());
+            return Err(format!(
+                "multicall source binary missing for {alias}: {}",
+                server_path.display()
+            ));
         }
         let alias_path = release_dir.join(alias);
         let tmp_link = release_dir.join(format!(".{alias}.multicall-tmp.{}", std::process::id()));
@@ -755,12 +797,33 @@ pub(super) fn build_and_activate_release(
     };
 
     let server_bin = pick_bin(plan.build.server, "tofu-server", "tofu-server")?;
-    let engine_bin = pick_bin(plan.build.engine, "tofu-engine", "tofu-engine")?;
+    let engine_bin = pick_bin(
+        plan.build.engine || plan.build.uses_multicall_engine(),
+        "tofu-engine",
+        "tofu-engine",
+    )?;
     let sql_bin = pick_bin(
         plan.build.sql_authority,
         "tofu-sql-authority",
         "tofu-sql-authority",
     )?;
+    let tofu_db_bin = if plan.build.tofu_db {
+        let p = release_dir.join("tofu-db");
+        if !p.is_file() {
+            return Err(format!("expected built tofu-db missing: {}", p.display()));
+        }
+        Some(p)
+    } else {
+        let target_p = release_dir.join("tofu-db");
+        if target_p.is_file() {
+            Some(fs::canonicalize(&target_p).unwrap_or(target_p))
+        } else {
+            let slot_p = root.join("data/releases/current/tofu-db");
+            slot_p
+                .is_file()
+                .then(|| fs::canonicalize(&slot_p).unwrap_or(slot_p))
+        }
+    };
     let manager_bin = if plan.build.manager {
         let p = release_dir.join("tofu-manager");
         if !p.is_file() {
@@ -778,8 +841,29 @@ pub(super) fn build_and_activate_release(
         None
     };
 
-    let expected_server_sha = sha256_file(&server_bin)?;
-    let engine_sha = sha256_file(&engine_bin)?;
+    // Hash every distinct release binary ONCE concurrently with `(dev, ino)`
+    // hardlink deduplication (avoiding duplicate 154 MiB reads across
+    // `tofu-server`/`tofu-engine` and between verify-plan & provenance).
+    let mut role_paths: Vec<(&str, &Path)> = vec![
+        ("server", &server_bin),
+        ("engine", &engine_bin),
+        ("sql-authority", &sql_bin),
+    ];
+    let tofu_db_idx = tofu_db_bin.as_deref().map(|p| {
+        let idx = role_paths.len();
+        role_paths.push(("tofu-db", p));
+        idx
+    });
+    if let Some(p) = manager_bin.as_deref() {
+        role_paths.push(("manager", p));
+    }
+    let hash_paths: Vec<&Path> = role_paths.iter().map(|(_, p)| *p).collect();
+    let digests = hash_files_dedup(&hash_paths)?;
+    let expected_server_sha = digests[0].0.clone();
+    let engine_sha = digests[1].0.clone();
+    let tofu_db_sha = tofu_db_idx
+        .map(|idx| digests[idx].0.clone())
+        .unwrap_or_default();
     let verify_script = root.join("scripts/release_build_verify.cjs");
     let verify_plan = build_verify_plan_json(
         &server_bin,
@@ -787,26 +871,29 @@ pub(super) fn build_and_activate_release(
         &engine_bin,
         &engine_sha,
         &sql_bin,
+        tofu_db_bin.as_deref(),
         manager_bin.as_deref(),
     );
     if !json_output {
         eprintln!(
             "[ship] verifying byte binding against {}...",
-            &head_at_start[..head_at_start.len().min(12)]
+            short_hash(head_at_start)
         );
     }
     let binding = verify_release_bytes(root, &verify_script, head_at_start, &verify_plan, scratch)?;
-    let provenance_json = build_provenance_json(
+    let file_artifacts: Vec<(&str, &Path, &str, u64)> = role_paths
+        .iter()
+        .zip(digests.iter())
+        .map(|((role, path), (sha, size))| (*role, *path, sha.as_str(), *size))
+        .collect();
+    let provenance_json = build_provenance_json_with_digests(
         head_at_start,
         &head_at_finish,
         &cargo_args,
-        &server_bin,
-        &engine_bin,
-        &sql_bin,
-        manager_bin.as_deref(),
+        &file_artifacts,
         &frontend_info,
         &binding,
-    )?;
+    );
 
     // Publish release slot atomically via existing release_server.sh --no-restart.
     let mut pub_args = vec![
@@ -826,7 +913,7 @@ pub(super) fn build_and_activate_release(
     if !json_output {
         eprintln!(
             "[ship] publishing release slot {}...",
-            &expected_server_sha[..12]
+            short_hash(&expected_server_sha)
         );
     }
     run_script_checked(root, release_script, &pub_args, &[], scratch)?;
@@ -929,8 +1016,8 @@ pub(super) fn build_and_activate_release(
         if !active {
             return Err(format!(
                 "published manager {} did not activate (state: {activation_state}, evidence: {evidence}, running: {})",
-                &pub_sha[..pub_sha.len().min(12)],
-                &run_sha[..run_sha.len().min(12)]
+                short_hash(pub_sha),
+                short_hash(run_sha)
             ));
         }
     }
@@ -959,6 +1046,7 @@ pub(super) fn build_and_activate_release(
         .map(str::to_owned);
     let already_serving = !plan.build.engine
         && !plan.build.sql_authority
+        && !plan.build.tofu_db
         && pre_restart_health
             .as_ref()
             .and_then(|(_, h)| {
@@ -973,7 +1061,7 @@ pub(super) fn build_and_activate_release(
         if !json_output {
             eprintln!(
                 "[ship] restarting tofu-server onto {}...",
-                &expected_server_sha[..12]
+                short_hash(&expected_server_sha)
             );
         }
         let status_file = scratch.join("restart-status");
@@ -1031,6 +1119,7 @@ pub(super) fn build_and_activate_release(
         release_dir_s,
         prev_slot,
         expected_server_sha,
+        tofu_db_sha,
         expected_manifest_sha,
         live_pid,
         live_boot_id,

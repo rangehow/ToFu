@@ -262,7 +262,9 @@ pub fn dependency_references<'a>(request: &'a Value, assignment_id: &str) -> Opt
         .iter()
         .all(|reference| {
             valid_dependency_reference(reference, assignment_id)
-                && ids.insert(reference["assignmentId"].as_str().unwrap())
+                && reference["assignmentId"]
+                    .as_str()
+                    .is_some_and(|id| ids.insert(id))
         })
         .then_some(references)
 }
@@ -463,13 +465,19 @@ impl ProjectDependencyGraph {
         ancestors: &mut HashSet<&'a str>,
         checked: &mut HashSet<(&'a str, u64, u64, Option<&'a str>, ReviewRequirement)>,
     ) -> Value {
-        let id = reference["assignmentId"]
-            .as_str()
-            .expect("validated reference ID");
+        let Some(id) = reference["assignmentId"].as_str() else {
+            return unknown(reference);
+        };
+        let (Some(grant_revision), Some(result_revision)) = (
+            reference["grantRevision"].as_u64(),
+            reference["resultRevision"].as_u64(),
+        ) else {
+            return unknown(reference);
+        };
         let key = (
             id,
-            reference["grantRevision"].as_u64().unwrap(),
-            reference["resultRevision"].as_u64().unwrap(),
+            grant_revision,
+            result_revision,
             reference["checkpointSha"].as_str(),
             required_review,
         );

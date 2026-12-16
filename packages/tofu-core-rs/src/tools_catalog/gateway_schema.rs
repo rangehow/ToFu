@@ -223,7 +223,6 @@ pub fn execute_schema(include_program: bool) -> Value {
         func.insert("name".into(), Value::String(EXECUTE_NAME.into()));
         if let Some(props) = func
             .get_mut("parameters")
-            .and_then(Value::as_object_mut)
             .and_then(|p| p.get_mut("properties"))
             .and_then(Value::as_object_mut)
         {
@@ -849,9 +848,9 @@ pub fn normalize_provider_schema_anyof_types(
         repairs.push(format!("{path}.const"));
     }
 
-    if let Some(raw_type) = result.get("type").filter(|t| t.is_array()).cloned() {
-        if !result.contains_key("anyOf") {
-            let type_names = match schema_type_names(&raw_type, path) {
+    if !result.contains_key("anyOf") {
+        if let Some(raw_type) = result.get("type").filter(|v| v.is_array()) {
+            let type_names = match schema_type_names(raw_type, path) {
                 Ok(t) => t,
                 Err(err) => return (Value::Object(schema.clone()), repairs, err, true),
             };
@@ -865,100 +864,95 @@ pub fn normalize_provider_schema_anyof_types(
         }
     }
 
-    if let Some(parent_type_val) = result.get("type").cloned() {
-        if result.contains_key("anyOf") {
-            let Some(any_of) = result.get("anyOf").and_then(Value::as_array).cloned() else {
-                return (
-                    Value::Object(schema.clone()),
-                    Vec::new(),
-                    format!("{path}.anyOf must be a non-empty schema array"),
-                    true,
-                );
-            };
-            if any_of.is_empty() {
-                return (
-                    Value::Object(schema.clone()),
-                    Vec::new(),
-                    format!("{path}.anyOf must be a non-empty schema array"),
-                    true,
-                );
-            }
-            let parent_types = match schema_type_names(&parent_type_val, path) {
-                Ok(t) => t,
-                Err(err) => return (Value::Object(schema.clone()), Vec::new(), err, true),
-            };
-            let mut normalized_branches: Vec<Value> = Vec::new();
-            for (index, branch) in any_of.iter().enumerate() {
-                let branch_path = format!("{path}.anyOf[{index}]");
-                if branch == &Value::Bool(false) {
-                    continue;
-                }
-                if branch == &Value::Bool(true) {
-                    normalized_branches.push(json!({"type": parent_type_val}));
-                    continue;
-                }
-                let Some(bm) = branch.as_object() else {
-                    return (
-                        Value::Object(schema.clone()),
-                        Vec::new(),
-                        format!("{branch_path} must be an object schema"),
-                        true,
-                    );
-                };
-                if let Some(branch_type_val) = bm.get("type") {
-                    let branch_types = match schema_type_names(branch_type_val, &branch_path) {
-                        Ok(t) => t,
-                        Err(err) => return (Value::Object(schema.clone()), Vec::new(), err, true),
-                    };
-                    let inter = intersect_schema_types(&parent_types, &branch_types);
-                    if inter.is_empty() {
-                        continue;
-                    }
-                    let norm_type = if inter.len() == 1 {
-                        Value::String(inter[0].clone())
-                    } else {
-                        Value::Array(inter.into_iter().map(Value::String).collect())
-                    };
-                    let mut nb = bm.clone();
-                    nb.insert("type".into(), norm_type);
-                    normalized_branches.push(Value::Object(nb));
-                } else {
-                    let mut nb = Map::new();
-                    nb.insert("type".into(), parent_type_val.clone());
-                    for (k, v) in bm {
-                        nb.insert(k.clone(), v.clone());
-                    }
-                    normalized_branches.push(Value::Object(nb));
-                }
-            }
-            if normalized_branches.is_empty() {
-                result.remove("anyOf");
-                repairs.push(format!("{path}.anyOf"));
-                return (Value::Object(result), repairs, String::new(), false);
-            }
-            result.remove("type");
-            result.insert("anyOf".into(), Value::Array(normalized_branches));
-            changed = true;
-            repairs.push(path.to_string());
+    if let Some(parent_type_val) = result
+        .contains_key("anyOf")
+        .then(|| result.get("type").cloned())
+        .flatten()
+    {
+        let Some(any_of) = result.get("anyOf").and_then(Value::as_array).cloned() else {
+            return (
+                Value::Object(schema.clone()),
+                Vec::new(),
+                format!("{path}.anyOf must be a non-empty schema array"),
+                true,
+            );
+        };
+        if any_of.is_empty() {
+            return (
+                Value::Object(schema.clone()),
+                Vec::new(),
+                format!("{path}.anyOf must be a non-empty schema array"),
+                true,
+            );
         }
+        let parent_types = match schema_type_names(&parent_type_val, path) {
+            Ok(t) => t,
+            Err(err) => return (Value::Object(schema.clone()), Vec::new(), err, true),
+        };
+        let mut normalized_branches: Vec<Value> = Vec::new();
+        for (index, branch) in any_of.iter().enumerate() {
+            let branch_path = format!("{path}.anyOf[{index}]");
+            if branch == &Value::Bool(false) {
+                continue;
+            }
+            if branch == &Value::Bool(true) {
+                normalized_branches.push(json!({"type": parent_type_val}));
+                continue;
+            }
+            let Some(bm) = branch.as_object() else {
+                return (
+                    Value::Object(schema.clone()),
+                    Vec::new(),
+                    format!("{branch_path} must be an object schema"),
+                    true,
+                );
+            };
+            if let Some(branch_type_val) = bm.get("type") {
+                let branch_types = match schema_type_names(branch_type_val, &branch_path) {
+                    Ok(t) => t,
+                    Err(err) => return (Value::Object(schema.clone()), Vec::new(), err, true),
+                };
+                let inter = intersect_schema_types(&parent_types, &branch_types);
+                if inter.is_empty() {
+                    continue;
+                }
+                let norm_type = if inter.len() == 1 {
+                    Value::String(inter[0].clone())
+                } else {
+                    Value::Array(inter.into_iter().map(Value::String).collect())
+                };
+                let mut nb = bm.clone();
+                nb.insert("type".into(), norm_type);
+                normalized_branches.push(Value::Object(nb));
+            } else {
+                let mut nb = Map::new();
+                nb.insert("type".into(), parent_type_val.clone());
+                for (k, v) in bm {
+                    nb.insert(k.clone(), v.clone());
+                }
+                normalized_branches.push(Value::Object(nb));
+            }
+        }
+        if normalized_branches.is_empty() {
+            result.remove("anyOf");
+            repairs.push(format!("{path}.anyOf"));
+            return (Value::Object(result), repairs, String::new(), false);
+        }
+        result.remove("type");
+        result.insert("anyOf".into(), Value::Array(normalized_branches));
+        changed = true;
+        repairs.push(path.to_string());
     }
 
-    if result.contains_key("anyOf") {
+    if let Some(any_of) = result.get("anyOf").and_then(Value::as_array).cloned() {
         let sibling_keys: Vec<&str> = ["properties", "required", "additionalProperties"]
             .iter()
             .copied()
             .filter(|k| result.contains_key(*k))
             .collect();
-        let foldable_any_of = if sibling_keys.is_empty() {
-            None
-        } else {
-            result
-                .get("anyOf")
-                .and_then(Value::as_array)
-                .filter(|arr| !arr.is_empty() && arr.iter().all(Value::is_object))
-                .cloned()
-        };
-        if let Some(any_of) = foldable_any_of {
+        let can_fold =
+            !sibling_keys.is_empty() && !any_of.is_empty() && any_of.iter().all(Value::is_object);
+        if can_fold {
             let parent_props = result.get("properties").and_then(Value::as_object).cloned();
             let parent_req = result.get("required").and_then(Value::as_array).cloned();
             let parent_add = result.get("additionalProperties").cloned();
@@ -1148,13 +1142,11 @@ pub fn normalize_provider_tool_schema(
     let replace_params = |new_params: Value| -> Value {
         let mut norm_tool = tool_map.clone();
         if has_function {
-            let mut norm_fn = tool_map
-                .get("function")
-                .and_then(Value::as_object)
-                .cloned()
-                .unwrap_or_default();
-            norm_fn.insert(schema_key.into(), new_params);
-            norm_tool.insert("function".into(), Value::Object(norm_fn));
+            if let Some(mut norm_fn) = tool_map.get("function").and_then(Value::as_object).cloned()
+            {
+                norm_fn.insert(schema_key.into(), new_params);
+                norm_tool.insert("function".into(), Value::Object(norm_fn));
+            }
         } else {
             norm_tool.insert(schema_key.into(), new_params);
         }
@@ -1231,8 +1223,10 @@ pub fn normalize_provider_tool_schema(
         if !proj.error.is_empty() {
             return (tool.clone(), repairs, proj.error, true);
         }
-        normalized = proj.schema;
-        unchanged = unchanged && proj.unchanged;
+        let post_inlined = crate::schema::inline_schema_defs(&proj.schema);
+        let post_changed = post_inlined != proj.schema;
+        normalized = post_inlined;
+        unchanged = unchanged && proj.unchanged && !post_changed;
     }
 
     if unchanged {
@@ -1944,5 +1938,44 @@ mod tests {
             vec!["execute_tools"]
         );
         assert_eq!(execute_schema(false)["function"]["name"], "execute");
+    }
+
+    #[test]
+    fn sanitize_wire_tools_inlines_defs_and_never_reemits_defs_or_refs() {
+        let tools = vec![json!({
+            "type": "function",
+            "function": {
+                "name": "nested_defs_tool",
+                "parameters": {
+                    "type": "object",
+                    "$defs": {
+                        "Item": {
+                            "type": "object",
+                            "properties": {"id": {"type": "string"}},
+                            "required": ["id"]
+                        }
+                    },
+                    "properties": {
+                        "item": {"$ref": "#/$defs/Item"}
+                    },
+                    "required": ["item"]
+                }
+            }
+        })];
+        for kimi in [false, true] {
+            let res = sanitize_wire_tools(&tools, kimi);
+            let out = res["tools"].as_array().unwrap();
+            assert_eq!(out.len(), 1, "kimi={kimi}: {res}");
+            let params = &out[0]["function"]["parameters"];
+            assert!(
+                !crate::schema::has_schema_defs_or_refs(params),
+                "kimi={kimi} re-emitted $defs/$ref: {params}"
+            );
+            assert_eq!(
+                params["properties"]["item"]["properties"]["id"]["type"],
+                "string"
+            );
+            assert_eq!(wire_tool_schema_error(&out[0], kimi), "");
+        }
     }
 }

@@ -29,6 +29,7 @@ import type {
   DockAssetFilter,
   DockDeliverableItem,
   DockSectionId,
+  DockWorkingFactsSummary,
 } from './types';
 import { renderConversationDockView, type ConversationDockViewProps } from './view';
 
@@ -39,8 +40,13 @@ export type {
   DockAssetFilter,
   DockDeliverableItem,
   DockSectionId,
+  DockWorkingFactsSummary,
 } from './types';
-export { projectConversationDock, type DockProjectionInput } from './projection';
+export {
+  hasTurnWorkingFactsEvidence,
+  projectConversationDock,
+  type DockProjectionInput,
+} from './projection';
 
 export const DOCK_WIDTH_MIN = 280;
 export const DOCK_WIDTH_MAX = 480;
@@ -60,6 +66,10 @@ export interface ConversationDockHostPorts {
   readonly onCompactContext?: (convId: string) => void;
   readonly onOpenCompactionHistory?: (convId: string) => void;
   readonly onOpenWorkingFacts?: (convId: string) => void;
+  readonly loadWorkingFactsSummary?: (
+    convId: string,
+    signal: AbortSignal,
+  ) => Promise<DockWorkingFactsSummary | null>;
   readonly onOpenProjectModal?: () => void;
   readonly onOpenProjectBrain?: () => void;
   readonly onOpenToolsPopover?: (anchor: HTMLElement) => void;
@@ -158,9 +168,76 @@ export function mountConversationDock(
   let lastConvId = '';
   const stoppingAgentKeys = new Set<string>();
   let latestAgents: readonly AgentDockItem[] = [];
+  let cachedFactsConvId = '';
+  let cachedFactsTurnSig = '';
+  let cachedFactsSummary: DockWorkingFactsSummary | null = null;
+  let factsAbort: AbortController | null = null;
+  let factsReqEpoch = 0;
   let currentModel: ConversationDockModel = projectConversationDock(ports.readProjectionInput());
 
   let dragCleanup: (() => void) | null = null;
+
+  const cancelFactsLoad = (): void => {
+    factsReqEpoch += 1;
+    if (factsAbort) {
+      factsAbort.abort();
+      factsAbort = null;
+    }
+  };
+
+  const turnSignature = (turns: readonly Record<string, unknown>[]): string => {
+    const last = turns.at(-1);
+    return `${turns.length}:${String(last?.turnId ?? '')}:${String(last?.status ?? '')}:${String(last?.updatedAt ?? '')}`;
+  };
+
+  const syncWorkingFactsSummary = (
+    input: DockProjectionInput,
+    force = false,
+  ): void => {
+    if (
+      disposed
+      || !open
+      || !ports.loadWorkingFactsSummary
+      || input.workingFactsCount !== undefined
+      || !input.convId
+      || input.turns.length === 0
+    ) {
+      return;
+    }
+    const sig = turnSignature(input.turns);
+    if (!force && cachedFactsConvId === input.convId && cachedFactsTurnSig === sig) return;
+
+    cancelFactsLoad();
+    const convId = input.convId;
+    const epoch = factsReqEpoch;
+    const ctrl = new AbortController();
+    factsAbort = ctrl;
+    cachedFactsConvId = convId;
+    cachedFactsTurnSig = sig;
+
+    void ports.loadWorkingFactsSummary(convId, ctrl.signal).then((summary) => {
+      if (disposed || epoch !== factsReqEpoch || convId !== lastConvId) return;
+      factsAbort = null;
+      cachedFactsSummary = summary
+        ? {
+          total: Math.max(0, Math.floor(Number(summary.total) || 0)),
+          stale: Math.max(0, Math.floor(Number(summary.stale) || 0)),
+        }
+        : { total: 0, stale: 0 };
+      const latestInput = ports.readProjectionInput();
+      if (latestInput.convId !== convId) return;
+      latestAgents = ports.readAgents ? ports.readAgents() : (latestInput.agents ?? []);
+      currentModel = projectConversationDock({
+        ...latestInput,
+        agents: latestAgents,
+        workingFactsCount: latestInput.workingFactsCount ?? cachedFactsSummary.total,
+        staleWorkingFactsCount: latestInput.staleWorkingFactsCount ?? cachedFactsSummary.stale,
+      });
+      paint();
+    }).catch(() => {
+      if (factsAbort === ctrl) factsAbort = null;
+    });
+  };
 
   const applyWidth = (nextWidth: number, persist: boolean): void => {
     const clamped = clampWidth(nextWidth);
@@ -222,7 +299,9 @@ export function mountConversationDock(
       if (currentModel.convId) ports.onOpenCompactionHistory?.(currentModel.convId);
     },
     openWorkingFacts: () => {
-      if (currentModel.convId) ports.onOpenWorkingFacts?.(currentModel.convId);
+      if (!currentModel.convId) return;
+      cachedFactsTurnSig = '';
+      ports.onOpenWorkingFacts?.(currentModel.convId);
     },
     openProjectModal: () => {
       ports.onOpenProjectModal?.();
@@ -389,9 +468,20 @@ export function mountConversationDock(
       expandedAgentLoading = false;
       expandEpoch += 1;
       stoppingAgentKeys.clear();
+      cachedFactsConvId = '';
+      cachedFactsTurnSig = '';
+      cachedFactsSummary = null;
+      cancelFactsLoad();
     }
-    currentModel = projectConversationDock({ ...input, agents: latestAgents });
+    const cachedForConv = cachedFactsConvId === input.convId ? cachedFactsSummary : null;
+    currentModel = projectConversationDock({
+      ...input,
+      agents: latestAgents,
+      workingFactsCount: input.workingFactsCount ?? cachedForConv?.total,
+      staleWorkingFactsCount: input.staleWorkingFactsCount ?? cachedForConv?.stale,
+    });
     paint();
+    syncWorkingFactsSummary(input);
     return currentModel;
   };
 
@@ -409,7 +499,10 @@ export function mountConversationDock(
     setOpen(next: boolean) {
       open = next;
       if (open) refresh();
-      else paint();
+      else {
+        cancelFactsLoad();
+        paint();
+      }
     },
     isOpen: () => open,
     getWidth: () => widthPx,
@@ -417,6 +510,7 @@ export function mountConversationDock(
     dispose() {
       if (disposed) return;
       disposed = true;
+      cancelFactsLoad();
       pillObserver?.disconnect();
       pillObserver = null;
       dragCleanup?.();
@@ -610,6 +704,32 @@ export function createRuntimeDockHostPorts(
           },
         );
       }).catch((err: unknown) => console.warn('[conv-dock] working-facts load failed', err));
+    },
+    loadWorkingFactsSummary: async (convId, signal) => {
+      const api = reader.getService('Api') as {
+        conversations?: {
+          workingFacts?: (id: string, signal?: AbortSignal) => Promise<unknown>;
+        };
+      } | undefined;
+      if (!api?.conversations?.workingFacts) return null;
+      try {
+        const view = await api.conversations.workingFacts(convId, signal) as {
+          facts?: ReadonlyArray<{ active?: boolean; status?: string }>;
+        } | null | undefined;
+        const facts = Array.isArray(view?.facts) ? view.facts : [];
+        let total = 0;
+        let stale = 0;
+        for (const fact of facts) {
+          if (!fact || fact.active === false || fact.status === 'withdrawn') continue;
+          total += 1;
+          if (fact.status === 'stale' || fact.status === 'needs_review' || fact.status === 'unavailable') {
+            stale += 1;
+          }
+        }
+        return { total, stale };
+      } catch {
+        return null;
+      }
     },
     onOpenProjectModal: () => reader.invokeAction('openProjectModal'),
     onOpenProjectBrain: () => reader.invokeAction('openProjectBrain'),

@@ -1166,16 +1166,14 @@ pub fn del_settle_precheck(row: &Value, receipt: &Value) -> Value {
 
 pub fn del_delivered_commit_fields(row: &Value) -> Value {
     let origin = row.get("origin").cloned().unwrap_or_else(|| json!({}));
-    let rec = origin.get("delivery").and_then(Value::as_object);
-    if rec
-        .and_then(|r| r.get("taskOutcome"))
-        .and_then(Value::as_str)
-        != Some("completed")
+    let Some(rec) = origin.get("delivery").and_then(Value::as_object) else {
+        return json!({"eligible": false});
+    };
+    if rec.get("taskOutcome").and_then(Value::as_str) != Some("completed")
         || !del_canonical_delivery(&origin)
     {
         return json!({"eligible": false});
     }
-    let rec = rec.unwrap();
     let (branch, commit) = if rec.get("publicationMode").and_then(Value::as_str)
         != Some("working_tree")
         || rec.get("phase").and_then(Value::as_str) == Some("no_changes")

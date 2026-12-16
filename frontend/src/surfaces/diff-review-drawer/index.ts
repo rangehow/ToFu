@@ -469,6 +469,7 @@ export function openDiffReviewDrawer(ports: DiffReviewDrawerPorts = {}): () => v
     closed = true;
     activeAbort?.abort();
     dialog.removeEventListener('keydown', onKeyDown);
+    dialog.removeEventListener('cancel', onNativeCancel);
     dialog.removeEventListener('click', onBackdropClick);
     dialog.removeEventListener('close', onNativeClose);
     handle.dispose();
@@ -479,6 +480,15 @@ export function openDiffReviewDrawer(ports: DiffReviewDrawerPorts = {}): () => v
   };
 
   const onNativeClose = (): void => cleanup();
+  const onNativeCancel = (e: Event): void => {
+    e.preventDefault();
+    if (pendingAction && !actionBusy) {
+      pendingAction = null;
+      paint();
+      return;
+    }
+    cleanup();
+  };
   const onBackdropClick = (e: MouseEvent): void => {
     if (e.target === dialog) cleanup();
   };
@@ -556,6 +566,13 @@ export function openDiffReviewDrawer(ports: DiffReviewDrawerPorts = {}): () => v
         if (!filteredFiles.some((f) => f.id === activeFileId)) {
           activeFileId = filteredFiles[0]?.id ?? '';
         }
+        paint();
+      },
+      onClearFilter: () => {
+        if (!filterQuery) return;
+        filterQuery = '';
+        filteredFiles = filterReviewFiles(files, filterQuery);
+        activeFileId = filteredFiles[0]?.id ?? '';
         paint();
       },
       onSelectFile: (id) => {
@@ -653,6 +670,7 @@ export function openDiffReviewDrawer(ports: DiffReviewDrawerPorts = {}): () => v
   );
 
   dialog.addEventListener('keydown', onKeyDown);
+  dialog.addEventListener('cancel', onNativeCancel);
   dialog.addEventListener('click', onBackdropClick);
   dialog.addEventListener('close', onNativeClose);
 

@@ -2227,12 +2227,28 @@
     {
      "name": "activeFlow",
      "kind": "value"
+    },
+    {
+     "name": "toggleSidebar",
+     "kind": "function"
+    },
+    {
+     "name": "isMobileViewport",
+     "kind": "function"
+    },
+    {
+     "name": "isDrawerViewport",
+     "kind": "function"
     }
    ],
    "sections": [
     {
      "source": "mobile_panels.js",
      "path": "mobile_panels.js"
+    },
+    {
+     "source": "main/mobile_gestures.js",
+     "path": "main/mobile_gestures.js"
     }
    ],
    "runtimeExports": [],
@@ -2834,6 +2850,458 @@
    ],
    "runtimeExports": [],
    "runtimeBindings": []
+  },
+  {
+   "name": "info-rail",
+   "output": "frontend/src/runtime/info-rail-runtime.generated.js",
+   "moduleImports": [
+    {
+     "source": "frontend/src/i18n/index.ts",
+     "bindings": [
+      "t"
+     ]
+    },
+    {
+     "source": "frontend/src/conversation/ui/turn-context-rail/index.ts",
+     "bindings": [
+      "renderTurnContextRailHtml",
+      "renderTurnContextRootBranchHtml",
+      "renderTurnContextChecklistRowHtml"
+     ]
+    }
+   ],
+   "registryImports": [],
+   "runtimeServices": [
+    {
+     "name": "InfoRailShellState",
+     "kind": "object"
+    },
+    {
+     "name": "_brandSvg",
+     "kind": "function"
+    },
+    {
+     "name": "_detectBrand",
+     "kind": "function"
+    },
+    {
+     "name": "_flowDisplayName",
+     "kind": "function"
+    },
+    {
+     "name": "_isThinkingCapable",
+     "kind": "function"
+    },
+    {
+     "name": "_modelBrand",
+     "kind": "function"
+    },
+    {
+     "name": "_modelShortName",
+     "kind": "function"
+    },
+    {
+     "name": "_routeThinkingDepth",
+     "kind": "function"
+    },
+    {
+     "name": "debugLog",
+     "kind": "function"
+    },
+    {
+     "name": "getActiveConv",
+     "kind": "function"
+    }
+   ],
+   "sections": [
+    {
+     "source": "info-rail.js",
+     "path": "info-rail.js"
+    }
+   ],
+   "runtimeExports": [],
+   "runtimeBindings": []
+  },
+  {
+   "name": "context-bar",
+   "output": "frontend/src/runtime/context-bar-runtime.generated.js",
+   "moduleImports": [
+    {
+     "source": "frontend/src/i18n/index.ts",
+     "bindings": [
+      "t"
+     ]
+    },
+    {
+     "source": "frontend/src/token-usage.ts",
+     "bindings": [
+      "normalizeTokenUsage"
+     ]
+    },
+    {
+     "source": "frontend/src/conversation/presentation/turn-serving-route.ts",
+     "bindings": [
+      "agentApiRoundCount",
+      "latestAgentApiRoundUsage"
+     ]
+    },
+    {
+     "source": "frontend/src/features/conversation-bar/context-meter.ts",
+     "bindings": [
+      "createContextMeter"
+     ]
+    },
+    {
+     "source": "frontend/src/features/conversation-bar/scheduled-compaction.ts",
+     "bindings": [
+      "cancelledCompactionNotice",
+      "createScheduledCompactions",
+      "readCancelledCompaction",
+      "scheduledCompactionNotice"
+     ]
+    }
+   ],
+   "registryImports": [],
+   "runtimeServices": [
+    {
+     "name": "Api",
+     "kind": "object"
+    },
+    {
+     "name": "ConvCache",
+     "kind": "object"
+    },
+    {
+     "name": "config",
+     "kind": "object"
+    },
+    {
+     "name": "convIsBusy",
+     "kind": "function"
+    },
+    {
+     "name": "getConvById",
+     "kind": "function"
+    },
+    {
+     "name": "hydrateConversationRuntime",
+     "kind": "function"
+    },
+    {
+     "name": "pushSubscribe",
+     "kind": "function"
+    },
+    {
+     "name": "pushUnsubscribe",
+     "kind": "function"
+    },
+    {
+     "name": "showToast",
+     "kind": "function"
+    }
+   ],
+   "sections": [
+    {
+     "source": "context-bar.js",
+     "path": "context-bar.js"
+    }
+   ],
+   "runtimeExports": [],
+   "runtimeBindings": []
+  },
+  {
+   "name": "finish-info",
+   "output": "frontend/src/runtime/finish-info-runtime.generated.js",
+   "moduleImports": [
+    {
+     "source": "frontend/src/i18n/index.ts",
+     "bindings": [
+      "t"
+     ]
+    },
+    {
+     "source": "frontend/src/html-safety.ts",
+     "bindings": [
+      "escapeHtml"
+     ]
+    },
+    {
+     "source": "frontend/src/token-usage.ts",
+     "bindings": [
+      "normalizeTokenUsage"
+     ]
+    },
+    {
+     "source": "frontend/src/conversation/presentation/turn-serving-route.ts",
+     "bindings": [
+      "resolveTurnServingRoute",
+      "presentTurnReasoningMapping"
+     ]
+    },
+    {
+     "source": "frontend/src/conversation/presentation/turn-finish.ts",
+     "bindings": [
+      "presentTurnExecutionTiming"
+     ]
+    }
+   ],
+   "registryImports": [],
+   "runtimeServices": [
+    {
+     "name": "Api",
+     "kind": "object"
+    },
+    {
+     "name": "Icon",
+     "kind": "function"
+    },
+    {
+     "name": "_brandSvg",
+     "kind": "function"
+    },
+    {
+     "name": "_detectBrand",
+     "kind": "function"
+    },
+    {
+     "name": "_featureFlags",
+     "kind": "object"
+    },
+    {
+     "name": "_modelBrand",
+     "kind": "function"
+    },
+    {
+     "name": "_providerDisplayName",
+     "kind": "function"
+    },
+    {
+     "name": "calcCostCny",
+     "kind": "function"
+    },
+    {
+     "name": "errorEnvelopeKindLabel",
+     "kind": "function"
+    },
+    {
+     "name": "errorEnvelopeMessage",
+     "kind": "function"
+    },
+    {
+     "name": "fallbackCauseParts",
+     "kind": "function"
+    },
+    {
+     "name": "formatCny",
+     "kind": "function"
+    },
+    {
+     "name": "normalizeErrorEnvelope",
+     "kind": "function"
+    },
+    {
+     "name": "pushOnReconnect",
+     "kind": "function"
+    },
+    {
+     "name": "pushSubscribe",
+     "kind": "function"
+    },
+    {
+     "name": "pushUnsubscribe",
+     "kind": "function"
+    }
+   ],
+   "sections": [
+    {
+     "source": "ui/finish_info.js",
+     "path": "ui/finish_info.js"
+    }
+   ],
+   "runtimeExports": [
+    "renderFinishInfo"
+   ],
+   "runtimeBindings": []
+  },
+  {
+   "name": "chat-popups-nav",
+   "output": "frontend/src/runtime/chat-popups-nav-runtime.generated.js",
+   "moduleImports": [
+    {
+     "source": "frontend/src/i18n/index.ts",
+     "bindings": [
+      "t"
+     ]
+    },
+    {
+     "source": "frontend/src/conversation/application/question-focus.ts",
+     "bindings": [
+      "findQuestionFocus"
+     ]
+    }
+   ],
+   "registryImports": [],
+   "runtimeServices": [
+    {
+     "name": "_getChatContainer",
+     "kind": "function"
+    },
+    {
+     "name": "getActiveConv",
+     "kind": "function"
+    },
+    {
+     "name": "loadConversation",
+     "kind": "function"
+    },
+    {
+     "name": "loadLazyFeature",
+     "kind": "function"
+    },
+    {
+     "name": "promptNewBranch",
+     "kind": "function"
+    },
+    {
+     "name": "showToast",
+     "kind": "function"
+    }
+   ],
+   "sections": [
+    {
+     "source": "ui/popups.js",
+     "path": "ui/popups.js"
+    },
+    {
+     "source": "ui/turn_nav.js",
+     "path": "ui/turn_nav.js"
+    }
+   ],
+   "runtimeExports": [],
+   "runtimeBindings": []
+  },
+  {
+   "name": "folder-actions",
+   "output": "frontend/src/runtime/folder-actions-runtime.generated.js",
+   "moduleImports": [
+    {
+     "source": "frontend/src/i18n/index.ts",
+     "bindings": [
+      "t"
+     ]
+    },
+    {
+     "source": "frontend/src/html-safety.ts",
+     "bindings": [
+      "escapeHtml"
+     ]
+    },
+    {
+     "source": "frontend/src/conversation/ui/folder-config-control.ts",
+     "bindings": [
+      "makeFolderContextMenuAccessible"
+     ]
+    }
+   ],
+   "registryImports": [],
+   "runtimeServices": [
+    {
+     "name": "Api",
+     "kind": "object"
+    },
+    {
+     "name": "createFolder",
+     "kind": "function"
+    },
+    {
+     "name": "deleteFolder",
+     "kind": "function"
+    },
+    {
+     "name": "getActiveFolderId",
+     "kind": "function"
+    },
+    {
+     "name": "getFolderById",
+     "kind": "function"
+    },
+    {
+     "name": "getFolders",
+     "kind": "function"
+    },
+    {
+     "name": "loadFolders",
+     "kind": "function"
+    },
+    {
+     "name": "loadLazyFeature",
+     "kind": "function"
+    },
+    {
+     "name": "renderConversationList",
+     "kind": "function"
+    },
+    {
+     "name": "setActiveFolderId",
+     "kind": "function"
+    },
+    {
+     "name": "setConversationFolder",
+     "kind": "function"
+    },
+    {
+     "name": "showToast",
+     "kind": "function"
+    },
+    {
+     "name": "updateFolder",
+     "kind": "function"
+    }
+   ],
+   "sections": [
+    {
+     "source": "main/folder_actions.js",
+     "path": "main/folder_actions.js"
+    }
+   ],
+   "runtimeExports": [],
+   "runtimeBindings": []
+  },
+  {
+   "name": "diag-boot",
+   "output": "frontend/src/runtime/diag-boot-runtime.generated.js",
+   "moduleImports": [],
+   "registryImports": [],
+   "runtimeServices": [
+    {
+     "name": "Api",
+     "kind": "object"
+    },
+    {
+     "name": "config",
+     "kind": "object"
+    },
+    {
+     "name": "initCurrentUserId",
+     "kind": "function"
+    },
+    {
+     "name": "resolveBrowserLocalStorage",
+     "kind": "function"
+    }
+   ],
+   "sections": [
+    {
+     "source": "core/debug_boot.js",
+     "path": "core/debug_boot.js"
+    },
+    {
+     "source": "diag_collect.js",
+     "path": "diag_collect.js"
+    }
+   ],
+   "runtimeExports": [],
+   "runtimeBindings": []
   }
  ],
  "sections": [
@@ -2906,12 +3374,12 @@
    "path": "ui/streaming_render.js"
   },
   {
-   "source": "ui/popups.js",
-   "path": "ui/popups.js"
+   "source": "ui/popups_turn_nav_proxy.js",
+   "path": "ui/popups_turn_nav_proxy.js"
   },
   {
-   "source": "ui/finish_info.js",
-   "path": "ui/finish_info.js"
+   "source": "ui/finish_info_proxy.js",
+   "path": "ui/finish_info_proxy.js"
   },
   {
    "source": "ui/tool_rounds_proxy.js",
@@ -2920,10 +3388,6 @@
   {
    "source": "ui/workunit_tracker.js",
    "path": "ui/workunit_tracker.js"
-  },
-  {
-   "source": "ui/turn_nav.js",
-   "path": "ui/turn_nav.js"
   },
   {
    "source": "ui/swarm_proxy.js",
@@ -2978,8 +3442,8 @@
    "path": "main/main_input_handling.js"
   },
   {
-   "source": "diag_collect.js",
-   "path": "diag_collect.js"
+   "source": "diag_collect_proxy.js",
+   "path": "diag_collect_proxy.js"
   },
   {
    "source": "main.js",
@@ -2990,8 +3454,8 @@
    "path": "compaction-viewer-state.js"
   },
   {
-   "source": "context-bar.js",
-   "path": "context-bar.js"
+   "source": "context_bar_proxy.js",
+   "path": "context_bar_proxy.js"
   },
   {
    "source": "background_activity_proxy.js",
@@ -3002,8 +3466,8 @@
    "path": "presence_proxy.js"
   },
   {
-   "source": "info-rail.js",
-   "path": "info-rail.js"
+   "source": "info_rail_proxy.js",
+   "path": "info_rail_proxy.js"
   },
   {
    "source": "mobile_panels_proxy.js",

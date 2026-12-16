@@ -669,16 +669,35 @@ fn build_builtin_tool_schemas() -> HashMap<String, Value> {
             "required": ["path", "content"]
         }),
     );
+    let edit_entry_props = json!({
+        "path": {"type": "string", "description": "Project-relative path or a file address in a writable registered workspace (tofu://workspace/). Use one file per call for logical addresses."},
+        "target": {"type": "string", "description": "Exact text to replace (optional when `symbol` is provided to replace the full AST symbol)."},
+        "replacement": {"type": "string", "description": "Replacement text (empty string deletes the matched target or symbol)."},
+        "replace_all": {"type": "boolean"},
+        "start_line": {"type": "integer", "minimum": 1, "description": "Optional 1-based inclusive start line scoping target matching or disambiguating `symbol`."},
+        "end_line": {"type": "integer", "minimum": 1, "description": "Optional 1-based inclusive end line scoping target matching or disambiguating `symbol`."},
+        "symbol": {"type": "string", "description": "Optional fail-closed AST symbol target (e.g. `Struct::method` or `fn_name`); replaces the whole symbol when `target` is omitted or scopes `target` inside that symbol."}
+    });
     map.insert(
         "edit_file".into(),
         json!({
             "type": "object",
             "properties": {
-                "path": {"type": "string", "description": "Project-relative path or a file address in a writable registered workspace (tofu://workspace/). Use one file per call for logical addresses."},
-                "target": {"type": "string"},
-                "replacement": {"type": "string"},
+                "path": edit_entry_props["path"],
+                "target": edit_entry_props["target"],
+                "replacement": edit_entry_props["replacement"],
                 "replace_all": {"type": "boolean"},
-                "edits": {"type": "array"}
+                "start_line": edit_entry_props["start_line"],
+                "end_line": edit_entry_props["end_line"],
+                "symbol": edit_entry_props["symbol"],
+                "atomic": {"type": "boolean"},
+                "edits": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": edit_entry_props
+                    }
+                }
             }
         }),
     );
@@ -688,7 +707,14 @@ fn build_builtin_tool_schemas() -> HashMap<String, Value> {
             "type": "object",
             "properties": {
                 "path": {"type": "string"},
-                "edits": {"type": "array"}
+                "atomic": {"type": "boolean"},
+                "edits": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": edit_entry_props
+                    }
+                }
             },
             "required": ["edits"]
         }),
@@ -720,7 +746,10 @@ fn build_builtin_tool_schemas() -> HashMap<String, Value> {
         json!({
             "type": "object",
             "properties": {
-                "patch": {"type": "string"}
+                "patch": {
+                    "type": "string",
+                    "description": "Standard unified diff (`--- a/...` / `+++ b/...`) or Codex V4A patch (`*** Begin Patch` / `*** Update File:` / `*** Add File:` / `*** Delete File:` / `*** Move to:` / `@@ <header>` / `*** End Patch`)."
+                }
             },
             "required": ["patch"]
         }),
@@ -730,7 +759,7 @@ fn build_builtin_tool_schemas() -> HashMap<String, Value> {
         json!({
             "type": "object",
             "properties": {
-                "command": {"type": "string"},
+                "command": {"type": "string", "description": "Shell command to execute (optional when sending input/stdin to or closing an active PTY session_id)."},
                 "cwd": {"type": "string", "description": "Project-relative directory, or a tofu://workspace/ directory address. With workspace, this is an optional relative path in that workspace; use a binding alias when needed."},
                 "workspace": {"type": "string", "description": "Registered workspace name or ID with approved execution on Home or a paired Linux node. Home resolves it before running, using its primary binding when cwd is omitted."},
                 "workspace_candidates": tofu_resource_fabric::placement_advice::WorkspaceCandidates::schema(
@@ -739,9 +768,13 @@ fn build_builtin_tool_schemas() -> HashMap<String, Value> {
                 "runtimes": {"type": "array", "items": {"type":"string"}, "description": "Toolchains required to start a registered workspace command, for example cargo. Omit to use the workspace's saved runtimes. An empty list overrides them for this command."},
                 "services": {"type": "object", "description": "Map shell names to approved tofu://service addresses or public HTTP(S) URLs. Omit to use a registered workspace's saved bindings, or pass {} to override them with none. Use the variable in the command, for example curl --fail \"$DOWNLOAD_URL\". ToFu supplies a local GET URL for HTTP or local host:port for TCP.", "additionalProperties": {"type": "string"}},
                 "timeout_seconds": {"type": "number"},
-                "background": {"type":"boolean", "description":"Start a local command without waiting for exit. Requires a saved owner conversation and completion storage."}
-            },
-            "required": ["command"]
+                "background": {"type":"boolean", "description":"Start a local command without waiting for exit. Requires a saved owner conversation and completion storage."},
+                "pty": {"type": "boolean", "description": "Allocate a stateful interactive Unix PTY (enables isatty() CLIs, REPLs, gdb/pdb, and persistent shells/venvs)."},
+                "session_id": {"type": "string", "description": "Named persistent PTY session ID to start or reuse across calls (preserves cwd, env, venv, and running REPL state)."},
+                "input": {"type": "string", "description": "Raw input/keystrokes (e.g. \"\\n\", \"\\u0003\" for Ctrl-C) to write to an interactive PTY session (prefer `stdin` for active PTY write_input)."},
+                "stdin": {"type": "string", "description": "Raw input/keystrokes (e.g. \"\\n\", \"\\u0003\" for Ctrl-C) to write directly to an active PTY session's standard input."},
+                "close": {"type": "boolean", "description": "Close and reap the active PTY session identified by session_id."}
+            }
         }),
     );
     let poll = super::command_background::poll_specification();
@@ -1004,5 +1037,100 @@ mod tests {
         assert_eq!(route_for_tool("worktree_remove"), None);
         assert_eq!(route_for_tool("desktop_action"), None);
         assert_eq!(route_for_tool("swarm_dispatch"), None);
+    }
+
+    #[test]
+    fn run_command_schema_exposes_stateful_pty_fields_and_edit_patch_v2_fields() {
+        let schemas = builtin_tool_schemas();
+
+        // 1. `run_command` exposes full stateful Unix PTY fields (`pty`, `session_id`, `input`, `stdin`, `close`)
+        //    with concise descriptions and permits PTY follow-up calls without `command`.
+        let run_cmd = schemas
+            .get("run_command")
+            .expect("run_command schema present");
+        let run_props = run_cmd["properties"]
+            .as_object()
+            .expect("run_command properties");
+        for (field, expected_ty) in [
+            ("command", "string"),
+            ("pty", "boolean"),
+            ("session_id", "string"),
+            ("input", "string"),
+            ("stdin", "string"),
+            ("close", "boolean"),
+        ] {
+            let prop = run_props
+                .get(field)
+                .unwrap_or_else(|| panic!("run_command missing property {field}"));
+            assert_eq!(prop["type"], expected_ty, "run_command.{field} type");
+            assert!(
+                prop["description"]
+                    .as_str()
+                    .is_some_and(|d| !d.trim().is_empty()),
+                "run_command.{field} must carry a non-empty description: {prop}"
+            );
+        }
+        // PTY follow-up calls (close / stdin / input) without `command` MUST pass schema validation!
+        for raw in [
+            r#"{"session_id": "pyrepl", "close": true}"#,
+            r#"{"session_id": "pyrepl", "stdin": "print(1)\n"}"#,
+            r#"{"session_id": "pyrepl", "input": "\u0003"}"#,
+            r#"{"pty": true, "command": "python3 -i"}"#,
+        ] {
+            let parsed = crate::engine::tool_repair::parse_and_repair_tool_arguments(
+                "run_command",
+                raw,
+                Some(run_cmd),
+            )
+            .unwrap_or_else(|e| panic!("PTY run_command args {raw} rejected by schema: {e:?}"));
+            assert!(parsed.args.is_object());
+        }
+
+        // 2. `edit_file` exposes `start_line`, `end_line`, and `symbol` (top-level & inside `edits[]`).
+        let edit_schema = schemas.get("edit_file").expect("edit_file schema present");
+        let edit_props = edit_schema["properties"]
+            .as_object()
+            .expect("edit_file properties");
+        for (field, expected_ty) in [
+            ("start_line", "integer"),
+            ("end_line", "integer"),
+            ("symbol", "string"),
+        ] {
+            let prop = edit_props
+                .get(field)
+                .unwrap_or_else(|| panic!("edit_file missing property {field}"));
+            assert_eq!(prop["type"], expected_ty, "edit_file.{field} type");
+            assert!(
+                prop["description"]
+                    .as_str()
+                    .is_some_and(|d| !d.trim().is_empty()),
+                "edit_file.{field} must carry a non-empty description"
+            );
+            assert_eq!(
+                edit_props["edits"]["items"]["properties"][field]["type"], expected_ty,
+                "edit_file.edits[].{field} type"
+            );
+        }
+        // Coercing stringified line numbers and accepting symbol-only edits without `target` works cleanly.
+        let repaired_edit = crate::engine::tool_repair::parse_and_repair_tool_arguments(
+            "edit_file",
+            r#"{"path":"src/lib.rs","symbol":"Engine::run","start_line":"10","end_line":"25","replacement":"fn run() {}"}"#,
+            Some(edit_schema),
+        )
+        .expect("symbol-only edit_file with coerced line bounds must pass schema");
+        assert_eq!(repaired_edit.args["start_line"], 10);
+        assert_eq!(repaired_edit.args["end_line"], 25);
+
+        // 3. `apply_patch` documents both unified diff and Codex V4A patch grammar.
+        let patch_schema = schemas
+            .get("apply_patch")
+            .expect("apply_patch schema present");
+        let patch_desc = patch_schema["properties"]["patch"]["description"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            patch_desc.contains("unified diff") && patch_desc.contains("*** Begin Patch"),
+            "apply_patch description must document dual formats: {patch_desc}"
+        );
     }
 }

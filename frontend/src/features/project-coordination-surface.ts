@@ -8,9 +8,15 @@ import { createButton } from '../ui';
 import { t } from '../i18n';
 import { apiFailure, isTransientApiFailure } from '../api/errors';
 import { request as transportRequest } from '../api/transport';
+import { readLiveRuntimeBinding } from '../feature-registry';
 import type { CoordinatorProgressCard, CoordinatorProgressPruneResult, CoordinatorProgressView } from './coordinator-progress';
 import { coordinatorProgressHeadline, coordinatorProgressText } from './coordinator-progress-summary';
-import type { CoordinatorProgressBoard, CoordinatorReportState } from '../api/project-coordination.generated';
+import type {
+  CoordinatorProgressBoard,
+  CoordinatorProgressReviveRequest,
+  CoordinatorProgressReviveResponse,
+  CoordinatorReportState,
+} from '../api/project-coordination.generated';
 import { coordinationText } from './project-coordination-board';
 import { createRouterWorkerModel, type RouterWorkerModelControl } from './router-worker-model';
 import { createRouterResourceCharter, type RouterResourceCharterControl } from './router-resource-charter';
@@ -18,6 +24,7 @@ import { createCoordinatorConversationId } from './coordinator-conversation-id';
 import type { ProjectCoordinationPorts } from './project-coordination';
 import type { CoordinationBinding } from '../api/project-coordination.generated';
 import { getSharedPageWakeCoordinator } from '../core/page-wake-coordinator';
+import { createProjectPaperShowcase, type ProjectPaperShowcaseHandle } from './paper/project-paper-showcase';
 import '../styles/application/33-project-coordination.css';
 
 // Sidebar and Worker chats need only the summary, not the board view.
@@ -104,6 +111,7 @@ export function createProjectCoordinationSurface(ports: {
    * its value once per visit. */
   let boardCard: { key: string; card: CoordinatorProgressCard; workerModel?: RouterWorkerModelControl;
     resourceCharter?: RouterResourceCharterControl; deliverables?: { destroy(): void } } | undefined;
+  let paperShowcase: { path: string; handle: ProjectPaperShowcaseHandle } | undefined;
   /* A task history open over the board re-reads when the shown board advances. */
   let shownBoardRevision = 0;
   const boardListeners = new Set<() => void>();
@@ -111,6 +119,7 @@ export function createProjectCoordinationSurface(ports: {
   function dropBoardCard() {
     boardCard?.workerModel?.destroy(); boardCard?.resourceCharter?.destroy(); boardCard?.deliverables?.destroy(); boardCard?.card.el.remove();
     boardCard = undefined; shownBoardRevision = 0; renderedBoard = '';
+    paperShowcase?.handle.destroy(); paperShowcase = undefined;
   }
   /* Each task of the board expands to its reports and files. The helper loads on
    * the board's first paint, off the startup path, and lives as long as the card. */
@@ -389,6 +398,8 @@ export function createProjectCoordinationSurface(ports: {
       const translation = progressBoard ? progress?.translation : undefined;
       const workEvidence = progressBoard && !detailsPending && !resumed ? progress?.workEvidence : undefined;
       const progressEvidence = progressBoard && !detailsPending && !resumed ? progress?.progressEvidence : undefined;
+      const progressOpenQuestions = progressBoard && !detailsPending && !resumed ? progress?.openQuestions : undefined;
+      const progressWaitDiagnostics = progressBoard && !detailsPending && !resumed ? progress?.waitDiagnostics : undefined;
 
       const returnedReport = reportRead.status === 'fulfilled' ? reportRead.value : undefined;
       const reportMatches = !returnedReport || !!binding && typeof returnedReport.projectPath === 'string'
@@ -408,7 +419,7 @@ export function createProjectCoordinationSurface(ports: {
       const live = binding?.availability === 'available'
         ? ports.liveActivity?.(binding.conversationId) ?? null
         : null;
-      const facts = JSON.stringify([key, detailsPending, binding, progressBoard, translation, workEvidence, progressEvidence, progressUnavailable, boardViewUnavailable, visibleReport, live,
+      const facts = JSON.stringify([key, detailsPending, binding, progressBoard, translation, workEvidence, progressEvidence, progressOpenQuestions, progressWaitDiagnostics, progressUnavailable, boardViewUnavailable, visibleReport, live,
         reportFailure && [reportFailure.code, reportFailure.status, reportFailure.message]]);
       if (facts === rendered) return;
       rendered = facts;
@@ -446,7 +457,9 @@ export function createProjectCoordinationSurface(ports: {
         }
       } else dropBoardCard();
       ports.sidebar.replaceChildren();
-      for (const child of [...ports.canvas.childNodes]) if (child !== boardCard?.card.el) child.remove();
+      for (const child of [...ports.canvas.childNodes]) {
+        if (child !== boardCard?.card.el && child !== paperShowcase?.handle.el) child.remove();
+      }
       if (ports.mode !== 'canvas' && norm(ports.sidebarPath()) === norm(scope.path)) {
         const available = binding?.availability === 'available';
         if (available) coordinatorByPath.set(norm(scope.path), binding!.conversationId);
@@ -540,22 +553,32 @@ export function createProjectCoordinationSurface(ports: {
       // The sidebar owns navigation only, never the active conversation canvas.
       if (ports.mode !== 'sidebar' && binding?.availability === 'available' && binding.conversationId === scope.currentConversationId) {
         if (boardCard) {
-          const boardSig = JSON.stringify([boardCard.key, progressUnavailable, progressBoard, translation, progress?.taskKeys, workEvidence, progressEvidence]);
+          const boardSig = JSON.stringify([boardCard.key, progressUnavailable, progressBoard, translation, progress?.taskKeys, workEvidence, progressEvidence, progressOpenQuestions, progressWaitDiagnostics]);
           if (boardSig !== renderedBoard) {
             renderedBoard = boardSig;
             const view: CoordinatorProgressView = progressUnavailable ? { kind: 'unavailable' }
               : progressBoard ? {
                   kind: 'board', board: progressBoard, translation, taskKeys: progress?.taskKeys,
-                  workEvidence, progressEvidence, projectPath: scope.path,
+                  workEvidence, progressEvidence, openQuestions: progressOpenQuestions,
+                  waitDiagnostics: progressWaitDiagnostics, projectPath: scope.path,
                 }
                 : { kind: 'empty' };
-            const prune = async (): Promise<CoordinatorProgressPruneResult> => {
-              const payload = {
-                path: scope.path,
-                prune_completed: true,
-                prune_cancelled: true,
-                prune_orphaned_dispatches: true,
-              };
+            const prune = async (opts?: { includeLimits?: boolean; onlyLimits?: boolean }): Promise<CoordinatorProgressPruneResult> => {
+              const payload = opts?.onlyLimits
+                ? {
+                    path: scope.path,
+                    prune_completed: false,
+                    prune_cancelled: false,
+                    prune_limits: true,
+                    prune_orphaned_dispatches: false,
+                  }
+                : {
+                    path: scope.path,
+                    prune_completed: true,
+                    prune_cancelled: true,
+                    ...(opts?.includeLimits ? { prune_limits: true } : {}),
+                    prune_orphaned_dispatches: true,
+                  };
               const result = scope.progress?.prune
                 ? await scope.progress.prune(payload)
                 : await transportRequest<CoordinatorProgressPruneResult>(
@@ -565,12 +588,50 @@ export function createProjectCoordinationSurface(ports: {
               invalidate();
               return result;
             };
-            boardCard.card.render(view, { history, retry: invalidate, openWorker: navigate, prune });
+            const revive = async (
+              req: Omit<CoordinatorProgressReviveRequest, 'path'>,
+            ): Promise<CoordinatorProgressReviveResponse> => {
+              const payload: CoordinatorProgressReviveRequest = { path: scope.path, ...req };
+              const result = scope.progress?.revive
+                ? await scope.progress.revive(payload)
+                : await transportRequest<CoordinatorProgressReviveResponse>(
+                  '/api/v4/project/coordination/progress/revive',
+                  { method: 'POST', json: payload, onError: 'throw' },
+                );
+              invalidate();
+              return result;
+            };
+            const openQuestion = (question: { conversationId: string; turnId: string; ordinal?: number; guidanceId: string }) => {
+              type OpenAtQuestion = (conversationId: string, question: { turnId: string; ordinal?: number; guidanceId: string }) => void;
+              const openAt = readLiveRuntimeBinding('openConversationAtQuestion') as OpenAtQuestion | undefined;
+              if (openAt) {
+                openAt(question.conversationId, {
+                  turnId: question.turnId,
+                  ...(question.ordinal !== undefined ? { ordinal: question.ordinal } : {}),
+                  guidanceId: question.guidanceId,
+                });
+              } else {
+                navigate(question.conversationId);
+              }
+            };
+            boardCard.card.render(view, {
+              history, retry: invalidate, openWorker: navigate, prune, revive, openQuestion,
+            });
           }
           if (progressBoard && progressBoard.revision !== shownBoardRevision) {
             const first = shownBoardRevision === 0;
             shownBoardRevision = progressBoard.revision;
             if (!first) for (const changed of [...boardListeners]) changed();
+          }
+          if (scope.path && paperShowcase?.path !== scope.path) {
+            paperShowcase?.handle.destroy();
+            paperShowcase = {
+              path: scope.path,
+              handle: createProjectPaperShowcase({ projectPath: scope.path, variant: 'coordinator', attachTo: ports.canvas }),
+            };
+          }
+          if (paperShowcase && !paperShowcase.handle.el.hidden && paperShowcase.handle.el.parentNode !== ports.canvas) {
+            ports.canvas.prepend(paperShowcase.handle.el);
           }
           if (boardCard.card.el.parentNode !== ports.canvas) ports.canvas.append(boardCard.card.el);
           const body = ports.canvas.querySelector('.coordinator-progress-body');

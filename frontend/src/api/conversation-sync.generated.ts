@@ -2554,11 +2554,27 @@ export function assertConversationSyncSchema<T>(schemaName: string, value: unkno
   return _assert<T>(schemaName, fn, value);
 }
 
-function snapshotConversationCommand<T>(schemaName: string, value: unknown): T {
-  const validated = assertConversationSyncSchema<T>(schemaName, value);
-  // Retry the exact accepted document even if application code mutates its
-  // original object while the first network attempt is in flight.
-  return JSON.parse(JSON.stringify(validated)) as T;
+interface SerializedConversationCommand {
+  readonly commandId: string;
+  readonly body: string;
+}
+
+function snapshotConversationCommand(
+  schemaName: string, value: unknown,
+): SerializedConversationCommand {
+  const validated = assertConversationSyncSchema<{ commandId: string }>(schemaName, value);
+  // Serialize the accepted document once into an immutable JSON string so
+  // every retry sends the exact same payload without re-parsing or re-stringifying,
+  // even if application code mutates its original object while in flight.
+  return { commandId: validated.commandId, body: JSON.stringify(validated) };
+}
+
+function commandRequestHeaders(
+  input?: Record<string, string>,
+): Record<string, string> {
+  const headers: Record<string, string> = { ...(input || {}) };
+  headers['Content-Type'] ||= 'application/json';
+  return headers;
 }
 
 export const decodeConversationSyncSnapshot = (value: unknown): ConversationSyncSnapshot =>
@@ -2717,10 +2733,11 @@ export const conversationSyncApi = Object.freeze<ConversationSyncApi>({
       + `&streams=${encodeURIComponent(JSON.stringify(streams))}`;
   },
   async createTurn(conversationId, body, options = {}) {
-    const command = snapshotConversationCommand<CreateTurnRequest>('CreateTurnRequest', body);
+    const command = snapshotConversationCommand('CreateTurnRequest', body);
+    const headers = commandRequestHeaders(options.headers);
     const value = await idempotentCommand(() => request<unknown>(
       `/api/v4/conversations/${segment(conversationId)}/turns`,
-      { ...options, method: 'POST', json: command, timeout: 0 },
+      { ...options, method: 'POST', headers, body: command.body, json: undefined, timeout: 0 },
     ), command, options);
     return assertConversationSyncSchema<TurnCommandResponse>('TurnCommandResponse', value);
   },
@@ -2732,10 +2749,11 @@ export const conversationSyncApi = Object.freeze<ConversationSyncApi>({
     return assertConversationSyncSchema<ConversationUsageRecovery>('ConversationUsageRecovery', value);
   },
   async recoverUsage(conversationId, turnId, body, options = {}) {
-    const command = snapshotConversationCommand<RecoverUsageRequest>('RecoverUsageRequest', body);
+    const command = snapshotConversationCommand('RecoverUsageRequest', body);
+    const headers = commandRequestHeaders(options.headers);
     const value = await idempotentCommand(() => request<unknown>(
       `/api/v4/conversations/${segment(conversationId)}/turns/${segment(turnId)}/usage-recovery`,
-      { ...options, method: 'POST', json: command, timeout: 0 },
+      { ...options, method: 'POST', headers, body: command.body, json: undefined, timeout: 0 },
     ), command, options);
     return assertConversationSyncSchema<TurnCommandResponse>('TurnCommandResponse', value);
   },
@@ -2799,10 +2817,11 @@ export const conversationSyncApi = Object.freeze<ConversationSyncApi>({
     return `${base}?${query}`;
   },
   async appendSettledTurn(conversationId, body, options = {}) {
-    const command = snapshotConversationCommand<AppendSettledTurnRequest>('AppendSettledTurnRequest', body);
+    const command = snapshotConversationCommand('AppendSettledTurnRequest', body);
+    const headers = commandRequestHeaders(options.headers);
     const value = await idempotentCommand(() => request<unknown>(
       `/api/v4/conversations/${segment(conversationId)}/turns/settled`,
-      { ...options, method: 'POST', json: command },
+      { ...options, method: 'POST', headers, body: command.body, json: undefined },
     ), command, options);
     return assertConversationSyncSchema<TurnMutationResponse>('TurnMutationResponse', value);
   },
@@ -2830,18 +2849,20 @@ export const conversationSyncApi = Object.freeze<ConversationSyncApi>({
     return assertConversationSyncSchema<TurnMutationResponse>('TurnMutationResponse', value);
   },
   async executePlan(conversationId, turnId, body, options = {}) {
-    const command = snapshotConversationCommand<ExecutePlanRequest>('ExecutePlanRequest', body);
+    const command = snapshotConversationCommand('ExecutePlanRequest', body);
+    const headers = commandRequestHeaders(options.headers);
     const value = await idempotentCommand(() => request<unknown>(
       `/api/v4/conversations/${segment(conversationId)}/turns/${segment(turnId)}/plan/execute`,
-      { ...options, method: 'POST', json: command, timeout: 0 },
+      { ...options, method: 'POST', headers, body: command.body, json: undefined, timeout: 0 },
     ), command, options);
     return assertConversationSyncSchema<TurnCommandResponse>('TurnCommandResponse', value);
   },
   async createAttempt(conversationId, turnId, body, options = {}) {
-    const command = snapshotConversationCommand<CreateAttemptRequest>('CreateAttemptRequest', body);
+    const command = snapshotConversationCommand('CreateAttemptRequest', body);
+    const headers = commandRequestHeaders(options.headers);
     const value = await idempotentCommand(() => request<unknown>(
       `/api/v4/conversations/${segment(conversationId)}/turns/${segment(turnId)}/attempts`,
-      { ...options, method: 'POST', json: command, timeout: 0 },
+      { ...options, method: 'POST', headers, body: command.body, json: undefined, timeout: 0 },
     ), command, options);
     return assertConversationSyncSchema<TurnCommandResponse>('TurnCommandResponse', value);
   },
@@ -2861,18 +2882,20 @@ export const conversationSyncApi = Object.freeze<ConversationSyncApi>({
     return assertConversationSyncSchema<TurnMutationResponse>('TurnMutationResponse', value);
   },
   async undoFileChanges(conversationId, turnId, body, options = {}) {
-    const command = snapshotConversationCommand<FileChangesCommandRequest>('FileChangesCommandRequest', body);
+    const command = snapshotConversationCommand('FileChangesCommandRequest', body);
+    const headers = commandRequestHeaders(options.headers);
     const value = await idempotentCommand(() => request<unknown>(
       `/api/v4/conversations/${segment(conversationId)}/turns/${segment(turnId)}/file-changes/undo`,
-      { ...options, method: 'POST', json: command },
+      { ...options, method: 'POST', headers, body: command.body, json: undefined },
     ), command, options);
     return assertConversationSyncSchema<TurnMutationResponse>('TurnMutationResponse', value);
   },
   async redoFileChanges(conversationId, turnId, body, options = {}) {
-    const command = snapshotConversationCommand<FileChangesCommandRequest>('FileChangesCommandRequest', body);
+    const command = snapshotConversationCommand('FileChangesCommandRequest', body);
+    const headers = commandRequestHeaders(options.headers);
     const value = await idempotentCommand(() => request<unknown>(
       `/api/v4/conversations/${segment(conversationId)}/turns/${segment(turnId)}/file-changes/redo`,
-      { ...options, method: 'POST', json: command },
+      { ...options, method: 'POST', headers, body: command.body, json: undefined },
     ), command, options);
     return assertConversationSyncSchema<TurnMutationResponse>('TurnMutationResponse', value);
   },

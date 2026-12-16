@@ -29,9 +29,13 @@ const _CP_WARN_SVG = '<svg class="cp-ico" width="11" height="11" viewBox="0 0 24
 
 
 // ── Scroll branch panel to bottom ──
-/* Lazily built cost-popover input keyed by stable Turn identity. The renderer
- * receives this id explicitly; it never re-resolves a positional message. */
-var _costCtxByTurnId = new Map();
+/* Lazily built cost-popover input keyed by stable Turn identity. Shares the
+ * eager Map published on runtimeScope when running in the lazy ESM bundle,
+ * while creating a local Map when evaluated standalone in node:vm tests. */
+var _costCtxByTurnId = (typeof runtimeScope !== 'undefined'
+  && runtimeScope._costCtxByTurnId instanceof Map)
+  ? runtimeScope._costCtxByTurnId
+  : new Map();
 const _COST_CONTEXT_LIMIT = 500;
 
 function _rememberCostContext(turnId, context) {
@@ -45,10 +49,6 @@ function _rememberCostContext(turnId, context) {
     if (!oldestTurnId) break;
     _costCtxByTurnId.delete(oldestTurnId);
   }
-}
-
-function clearFinishInfoPresentation(turnIds) {
-  for (const turnId of turnIds || []) _costCtxByTurnId.delete(turnId);
 }
 
 function _quotaPct(value) {

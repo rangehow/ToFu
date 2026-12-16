@@ -1,5 +1,6 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -21,17 +22,113 @@ pub(super) const HTTP_IO_TIMEOUT: Duration = Duration::from_secs(10);
 
 // ── Git, digest & script helpers ────────────────────────────────────────────
 
-pub(super) fn sha256_file(path: &Path) -> Result<String, String> {
-    let bytes = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+const STREAM_HASH_BUF_BYTES: usize = 64 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum FileIdentity {
+    #[cfg(unix)]
+    Inode(u64, u64),
+    #[cfg(not(unix))]
+    Path(PathBuf),
+}
+
+fn file_identity(path: &Path) -> Result<FileIdentity, String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let meta = fs::metadata(path).map_err(|e| format!("stat {}: {e}", path.display()))?;
+        Ok(FileIdentity::Inode(meta.dev(), meta.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(FileIdentity::Path(
+            fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()),
+        ))
+    }
+}
+
+pub(super) fn sha256_file_with_len(path: &Path) -> Result<(String, u64), String> {
+    let mut file = fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
     let mut hasher = Sha256::new();
-    hasher.update(&bytes);
-    Ok(format!("{:x}", hasher.finalize()))
+    let mut buf = vec![0u8; STREAM_HASH_BUF_BYTES];
+    let mut total = 0u64;
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| format!("read {}: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total = total.saturating_add(n as u64);
+    }
+    Ok((format!("{:x}", hasher.finalize()), total))
+}
+
+pub(super) fn sha256_file(path: &Path) -> Result<String, String> {
+    sha256_file_with_len(path).map(|(digest, _)| digest)
+}
+
+/// Stream-hash `paths` with a 64 KiB buffer, deduplicating hardlinks/aliases
+/// that share the same `(dev, ino)` inode and hashing distinct files
+/// concurrently via `std::thread::scope`. Returns `(sha256_hex, byte_len)` in
+/// the exact input order.
+pub(super) fn hash_files_dedup(paths: &[&Path]) -> Result<Vec<(String, u64)>, String> {
+    if paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut unique_paths: Vec<&Path> = Vec::with_capacity(paths.len());
+    let mut id_to_slot: HashMap<FileIdentity, usize> = HashMap::with_capacity(paths.len());
+    let mut path_slots: Vec<usize> = Vec::with_capacity(paths.len());
+    for &path in paths {
+        let id = file_identity(path)?;
+        let slot = match id_to_slot.get(&id) {
+            Some(&existing) => existing,
+            None => {
+                let next = unique_paths.len();
+                id_to_slot.insert(id, next);
+                unique_paths.push(path);
+                next
+            }
+        };
+        path_slots.push(slot);
+    }
+    let unique_results: Vec<Result<(String, u64), String>> = if unique_paths.len() == 1 {
+        vec![sha256_file_with_len(unique_paths[0])]
+    } else {
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = unique_paths
+                .iter()
+                .map(|&path| scope.spawn(move || sha256_file_with_len(path)))
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| {
+                    handle
+                        .join()
+                        .unwrap_or_else(|_| Err("file hashing thread panicked".to_owned()))
+                })
+                .collect()
+        })
+    };
+    let mut resolved: Vec<(String, u64)> = Vec::with_capacity(unique_results.len());
+    for res in unique_results {
+        resolved.push(res?);
+    }
+    Ok(path_slots
+        .into_iter()
+        .map(|slot| resolved[slot].clone())
+        .collect())
 }
 
 pub(super) fn sha256_bytes(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
     format!("{:x}", hasher.finalize())
+}
+
+pub(super) fn short_hash(value: &str) -> &str {
+    &value[..value.len().min(12)]
 }
 
 pub(super) fn git_head(root: &Path) -> Result<String, String> {
@@ -280,9 +377,36 @@ pub(super) fn inspect_live(root: &Path, server_url: &str, supervisor_url: &str) 
     }
 
     let mgr_current = root.join("data/releases/manager-current/tofu-manager");
-    if mgr_current.is_file() {
-        snap.has_slot_manager = true;
-        snap.manager_published_sha = sha256_file(&mgr_current).ok();
+    let mgr_bin = mgr_current.is_file().then_some(mgr_current);
+    let tofu_db_bin = {
+        let target_p = target_dir(root).join("release/tofu-db");
+        if target_p.is_file() {
+            Some(target_p)
+        } else {
+            let slot_p = root.join("data/releases/current/tofu-db");
+            slot_p.is_file().then_some(slot_p)
+        }
+    };
+    snap.has_slot_manager = mgr_bin.is_some();
+    snap.has_tofu_db = tofu_db_bin.is_some();
+    match (mgr_bin.as_deref(), tofu_db_bin.as_deref()) {
+        (Some(mgr_p), Some(db_p)) => {
+            let (mgr_sha, db_sha) = std::thread::scope(|scope| {
+                let h_mgr = scope.spawn(|| sha256_file(mgr_p).ok());
+                let db_sha = sha256_file(db_p).ok();
+                let mgr_sha = h_mgr.join().ok().flatten();
+                (mgr_sha, db_sha)
+            });
+            snap.manager_published_sha = mgr_sha;
+            snap.tofu_db_sha = db_sha;
+        }
+        (Some(mgr_p), None) => {
+            snap.manager_published_sha = sha256_file(mgr_p).ok();
+        }
+        (None, Some(db_p)) => {
+            snap.tofu_db_sha = sha256_file(db_p).ok();
+        }
+        (None, None) => {}
     }
 
     snap.frontend_bundle_present = root.join("static/vite/manifest.json").is_file();
@@ -309,5 +433,35 @@ pub(super) struct TempDirDrop(pub(super) PathBuf);
 impl Drop for TempDirDrop {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hash_files_dedup_streams_multi_chunk_and_deduplicates_hardlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let server = tmp.path().join("tofu-server");
+        let engine = tmp.path().join("tofu-engine");
+        let sql = tmp.path().join("tofu-sql-authority");
+
+        let large: Vec<u8> = (0..(STREAM_HASH_BUF_BYTES * 2 + 123))
+            .map(|i| (i.wrapping_mul(31) & 0xff) as u8)
+            .collect();
+        let small = b"sql-authority-payload";
+        fs::write(&server, &large).unwrap();
+        fs::hard_link(&server, &engine).unwrap();
+        fs::write(&sql, small).unwrap();
+
+        let digests = hash_files_dedup(&[&server, &engine, &sql]).unwrap();
+        assert_eq!(digests.len(), 3);
+        let expected_large = sha256_bytes(&large);
+        let expected_small = sha256_bytes(small);
+        assert_eq!(digests[0], (expected_large.clone(), large.len() as u64));
+        assert_eq!(digests[1], (expected_large, large.len() as u64));
+        assert_eq!(digests[2], (expected_small, small.len() as u64));
+        assert_eq!(sha256_file(&server).unwrap(), digests[0].0);
     }
 }

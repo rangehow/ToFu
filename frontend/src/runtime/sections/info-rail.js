@@ -58,13 +58,11 @@
 (function () {
   'use strict';
 
-  /* NOTE on global access: the toolbar state (searchMode, browserEnabled,
-   * …) and `config`/`serverModel` are declared with `let` in core.js. Such
-   * top-level `let`/`const` bindings live in the shared SCRIPT lexical scope
-   * — readable as bare identifiers by every classic script (bundled or dev)
-   * — but they are NOT properties of `window`. So we reference them directly,
-   * each guarded by `typeof` against load-order races. Do NOT switch to
-   * `window[name]`: it would always be undefined. */
+  /* Live toolbar/config state read through the frozen shell getter port so this
+   * lazy ESM bundle always observes current toggles without stale captures. */
+  function _shell() {
+    return runtimeScope.InfoRailShellState || {};
+  }
 
   function _short(p) {
     const parts = String(p).split('/').filter(Boolean);
@@ -75,7 +73,7 @@
   /* ── Collect workspace roots from projectState ───────────────────
    * Returns [{path, short, readOnly}], primary first. */
   function _collectRoots() {
-    const ps = (typeof projectState !== 'undefined') ? projectState : null;
+    const ps = _shell().projectState || null;
     if (!ps || !ps.active || !ps.path) return [];
     const out = [];
     out.push({ path: ps.path, short: _short(ps.path), readOnly: !!ps.readOnly });
@@ -129,20 +127,21 @@
    * connected MCP server). */
   function _collectTools() {
     const out = [];
-    const sm = (typeof searchMode !== 'undefined') ? searchMode : 'off';
+    const sh = _shell();
+    const sm = sh.searchMode || 'off';
     if (sm && sm !== 'off') {
       out.push({ label: sm === 'single' ? 'Search' : 'Search ×N', tone: 'search' });
     }
-    if (typeof fetchEnabled !== 'undefined' && fetchEnabled) out.push({ label: 'Fetch', tone: 'net' });
-    if (typeof codeExecEnabled !== 'undefined' && codeExecEnabled) out.push({ label: 'Code Exec', tone: 'code' });
-    if (typeof memoryEnabled !== 'undefined' && memoryEnabled) out.push({ label: 'Memory', tone: 'ai' });
+    if (sh.fetchEnabled) out.push({ label: 'Fetch', tone: 'net' });
+    if (sh.codeExecEnabled) out.push({ label: 'Code Exec', tone: 'code' });
+    if (sh.memoryEnabled) out.push({ label: 'Memory', tone: 'ai' });
     // Scheduler and Browser are default tools (always on, no toggle) — like
     // read_files / todo they are intentionally NOT shown as per-turn chips
     // (would be constant noise). The reconcile rule below still maps the
     // scheduler fn names defensively.
-    if (typeof imageGenEnabled !== 'undefined' && imageGenEnabled) out.push({ label: 'Image Gen', tone: 'ai' });
-    if (typeof humanGuidanceEnabled !== 'undefined' && humanGuidanceEnabled) out.push({ label: 'Ask User', tone: 'ai' });
-    if (typeof autoTranslate !== 'undefined' && autoTranslate) out.push({ label: 'Translate', tone: 'ai' });
+    if (sh.imageGenEnabled) out.push({ label: 'Image Gen', tone: 'ai' });
+    if (sh.humanGuidanceEnabled) out.push({ label: 'Ask User', tone: 'ai' });
+    if (sh.autoTranslate) out.push({ label: 'Translate', tone: 'ai' });
     // MCP: one chip per connected server, labeled "MCP: <server> ×N".
     // MCP is on by default (no composer toggle); a server being connected
     // means its tools are live for the turn.
@@ -161,12 +160,13 @@
    * [{label, tone:'mode'}]. */
   function _collectModes() {
     const out = [];
-    const flow = (typeof activeFlow !== 'undefined') ? activeFlow : '';
+    const sh = _shell();
+    const flow = sh.activeFlow || '';
     if (flow) {
       const name = (typeof _flowDisplayName === 'function') ? _flowDisplayName(flow) : 'Flow';
       out.push({ label: name, tone: 'mode' });
     } else {
-      if (typeof autopilotEnabled !== 'undefined' && autopilotEnabled) {
+      if (sh.autopilotEnabled) {
         const autoLabel = (typeof t === 'function') ? t('toolbar.autopilot') : 'Autonomous';
         out.push({ label: autoLabel && autoLabel !== 'toolbar.autopilot' ? autoLabel : 'Autonomous', tone: 'mode' });
       }
@@ -181,7 +181,7 @@
    * every workspace line of the rail reads `root:branch`.
    * Returns { branch, branches: [{path, branch}] } or null. */
   function _collectGit() {
-    const ps = (typeof projectState !== 'undefined') ? projectState : null;
+    const ps = _shell().projectState || null;
     if (!ps) return null;
     const branches = [];
     const seen = new Set();
@@ -201,8 +201,9 @@
   }
 
   function _resolveModel() {
-    if (typeof config !== 'undefined' && config && config.model) return config.model;
-    if (typeof serverModel !== 'undefined' && serverModel) return serverModel;
+    const sh = _shell();
+    if (sh.config && sh.config.model) return sh.config.model;
+    if (sh.serverModel) return sh.serverModel;
     return '';
   }
   /**
@@ -210,8 +211,9 @@
    * Returns null when there's nothing worth recording.
    */
   function buildTurnCtxSnapshot() {
+    const sh = _shell();
     const modelId = _resolveModel();
-    const savedDepth = (typeof config !== 'undefined' && config && config.thinkingDepth) || '';
+    const savedDepth = (sh.config && sh.config.thinkingDepth) || '';
     /* The note is a FACT card: it names the depth this turn submits — the
      * rung the slider paints (_routeThinkingDepth) — never a catalog guess. */
     const depthRaw = (typeof _routeThinkingDepth === 'function'
@@ -269,8 +271,24 @@
    * grant the track. Keep them separate: spliced as one string, the fold
    * auto-placed into the zero-width rail track and painted nothing.
    */
+  function _humanizeSnapshotModes(snap) {
+    if (!snap || typeof snap !== 'object' || !Array.isArray(snap.modes) || !snap.modes.length) {
+      return snap;
+    }
+    const autoLabel = (typeof t === 'function') ? t('toolbar.autopilot') : 'Autonomous';
+    const localizedAuto = autoLabel && autoLabel !== 'toolbar.autopilot' ? autoLabel : 'Autonomous';
+    let changed = false;
+    const nextModes = snap.modes.map((m) => {
+      const raw = typeof m === 'string' ? m.trim() : (m && typeof m.label === 'string' ? m.label.trim() : '');
+      if (!/^(?:autopilot|builtin:autopilot)$/i.test(raw)) return m;
+      changed = true;
+      return typeof m === 'string' ? localizedAuto : { ...m, label: localizedAuto };
+    });
+    return changed ? { ...snap, modes: nextModes } : snap;
+  }
+
   function renderTurnCtxNote(snap) {
-    return renderTurnContextRailHtml(snap, _railHost) || '';
+    return renderTurnContextRailHtml(_humanizeSnapshotModes(snap), _railHost) || '';
   }
 
   /* "+N" toggle + rail click guard. Delegated at document level so it
@@ -678,10 +696,17 @@
     if (Array.isArray(fact.actualModes)) {
       // Full replacement so a mode that was live at send-time but not
       // actually on the run (or vice versa) reflects truth. Preserve the
-      // {label, tone:'mode'} shape the renderer expects.
+      // {label, tone:'mode'} shape the renderer expects, and humanize any
+      // legacy raw "Autopilot" label into the active localized product term.
+      const autoLabel = (typeof t === 'function') ? t('toolbar.autopilot') : 'Autonomous';
+      const localizedAuto = autoLabel && autoLabel !== 'toolbar.autopilot' ? autoLabel : 'Autonomous';
       const _newModes = fact.actualModes
         .filter((m) => m && typeof m.label === 'string' && m.label)
-        .map((m) => ({ label: m.label, tone: 'mode' }));
+        .map((m) => {
+          const raw = m.label.trim();
+          const label = /^(?:autopilot|builtin:autopilot)$/i.test(raw) ? localizedAuto : raw;
+          return { label, tone: 'mode' };
+        });
       const _sameLen = _newModes.length === modes.length;
       const _sameLabels = _sameLen && _newModes.every(
         (m, i) => modes[i] && modes[i].label === m.label);
@@ -740,7 +765,7 @@
    * when the primary branch changed. */
   function applyProjectGitState(data) {
     if (!data || typeof data !== 'object') return false;
-    const ps = (typeof projectState !== 'undefined') ? projectState : null;
+    const ps = _shell().projectState || null;
     if (ps) {
       if (typeof data.gitBranch === 'string') ps.gitBranch = data.gitBranch;
       else if (Array.isArray(data.gitBranches) && data.gitBranches.length) {

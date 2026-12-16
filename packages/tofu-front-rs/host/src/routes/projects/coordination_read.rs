@@ -72,6 +72,112 @@ async fn conversation_settings(
     Ok(Some(settings))
 }
 
+/// Parse one record from `router::QUESTIONS_NAMESPACE` into a live open-question
+/// summary entry (`coordinationSummaryQuestion`) when owned by `owner` and not
+/// answered, withdrawn, or default-accepted. Returns `(coordinator_id, guidance_id, entry)`.
+pub(super) fn parse_open_question_record(
+    owner: i64,
+    row: &Value,
+) -> Option<(String, String, Value)> {
+    let val = row.get("value").and_then(Value::as_object)?;
+    if val.get("owner").and_then(is_strict_int) != Some(owner) {
+        return None;
+    }
+    if super::super::router::json_truthy(val.get("answeredAt"))
+        || super::super::router::json_truthy(val.get("withdrawnAt"))
+        || super::super::router::json_truthy(val.get("defaultAcceptedAt"))
+        || val
+            .get("status")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !matches!(s, "open" | "pending"))
+    {
+        return None;
+    }
+    let cid = val
+        .get("coordinatorId")
+        .or_else(|| val.get("conversationId"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let gid = val
+        .get("guidanceId")
+        .or_else(|| val.get("questionId"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let turn_id = val
+        .get("turnId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if cid.is_empty() || gid.is_empty() || turn_id.is_empty() {
+        return None;
+    }
+    let ordinal = val.get("ordinal").and_then(is_strict_int).unwrap_or(0);
+    let blocking = val.get("blocking").and_then(Value::as_bool).unwrap_or(true);
+    let question_text = val
+        .get("question")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let default_text = val
+        .get("defaultText")
+        .or_else(|| val.get("default"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let created_at = val.get("createdAt").and_then(is_strict_int).unwrap_or(0);
+    Some((
+        cid.to_owned(),
+        gid.to_owned(),
+        json!({
+            "conversationId": cid,
+            "turnId": turn_id,
+            "ordinal": ordinal,
+            "guidanceId": gid,
+            "blocking": blocking,
+            "question": question_text,
+            "defaultText": default_text,
+            "createdAt": created_at,
+        }),
+    ))
+}
+
+/// Load every active live `ask_human` question owned by `(owner, coordinator_id)`.
+/// Returns `(entries, active_question_ids)` so callers can cross-check
+/// `needs_owner_decision.questionId` against live questions deterministically.
+pub(super) async fn load_coordinator_open_questions(
+    routes: &NativeRoutes,
+    owner: i64,
+    coordinator_id: &str,
+) -> (Vec<Value>, HashSet<String>) {
+    if coordinator_id.is_empty() {
+        return (Vec::new(), HashSet::new());
+    }
+    let prefix = format!("{owner}:");
+    let Ok(rows) = super::super::router::list_namespace_records(
+        routes,
+        owner,
+        super::super::router::QUESTIONS_NAMESPACE,
+        &prefix,
+    )
+    .await
+    else {
+        return (Vec::new(), HashSet::new());
+    };
+    let mut entries = Vec::new();
+    let mut ids = HashSet::new();
+    for row in &rows {
+        if let Some((cid, gid, entry)) = parse_open_question_record(owner, row) {
+            if cid == coordinator_id {
+                ids.insert(gid);
+                entries.push(entry);
+            }
+        }
+    }
+    (entries, ids)
+}
+
 /// The available project-coordinator conversation for `owner`/`project_path`,
 /// or `None` when the project is unbound. Single source for every "wake L1"
 /// path: the dispatch service and the router both read this binding.

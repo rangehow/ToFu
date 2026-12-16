@@ -93,4 +93,19 @@ test('Settings stylesheet pipeline enforces button/icon centering and blocks amb
 
   const matrixCss = readText('frontend/src/styles/settings/07-access-matrix.css');
   assert.match(matrixCss, /\.stg-mx-probe\s*\{[^}]*display:\s*inline-flex;[^}]*align-items:\s*center;/);
+
+  // Guard Settings -> Network owner auth form against inline display:flex overriding [hidden].
+  const networkHtml = readText('frontend/src/settings-panels/network.html');
+  const staticNetworkHtml = readText('static/settings_panels/network.html');
+  assert.doesNotMatch(networkHtml, /id="settingsNetworkOwnerAuthForm"[^>]*style="[^"]*display\s*:/);
+  assert.doesNotMatch(staticNetworkHtml, /id="settingsNetworkOwnerAuthForm"[^>]*style="[^"]*display\s*:/);
+  assert.match(searchNetCss, /\.stg-owner-auth-form\[hidden\]\s*\{[^}]*display:\s*none;/);
+  assert.ok(
+    polishCss.includes('#settingsModal .settings-panel label.stg-mc-auto-toggle'),
+    '18-alignment-polish.css must keep .stg-mc-auto-toggle inline-flex without modal label margin leaks',
+  );
+  assert.ok(
+    polishCss.includes('#settingsModal .settings-panel label.stg-mc-auto-toggle > input[type="checkbox"]'),
+    '18-alignment-polish.css must prevent .modal input full-width stacking on .stg-mc-auto-toggle checkboxes',
+  );
 });

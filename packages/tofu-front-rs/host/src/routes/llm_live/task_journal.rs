@@ -1,5 +1,7 @@
 //! One headless task's storage-backed checkpoints and ordered replay stream.
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 
 use serde_json::{json, Map, Value};
@@ -7,6 +9,9 @@ use tofu_contracts::{headless_client_sqlite, headless_completion_sqlite};
 
 use crate::routes::tasks::wake_task_stream;
 use crate::routes::{now_millis, ApiStoragePort, RouteStorageError};
+
+pub(crate) type PendingDeltaFuture =
+    Pin<Box<dyn Future<Output = Result<Value, RouteStorageError>> + Send>>;
 
 pub(super) enum TaskJournalMode {
     Blocking,
@@ -216,7 +221,12 @@ impl TaskJournal {
         Ok(true)
     }
 
-    pub async fn append_delta(&mut self, content: &str) -> Result<(), RouteStorageError> {
+    /// Start one `event.append` commit for `content` without holding a mutable
+    /// borrow on `self`, enabling backpressure-driven delta coalescing while
+    /// one storage write is in flight. Callers must keep at most one commit in
+    /// flight and call [`Self::finish_delta_commit`] with its result before
+    /// launching another commit or checkpointing.
+    pub(crate) fn start_delta_commit(&self, content: &str) -> PendingDeltaFuture {
         let event = self.event("delta", json!({"content": content}));
         let mut payload = json!({
             "task_id": self.task_id, "user_id": self.user_id,
@@ -231,7 +241,21 @@ impl TaskJournal {
         } else {
             None
         };
-        let reply = self.command("event.append", payload, command_id).await?;
+        let store = Arc::clone(&self.store);
+        let map = payload.as_object().cloned().unwrap_or_default();
+        Box::pin(async move {
+            crate::routes::storage_port::port_command_async(&store, "event.append", map, command_id)
+                .await
+        })
+    }
+
+    /// Confirm an in-flight delta commit started by [`Self::start_delta_commit`]
+    /// and advance the replay sequence.
+    pub(crate) fn finish_delta_commit(
+        &mut self,
+        reply: Result<Value, RouteStorageError>,
+    ) -> Result<(), RouteStorageError> {
+        let reply = reply?;
         if reply["task_id"] != self.task_id
             || reply["sequence"] != self.next_sequence
             || !reply["inserted"].is_boolean()
@@ -244,6 +268,11 @@ impl TaskJournal {
         }
         self.advance();
         Ok(())
+    }
+
+    pub async fn append_delta(&mut self, content: &str) -> Result<(), RouteStorageError> {
+        let reply = self.start_delta_commit(content).await;
+        self.finish_delta_commit(reply)
     }
 
     fn event(&self, kind: &str, details: Value) -> Value {

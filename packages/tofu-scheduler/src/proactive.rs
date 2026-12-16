@@ -100,8 +100,7 @@ pub fn reconcile(
     allow_demotion: bool,
 ) -> Outcome {
     if kind == "code" {
-        let matched = predicate.and_then(|item| item.matched);
-        if matched.is_none() {
+        let Some(matched) = predicate.and_then(|item| item.matched) else {
             let new_fallback = fallback_streak + 1;
             let demote = allow_demotion && new_fallback >= fallback_threshold;
             let note = format!(
@@ -126,8 +125,7 @@ pub fn reconcile(
                 demoted: demote,
                 note,
             };
-        }
-        let matched = matched.unwrap();
+        };
         return Outcome {
             authoritative_ready: matched,
             tier: "code".to_owned(),
@@ -163,7 +161,7 @@ pub fn reconcile(
     }
     let matched = predicate.and_then(|item| item.matched);
     let authoritative = llm_available && llm_ready.unwrap_or(false);
-    if !llm_available || matched.is_none() {
+    let (true, Some(predicate_ready)) = (llm_available, matched) else {
         let note = if !llm_available {
             "cannot reconcile (LLM unparsed)".to_owned()
         } else {
@@ -185,8 +183,7 @@ pub fn reconcile(
             demoted: false,
             note,
         };
-    }
-    let predicate_ready = matched.unwrap();
+    };
     let agreed = predicate_ready == authoritative;
     let new_streak = if agreed { current_streak + 1 } else { 0 };
     let promote = allow_promotion && agreed && new_streak >= promotion_threshold;

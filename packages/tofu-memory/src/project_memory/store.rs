@@ -407,45 +407,176 @@ impl ProjectMemoryStore {
         Ok(items)
     }
 
-    /// Evaluate code-anchor staleness for one memory item against the live workspace.
+    /// Compute exact Git blob OID (`sha1("blob <len>\0<bytes>")`) for a
+    /// workspace-relative file without spawning a subprocess.
+    pub fn git_blob_oid(&self, rel_path: &str) -> Option<String> {
+        let norm = normalize_relative_repo_path(rel_path).ok()?;
+        let bytes = fs::read(self.workspace_root.join(&norm)).ok()?;
+        Some(compute_git_blob_oid_bytes(&bytes))
+    }
+
+    /// Build a `repo_file` [`EvidenceAnchor`] carrying both SHA-256 and the
+    /// exact Git blob OID (`git_blob:<40-hex>`) for `rel_path` when it is an
+    /// existing workspace-relative file.
+    pub fn build_repo_file_anchor(
+        &self,
+        rel_path: &str,
+        note: Option<String>,
+    ) -> Option<EvidenceAnchor> {
+        let norm = normalize_relative_repo_path(rel_path).ok()?;
+        let candidate = self.workspace_root.join(&norm);
+        if !candidate.is_file() {
+            return None;
+        }
+        let bytes = fs::read(&candidate).ok()?;
+        let sha = sha256_hex(&bytes);
+        let blob_oid = compute_git_blob_oid_bytes(&bytes);
+        Some(EvidenceAnchor {
+            kind: "repo_file".to_owned(),
+            r#ref: Some(format!("git_blob:{blob_oid}")),
+            path: Some(norm),
+            sha256: Some(sha),
+            conversation_id: None,
+            turn_range: None,
+            seq_range: None,
+            episode_id: None,
+            era_id: None,
+            note,
+        })
+    }
+
+    /// Evaluate code-anchor staleness for one memory item against the live
+    /// workspace (checking `related_paths`, Git blob OIDs, and SHA-256 anchors).
     pub fn check_item_staleness(&self, item: &ProjectMemoryItem) -> Vec<StaleAnchor> {
         let mut stale = Vec::new();
+        let mut seen: HashSet<(String, String)> = HashSet::new();
+        let mut push_stale = |path: String, reason: String| {
+            if seen.insert((path.clone(), reason.clone())) {
+                stale.push(StaleAnchor { path, reason });
+            }
+        };
+
         for rel in &item.related_paths {
             let candidate = self.workspace_root.join(rel);
             if !candidate.exists() {
-                stale.push(StaleAnchor {
-                    path: rel.clone(),
-                    reason: "path_missing".to_owned(),
-                });
+                push_stale(rel.clone(), "path_missing".to_owned());
             }
         }
         for anchor in &item.evidence {
-            if anchor.kind == "repo_file" {
+            if matches!(anchor.kind.as_str(), "repo_file" | "git_blob") {
                 if let Some(rel) = anchor.path.as_deref() {
                     let candidate = self.workspace_root.join(rel);
                     match fs::read(&candidate) {
                         Ok(bytes) => {
+                            if let Some(expected_blob) =
+                                anchor.r#ref.as_deref().and_then(extract_git_blob_oid)
+                            {
+                                let current_blob = compute_git_blob_oid_bytes(&bytes);
+                                if current_blob != expected_blob {
+                                    push_stale(rel.to_owned(), "git_blob_changed".to_owned());
+                                    continue;
+                                }
+                            }
                             if let Some(expected_sha) = anchor.sha256.as_deref() {
                                 let current = sha256_hex(&bytes);
                                 if !expected_sha.is_empty() && current != expected_sha {
-                                    stale.push(StaleAnchor {
-                                        path: rel.to_owned(),
-                                        reason: "file_content_changed".to_owned(),
-                                    });
+                                    push_stale(rel.to_owned(), "file_content_changed".to_owned());
                                 }
                             }
                         }
                         Err(_) => {
-                            stale.push(StaleAnchor {
-                                path: rel.to_owned(),
-                                reason: "file_missing".to_owned(),
-                            });
+                            push_stale(rel.to_owned(), "file_missing".to_owned());
                         }
                     }
                 }
             }
         }
         stale
+    }
+
+    /// Revalidate all active memory cards' `related_paths` and Git blob OID /
+    /// SHA-256 anchors against the live workspace.
+    ///
+    /// Non-owner-locked `inferred` cards whose anchors drifted are annotated
+    /// with `status_reason = "stale_anchor: ..."`; cards whose anchors return
+    /// to matching state have the stale marker cleared automatically.
+    /// `owner_locked` cards are NEVER mutated — only reported in `stale_items`.
+    pub fn revalidate_anchors(
+        &self,
+    ) -> Result<super::compaction::AnchorRevalidationReport, ProjectMemoryError> {
+        let _guard = lock_shard_for(&self.workspace_root)
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let mut report = super::compaction::AnchorRevalidationReport::default();
+        if !self.exists() {
+            return Ok(report);
+        }
+        let items = self.scan_active_dir_items_unlocked()?;
+        let mut any_mutated = false;
+        let now = now_iso_utc();
+
+        for mut item in items {
+            if !item.is_active() {
+                continue;
+            }
+            report.checked_items += 1;
+            let stale = self.check_item_staleness(&item);
+            if stale.is_empty() {
+                report.fresh_items += 1;
+                if !item.owner_locked
+                    && item
+                        .status_reason
+                        .as_deref()
+                        .is_some_and(|r| r.starts_with("stale_anchor:"))
+                {
+                    item.status_reason = None;
+                    item.revision = item.revision.saturating_add(1);
+                    item.updated_at = now.clone();
+                    item.updated_by = ActorClass::Compaction;
+                    let path = self.item_path(item.kind, &item.id);
+                    atomic_write_text(&path, &render_memory_card_markdown(&item), None, true)
+                        .map_err(ProjectMemoryError::Io)?;
+                    report.refreshed_ids.push(item.id.clone());
+                    any_mutated = true;
+                }
+                continue;
+            }
+
+            report
+                .stale_items
+                .push(super::compaction::StaleItemSummary {
+                    id: item.id.clone(),
+                    kind: item.kind,
+                    title: item.title.clone(),
+                    owner_locked: item.owner_locked,
+                    stale_anchors: stale.clone(),
+                });
+
+            if !item.owner_locked && item.trust == TrustClass::Inferred {
+                let summary = stale
+                    .iter()
+                    .map(|s| format!("{} ({})", s.path, s.reason))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let desired = format!("stale_anchor: {summary}");
+                if item.status_reason.as_deref() != Some(desired.as_str()) {
+                    item.status_reason = Some(desired);
+                    item.revision = item.revision.saturating_add(1);
+                    item.updated_at = now.clone();
+                    item.updated_by = ActorClass::Compaction;
+                    let path = self.item_path(item.kind, &item.id);
+                    atomic_write_text(&path, &render_memory_card_markdown(&item), None, true)
+                        .map_err(ProjectMemoryError::Io)?;
+                    report.marked_stale_ids.push(item.id.clone());
+                    any_mutated = true;
+                }
+            }
+        }
+
+        if any_mutated {
+            self.rebuild_index_and_manifest_unlocked()?;
+        }
+        Ok(report)
     }
 
     /// Read full live snapshot of `.tofu/memory/` (manifest, state, rules, items, tombstones, trash, staleness).
@@ -786,4 +917,74 @@ pub(crate) fn apply_rule_mutation_in_memory(
             }
         }
     }
+}
+
+fn extract_git_blob_oid(raw_ref: &str) -> Option<&str> {
+    let trimmed = raw_ref.trim();
+    let candidate = trimmed.strip_prefix("git_blob:").unwrap_or(trimmed);
+    if candidate.len() == 40 && candidate.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
+/// Pure-Rust Git blob OID (`SHA-1("blob <len>\0<bytes>")`) matching
+/// `git hash-object` bit-for-bit without spawning a subprocess.
+pub(crate) fn compute_git_blob_oid_bytes(data: &[u8]) -> String {
+    let header = format!("blob {}\0", data.len());
+    let mut h0: u32 = 0x6745_2301;
+    let mut h1: u32 = 0xEFCD_AB89;
+    let mut h2: u32 = 0x98BA_DCFE;
+    let mut h3: u32 = 0x1032_5476;
+    let mut h4: u32 = 0xC3D2_E1F0;
+
+    let total_len = header.len() + data.len();
+    let mut padded = Vec::with_capacity(total_len + 72);
+    padded.extend_from_slice(header.as_bytes());
+    padded.extend_from_slice(data);
+    padded.push(0x80);
+    while (padded.len() % 64) != 56 {
+        padded.push(0);
+    }
+    let bit_len = (total_len as u64).wrapping_mul(8);
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    let mut w = [0u32; 80];
+    for chunk in padded.chunks_exact(64) {
+        for (i, slot) in w.iter_mut().take(16).enumerate() {
+            let off = i * 4;
+            *slot =
+                u32::from_be_bytes([chunk[off], chunk[off + 1], chunk[off + 2], chunk[off + 3]]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e) = (h0, h1, h2, h3, h4);
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999u32),
+                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1u32),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC),
+                _ => (b ^ c ^ d, 0xCA62_C1D6),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        h0 = h0.wrapping_add(a);
+        h1 = h1.wrapping_add(b);
+        h2 = h2.wrapping_add(c);
+        h3 = h3.wrapping_add(d);
+        h4 = h4.wrapping_add(e);
+    }
+    format!("{h0:08x}{h1:08x}{h2:08x}{h3:08x}{h4:08x}")
 }

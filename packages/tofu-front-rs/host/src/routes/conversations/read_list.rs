@@ -579,11 +579,10 @@ pub(super) async fn handle_turn_round_directory(
 // ── Conversation preview, message activity, compaction archives ───────
 
 fn strip_notranslate_tags(input: &str) -> String {
-    let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
     let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'<' {
+    while let Some(ch) = input[i..].chars().next() {
+        if ch == '<' {
             let rem = &input[i..];
             let matched_len = ["<notranslate>", "</notranslate>", "<nt>", "</nt>"]
                 .iter()
@@ -597,7 +596,6 @@ fn strip_notranslate_tags(input: &str) -> String {
                 continue;
             }
         }
-        let ch = input[i..].chars().next().unwrap();
         out.push(ch);
         i += ch.len_utf8();
     }

@@ -237,11 +237,10 @@ pub fn clean_command_output(output: &str) -> String {
                     let first_line = by_pct[0].1;
                     let last_line = by_pct[by_pct.len() - 1].1;
                     let pct_mid = (by_pct[0].0 + by_pct[by_pct.len() - 1].0).div_euclid(2);
-                    let mid_entry = valid
+                    let mid_line = valid
                         .iter()
                         .min_by_key(|&&(p, _)| (p - pct_mid).abs())
-                        .expect("non-empty valid");
-                    let mid_line = mid_entry.1;
+                        .map_or(first_line, |&(_, ln)| ln);
 
                     result.push(first_line.to_owned());
                     let has_mid = mid_line != first_line && mid_line != last_line;
@@ -268,38 +267,22 @@ pub fn clean_command_output(output: &str) -> String {
             continue;
         }
 
-        if let Some(fp) = line_fingerprint(line) {
-            let (group, j) = collect_group(&lines, i, |ln| {
-                line_fingerprint(ln).as_deref() == Some(fp.as_str())
-            });
-            let n = group.len();
-            if n <= 2 {
-                result.extend(group.into_iter().map(str::to_owned));
-            } else {
-                result.push(group[0].to_owned());
-                let accel_ids = extract_accelerator_ids(&group);
-                let ord_ids = extract_ordinal_ids(&group);
-                if accel_ids.len() > 1 {
-                    let dev_range = format_cuda_device_range(&accel_ids);
-                    result.push(format!(
-                        "  … (+{} lines folded, ×{} devices on {dev_range}) …",
-                        n - 1,
-                        accel_ids.len()
-                    ));
-                } else if ord_ids.len() > 1 {
-                    result.push(format!(
-                        "  … (+{} lines folded, {} numbered variants) …",
-                        n - 1,
-                        ord_ids.len()
-                    ));
-                } else {
-                    result.push(format!(
-                        "  … (+{} lines folded: same structure, differing values) …",
-                        n - 1
-                    ));
-                }
-                total_compressed += n - 1;
-            }
+        // Collapse only strictly identical consecutive lines (`ln == line`),
+        // preserving every differing data row (tables, parameter sweeps, SQL
+        // rows, coordinates, `ls -l`, `rg` matches, traces) verbatim with zero
+        // information loss.
+        let mut j = i + 1;
+        while j < lines.len() && lines[j] == *line {
+            j += 1;
+        }
+        let repeat_count = j - i;
+        if repeat_count >= 3 {
+            result.push(line.clone());
+            result.push(format!(
+                "  … (+{} identical lines repeated) …",
+                repeat_count - 1
+            ));
+            total_compressed += repeat_count - 1;
             i = j;
             continue;
         }
@@ -312,9 +295,54 @@ pub fn clean_command_output(output: &str) -> String {
     if total_compressed > 0 {
         let kept = cleaned.matches('\n').count() + 1;
         cleaned.push_str(&format!(
-            "\n[output folded: {total_compressed} of {} lines omitted, {kept} shown — consecutive lines sharing a structural fingerprint were grouped]",
+            "\n[output cleaned: {total_compressed} of {} redundant progress/duplicate lines collapsed, {kept} shown]",
             lines.len()
         ));
     }
     cleaned
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preserves_differing_structured_data_rows_verbatim() {
+        let mut rows = Vec::new();
+        rows.push("vigenere K=C-P".to_owned());
+        for m in 1..=20 {
+            rows.push(format!(
+                " m={m} plain 0.{:03} cipher 0.{:03}",
+                40 + m,
+                30 + m
+            ));
+        }
+        let raw = rows.join("\n");
+        let cleaned = clean_command_output(&raw);
+        assert_eq!(
+            cleaned, raw,
+            "differing data rows must never be folded or dropped"
+        );
+    }
+
+    #[test]
+    fn collapses_progress_bars_and_exact_verbatim_duplicates_losslessly() {
+        let mut lines = Vec::new();
+        for pct in (10..=100).step_by(10) {
+            lines.push(format!(
+                "Downloading: {pct:3}%|#####| {pct}/100 [00:01<00:00]"
+            ));
+        }
+        for _ in 0..5 {
+            lines.push("Retrying connection to upstream socket...".to_owned());
+        }
+        lines.push("final_metric=0.9876".to_owned());
+        let raw = lines.join("\n");
+        let cleaned = clean_command_output(&raw);
+        assert!(cleaned.contains("10%"), "{cleaned}");
+        assert!(cleaned.contains("100%"), "{cleaned}");
+        assert!(cleaned.contains("more progress updates"), "{cleaned}");
+        assert!(cleaned.contains("+4 identical lines repeated"), "{cleaned}");
+        assert!(cleaned.contains("final_metric=0.9876"), "{cleaned}");
+    }
 }

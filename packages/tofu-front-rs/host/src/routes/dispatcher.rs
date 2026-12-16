@@ -496,7 +496,12 @@ fn dispatch_v4<'a>(
             }
             projects::handle(routes, m, p, q, h, b, auth, rid).await
         })),
-        "projects" => Some(Box::pin(projects::handle(routes, m, p, q, h, b, auth, rid))),
+        "projects" => Some(Box::pin(async move {
+            if let Some(resp) = paper::handle(routes, m, p, q, h, b, auth, rid).await {
+                return Some(resp);
+            }
+            projects::handle(routes, m, p, q, h, b, auth, rid).await
+        })),
         "proof" => Some(Box::pin(proof::handle(routes, m, p, h, b, auth, rid))),
         "research" => Some(Box::pin(async move {
             if let Some(resp) = research::handle(routes, m, p, q, h, auth, rid).await {

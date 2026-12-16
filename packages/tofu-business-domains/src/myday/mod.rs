@@ -876,25 +876,26 @@ pub fn dispatch(_state: &mut MyDayState, op: &str, payload: &Value) -> RpcResult
                 let obj = row.as_object();
                 let key = obj.and_then(|m| m.get("key")).and_then(Value::as_str);
                 let val = obj.and_then(|m| m.get("value")).and_then(Value::as_object);
-                let valid = match (key, val) {
-                    (Some(k), Some(v)) => {
-                        k.starts_with(prefix)
-                            && k > after.as_str()
-                            && v.get("user_id")
-                                .is_some_and(|u| json_schema_equal(u, user_id))
-                            && v.get("projectPath").is_some_and(Value::is_string)
+                let Some((k, project_path)) = key.zip(val).and_then(|(k, v)| {
+                    if k.starts_with(prefix)
+                        && k > after.as_str()
+                        && v.get("user_id")
+                            .is_some_and(|u| json_schema_equal(u, user_id))
+                    {
+                        v.get("projectPath")
+                            .filter(|p| p.is_string())
+                            .map(|p| (k, p))
+                    } else {
+                        None
                     }
-                    _ => false,
-                };
-                if !valid {
+                }) else {
                     return Err(RpcError::storage_error(
                         "database_integrity",
                         "Coordination binding page escaped its owner",
                     ));
-                }
-                let k = key.unwrap();
+                };
                 after = k.to_owned();
-                projects.push(val.unwrap()["projectPath"].clone());
+                projects.push(project_path.clone());
             }
             Ok(json!({
                 "projects": projects,
@@ -1044,22 +1045,19 @@ pub fn dispatch(_state: &mut MyDayState, op: &str, payload: &Value) -> RpcResult
             }))
         }
         "myday_goal_mutate_edit" => {
-            let text_val = payload.get("text");
-            let state_val = payload.get("state");
-            let has_text = text_val.is_some_and(|v| !v.is_null());
-            let has_state = state_val.is_some_and(|v| !v.is_null());
-            if !has_text && !has_state {
+            let text_val = payload.get("text").filter(|v| !v.is_null());
+            let state_val = payload.get("state").filter(|v| !v.is_null());
+            if text_val.is_none() && state_val.is_none() {
                 return Err(RpcError::value_error("Nothing to change"));
             }
             let orig = payload.get("goal").unwrap_or(&Value::Null);
             let mut next = orig.clone();
             let now_ms = payload.get("now_ms").and_then(as_strict_i64).unwrap_or(0);
             if let Some(obj) = next.as_object_mut() {
-                if has_text {
-                    obj.insert("text".into(), Value::String(goal_text(text_val.unwrap())));
+                if let Some(tv) = text_val {
+                    obj.insert("text".into(), Value::String(goal_text(tv)));
                 }
-                if has_state {
-                    let st = state_val.unwrap();
+                if let Some(st) = state_val {
                     if obj.get("state") != Some(st) {
                         obj.insert("state".into(), st.clone());
                         obj.insert(

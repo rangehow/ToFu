@@ -4,8 +4,10 @@
 //! shared owner-scoped [`PushHub`] without breaking event counting, without
 //! leaking ownerless or cross-owner frames, and without ever panicking.
 
-use std::sync::{Arc, OnceLock};
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, OnceLock, RwLock};
 
+use serde::ser::{Serialize, SerializeMap, Serializer};
 use serde_json::{json, Map, Value};
 use tofu_core_rs::engine::ports::EventSink;
 use tofu_front_host::push::hub::PushHub;
@@ -37,22 +39,19 @@ pub fn deliver_swarm_started(
     if owner_user_id == 0 || conv.is_empty() {
         return 0;
     }
-    let mut frame = Map::new();
-    frame.insert("channel".to_owned(), json!(SWARM_PUSH_CHANNEL));
-    frame.insert("task".to_owned(), json!(conv));
-    frame.insert("type".to_owned(), json!("swarm_started"));
-    if let Some(id) = swarm_id.map(str::trim).filter(|s| !s.is_empty()) {
-        frame.insert("swarmId".to_owned(), json!(id));
-    }
-    frame.insert("convId".to_owned(), json!(conv));
-    frame.insert("conversationId".to_owned(), json!(conv));
-    push.deliver(
-        SWARM_PUSH_CHANNEL,
-        conv,
-        &owner_user_id.to_string(),
-        None,
-        Arc::from(Value::Object(frame).to_string()),
-    )
+    let owner = owner_user_id.to_string();
+    push.deliver_lazy(SWARM_PUSH_CHANNEL, conv, &owner, None, || {
+        let mut frame = Map::new();
+        frame.insert("channel".to_owned(), json!(SWARM_PUSH_CHANNEL));
+        frame.insert("task".to_owned(), json!(conv));
+        frame.insert("type".to_owned(), json!("swarm_started"));
+        if let Some(id) = swarm_id.map(str::trim).filter(|s| !s.is_empty()) {
+            frame.insert("swarmId".to_owned(), json!(id));
+        }
+        frame.insert("convId".to_owned(), json!(conv));
+        frame.insert("conversationId".to_owned(), json!(conv));
+        Arc::from(Value::Object(frame).to_string())
+    })
 }
 
 /// Emit a contracted `swarm_complete` frame on the `"swarm"` PushHub channel.
@@ -69,25 +68,22 @@ pub fn deliver_swarm_complete(
     if owner_user_id == 0 || conv.is_empty() {
         return 0;
     }
-    let mut frame = Map::new();
-    frame.insert("channel".to_owned(), json!(SWARM_PUSH_CHANNEL));
-    frame.insert("task".to_owned(), json!(conv));
-    frame.insert("type".to_owned(), json!("swarm_complete"));
-    if let Some(id) = swarm_id.map(str::trim).filter(|s| !s.is_empty()) {
-        frame.insert("swarmId".to_owned(), json!(id));
-    }
-    frame.insert("convId".to_owned(), json!(conv));
-    frame.insert("conversationId".to_owned(), json!(conv));
-    if let Some(status) = status.map(str::trim).filter(|s| !s.is_empty()) {
-        frame.insert("status".to_owned(), json!(status));
-    }
-    push.deliver(
-        SWARM_PUSH_CHANNEL,
-        conv,
-        &owner_user_id.to_string(),
-        None,
-        Arc::from(Value::Object(frame).to_string()),
-    )
+    let owner = owner_user_id.to_string();
+    push.deliver_lazy(SWARM_PUSH_CHANNEL, conv, &owner, None, || {
+        let mut frame = Map::new();
+        frame.insert("channel".to_owned(), json!(SWARM_PUSH_CHANNEL));
+        frame.insert("task".to_owned(), json!(conv));
+        frame.insert("type".to_owned(), json!("swarm_complete"));
+        if let Some(id) = swarm_id.map(str::trim).filter(|s| !s.is_empty()) {
+            frame.insert("swarmId".to_owned(), json!(id));
+        }
+        frame.insert("convId".to_owned(), json!(conv));
+        frame.insert("conversationId".to_owned(), json!(conv));
+        if let Some(status) = status.map(str::trim).filter(|s| !s.is_empty()) {
+            frame.insert("status".to_owned(), json!(status));
+        }
+        Arc::from(Value::Object(frame).to_string())
+    })
 }
 
 /// Emit a contracted `swarm_autocontinue_started` frame on the `"swarm"` PushHub channel.
@@ -104,20 +100,88 @@ pub fn deliver_swarm_autocontinue_started(
     if owner_user_id == 0 || conv.is_empty() || new_task.is_empty() {
         return 0;
     }
-    let frame = json!({
-        "channel": SWARM_PUSH_CHANNEL,
-        "task": conv,
-        "type": "swarm_autocontinue_started",
-        "convId": conv,
-        "newTaskId": new_task,
-    });
-    push.deliver(
-        SWARM_PUSH_CHANNEL,
-        conv,
-        &owner_user_id.to_string(),
-        None,
-        Arc::from(frame.to_string()),
-    )
+    let owner = owner_user_id.to_string();
+    push.deliver_lazy(SWARM_PUSH_CHANNEL, conv, &owner, None, || {
+        let frame = json!({
+            "channel": SWARM_PUSH_CHANNEL,
+            "task": conv,
+            "type": "swarm_autocontinue_started",
+            "convId": conv,
+            "newTaskId": new_task,
+        });
+        Arc::from(frame.to_string())
+    })
+}
+
+/// Bounded `ResourceClass::Retention` cache limit for immutable per-task
+/// `(owner, conv_id)` routing scopes. Entries are evicted on terminal events
+/// and FIFO-bounded so long-running processes never accumulate stale keys.
+const SCOPE_CACHE_MAX_ENTRIES: usize = 4096;
+
+#[derive(Clone)]
+struct CachedTaskScope {
+    owner: u64,
+    owner_str: Arc<str>,
+    conv_id: Option<Arc<str>>,
+}
+
+#[derive(Default)]
+struct TaskScopeCache {
+    entries: HashMap<String, CachedTaskScope>,
+    order: VecDeque<String>,
+}
+
+impl TaskScopeCache {
+    fn get(&self, task_id: &str) -> Option<&CachedTaskScope> {
+        self.entries.get(task_id)
+    }
+
+    fn insert(&mut self, task_id: String, scope: CachedTaskScope) {
+        if self.entries.insert(task_id.clone(), scope).is_none() {
+            self.order.push_back(task_id);
+        }
+        while self.entries.len() > SCOPE_CACHE_MAX_ENTRIES {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+        if self.order.len() > self.entries.len().saturating_mul(2).saturating_add(64) {
+            self.order.retain(|id| self.entries.contains_key(id));
+        }
+    }
+
+    fn remove(&mut self, task_id: &str) {
+        self.entries.remove(task_id);
+        if self.order.len() > self.entries.len().saturating_mul(2).saturating_add(64) {
+            self.order.retain(|id| self.entries.contains_key(id));
+        }
+    }
+}
+
+/// Zero-copy `Serialize` wrapper that stamps `"channel"` and `"task"` onto a
+/// borrowed event object without cloning `event` or its `Map`.
+struct BorrowedPushFrame<'a> {
+    event: &'a Map<String, Value>,
+    channel: &'static str,
+    task: &'a str,
+}
+
+impl Serialize for BorrowedPushFrame<'_> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut map = serializer.serialize_map(None)?;
+        for (key, value) in self.event {
+            if key != "channel" && key != "task" {
+                map.serialize_entry(key, value)?;
+            }
+        }
+        map.serialize_entry("channel", self.channel)?;
+        map.serialize_entry("task", self.task)?;
+        map.end()
+    }
 }
 
 /// Live [`EventSink`] that forwards contracted swarm, compaction, and task
@@ -125,6 +189,7 @@ pub fn deliver_swarm_autocontinue_started(
 pub struct PushHubEventSink {
     hub: Arc<PushHub>,
     scope_lookup: OnceLock<Arc<TaskScopeLookup>>,
+    scope_cache: RwLock<TaskScopeCache>,
 }
 
 impl PushHubEventSink {
@@ -132,6 +197,7 @@ impl PushHubEventSink {
         Self {
             hub,
             scope_lookup: OnceLock::new(),
+            scope_cache: RwLock::new(TaskScopeCache::default()),
         }
     }
 
@@ -143,14 +209,17 @@ impl PushHubEventSink {
         &self.hub
     }
 
-    fn resolve_scope(&self, event: &Value) -> (Option<u64>, Option<String>, Option<String>) {
+    fn resolve_scope<'a>(
+        &self,
+        event: &'a Value,
+        is_terminal: bool,
+    ) -> (Option<CachedTaskScope>, Option<&'a str>) {
         let task_id = event
             .get("taskId")
             .or_else(|| event.get("task_id"))
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
+            .filter(|s| !s.is_empty());
         let explicit_owner = event
             .get("ownerUserId")
             .or_else(|| event.get("owner_user_id"))
@@ -163,19 +232,63 @@ impl PushHubEventSink {
             .or_else(|| event.get("conversation_id"))
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
+            .filter(|s| !s.is_empty());
+
+        if let Some(tid) = task_id {
+            let cached = {
+                let cache = self
+                    .scope_cache
+                    .read()
+                    .unwrap_or_else(|poison| poison.into_inner());
+                cache.get(tid).cloned()
+            };
+            if let Some(entry) = cached {
+                let owner_matches = explicit_owner.is_none_or(|o| o == entry.owner);
+                let conv_matches =
+                    explicit_conv.is_none_or(|c| entry.conv_id.as_deref() == Some(c));
+                if owner_matches && conv_matches {
+                    if is_terminal {
+                        self.scope_cache
+                            .write()
+                            .unwrap_or_else(|poison| poison.into_inner())
+                            .remove(tid);
+                    }
+                    return (Some(entry), Some(tid));
+                }
+            }
+        }
+
         let looked_up = if explicit_owner.is_none() || explicit_conv.is_none() {
-            task_id
-                .as_deref()
-                .and_then(|tid| self.scope_lookup.get().and_then(|lookup| lookup(tid)))
+            task_id.and_then(|tid| self.scope_lookup.get().and_then(|lookup| lookup(tid)))
         } else {
             None
         };
-        let owner = explicit_owner.or_else(|| looked_up.as_ref().map(|(o, _)| *o));
-        let conv =
-            explicit_conv.or_else(|| looked_up.map(|(_, c)| c).filter(|c| !c.trim().is_empty()));
-        (owner, task_id, conv)
+        let Some(owner) = explicit_owner.or_else(|| looked_up.as_ref().map(|(o, _)| *o)) else {
+            return (None, task_id);
+        };
+        let conv_id: Option<Arc<str>> = explicit_conv.map(Arc::from).or_else(|| {
+            looked_up
+                .map(|(_, c)| c)
+                .filter(|c| !c.trim().is_empty())
+                .map(Arc::from)
+        });
+        let scope = CachedTaskScope {
+            owner,
+            owner_str: Arc::from(owner.to_string()),
+            conv_id,
+        };
+        if let Some(tid) = task_id {
+            let mut cache = self
+                .scope_cache
+                .write()
+                .unwrap_or_else(|poison| poison.into_inner());
+            if is_terminal {
+                cache.remove(tid);
+            } else {
+                cache.insert(tid.to_owned(), scope.clone());
+            }
+        }
+        (Some(scope), task_id)
     }
 }
 
@@ -187,9 +300,12 @@ impl EventSink for PushHubEventSink {
         let Some(event_type) = event.get("type").and_then(Value::as_str) else {
             return;
         };
-        let (Some(owner), task_id, conv_id) = self.resolve_scope(event) else {
+        let is_terminal = matches!(event_type, "done" | "error" | "aborted");
+        let (Some(scope), task_id) = self.resolve_scope(event, is_terminal) else {
             return;
         };
+        let owner = scope.owner;
+        let conv_id = scope.conv_id.as_deref();
         let swarm_id = event
             .get("swarmId")
             .or_else(|| event.get("swarm_id"))
@@ -197,13 +313,13 @@ impl EventSink for PushHubEventSink {
             .and_then(Value::as_str);
         match event_type {
             "swarm_started" => {
-                if let Some(conv) = conv_id.as_deref() {
+                if let Some(conv) = conv_id {
                     deliver_swarm_started(&self.hub, owner, conv, swarm_id);
                 }
                 return;
             }
             "swarm_complete" | "swarm_completed" | "swarm_aborted" => {
-                if let Some(conv) = conv_id.as_deref() {
+                if let Some(conv) = conv_id {
                     let status = event.get("status").and_then(Value::as_str).or(
                         if event_type == "swarm_aborted" {
                             Some("aborted")
@@ -217,7 +333,7 @@ impl EventSink for PushHubEventSink {
             }
             "swarm_autocontinue_started" => {
                 if let (Some(conv), Some(new_task)) = (
-                    conv_id.as_deref(),
+                    conv_id,
                     event
                         .get("newTaskId")
                         .or_else(|| event.get("new_task_id"))
@@ -228,16 +344,15 @@ impl EventSink for PushHubEventSink {
                 return;
             }
             "summary_start" => {
-                if let Some(conv) = conv_id.as_deref() {
+                if let Some(conv) = conv_id {
                     deliver_summary_start(&self.hub, owner, conv, event.get("archiveId").cloned());
                 }
                 return;
             }
             "summary_delta" => {
-                if let (Some(conv), Some(text)) = (
-                    conv_id.as_deref(),
-                    event.get("text").and_then(Value::as_str),
-                ) {
+                if let (Some(conv), Some(text)) =
+                    (conv_id, event.get("text").and_then(Value::as_str))
+                {
                     deliver_summary_delta(
                         &self.hub,
                         owner,
@@ -249,13 +364,13 @@ impl EventSink for PushHubEventSink {
                 return;
             }
             "summary_done" => {
-                if let Some(conv) = conv_id.as_deref() {
+                if let Some(conv) = conv_id {
                     deliver_summary_done(&self.hub, owner, conv, event);
                 }
                 return;
             }
             "summary_failed" => {
-                if let Some(conv) = conv_id.as_deref() {
+                if let Some(conv) = conv_id {
                     let reason = event
                         .get("reason")
                         .and_then(Value::as_str)
@@ -295,25 +410,22 @@ impl EventSink for PushHubEventSink {
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
                 if is_board_or_worker_tool && !is_error {
-                    if let Some(conv) = conv_id.as_deref() {
-                        let frame = json!({
-                            "channel": "project",
-                            "type": "project_brain_changed",
-                            "kind": "coordinator_progress",
-                            "conversationId": conv,
-                            "tool": tool_name,
-                        });
-                        self.hub.deliver(
-                            "project",
-                            conv,
-                            &owner.to_string(),
-                            None,
-                            Arc::from(frame.to_string()),
-                        );
+                    if let Some(conv) = conv_id {
+                        self.hub
+                            .deliver_lazy("project", conv, &scope.owner_str, None, || {
+                                let frame = json!({
+                                    "channel": "project",
+                                    "type": "project_brain_changed",
+                                    "kind": "coordinator_progress",
+                                    "conversationId": conv,
+                                    "tool": tool_name,
+                                });
+                                Arc::from(frame.to_string())
+                            });
                     }
                 }
                 if is_spawn_agents && !is_error {
-                    if let Some(conv) = conv_id.as_deref() {
+                    if let Some(conv) = conv_id {
                         let parsed = event
                             .get("result")
                             .and_then(Value::as_str)
@@ -332,20 +444,81 @@ impl EventSink for PushHubEventSink {
             _ => {}
         }
 
-        let Some(task_id) = task_id.as_deref() else {
+        let Some(task_id) = task_id else {
             return;
         };
-        let Some(mut obj) = event.as_object().cloned() else {
+        let Some(obj) = event.as_object() else {
             return;
         };
-        obj.insert("channel".to_owned(), json!(CHAT_PUSH_CHANNEL));
-        obj.insert("task".to_owned(), json!(task_id));
-        self.hub.deliver(
-            CHAT_PUSH_CHANNEL,
-            task_id,
-            &owner.to_string(),
-            None,
-            Arc::from(Value::Object(obj).to_string()),
-        );
+        self.hub
+            .deliver_lazy(CHAT_PUSH_CHANNEL, task_id, &scope.owner_str, None, || {
+                Arc::from(
+                    serde_json::to_string(&BorrowedPushFrame {
+                        event: obj,
+                        channel: CHAT_PUSH_CHANNEL,
+                        task: task_id,
+                    })
+                    .unwrap_or_default(),
+                )
+            });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tofu_front_host::push::client::{Outgoing, PushClient};
+
+    #[test]
+    fn scope_cache_avoids_repeated_lookups_evicts_on_terminal_and_serializes_borrowed_frame() {
+        let hub = Arc::new(PushHub::new());
+        let client = Arc::new(PushClient::new("7".into(), String::new(), 64));
+        let socket_id = hub
+            .register(Arc::clone(&client), hub.generation())
+            .expect("register socket");
+        hub.subscribe(socket_id, CHAT_PUSH_CHANNEL, "task-1");
+
+        let lookups = Arc::new(AtomicUsize::new(0));
+        let lookups_ref = Arc::clone(&lookups);
+        let sink = PushHubEventSink::new(Arc::clone(&hub));
+        sink.bind_scope_lookup(Arc::new(move |_task_id| {
+            lookups_ref.fetch_add(1, Ordering::SeqCst);
+            Some((7, "conv-1".to_owned()))
+        }));
+
+        // First delta populates scope cache; second delta hits cache without lookup.
+        sink.publish(&json!({
+            "type": "delta",
+            "taskId": "task-1",
+            "content": "hello",
+            "channel": "stale",
+            "task": "stale"
+        }));
+        sink.publish(&json!({
+            "type": "delta",
+            "taskId": "task-1",
+            "content": " world"
+        }));
+        assert_eq!(lookups.load(Ordering::SeqCst), 1);
+
+        // Terminal event evicts the task from the scope cache.
+        sink.publish(&json!({
+            "type": "done",
+            "taskId": "task-1"
+        }));
+        assert_eq!(lookups.load(Ordering::SeqCst), 1);
+        assert!(sink.scope_cache.read().unwrap().get("task-1").is_none());
+
+        let mut frames = Vec::new();
+        while let Some(Outgoing::Text(text)) = client.try_next() {
+            frames.push(serde_json::from_str::<Value>(&text).expect("valid json"));
+        }
+        assert_eq!(frames.len(), 3);
+        assert_eq!(frames[0]["channel"], CHAT_PUSH_CHANNEL);
+        assert_eq!(frames[0]["task"], "task-1");
+        assert_eq!(frames[0]["content"], "hello");
+        assert_eq!(frames[1]["content"], " world");
+        assert_eq!(frames[2]["type"], "done");
     }
 }

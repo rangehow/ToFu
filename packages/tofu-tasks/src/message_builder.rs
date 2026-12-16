@@ -155,13 +155,13 @@ fn dedup_duplicate_user_messages(src: &[Value]) -> (Vec<Value>, usize) {
                 && !is_truthy(o.get("_isFlowReview"))
         });
         if is_plain_user {
-            if let Some(prev) = result.last() {
+            if let Some(prev) = result.last_mut() {
                 let prev_plain_user = prev.as_object().is_some_and(|o| {
                     o.get("role").and_then(Value::as_str) == Some("user")
                         && !is_truthy(o.get("_isFlowReview"))
                 });
                 if prev_plain_user && same_logical_user_turn(prev, msg) {
-                    *result.last_mut().unwrap() = msg.clone();
+                    *prev = msg.clone();
                     dropped += 1;
                     continue;
                 }

@@ -179,8 +179,11 @@ pub(super) fn parse_coordination_binding_row(
     };
     let stored_uid = val.get("user_id").and_then(is_strict_int);
     let stored_path = val.get("projectPath").and_then(Value::as_str);
-    let stored_conv = val.get("conversationId").and_then(Value::as_str);
-    if stored_uid != Some(owner_id) || stored_path != Some(norm.as_str()) || stored_conv.is_none() {
+    let Some(stored_conv) = val
+        .get("conversationId")
+        .and_then(Value::as_str)
+        .filter(|_| stored_uid == Some(owner_id) && stored_path == Some(norm.as_str()))
+    else {
         return Err(BindingError::Storage(RouteStorageError::new(
             "database_integrity",
             "Coordination binding failed ownership integrity check",
@@ -188,9 +191,9 @@ pub(super) fn parse_coordination_binding_row(
             None,
             None,
         )));
-    }
+    };
     let revision = row_obj.get("version").and_then(Value::as_i64).unwrap_or(0);
-    let conv_id = stored_conv.unwrap().to_owned();
+    let conv_id = stored_conv.to_owned();
     Ok(Some(ParsedBindingRow {
         project_path: norm,
         conversation_id: conv_id,
@@ -219,19 +222,19 @@ pub(super) fn finalize_coordination_binding(
             worker_thinking_depth: String::new(),
         };
     }
-    let settings_opt = conv
+    let Some(settings) = conv
         .as_object()
         .and_then(|c| c.get("metadata"))
         .and_then(Value::as_object)
         .and_then(|m| m.get("settings"))
-        .and_then(Value::as_object);
-    let available = settings_opt.is_some_and(|s| {
-        let proj = s.get("projectPath").and_then(Value::as_str).unwrap_or("");
-        normalize_project_path(proj) == norm
-            && !json_truthy(s.get("archived"))
-            && !json_truthy(s.get("readOnly"))
-    });
-    if !available {
+        .and_then(Value::as_object)
+        .filter(|s| {
+            let proj = s.get("projectPath").and_then(Value::as_str).unwrap_or("");
+            normalize_project_path(proj) == norm
+                && !json_truthy(s.get("archived"))
+                && !json_truthy(s.get("readOnly"))
+        })
+    else {
         return CoordinationBinding {
             project_path: norm,
             conversation_id: conv_id,
@@ -242,8 +245,7 @@ pub(super) fn finalize_coordination_binding(
             reviewer_model: String::new(),
             worker_thinking_depth: String::new(),
         };
-    }
-    let settings = settings_opt.unwrap();
+    };
     let get_str = |k: &str| {
         settings
             .get(k)

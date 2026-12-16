@@ -297,10 +297,10 @@ pub(super) async fn recover_observed_delivery(
     else {
         return Ok(None);
     };
-    let payload = json!({"attempt_id":attempt, "user_id":owner});
-    let attempt = routes
-        .query("turn.attempt.get", payload.as_object().unwrap().clone())
-        .await?;
+    let mut payload = Map::new();
+    payload.insert("attempt_id".to_owned(), Value::String(attempt.to_owned()));
+    payload.insert("user_id".to_owned(), Value::from(owner));
+    let attempt = routes.query("turn.attempt.get", payload).await?;
     if attempt["taskId"] != task
         || attempt["conversationId"] != conversation
         || attempt["commandId"] != format!("timer:{timer_id}")

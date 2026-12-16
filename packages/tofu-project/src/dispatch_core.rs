@@ -1335,7 +1335,7 @@ pub fn hist_provenance(request: &Value, max_id_len: usize) -> ProjectResult<Valu
 pub fn hist_page_cursors(keys: &[String], reverse: bool, after: &str, has_more: bool) -> Value {
     let older_available = if reverse { has_more } else { !after.is_empty() };
     let newer_available = if reverse { !after.is_empty() } else { has_more };
-    if keys.is_empty() {
+    let (Some(first), Some(last)) = (keys.first(), keys.last()) else {
         return json!({
             "olderCursor": Value::Null,
             "rowOlderCursors": [],
@@ -1345,17 +1345,17 @@ pub fn hist_page_cursors(keys: &[String], reverse: bool, after: &str, has_more: 
                 Value::Null
             },
         });
-    }
+    };
     let row_older: Vec<String> = keys.iter().map(|k| format!("older/{k}")).collect();
     json!({
         "olderCursor": if older_available {
-            Value::String(format!("older/{}", keys.last().unwrap()))
+            Value::String(format!("older/{last}"))
         } else {
             Value::Null
         },
         "rowOlderCursors": row_older,
         "newerCursor": if newer_available {
-            Value::String(format!("newer/{}", keys.first().unwrap()))
+            Value::String(format!("newer/{first}"))
         } else {
             Value::Null
         },

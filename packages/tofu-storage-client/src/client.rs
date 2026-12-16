@@ -266,12 +266,11 @@ enum Decoded<T> {
 }
 
 fn pool_size_from_budget(budget: &Map<String, Value>) -> usize {
-    match budget.get("maximumConnections") {
-        Some(Value::Number(number)) if number.as_u64().is_some_and(|value| value >= 1) => {
-            (number.as_u64().unwrap() / 2).max(1) as usize
-        }
-        _ => POOL_SIZE_LEAN_FALLBACK,
-    }
+    budget
+        .get("maximumConnections")
+        .and_then(Value::as_u64)
+        .filter(|value| *value >= 1)
+        .map_or(POOL_SIZE_LEAN_FALLBACK, |value| (value / 2).max(1) as usize)
 }
 
 pub(crate) fn unix_ms_after(timeout: Duration) -> u64 {
@@ -1073,6 +1072,16 @@ impl StorageV2Client {
         self.query_many_with_wait(requests, deadline, true)
     }
 
+    /// Borrowed variant of [`Self::query_many`] that pipelines read requests
+    /// without cloning operation strings or payload [`Map`]s.
+    pub fn query_many_refs(
+        &self,
+        requests: &[(&str, Option<&Map<String, Value>>)],
+        deadline: Option<Duration>,
+    ) -> Vec<StorageResult<Value>> {
+        self.query_many_refs_with_wait(requests, deadline, true)
+    }
+
     /// `query_many` with the caller's liveness-wait policy for rereads.
     pub fn query_many_with_wait(
         &self,
@@ -1080,24 +1089,36 @@ impl StorageV2Client {
         deadline: Option<Duration>,
         wait_while_alive: bool,
     ) -> Vec<StorageResult<Value>> {
+        let refs: Vec<(&str, Option<&Map<String, Value>>)> = requests
+            .iter()
+            .map(|(operation, payload)| (operation.as_str(), payload.as_ref()))
+            .collect();
+        self.query_many_refs_with_wait(&refs, deadline, wait_while_alive)
+    }
+
+    /// Borrowed variant of [`Self::query_many_with_wait`] that pipelines read
+    /// requests without cloning operation strings or payload [`Map`]s.
+    pub fn query_many_refs_with_wait(
+        &self,
+        requests: &[(&str, Option<&Map<String, Value>>)],
+        deadline: Option<Duration>,
+        wait_while_alive: bool,
+    ) -> Vec<StorageResult<Value>> {
         let mut outcomes: Vec<Option<StorageResult<Value>>> = Vec::with_capacity(requests.len());
-        let mut validated = true;
+        let mut first_invalid: Option<StorageError> = None;
         for (operation, _) in requests {
             if let Err(error) = validate_operation(operation) {
+                if first_invalid.is_none() {
+                    first_invalid = Some(error.clone());
+                }
                 outcomes.push(Some(Err(error)));
-                validated = false;
             } else {
                 outcomes.push(None);
             }
         }
-        if !validated {
+        if let Some(error) = first_invalid {
             // validate_operation raises before any exchange in Python.
-            let error = outcomes
-                .into_iter()
-                .flatten()
-                .find(Result::is_err)
-                .expect("invalid read");
-            return requests.iter().map(|_| error.clone()).collect();
+            return requests.iter().map(|_| Err(error.clone())).collect();
         }
         let observer = self.observer();
         if requests.len() > 1 {
@@ -1105,9 +1126,9 @@ impl StorageV2Client {
             let started = Instant::now();
             let bodies: StorageResult<Vec<(String, Vec<u8>)>> = requests
                 .iter()
-                .map(|(operation, payload)| {
-                    request_payload_bytes(operation, payload.as_ref(), self.owner_id)
-                        .map(|body| (operation.clone(), body))
+                .map(|&(operation, payload)| {
+                    request_payload_bytes(operation, payload, self.owner_id)
+                        .map(|body| (operation.to_owned(), body))
                 })
                 .collect();
             let bodies = match bodies {
@@ -1117,7 +1138,7 @@ impl StorageV2Client {
             let deadline_unix_ms = unix_ms_after(timeout);
             let responses = self
                 .exchange(
-                    &requests[0].0,
+                    requests[0].0,
                     timeout,
                     None,
                     |session| session.request_many_bytes(&bodies, deadline_unix_ms),
@@ -1126,7 +1147,7 @@ impl StorageV2Client {
                 .unwrap_or_default();
             for (index, response) in responses.into_iter().enumerate() {
                 let Some(response) = response else { continue };
-                let operation = &requests[index].0;
+                let operation = requests[index].0;
                 let outcome = match decode_response(response, operation) {
                     Decoded::Value(value) => application_result(operation, value),
                     Decoded::Failure(error) => Err(error),
@@ -1167,14 +1188,8 @@ impl StorageV2Client {
             .enumerate()
             .map(|(index, outcome)| {
                 outcome.unwrap_or_else(|| {
-                    let (operation, payload) = &requests[index];
-                    self.query_with_wait(
-                        operation,
-                        payload.as_ref(),
-                        deadline,
-                        None,
-                        wait_while_alive,
-                    )
+                    let (operation, payload) = requests[index];
+                    self.query_with_wait(operation, payload, deadline, None, wait_while_alive)
                 })
             })
             .collect()
@@ -1594,10 +1609,18 @@ impl StorageV2Client {
                 "Swarm watch deadline elapsed",
             ));
         }
-        let body = serde_json::json!({"cursor":cursor,"scope":scope});
+        let scope_value = serde_json::to_value(scope).map_err(|error| {
+            StorageError::new(
+                "database_protocol_error",
+                format!("Failed to encode native Swarm watch scope: {error}"),
+            )
+        })?;
+        let mut body = Map::with_capacity(2);
+        body.insert("cursor".to_owned(), cursor);
+        body.insert("scope".to_owned(), scope_value);
         let reply = self.request_once(
             OPERATION,
-            body.as_object().unwrap(),
+            &body,
             Duration::from_secs_f64(remaining),
             None,
             deadline_unix_ms,
@@ -2058,10 +2081,28 @@ impl StorageV2Client {
         requests: &[(String, Option<Map<String, Value>>)],
         deadline: Option<Duration>,
     ) -> Vec<StorageResult<Value>> {
+        let refs: Vec<(&str, Option<&Map<String, Value>>)> = requests
+            .iter()
+            .map(|(operation, payload)| (operation.as_str(), payload.as_ref()))
+            .collect();
+        self.query_many_refs_async(&refs, deadline).await
+    }
+
+    /// Borrowed variant of [`Self::query_many_async`] that serializes payloads
+    /// directly from `&Map<String, Value>` with zero payload `Map` clones on
+    /// the multiplexed async transport.
+    pub async fn query_many_refs_async(
+        self: &Arc<Self>,
+        requests: &[(&str, Option<&Map<String, Value>>)],
+        deadline: Option<Duration>,
+    ) -> Vec<StorageResult<Value>> {
         let Some(ref mux) = self.mux else {
             let client = Arc::clone(self);
-            let requests = requests.to_vec();
-            return tokio::task::spawn_blocking(move || client.query_many(&requests, deadline))
+            let owned: Vec<(String, Option<Map<String, Value>>)> = requests
+                .iter()
+                .map(|&(op, payload)| (op.to_owned(), payload.cloned()))
+                .collect();
+            return tokio::task::spawn_blocking(move || client.query_many(&owned, deadline))
                 .await
                 .unwrap_or_else(|_| {
                     vec![Err(StorageError::retryable(
@@ -2075,19 +2116,19 @@ impl StorageV2Client {
             return Vec::new();
         }
         if requests.len() == 1 {
-            let (op, payload) = &requests[0];
-            return vec![self.query_async(op, payload.as_ref(), deadline, None).await];
+            let (op, payload) = requests[0];
+            return vec![self.query_async(op, payload, deadline, None).await];
         }
-        for (operation, _) in requests {
+        for &(operation, _) in requests {
             if let Err(error) = validate_operation(operation) {
                 return requests.iter().map(|_| Err(error.clone())).collect();
             }
         }
         let bodies: StorageResult<Vec<(String, Vec<u8>)>> = requests
             .iter()
-            .map(|(operation, payload)| {
-                request_payload_bytes(operation, payload.as_ref(), self.owner_id)
-                    .map(|body| (operation.clone(), body))
+            .map(|&(operation, payload)| {
+                request_payload_bytes(operation, payload, self.owner_id)
+                    .map(|body| (operation.to_owned(), body))
             })
             .collect();
         let bodies = match bodies {
@@ -2107,7 +2148,7 @@ impl StorageV2Client {
             (0..requests.len()).map(|_| None).collect();
         if let Some(responses) = batch_outcomes {
             for (index, wire_res) in responses.into_iter().enumerate() {
-                let operation = &requests[index].0;
+                let operation = requests[index].0;
                 let outcome = match wire_res {
                     Ok(response) => match decode_response(response, operation) {
                         Decoded::Value(value) => application_result(operation, value),
@@ -2151,11 +2192,8 @@ impl StorageV2Client {
             match outcome {
                 Some(res) => final_results.push(res),
                 None => {
-                    let (operation, payload) = &requests[index];
-                    final_results.push(
-                        self.query_async(operation, payload.as_ref(), deadline, None)
-                            .await,
-                    );
+                    let (operation, payload) = requests[index];
+                    final_results.push(self.query_async(operation, payload, deadline, None).await);
                 }
             }
         }
@@ -2478,5 +2516,97 @@ mod tests {
             1,
             "cancelled-capable RPC must still bind interrupt_handle()"
         );
+    }
+
+    #[test]
+    fn query_many_refs_pipelines_borrowed_payloads_in_one_batch() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct BatchSession {
+            batch_calls: Arc<AtomicUsize>,
+        }
+
+        impl SessionTransport for BatchSession {
+            fn set_timeout(&mut self, _timeout: Duration) -> TransportResult<()> {
+                Ok(())
+            }
+            fn request(
+                &mut self,
+                _operation: &str,
+                _payload: &Map<String, Value>,
+                _command_id: Option<&str>,
+                _deadline_unix_ms: u64,
+            ) -> TransportResult<WireResponse> {
+                panic!("query_many_refs with >1 items must pipeline through request_many_bytes");
+            }
+            fn request_many(
+                &mut self,
+                _requests: &[(String, Map<String, Value>)],
+                _deadline_unix_ms: u64,
+            ) -> TransportResult<Vec<Option<WireResponse>>> {
+                Ok(Vec::new())
+            }
+            fn request_many_bytes(
+                &mut self,
+                requests: &[(String, Vec<u8>)],
+                _deadline_unix_ms: u64,
+            ) -> TransportResult<Vec<Option<WireResponse>>> {
+                self.batch_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(requests
+                    .iter()
+                    .map(|(_, bytes)| {
+                        Some(WireResponse {
+                            status: 0,
+                            payload: bytes.clone(),
+                            error_code: None,
+                            error_message: None,
+                            retryable: false,
+                            payload_value: None,
+                        })
+                    })
+                    .collect())
+            }
+            fn interrupt_handle(&mut self) -> Option<crate::cancel::InterruptSocket> {
+                None
+            }
+            fn probe_liveness(&mut self) -> bool {
+                true
+            }
+            fn close(&mut self) {}
+        }
+
+        struct BatchConnector {
+            batch_calls: Arc<AtomicUsize>,
+        }
+
+        impl SessionConnector for BatchConnector {
+            fn open(
+                &self,
+                _timeout: Duration,
+                _cancellation: Option<&Cancellation>,
+            ) -> TransportResult<Box<dyn SessionTransport>> {
+                Ok(Box::new(BatchSession {
+                    batch_calls: Arc::clone(&self.batch_calls),
+                }))
+            }
+        }
+
+        let batch_calls = Arc::new(AtomicUsize::new(0));
+        let client = StorageV2Client::with_connector(
+            ClientConfig::new("127.0.0.1", 1, b"01234567890123456789012345678901", 1, None),
+            Arc::new(BatchConnector {
+                batch_calls: Arc::clone(&batch_calls),
+            }),
+        );
+        let p1 = Map::from_iter([("key".to_owned(), Value::from("k1"))]);
+        let p2 = Map::from_iter([("key".to_owned(), Value::from("k2"))]);
+        let results = client.query_many_refs(
+            &[("record.get", Some(&p1)), ("record.get", Some(&p2))],
+            None,
+        );
+        assert_eq!(batch_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].as_ref().unwrap()["key"], "k1");
+        assert_eq!(results[1].as_ref().unwrap()["key"], "k2");
     }
 }

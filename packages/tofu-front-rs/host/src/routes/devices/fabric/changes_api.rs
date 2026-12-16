@@ -20,7 +20,7 @@ use crate::routes::{
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
-use serde_json::{json, Value};
+use serde_json::{Map, Value};
 use tofu_resource_fabric::changes::{
     change_key, select_paired_node, ChangeIntent, ChangeRecord, DraftRequest,
     NamedServiceMoveRequest, PairedWorkspaceRequest, PairedWorkspaceReview, Settlement, NAMESPACE,
@@ -40,10 +40,11 @@ async fn read_change(
     if !tofu_resource_fabric::changes::valid_change_id(id) {
         return Ok(None);
     }
-    let query = json!({"namespace": NAMESPACE, "key": change_key(owner, id), "user_id": owner});
-    let row = routes
-        .query("record.get", query.as_object().unwrap().clone())
-        .await?;
+    let mut query = Map::new();
+    query.insert("namespace".to_owned(), Value::String(NAMESPACE.to_owned()));
+    query.insert("key".to_owned(), Value::String(change_key(owner, id)));
+    query.insert("user_id".to_owned(), Value::from(owner));
+    let row = routes.query("record.get", query).await?;
     if row.is_null() {
         return Ok(None);
     }
@@ -66,15 +67,24 @@ async fn write_change(
     record: &ChangeRecord,
     version: i64,
 ) -> Result<i64, RouteStorageError> {
-    let request = json!({
-        "namespace": NAMESPACE, "key": change_key(record.owner, &record.id), "user_id": record.owner,
-        "value": record, "expected_version": version,
-    });
+    let mut request = Map::new();
+    request.insert("namespace".to_owned(), Value::String(NAMESPACE.to_owned()));
+    request.insert(
+        "key".to_owned(),
+        Value::String(change_key(record.owner, &record.id)),
+    );
+    request.insert("user_id".to_owned(), Value::from(record.owner));
+    request.insert(
+        "value".to_owned(),
+        serde_json::to_value(record)
+            .map_err(|_| integrity_err("Could not serialize resource change record"))?,
+    );
+    request.insert("expected_version".to_owned(), Value::from(version));
     let command = random_hex(16).map_err(integrity_err)?;
     let receipt = routes
         .command(
             "record.put",
-            request.as_object().unwrap().clone(),
+            request,
             Some(format!("resource-change-transition:{command}")),
         )
         .await?;

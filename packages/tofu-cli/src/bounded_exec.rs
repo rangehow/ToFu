@@ -29,7 +29,7 @@ fn redact_url_credentials(text: &str) -> String {
     let lower_bytes = lower.as_bytes();
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
-    while i < bytes.len() {
+    while let Some(ch) = text[i..].chars().next() {
         let scheme_len = if lower_bytes[i..].starts_with(b"https://") {
             8
         } else if lower_bytes[i..].starts_with(b"http://") {
@@ -61,7 +61,6 @@ fn redact_url_credentials(text: &str) -> String {
                 continue;
             }
         }
-        let ch = text[i..].chars().next().unwrap();
         out.push(ch);
         i += ch.len_utf8();
     }
@@ -75,7 +74,7 @@ fn redact_query_secrets(text: &str) -> String {
     let lower_bytes = lower.as_bytes();
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
-    while i < bytes.len() {
+    while let Some(ch) = text[i..].chars().next() {
         if bytes[i] == b'?' || bytes[i] == b'&' {
             let rest = &lower_bytes[i + 1..];
             if let Some(key) = KEYS.iter().find(|k| rest.starts_with(k.as_bytes())) {
@@ -95,7 +94,6 @@ fn redact_query_secrets(text: &str) -> String {
                 }
             }
         }
-        let ch = text[i..].chars().next().unwrap();
         out.push(ch);
         i += ch.len_utf8();
     }

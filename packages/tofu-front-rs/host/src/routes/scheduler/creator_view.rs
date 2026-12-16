@@ -60,11 +60,16 @@ async fn dispatch_get(
     collection: &str,
     id: &str,
 ) -> Result<Value, &'static str> {
-    let payload = json!({
-        "user_id":owner,"project_path":project,"collection":collection,"id":id,
-    });
+    let mut payload = Map::new();
+    payload.insert("user_id".to_owned(), Value::from(owner));
+    payload.insert("project_path".to_owned(), Value::String(project.to_owned()));
+    payload.insert(
+        "collection".to_owned(),
+        Value::String(collection.to_owned()),
+    );
+    payload.insert("id".to_owned(), Value::String(id.to_owned()));
     routes
-        .query("project.dispatch.get", payload.as_object().unwrap().clone())
+        .query("project.dispatch.get", payload)
         .await
         .map_err(|_| "assignment_unavailable")
 }
@@ -88,11 +93,18 @@ async fn read_assignment(
             return verify_assignment(record, project, id);
         }
     }
-    let payload = json!({
-        "namespace":LEGACY_DISPATCH,"key":format!("{owner}:{}",seg_key(project)),"user_id":owner,
-    });
+    let mut payload = Map::new();
+    payload.insert(
+        "namespace".to_owned(),
+        Value::String(LEGACY_DISPATCH.to_owned()),
+    );
+    payload.insert(
+        "key".to_owned(),
+        Value::String(format!("{owner}:{}", seg_key(project))),
+    );
+    payload.insert("user_id".to_owned(), Value::from(owner));
     let stored = routes
-        .query("record.get", payload.as_object().unwrap().clone())
+        .query("record.get", payload)
         .await
         .map_err(|_| "assignment_unavailable")?;
     let value = &stored["value"];

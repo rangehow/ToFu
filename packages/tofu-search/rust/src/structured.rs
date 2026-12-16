@@ -40,7 +40,7 @@ pub fn decode_xml_entities(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let bytes = input.as_bytes();
     let mut i = 0;
-    while i < bytes.len() {
+    while let Some(ch) = input[i..].chars().next() {
         if bytes[i] == b'&' {
             if let Some(rel_semi) = bytes[i + 1..].iter().position(|&b| b == b';') {
                 if rel_semi > 0 && rel_semi <= 12 {
@@ -53,7 +53,6 @@ pub fn decode_xml_entities(input: &str) -> String {
                 }
             }
         }
-        let ch = input[i..].chars().next().unwrap();
         out.push(ch);
         i += ch.len_utf8();
     }
@@ -99,7 +98,7 @@ pub fn html_fragment_to_text(html: &str) -> String {
     let bytes = html.as_bytes();
     let mut i = 0;
     let mut in_pre = false;
-    while i < bytes.len() {
+    while let Some(ch) = html[i..].chars().next() {
         if bytes[i] == b'<' {
             if let Some(rel_end) = bytes[i + 1..].iter().position(|&b| b == b'>') {
                 let tag_raw = &html[i + 1..i + 1 + rel_end];
@@ -134,7 +133,6 @@ pub fn html_fragment_to_text(html: &str) -> String {
                 continue;
             }
         }
-        let ch = html[i..].chars().next().unwrap();
         out.push(ch);
         i += ch.len_utf8();
     }

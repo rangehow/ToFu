@@ -354,18 +354,58 @@ fn aggregate_board_progress(payload: &Value) -> Value {
         return json!({ "board_progress": Value::Null });
     }
 
+    // Optional live open question IDs supplied by snapshot caller so fabricated
+    // or resolved `needs_owner_decision.questionId` values are cross-checked
+    // deterministically even if an upstream evidence row still said `waiting`.
+    let active_question_ids: Option<BTreeSet<String>> = payload
+        .get("open_question_ids")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .collect()
+        })
+        .or_else(|| {
+            payload
+                .get("open_questions")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|q| {
+                            q.get("guidanceId")
+                                .or_else(|| q.get("questionId"))
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(ToString::to_string)
+                        })
+                        .collect()
+                })
+        });
+
     let mut in_progress_total = 0usize;
     let mut in_progress_active = 0usize;
     let mut stalled_in_progress = 0usize;
     let mut orphaned_in_progress = 0usize;
     let mut unverified_in_progress = 0usize;
     let mut ready_to_dispatch_pending = 0usize;
+    let mut dangling_decision_pending = 0usize;
+    let mut orphaned_pending_dispatch = 0usize;
+    let mut recheckable_external_wait = 0usize;
+    let mut terminal_limit_pending = 0usize;
+    let mut owner_decision_pending = 0usize;
+    let mut dependency_pending = 0usize;
     let mut actionable: Vec<Value> = Vec::new();
+    let mut recheckable_external_tasks: Vec<Value> = Vec::new();
     let mut newest_stall_at: Option<i64> = None;
 
     for (task, ev) in tasks.iter().zip(evidence_rows.iter()) {
         let status = task.get("status").and_then(Value::as_str).unwrap_or("");
         let phase = ev.get("phase").and_then(Value::as_str).unwrap_or("");
+        let wait_kind = ev.get("waitKind").and_then(Value::as_str).unwrap_or("");
         if status == "in_progress" {
             in_progress_total += 1;
             if matches!(
@@ -413,32 +453,172 @@ fn aggregate_board_progress(payload: &Value) -> Value {
             } else if phase == "unverified" {
                 unverified_in_progress += 1;
             }
-        } else if status == "pending" && phase == "ready_to_dispatch" {
-            ready_to_dispatch_pending += 1;
-            let mut item = Map::new();
-            item.insert(
-                "task_key".to_string(),
-                ev.get("taskKey").cloned().unwrap_or(Value::Null),
-            );
-            item.insert(
-                "title".to_string(),
-                json!(truncate_chars(&py_str_or_empty(task.get("title")), 160)),
-            );
-            item.insert("status".to_string(), json!(status));
-            item.insert("phase".to_string(), json!(phase));
-            if let Some(aid) = ev
-                .get("assignmentId")
+        } else if status == "pending" {
+            let blocker = task.get("blocker").and_then(Value::as_object);
+            let bkind = blocker
+                .and_then(|b| b.get("kind"))
                 .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-            {
-                item.insert("assignment_id".to_string(), json!(aid));
+                .unwrap_or("");
+            let is_dangling_decision = phase == "dangling_decision"
+                || wait_kind == "dangling_decision"
+                || (bkind == "needs_owner_decision" && {
+                    let qid = blocker
+                        .and_then(|b| b.get("questionId"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("");
+                    qid.is_empty()
+                        || active_question_ids
+                            .as_ref()
+                            .is_some_and(|qs| !qs.contains(qid))
+                });
+            let is_orphaned_pending = phase == "orphaned"
+                || wait_kind == "orphaned_dispatch"
+                || (bkind == "active_dispatch"
+                    && matches!(phase, "orphaned" | "ended" | "delivered"));
+            let is_terminal_limit = phase == "limit"
+                || wait_kind == "terminal_limit"
+                || (bkind == "needs_external_resource"
+                    && blocker.and_then(|b| b.get("unavailable")) == Some(&Value::Bool(true)));
+            let is_recheckable_external = !is_terminal_limit
+                && (wait_kind == "external_resource" || bkind == "needs_external_resource");
+
+            if is_dangling_decision {
+                dangling_decision_pending += 1;
+                let mut item = Map::new();
+                item.insert(
+                    "task_key".to_string(),
+                    ev.get("taskKey").cloned().unwrap_or(Value::Null),
+                );
+                item.insert(
+                    "title".to_string(),
+                    json!(truncate_chars(&py_str_or_empty(task.get("title")), 160)),
+                );
+                item.insert("status".to_string(), json!(status));
+                item.insert("phase".to_string(), json!("dangling_decision"));
+                item.insert("wait_kind".to_string(), json!("dangling_decision"));
+                if let Some(qid) = blocker
+                    .and_then(|b| b.get("questionId"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    item.insert("question_id".to_string(), json!(qid));
+                }
+                if let Some(q) = blocker
+                    .and_then(|b| b.get("question"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    item.insert("question".to_string(), json!(truncate_chars(q, 200)));
+                }
+                actionable.push(Value::Object(item));
+            } else if is_orphaned_pending {
+                orphaned_pending_dispatch += 1;
+                let last_at = ev.get("lastEvidenceAt").and_then(Value::as_i64);
+                if let Some(ts) = last_at {
+                    newest_stall_at = Some(match newest_stall_at {
+                        None => ts,
+                        Some(cur) => cur.max(ts),
+                    });
+                }
+                let mut item = Map::new();
+                item.insert(
+                    "task_key".to_string(),
+                    ev.get("taskKey").cloned().unwrap_or(Value::Null),
+                );
+                item.insert(
+                    "title".to_string(),
+                    json!(truncate_chars(&py_str_or_empty(task.get("title")), 160)),
+                );
+                item.insert("status".to_string(), json!(status));
+                item.insert("phase".to_string(), json!("orphaned"));
+                item.insert("wait_kind".to_string(), json!("orphaned_dispatch"));
+                let aid = ev
+                    .get("assignmentId")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        blocker
+                            .and_then(|b| b.get("assignmentId"))
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                    });
+                if let Some(aid) = aid {
+                    item.insert("assignment_id".to_string(), json!(aid));
+                }
+                actionable.push(Value::Object(item));
+            } else if phase == "ready_to_dispatch" || wait_kind == "ready_to_dispatch" {
+                ready_to_dispatch_pending += 1;
+                let mut item = Map::new();
+                item.insert(
+                    "task_key".to_string(),
+                    ev.get("taskKey").cloned().unwrap_or(Value::Null),
+                );
+                item.insert(
+                    "title".to_string(),
+                    json!(truncate_chars(&py_str_or_empty(task.get("title")), 160)),
+                );
+                item.insert("status".to_string(), json!(status));
+                item.insert("phase".to_string(), json!("ready_to_dispatch"));
+                item.insert("wait_kind".to_string(), json!("ready_to_dispatch"));
+                if let Some(aid) = ev
+                    .get("assignmentId")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    item.insert("assignment_id".to_string(), json!(aid));
+                }
+                actionable.push(Value::Object(item));
+            } else if is_recheckable_external {
+                recheckable_external_wait += 1;
+                let mut item = Map::new();
+                item.insert(
+                    "task_key".to_string(),
+                    ev.get("taskKey").cloned().unwrap_or(Value::Null),
+                );
+                item.insert(
+                    "title".to_string(),
+                    json!(truncate_chars(&py_str_or_empty(task.get("title")), 160)),
+                );
+                item.insert("status".to_string(), json!(status));
+                item.insert("wait_kind".to_string(), json!("external_resource"));
+                if let Some(res) = blocker
+                    .and_then(|b| b.get("resource"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    item.insert("resource".to_string(), json!(truncate_chars(res, 160)));
+                }
+                if let Some(chk) = blocker
+                    .and_then(|b| b.get("check"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    item.insert("check".to_string(), json!(truncate_chars(chk, 200)));
+                }
+                if let Some(act) = blocker
+                    .and_then(|b| b.get("ownerAction"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    item.insert("owner_action".to_string(), json!(truncate_chars(act, 200)));
+                }
+                recheckable_external_tasks.push(Value::Object(item));
+            } else if is_terminal_limit {
+                terminal_limit_pending += 1;
+            } else if bkind == "needs_owner_decision" || wait_kind == "owner_decision" {
+                owner_decision_pending += 1;
+            } else if bkind == "blocked_by_dependency" || wait_kind == "dependency" {
+                dependency_pending += 1;
             }
-            actionable.push(Value::Object(item));
         }
     }
 
     let truncated = actionable.len() > page_rows;
     actionable.truncate(page_rows);
+    let recheckable_truncated = recheckable_external_tasks.len() > page_rows;
+    recheckable_external_tasks.truncate(page_rows);
     json!({
         "board_progress": {
             "revision": board.get("revision").cloned().unwrap_or(Value::Null),
@@ -448,8 +628,16 @@ fn aggregate_board_progress(payload: &Value) -> Value {
             "orphaned_in_progress": orphaned_in_progress,
             "unverified_in_progress": unverified_in_progress,
             "ready_to_dispatch_pending": ready_to_dispatch_pending,
+            "dangling_decision_pending": dangling_decision_pending,
+            "orphaned_pending_dispatch": orphaned_pending_dispatch,
+            "recheckable_external_wait": recheckable_external_wait,
+            "terminal_limit_pending": terminal_limit_pending,
+            "owner_decision_pending": owner_decision_pending,
+            "dependency_pending": dependency_pending,
             "actionable_tasks": actionable,
             "actionable_tasks_truncated": truncated,
+            "recheckable_external_tasks": recheckable_external_tasks,
+            "recheckable_external_tasks_truncated": recheckable_truncated,
             "newest_stall_at": newest_stall_at,
         }
     })
@@ -468,36 +656,71 @@ fn evaluate_router_stall(payload: &Value) -> Value {
         .get("latest_from_watchdog")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let external_recheck_completed = payload
+        .get("external_recheck_completed")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let external_rechecked_at = payload.get("external_rechecked_at").and_then(Value::as_i64);
 
     let idle = lane.get("idle").and_then(Value::as_bool).unwrap_or(false);
     let settled_at = lane.get("settled_at").and_then(Value::as_i64);
 
     let mut board_stalled = false;
+    let mut needs_external_recheck = false;
+    let mut recheck_reason: Value = Value::Null;
     if idle {
         if let Some(b) = board {
             let sip = py_int_or_zero(b.get("stalled_in_progress"));
             let rdp = py_int_or_zero(b.get("ready_to_dispatch_pending"));
             let orphaned = py_int_or_zero(b.get("orphaned_in_progress"));
             let unverified = py_int_or_zero(b.get("unverified_in_progress"));
-            if sip > 0 || rdp > 0 || orphaned > 0 || (unverified > 0 && running_workers == 0) {
+            let ddp = py_int_or_zero(b.get("dangling_decision_pending"));
+            let opd = py_int_or_zero(b.get("orphaned_pending_dispatch"));
+            let rew = py_int_or_zero(b.get("recheckable_external_wait"));
+            if sip > 0
+                || rdp > 0
+                || orphaned > 0
+                || ddp > 0
+                || opd > 0
+                || (unverified > 0 && running_workers == 0)
+            {
                 let newest = b.get("newest_stall_at").and_then(Value::as_i64);
                 let fresh_after_turn = newest.is_some_and(|n| settled_at.is_none_or(|s| n > s));
                 let stranded_idle = running_workers == 0 && !latest_from_watchdog;
                 // If a previous watchdog wake settled without starting any worker
-                // while ready/stalled/orphaned tasks remain open, keep flagging the
+                // while ready/stalled/orphaned/dangling tasks remain open, keep flagging the
                 // stall rather than silently stranding the board forever.
                 let watchdog_failed_to_start_work =
                     running_workers == 0 && latest_from_watchdog && settled_at.is_some();
                 board_stalled = orphaned > 0
+                    || ddp > 0
+                    || opd > 0
                     || fresh_after_turn
                     || stranded_idle
                     || watchdog_failed_to_start_work;
+            }
+            // Pure structural external-wait recheck transition (Principle 5: zero
+            // magic timeout constants): idle coordinator with a settled turn,
+            // actionable `needs_external_resource` wait(s), and no recheck wake
+            // completed since the turn settled.
+            let already_rechecked = external_recheck_completed
+                || external_rechecked_at.is_some_and(|r| settled_at.is_some_and(|s| r >= s));
+            if rew > 0 && settled_at.is_some() && !latest_from_watchdog && !already_rechecked {
+                needs_external_recheck = true;
+                recheck_reason = json!(format!(
+                    "The lead\u{2019}s main lane is idle with {rew} actionable external-resource wait(s) that have not been re-checked since its last settled turn."
+                ));
             }
         }
     }
 
     if !idle || (workers.is_empty() && !board_stalled) {
-        return json!({ "stalled": false, "stall_reason": Value::Null });
+        return json!({
+            "stalled": false,
+            "stall_reason": Value::Null,
+            "needs_external_recheck": needs_external_recheck,
+            "recheck_reason": recheck_reason,
+        });
     }
 
     let mut parts = Vec::new();
@@ -521,8 +744,16 @@ fn evaluate_router_stall(payload: &Value) -> Value {
             let orphaned = py_int_or_zero(b.get("orphaned_in_progress"));
             let unverified = py_int_or_zero(b.get("unverified_in_progress"));
             let rdp = py_int_or_zero(b.get("ready_to_dispatch_pending"));
+            let ddp = py_int_or_zero(b.get("dangling_decision_pending"));
+            let opd = py_int_or_zero(b.get("orphaned_pending_dispatch"));
             if orphaned > 0 {
                 counts.push(format!("{orphaned} orphaned in_progress"));
+            }
+            if opd > 0 {
+                counts.push(format!("{opd} orphaned pending dispatch"));
+            }
+            if ddp > 0 {
+                counts.push(format!("{ddp} dangling_decision pending"));
             }
             if sip > 0 {
                 counts.push(format!("{sip} stalled in_progress"));
@@ -555,6 +786,8 @@ fn evaluate_router_stall(payload: &Value) -> Value {
             "The lead\u{2019}s main lane is idle (newest Turn {tid} is {st}) while {}.",
             parts.join(" and ")
         ),
+        "needs_external_recheck": needs_external_recheck,
+        "recheck_reason": recheck_reason,
     })
 }
 
@@ -693,16 +926,31 @@ fn needs_review(snapshot: &Value) -> Value {
                 .is_some_and(|m| m.contains_key("activity_error"))
         })
         .count();
+    let recheckable_external_waits = routers
+        .iter()
+        .filter(|r| {
+            r.get("needs_external_recheck")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+        })
+        .count();
 
-    json!({
-        "counts": {
-            "stalled_leads": stalled_leads,
-            "open_signals": open_signals_len + usize::from(has_next),
-            "outbox_attention": outbox_len,
-            "unhealthy_channels": unhealthy_channels,
-            "unreadable_routers": unreadable_routers,
-        }
-    })
+    let mut counts = Map::new();
+    counts.insert("stalled_leads".to_string(), json!(stalled_leads));
+    counts.insert(
+        "open_signals".to_string(),
+        json!(open_signals_len + usize::from(has_next)),
+    );
+    counts.insert("outbox_attention".to_string(), json!(outbox_len));
+    counts.insert("unhealthy_channels".to_string(), json!(unhealthy_channels));
+    counts.insert("unreadable_routers".to_string(), json!(unreadable_routers));
+    if recheckable_external_waits > 0 {
+        counts.insert(
+            "recheckable_external_waits".to_string(),
+            json!(recheckable_external_waits),
+        );
+    }
+    json!({ "counts": Value::Object(counts) })
 }
 
 fn ev_text(val: Option<&Value>) -> String {
@@ -727,11 +975,15 @@ fn router_evidence(router: &Value) -> Value {
         "activity_error".to_string(),
         json!(ev_text(router.get("activity_error"))),
     );
-    if !router
+    let stalled = router
         .get("stalled")
         .and_then(Value::as_bool)
-        .unwrap_or(false)
-    {
+        .unwrap_or(false);
+    let needs_recheck = router
+        .get("needs_external_recheck")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if !stalled && !needs_recheck {
         return Value::Object(entry);
     }
     let board = router.get("board_progress").and_then(Value::as_object);
@@ -763,11 +1015,16 @@ fn router_evidence(router: &Value) -> Value {
         })
         .unwrap_or_default();
     actionable.sort();
-    entry.insert("stalled".to_string(), json!(true));
-    entry.insert(
-        "stall_reason".to_string(),
-        json!(ev_text(router.get("stall_reason"))),
-    );
+    if stalled {
+        entry.insert("stalled".to_string(), json!(true));
+        entry.insert(
+            "stall_reason".to_string(),
+            json!(ev_text(router.get("stall_reason"))),
+        );
+    }
+    if needs_recheck {
+        entry.insert("needs_external_recheck".to_string(), json!(true));
+    }
     entry.insert(
         "lead_turn".to_string(),
         router
@@ -777,16 +1034,58 @@ fn router_evidence(router: &Value) -> Value {
             .unwrap_or_else(|| json!({})),
     );
     entry.insert("workers".to_string(), json!(workers));
-    entry.insert(
-        "board".to_string(),
-        json!({
-            "revision": board.and_then(|b| b.get("revision")).cloned().unwrap_or(Value::Null),
-            "stalled_in_progress": board.and_then(|b| b.get("stalled_in_progress")).cloned().unwrap_or(Value::Null),
-            "ready_to_dispatch_pending": board.and_then(|b| b.get("ready_to_dispatch_pending")).cloned().unwrap_or(Value::Null),
-            "newest_stall_at": board.and_then(|b| b.get("newest_stall_at")).cloned().unwrap_or(Value::Null),
-            "actionable": actionable,
-        }),
+    let mut board_ev = Map::new();
+    board_ev.insert(
+        "revision".to_string(),
+        board
+            .and_then(|b| b.get("revision"))
+            .cloned()
+            .unwrap_or(Value::Null),
     );
+    board_ev.insert(
+        "stalled_in_progress".to_string(),
+        board
+            .and_then(|b| b.get("stalled_in_progress"))
+            .cloned()
+            .unwrap_or(Value::Null),
+    );
+    board_ev.insert(
+        "ready_to_dispatch_pending".to_string(),
+        board
+            .and_then(|b| b.get("ready_to_dispatch_pending"))
+            .cloned()
+            .unwrap_or(Value::Null),
+    );
+    board_ev.insert(
+        "dangling_decision_pending".to_string(),
+        board
+            .and_then(|b| b.get("dangling_decision_pending"))
+            .cloned()
+            .unwrap_or(Value::Null),
+    );
+    board_ev.insert(
+        "orphaned_pending_dispatch".to_string(),
+        board
+            .and_then(|b| b.get("orphaned_pending_dispatch"))
+            .cloned()
+            .unwrap_or(Value::Null),
+    );
+    board_ev.insert(
+        "recheckable_external_wait".to_string(),
+        board
+            .and_then(|b| b.get("recheckable_external_wait"))
+            .cloned()
+            .unwrap_or(Value::Null),
+    );
+    board_ev.insert(
+        "newest_stall_at".to_string(),
+        board
+            .and_then(|b| b.get("newest_stall_at"))
+            .cloned()
+            .unwrap_or(Value::Null),
+    );
+    board_ev.insert("actionable".to_string(), json!(actionable));
+    entry.insert("board".to_string(), Value::Object(board_ev));
     Value::Object(entry)
 }
 
@@ -1264,7 +1563,7 @@ pub fn dispatch(sub_op: &str, payload: &Value) -> Result<Value, RpcError> {
                 .unwrap_or_default();
             lines.push(format!("Snapshot counts: {cstr}"));
             lines.push(
-                "Read watchdog_snapshot and judge each open signal and stalled lead. Read a conversation only when a signal or stall needs evidence; resume a stalled lead with resume_stalled_continuation; end silently when nothing needs attention."
+                "Read watchdog_snapshot and judge each open signal, stalled lead, dangling decision, orphaned dispatch, and recheckable external-resource wait. Read a conversation only when a signal or stall needs evidence; resume a stalled lead with resume_stalled_continuation and trigger read-only probe re-checks for idle external waits; end silently when nothing needs attention."
                     .to_string(),
             );
             Ok(json!({ "text": lines.join("\n") }))
@@ -1557,12 +1856,21 @@ pub fn dispatch(sub_op: &str, payload: &Value) -> Result<Value, RpcError> {
                         .to_string(),
                 );
                 for item in items {
-                    let suffix = item
+                    let suffix = if let Some(aid) = item
                         .get("assignment_id")
                         .and_then(Value::as_str)
                         .filter(|s| !s.is_empty())
-                        .map(|a| format!(" — last assignment {a}"))
-                        .unwrap_or_default();
+                    {
+                        format!(" — last assignment {aid}")
+                    } else if let Some(qid) = item
+                        .get("question_id")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        format!(" — unlinked questionId {qid} (no active ask_human card)")
+                    } else {
+                        String::new()
+                    };
                     lines.push(format!(
                         "- [{}, {}] {} (task key {}){suffix}",
                         item.get("status").and_then(Value::as_str).unwrap_or(""),
@@ -1579,9 +1887,40 @@ pub fn dispatch(sub_op: &str, payload: &Value) -> Result<Value, RpcError> {
                     let sip = py_int_or_zero(board.and_then(|b| b.get("stalled_in_progress")));
                     let rdp =
                         py_int_or_zero(board.and_then(|b| b.get("ready_to_dispatch_pending")));
+                    let ddp =
+                        py_int_or_zero(board.and_then(|b| b.get("dangling_decision_pending")));
+                    let opd =
+                        py_int_or_zero(board.and_then(|b| b.get("orphaned_pending_dispatch")));
                     lines.push(format!(
-                        "(Showing first {} actionable tasks; board totals: {sip} stalled in_progress, {rdp} ready_to_dispatch pending.)",
+                        "(Showing first {} actionable tasks; board totals: {sip} stalled in_progress, {rdp} ready_to_dispatch pending, {ddp} dangling_decision pending, {opd} orphaned pending dispatch.)",
                         items.len()
+                    ));
+                }
+            }
+            let recheckable = board
+                .and_then(|b| b.get("recheckable_external_tasks"))
+                .and_then(Value::as_array)
+                .filter(|a| !a.is_empty());
+            if let Some(ext_items) = recheckable {
+                lines.push(
+                    "Your task board has actionable external-resource waits ready for a read-only readiness probe:"
+                        .to_string(),
+                );
+                for item in ext_items {
+                    let res = item
+                        .get("resource")
+                        .and_then(Value::as_str)
+                        .unwrap_or("external resource");
+                    let chk = item
+                        .get("check")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(|c| format!(" (check: {c})"))
+                        .unwrap_or_default();
+                    lines.push(format!(
+                        "- [external_resource] {} (task key {}) — awaiting {res}{chk}",
+                        item.get("title").and_then(Value::as_str).unwrap_or(""),
+                        item.get("task_key").and_then(Value::as_str).unwrap_or(""),
                     ));
                 }
             }
@@ -1594,7 +1933,13 @@ pub fn dispatch(sub_op: &str, payload: &Value) -> Result<Value, RpcError> {
             );
             if actionable.is_some() {
                 lines.push(
-                    "Dispatch all independent ready or stale tasks in parallel (passing board_task_keys) or close/cancel finished rows on your task board."
+                    "Dispatch all independent ready or stale tasks in parallel (passing board_task_keys), open a real ask_human card or unblock any dangling_decision row, and close/cancel finished rows on your task board."
+                        .to_string(),
+                );
+            }
+            if recheckable.is_some() {
+                lines.push(
+                    "Run each external wait\u{2019}s proving read-only check now; if ready, resume immediately, or archive permanent limits with prune_limits."
                         .to_string(),
                 );
             }
@@ -1754,5 +2099,160 @@ mod settlement_tests {
             "latest_from_watchdog": false,
         }));
         assert_eq!(unverified_only["stalled"], json!(true));
+    }
+
+    #[test]
+    fn aggregate_and_stall_detector_catch_dangling_decisions_orphaned_pending_and_recheckable_waits(
+    ) {
+        let agg = aggregate_board_progress(&json!({
+            "board": {
+                "revision": 9,
+                "tasks": [
+                    {
+                        "title": "Dangling decision row",
+                        "status": "pending",
+                        "blocker": {
+                            "kind": "needs_owner_decision",
+                            "questionId": "paper3_wording",
+                            "question": "Which wording?"
+                        }
+                    },
+                    {
+                        "title": "Real live decision row",
+                        "status": "pending",
+                        "blocker": {
+                            "kind": "needs_owner_decision",
+                            "questionId": "hg_real_1",
+                            "question": "Approve budget?"
+                        }
+                    },
+                    {
+                        "title": "Pending zombie dispatch",
+                        "status": "pending",
+                        "blocker": {
+                            "kind": "active_dispatch",
+                            "assignmentId": "asgn-zombie-1"
+                        }
+                    },
+                    {
+                        "title": "Actionable GPU wait",
+                        "status": "pending",
+                        "blocker": {
+                            "kind": "needs_external_resource",
+                            "resource": "GPU 0",
+                            "check": "nvidia-smi",
+                            "ownerAction": "Wait for slot"
+                        }
+                    },
+                    {
+                        "title": "Terminal limit row",
+                        "status": "pending",
+                        "blocker": {
+                            "kind": "needs_external_resource",
+                            "resource": "Archived tape",
+                            "check": "ls /tape",
+                            "unavailable": true,
+                            "limit": "offline permanently"
+                        }
+                    }
+                ]
+            },
+            "evidence_rows": [
+                {"taskKey": "k-dangling", "phase": "waiting"},
+                {"taskKey": "k-real", "phase": "waiting"},
+                {"taskKey": "k-orphan", "phase": "orphaned", "assignmentId": "asgn-zombie-1"},
+                {"taskKey": "k-gpu", "phase": "waiting"},
+                {"taskKey": "k-limit", "phase": "limit"}
+            ],
+            "open_question_ids": ["hg_real_1"],
+            "page_rows": 20
+        }));
+        let bp = &agg["board_progress"];
+        assert_eq!(bp["dangling_decision_pending"], json!(1));
+        assert_eq!(bp["owner_decision_pending"], json!(1));
+        assert_eq!(bp["orphaned_pending_dispatch"], json!(1));
+        assert_eq!(bp["recheckable_external_wait"], json!(1));
+        assert_eq!(bp["terminal_limit_pending"], json!(1));
+        assert_eq!(bp["actionable_tasks"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            bp["recheckable_external_tasks"].as_array().unwrap().len(),
+            1
+        );
+
+        // Dangling decision + orphaned pending dispatch ALWAYS stall an idle lead.
+        let stall = evaluate_router_stall(&json!({
+            "lane": {"idle": true, "turn_id": "t-1", "status": "completed", "settled_at": 5000},
+            "workers": [],
+            "board": bp,
+            "running_workers": 0,
+            "latest_from_watchdog": false,
+        }));
+        assert_eq!(stall["stalled"], json!(true));
+        assert_eq!(stall["needs_external_recheck"], json!(true));
+        let reason = stall["stall_reason"].as_str().unwrap();
+        assert!(reason.contains("1 dangling_decision pending"));
+        assert!(reason.contains("1 orphaned pending dispatch"));
+
+        // Board with ONLY an actionable external wait (no stall) sets needs_external_recheck=true
+        // when idle & settled with no prior recheck, and false once rechecked since settled_at.
+        let ext_only_board = json!({
+            "stalled_in_progress": 0,
+            "orphaned_in_progress": 0,
+            "ready_to_dispatch_pending": 0,
+            "dangling_decision_pending": 0,
+            "orphaned_pending_dispatch": 0,
+            "unverified_in_progress": 0,
+            "recheckable_external_wait": 2,
+            "terminal_limit_pending": 1,
+        });
+        let ext_verdict = evaluate_router_stall(&json!({
+            "lane": {"idle": true, "turn_id": "t-2", "status": "completed", "settled_at": 5000},
+            "workers": [],
+            "board": ext_only_board,
+            "running_workers": 0,
+            "latest_from_watchdog": false,
+        }));
+        assert_eq!(ext_verdict["stalled"], json!(false));
+        assert_eq!(ext_verdict["needs_external_recheck"], json!(true));
+
+        let rechecked = evaluate_router_stall(&json!({
+            "lane": {"idle": true, "turn_id": "t-2", "status": "completed", "settled_at": 5000},
+            "workers": [],
+            "board": ext_only_board,
+            "running_workers": 0,
+            "latest_from_watchdog": false,
+            "external_rechecked_at": 5000,
+        }));
+        assert_eq!(rechecked["needs_external_recheck"], json!(false));
+
+        // Terminal limits alone NEVER stall or trigger recheck.
+        let limit_only = evaluate_router_stall(&json!({
+            "lane": {"idle": true, "turn_id": "t-3", "status": "completed", "settled_at": 5000},
+            "workers": [],
+            "board": {
+                "stalled_in_progress": 0,
+                "orphaned_in_progress": 0,
+                "ready_to_dispatch_pending": 0,
+                "dangling_decision_pending": 0,
+                "orphaned_pending_dispatch": 0,
+                "unverified_in_progress": 0,
+                "recheckable_external_wait": 0,
+                "terminal_limit_pending": 6,
+            },
+            "running_workers": 0,
+            "latest_from_watchdog": false,
+        }));
+        assert_eq!(limit_only["stalled"], json!(false));
+        assert_eq!(limit_only["needs_external_recheck"], json!(false));
+
+        // needs_review surfaces recheckable_external_waits when present.
+        let nr = needs_review(&json!({
+            "global_router": {"stalled": false},
+            "projects": [{"stalled": false, "needs_external_recheck": true}],
+            "open_signals": [],
+            "outbox": [],
+            "channels": [],
+        }));
+        assert_eq!(nr["counts"]["recheckable_external_waits"], json!(1));
     }
 }

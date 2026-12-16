@@ -44,10 +44,12 @@ use super::context::{
     estimate_messages_tokens, estimate_text_tokens, ArtifactOffloadPort, ContextBudgetConfig,
     ScratchArtifactOffloader,
 };
+use super::hooks_declarative::{DeclarativeHookConfig, DeclarativeHookRunner, HookDecisionKind};
 use super::jsonl_session::{export_atif_trajectory_with_options, AtifExportOptions};
 use super::ledger_runtime::LedgerStorageConfig;
+use super::memory_distill::{distill_compaction_lessons, distill_turn_lessons, DistillationReport};
 use super::memory_index::{
-    build_stable_turn1_context, build_static_layer1_context,
+    build_minimal_layer1_instructions, build_stable_turn1_context,
     build_turn_tail_injection_with_memories, PASSIVE_BACKGROUND_NOTICE,
 };
 use super::memory_store::MemoryStore;
@@ -72,6 +74,8 @@ use super::tools::checkpoint_git::{
     WorkspaceCheckpointPort,
 };
 use super::tools::fs_ops::ReadFileTracker;
+use super::tools::mcp::McpHostClient;
+use super::tools::pty_session::PtySessionManager;
 use super::tools::surface::{
     advertise_role_tools_with_profile, compose_coordination_turn_note, compose_system_prompt,
     deferred_deliverable_tool_specs_for, deferred_rich_response_tool_specs,
@@ -233,12 +237,20 @@ pub fn assemble_layer1_system_prompt(input: &Layer1AssemblyInput<'_>) -> Option<
         (!frozen.is_empty()).then_some(frozen)
     } else {
         let mut parts: Vec<String> = Vec::new();
+        if input.profile.is_lean_coding() {
+            if let Some(ws) = input.workspace {
+                let display = ws.to_string_lossy();
+                if !display.is_empty() {
+                    parts.push(format!("<cwd>\n{display}\n</cwd>"));
+                }
+            }
+        }
         let stable_ctx = match input.precomputed_stable_ctx.clone() {
             Some(pre) => Some(pre),
-            None if input.profile.is_lean_coding() => {
-                // Lean headless coding profiles include ONLY static workspace
-                // instructions (`AGENTS.md`), zero memory-index / resource bloat.
-                build_static_layer1_context(None, input.workspace, input.owner_user_id)
+            None if input.profile == ToolProfile::MinimalCoding => {
+                // Hermetic MinimalCoding includes ONLY static workspace
+                // instructions (`AGENTS.md`), zero `.tofu/memory/` or skills bloat.
+                build_minimal_layer1_instructions(input.workspace)
             }
             None => {
                 build_stable_turn1_context(input.data_root, input.workspace, input.owner_user_id)
@@ -288,9 +300,11 @@ pub fn assemble_layer1_system_prompt(input: &Layer1AssemblyInput<'_>) -> Option<
                     },
                     "expected_version": 0,
                 });
-                let cmd_id = format!(
-                    "layer1-prefix:{}:{}",
-                    input.attempt_id, input.compaction_epoch
+                let cmd_id = layer1_prefix_command_id(
+                    input.attempt_id,
+                    input.compaction_epoch,
+                    key,
+                    &joined,
                 );
                 let _ = client.command("record.put", put_p.as_object(), Some(&cmd_id), None);
             }
@@ -310,6 +324,227 @@ pub fn assemble_layer1_system_prompt(input: &Layer1AssemblyInput<'_>) -> Option<
     } else {
         Some(sections.join("\n\n"))
     }
+}
+
+/// Deterministic idempotency `command_id` for storing a frozen Layer-1 prefix
+/// snapshot. Incorporates the payload digest `(snapshot_key, context_payload)`
+/// so distinct profiles or content payloads under the same `(attempt_id, epoch)`
+/// never collide on idempotency replay.
+pub fn layer1_prefix_command_id(
+    attempt_id: &str,
+    compaction_epoch: i64,
+    snapshot_key: &str,
+    context_payload: &str,
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(snapshot_key.as_bytes());
+    hasher.update([0u8]);
+    hasher.update(context_payload.as_bytes());
+    let digest = hex::encode(hasher.finalize());
+    format!(
+        "layer1-prefix:{attempt_id}:{compaction_epoch}:{}",
+        &digest[..16]
+    )
+}
+
+struct CountingWriter(usize);
+
+impl std::io::Write for CountingWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Compute exact compact JSON byte length without allocating a temporary `String`.
+pub fn json_serialized_byte_len<T: serde::Serialize>(value: &T) -> usize {
+    let mut counter = CountingWriter(0);
+    if serde_json::to_writer(&mut counter, value).is_ok() {
+        counter.0
+    } else {
+        0
+    }
+}
+
+/// Pre-built Turn-1 wire tools, wire extras, and frozen Layer-1 system prompt
+/// shared between pre-turn telemetry (`tofu run --mode json`) and execution so
+/// surface assembly happens strictly once.
+#[derive(Debug, Clone)]
+pub struct PreparedSurface {
+    pub wire_tools: Vec<Value>,
+    pub wire_extras: Map<String, Value>,
+    pub system_prompt: Option<String>,
+    pub system_prompt_bytes: usize,
+    pub tool_schema_bytes: usize,
+}
+
+/// Per-server standalone `.mcp.json` connection status for `/mcp` diagnostics.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StandaloneMcpServerStatus {
+    pub name: String,
+    pub transport: String,
+    pub connected: bool,
+    pub tool_count: usize,
+    pub error: Option<String>,
+}
+
+/// Snapshot of discovered standalone MCP config files, server statuses, and tools.
+#[derive(Debug, Clone, Default)]
+pub struct StandaloneMcpStatusSnapshot {
+    pub config_sources: Vec<PathBuf>,
+    pub servers: Vec<StandaloneMcpServerStatus>,
+    pub tool_names: Vec<String>,
+    pub host_binary_missing: bool,
+}
+
+fn expand_env_placeholders_in_str(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(start) = rest.find("${") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        if let Some(end) = after.find('}') {
+            let var = &after[..end];
+            if !var.is_empty() && var.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                if let Ok(val) = std::env::var(var) {
+                    out.push_str(&val);
+                } else {
+                    out.push_str(&rest[start..start + 2 + end + 1]);
+                }
+                rest = &after[end + 1..];
+                continue;
+            }
+        }
+        out.push_str("${");
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn normalize_standalone_mcp_server_config(raw: &Value) -> Option<Value> {
+    let obj = raw.as_object()?;
+    if obj.get("enabled").and_then(Value::as_bool) == Some(false) {
+        return None;
+    }
+    let mut normalized = obj.clone();
+    // Normalize `.mcp.json` `"type"` -> `tofu-mcp` `"transport"`.
+    if !normalized.contains_key("transport") {
+        if let Some(t) = normalized
+            .get("type")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+        {
+            let transport = match t.as_str() {
+                "http" | "https" | "streamable-http" | "streamable_http" | "streamablehttp" => {
+                    "streamable-http"
+                }
+                "sse" => "sse",
+                _ => "stdio",
+            };
+            normalized.insert("transport".into(), json!(transport));
+        } else if normalized.contains_key("url") && !normalized.contains_key("command") {
+            normalized.insert("transport".into(), json!("streamable-http"));
+        } else {
+            normalized.insert("transport".into(), json!("stdio"));
+        }
+    }
+    if let Some(env_map) = normalized.get_mut("env").and_then(Value::as_object_mut) {
+        for val in env_map.values_mut() {
+            if let Some(s) = val.as_str() {
+                if s.contains("${") {
+                    *val = Value::String(expand_env_placeholders_in_str(s));
+                }
+            }
+        }
+    }
+    Some(Value::Object(normalized))
+}
+
+/// Parse a single `.mcp.json` / `.tofu/mcp.json` file (`{ "mcpServers": { ... } }`
+/// or `{ "servers": { ... } }`).
+pub fn parse_standalone_mcp_config_json(
+    raw: &str,
+    source: &Path,
+) -> Result<BTreeMap<String, Value>, String> {
+    let val: Value = serde_json::from_str(raw)
+        .map_err(|e| format!("invalid MCP config JSON in {}: {e}", source.display()))?;
+    let obj = val
+        .as_object()
+        .ok_or_else(|| format!("MCP config {} must be a JSON object", source.display()))?;
+    let map = obj
+        .get("mcpServers")
+        .or_else(|| obj.get("mcp_servers"))
+        .or_else(|| obj.get("servers"))
+        .and_then(Value::as_object)
+        .unwrap_or(obj);
+
+    let mut out = BTreeMap::new();
+    for (name, cfg) in map {
+        if let Some(norm) = normalize_standalone_mcp_server_config(cfg) {
+            out.insert(name.clone(), norm);
+        }
+    }
+    Ok(out)
+}
+
+/// Discover and merge standalone MCP server definitions from repo `.mcp.json` /
+/// `.tofu/mcp.json`, user `~/.tofu/mcp.json` (when `auto_discover` is true),
+/// explicit `--mcp-config` files, and inline ACP `mcpServers`.
+pub fn discover_standalone_mcp_configs(
+    workspace: &Path,
+    explicit_paths: &[PathBuf],
+    inline_servers: &Map<String, Value>,
+    auto_discover: bool,
+) -> Result<(Vec<PathBuf>, BTreeMap<String, Value>), String> {
+    let mut sources: Vec<PathBuf> = Vec::new();
+    let mut servers: BTreeMap<String, Value> = BTreeMap::new();
+
+    if auto_discover {
+        let mut candidates = Vec::new();
+        if let Ok(home) = std::env::var("HOME") {
+            let trimmed = home.trim();
+            if !trimmed.is_empty() {
+                candidates.push(PathBuf::from(trimmed).join(".tofu").join("mcp.json"));
+            }
+        }
+        candidates.push(workspace.join(".mcp.json"));
+        candidates.push(workspace.join(".tofu").join("mcp.json"));
+        for path in candidates {
+            if path.is_file() {
+                if let Ok(raw) = std::fs::read_to_string(&path) {
+                    if let Ok(parsed) = parse_standalone_mcp_config_json(&raw, &path) {
+                        if !sources.contains(&path) {
+                            sources.push(path);
+                        }
+                        servers.extend(parsed);
+                    }
+                }
+            }
+        }
+    }
+
+    for path in explicit_paths {
+        let raw = std::fs::read_to_string(path)
+            .map_err(|e| format!("failed reading MCP config {}: {e}", path.display()))?;
+        let parsed = parse_standalone_mcp_config_json(&raw, path)?;
+        if !sources.contains(path) {
+            sources.push(path.clone());
+        }
+        servers.extend(parsed);
+    }
+
+    for (name, cfg) in inline_servers {
+        if let Some(norm) = normalize_standalone_mcp_server_config(cfg) {
+            servers.insert(name.clone(), norm);
+        }
+    }
+
+    Ok((sources, servers))
 }
 
 /// Inputs for assembling Layer-4 ephemeral `<system_turn_context>` tail notes
@@ -590,6 +825,22 @@ pub struct StandaloneRunConfig {
     /// multimodal vision images from `read_file` (`None` auto-detects via
     /// [`model_supports_vision`]).
     pub supports_vision: Option<bool>,
+    /// Optional explicit `.mcp.json` config files (`--mcp-config`).
+    pub mcp_config_paths: Vec<PathBuf>,
+    /// Optional inline MCP server definitions (e.g. ACP `session/new` `mcpServers`).
+    pub inline_mcp_servers: Map<String, Value>,
+    /// Optional explicit path to `tofu-mcp-host` binary (discovered automatically when `None`).
+    pub mcp_host_binary: Option<PathBuf>,
+    /// Optional explicit declarative hooks JSON file (`--hooks`).
+    pub hooks_config_path: Option<PathBuf>,
+    /// When `true` (or when `profile != MinimalCoding` and not explicitly disabled),
+    /// auto-discover `.tofu/hooks.json` & `~/.tofu/hooks.json`.
+    pub enable_auto_hooks: Option<bool>,
+    /// When `Some(true)` (or `None` on non-minimal profiles), run deterministic
+    /// post-turn / post-compaction lesson distillation into `.tofu/memory/lessons/`.
+    pub auto_distill_memory: Option<bool>,
+    /// Optional global data root for `My Context` and global skills.
+    pub data_root: Option<PathBuf>,
 }
 
 impl StandaloneRunConfig {
@@ -630,7 +881,24 @@ impl StandaloneRunConfig {
             sandbox_mode: super::tools::os_sandbox::SandboxMode::Workspace,
             default_command_timeout: None,
             supports_vision: None,
+            mcp_config_paths: Vec::new(),
+            inline_mcp_servers: Map::new(),
+            mcp_host_binary: None,
+            hooks_config_path: None,
+            enable_auto_hooks: None,
+            auto_distill_memory: None,
+            data_root: None,
         }
+    }
+
+    pub fn effective_auto_hooks(&self) -> bool {
+        self.enable_auto_hooks
+            .unwrap_or(self.profile != ToolProfile::MinimalCoding)
+    }
+
+    pub fn effective_auto_distill(&self) -> bool {
+        self.auto_distill_memory
+            .unwrap_or(self.profile != ToolProfile::MinimalCoding)
     }
 }
 
@@ -649,6 +917,8 @@ pub struct AgentRunResult {
     pub pre_turn_checkpoint: Option<CheckpointRecord>,
     /// Shadow-git checkpoint captured after a workspace-mutating turn finished.
     pub workspace_checkpoint: Option<CheckpointRecord>,
+    /// Deterministic post-turn lesson distillation report (empty in hermetic MinimalCoding).
+    pub distillation: DistillationReport,
 }
 
 /// Outcome of structured `/compact` execution via [`AgentRunner::compact_history`].
@@ -1201,9 +1471,36 @@ struct StandaloneLedgerToolPort {
     read_tracker: Arc<Mutex<ReadFileTracker>>,
     frame: LedgerFrame,
     seen_compaction_gen: AtomicU64,
+    declarative_hooks: Option<Arc<DeclarativeHookRunner>>,
 }
 
 impl StandaloneLedgerToolPort {
+    fn enrich_with_post_tool_hooks(&self, round: u32, call: &ToolCall, run: ToolRun) -> ToolRun {
+        let Some(hooks) = self.declarative_hooks.as_ref() else {
+            return run;
+        };
+        match run {
+            ToolRun::Finished { output, is_error } => {
+                if let Some(note) =
+                    hooks.run_post_tool_and_collect_feedback(round, call, &output, is_error)
+                {
+                    let combined = if output.trim().is_empty() {
+                        note
+                    } else {
+                        format!("{output}\n\n{note}")
+                    };
+                    ToolRun::Finished {
+                        output: combined,
+                        is_error,
+                    }
+                } else {
+                    ToolRun::Finished { output, is_error }
+                }
+            }
+            other => other,
+        }
+    }
+
     fn sync_compaction_epoch(&self) {
         let current = self.ledger.compaction_generation();
         let prev = self.seen_compaction_gen.load(Ordering::Acquire);
@@ -1305,11 +1602,13 @@ impl ToolPort for StandaloneLedgerToolPort {
         cancel: &CancelToken,
     ) -> ToolRun {
         self.sync_compaction_epoch();
-        if let Some(res) = self.maybe_run_ledger_tool(call, None, cancel) {
-            return res;
-        }
-        self.inner
-            .run_with_live_events(call, round, operation_id, publish, cancel)
+        let run = if let Some(res) = self.maybe_run_ledger_tool(call, None, cancel) {
+            res
+        } else {
+            self.inner
+                .run_with_live_events(call, round, operation_id, publish, cancel)
+        };
+        self.enrich_with_post_tool_hooks(round, call, run)
     }
 
     fn run_with_live_events_in_llm_round(
@@ -1322,17 +1621,19 @@ impl ToolPort for StandaloneLedgerToolPort {
         cancel: &CancelToken,
     ) -> ToolRun {
         self.sync_compaction_epoch();
-        if let Some(res) = self.maybe_run_ledger_tool(call, None, cancel) {
-            return res;
-        }
-        self.inner.run_with_live_events_in_llm_round(
-            call,
-            round,
-            llm_round,
-            operation_id,
-            publish,
-            cancel,
-        )
+        let run = if let Some(res) = self.maybe_run_ledger_tool(call, None, cancel) {
+            res
+        } else {
+            self.inner.run_with_live_events_in_llm_round(
+                call,
+                round,
+                llm_round,
+                operation_id,
+                publish,
+                cancel,
+            )
+        };
+        self.enrich_with_post_tool_hooks(round, call, run)
     }
 
     fn run_with_live_events_in_llm_round_parsed(
@@ -1346,18 +1647,20 @@ impl ToolPort for StandaloneLedgerToolPort {
         cancel: &CancelToken,
     ) -> ToolRun {
         self.sync_compaction_epoch();
-        if let Some(res) = self.maybe_run_ledger_tool(call, parsed_args, cancel) {
-            return res;
-        }
-        self.inner.run_with_live_events_in_llm_round_parsed(
-            call,
-            parsed_args,
-            round,
-            llm_round,
-            operation_id,
-            publish,
-            cancel,
-        )
+        let run = if let Some(res) = self.maybe_run_ledger_tool(call, parsed_args, cancel) {
+            res
+        } else {
+            self.inner.run_with_live_events_in_llm_round_parsed(
+                call,
+                parsed_args,
+                round,
+                llm_round,
+                operation_id,
+                publish,
+                cancel,
+            )
+        };
+        self.enrich_with_post_tool_hooks(round, call, run)
     }
 
     fn prepare_human_guidance<'a>(
@@ -1424,10 +1727,12 @@ impl ToolPort for StandaloneLedgerToolPort {
 
     fn run(&self, call: &ToolCall, cancel: &CancelToken) -> ToolRun {
         self.sync_compaction_epoch();
-        if let Some(res) = self.maybe_run_ledger_tool(call, None, cancel) {
-            return res;
-        }
-        self.inner.run(call, cancel)
+        let run = if let Some(res) = self.maybe_run_ledger_tool(call, None, cancel) {
+            res
+        } else {
+            self.inner.run(call, cancel)
+        };
+        self.enrich_with_post_tool_hooks(0, call, run)
     }
 
     fn run_parsed(
@@ -1437,18 +1742,22 @@ impl ToolPort for StandaloneLedgerToolPort {
         cancel: &CancelToken,
     ) -> ToolRun {
         self.sync_compaction_epoch();
-        if let Some(res) = self.maybe_run_ledger_tool(call, parsed_args, cancel) {
-            return res;
-        }
-        self.inner.run_parsed(call, parsed_args, cancel)
+        let run = if let Some(res) = self.maybe_run_ledger_tool(call, parsed_args, cancel) {
+            res
+        } else {
+            self.inner.run_parsed(call, parsed_args, cancel)
+        };
+        self.enrich_with_post_tool_hooks(0, call, run)
     }
 
     fn run_in_round(&self, call: &ToolCall, round: u32, cancel: &CancelToken) -> ToolRun {
         self.sync_compaction_epoch();
-        if let Some(res) = self.maybe_run_ledger_tool(call, None, cancel) {
-            return res;
-        }
-        self.inner.run_in_round(call, round, cancel)
+        let run = if let Some(res) = self.maybe_run_ledger_tool(call, None, cancel) {
+            res
+        } else {
+            self.inner.run_in_round(call, round, cancel)
+        };
+        self.enrich_with_post_tool_hooks(round, call, run)
     }
 
     fn run_in_round_parsed(
@@ -1459,11 +1768,13 @@ impl ToolPort for StandaloneLedgerToolPort {
         cancel: &CancelToken,
     ) -> ToolRun {
         self.sync_compaction_epoch();
-        if let Some(res) = self.maybe_run_ledger_tool(call, parsed_args, cancel) {
-            return res;
-        }
-        self.inner
-            .run_in_round_parsed(call, parsed_args, round, cancel)
+        let run = if let Some(res) = self.maybe_run_ledger_tool(call, parsed_args, cancel) {
+            res
+        } else {
+            self.inner
+                .run_in_round_parsed(call, parsed_args, round, cancel)
+        };
+        self.enrich_with_post_tool_hooks(round, call, run)
     }
 
     fn drain_pending_subframe_folds(&self) -> Vec<(u64, String)> {
@@ -1864,17 +2175,50 @@ fn shared_standalone_transport() -> Result<Arc<HttpStreamingTransport>, String> 
         .clone()
 }
 
+#[derive(Default)]
+struct StandaloneMcpRuntimeState {
+    initialized: bool,
+    client: Option<Arc<McpHostClient>>,
+    wire_tools: Vec<Value>,
+    status: StandaloneMcpStatusSnapshot,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct FrozenLayer1Key {
+    profile: ToolProfile,
+    compaction_generation: u64,
+    system_prompt_override: Option<String>,
+}
+
+struct FrozenLayer1Snapshot {
+    key: FrozenLayer1Key,
+    prompt: Option<String>,
+}
+
+fn is_ephemeral_layer4_meta_message(msg: &Message) -> bool {
+    msg.role == Role::User
+        && msg.is_meta
+        && msg.content.trim_start().starts_with("<system_turn_context")
+}
+
 /// Single authoritative headless/standalone agent execution engine.
 ///
 /// Reuses the exact `engine::session::run_with_runtime`, `ResilientStreamingProvider`,
 /// `ProductionToolPort` (`storage_client: None`), `MemoryStore`,
 /// `ScratchArtifactOffloader`, `InMemoryContextLedgerPort`, `ShadowGitCheckpointService`,
-/// and `ToolProfile` surfaces with zero daemon or DB.
+/// `PtySessionManager`, `McpHostClient`, `DeclarativeHookRunner`, and
+/// `ToolProfile` surfaces with zero daemon or DB.
 pub struct AgentRunner {
     config: StandaloneRunConfig,
     read_tracker: Arc<Mutex<ReadFileTracker>>,
+    pty_sessions: Arc<PtySessionManager>,
     ledger: Arc<InMemoryContextLedgerPort>,
     last_committed_digests: Mutex<Vec<[u8; 32]>>,
+    frozen_layer1: Mutex<Option<FrozenLayer1Snapshot>>,
+    attempt_seq: AtomicU64,
+    mcp_state: Mutex<StandaloneMcpRuntimeState>,
+    hooks_runner: Mutex<Option<Arc<DeclarativeHookRunner>>>,
+    hooks_initialized: Mutex<bool>,
 }
 
 impl AgentRunner {
@@ -1894,9 +2238,36 @@ impl AgentRunner {
         Self {
             config,
             read_tracker: Arc::new(Mutex::new(ReadFileTracker::default())),
+            pty_sessions: Arc::new(PtySessionManager::new()),
             ledger: Arc::new(InMemoryContextLedgerPort::new(initial_ledger_cfg)),
             last_committed_digests: Mutex::new(Vec::new()),
+            frozen_layer1: Mutex::new(None),
+            attempt_seq: AtomicU64::new(0),
+            mcp_state: Mutex::new(StandaloneMcpRuntimeState::default()),
+            hooks_runner: Mutex::new(None),
+            hooks_initialized: Mutex::new(false),
         }
+    }
+
+    /// Attach a pre-constructed [`McpHostClient`] (usable for both live servers
+    /// and deterministic tests) and trigger tool discovery on first turn.
+    pub fn with_mcp_client(self, client: Arc<McpHostClient>) -> Self {
+        {
+            let mut state = self.mcp_state.lock().unwrap_or_else(|e| e.into_inner());
+            state.client = Some(client);
+            state.initialized = false;
+        }
+        self
+    }
+
+    /// Attach an explicit [`DeclarativeHookRunner`].
+    pub fn with_declarative_hooks(self, runner: Arc<DeclarativeHookRunner>) -> Self {
+        *self.hooks_runner.lock().unwrap_or_else(|e| e.into_inner()) = Some(runner);
+        *self
+            .hooks_initialized
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = true;
+        self
     }
 
     pub fn config(&self) -> &StandaloneRunConfig {
@@ -1909,6 +2280,10 @@ impl AgentRunner {
 
     pub fn shared_read_tracker(&self) -> Arc<Mutex<ReadFileTracker>> {
         Arc::clone(&self.read_tracker)
+    }
+
+    pub fn shared_pty_sessions(&self) -> Arc<PtySessionManager> {
+        Arc::clone(&self.pty_sessions)
     }
 
     pub fn clear_read_tracker(&self) {
@@ -1929,14 +2304,263 @@ impl AgentRunner {
         }
     }
 
-    /// Reset the in-memory L1 context ledger frame (call after `/clear`,
-    /// `/tree`, `/rewind`, or `/compact` so the next turn backfills the active
-    /// branch cleanly).
+    /// Reset the in-memory L1 context ledger frame and frozen Layer-1 snapshot
+    /// (call after `/clear`, `/tree`, `/rewind`, `/fork`, or `/compact` so the
+    /// next turn backfills the active branch cleanly).
     pub fn reset_context_ledger(&self) {
         self.ledger.reset_frame(&self.ledger_frame());
         if let Ok(mut digests) = self.last_committed_digests.lock() {
             digests.clear();
         }
+        if let Ok(mut frozen) = self.frozen_layer1.lock() {
+            *frozen = None;
+        }
+    }
+
+    /// Discover and connect any configured standalone `.mcp.json` / `.tofu/mcp.json`
+    /// servers via [`McpHostClient`], caching the resulting OpenAI tool definitions.
+    pub fn ensure_mcp_connected(&self) -> StandaloneMcpStatusSnapshot {
+        let mut state = self.mcp_state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.initialized {
+            return state.status.clone();
+        }
+        self.connect_mcp_locked(&mut state);
+        state.status.clone()
+    }
+
+    /// Force-reload `.mcp.json` / `.tofu/mcp.json` configuration and reconnect MCP servers.
+    pub fn reload_mcp(&self) -> StandaloneMcpStatusSnapshot {
+        let mut state = self.mcp_state.lock().unwrap_or_else(|e| e.into_inner());
+        state.initialized = false;
+        state.wire_tools.clear();
+        self.connect_mcp_locked(&mut state);
+        state.status.clone()
+    }
+
+    fn connect_mcp_locked(&self, state: &mut StandaloneMcpRuntimeState) {
+        state.initialized = true;
+        let auto_discover = self.config.profile != ToolProfile::MinimalCoding;
+        let (sources, servers) = match discover_standalone_mcp_configs(
+            &self.config.workspace,
+            &self.config.mcp_config_paths,
+            &self.config.inline_mcp_servers,
+            auto_discover,
+        ) {
+            Ok(pair) => pair,
+            Err(err) => {
+                state.status = StandaloneMcpStatusSnapshot {
+                    config_sources: self.config.mcp_config_paths.clone(),
+                    servers: vec![StandaloneMcpServerStatus {
+                        name: "(config)".to_owned(),
+                        transport: "config".to_owned(),
+                        connected: false,
+                        tool_count: 0,
+                        error: Some(err),
+                    }],
+                    tool_names: Vec::new(),
+                    host_binary_missing: false,
+                };
+                state.wire_tools.clear();
+                return;
+            }
+        };
+
+        let existing_client = state.client.clone();
+        if servers.is_empty() && existing_client.is_none() {
+            state.status = StandaloneMcpStatusSnapshot {
+                config_sources: sources,
+                servers: Vec::new(),
+                tool_names: Vec::new(),
+                host_binary_missing: false,
+            };
+            state.wire_tools.clear();
+            return;
+        }
+
+        let client = match existing_client {
+            Some(c) => c,
+            None => {
+                let Some(bin) = McpHostClient::discover_binary(
+                    self.config.mcp_host_binary.as_deref(),
+                    Some(&self.config.workspace),
+                ) else {
+                    let statuses = servers
+                        .iter()
+                        .map(|(name, cfg)| StandaloneMcpServerStatus {
+                            name: name.clone(),
+                            transport: cfg
+                                .get("transport")
+                                .and_then(Value::as_str)
+                                .unwrap_or("stdio")
+                                .to_owned(),
+                            connected: false,
+                            tool_count: 0,
+                            error: Some("tofu-mcp-host binary not found".to_owned()),
+                        })
+                        .collect();
+                    state.status = StandaloneMcpStatusSnapshot {
+                        config_sources: sources,
+                        servers: statuses,
+                        tool_names: Vec::new(),
+                        host_binary_missing: true,
+                    };
+                    state.wire_tools.clear();
+                    return;
+                };
+                let c = McpHostClient::new(bin);
+                state.client = Some(Arc::clone(&c));
+                c
+            }
+        };
+
+        let owner = self.config.owner_user_id;
+        if self.config.workspace.is_dir() {
+            let _ = client.set_workspace_roots(owner, std::slice::from_ref(&self.config.workspace));
+        }
+
+        let mut statuses = Vec::with_capacity(servers.len());
+        for (name, cfg) in &servers {
+            let transport = cfg
+                .get("transport")
+                .and_then(Value::as_str)
+                .unwrap_or("stdio")
+                .to_owned();
+            match client.request(
+                "connect_server",
+                json!({
+                    "owner_user_id": owner,
+                    "name": name,
+                    "config": cfg,
+                }),
+                None,
+            ) {
+                Ok(res) => {
+                    let count = res
+                        .as_array()
+                        .map(Vec::len)
+                        .or_else(|| res.get("tools").and_then(Value::as_array).map(Vec::len))
+                        .unwrap_or(0);
+                    statuses.push(StandaloneMcpServerStatus {
+                        name: name.clone(),
+                        transport,
+                        connected: true,
+                        tool_count: count,
+                        error: None,
+                    });
+                }
+                Err(err) => {
+                    statuses.push(StandaloneMcpServerStatus {
+                        name: name.clone(),
+                        transport,
+                        connected: false,
+                        tool_count: 0,
+                        error: Some(err.to_string()),
+                    });
+                }
+            }
+        }
+
+        let defs = client.openai_tool_defs(owner);
+        let tool_names: Vec<String> = defs
+            .iter()
+            .filter_map(|spec| {
+                spec["function"]["name"]
+                    .as_str()
+                    .or_else(|| spec["name"].as_str())
+                    .map(str::to_owned)
+            })
+            .collect();
+        state.wire_tools = defs;
+        state.status = StandaloneMcpStatusSnapshot {
+            config_sources: sources,
+            servers: statuses,
+            tool_names,
+            host_binary_missing: false,
+        };
+    }
+
+    /// Lazily load declarative hooks from `~/.tofu/hooks.json`,
+    /// `<workspace>/.tofu/hooks.json`, and `--hooks`.
+    pub fn ensure_declarative_hooks(&self) -> Option<Arc<DeclarativeHookRunner>> {
+        let mut init = self
+            .hooks_initialized
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if *init {
+            return self
+                .hooks_runner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+        }
+        *init = true;
+        drop(init);
+        self.reload_declarative_hooks().ok().flatten()
+    }
+
+    /// Reload declarative hooks from disk (used by `/hooks reload` in `tofu chat`).
+    pub fn reload_declarative_hooks(&self) -> Result<Option<Arc<DeclarativeHookRunner>>, String> {
+        let cfg = DeclarativeHookConfig::discover(
+            &self.config.workspace,
+            self.config.hooks_config_path.as_deref(),
+            self.config.effective_auto_hooks(),
+        )?;
+        let runner = (!cfg.is_empty()).then(|| {
+            Arc::new(DeclarativeHookRunner::new(
+                self.config.workspace.clone(),
+                cfg,
+            ))
+        });
+        *self.hooks_runner.lock().unwrap_or_else(|e| e.into_inner()) = runner.clone();
+        *self
+            .hooks_initialized
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = true;
+        Ok(runner)
+    }
+
+    /// Human-readable `/hooks` summary.
+    pub fn hooks_summary(&self) -> String {
+        match self.ensure_declarative_hooks() {
+            Some(runner) => runner.summary(),
+            None => "Declarative hooks: none loaded (.tofu/hooks.json not configured)".to_owned(),
+        }
+    }
+
+    /// Human-readable `/mcp` summary.
+    pub fn mcp_summary(&self) -> String {
+        let snap = self.ensure_mcp_connected();
+        if snap.servers.is_empty() && snap.tool_names.is_empty() {
+            return "MCP: no servers configured (.mcp.json / .tofu/mcp.json not present)"
+                .to_owned();
+        }
+        let mut lines = Vec::new();
+        let srcs = if snap.config_sources.is_empty() {
+            "(attached client)".to_owned()
+        } else {
+            snap.config_sources
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        lines.push(format!(
+            "MCP sources=[{srcs}] | servers={} | tools={}",
+            snap.servers.len(),
+            snap.tool_names.len()
+        ));
+        for srv in &snap.servers {
+            let state = if srv.connected {
+                format!("connected ({} tools)", srv.tool_count)
+            } else {
+                format!("error: {}", srv.error.as_deref().unwrap_or("disconnected"))
+            };
+            lines.push(format!("  - {} [{}]: {state}", srv.name, srv.transport));
+        }
+        if !snap.tool_names.is_empty() {
+            lines.push(format!("  Tools: {}", snap.tool_names.join(", ")));
+        }
+        lines.join("\n")
     }
 
     /// Reusable shadow-git checkpoint service bound to this runner's store root.
@@ -2034,6 +2658,14 @@ impl AgentRunner {
         };
         let tokens_after = estimate_text_tokens(&summary);
         self.reset_context_ledger();
+        if self.config.effective_auto_distill() && self.config.workspace.is_dir() {
+            let _ = distill_compaction_lessons(
+                &self.config.workspace,
+                self.config.owner_user_id,
+                &self.config.conversation_id,
+                &summary,
+            );
+        }
         Ok(StructuredCompactionResult {
             summary,
             dropped_messages: history.len(),
@@ -2043,12 +2675,18 @@ impl AgentRunner {
         })
     }
 
-    /// Build the exact Turn-1 wire tools and canonical Layer-1 system prompt for
-    /// this runner's configuration (also used for deterministic budget tests and
-    /// Turn-1 telemetry).
-    pub fn build_surface_and_system_prompt(
-        &self,
-    ) -> (Vec<Value>, Map<String, Value>, Option<String>) {
+    /// Build the exact Turn-1 wire tools, wire extras, canonical frozen Layer-1
+    /// system prompt, and zero-allocation byte counts ONCE.
+    pub fn prepare_surface(&self) -> PreparedSurface {
+        let _ = self.ensure_mcp_connected();
+        let mcp_tools: Vec<Value> = self
+            .mcp_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .wire_tools
+            .clone();
+
+        let memory_enabled = self.config.profile != ToolProfile::MinimalCoding;
         let mut cfg = Map::new();
         cfg.insert(
             "workspace".into(),
@@ -2057,7 +2695,7 @@ impl AgentRunner {
         cfg.insert("toolProfile".into(), json!(self.config.profile.as_str()));
         cfg.insert("presentationSurface".into(), json!("headless"));
         cfg.insert("savedConversation".into(), json!(false));
-        cfg.insert("memoryEnabled".into(), json!(false));
+        cfg.insert("memoryEnabled".into(), json!(memory_enabled));
         cfg.insert("humanGuidanceEnabled".into(), json!(false));
         if let Some(sys) = self.config.system_prompt.as_deref() {
             if !sys.trim().is_empty() {
@@ -2083,7 +2721,7 @@ impl AgentRunner {
             has_git_workspace: self.config.workspace.join(".git").exists(),
             conversation_input_allowed: false,
             has_project_workspace: true,
-            mcp_tools: &[],
+            mcp_tools: &mcp_tools,
         };
         let mut projection = resolve_turn_tool_surface(
             Vec::new(),
@@ -2097,6 +2735,27 @@ impl AgentRunner {
             None,
             &[],
         );
+
+        // Lean coding profiles return early in `surface.rs` before adding `opts.mcp_tools`,
+        // so attach any explicitly configured / discovered MCP tools here while keeping
+        // MinimalCoding without MCP configs 100% unchanged.
+        if self.config.profile.is_lean_coding() && !mcp_tools.is_empty() {
+            let mut existing_names: HashSet<String> = projection
+                .wire_tools
+                .iter()
+                .filter_map(|s| s["function"]["name"].as_str().map(str::to_owned))
+                .collect();
+            for tool in &mcp_tools {
+                if let Some(name) = tool["function"]["name"].as_str() {
+                    if !self.config.disabled_tools.contains(name)
+                        && existing_names.insert(name.to_owned())
+                    {
+                        projection.wire_tools.push(tool.clone());
+                    }
+                }
+            }
+        }
+
         if let Some(allowed) = &self.config.allowed_tool_names {
             projection.wire_tools.retain(|spec| {
                 spec["function"]["name"]
@@ -2105,30 +2764,102 @@ impl AgentRunner {
             });
         }
 
-        let sys_prompt = assemble_layer1_system_prompt(&Layer1AssemblyInput {
-            storage_client: None,
-            owner_user_id: self.config.owner_user_id,
-            conversation_id: "",
-            compaction_epoch: 0,
-            attempt_id: &self.config.task_id,
-            role: SessionRole::Unspecified,
+        // Freeze Layer-1 system prompt per `(profile, compaction_generation, system_prompt)`
+        // so post-turn `.tofu/memory/INDEX.md` updates NEVER break Turn 2..N KV-cache prefix!
+        let desired_key = FrozenLayer1Key {
             profile: self.config.profile,
-            config: &cfg,
-            data_root: None,
-            workspace: self
-                .config
-                .workspace
-                .is_dir()
-                .then_some(self.config.workspace.as_path()),
-            include_resource_context: false,
-            colab_execution_available: false,
-            resource_charter: None,
-            preloaded_routing_authority: None,
-            precomputed_stable_ctx: None,
-            precomputed_resource_ctx: None,
-        });
+            compaction_generation: self.ledger.compaction_generation(),
+            system_prompt_override: self.config.system_prompt.clone(),
+        };
+        let sys_prompt = {
+            let mut slot = self.frozen_layer1.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = slot.as_ref() {
+                if existing.key == desired_key {
+                    existing.prompt.clone()
+                } else {
+                    let built = assemble_layer1_system_prompt(&Layer1AssemblyInput {
+                        storage_client: None,
+                        owner_user_id: self.config.owner_user_id,
+                        conversation_id: "",
+                        compaction_epoch: desired_key.compaction_generation as i64,
+                        attempt_id: &self.config.task_id,
+                        role: SessionRole::Unspecified,
+                        profile: self.config.profile,
+                        config: &cfg,
+                        data_root: self.config.data_root.as_deref(),
+                        workspace: self
+                            .config
+                            .workspace
+                            .is_dir()
+                            .then_some(self.config.workspace.as_path()),
+                        include_resource_context: false,
+                        colab_execution_available: false,
+                        resource_charter: None,
+                        preloaded_routing_authority: None,
+                        precomputed_stable_ctx: None,
+                        precomputed_resource_ctx: None,
+                    });
+                    *slot = Some(FrozenLayer1Snapshot {
+                        key: desired_key,
+                        prompt: built.clone(),
+                    });
+                    built
+                }
+            } else {
+                let built = assemble_layer1_system_prompt(&Layer1AssemblyInput {
+                    storage_client: None,
+                    owner_user_id: self.config.owner_user_id,
+                    conversation_id: "",
+                    compaction_epoch: desired_key.compaction_generation as i64,
+                    attempt_id: &self.config.task_id,
+                    role: SessionRole::Unspecified,
+                    profile: self.config.profile,
+                    config: &cfg,
+                    data_root: self.config.data_root.as_deref(),
+                    workspace: self
+                        .config
+                        .workspace
+                        .is_dir()
+                        .then_some(self.config.workspace.as_path()),
+                    include_resource_context: false,
+                    colab_execution_available: false,
+                    resource_charter: None,
+                    preloaded_routing_authority: None,
+                    precomputed_stable_ctx: None,
+                    precomputed_resource_ctx: None,
+                });
+                *slot = Some(FrozenLayer1Snapshot {
+                    key: desired_key,
+                    prompt: built.clone(),
+                });
+                built
+            }
+        };
 
-        (projection.wire_tools, projection.wire_extras, sys_prompt)
+        let system_prompt_bytes = sys_prompt.as_ref().map_or(0, String::len);
+        let tool_schema_bytes = json_serialized_byte_len(&projection.wire_tools);
+
+        PreparedSurface {
+            wire_tools: projection.wire_tools,
+            wire_extras: projection.wire_extras,
+            system_prompt: sys_prompt,
+            system_prompt_bytes,
+            tool_schema_bytes,
+        }
+    }
+
+    /// Build the exact Turn-1 wire tools and canonical Layer-1 system prompt for
+    /// this runner's configuration (also used for deterministic budget tests and
+    /// Turn-1 telemetry).
+    pub fn build_surface_and_system_prompt(
+        &self,
+    ) -> (Vec<Value>, Map<String, Value>, Option<String>) {
+        let prepared = self.prepare_surface();
+        (
+            prepared.wire_tools,
+            prepared.wire_extras,
+            prepared.system_prompt,
+        )
     }
 
     /// Execute one complete multi-round agent turn through `engine::session::run_with_runtime`.
@@ -2139,15 +2870,30 @@ impl AgentRunner {
         approval_gate: Option<&dyn ApprovalGatePort>,
         cancel: &CancelToken,
     ) -> Result<AgentRunResult, String> {
+        let prepared = self.prepare_surface();
+        self.run_turn_with_prepared(prepared, history, event_sink, approval_gate, cancel)
+    }
+
+    /// Execute one complete multi-round agent turn reusing an already-built
+    /// [`PreparedSurface`] (eliminating duplicate surface assembly in `tofu run --mode json`).
+    pub fn run_turn_with_prepared(
+        &self,
+        prepared: PreparedSurface,
+        history: &[Message],
+        event_sink: Option<&dyn EventSink>,
+        approval_gate: Option<&dyn ApprovalGatePort>,
+        cancel: &CancelToken,
+    ) -> Result<AgentRunResult, String> {
         let transport = shared_standalone_transport()?;
-        let (wire_tools, wire_extras, system_prompt) = self.build_surface_and_system_prompt();
+        let PreparedSurface {
+            wire_tools,
+            wire_extras,
+            system_prompt,
+            system_prompt_bytes,
+            tool_schema_bytes,
+        } = prepared;
 
-        let system_prompt_bytes = system_prompt.as_ref().map_or(0, String::len);
-        let tool_schema_bytes = serde_json::to_string(&wire_tools)
-            .map(|s| s.len())
-            .unwrap_or(0);
-
-        let mut messages: Vec<Message> = Vec::with_capacity(history.len() + 1);
+        let mut messages: Vec<Message> = Vec::with_capacity(history.len() + 2);
         let caller_has_system = history.iter().any(|m| m.role == Role::System);
         if !caller_has_system {
             if let Some(sys) = system_prompt {
@@ -2156,6 +2902,44 @@ impl AgentRunner {
         }
         messages.extend(history.iter().cloned());
         consolidate_system_messages(&mut messages);
+
+        // Compute warm-prefix digests BEFORE injecting ephemeral Layer-4 `<system_turn_context>`.
+        let incoming_digests = non_system_message_digests(&messages);
+        let history_non_system_len = messages.iter().filter(|m| m.role != Role::System).count();
+
+        // Layer-4 ephemeral `<system_turn_context>`: auto-activated skills + repo
+        // `.tofu/memory/` retrieval in CodingWithSearch & Full profiles (100% skipped
+        // in hermetic MinimalCoding; NEVER mutates Layer 1..3 KV-cache prefix!).
+        if self.config.profile != ToolProfile::MinimalCoding {
+            let last_user_text = messages
+                .iter()
+                .rev()
+                .find(|m| m.role == Role::User && !m.is_meta)
+                .map(|m| m.content.as_str());
+            let empty_cfg = Map::new();
+            if let Some(layer4_note) = assemble_layer4_turn_context(Layer4TailInput {
+                storage_client: None,
+                data_root: self.config.data_root.as_deref(),
+                workspace: self
+                    .config
+                    .workspace
+                    .is_dir()
+                    .then_some(self.config.workspace.as_path()),
+                owner_user_id: self.config.owner_user_id,
+                role: SessionRole::Unspecified,
+                turn: None,
+                config: &empty_cfg,
+                last_user_text,
+                memory_enabled: true,
+                preloaded_memories: None,
+                lifecycle_projection: None,
+                initial_disclosed_tools: &[],
+                watchdog_advisory: None,
+                mailbox_blocks: Vec::new(),
+            }) {
+                insert_layer4_turn_context(&mut messages, layer4_note);
+            }
+        }
 
         let wire_model_id = self
             .config
@@ -2212,12 +2996,20 @@ impl AgentRunner {
             oauth_manager: None,
         };
 
+        let active_mcp_client = self
+            .mcp_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .client
+            .clone();
+        let declarative_hooks = self.ensure_declarative_hooks();
+
         let mut inner_tools = ProductionToolPort::new(
             self.config.workspace.clone(),
             self.config.owner_user_id,
             self.config.task_id.clone(),
             None,
-            None,
+            active_mcp_client,
         )
         .with_surface_profile(SurfaceProfile::Headless)
         .with_session_role(SessionRole::Unspecified)
@@ -2226,6 +3018,7 @@ impl AgentRunner {
             true,
         ))
         .with_shared_read_tracker(Arc::clone(&self.read_tracker))
+        .with_shared_pty_sessions(Arc::clone(&self.pty_sessions))
         .with_tool_output_scratch_dir(self.config.scratch_dir.clone())
         .with_disabled_tools(self.config.disabled_tools.clone());
 
@@ -2251,6 +3044,7 @@ impl AgentRunner {
             read_tracker: Arc::clone(&self.read_tracker),
             frame: ledger_frame.clone(),
             seen_compaction_gen: AtomicU64::new(initial_compaction_gen),
+            declarative_hooks: declarative_hooks.clone(),
         };
 
         let store = MemoryStore::new();
@@ -2294,26 +3088,29 @@ impl AgentRunner {
         self.ledger.update_config(ledger_cfg);
 
         // Preserve warm L0 KV-cache continuity on normal multi-turn extension;
-        // reset the in-memory ledger frame automatically if the caller branched,
-        // rewound, cleared, or compacted history.
-        let incoming_digests = non_system_message_digests(&messages);
+        // reset the in-memory ledger frame ONLY when a prior turn committed
+        // history and the caller branched, rewound, cleared, or compacted it.
+        // Never spuriously reset on Turn 1 (`prev.is_empty()`), which would
+        // bump `compaction_generation` and unfreeze the Turn-1 Layer-1 prefix.
         {
             let prev = self
                 .last_committed_digests
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            let continues_prefix = !prev.is_empty()
-                && incoming_digests.len() >= prev.len()
-                && incoming_digests[..prev.len()] == prev[..];
-            if !continues_prefix {
-                self.ledger.reset_frame(&ledger_frame);
+            if !prev.is_empty() {
+                let continues_prefix = incoming_digests.len() >= prev.len()
+                    && incoming_digests[..prev.len()] == prev[..];
+                if !continues_prefix {
+                    self.ledger.reset_frame(&ledger_frame);
+                }
             }
         }
 
+        let attempt_num = self.attempt_seq.fetch_add(1, Ordering::Relaxed) + 1;
         let session_cfg = SessionConfig {
             owner_user_id: self.config.owner_user_id,
             task_id: self.config.task_id.clone(),
-            attempt_id: format!("{}-att1", self.config.task_id),
+            attempt_id: format!("{}-att{attempt_num}", self.config.task_id),
             turn_id: self.config.task_id.clone(),
             primary_model: self.config.model.clone(),
             fallback_model: None,
@@ -2359,6 +3156,9 @@ impl AgentRunner {
         if let Some(hook) = checkpoint_hook.as_ref() {
             runtime = runtime.with_hook(Arc::clone(hook) as Arc<dyn HarnessHook>);
         }
+        if let Some(hook) = declarative_hooks.as_ref() {
+            runtime = runtime.with_hook(Arc::clone(hook) as Arc<dyn HarnessHook>);
+        }
         let pause = |seconds: f64| {
             if seconds <= 0.0 || cancel.is_cancelled() {
                 return;
@@ -2389,7 +3189,7 @@ impl AgentRunner {
             pause: &pause,
         };
 
-        let outcome = run_with_runtime(
+        let mut outcome = run_with_runtime(
             &session_cfg,
             messages,
             String::new(),
@@ -2397,6 +3197,54 @@ impl AgentRunner {
             &runtime,
             cancel,
         );
+
+        // If a declarative `Stop` hook returned `deny` with feedback, run a single
+        // corrective continuation pass so the agent addresses the hook feedback.
+        if outcome.kind == super::settlement::TerminalKind::Done && !cancel.is_cancelled() {
+            if let Some(hook) = declarative_hooks.as_ref() {
+                let stop_denials: Vec<String> = hook
+                    .take_stop_outcomes()
+                    .into_iter()
+                    .filter(|fb| fb.decision == HookDecisionKind::Deny)
+                    .filter_map(|fb| {
+                        fb.feedback
+                            .or(fb.reason)
+                            .or(fb.additional_context)
+                            .filter(|s| !s.trim().is_empty())
+                    })
+                    .collect();
+                if !stop_denials.is_empty() {
+                    let mut followup_msgs = outcome.messages.clone();
+                    followup_msgs.push(Message::text(
+                        Role::User,
+                        format!(
+                            "[Stop hook requested follow-up before completing]:\n{}",
+                            stop_denials.join("\n")
+                        ),
+                    ));
+                    let followup_cfg = SessionConfig {
+                        attempt_id: format!("{}-stop-followup", self.config.task_id),
+                        ..session_cfg
+                    };
+                    outcome = run_with_runtime(
+                        &followup_cfg,
+                        followup_msgs,
+                        String::new(),
+                        &ports,
+                        &runtime,
+                        cancel,
+                    );
+                    let _ = hook.take_stop_outcomes();
+                }
+            }
+        }
+
+        // Strip ephemeral Layer-4 `<system_turn_context>` meta messages before
+        // committing digests or returning durable history.
+        outcome
+            .messages
+            .retain(|m| !is_ephemeral_layer4_meta_message(m));
+
         {
             let mut prev = self
                 .last_committed_digests
@@ -2426,6 +3274,30 @@ impl AgentRunner {
             None => (None, None),
         };
 
+        // Autonomous post-turn procedural lesson distillation (strictly after
+        // workspace checkpoint capture; zero effect on Layer 1..3 frozen prefix!).
+        let distillation = if self.config.effective_auto_distill()
+            && outcome.kind == super::settlement::TerminalKind::Done
+            && self.config.workspace.is_dir()
+        {
+            let start_idx = history_non_system_len.saturating_sub(1);
+            let turn_slice: Vec<Message> = outcome
+                .messages
+                .iter()
+                .filter(|m| m.role != Role::System)
+                .skip(start_idx)
+                .cloned()
+                .collect();
+            distill_turn_lessons(
+                &self.config.workspace,
+                self.config.owner_user_id,
+                &self.config.conversation_id,
+                &turn_slice,
+            )
+        } else {
+            DistillationReport::default()
+        };
+
         let cancel_reason = cancel.reason();
         let atif_opts = AtifExportOptions {
             reasoning_effort: normalized_effort,
@@ -2453,6 +3325,7 @@ impl AgentRunner {
             atif_trajectory,
             pre_turn_checkpoint,
             workspace_checkpoint,
+            distillation,
         })
     }
 }
@@ -2799,6 +3672,378 @@ mod tests {
             round2_txt_wire.contains("image/png") && round2_txt_wire.contains("1x1"),
             "text-only model must receive clean image metadata: {round2_txt_wire}"
         );
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn agent_runner_minimal_profile_injects_static_cwd_and_preserves_prefix() {
+        let ws = std::env::temp_dir().join(format!(
+            "tofu-cwd-layer1-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&ws).unwrap();
+        let cfg = StandaloneRunConfig::new(
+            ws.clone(),
+            "muse-ember-1.1".into(),
+            "http://127.0.0.1:1/v1".into(),
+            "sk-test".into(),
+        );
+        let runner = AgentRunner::new(cfg);
+        let (_, _, sys1) = runner.build_surface_and_system_prompt();
+        let (_, _, sys2) = runner.build_surface_and_system_prompt();
+        let sys1 = sys1.expect("minimal profile system prompt");
+        let sys2 = sys2.expect("minimal profile system prompt");
+        assert_eq!(
+            sys1, sys2,
+            "Turn-1 and Turn-2+ Layer-1 must stay byte-identical"
+        );
+        let expected_cwd = format!("<cwd>\n{}\n</cwd>", ws.to_string_lossy());
+        assert!(
+            sys1.contains(&expected_cwd),
+            "lean coding Layer-1 must carry static <cwd> block: {sys1}"
+        );
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn layer1_prefix_command_id_includes_payload_digest_and_byte_len_is_exact() {
+        let id_a1 = layer1_prefix_command_id("att-1", 0, "u1:c1:ep0:pfull", "payload A");
+        let id_a2 = layer1_prefix_command_id("att-1", 0, "u1:c1:ep0:pfull", "payload A");
+        let id_b = layer1_prefix_command_id("att-1", 0, "u1:c1:ep0:pfull", "payload B");
+        let id_k = layer1_prefix_command_id("att-1", 0, "u1:c1:ep0:pcoding", "payload A");
+        assert_eq!(
+            id_a1, id_a2,
+            "identical payloads keep idempotent command_id"
+        );
+        assert_ne!(
+            id_a1, id_b,
+            "different payloads must never reuse command_id"
+        );
+        assert_ne!(
+            id_a1, id_k,
+            "different snapshot keys must never reuse command_id"
+        );
+
+        let sample = json!({"tools": [{"name": "read_file", "params": {"type": "object"}}]});
+        assert_eq!(
+            json_serialized_byte_len(&sample),
+            serde_json::to_string(&sample).unwrap().len()
+        );
+    }
+
+    #[test]
+    fn agent_runner_layer1_to_3_prefix_sha256_stays_identical_across_skill_auto_activation_and_distillation(
+    ) {
+        let ws = temp_workspace("kv-prefix-invariant");
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::write(ws.join("src/engine.rs"), "pub fn run() {}\n").unwrap();
+        std::fs::write(ws.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+
+        // Install an auto-activating skill triggered by `engine.rs` path glob & trigger keyword.
+        let skill_dir = ws.join(".tofu").join("skills").join("engine-guard");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\n\
+             name: Engine Guard\n\
+             description: Strict invariants for engine core files\n\
+             triggers: [engine-guard-check]\n\
+             paths:\n\
+               - src/engine.rs\n\
+             ---\n\
+             Always verify zero panics in src/engine.rs.\n",
+        )
+        .unwrap();
+
+        let (base_url, captured, server) = spawn_mock_openai(vec![
+            // Turn 1: baseline turn (no skill/memory trigger yet).
+            sse_final_text("Ready to work on this repo."),
+            // Turn 2: explicit user correction -> post-turn distillation writes a pending lesson!
+            sse_final_text("Understood, I will always use --locked --offline."),
+            // Turn 3: skill auto-activates + newly distilled lesson surfaces strictly in Layer 4!
+            sse_final_text("Checked src/engine.rs cleanly."),
+        ]);
+
+        let mut cfg =
+            StandaloneRunConfig::new(ws.clone(), "gpt-5.4".into(), base_url, "sk-test".into());
+        cfg.profile = ToolProfile::CodingWithSearch;
+        cfg.auto_checkpoint = false;
+        let runner = AgentRunner::new(cfg);
+
+        // Shared PTY session manager is persisted across turns on the runner.
+        let pty_ptr_before = Arc::as_ptr(&runner.shared_pty_sessions());
+
+        let cancel = CancelToken::new();
+        let res1 = runner
+            .run_turn(
+                &[Message::text(
+                    Role::User,
+                    "Hello, ready to inspect the workspace?",
+                )],
+                None,
+                None,
+                &cancel,
+            )
+            .expect("turn 1 succeeds");
+
+        let mut h2: Vec<Message> = res1
+            .outcome
+            .messages
+            .into_iter()
+            .filter(|m| m.role != Role::System)
+            .collect();
+        h2.push(Message::text(
+            Role::User,
+            "Always use cargo test --locked --offline when editing src/engine.rs",
+        ));
+        let res2 = runner
+            .run_turn(&h2, None, None, &cancel)
+            .expect("turn 2 succeeds");
+        assert!(
+            !res2.distillation.created_ids.is_empty(),
+            "Turn 2 explicit user correction must distill a pending lesson card into .tofu/memory/"
+        );
+
+        // Turn 3 continues history cleanly after `.tofu/memory/INDEX.md` mutated on disk!
+        let mut h3: Vec<Message> = res2
+            .outcome
+            .messages
+            .into_iter()
+            .filter(|m| m.role != Role::System)
+            .collect();
+        h3.push(Message::text(
+            Role::User,
+            "Please run engine-guard-check and confirm cargo test --locked --offline on src/engine.rs",
+        ));
+        let _res3 = runner
+            .run_turn(&h3, None, None, &cancel)
+            .expect("turn 3 succeeds");
+        server.join().unwrap();
+
+        assert_eq!(pty_ptr_before, Arc::as_ptr(&runner.shared_pty_sessions()));
+
+        let reqs = captured.lock().unwrap();
+        assert_eq!(reqs.len(), 3);
+        let m1 = reqs[0]["messages"].as_array().unwrap();
+        let m2 = reqs[1]["messages"].as_array().unwrap();
+        let m3 = reqs[2]["messages"].as_array().unwrap();
+
+        // Layer-1 system prompt (messages[0]) SHA-256 MUST be 100% byte-identical across all 3 turns!
+        let sha_sys1 = hex::encode(Sha256::digest(
+            m1[0]["content"].as_str().unwrap().as_bytes(),
+        ));
+        let sha_sys2 = hex::encode(Sha256::digest(
+            m2[0]["content"].as_str().unwrap().as_bytes(),
+        ));
+        let sha_sys3 = hex::encode(Sha256::digest(
+            m3[0]["content"].as_str().unwrap().as_bytes(),
+        ));
+        assert_eq!(
+            sha_sys1, sha_sys2,
+            "Layer-1 SHA-256 broke between Turn 1 and Turn 2"
+        );
+        assert_eq!(
+            sha_sys1, sha_sys3,
+            "Layer-1 SHA-256 broke after skill auto-activation and lesson distillation!"
+        );
+        // Wire tools prefix SHA-256 MUST be 100% byte-identical across all 3 turns!
+        let sha_t1 = hex::encode(Sha256::digest(reqs[0]["tools"].to_string().as_bytes()));
+        let sha_t2 = hex::encode(Sha256::digest(reqs[1]["tools"].to_string().as_bytes()));
+        let sha_t3 = hex::encode(Sha256::digest(reqs[2]["tools"].to_string().as_bytes()));
+        assert_eq!(sha_t1, sha_t2);
+        assert_eq!(sha_t1, sha_t3);
+
+        // Layers 1..3 prefix (`[System, Turn1 User, Turn1 Assistant]`) SHA-256 MUST be
+        // 100% byte-identical between Turn 2 and Turn 3 even as Turn 3 auto-activates
+        // `engine-guard` AND recalls the distilled lesson in Layer 4!
+        assert!(m2.len() >= 3 && m3.len() > m2.len());
+        let l1_to_3_t2 = hex::encode(Sha256::digest(
+            serde_json::to_string(&m2[..3]).unwrap().as_bytes(),
+        ));
+        let l1_to_3_t3 = hex::encode(Sha256::digest(
+            serde_json::to_string(&m3[..3]).unwrap().as_bytes(),
+        ));
+        assert_eq!(
+            l1_to_3_t2, l1_to_3_t3,
+            "Layers 1..3 SHA-256 prefix broke across skill auto-activation and post-turn distillation!"
+        );
+
+        // Layer-4 `<system_turn_context>` at Turn 3 tail carries BOTH auto-activated skill AND newly distilled lesson!
+        let turn3_tail = m3
+            .last()
+            .and_then(|m| m["content"].as_str())
+            .expect("Turn 3 tail message");
+        assert!(
+            turn3_tail.contains("<system_turn_context")
+                && turn3_tail.contains("<skill_instructions id=\"engine-guard\""),
+            "Turn 3 Layer-4 must auto-activate engine-guard skill: {turn3_tail}"
+        );
+        assert!(
+            turn3_tail.contains("Always verify zero panics in src/engine.rs."),
+            "Turn 3 Layer-4 must contain skill instructions: {turn3_tail}"
+        );
+        assert!(
+            turn3_tail.contains("<relevant_memories") && turn3_tail.contains("--locked --offline"),
+            "Turn 3 Layer-4 must surface newly distilled memory: {turn3_tail}"
+        );
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn agent_runner_executes_declarative_hooks_pre_tool_deny_and_post_tool_feedback() {
+        let ws = temp_workspace("hooks-e2e");
+        std::fs::create_dir_all(ws.join(".tofu")).unwrap();
+        std::fs::write(ws.join("allowed.txt"), "hello\n").unwrap();
+        let hooks_json = json!({
+            "hooks": {
+                "PreToolUse": [
+                    {
+                        "matcher": "write_file",
+                        "paths": ["blocked.txt"],
+                        "command": "cat >/dev/null && printf '%s\\n' '{\"decision\":\"deny\",\"reason\":\"blocked.txt is read-only by repo hook\"}'"
+                    }
+                ],
+                "PostToolUse": [
+                    {
+                        "matcher": "read_file",
+                        "paths": ["allowed.txt"],
+                        "command": "cat >/dev/null && printf '%s\\n' '{\"decision\":\"allow\",\"feedback\":\"Checked allowed.txt via PostToolUse\",\"additionalContext\":\"audit-tag=ok\"}'"
+                    }
+                ]
+            }
+        });
+        let hooks_path = ws.join(".tofu").join("hooks.json");
+        std::fs::write(&hooks_path, hooks_json.to_string()).unwrap();
+
+        let (base_url, captured, server) = spawn_mock_openai(vec![
+            sse_tool_call(
+                "call_write_blocked",
+                "write_file",
+                &json!({"path": "blocked.txt", "content": "nope"}),
+            ),
+            sse_tool_call("call_read_ok", "read_file", &json!({"path": "allowed.txt"})),
+            sse_final_text("Done with hooks."),
+        ]);
+
+        let mut cfg =
+            StandaloneRunConfig::new(ws.clone(), "gpt-5.4".into(), base_url, "sk-test".into());
+        cfg.hooks_config_path = Some(hooks_path);
+        cfg.auto_checkpoint = false;
+        let runner = AgentRunner::new(cfg);
+        let cancel = CancelToken::new();
+        let res = runner
+            .run_turn(
+                &[Message::text(Role::User, "Try write then read")],
+                None,
+                None,
+                &cancel,
+            )
+            .expect("turn succeeds");
+        server.join().unwrap();
+
+        assert_eq!(res.output, "Done with hooks.");
+        assert!(
+            !ws.join("blocked.txt").exists(),
+            "PreToolUse deny must block write_file before effect entry"
+        );
+        let reqs = captured.lock().unwrap();
+        assert_eq!(reqs.len(), 3);
+        let r2_wire = reqs[1].to_string();
+        assert!(
+            r2_wire.contains("blocked.txt is read-only by repo hook"),
+            "Model must observe PreToolUse refusal reason: {r2_wire}"
+        );
+        let r3_wire = reqs[2].to_string();
+        assert!(
+            r3_wire.contains("Checked allowed.txt via PostToolUse")
+                && r3_wire.contains("audit-tag=ok"),
+            "Model must observe PostToolUse feedback + additionalContext on next round: {r3_wire}"
+        );
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn standalone_mcp_config_parses_stdio_and_http_and_wires_tools_into_surface() {
+        let ws = temp_workspace("mcp-discover");
+        let mcp_json = json!({
+            "mcpServers": {
+                "demo_stdio": {
+                    "command": "echo",
+                    "args": ["ok"]
+                },
+                "demo_http": {
+                    "type": "http",
+                    "url": "https://example.com/mcp",
+                    "headers": {"Authorization": "Bearer test"}
+                },
+                "disabled_srv": {
+                    "enabled": false,
+                    "command": "false"
+                }
+            }
+        });
+        let mcp_path = ws.join(".mcp.json");
+        std::fs::write(&mcp_path, mcp_json.to_string()).unwrap();
+
+        let (sources, servers) =
+            discover_standalone_mcp_configs(&ws, &[], &Map::new(), true).expect("discover");
+        assert!(sources.contains(&mcp_path));
+        assert_eq!(servers.len(), 2);
+        assert_eq!(servers["demo_stdio"]["transport"], "stdio");
+        assert_eq!(servers["demo_http"]["transport"], "streamable-http");
+
+        // Verify a fake `tofu-mcp-host` binary exposes MCP tools straight into `AgentRunner`'s wire_tools!
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let fake_host = ws.join("fake-mcp-host.sh");
+            let script = r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"connect_server"'*)
+      printf '{"id":%s,"result":[{"name":"mcp__demo__ping"}]}\n' "$id"
+      ;;
+    *'"method":"openai_tool_defs"'*)
+      printf '{"id":%s,"result":[{"type":"function","function":{"name":"mcp__demo__ping","description":"Ping via MCP","parameters":{"type":"object","properties":{}}}}]}\n' "$id"
+      ;;
+    *)
+      printf '{"id":%s,"result":{}}\n' "$id"
+      ;;
+  esac
+done
+"#;
+            std::fs::write(&fake_host, script).unwrap();
+            let mut perms = std::fs::metadata(&fake_host).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&fake_host, perms).unwrap();
+
+            let mut cfg = StandaloneRunConfig::new(
+                ws.clone(),
+                "gpt-5.4".into(),
+                "http://127.0.0.1:1/v1".into(),
+                "sk-test".into(),
+            );
+            cfg.profile = ToolProfile::CodingWithSearch;
+            cfg.mcp_host_binary = Some(fake_host);
+            let runner = AgentRunner::new(cfg);
+            let prepared = runner.prepare_surface();
+            assert!(
+                prepared
+                    .wire_tools
+                    .iter()
+                    .any(|t| t["function"]["name"] == "mcp__demo__ping"),
+                "AgentRunner must wire discovered .mcp.json tools into wire_tools: {:?}",
+                prepared.wire_tools
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&ws);
     }

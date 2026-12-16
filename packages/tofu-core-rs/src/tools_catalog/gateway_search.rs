@@ -1879,7 +1879,7 @@ pub fn resolve_catalog_name_detail(
         candidates.insert(cf.clone());
     }
     if candidates.len() == 1 {
-        if let Some(resolved) = candidates.iter().next().cloned() {
+        if let Some(resolved) = candidates.into_iter().next() {
             let kind = if casefold.contains(&resolved) {
                 "casefold_tool_name"
             } else {
@@ -1896,8 +1896,7 @@ pub fn resolve_catalog_name_detail(
                 })),
             );
         }
-    }
-    if candidates.len() > 1 {
+    } else if candidates.len() > 1 {
         let mut sorted: Vec<String> = candidates.into_iter().collect();
         sorted.sort();
         return (
@@ -2353,36 +2352,30 @@ pub fn normalize_schema_value(
 }
 
 pub fn normalize_unified_execute_payload(payload: &Value) -> ToolsResult<Value> {
-    let mut working = match payload {
-        Value::String(s) => json!({"input": s}),
-        Value::Object(_) => payload.clone(),
+    let mut working: Map<String, Value> = match payload {
+        Value::String(s) => Map::from_iter([("input".into(), Value::String(s.clone()))]),
+        Value::Object(map) => map.clone(),
         _ => {
             return Err(ToolsError::value_error(
                 "execute input must be an object or raw text",
             ));
         }
     };
-    let Some(obj) = working.as_object() else {
-        return Err(ToolsError::value_error(
-            "execute input must be an object or raw text",
-        ));
-    };
-    if obj.contains_key("input") {
-        let valid_input = obj.len() == 1
-            && obj
-                .get("input")
-                .and_then(Value::as_str)
-                .is_some_and(|s| !s.trim().is_empty());
-        if !valid_input {
+    if working.contains_key("input") {
+        let Some(text) = (working.len() == 1)
+            .then(|| {
+                working
+                    .get("input")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_owned)
+            })
+            .flatten()
+        else {
             return Err(ToolsError::value_error(
                 "input must be non-empty text and cannot be combined with calls or execution",
             ));
-        }
-        let text = obj
-            .get("input")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
+        };
         let stripped = text.trim_start();
         if stripped.starts_with('{') {
             match parse_exact_json(&text) {
@@ -2396,7 +2389,11 @@ pub fn normalize_unified_execute_payload(payload: &Value) -> ToolsResult<Value> 
                     if parsed.as_object().is_some()
                         && (parsed.contains_key("calls") || parsed.contains_key("execution"))
                     {
-                        working = parsed.to_serde_value();
+                        if let Value::Object(map) = parsed.to_serde_value() {
+                            working = map;
+                        } else {
+                            return Err(ToolsError::value_error("invalid JSON batch"));
+                        }
                     } else {
                         return Ok(json!({"program": text}));
                     }
@@ -2407,11 +2404,7 @@ pub fn normalize_unified_execute_payload(payload: &Value) -> ToolsResult<Value> 
         }
     }
 
-    let Some(obj) = working.as_object() else {
-        return Err(ToolsError::value_error(
-            "JSON batch requires calls and optional execution only",
-        ));
-    };
+    let obj = &working;
     let has_unknown = obj.keys().any(|k| k != "calls" && k != "execution");
     if has_unknown || !obj.contains_key("calls") {
         return Err(ToolsError::value_error(
@@ -2456,7 +2449,7 @@ pub fn normalize_unified_execute_payload(payload: &Value) -> ToolsResult<Value> 
             ));
         }
     }
-    Ok(working)
+    Ok(Value::Object(working))
 }
 
 /// Complete post-repair normalization of one gateway call (schema coercion,

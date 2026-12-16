@@ -6,7 +6,7 @@ use crate::routes::{
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 use super::node_registry::*;
 use super::pairing_tokens::*;
@@ -291,11 +291,20 @@ pub(super) async fn handle_desktop_node_confirm(
             tenant: tenant_id_str(principal),
             name: name_opt,
         };
-        let payload = json!({"namespace": RECORDS, (REPLACE): request});
+        let request_value = match serde_json::to_value(&request) {
+            Ok(value) => value,
+            Err(_) => {
+                let error = integrity_err("Could not serialize desktop replacement request");
+                return Some(v4_storage_problem(method, &error, path, request_id, false));
+            }
+        };
+        let mut payload = Map::new();
+        payload.insert("namespace".to_owned(), Value::String(RECORDS.to_owned()));
+        payload.insert(REPLACE.to_owned(), request_value);
         let result = routes
             .command(
                 "record.put",
-                payload.as_object().unwrap().clone(),
+                payload,
                 Some(format!("desktop-replacement:{suffix}")),
             )
             .await;

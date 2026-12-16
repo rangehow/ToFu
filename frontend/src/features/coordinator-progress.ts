@@ -31,12 +31,23 @@ import { createButton, createDisclosureSummary, toast } from '../ui';
 import { t } from '../i18n';
 import { request as transportRequest } from '../api/transport';
 import type {
-  CoordinatorProgressBoard, CoordinatorProgressTask, CoordinatorProgressTranslation, CoordinatorProgressState,
+  CoordinatorProgressBoard,
+  CoordinatorProgressReviveRequest,
+  CoordinatorProgressReviveResponse,
+  CoordinatorProgressState,
+  CoordinatorProgressTask,
+  CoordinatorProgressTranslation,
+  CoordinatorProgressWaitKind,
 } from '../api/project-coordination.generated';
 import type { TaskDeliverables, TaskDeliverableSummary } from './coordinator-task-deliverables';
 import { folderIcon } from './project/folder-icons';
 import {
-  STALLED_IN_PROGRESS_PHASES, coordinatorProgressHeadline, coordinatorProgressTally,
+  STALLED_IN_PROGRESS_PHASES,
+  classifyPendingTask,
+  coordinatorProgressHeadline,
+  coordinatorProgressTally,
+  isRevivableWaitKind,
+  reviveModeForWaitKind,
 } from './coordinator-progress-summary';
 import { deliverableAge } from './lead-deliverables/model';
 
@@ -59,18 +70,25 @@ export interface CoordinatorProgressPruneResult {
   pruned_count: number;
   pruned_completed: number;
   pruned_cancelled: number;
+  pruned_limits?: number;
   pruned_orphans: number;
   remaining_count: number;
   revision: number;
   removed_titles: string[];
 }
 
+export type CoordinatorProgressOpenQuestion = NonNullable<CoordinatorProgressState['openQuestions']>[number];
+
 export type CoordinatorProgressView =
   | { kind: 'board'; board: CoordinatorProgressBoard; translation?: CoordinatorProgressTranslation;
       /** History identity of each board task, in board order (progressState.taskKeys). */
       taskKeys?: readonly string[]; workEvidence?: CoordinatorProgressState['workEvidence'];
       progressEvidence?: CoordinatorProgressState['progressEvidence'];
-      /** Project path owning this board; enables the direct 1-click owner prune fallback. */
+      /** Live open owner questions for cross-checking needs_owner_decision links and 1-click answer jumps. */
+      openQuestions?: CoordinatorProgressState['openQuestions'];
+      /** Server-computed pending wait breakdown. */
+      waitDiagnostics?: CoordinatorProgressState['waitDiagnostics'];
+      /** Project path owning this board; enables direct 1-click owner prune & revive fallbacks. */
       projectPath?: string }
   | { kind: 'empty' }
   | { kind: 'unavailable' };
@@ -191,8 +209,12 @@ export interface CoordinatorProgressActions {
   history(): void;
   retry(): void;
   openWorker?(conversationId: string): void;
-  /** Owner-triggered 1-click cleanup of finished and orphaned board rows (preserving full history). */
-  prune?(): Promise<CoordinatorProgressPruneResult | void>;
+  /** Owner-triggered 1-click cleanup of finished, limit, and orphaned board rows (preserving full history). */
+  prune?(options?: { includeLimits?: boolean; onlyLimits?: boolean }): Promise<CoordinatorProgressPruneResult | void>;
+  /** Owner-triggered 1-click revival / readiness-probe wake for actionable or recheckable pending tasks. */
+  revive?(request: Omit<CoordinatorProgressReviveRequest, 'path'>): Promise<CoordinatorProgressReviveResponse | void>;
+  /** Jump directly to a linked live ask_human question card in the Coordinator chat. */
+  openQuestion?(question: Pick<CoordinatorProgressOpenQuestion, 'conversationId' | 'turnId' | 'ordinal' | 'guidanceId'>): void;
 }
 
 export interface CoordinatorProgressCard {
@@ -218,6 +240,20 @@ const STATUS_LABEL = {
   dropped: 'coordinatorHistory.group.dropped',
   unknown: 'coordinatorProgress.status.unknown',
 } as const satisfies Record<RowStatus, string>;
+
+const WAIT_KIND_LABEL = {
+  ready_to_dispatch: 'coordinatorProgress.waitKind.ready_to_dispatch',
+  owner_decision: 'coordinatorProgress.waitKind.owner_decision',
+  dangling_decision: 'coordinatorProgress.waitKind.dangling_decision',
+  external_resource: 'coordinatorProgress.waitKind.external_resource',
+  terminal_limit: 'coordinatorProgress.waitKind.terminal_limit',
+  orphaned_dispatch: 'coordinatorProgress.waitKind.orphaned_dispatch',
+  dependency: 'coordinatorProgress.waitKind.dependency',
+} as const;
+type DisplayWaitKind = keyof typeof WAIT_KIND_LABEL;
+function waitKindLabelKey(kind?: CoordinatorProgressWaitKind): (typeof WAIT_KIND_LABEL)[DisplayWaitKind] | undefined {
+  return kind && kind in WAIT_KIND_LABEL ? WAIT_KIND_LABEL[kind as DisplayWaitKind] : undefined;
+}
 
 const OPEN: ReadonlySet<RowStatus> = new Set(['in_progress', 'pending', 'waiting', 'limited', 'dropped', 'unknown']);
 const SVG_NS = 'http://www.w3.org/2000/svg';
@@ -358,9 +394,10 @@ export function coordinatorTaskExplanation(status: RowStatus, reason?: string, p
 }
 
 function taskRow(title: string, status: RowStatus | undefined, deliverables: TaskDeliverables | null,
-  { key, progress, reason, blocker, written, hasDeliveryReport, stalled, orphaned, orphanReason, live, workers }: {
+  { key, progress, reason, blocker, written, hasDeliveryReport, stalled, orphaned, orphanReason, live, workers, waitKind, danglingNotice, rowAction }: {
     key?: string; progress?: string; reason?: string; blocker?: Blocker; written?: string; hasDeliveryReport?: boolean;
     stalled?: boolean; orphaned?: boolean; orphanReason?: string; live?: boolean; workers?: HTMLElement;
+    waitKind?: CoordinatorProgressWaitKind; danglingNotice?: string; rowAction?: HTMLElement;
   } = {},
 ): HTMLLIElement {
   const row = document.createElement('li');
@@ -369,6 +406,7 @@ function taskRow(title: string, status: RowStatus | undefined, deliverables: Tas
   if (stalled) row.dataset.stalled = 'true';
   if (orphaned) row.dataset.orphaned = 'true';
   if (live) row.dataset.live = 'true';
+  if (waitKind) row.dataset.waitKind = waitKind;
   if (key) row.dataset.taskKey = key;
   const text = document.createElement('span');
   text.className = 'coordinator-progress-text';
@@ -387,7 +425,18 @@ function taskRow(title: string, status: RowStatus | undefined, deliverables: Tas
     if (live) badge.title = t('coordinatorProgress.status.liveWorker');
     qualifiers.push(badge.textContent);
     heading.append(badge);
-    if (orphaned) {
+    const waitLabelKey = waitKind && !(status === 'in_progress' && waitKind === 'orphaned_dispatch')
+      ? waitKindLabelKey(waitKind)
+      : undefined;
+    if (waitLabelKey) {
+      const kindBadge = document.createElement('span');
+      kindBadge.className = 'coordinator-progress-wait-kind';
+      kindBadge.dataset.waitKind = waitKind;
+      kindBadge.textContent = t(waitLabelKey);
+      qualifiers.push(kindBadge.textContent);
+      heading.append(kindBadge);
+    }
+    if (orphaned && status === 'in_progress') {
       const orphanedBadge = document.createElement('span');
       orphanedBadge.className = 'coordinator-progress-task-orphaned';
       const detail = orphanReasonText(orphanReason);
@@ -422,6 +471,13 @@ function taskRow(title: string, status: RowStatus | undefined, deliverables: Tas
     else qualifiers.push(explanation);
     text.append(note);
   }
+  if (danglingNotice) {
+    const notice = document.createElement('span');
+    notice.className = 'coordinator-progress-dangling-note';
+    notice.textContent = danglingNotice;
+    qualifiers.push(danglingNotice);
+    text.append(notice);
+  }
   const mark = status && status !== 'unknown' ? coordinatorProgressGlyph(status) : document.createElement('span');
   if (!mark.className) mark.className = 'coordinator-progress-glyph coordinator-progress-glyph--history';
   // The visible text and the disclosure's accessible name both state the status.
@@ -431,6 +487,7 @@ function taskRow(title: string, status: RowStatus | undefined, deliverables: Tas
   const line = [mark, text];
   if (key && deliverables) expandable(row, line, key, title, qualifiers, deliverables);
   else row.append(...line);
+  if (rowAction) row.append(rowAction);
   if (workers) row.append(workers);
   return row;
 }
@@ -462,31 +519,94 @@ function taskGroup(className: string, label: string, buildRows: () => HTMLLIElem
   return fold;
 }
 
-function countPrunableTasks(
+export interface PrunableTaskItem {
+  title: string;
+  category: 'completed' | 'cancelled' | 'limit' | 'orphaned' | 'stale';
+  detail?: string;
+}
+
+export interface CoordinatorProgressPruneBreakdown {
+  /** Total tasks archived by the 1-click prune call (completed + cancelled + limits + orphaned). */
+  total: number;
+  completed: number;
+  cancelled: number;
+  /** Terminal external boundary rows (`needs_external_resource` with `unavailable: true`). */
+  limits: number;
+  orphaned: number;
+  /** Stalled in_progress tasks that are not explicitly orphaned (e.g. ended/delivered/ready_to_dispatch). */
+  stale: number;
+  /** Tasks that will be moved from the live board into durable task history on 1-click prune. */
+  items: PrunableTaskItem[];
+  /** Stalled in_progress items surfaced for visibility alongside archivable items. */
+  staleItems: PrunableTaskItem[];
+}
+
+export function analyzePrunableTasks(
   tasks: readonly CoordinatorProgressTask[],
   keys: readonly string[],
   evidenceByKey?: Map<string, ProgressEvidenceRow>,
-): number {
-  let count = 0;
+  say: (text: string) => string = text => text,
+): CoordinatorProgressPruneBreakdown {
+  let completed = 0;
+  let cancelled = 0;
+  let limits = 0;
+  let orphaned = 0;
+  let stale = 0;
+  const items: PrunableTaskItem[] = [];
+  const staleItems: PrunableTaskItem[] = [];
   tasks.forEach((task, index) => {
-    if (task.status === 'completed' || task.status === 'cancelled') {
-      count += 1;
+    const title = say(task.title);
+    if (task.status === 'completed') {
+      completed += 1;
+      items.push({ title, category: 'completed' });
       return;
     }
+    if (task.status === 'cancelled') {
+      cancelled += 1;
+      items.push({ title, category: 'cancelled', detail: task.reason ? say(task.reason) : undefined });
+      return;
+    }
+    if (task.status === 'pending' && coordinatorTaskLimit(task.blocker)) {
+      limits += 1;
+      items.push({ title, category: 'limit', detail: coordinatorBlockerText(task.blocker) });
+      return;
+    }
+    const key = keys[index];
+    const evidence = key ? evidenceByKey?.get(key) : undefined;
     if (task.status === 'in_progress') {
-      const key = keys[index];
-      const evidence = key ? evidenceByKey?.get(key) : undefined;
       if (evidence && (evidence.phase === 'orphaned' || evidence.live === false)) {
-        count += 1;
+        orphaned += 1;
+        items.push({ title, category: 'orphaned', detail: orphanReasonText(evidence.failureReason) });
+      } else if (evidence && STALLED_IN_PROGRESS_PHASES.has(evidence.phase)) {
+        stale += 1;
+        staleItems.push({ title, category: 'stale' });
       }
+      return;
+    }
+    if (task.status === 'pending' && evidence
+      && (evidence.phase === 'orphaned' || evidence.waitKind === 'orphaned_dispatch')) {
+      orphaned += 1;
+      items.push({ title, category: 'orphaned', detail: orphanReasonText(evidence.failureReason) });
     }
   });
-  return count;
+  return {
+    total: completed + cancelled + limits + orphaned,
+    completed,
+    cancelled,
+    limits,
+    orphaned,
+    stale,
+    items,
+    staleItems,
+  };
 }
 
 export function createCoordinatorProgress(ports: CoordinatorProgressPorts): CoordinatorProgressCard {
   let finishedOpen = ports.finishedOpen, original = false, earlierOpen = false, droppedOpen = false;
+  let prunePreviewOpen = false;
   let pruning = false;
+  let reviving = false;
+  let pruneFeedback: { tone: 'success' | 'info' | 'warning'; text: string; boardRevision?: number } | null = null;
   const workersOpen = new Set<string>();
   let last: [CoordinatorProgressView, CoordinatorProgressActions] | null = null;
   let deliverables: TaskDeliverables | null = null;
@@ -571,12 +691,35 @@ export function createCoordinatorProgress(ports: CoordinatorProgressPorts): Coor
     return details;
   }
 
+  function reviveActionLabel(waitKind: CoordinatorProgressWaitKind): string {
+    if (waitKind === 'dangling_decision') return t('coordinatorProgress.reviveRow.dangling');
+    if (waitKind === 'external_resource') return t('coordinatorProgress.reviveRow.external');
+    return t('coordinatorProgress.reviveRow.ready');
+  }
+
   function taskGroups(tasks: readonly CoordinatorProgressTask[], keys: readonly string[], say: (text: string) => string,
     workersByKey: Map<string, WorkerLink[]>, openWorker?: (conversationId: string) => void,
-    evidenceByKey?: Map<string, ProgressEvidenceRow>) {
+    evidenceByKey?: Map<string, ProgressEvidenceRow>,
+    options?: {
+      openQuestions?: CoordinatorProgressState['openQuestions'];
+      canRevive?: boolean;
+      canArchiveLimits?: boolean;
+      onReviveTask?: (taskKey: string | undefined, waitKind: CoordinatorProgressWaitKind, trigger: HTMLButtonElement) => void;
+      onOpenQuestion?: (question: CoordinatorProgressOpenQuestion) => void;
+      onArchiveLimits?: (trigger: HTMLButtonElement) => void;
+    }) {
     const current = new Set(keys);
     const earlier = deliverables?.tasks().filter(task => !current.has(task.key)) ?? [];
     const reportByKey = new Map(deliverables?.tasks().map(task => [task.key, task.hasDeliveryReport]));
+    const openQuestionList = options?.openQuestions;
+    const openQuestionIds = openQuestionList !== undefined
+      ? new Set(openQuestionList.map(q => q.guidanceId.trim()).filter(Boolean))
+      : undefined;
+    const openQuestionById = new Map<string, CoordinatorProgressOpenQuestion>();
+    for (const q of openQuestionList ?? []) {
+      const id = q.guidanceId.trim();
+      if (id) openQuestionById.set(id, q);
+    }
     const inProgressLive: HTMLLIElement[] = [];
     const inProgressNeutral: HTMLLIElement[] = [];
     const inProgressStalled: HTMLLIElement[] = [];
@@ -587,22 +730,61 @@ export function createCoordinatorProgress(ports: CoordinatorProgressPorts): Coor
     const cancelledBuilders: Array<() => HTMLLIElement> = [];
     const droppedBuilders: Array<() => HTMLLIElement> = [];
     const unknownBuilders: Array<() => HTMLLIElement> = [];
+    let revivableCount = 0;
 
     tasks.forEach((task, index) => {
       const key = keys[index];
       const status = coordinatorTaskStatus(task.status, task.reason, task.blocker);
       const linked = key ? workersByKey.get(key) ?? [] : [];
       const evidence = key ? evidenceByKey?.get(key) : undefined;
-      const orphaned = status === 'in_progress' && !!evidence
-        && (evidence.phase === 'orphaned' || evidence.live === false);
-      const stalled = orphaned || (status === 'in_progress' && !!evidence
+      const waitKind = classifyPendingTask(task, evidence, openQuestionIds);
+      const orphaned = (status === 'in_progress' && !!evidence && (evidence.phase === 'orphaned' || evidence.live === false))
+        || waitKind === 'orphaned_dispatch';
+      const stalled = (status === 'in_progress' && orphaned) || (status === 'in_progress' && !!evidence
         && STALLED_IN_PROGRESS_PHASES.has(evidence.phase));
       const live = status === 'in_progress' && !stalled && !!evidence
         && LIVE_IN_PROGRESS_PHASES.has(evidence.phase) && evidence.live !== false;
+      if (isRevivableWaitKind(waitKind)) revivableCount += 1;
+
+      const danglingNotice = waitKind === 'dangling_decision'
+        ? t('coordinatorProgress.danglingNotice')
+        : undefined;
+
+      let rowAction: HTMLElement | undefined;
+      if (waitKind === 'owner_decision' && options?.onOpenQuestion) {
+        const qid = (task.blocker?.kind === 'needs_owner_decision' ? task.blocker.questionId : evidence?.questionId)?.trim();
+        const matched = qid ? openQuestionById.get(qid) : undefined;
+        if (matched) {
+          const btn = createButton({
+            label: t('coordinatorProgress.answerQuestion'),
+            size: 'sm',
+            variant: 'ghost',
+            onClick: () => options.onOpenQuestion!(matched),
+          });
+          btn.classList.add('coordinator-progress-row-action');
+          btn.dataset.action = 'answer-question';
+          btn.dataset.guidanceId = matched.guidanceId;
+          rowAction = btn;
+        }
+      } else if (waitKind && isRevivableWaitKind(waitKind) && options?.canRevive && options.onReviveTask) {
+        const btn = createButton({
+          label: reviveActionLabel(waitKind),
+          size: 'sm',
+          variant: 'ghost',
+          onClick: () => options.onReviveTask!(key, waitKind, btn),
+        });
+        btn.classList.add('coordinator-progress-row-action');
+        btn.dataset.action = 'revive-task';
+        btn.dataset.waitKind = waitKind;
+        if (key) btn.dataset.taskKey = key;
+        btn.disabled = reviving;
+        rowAction = btn;
+      }
+
       const build = () => taskRow(say(task.title), status, deliverables, {
         key, progress: task.progress ? say(task.progress) : undefined, reason: task.reason ? say(task.reason) : undefined,
         blocker: task.blocker, hasDeliveryReport: reportByKey.get(key), stalled, orphaned,
-        orphanReason: evidence?.failureReason, live,
+        orphanReason: evidence?.failureReason, live, waitKind, danglingNotice, rowAction,
         workers: key && linked.length ? workerDetails(key, linked, openWorker) : undefined,
       });
       if (status === 'in_progress') {
@@ -635,8 +817,32 @@ export function createCoordinatorProgress(ports: CoordinatorProgressPorts): Coor
     };
     earlier.forEach(archived);
     const nodes: Node[] = [];
-    const open = [...inProgressLive, ...inProgressNeutral, ...inProgressStalled, ...waitingRows, ...limitedRows, ...pendingRows];
+    const open = [...inProgressLive, ...inProgressNeutral, ...inProgressStalled, ...waitingRows, ...pendingRows];
     if (open.length) nodes.push(taskList(open));
+    if (limitedRows.length) {
+      const limitsSection = document.createElement('section');
+      limitsSection.className = 'coordinator-progress-limits';
+      limitsSection.dataset.section = 'limits';
+      const limitsHead = document.createElement('div');
+      limitsHead.className = 'coordinator-progress-limits-head';
+      const limitsTitle = document.createElement('span');
+      limitsTitle.className = 'coordinator-progress-limits-title';
+      limitsTitle.textContent = t('coordinatorProgress.limitsHeading', { count: limitedRows.length });
+      limitsHead.append(limitsTitle);
+      if (options?.canArchiveLimits && options.onArchiveLimits) {
+        const archiveBtn = createButton({
+          label: t('coordinatorProgress.archiveLimitsAction'),
+          size: 'sm',
+          variant: 'ghost',
+          onClick: () => options.onArchiveLimits!(archiveBtn),
+        });
+        archiveBtn.dataset.action = 'archive-limits';
+        archiveBtn.disabled = pruning;
+        limitsHead.append(archiveBtn);
+      }
+      limitsSection.append(limitsHead, taskList(limitedRows));
+      nodes.push(limitsSection);
+    }
     if (droppedBuilders.length) {
       const label = t('coordinatorHistory.chip', { label: t(STATUS_LABEL.dropped), n: droppedBuilders.length });
       nodes.push(taskGroup('coordinator-progress-dropped', label, () => droppedBuilders.map(fn => fn()), droppedOpen,
@@ -656,8 +862,12 @@ export function createCoordinatorProgress(ports: CoordinatorProgressPorts): Coor
       list.classList.add('coordinator-progress-other');
       nodes.push(list);
     }
-    return { nodes, translated: earlier.some(task => task.translation &&
-      (task.translation.title !== task.title || (task.translation.reason && task.translation.reason !== task.reason))) };
+    return {
+      nodes,
+      revivableCount,
+      translated: earlier.some(task => task.translation &&
+        (task.translation.title !== task.title || (task.translation.reason && task.translation.reason !== task.reason))),
+    };
   }
 
   function render(view: CoordinatorProgressView, actionPorts: CoordinatorProgressActions) {
@@ -711,8 +921,172 @@ export function createCoordinatorProgress(ports: CoordinatorProgressPorts): Coor
 
       const evidenceByKey = view.progressEvidence
         ? new Map(view.progressEvidence.map(row => [row.taskKey, row])) : undefined;
-      const prunableCount = countPrunableTasks(board.tasks, keys, evidenceByKey);
-      const groups = taskGroups(board.tasks, keys, say, collectTaskWorkers(view), actionPorts.openWorker, evidenceByKey);
+      const pruneBreakdown = analyzePrunableTasks(board.tasks, keys, evidenceByKey, say);
+      const prunableCount = pruneBreakdown.total;
+      const canPrune = Boolean(actionPorts.prune || view.projectPath);
+      const canRevive = Boolean(actionPorts.revive || view.projectPath);
+      if (pruneFeedback && pruneFeedback.boardRevision !== undefined
+        && board.revision > pruneFeedback.boardRevision) {
+        pruneFeedback = null;
+      }
+
+      const paintInlineFeedback = () => {
+        if (!(pruneFeedback && last && last[0].kind === 'board' && last[0].board === board)) return;
+        let hygieneHost = card.querySelector<HTMLElement>('.coordinator-progress-hygiene');
+        if (!hygieneHost) {
+          hygieneHost = document.createElement('div');
+          hygieneHost.className = 'coordinator-progress-hygiene';
+          content.append(hygieneHost);
+        }
+        let badge = hygieneHost.querySelector<HTMLElement>('.coordinator-progress-prune-feedback');
+        if (!badge) {
+          badge = document.createElement('div');
+          badge.className = 'coordinator-progress-prune-feedback';
+          badge.setAttribute('role', 'status');
+          hygieneHost.append(badge);
+        }
+        badge.dataset.tone = pruneFeedback.tone;
+        badge.textContent = pruneFeedback.text;
+      };
+
+      const executePrune = async (trigger: HTMLButtonElement, opts: { onlyLimits?: boolean; includeLimits?: boolean }) => {
+        if (pruning) return;
+        pruning = true;
+        trigger.disabled = true;
+        trigger.setAttribute('aria-busy', 'true');
+        try {
+          const result = actionPorts.prune
+            ? (opts.onlyLimits || opts.includeLimits
+              ? await actionPorts.prune(opts)
+              : await actionPorts.prune())
+            : await transportRequest<CoordinatorProgressPruneResult>(
+              '/api/v4/project/coordination/progress/prune',
+              {
+                method: 'POST',
+                json: opts.onlyLimits
+                  ? {
+                      path: view.projectPath,
+                      prune_completed: false,
+                      prune_cancelled: false,
+                      prune_limits: true,
+                      prune_orphaned_dispatches: false,
+                    }
+                  : {
+                      path: view.projectPath,
+                      prune_completed: true,
+                      prune_cancelled: true,
+                      ...(opts.includeLimits ? { prune_limits: true } : {}),
+                      prune_orphaned_dispatches: true,
+                    },
+                onError: 'throw',
+              },
+            );
+          if (result && typeof result.pruned_count === 'number') {
+            if (result.pruned_count > 0) {
+              const message = t('coordinatorProgress.prunedToast', {
+                count: result.pruned_count,
+                remaining: result.remaining_count,
+              });
+              toast(message, { variant: 'success' });
+              pruneFeedback = {
+                tone: 'success',
+                text: message,
+                boardRevision: typeof result.revision === 'number' ? result.revision : board.revision,
+              };
+              prunePreviewOpen = false;
+            } else {
+              const message = t('coordinatorProgress.pruneNone');
+              toast(message, { variant: 'info' });
+              pruneFeedback = { tone: 'info', text: message, boardRevision: board.revision };
+            }
+          }
+          if (!actionPorts.prune) actionPorts.retry();
+        } catch (error) {
+          const detail = error instanceof Error && error.message
+            ? error.message
+            : t('coordinatorProgress.pruneFailed');
+          toast(detail, { variant: 'warning' });
+          pruneFeedback = { tone: 'warning', text: detail, boardRevision: board.revision };
+        } finally {
+          pruning = false;
+          trigger.disabled = false;
+          trigger.removeAttribute('aria-busy');
+          paintInlineFeedback();
+        }
+      };
+
+      const executeRevive = async (
+        request: Omit<CoordinatorProgressReviveRequest, 'path'>,
+        trigger: HTMLButtonElement,
+      ) => {
+        if (reviving) return;
+        reviving = true;
+        trigger.disabled = true;
+        trigger.setAttribute('aria-busy', 'true');
+        try {
+          const result = actionPorts.revive
+            ? await actionPorts.revive(request)
+            : await transportRequest<CoordinatorProgressReviveResponse>(
+              '/api/v4/project/coordination/progress/revive',
+              {
+                method: 'POST',
+                json: {
+                  path: view.projectPath,
+                  ...request,
+                },
+                onError: 'throw',
+              },
+            );
+          if (result && typeof result.disposition === 'string') {
+            if (result.disposition === 'woken') {
+              const count = typeof result.targetedCount === 'number' ? result.targetedCount : 0;
+              const message = t('coordinatorProgress.revivedToast', { count });
+              toast(message, { variant: 'success' });
+              pruneFeedback = { tone: 'success', text: message, boardRevision: board.revision };
+            } else if (result.disposition === 'already_running') {
+              const message = t('coordinatorProgress.reviveAlreadyRunning');
+              toast(message, { variant: 'info' });
+              pruneFeedback = { tone: 'info', text: message, boardRevision: board.revision };
+            } else {
+              const message = t('coordinatorProgress.reviveNothing');
+              toast(message, { variant: 'info' });
+              pruneFeedback = { tone: 'info', text: message, boardRevision: board.revision };
+            }
+          }
+          if (!actionPorts.revive) actionPorts.retry();
+        } catch (error) {
+          const detail = error instanceof Error && error.message
+            ? error.message
+            : t('coordinatorProgress.reviveFailed');
+          toast(detail, { variant: 'warning' });
+          pruneFeedback = { tone: 'warning', text: detail, boardRevision: board.revision };
+        } finally {
+          reviving = false;
+          trigger.disabled = false;
+          trigger.removeAttribute('aria-busy');
+          paintInlineFeedback();
+        }
+      };
+
+      const groups = taskGroups(board.tasks, keys, say, collectTaskWorkers(view), actionPorts.openWorker, evidenceByKey, {
+        openQuestions: view.openQuestions,
+        canRevive,
+        canArchiveLimits: canPrune,
+        onReviveTask: (taskKey, waitKind, btn) => {
+          void executeRevive(
+            {
+              ...(taskKey ? { task_keys: [taskKey] } : {}),
+              mode: reviveModeForWaitKind(waitKind),
+            },
+            btn,
+          );
+        },
+        onOpenQuestion: actionPorts.openQuestion,
+        onArchiveLimits: btn => {
+          void executePrune(btn, { onlyLimits: true });
+        },
+      });
+      const revivableCount = view.waitDiagnostics?.actionableReviveCount ?? groups.revivableCount;
       const seenAssignments = new Set<string>();
       const receipts = view.workEvidence ? [view.workEvidence, ...(view.workEvidence.additionalRequests ?? [])]
         .flatMap(request => request.rows.filter(receipt => {
@@ -731,64 +1105,137 @@ export function createCoordinatorProgress(ports: CoordinatorProgressPorts): Coor
         scope: view.workEvidence.scope, coverage: view.workEvidence.coverage,
         requestId: view.workEvidence.requestId, sourceTurnId: view.workEvidence.sourceTurnId,
       }, view.workEvidence.requestId));
-      contentNodes.push(...groups.nodes, coverage);
+
+      const hygieneNodes: Node[] = [];
+      if ((canPrune && (prunableCount > 0 || pruneBreakdown.stale > 0)) || pruneFeedback) {
+        const hygiene = document.createElement('div');
+        hygiene.className = 'coordinator-progress-hygiene';
+        hygiene.dataset.prunableCount = String(prunableCount);
+        if (canPrune && (prunableCount > 0 || pruneBreakdown.stale > 0)) {
+          const chips = document.createElement('div');
+          chips.className = 'coordinator-progress-hygiene-chips';
+          const addChip = (kind: PrunableTaskItem['category'], labelText: string) => {
+            const chip = document.createElement('span');
+            chip.className = 'coordinator-progress-hygiene-chip';
+            chip.dataset.hygieneKind = kind;
+            chip.textContent = labelText;
+            chips.append(chip);
+          };
+          if (pruneBreakdown.completed > 0) {
+            addChip('completed', t('coordinatorProgress.pruneCount.completed', { count: pruneBreakdown.completed }));
+          }
+          if (pruneBreakdown.cancelled > 0) {
+            addChip('cancelled', t('coordinatorProgress.pruneCount.cancelled', { count: pruneBreakdown.cancelled }));
+          }
+          if (pruneBreakdown.limits > 0) {
+            addChip('limit', t('coordinatorProgress.pruneCount.limits', { count: pruneBreakdown.limits }));
+          }
+          if (pruneBreakdown.orphaned > 0) {
+            addChip('orphaned', t('coordinatorProgress.pruneCount.orphaned', { count: pruneBreakdown.orphaned }));
+          }
+          if (pruneBreakdown.stale > 0) {
+            addChip('stale', t('coordinatorProgress.pruneCount.stale', { count: pruneBreakdown.stale }));
+          }
+          hygiene.append(chips);
+        }
+
+        if (canPrune && pruneBreakdown.items.length > 0) {
+          const preview = document.createElement('details');
+          preview.className = 'coordinator-progress-prune-preview';
+          preview.open = prunePreviewOpen;
+          preview.addEventListener('toggle', () => { prunePreviewOpen = preview.open; });
+          const summary = createDisclosureSummary(
+            document,
+            t('coordinatorProgress.prunePreviewToggle', { count: pruneBreakdown.items.length }),
+          );
+          preview.append(summary);
+
+          const previewBody = document.createElement('div');
+          previewBody.className = 'coordinator-progress-prune-preview-body';
+          const note = document.createElement('p');
+          note.className = 'coordinator-progress-prune-preview-note';
+          note.textContent = t('coordinatorProgress.prunePreviewNote');
+          previewBody.append(note);
+
+          const previewList = document.createElement('ul');
+          previewList.className = 'coordinator-progress-prune-preview-list';
+          for (const item of pruneBreakdown.items) {
+            const li = document.createElement('li');
+            li.className = 'coordinator-progress-prune-preview-item';
+            li.dataset.hygieneKind = item.category;
+            const kindPill = document.createElement('span');
+            kindPill.className = 'coordinator-progress-prune-preview-kind';
+            kindPill.textContent = item.category === 'orphaned'
+              ? t('coordinatorProgress.status.orphaned')
+              : item.category === 'limit'
+                ? t('coordinatorProgress.waitKind.terminal_limit')
+                : item.category === 'stale'
+                  ? t('coordinatorProgress.status.stalled')
+                  : t(STATUS_LABEL[item.category]);
+            const titleEl = document.createElement('span');
+            titleEl.className = 'coordinator-progress-prune-preview-title';
+            titleEl.textContent = item.title;
+            li.append(kindPill, titleEl);
+            if (item.detail) {
+              const detailEl = document.createElement('span');
+              detailEl.className = 'coordinator-progress-prune-preview-detail';
+              detailEl.textContent = item.detail;
+              li.append(detailEl);
+            }
+            previewList.append(li);
+          }
+          previewBody.append(previewList);
+          preview.append(previewBody);
+          hygiene.append(preview);
+        }
+
+        if (pruneFeedback) {
+          const feedbackBadge = document.createElement('div');
+          feedbackBadge.className = 'coordinator-progress-prune-feedback';
+          feedbackBadge.dataset.tone = pruneFeedback.tone;
+          feedbackBadge.setAttribute('role', 'status');
+          const msg = document.createElement('span');
+          msg.textContent = pruneFeedback.text;
+          feedbackBadge.append(msg);
+          hygiene.append(feedbackBadge);
+        }
+        hygieneNodes.push(hygiene);
+      }
+
+      contentNodes.push(...groups.nodes, ...hygieneNodes, coverage);
       translated ||= groups.translated;
-      if (prunableCount > 0 && (actionPorts.prune || view.projectPath)) {
+      if (revivableCount > 0 && canRevive) {
+        const reviveButton = createButton({
+          label: t('coordinatorProgress.reviveAction'),
+          size: 'sm',
+          variant: 'ghost',
+          onClick: () => {
+            void executeRevive({ mode: 'all' }, reviveButton);
+          },
+        });
+        reviveButton.dataset.action = 'revive-board';
+        reviveButton.dataset.reviveCount = String(revivableCount);
+        reviveButton.disabled = reviving;
+        if (reviving) reviveButton.setAttribute('aria-busy', 'true');
+        reviveButton.setAttribute('aria-label', t('coordinatorProgress.reviveActionAria', { count: revivableCount }));
+        reviveButton.title = t('coordinatorProgress.reviveActionAria', { count: revivableCount });
+        commandNodes.push(reviveButton);
+      }
+      if (prunableCount > 0 && canPrune) {
         const pruneButton = createButton({
           label: t('coordinatorProgress.pruneAction'),
           size: 'sm',
           variant: 'ghost',
-          onClick: async () => {
-            if (pruning) return;
-            pruning = true;
-            pruneButton.disabled = true;
-            pruneButton.setAttribute('aria-busy', 'true');
-            try {
-              const result = actionPorts.prune
-                ? await actionPorts.prune()
-                : await transportRequest<CoordinatorProgressPruneResult>(
-                  '/api/v4/project/coordination/progress/prune',
-                  {
-                    method: 'POST',
-                    json: {
-                      path: view.projectPath,
-                      prune_completed: true,
-                      prune_cancelled: true,
-                      prune_orphaned_dispatches: true,
-                    },
-                    onError: 'throw',
-                  },
-                );
-              if (result && typeof result.pruned_count === 'number') {
-                if (result.pruned_count > 0) {
-                  toast(
-                    t('coordinatorProgress.prunedToast', {
-                      count: result.pruned_count,
-                      remaining: result.remaining_count,
-                    }),
-                    { variant: 'success' },
-                  );
-                } else {
-                  toast(t('coordinatorProgress.pruneNone'), { variant: 'info' });
-                }
-              }
-              if (!actionPorts.prune) actionPorts.retry();
-            } catch (error) {
-              const detail = error instanceof Error && error.message
-                ? error.message
-                : t('coordinatorProgress.pruneFailed');
-              toast(detail, { variant: 'warning' });
-            } finally {
-              pruning = false;
-              pruneButton.disabled = false;
-              pruneButton.removeAttribute('aria-busy');
-            }
+          onClick: () => {
+            void executePrune(pruneButton, { includeLimits: pruneBreakdown.limits > 0 });
           },
         });
         pruneButton.dataset.action = 'prune-board';
+        pruneButton.dataset.pruneCount = String(prunableCount);
         pruneButton.disabled = pruning;
         if (pruning) pruneButton.setAttribute('aria-busy', 'true');
         pruneButton.setAttribute('aria-label', t('coordinatorProgress.pruneActionAria', { count: prunableCount }));
+        pruneButton.title = t('coordinatorProgress.pruneActionAria', { count: prunableCount });
         commandNodes.push(pruneButton);
       }
     }

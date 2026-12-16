@@ -339,8 +339,7 @@ pub(crate) fn run_browser_preview_page(
                 }
             }
         }
-    } else {
-        let raw_url = url_arg.unwrap();
+    } else if let Some(raw_url) = url_arg {
         let valid_url = match http_url(&Value::String(raw_url.to_owned())) {
             Ok(u) => u.to_owned(),
             Err(CommandError::Refused(r)) => return refuse(r),
@@ -376,6 +375,10 @@ pub(crate) fn run_browser_preview_page(
                 }
             }
         }
+    } else {
+        return refuse(
+            "browser_preview_page requires exactly one of 'path' (project-relative .html) or 'url' (HTTP(S)).".into(),
+        );
     };
 
     if cancel.is_cancelled() {

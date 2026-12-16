@@ -95,8 +95,10 @@ pub fn canonical_json_str(v: &serde_json::Value) -> String {
     match v {
         serde_json::Value::Null => "null".to_owned(),
         serde_json::Value::Bool(b) => if *b { "true" } else { "false" }.to_owned(),
-        serde_json::Value::Number(n) if n.is_f64() => python_float_repr(n.as_f64().unwrap()),
-        serde_json::Value::Number(n) => n.to_string(),
+        serde_json::Value::Number(n) => match n.as_f64().filter(|_| n.is_f64()) {
+            Some(f) => python_float_repr(f),
+            None => n.to_string(),
+        },
         serde_json::Value::String(s) => {
             serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_owned())
         }

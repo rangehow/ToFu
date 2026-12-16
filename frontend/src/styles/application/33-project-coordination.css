@@ -408,15 +408,142 @@
 /* The one note that asks for something: a missing precondition, not progress. */
 .coordinator-progress-task[data-status="waiting"] .coordinator-progress-task-note { color: var(--warning-text); }
 .coordinator-progress-task:is([data-status="waiting"], [data-status="pending"], [data-status="dropped"], [data-status="cancelled"]) .coordinator-progress-task-note { white-space: normal; overflow-wrap: anywhere; text-align: start; }
+/* Explicit plain-language wait-kind pills, dangling notice, inline unblock buttons & separated external limits. */
+.coordinator-progress-wait-kind {
+  flex: none; padding: var(--space-0) var(--space-2);
+  border: var(--control-edge-inset) solid var(--border); border-radius: var(--radius-pill);
+  background: var(--bg-tertiary); color: var(--text-secondary);
+  font-size: var(--font-size-xs); font-weight: var(--weight-medium); line-height: 1.65; white-space: nowrap;
+}
+.coordinator-progress-wait-kind[data-wait-kind="ready_to_dispatch"] {
+  background: var(--accent-subtle); border-color: var(--accent); color: var(--accent);
+}
+.coordinator-progress-wait-kind[data-wait-kind="owner_decision"] {
+  background: var(--warning-bg); border-color: var(--warning-border); color: var(--warning-text);
+}
+.coordinator-progress-wait-kind[data-wait-kind="dangling_decision"],
+.coordinator-progress-wait-kind[data-wait-kind="orphaned_dispatch"] {
+  background: var(--error-bg); border-color: var(--error-border); color: var(--error-text);
+}
+.coordinator-progress-wait-kind[data-wait-kind="external_resource"] {
+  background: var(--bg-tertiary); border-color: var(--warning-border); color: var(--warning-text);
+}
+.coordinator-progress-wait-kind[data-wait-kind="terminal_limit"] {
+  background: var(--bg-tertiary); border-color: var(--border); color: var(--text-tertiary);
+}
+.coordinator-progress-dangling-note {
+  color: var(--error-text); font-size: var(--font-size-xs); line-height: 1.45; white-space: normal; overflow-wrap: anywhere;
+}
+.coordinator-progress-row-action {
+  flex: none; margin-inline-start: auto; align-self: center; white-space: nowrap;
+}
+.coordinator-progress-limits {
+  display: flex; flex-direction: column; gap: var(--space-1);
+  margin-block-start: var(--space-1-5); padding: var(--space-2);
+  border: var(--control-edge-inset) dashed var(--border); border-radius: var(--radius-sm);
+  background: var(--bg-secondary); min-width: 0;
+}
+.coordinator-progress-limits-head {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-2);
+}
+.coordinator-progress-limits-title {
+  color: var(--text-tertiary); font-size: var(--font-size-xs); font-weight: var(--weight-medium);
+}
 /* Completed notes stay available without taking a second line in the archive. */
 .coordinator-progress-task[data-status="completed"] .coordinator-progress-task-note { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); }
 .coordinator-progress-finished > summary, .coordinator-progress-group > summary { cursor: pointer; color: var(--text-secondary); font-size: var(--font-size-xs); }
 .coordinator-progress-finished > .coordinator-progress-tasks, .coordinator-progress-group > .coordinator-progress-tasks { padding-block-start: var(--space-1); }
+
+/* Board hygiene breakdown, archive preview & instant prune feedback. */
+.coordinator-progress-hygiene {
+  display: flex; flex-direction: column; gap: var(--space-1-5);
+  margin-block-start: var(--space-1); padding: var(--space-2) var(--space-2-5);
+  border: var(--control-edge-inset) solid var(--border); border-radius: var(--radius-sm);
+  background: var(--bg-primary); min-width: 0;
+}
+.coordinator-progress-hygiene-chips {
+  display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1-5);
+}
+.coordinator-progress-hygiene-chip {
+  display: inline-flex; align-items: center; padding: var(--space-0) var(--space-2);
+  border: var(--control-edge-inset) solid var(--border); border-radius: var(--radius-pill);
+  background: var(--bg-tertiary); color: var(--text-secondary);
+  font-size: var(--font-size-xs); font-weight: var(--weight-medium);
+  font-variant-numeric: tabular-nums; line-height: 1.65; white-space: nowrap;
+}
+.coordinator-progress-hygiene-chip[data-hygiene-kind="completed"] {
+  background: var(--success-bg); border-color: var(--success-border); color: var(--success-text);
+}
+.coordinator-progress-hygiene-chip[data-hygiene-kind="cancelled"] {
+  background: var(--bg-tertiary); border-color: var(--border); color: var(--text-tertiary);
+}
+.coordinator-progress-hygiene-chip[data-hygiene-kind="limit"] {
+  background: var(--bg-tertiary); border-color: var(--border); color: var(--text-secondary);
+}
+.coordinator-progress-hygiene-chip[data-hygiene-kind="orphaned"] {
+  background: var(--error-bg); border-color: var(--error-border); color: var(--error-text);
+}
+.coordinator-progress-hygiene-chip[data-hygiene-kind="stale"] {
+  background: var(--warning-bg); border-color: var(--warning-border); color: var(--warning-text);
+}
+.coordinator-progress-prune-preview { min-width: 0; }
+.coordinator-progress-prune-preview > summary {
+  font-size: var(--font-size-xs); color: var(--text-secondary); cursor: pointer;
+}
+.coordinator-progress-prune-preview > summary:hover { color: var(--text-primary); }
+.coordinator-progress-prune-preview-body {
+  display: flex; flex-direction: column; gap: var(--space-1-5);
+  padding-block-start: var(--space-1-5);
+}
+.coordinator-progress-prune-preview-note {
+  margin: var(--space-0); color: var(--text-tertiary); font-size: var(--font-size-xs); line-height: 1.45;
+}
+.coordinator-progress-prune-preview-list {
+  display: flex; flex-direction: column; gap: var(--space-1);
+  margin: var(--space-0); padding: var(--space-0); list-style: none;
+  max-height: 10rem; overflow-y: auto;
+}
+.coordinator-progress-prune-preview-item {
+  display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--space-1-5);
+  font-size: var(--font-size-xs); line-height: 1.45; min-width: 0;
+}
+.coordinator-progress-prune-preview-kind {
+  flex: 0 0 auto; padding: var(--space-0) var(--space-1-5);
+  border-radius: var(--radius-pill); background: var(--bg-tertiary); color: var(--text-secondary);
+  font-size: var(--font-size-xs); font-weight: var(--weight-medium); white-space: nowrap;
+}
+.coordinator-progress-prune-preview-item[data-hygiene-kind="completed"] .coordinator-progress-prune-preview-kind {
+  background: var(--success-bg); color: var(--success-text);
+}
+.coordinator-progress-prune-preview-item[data-hygiene-kind="orphaned"] .coordinator-progress-prune-preview-kind {
+  background: var(--error-bg); color: var(--error-text);
+}
+.coordinator-progress-prune-preview-title { color: var(--text-primary); overflow-wrap: anywhere; }
+.coordinator-progress-prune-preview-detail { color: var(--text-tertiary); overflow-wrap: anywhere; }
+.coordinator-progress-prune-feedback {
+  display: inline-flex; align-items: center; gap: var(--space-1-5); align-self: flex-start;
+  padding: var(--space-0-5) var(--space-2); border-radius: var(--radius-sm);
+  border: var(--control-edge-inset) solid var(--border);
+  background: var(--bg-secondary); color: var(--text-secondary);
+  font-size: var(--font-size-xs); font-weight: var(--weight-medium); line-height: 1.45;
+}
+.coordinator-progress-prune-feedback[data-tone="success"] {
+  border-color: var(--success-border); background: var(--success-bg); color: var(--success-text);
+}
+.coordinator-progress-prune-feedback[data-tone="warning"] {
+  border-color: var(--warning-border); background: var(--warning-bg); color: var(--warning-text);
+}
 /* A Router's Worker model leads the board's commands instead of taking a line
  * of its own above the board. */
 .coordinator-progress-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1) var(--space-3); }
 .coordinator-progress-commands { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1); margin-inline-start: auto; }
 .coordinator-progress-command-slot { display: contents; }
+.coordinator-progress [data-action="prune-board"] {
+  border-color: var(--border);
+}
+.coordinator-progress [data-action="prune-board"]:hover:not(:disabled) {
+  border-color: var(--accent);
+}
 .coordinator-progress summary:focus-visible { outline: var(--control-edge-inset) solid var(--accent); box-shadow: var(--focus-ring); }
 @media (max-width: 480px) { .coordinator-progress { padding: var(--space-2); } }
 

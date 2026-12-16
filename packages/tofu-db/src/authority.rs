@@ -1432,9 +1432,29 @@ impl AuthorityDatabase {
             return Ok(crate::block::LooseRemoval::Kept);
         }
         engine.require_control_slots_name_only_current_roots()?;
-        engine
+        let removal = engine
             .block_store()
-            .remove_block_noting_absent(victim, unlinked)
+            .remove_block_noting_absent(victim, unlinked)?;
+        if !matches!(removal, crate::block::LooseRemoval::Kept) {
+            self.evict_dead_cached_blocks(&[victim]);
+        }
+        Ok(removal)
+    }
+
+    fn evict_dead_cached_blocks(&self, dead_ids: &[BlockId]) {
+        if dead_ids.is_empty() {
+            return;
+        }
+        self.entities.evict_decoded_pages(dead_ids);
+        self.decoded_chunk_cache.evict_blocks(dead_ids);
+    }
+
+    /// Prunes query-cache entries bound to superseded entity snapshots that
+    /// can never match the current published snapshot.
+    pub(crate) fn online_gc_prune_stale_query_cache(&self) {
+        if let Some(cache) = &self.published_query_results {
+            cache.prune_stale_snapshot(self.entities.current_snapshot());
+        }
     }
 
     /// `online_gc_delete_loose_victim` for each of `confirmed` in one call,
@@ -1509,12 +1529,19 @@ impl AuthorityDatabase {
         retained_ids: &[BlockId],
         replacement: Option<crate::payload_manifest::PayloadSegmentReference>,
     ) -> io::Result<crate::engine::PayloadSegmentGcMetrics> {
-        self.entities.writer_engine_mut()?.finish_segment_reclaim(
-            segment_id,
-            expected,
-            retained_ids,
-            replacement,
-        )
+        let mut dead = Vec::new();
+        let metrics = self
+            .entities
+            .writer_engine_mut()?
+            .finish_segment_reclaim_collecting_dead(
+                segment_id,
+                expected,
+                retained_ids,
+                replacement,
+                &mut dead,
+            )?;
+        self.evict_dead_cached_blocks(&dead);
+        Ok(metrics)
     }
 
     /// Publishes one off-mutex-built segment consolidation under the
@@ -1525,9 +1552,18 @@ impl AuthorityDatabase {
         retained_per_victim: &[Vec<BlockId>],
         replacement: Option<crate::payload_manifest::PayloadSegmentReference>,
     ) -> io::Result<crate::engine::SegmentConsolidationMetrics> {
-        self.entities
+        let mut dead = Vec::new();
+        let metrics = self
+            .entities
             .writer_engine_mut()?
-            .finish_segment_consolidation(victims, retained_per_victim, replacement)
+            .finish_segment_consolidation_collecting_dead(
+                victims,
+                retained_per_victim,
+                replacement,
+                &mut dead,
+            )?;
+        self.evict_dead_cached_blocks(&dead);
+        Ok(metrics)
     }
 
     /// Publishes one off-mutex-built loose-block compaction under the
@@ -1652,6 +1688,11 @@ impl AuthorityDatabase {
             .writer_engine()
             .expect("test authority always has the writer persona")
             .payload_segment_count()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn decoded_page_cache_resident_bytes_for_test(&self) -> usize {
+        self.entities.decoded_page_cache_resident_bytes()
     }
 
     #[cfg(test)]

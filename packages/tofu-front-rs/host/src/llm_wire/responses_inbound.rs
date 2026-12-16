@@ -21,7 +21,7 @@ pub const MAX_RESPONSE_ITEM_ID_CHARS: usize = 512;
 pub const MAX_RESPONSE_TOOL_NAME_CHARS: usize = 512;
 
 pub fn responses_url(base_url: &str) -> String {
-    format!("{}/responses", base_url.trim_end_matches('/'))
+    tofu_core_utils::provider_endpoint::openai_responses(base_url)
 }
 
 pub fn is_replay_response_item_type(t: &str) -> bool {

@@ -131,6 +131,12 @@ fn to_chat(body: Msg, route: &RouteSpec<'_>) -> Result<Msg> {
             projected.insert("prompt_cache_key".to_owned(), Value::String(key));
         }
     }
+    if let Some(rf) = projected.get("response_format").cloned() {
+        projected.insert(
+            "response_format".to_owned(),
+            crate::schema::sanitize_response_format(&rf),
+        );
+    }
     if let Some(Value::Array(messages)) = projected.get_mut("messages") {
         for message in messages.iter_mut() {
             if let Value::Object(clean) = message {
@@ -1658,7 +1664,7 @@ fn prepare_scoped_with_hook(
             headers.extend(extra);
             (
                 to_responses(body, route, owned_media)?,
-                format!("{base}/responses"),
+                tofu_core_utils::provider_endpoint::openai_responses(base),
                 headers,
             )
         }
@@ -1950,5 +1956,39 @@ mod tests {
         assert_eq!(items[2]["output"], "");
         assert_eq!(items[4]["type"], "function_call_output");
         assert_eq!(items[4]["output"], "[{\"type\":\"text\",\"text\":\"ok\"}]");
+    }
+
+    #[test]
+    fn chat_sanitizes_response_format_defs_and_refs() {
+        let route = RouteSpec::plain("https://api.example.com/v1", "sk-test");
+        let body: Msg = serde_json::from_value(json!({
+            "model": "gpt-4o",
+            "messages": [{"role": "user", "content": "emit json"}],
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "Result",
+                    "strict": true,
+                    "schema": {
+                        "type": "object",
+                        "$defs": {
+                            "Tag": {"type": "string"}
+                        },
+                        "properties": {
+                            "tag": {"$ref": "#/$defs/Tag"}
+                        },
+                        "required": ["tag"],
+                        "additionalProperties": false
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        let sealed = prepare(body, Protocol::OpenAi, &route).unwrap();
+        let wire: Value = serde_json::from_slice(&sealed.payload).unwrap();
+        let out_schema = &wire["response_format"]["json_schema"]["schema"];
+        assert!(out_schema.get("$defs").is_none());
+        assert!(!crate::schema::has_schema_defs_or_refs(out_schema));
+        assert_eq!(out_schema["properties"]["tag"]["type"], "string");
     }
 }

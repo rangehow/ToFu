@@ -1090,6 +1090,37 @@ impl DecodedPageCache {
         self.evict_to_budget(capacity_bytes);
     }
 
+    fn remove_batch(&mut self, ids: &[BlockId]) {
+        if ids.is_empty() || self.entries.is_empty() {
+            return;
+        }
+        let mut removed_any = false;
+        for id in ids {
+            if let Some(entry) = self.entries.remove(id) {
+                self.resident_bytes = self.resident_bytes.saturating_sub(entry.charge);
+                removed_any = true;
+            }
+        }
+        if !removed_any {
+            return;
+        }
+        if self.entries.is_empty() {
+            self.entries = HashMap::new();
+            self.clock = VecDeque::new();
+        } else {
+            if self.clock.len() > self.entries.len().saturating_mul(2) {
+                let entries = &self.entries;
+                self.clock.retain(|id| entries.contains_key(id));
+                if self.clock.capacity() > self.clock.len().saturating_mul(2) {
+                    self.clock.shrink_to_fit();
+                }
+            }
+            if self.entries.capacity() > self.entries.len().saturating_mul(4) {
+                self.entries.shrink_to_fit();
+            }
+        }
+    }
+
     fn evict_to_budget(&mut self, budget: usize) {
         // Each resident has exactly one clock entry. With exclusive ownership,
         // at most two visits per resident suffice, even if every bit was set.
@@ -5708,6 +5739,32 @@ impl EntityDatabase {
             .map_err(|_| io::Error::other("entity page cache lock was poisoned"))?
             .set_capacity_bytes(capacity_bytes);
         Ok(())
+    }
+
+    /// Evicts decoded B+Tree pages proven dead by GC so unreferenced historical
+    /// pages do not stay pinned in RAM across epochs.
+    pub(crate) fn evict_decoded_pages(&self, ids: &[BlockId]) {
+        if ids.is_empty() {
+            return;
+        }
+        if let Ok(read) = self.page_cache.read() {
+            if read.entries.is_empty() {
+                return;
+            }
+        } else {
+            return;
+        }
+        if let Ok(mut cache) = self.page_cache.write() {
+            cache.remove_batch(ids);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn decoded_page_cache_resident_bytes(&self) -> usize {
+        self.page_cache
+            .read()
+            .map(|cache| cache.resident_bytes)
+            .unwrap_or(0)
     }
 
     // ── Persona helpers (writer / read replica) ──

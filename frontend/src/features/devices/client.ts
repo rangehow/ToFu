@@ -18,7 +18,7 @@ import type {
   GdriveConfigPayload, GdriveConfigResult, GdriveFileListResult, GdriveFileReadResult, GdriveStatus,
 } from './gdrive';
 import type {
-  MobileLinkPayload, MobileLinkResult, RemoteAccessConfigPayload, RemoteAccessStartPayload, RemoteAccessStatus,
+  MobileLinkPayload, MobileLinkResult, RemoteAccessBinary, RemoteAccessConfigPayload, RemoteAccessStartPayload, RemoteAccessStatus,
 } from './remote_access';
 import {
   isValidHubSnapshot, type CloudDriveImportKnowledgeResult, type CloudDriveListResult,
@@ -103,7 +103,8 @@ export interface DevicesClient {
   gdriveReadFile?(fileId: string, maxBytes?: number): Promise<GdriveFileReadResult>;
   remoteAccessStatus?(signal: AbortSignal): Promise<RemoteAccessStatus>;
   configureRemoteAccess?(payload: RemoteAccessConfigPayload): Promise<{ config: RemoteAccessStatus['config'] }>;
-  installCloudflared?(): Promise<{ binary: string; status: string; path?: string; detail?: string }>;
+  installCloudflared?(): Promise<{ binary: string; status: string; path?: string; daemon_path?: string; version?: string; detail?: string }>;
+  installRemoteBinary?(binary: RemoteAccessBinary): Promise<{ binary: string; status: string; path?: string; daemon_path?: string; version?: string; detail?: string }>;
   startRemoteAccess?(payload?: RemoteAccessStartPayload): Promise<{ config: RemoteAccessStatus['config']; runtime: RemoteAccessStatus['runtime']; connect?: RemoteAccessStatus['connect'] }>;
   stopRemoteAccess?(): Promise<{ runtime: RemoteAccessStatus['runtime'] }>;
   mintMobileLink?(payload?: MobileLinkPayload): Promise<MobileLinkResult>;
@@ -254,7 +255,8 @@ export function createDevicesClient(request: Request = transportRequest): Device
     ),
     remoteAccessStatus: signal => get('/api/v4/resources/remote-access', signal),
     configureRemoteAccess: payload => send('/api/v4/resources/remote-access/config', 'PUT', payload),
-    installCloudflared: () => send('/api/v4/resources/remote-access/install', 'POST', {}),
+    installCloudflared: () => send('/api/v4/resources/remote-access/install', 'POST', { binary: 'cloudflared' }),
+    installRemoteBinary: binary => send('/api/v4/resources/remote-access/install', 'POST', { binary }),
     startRemoteAccess: payload => send('/api/v4/resources/remote-access/start', 'POST', payload ?? {}),
     stopRemoteAccess: () => send('/api/v4/resources/remote-access/stop', 'POST', {}),
     mintMobileLink: payload => send('/api/v4/resources/remote-access/mobile-link', 'POST', payload ?? {}),

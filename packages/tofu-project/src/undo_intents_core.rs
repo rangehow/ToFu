@@ -60,8 +60,10 @@ fn blake2b_g(v: &mut [u64; 16], a: usize, b: usize, c: usize, d: usize, x: u64, 
 
 fn blake2b_compress(h: &mut [u64; 8], block: &[u8; 128], t: u128, last: bool) {
     let mut m = [0u64; 16];
-    for i in 0..16 {
-        m[i] = u64::from_le_bytes(block[i * 8..(i + 1) * 8].try_into().unwrap());
+    for (word, chunk) in m.iter_mut().zip(block.chunks_exact(8)) {
+        if let Ok(bytes) = <[u8; 8]>::try_from(chunk) {
+            *word = u64::from_le_bytes(bytes);
+        }
     }
     let mut v = [0u64; 16];
     v[..8].copy_from_slice(h);
@@ -126,7 +128,21 @@ pub fn up_is_reference(value: &Value) -> bool {
         == Some(UNDO_KIND)
 }
 
-pub fn up_validate_reference(value: &Value) -> ProjectResult<()> {
+fn parse_nonneg_i64(val: &Value) -> Option<i64> {
+    if val.is_boolean() {
+        return None;
+    }
+    val.as_i64().filter(|&n| n >= 0)
+}
+
+struct ParsedUndoRef<'a> {
+    pack: &'a str,
+    offset: u64,
+    bytes_len: usize,
+    digest: &'a str,
+}
+
+fn parse_undo_reference(value: &Value) -> ProjectResult<ParsedUndoRef<'_>> {
     let Some(obj) = value.as_object() else {
         return Err(ProjectError::value("Invalid undo payload reference"));
     };
@@ -137,35 +153,48 @@ pub fn up_validate_reference(value: &Value) -> ProjectResult<()> {
         return Err(ProjectError::value("Invalid undo payload reference"));
     }
     let kind_ok = obj.get("kind").and_then(Value::as_str) == Some(UNDO_KIND);
-    let digest_ok = obj
+    let digest = obj
         .get("digest")
         .and_then(Value::as_str)
-        .is_some_and(|s| is_lower_hex(s, 64));
-    let bytes_ok = obj
+        .filter(|s| is_lower_hex(s, 64));
+    let bytes_len = obj
         .get("bytes")
-        .is_some_and(|v| !v.is_boolean() && v.as_i64().is_some_and(|n| n >= 0));
-    if !kind_ok || !digest_ok || !bytes_ok {
+        .and_then(parse_nonneg_i64)
+        .and_then(|n| usize::try_from(n).ok());
+    let (true, Some(digest), Some(bytes_len)) = (kind_ok, digest, bytes_len) else {
         return Err(ProjectError::value("Invalid undo payload reference"));
-    }
-    let pack_ok = obj
+    };
+    let pack = obj
         .get("pack")
         .and_then(Value::as_str)
-        .is_some_and(|s| is_lower_hex(s, 64));
-    let offset_ok = obj
+        .filter(|s| is_lower_hex(s, 64));
+    let offset = obj
         .get("offset")
-        .is_some_and(|v| !v.is_boolean() && v.as_i64().is_some_and(|n| n >= 0));
-    if !pack_ok || !offset_ok {
+        .and_then(parse_nonneg_i64)
+        .and_then(|n| u64::try_from(n).ok());
+    let (Some(pack), Some(offset)) = (pack, offset) else {
         return Err(ProjectError::value("Invalid packed undo payload reference"));
-    }
+    };
+    Ok(ParsedUndoRef {
+        pack,
+        offset,
+        bytes_len,
+        digest,
+    })
+}
+
+pub fn up_validate_reference(value: &Value) -> ProjectResult<()> {
+    parse_undo_reference(value)?;
     Ok(())
 }
 
 pub fn up_read_payload(session_dir: &str, reference: &Value) -> ProjectResult<Value> {
-    up_validate_reference(reference)?;
-    let pack = reference["pack"].as_str().unwrap();
-    let offset = reference["offset"].as_i64().unwrap() as u64;
-    let bytes_len = reference["bytes"].as_i64().unwrap() as usize;
-    let expected_digest = reference["digest"].as_str().unwrap();
+    let ParsedUndoRef {
+        pack,
+        offset,
+        bytes_len,
+        digest: expected_digest,
+    } = parse_undo_reference(reference)?;
     let dir = Path::new(session_dir).join("undo-payloads-v1");
     let dir_meta = fs::symlink_metadata(&dir)
         .map_err(|e| ProjectError::os(format!("undo dir {}: {e}", dir.display())))?;
@@ -380,24 +409,26 @@ pub fn wi_validate_relative_path(val: &Value) -> ProjectResult<String> {
     Ok(s.to_owned())
 }
 
-fn is_identity_pair(val: &Value) -> bool {
-    let Some(arr) = val.as_array() else {
-        return false;
+fn parse_identity_pair(val: &Value) -> Option<[i64; 2]> {
+    let arr = val.as_array()?;
+    let [first, second] = arr.as_slice() else {
+        return None;
     };
-    if arr.len() != 2 {
-        return false;
-    }
-    arr.iter()
-        .all(|v| !v.is_boolean() && v.as_i64().is_some_and(|n| n >= 0))
+    Some([parse_nonneg_i64(first)?, parse_nonneg_i64(second)?])
 }
 
 fn is_opt_str_max(val: &Value, max_len: usize) -> bool {
     val.is_null() || val.as_str().is_some_and(|s| s.chars().count() <= max_len)
 }
 
-/// Complete Draft202012 schema + base64 + path validation matching
-/// `contracts/project_write_intent_v1.schema.json`.
-pub fn wi_validate_record(record: &Value) -> ProjectResult<()> {
+struct ParsedWriteIntent<'a> {
+    staged_expected: [i64; 2],
+    post_bytes: usize,
+    post_digest: &'a str,
+    expected_original: Option<Vec<u8>>,
+}
+
+fn wi_parse_record(record: &Value) -> ProjectResult<ParsedWriteIntent<'_>> {
     let Some(obj) = record.as_object() else {
         return Err(ProjectError::os("Invalid write intent envelope"));
     };
@@ -424,12 +455,12 @@ pub fn wi_validate_record(record: &Value) -> ProjectResult<()> {
     let change_id_ok = obj["changeId"]
         .as_str()
         .is_some_and(|s| is_lower_hex(s, 32));
-    let base_path_ok = obj["basePath"]
+    let base_path = obj["basePath"]
         .as_str()
-        .is_some_and(|s| !s.is_empty() && s.chars().count() <= 4096);
-    let root_path_ok = obj["rootPath"]
+        .filter(|s| !s.is_empty() && s.chars().count() <= 4096);
+    let root_path = obj["rootPath"]
         .as_str()
-        .is_some_and(|s| !s.is_empty() && s.chars().count() <= 4096);
+        .filter(|s| !s.is_empty() && s.chars().count() <= 4096);
     let path_schema_ok = obj["path"]
         .as_str()
         .is_some_and(|s| !s.is_empty() && s.chars().count() <= 1024);
@@ -437,46 +468,65 @@ pub fn wi_validate_record(record: &Value) -> ProjectResult<()> {
         .as_str()
         .and_then(|s| s.strip_prefix(".tofu_atomic_"))
         .is_some_and(|h| is_lower_hex(h, 32));
-    let root_id_ok = is_identity_pair(&obj["rootIdentity"]);
-    let staged_id_ok = is_identity_pair(&obj["stagedIdentity"]);
+    let root_id_ok = parse_identity_pair(&obj["rootIdentity"]).is_some();
+    let staged_expected = parse_identity_pair(&obj["stagedIdentity"]);
     let orig_schema_ok = obj["original"].is_null() || obj["original"].is_string();
-    let post_bytes_ok =
-        !obj["postBytes"].is_boolean() && obj["postBytes"].as_i64().is_some_and(|n| n >= 0);
-    let post_digest_ok = obj["postDigest"]
-        .as_str()
-        .is_some_and(|s| is_lower_hex(s, 64));
+    let post_bytes = parse_nonneg_i64(&obj["postBytes"]).and_then(|n| usize::try_from(n).ok());
+    let post_digest = obj["postDigest"].as_str().filter(|s| is_lower_hex(s, 64));
     let conv_ok = is_opt_str_max(&obj["convId"], 256);
     let task_ok = is_opt_str_max(&obj["taskId"], 256);
     let state_ok = matches!(obj["state"].as_str(), Some("prepared" | "aborted"));
 
-    if !(version_ok
-        && change_id_ok
-        && base_path_ok
-        && root_path_ok
-        && path_schema_ok
-        && stage_ok
-        && root_id_ok
-        && staged_id_ok
-        && orig_schema_ok
-        && post_bytes_ok
-        && post_digest_ok
-        && conv_ok
-        && task_ok
-        && state_ok)
-    {
+    let (
+        true,
+        Some(base_path),
+        Some(root_path),
+        Some(staged_expected),
+        Some(post_bytes),
+        Some(post_digest),
+    ) = (
+        version_ok
+            && change_id_ok
+            && path_schema_ok
+            && stage_ok
+            && root_id_ok
+            && orig_schema_ok
+            && conv_ok
+            && task_ok
+            && state_ok,
+        base_path,
+        root_path,
+        staged_expected,
+        post_bytes,
+        post_digest,
+    )
+    else {
         return Err(ProjectError::os("Invalid write intent envelope"));
-    }
+    };
     wi_validate_relative_path(&obj["path"])?;
-    let base_path = obj["basePath"].as_str().unwrap();
-    let root_path = obj["rootPath"].as_str().unwrap();
     if !base_path.starts_with('/') || !root_path.starts_with('/') {
         return Err(ProjectError::os("Write intent root must be absolute"));
     }
-    if let Some(orig) = obj["original"].as_str() {
-        base64::engine::general_purpose::STANDARD
-            .decode(orig.as_bytes())
-            .map_err(|_| ProjectError::os("Invalid original file encoding"))?;
-    }
+    let expected_original = match obj["original"].as_str() {
+        Some(orig) => Some(
+            base64::engine::general_purpose::STANDARD
+                .decode(orig.as_bytes())
+                .map_err(|_| ProjectError::os("Invalid original file encoding"))?,
+        ),
+        None => None,
+    };
+    Ok(ParsedWriteIntent {
+        staged_expected,
+        post_bytes,
+        post_digest,
+        expected_original,
+    })
+}
+
+/// Complete Draft202012 schema + base64 + path validation matching
+/// `contracts/project_write_intent_v1.schema.json`.
+pub fn wi_validate_record(record: &Value) -> ProjectResult<()> {
+    wi_parse_record(record)?;
     Ok(())
 }
 
@@ -496,29 +546,18 @@ pub fn wi_classify_decision(
     stage_b64: Option<&str>,
     stage_identity: Option<&[i64]>,
 ) -> ProjectResult<&'static str> {
-    wi_validate_record(record)?;
-    let staged_expected: Vec<i64> = record["stagedIdentity"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(Value::as_i64)
-        .collect();
-    let post_bytes = record["postBytes"].as_i64().unwrap() as usize;
-    let post_digest = record["postDigest"].as_str().unwrap();
+    let ParsedWriteIntent {
+        staged_expected,
+        post_bytes,
+        post_digest,
+        expected_original,
+    } = wi_parse_record(record)?;
 
     let current_bytes = match current_b64 {
         Some(s) => Some(
             base64::engine::general_purpose::STANDARD
                 .decode(s.as_bytes())
                 .map_err(|e| ProjectError::os(format!("bad current b64: {e}")))?,
-        ),
-        None => None,
-    };
-    let expected_original = match record["original"].as_str() {
-        Some(s) => Some(
-            base64::engine::general_purpose::STANDARD
-                .decode(s.as_bytes())
-                .map_err(|_| ProjectError::os("Invalid original file encoding"))?,
         ),
         None => None,
     };

@@ -26,7 +26,9 @@ fn count(value: &Value) -> Result<Option<u64>, Error> {
             if let Some(n) = n.as_i64() {
                 return Ok((n >= 0).then_some(n as u64));
             }
-            let n = n.as_f64().unwrap();
+            let Some(n) = n.as_f64() else {
+                return Err(Error::CounterOverflow);
+            };
             if n < 0.0 || n.fract() != 0.0 {
                 return Ok(None);
             }

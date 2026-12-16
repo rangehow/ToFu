@@ -67,23 +67,36 @@ pub fn validate_cron_expression(expression: &str) -> Result<[BTreeSet<i32>; 5], 
 }
 
 pub fn parse_field(field: &str, minimum: i32, maximum: i32) -> Result<BTreeSet<i32>, String> {
+    if minimum > maximum {
+        return Err(format!("Cron field must stay within {minimum}..{maximum}"));
+    }
     let mut values = BTreeSet::new();
     for raw in field.split(',') {
         let part = raw.trim();
+        if part.is_empty() {
+            return Err(format!("Cron field must stay within {minimum}..{maximum}"));
+        }
         if part == "*" {
             values.extend(minimum..=maximum);
-        } else if let Some(step) = part.strip_prefix("*/") {
-            let step = step
+        } else if let Some(step_raw) = part.strip_prefix("*/") {
+            if step_raw.contains('/') {
+                return Err("Cron step must be a positive integer".to_owned());
+            }
+            let step = step_raw
                 .parse::<i32>()
                 .map_err(|_| "Cron step must be a positive integer".to_owned())?;
             if step == 0 {
                 return Err("range() arg 3 must not be zero".to_owned());
             }
+            if step < 0 {
+                return Err("Cron step must be a positive integer".to_owned());
+            }
             let mut value = minimum;
-            if step > 0 {
-                while value <= maximum {
-                    values.insert(value);
-                    value += step;
+            while value <= maximum {
+                values.insert(value);
+                match value.checked_add(step) {
+                    Some(next) => value = next,
+                    None => break,
                 }
             }
         } else if part.contains('-') {
@@ -95,6 +108,15 @@ pub fn parse_field(field: &str, minimum: i32, maximum: i32) -> Result<BTreeSet<i
                     .map_err(|_| "Cron step must be a positive integer".to_owned())?,
                 None => 1,
             };
+            if pieces.next().is_some() {
+                return Err("Cron step must be a positive integer".to_owned());
+            }
+            if step == 0 {
+                return Err("range() arg 3 must not be zero".to_owned());
+            }
+            if step < 0 {
+                return Err("Cron step must be a positive integer".to_owned());
+            }
             let mut numbers = range_part.split('-');
             let start = numbers
                 .next()
@@ -106,29 +128,31 @@ pub fn parse_field(field: &str, minimum: i32, maximum: i32) -> Result<BTreeSet<i
                 .unwrap_or("")
                 .parse::<i32>()
                 .map_err(|_| format!("Cron field must stay within {minimum}..{maximum}"))?;
-            if numbers.next().is_some() {
+            if numbers.next().is_some()
+                || start < minimum
+                || start > maximum
+                || end < minimum
+                || end > maximum
+                || start > end
+            {
                 return Err(format!("Cron field must stay within {minimum}..{maximum}"));
             }
-            if step == 0 {
-                return Err("range() arg 3 must not be zero".to_owned());
-            }
             let mut value = start;
-            if step > 0 {
-                while value <= end {
-                    values.insert(value);
-                    value += step;
-                }
-            } else {
-                while value > end {
-                    values.insert(value);
-                    value += step;
+            while value <= end {
+                values.insert(value);
+                match value.checked_add(step) {
+                    Some(next) => value = next,
+                    None => break,
                 }
             }
         } else {
-            values.insert(
-                part.parse::<i32>()
-                    .map_err(|_| format!("Cron field must stay within {minimum}..{maximum}"))?,
-            );
+            let single = part
+                .parse::<i32>()
+                .map_err(|_| format!("Cron field must stay within {minimum}..{maximum}"))?;
+            if single < minimum || single > maximum {
+                return Err(format!("Cron field must stay within {minimum}..{maximum}"));
+            }
+            values.insert(single);
         }
     }
     Ok(values)
@@ -426,6 +450,35 @@ mod tests {
         assert_eq!(
             parse_field("x", 0, 59).unwrap_err(),
             "Cron field must stay within 0..59"
+        );
+        // Reject unbounded OOM ranges, negative steps, extra slashes, and out-of-bounds values.
+        assert_eq!(
+            parse_field("0-2147483647", 0, 59).unwrap_err(),
+            "Cron field must stay within 0..59"
+        );
+        assert_eq!(
+            parse_field("2147483647-0/-1", 0, 59).unwrap_err(),
+            "Cron step must be a positive integer"
+        );
+        assert_eq!(
+            parse_field("10-20/-1", 0, 59).unwrap_err(),
+            "Cron step must be a positive integer"
+        );
+        assert_eq!(
+            parse_field("*/-5", 0, 59).unwrap_err(),
+            "Cron step must be a positive integer"
+        );
+        assert_eq!(
+            parse_field("1-5/2/3", 0, 59).unwrap_err(),
+            "Cron step must be a positive integer"
+        );
+        assert_eq!(
+            parse_field("60", 0, 59).unwrap_err(),
+            "Cron field must stay within 0..59"
+        );
+        assert_eq!(
+            parse_field("0-59/2147483647", 0, 59).unwrap(),
+            BTreeSet::from([0])
         );
     }
 

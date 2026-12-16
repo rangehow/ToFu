@@ -5,7 +5,7 @@ use crate::routes::{
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response};
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::collections::BTreeMap;
 use tofu_resource_fabric::hub::{
     builtin_presets, filter_hub_items, summarize_hub, HubActionHint, HubCategory, HubHealthStatus,
@@ -18,6 +18,7 @@ use super::custom_items::list_custom_records;
 use super::snapshot_infra::{collect_browsers_and_proxies, collect_fabric_and_storage};
 use super::snapshot_services::collect_cloud_services;
 use super::snapshot_supply::collect_model_supply;
+use super::stats::{compute_inventory_stats, serialize_snapshot_with_stats};
 use super::{cloud_ops, require_read_owner, stat_home_disk};
 
 #[derive(Default)]
@@ -278,8 +279,10 @@ pub(super) async fn handle_snapshot(
         });
     }
 
-    // Compute summary on the full unfiltered inventory so pillar counts remain truthful
+    // Compute summary and structured inventory stats on the full unfiltered
+    // inventory so counts and health ratios remain truthful under any filter.
     let summary = summarize_hub(&items, highlights);
+    let stats = compute_inventory_stats(&items, &summary.highlights);
     if summary.highlights.domestic_drives == 0 && summary.highlights.cloud_drives == 0 {
         opportunities.push(ResourceOpportunity {
             id: "storage:connect_cn_drives".into(),
@@ -308,6 +311,6 @@ pub(super) async fn handle_snapshot(
         resilience: active_incidents,
         charter: Some(global_charter),
     };
-    let value = serde_json::to_value(snapshot).unwrap_or_else(|_| json!({}));
+    let value = serialize_snapshot_with_stats(snapshot, &stats);
     v4_conditional_read_response(method, headers, &value, request_id)
 }

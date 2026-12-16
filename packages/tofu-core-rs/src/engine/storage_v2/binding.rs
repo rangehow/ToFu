@@ -806,6 +806,38 @@ pub fn complete_worker_job(
         .map_err(storage_error)
 }
 
+struct Sha256Writer(Sha256);
+
+impl std::io::Write for Sha256Writer {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn streaming_command_id<T: serde::Serialize>(
+    identity: &StorageIdentity,
+    operation: &str,
+    input: &T,
+) -> String {
+    let mut sink = Sha256Writer(Sha256::new());
+    let tuple = (
+        identity.owner_user_id,
+        identity.conversation_id.as_str(),
+        identity.task_id.as_str(),
+        identity.turn_id.as_str(),
+        identity.attempt_id.as_str(),
+        operation,
+        input,
+    );
+    let _ = serde_json::to_writer(&mut sink, &tuple);
+    format!("engine:{}:{:x}", identity.attempt_id, sink.0.finalize())
+}
+
 impl StorageV2DurableStore {
     pub fn new(
         client: Arc<StorageV2Client>,
@@ -872,21 +904,7 @@ impl StorageV2DurableStore {
     }
 
     fn command_id(&self, operation: &str, input: &Value) -> String {
-        let bytes = serde_json::to_vec(&json!([
-            self.identity.owner_user_id,
-            self.identity.conversation_id,
-            self.identity.task_id,
-            self.identity.turn_id,
-            self.identity.attempt_id,
-            operation,
-            input,
-        ]))
-        .expect("JSON values serialize");
-        format!(
-            "engine:{}:{:x}",
-            self.identity.attempt_id,
-            Sha256::digest(bytes)
-        )
+        streaming_command_id(&self.identity, operation, input)
     }
 
     fn command(&self, operation: &str, payload: &Value, id: &str) -> Result<Value, StoreError> {
@@ -1254,7 +1272,10 @@ impl StorageV2DurableStore {
                 .map(|event| self.prepare_record(event, terminal))
                 .collect::<Result<Vec<_>, _>>()?;
             let payload = if entries.len() == 1 {
-                entries.into_iter().next().unwrap()
+                entries
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| refused("Prepared single turn event entry is missing"))?
             } else {
                 if terminal.is_some() || events.iter().any(|e| e["type"] == "tool_effect") {
                     return Err(refused("Barrier events cannot join a structural batch"));
@@ -1666,17 +1687,24 @@ impl DurableStore for StorageV2DurableStore {
         if !skipped_create {
             ensure_created()?;
         }
-        let mut receipt = checkpoint
+        let checkpoint_obj = checkpoint
             .as_object()
-            .ok_or_else(|| refused("Checkpoint must be a JSON object"))?
-            .clone();
-        let post = receipt
-            .remove("postMessages")
+            .ok_or_else(|| refused("Checkpoint must be a JSON object"))?;
+        let post = checkpoint_obj
+            .get("postMessages")
             .ok_or_else(|| refused("Checkpoint missing postMessages"))?;
         let msgs_after = post
             .as_array()
             .ok_or_else(|| refused("Checkpoint postMessages must be a JSON array"))?
             .len();
+        // Construct the receipt metadata map without cloning `postMessages`
+        // (which can be multi-MB) only to immediately remove it.
+        let mut receipt = Map::with_capacity(checkpoint_obj.len().saturating_sub(1));
+        for (key, value) in checkpoint_obj {
+            if key != "postMessages" {
+                receipt.insert(key.clone(), value.clone());
+            }
+        }
         let update = json!({
             "archive_id": self.archive.archive_id, "archive_scope": "", "user_id": self.identity.owner_user_id,
             "summary": "", "tokens_after": 0, "msgs_after": msgs_after,
@@ -1932,5 +1960,79 @@ impl DurableStore for StorageV2DurableStore {
                 .requeue(&self.identity, record, &format!("steer-requeue:{block}"))?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod streaming_command_id_tests {
+    use super::*;
+
+    fn legacy_command_id(identity: &StorageIdentity, operation: &str, input: &Value) -> String {
+        let bytes = serde_json::to_vec(&json!([
+            identity.owner_user_id,
+            identity.conversation_id,
+            identity.task_id,
+            identity.turn_id,
+            identity.attempt_id,
+            operation,
+            input,
+        ]))
+        .expect("JSON values serialize");
+        format!("engine:{}:{:x}", identity.attempt_id, Sha256::digest(bytes))
+    }
+
+    #[test]
+    fn streaming_command_id_matches_legacy_sha256_bit_for_bit() {
+        let identity = StorageIdentity {
+            owner_user_id: 42,
+            conversation_id: "conv-stream-\"quote\"-é-🚀".into(),
+            task_id: "task\\slash/id".into(),
+            turn_id: "turn-99".into(),
+            attempt_id: "att-7".into(),
+        };
+        let large_post: Vec<Value> = (0..64)
+            .map(|i| {
+                json!({
+                    "role": if i % 2 == 0 { "assistant" } else { "tool" },
+                    "content": format!("line {i}: unicode=中文\n\t\"escaped\"\\path"),
+                    "index": i,
+                    "ok": i % 3 != 0,
+                    "ratio": 0.25 * (i as f64),
+                    "meta": Value::Null,
+                })
+            })
+            .collect();
+        let payloads = [
+            json!({}),
+            json!({"empty": [], "nested": {"a": 1, "b": true, "c": null}}),
+            json!({
+                "archive_id": "arch-1",
+                "archive_scope": "",
+                "user_id": 42,
+                "summary": "",
+                "tokens_after": 0,
+                "msgs_after": large_post.len(),
+                "receipt": {
+                    "status": "completed",
+                    "turnId": "turn-99",
+                    "attemptId": "att-7",
+                    "resumeWitness": {"version": 1, "toolRoundCount": 32}
+                },
+                "post_messages": large_post,
+            }),
+        ];
+        for (idx, payload) in payloads.iter().enumerate() {
+            let op = if idx == 2 {
+                "compaction_archive.update_summary"
+            } else {
+                "turn.event.record"
+            };
+            let legacy = legacy_command_id(&identity, op, payload);
+            let streamed = streaming_command_id(&identity, op, payload);
+            assert_eq!(
+                streamed, legacy,
+                "streaming SHA-256 command_id diverged on payload #{idx}"
+            );
+        }
     }
 }

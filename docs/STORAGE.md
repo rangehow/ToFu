@@ -171,6 +171,90 @@ deleted. Each retained family has an explicit lifecycle owner and a
 measurement in `docs/STORAGE_OPERATIONS.md`; no new arbitrary size cap is added
 without an external contract or a correctness/liveness reason.
 
+### TofuDB steady-state RSS & online GC consolidation (2026-12-16)
+
+- **Problem**: Live observation of a 24.3M-block / 3,228-segment `tofu-db`
+  authority showed `RssAnon` doubling from `5.3 GB` at startup to `10.84 GB`
+  over 2 hours (spiking to `12.57 GB` mid-GC) alongside a monotonic `+0.5 MB`
+  per-epoch rise in `CatalogLocationTable` `resident_bytes` even while
+  `located_blocks` decreased, and an 11.4 s idle `consolidations=1`
+  (`reclaimed_blocks=1`) loop every 2 minutes:
+  1. `PayloadRouting::prefixes` (`packages/tofu-db/src/payload_routing.rs`)
+     duplicated full 104-byte `PayloadSegmentReference` structs per
+     `(u16 prefix, segment)` (~1.2–1.6 GB), and epoch-end budget refreshes
+     (`BlockStore::set_segment_index_cache_bytes` in
+     `packages/tofu-db/src/block.rs`) rebuilt a duplicate copy on every minor
+     `/proc/meminfo` fluctuation even when `read_indexes == false` could not
+     promote any fallback segment.
+  2. `BlockStore::evict_payloads_of_dropped_segments` and
+     `Engine::finish_segment_reclaim` admitted newly consolidated/dying
+     segments into `OpenSegmentCache`, `retain_segment_memberships` left
+     dropped indexes cached until retirement unlink, dead blocks were never
+     evicted from `DecodedPageCache`, `DecodedChunkCache`, or
+     `WholeBlobCache`, and superseded snapshots remained resident in
+     `QueryResultCache`.
+  3. `CatalogLocationTable::derive_location_table`
+     (`packages/tofu-db/src/payload_segment.rs`) left dropped segments
+     tombstoned in Run 0 until 50% dead while every consolidation appended a
+     new run (duplicating every relocated block until half-life) and did not
+     pre-size `added_entries`.
+  4. `OnlineGarbageCollector::scan_segment_window`
+     (`packages/tofu-db/src/authority_gc_online.rs`) fell back to scanning all
+     3,228 segments whenever even one page changed `mark_fingerprint`,
+     `retained_window` cloned the full segment-ID window alongside a
+     `BlockId`-duplicating `CandidateMarkIndex` (+1.84 GB transient spike),
+     `plan_consolidation` packed only a single format-bounded group per epoch
+     (~11 segments/epoch), and `build_consolidation_segment` performed
+     per-block `get_traversal` lookups.
+- **Decision** (zero tuning hyperparameters, exact invalidation & structural
+  bounds only):
+  1. Intern routed segments in `PayloadRouting` into `slots` indexed by
+     inline/2-byte `PrefixSlots` (`Single(u16)` / `Many(Vec<u16>)`) with
+     binary half-life shrinking on `unroute()`, and skip rebuilding
+     `PayloadRouting` in `set_segment_index_cache_bytes` whenever every
+     catalog segment is already covered and `routed_bytes <= budget`.
+  2. Use non-caching `visit_verified_index_block_ids` /
+     `verified_index_block_ids_and_lengths` in drop-eviction and
+     reclaim/consolidation commit paths, evict dropped segments immediately
+     from `OpenSegmentCache::entries`, actively evict GC-confirmed dead
+     `BlockId`s from `DecodedPageCache`, `DecodedChunkCache`, and
+     `WholeBlobCache`, prune superseded snapshots from `QueryResultCache`
+     (re-seeding `RepeatedKey` probation hints), stream
+     `SubtreeMarkStore::append_batch` in bounded 2 MiB chunks, and invoke
+     `reclaim_allocator_memory()` (`mi_collect(true)` / `malloc_trim(0)`)
+     after GC epochs and catalog-location replacements.
+  3. Keep pure catalog additions zero-copy (`Arc::clone`) in
+     `CatalogLocationTable::derive_location_table`, but compact any run that
+     actually drops a segment immediately into an exact-sized live run and
+     pre-size `added_entries` so `resident_bytes` decreases monotonically with
+     `located_blocks`.
+  4. Replace full-catalog re-scans on localized writes with exact
+     dirty-segment invalidation over
+     `(L_{N-1} △ L_N) ∪ (D_{N-1} △ D_N) ∪ manifest changes` via
+     `CatalogLocationTable::candidates` (retaining the previous delta spill in
+     `marks-prev/gc-runs` and guarding against aborted epochs via
+     `SubtreeMarkStore`'s `(instance_id, epoch_seq)`), borrow `segments`
+     directly in `CandidateMarkIndex<'_>` with 1-bit live bitsets (eliminating
+     `window.clone()` and 32-byte ID duplication), pack multiple disjoint
+     format-bounded `ConsolidationPlan` groups per epoch up to
+     `MAX_DEFERRED_RETIREMENTS` total victims, and read consolidation payloads
+     directly from opened victim segments.
+- **Alternatives considered**:
+  - *Hard-capping `block_cache_bytes` / `entity_page_cache_bytes` in
+    `resource_probe.rs`*: rejected — violates Principle 5 (arbitrary magic
+    caps) and existing linear-headroom cache scaling contracts; fixing exact
+    eviction, compact slot interning, and allocator arena purging solves the
+    actual growth without starving hot working sets.
+  - *Keeping 50% COW tombstoning on `CatalogLocationTable`*: rejected —
+    allowed monotonic `+50%` bloat under repeated consolidations even while
+    `located_blocks` shrank; compacting only runs that actually lose a segment
+    keeps pure-append writes zero-copy while guaranteeing zero tombstone
+    accumulation on GC drops.
+  - *Time-based or count-based segment-sweep sampling*: rejected — weakens
+    exact two-mark reclamation and introduces arbitrary hyperparameters; exact
+    symmetric-diff dirty-segment invalidation skips all untouched segments
+    with zero false negatives even under content-addressed deduplication.
+
 ## Failure contract
 
 Storage errors expose a stable code, retryability, retry delay and operation id

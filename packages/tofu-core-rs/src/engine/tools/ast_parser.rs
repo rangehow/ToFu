@@ -50,7 +50,7 @@ impl Language {
             "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "mts" | "cts" => Some(Self::TypeScript),
             "py" | "pyi" => Some(Self::Python),
             "go" => Some(Self::Go),
-            "c" | "cc" | "cpp" | "cxx" | "h" | "hh" | "hpp" | "hxx" => {
+            "c" | "cc" | "cpp" | "cxx" | "c++" | "h" | "hh" | "hpp" | "hxx" | "h++" => {
                 Some(Self::CLike(CLikeFlavor::CCpp))
             }
             "java" => Some(Self::CLike(CLikeFlavor::Java)),
@@ -249,69 +249,140 @@ impl ParsedFile {
     }
 }
 
-/// Extract contiguous doc-comment lines immediately preceding `start_line` (1-based).
+/// Extract contiguous doc-comment lines immediately preceding `start_line` (1-based),
+/// plus Python triple-quoted docstrings right after a `def`/`class` header.
 pub fn extract_doc_comment(source: &str, start_line: usize, lang: Language) -> Option<String> {
-    if start_line <= 1 {
+    let lines: Vec<&str> = source.lines().collect();
+    if lines.is_empty() || start_line == 0 {
         return None;
     }
-    let lines: Vec<&str> = source.lines().collect();
-    let mut idx = start_line
-        .saturating_sub(2)
-        .min(lines.len().saturating_sub(1));
     let mut collected = Vec::new();
-    let mut in_block = false;
-    loop {
-        let trimmed = lines[idx].trim();
-        let keep = match lang {
-            Language::Python => trimmed.starts_with('#') || trimmed.starts_with('@'),
-            Language::Rust => {
-                if trimmed.starts_with("///")
-                    || trimmed.starts_with("//")
-                    || trimmed.starts_with("#[")
-                {
-                    true
-                } else if trimmed.ends_with("*/") {
-                    in_block = true;
-                    true
-                } else if in_block {
-                    if trimmed.starts_with("/*") {
-                        in_block = false;
+    if start_line > 1 {
+        let mut idx = start_line
+            .saturating_sub(2)
+            .min(lines.len().saturating_sub(1));
+        let mut in_block = false;
+        loop {
+            let trimmed = lines[idx].trim();
+            let keep = match lang {
+                Language::Python => trimmed.starts_with('#') || trimmed.starts_with('@'),
+                Language::Rust => {
+                    if trimmed.starts_with("///")
+                        || trimmed.starts_with("//")
+                        || trimmed.starts_with("#[")
+                    {
+                        true
+                    } else if trimmed.ends_with("*/") {
+                        in_block = true;
+                        true
+                    } else if in_block {
+                        if trimmed.starts_with("/*") {
+                            in_block = false;
+                        }
+                        true
+                    } else {
+                        false
                     }
-                    true
-                } else {
-                    false
                 }
-            }
-            _ => {
-                if trimmed.starts_with("//") || trimmed.starts_with('@') {
-                    true
-                } else if trimmed.ends_with("*/") {
-                    in_block = true;
-                    true
-                } else if in_block {
-                    if trimmed.starts_with("/*") {
-                        in_block = false;
+                _ => {
+                    if trimmed.starts_with("//") || trimmed.starts_with('@') {
+                        true
+                    } else if trimmed.ends_with("*/") {
+                        in_block = true;
+                        true
+                    } else if in_block {
+                        if trimmed.starts_with("/*") {
+                            in_block = false;
+                        }
+                        true
+                    } else {
+                        false
                     }
-                    true
-                } else {
-                    false
                 }
+            };
+            if !keep {
+                break;
             }
-        };
-        if !keep {
-            break;
+            collected.push(trimmed.to_owned());
+            if idx == 0 {
+                break;
+            }
+            idx -= 1;
         }
-        collected.push(trimmed);
-        if idx == 0 {
-            break;
-        }
-        idx -= 1;
+        collected.reverse();
     }
+
+    if lang == Language::Python {
+        if let Some(doc) = extract_python_docstring(&lines, start_line) {
+            collected.push(doc);
+        }
+    }
+
     if collected.is_empty() {
         return None;
     }
-    collected.reverse();
     Some(collected.join("\n"))
+}
+
+fn extract_python_docstring(lines: &[&str], start_line: usize) -> Option<String> {
+    // Advance past a potentially multi-line `def`/`class` signature ending in `:`.
+    let mut idx = start_line.saturating_sub(1);
+    while idx < lines.len() {
+        let trimmed = lines[idx].trim();
+        let code_part = trimmed.split('#').next().unwrap_or("").trim_end();
+        idx += 1;
+        if code_part.ends_with(':') {
+            break;
+        }
+        if idx > start_line + 16 {
+            return None;
+        }
+    }
+    while idx < lines.len() && lines[idx].trim().is_empty() {
+        idx += 1;
+    }
+    let first = lines.get(idx)?.trim();
+    let (quote, rest) = if let Some(r) = first
+        .strip_prefix("\"\"\"")
+        .or_else(|| first.strip_prefix("r\"\"\""))
+        .or_else(|| first.strip_prefix("f\"\"\""))
+    {
+        ("\"\"\"", r)
+    } else {
+        let r = first
+            .strip_prefix("'''")
+            .or_else(|| first.strip_prefix("r'''"))
+            .or_else(|| first.strip_prefix("f'''"))?;
+        ("'''", r)
+    };
+    if let Some(end_pos) = rest.find(quote) {
+        let body = rest[..end_pos].trim();
+        return (!body.is_empty()).then(|| body.to_owned());
+    }
+    let mut parts = Vec::new();
+    if !rest.trim().is_empty() {
+        parts.push(rest.trim().to_owned());
+    }
+    idx += 1;
+    while idx < lines.len() {
+        let t = lines[idx].trim();
+        if let Some(end_pos) = t.find(quote) {
+            let tail = t[..end_pos].trim();
+            if !tail.is_empty() {
+                parts.push(tail.to_owned());
+            }
+            break;
+        }
+        if !t.is_empty() {
+            parts.push(t.to_owned());
+        }
+        idx += 1;
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("\n"))
+    }
 }
 
 /// Parse source text in `lang` into a structured `ParsedFile`.
@@ -503,7 +574,8 @@ fn check_python_structure(source: &str, tokens: &[Token], diags: &mut Vec<Syntax
                     col: 1,
                     message: format!("expected an indented block after `:` on line {header_line}"),
                 });
-                while indent_stack.len() > 1 && *indent_stack.last().unwrap() > indent {
+                while indent_stack.len() > 1 && indent_stack.last().is_some_and(|&top| top > indent)
+                {
                     indent_stack.pop();
                 }
             } else {
@@ -519,7 +591,8 @@ fn check_python_structure(source: &str, tokens: &[Token], diags: &mut Vec<Syntax
                 });
                 indent_stack.push(indent);
             } else if indent < top {
-                while indent_stack.len() > 1 && *indent_stack.last().unwrap() > indent {
+                while indent_stack.len() > 1 && indent_stack.last().is_some_and(|&top| top > indent)
+                {
                     indent_stack.pop();
                 }
                 if *indent_stack.last().unwrap_or(&0) != indent {
@@ -1239,10 +1312,14 @@ fn lex_brace_lang_with_diags(
         // Identifiers
         if is_ident_start(b, lang) {
             let start = i;
-            let ch = source[i..].chars().next().unwrap();
+            let Some(ch) = source[i..].chars().next() else {
+                break;
+            };
             i += ch.len_utf8();
             while i < n && is_ident_continue(bytes[i], lang) {
-                let ch = source[i..].chars().next().unwrap();
+                let Some(ch) = source[i..].chars().next() else {
+                    break;
+                };
                 i += ch.len_utf8();
             }
             push_tok(&mut tokens, source, line_idx, TokenKind::Ident, start, i);
@@ -1367,7 +1444,9 @@ fn lex_brace_lang_with_diags(
         }
 
         // Single ASCII punctuation
-        let ch = source[i..].chars().next().unwrap();
+        let Some(ch) = source[i..].chars().next() else {
+            break;
+        };
         let next_i = i + ch.len_utf8();
         push_tok(
             &mut tokens,
@@ -1427,7 +1506,9 @@ fn try_lex_rust_prefixed(source: &str, i: usize) -> Option<(TokenKind, usize, bo
         if plen == 1 && hashes == 1 && j < n && is_ident_start(bytes[j], Language::Rust) {
             let mut k = j;
             while k < n && is_ident_continue(bytes[k], Language::Rust) {
-                let ch = source[k..].chars().next().unwrap();
+                let Some(ch) = source[k..].chars().next() else {
+                    break;
+                };
                 k += ch.len_utf8();
             }
             return Some((TokenKind::Ident, k, true));
@@ -1507,7 +1588,9 @@ fn lex_rust_apostrophe(source: &str, i: usize) -> Option<(TokenKind, usize, bool
     if is_ident_start(bytes[i + 1], Language::Rust) {
         let mut j = i + 1;
         while j < n && is_ident_continue(bytes[j], Language::Rust) {
-            let ch = source[j..].chars().next().unwrap();
+            let Some(ch) = source[j..].chars().next() else {
+                break;
+            };
             j += ch.len_utf8();
         }
         return Some((TokenKind::Lifetime, j, true));
@@ -1774,10 +1857,14 @@ fn lex_python_with_diags(
         // Identifiers
         if is_ident_start(b, Language::Python) {
             let start = i;
-            let ch = source[i..].chars().next().unwrap();
+            let Some(ch) = source[i..].chars().next() else {
+                break;
+            };
             i += ch.len_utf8();
             while i < n && is_ident_continue(bytes[i], Language::Python) {
-                let ch = source[i..].chars().next().unwrap();
+                let Some(ch) = source[i..].chars().next() else {
+                    break;
+                };
                 i += ch.len_utf8();
             }
             push_tok(&mut tokens, source, line_idx, TokenKind::Ident, start, i);
@@ -1814,7 +1901,9 @@ fn lex_python_with_diags(
             _ => {}
         }
 
-        let ch = source[i..].chars().next().unwrap();
+        let Some(ch) = source[i..].chars().next() else {
+            break;
+        };
         let next_i = i + ch.len_utf8();
         push_tok(
             &mut tokens,
@@ -2305,16 +2394,16 @@ fn strip_comments_in_header(raw: &str, lang: Language) -> String {
     let mut out = String::with_capacity(n);
     let mut i = 0usize;
     let mut in_str: Option<u8> = None;
-    while i < n {
+    while let Some(ch) = raw[i..].chars().next() {
         let b = bytes[i];
         if let Some(q) = in_str {
-            let ch = raw[i..].chars().next().unwrap();
             out.push(ch);
-            if b == b'\\' && i + 1 < n {
-                let next_ch = raw[i + 1..].chars().next().unwrap();
-                out.push(next_ch);
-                i += 1 + next_ch.len_utf8();
-                continue;
+            if b == b'\\' {
+                if let Some(next_ch) = raw[i + 1..].chars().next() {
+                    out.push(next_ch);
+                    i += 1 + next_ch.len_utf8();
+                    continue;
+                }
             }
             if b == q {
                 in_str = None;
@@ -2360,7 +2449,6 @@ fn strip_comments_in_header(raw: &str, lang: Language) -> String {
                 continue;
             }
         }
-        let ch = raw[i..].chars().next().unwrap();
         out.push(ch);
         i += ch.len_utf8();
     }
@@ -4087,21 +4175,16 @@ fn parse_python(
     let mut pending_decorator_start: Option<(usize, usize)> = None; // (line, byte)
 
     for (indent, line_toks) in &lines {
-        if line_toks.is_empty() {
+        let (Some(&line_first), Some(&line_last)) = (line_toks.first(), line_toks.last()) else {
             continue;
-        }
-        let line_first = line_toks[0];
-        let line_last = *line_toks.last().unwrap();
+        };
 
         // Close any active Python blocks with indent >= current line's indent
-        while let Some(top) = scopes.last() {
-            if top.indent >= *indent {
-                let closed = scopes.pop().unwrap();
+        while scopes.last().is_some_and(|top| top.indent >= *indent) {
+            if let Some(closed) = scopes.pop() {
                 let sym = &mut symbols[closed.sym_idx];
                 sym.end_line = last_code_end_line.max(sym.start_line);
                 sym.end_byte = last_code_end_byte.max(sym.end_byte);
-            } else {
-                break;
             }
         }
 

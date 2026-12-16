@@ -267,18 +267,21 @@ pub fn turns_with_lazy_tool_results(
             };
             let content_chars = content.map(|s| s.chars().count()).unwrap_or(0);
             let max_chars = content_chars.max(output_chars);
-            if round_record.get("status").and_then(Value::as_str) != Some("done")
-                || !supported_tool(&round_record)
-                || content.is_none()
-                || max_chars <= MIN_LAZY_CHARS
-                || call_id.is_empty()
-                || counts.get(&call_id).copied().unwrap_or(0) != 1
-                || nonreferenced_ids.contains(&call_id)
+            let content_str = if round_record.get("status").and_then(Value::as_str) == Some("done")
+                && supported_tool(&round_record)
+                && max_chars > MIN_LAZY_CHARS
+                && !call_id.is_empty()
+                && counts.get(&call_id).copied().unwrap_or(0) == 1
+                && !nonreferenced_ids.contains(&call_id)
             {
+                content.map(str::to_owned)
+            } else {
+                None
+            };
+            let Some(content_str) = content_str else {
                 next_rounds.push(Value::Object(round_record));
                 continue;
-            }
-            let content_str = content.unwrap().to_owned();
+            };
             let mut lazy = round_record;
             lazy.remove("toolContent");
             if command {
@@ -562,14 +565,17 @@ pub fn tool_result_from_turn(
         .get("toolCallId")
         .and_then(Value::as_str)
         .unwrap_or("");
-    let content = round_record.get("toolContent").and_then(Value::as_str);
-    if round_record.get("status").and_then(Value::as_str) != Some("done")
-        || !supported_tool(round_record)
-        || content.is_none()
-        || call_id.is_empty()
-    {
+    let Some(content) = round_record
+        .get("toolContent")
+        .and_then(Value::as_str)
+        .filter(|_| {
+            round_record.get("status").and_then(Value::as_str) == Some("done")
+                && supported_tool(round_record)
+                && !call_id.is_empty()
+        })
+    else {
         return Err(ToolResultError::NotFound);
-    }
+    };
     let mut out = Map::new();
     out.insert("ok".to_owned(), Value::Bool(true));
     out.insert(
@@ -587,10 +593,7 @@ pub fn tool_result_from_turn(
         "projectionRevision".to_owned(),
         Value::from(current_revision),
     );
-    out.insert(
-        "toolContent".to_owned(),
-        Value::String(content.unwrap().to_owned()),
-    );
+    out.insert("toolContent".to_owned(), Value::String(content.to_owned()));
     let tool_name = round_record
         .get("toolName")
         .and_then(Value::as_str)
@@ -641,15 +644,13 @@ pub fn plan_effect_row_inspection(
 ) -> Value {
     let empty = Vec::new();
     let arr = rows.as_array().unwrap_or(&empty);
-    let matches: Vec<&Map<String, Value>> = arr
+    let matches: Vec<(&Map<String, Value>, &Map<String, Value>)> = arr
         .iter()
         .filter_map(Value::as_object)
-        .filter(|row| {
-            row.get("executionEffect")
-                .and_then(Value::as_object)
-                .and_then(|e| e.get("operationId"))
-                .and_then(Value::as_str)
-                == Some(operation_id)
+        .filter_map(|row| {
+            let effect = row.get("executionEffect").and_then(Value::as_object)?;
+            (effect.get("operationId").and_then(Value::as_str) == Some(operation_id))
+                .then_some((row, effect))
         })
         .collect();
     if matches.is_empty() {
@@ -658,19 +659,17 @@ pub fn plan_effect_row_inspection(
     if matches.len() != 1 {
         return json!({"status": "verdict", "outcome": "unknown", "reason": "evidence_conflict"});
     }
-    let row = matches[0];
-    let effect = row
-        .get("executionEffect")
+    let (row, effect) = matches[0];
+    let Some(ref_obj) = effect
+        .get("reconciliation")
         .and_then(Value::as_object)
-        .unwrap();
-    let reference = effect.get("reconciliation").and_then(Value::as_object);
-    if effect.get("scope").and_then(Value::as_str) != Some(expected_scope)
-        || row.get("toolName").and_then(Value::as_str) != Some("write_file")
-        || reference.is_none()
-    {
+        .filter(|_| {
+            effect.get("scope").and_then(Value::as_str) == Some(expected_scope)
+                && row.get("toolName").and_then(Value::as_str) == Some("write_file")
+        })
+    else {
         return json!({"status": "verdict", "outcome": "unknown", "reason": "unsupported"});
-    }
-    let ref_obj = reference.unwrap();
+    };
     let ref_val = Value::Object(ref_obj.clone());
     if let Some(set) = schema_set {
         if set

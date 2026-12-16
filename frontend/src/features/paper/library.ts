@@ -3,6 +3,16 @@ import { destroyVideoRuntime } from './video-runtime';
 import { featureRegistry } from '../../feature-registry';
 import { escapeHtml as escape } from '../../html-safety';
 import { clearLitContainer, html, nothing, repeat, safeLitRender, type TemplateResult } from './lit-render';
+import {
+  clearActiveProjectPaper,
+  getActiveProjectPaper,
+  openProjectInPaperMode,
+} from './project-bridge';
+import {
+  fetchPaperProjectsList,
+  getCachedPaperProjects,
+  type PaperProjectSummary,
+} from './project-overview-client';
 
 import {
   readBrowserStorage,
@@ -724,7 +734,63 @@ export function deletePaperEntry(id: string): void {
   shared._updatePaperTitles?.();
 }
 
+export async function loadPaperProjects(force = false): Promise<PaperProjectSummary[]> {
+  const list = await fetchPaperProjectsList({ force });
+  renderPaperLibrary();
+  return list;
+}
+
+function projectPapersSwitcherTemplate(): TemplateResult | typeof nothing {
+  const projects = getCachedPaperProjects() ?? [];
+  if (!projects.length) return nothing;
+  const activeProjId = getActiveProjectPaper()?.overview.project_id ?? '';
+  return html`<div class="paper-proj-switcher" data-paper-project-switcher="true">
+    <div class="paper-proj-switcher-head">
+      <span>${translate('paper.projectSwitcher.title', 'Project Papers')}</span>
+      <span class="paper-proj-switcher-count">${projects.length}</span>
+    </div>
+    ${repeat(
+      projects,
+      (proj) => proj.project_id,
+      (proj) => {
+        const active = proj.project_id === activeProjId;
+        const metaParts = [
+          proj.project_name,
+          proj.venue_hint || '',
+          proj.page_count > 0 ? translate('paper.showcase.pagesCount', `${proj.page_count}p`, { count: proj.page_count }) : '',
+          proj.manuscript_count > 1
+            ? translate('paper.projectSwitcher.manuscriptsCount', `${proj.manuscript_count} manuscripts`, { count: proj.manuscript_count })
+            : '',
+        ].filter(Boolean);
+        return html`<button
+          type="button"
+          class=${`paper-proj-item${active ? ' active' : ''}`}
+          data-project-id=${proj.project_id}
+          title=${`${proj.title} (${proj.project_path})`}
+          @click=${() => openProjectInPaperMode({
+            projectPath: proj.project_path,
+            projectId: proj.project_id,
+            manuscriptId: proj.manuscript_id,
+            page: proj.page_count > 0 ? 1 : null,
+            tab: 'overview',
+          })}
+        >
+          <span class="paper-proj-dot" data-status=${proj.compile_status} aria-hidden="true"></span>
+          <span class="paper-proj-info">
+            <span class="paper-proj-title">${proj.title}</span>
+            <span class="paper-proj-meta">${metaParts.join(' · ')}</span>
+          </span>
+          ${proj.open_blocker_count > 0
+            ? html`<span class="paper-proj-blocker">${proj.open_blocker_count}</span>`
+            : nothing}
+        </button>`;
+      },
+    )}
+  </div>`;
+}
+
 export async function openPaperEntry(entry: PaperEntry): Promise<void> {
+  clearActiveProjectPaper();
   const generation = ++openGeneration;
   const previousActive = getActivePaperEntry();
   const hydrated = await hydratePaperEntry(entry);
@@ -870,7 +936,8 @@ export function renderPaperLibrary(): void {
   }
   if (papers.length === 0) {
     safeLitRender(
-      html`${paperFolderBarTemplate()}
+      html`${projectPapersSwitcherTemplate()}
+        ${paperFolderBarTemplate()}
         <div class="paper-lib-empty">
           <svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" opacity="0.3" aria-hidden="true">
             <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
@@ -923,7 +990,8 @@ export function renderPaperLibrary(): void {
     }
   });
   safeLitRender(
-    html`${paperFolderBarTemplate()}
+    html`${projectPapersSwitcherTemplate()}
+      ${paperFolderBarTemplate()}
       ${repeat(
         folders,
         (folder) => folder.id,
@@ -1049,7 +1117,10 @@ export function formatPaperDate(timestamp?: number): string {
     return `${date.getHours().toString().padStart(2, '0')}:`
       + date.getMinutes().toString().padStart(2, '0');
   }
-  if (difference < 86400000 * 7) return `${Math.floor(difference / 86400000)}d ago`;
+  if (difference < 86400000 * 7) {
+    const days = Math.floor(difference / 86400000);
+    return translate('paper.daysAgo', `${days}d ago`, { count: days });
+  }
   return `${date.getMonth() + 1}/${date.getDate()}`;
 }
 

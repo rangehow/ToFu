@@ -5341,3 +5341,52 @@ fn bench_p3_concurrent_block_cache_and_segment_pack() {
     );
     drop(batch);
 }
+
+#[test]
+fn payload_routing_uses_compact_slots_shrinks_on_unroute_and_skips_redundant_rebuilds() {
+    let vfs = DeterministicVfs::new(None);
+    let store = simulated_store(&vfs);
+    store.set_cache_capacity_bytes(0).unwrap();
+    store
+        .set_segment_index_cache_bytes(128 * 1024 * 1024)
+        .unwrap();
+    let (references, probes) = full_range_catalog(&store, 32, 256);
+    store
+        .install_payload_manifest(PayloadManifest::new(references.clone()).unwrap())
+        .unwrap();
+
+    let full_bytes = store.payload_routing_resident_bytes_for_test();
+    let naive_104b_prefix_bytes = 32 * 256 * std::mem::size_of::<PayloadSegmentReference>();
+    assert!(
+        full_bytes > 0 && full_bytes < naive_104b_prefix_bytes / 2,
+        "interned u16 slot routing ({full_bytes} B) must stay far smaller than storing full 104-byte segment references per prefix ({naive_104b_prefix_bytes} B)"
+    );
+
+    // Fluctuating host headroom that still fits existing routes must NEVER
+    // trigger a full PayloadRouting::build copy when read_indexes == false.
+    crate::payload_routing::route_counters::take_prefix_route_writes();
+    store
+        .set_segment_index_cache_bytes(120 * 1024 * 1024)
+        .unwrap();
+    store
+        .set_segment_index_cache_bytes(126 * 1024 * 1024)
+        .unwrap();
+    assert_eq!(
+        crate::payload_routing::route_counters::take_prefix_route_writes(),
+        0,
+        "budget refreshes that keep all routed segments within budget must not rebuild PayloadRouting"
+    );
+
+    // Dropping 30 of 32 segments must shrink routing allocations and keep the
+    // remaining 2 segments resolvable.
+    store
+        .install_payload_manifest(PayloadManifest::new(references[..2].to_vec()).unwrap())
+        .unwrap();
+    let shrunk_bytes = store.payload_routing_resident_bytes_for_test();
+    assert!(
+        shrunk_bytes < full_bytes / 2,
+        "dropping 30 of 32 segments must reclaim routing memory (before={full_bytes}, after={shrunk_bytes})"
+    );
+    assert!(store.get(probes[0]).is_ok());
+    assert!(store.get(probes[1]).is_ok());
+}

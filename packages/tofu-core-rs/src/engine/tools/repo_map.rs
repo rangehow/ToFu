@@ -15,13 +15,19 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::UNIX_EPOCH;
 
 use serde_json::{json, Value};
+use tofu_harness_index::{HybridDoc, HybridIndex, HybridQuery, IndexScope, MemKv};
 use tofu_project::read_tools_core::{gitignore_match, load_gitignore_patterns};
 use tofu_resource_fabric::workspace_directory::ignored_directory;
 
-use super::ast_parser::{parse_file, ImportEdge, Language, ParsedFile, SymbolKind, SymbolNode};
+use super::ast_parser::{
+    extract_doc_comment, parse_file, ImportEdge, Language, ParsedFile, SymbolKind, SymbolNode,
+};
 use super::fs_ops::{looks_binary, resolve_confined_path, workspace_relative_display};
+use super::search::glob_matches;
 
 #[derive(Debug, Clone)]
 pub struct SymbolDef {
@@ -127,42 +133,465 @@ fn collect_source_files_rec(
     }
 }
 
+/// Exact per-file freshness stamp `(mtime_ns, byte_len)` for zero-TTL
+/// incremental AST and `tofu-harness-index` symbol-index invalidation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FileStamp {
+    pub mtime_ns: i128,
+    pub byte_len: u64,
+}
+
+fn file_stamp_from_meta(meta: &fs::Metadata) -> FileStamp {
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .map(|t| match t.duration_since(UNIX_EPOCH) {
+            Ok(d) => d.as_nanos() as i128,
+            Err(err) => -(err.duration().as_nanos() as i128),
+        })
+        .unwrap_or(0);
+    FileStamp {
+        mtime_ns,
+        byte_len: meta.len(),
+    }
+}
+
+/// Ranked codebase symbol search hit returned by [`search_workspace_symbols`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct SymbolSearchHit {
+    pub rel: String,
+    pub start_line: usize,
+    pub end_line: usize,
+    pub kind: String,
+    pub name: String,
+    pub qualified_name: String,
+    pub signature: String,
+    pub doc_preview: Option<String>,
+    pub score: f64,
+    pub matched_terms: Vec<String>,
+}
+
+struct CachedAstFile {
+    stamp: FileStamp,
+    language: Language,
+    entry: Arc<IndexedSourceFile>,
+    symbol_doc_ids: Vec<String>,
+}
+
+struct WorkspaceAstCache {
+    files: HashMap<PathBuf, CachedAstFile>,
+    kv: MemKv,
+    symbol_index: HybridIndex,
+    symbol_doc_count: usize,
+    parse_count: u64,
+}
+
+impl WorkspaceAstCache {
+    fn new() -> Self {
+        let scope =
+            IndexScope::from_prefix(b"tofu/code_symbols".to_vec()).expect("static scope prefix");
+        Self {
+            files: HashMap::new(),
+            kv: MemKv::new(),
+            symbol_index: HybridIndex::cosine(scope),
+            symbol_doc_count: 0,
+            parse_count: 0,
+        }
+    }
+
+    fn delete_file_symbol_docs(&mut self, doc_ids: &[String]) {
+        for doc_id in doc_ids {
+            if self
+                .symbol_index
+                .delete(&mut self.kv, doc_id)
+                .unwrap_or(false)
+            {
+                self.symbol_doc_count = self.symbol_doc_count.saturating_sub(1);
+            }
+        }
+    }
+
+    fn remove_cached_file(&mut self, path: &Path) {
+        if let Some(old) = self.files.remove(path) {
+            self.delete_file_symbol_docs(&old.symbol_doc_ids);
+        }
+    }
+
+    fn index_file_symbols(&mut self, entry: &IndexedSourceFile) -> Vec<String> {
+        let mut import_tokens: Vec<&str> = Vec::new();
+        let mut seen_imports: HashSet<&str> = HashSet::new();
+        for imp in &entry.parsed.imports {
+            if !imp.raw_path.is_empty() && seen_imports.insert(imp.raw_path.as_str()) {
+                import_tokens.push(imp.raw_path.as_str());
+            }
+            for name in &imp.imported_names {
+                if !name.is_empty() && name != "*" && seen_imports.insert(name.as_str()) {
+                    import_tokens.push(name.as_str());
+                }
+            }
+        }
+        let imports_summary = import_tokens.join(" ");
+        let namespace = entry.parsed.language.name().to_owned();
+
+        let mut doc_ids = Vec::with_capacity(entry.parsed.symbols.len());
+        let mut docs = Vec::with_capacity(entry.parsed.symbols.len());
+        for (sym_idx, sym) in entry.parsed.symbols.iter().enumerate() {
+            let safe_rel = entry.rel.replace('\0', "_");
+            let doc_id = format!("{safe_rel}#{}#{sym_idx}", sym.start_line);
+            let doc_comment =
+                extract_doc_comment(&entry.source, sym.start_line, entry.parsed.language);
+            let doc_preview = doc_comment.as_deref().and_then(clean_doc_preview);
+
+            let mut text = String::new();
+            text.push_str(&sym.qualified_name);
+            text.push(' ');
+            if sym.name != sym.qualified_name {
+                text.push_str(&sym.name);
+                text.push(' ');
+            }
+            text.push_str(sym.kind.label());
+            text.push(' ');
+            text.push_str(&sym.signature);
+            if let Some(ref doc) = doc_comment {
+                text.push('\n');
+                text.push_str(doc);
+            }
+            text.push('\n');
+            text.push_str(&entry.rel);
+            if !imports_summary.is_empty() {
+                text.push('\n');
+                text.push_str(&imports_summary);
+            }
+
+            let metadata = json!({
+                "rel": entry.rel,
+                "name": sym.name,
+                "qualified_name": sym.qualified_name,
+                "kind": sym.kind.label(),
+                "start_line": sym.start_line,
+                "end_line": sym.end_line,
+                "signature": sym.signature,
+                "doc": doc_preview,
+            });
+
+            doc_ids.push(doc_id.clone());
+            docs.push(HybridDoc {
+                id: doc_id,
+                text,
+                embedding: None,
+                namespace: namespace.clone(),
+                metadata,
+                created_at_ms: 0,
+            });
+        }
+
+        if !docs.is_empty() && self.symbol_index.upsert_batch(&mut self.kv, &docs).is_ok() {
+            self.symbol_doc_count = self.symbol_doc_count.saturating_add(docs.len());
+            return doc_ids;
+        }
+        Vec::new()
+    }
+}
+
+fn clean_doc_preview(raw: &str) -> Option<String> {
+    for line in raw.lines() {
+        let trimmed = line
+            .trim()
+            .trim_start_matches("///")
+            .trim_start_matches("//!")
+            .trim_start_matches("//")
+            .trim_start_matches("/*")
+            .trim_end_matches("*/")
+            .trim_start_matches('*')
+            .trim_start_matches('#')
+            .trim();
+        if trimmed.is_empty() || trimmed.starts_with('[') || trimmed.starts_with('@') {
+            continue;
+        }
+        let clipped: String = trimmed.chars().take(120).collect();
+        return Some(clipped);
+    }
+    None
+}
+
+fn workspace_ast_caches() -> &'static Mutex<HashMap<PathBuf, Arc<Mutex<WorkspaceAstCache>>>> {
+    static CACHES: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<WorkspaceAstCache>>>>> =
+        OnceLock::new();
+    CACHES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn get_workspace_ast_cache(canonical_root: &Path) -> Arc<Mutex<WorkspaceAstCache>> {
+    let mut map = workspace_ast_caches()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    // `ResourceClass::Retention` hygiene: drop caches for deleted worktrees/directories.
+    map.retain(|root, _| root.is_dir());
+    Arc::clone(
+        map.entry(canonical_root.to_path_buf())
+            .or_insert_with(|| Arc::new(Mutex::new(WorkspaceAstCache::new()))),
+    )
+}
+
+/// `ResourceClass::Retention` cleanup: evict AST & symbol caches belonging to
+/// workspace/worktree directories that no longer exist on disk.
+pub fn prune_ast_caches() -> usize {
+    let mut map = workspace_ast_caches()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let before = map.len();
+    map.retain(|root, _| root.is_dir());
+    before.saturating_sub(map.len())
+}
+
+/// Cumulative count of per-file AST parses performed for `workspace` in the
+/// incremental `FileStamp` cache (useful for telemetry and deterministic tests).
+pub fn ast_cache_parse_count(workspace: &Path) -> u64 {
+    let Ok(canonical_root) = fs::canonicalize(workspace) else {
+        return 0;
+    };
+    let map = workspace_ast_caches()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let Some(cache_arc) = map.get(&canonical_root).cloned() else {
+        return 0;
+    };
+    drop(map);
+    let cache = cache_arc.lock().unwrap_or_else(|e| e.into_inner());
+    cache.parse_count
+}
+
+fn sync_workspace_ast_cache(
+    canonical_root: &Path,
+    scope_dir: &Path,
+    focus: Option<&str>,
+) -> Vec<Arc<IndexedSourceFile>> {
+    let root = fs::canonicalize(canonical_root).unwrap_or_else(|_| canonical_root.to_path_buf());
+    let canonical_scope = fs::canonicalize(scope_dir).unwrap_or_else(|_| scope_dir.to_path_buf());
+    let source_files = collect_workspace_source_files(&root, &canonical_scope);
+    let focus_lower = focus
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_lowercase);
+
+    let cache_arc = get_workspace_ast_cache(&root);
+    let mut cache = cache_arc.lock().unwrap_or_else(|e| e.into_inner());
+
+    let mut seen_paths: HashSet<PathBuf> = HashSet::with_capacity(source_files.len());
+    let mut matched: Vec<Arc<IndexedSourceFile>> = Vec::with_capacity(source_files.len());
+
+    for (path, lang) in source_files {
+        let Ok(meta) = fs::metadata(&path) else {
+            cache.remove_cached_file(&path);
+            continue;
+        };
+        let stamp = file_stamp_from_meta(&meta);
+        seen_paths.insert(path.clone());
+
+        let cached_hit = cache.files.get(&path).and_then(|cached| {
+            (cached.stamp == stamp && cached.language == lang).then(|| Arc::clone(&cached.entry))
+        });
+
+        let entry_arc = if let Some(hit) = cached_hit {
+            hit
+        } else {
+            let Ok(bytes) = fs::read(&path) else {
+                cache.remove_cached_file(&path);
+                continue;
+            };
+            if looks_binary(&bytes) {
+                cache.remove_cached_file(&path);
+                continue;
+            }
+            let rel = workspace_relative_display(&root, &path);
+            let source = String::from_utf8_lossy(&bytes).into_owned();
+            let parsed = parse_file(&source, lang);
+            cache.parse_count = cache.parse_count.saturating_add(1);
+            cache.remove_cached_file(&path);
+
+            let entry = Arc::new(IndexedSourceFile {
+                path: path.clone(),
+                rel,
+                source,
+                parsed,
+            });
+            let symbol_doc_ids = cache.index_file_symbols(&entry);
+            cache.files.insert(
+                path.clone(),
+                CachedAstFile {
+                    stamp,
+                    language: lang,
+                    entry: Arc::clone(&entry),
+                    symbol_doc_ids,
+                },
+            );
+            entry
+        };
+
+        if let Some(ref f) = focus_lower {
+            if !entry_arc.rel.to_lowercase().contains(f) {
+                continue;
+            }
+        }
+        matched.push(entry_arc);
+    }
+
+    // Evict any cached entries within `canonical_scope` that were deleted or became ignored.
+    let stale_paths: Vec<PathBuf> = cache
+        .files
+        .keys()
+        .filter(|p| {
+            (p.as_path() == canonical_scope.as_path() || p.starts_with(&canonical_scope))
+                && !seen_paths.contains(*p)
+        })
+        .cloned()
+        .collect();
+    for stale in stale_paths {
+        cache.remove_cached_file(&stale);
+    }
+
+    matched
+}
+
 /// Parse every readable UTF-8 non-binary workspace source file under `scope_dir`
-/// into an AST index (respecting optional `focus` path substring filter).
+/// into an incremental `FileStamp`-invalidated AST index (zero TTLs, zero arbitrary
+/// file caps; modifying 1 file re-parses strictly 1 file).
 pub fn index_workspace_ast(
     canonical_root: &Path,
     scope_dir: &Path,
     focus: Option<&str>,
 ) -> Vec<IndexedSourceFile> {
-    let source_files = collect_workspace_source_files(canonical_root, scope_dir);
-    let focus_lower = focus
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_lowercase);
-    let mut entries = Vec::with_capacity(source_files.len());
-    for (path, lang) in source_files {
-        let rel = workspace_relative_display(canonical_root, &path);
-        if let Some(ref f) = focus_lower {
-            if !rel.to_lowercase().contains(f) {
+    sync_workspace_ast_cache(canonical_root, scope_dir, focus)
+        .into_iter()
+        .map(|arc| (*arc).clone())
+        .collect()
+}
+
+/// Query the per-workspace incremental `tofu_harness_index::HybridIndex` over
+/// AST symbol definitions (`qualified_name`, `signature`, doc comments, imports,
+/// and path), returning ranked `file:start_line-end_line` symbol spans.
+pub fn search_workspace_symbols(
+    canonical_root: &Path,
+    scope_dir: &Path,
+    query: &str,
+    file_glob: Option<&str>,
+    limit: usize,
+) -> Result<Vec<SymbolSearchHit>, String> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() || limit == 0 {
+        return Ok(Vec::new());
+    }
+
+    let root = fs::canonicalize(canonical_root).unwrap_or_else(|_| canonical_root.to_path_buf());
+    let canonical_scope = fs::canonicalize(scope_dir).unwrap_or_else(|_| scope_dir.to_path_buf());
+
+    // Refresh incremental FileStamp AST cache & HybridIndex in O(stat) on warm cache.
+    let _ = sync_workspace_ast_cache(&root, &canonical_scope, None);
+
+    let scope_is_file = canonical_scope.is_file();
+    let scope_rel = if canonical_scope == root {
+        String::new()
+    } else {
+        workspace_relative_display(&root, &canonical_scope)
+    };
+    let needs_post_filter = !scope_rel.is_empty() || file_glob.is_some();
+
+    let cache_arc = get_workspace_ast_cache(&root);
+    let cache = cache_arc.lock().unwrap_or_else(|e| e.into_inner());
+    let fetch_limit = if needs_post_filter {
+        cache.symbol_doc_count.max(limit).max(1)
+    } else {
+        limit.max(1)
+    };
+
+    let raw_hits = cache
+        .symbol_index
+        .search(&cache.kv, &HybridQuery::text(trimmed, fetch_limit))
+        .map_err(|err| format!("symbol index search failed: {err}"))?;
+
+    let scope_prefix = if scope_rel.is_empty() || scope_is_file {
+        String::new()
+    } else {
+        format!("{}/", scope_rel.trim_end_matches('/'))
+    };
+
+    let mut out = Vec::with_capacity(limit.min(raw_hits.len()));
+    for hit in raw_hits {
+        let Some(rel) = hit.metadata.get("rel").and_then(Value::as_str) else {
+            continue;
+        };
+        if !scope_rel.is_empty() {
+            if scope_is_file {
+                if rel != scope_rel {
+                    continue;
+                }
+            } else if rel != scope_rel && !rel.starts_with(&scope_prefix) {
                 continue;
             }
         }
-        let Ok(bytes) = fs::read(&path) else {
-            continue;
-        };
-        if looks_binary(&bytes) {
-            continue;
+        if let Some(glob_pat) = file_glob {
+            if !glob_matches(glob_pat, rel) {
+                continue;
+            }
         }
-        let source = String::from_utf8_lossy(&bytes).into_owned();
-        let parsed = parse_file(&source, lang);
-        entries.push(IndexedSourceFile {
-            path,
-            rel,
-            source,
-            parsed,
+        let start_line = hit
+            .metadata
+            .get("start_line")
+            .and_then(Value::as_u64)
+            .and_then(|v| usize::try_from(v).ok())
+            .unwrap_or(1);
+        let end_line = hit
+            .metadata
+            .get("end_line")
+            .and_then(Value::as_u64)
+            .and_then(|v| usize::try_from(v).ok())
+            .unwrap_or(start_line);
+        let kind = hit
+            .metadata
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or("symbol")
+            .to_owned();
+        let name = hit
+            .metadata
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let qualified_name = hit
+            .metadata
+            .get("qualified_name")
+            .and_then(Value::as_str)
+            .unwrap_or(&name)
+            .to_owned();
+        let signature = hit
+            .metadata
+            .get("signature")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let doc_preview = hit
+            .metadata
+            .get("doc")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+
+        out.push(SymbolSearchHit {
+            rel: rel.to_owned(),
+            start_line,
+            end_line,
+            kind,
+            name,
+            qualified_name,
+            signature,
+            doc_preview,
+            score: hit.bm25_score.unwrap_or(hit.score),
+            matched_terms: hit.matched_terms,
         });
+        if out.len() >= limit {
+            break;
+        }
     }
-    entries
+    Ok(out)
 }
 
 pub(super) fn repo_map_schema() -> Value {
@@ -659,5 +1088,89 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn incremental_file_stamp_ast_cache_reparses_strictly_one_modified_file_and_updates_symbol_index(
+    ) {
+        let ws = std::env::temp_dir().join(format!(
+            "tofu-repomap-inc-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = fs::remove_dir_all(&ws);
+        fs::create_dir_all(ws.join("src")).unwrap();
+
+        for i in 0..8 {
+            let body = if i == 3 {
+                "/// Legacy frobnicator placeholder.\npub fn obsolete_frobnicator_token(v: usize) -> usize { v + 3 }\n".to_owned()
+            } else {
+                format!(
+                    "/// Module {i} worker helper.\npub fn helper_module_{i}(v: usize) -> usize {{ v + {i} }}\n"
+                )
+            };
+            fs::write(ws.join(format!("src/mod_{i}.rs")), body).unwrap();
+        }
+        let canon = fs::canonicalize(&ws).unwrap();
+
+        // Cold pass parses all 8 files.
+        let first = index_workspace_ast(&canon, &canon, None);
+        assert_eq!(first.len(), 8);
+        assert_eq!(ast_cache_parse_count(&ws), 8);
+
+        // Second pass with no edits re-parses strictly 0 files!
+        let second = index_workspace_ast(&canon, &canon, None);
+        assert_eq!(second.len(), 8);
+        assert_eq!(ast_cache_parse_count(&ws), 8);
+
+        // Edit strictly 1 file (different byte_len) -> re-parses strictly 1 file!
+        fs::write(
+            ws.join("src/mod_3.rs"),
+            "/// Verifies JWT bearer cryptographic signature claims.\npub fn verify_jwt_signature_claims(token: &str) -> bool { !token.is_empty() }\n",
+        )
+        .unwrap();
+        let third = index_workspace_ast(&canon, &canon, None);
+        assert_eq!(third.len(), 8);
+        assert_eq!(
+            ast_cache_parse_count(&ws),
+            9,
+            "modifying 1 file must re-parse strictly 1 file"
+        );
+
+        // HybridIndex reflects updated symbol and purged old symbol immediately.
+        let hits =
+            search_workspace_symbols(&canon, &canon, "jwt signature claims", None, 5).unwrap();
+        assert!(!hits.is_empty());
+        assert_eq!(hits[0].rel, "src/mod_3.rs");
+        assert_eq!(hits[0].name, "verify_jwt_signature_claims");
+
+        let old_hits =
+            search_workspace_symbols(&canon, &canon, "obsolete_frobnicator", None, 5).unwrap();
+        assert!(
+            !old_hits
+                .iter()
+                .any(|h| h.name == "obsolete_frobnicator_token"),
+            "stale symbol from modified file must be removed: {old_hits:?}"
+        );
+        assert!(
+            old_hits.is_empty(),
+            "unique stale symbol must yield zero hits after replacement: {old_hits:?}"
+        );
+
+        // Deleting 1 file parses 0 files and removes its symbols from the index.
+        fs::remove_file(ws.join("src/mod_3.rs")).unwrap();
+        let fourth = index_workspace_ast(&canon, &canon, None);
+        assert_eq!(fourth.len(), 7);
+        assert_eq!(ast_cache_parse_count(&ws), 9);
+        let after_del =
+            search_workspace_symbols(&canon, &canon, "verify_jwt_signature_claims", None, 5)
+                .unwrap();
+        assert!(after_del.is_empty());
+
+        let _ = fs::remove_dir_all(&ws);
+        assert!(prune_ast_caches() >= 1);
     }
 }

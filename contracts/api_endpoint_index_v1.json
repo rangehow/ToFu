@@ -11798,6 +11798,47 @@
       ]
     },
     {
+      "method": "GET",
+      "path": "/api/v4/paper/project-asset",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "rawSuccess": true,
+      "summary": "Serve an authenticated compiled PDF, figure image, or LaTeX source file inside an owned paper project",
+      "tags": [
+        "paper"
+      ],
+      "scope": "",
+      "public": false,
+      "requiredScopes": null,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/paper/project_overview.rs",
+      "handler": "paper_project_asset",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/paper/project_overview.rs",
+        "packages/tofu-front-rs/host/src/routes/paper.rs"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v4/paper/projects",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "List owned paper-centric projects for Paper Mode quick-switching",
+      "tags": [
+        "paper"
+      ],
+      "scope": "",
+      "public": false,
+      "requiredScopes": null,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/paper/project_overview.rs",
+      "handler": "paper_projects_list",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/paper/project_overview.rs",
+        "packages/tofu-front-rs/host/src/routes/paper.rs"
+      ]
+    },
+    {
       "method": "POST",
       "path": "/api/v4/paper/proposals/accept",
       "transport": "http",
@@ -13320,7 +13361,7 @@
       "path": "/api/v4/project/coordination/progress/prune",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "Prune finished, orphaned, or named tasks off the Coordinator task board while preserving task history",
+      "summary": "Prune finished, terminal-limit, orphaned, or named tasks off the Coordinator task board while preserving task history",
       "tags": [
         "project"
       ],
@@ -13334,6 +13375,27 @@
       "handler": "project_coordinator_progress_prune",
       "nativeOwner": [
         "packages/tofu-front-rs/host/src/routes/projects/progress_prune.rs"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v4/project/coordination/progress/revive",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Audited owner-scoped wake of an idle Coordinator to probe and revive ready, dangling-decision, orphaned, or recheckable external-wait tasks",
+      "tags": [
+        "project"
+      ],
+      "scope": "conversations",
+      "public": false,
+      "requiredScopes": [
+        "conversations"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/projects/progress_revive.rs",
+      "handler": "project_coordinator_progress_revive",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/projects/progress_revive.rs"
       ]
     },
     {
@@ -14389,6 +14451,27 @@
       "handler": "project_write_approval",
       "nativeOwner": [
         "packages/tofu-front-rs/host/src/routes/projects.rs"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v4/projects/<project_id>/paper-overview",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Auto-detect paper-centric project and read its manuscript overview, visual assets, and 5-step fast-read guide",
+      "tags": [
+        "paper",
+        "project"
+      ],
+      "scope": "",
+      "public": false,
+      "requiredScopes": null,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/paper/project_overview.rs",
+      "handler": "project_paper_overview",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/paper/project_overview.rs",
+        "packages/tofu-front-rs/host/src/routes/paper.rs"
       ]
     },
     {

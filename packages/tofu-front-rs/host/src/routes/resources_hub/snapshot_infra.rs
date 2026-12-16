@@ -97,7 +97,17 @@ pub(super) fn collect_fabric_and_storage(
                             }),
                             supply_tier: None,
                             free_quota: None,
-                            meta: Some(json!({ "node_id": node_id })),
+                            meta: Some(json!({
+                                "node_id": node_id,
+                                "gpu_count": acc.count,
+                                "accelerator_kind": acc.kind,
+                                "model": acc.model,
+                                "vram_gib_per_device": acc.memory_gib_per_device,
+                                "vram_total_gib": acc
+                                    .memory_gib_per_device
+                                    .filter(|g| g.is_finite() && *g > 0.0)
+                                    .map(|g| g * (acc.count as f64)),
+                            })),
                         });
                     }
                 } else if is_home && home_cpus > 0 {
@@ -197,6 +207,10 @@ pub(super) fn collect_fabric_and_storage(
                         "node_id": node_id,
                         "is_home": is_home,
                         "runtimes": node.runtimes,
+                        "cpu_cores": node.compute.as_ref().and_then(|c| c.cpu_cores).or(if is_home && home_cpus > 0 { Some(home_cpus as u32) } else { None }),
+                        "memory_gib": node.compute.as_ref().and_then(|c| c.memory_gib),
+                        "disk_total_gib": disk_pair.map(|(t, _)| t),
+                        "disk_free_gib": disk_pair.map(|(_, f)| f),
                     })),
                 });
 
@@ -422,7 +436,12 @@ pub(super) fn collect_fabric_and_storage(
             }),
             supply_tier: None,
             free_quota: None,
-            meta: Some(json!({ "is_home": true })),
+            meta: Some(json!({
+                "is_home": true,
+                "cpu_cores": (home_cpus > 0).then_some(home_cpus),
+                "disk_total_gib": home_disk.map(|(t, _)| t),
+                "disk_free_gib": home_disk.map(|(_, f)| f),
+            })),
         });
     }
 

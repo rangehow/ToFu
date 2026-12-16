@@ -12,7 +12,7 @@ use super::*;
 use tofu_contracts::project_dispatch::{DispatchDocument, CUTOVER_FORMAT, LEGACY_NAMESPACE};
 use tofu_project::dispatch_repo_ext::seg_key;
 use tofu_turn_lifecycle::commitments::merge_commitments;
-use tofu_turn_lifecycle::progress::{build_translation, stored_translations};
+use tofu_turn_lifecycle::progress::{build_translation, stored_translations, task_is_limit};
 use tofu_turn_lifecycle::task_history::{
     apply_board, is_indexed, plan_transition_in_memory, progress_head_key as canonical_head_key,
     scope_prefix,
@@ -25,6 +25,7 @@ struct PruneRequest {
     project: String,
     prune_completed: bool,
     prune_cancelled: bool,
+    prune_limits: bool,
     prune_orphaned_dispatches: bool,
     cancel_stale_in_progress: bool,
     remove_titles: Vec<String>,
@@ -40,10 +41,11 @@ fn parse_optional_bool(obj: &Map<String, Value>, field: &str) -> Result<bool, St
 }
 
 fn parse_prune_request(obj: &Map<String, Value>) -> Result<PruneRequest, String> {
-    const ALLOWED: [&str; 7] = [
+    const ALLOWED: [&str; 8] = [
         "path",
         "prune_completed",
         "prune_cancelled",
+        "prune_limits",
         "prune_orphaned_dispatches",
         "cancel_stale_in_progress",
         "remove_titles",
@@ -69,6 +71,7 @@ fn parse_prune_request(obj: &Map<String, Value>) -> Result<PruneRequest, String>
     }
     let prune_completed = parse_optional_bool(obj, "prune_completed")?;
     let prune_cancelled = parse_optional_bool(obj, "prune_cancelled")?;
+    let prune_limits = parse_optional_bool(obj, "prune_limits")?;
     let prune_orphaned_dispatches = parse_optional_bool(obj, "prune_orphaned_dispatches")?;
     let cancel_stale_in_progress = parse_optional_bool(obj, "cancel_stale_in_progress")?;
 
@@ -108,12 +111,13 @@ fn parse_prune_request(obj: &Map<String, Value>) -> Result<PruneRequest, String>
 
     if !prune_completed
         && !prune_cancelled
+        && !prune_limits
         && !prune_orphaned_dispatches
         && !cancel_stale_in_progress
         && remove_titles.is_empty()
     {
         return Err(
-            "Specify at least one prune option (prune_completed, prune_cancelled, prune_orphaned_dispatches, cancel_stale_in_progress) or non-empty remove_titles"
+            "Specify at least one prune option (prune_completed, prune_cancelled, prune_limits, prune_orphaned_dispatches, cancel_stale_in_progress) or non-empty remove_titles"
                 .to_owned(),
         );
     }
@@ -122,6 +126,7 @@ fn parse_prune_request(obj: &Map<String, Value>) -> Result<PruneRequest, String>
         project,
         prune_completed,
         prune_cancelled,
+        prune_limits,
         prune_orphaned_dispatches,
         cancel_stale_in_progress,
         remove_titles,
@@ -129,18 +134,36 @@ fn parse_prune_request(obj: &Map<String, Value>) -> Result<PruneRequest, String>
     })
 }
 
-struct LiveAssignmentSnapshot {
+pub(super) struct LiveAssignmentSnapshot {
     /// Assignment IDs backed by a genuinely live Worker job right now.
-    live_assignment_ids: HashSet<String>,
+    pub(super) live_assignment_ids: HashSet<String>,
     /// Assignment IDs verified as non-live (terminal or missing live Worker job).
-    orphaned_or_terminal_ids: HashSet<String>,
+    pub(super) orphaned_or_terminal_ids: HashSet<String>,
     /// Task keys explicitly linked via `boardTaskKeys` to a live assignment.
-    live_task_keys: HashSet<String>,
+    pub(super) live_task_keys: HashSet<String>,
     /// Task keys explicitly linked via `boardTaskKeys` to an orphaned assignment.
-    orphaned_task_keys: HashSet<String>,
+    pub(super) orphaned_task_keys: HashSet<String>,
+    /// Active conversation IDs currently executing a live job (including coordinators).
+    pub(super) active_conversation_ids: HashSet<String>,
 }
 
-async fn load_live_assignment_snapshot(
+pub(crate) async fn load_live_assignment_ids_for_project(
+    routes: &NativeRoutes,
+    owner: i64,
+    project: &str,
+    coordinator_id: &str,
+) -> Result<HashSet<String>, RouteStorageError> {
+    let binding = CoordinationBinding {
+        project_path: project.to_owned(),
+        conversation_id: coordinator_id.to_owned(),
+        revision: 0,
+        availability: "available",
+    };
+    let snap = load_live_assignment_snapshot(routes, owner, project, &binding).await?;
+    Ok(snap.live_assignment_ids)
+}
+
+pub(super) async fn load_live_assignment_snapshot(
     routes: &NativeRoutes,
     owner: i64,
     project: &str,
@@ -162,24 +185,40 @@ async fn load_live_assignment_snapshot(
         .await?;
     let mut active_by_task = HashSet::new();
     let mut active_by_conv = HashSet::new();
-    if let Some(jobs) = active_jobs_val.as_array() {
-        for job in jobs {
-            if let Some(tid) = job
-                .get("task_id")
-                .or_else(|| job.get("taskId"))
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-            {
-                active_by_task.insert(tid.to_owned());
+    let jobs: &[Value] = match &active_jobs_val {
+        Value::Array(items) => items.as_slice(),
+        Value::Object(obj) => obj
+            .get("items")
+            .or_else(|| obj.get("jobs"))
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]),
+        _ => &[],
+    };
+    for job in jobs {
+        if let Some(uid) = job.get("user_id").and_then(Value::as_i64) {
+            if uid != owner {
+                continue;
             }
-            if let Some(cid) = job
-                .get("conversation_id")
-                .or_else(|| job.get("conversationId"))
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-            {
-                active_by_conv.insert(cid.to_owned());
-            }
+        }
+        if let Some(tid) = job
+            .get("task_id")
+            .or_else(|| job.get("taskId"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            active_by_task.insert(tid.to_owned());
+        }
+        if let Some(cid) = job
+            .get("conversation_id")
+            .or_else(|| job.get("conversationId"))
+            .or_else(|| job.get("convId"))
+            .or_else(|| job.pointer("/payload/conversationId"))
+            .or_else(|| job.pointer("/payload/conversation_id"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            active_by_conv.insert(cid.to_owned());
         }
     }
 
@@ -386,6 +425,7 @@ async fn load_live_assignment_snapshot(
         orphaned_or_terminal_ids,
         live_task_keys,
         orphaned_task_keys,
+        active_conversation_ids: active_by_conv,
     })
 }
 
@@ -640,6 +680,7 @@ pub(super) async fn handle_coordination_progress_prune(
                 "pruned_count": 0,
                 "pruned_completed": 0,
                 "pruned_cancelled": 0,
+                "pruned_limits": 0,
                 "pruned_orphans": 0,
                 "remaining_count": 0,
                 "revision": 0,
@@ -702,6 +743,7 @@ pub(super) async fn handle_coordination_progress_prune(
                     "pruned_count": 0,
                     "pruned_completed": 0,
                     "pruned_cancelled": 0,
+                    "pruned_limits": 0,
                     "pruned_orphans": 0,
                     "remaining_count": 0,
                     "revision": 0,
@@ -728,6 +770,7 @@ pub(super) async fn handle_coordination_progress_prune(
                     "pruned_count": 0,
                     "pruned_completed": 0,
                     "pruned_cancelled": 0,
+                    "pruned_limits": 0,
                     "pruned_orphans": 0,
                     "remaining_count": 0,
                     "revision": old_revision,
@@ -784,6 +827,7 @@ pub(super) async fn handle_coordination_progress_prune(
         let mut remaining_tasks: Vec<Value> = Vec::with_capacity(old_tasks.len());
         let mut pruned_completed: usize = 0;
         let mut pruned_cancelled: usize = 0;
+        let mut pruned_limits: usize = 0;
         let mut pruned_orphans: usize = 0;
         let mut removed_titles: Vec<String> = Vec::new();
         let mut cancelled_stale: usize = 0;
@@ -795,6 +839,7 @@ pub(super) async fn handle_coordination_progress_prune(
                 .unwrap_or("")
                 .to_owned();
             let status = task.get("status").and_then(Value::as_str).unwrap_or("");
+            let is_terminal_limit = task_is_limit(task);
             let blocker_aid = task
                 .get("blocker")
                 .filter(|b| b.get("kind").and_then(Value::as_str) == Some("active_dispatch"))
@@ -814,15 +859,24 @@ pub(super) async fn handle_coordination_progress_prune(
                     || snap.live_task_keys.contains(tkey)
             });
 
-            let is_orphaned_dispatch = status == "in_progress"
-                && !has_live_worker
+            // Detect orphaned active_dispatch blockers on BOTH `in_progress` AND
+            // `pending` rows (never touching genuinely live running workers).
+            let is_orphaned_dispatch = !has_live_worker
                 && live_snapshot.as_ref().is_some_and(|snap| {
-                    if let Some(aid) = blocker_aid {
-                        // Missing from all assignment stores OR verified non-live/terminal.
-                        !snap.live_assignment_ids.contains(aid)
-                            || snap.orphaned_or_terminal_ids.contains(aid)
+                    if status == "in_progress" {
+                        if let Some(aid) = blocker_aid {
+                            !snap.live_assignment_ids.contains(aid)
+                                || snap.orphaned_or_terminal_ids.contains(aid)
+                        } else {
+                            snap.orphaned_task_keys.contains(tkey)
+                        }
+                    } else if status == "pending" {
+                        blocker_aid.is_some_and(|aid| {
+                            !snap.live_assignment_ids.contains(aid)
+                                || snap.orphaned_or_terminal_ids.contains(aid)
+                        })
                     } else {
-                        snap.orphaned_task_keys.contains(tkey)
+                        false
                     }
                 });
 
@@ -845,6 +899,11 @@ pub(super) async fn handle_coordination_progress_prune(
                 removed_titles.push(title);
                 continue;
             }
+            if req.prune_limits && is_terminal_limit {
+                pruned_limits += 1;
+                removed_titles.push(title);
+                continue;
+            }
             if req.prune_orphaned_dispatches && is_orphaned_dispatch {
                 pruned_orphans += 1;
                 removed_titles.push(title);
@@ -855,6 +914,8 @@ pub(super) async fn handle_coordination_progress_prune(
                     pruned_completed += 1;
                 } else if status == "cancelled" {
                     pruned_cancelled += 1;
+                } else if is_terminal_limit {
+                    pruned_limits += 1;
                 } else if is_orphaned_dispatch {
                     pruned_orphans += 1;
                 }
@@ -891,6 +952,7 @@ pub(super) async fn handle_coordination_progress_prune(
                     "pruned_count": 0,
                     "pruned_completed": 0,
                     "pruned_cancelled": 0,
+                    "pruned_limits": 0,
                     "pruned_orphans": 0,
                     "remaining_count": old_tasks.len(),
                     "revision": old_revision,
@@ -1055,6 +1117,7 @@ pub(super) async fn handle_coordination_progress_prune(
                         "pruned_count": pruned_count,
                         "pruned_completed": pruned_completed,
                         "pruned_cancelled": pruned_cancelled,
+                        "pruned_limits": pruned_limits,
                         "pruned_orphans": pruned_orphans,
                         "remaining_count": remaining_count,
                         "revision": next_revision,
@@ -1580,5 +1643,158 @@ mod tests {
                 "missing durable history for {expected}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn progress_prune_archives_terminal_limits_and_pending_orphaned_dispatches_preserving_live_and_actionable_waits(
+    ) {
+        let owner = 77i64;
+        let store = Arc::new(MockPruneStore::new());
+        let project = normalize_project_path("/repo/limits-and-pending-orphans");
+        let (_, bkey) = coordination_identity(owner, &project).ok().expect("id");
+        store.insert_conv("coord-lim", &project);
+        store.insert_record(
+            COORDINATION_NAMESPACE,
+            &bkey,
+            json!({
+                "owner": owner,
+                "user_id": owner,
+                "projectPath": project,
+                "conversationId": "coord-lim",
+                "availability": "available",
+            }),
+            1,
+        );
+        let scope = json!({
+            "owner": owner,
+            "projectPath": project,
+            "coordinatorId": "coord-lim",
+            "bindingRevision": 1,
+        });
+        let board = json!({
+            "summary": "Board with terminal limits and pending zombie dispatch",
+            "revision": 2,
+            "updatedAt": 1_750_000_000_000i64,
+            "tasks": [
+                {
+                    "title": "Terminal GPU cluster limit",
+                    "status": "pending",
+                    "blocker": {
+                        "kind": "needs_external_resource",
+                        "resource": "H100 cluster",
+                        "check": "sinfo",
+                        "unavailable": true,
+                        "limit": "unbenchmarked"
+                    }
+                },
+                {
+                    "title": "Actionable GPU wait",
+                    "status": "pending",
+                    "blocker": {
+                        "kind": "needs_external_resource",
+                        "resource": "GPU 0",
+                        "check": "nvidia-smi",
+                        "ownerAction": "Wait for free GPU"
+                    }
+                },
+                {
+                    "title": "Pending zombie dispatch",
+                    "status": "pending",
+                    "blocker": {"kind": "active_dispatch", "assignmentId": "asgn-pending-dead"}
+                },
+                {
+                    "title": "Pending live dispatch",
+                    "status": "pending",
+                    "blocker": {"kind": "active_dispatch", "assignmentId": "asgn-pending-live"}
+                }
+            ]
+        });
+        let mut indexed = Map::new();
+        let keys = plan_transition_in_memory(&Value::Null, &[], &board, &indexed, true);
+        let changed =
+            apply_board(&mut indexed, &scope, &Value::Null, &[], &board, &keys, None).unwrap();
+        let prefix = scope_prefix(&scope);
+        for key in &changed {
+            store.insert_record(
+                PROGRESS_HISTORY_NAMESPACE,
+                &format!("{prefix}{key}"),
+                indexed[key].clone(),
+                1,
+            );
+        }
+        let head_key = canonical_head_key(owner as u64, &project);
+        store.insert_record(
+            PROGRESS_HEAD_NAMESPACE,
+            &head_key,
+            json!({
+                "scope": scope,
+                "board": board,
+                "taskKeys": keys,
+                "historyDelta": changed.iter().map(|k| indexed[k].clone()).collect::<Vec<_>>(),
+                "commitments": [],
+            }),
+            1,
+        );
+        store.insert_record(
+            WORKER_ASSIGNMENT_NAMESPACE,
+            &format!("{owner}:asgn-pending-live"),
+            json!({
+                "assignment_id": "asgn-pending-live",
+                "project_path": project,
+                "parent_conversation_id": "coord-lim",
+                "worker_conversation_id": "worker-live-p",
+                "task_id": "conversation-attempt:live-p",
+                "status": "running",
+            }),
+            1,
+        );
+        store.active_jobs.lock().unwrap().push(json!({
+            "task_id": "conversation-attempt:live-p",
+            "conversation_id": "worker-live-p",
+            "status": "running",
+        }));
+
+        let routes = NativeRoutes::with_store(Arc::clone(&store) as Arc<dyn ApiStoragePort>);
+        let auth = owner_principal(owner, &["conversations"]);
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            http::header::CONTENT_TYPE,
+            http::HeaderValue::from_static("application/json"),
+        );
+        let body = serde_json::to_vec(&json!({
+            "path": project,
+            "prune_limits": true,
+            "prune_orphaned_dispatches": true,
+        }))
+        .unwrap();
+        let (st, res) = read_json(
+            handle_coordination_progress_prune(
+                &routes,
+                &Method::POST,
+                "/api/v4/project/coordination/progress/prune",
+                &headers,
+                &body,
+                Some(&auth),
+                "req-limits-1",
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "prune_limits failed: {res}");
+        let data = &res["data"];
+        assert_eq!(data["pruned_limits"], json!(1));
+        assert_eq!(data["pruned_orphans"], json!(1));
+        assert_eq!(data["pruned_count"], json!(2));
+        assert_eq!(data["remaining_count"], json!(2));
+        let removed: Vec<&str> = data["removed_titles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(removed.contains(&"Terminal GPU cluster limit"));
+        assert!(removed.contains(&"Pending zombie dispatch"));
+        assert!(!removed.contains(&"Actionable GPU wait"));
+        assert!(!removed.contains(&"Pending live dispatch"));
     }
 }

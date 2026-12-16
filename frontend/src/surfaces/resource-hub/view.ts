@@ -1,22 +1,33 @@
-/** Pure declarative `lit-html` view for the Unified Resource Hub surface (v3).
+/** Pure declarative `lit-html` view for the Unified Resource Hub surface (v4).
  *
- * Calm editorial visual design across all 6 resource pillars (Nodes, Compute,
- * Cloud Drives & Storage, Knowledge & Data, Network & Channels, Subscriptions & APIs),
- * highlighting native domestic Chinese & global cloud drives, 1-click Auto-Discover
- * and Batch Probe, collapsible Supply Atlas, and unified file-browser launch.
+ * Human-first redesign:
+ *  - Executive Summary Strip (clickable Total / Online / Attention / Offline
+ *    KPI filters + proportional health distribution bar + quiet capacity
+ *    highlights computed server-side).
+ *  - Four human-readable category pills (Compute & Hosts, Storage & Drives,
+ *    Services & Tunnels, Devices) + clean search.
+ *  - Calm 3-line scannable resource cards: (1) icon + name + single status pill,
+ *    (2) 1-line plain-language localized capability summary, (3) 1 primary
+ *    action + Details chevron opening the slide-over Inspector.
+ *  - Collapsible Supply Atlas (quiet by default unless failover is active).
  */
 import { html, nothing, svg, type TemplateResult } from 'lit-html';
 import { t } from '../../i18n';
 import { uiButtonTpl, uiEmptyStateTpl } from '../../ui/lit';
 import {
-  CLOUD_DRIVE_SUBTYPES, DOMESTIC_DRIVE_SUBTYPES, HUB_CATEGORIES, isAvailableStatus, needsAttentionStatus,
-  type HubCategory, type HubHealthStatus, type HubMetric, type HubResourceItem, type HubSnapshot,
+  CLOUD_DRIVE_SUBTYPES, isAvailableStatus, needsAttentionStatus,
+  type HubCategory, type HubHealthStatus, type HubResourceItem, type HubSnapshot,
   type ResourceCharter, type ResourceCharterPatchPayload, type ResourceOpportunity,
   type ResourceStrategy, type SupplyTier, type SupplyWaterfallTier,
 } from '../../features/devices/hub-model';
+import {
+  HUB_UI_GROUPS, buildHighlightLines, classifyUiGroup, groupCountFor,
+  humanSummaryLine, isOfflineStatus, isUiGroup, resolveHubStats,
+  uiGroupForLegacyCategory, uiGroupLabel, type HubUiGroup,
+} from './stats';
 
-export type HubFilterCategory = 'all' | HubCategory;
-export type HubFilterStatus = 'all' | 'online' | 'attention' | 'unconfigured' | 'custom';
+export type HubFilterCategory = 'all' | HubUiGroup | HubCategory;
+export type HubFilterStatus = 'all' | 'online' | 'attention' | 'offline' | 'custom';
 
 export interface ResourceHubViewState {
   hub: HubSnapshot;
@@ -282,72 +293,130 @@ function renderSupplyAtlas(
 
 function categoryIcon(category: HubCategory, subtype = ''): TemplateResult {
   if (subtype === 'google_colab') {
-    return svg`<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/></svg>`;
+    return svg`<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/></svg>`;
   }
   if (subtype === 'remote_access') {
-    return svg`<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="2" width="14" height="20" rx="2"/><path d="M12 18h.01"/></svg>`;
+    return svg`<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="2" width="14" height="20" rx="2"/><path d="M12 18h.01"/></svg>`;
   }
-  if (subtype === 'channel') {
-    return svg`<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>`;
+  if (subtype === 'channel' || subtype.startsWith('channel_')) {
+    return svg`<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>`;
   }
   if (DATABASE_SUBTYPES.has(subtype)) {
-    return svg`<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"/><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/></svg>`;
+    return svg`<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"/><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/></svg>`;
   }
   if (CLOUD_DRIVE_SUBTYPES.has(subtype)) {
-    return svg`<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/></svg>`;
+    return svg`<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/></svg>`;
   }
   switch (category) {
     case 'nodes':
-      return svg`<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg>`;
+      return svg`<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg>`;
     case 'compute':
-      return svg`<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 14h3M1 9h3M1 14h3"/></svg>`;
+      return svg`<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 14h3M1 9h3M1 14h3"/></svg>`;
     case 'storage':
-      return svg`<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"/><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/></svg>`;
+      return svg`<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"/><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/></svg>`;
     case 'knowledge':
-      return svg`<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"/></svg>`;
+      return svg`<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"/></svg>`;
     case 'network':
-      return svg`<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M2 12h20M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>`;
+      return svg`<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M2 12h20M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>`;
     case 'subscriptions':
-      return svg`<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>`;
+      return svg`<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>`;
   }
 }
 
-function primaryActionLabel(item: HubResourceItem): string | null {
+interface CardPrimaryAction {
+  label: string;
+  variant: 'primary' | 'secondary';
+  disabled?: boolean;
+  onClick: () => void;
+}
+
+function resolvePrimaryAction(
+  item: HubResourceItem,
+  state: ResourceHubViewState,
+  actions: ResourceHubViewActions,
+  probing: boolean,
+  deleting: boolean,
+): CardPrimaryAction {
   const kind = item.action?.kind;
-  if (!kind) return null;
   switch (kind) {
     case 'open_colab':
-      return item.status === 'online'
-        ? t('devicesPage.hub.actionManageColab')
-        : t('devicesPage.hub.actionConnectColab');
+      return {
+        label: item.status === 'online'
+          ? t('devicesPage.hub.actionManageColab')
+          : t('devicesPage.hub.actionConnectColab'),
+        variant: 'primary',
+        onClick: () => actions.onPrimaryAction(item),
+      };
     case 'open_gdrive':
-      return item.status === 'online'
-        ? t('devicesPage.hub.actionBrowseGdrive')
-        : t('devicesPage.hub.actionConnectGdrive');
+      return {
+        label: item.status === 'online'
+          ? t('devicesPage.hub.actionBrowseGdrive')
+          : t('devicesPage.hub.actionConnectGdrive'),
+        variant: 'primary',
+        onClick: () => actions.onPrimaryAction(item),
+      };
     case 'browse_drive':
-      return t('devicesPage.hub.actionBrowseDrive');
+      return {
+        label: t('devicesPage.hub.actionBrowseDrive'),
+        variant: 'primary',
+        onClick: () => actions.onPrimaryAction(item),
+      };
     case 'open_remote_access':
-      return item.status === 'online'
-        ? t('devicesPage.hub.actionManageRemote')
-        : t('devicesPage.hub.actionSetupRemote');
+      return {
+        label: item.status === 'online'
+          ? t('devicesPage.hub.actionManageRemote')
+          : t('devicesPage.hub.actionSetupRemote'),
+        variant: 'primary',
+        onClick: () => actions.onPrimaryAction(item),
+      };
     case 'open_device':
-      return t('devicesPage.hub.actionDetails');
+      return {
+        label: t('devicesPage.hub.actionOpenDevice'),
+        variant: 'secondary',
+        onClick: () => actions.onPrimaryAction(item),
+      };
     case 'observe_node':
-      return t('devicesPage.observations.open');
+      return {
+        label: t('devicesPage.observations.open'),
+        variant: 'secondary',
+        onClick: () => actions.onPrimaryAction(item),
+      };
     case 'open_settings_tab':
-      return t('devicesPage.hub.actionConfigure');
+      return {
+        label: t('devicesPage.hub.actionConfigure'),
+        variant: 'secondary',
+        onClick: () => actions.onPrimaryAction(item),
+      };
     default:
-      return null;
+      if (item.managed && state.canManage) {
+        return {
+          label: probing ? t('devicesPage.hub.probing') : t('devicesPage.hub.actionProbe'),
+          variant: 'secondary',
+          disabled: probing || deleting,
+          onClick: () => actions.onProbeItem(item),
+        };
+      }
+      return {
+        label: t('devicesPage.resources.openInChat'),
+        variant: 'secondary',
+        onClick: () => actions.onAskChat(item),
+      };
   }
 }
 
 function filterItems(state: ResourceHubViewState): HubResourceItem[] {
   const q = state.query.trim().toLocaleLowerCase();
   return state.hub.items.filter(item => {
-    if (state.category !== 'all' && item.category !== state.category) return false;
+    if (state.category !== 'all') {
+      if (isUiGroup(state.category)) {
+        if (classifyUiGroup(item) !== state.category) return false;
+      } else if (item.category !== state.category) {
+        return false;
+      }
+    }
     if (state.statusFilter === 'online' && !isAvailableStatus(item.status)) return false;
     if (state.statusFilter === 'attention' && !needsAttentionStatus(item.status)) return false;
-    if (state.statusFilter === 'unconfigured' && item.status !== 'unconfigured') return false;
+    if (state.statusFilter === 'offline' && !isOfflineStatus(item.status)) return false;
     if (state.statusFilter === 'custom' && !item.managed) return false;
     if (!q) return true;
     return [
@@ -355,6 +424,7 @@ function filterItems(state: ResourceHubViewState): HubResourceItem[] {
       item.id,
       item.subtype,
       item.summary,
+      humanSummaryLine(item),
       item.provider ?? '',
       item.location ?? '',
       item.endpoint ?? '',
@@ -367,37 +437,11 @@ function filterItems(state: ResourceHubViewState): HubResourceItem[] {
   });
 }
 
-function renderSpecs(metrics: readonly HubMetric[]): TemplateResult {
-  const barMetrics = metrics.filter(m => typeof m.ratio === 'number');
-  const textMetrics = metrics.filter(m => typeof m.ratio !== 'number').slice(0, 3);
-  return html`
-    ${textMetrics.length
-      ? html`<div class="rh-specs">
-          ${textMetrics.map(m => html`
-            <span class="rh-spec">
-              <span class="rh-spec__label">${m.label}</span>
-              <span class=${m.tone === 'success' ? 'rh-spec__value rh-spec__value--accent' : 'rh-spec__value'}>${m.value}</span>
-            </span>
-          `)}
-        </div>`
-      : nothing}
-    ${barMetrics.map(m => {
-      const pct = Math.round((m.ratio ?? 0) * 100);
-      return html`
-        <div class="rh-meter-block">
-          <div class="rh-meter-block__head">
-            <span>${m.label}</span>
-            <strong>${m.value}</strong>
-          </div>
-          <div class="rh-meter" role="progressbar" aria-valuenow=${pct} aria-valuemin="0" aria-valuemax="100">
-            <div class=${pct >= 85 ? 'rh-meter__fill rh-meter__fill--warn' : 'rh-meter__fill'} style=${`width:${pct}%`}></div>
-          </div>
-        </div>
-      `;
-    })}
-  `;
-}
-
+/** Scannable 3-line resource card:
+ *  Line 1: Category icon + Resource name + single status pill
+ *  Line 2: 1-line plain-language localized capability summary
+ *  Line 3: 1 primary action button + Details chevron opening slide-over Inspector
+ */
 function renderCard(
   item: HubResourceItem,
   state: ResourceHubViewState,
@@ -415,99 +459,51 @@ function renderCard(
     : '';
   const probing = customId ? state.probingIds.has(customId) : false;
   const deleting = customId ? state.deletingIds.has(customId) : false;
-  const primaryLabel = primaryActionLabel(item);
-  const subParts = [item.provider, item.linked_subscription].filter(Boolean).join(' · ');
-  const pathText = item.mount_path || item.endpoint || '';
-  const isDomestic = DOMESTIC_DRIVE_SUBTYPES.has(item.subtype);
-  const hasNativeCloudDriver = typeof item.meta?.cloud_driver === 'string' && Boolean(item.meta.cloud_driver);
+  const primary = resolvePrimaryAction(item, state, actions, probing, deleting);
+  const summaryLine = humanSummaryLine(item);
+  const statusText = isPaused ? t('devicesPage.hub.badgePaused') : statusLabel(item.status);
+  const uiGroup = classifyUiGroup(item);
 
   return html`
     <article
       class=${cardClass}
       data-resource-id=${item.id}
       data-resource-category=${item.category}
+      data-resource-group=${uiGroup}
       data-resource-subtype=${item.subtype}
     >
       <div class="rh-card__head">
         <span class=${`rh-card__icon rh-card__icon--${item.category}`}>
           ${categoryIcon(item.category, item.subtype)}
         </span>
-        <div class="rh-card__identity">
-          <div class="rh-card__title-row">
-            <h3 class="rh-card__name">${item.name}</h3>
-            ${isDomestic
-              ? html`<span class="rh-badge-cn">${t('devicesPage.hub.badgeDomestic')}</span>`
-              : nothing}
-            ${hasNativeCloudDriver && !isDomestic
-              ? html`<span class="rh-badge-native">${t('devicesPage.hub.badgeNativeApi')}</span>`
-              : nothing}
-            ${isPaused
-              ? html`<span class="rh-badge-paused">${t('devicesPage.hub.badgePaused')}</span>`
-              : nothing}
-            ${item.supply_tier
-              ? html`<span class=${`rh-tier-tag rh-tier-tag--${item.supply_tier}`}>${supplyTierLabel(item.supply_tier)}</span>`
-              : item.free_quota
-                ? html`<span class="rh-tier-tag rh-tier-tag--free">${t('devicesPage.hub.tier.free')}</span>`
-                : nothing}
-          </div>
-          ${subParts ? html`<span class="rh-card__provider">${subParts}</span>` : nothing}
-        </div>
-        <span class="rh-card__status" data-status=${item.status}>
-          <span class=${`rh-status-dot rh-status-dot--${item.status}`} aria-hidden="true"></span>
-          <span>${statusLabel(item.status)}</span>
+        <h3 class="rh-card__name" title=${item.name}>${item.name}</h3>
+        <span class="rh-card__status" data-status=${isPaused ? 'offline' : item.status}>
+          <span class=${`rh-status-dot rh-status-dot--${isPaused ? 'offline' : item.status}`} aria-hidden="true"></span>
+          <span>${statusText}</span>
         </span>
       </div>
 
-      ${item.summary ? html`<p class="rh-card__summary">${item.summary}</p>` : nothing}
-
-      ${pathText
-        ? html`<code class="rh-card__path" title=${pathText}>${pathText}</code>`
-        : nothing}
-
-      ${item.metrics?.length ? renderSpecs(item.metrics) : nothing}
+      <p class="rh-card__summary" title=${summaryLine}>${summaryLine}</p>
 
       <div class="rh-card__footer">
-        <div class="rh-card__actions">
-          ${primaryLabel
-            ? uiButtonTpl({
-                label: primaryLabel,
-                variant: item.subtype === 'google_colab'
-                  || item.subtype === 'google_drive'
-                  || item.subtype === 'remote_access'
-                  || item.action?.kind === 'browse_drive'
-                  ? 'primary' : 'secondary',
-                size: 'sm',
-                onClick: () => actions.onPrimaryAction(item),
-              })
-            : nothing}
-          ${item.managed && state.canManage
-            ? uiButtonTpl({
-                label: probing ? t('devicesPage.hub.probing') : t('devicesPage.hub.actionProbe'),
-                variant: 'secondary',
-                size: 'sm',
-                disabled: probing || deleting,
-                onClick: () => actions.onProbeItem(item),
-              })
-            : nothing}
-          ${uiButtonTpl({
-            label: t('devicesPage.resources.openInChat'),
-            variant: 'ghost',
-            size: 'sm',
-            onClick: () => actions.onAskChat(item),
-          })}
-          ${item.action?.kind !== 'open_device' && item.action?.kind !== 'open_colab'
-            ? uiButtonTpl({
-                label: t('devicesPage.hub.actionDetails'),
-                variant: 'ghost',
-                size: 'sm',
-                disabled: deleting,
-                onClick: () => actions.onInspectItem(item),
-              })
-            : nothing}
-        </div>
-        ${item.last_probe?.latency_ms !== undefined
-          ? html`<span class="rh-card__latency">${item.last_probe.latency_ms} ms</span>`
-          : nothing}
+        ${uiButtonTpl({
+          label: primary.label,
+          variant: primary.variant,
+          size: 'sm',
+          disabled: Boolean(primary.disabled),
+          onClick: primary.onClick,
+        })}
+        <button
+          type="button"
+          class="rh-card__inspect-btn"
+          data-hub-inspect="true"
+          title=${t('devicesPage.hub.actionDetails')}
+          ?disabled=${deleting}
+          @click=${() => actions.onInspectItem(item)}
+        >
+          <span>${t('devicesPage.hub.actionInspect')}</span>
+          ${svg`<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg>`}
+        </button>
       </div>
     </article>
   `;
@@ -518,10 +514,31 @@ export function renderResourceHubView(
   actions: ResourceHubViewActions,
 ): TemplateResult {
   const { hub } = state;
+  const stats = resolveHubStats(hub);
   const matched = filterItems(state);
-  const groupedCategories = state.category === 'all'
-    ? HUB_CATEGORIES.filter(cat => matched.some(item => item.category === cat))
-    : [state.category];
+  const h = hub.summary.highlights;
+  const customCount = hub.items.filter(item => item.managed).length;
+  const highlightLines = buildHighlightLines(stats, h);
+
+  const total = stats.total;
+  const onlinePct = total > 0 ? Math.round((stats.by_health.online / total) * 100) : 0;
+  const attentionPct = total > 0 ? Math.round((stats.by_health.attention / total) * 100) : 0;
+  const offlinePct = total > 0 ? Math.max(0, 100 - onlinePct - attentionPct) : 0;
+
+  const activeGroup: HubUiGroup | null = state.category === 'all'
+    ? null
+    : isUiGroup(state.category)
+      ? state.category
+      : uiGroupForLegacyCategory(state.category);
+  const legacyCategoryFilter: HubCategory | null = state.category !== 'all' && !isUiGroup(state.category)
+    ? state.category
+    : null;
+
+  const visibleGroups: readonly HubUiGroup[] = state.category === 'all'
+    ? HUB_UI_GROUPS.filter(group => matched.some(item => classifyUiGroup(item) === group))
+    : activeGroup
+      ? [activeGroup]
+      : [];
 
   const syncClass = state.disconnected
     ? 'rh-sync-pill rh-sync-pill--off'
@@ -529,9 +546,9 @@ export function renderResourceHubView(
       ? 'rh-sync-pill rh-sync-pill--warn'
       : 'rh-sync-pill';
 
-  const h = hub.summary.highlights;
-  const customCount = hub.items.filter(item => item.managed).length;
-  const unconfiguredCount = hub.items.filter(item => item.status === 'unconfigured').length;
+  const toggleHealthFilter = (target: 'online' | 'attention' | 'offline') => {
+    actions.onSelectStatus(state.statusFilter === target ? 'all' : target);
+  };
 
   return html`
     <section class="rh-shell" aria-labelledby="resourceHubTitle">
@@ -546,9 +563,9 @@ export function renderResourceHubView(
           })}
           <span class="rh-topbar__sep" aria-hidden="true"></span>
           <h1 class="rh-topbar__title" id="resourceHubTitle">${t('devicesPage.hub.title')}</h1>
-          <span class=${syncClass}>
+          <span class=${syncClass} title=${state.syncedLabel}>
             <span class="rh-sync-pill__dot" aria-hidden="true"></span>
-            <span>${t('devicesPage.dock.readySummary', { online: String(hub.summary.online), total: String(hub.summary.total) })}</span>
+            <span>${t('devicesPage.dock.readySummary', { online: String(stats.by_health.online), total: String(stats.total) })}</span>
           </span>
         </div>
         <div class="rh-topbar__right">
@@ -573,7 +590,7 @@ export function renderResourceHubView(
             : nothing}
           ${state.hasRemoteAccessPort && actions.onOpenRemoteAccess
             ? uiButtonTpl({
-                label: h.remote_access_active
+                label: stats.highlights.remote_access_active
                   ? t('devicesPage.hub.mobileConnectLive')
                   : t('devicesPage.hub.mobileConnectBtn'),
                 variant: 'secondary',
@@ -601,7 +618,106 @@ export function renderResourceHubView(
         </div>
       </header>
 
-      <div class="rh-command-strip">
+      <section class="rh-summary" aria-label=${t('devicesPage.hub.statsAria')} data-hub-summary="true">
+        <div class="rh-kpi-grid" role="group" aria-label=${t('devicesPage.hub.categoryFilterAria')}>
+          <button
+            type="button"
+            class=${state.statusFilter === 'all' ? 'rh-kpi rh-kpi--active' : 'rh-kpi'}
+            aria-pressed=${state.statusFilter === 'all' ? 'true' : 'false'}
+            data-hub-kpi="all"
+            title=${t('memory.all')}
+            @click=${() => actions.onSelectStatus('all')}
+          >
+            <span class="rh-kpi__label">${t('devicesPage.hub.kpiTotal')}</span>
+            <strong class="rh-kpi__value">${stats.total}</strong>
+          </button>
+
+          <button
+            type="button"
+            class=${state.statusFilter === 'online' ? 'rh-kpi rh-kpi--ok rh-kpi--active' : 'rh-kpi rh-kpi--ok'}
+            aria-pressed=${state.statusFilter === 'online' ? 'true' : 'false'}
+            data-hub-kpi="online"
+            title=${t('devicesPage.hub.onlyOnline')}
+            @click=${() => toggleHealthFilter('online')}
+          >
+            <span class="rh-kpi__label">
+              <span class="rh-status-dot rh-status-dot--online" aria-hidden="true"></span>
+              <span>${t('devicesPage.hub.kpiOnline')}</span>
+            </span>
+            <strong class="rh-kpi__value">${stats.by_health.online}</strong>
+          </button>
+
+          <button
+            type="button"
+            class=${state.statusFilter === 'attention' ? 'rh-kpi rh-kpi--warn rh-kpi--active' : 'rh-kpi rh-kpi--warn'}
+            aria-pressed=${state.statusFilter === 'attention' ? 'true' : 'false'}
+            data-hub-kpi="attention"
+            title=${t('devicesPage.hub.onlyAttention')}
+            @click=${() => toggleHealthFilter('attention')}
+          >
+            <span class="rh-kpi__label">
+              <span class="rh-status-dot rh-status-dot--attention" aria-hidden="true"></span>
+              <span>${t('devicesPage.hub.kpiAttention')}</span>
+            </span>
+            <strong class="rh-kpi__value">${stats.by_health.attention}</strong>
+          </button>
+
+          <button
+            type="button"
+            class=${state.statusFilter === 'offline' ? 'rh-kpi rh-kpi--off rh-kpi--active' : 'rh-kpi rh-kpi--off'}
+            aria-pressed=${state.statusFilter === 'offline' ? 'true' : 'false'}
+            data-hub-kpi="offline"
+            title=${stats.by_health.unconfigured > 0
+              ? `${t('devicesPage.hub.kpiOffline')} · ${t('devicesPage.hub.onlyUnconfigured')} (${stats.by_health.unconfigured})`
+              : t('devicesPage.hub.kpiOffline')}
+            @click=${() => toggleHealthFilter('offline')}
+          >
+            <span class="rh-kpi__label">
+              <span class="rh-status-dot rh-status-dot--offline" aria-hidden="true"></span>
+              <span>${t('devicesPage.hub.kpiOffline')}</span>
+            </span>
+            <strong class="rh-kpi__value">${stats.by_health.offline}</strong>
+          </button>
+        </div>
+
+        ${total > 0
+          ? html`
+              <div
+                class="rh-health-bar"
+                data-hub-health-bar="true"
+                role="img"
+                aria-label=${t('devicesPage.hub.distributionAria', {
+                  online: String(stats.by_health.online),
+                  attention: String(stats.by_health.attention),
+                  offline: String(stats.by_health.offline),
+                })}
+              >
+                ${onlinePct > 0
+                  ? html`<span class="rh-health-bar__seg rh-health-bar__seg--ok" style=${`width:${onlinePct}%`}></span>`
+                  : nothing}
+                ${attentionPct > 0
+                  ? html`<span class="rh-health-bar__seg rh-health-bar__seg--warn" style=${`width:${attentionPct}%`}></span>`
+                  : nothing}
+                ${offlinePct > 0
+                  ? html`<span class="rh-health-bar__seg rh-health-bar__seg--off" style=${`width:${offlinePct}%`}></span>`
+                  : nothing}
+              </div>
+            `
+          : nothing}
+
+        ${highlightLines.length > 0
+          ? html`
+              <div class="rh-summary__highlights" data-hub-highlights="true">
+                ${highlightLines.map((line, idx) => html`
+                  ${idx > 0 ? html`<span class="rh-summary__sep" aria-hidden="true">·</span>` : nothing}
+                  <span class="rh-summary__hl-item">${line}</span>
+                `)}
+              </div>
+            `
+          : nothing}
+      </section>
+
+      <div class="rh-toolbar">
         <nav class="rh-seg-bar" aria-label=${t('devicesPage.hub.pillarsAria')}>
           <button
             type="button"
@@ -611,28 +727,49 @@ export function renderResourceHubView(
             @click=${() => actions.onSelectCategory('all')}
           >
             <span>${t('devicesPage.hub.cat.all')}</span>
-            <span class="rh-seg__count">${hub.summary.total}</span>
+            <span class="rh-seg__count">${stats.total}</span>
           </button>
-          ${HUB_CATEGORIES.map(cat => {
-            const counts = hub.summary.by_category[cat] ?? { total: 0, online: 0, attention: 0 };
-            const active = state.category === cat;
+          ${HUB_UI_GROUPS.map(group => {
+            const counts = groupCountFor(stats, group);
+            const active = activeGroup === group;
             return html`
               <button
                 type="button"
                 class=${active ? 'rh-seg rh-seg--active' : 'rh-seg'}
                 aria-pressed=${active ? 'true' : 'false'}
-                data-hub-pillar=${cat}
-                @click=${() => actions.onSelectCategory(active ? 'all' : cat)}
+                data-hub-group=${group}
+                @click=${() => actions.onSelectCategory(state.category === group ? 'all' : group)}
               >
-                <span>${categoryLabel(cat)}</span>
-                <span class="rh-seg__count">${counts.online}/${counts.total}</span>
+                <span>${uiGroupLabel(group)}</span>
+                <span class="rh-seg__count">${counts.total}</span>
                 ${counts.attention > 0 ? html`<span class="rh-seg__dot-warn" aria-hidden="true"></span>` : nothing}
               </button>
             `;
           })}
         </nav>
 
-        <div class="rh-filter-row">
+        <div class="rh-toolbar__right">
+          ${legacyCategoryFilter
+            ? html`
+                <button
+                  type="button"
+                  class="rh-pill-btn rh-pill-btn--active"
+                  data-hub-subfilter=${legacyCategoryFilter}
+                  @click=${() => actions.onSelectCategory('all')}
+                >${categoryLabel(legacyCategoryFilter)} ×</button>
+              `
+            : nothing}
+          ${customCount > 0
+            ? html`
+                <button
+                  type="button"
+                  class=${state.statusFilter === 'custom' ? 'rh-pill-btn rh-pill-btn--active' : 'rh-pill-btn'}
+                  aria-pressed=${state.statusFilter === 'custom' ? 'true' : 'false'}
+                  data-hub-filter="custom"
+                  @click=${() => actions.onSelectStatus(state.statusFilter === 'custom' ? 'all' : 'custom')}
+                >${t('devicesPage.hub.onlyCustom')} (${customCount})</button>
+              `
+            : nothing}
           <div class="rh-search">
             <span class="rh-search__icon" aria-hidden="true">
               ${svg`<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>`}
@@ -655,83 +792,8 @@ export function renderResourceHubView(
                 >×</button>`
               : nothing}
           </div>
-
-          <div class="rh-status-pills" role="group" aria-label=${t('devicesPage.hub.categoryFilterAria')}>
-            <button
-              type="button"
-              class="rh-pill-btn"
-              aria-pressed=${state.statusFilter === 'all' ? 'true' : 'false'}
-              @click=${() => actions.onSelectStatus('all')}
-            >${t('memory.all')}</button>
-            <button
-              type="button"
-              class="rh-pill-btn"
-              aria-pressed=${state.statusFilter === 'online' ? 'true' : 'false'}
-              @click=${() => actions.onSelectStatus('online')}
-            >${t('devicesPage.hub.onlyOnline')}</button>
-            ${hub.summary.attention > 0
-              ? html`<button
-                  type="button"
-                  class="rh-pill-btn"
-                  aria-pressed=${state.statusFilter === 'attention' ? 'true' : 'false'}
-                  @click=${() => actions.onSelectStatus('attention')}
-                >${t('devicesPage.hub.onlyAttention')} (${hub.summary.attention})</button>`
-              : nothing}
-            ${unconfiguredCount > 0
-              ? html`<button
-                  type="button"
-                  class="rh-pill-btn"
-                  aria-pressed=${state.statusFilter === 'unconfigured' ? 'true' : 'false'}
-                  @click=${() => actions.onSelectStatus('unconfigured')}
-                >${t('devicesPage.hub.onlyUnconfigured')} (${unconfiguredCount})</button>`
-              : nothing}
-            ${customCount > 0
-              ? html`<button
-                  type="button"
-                  class="rh-pill-btn"
-                  aria-pressed=${state.statusFilter === 'custom' ? 'true' : 'false'}
-                  @click=${() => actions.onSelectStatus('custom')}
-                >${t('devicesPage.hub.onlyCustom')} (${customCount})</button>`
-              : nothing}
-          </div>
-
-          <div class="rh-highlights">
-            ${(h.domestic_drives ?? 0) > 0
-              ? html`<span class="rh-highlight rh-highlight--ok">${t('devicesPage.hub.domesticDrivesShort', { count: String(h.domestic_drives) })}</span>`
-              : nothing}
-            ${(h.free_models ?? 0) > 0
-              ? html`<span class="rh-highlight rh-highlight--ok">${t('devicesPage.hub.freeModelsShort', { count: String(h.free_models) })}</span>`
-              : nothing}
-            ${(h.companion_credits ?? 0) > 0
-              ? html`<span class="rh-highlight rh-highlight--ok">${t('devicesPage.hub.creditsShort', { count: String(h.companion_credits) })}</span>`
-              : nothing}
-            ${h.remote_access_active
-              ? html`<span class="rh-highlight rh-highlight--ok">${t('devicesPage.remote.highlightLive')}</span>`
-              : nothing}
-            ${h.gdrive_connected
-              ? html`<span class="rh-highlight rh-highlight--ok">${t('devicesPage.gdrive.highlightConnected')}</span>`
-              : nothing}
-            ${h.colab_connected
-              ? html`<span class="rh-highlight rh-highlight--ok">${t('devicesPage.colab.allocatedReady')}</span>`
-              : nothing}
-            ${h.gpu_count > 0
-              ? html`<span class="rh-highlight">${h.gpu_count} GPU</span>`
-              : nothing}
-            ${h.cloud_drives > 0
-              ? html`<span class="rh-highlight">${t('devicesPage.dock.drivesShort', { count: String(h.cloud_drives) })}</span>`
-              : nothing}
-            ${(h.knowledge_sources ?? 0) > 0
-              ? html`<span class="rh-highlight">${t('devicesPage.hub.knowledgeShort', { count: String(h.knowledge_sources) })}</span>`
-              : nothing}
-            ${(h.channels ?? 0) > 0
-              ? html`<span class="rh-highlight">${t('devicesPage.hub.channelsShort', { count: String(h.channels) })}</span>`
-              : nothing}
-            <span class="rh-highlight rh-highlight--agent">${t('devicesPage.hub.agentAwareChip')}</span>
-          </div>
         </div>
       </div>
-
-      ${renderSupplyAtlas(hub, state, actions)}
 
       ${matched.length === 0
         ? uiEmptyStateTpl({
@@ -755,13 +817,14 @@ export function renderResourceHubView(
           })
         : html`
             <div class="rh-sections">
-              ${groupedCategories.map(cat => {
-                const sectionItems = matched.filter(item => item.category === cat);
+              ${visibleGroups.map(group => {
+                const sectionItems = matched.filter(item => classifyUiGroup(item) === group);
                 if (!sectionItems.length) return nothing;
+                const heading = legacyCategoryFilter ? categoryLabel(legacyCategoryFilter) : uiGroupLabel(group);
                 return html`
-                  <section class="rh-section" data-hub-section=${cat}>
+                  <section class="rh-section" data-hub-section=${group}>
                     <header class="rh-section__head">
-                      <h2 class="rh-section__title">${categoryLabel(cat)}</h2>
+                      <h2 class="rh-section__title">${heading}</h2>
                       <span class="rh-section__count">${sectionItems.length}</span>
                     </header>
                     <div class="rh-grid">
@@ -772,6 +835,8 @@ export function renderResourceHubView(
               })}
             </div>
           `}
+
+      ${renderSupplyAtlas(hub, state, actions)}
     </section>
   `;
 }

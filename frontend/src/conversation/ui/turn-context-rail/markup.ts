@@ -11,8 +11,16 @@
  */
 import { raw, safeHtml, type SafeHtmlOutput } from '../../../html-safety';
 import { iconHtml } from '../../../icons';
+import {
+  adaptFallbackTranslator,
+  computeCompactionTokenImpact,
+  describeCompactionReason,
+  describeCompactionStatus,
+  formatTokenCompact,
+} from '../../../features/compaction-snapshot';
 import type {
   TurnContextChecklist,
+  TurnContextCompaction,
   TurnContextRailHost,
   TurnContextRailModel,
   TurnContextRailParts,
@@ -173,8 +181,34 @@ function head(model: TurnContextRailModel, host: TurnContextRailHost): SafeHtmlO
     logo ? safeHtml`<span class="tctx-logo" aria-hidden="true">${raw(logo)}</span>` : ''}${group}${modes}</div>`;
 }
 
+function compactionRow(
+  compaction: TurnContextCompaction | null,
+  text: TurnContextText,
+): SafeHtmlOutput | '' {
+  if (!compaction) return '';
+  const translate = adaptFallbackTranslator(text);
+  const reason = describeCompactionReason(compaction, translate);
+  const status = describeCompactionStatus(compaction, translate);
+  const impact = computeCompactionTokenImpact(compaction);
+  const prefix = impact.estimated ? '≈' : '';
+  const delta = impact.before > 0 && impact.after > 0
+    ? `${prefix}${formatTokenCompact(impact.before)} → ${prefix}${formatTokenCompact(impact.after)}${impact.reductionPct != null ? ` (-${impact.reductionPct}%)` : ''}`
+    : '';
+  const action = compaction.archiveId
+    ? safeHtml`<button type="button" class="tctx-compaction-open" data-conversation-action="open-compaction" data-operation="${compaction.archiveId}">${
+      text('compactCard.viewSnapshot', 'Inspect context snapshot')}</button>`
+    : '';
+  return safeHtml`<div class="tctx-row tctx-compaction-row">${
+    heading(text('compaction.rail.label', 'Compaction'), status.label)
+  }<div class="tctx-compaction-card"><div class="tctx-compaction-title">${reason.title}</div>${
+    delta ? safeHtml`<div class="tctx-compaction-delta">${delta}</div>` : ''}${action}</div></div>`;
+}
+
 /* The same facts as one line for panes that cannot grant the rail a track. */
 function foldMarkup(model: TurnContextRailModel, text: TurnContextText): string {
+  const compactionFact = model.compaction
+    ? describeCompactionReason(model.compaction, adaptFallbackTranslator(text)).title
+    : '';
   const facts = [
     model.modelLabel,
     model.depth,
@@ -185,6 +219,7 @@ function foldMarkup(model: TurnContextRailModel, text: TurnContextText): string 
     model.checklist
       ? text('turnCtx.todoCount', '{done}/{total} todos', { done: model.checklist.done, total: model.checklist.total })
       : '',
+    compactionFact,
   ].filter(Boolean).join(' · ');
   /* The fold truncates on tight panes; its title keeps the whole line. */
   return String(safeHtml`<div class="tctx-fold" title="${facts}"><span class="tctx-fold-dot"></span><span>${facts}</span></div>`);
@@ -198,6 +233,7 @@ export function turnContextRailMarkup(
     toolsRow(model.tools, host.text),
     rootsRow(model.roots, host.text),
     raw(turnContextChecklistRowMarkup(model.checklist, host.text)),
+    compactionRow(model.compaction, host.text),
   ];
   return {
     fold: foldMarkup(model, host.text),

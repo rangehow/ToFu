@@ -184,10 +184,13 @@ fn task_key(owner: i64, task_id: &str) -> String {
 }
 
 fn record_payload(owner: i64, task_id: &str) -> Map<String, Value> {
-    json!({"namespace": PAPER_BUILD_TASK_NAMESPACE, "key": task_key(owner, task_id)})
-        .as_object()
-        .cloned()
-        .unwrap()
+    let mut payload = Map::new();
+    payload.insert(
+        "namespace".to_owned(),
+        Value::String(PAPER_BUILD_TASK_NAMESPACE.to_owned()),
+    );
+    payload.insert("key".to_owned(), Value::String(task_key(owner, task_id)));
+    payload
 }
 
 fn task_write(owner: i64, task_id: &str, version: i64, value: Value) -> Map<String, Value> {
@@ -2455,21 +2458,12 @@ pub(crate) async fn handle(
                     ));
                 };
                 let conv_id = non_empty_str(&parsed, "conv_id").unwrap_or_default();
-                let conversation = match routes
-                    .query(
-                        "conversation.get",
-                        json!({
-                            "conv_id": conv_id,
-                            "user_id": owner,
-                            "derive_messages": false,
-                            "message_window": 0,
-                        })
-                        .as_object()
-                        .cloned()
-                        .unwrap(),
-                    )
-                    .await
-                {
+                let mut conv_query = Map::new();
+                conv_query.insert("conv_id".to_owned(), Value::String(conv_id.to_owned()));
+                conv_query.insert("user_id".to_owned(), Value::from(owner));
+                conv_query.insert("derive_messages".to_owned(), Value::Bool(false));
+                conv_query.insert("message_window".to_owned(), Value::from(0));
+                let conversation = match routes.query("conversation.get", conv_query).await {
                     Ok(value) if !value.is_null() => value,
                     Ok(_) => {
                         return Some(v4_problem_with_code(

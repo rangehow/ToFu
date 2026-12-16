@@ -1,0 +1,613 @@
+// @vitest-environment jsdom
+/**
+ * Wave 6 Track 11 regressions:
+ * - Paper-centric Project Showcase widget (auto-hide on non-paper projects,
+ *   visual-first layout, multi-manuscript switcher, figure strip & 5-step
+ *   Fast-Read Guide deep links, teardown)
+ * - Project <-> Paper Mode bidirectional bridge (`project-bridge.ts`)
+ * - Paper Mode built-in Fast-Read Guide rail (`fast-read-guide.ts`: 4 sub-tabs,
+ *   step completion, figure/table filter, checks, inline LaTeX source inspector)
+ * - Paper Mode Library "Project Papers" quick-switcher (`library.ts`)
+ * - PDF toolbar page navigation controls & NaN/clamp zoom guards (`pdf-viewer.ts`)
+ */
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { featureRegistry } from '../../feature-registry';
+import {
+  clearPaperProjectOverviewCaches,
+  type PaperManuscriptOverview,
+  type PaperProjectOverview,
+  type PaperProjectSummary,
+} from './project-overview-client';
+import {
+  clearActiveProjectPaper,
+  consumePendingProjectHandoff,
+  getActiveProjectPaper,
+  openProjectInPaperMode,
+  setActiveProjectPaper,
+  type ProjectPaperHandoff,
+} from './project-bridge';
+import { createProjectPaperShowcase } from './project-paper-showcase';
+import { renderProjectFastReadGuide } from './fast-read-guide';
+import { loadPaperProjects, renderPaperLibrary } from './library';
+import {
+  destroyPaperPdfViewer,
+  paperSetScaleFromSlider,
+  syncPageNavUI,
+  syncZoomUI,
+} from './pdf-viewer';
+
+const registry = featureRegistry as unknown as Record<string, unknown>;
+
+function makeManuscript(overrides: Partial<PaperManuscriptOverview> = {}): PaperManuscriptOverview {
+  return {
+    id: 'ms-main',
+    title: 'Sparse Attention for Long-Context Reasoning',
+    authors: ['Alice Zhang', 'Bob Chen'],
+    venue_hint: 'NeurIPS 2026',
+    abstract_text: 'We propose sparse routing blocks that cut memory by 4x without accuracy drop.',
+    main_tex_path: 'paper/main.tex',
+    source_files: [
+      { path: 'paper/main.tex', role: 'main', line_count: 120, word_count: 450, modified_at_ms: 1_760_000_000_000 },
+      { path: 'paper/sections/method.tex', role: 'section', line_count: 210, word_count: 1900, modified_at_ms: 1_760_000_000_000 },
+    ],
+    pdf_rel_path: 'paper/main.pdf',
+    pdf_url: '/api/v4/paper/project-asset?project=deadbeef00001111&file=paper%2Fmain.pdf',
+    compile_status: 'compiled',
+    compiled_at_ms: 1_760_000_000_000,
+    pdf_is_stale: false,
+    page_count: 10,
+    word_count: 6840,
+    figure_count: 2,
+    table_count: 1,
+    citation_count: 42,
+    bib_entry_count: 45,
+    sections: [
+      {
+        index: 1,
+        level: 1,
+        number: '1',
+        title: 'Introduction',
+        summary: 'Motivates quadratic attention bottlenecks and lists core contributions.',
+        anchor: 'sec:intro',
+        source_file: 'paper/sections/intro.tex',
+        line: 12,
+        page_hint: 1,
+        word_count: 850,
+      },
+      {
+        index: 2,
+        level: 1,
+        number: '2',
+        title: 'Method',
+        summary: 'Block-sparse router with exact gradient estimator.',
+        anchor: 'sec:method',
+        source_file: 'paper/sections/method.tex',
+        line: 18,
+        page_hint: 3,
+        word_count: 1900,
+      },
+      {
+        index: 3,
+        level: 1,
+        number: '3',
+        title: 'Experiments',
+        summary: 'Main benchmark suite and ablations across 6 tasks.',
+        anchor: 'sec:exp',
+        source_file: 'paper/sections/exp.tex',
+        line: 5,
+        page_hint: 6,
+        word_count: 2400,
+      },
+    ],
+    figures: [
+      {
+        kind: 'figure',
+        index: 1,
+        label: 'fig:arch',
+        caption: 'Overview of the sparse routing architecture.',
+        section: '2 Method',
+        asset_rel_path: 'paper/figures/arch.png',
+        file_url: '/api/v4/paper/project-asset?project=deadbeef00001111&file=paper%2Ffigures%2Farch.png',
+        previewable: true,
+        source_file: 'paper/sections/method.tex',
+        line: 42,
+        page_hint: 3,
+      },
+      {
+        kind: 'figure',
+        index: 2,
+        label: 'fig:scaling',
+        caption: 'Latency scaling up to 128k tokens.',
+        section: '3 Experiments',
+        asset_rel_path: 'paper/figures/scaling.svg',
+        file_url: '/api/v4/paper/project-asset?project=deadbeef00001111&file=paper%2Ffigures%2Fscaling.svg',
+        previewable: true,
+        source_file: 'paper/sections/exp.tex',
+        line: 30,
+        page_hint: 7,
+      },
+      {
+        kind: 'table',
+        index: 1,
+        label: 'tab:main',
+        caption: 'Main results across 6 long-context reasoning benchmarks.',
+        section: '3 Experiments',
+        asset_rel_path: null,
+        file_url: null,
+        previewable: false,
+        source_file: 'paper/sections/exp.tex',
+        line: 64,
+        page_hint: 6,
+      },
+    ],
+    check_health: {
+      review_score: '7.5 / 10',
+      review_venue: 'NeurIPS',
+      review_summary: 'Solid theoretical motivation; add FlashAttention-3 wall-clock baseline.',
+      open_blocker_count: 1,
+      warning_count: 2,
+      passed_checks: false,
+      issues: [
+        {
+          severity: 'error',
+          source: 'paper_check',
+          code: 'MISSING_CITATIONS',
+          message: 'Undefined citation key `vaswani2025sparse`',
+          source_file: 'paper/sections/method.tex',
+          line: 55,
+          page_hint: 4,
+        },
+        {
+          severity: 'warning',
+          source: 'paper_review',
+          code: 'ABLATION_GAP',
+          message: 'Add wall-clock comparison against FlashAttention-3',
+          source_file: 'paper/sections/exp.tex',
+          line: 80,
+          page_hint: 7,
+        },
+      ],
+    },
+    recent_changes: {
+      is_git_repo: true,
+      summary: 'Tighten method proofs and refresh Figure 1',
+      changed_files: [
+        {
+          path: 'paper/sections/method.tex',
+          status: 'M',
+          section_hints: ['2 Method'],
+          modified_at_ms: 1_760_000_000_000,
+        },
+      ],
+      recent_commits: [
+        {
+          sha: 'abc1234',
+          summary: 'Tighten method proofs and refresh Figure 1',
+          timestamp_ms: 1_760_000_000_000,
+          files: ['paper/sections/method.tex', 'paper/figures/arch.png'],
+        },
+      ],
+    },
+    reading_guide: [
+      {
+        step: 1,
+        id: 'problem_and_claims',
+        title: 'Core Problem & Contributions',
+        summary: 'We propose sparse routing blocks that cut memory by 4x.',
+        bullets: ['4x memory reduction at 128k context'],
+        section_anchor: 'sec:intro',
+        section_title: '1 Introduction',
+        source_file: 'paper/sections/intro.tex',
+        line: 2,
+        page_hint: 1,
+        asset_urls: [],
+        status: 'ready',
+      },
+      {
+        step: 2,
+        id: 'method_and_figures',
+        title: 'Core Method & Hero Figures',
+        summary: 'Block-sparse router with exact gradient estimator.',
+        bullets: ['Figure 1: Overview of the sparse routing architecture.'],
+        section_anchor: 'sec:method',
+        section_title: '2 Method',
+        source_file: 'paper/sections/method.tex',
+        line: 2,
+        page_hint: 3,
+        asset_urls: ['/api/v4/paper/project-asset?project=deadbeef00001111&file=paper%2Ffigures%2Farch.png'],
+        status: 'ready',
+      },
+      {
+        step: 3,
+        id: 'results_and_tables',
+        title: 'Main Results & Tables',
+        summary: 'Outperforms dense baselines on 5/6 benchmarks.',
+        bullets: ['Table 1: Main results across 6 long-context reasoning benchmarks.'],
+        section_anchor: 'sec:exp',
+        section_title: '3 Experiments',
+        source_file: 'paper/sections/exp.tex',
+        line: 64,
+        page_hint: 6,
+        asset_urls: [],
+        status: 'ready',
+      },
+      {
+        step: 4,
+        id: 'recent_iteration',
+        title: 'What Changed Recently',
+        summary: 'Tighten method proofs and refresh Figure 1',
+        bullets: ['paper/sections/method.tex'],
+        section_anchor: '',
+        section_title: '',
+        source_file: 'paper/sections/method.tex',
+        line: 1,
+        page_hint: 3,
+        asset_urls: [],
+        status: 'ready',
+      },
+      {
+        step: 5,
+        id: 'open_review_items',
+        title: 'Open Review & Check Items',
+        summary: '1 blocker, 2 warnings remaining before submission.',
+        bullets: ['Undefined citation key `vaswani2025sparse`'],
+        section_anchor: '',
+        section_title: '',
+        source_file: 'paper/sections/method.tex',
+        line: 55,
+        page_hint: 4,
+        asset_urls: [],
+        status: 'attention',
+      },
+    ],
+    ...overrides,
+  };
+}
+
+function makePaperOverview(manuscripts: PaperManuscriptOverview[] = [makeManuscript()]): PaperProjectOverview {
+  return {
+    project_id: 'deadbeef00001111',
+    project_name: 'sparse-attn-paper',
+    project_path: '/workspace/sparse-attn-paper',
+    is_paper_project: manuscripts.length > 0,
+    primary_manuscript_id: manuscripts[0]?.id ?? null,
+    manuscripts,
+    scanned_at_ms: 1_760_000_000_000,
+  };
+}
+
+function mockFetchJson(handler: (url: string) => { status?: number; body: unknown; contentType?: string }) {
+  const spy = vi.fn(async (input: RequestInfo | URL) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    const res = handler(url);
+    const status = res.status ?? 200;
+    const contentType = res.contentType ?? 'application/json';
+    const bodyText = typeof res.body === 'string' ? res.body : JSON.stringify(res.body);
+    return new Response(bodyText, {
+      status,
+      headers: { 'Content-Type': contentType },
+    });
+  });
+  vi.stubGlobal('fetch', spy);
+  return spy;
+}
+
+async function flushMicrotasks(): Promise<void> {
+  await Promise.resolve();
+  await Promise.resolve();
+  await new Promise(resolve => setTimeout(resolve, 0));
+}
+
+describe('Paper-Centric Project Showcase, Bridge, Fast-Read Guide & Paper Mode polish', () => {
+  beforeEach(() => {
+    document.body.replaceChildren();
+    clearPaperProjectOverviewCaches();
+    clearActiveProjectPaper();
+    consumePendingProjectHandoff();
+    destroyPaperPdfViewer();
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    clearPaperProjectOverviewCaches();
+    clearActiveProjectPaper();
+    consumePendingProjectHandoff();
+    destroyPaperPdfViewer();
+    delete registry.paperMode;
+    delete registry._applyProjectPaperHandoff;
+    delete registry._paperLibrary;
+    delete registry._paperFolders;
+    delete registry._activePaperId;
+    delete registry._activePaperFolderId;
+    delete registry._paperLibraryLoading;
+    delete registry._paperScale;
+    delete registry._paperTotalPages;
+    delete registry._paperCurrentPage;
+    delete registry._setPaperMobileView;
+  });
+
+  it('stays completely detached and hidden for non-paper projects (zero visual noise)', async () => {
+    const nonPaper: PaperProjectOverview = {
+      project_id: 'aaaa1111bbbb2222',
+      project_name: 'plain-rust-cli',
+      project_path: '/workspace/plain-rust-cli',
+      is_paper_project: false,
+      primary_manuscript_id: null,
+      manuscripts: [],
+      scanned_at_ms: 0,
+    };
+    mockFetchJson(() => ({ body: nonPaper }));
+
+    const host = document.createElement('div');
+    const existingBoard = document.createElement('details');
+    existingBoard.className = 'coordinator-progress';
+    host.append(existingBoard);
+    document.body.append(host);
+
+    const showcase = createProjectPaperShowcase({
+      projectPath: '/workspace/plain-rust-cli',
+      variant: 'coordinator',
+      attachTo: host,
+    });
+    await flushMicrotasks();
+
+    expect(showcase.el.hidden).toBe(true);
+    expect(host.firstElementChild).toBe(existingBoard);
+    expect(host.querySelector('[data-paper-showcase]')).toBeNull();
+    showcase.destroy();
+  });
+
+  it('renders visual-first showcase for paper projects, switches manuscripts, and dispatches exact deep-link handoffs', async () => {
+    const ms1 = makeManuscript();
+    const ms2 = makeManuscript({
+      id: 'ms-appendix',
+      title: 'Supplementary Proofs & Ablation Appendix',
+      venue_hint: 'NeurIPS Workshop',
+      main_tex_path: 'appendix/main.tex',
+      page_count: 14,
+      compile_status: 'source_only',
+      pdf_url: null,
+      pdf_rel_path: null,
+    });
+    const overview = makePaperOverview([ms1, ms2]);
+    mockFetchJson(() => ({ body: overview }));
+
+    const dispatches: ProjectPaperHandoff[] = [];
+    const host = document.createElement('div');
+    const existingBoard = document.createElement('details');
+    host.append(existingBoard);
+    document.body.append(host);
+
+    const showcase = createProjectPaperShowcase({
+      projectPath: overview.project_path,
+      variant: 'coordinator',
+      attachTo: host,
+      onOpenPaperMode: h => dispatches.push(h),
+    });
+    await flushMicrotasks();
+
+    expect(showcase.el.hidden).toBe(false);
+    expect(host.firstElementChild).toBe(showcase.el);
+    expect(showcase.el.querySelector('.pps-title')?.textContent).toBe(ms1.title);
+    expect(showcase.el.querySelector('.pps-venue-pill')?.textContent).toBe('NeurIPS 2026');
+    expect(showcase.el.querySelectorAll('.pps-fig-thumb').length).toBe(2);
+    expect(showcase.el.querySelectorAll('.pps-guide-step').length).toBe(5);
+    expect(showcase.el.querySelector<HTMLAnchorElement>('[data-action="open-paper-pdf"]')?.href)
+      .toContain('/api/v4/paper/project-asset');
+
+    // Click step 5 (Open Review / Check Items) -> routes to 'checks' sub-tab at page 4, line 55
+    const step5 = showcase.el.querySelector<HTMLButtonElement>('.pps-guide-step[data-step-id="open_review_items"]');
+    step5?.click();
+    expect(dispatches).toHaveLength(1);
+    expect(dispatches[0]).toMatchObject({
+      projectPath: overview.project_path,
+      manuscriptId: 'ms-main',
+      page: 4,
+      sourceFile: 'paper/sections/method.tex',
+      line: 55,
+      stepId: 'open_review_items',
+      guideView: 'checks',
+      tab: 'overview',
+    });
+
+    // Click first figure thumbnail -> routes to 'figures' sub-tab at page 3
+    showcase.el.querySelector<HTMLButtonElement>('.pps-fig-thumb')?.click();
+    expect(dispatches).toHaveLength(2);
+    expect(dispatches[1]).toMatchObject({
+      manuscriptId: 'ms-main',
+      page: 3,
+      guideView: 'figures',
+      sourceFile: 'paper/sections/method.tex',
+      line: 42,
+    });
+
+    // Multi-manuscript switcher switches cleanly to ms2 (source_only -> hides PDF link)
+    const msTabs = showcase.el.querySelectorAll<HTMLButtonElement>('.pps-ms-pill');
+    expect(msTabs.length).toBe(2);
+    msTabs[1].click();
+    expect(showcase.el.querySelector('.pps-title')?.textContent).toBe(ms2.title);
+    expect(showcase.el.querySelector('[data-action="open-paper-pdf"]')).toBeNull();
+
+    // Primary CTA dispatches for ms2
+    showcase.el.querySelector<HTMLButtonElement>('[data-action="open-in-paper-mode"]')?.click();
+    expect(dispatches[2]).toMatchObject({ manuscriptId: 'ms-appendix', tab: 'overview' });
+
+    showcase.destroy();
+    expect(showcase.el.isConnected).toBe(false);
+  });
+
+  it('renders Paper Mode Fast-Read Guide across roadmap, outline, figures filter, checks, and inline LaTeX source inspector', async () => {
+    const overview = makePaperOverview();
+    mockFetchJson(url => {
+      if (url.includes('/api/v4/paper/project-asset')) {
+        return {
+          contentType: 'text/plain; charset=utf-8',
+          body: [
+            '\\section{Method}',
+            'We introduce a sparse block router.',
+            '\\label{sec:method}',
+            'Line 4 content',
+          ].join('\n'),
+        };
+      }
+      return { body: overview };
+    });
+
+    setActiveProjectPaper(overview, { manuscriptId: 'ms-main', guideView: 'roadmap' });
+
+    const container = document.createElement('div');
+    document.body.append(container);
+    const rerender = () => {
+      container.replaceChildren();
+      const frag = document.createDocumentFragment();
+      const rendered = renderProjectFastReadGuide(frag, {
+        onRerender: rerender,
+        onSwitchManuscript: () => {},
+        onRefreshed: () => {},
+      });
+      expect(rendered).toBe(true);
+      container.append(frag);
+    };
+    rerender();
+
+    // Roadmap: 5 steps, toggling step checkbox marks completion
+    expect(container.querySelectorAll('.pfr-step-card').length).toBe(5);
+    const firstCheck = container.querySelector<HTMLInputElement>('.pfr-step-check');
+    if (firstCheck) {
+      firstCheck.checked = true;
+      firstCheck.dispatchEvent(new Event('change'));
+    }
+    expect(getActiveProjectPaper()?.completedSteps.has('problem_and_claims')).toBe(true);
+
+    // Click "Source" button (second action button in step 2) -> opens inline LaTeX source inspector
+    const step2Card = container.querySelector<HTMLElement>('.pfr-step-card[data-step-id="method_and_figures"]');
+    const step2Actions = step2Card?.querySelectorAll<HTMLButtonElement>('.pfr-step-actions button');
+    expect(step2Actions?.length).toBe(2);
+    step2Actions?.[1]?.click();
+    await flushMicrotasks();
+
+    const sourceDrawer = container.querySelector<HTMLElement>('.pfr-source-drawer');
+    expect(sourceDrawer?.dataset.sourceFile).toBe('paper/sections/method.tex');
+    const sourceLines = container.querySelectorAll<HTMLElement>('.pfr-source-line');
+    expect(sourceLines.length).toBe(4);
+    expect(sourceLines[1]?.dataset.highlight).toBe('true');
+    expect(container.querySelector('.pfr-source-code')?.textContent).toContain('sparse block router');
+
+    // Switch to Outline sub-tab
+    container.querySelector<HTMLButtonElement>('.pfr-subtab[data-subtab="outline"]')?.click();
+    expect(container.querySelectorAll('.pfr-outline-btn').length).toBe(3);
+
+    // Switch to Figures & Tables sub-tab and test filter buttons (all / figure / table)
+    container.querySelector<HTMLButtonElement>('.pfr-subtab[data-subtab="figures"]')?.click();
+    expect(container.querySelectorAll('.pfr-gallery-card').length).toBe(3);
+    const filterBtns = container.querySelectorAll<HTMLButtonElement>('.pfr-filter-btn');
+    filterBtns[2]?.click(); // Tables only
+    expect(container.querySelectorAll('.pfr-gallery-card').length).toBe(1);
+    expect(container.querySelector('.pfr-gallery-caption')?.textContent).toContain('6 long-context');
+
+    // Switch to Checks & Review sub-tab
+    container.querySelector<HTMLButtonElement>('.pfr-subtab[data-subtab="checks"]')?.click();
+    expect(container.querySelectorAll('.pfr-issue-row').length).toBe(2);
+    expect(container.querySelector('.pfr-issue-list')?.textContent).toContain('vaswani2025sparse');
+  });
+
+  it('renders Project Papers quick-switcher in Paper Mode library and bridges directly into active session', async () => {
+    const projectSummary: PaperProjectSummary = {
+      project_id: 'deadbeef00001111',
+      project_name: 'sparse-attn-paper',
+      project_path: '/workspace/sparse-attn-paper',
+      manuscript_id: 'ms-main',
+      title: 'Sparse Attention for Long-Context Reasoning',
+      venue_hint: 'NeurIPS 2026',
+      compile_status: 'compiled',
+      compiled_at_ms: 1_760_000_000_000,
+      pdf_is_stale: false,
+      pdf_url: '/api/v4/paper/project-asset?project=deadbeef00001111&file=paper%2Fmain.pdf',
+      page_count: 10,
+      figure_count: 2,
+      table_count: 1,
+      citation_count: 42,
+      review_score: '7.5 / 10',
+      open_blocker_count: 1,
+      manuscript_count: 1,
+    };
+    mockFetchJson(url => {
+      if (url.includes('/api/v4/paper/projects')) {
+        return { body: { projects: [projectSummary] } };
+      }
+      return { body: {} };
+    });
+
+    const listEl = document.createElement('div');
+    listEl.id = 'paperLibraryList';
+    document.body.append(listEl);
+
+    registry._paperLibrary = [];
+    registry._paperFolders = [];
+    registry._paperLibraryLoading = false;
+
+    const handoffCalls: ProjectPaperHandoff[] = [];
+    registry.paperMode = true;
+    registry._applyProjectPaperHandoff = (h: ProjectPaperHandoff) => {
+      handoffCalls.push(h);
+    };
+
+    await loadPaperProjects(true);
+    renderPaperLibrary();
+
+    const projectBtn = listEl.querySelector<HTMLButtonElement>('.paper-proj-item');
+    expect(projectBtn).not.toBeNull();
+    expect(projectBtn?.textContent).toContain('Sparse Attention for Long-Context Reasoning');
+    expect(projectBtn?.querySelector('.paper-proj-blocker')?.textContent).toBe('1');
+
+    projectBtn?.click();
+    expect(handoffCalls).toHaveLength(1);
+    expect(handoffCalls[0]).toMatchObject({
+      projectPath: '/workspace/sparse-attn-paper',
+      projectId: 'deadbeef00001111',
+      manuscriptId: 'ms-main',
+      tab: 'overview',
+    });
+
+    // When NOT in Paper Mode, openProjectInPaperMode queues pending handoff cleanly
+    registry.paperMode = false;
+    openProjectInPaperMode({ projectPath: '/workspace/sparse-attn-paper', page: 5 });
+    expect(consumePendingProjectHandoff()).toMatchObject({
+      projectPath: '/workspace/sparse-attn-paper',
+      page: 5,
+    });
+  });
+
+  it('mounts PDF page navigation controls and guards zoom slider against NaN/invalid inputs', () => {
+    document.body.innerHTML = `
+      <div id="paperModeContainer">
+        <div class="paper-pdf-toolbar">
+          <input id="paperZoomSlider" type="range" value="100" />
+          <input id="paperZoomLevel" type="text" value="100%" />
+        </div>
+      </div>
+    `;
+
+    registry._paperScale = 1.25;
+    registry._paperTotalPages = 12;
+
+    syncPageNavUI();
+    const nav = document.querySelector('.paper-pdf-page-nav');
+    expect(nav).not.toBeNull();
+    expect(nav?.querySelector('.paper-pdf-page-total')?.textContent).toBe('/ 12');
+    expect(nav?.querySelector<HTMLButtonElement>('[data-paper-page-action="prev"]')?.disabled).toBe(true);
+    expect(nav?.querySelector<HTMLButtonElement>('[data-paper-page-action="next"]')?.disabled).toBe(false);
+
+    // NaN or <= 0 zoom input restores valid UI without corrupting scale
+    paperSetScaleFromSlider('not-a-number');
+    expect((document.getElementById('paperZoomLevel') as HTMLInputElement).value).toBe('125%');
+
+    // Out-of-bounds scale clamps cleanly on UI sync
+    registry._paperScale = 99;
+    syncZoomUI();
+    expect((document.getElementById('paperZoomLevel') as HTMLInputElement).value).toBe('400%');
+    registry._paperScale = 0.01;
+    syncZoomUI();
+    expect((document.getElementById('paperZoomLevel') as HTMLInputElement).value).toBe('25%');
+  });
+});

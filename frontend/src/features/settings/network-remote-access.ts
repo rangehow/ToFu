@@ -26,6 +26,13 @@ export interface OwnerAuthSummary {
 const wiredCards = new WeakSet<HTMLElement>();
 let cachedOwnerAuth: OwnerAuthSummary | null = null;
 let ownerAuthLoaded = false;
+let ownerAuthError = false;
+
+export function resetNetworkOwnerAuthCacheForTest(): void {
+  cachedOwnerAuth = null;
+  ownerAuthLoaded = false;
+  ownerAuthError = false;
+}
 
 function isZhUi(doc: Document = document): boolean {
   const docLang = doc.documentElement?.lang || '';
@@ -160,15 +167,20 @@ export function syncNetworkOwnerAuthCard(
   const invalid = auth?.owner_password_invalid === true;
   const email = (auth?.owner_email || '').trim();
   card.dataset.configured = configured && !invalid ? 'true' : 'false';
+  card.dataset.authState = !auth
+    ? (ownerAuthError ? 'error' : 'loading')
+    : invalid ? 'invalid' : configured ? 'configured' : 'unconfigured';
 
   if (summaryEl) {
     summaryEl.replaceChildren();
     if (!auth) {
-      summaryEl.textContent = zh ? '正在检查当前公网登录账号状态…' : 'Checking public login account status…';
+      summaryEl.textContent = ownerAuthError
+        ? (zh ? '无法读取公网登录账号状态，你仍可点击右侧直接设置或重置账号密码。' : 'Could not check public login account status. You can still set or reset credentials on the right.')
+        : (zh ? '正在检查当前公网登录账号状态…' : 'Checking public login account status…');
     } else if (invalid) {
       summaryEl.textContent = zh
-        ? '⚠️ 公网登录凭据文件损坏，请立即点击右侧按钮重新设置账号密码。'
-        : '⚠️ Owner login credentials file is damaged. Reset your email and password below.';
+        ? '公网登录凭据文件异常，请点击右侧按钮重新设置账号密码。'
+        : 'Owner login credentials file is damaged. Reset your email and password on the right.';
     } else if (configured) {
       if (email) {
         const prefix = doc.createTextNode(zh ? '公网登录账号：' : 'Public login account: ');
@@ -208,9 +220,13 @@ export async function loadNetworkOwnerAuth(doc: Document = document): Promise<Ow
     });
     cachedOwnerAuth = data || {};
     ownerAuthLoaded = true;
+    ownerAuthError = false;
     syncNetworkOwnerAuthCard(cachedOwnerAuth, doc);
     return cachedOwnerAuth;
   } catch {
+    ownerAuthLoaded = true;
+    ownerAuthError = true;
+    syncNetworkOwnerAuthCard(cachedOwnerAuth, doc);
     return null;
   }
 }
@@ -377,7 +393,7 @@ export function mountNetworkRemoteAccessCard(doc: Document = document): void {
   store.subscribe((snapshot) => syncNetworkRemoteAccessCard(snapshot, doc));
   if (doc.getElementById('settingsNetworkOwnerAuthCard')) {
     syncNetworkOwnerAuthCard(cachedOwnerAuth, doc);
-    if (!ownerAuthLoaded || doc !== document) {
+    if (!ownerAuthLoaded || ownerAuthError || doc !== document) {
       void loadNetworkOwnerAuth(doc);
     }
   }

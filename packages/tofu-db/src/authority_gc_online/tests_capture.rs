@@ -224,6 +224,10 @@ pub(super) fn unmarked_epoch(
         consolidations_planned: Vec::new(),
         pressure_candidates: Vec::new(),
         mark_fingerprint: None,
+        subtree_state_next: None,
+        dirty_segments_valid: false,
+        dirty_segments: HashSet::new(),
+        covered_location_segments: HashMap::new(),
         segment_scan_cache_next: BTreeMap::new(),
         planned_confirmed_dead_bits: BTreeMap::new(),
     }

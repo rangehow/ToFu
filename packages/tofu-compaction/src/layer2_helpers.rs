@@ -258,7 +258,7 @@ pub fn summary_route_matches_quote(summary_route: &Value, expected_route: &Value
     if req_owned {
         if let Some(emax) = er.get("maximumCostUsd").and_then(Value::as_f64) {
             let amax = sr.get("maximumCostUsd").and_then(Value::as_f64);
-            if amax.is_none() || amax.unwrap() > emax {
+            if amax.is_none_or(|actual| actual > emax) {
                 same_route = false;
             }
         }
@@ -327,12 +327,15 @@ pub fn decorate_accepted_summary(
 
 /// Exact port of `_archive.summary_dispatch_calls`.
 pub fn summary_dispatch_calls(usage: Option<&Value>) -> Vec<Value> {
-    let Some(uobj) = usage.and_then(Value::as_object) else {
+    let Some(usage_val) = usage else {
+        return Vec::new();
+    };
+    let Some(uobj) = usage_val.as_object() else {
         return Vec::new();
     };
     let calls: Vec<Value> = match uobj.get("_summaryCalls").and_then(Value::as_array) {
         Some(arr) => arr.clone(),
-        None => vec![json!({"usage": usage.unwrap()})],
+        None => vec![json!({"usage": usage_val})],
     };
     let mut result = Vec::new();
     for call in calls.into_iter().take(16) {
@@ -939,7 +942,7 @@ pub fn project_cost_compute(
             .iter()
             .copied()
             .find(|t| input_tokens <= t.get("maxPromptTokens").and_then(strict_int).unwrap_or(0))
-            .unwrap_or_else(|| *ordered.last().unwrap())
+            .or_else(|| ordered.last().copied())?
     } else {
         raw_obj
     };
@@ -1000,11 +1003,9 @@ pub fn project_cost_compute(
     } else {
         1.0
     };
-    let use_write = write_rate.is_some_and(|w| w > resolved_input);
-    let prompt_rate = if use_write {
-        write_rate.unwrap()
-    } else {
-        resolved_input
+    let (use_write, prompt_rate) = match write_rate {
+        Some(w) if w > resolved_input => (true, w),
+        _ => (false, resolved_input),
     };
     let projected = ((input_tokens as f64) * prompt_rate
         + (output_tokens as f64) * resolved_output)

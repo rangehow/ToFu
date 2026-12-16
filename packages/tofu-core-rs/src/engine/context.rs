@@ -36,7 +36,10 @@ use super::ports::{DurableStore, ProviderPort, ProviderRequest};
 use super::types::{Message, ProviderOutcome, Role};
 
 /// Default inline character limit before a tool result is offloaded to an artifact.
-pub const DEFAULT_MAX_INLINE_TOOL_CHARS: usize = 24_000;
+/// Aligned to `fs_ops::DEFAULT_READ_MAX_BYTES` (64 KiB) so standard bounded
+/// `read_file` and `run_command` outputs stay inline without redundant scratch
+/// offloading (single source of truth, eliminating the conflicting 24 KiB vs 64 KiB split).
+pub const DEFAULT_MAX_INLINE_TOOL_CHARS: usize = super::tools::fs_ops::DEFAULT_READ_MAX_BYTES;
 /// Head & tail characters retained in-context after offloading a large tool output.
 const OFFLOAD_HEAD_CHARS: usize = 1_500;
 const OFFLOAD_TAIL_CHARS: usize = 800;

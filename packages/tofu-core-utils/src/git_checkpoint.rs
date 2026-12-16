@@ -106,7 +106,7 @@ pub fn gcp_semantic_gate_paths(paths: &[String]) -> Vec<String> {
 
 fn ic_slug_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"[^A-Za-z0-9._-]+").unwrap())
+    RE.get_or_init(|| Regex::new(r"[^A-Za-z0-9._-]+").expect("valid static regex: ic_slug_re"))
 }
 
 /// Produce a filesystem- and branch-safe deterministic slug for an integration task ID.

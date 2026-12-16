@@ -68,14 +68,29 @@
     return _resolveContextProfile(modelId, providerId).window;
   }
 
+  function _currentActiveConvId() {
+    if (typeof runtimeScope !== 'undefined' && runtimeScope.activeConvId !== undefined) {
+      return runtimeScope.activeConvId;
+    }
+    return /** @type {any} */ (globalThis).activeConvId ?? null;
+  }
+
+  function _currentServerModel() {
+    if (typeof runtimeScope !== 'undefined' && runtimeScope.serverModel !== undefined) {
+      return runtimeScope.serverModel;
+    }
+    return /** @type {any} */ (globalThis).serverModel || '';
+  }
+
   function _activeConv() {
-    return getConvById(typeof activeConvId !== 'undefined' ? activeConvId : null);
+    return getConvById(_currentActiveConvId());
   }
 
   function _activeModel(conv) {
     if (conv && conv.model) return conv.model;
     if (typeof config !== 'undefined' && config && config.model) return config.model;
-    if (typeof serverModel !== 'undefined' && serverModel) return serverModel;
+    const sm = _currentServerModel();
+    if (sm) return sm;
     return '';
   }
 
@@ -271,6 +286,8 @@
     const convId = conv ? conv.id : null;
     const scheduled = _scheduledCompactions.pending(convId, { busy, turns: _turnCount(conv) });
     const request = scheduled ? _scheduledCompactions.current(convId) : null;
+    const historyRows = _collectCompactions(conv);
+    const latestCompaction = historyRows.length ? historyRows[historyRows.length - 1] : null;
     return Object.assign({}, contextUsageSummary(), {
       convId,
       busy,
@@ -280,7 +297,8 @@
 
       compacting: !!_manualCompactionId && _manualCompactionId === conv?.id,
       compactionPending: !!_manualCompactionId,
-      hasHistory: _collectCompactions(conv).length > 0,
+      hasHistory: historyRows.length > 0,
+      latestCompaction,
     });
   }
 
@@ -401,7 +419,7 @@
             await hydrateConversationRuntime(convId);
           }
         } catch (e) { console.warn('[compactNow] reload failed', e); }
-        if (convId === activeConvId) {
+        if (convId === _currentActiveConvId()) {
           runtimeScope.requestAuthoritativeConversationRender(
             c.id, { forceScroll: false },
           ); // re-render → boundary card shows

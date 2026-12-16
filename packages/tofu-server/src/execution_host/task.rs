@@ -108,7 +108,6 @@ struct SteerQueue {
     pending: Vec<Value>,
     taken: Vec<Value>,
     delivered: Vec<String>,
-    requeued: Vec<Value>,
 }
 
 impl SteerQueue {
@@ -269,17 +268,28 @@ impl TaskControl {
     }
 
     pub fn requeue_steers(&self, block_ids: &[String]) {
+        if block_ids.is_empty() {
+            return;
+        }
         let mut queue = self.steers.lock().unwrap_or_else(|e| e.into_inner());
+        let mut requeued = Vec::new();
         let mut still_taken = Vec::new();
         for record in std::mem::take(&mut queue.taken) {
             let block = record["blockId"].as_str().unwrap_or("");
             if block_ids.iter().any(|id| id == block) {
-                queue.requeued.push(record);
+                requeued.push(record);
             } else {
                 still_taken.push(record);
             }
         }
         queue.taken = still_taken;
+        if !requeued.is_empty() {
+            // Prepend requeued steers ahead of newly queued pending steers so
+            // retry preserves original FIFO ordering on the next round boundary.
+            let newer_pending = std::mem::take(&mut queue.pending);
+            requeued.extend(newer_pending);
+            queue.pending = requeued;
+        }
     }
 
     pub fn queued_steers(&self) -> usize {
@@ -496,10 +506,18 @@ mod tests {
         // Delivered blockId cannot be re-enqueued.
         assert!(!control.enqueue_steer(b1));
 
-        // requeue_steers removes blk-2 from taken while preserving blk-3.
+        // requeue_steers returns blk-2 back to the front of pending (ahead of
+        // any newer steers) so the next live_records() call yields it again.
+        let b4 = json!({"blockId": "blk-4", "deliveryState": "pending", "text": "four"});
+        assert!(control.enqueue_steer(b4.clone()));
         control.requeue_steers(&["blk-2".to_owned()]);
-        assert_eq!(control.live_block_ids(), vec!["blk-3".to_owned()]);
-        assert!(control.live_records().is_empty());
+        assert_eq!(control.queued_steers(), 2);
+        assert_eq!(
+            control.live_block_ids(),
+            vec!["blk-2".to_owned(), "blk-4".to_owned(), "blk-3".to_owned()]
+        );
+        assert_eq!(control.live_records(), vec![b2, b4]);
+        assert_eq!(control.queued_steers(), 0);
 
         // record_event increments event_count and refreshes activity timestamp.
         let before_ts = control.last_activity_at_ms();

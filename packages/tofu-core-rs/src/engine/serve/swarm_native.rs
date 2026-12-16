@@ -17,18 +17,23 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex};
 
 use super::*;
-use crate::engine::ledger_runtime::{LedgerStorageConfig, StorageLedgerPort};
-use crate::engine::ports::{HarnessHook, HookDecision, ProviderRequest, StreamItem};
+use crate::engine::ports::{
+    CommandVerificationHook, HarnessHook, HookDecision, ProviderRequest, StreamItem,
+};
 use crate::engine::provider_routing::ResolvedProviderRoute;
 use crate::engine::resident::{SwarmAgentState, SwarmSessionRegistry, SwarmSessionState};
-use crate::engine::session::LedgerBinding;
-use crate::engine::tools::tool_role_policy::SessionRole;
-use crate::engine::tools::{ClientOnlyToolPort, ProductionToolPort};
+use crate::engine::subagent_runner::{
+    auto_checkpoint_worktree, canonical_path_string, cleanup_subagent_worktree, git_cmd_output,
+    land_subagent_branch, land_verified_with_conflict_healing, prepare_subagent_workspace,
+    role_has_readonly_tools, role_is_writable_by_default, run_subagent, subagent_system_prompt,
+    subagent_tool_specs, worktree_dirty_files, PreparedSubagentWorkspace, SubagentRunConfig,
+    SubagentRunOutcome, VerifiedLandConfig, SUBAGENT_ALLOWED_READ_ONLY_TOOLS,
+    SUBAGENT_ALLOWED_WRITABLE_TOOLS,
+};
 use crate::engine::types::{ProviderOutcome, ToolRun};
 use tofu_bytes_util::sha256_hex;
 use tofu_contracts::direct_model_pricing::DirectModelPriceWitness;
@@ -40,106 +45,13 @@ use tofu_storage_client::swarm_archive;
 
 pub(super) const TOOL: &str = "spawn_agents";
 
-/// Read-only + shared artifact/memory tools exposed on the wire to research/review/analyst/general/writer sub-agents.
-const SUBAGENT_WIRE_READ_ONLY_TOOLS: &[&str] = &[
-    "read_file",
-    "list_files",
-    "glob",
-    "grep_search",
-    "repo_map",
-    "code_symbols",
-    "git_status",
-    "git_diff",
-    "git_log",
-    "store_artifact",
-    "read_artifact",
-    "list_artifacts",
-    "search_memories",
-    "project_memory",
-];
-
-/// Canonical + alias read-only tools permitted by the read-only sub-agent `HarnessHook`.
-const SUBAGENT_ALLOWED_READ_ONLY_TOOLS: &[&str] = &[
-    "read_file",
-    "read_files",
-    "list_files",
-    "list_dir",
-    "glob",
-    "find_files",
-    "grep_search",
-    "search_files",
-    "repo_map",
-    "code_symbols",
-    "git_status",
-    "git_diff",
-    "git_log",
-    "store_artifact",
-    "read_artifact",
-    "list_artifacts",
-    "search_memories",
-    "project_memory",
-];
-
-/// Coding + verification tools exposed on the wire to writable `coder`/`worker`/`verifier` sub-agents.
-const SUBAGENT_WIRE_WRITABLE_TOOLS: &[&str] = &[
-    "read_file",
-    "write_file",
-    "edit_file",
-    "delete_file",
-    "move_file",
-    "apply_patch",
-    "list_files",
-    "glob",
-    "grep_search",
-    "repo_map",
-    "code_symbols",
-    "git_status",
-    "git_diff",
-    "git_log",
-    "run_command",
-    "store_artifact",
-    "read_artifact",
-    "list_artifacts",
-    "search_memories",
-    "project_memory",
-];
-
-/// Canonical + alias tools permitted for writable `coder`/`worker`/`verifier` sub-agents.
-const SUBAGENT_ALLOWED_WRITABLE_TOOLS: &[&str] = &[
-    "read_file",
-    "read_files",
-    "write_file",
-    "edit_file",
-    "multi_edit",
-    "delete_file",
-    "move_file",
-    "apply_patch",
-    "list_files",
-    "list_dir",
-    "glob",
-    "find_files",
-    "grep_search",
-    "search_files",
-    "repo_map",
-    "code_symbols",
-    "git_status",
-    "git_diff",
-    "git_log",
-    "run_command",
-    "store_artifact",
-    "read_artifact",
-    "list_artifacts",
-    "search_memories",
-    "project_memory",
-];
-
 pub(super) fn specification() -> Value {
     json!({"type":"function","function":{
         "name":TOOL,
-        "description":"Run tool-equipped background sub-agents in parallel across one or more projects on the owner's admitted model route (or optional external CLI runtime). Writable roles (`coder`, `worker`, `verifier`) automatically receive isolated Git worktrees with shared build/dependency caches, full coding/test tools, automatic checkpoint commits, and optional `auto_land` (default false: inspect diffs via `poll`/`get_agent_result` and land safely with `manage_agents(action=\"land\")`). Read-only roles (`researcher`, `analyst`, `reviewer`, `writer`, `general`) receive workspace inspection, memory, and shared artifact tools. Express DAG prerequisites via `depends_on` (downstream coding agents automatically receive upstream branch/commit context and chain off a single upstream commit on the same repo).",
+        "description":"Run tool-equipped background sub-agents in parallel across one or more projects on the owner's admitted model route (or optional external CLI runtime). Writable roles (`coder`, `worker`, `verifier`) automatically receive isolated Git worktrees with shared build/dependency caches, full coding/test tools, automatic checkpoint commits, deterministic `verification_command` pre-settlement/pre-land gates, and optional `auto_land` with automatic rebase/conflict-repair/re-verify/GreenSpine healing (default false: inspect diffs via `poll`/`get_agent_result` and land safely with `manage_agents(action=\"land\")`). Read-only roles (`researcher`, `analyst`, `reviewer`, `writer`, `general`) receive workspace inspection, memory, and shared artifact tools. Express DAG prerequisites via `depends_on` (downstream coding agents automatically receive upstream branch/commit context and chain off a single upstream commit on the same repo).",
         "parameters":{"type":"object","additionalProperties":false,"required":["agents"],"properties":{
             "project_path":{"type":"string","description":"Optional default target project directory for all agents in this Swarm (defaults to the current workspace)."},
-            "auto_land":{"type":"boolean","description":"Default auto-land policy for writable worktree agents (default false: preserve worktree/branch for explicit `manage_agents(action=\"land\")`; true: automatically land clean commits into the target project and reclaim the worktree, preserving it on conflict)."},
+            "auto_land":{"type":"boolean","description":"Default auto-land policy for writable worktree agents (default false: preserve worktree/branch for explicit `manage_agents(action=\"land\")`; true: automatically land verified commits into the target project — self-healing merge conflicts via rebase + repair + re-verify + GreenSpineVerifier — and reclaim the worktree; never merges unverified commits)."},
             "agents":{"type":"array","minItems":1,"items":{
                 "type":"object","additionalProperties":false,"required":["agent_id","role","objective"],
                 "properties":{
@@ -153,50 +65,11 @@ pub(super) fn specification() -> Value {
                     "auto_land":{"type":"boolean","description":"Override Swarm-level `auto_land` for this agent."},
                     "runtime":{"type":"string","enum":["native","opencode_acp","codex_app_server","claude_code"],"description":"Execution runtime (default `native`). External coding CLIs run inside the agent's isolated worktree."},
                     "model":{"type":"string","description":"Optional model override used only when `runtime` is an external CLI (`opencode_acp`, `codex_app_server`, `claude_code`). Ignored on native routes."},
-                    "verification_command":{"type":"string","description":"Optional concrete verification/test command the agent should run before finishing."}
+                    "verification_command":{"type":"string","description":"Optional concrete verification/test command deterministically enforced by `before_settle` before completion and strictly required to exit 0 before `auto_land`."}
                 }
             }}
         }}
     }})
-}
-
-fn role_is_writable_by_default(role: &str) -> bool {
-    matches!(role, "coder" | "worker" | "verifier")
-}
-
-fn role_has_readonly_tools(role: &str) -> bool {
-    matches!(role, "researcher" | "analyst" | "reviewer" | "general")
-}
-
-fn subagent_tool_specs(writable: bool) -> Vec<Value> {
-    let catalog = crate::engine::tools::surface::all_tool_specifications_ref();
-    let names = if writable {
-        SUBAGENT_WIRE_WRITABLE_TOOLS
-    } else {
-        SUBAGENT_WIRE_READ_ONLY_TOOLS
-    };
-    names
-        .iter()
-        .filter_map(|name| catalog.get(*name).cloned())
-        .collect()
-}
-
-/// Composable `HarnessHook` enforcing strict read-only workspace confinement for read-only sub-agents.
-struct SubagentReadOnlyToolHook;
-
-impl HarnessHook for SubagentReadOnlyToolHook {
-    fn before_tool(&self, _round: u32, call: &ToolCall) -> HookDecision {
-        if SUBAGENT_ALLOWED_READ_ONLY_TOOLS.contains(&call.name.as_str()) {
-            HookDecision::Continue
-        } else {
-            HookDecision::Refuse {
-                reason: format!(
-                    "Sub-agent role is read-only and may not invoke tool '{}'",
-                    call.name
-                ),
-            }
-        }
-    }
 }
 
 /// Composable `HarnessHook` enforcing writable/read-only tool allowlists AND
@@ -654,7 +527,7 @@ fn parse_subagent_roster(args: &Value) -> Result<Vec<ParsedSubagentSpec>, String
                 ));
             }
             if uniq_deps.insert(dep.as_str()) {
-                *in_degree.get_mut(spec.agent_id.as_str()).unwrap() += 1;
+                *in_degree.entry(spec.agent_id.as_str()).or_insert(0) += 1;
                 dependents
                     .entry(dep.as_str())
                     .or_default()
@@ -671,10 +544,11 @@ fn parse_subagent_roster(args: &Value) -> Result<Vec<ParsedSubagentSpec>, String
         visited += 1;
         if let Some(children) = dependents.get(node) {
             for &child in children {
-                let deg = in_degree.get_mut(child).unwrap();
-                *deg -= 1;
-                if *deg == 0 {
-                    queue.push_back(child);
+                if let Some(deg) = in_degree.get_mut(child) {
+                    *deg = deg.saturating_sub(1);
+                    if *deg == 0 {
+                        queue.push_back(child);
+                    }
                 }
             }
         }
@@ -688,72 +562,11 @@ fn parse_subagent_roster(args: &Value) -> Result<Vec<ParsedSubagentSpec>, String
     Ok(out)
 }
 
-fn canonical_path_string(path: &Path) -> String {
-    std::fs::canonicalize(path)
-        .unwrap_or_else(|_| path.to_path_buf())
-        .to_string_lossy()
-        .into_owned()
-}
-
-fn git_cmd_output(dir: &Path, args: &[&str]) -> Result<String, String> {
-    let output = Command::new("git")
-        .current_dir(dir)
-        .args(args)
-        .output()
-        .map_err(|e| format!("failed spawning git {}: {e}", args.join(" ")))?;
-    if output.status.success() {
-        Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
-    } else {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-        Err(if !stderr.is_empty() { stderr } else { stdout })
-    }
-}
-
-fn is_git_worktree(dir: &Path) -> bool {
-    git_cmd_output(dir, &["rev-parse", "--is-inside-work-tree"])
-        .is_ok_and(|out| out.trim() == "true")
-}
-
 fn swarm_worktree_root(data_root: &Path, owner_user_id: u64) -> PathBuf {
     data_root
         .join("worktrees")
         .join("swarm")
         .join(format!("u{owner_user_id}"))
-}
-
-fn sanitize_branch_segment(raw: &str) -> String {
-    let mut out: String = raw
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '-'
-            }
-        })
-        .take(48)
-        .collect();
-    while out.starts_with('-') || out.starts_with('.') {
-        out.remove(0);
-    }
-    while out.ends_with('-') || out.ends_with('.') {
-        out.pop();
-    }
-    if out.is_empty() {
-        "agent".to_owned()
-    } else {
-        out
-    }
-}
-
-#[derive(Debug, Clone)]
-struct PreparedSwarmWorkspace {
-    project_path: String,
-    workspace: PathBuf,
-    branch: Option<String>,
-    base_commit: Option<String>,
-    managed_worktree: bool,
 }
 
 fn prepare_swarm_agent_workspace(
@@ -764,115 +577,20 @@ fn prepare_swarm_agent_workspace(
     agent_id: &str,
     wants_worktree: bool,
     base_ref: Option<&str>,
-) -> Result<PreparedSwarmWorkspace, String> {
-    if !project_dir.is_dir() {
-        return Err(format!(
-            "Target project directory does not exist: {}",
-            project_dir.display()
-        ));
-    }
-    let project_path = canonical_path_string(project_dir);
-    let canon_project = PathBuf::from(&project_path);
-    if !wants_worktree || !is_git_worktree(&canon_project) {
-        let base_commit = if is_git_worktree(&canon_project) {
-            git_cmd_output(&canon_project, &["rev-parse", "HEAD"]).ok()
-        } else {
-            None
-        };
-        return Ok(PreparedSwarmWorkspace {
-            project_path,
-            workspace: canon_project,
-            branch: None,
-            base_commit,
-            managed_worktree: false,
-        });
-    }
-
+) -> Result<PreparedSubagentWorkspace, String> {
     let lane_root = swarm_worktree_root(data_root, owner_user_id);
-    std::fs::create_dir_all(&lane_root)
-        .map_err(|e| format!("cannot create swarm worktree root: {e}"))?;
-    let run_short: String = run_id
-        .trim_start_matches("run-")
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .take(12)
-        .collect();
-    let run_tag = if run_short.is_empty() {
-        "r0"
-    } else {
-        run_short.as_str()
-    };
-    let branch = format!("swarm/{run_tag}/{}", sanitize_branch_segment(agent_id));
-    let env: HashMap<String, String> = std::env::vars().collect();
-    let admin_lock = tofu_project::git_lanes_engine::repo_admin_lock(&canon_project);
-    let created = tofu_project::git_lanes_engine::lanes_create_with_admin_lock(
-        &project_path,
-        &branch,
+    prepare_subagent_workspace(
+        project_dir,
+        &lane_root,
+        run_id,
+        agent_id,
+        wants_worktree,
         base_ref,
-        &lane_root.to_string_lossy(),
-        &env,
-        || admin_lock.lock().unwrap_or_else(|e| e.into_inner()),
     )
-    .map_err(|e| format!("failed creating isolated swarm worktree on `{project_path}`: {e}"))?;
-    let wt_path = created["path"]
-        .as_str()
-        .map(PathBuf::from)
-        .ok_or_else(|| "missing worktree path from lanes_create_with_admin_lock".to_owned())?;
-    let base_commit = git_cmd_output(&wt_path, &["rev-parse", "HEAD"]).ok();
-    Ok(PreparedSwarmWorkspace {
-        project_path,
-        workspace: wt_path,
-        branch: Some(branch),
-        base_commit,
-        managed_worktree: true,
-    })
 }
 
-fn worktree_dirty_files(workspace: &Path) -> Vec<String> {
-    git_cmd_output(workspace, &["status", "--porcelain"])
-        .map(|out| {
-            out.lines()
-                .map(str::trim)
-                .filter(|line| !line.is_empty())
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-/// Auto-checkpoint uncommitted changes inside a managed Swarm worktree into a
-/// clean Git commit so edits are never stranded outside `HEAD` when landing.
 fn auto_checkpoint_swarm_worktree(workspace: &Path, agent_id: &str) -> Result<bool, String> {
-    let dirty = worktree_dirty_files(workspace);
-    if dirty.is_empty() {
-        return Ok(false);
-    }
-    git_cmd_output(workspace, &["add", "-A"])?;
-    // Re-check staged diff (ignored-only or empty modifications need no commit).
-    let staged = Command::new("git")
-        .current_dir(workspace)
-        .args(["diff", "--cached", "--quiet"])
-        .status()
-        .map_err(|e| format!("git diff --cached failed: {e}"))?;
-    if staged.success() {
-        return Ok(false);
-    }
-    let msg = format!("swarm({agent_id}): checkpoint");
-    git_cmd_output(
-        workspace,
-        &[
-            "-c",
-            "user.name=ToFu Swarm",
-            "-c",
-            "user.email=swarm@tofu.local",
-            "-c",
-            "commit.gpgsign=false",
-            "commit",
-            "-m",
-            &msg,
-        ],
-    )?;
-    Ok(true)
+    auto_checkpoint_worktree(workspace, agent_id)
 }
 
 #[derive(Debug, Clone)]
@@ -895,129 +613,14 @@ pub(in crate::engine) fn land_swarm_agent_branch(
     expected_tip: Option<&str>,
     workspace: Option<&Path>,
 ) -> Result<SwarmLandOutcome, String> {
-    if !project_path.is_dir() || !is_git_worktree(project_path) {
-        return Err(format!(
-            "Target project is not a git worktree: {}",
-            project_path.display()
-        ));
-    }
-    if let Some(ws) = workspace.filter(|p| p.is_dir()) {
-        let dirty = worktree_dirty_files(ws);
-        if !dirty.is_empty() {
-            return Err(format!(
-                "Refusing to land branch `{branch}` while worktree still has {} uncommitted file(s)",
-                dirty.len()
-            ));
-        }
-    }
-    let tip = match expected_tip.filter(|s| !s.is_empty()) {
-        Some(sha) => sha.to_owned(),
-        None => git_cmd_output(project_path, &["rev-parse", "--verify", branch])
-            .map_err(|e| format!("Branch `{branch}` does not exist in target repo: {e}"))?,
-    };
-    let head_before = git_cmd_output(project_path, &["rev-parse", "HEAD"])?;
-    if tip == head_before {
-        let cleaned = cleanup_swarm_agent_worktree(
-            project_path,
-            data_root,
-            owner_user_id,
-            branch,
-            workspace,
-            true,
-            false,
-        )
-        .unwrap_or(false);
-        return Ok(SwarmLandOutcome {
-            landed: false,
-            landed_sha: None,
-            cleaned_worktree: cleaned,
-            reason: Some("Branch has no new commits beyond target HEAD".into()),
-        });
-    }
-
-    let env: HashMap<String, String> = std::env::vars().collect();
-    let receipt = tofu_project::git_landing_engine::publication::land(project_path, branch, &env)
-        .map_err(|e| format!("Landing `{branch}` failed: {e}"))?;
-    match receipt["status"].as_str() {
-        Some("landed") => {
-            let landed_sha = receipt
-                .get("commit")
-                .or_else(|| receipt.get("landedCommit"))
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-                .ok_or_else(|| format!("Landing receipt for `{branch}` missing commit SHA"))?;
-            let is_anc = Command::new("git")
-                .current_dir(project_path)
-                .args(["merge-base", "--is-ancestor", &tip, "HEAD"])
-                .status()
-                .is_ok_and(|s| s.success());
-            if !is_anc {
-                return Err(format!(
-                    "Landing receipt reported landed ({landed_sha}), but `{tip}` is not an ancestor of HEAD"
-                ));
-            }
-            let cleaned = cleanup_swarm_agent_worktree(
-                project_path,
-                data_root,
-                owner_user_id,
-                branch,
-                workspace,
-                true,
-                false,
-            )
-            .unwrap_or(false);
-            Ok(SwarmLandOutcome {
-                landed: true,
-                landed_sha: Some(landed_sha),
-                cleaned_worktree: cleaned,
-                reason: None,
-            })
-        }
-        Some("already-merged") => {
-            let is_anc = Command::new("git")
-                .current_dir(project_path)
-                .args(["merge-base", "--is-ancestor", &tip, "HEAD"])
-                .status()
-                .is_ok_and(|s| s.success());
-            if !is_anc {
-                return Err(format!(
-                    "Landing reported already-merged for `{branch}`, but `{tip}` is not reachable from HEAD"
-                ));
-            }
-            let head = git_cmd_output(project_path, &["rev-parse", "HEAD"])?;
-            let cleaned = cleanup_swarm_agent_worktree(
-                project_path,
-                data_root,
-                owner_user_id,
-                branch,
-                workspace,
-                true,
-                false,
-            )
-            .unwrap_or(false);
-            Ok(SwarmLandOutcome {
-                landed: true,
-                landed_sha: Some(head),
-                cleaned_worktree: cleaned,
-                reason: Some("already_merged".into()),
-            })
-        }
-        other => {
-            let reason = receipt
-                .get("reason")
-                .or_else(|| receipt.get("message"))
-                .or_else(|| receipt.get("error"))
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-                .unwrap_or_else(|| receipt.to_string());
-            Ok(SwarmLandOutcome {
-                landed: false,
-                landed_sha: None,
-                cleaned_worktree: false,
-                reason: Some(format!("{}: {reason}", other.unwrap_or("refused"))),
-            })
-        }
-    }
+    let lane_root = swarm_worktree_root(data_root, owner_user_id);
+    let outcome = land_subagent_branch(project_path, &lane_root, branch, expected_tip, workspace)?;
+    Ok(SwarmLandOutcome {
+        landed: outcome.landed,
+        landed_sha: outcome.landed_sha,
+        cleaned_worktree: outcome.cleaned_worktree,
+        reason: outcome.reason,
+    })
 }
 
 /// Reclaim a managed Swarm worktree (and optionally delete its branch) using
@@ -1031,74 +634,15 @@ pub(in crate::engine) fn cleanup_swarm_agent_worktree(
     delete_branch: bool,
     force: bool,
 ) -> Result<bool, String> {
-    if !branch.starts_with("swarm/") {
-        return Err(format!("Refusing to clean non-swarm branch `{branch}`"));
-    }
     let lane_root = swarm_worktree_root(data_root, owner_user_id);
-    if let Some(ws) = workspace {
-        let canon_root = std::fs::canonicalize(&lane_root).unwrap_or_else(|_| lane_root.clone());
-        let canon_ws = std::fs::canonicalize(ws).unwrap_or_else(|_| ws.to_path_buf());
-        if !canon_ws.starts_with(&canon_root) {
-            return Err(format!(
-                "Refusing to delete path outside managed swarm worktree root: {}",
-                ws.display()
-            ));
-        }
-        if !force && ws.is_dir() {
-            let dirty = worktree_dirty_files(ws);
-            if !dirty.is_empty() {
-                return Err(format!(
-                    "Worktree has {} uncommitted file(s); pass force=true to discard",
-                    dirty.len()
-                ));
-            }
-        }
-    }
-    let canon_project =
-        std::fs::canonicalize(project_path).unwrap_or_else(|_| project_path.to_path_buf());
-    let env: HashMap<String, String> = std::env::vars().collect();
-    let admin_lock = tofu_project::git_lanes_engine::repo_admin_lock(&canon_project);
-    let _ = tofu_project::git_lanes_engine::lanes_remove_with_admin_lock(
-        &canon_project.to_string_lossy(),
+    cleanup_subagent_worktree(
+        project_path,
+        &lane_root,
         branch,
-        &lane_root.to_string_lossy(),
-        &[],
+        workspace,
         delete_branch,
-        &env,
-        || admin_lock.lock().unwrap_or_else(|e| e.into_inner()),
-    );
-    // `lanes_remove` may leave a worktree directory behind (e.g. spare slot or
-    // custom path under `lane_root`); reclaim the verified managed directory
-    // via atomic rename + narrow admin prune/branch-delete + unlocked removal.
-    if let Some(ws) = workspace {
-        if ws.exists() {
-            let staged = ws.parent().and_then(|parent| {
-                let name = ws.file_name()?.to_str()?;
-                let dst = parent.join(format!(".removing-{name}-{}", now_unix_ms()));
-                std::fs::rename(ws, &dst).ok().map(|()| dst)
-            });
-            {
-                let _guard = admin_lock.lock().unwrap_or_else(|e| e.into_inner());
-                if staged.is_none() {
-                    let ws_str = ws.to_string_lossy().into_owned();
-                    let _ =
-                        git_cmd_output(&canon_project, &["worktree", "remove", "--force", &ws_str]);
-                }
-                let _ = git_cmd_output(&canon_project, &["worktree", "prune"]);
-                if delete_branch {
-                    let flag = if force { "-D" } else { "-d" };
-                    let _ = git_cmd_output(&canon_project, &["branch", flag, branch]);
-                }
-            }
-            if let Some(dst) = staged {
-                let _ = std::fs::remove_dir_all(&dst);
-            } else if ws.exists() {
-                let _ = std::fs::remove_dir_all(ws);
-            }
-        }
-        return Ok(!ws.exists());
-    }
-    Ok(true)
+        force,
+    )
 }
 
 fn enter_subagent_frame(
@@ -1807,6 +1351,25 @@ impl LaunchPort {
 
                             let agent_task_id = format!("{run_id}:{}", spec.agent_id);
                             let writable = spec.is_writable();
+                            let native_provider = ResilientStreamingProvider {
+                                routes: HashMap::from([(model.clone(), vec![target])]),
+                                transport,
+                                retry: RetryBackoffConfig {
+                                    max_retries_per_endpoint: 1,
+                                    max_total_attempts: 2,
+                                    ..Default::default()
+                                },
+                                temperature: None,
+                                tools: Some(subagent_tool_specs(writable)),
+                                reasoning: None,
+                                lineage: format!("{run_id}:{}", spec.agent_id),
+                                working_dir: ws_str.clone(),
+                                trace_id: agent_task_id.clone(),
+                                sleep_fn: None,
+                                circuit_breaker: Some(circuit_breaker),
+                                wire_extras: None,
+                                oauth_manager: None,
+                            };
                             let exec = if spec.runtime != "native" {
                                 run_external_subagent_session(
                                     &spec.runtime,
@@ -1818,30 +1381,12 @@ impl LaunchPort {
                                     &spec.role,
                                     &objective,
                                     writable,
+                                    spec.verification_command.as_deref(),
                                     &agent_cancel,
                                 )
                             } else {
-                                let provider = ResilientStreamingProvider {
-                                    routes: HashMap::from([(model.clone(), vec![target])]),
-                                    transport,
-                                    retry: RetryBackoffConfig {
-                                        max_retries_per_endpoint: 1,
-                                        max_total_attempts: 2,
-                                        ..Default::default()
-                                    },
-                                    temperature: None,
-                                    tools: Some(subagent_tool_specs(writable)),
-                                    reasoning: None,
-                                    lineage: format!("{run_id}:{}", spec.agent_id),
-                                    working_dir: ws_str.clone(),
-                                    trace_id: agent_task_id.clone(),
-                                    sleep_fn: None,
-                                    circuit_breaker: Some(circuit_breaker),
-                                    wire_extras: None,
-                                    oauth_manager: None,
-                                };
                                 run_subagent_session(SubagentExecArgs {
-                                    provider: &provider,
+                                    provider: &native_provider,
                                     client: Arc::clone(&client),
                                     registry: Arc::clone(&registry),
                                     redactor: redactor.as_ref(),
@@ -1854,6 +1399,7 @@ impl LaunchPort {
                                     role: &spec.role,
                                     objective: &objective,
                                     writable,
+                                    verification_command: spec.verification_command.as_deref(),
                                     child_frame_id,
                                     cancel: &agent_cancel,
                                     claim_check: None,
@@ -1866,7 +1412,7 @@ impl LaunchPort {
                                 })
                             };
 
-                            // Capture git checkpoint, diff summary, and optional auto_land for worktrees.
+                            // Capture git checkpoint, diff summary, and verified/self-healing auto_land for worktrees.
                             let mut result_val = exec.to_result_json(&model);
                             if let Some(obj) = result_val.as_object_mut() {
                                 obj.insert("runtime".into(), json!(spec.runtime));
@@ -1891,7 +1437,7 @@ impl LaunchPort {
                                         }
                                     }
                                 }
-                                let head_commit =
+                                let mut head_commit =
                                     git_cmd_output(&prepared_ws.workspace, &["rev-parse", "HEAD"])
                                         .ok();
                                 let dirty_files = worktree_dirty_files(&prepared_ws.workspace);
@@ -1939,25 +1485,66 @@ impl LaunchPort {
                                 let mut landed = false;
                                 let mut landed_sha: Option<String> = None;
                                 let mut land_error: Option<String> = None;
+                                let mut rebased_and_healed = false;
+                                let mut repair_rounds = 0u32;
+                                let mut re_verified = false;
+                                let mut green_spine_json: Option<Value> = None;
                                 if let Some(ref branch) = prepared_ws.branch {
+                                    let verified_ok = spec.verification_command.is_none()
+                                        || exec.verification_passed == Some(true);
                                     if spec.auto_land && exec.status == "completed" && has_commits {
-                                        match land_swarm_agent_branch(
-                                            Path::new(&prepared_ws.project_path),
-                                            &data_root,
-                                            owner_user_id,
-                                            branch,
-                                            head_commit.as_deref(),
-                                            Some(&prepared_ws.workspace),
-                                        ) {
-                                            Ok(outcome) => {
-                                                landed = outcome.landed;
-                                                landed_sha = outcome.landed_sha;
-                                                if !outcome.landed {
-                                                    land_error = outcome.reason;
-                                                }
+                                        if !verified_ok {
+                                            land_error = Some(
+                                                "Refusing to auto_land unverified commit: verification_command did not exit 0"
+                                                    .to_owned(),
+                                            );
+                                        } else {
+                                            let lane_root =
+                                                swarm_worktree_root(&data_root, owner_user_id);
+                                            let report = land_verified_with_conflict_healing(
+                                                VerifiedLandConfig {
+                                                    project_path: Path::new(
+                                                        &prepared_ws.project_path,
+                                                    ),
+                                                    worktree_root: &lane_root,
+                                                    workspace: &prepared_ws.workspace,
+                                                    branch,
+                                                    agent_id: &spec.agent_id,
+                                                    objective: &spec.objective,
+                                                    verification_command: spec
+                                                        .verification_command
+                                                        .as_deref(),
+                                                    green_spine: None,
+                                                    provider: &native_provider,
+                                                    redactor: redactor.as_ref(),
+                                                    owner_user_id,
+                                                    conversation_id: &conversation_id,
+                                                    data_root: &data_root,
+                                                    task_id: &agent_task_id,
+                                                    model: &model,
+                                                    storage_client: Some(Arc::clone(&client)),
+                                                    registry: Some(Arc::clone(&registry)),
+                                                    cancel: &agent_cancel,
+                                                },
+                                                exec.verification_passed,
+                                            );
+                                            landed = report.landed;
+                                            landed_sha = report.landed_sha;
+                                            rebased_and_healed = report.rebased_and_healed;
+                                            repair_rounds = report.repair_rounds;
+                                            re_verified = report.re_verified;
+                                            if let Some(gs) = report.green_spine {
+                                                green_spine_json = serde_json::to_value(gs).ok();
                                             }
-                                            Err(err) => {
-                                                land_error = Some(err);
+                                            if !landed {
+                                                land_error = report.reason;
+                                                if prepared_ws.workspace.is_dir() {
+                                                    head_commit = git_cmd_output(
+                                                        &prepared_ws.workspace,
+                                                        &["rev-parse", "HEAD"],
+                                                    )
+                                                    .ok();
+                                                }
                                             }
                                         }
                                     } else if !has_commits && dirty_files.is_empty() {
@@ -1992,6 +1579,14 @@ impl LaunchPort {
                                     obj.insert("landed".into(), json!(landed));
                                     if let Some(ref sha) = landed_sha {
                                         obj.insert("landed_sha".into(), json!(sha));
+                                    }
+                                    if rebased_and_healed {
+                                        obj.insert("rebased_and_healed".into(), json!(true));
+                                        obj.insert("repair_rounds".into(), json!(repair_rounds));
+                                        obj.insert("re_verified".into(), json!(re_verified));
+                                    }
+                                    if let Some(gs) = green_spine_json {
+                                        obj.insert("green_spine".into(), gs);
                                     }
                                     if let Some(ref err) = land_error {
                                         obj.insert("land_error".into(), json!(err));
@@ -2181,20 +1776,28 @@ fn run_external_subagent_session(
     role: &str,
     objective: &str,
     writable: bool,
+    verification_command: Option<&str>,
     cancel: &CancelToken,
-) -> SubagentExecOutcome {
+) -> SubagentRunOutcome {
+    let verify_cmd = verification_command
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let subscription = match runtime {
         "opencode_acp" => "opencode",
         "codex_app_server" => "codex",
         "claude_code" => "claude",
         other => {
-            return SubagentExecOutcome {
+            return SubagentRunOutcome {
                 status: "failed",
                 final_answer: None,
                 error_message: Some(format!("Unsupported Swarm external runtime `{other}`")),
                 rounds_used: 0,
                 usage_json: json!({}),
                 model_terminal: false,
+                verification_passed: verify_cmd.map(|_| false),
+                verification_runs: 0,
+                verification_command: verify_cmd.map(str::to_owned),
+                verification_error: None,
             };
         }
     };
@@ -2224,44 +1827,85 @@ fn run_external_subagent_session(
                 })
                 .unwrap_or_else(|| json!({}));
             match status {
-                tofu_agent_runtime::contracts::TurnStatus::Completed if !text.trim().is_empty() => {
-                    SubagentExecOutcome {
+                tofu_agent_runtime::contracts::TurnStatus::Completed => {
+                    let answer = if text.trim().is_empty() {
+                        "External runtime sub-agent completed.".to_owned()
+                    } else {
+                        text
+                    };
+                    if let Some(cmd) = verify_cmd {
+                        let hook = CommandVerificationHook::new(workspace, cmd)
+                            .with_identity(owner_user_id, task_id);
+                        let check = hook.run_check(1, cancel);
+                        if !check.passed {
+                            let verr = CommandVerificationHook::format_failure_feedback(&check);
+                            return SubagentRunOutcome {
+                                status: "failed",
+                                final_answer: Some(answer),
+                                error_message: Some(verr.clone()),
+                                rounds_used: 1,
+                                usage_json,
+                                model_terminal: true,
+                                verification_passed: Some(false),
+                                verification_runs: hook.runs(),
+                                verification_command: Some(cmd.to_owned()),
+                                verification_error: Some(verr),
+                            };
+                        }
+                        return SubagentRunOutcome {
+                            status: "completed",
+                            final_answer: Some(answer),
+                            error_message: None,
+                            rounds_used: 1,
+                            usage_json,
+                            model_terminal: true,
+                            verification_passed: Some(true),
+                            verification_runs: hook.runs(),
+                            verification_command: Some(cmd.to_owned()),
+                            verification_error: None,
+                        };
+                    }
+                    SubagentRunOutcome {
                         status: "completed",
-                        final_answer: Some(text),
+                        final_answer: Some(answer),
                         error_message: None,
                         rounds_used: 1,
                         usage_json,
                         model_terminal: true,
+                        verification_passed: None,
+                        verification_runs: 0,
+                        verification_command: None,
+                        verification_error: None,
                     }
                 }
-                tofu_agent_runtime::contracts::TurnStatus::Completed => SubagentExecOutcome {
-                    status: "completed",
-                    final_answer: Some("External runtime sub-agent completed.".into()),
-                    error_message: None,
-                    rounds_used: 1,
-                    usage_json,
-                    model_terminal: true,
-                },
                 tofu_agent_runtime::contracts::TurnStatus::Cancelled
-                | tofu_agent_runtime::contracts::TurnStatus::Interrupted => SubagentExecOutcome {
+                | tofu_agent_runtime::contracts::TurnStatus::Interrupted => SubagentRunOutcome {
                     status: "cancelled",
                     final_answer: None,
                     error_message: Some("The external runtime Swarm sub-agent was stopped".into()),
                     rounds_used: 1,
                     usage_json,
                     model_terminal: false,
+                    verification_passed: verify_cmd.map(|_| false),
+                    verification_runs: 0,
+                    verification_command: verify_cmd.map(str::to_owned),
+                    verification_error: None,
                 },
-                tofu_agent_runtime::contracts::TurnStatus::Failed => SubagentExecOutcome {
+                tofu_agent_runtime::contracts::TurnStatus::Failed => SubagentRunOutcome {
                     status: "failed",
                     final_answer: (!text.trim().is_empty()).then_some(text),
                     error_message: Some(format!("External runtime `{runtime}` sub-agent failed")),
                     rounds_used: 1,
                     usage_json,
                     model_terminal: true,
+                    verification_passed: verify_cmd.map(|_| false),
+                    verification_runs: 0,
+                    verification_command: verify_cmd.map(str::to_owned),
+                    verification_error: None,
                 },
             }
         }
-        Err(err) => SubagentExecOutcome {
+        Err(err) => SubagentRunOutcome {
             status: if cancel.is_cancelled() {
                 "cancelled"
             } else {
@@ -2272,37 +1916,11 @@ fn run_external_subagent_session(
             rounds_used: 1,
             usage_json: json!({}),
             model_terminal: false,
+            verification_passed: verify_cmd.map(|_| false),
+            verification_runs: 0,
+            verification_command: verify_cmd.map(str::to_owned),
+            verification_error: None,
         },
-    }
-}
-
-fn subagent_system_prompt(role: &str, writable: bool, use_tools: bool) -> String {
-    if writable {
-        match role {
-            "verifier" => format!(
-                "You are a focused `{role}` Swarm sub-agent inside an isolated workspace/worktree. \
-                 Run concrete deterministic checks/tests (`run_command`), inspect diffs and code carefully, \
-                 and return a concise, verified report with exact commands run and pass/fail evidence. \
-                 Never ask the human directly."
-            ),
-            _ => format!(
-                "You are a focused `{role}` Swarm sub-agent inside an isolated Git worktree. \
-                 Read files before editing, implement the requested change cleanly, run verification tests \
-                 via `run_command` to prove correctness, and summarize exact files changed and test results. \
-                 Any clean changes in your worktree are automatically checkpoint-committed when you finish. \
-                 Never ask the human directly."
-            ),
-        }
-    } else if use_tools {
-        format!(
-            "You are a focused read-only `{role}` Swarm sub-agent. Inspect the workspace using your \
-             read-only tools and shared artifacts as needed and return a concise, verified answer. \
-             Never ask the human directly."
-        )
-    } else {
-        format!(
-            "You are a focused `{role}` sub-agent. Complete the assigned objective cleanly and concisely."
-        )
     }
 }
 
@@ -2327,114 +1945,25 @@ struct SubagentExecArgs<'a> {
     role: &'a str,
     objective: &'a str,
     writable: bool,
+    verification_command: Option<&'a str>,
     child_frame_id: Option<u64>,
     cancel: &'a CancelToken,
     claim_check: Option<(&'a ServeContext, &'a str, &'a WorkerClaim)>,
     progress_binding: Option<SubagentProgressBinding>,
 }
 
-struct SubagentExecOutcome {
-    status: &'static str,
-    final_answer: Option<String>,
-    error_message: Option<String>,
-    rounds_used: u32,
-    usage_json: Value,
-    model_terminal: bool,
-}
-
-impl SubagentExecOutcome {
-    fn to_result_json(&self, model: &str) -> Value {
-        let mut obj = Map::new();
-        obj.insert("model".into(), json!(model));
-        obj.insert("rounds_used".into(), json!(self.rounds_used));
-        obj.insert("usage".into(), self.usage_json.clone());
-        if let Some(ref ans) = self.final_answer {
-            obj.insert("final_answer".into(), json!(ans));
-        }
-        if let Some(ref err) = self.error_message {
-            obj.insert("error_message".into(), json!(err));
-        }
-        Value::Object(obj)
-    }
-}
-
-fn run_subagent_session(args: SubagentExecArgs<'_>) -> SubagentExecOutcome {
-    let rounds_used = AtomicU32::new(0);
-    let model_terminal = AtomicBool::new(false);
-    let guarded_provider = MultiRoundGuard {
+fn run_subagent_session(args: SubagentExecArgs<'_>) -> SubagentRunOutcome {
+    let guarded_provider = ClaimGuardProvider {
         inner: args.provider,
-        rounds_used: &rounds_used,
-        model_terminal: &model_terminal,
         claim_check: args.claim_check,
     };
-
-    // Preserve legacy text-only `writer` behavior only on fenced worker-queue runs (`claim_check.is_some()`).
     let use_tools = args.writable
         || role_has_readonly_tools(args.role)
         || (args.role == "writer" && args.claim_check.is_none());
-    let allowed_names = if args.writable {
-        SUBAGENT_ALLOWED_WRITABLE_TOOLS
-    } else {
-        SUBAGENT_ALLOWED_READ_ONLY_TOOLS
-    };
-    let wire_names = if args.writable {
-        SUBAGENT_WIRE_WRITABLE_TOOLS
-    } else {
-        SUBAGENT_WIRE_READ_ONLY_TOOLS
-    };
-
-    let mut tool_port = ProductionToolPort::new(
-        args.workspace.to_path_buf(),
-        args.owner_user_id,
-        args.task_id,
-        Some(Arc::clone(&args.registry)),
-        None,
-    )
-    .with_session_role(SessionRole::TaskWorkerL2)
-    .with_data_root(args.data_root.to_path_buf())
-    .with_storage(Arc::clone(&args.client), args.conversation_id)
-    .with_frame_id(args.child_frame_id.unwrap_or(0));
-    if args.writable {
-        tool_port = tool_port.with_read_before_edit(true);
-    } else {
-        tool_port = tool_port.with_dag_read_only();
-    }
-    tool_port.wire_visible_names = wire_names.iter().map(|s| (*s).to_owned()).collect();
-    tool_port
-        .tool_schemas
-        .retain(|name, _| allowed_names.contains(&name.as_str()));
-
-    let text_port =
-        ClientOnlyToolPort::text_only(Arc::clone(&args.registry), args.owner_user_id, args.task_id);
-    let tools_port: &dyn crate::engine::ports::ToolPort =
-        if use_tools { &tool_port } else { &text_port };
-
-    let ledger_port = args
-        .child_frame_id
-        .map(|_| StorageLedgerPort::new(Arc::clone(&args.client), LedgerStorageConfig::default()));
-
-    let mut runtime = RuntimeOptions {
-        enable_tool_input_repair: use_tools,
-        tool_schemas: use_tools.then_some(&tool_port.tool_schemas),
-        enable_streaming_tool_exec: false,
-        emit_round_usage: true,
-        ledger: args
-            .child_frame_id
-            .zip(ledger_port.as_ref())
-            .map(|(frame_id, port)| LedgerBinding {
-                port,
-                worker: None,
-                conversation_id: args.conversation_id.to_owned(),
-                frame_id,
-                append_initial: true,
-                cold_resume: false,
-            }),
-        omit_trace_history: true,
-        ..Default::default()
-    };
+    let mut extra_hooks: Vec<Arc<dyn HarnessHook>> = Vec::new();
     if use_tools {
         if let Some(binding) = args.progress_binding {
-            runtime = runtime.with_hook(Arc::new(SubagentProgressToolHook {
+            extra_hooks.push(Arc::new(SubagentProgressToolHook {
                 writable: args.writable,
                 swarms: Some(binding.swarms),
                 owner_user_id: args.owner_user_id,
@@ -2442,95 +1971,29 @@ fn run_subagent_session(args: SubagentExecArgs<'_>) -> SubagentExecOutcome {
                 run_id: binding.run_id,
                 agent_id: binding.agent_id,
             }));
-        } else if args.writable {
-            runtime = runtime.with_hook(Arc::new(SubagentProgressToolHook {
-                writable: true,
-                swarms: None,
-                owner_user_id: args.owner_user_id,
-                swarm_key: String::new(),
-                run_id: String::new(),
-                agent_id: String::new(),
-            }));
-        } else {
-            runtime = runtime.with_hook(Arc::new(SubagentReadOnlyToolHook));
         }
     }
-
-    let session = SessionConfig {
-        task_id: args.task_id.to_owned(),
-        attempt_id: args.task_id.to_owned(),
-        turn_id: args.task_id.to_owned(),
+    run_subagent(SubagentRunConfig {
+        provider: &guarded_provider,
+        redactor: args.redactor,
         owner_user_id: args.owner_user_id,
-        primary_model: args.model.to_owned(),
-        fallback_model: None,
-        resumed_accepted_model: None,
-        auto_turn_retry_max: 0,
-    };
-
-    let messages = vec![
-        crate::engine::types::Message::text(
-            crate::engine::types::Role::System,
-            subagent_system_prompt(args.role, args.writable, use_tools),
-        ),
-        crate::engine::types::Message::text(crate::engine::types::Role::User, args.objective),
-    ];
-
-    let store = EphemeralSubagentStore {
-        allow_read_only_tools: use_tools,
-        allow_mutating_tools: args.writable,
-    };
-    let outcome = run_with_runtime(
-        &session,
-        messages,
-        String::new(),
-        &Ports {
-            provider: &guarded_provider,
-            tools: tools_port,
-            store: &store,
-            sink: &NoSwarmEvents,
-            redactor: args.redactor,
-            pause: &|_| {},
-        },
-        &runtime,
-        args.cancel,
-    );
-
-    let rounds = rounds_used.load(Ordering::Acquire).max(1);
-    let usage_json = outcome.usage_totals.to_projection_json();
-    let terminal_ok = model_terminal.load(Ordering::Acquire);
-    match (
-        outcome.finish_reason.as_deref(),
-        outcome.content.trim().is_empty(),
-    ) {
-        (Some("stop"), false) => SubagentExecOutcome {
-            status: "completed",
-            final_answer: Some(outcome.content),
-            error_message: None,
-            rounds_used: rounds,
-            usage_json,
-            model_terminal: terminal_ok,
-        },
-        (Some("aborted"), _) => SubagentExecOutcome {
-            status: "cancelled",
-            final_answer: None,
-            error_message: Some("The Swarm sub-agent was stopped".into()),
-            rounds_used: rounds,
-            usage_json,
-            model_terminal: terminal_ok,
-        },
-        _ => SubagentExecOutcome {
-            status: "failed",
-            final_answer: None,
-            error_message: Some(
-                outcome
-                    .error_detail
-                    .unwrap_or_else(|| "The Swarm model did not complete".into()),
-            ),
-            rounds_used: rounds,
-            usage_json,
-            model_terminal: terminal_ok,
-        },
-    }
+        conversation_id: args.conversation_id,
+        workspace: args.workspace,
+        data_root: args.data_root,
+        task_id: args.task_id,
+        model: args.model,
+        role: args.role,
+        objective: args.objective,
+        writable: args.writable,
+        use_tools,
+        verification_command: args.verification_command,
+        extra_hooks,
+        storage_client: Some(args.client),
+        registry: Some(args.registry),
+        child_frame_id: args.child_frame_id,
+        cancel: args.cancel,
+        system_prompt_override: None,
+    })
 }
 
 fn resolve_conversation_workspace(ctx: &ServeContext, conversation_id: &str) -> PathBuf {
@@ -2759,6 +2222,7 @@ fn run(ctx: &ServeContext, job: &Value, task_id: &str, claim: &WorkerClaim) -> R
         role: &launch.role,
         objective: &objective,
         writable: false,
+        verification_command: None,
         child_frame_id,
         cancel: &cancel,
         claim_check: Some((ctx, task_id, claim)),
@@ -2816,14 +2280,12 @@ fn bound_target(ctx: &ServeContext, price: &DirectModelPriceWitness) -> Option<W
     Some(target)
 }
 
-struct MultiRoundGuard<'a> {
+struct ClaimGuardProvider<'a> {
     inner: &'a dyn ProviderPort,
-    rounds_used: &'a AtomicU32,
-    model_terminal: &'a AtomicBool,
     claim_check: Option<(&'a ServeContext, &'a str, &'a WorkerClaim)>,
 }
 
-impl ProviderPort for MultiRoundGuard<'_> {
+impl ProviderPort for ClaimGuardProvider<'_> {
     fn stream(
         &self,
         request: &ProviderRequest,
@@ -2846,77 +2308,7 @@ impl ProviderPort for MultiRoundGuard<'_> {
                 }
             }
         }
-        self.rounds_used.fetch_add(1, Ordering::AcqRel);
-        let outcome = self.inner.stream(request, on_item, cancel);
-        if matches!(outcome, ProviderOutcome::Completed { .. }) {
-            self.model_terminal.store(true, Ordering::Release);
-        }
-        outcome
-    }
-}
-
-struct NoSwarmEvents;
-impl EventSink for NoSwarmEvents {
-    fn publish(&self, _: &Value) {}
-}
-
-struct EphemeralSubagentStore {
-    allow_read_only_tools: bool,
-    allow_mutating_tools: bool,
-}
-
-impl EphemeralSubagentStore {
-    fn admits_effect(&self, event: &Value) -> bool {
-        if self.allow_mutating_tools {
-            return true;
-        }
-        if !self.allow_read_only_tools {
-            return false;
-        }
-        if event
-            .pointer("/executionEffect/recovery")
-            .and_then(Value::as_str)
-            .is_none_or(|r| r == "read_only")
-        {
-            return true;
-        }
-        // Read-only sub-agents may write shared Swarm scratchpad artifacts.
-        event.get("toolName").and_then(Value::as_str) == Some("store_artifact")
-    }
-}
-
-impl DurableStore for EphemeralSubagentStore {
-    fn commit_tool_intent(&self, intent: &Value) -> Result<(), StoreError> {
-        if self.admits_effect(intent) {
-            Ok(())
-        } else {
-            Err(refused("Sub-agent store only permits read-only tool calls"))
-        }
-    }
-    fn commit_tool_settlement(&self, settlement: &Value) -> Result<(), StoreError> {
-        if self.admits_effect(settlement) {
-            Ok(())
-        } else {
-            Err(refused("Sub-agent store only permits read-only tool calls"))
-        }
-    }
-    fn save_checkpoint(&self, _: &Value) -> Result<(), StoreError> {
-        Ok(())
-    }
-    fn record_events(&self, _: &[Value]) -> Result<(), StoreError> {
-        Ok(())
-    }
-    fn settle_terminal(&self, _: &Value, _: &Value) -> Result<(), StoreError> {
-        Ok(())
-    }
-    fn take_steers(&self) -> Result<Vec<Value>, StoreError> {
-        Ok(Vec::new())
-    }
-    fn confirm_steers(&self, _: &[Value]) -> Result<(), StoreError> {
-        Ok(())
-    }
-    fn requeue_steers(&self, _: &[Value]) -> Result<(), StoreError> {
-        Ok(())
+        self.inner.stream(request, on_item, cancel)
     }
 }
 
@@ -2930,15 +2322,6 @@ struct WorkerStore<'a> {
     conversation: &'a str,
     agent_id: &'a str,
     model_terminal: AtomicBool,
-}
-
-fn refused(message: &str) -> StoreError {
-    StoreError {
-        code: "swarm_worker_settlement_refused".into(),
-        message: message.into(),
-        transient: false,
-        not_dispatched: false,
-    }
 }
 
 impl WorkerStore<'_> {
@@ -3166,6 +2549,7 @@ mod tests {
             role: "researcher",
             objective: "Read notes.txt and report the fact.",
             writable: false,
+            verification_command: None,
             child_frame_id: None,
             cancel: &cancel,
             claim_check: None,
@@ -3182,7 +2566,7 @@ mod tests {
         assert_eq!(outcome.usage_json["outputTokens"], json!(35));
 
         // Verify the read-only hook blocks write_file cleanly.
-        let hook = SubagentReadOnlyToolHook;
+        let hook = crate::engine::subagent_runner::SubagentToolAllowlistHook { writable: false };
         let write_call = ToolCall {
             id: "c-w".into(),
             name: "write_file".into(),
@@ -3263,12 +2647,15 @@ mod tests {
             role: "coder",
             objective: "Create feature.rs",
             writable: true,
+            verification_command: Some("grep -qx 'pub fn answer() -> u32 { 42 }' feature.rs"),
             child_frame_id: None,
             cancel: &cancel,
             claim_check: None,
             progress_binding: None,
         });
         assert_eq!(outcome.status, "completed");
+        assert_eq!(outcome.verification_passed, Some(true));
+        assert_eq!(outcome.verification_runs, 1);
         assert!(prepared.workspace.join("feature.rs").is_file());
         assert!(
             !repo.join("feature.rs").exists(),

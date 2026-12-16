@@ -208,6 +208,22 @@ const ProjectPresentationShellState = Object.freeze({
   },
 });
 
+// Live toolbar/project snapshot port for the demand-loaded info-rail runtime.
+const InfoRailShellState = Object.freeze({
+  get searchMode() { return searchMode; },
+  get fetchEnabled() { return fetchEnabled; },
+  get codeExecEnabled() { return codeExecEnabled; },
+  get memoryEnabled() { return memoryEnabled; },
+  get imageGenEnabled() { return imageGenEnabled; },
+  get humanGuidanceEnabled() { return humanGuidanceEnabled; },
+  get autoTranslate() { return autoTranslate; },
+  get activeFlow() { return activeFlow; },
+  get autopilotEnabled() { return autopilotEnabled; },
+  get serverModel() { return serverModel; },
+  get config() { return config; },
+  get projectState() { return projectState; },
+});
+
 Object.assign(runtimeScope, {
   // Lazy retained feature runtimes declare and validate every lexical service
   // they consume. Keep this list explicit: a moved section must not fall back
@@ -219,8 +235,28 @@ Object.assign(runtimeScope, {
   IconDot,
   CompactionHistoryState,
   ImageGenerationComposerState,
+  InfoRailShellState,
   DebugShellState,
   ProjectPresentationShellState,
+  _flowDisplayName,
+  _getChatContainer,
+  _isThinkingCapable,
+  _routeThinkingDepth,
+  createFolder,
+  deleteFolder,
+  errorEnvelopeKindLabel,
+  getFolderById,
+  hydrateConversationRuntime,
+  initCurrentUserId,
+  isDrawerViewport,
+  isMobileViewport,
+  loadFolders,
+  promptNewBranch,
+  resolveBrowserLocalStorage,
+  setActiveFolderId,
+  setConversationFolder,
+  toggleSidebar,
+  updateFolder,
   _applyProjectData,
   _buildSwarmPanelHTML,
   _callTranslateAPI,
@@ -439,6 +475,11 @@ Object.defineProperties(runtimeScope, {
     enumerable: false,
     get: () => _registeredModels,
     set: (value) => { if (Array.isArray(value)) _registeredModels = value; },
+  },
+  serverModel: {
+    configurable: false,
+    enumerable: false,
+    get: () => serverModel,
   },
   projectState: {
     configurable: false,

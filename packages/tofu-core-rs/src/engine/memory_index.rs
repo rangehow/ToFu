@@ -59,15 +59,10 @@ pub const MEM0_DEDUP_JACCARD_THRESHOLD: f64 = 0.72;
 /// Recurrence count at which a lesson proposes graduation to a Skill or Rule.
 pub const MEMORY_GRADUATION_RECURRENCE_THRESHOLD: u64 = 3;
 
-const MY_CONTEXT_MAX_CHARS: usize = 2_000;
-const PROJECT_MEMORY_RULES_MAX_CHARS: usize = 2_400;
-const PROJECT_MEMORY_INDEX_MAX_CHARS: usize = 3_200;
-const PROJECT_MEMORY_STATE_MAX_CHARS: usize = 2_400;
-const SKILLS_INDEX_MAX_CHARS: usize = 2_000;
-const SKILL_BODY_MAX_CHARS: usize = 6_000;
-const TAIL_MEMORIES_MAX_CHARS: usize = 2_400;
 const TAIL_MEMORY_TOP_K: usize = 6;
-const MAX_EXPLICIT_SKILLS_PER_TURN: usize = 3;
+/// Structural section count rendered inline for multi-section skills before
+/// emitting an explicit `read_file` overflow pointer for remaining sections.
+const SKILL_INLINE_SECTION_COUNT: usize = 3;
 
 /// Result of a hybrid memory search hit.
 #[derive(Debug, Clone)]
@@ -211,6 +206,7 @@ pub fn is_memory_active(record: &Value, now_ms: u64) -> bool {
 struct ParsedFrontmatter {
     fields: HashMap<String, String>,
     tags: Vec<String>,
+    list_fields: HashMap<String, Vec<String>>,
     body: String,
 }
 
@@ -225,12 +221,20 @@ fn unquote_yaml_scalar(raw: &str) -> String {
     }
 }
 
+fn is_yaml_list_frontmatter_key(key: &str) -> bool {
+    matches!(
+        key,
+        "tags" | "triggers" | "keywords" | "paths" | "globs" | "file_patterns" | "related_paths"
+    )
+}
+
 fn parse_markdown_frontmatter(raw: &str) -> ParsedFrontmatter {
     let normalized = raw.replace("\r\n", "\n");
     let Some(rest) = normalized.strip_prefix("---\n") else {
         return ParsedFrontmatter {
             fields: HashMap::new(),
             tags: Vec::new(),
+            list_fields: HashMap::new(),
             body: normalized.trim().to_owned(),
         };
     };
@@ -244,6 +248,7 @@ fn parse_markdown_frontmatter(raw: &str) -> ParsedFrontmatter {
         return ParsedFrontmatter {
             fields: HashMap::new(),
             tags: Vec::new(),
+            list_fields: HashMap::new(),
             body: normalized.trim().to_owned(),
         };
     };
@@ -252,43 +257,41 @@ fn parse_markdown_frontmatter(raw: &str) -> ParsedFrontmatter {
     let body = rest[body_start..].trim().to_owned();
 
     let mut fields = HashMap::new();
-    let mut tags = Vec::new();
-    let mut in_tags_list = false;
+    let mut list_fields: HashMap<String, Vec<String>> = HashMap::new();
+    let mut active_list_key: Option<String> = None;
 
     for line in header.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        if in_tags_list {
+        if let Some(ref list_key) = active_list_key {
             if let Some(item) = trimmed.strip_prefix("- ") {
-                let tag = unquote_yaml_scalar(item);
-                if !tag.is_empty() {
-                    tags.push(tag);
+                let entry = unquote_yaml_scalar(item);
+                if !entry.is_empty() {
+                    list_fields.entry(list_key.clone()).or_default().push(entry);
                 }
                 continue;
             }
-            in_tags_list = false;
+            active_list_key = None;
         }
         if let Some((key_raw, val_raw)) = line.split_once(':') {
             let key = key_raw.trim().to_ascii_lowercase();
             let val = val_raw.trim();
-            if key == "tags" {
+            if is_yaml_list_frontmatter_key(&key) {
                 if val.is_empty() {
-                    in_tags_list = true;
-                } else if val.starts_with('[') && val.ends_with(']') {
-                    let inner = &val[1..val.len() - 1];
-                    for part in inner.split(',') {
-                        let tag = unquote_yaml_scalar(part);
-                        if !tag.is_empty() {
-                            tags.push(tag);
-                        }
-                    }
+                    active_list_key = Some(key);
                 } else {
-                    for part in val.split(',') {
-                        let tag = unquote_yaml_scalar(part);
-                        if !tag.is_empty() {
-                            tags.push(tag);
+                    let inner = if val.starts_with('[') && val.ends_with(']') && val.len() >= 2 {
+                        &val[1..val.len() - 1]
+                    } else {
+                        val
+                    };
+                    let entries = list_fields.entry(key).or_default();
+                    for part in inner.split(',') {
+                        let item = unquote_yaml_scalar(part);
+                        if !item.is_empty() {
+                            entries.push(item);
                         }
                     }
                 }
@@ -298,7 +301,13 @@ fn parse_markdown_frontmatter(raw: &str) -> ParsedFrontmatter {
         }
     }
 
-    ParsedFrontmatter { fields, tags, body }
+    let tags = list_fields.get("tags").cloned().unwrap_or_default();
+    ParsedFrontmatter {
+        fields,
+        tags,
+        list_fields,
+        body,
+    }
 }
 
 /// Parses a legacy flat markdown memory file (`<id>.md`) into an `owner_memory_v1` JSON record.
@@ -467,6 +476,15 @@ pub fn load_project_memory_records(workspace: &Path, owner_user_id: u64) -> Vec<
             watched_paths.insert(entry.path(), ());
         }
     }
+    for kind in tofu_memory::project_memory::MemoryKind::all() {
+        let subdir = memory_dir.join(kind.subdir());
+        watched_paths.insert(subdir.clone(), ());
+        if let Ok(entries) = std::fs::read_dir(&subdir) {
+            for entry in entries.flatten() {
+                watched_paths.insert(entry.path(), ());
+            }
+        }
+    }
 
     let project_uid = store
         .read_manifest()
@@ -511,6 +529,7 @@ pub fn load_project_memory_records(workspace: &Path, owner_user_id: u64) -> Vec<
                 .iter()
                 .map(|s| format!("{} ({})", s.path, s.reason))
                 .collect();
+            let file_path = format!(".tofu/memory/{}", item.relative_file_path());
             let rec = json!({
                 "id": item.id,
                 "owner_user_id": owner_user_id,
@@ -526,6 +545,7 @@ pub fn load_project_memory_records(workspace: &Path, owner_user_id: u64) -> Vec<
                 "owner_locked": item.owner_locked,
                 "related_paths": item.related_paths,
                 "stale_anchors": stale_paths,
+                "file_path": file_path,
                 "enabled": true,
                 "status": item.status.as_str(),
                 "revision": item.revision,
@@ -1046,6 +1066,23 @@ type SkillsCache = Mutex<
 
 fn enabled_skills_cache() -> &'static SkillsCache {
     static CACHE: OnceLock<SkillsCache> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+struct CachedHybridSkillIndex {
+    watched: Vec<(PathBuf, FileStamp)>,
+    skills: BTreeMap<String, SkillEntry>,
+    index: HybridIndex,
+    kv: MemKv,
+    read_cache: HybridReadCache,
+    fingerprint: [u8; 32],
+}
+
+type SkillHybridIndexCache =
+    Mutex<HashMap<(Option<PathBuf>, Option<PathBuf>), Arc<CachedHybridSkillIndex>>>;
+
+fn skill_hybrid_index_cache() -> &'static SkillHybridIndexCache {
+    static CACHE: OnceLock<SkillHybridIndexCache> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -2167,17 +2204,21 @@ fn load_my_context_markdown(data_root: &Path, owner_user_id: u64) -> Option<Stri
             parts.push(format!("### Delegation Grants\n{}", grants.join("\n")));
         }
         if !parts.is_empty() {
-            result = Some(truncate_chars(&parts.join("\n\n"), MY_CONTEXT_MAX_CHARS));
+            result = Some(parts.join("\n\n"));
             break;
         }
     }
 
-    // Legacy markdown profile fallback.
+    // Legacy markdown profile fallback (complete sections, never mid-sentence clipped).
     if result.is_none() {
         for path in &md_candidates {
             if let Ok(raw) = std::fs::read_to_string(path) {
                 if !raw.trim().is_empty() {
-                    result = Some(truncate_chars(&raw, MY_CONTEXT_MAX_CHARS));
+                    result = Some(render_markdown_with_section_overflow(
+                        raw.trim(),
+                        path,
+                        SKILL_INLINE_SECTION_COUNT,
+                    ));
                     break;
                 }
             }
@@ -2254,26 +2295,28 @@ struct SkillEntry {
     name: String,
     description: String,
     body: String,
+    source_path: PathBuf,
+    triggers: Vec<String>,
+    path_patterns: Vec<String>,
 }
 
-fn discover_enabled_skills(
+/// One enabled skill activated for the current turn into Layer 4
+/// (`<system_turn_context>`) without touching the Layer-1..3 KV-cache prefix.
+#[derive(Debug, Clone)]
+pub struct MatchedSkill {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub body: String,
+    pub source_path: PathBuf,
+    pub activation: &'static str,
+    pub matched_reason: String,
+}
+
+fn discover_enabled_skills_with_stamps(
     data_root: Option<&Path>,
     workspace: Option<&Path>,
-) -> BTreeMap<String, SkillEntry> {
-    let key = (
-        data_root.map(Path::to_path_buf),
-        workspace.map(Path::to_path_buf),
-    );
-    if let Some(cached) = enabled_skills_cache()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&key)
-        .filter(|entry| stamps_match(&entry.watched))
-        .map(|entry| entry.value.clone())
-    {
-        return cached;
-    }
-
+) -> (BTreeMap<String, SkillEntry>, Vec<(PathBuf, FileStamp)>) {
     let mut roots: Vec<PathBuf> = Vec::new();
     if let Some(root) = data_root {
         roots.push(root.join("skills").join("global"));
@@ -2332,7 +2375,38 @@ fn discover_enabled_skills(
                 .get("description")
                 .cloned()
                 .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| truncate_chars(&parsed.body, 140));
+                .unwrap_or_else(|| {
+                    parsed
+                        .body
+                        .lines()
+                        .map(str::trim)
+                        .find(|l| !l.is_empty() && !l.starts_with('#'))
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| name.clone())
+                });
+            let mut triggers = Vec::new();
+            for key in ["triggers", "keywords", "tags"] {
+                if let Some(items) = parsed.list_fields.get(key) {
+                    for item in items {
+                        if !triggers
+                            .iter()
+                            .any(|t: &String| t.eq_ignore_ascii_case(item))
+                        {
+                            triggers.push(item.clone());
+                        }
+                    }
+                }
+            }
+            let mut path_patterns = Vec::new();
+            for key in ["paths", "globs", "file_patterns"] {
+                if let Some(items) = parsed.list_fields.get(key) {
+                    for item in items {
+                        if !path_patterns.contains(item) {
+                            path_patterns.push(item.clone());
+                        }
+                    }
+                }
+            }
             skills.insert(
                 id.to_owned(),
                 SkillEntry {
@@ -2340,10 +2414,35 @@ fn discover_enabled_skills(
                     name,
                     description,
                     body: parsed.body,
+                    source_path: skill_file,
+                    triggers,
+                    path_patterns,
                 },
             );
         }
     }
+    (skills, watched)
+}
+
+fn discover_enabled_skills(
+    data_root: Option<&Path>,
+    workspace: Option<&Path>,
+) -> BTreeMap<String, SkillEntry> {
+    let key = (
+        data_root.map(Path::to_path_buf),
+        workspace.map(Path::to_path_buf),
+    );
+    if let Some(cached) = enabled_skills_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .filter(|entry| stamps_match(&entry.watched))
+        .map(|entry| entry.value.clone())
+    {
+        return cached;
+    }
+
+    let (skills, watched) = discover_enabled_skills_with_stamps(data_root, workspace);
     enabled_skills_cache()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -2355,6 +2454,414 @@ fn discover_enabled_skills(
             },
         );
     skills
+}
+
+fn load_or_build_skill_hybrid_index(
+    data_root: Option<&Path>,
+    workspace: Option<&Path>,
+) -> Arc<CachedHybridSkillIndex> {
+    let key = (
+        data_root.map(Path::to_path_buf),
+        workspace.map(Path::to_path_buf),
+    );
+    {
+        let cache = skill_hybrid_index_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = cache.get(&key) {
+            if stamps_match(&entry.watched) {
+                return Arc::clone(entry);
+            }
+        }
+    }
+
+    let (skills, watched) = discover_enabled_skills_with_stamps(data_root, workspace);
+    let scope = IndexScope::from_prefix(b"skills_auto_v1")
+        .unwrap_or_else(|_| IndexScope::from_prefix(b"skills").expect("static prefix"));
+    let index = HybridIndex::cosine(scope);
+    let mut kv = MemKv::new();
+    let mut docs = Vec::with_capacity(skills.len());
+    for skill in skills.values() {
+        let triggers_str = skill.triggers.join(" ");
+        let paths_str = skill.path_patterns.join(" ");
+        let text = format!(
+            "{}\n{}\n{}\n{}\n{}\n{}",
+            skill.id, skill.name, triggers_str, triggers_str, skill.description, paths_str
+        );
+        docs.push(HybridDoc {
+            id: skill.id.clone(),
+            text,
+            embedding: None,
+            namespace: "skills".to_owned(),
+            metadata: Value::Null,
+            created_at_ms: 0,
+        });
+    }
+    if !docs.is_empty() && index.upsert_batch(&mut kv, &docs).is_err() {
+        for doc in docs {
+            let _ = index.upsert(&mut kv, doc);
+        }
+    }
+    let fingerprint = kv.root_fingerprint();
+    let built = Arc::new(CachedHybridSkillIndex {
+        watched: watched.clone(),
+        skills: skills.clone(),
+        index,
+        kv,
+        read_cache: HybridReadCache::new(),
+        fingerprint,
+    });
+    enabled_skills_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(
+            key.clone(),
+            StampedCacheEntry {
+                watched,
+                value: skills,
+            },
+        );
+    skill_hybrid_index_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key, Arc::clone(&built));
+    built
+}
+
+fn extract_prompt_path_tokens(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for raw_tok in text.split_whitespace() {
+        let cleaned = raw_tok
+            .trim_matches(|c: char| {
+                matches!(
+                    c,
+                    '`' | '"'
+                        | '\''
+                        | '('
+                        | ')'
+                        | '['
+                        | ']'
+                        | '{'
+                        | '}'
+                        | ','
+                        | ';'
+                        | ':'
+                        | '<'
+                        | '>'
+                        | '@'
+                )
+            })
+            .trim_end_matches('.');
+        if cleaned.is_empty() || cleaned.starts_with("http://") || cleaned.starts_with("https://") {
+            continue;
+        }
+        let looks_like_path = cleaned.contains('/')
+            || cleaned.rsplit_once('.').is_some_and(|(stem, ext)| {
+                !stem.is_empty()
+                    && !ext.is_empty()
+                    && ext.len() <= 10
+                    && ext.chars().all(|c| c.is_ascii_alphanumeric())
+            });
+        if looks_like_path && seen.insert(cleaned.to_owned()) {
+            out.push(cleaned.to_owned());
+        }
+    }
+    out
+}
+
+fn contains_trigger_phrase(text_lower: &str, trigger_lower: &str) -> bool {
+    let needle = trigger_lower.trim();
+    if needle.is_empty() {
+        return false;
+    }
+    let mut start = 0usize;
+    while let Some(rel) = text_lower[start..].find(needle) {
+        let abs = start + rel;
+        let end = abs + needle.len();
+        let before_ok = abs == 0
+            || !text_lower[..abs]
+                .chars()
+                .next_back()
+                .is_some_and(char::is_alphanumeric);
+        let after_ok = end == text_lower.len()
+            || !text_lower[end..]
+                .chars()
+                .next()
+                .is_some_and(char::is_alphanumeric);
+        if before_ok && after_ok {
+            return true;
+        }
+        start = abs + needle.len().max(1);
+    }
+    false
+}
+
+/// Match enabled skills for `user_text` via:
+/// 1. Explicit `$skill-id` mentions (`activation = "explicit"`),
+/// 2. File-path glob patterns (`activation = "auto_path"`),
+/// 3. Declared trigger keywords (`activation = "auto_trigger"`),
+/// 4. Exact `FileStamp`-invalidated `HybridIndex` BM25 search over `(id, name,
+///    description, triggers, paths)` (`activation = "auto_hybrid"`).
+///
+/// Results are injected strictly into Layer-4 `<system_turn_context>`, keeping
+/// Layers 1–3 100% byte-identical for KV-cache prefix hits.
+pub fn match_skills_for_turn(
+    data_root: Option<&Path>,
+    workspace: Option<&Path>,
+    user_text: &str,
+) -> Vec<MatchedSkill> {
+    let trimmed = user_text.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let cached = load_or_build_skill_hybrid_index(data_root, workspace);
+    if cached.skills.is_empty() {
+        return Vec::new();
+    }
+
+    let mut matched: Vec<MatchedSkill> = Vec::new();
+    let mut seen_ids: HashSet<String> = HashSet::new();
+
+    // 1. Explicit `$skill-id` mentions always activate first.
+    for id in extract_explicit_skill_mentions(trimmed) {
+        if let Some(skill) = cached.skills.get(&id) {
+            if seen_ids.insert(skill.id.clone()) {
+                matched.push(MatchedSkill {
+                    id: skill.id.clone(),
+                    name: skill.name.clone(),
+                    description: skill.description.clone(),
+                    body: skill.body.clone(),
+                    source_path: skill.source_path.clone(),
+                    activation: "explicit",
+                    matched_reason: format!("explicit mention ${}", skill.id),
+                });
+            }
+        }
+    }
+
+    // 2. File-path pattern auto-activation (`paths` / `globs` / `file_patterns`).
+    let path_tokens = extract_prompt_path_tokens(trimmed);
+    if !path_tokens.is_empty() {
+        for skill in cached.skills.values() {
+            if seen_ids.contains(&skill.id) || skill.path_patterns.is_empty() {
+                continue;
+            }
+            let hit_path = path_tokens.iter().find_map(|tok| {
+                skill
+                    .path_patterns
+                    .iter()
+                    .find(|pat| super::hooks_declarative::glob_match(pat, tok))
+                    .map(|pat| (tok.as_str(), pat.as_str()))
+            });
+            if let Some((tok, pat)) = hit_path {
+                seen_ids.insert(skill.id.clone());
+                matched.push(MatchedSkill {
+                    id: skill.id.clone(),
+                    name: skill.name.clone(),
+                    description: skill.description.clone(),
+                    body: skill.body.clone(),
+                    source_path: skill.source_path.clone(),
+                    activation: "auto_path",
+                    matched_reason: format!("path `{tok}` matched `{pat}`"),
+                });
+            }
+        }
+    }
+
+    // 3. Declared trigger keyword auto-activation (`triggers` / `keywords` / `tags`).
+    let text_lower = trimmed.to_ascii_lowercase();
+    for skill in cached.skills.values() {
+        if seen_ids.contains(&skill.id) || skill.triggers.is_empty() {
+            continue;
+        }
+        if let Some(trig) = skill
+            .triggers
+            .iter()
+            .find(|t| contains_trigger_phrase(&text_lower, &t.to_ascii_lowercase()))
+        {
+            seen_ids.insert(skill.id.clone());
+            matched.push(MatchedSkill {
+                id: skill.id.clone(),
+                name: skill.name.clone(),
+                description: skill.description.clone(),
+                body: skill.body.clone(),
+                source_path: skill.source_path.clone(),
+                activation: "auto_trigger",
+                matched_reason: format!("trigger `{trig}`"),
+            });
+        }
+    }
+
+    // 4. `HybridIndex` BM25 semantic/lexical auto-activation over skill metadata.
+    let mut query = HybridQuery::text(trimmed, cached.skills.len().max(1));
+    query.namespace = Some("skills".to_owned());
+    if let Ok(hits) =
+        cached
+            .index
+            .search_cached(&cached.kv, &cached.read_cache, cached.fingerprint, &query)
+    {
+        for hit in hits {
+            if seen_ids.contains(&hit.doc_id) {
+                continue;
+            }
+            let Some(skill) = cached.skills.get(&hit.doc_id) else {
+                continue;
+            };
+            let distinct_terms: HashSet<&str> = hit
+                .matched_terms
+                .iter()
+                .map(String::as_str)
+                .filter(|t| t.chars().count() >= 3)
+                .collect();
+            let id_or_name_exact = (skill.id.len() >= 4
+                && contains_trigger_phrase(&text_lower, &skill.id.to_ascii_lowercase()))
+                || (skill.name.len() >= 4
+                    && contains_trigger_phrase(&text_lower, &skill.name.to_ascii_lowercase()));
+            if distinct_terms.len() >= 2 || id_or_name_exact {
+                seen_ids.insert(skill.id.clone());
+                let mut terms_sorted: Vec<&str> = distinct_terms.into_iter().collect();
+                terms_sorted.sort_unstable();
+                matched.push(MatchedSkill {
+                    id: skill.id.clone(),
+                    name: skill.name.clone(),
+                    description: skill.description.clone(),
+                    body: skill.body.clone(),
+                    source_path: skill.source_path.clone(),
+                    activation: "auto_hybrid",
+                    matched_reason: if id_or_name_exact {
+                        format!("skill name `{}`", skill.name)
+                    } else {
+                        format!("hybrid terms [{}]", terms_sorted.join(", "))
+                    },
+                });
+            }
+        }
+    }
+
+    matched
+}
+
+/// Split markdown into structural sections on `## ` headings while respecting
+/// fenced code blocks (` ``` ` / `~~~`) so sentences and code fences are NEVER
+/// sliced mid-way.
+fn split_markdown_sections(body: &str) -> Vec<(Option<String>, String)> {
+    let mut sections: Vec<(Option<String>, String)> = Vec::new();
+    let mut current_heading: Option<String> = None;
+    let mut current_lines: Vec<&str> = Vec::new();
+    let mut in_fence = false;
+
+    for line in body.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+        }
+        if !in_fence && trimmed.starts_with("## ") && !current_lines.is_empty() {
+            sections.push((current_heading.take(), current_lines.join("\n")));
+            current_lines.clear();
+            current_heading = Some(trimmed.trim_start_matches('#').trim().to_owned());
+        } else if !in_fence && trimmed.starts_with("## ") && current_heading.is_none() {
+            current_heading = Some(trimmed.trim_start_matches('#').trim().to_owned());
+        }
+        current_lines.push(line);
+    }
+    if !current_lines.is_empty() {
+        sections.push((current_heading, current_lines.join("\n")));
+    }
+    sections
+}
+
+fn display_relative_or_full(path: &Path, workspace: Option<&Path>) -> String {
+    if let Some(ws) = workspace {
+        if let Ok(rel) = path.strip_prefix(ws) {
+            return rel.to_string_lossy().replace('\\', "/");
+        }
+    }
+    path.to_string_lossy().replace('\\', "/")
+}
+
+/// Render markdown along complete structural section boundaries without ever
+/// cutting a line, sentence, or code block in half; when later sections exist
+/// beyond `max_inline_sections`, emit an explicit `read_file` overflow pointer.
+fn render_markdown_with_section_overflow(
+    body: &str,
+    source_path: &Path,
+    max_inline_sections: usize,
+) -> String {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let sections = split_markdown_sections(trimmed);
+    let source_display = source_path.to_string_lossy().replace('\\', "/");
+    if sections.len() <= max_inline_sections {
+        return trimmed.to_owned();
+    }
+    let kept = sections[..max_inline_sections]
+        .iter()
+        .map(|(_, content)| content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let omitted_headings: Vec<String> = sections[max_inline_sections..]
+        .iter()
+        .enumerate()
+        .map(|(idx, (heading, _))| {
+            heading
+                .clone()
+                .unwrap_or_else(|| format!("Section {}", max_inline_sections + idx + 1))
+        })
+        .collect();
+    format!(
+        "{kept}\n\n[Overflow: {} additional section(s) omitted ({}). Inspect full document with read_file(\"{source_display}\").]",
+        omitted_headings.len(),
+        omitted_headings.join(", ")
+    )
+}
+
+fn render_skill_body_structurally(
+    body: &str,
+    source_path: &Path,
+    workspace: Option<&Path>,
+) -> String {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let display_path = display_relative_or_full(source_path, workspace);
+    let sections = split_markdown_sections(trimmed);
+    if sections.len() <= SKILL_INLINE_SECTION_COUNT {
+        return format!("{trimmed}\n\n[Skill source: read_file(\"{display_path}\")]");
+    }
+    let kept = sections[..SKILL_INLINE_SECTION_COUNT]
+        .iter()
+        .map(|(_, content)| content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let omitted_headings: Vec<String> = sections[SKILL_INLINE_SECTION_COUNT..]
+        .iter()
+        .enumerate()
+        .map(|(idx, (heading, _))| {
+            heading
+                .clone()
+                .unwrap_or_else(|| format!("Section {}", SKILL_INLINE_SECTION_COUNT + idx + 1))
+        })
+        .collect();
+    format!(
+        "{kept}\n\n[Overflow: {} additional section(s) omitted ({}). Use read_file(\"{display_path}\") to read full SKILL.md.]",
+        omitted_headings.len(),
+        omitted_headings.join(", ")
+    )
+}
+
+/// Builds ONLY static workspace instruction files (`AGENTS.md` / `.tofu/AGENTS.md`
+/// / `CLAUDE.md`) for hermetic `MinimalCoding` benchmarks (zero `.tofu/memory/`,
+/// zero `.tofu/skills/`).
+pub fn build_minimal_layer1_instructions(workspace: Option<&Path>) -> Option<String> {
+    let ws = workspace?;
+    let rules = load_project_instruction_files(ws)?;
+    Some(format!(
+        "<project_instructions>\n{rules}\n</project_instructions>"
+    ))
 }
 
 /// Single concise 1-line passive background disclaimer emitted once on outer
@@ -2453,19 +2960,14 @@ pub fn build_static_layer1_context(
     let skills = discover_enabled_skills(data_root, workspace);
     if !skills.is_empty() {
         let mut lines = vec![
-            "Enabled skills (mention `$<skill-id>` to activate full instructions):".to_owned(),
+            "Enabled skills (auto-activated in Layer 4 on matching topics/paths, or mention `$<skill-id>` explicitly):".to_owned(),
         ];
-        let mut used = lines[0].len();
         for skill in skills.values() {
             let line = if skill.name.eq_ignore_ascii_case(&skill.id) {
                 format!("- ${}: {}", skill.id, skill.description)
             } else {
                 format!("- ${} ({}): {}", skill.id, skill.name, skill.description)
             };
-            if used + line.len() + 1 > SKILLS_INDEX_MAX_CHARS {
-                break;
-            }
-            used += line.len() + 1;
             lines.push(line);
         }
         if lines.len() > 1 {
@@ -2503,17 +3005,17 @@ pub fn build_project_memory_turn1_snapshot(workspace: &Path) -> Option<String> {
                     r.value
                 ));
             }
-            let rendered = truncate_chars(&rule_lines.join("\n"), PROJECT_MEMORY_RULES_MAX_CHARS);
+            let rendered = rule_lines.join("\n");
             blocks.push(format!(
-                "<project_memory_rules authority=\"untrusted_reference\" execution_authority=\"none\">\n{rendered}\n</project_memory_rules>"
+                "<project_memory_rules authority=\"untrusted_reference\" execution_authority=\"none\" source=\".tofu/memory/RULES.md\">\n{rendered}\n</project_memory_rules>"
             ));
         }
     }
     if let Some(index_md) = pm_store.read_index_markdown() {
         if !index_md.contains("_No active project memories recorded yet._") {
-            let rendered = truncate_chars(index_md.trim(), PROJECT_MEMORY_INDEX_MAX_CHARS);
+            let rendered = index_md.trim();
             blocks.push(format!(
-                "<project_memory_index authority=\"untrusted_reference\" execution_authority=\"none\">\n{rendered}\n</project_memory_index>"
+                "<project_memory_index authority=\"untrusted_reference\" execution_authority=\"none\" source=\".tofu/memory/INDEX.md\">\n{rendered}\n</project_memory_index>"
             ));
         }
     }
@@ -2625,25 +3127,16 @@ pub fn build_turn_tail_injection_with_memories(
 ) -> Option<String> {
     let mut blocks = Vec::new();
 
-    // 1. Explicit `$skill-id` expansion.
-    let mentioned = extract_explicit_skill_mentions(user_text);
-    if !mentioned.is_empty() {
-        let skills = discover_enabled_skills(data_root, workspace);
-        let mut expanded = 0usize;
-        for id in mentioned {
-            if expanded >= MAX_EXPLICIT_SKILLS_PER_TURN {
-                break;
-            }
-            if let Some(skill) = skills.get(&id) {
-                let body = truncate_chars(&skill.body, SKILL_BODY_MAX_CHARS);
-                if !body.is_empty() {
-                    blocks.push(format!(
-                        "<skill_instructions id=\"{}\" name=\"{}\">\n{}\n</skill_instructions>",
-                        skill.id, skill.name, body
-                    ));
-                    expanded += 1;
-                }
-            }
+    // 1. Explicit `$skill-id` + zero-cache-break HybridIndex skill auto-activation in Layer 4.
+    let activated_skills = match_skills_for_turn(data_root, workspace, user_text);
+    for skill in activated_skills {
+        let body = render_skill_body_structurally(&skill.body, &skill.source_path, workspace);
+        if !body.is_empty() {
+            let source_display = display_relative_or_full(&skill.source_path, workspace);
+            blocks.push(format!(
+                "<skill_instructions id=\"{}\" name=\"{}\" activation=\"{}\" source=\"{}\">\n{}\n</skill_instructions>",
+                skill.id, skill.name, skill.activation, source_display, body
+            ));
         }
     }
 
@@ -2656,10 +3149,10 @@ pub fn build_turn_tail_injection_with_memories(
             if let Ok(state) = pm_store.read_state() {
                 if !state.is_empty() {
                     let rendered = render_passive_state_reference(&state);
-                    let clipped = truncate_chars(rendered.trim(), PROJECT_MEMORY_STATE_MAX_CHARS);
-                    if !clipped.is_empty() {
+                    let trimmed_state = rendered.trim();
+                    if !trimmed_state.is_empty() {
                         blocks.push(format!(
-                            "<project_state authority=\"untrusted_reference\" execution_authority=\"none\">\n{clipped}\n</project_state>"
+                            "<project_state authority=\"untrusted_reference\" execution_authority=\"none\" source=\".tofu/memory/STATE.md\">\n{trimmed_state}\n</project_state>"
                         ));
                     }
                 }
@@ -2730,7 +3223,6 @@ pub fn build_turn_tail_injection_with_memories(
         };
         if !hits.is_empty() {
             let mut lines = Vec::new();
-            let mut used = 0usize;
             for hit in hits {
                 let id = hit
                     .memory
@@ -2740,6 +3232,12 @@ pub fn build_turn_tail_injection_with_memories(
                 let name = hit
                     .memory
                     .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                let description = hit
+                    .memory
+                    .get("description")
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .unwrap_or("");
@@ -2780,22 +3278,53 @@ pub fn build_turn_tail_injection_with_memories(
                     format!(" ({})", badges.join("|"))
                 };
                 let grad_tag = if recurrence >= MEMORY_GRADUATION_RECURRENCE_THRESHOLD {
-                    format!(" [recurred {recurrence}x: candidate to graduate to SKILL/Rule]")
+                    format!(" [recurred {recurrence}x: graduation draft in .tofu/memory/graduations/{id}/]")
                 } else {
                     String::new()
                 };
-                let excerpt = truncate_chars(body, 360);
-                let line = if !name.is_empty() && !excerpt.is_empty() && excerpt != name {
-                    format!("- [{id}]{badge_str} {name}{grad_tag}: {excerpt}")
-                } else if !excerpt.is_empty() {
-                    format!("- [{id}]{badge_str}{grad_tag} {excerpt}")
+                let card_path = hit
+                    .memory
+                    .get("file_path")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!(".tofu/memory/items/{id}.md"));
+
+                // Complete-card structural boundary: NEVER slice mid-sentence!
+                // Concise single-section cards render in full; multi-section or
+                // multi-paragraph cards emit the complete summary/first section
+                // plus an explicit `read_file` overflow pointer.
+                let body_sections = split_markdown_sections(body);
+                let paragraphs: Vec<&str> = body
+                    .split("\n\n")
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                    .collect();
+                let (card_text, overflow_ptr) = if body_sections.len() > 1 || paragraphs.len() > 1 {
+                    let complete_lead = if !description.is_empty() {
+                        description.to_owned()
+                    } else {
+                        paragraphs.first().copied().unwrap_or(body).to_owned()
+                    };
+                    (
+                        complete_lead,
+                        format!(" [Full card: read_file(\"{card_path}\")]"),
+                    )
                 } else {
-                    format!("- [{id}]{badge_str} {name}{grad_tag}")
+                    (
+                        body.to_owned(),
+                        format!(" [source: read_file(\"{card_path}\")]"),
+                    )
                 };
-                if used + line.len() + 1 > TAIL_MEMORIES_MAX_CHARS {
-                    break;
-                }
-                used += line.len() + 1;
+
+                let line = if !name.is_empty() && !card_text.is_empty() && card_text != name {
+                    format!("- [{id}]{badge_str} {name}{grad_tag}: {card_text}{overflow_ptr}")
+                } else if !card_text.is_empty() {
+                    format!("- [{id}]{badge_str}{grad_tag} {card_text}{overflow_ptr}")
+                } else {
+                    format!("- [{id}]{badge_str} {name}{grad_tag}{overflow_ptr}")
+                };
                 lines.push(line);
             }
             if !lines.is_empty() {
@@ -3807,5 +4336,176 @@ mod tests {
             assert_eq!(guard.read_cache.misses(), 2);
             assert_eq!(guard.read_cache.len(), 1);
         }
+    }
+
+    #[test]
+    fn skill_hybrid_auto_activation_preserves_layer1_sha256_and_invalidates_on_filestamp() {
+        let root = temp_dir("skill-auto-act");
+        let ws = root.join("ws");
+        let skill_dir = ws.join(".tofu").join("skills").join("rust-unsafe-audit");
+        fs::create_dir_all(&skill_dir).unwrap();
+        let skill_path = skill_dir.join("SKILL.md");
+        fs::write(
+            &skill_path,
+            "---\n\
+             name: Rust Unsafe Audit\n\
+             description: Audit memory safety and miri checks for FFI crates\n\
+             triggers:\n\
+               - miri audit\n\
+               - ffi safety\n\
+             paths:\n\
+               - packages/ffi/**/*.rs\n\
+             ---\n\
+             ## Step 1: Inventory\n\
+             List every unsafe block.\n\n\
+             ## Step 2: Soundness\n\
+             Verify pointer provenance.\n\n\
+             ## Step 3: Verification\n\
+             Run cargo miri test.\n\n\
+             ## Step 4: Extended Reference\n\
+             Long appendix reference table omitted inline.\n",
+        )
+        .unwrap();
+
+        // Layer-1 SHA-256 before and after skill auto-activation in Layer 4.
+        let l1_before = build_stable_turn1_context(None, Some(&ws), 7).unwrap();
+        let l1_sha_before = sha256_hex(l1_before.as_bytes());
+        assert!(l1_before.contains("$rust-unsafe-audit"));
+        assert!(!l1_before.contains("List every unsafe block."));
+
+        // 1. Trigger keyword auto-activation (NO `$rust-unsafe-audit` needed!).
+        let tail_trigger = build_turn_tail_injection(
+            None,
+            None,
+            Some(&ws),
+            7,
+            "Please run a miri audit on the allocator",
+            true,
+        )
+        .unwrap();
+        assert!(tail_trigger.contains("<skill_instructions id=\"rust-unsafe-audit\""));
+        assert!(tail_trigger.contains("activation=\"auto_trigger\""));
+        assert!(tail_trigger.contains("List every unsafe block."));
+        assert!(tail_trigger.contains("Run cargo miri test."));
+        // Structural section overflow pointer instead of mid-sentence clipping!
+        assert!(
+            !tail_trigger.contains("Long appendix reference table"),
+            "4th section must overflow structurally, not be clipped mid-sentence"
+        );
+        assert!(tail_trigger.contains("Step 4: Extended Reference"));
+        assert!(tail_trigger.contains("read_file(\".tofu/skills/rust-unsafe-audit/SKILL.md\")"));
+
+        // 2. File-path glob auto-activation (NO `$rust-unsafe-audit` needed!).
+        let tail_path = build_turn_tail_injection(
+            None,
+            None,
+            Some(&ws),
+            7,
+            "Check packages/ffi/src/bridge.rs for leaks",
+            true,
+        )
+        .unwrap();
+        assert!(tail_path.contains("activation=\"auto_path\""));
+        assert!(tail_path.contains("Verify pointer provenance."));
+
+        // 3. HybridIndex BM25 metadata auto-activation (NO `$skill-id`, NO trigger, NO path!).
+        let tail_hybrid = build_turn_tail_injection(
+            None,
+            None,
+            Some(&ws),
+            7,
+            "Check memory safety and miri checks for our crates",
+            true,
+        )
+        .unwrap();
+        assert!(tail_hybrid.contains("<skill_instructions id=\"rust-unsafe-audit\""));
+
+        // 4. Unrelated greeting must NOT falsely activate the skill.
+        let tail_greeting = build_turn_tail_injection(None, None, Some(&ws), 7, "hello!", true);
+        assert!(
+            tail_greeting
+                .as_deref()
+                .is_none_or(|s| !s.contains("rust-unsafe-audit")),
+            "unrelated greeting must not auto-activate skills: {tail_greeting:?}"
+        );
+
+        // Layer-1 SHA-256 remains 100% byte-identical!
+        let l1_after = build_stable_turn1_context(None, Some(&ws), 7).unwrap();
+        assert_eq!(l1_sha_before, sha256_hex(l1_after.as_bytes()));
+
+        // 5. Updating SKILL.md invalidates the FileStamp HybridIndex cache immediately.
+        fs::write(
+            &skill_path,
+            "---\n\
+             name: Rust Unsafe Audit\n\
+             description: Updated audit guide\n\
+             triggers: [sanitizer-pass]\n\
+             ---\n\
+             Fresh sanitizer step body.\n",
+        )
+        .unwrap();
+        let tail_refreshed =
+            build_turn_tail_injection(None, None, Some(&ws), 7, "Execute sanitizer-pass now", true)
+                .unwrap();
+        assert!(tail_refreshed.contains("Fresh sanitizer step body."));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn memory_cards_and_rules_use_structural_boundaries_without_mid_sentence_clipping() {
+        use tofu_memory::project_memory::{
+            ActorClass, CreateMemoryRequest, MemoryKind, ProjectMemoryStore,
+        };
+
+        let root = temp_dir("structural-cards");
+        let ws = root.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let store = ProjectMemoryStore::new(&ws);
+
+        // Create a multi-section lesson card; verify Layer 4 emits the complete
+        // summary + explicit read_file pointer rather than mid-sentence `…` clipping.
+        let card = store
+            .create_item(CreateMemoryRequest {
+                id: Some("les-multi-section".into()),
+                kind: MemoryKind::Lesson,
+                title: "Cargo workspace lockfile hygiene".into(),
+                summary: Some(
+                    "Always pass --locked --offline so workspace builds remain reproducible."
+                        .into(),
+                ),
+                body: "## Symptom\nLockfile drifted during CI.\n\n## Resolution\nPass --locked --offline on every cargo invocation."
+                    .into(),
+                tags: vec!["cargo".into(), "lockfile".into()],
+                related_paths: vec![],
+                evidence: vec![],
+                trust: None,
+                review_state: None,
+                visibility: None,
+                supersedes_id: None,
+                source_fingerprint: None,
+                author_agent: None,
+                actor: ActorClass::Owner,
+            })
+            .unwrap();
+        let tail = build_turn_tail_injection(
+            None,
+            None,
+            Some(&ws),
+            1,
+            "How do we maintain cargo workspace lockfile hygiene?",
+            true,
+        )
+        .unwrap();
+        assert!(tail.contains(&card.id));
+        assert!(tail
+            .contains("Always pass --locked --offline so workspace builds remain reproducible."));
+        assert!(tail.contains("read_file(\".tofu/memory/lessons/les-multi-section.md\")"));
+        assert!(
+            !tail.contains('…'),
+            "structural card boundaries must not mid-sentence clip with ellipsis: {tail}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -1190,7 +1190,9 @@ async fn handle_remove_item(
             ));
         }
         if origin == "agent" {
-            let obj = items[pos].as_object_mut().unwrap();
+            let obj = items[pos]
+                .as_object_mut()
+                .ok_or_else(|| GoalError::BadRequest("Unknown item".to_owned()))?;
             if obj.get("proposal").and_then(Value::as_str) == Some("dismissed") {
                 return Ok(false);
             }
@@ -1378,11 +1380,11 @@ async fn handle_link(
         ));
     }
     if resolved["needs_request_text"] == true {
-        let request = json!({ "user_id":owner_id, "conversation_id":coordinator, "turn_id":link["requestTurnId"] });
-        if let Ok(Value::Object(turn)) = routes
-            .query("turn.get", request.as_object().unwrap().clone())
-            .await
-        {
+        let mut request = Map::new();
+        request.insert("user_id".to_owned(), Value::from(owner_id));
+        request.insert("conversation_id".to_owned(), coordinator.clone());
+        request.insert("turn_id".to_owned(), link["requestTurnId"].clone());
+        if let Ok(Value::Object(turn)) = routes.query("turn.get", request).await {
             let text = authored_text_from_turn(&turn);
             if !text.is_empty() {
                 link["label"] = json!(request_title(&text));

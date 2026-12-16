@@ -14,7 +14,7 @@ use super::PAGE_ROWS;
 
 pub(super) const COORDINATION_BINDING_NAMESPACE: &str = "project.coordination.binding.v1";
 
-pub(super) const WORKER_ASSIGNMENT_NAMESPACE: &str = "project.worker.assignment.v1";
+pub(in crate::routes) const WORKER_ASSIGNMENT_NAMESPACE: &str = "project.worker.assignment.v1";
 pub(super) const DISPATCH_CUTOVER_FORMAT: &str = "tofu.project-dispatch-cutover/v1";
 pub(super) const DISPATCH_LEGACY_NAMESPACE: &str = "project.dispatch.v1";
 
@@ -100,7 +100,7 @@ impl CoordinationBinding {
     }
 }
 
-pub(super) fn json_truthy(value: Option<&Value>) -> bool {
+pub(in crate::routes) fn json_truthy(value: Option<&Value>) -> bool {
     match value {
         None | Some(Value::Null) | Some(Value::Bool(false)) => false,
         Some(Value::Bool(true)) => true,
@@ -301,7 +301,7 @@ pub(super) async fn resolve_coordination_binding_row(
 
 /// Resolve a batch of validated coordination binding rows using a single
 /// pipelined `conversation.get` round trip.
-pub(super) async fn resolve_coordination_binding_rows_batch(
+pub(in crate::routes) async fn resolve_coordination_binding_rows_batch(
     routes: &NativeRoutes,
     owner_id: i64,
     items: Vec<(String, &Value)>,
@@ -506,7 +506,7 @@ pub(super) async fn coordination_binding_page(
     coordination_binding_page_with_limit(routes, owner, after_key, PAGE_ROWS + 1).await
 }
 
-pub(super) async fn coordination_binding_page_with_limit(
+pub(in crate::routes) async fn coordination_binding_page_with_limit(
     routes: &NativeRoutes,
     owner: i64,
     after_key: &str,

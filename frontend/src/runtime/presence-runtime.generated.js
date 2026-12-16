@@ -429,6 +429,10 @@ if (typeof _saveConvProjectPath !== 'function') throw new Error('presence runtim
   function notifyRouterError(message) { if (typeof showToast === 'function') showToast(message, 'error'); }
   // A new router identity changes which rows the list hides; the list render refreshes presence.
   function routerIdentityChanged() {
+    if (_worldHidesClassicChrome()) {
+      _presenceDeferred = true;
+      return;
+    }
     if (typeof renderConversationList === 'function') renderConversationList();
     else runtimeScope.presenceRefresh?.();
   }
@@ -502,6 +506,9 @@ if (typeof _saveConvProjectPath !== 'function') throw new Error('presence runtim
   };
   let _presenceDeferred = false;
   function _worldHidesClassicChrome() {
+    if (typeof runtimeScope._worldHidesClassicChrome === 'function') {
+      return runtimeScope._worldHidesClassicChrome();
+    }
     return typeof document !== 'undefined'
       && document.body?.dataset?.workspace === 'world'
       && document.body?.dataset?.conversationDock !== 'chat';
@@ -523,7 +530,13 @@ if (typeof _saveConvProjectPath !== 'function') throw new Error('presence runtim
     surface.refresh(); sidebarSurface.refresh(); globalRouter.refresh(); routerWatchdog.refresh();
   };
   runtimeScope.flushDeferredPresence = function () {
-    if (_presenceDeferred && !_worldHidesClassicChrome()) {
+    if (_worldHidesClassicChrome()) return;
+    runtimeScope.flushDeferredVoice?.();
+    runtimeScope.flushDeferredBusyWakes?.();
+    if (typeof runtimeScope.ensureBackgroundActivityRuntime === 'function') {
+      void runtimeScope.ensureBackgroundActivityRuntime();
+    }
+    if (_presenceDeferred) {
       runtimeScope.presenceRefresh();
     }
   };

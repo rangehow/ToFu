@@ -50,7 +50,7 @@ impl OfficeProjection {
     }
 }
 
-pub(super) async fn list_namespace_records(
+pub(in crate::routes) async fn list_namespace_records(
     routes: &NativeRoutes,
     owner_id: i64,
     namespace: &'static str,
@@ -227,7 +227,7 @@ pub(super) async fn read_project_dispatch_assignments_for_office(
 /// Batched cross-project read for office facts: collapses 3*P per-project
 /// dispatch RPCs into at most 3 `query_many` exchanges while preserving exact
 /// per-project error isolation on any batch failure.
-pub(super) async fn read_project_dispatch_assignments_for_office_batch(
+pub(in crate::routes) async fn read_project_dispatch_assignments_for_office_batch(
     routes: &NativeRoutes,
     owner_id: i64,
     projects: &[String],

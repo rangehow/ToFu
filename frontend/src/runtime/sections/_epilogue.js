@@ -315,6 +315,7 @@ Object.assign(runtimeScope, {
   _scheduleReflow,
   _swapActiveConvItem,
   _waitForImageProcessing,
+  areFoldersLoaded,
   getFolders,
   mergeConversationCatalogRows,
   openCoordinatorTaskHistory,

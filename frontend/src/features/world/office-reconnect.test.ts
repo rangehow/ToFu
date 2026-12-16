@@ -20,7 +20,7 @@ const response = (data: unknown, status = 200) => new Response(JSON.stringify(st
   { status, headers: { 'content-type': 'application/json' } });
 const frames: FrameRequestCallback[] = [];
 const drain = async () => {
-  for (let i = 0; i < 40; i++) { await Promise.resolve(); for (const frame of frames.splice(0)) frame(0); }
+  for (let i = 0; i < 80; i++) { await Promise.resolve(); for (const frame of frames.splice(0)) frame(0); }
 };
 
 afterEach(() => { vi.unstubAllGlobals(); document.body.replaceChildren(); scene.open = undefined; });

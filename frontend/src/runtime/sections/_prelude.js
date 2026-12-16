@@ -1352,6 +1352,22 @@ const _frameIsOurs = (frameOwnerId) => frameBelongsToOwner(
 );
 runtimeScope._frameIsOurs = _frameIsOurs;
 
+/** True while the full-viewport `#/world` office hides classic chat chrome
+ *  (no docked chat open). Used to defer hidden classic sidebar/presence/voice
+ *  and conversation-restore network work until the user actually enters chat. */
+function _worldHidesClassicChrome() {
+  if (typeof document === 'undefined') return false;
+  if (document.body?.dataset?.conversationDock === 'chat') return false;
+  const ws = document.body?.dataset?.workspace;
+  if (ws) return ws === 'world';
+  if (document.documentElement?.dataset?.landing === 'world') return true;
+  const hash = typeof location === 'object' && typeof location.hash === 'string'
+    ? location.hash
+    : '';
+  return hash === '#/world' || hash.startsWith('#/world/');
+}
+runtimeScope._worldHidesClassicChrome = _worldHidesClassicChrome;
+
 let katex;
 let html2canvas;
 let _featureFlags = {};

@@ -1352,6 +1352,22 @@ const _frameIsOurs = (frameOwnerId) => frameBelongsToOwner(
 );
 runtimeScope._frameIsOurs = _frameIsOurs;
 
+/** True while the full-viewport `#/world` office hides classic chat chrome
+ *  (no docked chat open). Used to defer hidden classic sidebar/presence/voice
+ *  and conversation-restore network work until the user actually enters chat. */
+function _worldHidesClassicChrome() {
+  if (typeof document === 'undefined') return false;
+  if (document.body?.dataset?.conversationDock === 'chat') return false;
+  const ws = document.body?.dataset?.workspace;
+  if (ws) return ws === 'world';
+  if (document.documentElement?.dataset?.landing === 'world') return true;
+  const hash = typeof location === 'object' && typeof location.hash === 'string'
+    ? location.hash
+    : '';
+  return hash === '#/world' || hash.startsWith('#/world/');
+}
+runtimeScope._worldHidesClassicChrome = _worldHidesClassicChrome;
+
 let katex;
 let html2canvas;
 let _featureFlags = {};
@@ -3084,9 +3100,16 @@ function _mergeCatalogRow(local, row) {
  * in-flight set is per conversation so a wake for one page never swallows
  * another page's busy rows. */
 const _serverBusyWakesInFlight = new Set();
+const _deferredBusyWakeIds = new Set();
 function _wakeServerBusyConversations(rows) {
   const turnStore = runtimeScope.ConversationTurnStore;
   if (!turnStore?.wakeConversation) return;
+  if (typeof _worldHidesClassicChrome === 'function' && _worldHidesClassicChrome()) {
+    for (const row of rows || []) {
+      if (row?.busy && row.id) _deferredBusyWakeIds.add(row.id);
+    }
+    return;
+  }
   const targets = [];
   for (const row of rows || []) {
     if (!row?.busy || !row.id || _serverBusyWakesInFlight.has(row.id)) continue;
@@ -3111,6 +3134,13 @@ function _wakeServerBusyConversations(rows) {
     for (const conv of targets) _serverBusyWakesInFlight.delete(conv.id);
   });
 }
+runtimeScope.flushDeferredBusyWakes = () => {
+  if (!_deferredBusyWakeIds.size) return;
+  if (typeof _worldHidesClassicChrome === 'function' && _worldHidesClassicChrome()) return;
+  const pending = [..._deferredBusyWakeIds].map((id) => ({ id, busy: true }));
+  _deferredBusyWakeIds.clear();
+  _wakeServerBusyConversations(pending);
+};
 
 /** Merge any folder/pagination/catalog rows through the same shell rules. */
 function mergeConversationCatalogRows(rows) {
@@ -3474,7 +3504,7 @@ const Api = runtimeScope.Api;
 // folders, conversation catalog, pending resume) into one round-trip before
 // retained runtime sections fire their initial reads.
 if (typeof startWorkspaceBootstrap === 'function' && Api.bootstrap && typeof Api.bootstrap.get === 'function') {
-  void startWorkspaceBootstrap(() => Api.bootstrap.get({ onError: 'null', timeout: 15000 }));
+  runtimeScope._workspaceBootstrapPromise = startWorkspaceBootstrap(() => Api.bootstrap.get({ onError: 'null', timeout: 15000 }));
 }
 /* ===== migrated source: push.js ===== */
 /* Responsibility: multiplex non-conversation events over one /api/push socket.
@@ -7938,6 +7968,7 @@ function closePreview() {
 let _voiceModule = null;
 let _voiceModulePromise = null;
 let _voiceDestroyed = false;
+let _voiceDeferred = false;
 let _pendingAudioRoutingRevision = null;
 
 function _ensureVoiceModule() {
@@ -7967,8 +7998,31 @@ function _ensureVoiceModule() {
 
 runtimeScope.initVoiceInput = () => {
   if (_voiceDestroyed) return;
+  if (typeof _worldHidesClassicChrome === 'function' && _worldHidesClassicChrome()) {
+    _voiceDeferred = true;
+    return;
+  }
+  _voiceDeferred = false;
   const run = () => {
-    void _ensureVoiceModule().then((bundle) => {
+    if (_voiceDestroyed) return;
+    if (typeof _worldHidesClassicChrome === 'function' && _worldHidesClassicChrome()) {
+      _voiceDeferred = true;
+      return;
+    }
+    // Wait for initial bootstrap/model-routing settlement so applyRouting's
+    // _audioCapabilitiesRoutingAccepted(rev) coalesces into the single initial
+    // /api/v4/audio/capabilities read instead of triggering a second fetch.
+    const settleRouting = runtimeScope._initialModelRoutingPromise
+      || runtimeScope._workspaceBootstrapPromise
+      || Promise.resolve();
+    void Promise.resolve(settleRouting).catch(() => null).then(() => {
+      if (_voiceDestroyed) return null;
+      if (typeof _worldHidesClassicChrome === 'function' && _worldHidesClassicChrome()) {
+        _voiceDeferred = true;
+        return null;
+      }
+      return _ensureVoiceModule();
+    }).then((bundle) => {
       if (!_voiceDestroyed) bundle?.voice?.initVoiceInput?.();
     });
   };
@@ -7976,6 +8030,12 @@ runtimeScope.initVoiceInput = () => {
     window.requestIdleCallback(run, { timeout: 2500 });
   } else {
     setTimeout(run, 600);
+  }
+};
+runtimeScope.flushDeferredVoice = () => {
+  if (_voiceDeferred && !_voiceDestroyed
+      && !(typeof _worldHidesClassicChrome === 'function' && _worldHidesClassicChrome())) {
+    runtimeScope.initVoiceInput();
   }
 };
 runtimeScope.toggleVoiceInput = () => {
@@ -10973,7 +11033,9 @@ function newChat() {
     chatInnerEl.innerHTML =
       `<div class="welcome" id="welcome"><div class="welcome-icon" aria-hidden="true"><img ${brandLogoImgAttrs(64)}></div><h2 class="tofu-brand"><span class="tofu-brand-t">T</span><span class="tofu-brand-o1">o</span><span class="tofu-brand-f">f</span><span class="tofu-brand-u">u</span><small>豆腐</small></h2></div>`;
   }
-  runtimeScope.mountStudioLaunchpad?.(document.getElementById('welcomeStudioLaunchpadHost'));
+  if (!(typeof _worldHidesClassicChrome === 'function' && _worldHidesClassicChrome())) {
+    runtimeScope.mountStudioLaunchpad?.(document.getElementById('welcomeStudioLaunchpadHost'));
+  }
   paintNewChatFolderBadges(document, _newChatFolder || null);
   buildTurnNav(null);
   renderPendingQueueUI(null);
@@ -16222,7 +16284,7 @@ function _startBuildWatch() {
   // ── Init model toggle from config ──
   (function initModelToggle() {
     _applyModelUI(config.model);
-    _loadServerConfigAndPopulate();
+    runtimeScope._initialModelRoutingPromise = Promise.resolve(_loadServerConfigAndPopulate()).catch(() => {});
   })();
   // Apply stored input-send-mode hint text on load
   try { refreshInputSendHint(); } catch (_) {}
@@ -16245,7 +16307,6 @@ function _startBuildWatch() {
     .getElementById("memoryBadge")
     ?.classList.toggle("visible", memoryEnabled);
   if (typeof updateSubmenuCounts === "function") updateSubmenuCounts();
-  renderConversationList();
   const reportInteractionFailure = error => {
     console.warn('[ApplicationInteraction]', error);
     showToast(error instanceof Error ? error.message : String(error), 'error');
@@ -16338,7 +16399,40 @@ function _startBuildWatch() {
    * neither owner can block catalog/folder initialization. */
   backendAvailabilityMonitor.start();
   networkIndicator.start();
-  void storageAvailabilityMonitor.check();
+  // Coalesce cold-boot storage readiness check with GET /api/v4/bootstrap
+  // (which embeds ready.ok + ready.storageReady) so a healthy cold boot never
+  // fires a duplicate /api/health probe alongside bootstrap. Any non-ready or
+  // failed bootstrap immediately runs storageAvailabilityMonitor.check().
+  const _bootPromiseForStorage = runtimeScope._workspaceBootstrapPromise;
+  if (_bootPromiseForStorage && typeof _bootPromiseForStorage.then === 'function') {
+    void _bootPromiseForStorage.then((payload) => {
+      if (payload?.ready?.ok === true && payload.ready.storageReady === true) return;
+      return storageAvailabilityMonitor.check();
+    }, () => storageAvailabilityMonitor.check());
+  } else {
+    void storageAvailabilityMonitor.check();
+  }
+
+  let _bootCatalogSettled = false;
+  let _bootRestoreDeferred = false;
+  runtimeScope.flushDeferredBootRestore = () => {
+    if (!_bootRestoreDeferred) return;
+    if (typeof _worldHidesClassicChrome === 'function' && _worldHidesClassicChrome()) return;
+    _bootRestoreDeferred = false;
+    if (activeConvId || typeof loadConversation !== 'function') return;
+    if (_bootCatalogSettled) {
+      _bootRestoreActiveConv(_restoredConvId);
+      if (activeConvId) _resumePendingTranslations(activeConvId);
+    } else {
+      let _target = null;
+      if (_restoredConvId && conversations.find(c => c.id === _restoredConvId)) {
+        _target = _restoredConvId;
+      } else if (!_restoredConvId && conversations.length > 0) {
+        _target = conversations[0].id;
+      }
+      if (_target) loadConversation(_target, { restore: true });
+    }
+  };
 
   // ── Restore PDF/VLM state from sessionStorage (survives page refresh) ──
   if (typeof _vlmRestoreState === 'function') {
@@ -16369,6 +16463,10 @@ function _startBuildWatch() {
        *   server reconcile is a surgical in-place
        *   refresh, not a re-open. */
       if (!activeConvId && typeof loadConversation === 'function') {
+        if (typeof _worldHidesClassicChrome === 'function' && _worldHidesClassicChrome()) {
+          _bootRestoreDeferred = true;
+          return;
+        }
         let _target = null;
         if (_restoredConvId && conversations.find(c => c.id === _restoredConvId)) {
           /* Specific last-active conv IS in the cache → transfer its Surface
@@ -16461,8 +16559,13 @@ function _startBuildWatch() {
     } else {
       _clearBootReconnectBanner();
     }
+    _bootCatalogSettled = true;
     renderConversationList();
-    _bootRestoreActiveConv(_restoredConvId);
+    if (typeof _worldHidesClassicChrome === 'function' && _worldHidesClassicChrome()) {
+      _bootRestoreDeferred = true;
+    } else {
+      _bootRestoreActiveConv(_restoredConvId);
+    }
     /* Restart batch-resume prompt: offer to continue conversations the boot
      * recovery settled as interrupted. Runs once per page load; failures are
      * swallowed inside (a null payload simply shows nothing). */
@@ -17413,6 +17516,7 @@ runtimeScope.sidebarBackgroundActivityFor = () => null;
  * out of the critical startup bundle while hydrating immediately on first
  * presence refresh or coordination interaction. */
 let _presenceRuntimePromise = null;
+let _presenceProxyDeferred = false;
 
 function _ensurePresenceRuntime() {
   if (runtimeScope.__presenceWired) return Promise.resolve();
@@ -17436,7 +17540,27 @@ if (!runtimeScope.__presenceWired) {
   );
   runtimeScope.routerConversationIds = () => [];
   runtimeScope.presenceRefresh = () => {
+    // Keep the ~114 KiB presence bundle and its eager /router, /watchdog, and
+    // paginated /coordination/conversations reads idle while `#/world` hides
+    // classic chat chrome. Leaving `#/world` or opening docked chat flushes it.
+    if (typeof _worldHidesClassicChrome === 'function' && _worldHidesClassicChrome()) {
+      _presenceProxyDeferred = true;
+      return;
+    }
+    _presenceProxyDeferred = false;
     void _ensurePresenceRuntime();
+  };
+  runtimeScope.flushDeferredPresence = () => {
+    if (typeof _worldHidesClassicChrome === 'function' && _worldHidesClassicChrome()) return;
+    runtimeScope.flushDeferredVoice?.();
+    runtimeScope.flushDeferredBusyWakes?.();
+    if (typeof runtimeScope.ensureBackgroundActivityRuntime === 'function') {
+      void runtimeScope.ensureBackgroundActivityRuntime();
+    }
+    if (_presenceProxyDeferred) {
+      _presenceProxyDeferred = false;
+      void _ensurePresenceRuntime();
+    }
   };
   runtimeScope.observeCoordinatorProgress = (progress) => {
     void _ensurePresenceRuntime().then(() => {
@@ -19334,6 +19458,7 @@ Object.assign(runtimeScope, {
   _scheduleReflow,
   _swapActiveConvItem,
   _waitForImageProcessing,
+  areFoldersLoaded,
   getFolders,
   mergeConversationCatalogRows,
   openCoordinatorTaskHistory,

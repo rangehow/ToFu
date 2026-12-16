@@ -358,64 +358,45 @@ pub(super) async fn resolve_compat_candidates(
                         let is_oauth_claude = cred_kind == "oauth"
                             && (oauth_provider.eq_ignore_ascii_case("claude")
                                 || cand_provider_id.contains("claude_oauth"));
-                        let (secret, codex_account_id) = if is_oauth_codex {
-                            match resolve_codex_bearer(routes, owner_id, ctx, doc.as_object()).await
-                            {
-                                Some(b) => {
-                                    let acct = b
-                                        .chatgpt_account_id
-                                        .filter(|s| !s.trim().is_empty())
-                                        .unwrap_or_default();
-                                    (Some(b.access_token), Some(acct))
-                                }
-                                None => (None, None),
-                            }
-                        } else if is_oauth_claude {
-                            (
-                                resolve_claude_bearer(routes, owner_id, ctx, doc.as_object())
-                                    .await
-                                    .map(|b| b.access_token),
-                                None,
+                        let secret = if !reference.is_empty() {
+                            resolve_secret_plaintext(
+                                routes.route_store(),
+                                &routes.config_dir(),
+                                owner_id,
+                                &tenant,
+                                reference,
                             )
-                        } else if !reference.is_empty() {
-                            (
-                                resolve_secret_plaintext(
-                                    routes.route_store(),
-                                    &routes.config_dir(),
-                                    owner_id,
-                                    &tenant,
-                                    reference,
-                                )
-                                .await,
-                                None,
-                            )
-                        } else if oauth_provider.eq_ignore_ascii_case("codex")
-                            || cand_provider_id.contains("codex")
-                        {
-                            match resolve_codex_bearer(routes, owner_id, ctx, doc.as_object()).await
-                            {
-                                Some(b) => {
-                                    let acct = b
-                                        .chatgpt_account_id
-                                        .filter(|s| !s.trim().is_empty())
-                                        .unwrap_or_default();
-                                    (Some(b.access_token), Some(acct))
-                                }
-                                None => (None, None),
-                            }
-                        } else if oauth_provider.eq_ignore_ascii_case("claude")
-                            || cand_provider_id.contains("claude_oauth")
-                        {
-                            (
-                                resolve_claude_bearer(routes, owner_id, ctx, doc.as_object())
-                                    .await
-                                    .map(|b| b.access_token),
-                                None,
-                            )
+                            .await
                         } else {
-                            (None, None)
+                            None
                         };
+                        let oauth_codex_bearer = if is_oauth_codex {
+                            resolve_codex_bearer(routes, owner_id, ctx, doc.as_object()).await
+                        } else {
+                            None
+                        };
+                        let oauth_claude_bearer = if is_oauth_claude {
+                            resolve_claude_bearer(routes, owner_id, ctx, doc.as_object()).await
+                        } else {
+                            None
+                        };
+                        if is_oauth_codex
+                            && oauth_codex_bearer
+                                .as_ref()
+                                .is_none_or(|b| b.access_token.trim().is_empty())
+                        {
+                            continue;
+                        }
+                        if is_oauth_claude
+                            && oauth_claude_bearer
+                                .as_ref()
+                                .is_none_or(|b| b.access_token.trim().is_empty())
+                        {
+                            continue;
+                        }
                         if cred_kind != "local_identity"
+                            && !is_oauth_codex
+                            && !is_oauth_claude
                             && secret.as_deref().unwrap_or("").is_empty()
                         {
                             continue;
@@ -423,25 +404,8 @@ pub(super) async fn resolve_compat_candidates(
                         let Some(config) = prepared["metadata"].as_object() else {
                             continue;
                         };
-                        let Some(raw_headers) = prepared["headers"].as_object() else {
+                        let Some(headers) = prepared["headers"].as_object() else {
                             continue;
-                        };
-                        let codex_headers_owned;
-                        let headers = if let Some(acct_id) = codex_account_id.as_deref() {
-                            let (client_version, user_agent) =
-                                tofu_oauth::cloaking::resolve_codex_client_identity_from_env();
-                            codex_headers_owned = tofu_oauth::cloaking::build_codex_headers(
-                                raw_headers,
-                                &cand_wire_model,
-                                &client_version,
-                                &user_agent,
-                                None,
-                                acct_id,
-                                "",
-                            );
-                            &codex_headers_owned
-                        } else {
-                            raw_headers
                         };
                         let Ok(binding) = native_route_finalize(
                             &cand_json,
@@ -469,7 +433,7 @@ pub(super) async fn resolve_compat_candidates(
                         if base_url.is_empty() {
                             continue;
                         }
-                        let extra_headers = private["headers"]
+                        let mut extra_headers: Vec<(String, String)> = private["headers"]
                             .as_object()
                             .map(|m| {
                                 m.iter()
@@ -481,6 +445,53 @@ pub(super) async fn resolve_compat_candidates(
                                     .collect()
                             })
                             .unwrap_or_default();
+                        let mut api_key = String::new();
+                        if let Some(bearer) = oauth_codex_bearer {
+                            let existing_map: Map<String, Value> = extra_headers
+                                .iter()
+                                .map(|(k, v)| (k.clone(), Value::String(v.clone())))
+                                .collect();
+                            let acct_id = bearer
+                                .chatgpt_account_id
+                                .as_deref()
+                                .map(str::trim)
+                                .unwrap_or("");
+                            let (client_version, user_agent) =
+                                tofu_oauth::cloaking::resolve_codex_client_identity_from_env();
+                            let wire_model_for_hdr =
+                                metadata["wire_model"].as_str().unwrap_or(&cand_wire_model);
+                            let codex_map = tofu_oauth::cloaking::build_codex_headers(
+                                &existing_map,
+                                wire_model_for_hdr,
+                                &client_version,
+                                &user_agent,
+                                None,
+                                acct_id,
+                                "",
+                            );
+                            extra_headers = codex_map
+                                .into_iter()
+                                .filter(|(name, _)| {
+                                    !name.eq_ignore_ascii_case("content-type")
+                                        && !name.eq_ignore_ascii_case("accept")
+                                        && !name.eq_ignore_ascii_case("authorization")
+                                })
+                                .filter_map(|(k, v)| Some((k, v.as_str()?.to_owned())))
+                                .collect();
+                            extra_headers.push((
+                                "Authorization".to_owned(),
+                                format!("Bearer {}", bearer.access_token),
+                            ));
+                            api_key = bearer.access_token;
+                        } else if let Some(bearer) = oauth_claude_bearer {
+                            extra_headers
+                                .retain(|(name, _)| !name.eq_ignore_ascii_case("authorization"));
+                            extra_headers.push((
+                                "Authorization".to_owned(),
+                                format!("Bearer {}", bearer.access_token),
+                            ));
+                            api_key = bearer.access_token;
+                        }
                         resolved.push(CompatCandidate {
                             target: ResolvedProviderTarget {
                                 model_id: metadata["logical_model"]
@@ -494,7 +505,7 @@ pub(super) async fn resolve_compat_candidates(
                                 provider_id: cand_provider_id.clone(),
                                 base_url,
                                 protocol: protocol.to_owned(),
-                                api_key: String::new(),
+                                api_key,
                                 extra_headers,
                                 paid_chat: None,
                             },

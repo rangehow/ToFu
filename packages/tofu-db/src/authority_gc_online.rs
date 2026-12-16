@@ -1300,12 +1300,14 @@ impl OnlineGarbageCollector {
         let mutation_gen_at_capture = self.state_change_generation.load(Ordering::Acquire);
         enum CaptureDecision {
             IdleSkip,
-            Run {
-                capture: OnlineGcCapture,
-                orphan_observation_inputs: (BTreeSet<Uuid>, bool),
-                capture_fingerprint: SettledStateFingerprint,
-                has_pinned_roots: bool,
-            },
+            Run(
+                Box<(
+                    OnlineGcCapture,
+                    (BTreeSet<Uuid>, bool),
+                    SettledStateFingerprint,
+                    bool,
+                )>,
+            ),
         }
         let decision = {
             let database_guard = match database.lock() {
@@ -1340,12 +1342,12 @@ impl OnlineGarbageCollector {
                 let orphan_observation_inputs = database.online_gc_orphan_observation_inputs()?;
                 // Last: a successful capture opens the relink window, which
                 // every later path of this epoch closes.
-                Ok(CaptureDecision::Run {
-                    capture: database.online_gc_capture(self.budget.maximum_temporary_bytes)?,
+                Ok(CaptureDecision::Run(Box::new((
+                    database.online_gc_capture(self.budget.maximum_temporary_bytes)?,
                     orphan_observation_inputs,
                     capture_fingerprint,
                     has_pinned_roots,
-                })
+                ))))
             });
             drop(database_guard);
             self.note_capture(capture_held - capture_requested, capture_held.elapsed());
@@ -1364,17 +1366,7 @@ impl OnlineGarbageCollector {
                     self.note_idle_epoch_skipped(capture_requested.elapsed());
                     return Ok((OnlineGarbageCollectionOutcome::EpochComplete, false));
                 }
-                CaptureDecision::Run {
-                    capture,
-                    orphan_observation_inputs,
-                    capture_fingerprint,
-                    has_pinned_roots,
-                } => (
-                    capture,
-                    orphan_observation_inputs,
-                    capture_fingerprint,
-                    has_pinned_roots,
-                ),
+                CaptureDecision::Run(boxed) => *boxed,
             };
         // State changed or pending work remains; clear settled gate until this
         // epoch finishes cleanly.
@@ -1779,7 +1771,6 @@ impl OnlineGarbageCollector {
                 live_cell.borrow_mut().insert(*block_id)?;
             }
             let delta_metrics = live_cell.borrow_mut().finish()?;
-            drop(live_cell);
 
             let (subtree_attachment, total_references, total_new_spill_bytes) =
                 if let Some(store) = store_guard.as_mut() {

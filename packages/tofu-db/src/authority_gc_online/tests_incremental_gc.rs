@@ -477,7 +477,7 @@ fn local_write_skips_unchanged_merkle_subtrees_and_matches_cold_mark_exactly() {
     ] {
         let mut tx = db.begin(7, 11).unwrap();
         crate::versioned_document::put(
-            &mut db,
+            &db,
             &mut tx,
             crate::versioned_document::PutRequest {
                 key: key.clone(),

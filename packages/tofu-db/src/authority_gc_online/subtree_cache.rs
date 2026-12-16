@@ -165,8 +165,11 @@ fn decode_verified_subtree_ids(
         return Err(invalid_data("subtree cache record BLAKE3 mismatch"));
     }
     let mut ids = Vec::with_capacity(expected.id_count as usize);
-    for chunk in encoded[SUBTREE_HEADER_BYTES..payload_end].chunks_exact(32) {
-        let id = BlockId(chunk.try_into().unwrap());
+    for chunk in encoded[SUBTREE_HEADER_BYTES..payload_end]
+        .as_chunks::<32>()
+        .0
+    {
+        let id = BlockId(*chunk);
         if ids.last().is_some_and(|previous| *previous >= id) {
             return Err(invalid_data(
                 "subtree cache record IDs are not strictly sorted",
@@ -580,8 +583,8 @@ impl EpochMarks {
                     if blake3::hash(&bytes).as_bytes() != &index.shard_digests[shard_idx] {
                         return Err(invalid_data("subtree cache shard BLAKE3 mismatch"));
                     }
-                    for chunk in bytes.chunks_exact(32) {
-                        live.push(BlockId(chunk.try_into().unwrap()));
+                    for chunk in bytes.as_chunks::<32>().0 {
+                        live.push(BlockId(*chunk));
                     }
                 } else {
                     let total_len = entry.encoded_bytes() as usize;

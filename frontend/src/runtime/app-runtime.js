@@ -89,7 +89,6 @@ import { createModelGroupPolicy } from '../core/model-group';
 import { modelDisplayUnits } from '../core/model-display-fold';
 import { createRecentModelsController } from '../core/recent-models';
 import { createRoleAvatarIcons } from '../core/role-avatar-icons';
-import { createCookieCaptureConsentController } from '../core/cookie-capture-consent';
 import { createBuildWatchController } from '../core/build-watch-controller';
 import { toast as showUiToast } from '../ui';
 import {
@@ -97,11 +96,6 @@ import {
   createNativeVisibility,
 } from '../core/native-bridge';
 import { clientLogFlushBaseDelayMs, createClientLogFlushScheduler } from '../core/client-log-flush-scheduler';
-import {
-  crashContext, crashEnvironment, freezeEvidenceFromReport, installPageCrashInputs,
-  newPageInstanceId, startPageCrashJournal,
-} from '../core/page-crash-journal';
-import { browserSessionId } from '../core/page-crash-origin';
 import { TRANSLATION_CLAIMS } from '../core/translation-claim-registry';
 import {
   buildTurnSubmissionExtra,
@@ -165,15 +159,28 @@ import { createConversationSurfaceController } from '../conversation/application
 import { createAnimationFrameScheduler, createCoalescedRender } from '../conversation/ui/animation-frame-scheduler';
 import { entityRecordValues, entityRecordKeys, isPublishedEntityRecord } from '../core/entity-record';
 import { createConversationStartup } from '../conversation/application/conversation-startup';
-import {
-  createPendingResumePrompter,
-  pickPendingResumeTurn,
-} from '../conversation/application/pending-resume';
-import {
-  laterTurnsDiscardCommandId,
-  laterTurnsRefusal,
-  reviewLaterTurnsDiscard,
-} from '../conversation/application/later-turns-discard';
+const loadPendingResumeModule = () => import('../conversation/application/pending-resume');
+const loadLaterTurnsDiscardModule = () => import('../conversation/application/later-turns-discard');
+let _loadedLaterTurnsDiscard = null;
+async function ensureLaterTurnsDiscardModule() {
+  if (!_loadedLaterTurnsDiscard) _loadedLaterTurnsDiscard = await loadLaterTurnsDiscardModule();
+  return _loadedLaterTurnsDiscard;
+}
+async function reviewLaterTurnsDiscard(...args) {
+  const mod = await ensureLaterTurnsDiscardModule();
+  return mod.reviewLaterTurnsDiscard(...args);
+}
+function laterTurnsDiscardCommandId(...args) {
+  return _loadedLaterTurnsDiscard?.laterTurnsDiscardCommandId?.(...args) ?? createTurnCommandId();
+}
+async function laterTurnsRefusal(...args) {
+  const mod = await ensureLaterTurnsDiscardModule();
+  return mod.laterTurnsRefusal(...args);
+}
+async function pickPendingResumeTurn(...args) {
+  const mod = await loadPendingResumeModule();
+  return mod.pickPendingResumeTurn(...args);
+}
 import { createConversationProjectController, captureConversationProject, captureProjectStatus, projectStatusMatchesWorkspace, noteConversationProjectChoice, protectHydratingProjectSettings, withProjectHydration } from '../conversation/application/conversation-project';
 import { effectiveThinkingDepth, projectReasoningControl, THINKING_DEPTH_LABELS } from '../features/thinking-depth-policy';
 
@@ -904,18 +911,27 @@ const cookieCaptureConsentLifecycle = createLifecycleScope();
 cookieCaptureConsentLifecycle.listen(window, 'pagehide', (event) => {
   if (!event.persisted) cookieCaptureConsentLifecycle.destroy();
 });
-queueMicrotask(() => {
+// Post-paint lazy subscription for cookie-capture consent push prompts so boot pays zero bytes.
+const _startCookieCaptureConsent = () => {
   if (cookieCaptureConsentLifecycle.signal.aborted) return;
-  const controller = createCookieCaptureConsentController({
-    subscribe: (channel, taskId, handler) =>
-      pushSubscribe(channel, taskId, handler),
-    unsubscribe: (channel, taskId, handler) =>
-      pushUnsubscribe(channel, taskId, handler),
-    showToast: (message, kind) => showToast(message, kind),
-    translate: (key) => t(key),
-  });
-  cookieCaptureConsentLifecycle.add(() => controller.destroy());
-});
+  void import('../core/cookie-capture-consent').then(({ createCookieCaptureConsentController }) => {
+    if (cookieCaptureConsentLifecycle.signal.aborted) return;
+    const controller = createCookieCaptureConsentController({
+      subscribe: (channel, taskId, handler) =>
+        pushSubscribe(channel, taskId, handler),
+      unsubscribe: (channel, taskId, handler) =>
+        pushUnsubscribe(channel, taskId, handler),
+      showToast: (message, kind) => showToast(message, kind),
+      translate: (key) => t(key),
+    });
+    cookieCaptureConsentLifecycle.add(() => controller.destroy());
+  }).catch(() => {});
+};
+if (typeof requestAnimationFrame === 'function') {
+  requestAnimationFrame(_startCookieCaptureConsent);
+} else {
+  queueMicrotask(_startCookieCaptureConsent);
+}
 // Demand-loaded saved-Flow picker & catalogue: zero first-paint bytes until
 // the user opens the Flow menu or resumes a conversation with a custom Flow.
 let _loadedOrchestrationFlowPicker = null;
@@ -1203,42 +1219,51 @@ const conversationStartup = createConversationStartup({
   },
 });
 const initActiveTasks = () => conversationStartup.initialize();
-/* Restart batch-resume prompt (pending-resume.ts owns the policy; this is the
- * retained bridge): after a server stop interrupted in-flight generations,
- * offer one dialog to resume them instead of per-conversation "继续" clicks.
- * Copy resolves through literal t('…') keys so check_i18n_usage sees them. */
-const pendingResumePrompter = createPendingResumePrompter({
-  loadPending: async () => {
-    const data = await Api.conversations.pendingResume();
-    return data && typeof data === 'object' ? data : null;
-  },
-  dismiss: (conversationIds) => (
-    Api.conversations.dismissPendingResume(conversationIds)
-  ),
-  showChoice: (config) => showChoice(config),
-  resumeConversation: (conversationId) => (
-    _resumeInterruptedConversationById(conversationId)
-  ),
-  openConversation: (conversationId) => {
-    if (typeof loadConversation === 'function') loadConversation(conversationId);
-  },
-  notify: (message) => {
-    if (typeof showToast === 'function') showToast(message, 'success');
-  },
-  copy: {
-    title: () => t('pendingResume.title'),
-    message: (count) => t('pendingResume.message', { count }),
-    resumeAll: (count) => t('pendingResume.resumeAll', { count }),
-    later: () => t('pendingResume.later'),
-    resumedToast: (count) => t('pendingResume.resumedToast', { count }),
-    conversationLabel: (conversation) => (
-      String(conversation?.title || '').trim() || t('toast.untitledConv')
-    ),
-  },
-  warn: (message, error) => { console.warn(message, error); },
-});
+/* Restart batch-resume prompt (pending-resume.ts owns the policy; loaded lazily
+ * only when maybeShow() runs after boot, paying zero initial bundle bytes). */
+let _pendingResumePrompterPromise = null;
+function _ensurePendingResumePrompter() {
+  if (!_pendingResumePrompterPromise) {
+    _pendingResumePrompterPromise = loadPendingResumeModule().then(({ createPendingResumePrompter }) => (
+      createPendingResumePrompter({
+        loadPending: async () => {
+          const data = await Api.conversations.pendingResume();
+          return data && typeof data === 'object' ? data : null;
+        },
+        dismiss: (conversationIds) => (
+          Api.conversations.dismissPendingResume(conversationIds)
+        ),
+        showChoice: (config) => showChoice(config),
+        resumeConversation: (conversationId) => (
+          _resumeInterruptedConversationById(conversationId)
+        ),
+        openConversation: (conversationId) => {
+          if (typeof loadConversation === 'function') loadConversation(conversationId);
+        },
+        notify: (message) => {
+          if (typeof showToast === 'function') showToast(message, 'success');
+        },
+        copy: {
+          title: () => t('pendingResume.title'),
+          message: (count) => t('pendingResume.message', { count }),
+          resumeAll: (count) => t('pendingResume.resumeAll', { count }),
+          later: () => t('pendingResume.later'),
+          resumedToast: (count) => t('pendingResume.resumedToast', { count }),
+          conversationLabel: (conversation) => (
+            String(conversation?.title || '').trim() || t('toast.untitledConv')
+          ),
+        },
+        warn: (message, error) => { console.warn(message, error); },
+      })
+    )).catch((error) => {
+      _pendingResumePrompterPromise = null;
+      throw error;
+    });
+  }
+  return _pendingResumePrompterPromise;
+}
 runtimeScope.PendingResume = Object.freeze({
-  maybeShow: () => pendingResumePrompter.maybeShow(),
+  maybeShow: () => _ensurePendingResumePrompter().then((prompter) => prompter.maybeShow()),
 });
 const modelCapabilityTaxonomy = createModelCapabilityTaxonomy();
 const {
@@ -1623,9 +1648,22 @@ function scrollChatToBottom() {
 function _updateScrollToBottomBtn() {
   document.getElementById("scrollToBottomBtn")?.classList.toggle("visible", !isNearBottom(120));
 }
+let _scrollToBottomBtnFrame = 0;
+function _scheduleScrollToBottomBtnUpdate() {
+  if (typeof requestAnimationFrame !== "function") {
+    _updateScrollToBottomBtn();
+    return;
+  }
+  if (_scrollToBottomBtnFrame) return;
+  _scrollToBottomBtnFrame = requestAnimationFrame(() => {
+    _scrollToBottomBtnFrame = 0;
+    _updateScrollToBottomBtn();
+  });
+}
 if (typeof window !== "undefined") {
   runtimeScope.scrollChatToBottom = scrollChatToBottom;
   runtimeScope._updateScrollToBottomBtn = _updateScrollToBottomBtn;
+  runtimeScope._scheduleScrollToBottomBtnUpdate = _scheduleScrollToBottomBtnUpdate;
 }
 
 function getToolRoundsFromMsg(msg) {
@@ -2677,30 +2715,17 @@ const DebugShellState = Object.freeze({
   reportError: _reportClientError,
 });
 
-// Crash breadcrumbs live in this tab's sessionStorage so they survive a
-// renderer crash; the next page instance reports them once boot is ready.
-// A visible page also publishes an origin record, so that any later tab of the
-// same owner and browser session reports it if the page's tab was closed instead.
-const _pageCrashJournal = startPageCrashJournal({
-  storage: window.sessionStorage,
-  lifecycle: window,
-  wasDiscarded: () => Boolean(document.wasDiscarded),
-  hasOpener: () => Boolean(window.opener),
-  navigationType: () => performance.getEntriesByType?.('navigation')?.[0]?.type || '',
-  now: () => Date.now(),
-  newInstanceId: () => newPageInstanceId(crypto),
-  environment: () => crashEnvironment(navigator, document),
-  context: () => crashContext(location.hash, activeConvId,
-    runtimeScope.ConversationTurnRead?.state?.(activeConvId)),
-  crashReport: window.crashReport || null,
-  originStorage: resolveBrowserLocalStorage() ?? null,
-  locks: navigator.locks ?? null,
-  browserSession: () => browserSessionId(document, () => newPageInstanceId(crypto),
-    location.protocol === 'https:'),
-  visibility: document,
-});
-const _disposePageCrashInputs = installPageCrashInputs(_pageCrashJournal, window, console);
+// Post-boot passive diagnostics: load crash journal + responsiveness monitor
+// right after first paint so startup pays zero bytes while keeping continuous
+// crash breadcrumb and freeze telemetry active.
+let _pageCrashJournal = null;
+let _disposePageCrashInputs = null;
+let _bootReadySeen = false;
+let _pendingCrashesDispatched = false;
 const _sendPendingPageCrashes = () => {
+  _bootReadySeen = true;
+  if (!_pageCrashJournal || _pendingCrashesDispatched) return;
+  _pendingCrashesDispatched = true;
   // Another tab's record is reported only to its own owner.
   void initCurrentUserId()
     .then((ownerId) => _pageCrashJournal.noteOwner(ownerId))
@@ -2711,16 +2736,7 @@ const _sendPendingPageCrashes = () => {
     })));
 };
 window.addEventListener('tofu:boot-ready', _sendPendingPageCrashes);
-// The composition is destroyed by an earlier-registered final-pagehide
-// listener; the journal itself stays installed so that pagehide still clears
-// the alive marker (otherwise every clean reload would read as a crash).
-retainedCompositionLifecycle.add(() => {
-  window.removeEventListener('tofu:boot-ready', _sendPendingPageCrashes);
-  _disposePageCrashInputs();
-});
 
-// Post-boot passive diagnostics: load responsiveness monitor after first paint
-// so startup pays zero bytes while keeping continuous freeze telemetry active.
 let _responsivenessDisposed = false;
 let _responsivenessInteractions = null;
 let _responsivenessMonitor = null;
@@ -2728,10 +2744,41 @@ const _startPostBootResponsiveness = () => {
   if (_responsivenessDisposed) return;
   void _ensureDebugRuntimeOwner();
   void Promise.all([
+    import('../core/page-crash-journal'),
+    import('../core/page-crash-origin'),
     import('../core/browser-interaction-context'),
     import('../core/browser-responsiveness-monitor'),
-  ]).then(([{ createBrowserInteractionContext }, { responsivenessContext, startBrowserResponsivenessMonitor }]) => {
+  ]).then(([
+    {
+      crashContext, crashEnvironment, freezeEvidenceFromReport,
+      installPageCrashInputs, newPageInstanceId, startPageCrashJournal,
+    },
+    { browserSessionId },
+    { createBrowserInteractionContext },
+    { responsivenessContext, startBrowserResponsivenessMonitor },
+  ]) => {
     if (_responsivenessDisposed) return;
+    _pageCrashJournal = startPageCrashJournal({
+      storage: window.sessionStorage,
+      lifecycle: window,
+      wasDiscarded: () => Boolean(document.wasDiscarded),
+      hasOpener: () => Boolean(window.opener),
+      navigationType: () => performance.getEntriesByType?.('navigation')?.[0]?.type || '',
+      now: () => Date.now(),
+      newInstanceId: () => newPageInstanceId(crypto),
+      environment: () => crashEnvironment(navigator, document),
+      context: () => crashContext(location.hash, activeConvId,
+        runtimeScope.ConversationTurnRead?.state?.(activeConvId)),
+      crashReport: window.crashReport || null,
+      originStorage: resolveBrowserLocalStorage() ?? null,
+      locks: navigator.locks ?? null,
+      browserSession: () => browserSessionId(document, () => newPageInstanceId(crypto),
+        location.protocol === 'https:'),
+      visibility: document,
+    });
+    _disposePageCrashInputs = installPageCrashInputs(_pageCrashJournal, window, console);
+    if (_bootReadySeen) _sendPendingPageCrashes();
+
     _responsivenessInteractions = createBrowserInteractionContext(document, () => performance.now());
     _responsivenessMonitor = startBrowserResponsivenessMonitor({
       now: () => performance.now(),
@@ -2755,7 +2802,7 @@ const _startPostBootResponsiveness = () => {
       report: (message) => {
         console.warn(message);
         const evidence = freezeEvidenceFromReport(message);
-        if (evidence) _pageCrashJournal.recordFreeze(evidence);
+        if (evidence) _pageCrashJournal?.recordFreeze(evidence);
         runtimeScope.__clientLogRelay?.flush({ urgent: true });
       },
     });
@@ -2770,6 +2817,8 @@ if (typeof window !== 'undefined' && typeof requestAnimationFrame === 'function'
 }
 retainedCompositionLifecycle.add(() => {
   _responsivenessDisposed = true;
+  window.removeEventListener('tofu:boot-ready', _sendPendingPageCrashes);
+  _disposePageCrashInputs?.();
   _responsivenessMonitor?.dispose();
   _responsivenessInteractions?.dispose();
 });
@@ -3446,6 +3495,8 @@ const _push = (() => {
   let _everConnected = false;      // true once the FIRST onopen fired — distinguishes a genuine RECONNECT from the initial connect
   let _policyRefused = false;      // passive browser wake cannot bypass a 1008 refusal
   let _reconnectListeners = new Set();  // fn() called after a genuine reconnect (not the first connect)
+  let _statusListeners = new Set();     // fn(connected: boolean) called on connected edge transitions
+  let _lastPublishedConnected = false;
   let _pendingSends = [];          // control messages queued while disconnected ()
   // Correlated requests never use _pendingSends: replaying an RPC after a
   // reconnect would give an old request a new socket lifetime. The endpoint
@@ -3544,6 +3595,13 @@ const _push = (() => {
       try { fn(reading); }
       catch (e) { console.error('[Push] latency listener error:', e); }
     }
+    if (_connected !== _lastPublishedConnected) {
+      _lastPublishedConnected = _connected;
+      for (const fn of _statusListeners) {
+        try { fn(_connected); }
+        catch (e) { console.error('[Push] status listener error:', e); }
+      }
+    }
   }
 
   function _classify(ms) {
@@ -3620,7 +3678,7 @@ const _push = (() => {
       return Promise.reject(signal.reason || _rpcError('Request aborted', 'aborted'));
     }
     if (!_socketIsOpen()) {
-      connect();
+      connect({ passive: true });
       return Promise.reject(_rpcError(
         'Control socket is unavailable', 'rpc_unavailable'));
     }
@@ -3831,11 +3889,17 @@ const _push = (() => {
     _emitLatency();
   }
 
-  if (typeof document !== 'undefined' && document.addEventListener) {
-    document.addEventListener('visibilitychange', _refreshPingCadence);
+  if (runtimeScope.PageWakeCoordinator?.subscribe) {
+    runtimeScope.PageWakeCoordinator.subscribe(_refreshPingCadence);
+  } else {
+    if (typeof document !== 'undefined' && document.addEventListener) {
+      document.addEventListener('visibilitychange', _refreshPingCadence);
+    }
+    if (typeof window !== 'undefined' && window.addEventListener) {
+      window.addEventListener('online', _refreshPingCadence);
+    }
   }
   if (typeof window !== 'undefined' && window.addEventListener) {
-    window.addEventListener('online', _refreshPingCadence);
     window.addEventListener('pageshow', _refreshPingCadence);
   }
 
@@ -3901,7 +3965,8 @@ const _push = (() => {
       ? ['tofu.push.v1', 'tofu.origin-proof.' + proof] : [];
   }
 
-  function connect() {
+  function connect(options) {
+    const passive = Boolean(options && options.passive);
     if (_pageHidden()) {
       _suspendForHidden();
       return;
@@ -3915,6 +3980,13 @@ const _push = (() => {
       // socket — would never get pinging started. Kick it off here; it's
       // idempotent (guarded by _pingTimer).
       if (_ws.readyState === WebSocket.OPEN && _connected) _startPinging();
+      return;
+    }
+
+    // Passive callers (pushSubscribe, send, rpc) must NEVER cancel an active
+    // exponential-backoff timer or bypass a 1008 policy refusal: resetting the
+    // retry schedule on every subscription caused 403/502 reconnect storms.
+    if (passive && (_reconnectTimer || _policyRefused)) {
       return;
     }
 
@@ -4080,12 +4152,11 @@ const _push = (() => {
 
   function _scheduleReconnect() {
     if (_suspendedForHidden || _reconnectTimer || _backendOffline()) return;
-    // Full jitter (decorrelated): pick a random delay in [0, base], where
-    // base grows exponentially up to 30 s. Jitter is essential when many
-    // tabs / windows reconnect after the server bounces — without it they
-    // stampede in lockstep, hammer the server, and re-trigger the bounce.
+    // Equal jitter: pick a random delay in [0.5 * base, base], where base grows
+    // exponentially from 1 s up to 30 s. Keeps a strict non-zero floor (never
+    // 0–50ms spin storms on handshake refusal) while still desynchronizing tabs.
     const baseDelay = Math.min(1000 * Math.pow(1.5, _reconnectAttempt), 30000);
-    const delay = Math.random() * baseDelay;
+    const delay = Math.round(baseDelay * (0.5 + Math.random() * 0.5));
     _reconnectAttempt++;
     _reconnectTimer = setTimeout(() => {
       _reconnectTimer = null;
@@ -4111,7 +4182,7 @@ const _push = (() => {
     } else {
       // _handlers is the durable subscription source. onopen replays each
       // unique key exactly once; a second pending queue sent every key twice.
-      connect();
+      connect({ passive: true });
     }
   }
 
@@ -4152,7 +4223,7 @@ const _push = (() => {
         console.warn('[Push] send queue full — dropped oldest queued message');
       }
       _pendingSends.push(msg);
-      connect();   // ensure a reconnect is in flight so the queue drains
+      connect({ passive: true });   // ensure a reconnect is in flight without breaking backoff
     }
   }
 
@@ -4161,7 +4232,15 @@ const _push = (() => {
   function getLatency() {
     // lastInboundAt doubles as the proof-of-life ledger's public readout —
     // diagnostics can tell "socket silent for N ms" apart from "closed".
-    return { ms: _latencyMs, state: _latencyState, connected: _connected, downReason: _connected ? null : _downReason, at: Date.now(), lastInboundAt: _lastInboundAt };
+    return {
+      ms: _latencyMs,
+      state: _latencyState,
+      connected: _connected,
+      everConnected: _everConnected,
+      downReason: _connected ? null : _downReason,
+      at: Date.now(),
+      lastInboundAt: _lastInboundAt,
+    };
   }
 
   function onLatency(fn) {
@@ -4198,7 +4277,13 @@ const _push = (() => {
     return () => _buildIdListeners.delete(fn);
   }
 
-  return { connect, subscribe, unsubscribe, send, request, isConnected, getLatency, onLatency, onReconnect, onBuildId, socketRequestId };
+  function onStatusChange(fn) {
+    if (typeof fn !== 'function') return () => {};
+    _statusListeners.add(fn);
+    return () => _statusListeners.delete(fn);
+  }
+
+  return { connect, subscribe, unsubscribe, send, request, isConnected, getLatency, onLatency, onReconnect, onStatusChange, onBuildId, socketRequestId };
 })();
 
 // Public API
@@ -4209,6 +4294,7 @@ function pushIsConnected() { return _push.isConnected(); }
 function pushGetLatency() { return _push.getLatency(); }
 function pushOnLatency(fn) { return _push.onLatency(fn); }
 function pushOnReconnect(fn) { return _push.onReconnect(fn); }
+function pushOnStatusChange(fn) { return _push.onStatusChange(fn); }
 function pushOnBuildId(fn) { return _push.onBuildId(fn); }
 function pushRpcRequest(method, params, options) { return _push.request(method, params, options); }
 
@@ -4220,6 +4306,7 @@ runtimeScope.pushSubscribe = pushSubscribe;
 runtimeScope.pushUnsubscribe = pushUnsubscribe;
 runtimeScope.pushIsConnected = pushIsConnected;
 runtimeScope.pushOnReconnect = pushOnReconnect;
+runtimeScope.pushOnStatusChange = pushOnStatusChange;
 runtimeScope.pushOnLatency = pushOnLatency;
 runtimeScope.pushRpcRequest = pushRpcRequest;
 /* ===== migrated source: feature-bridge.js ===== */
@@ -6243,6 +6330,11 @@ function _stopWaitingBlockObservation(details) {
     try { cleanup(); } catch (_ignored) {}
   }
   _waitingBlockPolls.delete(details);
+  if (typeof _activeWaitingBlocks !== 'undefined') _activeWaitingBlocks.delete(details);
+  if (typeof _waitingBlockIO !== 'undefined' && _waitingBlockIO) {
+    try { _waitingBlockIO.unobserve(details); } catch (_ignored) {}
+  }
+  if (details) details._waitPausedOffscreen = false;
 }
 function _renderWaitingBlockStatus(details, status) {
   const body = details.querySelector('.wait-block-body');
@@ -6293,8 +6385,48 @@ async function _refreshWaitingBlockOnce(details) {
   } catch (_ignored) {}
   return false;
 }
+const _activeWaitingBlocks = new Set();
+let _waitingBlockIO = null;
+
+function _ensureWaitingBlockIO() {
+  if (_waitingBlockIO || typeof IntersectionObserver !== 'function') return _waitingBlockIO;
+  _waitingBlockIO = new IntersectionObserver((entries) => {
+    for (let i = 0; i < entries.length; i += 1) {
+      const details = entries[i].target;
+      if (!details.isConnected || !details.open) {
+        _stopWaitingBlockObservation(details);
+        continue;
+      }
+      if (!entries[i].isIntersecting) {
+        // Pause push subscription while scrolled off-screen; resume cleanly on re-entry.
+        const stop = _waitingBlockPolls.get(details);
+        if (stop) {
+          stop();
+          _waitingBlockPolls.delete(details);
+          details._waitPausedOffscreen = true;
+        }
+      } else if (details._waitPausedOffscreen) {
+        details._waitPausedOffscreen = false;
+        _startWaitingBlockObservation(details);
+      }
+    }
+  }, { rootMargin: '400px 0px' });
+  return _waitingBlockIO;
+}
+
+function _cleanupDetachedWaitBlocks() {
+  for (const details of _activeWaitingBlocks) {
+    if (!details.isConnected || !details.open) {
+      _stopWaitingBlockObservation(details);
+    }
+  }
+}
+runtimeScope.cleanupDetachedWaitBlocks = _cleanupDetachedWaitBlocks;
+
 function _startWaitingBlockObservation(details) {
+  _cleanupDetachedWaitBlocks();
   _stopWaitingBlockObservation(details);
+  details._waitPausedOffscreen = false;
   const swarmKey = details.getAttribute('data-wait-swarm-key') || '';
   const convId = details.getAttribute('data-wait-conv-id') || '';
   const hydrated = _readHydratedWaitBlockSnapshot(details);
@@ -6341,6 +6473,8 @@ function _startWaitingBlockObservation(details) {
     const unsubReconnect = pushOnReconnect(() => { void _refreshWaitingBlockOnce(details); });
     if (typeof unsubReconnect === 'function') cleanups.push(unsubReconnect);
   }
+  _activeWaitingBlocks.add(details);
+  _ensureWaitingBlockIO()?.observe(details);
   _waitingBlockPolls.set(details, () => {
     for (const fn of cleanups) { try { fn(); } catch (_ignored) {} }
   });
@@ -8482,7 +8616,7 @@ async function _operateWithLaterTurnsReview(conv, resolved, turnId, operation, c
         conv, turnId, operation, cfg, current,
       );
     } catch (error) {
-      const refusal = laterTurnsRefusal(error);
+      const refusal = await laterTurnsRefusal(error);
       if (!refusal) throw error;
       if (refusal.closure.count === 0 && !retriedEmptyClosure) {
         /* The Turns the owner agreed to discard are already gone: nothing
@@ -8558,7 +8692,7 @@ async function _resumeInterruptedConversationById(conversationId) {
     console.warn('[PendingResume] hydrate failed for', conversationId, error);
     return false;
   }
-  const pick = pickPendingResumeTurn(
+  const pick = await pickPendingResumeTurn(
     runtimeScope.ConversationTurnRead?.ordered?.(conv) || [],
   );
   if (!pick) return false;
@@ -9815,6 +9949,24 @@ if (typeof retainedCompositionLifecycle !== 'undefined') {
   retainedCompositionLifecycle.add(() => _turnReviewPresentation.destroy());
 }
 
+let _postCommitReadFrame = 0;
+function _schedulePostCommitReadPhase() {
+  if (typeof requestAnimationFrame !== 'function') {
+    runtimeScope.renderBackgroundAgents?.();
+    _updateScrollToBottomBtn();
+    runtimeScope.scheduleRailTracks?.();
+    return;
+  }
+  if (_postCommitReadFrame) return;
+  _postCommitReadFrame = requestAnimationFrame(() => {
+    _postCommitReadFrame = 0;
+    runtimeScope.renderBackgroundAgents?.();
+    _updateScrollToBottomBtn();
+    runtimeScope.scheduleRailTracks?.();
+    runtimeScope.cleanupDetachedWaitBlocks?.();
+  });
+}
+
 const _conversationSurfaceController = createConversationSurfaceController({
   loadTaskTimePresentations(conversationId, attemptId, signal) {
     return _loadAutomationTimeClient().then((client) => client.presentations(conversationId, attemptId, { signal }));
@@ -10181,7 +10333,6 @@ const _conversationSurfaceController = createConversationSurfaceController({
     if (conversationReview.viewed(conv.id,
       runtimeScope.ConversationTurnRead.ordered(conv),
       mountedTurnIds)) renderConversationList();
-    runtimeScope.renderBackgroundAgents?.();
     /* A cold selection commits its empty state before the snapshot lands.
      * Its served model is still unknown there, so the notice the selection
      * held keeps the composer still until a commit with Turns replaces it. */
@@ -10199,9 +10350,11 @@ const _conversationSurfaceController = createConversationSurfaceController({
       conv.id, state,
       mountedTurnIds,
     );
-    /* Running and terminal revisions reconcile into the same data-turn-id
-     * node; this adapter never creates an alternate message identity. */
-    _updateScrollToBottomBtn();
+    /* Defer layout-reading post-commit work (scroll-to-bottom button,
+     * background agent dock mount, and context-rail track geometry) into a
+     * single coalesced rAF read phase so DOM writes never trigger synchronous
+     * forced reflow inside the same commit task. */
+    _schedulePostCommitReadPhase();
     if (typeof buildTurnNav === 'function') buildTurnNav(conv);
     if (typeof _cvRefreshContextGauge === 'function') _cvRefreshContextGauge();
     if (typeof reconcileTurnInlineEditors === 'function') {
@@ -10274,6 +10427,11 @@ runtimeScope.guidanceAnswerPorts = (conversationId, turnId, options) => _guidanc
  * overlay uses, cached in its presentation store); null leaves them as written. */
 const _GUIDANCE_TRANSLATION_SEPARATOR = '\n‖‖‖\n';
 async function _guidanceDisplayTranslation({ conversationId, guidanceId, question, options, descriptions }) {
+  if (typeof document !== 'undefined'
+      && document.body?.dataset?.workspace === 'world'
+      && (!document.body?.dataset?.conversationDock || document.body?.dataset?.conversationDock === 'closed')) {
+    return null;
+  }
   const conv = conversations.find(item => item?.id === conversationId);
   if (!conv || !convAutoTranslate(conv)) return null;
   const project = (state) => state?.translatedQuestion ? {
@@ -16245,7 +16403,7 @@ function _startBuildWatch() {
     catch (_e) { /* storage disabled — no-op */ }
   };
   window.addEventListener('pagehide', _persistLastActiveConv);
-  document.addEventListener('visibilitychange', () => {
+  const _onHidePersist = () => {
     // The Android shell-hide flip arrives as a synthetic visibilitychange
     // with document.visibilityState still 'visible' — persist on it too, so
     // a backgrounded-then-killed app still restores the last conversation.
@@ -16253,7 +16411,12 @@ function _startBuildWatch() {
         || runtimeScope.nativeVisibility?.isHidden() === true) {
       _persistLastActiveConv();
     }
-  });
+  };
+  if (runtimeScope.PageWakeCoordinator?.subscribe) {
+    runtimeScope.PageWakeCoordinator.subscribe(_onHidePersist);
+  } else {
+    document.addEventListener('visibilitychange', _onHidePersist);
+  }
 
   /* Resolve this tab's storage owner before any push subscriber is wired.
    * Conversation and folder invalidations compare
@@ -16321,7 +16484,7 @@ function _startBuildWatch() {
    * core/conversation_invalidation.js. */
   // ── Tab visibility: resume pending translations when user switches back ──
   let _translateResumeTimer = null;
-  document.addEventListener('visibilitychange', () => {
+  const _onTranslateVisible = () => {
     if (document.visibilityState === 'visible'
         && runtimeScope.nativeVisibility?.isHidden() !== true && activeConvId) {
       // Small delay to let the page settle after tab switch; coalesce repeated wakes.
@@ -16329,12 +16492,16 @@ function _startBuildWatch() {
       _translateResumeTimer = setTimeout(() => {
         _translateResumeTimer = null;
         if (activeConvId) {
-          console.log(`%c[Translate] 👁 Tab visible — checking pending translations for conv=${activeConvId.slice(0,8)}`, 'color:#8b5cf6');
           _resumePendingTranslations(activeConvId);
         }
       }, 500);
     }
-  });
+  };
+  if (runtimeScope.PageWakeCoordinator?.onWake) {
+    runtimeScope.PageWakeCoordinator.onWake(_onTranslateVisible);
+  } else {
+    document.addEventListener('visibilitychange', _onTranslateVisible);
+  }
 
   // ── Theme init ──
   applyTheme(_getCurrentTheme());
@@ -17627,11 +17794,21 @@ if (!runtimeScope.__presenceWired) {
    * rail appearing). The pane height changes with the window and composer.
    * Resizes are measured before the frame paints; structure changes take a
    * pass coalesced to the next frame; nothing runs on scroll. */
+  /* Matches `@container chatpane (min-width: 1056px)` in 23-reading-context-rail.css. */
+  const _RAIL_VISIBLE_MIN_WIDTH_PX = 1056;
   let _railTracksScheduled = false;
   let _railTracksObserved = [];
   let _railTracksRO = null;
-  let _railTracksMO = null;
   let _railTracksHadVisible = false;
+  /* Per-container IntersectionObserver tracking which turns intersect the
+   * viewport so only the 1-3 visible rounds (plus the single covering host
+   * above the viewport top) receive `data-tctx-in-view="true"` (lifting
+   * content-visibility: auto). Every other off-screen turn keeps
+   * content-visibility: auto untouched. */
+  const _railContainerIO = new WeakMap();
+  const _railVisibleTurns = new WeakMap();
+  const _railObservedTurns = new WeakSet();
+  const _railActiveInViewHosts = new WeakMap();
   /* The length last written per track: a fractional px value does not
    * round-trip through the CSSOM serializer, so compare with the write. */
   const _railTrackLength = new WeakMap();
@@ -17640,6 +17817,86 @@ if (!runtimeScope.__presenceWired) {
     if (_railTrackLength.get(rail) === length) return;
     _railTrackLength.set(rail, length);
     rail.style.height = length === null ? '' : length + 'px';
+  }
+
+  function _syncVisibleRailHosts(cont) {
+    const visible = _railVisibleTurns.get(cont);
+    const desired = new Set();
+    if (visible && visible.size > 0) {
+      let firstVisible = null;
+      for (const turn of visible) {
+        if (!turn.isConnected) {
+          visible.delete(turn);
+          continue;
+        }
+        if (turn.dataset?.hasContextRail === 'true') desired.add(turn);
+        if (!firstVisible || (firstVisible.compareDocumentPosition(turn) & Node.DOCUMENT_POSITION_PRECEDING)) {
+          firstVisible = turn;
+        }
+      }
+      if (firstVisible && firstVisible.dataset?.hasContextRail !== 'true') {
+        for (let prev = firstVisible.previousElementSibling; prev; prev = prev.previousElementSibling) {
+          if (prev.dataset?.hasContextRail === 'true') {
+            desired.add(prev);
+            break;
+          }
+        }
+      }
+    }
+    if (desired.size === 0) {
+      // First paint before IntersectionObserver delivers initial entries:
+      // keep only the latest railed turn active so the tail rail paints cleanly.
+      const railed = cont.querySelectorAll('.message[data-has-context-rail="true"]');
+      if (railed.length > 0) desired.add(railed[railed.length - 1]);
+    }
+    let prevActive = _railActiveInViewHosts.get(cont);
+    if (!prevActive) {
+      prevActive = new Set();
+      _railActiveInViewHosts.set(cont, prevActive);
+    }
+    let changed = false;
+    for (const host of prevActive) {
+      if (!desired.has(host)) {
+        if (host.isConnected && 'tctxInView' in host.dataset) delete host.dataset.tctxInView;
+        prevActive.delete(host);
+        changed = true;
+      }
+    }
+    for (const host of desired) {
+      if (!prevActive.has(host)) {
+        if (host.dataset.tctxInView !== 'true') host.dataset.tctxInView = 'true';
+        prevActive.add(host);
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
+  function _ensureContainerIntersectionObserver(cont) {
+    if (typeof IntersectionObserver !== 'function') return null;
+    let io = _railContainerIO.get(cont);
+    if (!io) {
+      const visibleSet = new Set();
+      _railVisibleTurns.set(cont, visibleSet);
+      io = new IntersectionObserver((entries) => {
+        for (let i = 0; i < entries.length; i += 1) {
+          const entry = entries[i];
+          if (entry.isIntersecting) visibleSet.add(entry.target);
+          else visibleSet.delete(entry.target);
+        }
+        if (_syncVisibleRailHosts(cont)) _scheduleRailTracks();
+      }, { root: cont, rootMargin: '120px 0px' });
+      _railContainerIO.set(cont, io);
+    }
+    const turns = cont.querySelectorAll('.conversation-turn');
+    for (let i = 0; i < turns.length; i += 1) {
+      const turn = turns[i];
+      if (!_railObservedTurns.has(turn)) {
+        _railObservedTurns.add(turn);
+        io.observe(turn);
+      }
+    }
+    return io;
   }
 
   /* Writes only track lengths, the pane height and paint state, none of
@@ -17653,18 +17910,36 @@ if (!runtimeScope.__presenceWired) {
       _railTracksHadVisible = false;
       return;
     }
+    const hasIO = typeof IntersectionObserver === 'function';
     let anyLive = false;
     const plan = [];
     for (const cont of containers) {
       const paneClientH = cont.clientHeight;
       if (paneClientH <= 0) continue;
+      const railVisible = cont.clientWidth >= _RAIL_VISIBLE_MIN_WIDTH_PX;
+      const nextRailVisible = railVisible ? 'true' : 'false';
+      const writeRailVisible = cont.dataset.railVisible !== nextRailVisible;
       const paneHeight = paneClientH + 'px';
       const writePaneH = cont.style.getPropertyValue('--tctx-pane-h') !== paneHeight;
       const hidden = [];
       const live = [];
-      for (const rail of cont.querySelectorAll('.turn-ctx')) {
-        if (rail.hidden || rail.offsetParent === null) hidden.push(rail);
-        else live.push(rail);
+      if (!railVisible) {
+        for (const rail of cont.querySelectorAll('.turn-ctx')) hidden.push(rail);
+      } else {
+        if (hasIO) {
+          _ensureContainerIntersectionObserver(cont);
+          _syncVisibleRailHosts(cont);
+        }
+        for (const rail of cont.querySelectorAll('.turn-ctx')) {
+          if (rail.hidden) {
+            hidden.push(rail);
+            continue;
+          }
+          const host = rail.parentElement;
+          if (hasIO && host && host.dataset?.tctxInView !== 'true') continue;
+          if (rail.offsetParent === null) hidden.push(rail);
+          else live.push(rail);
+        }
       }
       if (live.length) anyLive = true;
       const transcript = live.length ? cont.querySelector('.chat-inner') : null;
@@ -17677,11 +17952,12 @@ if (!runtimeScope.__presenceWired) {
         const end = Math.max(transcript.getBoundingClientRect().bottom,
           contR.top + cont.clientTop + paneClientH - cont.scrollTop);
         /* Pre-index the next visible railed sibling per host in one linear pass
-         * (querySelectorAll preserves DOM order), eliminating O(N^2) sibling scans
-         * while preserving exact per-lane sibling boundaries. */
+         * across all railed hosts in this container so in-view tracks end cleanly
+         * at the next railed round even when that next round is still off-screen. */
         const nextHostByHost = new Map();
         const lastHostByLane = new Map();
-        for (const rail of live) {
+        for (const rail of cont.querySelectorAll('.turn-ctx')) {
+          if (rail.hidden) continue;
           const host = rail.parentElement;
           const lane = host?.parentElement;
           if (!host || !lane) continue;
@@ -17726,10 +18002,11 @@ if (!runtimeScope.__presenceWired) {
             length: Math.max(0, nextTop - rail.getBoundingClientRect().top) };
         });
       }
-      plan.push({ cont, paneHeight, writePaneH, hidden, tracks });
+      plan.push({ cont, paneHeight, writePaneH, nextRailVisible, writeRailVisible, hidden, tracks });
     }
     _railTracksHadVisible = anyLive;
     for (const item of plan) {
+      if (item.writeRailVisible) item.cont.dataset.railVisible = item.nextRailVisible;
       if (item.writePaneH) item.cont.style.setProperty('--tctx-pane-h', item.paneHeight);
       for (const rail of item.hidden) {
         /* Fold mode / empty rail: drop its track so a re-granted rail
@@ -17775,42 +18052,12 @@ if (!runtimeScope.__presenceWired) {
     _scheduleRailTracks();
   }
 
-  function _onRailTrackMutations(mutations) {
-    if (!_railTracksHadVisible) {
-      let relevant = false;
-      for (let i = 0; i < mutations.length; i += 1) {
-        const m = mutations[i];
-        if (m.type === 'attributes') {
-          const el = m.target;
-          if (el && el.nodeType === 1 && (
-            el.classList?.contains('turn-ctx')
-            || (m.attributeName === 'hidden' && !el.hidden && el.querySelector?.('.turn-ctx:not([hidden])'))
-          )) {
-            relevant = true;
-            break;
-          }
-        } else if (m.type === 'childList') {
-          for (let j = 0; j < m.addedNodes.length; j += 1) {
-            const n = m.addedNodes[j];
-            if (n.nodeType !== 1) continue;
-            if (n.classList?.contains('turn-ctx')
-                || (n.childElementCount > 0 && n.querySelector?.('.turn-ctx:not([hidden])'))) {
-              relevant = true;
-              break;
-            }
-          }
-          if (relevant) break;
-        }
-      }
-      if (!relevant) return;
-    }
-    _scheduleRailTracks();
-  }
-
   /* chat-inner's box changes with streaming growth and every content resize;
    * the chat container's with the window, sidebar, drawer and composer (the
    * pane height). Track writes never change these observed boxes, so the
-   * observer cannot self-feed. */
+   * observer cannot self-feed. Explicit commit notifications
+   * (`runtimeScope.scheduleRailTracks`) replace the old subtree MutationObserver
+   * on `.chat-container` so streaming tokens never wake a DOM mutation scan. */
   function _observeRailTrackLayout() {
     if (typeof ResizeObserver === 'undefined') return;
     const nodes = [];
@@ -17818,6 +18065,7 @@ if (!runtimeScope.__presenceWired) {
       nodes.push(c);
       const inner = c.querySelector('.chat-inner');
       if (inner) nodes.push(inner);
+      _ensureContainerIntersectionObserver(c);
     });
     const same = nodes.length === _railTracksObserved.length
       && nodes.every((n, i) => n === _railTracksObserved[i]);
@@ -17826,18 +18074,6 @@ if (!runtimeScope.__presenceWired) {
     else _railTracksRO = new ResizeObserver(_onRailTrackResize);
     _railTracksObserved = nodes;
     nodes.forEach((n) => _railTracksRO.observe(n));
-    /* A new absolute rail (or a hidden rail becoming populated) need not
-     * resize chat-inner. Watch structure/visibility, never our own style or
-     * class writes, so reconciliation also gets one coalesced pass. The
-     * observer shares the resize observer's rebinding lifecycle. */
-    if (typeof MutationObserver !== 'undefined') {
-      if (_railTracksMO) _railTracksMO.disconnect();
-      else _railTracksMO = new MutationObserver(_onRailTrackMutations);
-      nodes.filter((n) => n.classList.contains('chat-container')).forEach((n) => {
-        _railTracksMO.observe(n, { childList: true, subtree: true,
-          attributes: true, attributeFilter: ['hidden', 'open'] });
-      });
-    }
   }
 
   function _scheduleRailTracks() {
@@ -18169,6 +18405,7 @@ if (!runtimeScope.__presenceWired) {
   runtimeScope.updateTurnCtxTodos = updateTurnCtxTodos;
   runtimeScope.activateTurnCtxConversation = activateTurnCtxConversation;
   runtimeScope.readLiveTurnCtxTodos = () => _liveTodos.slice();
+  runtimeScope.scheduleRailTracks = _scheduleRailTracks;
 
   /* Browser lifecycle: clicks (delegated), one boot pass, and the resize /
    * mutation observers (re)bound by every pass for layout changes. Scrolling
@@ -18458,14 +18695,20 @@ function _revalidateOnResume(trigger) {
 }
 runtimeScope._revalidateOnResume = _revalidateOnResume;
 
-document.addEventListener('visibilitychange', () => {
-  if (_effectiveHidden()) return;
-  _revalidateOnResume('visibilitychange');
-});
-
-window.addEventListener('online', () => {
-  _revalidateOnResume('online');
-});
+if (runtimeScope.PageWakeCoordinator?.onWake) {
+  runtimeScope.PageWakeCoordinator.onWake((ev) => {
+    if (_effectiveHidden()) return;
+    _revalidateOnResume(ev.reasons.has('online') ? 'online' : 'visibilitychange');
+  });
+} else {
+  document.addEventListener('visibilitychange', () => {
+    if (_effectiveHidden()) return;
+    _revalidateOnResume('visibilitychange');
+  });
+  window.addEventListener('online', () => {
+    _revalidateOnResume('online');
+  });
+}
 
 async function _recoverOfflineConversations() {
   const targets = conversations.filter((conversation) =>

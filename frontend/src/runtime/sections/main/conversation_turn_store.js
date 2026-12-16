@@ -227,7 +227,7 @@ async function _operateWithLaterTurnsReview(conv, resolved, turnId, operation, c
         conv, turnId, operation, cfg, current,
       );
     } catch (error) {
-      const refusal = laterTurnsRefusal(error);
+      const refusal = await laterTurnsRefusal(error);
       if (!refusal) throw error;
       if (refusal.closure.count === 0 && !retriedEmptyClosure) {
         /* The Turns the owner agreed to discard are already gone: nothing
@@ -303,7 +303,7 @@ async function _resumeInterruptedConversationById(conversationId) {
     console.warn('[PendingResume] hydrate failed for', conversationId, error);
     return false;
   }
-  const pick = pickPendingResumeTurn(
+  const pick = await pickPendingResumeTurn(
     runtimeScope.ConversationTurnRead?.ordered?.(conv) || [],
   );
   if (!pick) return false;
@@ -1560,6 +1560,24 @@ if (typeof retainedCompositionLifecycle !== 'undefined') {
   retainedCompositionLifecycle.add(() => _turnReviewPresentation.destroy());
 }
 
+let _postCommitReadFrame = 0;
+function _schedulePostCommitReadPhase() {
+  if (typeof requestAnimationFrame !== 'function') {
+    runtimeScope.renderBackgroundAgents?.();
+    _updateScrollToBottomBtn();
+    runtimeScope.scheduleRailTracks?.();
+    return;
+  }
+  if (_postCommitReadFrame) return;
+  _postCommitReadFrame = requestAnimationFrame(() => {
+    _postCommitReadFrame = 0;
+    runtimeScope.renderBackgroundAgents?.();
+    _updateScrollToBottomBtn();
+    runtimeScope.scheduleRailTracks?.();
+    runtimeScope.cleanupDetachedWaitBlocks?.();
+  });
+}
+
 const _conversationSurfaceController = createConversationSurfaceController({
   loadTaskTimePresentations(conversationId, attemptId, signal) {
     return _loadAutomationTimeClient().then((client) => client.presentations(conversationId, attemptId, { signal }));
@@ -1926,7 +1944,6 @@ const _conversationSurfaceController = createConversationSurfaceController({
     if (conversationReview.viewed(conv.id,
       runtimeScope.ConversationTurnRead.ordered(conv),
       mountedTurnIds)) renderConversationList();
-    runtimeScope.renderBackgroundAgents?.();
     /* A cold selection commits its empty state before the snapshot lands.
      * Its served model is still unknown there, so the notice the selection
      * held keeps the composer still until a commit with Turns replaces it. */
@@ -1944,9 +1961,11 @@ const _conversationSurfaceController = createConversationSurfaceController({
       conv.id, state,
       mountedTurnIds,
     );
-    /* Running and terminal revisions reconcile into the same data-turn-id
-     * node; this adapter never creates an alternate message identity. */
-    _updateScrollToBottomBtn();
+    /* Defer layout-reading post-commit work (scroll-to-bottom button,
+     * background agent dock mount, and context-rail track geometry) into a
+     * single coalesced rAF read phase so DOM writes never trigger synchronous
+     * forced reflow inside the same commit task. */
+    _schedulePostCommitReadPhase();
     if (typeof buildTurnNav === 'function') buildTurnNav(conv);
     if (typeof _cvRefreshContextGauge === 'function') _cvRefreshContextGauge();
     if (typeof reconcileTurnInlineEditors === 'function') {
@@ -2019,6 +2038,11 @@ runtimeScope.guidanceAnswerPorts = (conversationId, turnId, options) => _guidanc
  * overlay uses, cached in its presentation store); null leaves them as written. */
 const _GUIDANCE_TRANSLATION_SEPARATOR = '\n‖‖‖\n';
 async function _guidanceDisplayTranslation({ conversationId, guidanceId, question, options, descriptions }) {
+  if (typeof document !== 'undefined'
+      && document.body?.dataset?.workspace === 'world'
+      && (!document.body?.dataset?.conversationDock || document.body?.dataset?.conversationDock === 'closed')) {
+    return null;
+  }
   const conv = conversations.find(item => item?.id === conversationId);
   if (!conv || !convAutoTranslate(conv)) return null;
   const project = (state) => state?.translatedQuestion ? {

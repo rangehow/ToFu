@@ -66,6 +66,27 @@ pub struct PruneWorktreeDecision {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct CorruptGitRef {
+    pub kind: String,
+    pub ref_name: String,
+    pub path: String,
+    pub size_bytes: u64,
+    pub action: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CorruptGitRefsReport {
+    pub git_common_dir: String,
+    pub corrupt_refs: Vec<CorruptGitRef>,
+    pub repaired: usize,
+    pub errors: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PruneWorktreesReport {
     pub mode: String,
     pub main_checkout: String,
@@ -75,8 +96,12 @@ pub struct PruneWorktreesReport {
     pub removed: usize,
     pub pruned_metadata: usize,
     pub protected: usize,
+    pub reclaimed_target_bytes: u64,
+    pub corrupt_refs_found: usize,
+    pub repaired_corrupt_refs: usize,
     pub errors: usize,
     pub entries: Vec<PruneWorktreeDecision>,
+    pub corrupt_refs: Vec<CorruptGitRef>,
 }
 
 fn run_git(
@@ -441,6 +466,359 @@ fn prune_empty_ancestors_within(path: &Path, stop_root: &Path) {
     }
 }
 
+fn dir_size_bytes(path: &Path) -> u64 {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return 0;
+    };
+    if meta.file_type().is_symlink() {
+        return 0;
+    }
+    if meta.file_type().is_file() {
+        return meta.len();
+    }
+    if !meta.file_type().is_dir() {
+        return 0;
+    }
+    let Ok(entries) = fs::read_dir(path) else {
+        return 0;
+    };
+    let mut total = 0u64;
+    for entry in entries.flatten() {
+        total = total.saturating_add(dir_size_bytes(&entry.path()));
+    }
+    total
+}
+
+#[cfg(unix)]
+fn make_tree_writable_for_removal(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return;
+    };
+    if meta.file_type().is_symlink() {
+        return;
+    }
+    if meta.file_type().is_dir() {
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+        if let Ok(entries) = fs::read_dir(path) {
+            for entry in entries.flatten() {
+                make_tree_writable_for_removal(&entry.path());
+            }
+        }
+    } else if meta.file_type().is_file() {
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+}
+
+fn remove_dir_all_resilient(path: &Path) -> std::io::Result<()> {
+    match fs::remove_dir_all(path) {
+        Ok(()) => Ok(()),
+        Err(first_err) => {
+            #[cfg(unix)]
+            {
+                make_tree_writable_for_removal(path);
+                fs::remove_dir_all(path).or(Err(first_err))
+            }
+            #[cfg(not(unix))]
+            {
+                Err(first_err)
+            }
+        }
+    }
+}
+
+/// Immediately reclaim a gitignored `target/` Cargo build cache inside a
+/// verified settled/inactive worktree before removal.
+///
+/// Safety invariants (fail-closed, `ResourceClass::Retention` hygiene only):
+/// - Never follows symlinks (returns 0 if `target` is a symlink or absent).
+/// - Verifies `git check-ignore -q -- target` succeeds so a tracked `target/`
+///   directory is never removed.
+/// - Returns the reclaimed byte count (0 if nothing was removed).
+pub fn reclaim_worktree_target_cache(wt_real: &Path, env: Option<&HashMap<String, String>>) -> u64 {
+    let target_dir = wt_real.join("target");
+    let Ok(meta) = fs::symlink_metadata(&target_dir) else {
+        return 0;
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return 0;
+    }
+    let ignored = run_git(wt_real, &["check-ignore", "-q", "--", "target"], env)
+        .ok()
+        .is_some_and(|out| out.status.success());
+    if !ignored {
+        return 0;
+    }
+    let bytes = dir_size_bytes(&target_dir);
+    if remove_dir_all_resilient(&target_dir).is_ok() {
+        bytes
+    } else {
+        0
+    }
+}
+
+fn read_packed_ref_names(git_common_dir: &Path) -> HashSet<String> {
+    let mut names = HashSet::new();
+    let Ok(text) = fs::read_to_string(git_common_dir.join("packed-refs")) else {
+        return names;
+    };
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('^') {
+            continue;
+        }
+        if let Some((_oid, ref_name)) = trimmed.split_once(' ') {
+            let ref_name = ref_name.trim();
+            if !ref_name.is_empty() {
+                names.insert(ref_name.to_owned());
+            }
+        }
+    }
+    names
+}
+
+fn walk_regular_files_no_symlinks(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    paths.sort();
+    for path in paths {
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.file_type().is_dir() {
+            walk_regular_files_no_symlinks(&path, out);
+        } else if meta.file_type().is_file() {
+            out.push(path);
+        }
+    }
+}
+
+fn has_active_lock_file(path: &Path) -> bool {
+    let mut lock_os = path.as_os_str().to_os_string();
+    lock_os.push(".lock");
+    PathBuf::from(lock_os).exists()
+}
+
+fn prune_empty_ref_ancestors(path: &Path, refs_root: &Path) {
+    let mut cur = path.parent();
+    while let Some(dir) = cur {
+        if dir == refs_root || !dir.starts_with(refs_root) {
+            break;
+        }
+        // Preserve standard top-level ref buckets (heads, tags, remotes).
+        if dir.parent() == Some(refs_root)
+            && matches!(
+                dir.file_name().and_then(|n| n.to_str()),
+                Some("heads" | "tags" | "remotes")
+            )
+        {
+            break;
+        }
+        if fs::remove_dir(dir).is_err() {
+            break;
+        }
+        cur = dir.parent();
+    }
+}
+
+/// Detect (and when `apply` is true, safely unlink) 0-byte corrupt loose refs
+/// under `<git_common_dir>/refs/**` and orphaned 0-byte reflog files under
+/// `<git_common_dir>/logs/refs/**` that break `git gc` / `git pack-refs`.
+///
+/// Safety invariants (fail-closed):
+/// - Never follows symlinks.
+/// - Never touches `*.lock` files or any ref/reflog with an active `.lock`
+///   sibling (in-flight Git ref update).
+/// - Only removes 0-byte loose ref files (a 0-byte loose ref can never encode
+///   an OID or symbolic target; unlinking it restores `packed-refs` visibility
+///   if present and unblocks `git gc`).
+/// - For `logs/refs/**`, only removes 0-byte reflog files whose corresponding
+///   ref does not exist in either `refs/` or `packed-refs`.
+pub fn inspect_or_repair_corrupt_git_refs_in_common_dir(
+    git_common_dir: &Path,
+    apply: bool,
+) -> CorruptGitRefsReport {
+    let mut report = CorruptGitRefsReport {
+        git_common_dir: git_common_dir.to_string_lossy().into_owned(),
+        corrupt_refs: Vec::new(),
+        repaired: 0,
+        errors: 0,
+    };
+    let refs_dir = git_common_dir.join("refs");
+    let logs_refs_dir = git_common_dir.join("logs/refs");
+    let mut removed_rel_refs: HashSet<String> = HashSet::new();
+
+    if refs_dir.is_dir() {
+        let mut ref_files = Vec::new();
+        walk_regular_files_no_symlinks(&refs_dir, &mut ref_files);
+        for file in ref_files {
+            if file
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with(".lock"))
+            {
+                continue;
+            }
+            if has_active_lock_file(&file) {
+                continue;
+            }
+            let Ok(meta) = fs::symlink_metadata(&file) else {
+                continue;
+            };
+            if !meta.file_type().is_file() || meta.len() != 0 {
+                continue;
+            }
+            let Ok(rel) = file.strip_prefix(&refs_dir) else {
+                continue;
+            };
+            let rel_posix = rel.to_string_lossy().replace('\\', "/");
+            let ref_name = format!("refs/{rel_posix}");
+            let path_str = file.to_string_lossy().into_owned();
+            if apply {
+                match fs::remove_file(&file) {
+                    Ok(()) => {
+                        report.repaired += 1;
+                        removed_rel_refs.insert(rel_posix.clone());
+                        prune_empty_ref_ancestors(&file, &refs_dir);
+                        // Also clean companion 0-byte reflog if present and unlocked.
+                        let companion_log = logs_refs_dir.join(rel);
+                        if !has_active_lock_file(&companion_log) {
+                            if let Ok(log_meta) = fs::symlink_metadata(&companion_log) {
+                                if log_meta.file_type().is_file()
+                                    && log_meta.len() == 0
+                                    && fs::remove_file(&companion_log).is_ok()
+                                {
+                                    prune_empty_ref_ancestors(&companion_log, &logs_refs_dir);
+                                }
+                            }
+                        }
+                        report.corrupt_refs.push(CorruptGitRef {
+                            kind: "loose_ref".into(),
+                            ref_name,
+                            path: path_str,
+                            size_bytes: 0,
+                            action: "removed".into(),
+                            error: None,
+                        });
+                    }
+                    Err(err) => {
+                        report.errors += 1;
+                        report.corrupt_refs.push(CorruptGitRef {
+                            kind: "loose_ref".into(),
+                            ref_name,
+                            path: path_str,
+                            size_bytes: 0,
+                            action: "remove_failed".into(),
+                            error: Some(err.to_string()),
+                        });
+                    }
+                }
+            } else {
+                report.corrupt_refs.push(CorruptGitRef {
+                    kind: "loose_ref".into(),
+                    ref_name,
+                    path: path_str,
+                    size_bytes: 0,
+                    action: "would_remove".into(),
+                    error: None,
+                });
+            }
+        }
+    }
+
+    if logs_refs_dir.is_dir() {
+        let packed_refs = read_packed_ref_names(git_common_dir);
+        let mut log_files = Vec::new();
+        walk_regular_files_no_symlinks(&logs_refs_dir, &mut log_files);
+        for file in log_files {
+            if file
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with(".lock"))
+            {
+                continue;
+            }
+            if has_active_lock_file(&file) {
+                continue;
+            }
+            let Ok(meta) = fs::symlink_metadata(&file) else {
+                continue;
+            };
+            if !meta.file_type().is_file() || meta.len() != 0 {
+                continue;
+            }
+            let Ok(rel) = file.strip_prefix(&logs_refs_dir) else {
+                continue;
+            };
+            let rel_posix = rel.to_string_lossy().replace('\\', "/");
+            if removed_rel_refs.contains(&rel_posix) {
+                continue;
+            }
+            let ref_name = format!("refs/{rel_posix}");
+            let loose_exists = refs_dir.join(rel).exists();
+            if loose_exists || packed_refs.contains(&ref_name) {
+                continue;
+            }
+            let path_str = file.to_string_lossy().into_owned();
+            if apply {
+                match fs::remove_file(&file) {
+                    Ok(()) => {
+                        report.repaired += 1;
+                        prune_empty_ref_ancestors(&file, &logs_refs_dir);
+                        report.corrupt_refs.push(CorruptGitRef {
+                            kind: "orphan_reflog".into(),
+                            ref_name,
+                            path: path_str,
+                            size_bytes: 0,
+                            action: "removed".into(),
+                            error: None,
+                        });
+                    }
+                    Err(err) => {
+                        report.errors += 1;
+                        report.corrupt_refs.push(CorruptGitRef {
+                            kind: "orphan_reflog".into(),
+                            ref_name,
+                            path: path_str,
+                            size_bytes: 0,
+                            action: "remove_failed".into(),
+                            error: Some(err.to_string()),
+                        });
+                    }
+                }
+            } else {
+                report.corrupt_refs.push(CorruptGitRef {
+                    kind: "orphan_reflog".into(),
+                    ref_name,
+                    path: path_str,
+                    size_bytes: 0,
+                    action: "would_remove".into(),
+                    error: None,
+                });
+            }
+        }
+    }
+
+    report
+}
+
+pub fn inspect_or_repair_corrupt_git_refs(
+    checkout: &Path,
+    apply: bool,
+    env: Option<&HashMap<String, String>>,
+) -> ProjectResult<CorruptGitRefsReport> {
+    let (_main_checkout, git_common_dir, _entries) = resolve_repo_roots(checkout, env)?;
+    Ok(inspect_or_repair_corrupt_git_refs_in_common_dir(
+        &git_common_dir,
+        apply,
+    ))
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum Classification {
     Protected(&'static str),
@@ -568,8 +946,12 @@ pub fn prune_worktrees(
         removed: 0,
         pruned_metadata: 0,
         protected: 0,
+        reclaimed_target_bytes: 0,
+        corrupt_refs_found: 0,
+        repaired_corrupt_refs: 0,
         errors: 0,
         entries: Vec::with_capacity(entries.len()),
+        corrupt_refs: Vec::new(),
     };
 
     let mut need_metadata_prune = false;
@@ -669,6 +1051,10 @@ pub fn prune_worktrees(
                     });
                     continue;
                 }
+                // Immediately reclaim gitignored Cargo `target/` cache before removing worktree.
+                report.reclaimed_target_bytes = report
+                    .reclaimed_target_bytes
+                    .saturating_add(reclaim_worktree_target_cache(&wt_real, env));
                 let wt_arg = entry.path.to_string_lossy().into_owned();
                 match run_git(&main_checkout, &["worktree", "remove", "--", &wt_arg], env) {
                     Ok(out) if out.status.success() => {
@@ -726,6 +1112,13 @@ pub fn prune_worktrees(
             report.errors += 1;
         }
     }
+
+    let ref_report =
+        inspect_or_repair_corrupt_git_refs_in_common_dir(&git_common_dir, options.apply);
+    report.corrupt_refs_found = ref_report.corrupt_refs.len();
+    report.repaired_corrupt_refs = ref_report.repaired;
+    report.errors += ref_report.errors;
+    report.corrupt_refs = ref_report.corrupt_refs;
 
     Ok(report)
 }
@@ -812,6 +1205,7 @@ pub fn reclaim_settled_integration_worktrees_on_land(
         if !wt_real.starts_with(&managed_root_real) {
             continue;
         }
+        let _ = reclaim_worktree_target_cache(&wt_real, Some(env));
         let wt_arg = entry.path.to_string_lossy().into_owned();
         if let Ok(out) = run_git(
             &repo_main,
@@ -889,6 +1283,7 @@ pub fn reclaim_managed_integration_worktree(
             if !wt_real.starts_with(&managed_root_real) {
                 return Ok(false);
             }
+            let _ = reclaim_worktree_target_cache(&wt_real, None);
             let wt_arg = entry.path.to_string_lossy().into_owned();
             let out = run_git(&repo_main, &["worktree", "remove", "--", &wt_arg], None)
                 .map_err(ProjectError::runtime)?;
@@ -910,12 +1305,15 @@ pub fn format_prune_report_human(report: &PruneWorktreesReport) -> String {
         report.mode, report.main_checkout
     ));
     lines.push(format!(
-        "  scanned={} reclaimable={} removed={} pruned_metadata={} protected={} errors={}",
+        "  scanned={} reclaimable={} removed={} pruned_metadata={} protected={} reclaimed_target_bytes={} corrupt_refs={} repaired_corrupt_refs={} errors={}",
         report.scanned,
         report.reclaimable,
         report.removed,
         report.pruned_metadata,
         report.protected,
+        report.reclaimed_target_bytes,
+        report.corrupt_refs_found,
+        report.repaired_corrupt_refs,
         report.errors
     ));
     for entry in &report.entries {
@@ -932,6 +1330,19 @@ pub fn format_prune_report_human(report: &PruneWorktreesReport) -> String {
             lines.push(format!(
                 "  [{:<11}] {} ({}) — {} [{}]",
                 entry.status, entry.path, branch, entry.reason, entry.action
+            ));
+        }
+    }
+    for cref in &report.corrupt_refs {
+        if let Some(err) = &cref.error {
+            lines.push(format!(
+                "  [corrupt_ref] {} ({}) [{}]: {}",
+                cref.ref_name, cref.kind, cref.action, err
+            ));
+        } else {
+            lines.push(format!(
+                "  [corrupt_ref] {} ({}) [{}]",
+                cref.ref_name, cref.kind, cref.action
             ));
         }
     }
@@ -1205,5 +1616,91 @@ mod tests {
         fs::write(dirty_path.join("unsaved.txt"), "keep me\n").unwrap();
         assert!(!reclaim_managed_integration_worktree(root, &managed_root, &dirty_path).unwrap());
         assert!(dirty_path.join("unsaved.txt").is_file());
+    }
+
+    #[test]
+    fn corrupt_zero_byte_refs_and_subworktree_target_cache_are_detected_and_repaired_safely() {
+        let repo = init_repo();
+        let root = repo.path();
+        fs::write(root.join(".gitignore"), "target/\n").unwrap();
+        git(root, &["add", ".gitignore"]);
+        git(root, &["commit", "-m", "ignore target"]);
+        let head = git(root, &["rev-parse", "HEAD"]);
+
+        // Create a settled linked worktree containing a gitignored target/ build cache
+        // (including a read-only artifact to prove resilient cleanup).
+        let wts = TempDirGuard::new("tofu-wt-target-").unwrap();
+        let settled = wts.path().join("settled-with-target");
+        git(
+            root,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                settled.to_str().unwrap(),
+                &head,
+            ],
+        );
+        let target_cache = settled.join("target/debug/deps");
+        fs::create_dir_all(&target_cache).unwrap();
+        let artifact = target_cache.join("libexample.rlib");
+        fs::write(&artifact, vec![b'a'; 4096]).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&artifact, fs::Permissions::from_mode(0o444)).unwrap();
+        }
+
+        // Plant a 0-byte corrupt loose ref (like `.git/refs/heads/worker/asgn-*`),
+        // a locked 0-byte ref (must NOT be touched), and a 0-byte orphan reflog.
+        let git_common = PathBuf::from(git(
+            root,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        ));
+        let corrupt_ref = git_common.join("refs/heads/worker/asgn-corrupt-zero");
+        fs::create_dir_all(corrupt_ref.parent().unwrap()).unwrap();
+        fs::write(&corrupt_ref, b"").unwrap();
+
+        let locked_ref = git_common.join("refs/heads/worker/asgn-in-flight");
+        fs::write(&locked_ref, b"").unwrap();
+        let locked_ref_lock = git_common.join("refs/heads/worker/asgn-in-flight.lock");
+        fs::write(&locked_ref_lock, b"").unwrap();
+
+        let orphan_log = git_common.join("logs/refs/heads/worker/asgn-orphan-log");
+        fs::create_dir_all(orphan_log.parent().unwrap()).unwrap();
+        fs::write(&orphan_log, b"").unwrap();
+
+        // Dry-run reports corrupt refs + reclaimable worktree without mutating anything.
+        let dry = prune_worktrees(root, PruneWorktreesOptions { apply: false }, None).unwrap();
+        assert_eq!(dry.errors, 0, "{dry:?}");
+        assert_eq!(dry.reclaimable, 1, "{dry:?}");
+        assert_eq!(dry.corrupt_refs_found, 2, "{dry:?}");
+        assert_eq!(dry.repaired_corrupt_refs, 0, "{dry:?}");
+        assert!(corrupt_ref.exists());
+        assert!(locked_ref.exists());
+        assert!(orphan_log.exists());
+        assert!(artifact.exists());
+
+        // Apply removes settled worktree + target cache, repairs unlocked 0-byte refs,
+        // and preserves the actively locked ref so `git gc` is unblocked.
+        let applied = prune_worktrees(root, PruneWorktreesOptions { apply: true }, None).unwrap();
+        assert_eq!(applied.errors, 0, "{applied:?}");
+        assert_eq!(applied.removed, 1, "{applied:?}");
+        assert!(applied.reclaimed_target_bytes >= 4096, "{applied:?}");
+        assert_eq!(applied.corrupt_refs_found, 2, "{applied:?}");
+        assert_eq!(applied.repaired_corrupt_refs, 2, "{applied:?}");
+        assert!(!settled.exists());
+        assert!(!corrupt_ref.exists());
+        assert!(!orphan_log.exists());
+        assert!(
+            locked_ref.exists(),
+            "ref with active .lock must be preserved"
+        );
+        // Remove the synthetic lock + locked ref and verify `git gc` succeeds cleanly.
+        fs::remove_file(&locked_ref_lock).unwrap();
+        let applied2 = prune_worktrees(root, PruneWorktreesOptions { apply: true }, None).unwrap();
+        assert_eq!(applied2.repaired_corrupt_refs, 1, "{applied2:?}");
+        assert!(!locked_ref.exists());
+        git(root, &["gc", "--prune=now"]);
     }
 }

@@ -1233,7 +1233,16 @@ impl Host {
 
 /// Run the host on stdin/stdout until stdin closes.
 pub async fn run() -> std::io::Result<()> {
-    run_with_binding(None, |binding| {
+    run_with_io(BufReader::new(tokio::io::stdin()), tokio::io::stdout()).await
+}
+
+/// Run the unbound host over caller-supplied async streams until EOF.
+pub async fn run_with_io<R, W>(reader: R, writer: W) -> std::io::Result<()>
+where
+    R: tokio::io::AsyncBufRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    serve_io(None, reader, writer, |binding| {
         Ok(HostCallbacks {
             binding,
             close: None,
@@ -1266,9 +1275,32 @@ pub async fn run_native(
     config_dir: std::path::PathBuf,
     channel_storage_config: Option<std::path::PathBuf>,
 ) -> std::io::Result<()> {
+    run_native_with_io(
+        owner_id,
+        config_dir,
+        channel_storage_config,
+        BufReader::new(tokio::io::stdin()),
+        tokio::io::stdout(),
+    )
+    .await
+}
+
+/// Run the owner-bound host over caller-supplied async streams until EOF.
+#[cfg(feature = "native-network")]
+pub async fn run_native_with_io<R, W>(
+    owner_id: u64,
+    config_dir: std::path::PathBuf,
+    channel_storage_config: Option<std::path::PathBuf>,
+    reader: R,
+    writer: W,
+) -> std::io::Result<()>
+where
+    R: tokio::io::AsyncBufRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
     use crate::network::native::NativeNetworkBinding;
 
-    run_with_binding(Some(owner_id), |pipe| {
+    serve_io(Some(owner_id), reader, writer, |pipe| {
         let native = NativeNetworkBinding::for_process(
             owner_id,
             config_dir.clone(),
@@ -1299,19 +1331,6 @@ pub async fn run_native(
             search: Some(search),
         })
     })
-    .await
-}
-
-async fn run_with_binding(
-    owner: Option<u64>,
-    wrap: impl FnOnce(Arc<CallbackChannel>) -> std::io::Result<HostCallbacks>,
-) -> std::io::Result<()> {
-    serve_io(
-        owner,
-        BufReader::new(tokio::io::stdin()),
-        tokio::io::stdout(),
-        wrap,
-    )
     .await
 }
 

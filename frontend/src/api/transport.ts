@@ -217,7 +217,13 @@ const conversationAffinity = new BoundedMap<string, string>(
 let requestSequence = 0;
 
 const COALESCED_GET_MAX = 128;
-const coalescedGets = new Map<string, Promise<unknown>>();
+interface CoalescedFlight {
+  promise: Promise<unknown>;
+  controller: AbortController | null;
+  waiters: number;
+  aborted: boolean;
+}
+const coalescedGets = new Map<string, CoalescedFlight>();
 
 function record(value: unknown): Record<string, unknown> | null {
   return value && typeof value === 'object' && !Array.isArray(value)
@@ -267,11 +273,11 @@ function abortReason(signal?: AbortSignal): unknown {
 }
 
 function coalescingKey(path: string, options: RequestOptions): string | null {
-  if (options.coalesce !== true) return null;
   const method = (options.method || 'GET').toUpperCase();
+  const autoCoalesce = isHealthProbePath(path) && options.coalesce !== false;
+  if (options.coalesce !== true && !autoCoalesce) return null;
   if (
     method !== 'GET'
-    || options.signal
     || options.body !== undefined
     || options.json !== undefined
     || options.parse === 'response'
@@ -840,22 +846,80 @@ async function rpcLaneRequest<T>(
   return requestDirect<T>(path, effectiveOptions);
 }
 
+function attachCoalescedWaiter<T>(
+  key: string,
+  flight: CoalescedFlight,
+  signal: AbortSignal | undefined,
+): Promise<T> {
+  if (signal?.aborted) {
+    return Promise.reject(abortReason(signal));
+  }
+  flight.waiters += 1;
+  if (!signal) {
+    return flight.promise.finally(() => {
+      flight.waiters = Math.max(0, flight.waiters - 1);
+    }) as Promise<T>;
+  }
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      flight.waiters = Math.max(0, flight.waiters - 1);
+      if (flight.waiters === 0) {
+        flight.aborted = true;
+        if (coalescedGets.get(key) === flight) coalescedGets.delete(key);
+        flight.controller?.abort(signal.reason);
+      }
+      reject(abortReason(signal));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    flight.promise.then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener('abort', onAbort);
+        flight.waiters = Math.max(0, flight.waiters - 1);
+        resolve(value as T);
+      },
+      (error) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener('abort', onAbort);
+        flight.waiters = Math.max(0, flight.waiters - 1);
+        reject(error);
+      },
+    );
+  });
+}
+
 export function request<T = unknown>(
   path: string,
   options: RequestOptions = {},
 ): Promise<T> {
   const key = coalescingKey(path, options);
   if (!key) return rpcLaneRequest<T>(path, options);
+  if (options.signal?.aborted) {
+    return Promise.reject(abortReason(options.signal));
+  }
   const existing = coalescedGets.get(key);
-  if (existing) return existing as Promise<T>;
-  const promise = rpcLaneRequest<T>(path, options);
-  if (coalescedGets.size >= COALESCED_GET_MAX) return promise;
-  coalescedGets.set(key, promise);
-  const clear = () => {
-    if (coalescedGets.get(key) === promise) coalescedGets.delete(key);
-  };
-  promise.then(clear, clear);
-  return promise;
+  if (existing && !existing.aborted) return attachCoalescedWaiter<T>(key, existing, options.signal);
+  const controller = options.signal && typeof AbortController !== 'undefined'
+    ? new AbortController()
+    : null;
+  const sharedOptions = controller
+    ? { ...options, signal: controller.signal }
+    : options;
+  const promise = rpcLaneRequest<T>(path, sharedOptions);
+  const flight: CoalescedFlight = { promise, controller, waiters: 0, aborted: false };
+  if (coalescedGets.size < COALESCED_GET_MAX) {
+    coalescedGets.set(key, flight);
+    const clear = () => {
+      if (coalescedGets.get(key) === flight) coalescedGets.delete(key);
+    };
+    promise.then(clear, clear);
+  }
+  return attachCoalescedWaiter<T>(key, flight, options.signal);
 }
 
 export function taskStartAffinityOptions(

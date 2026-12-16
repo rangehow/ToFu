@@ -13,6 +13,8 @@ let teamValue = teamPage(memberRunning, reporterBusy);
 const notFound = async (): Promise<RouterOfficeFacts> => { throw Object.assign(new Error('not found'), { status: 404 }); };
 let officeSnapshot: () => Promise<RouterOfficeFacts> = notFound;
 let officeReads = 0;
+let routerProjectsPage: (() => Promise<{ projects: Array<Record<string, unknown>>; nextCursor: string | null }>) | null = null;
+let coordinationCalls = 0;
 let hidden = false;
 Object.defineProperty(document, 'hidden', { configurable: true, get: () => hidden });
 
@@ -25,7 +27,8 @@ vi.mock('../../api/endpoint-registry/project', () => ({
   createProjectEndpoints: () => ({
     globalRouter: async () => ({ availability: 'unbound' }),
     routerWatchdog: async () => ({ availability: 'unbound' }),
-    coordination: async () => ({ availability: 'available', conversationId: LEAD }),
+    routerProjects: () => routerProjectsPage ? routerProjectsPage() : Promise.reject(Object.assign(new Error('404'), { status: 404 })),
+    coordination: async () => { coordinationCalls += 1; return { availability: 'available', conversationId: LEAD }; },
     workerConversations: async () => { reads.push('team'); return teamValue; },
     coordinationAssignments: async (_path: string, _command?: string, options?: { assignmentId?: string }) => {
       reads.push(options?.assignmentId ? `row:${options.assignmentId}` : 'assignments'); return { assignments: [] };
@@ -66,7 +69,7 @@ async function started() {
 describe('live office reads follow push hints, never a timer', () => {
   beforeEach(() => {
     vi.useFakeTimers(); reads.length = 0; hidden = false; teamValue = teamPage(memberRunning, reporterBusy);
-    officeSnapshot = notFound; officeReads = 0;
+    officeSnapshot = notFound; officeReads = 0; routerProjectsPage = null; coordinationCalls = 0;
   });
   afterEach(() => { vi.useRealTimers(); });
 
@@ -231,6 +234,42 @@ describe('live office reads follow push hints, never a timer', () => {
     // Advancing past CONVERSATION_CATALOG_REFRESH_DELAY_MS must NOT fire the cancelled pre-reconnect hint timer.
     await vi.advanceTimersByTimeAsync(CONVERSATION_CATALOG_REFRESH_DELAY_MS + 100);
     expect(reads.length).toBe(readsAfterReconnect);
+    live.stop();
+  });
+
+  it('uses batched routerProjects to avoid N+1 coordination and idle per-team reads, hydrating on ensureTeamDetails', async () => {
+    officeSnapshot = async () => ({
+      ...(stream.snapshot as unknown as RouterOfficeFacts),
+      facts: [],
+    });
+    routerProjectsPage = async () => ({
+      projects: [{
+        projectPath: PROJECT,
+        coordinatorConversationId: LEAD,
+        bindingRevision: 1,
+        availability: 'available',
+        activeWorkers: 0,
+        activeRequests: 0,
+        lastReport: null,
+        boardRevision: 0,
+        openCommitments: 0,
+        openQuestions: 0,
+      }],
+      nextCursor: null,
+    });
+    const live = createWorldLive(() => {}, pushPort().port);
+    await live.start();
+    await vi.advanceTimersByTimeAsync(0);
+    // Zero per-folder /coordination calls and zero eager reads for idle project!
+    expect(coordinationCalls).toBe(0);
+    expect(reads).toEqual([]);
+    expect(live.state.teams).toHaveLength(1);
+    expect(live.state.teams[0].leadId).toBe(LEAD);
+
+    // Opening the team's brief hydrates its deferred details on demand.
+    live.ensureTeamDetails?.(PROJECT);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(reads.sort()).toEqual(['assignments', 'progress', 'reports', 'team']);
     live.stop();
   });
 });

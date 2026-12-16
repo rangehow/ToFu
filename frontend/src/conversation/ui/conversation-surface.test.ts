@@ -118,14 +118,27 @@ it('keeps a tail window that residency retired, refilling it only when too littl
     // Turns more than three viewports above the reader retire.
     const retired = [...surface.mountedTurnIds];
     expect(retired).toEqual(['turn-5', 'turn-6', 'turn-7']);
-    // A later graph with the same tail neither remounts nor retires again.
+    // A later graph with the same tail neither remounts nor retires again,
+    // and never triggers a synchronous post-commit getBoundingClientRect flush.
     const before = commits.length;
-    surface.render(selectConversationViewModel({ ...state, conversationRevision: 2 }));
+    const origRect = HTMLElement.prototype.getBoundingClientRect;
+    let syncRectReads = 0;
+    HTMLElement.prototype.getBoundingClientRect = function (this: HTMLElement) {
+      syncRectReads += 1;
+      return origRect.call(this);
+    };
+    try {
+      surface.render(selectConversationViewModel({ ...state, conversationRevision: 2 }));
+      expect(syncRectReads).toBe(0);
+    } finally {
+      HTMLElement.prototype.getBoundingClientRect = origRect;
+    }
     fixture.flushFrames();
     expect(commits.slice(before)).toEqual([retired]);
-    // Content that shrank below the prefetch distance refills the budget.
+    // Content that shrank below the prefetch distance refills the budget on the next rAF read pass.
     fixture.geometry.turnHeight = 100;
     surface.render(selectConversationViewModel({ ...state, conversationRevision: 3 }));
+    fixture.flushFrames();
     expect(surface.mountedTurnIds).toHaveLength(8);
   } finally { fixture.close(); }
 });

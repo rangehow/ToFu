@@ -21,6 +21,7 @@ tofu-core-utils = { path = "../tofu-core-utils" }
 tofu-manager = { path = "../tofu-manager" }
 tofu-memory = { path = "../tofu-memory" }
 tofu-model-routing = { path = "../tofu-model-routing" }
+tofu-project = { path = "../tofu-project" }
 tofu-search-native = { path = "../tofu-search/rust" }
 hex.workspace = true
 rmcp = { version = "=3.11.0", default-features = false, features = ["server", "transport-io"] }

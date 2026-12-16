@@ -1,7 +1,7 @@
 //! End-to-end integration tests for the resident `tofu-engine serve` daemon:
 //! - Real isolated `tofu-db` authority (`tofu_db::daemon::serve_supervised`)
 //! - Real mock HTTP/1.1 chunked SSE streaming provider server
-//! - Real `tofu-engine serve` child binary (`env!("CARGO_BIN_EXE_tofu-engine")`)
+//! - Real `tofu-engine serve` child binary (`env!("CARGO_BIN_EXE_tofu-engine-e2e-host")`)
 //! - Atomic `0600` `--control-file` publication + `command_control_v1` RPCs
 //!   (`health`, `active_turns`, `steer`, `abort`) with strict owner isolation
 //! - Clean `SIGTERM` drain, control file removal, and exit code 0
@@ -245,7 +245,7 @@ impl ResidentChild {
         state: Option<&Path>,
     ) -> Self {
         let stderr_file = File::create(&stderr_path).unwrap();
-        let mut command = Command::new(env!("CARGO_BIN_EXE_tofu-engine"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_tofu-engine-e2e-host"));
         command.args([
             "serve",
             "--storage-config",
@@ -1868,7 +1868,7 @@ fn resident_serve_manager_supervision_state_file_lease_and_pipe_eof_drain() {
     let manager_start = read_self_start_ticks();
 
     let stderr_file = File::create(&stderr_path).unwrap();
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_tofu-engine"));
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_tofu-engine-e2e-host"));
     cmd.args([
         "serve",
         "--storage-config",
@@ -1945,7 +1945,7 @@ fn resident_serve_manager_supervision_state_file_lease_and_pipe_eof_drain() {
     assert_eq!(
         state["executableSha256"],
         json!(sha256_file_hex(Path::new(env!(
-            "CARGO_BIN_EXE_tofu-engine"
+            "CARGO_BIN_EXE_tofu-engine-e2e-host"
         )))),
         "the state file must carry sha256 of the engine binary this child executes"
     );
@@ -2328,7 +2328,7 @@ fn resident_serve_storage_provider_routing_and_credential_redaction() {
 
     // Spawn `tofu-engine serve` WITHOUT `--provider-base-url` (100% storage-backed routing!).
     let stderr_file = File::create(&stderr_path).unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_tofu-engine"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_tofu-engine-e2e-host"))
         .args([
             "serve",
             "--storage-config",
@@ -11114,7 +11114,7 @@ done
     .unwrap();
     fs::set_permissions(&mcp_host, fs::Permissions::from_mode(0o755)).unwrap();
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_tofu-engine"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_tofu-engine-e2e-host"))
         .args(["serve", "--storage-config"])
         .arg(&storage_config)
         .arg("--data-root")

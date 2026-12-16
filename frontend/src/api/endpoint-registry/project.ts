@@ -224,24 +224,24 @@ export function createProjectEndpoints(ports: EndpointPorts) {
     charter:       (path: string) =>
       get('/api/v4/project/charter', { query: { path }, onError: 'null' }),
     board:         (path: string, signal?: AbortSignal) =>
-      get('/api/v4/project/board', { query: { path }, signal, timeout: COORDINATION_READ_TIMEOUT_MS, onError: 'null' }),
+      get('/api/v4/project/board', { query: { path }, signal, timeout: COORDINATION_READ_TIMEOUT_MS, onError: 'null', coalesce: true }),
     coordination: (path: string, signal?: AbortSignal) =>
-      get<CoordinationBinding>('/api/v4/project/coordination', { query: { path }, signal, timeout: COORDINATION_READ_TIMEOUT_MS, onError: 'throw' }),
+      get<CoordinationBinding>('/api/v4/project/coordination', { query: { path }, signal, timeout: COORDINATION_READ_TIMEOUT_MS, onError: 'throw', coalesce: true }),
     projectFollowUp: (path: string) =>
       get<ProjectFollowUp>('/api/v4/project/coordination/lifecycle',
-        { query: { project_path: path }, onError: 'throw' }),
+        { query: { project_path: path }, onError: 'throw', coalesce: true }),
     changeProjectFollowUp: (path: string, action: FollowUpAction, expectedRevision: number, reason: string) =>
       post<ProjectFollowUp>('/api/v4/project/coordination/lifecycle', { action, expectedRevision, reason },
         { query: { project_path: path }, headers: { 'Idempotency-Key': ports.newIdempotencyKey() }, onError: 'throw' }),
     workerConversations: (path: string, cursor?: string, signal?: AbortSignal) =>
       get<CoordinatorConversationPage>('/api/v4/project/coordination/conversations',
-        { query: { path, ...(cursor ? { cursor } : {}) }, signal, timeout: COORDINATION_READ_TIMEOUT_MS, onError: 'throw' }),
+        { query: { path, ...(cursor ? { cursor } : {}) }, signal, timeout: COORDINATION_READ_TIMEOUT_MS, onError: 'throw', coalesce: true }),
     coordinatorReports: (path: string, signal?: AbortSignal) =>
-      get<CoordinatorReportState>('/api/v4/project/coordination/reports', { query: { path }, signal, timeout: COORDINATION_READ_TIMEOUT_MS, onError: 'throw' }),
+      get<CoordinatorReportState>('/api/v4/project/coordination/reports', { query: { path }, signal, timeout: COORDINATION_READ_TIMEOUT_MS, onError: 'throw', coalesce: true }),
     coordinatorBudget: (path: string, signal?: AbortSignal) =>
-      get<CoordinatorUsageState>('/api/v4/project/coordination/budget', { query: { path }, signal, timeout: COORDINATION_READ_TIMEOUT_MS, onError: 'throw' }),
+      get<CoordinatorUsageState>('/api/v4/project/coordination/budget', { query: { path }, signal, timeout: COORDINATION_READ_TIMEOUT_MS, onError: 'throw', coalesce: true }),
     coordinatorProgress: (path: string, signal?: AbortSignal) =>
-      get<CoordinatorProgressState>('/api/v4/project/coordination/progress', { query: { path }, signal, timeout: COORDINATION_READ_TIMEOUT_MS, onError: 'throw' }),
+      get<CoordinatorProgressState>('/api/v4/project/coordination/progress', { query: { path }, signal, timeout: COORDINATION_READ_TIMEOUT_MS, onError: 'throw', coalesce: true }),
     // One page of every task the board ever showed (docs/PROJECT_COORDINATION.md, Task history).
     coordinatorProgressHistory: (path: string, query: { group?: CoordinatorProgressHistoryGroup; q?: string; cursor?: string },
       signal?: AbortSignal) =>
@@ -271,7 +271,7 @@ export function createProjectEndpoints(ports: EndpointPorts) {
         { headers: { 'Idempotency-Key': ports.newIdempotencyKey() }, onError: 'throw' }),
     // The Global Router is the bound Coordinator of the owner's router home (docs/ROUTER.md).
     globalRouter: (signal?: AbortSignal) =>
-      get<RouterState>('/api/v4/router', { signal, timeout: COORDINATION_READ_TIMEOUT_MS, onError: 'throw' }),
+      get<RouterState>('/api/v4/router', { signal, timeout: COORDINATION_READ_TIMEOUT_MS, onError: 'throw', coalesce: true }),
     ensureGlobalRouter: async () => {
       const commandId = ports.newIdempotencyKey();
       const response = await _idempotentResponseWrite('/api/v4/router',
@@ -327,7 +327,7 @@ export function createProjectEndpoints(ports: EndpointPorts) {
     // The Router Watchdog is the bound Coordinator of the owner's watchdog path (docs/ROUTER.md R7);
     // its ensure turns health checks on, so the browser has nothing to configure.
     routerWatchdog: (signal?: AbortSignal) =>
-      get<RouterWatchdogState>('/api/v4/router/watchdog', { signal, timeout: COORDINATION_READ_TIMEOUT_MS, onError: 'throw' }),
+      get<RouterWatchdogState>('/api/v4/router/watchdog', { signal, timeout: COORDINATION_READ_TIMEOUT_MS, onError: 'throw', coalesce: true }),
     ensureRouterWatchdog: async () => {
       const commandId = ports.newIdempotencyKey();
       const response = await _idempotentResponseWrite('/api/v4/router/watchdog',
@@ -338,19 +338,20 @@ export function createProjectEndpoints(ports: EndpointPorts) {
     // Every bound project's lead with its live activity (get_router_projects); follow nextCursor.
     routerProjects: (cursor?: string, signal?: AbortSignal) =>
       get<RouterProjectsPage>('/api/v4/router/projects',
-        { query: cursor ? { cursor } : {}, signal, timeout: COORDINATION_READ_TIMEOUT_MS, onError: 'throw' }),
+        { query: cursor ? { cursor } : {}, signal, timeout: COORDINATION_READ_TIMEOUT_MS, onError: 'throw', coalesce: true }),
     // The office facts snapshot (docs/PROJECT_COORDINATION.md "Office team facts"): its
     // streamId and seq order the office.fact push frames that follow it. No client deadline: a
     // cold baseline answers when the server's single-flight first pass ends (13-20 s on
     // 2026-11-13), and abandoning it discards that work; the caller's signal cancels it.
     routerOffice: (signal?: AbortSignal) =>
-      get<RouterOfficeFacts>('/api/v4/router/office', { signal, onError: 'throw' }),
+      get<RouterOfficeFacts>('/api/v4/router/office', { signal, onError: 'throw', coalesce: true }),
     // Owner-scoped daily project & staff spend priced through the shared cost engine.
     routerOfficePayroll: (date?: string, signal?: AbortSignal) =>
       get<RouterOfficePayroll>('/api/v4/router/office/payroll', {
         query: date ? { date } : {},
         signal,
         onError: 'throw',
+        coalesce: true,
       }),
     // The owner settles a non-blocking owner question on its stated default (docs/ROUTER.md R10);
     // nothing reaches the lead.
@@ -360,7 +361,7 @@ export function createProjectEndpoints(ports: EndpointPorts) {
     newAssignmentCommandId: () => ports.newIdempotencyKey(),
     coordinationAssignments: (path: string, commandId?: string, options?: Pick<ProjectDispatchListQuery, 'cursor' | 'assignmentId'>, signal?: AbortSignal) =>
       get<ProjectDispatchPage>('/api/v4/project/coordination/assignments',
-        { query: { path, ...(commandId ? { commandId } : {}), ...options }, signal, timeout: COORDINATION_READ_TIMEOUT_MS, onError: 'throw' }),
+        { query: { path, ...(commandId ? { commandId } : {}), ...options }, signal, timeout: COORDINATION_READ_TIMEOUT_MS, onError: 'throw', coalesce: true }),
     grantAssignment: (body: ProjectDispatchRequest, commandId: string) =>
       post<ProjectDispatchView>('/api/v4/project/coordination/assignments', body,
         { headers: { 'Idempotency-Key': commandId }, onError: 'throw' }),

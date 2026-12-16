@@ -1,11 +1,21 @@
 #![cfg(unix)]
 
+use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+#[path = "support/host.rs"]
+mod support_host;
+
+#[test]
+#[ignore = "internal subprocess entrypoint for native_github_outbox tests"]
+fn __tofu_mcp_host_child() {
+    support_host::run_child_from_env();
+}
 
 use serde_json::{json, Value};
 use tofu_db::daemon::{serve_supervised, DaemonConfig};
@@ -392,25 +402,22 @@ fn exercise_github_outbox(fixture: Fixture) {
         json!({"key":THREAD,"outboxSeq":0}),
     );
 
-    let mut host = Process(
-        Command::new(env!("CARGO_BIN_EXE_tofu-mcp-host"))
-            .args(["--native-network-owner", "7", "--native-network-config"])
-            .arg(config)
-            .arg("--channel-storage-config")
-            .arg(config.join("storage.json"))
-            .env("SSL_CERT_FILE", config.join("tls-ca.pem"))
-            .env_remove("http_proxy")
-            .env_remove("HTTP_PROXY")
-            .env_remove("https_proxy")
-            .env_remove("HTTPS_PROXY")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap(),
+    let mut host = support_host::spawn_host(
+        &[
+            OsString::from("--native-network-owner"),
+            OsString::from("7"),
+            OsString::from("--native-network-config"),
+            config.as_os_str().to_os_string(),
+            OsString::from("--channel-storage-config"),
+            config.join("storage.json").into_os_string(),
+        ],
+        false,
+        &[("SSL_CERT_FILE", config.join("tls-ca.pem").into_os_string())],
+        &["http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY"],
     );
-    let mut input = host.0.stdin.take().unwrap();
-    let mut replies = BufReader::new(host.0.stdout.take().unwrap());
-    let send_wake = |id, input: &mut std::process::ChildStdin, replies: &mut BufReader<_>| {
+    let (mut input, host_stdout) = host.take_io();
+    let mut replies = BufReader::new(host_stdout);
+    let send_wake = |id, input: &mut support_host::HostWriter, replies: &mut BufReader<_>| {
         writeln!(
             input,
             "{}",
@@ -495,7 +502,7 @@ fn exercise_github_outbox(fixture: Fixture) {
     assert!(storage.get(&old_key).is_null());
     send_wake(6, &mut input, &mut replies);
     drop(input);
-    assert!(host.0.wait().unwrap().success());
+    assert!(host.wait().unwrap().success());
     github.0.stdin.take();
     assert!(github.0.wait().unwrap().success());
 }
@@ -506,22 +513,19 @@ fn owner_bound_account_probe_checks_identity_scope_and_redirects_over_local_tls(
     let config = directory.path();
     let (mut github, port) = https_fixture(config, Fixture::Probe);
     std::fs::write(config.join("server_config.json"), "{}").unwrap();
-    let mut host = Process(
-        Command::new(env!("CARGO_BIN_EXE_tofu-mcp-host"))
-            .args(["--native-network-owner", "7", "--native-network-config"])
-            .arg(config)
-            .env("SSL_CERT_FILE", config.join("tls-ca.pem"))
-            .env_remove("http_proxy")
-            .env_remove("HTTP_PROXY")
-            .env_remove("https_proxy")
-            .env_remove("HTTPS_PROXY")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap(),
+    let mut host = support_host::spawn_host(
+        &[
+            OsString::from("--native-network-owner"),
+            OsString::from("7"),
+            OsString::from("--native-network-config"),
+            config.as_os_str().to_os_string(),
+        ],
+        false,
+        &[("SSL_CERT_FILE", config.join("tls-ca.pem").into_os_string())],
+        &["http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY"],
     );
-    let mut input = host.0.stdin.take().unwrap();
-    let mut replies = BufReader::new(host.0.stdout.take().unwrap());
+    let (mut input, host_stdout) = host.take_io();
+    let mut replies = BufReader::new(host_stdout);
     let mut probe = |id, owner, token: &str| {
         let plan = json!({
             "current":{}, "update":{"enabled":true, "apiBaseUrl":null}, "has_credential":true,
@@ -569,7 +573,7 @@ fn owner_bound_account_probe_checks_identity_scope_and_redirects_over_local_tls(
     );
     assert!(probe(4, OWNER + 1, "fixture-probe-token")["error"].is_object());
     drop(input);
-    assert!(host.0.wait().unwrap().success());
+    assert!(host.wait().unwrap().success());
     github.0.stdin.take();
     assert!(github.0.wait().unwrap().success());
 }
@@ -624,21 +628,18 @@ fn native_github_inbox_replays_without_duplicate_and_cancels_an_inflight_poll() 
             "key":"github:foo/bar#12","kind":"issue","title":"Fixture issue","mode":"watch",
         }),
     );
-    let mut host = Process(
-        Command::new(env!("CARGO_BIN_EXE_tofu-mcp-host"))
-            .args(["--native-network-owner", "7", "--native-network-config"])
-            .arg(config)
-            .arg("--channel-storage-config")
-            .arg(config.join("storage.json"))
-            .env("SSL_CERT_FILE", config.join("tls-ca.pem"))
-            .env_remove("http_proxy")
-            .env_remove("HTTP_PROXY")
-            .env_remove("https_proxy")
-            .env_remove("HTTPS_PROXY")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap(),
+    let mut host = support_host::spawn_host(
+        &[
+            OsString::from("--native-network-owner"),
+            OsString::from("7"),
+            OsString::from("--native-network-config"),
+            config.as_os_str().to_os_string(),
+            OsString::from("--channel-storage-config"),
+            config.join("storage.json").into_os_string(),
+        ],
+        false,
+        &[("SSL_CERT_FILE", config.join("tls-ca.pem").into_os_string())],
+        &["http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY"],
     );
     let held = config.join("inbox-held");
     let timeout = Instant::now() + Duration::from_secs(15);
@@ -648,7 +649,7 @@ fn native_github_inbox_replays_without_duplicate_and_cancels_an_inflight_poll() 
             "notification poll did not reach the held request: {:?}",
             storage.get(account)
         );
-        assert!(host.0.try_wait().unwrap().is_none());
+        assert!(host.try_wait().unwrap().is_none());
         std::thread::sleep(Duration::from_millis(20));
     }
     let row = storage.get(account)["value"].clone();
@@ -679,8 +680,8 @@ fn native_github_inbox_replays_without_duplicate_and_cancels_an_inflight_poll() 
         &format!("u7/event/github:foo/bar#12/{forged_key}"),
         forged_event,
     );
-    let mut input = host.0.stdin.take().unwrap();
-    let mut replies = BufReader::new(host.0.stdout.take().unwrap());
+    let (mut input, host_stdout) = host.take_io();
+    let mut replies = BufReader::new(host_stdout);
     let mut call_channel = |id, method: &str, params: Value| {
         writeln!(
             input,
@@ -837,7 +838,7 @@ fn native_github_inbox_replays_without_duplicate_and_cancels_an_inflight_poll() 
     drop(input);
     let stop_deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        if let Some(exited) = host.0.try_wait().unwrap() {
+        if let Some(exited) = host.try_wait().unwrap() {
             assert!(exited.success());
             break;
         }

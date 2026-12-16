@@ -111,6 +111,15 @@ export function createPaperTaskObserver(ports: PaperTaskObserverPorts) {
       channel: ports.channel,
       isCurrent: () => attachedGeneration === generation && ports.taskId() === taskId,
       onReconnect: () => { void poll(); },
+      onStatusChange: (connected) => {
+        if (!connected) {
+          if (!busy && pollTimer == null) {
+            pollTimer = window.setTimeout(() => void poll(), ports.pollIntervalMs);
+          }
+        } else {
+          stopPoll();
+        }
+      },
       onEvent: (event) => {
         ports.state().lastEventAt = Date.now();
         paint(paperIngestEvent(replay, event, (_state, row) => ports.consume(row)));

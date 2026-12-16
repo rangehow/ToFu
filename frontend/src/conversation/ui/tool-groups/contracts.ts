@@ -31,7 +31,7 @@ export interface ToolGroupPorts {
   renderProgram(round: ToolGroupRound, batched: boolean): string;
   debugEnabled(): boolean;
   taskIdForRound(round: ToolGroupRound): string;
-  debugLog(message: string): void;
+  debugLog?(message: string): void;
 }
 export interface ToolGroupSession {
   renderSlot(round: ToolGroupRound): string;

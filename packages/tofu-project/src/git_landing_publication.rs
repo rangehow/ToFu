@@ -2090,7 +2090,20 @@ fn recover_verified(
             "discarded": LandingState::AbortedBeforeMutation.name(),
         }));
     }
-    finish(&top, &index, &record_path, &record, env)
+    let outcome = finish(&top, &index, &record_path, &record, env)?;
+    if matches!(
+        outcome["status"].as_str(),
+        Some("landed" | "already-merged")
+    ) {
+        let _ = crate::worktree_prune::reclaim_settled_integration_worktrees_on_land(
+            Path::new(&top),
+            Some(&record.branch_ref),
+            Some(&record.source),
+            Some(&record.head),
+            env,
+        );
+    }
+    Ok(outcome)
 }
 
 #[cfg(test)]

@@ -1,5 +1,5 @@
-//! CLI runner for `tofu-mcp-host`, shared between the standalone
-//! `tofu-mcp-host` binary and the multicall `tofu-server` distribution binary.
+//! CLI runner for `tofu-mcp-host`, invoked through the multicall `tofu-server`
+//! distribution binary (argv[0] = `tofu-mcp-host` or `tofu-server multicall tofu-mcp-host`).
 
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
@@ -86,6 +86,58 @@ pub fn run_from_args(args: &[OsString]) -> ExitCode {
         #[cfg(not(feature = "native-network"))]
         Some(_) => Err(std::io::Error::other("native network binding is not built")),
     };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("tofu-mcp-host: {error}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// Run the exact `tofu-mcp-host` CLI lifecycle over a loopback TCP stream
+/// instead of stdio (used by isolated subprocess integration tests so the
+/// workspace does not compile a redundant standalone `tofu-mcp-host` binary).
+#[doc(hidden)]
+pub fn run_from_args_over_tcp(addr: &str, args: &[OsString]) -> ExitCode {
+    let launch = match parse_native_launch(args) {
+        Ok(launch) => launch,
+        Err(error) => {
+            eprintln!("tofu-mcp-host: {error}");
+            return ExitCode::from(2);
+        }
+    };
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("tofu-mcp-host: cannot start its runtime: {error}");
+            return ExitCode::from(2);
+        }
+    };
+    let result = runtime.block_on(async move {
+        let stream = tokio::net::TcpStream::connect(addr).await?;
+        let (read_half, write_half) = stream.into_split();
+        let reader = tokio::io::BufReader::new(read_half);
+        match launch {
+            None => crate::host::run_with_io(reader, write_half).await,
+            #[cfg(feature = "native-network")]
+            Some(launch) => {
+                crate::host::run_native_with_io(
+                    launch.owner,
+                    launch.config_dir,
+                    launch.channel_storage,
+                    reader,
+                    write_half,
+                )
+                .await
+            }
+            #[cfg(not(feature = "native-network"))]
+            Some(_) => Err(std::io::Error::other("native network binding is not built")),
+        }
+    });
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {

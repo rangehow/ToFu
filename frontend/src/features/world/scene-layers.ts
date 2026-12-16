@@ -154,12 +154,31 @@ export function layerLevel(devicePerUnit: number): number {
   return Math.min(ART_SCALE, Math.pow(2, Math.ceil(Math.log2(Math.max(devicePerUnit, 1 / 64)))));
 }
 
+/** Safe WebGL / Skia GPU backing-store ceiling (8K texture edge) so zooming
+ * or wide layouts never allocate pathological offscreen GPU buffers. */
+const MAX_LAYER_DIMENSION = 8_192;
+
+function releaseCanvas(canvas: HTMLCanvasElement | null | undefined): void {
+  if (!canvas) return;
+  canvas.width = 0;
+  canvas.height = 0;
+}
+
+function releaseCanvasMap(map: Map<string, HTMLCanvasElement>): void {
+  for (const canvas of map.values()) releaseCanvas(canvas);
+  map.clear();
+}
+
 /** Owns the scene's cached canvas layers, repeating floor/room patterns, mipmapped sprite sheets, and layout caches. */
 export function createSceneLayerStore() {
   const podLayers = new Map<string, HTMLCanvasElement>();
   const windowLayers = new Map<string, HTMLCanvasElement>();
   const sheetLayers = new Map<string, HTMLCanvasElement>();
   const roomPatterns = new Map<string, CanvasPattern | null>();
+  let podGeneration = '';
+  let windowGeneration = '';
+  let sheetGeneration = '';
+  let roomPatternGeneration = '';
   let patterns: { key: string; planks: CanvasPattern | null } | null = null;
   let zoneCacheLayout: OfficeLayout | null = null;
   let zoneByKey = new Map<string, ZoneLayout>();
@@ -198,17 +217,25 @@ export function createSceneLayerStore() {
       planks = ctx.createPattern(tile, 'repeat');
       planks?.setTransform(new DOMMatrix([1 / level, 0, 0, 1 / level, 0, 0]));
     }
+    releaseCanvas(tile);
     patterns = { key, planks };
     return patterns;
   }
 
   /** A room's floor material as a pattern in scene units, anchored to the room so it rides with it in a blend. */
   function roomPattern(ctx: CanvasRenderingContext2D, zone: ZoneLayout, color: string, look: WorldTheme, level: number): CanvasPattern | null {
+    const gen = `${look}|${level}`;
+    if (roomPatternGeneration !== gen) {
+      roomPatterns.clear();
+      roomPatternGeneration = gen;
+    }
     const material = roomMaterial(zone);
-    const key = `${material}|${color}|${look}|${level}`;
+    const key = `${material}|${color}|${gen}`;
     let pattern = roomPatterns.get(key);
     if (pattern === undefined) {
-      pattern = ctx.createPattern(paintRoomTile(material, color, PALETTE[look], level), 'repeat');
+      const tile = paintRoomTile(material, color, PALETTE[look], level);
+      pattern = ctx.createPattern(tile, 'repeat');
+      releaseCanvas(tile);
       roomPatterns.set(key, pattern);
     }
     pattern?.setTransform(new DOMMatrix([1 / level, 0, 0, 1 / level, zone.x, zone.y]));
@@ -264,7 +291,16 @@ export function createSceneLayerStore() {
       paint(ctx);
       return;
     }
-    const rasterScale = Math.min(devicePerUnit, ART_SCALE);
+    const maxScaleForExtent = Math.min(
+      MAX_LAYER_DIMENSION / Math.max(1, layout.width),
+      MAX_LAYER_DIMENSION / Math.max(1, layout.height),
+    );
+    const rasterScale = Math.min(devicePerUnit, ART_SCALE, maxScaleForExtent);
+    if (!Number.isFinite(rasterScale) || rasterScale <= 0) {
+      slot.direct += 1;
+      paint(ctx);
+      return;
+    }
     const scaleTag = rasterScale.toFixed(4);
     const fullKey = `${contentKey}|${scaleTag}`;
     if (slot.canvas && slot.key === fullKey) {
@@ -280,8 +316,8 @@ export function createSceneLayerStore() {
       blitWorldLayer(ctx, slot.canvas, layout, slot.scale);
       return;
     }
-    const width = Math.max(1, Math.ceil(layout.width * rasterScale));
-    const height = Math.max(1, Math.ceil(layout.height * rasterScale));
+    const width = Math.min(MAX_LAYER_DIMENSION, Math.max(1, Math.ceil(layout.width * rasterScale)));
+    const height = Math.min(MAX_LAYER_DIMENSION, Math.max(1, Math.ceil(layout.height * rasterScale)));
     const canvas = slot.canvas ?? document.createElement('canvas');
     slot.canvas = canvas;
     if (canvas.width !== width || canvas.height !== height) {
@@ -331,17 +367,22 @@ export function createSceneLayerStore() {
   }
 
   function podLayer(atlas: Atlas, atlasTheme: string, zoneKey: string, index: number, level: number, layout: OfficeLayout): HTMLCanvasElement | null {
+    const gen = `${atlasTheme}|${level}`;
+    if (podGeneration !== gen) {
+      releaseCanvasMap(podLayers);
+      podGeneration = gen;
+    }
     const zone = layout.zones.find(each => each.key === zoneKey);
     const pod = zone?.pods[index];
     if (!zone || !pod) return null;
-    const key = `${atlasTheme}|${level}|${zoneKey}|${index}`;
+    const key = `${gen}|${zoneKey}|${index}`;
     let layer = podLayers.get(key);
     if (layer) return layer;
     layer = document.createElement('canvas');
-    layer.width = Math.round((pod.w + POD_BLEED * 2) * level);
-    layer.height = Math.round((pod.h + POD_BLEED * 2) * level);
+    layer.width = Math.min(MAX_LAYER_DIMENSION, Math.max(1, Math.round((pod.w + POD_BLEED * 2) * level)));
+    layer.height = Math.min(MAX_LAYER_DIMENSION, Math.max(1, Math.round((pod.h + POD_BLEED * 2) * level)));
     const ctx = layer.getContext('2d');
-    if (!ctx) return null;
+    if (!ctx) { releaseCanvas(layer); return null; }
     ctx.scale(level, level);
     ctx.imageSmoothingQuality = 'high';
     const perPod = SEATS_PER_POD;
@@ -353,16 +394,21 @@ export function createSceneLayerStore() {
   }
 
   function windowLayer(atlas: Atlas, atlasTheme: string, index: number, hour: number, level: number): HTMLCanvasElement | null {
-    const key = `${atlasTheme}|${level}|${index}|${hour}`;
+    const gen = `${atlasTheme}|${level}|${hour}`;
+    if (windowGeneration !== gen) {
+      releaseCanvasMap(windowLayers);
+      windowGeneration = gen;
+    }
+    const key = `${gen}|${index}`;
     let layer = windowLayers.get(key);
     if (layer) return layer;
     const prop = atlas.props.window;
     if (!prop) return null;
     layer = document.createElement('canvas');
-    layer.width = Math.round(prop.size[0] * level);
-    layer.height = Math.round(prop.size[1] * level);
+    layer.width = Math.min(MAX_LAYER_DIMENSION, Math.max(1, Math.round(prop.size[0] * level)));
+    layer.height = Math.min(MAX_LAYER_DIMENSION, Math.max(1, Math.round(prop.size[1] * level)));
     const ctx = layer.getContext('2d');
-    if (!ctx) return null;
+    if (!ctx) { releaseCanvas(layer); return null; }
     ctx.scale(level, level);
     paintWindow(ctx, atlas, hour, index);
     windowLayers.set(key, layer);
@@ -375,20 +421,26 @@ export function createSceneLayerStore() {
    * whole frames). The layer also gives every figure its die-cut sticker edge, a cream outline that separates people
    * from any floor in either theme. */
   function sheetLayer(url: string, sheet: CanvasImageSource & { width: number; height: number }, level: number): CanvasImageSource {
+    const themeTag = url.includes('.dark.') ? 'dark' : 'light';
+    const gen = `${themeTag}|${level}`;
+    if (sheetGeneration !== gen) {
+      releaseCanvasMap(sheetLayers);
+      sheetGeneration = gen;
+    }
     const own = sheet.width / (CELL.w * CELL.columns);
     const scale = Math.min(level, own);
     const key = `${url}|${scale}`;
     let layer = sheetLayers.get(key);
     if (layer) return layer;
-    const width = Math.max(1, Math.round(CELL.w * CELL.columns * scale));
-    const height = Math.max(1, Math.round(sheet.height * scale / own));
+    const width = Math.min(MAX_LAYER_DIMENSION, Math.max(1, Math.round(CELL.w * CELL.columns * scale)));
+    const height = Math.min(MAX_LAYER_DIMENSION, Math.max(1, Math.round(sheet.height * scale / own)));
     const plain = document.createElement('canvas');
     plain.width = width; plain.height = height;
     const plainCtx = plain.getContext('2d');
     layer = document.createElement('canvas');
     layer.width = width; layer.height = height;
     const ctx = layer.getContext('2d');
-    if (!ctx || !plainCtx) return sheet;
+    if (!ctx || !plainCtx) { releaseCanvas(plain); releaseCanvas(layer); return sheet; }
     plainCtx.imageSmoothingQuality = 'high';
     plainCtx.drawImage(sheet, 0, 0, width, height);
     const edge = 1.15 * scale;
@@ -398,6 +450,7 @@ export function createSceneLayerStore() {
     ctx.fillRect(0, 0, width, height);
     ctx.globalCompositeOperation = 'source-over';
     ctx.drawImage(plain, 0, 0);
+    releaseCanvas(plain);
     sheetLayers.set(key, layer);
     return layer;
   }
@@ -483,14 +536,17 @@ export function createSceneLayerStore() {
       return { floor: counts(floorLayer), light: counts(lightLayer) };
     },
     clear() {
-      podLayers.clear();
-      windowLayers.clear();
-      sheetLayers.clear();
+      releaseCanvasMap(podLayers);
+      releaseCanvasMap(windowLayers);
+      releaseCanvasMap(sheetLayers);
       roomPatterns.clear();
+      podGeneration = windowGeneration = sheetGeneration = roomPatternGeneration = '';
       patterns = null;
       zoneByKey.clear();
       zoneCacheLayout = null;
       lightsCache = { key: '', lights: [] };
+      releaseCanvas(floorLayer.canvas);
+      releaseCanvas(lightLayer.canvas);
       floorLayer.canvas = lightLayer.canvas = null;
       floorLayer.key = floorLayer.contentKey = floorLayer.pending = '';
       floorLayer.scale = 0;

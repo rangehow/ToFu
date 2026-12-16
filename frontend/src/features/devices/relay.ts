@@ -101,16 +101,23 @@ async function forward(job: { url?: string; payload?: unknown; headers?: Record<
   });
 }
 
+let errorBackoffMs = 0;
+
 async function loop(broker: string): Promise<void> {
   if (running) return;
   running = true;
   base = broker;
   setState('forwarding');
+  let failed = false;
   try {
     while (base === broker) {
       const take = await localFetch(`${broker}/v1/take`, {}, TAKE_MS);
-      if (take.status === 204) continue;
+      if (take.status === 204) {
+        errorBackoffMs = 0;
+        continue;
+      }
       if (!take.ok) throw new Error(`local relay HTTP ${take.status}`);
+      errorBackoffMs = 0;
       const job = await take.json() as { id?: unknown; url?: string; payload?: unknown; headers?: Record<string, string> };
       let target = '';
       try { target = new URL(job.url || '', window.location.href).href; } catch { target = ''; }
@@ -130,11 +137,20 @@ async function loop(broker: string): Promise<void> {
       }
     }
   } catch {
+    failed = true;
     setState('error');
   } finally {
     running = false;
     if (base === broker) base = '';
-    if (Date.now() < watchUntil) schedule(0);
+    if (Date.now() < watchUntil) {
+      if (failed) {
+        errorBackoffMs = errorBackoffMs > 0 ? Math.min(TAKE_MS, errorBackoffMs * 2) : RESCAN_MS;
+        schedule(errorBackoffMs);
+      } else {
+        errorBackoffMs = 0;
+        schedule(RESCAN_MS);
+      }
+    }
   }
 }
 

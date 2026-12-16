@@ -168,9 +168,17 @@ export function createSurfaceResidency(ports: SurfaceResidencyPorts) {
       : (options.scrollViewport?.scrollTop ?? 0);
   };
 
+  let pendingRetainedTails: string[] = [];
+  const queueRetainedTails = (laneIds: ReadonlyArray<string>): void => {
+    for (const laneId of laneIds) {
+      if (!pendingRetainedTails.includes(laneId)) pendingRetainedTails.push(laneId);
+    }
+  };
+
   /* A retained tail range stays valid while it still mounts the prefetch
-   * distance above the viewport. Content that shrank (a settled process
-   * folding away) refills the budget in the same frame, as before. */
+   * distance above the viewport. Checked in the rAF read phase (never
+   * synchronously after commit) so streaming commits never force a same-frame
+   * layout flush or double commit. */
   const refillRetainedTails = (laneIds: ReadonlyArray<string>): boolean => {
     const viewport = options.scrollViewport;
     const viewportHeight = viewport?.clientHeight ?? 0;
@@ -466,6 +474,14 @@ export function createSurfaceResidency(ports: SurfaceResidencyPorts) {
    * full style recalc + layout); any remaining demand continues on the next
    * animation frame via `fillFrames`. */
   const runResidencyFrame = (demand: 'earlier' | 'later' | null, readerEvent: boolean): boolean => {
+    if (pendingRetainedTails.length > 0) {
+      const lanes = pendingRetainedTails;
+      pendingRetainedTails = [];
+      if (refillRetainedTails(lanes)) {
+        ports.commit();
+        return true;
+      }
+    }
     const budget = Math.max(1, windowOptions.batchSize);
     return updateResidency(demand, readerEvent, budget) > 0;
   };
@@ -549,6 +565,7 @@ export function createSurfaceResidency(ports: SurfaceResidencyPorts) {
       historyFlights.clear();
       historyEpoch += 1;
       cancelHistoryDemand();
+      pendingRetainedTails = [];
       readerTravel = 0;
     },
     withScrollAnchor,
@@ -557,6 +574,7 @@ export function createSurfaceResidency(ports: SurfaceResidencyPorts) {
     },
     currentLaneWindowState,
     currentWindowState,
+    queueRetainedTails,
     refillRetainedTails,
     moveWindow,
     moveBlockWindow,
@@ -566,6 +584,7 @@ export function createSurfaceResidency(ports: SurfaceResidencyPorts) {
       options.scrollViewport?.removeEventListener('scroll', onHistoryScroll);
       options.scrollViewport?.removeEventListener('wheel', onHistoryScroll);
       cancelHistoryDemand();
+      pendingRetainedTails = [];
       historyEpoch += 1;
       historyFlights.clear();
     },

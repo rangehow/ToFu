@@ -79,9 +79,10 @@ pub const BINARY_CATALOG: &[BinarySpec] = &[
     BinarySpec {
         binary: "tofu-mcp-host",
         subcommand: Some("mcp-host"),
-        package: "packages/tofu-mcp",
-        build_hint: "cargo build --release -p tofu-mcp --bin tofu-mcp-host",
-        description: "Rust MCP client host",
+        package: "packages/tofu-server",
+        build_hint:
+            "make build-native (multicall hardlink of tofu-server; library in packages/tofu-mcp)",
+        description: "Rust MCP client host (multicall alias of tofu-server)",
         in_process_via_tofu: false,
     },
     BinarySpec {
@@ -202,6 +203,12 @@ pub fn resolve_binary_with(
 
     if let Some(root) = project_root {
         if let Some(found) = check(root.join("current/bin").join(&bin_name), "release-slot") {
+            return Ok(found);
+        }
+        if let Some(found) = check(
+            root.join("data/releases/current").join(&bin_name),
+            "release-slot",
+        ) {
             return Ok(found);
         }
         if let Some(found) = check(root.join("bin").join(&bin_name), "release-bin") {

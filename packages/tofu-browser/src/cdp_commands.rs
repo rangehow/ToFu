@@ -1095,8 +1095,8 @@ fn cmd_page_snapshot(
         .unwrap_or(250)
         .clamp(1, 1000);
 
-    let format_json = serde_json::to_string(format).unwrap();
-    let scope_json = serde_json::to_string(scope).unwrap();
+    let format_json = serde_json::to_string(format).unwrap_or_else(|_| "\"\"".to_owned());
+    let scope_json = serde_json::to_string(scope).unwrap_or_else(|_| "\"\"".to_owned());
 
     // Zero-DOM-pollution ref registry matching `browser_extension/background.js::_snapshotPage`.
     let script = format!(
@@ -1714,11 +1714,10 @@ fn dispatch_key_chord(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .collect();
-    if parts.is_empty() {
+    let Some((&main_key, mod_keys)) = parts.split_last() else {
         return Ok(());
-    }
-    let main_key = *parts.last().unwrap();
-    for &mod_key in &parts[..parts.len() - 1] {
+    };
+    for &mod_key in mod_keys {
         match mod_key.to_ascii_lowercase().as_str() {
             "alt" => modifiers |= 1,
             "control" | "ctrl" => modifiers |= 2,
@@ -1922,7 +1921,7 @@ fn cmd_scroll_page(
         .get("selector")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty());
-    let dir_json = serde_json::to_string(direction).unwrap();
+    let dir_json = serde_json::to_string(direction).unwrap_or_else(|_| "\"down\"".to_owned());
     let amt_json = amount.map_or_else(|| "null".to_owned(), |v| v.to_string());
     let sel_json = serde_json::to_string(&selector).unwrap_or_else(|_| "null".to_owned());
 
@@ -2258,7 +2257,7 @@ fn cmd_wait_for_element(
         .clamp(100, 60_000);
     let sel_json = serde_json::to_string(&selector).unwrap_or_else(|_| "null".to_owned());
     let ref_json = serde_json::to_string(&ref_val).unwrap_or_else(|_| "null".to_owned());
-    let cond_json = serde_json::to_string(&condition).unwrap();
+    let cond_json = serde_json::to_string(&condition).unwrap_or_else(|_| "\"visible\"".to_owned());
 
     // Event-driven in-page MutationObserver Promise: zero polling loop!
     let script = format!(
@@ -3071,7 +3070,7 @@ fn cmd_download_url(
     let tab_id = created["id"].as_u64().unwrap_or(0);
     let res = (|| -> Result<Value, CommandError> {
         let handle = resolve_tab(owner, &json!({ "tabId": tab_id }), false)?;
-        let url_json = serde_json::to_string(url).unwrap();
+        let url_json = serde_json::to_string(url).unwrap_or_else(|_| "\"\"".to_owned());
         let script = format!(
             r#"(async () => {{
                 const resp = await fetch({url_json}, {{ credentials: 'include' }});

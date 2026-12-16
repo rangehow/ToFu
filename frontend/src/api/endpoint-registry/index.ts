@@ -7,13 +7,11 @@ import { createEndpointPorts } from './ports';
 import { createBootstrapEndpoints } from './bootstrap';
 import { createFoldersEndpoints } from './folders';
 import { createUsersEndpoints } from './users';
-import { createPaperFoldersEndpoints } from './paper-folders';
 import { createConversationsEndpoints } from './conversations';
 import { createTranslateEndpoints } from './translate';
 import { createChatEndpoints } from './chat';
 import { createActivityEndpoints } from './activity';
 import { createHealthEndpoints } from './health';
-import { createPricingEndpoints } from './pricing';
 import { createClientErrorEndpoints } from './client-error';
 import { createClientCrashEndpoints } from './client-crash';
 import { createNetworkEndpoints } from './network';
@@ -79,14 +77,12 @@ export function createEndpointRegistry(transport: ApiTransport, readLanguage: ()
     bootstrap: createBootstrapEndpoints(ports),
     folders: createFoldersEndpoints(ports),
     users: createUsersEndpoints(ports),
-    paperFolders: createPaperFoldersEndpoints(ports),
     tasks: createTasksEndpoints(ports),
     conversations: createConversationsEndpoints(ports),
     translate: createTranslateEndpoints(ports),
     chat: createChatEndpoints(ports),
     activity: createActivityEndpoints(ports),
     health: createHealthEndpoints(ports),
-    pricing: createPricingEndpoints(ports),
     clientError: createClientErrorEndpoints(ports),
     clientCrash: createClientCrashEndpoints(ports),
     network: createNetworkEndpoints(ports),
@@ -97,6 +93,8 @@ export function createEndpointRegistry(transport: ApiTransport, readLanguage: ()
     motion: createMotionEndpoints(ports),
   };
 
+  registry.paperFolders = createLazyAsyncDomain(registry, ports, 'paperFolders', () => import('./paper-folders').then(m => m.createPaperFoldersEndpoints));
+  registry.pricing = createLazyAsyncDomain(registry, ports, 'pricing', () => import('./pricing').then(m => m.createPricingEndpoints));
   registry.orchestrations = createLazyAsyncDomain(registry, ports, 'orchestrations', () => import('./orchestrations').then(m => m.createOrchestrationsEndpoints));
   registry.tools = createLazyAsyncDomain(registry, ports, 'tools', () => import('./tools').then(m => m.createToolsEndpoints));
   registry.knowledge = createLazyAsyncDomain(registry, ports, 'knowledge', () => import('./knowledge').then(m => m.createKnowledgeEndpoints));
@@ -141,14 +139,14 @@ export function createEndpointRegistry(transport: ApiTransport, readLanguage: ()
     bootstrap: ReturnType<typeof createBootstrapEndpoints>;
     folders: ReturnType<typeof createFoldersEndpoints>;
     users: ReturnType<typeof createUsersEndpoints>;
-    paperFolders: ReturnType<typeof createPaperFoldersEndpoints>;
+    paperFolders: ReturnType<typeof import('./paper-folders').createPaperFoldersEndpoints>;
     tasks: ReturnType<typeof createTasksEndpoints>;
     conversations: ReturnType<typeof createConversationsEndpoints>;
     translate: ReturnType<typeof createTranslateEndpoints>;
     chat: ReturnType<typeof createChatEndpoints>;
     activity: ReturnType<typeof createActivityEndpoints>;
     health: ReturnType<typeof createHealthEndpoints>;
-    pricing: ReturnType<typeof createPricingEndpoints>;
+    pricing: ReturnType<typeof import('./pricing').createPricingEndpoints>;
     clientError: ReturnType<typeof createClientErrorEndpoints>;
     clientCrash: ReturnType<typeof createClientCrashEndpoints>;
     network: ReturnType<typeof createNetworkEndpoints>;

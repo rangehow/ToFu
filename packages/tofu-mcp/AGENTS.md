@@ -1,9 +1,9 @@
 # Rust MCP client (`tofu-mcp`)
 
-`packages/tofu-mcp/` (binary `tofu-mcp-host`, unified root Cargo workspace
-member) is Tofu's sole MCP client on `rmcp`. See `docs/RUST_REWRITE_EVIDENCE.md`
-for parity history and `packages/tofu-core-rs/src/engine/tools/mcp.rs` for
-engine integration.
+`packages/tofu-mcp/` (library crate served via the `tofu-server` multicall
+`tofu-mcp-host` hardlink, unified root Cargo workspace member) is Tofu's sole
+MCP client on `rmcp`. See `docs/RUST_REWRITE_EVIDENCE.md` for parity history
+and `packages/tofu-core-rs/src/engine/tools/mcp.rs` for engine integration.
 
 ## Modules
 

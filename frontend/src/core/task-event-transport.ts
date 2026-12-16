@@ -21,6 +21,7 @@ export interface TaskPushState {
   _pushHandler?: TaskPushHandler;
   _pushChannel?: string;
   _pushReconnectUnsub?: (() => void) | null;
+  _pushStatusUnsub?: (() => void) | null;
   _replayCursor?: number;
 }
 
@@ -29,6 +30,7 @@ export interface TaskPushOptions {
   isCurrent?: () => boolean;
   onEvent: TaskPushHandler;
   onReconnect?: () => void;
+  onStatusChange?: (connected: boolean) => void;
   isTerminal?: (event: TaskWireEvent) => boolean;
 }
 
@@ -55,6 +57,7 @@ type TransportBridge = {
   pushUnsubscribe?: (channel: string, taskId: string, handler?: TaskPushHandler) => void;
   pushIsConnected?: () => boolean;
   pushOnReconnect?: (listener: () => void) => (() => void) | void;
+  pushOnStatusChange?: (listener: (connected: boolean) => void) => (() => void) | void;
   ConversationTurnStore?: {
     wakeConversation?: (conversation: { id: string }) => unknown;
     hydrateConversation?: (conversation: { id: string }) => Promise<unknown>;
@@ -82,6 +85,19 @@ export function isTaskPushConnected(): boolean {
 export function subscribeTaskPushReconnect(listener: () => void): () => void {
   try {
     const register = transportBridge().pushOnReconnect;
+    if (typeof register !== 'function') return () => {};
+    const unsub = register(listener);
+    return typeof unsub === 'function' ? unsub : () => {};
+  } catch {
+    return () => {};
+  }
+}
+
+export function subscribeTaskPushStatusChange(
+  listener: (connected: boolean) => void,
+): () => void {
+  try {
+    const register = transportBridge().pushOnStatusChange;
     if (typeof register !== 'function') return () => {};
     const unsub = register(listener);
     return typeof unsub === 'function' ? unsub : () => {};
@@ -215,6 +231,16 @@ export function attachTaskPush(
         onReconnect();
       });
     }
+    if (typeof options.onStatusChange === 'function') {
+      const onStatusChange = options.onStatusChange;
+      state._pushStatusUnsub = subscribeTaskPushStatusChange((connected) => {
+        if (!isCurrent()) {
+          detachTaskPush(state);
+          return;
+        }
+        onStatusChange(connected);
+      });
+    }
   } catch (error: unknown) {
     console.debug(`[TaskPush:${channel}] subscribe failed:`, error);
   }
@@ -231,6 +257,14 @@ export function detachTaskPush(
       // Ignore detach cleanup error.
     }
     state._pushReconnectUnsub = null;
+  }
+  if (typeof state?._pushStatusUnsub === 'function') {
+    try {
+      state._pushStatusUnsub();
+    } catch {
+      // Ignore detach cleanup error.
+    }
+    state._pushStatusUnsub = null;
   }
   if (!state?._pushTaskId) return;
   const taskId = state._pushTaskId;
@@ -321,12 +355,35 @@ export async function observePushFirstTask<
 
   options.registerWake?.(wake);
 
+  const armFallbackTimer = (): void => {
+    if (!wakeResolve || wakeTimer != null) return;
+    const expected = wakeResolve;
+    wakeTimer = setTimer(() => {
+      wakeTimer = null;
+      if (wakeResolve === expected) {
+        wakeResolve = null;
+        expected();
+      }
+    }, fallbackMs);
+  };
+
+  const cancelFallbackTimer = (): void => {
+    if (wakeTimer != null) {
+      clearTimer(wakeTimer);
+      wakeTimer = null;
+    }
+  };
+
   attachTaskPush(state, taskId, {
     channel,
     isCurrent,
     isTerminal: () => false,
     onReconnect: () => {
       wake();
+    },
+    onStatusChange: (connected) => {
+      if (!connected) armFallbackTimer();
+      else cancelFallbackTimer();
     },
     onEvent(event) {
       onPushEvent?.(event);
@@ -364,15 +421,10 @@ export async function observePushFirstTask<
         wakeResolve = resolve;
         // When PushHub is connected, live push frames + pushOnReconnect drive
         // progress with zero periodic polling timer. Only fall back to timed
-        // replay when the push transport is disconnected.
+        // replay when the push transport is disconnected (or drops mid-flight
+        // via onStatusChange above).
         if (!isTaskPushConnected()) {
-          wakeTimer = setTimer(() => {
-            wakeTimer = null;
-            if (wakeResolve === resolve) {
-              wakeResolve = null;
-              resolve();
-            }
-          }, fallbackMs);
+          armFallbackTimer();
         }
       });
     }

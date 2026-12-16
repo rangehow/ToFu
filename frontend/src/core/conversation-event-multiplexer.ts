@@ -130,11 +130,15 @@ class MultiplexedConversationSource extends EventTarget implements ConversationE
   }
 }
 
+/** Standard HTTP/1.1 8 KiB request-line ceiling minus method/protocol margin
+ * so large sets of active conversations shard cleanly instead of hitting HTTP 414. */
+export const MAX_MULTIPLEX_URL_CHARS = 7_168;
+
 export function createConversationEventMultiplexer(
   options: ConversationEventMultiplexerOptions,
 ): { open: ConversationEventSourceFactory } {
   const members = new Set<MultiplexedConversationSource>();
-  let connection: Connection | null = null;
+  const connections = new Set<Connection>();
   let connectQueued = false;
   let retryTimer: ReturnType<typeof setTimeout> | null = null;
   let failures = 0;
@@ -165,14 +169,18 @@ export function createConversationEventMultiplexer(
       error instanceof Error ? error : new Error(String(error)));
   };
 
-  const closeConnection = (): void => {
-    const current = connection;
-    connection = null;
-    if (!current) return;
+  const closeSingleConnection = (current: Connection): void => {
+    if (!connections.delete(current)) return;
     for (const member of current.members) {
       if (member.servedBy === current) member.servedBy = null;
     }
     current.scope.destroy();
+  };
+
+  const closeConnection = (): void => {
+    for (const current of [...connections]) {
+      closeSingleConnection(current);
+    }
   };
 
   const stop = (): void => {
@@ -269,7 +277,7 @@ export function createConversationEventMultiplexer(
     if (!framing || !member) {
       protocolError(new Error('Multiplexed conversation frame has no valid stream index'));
       const affected = current.members.filter(item => item.servedBy === current);
-      closeConnection();
+      closeSingleConnection(current);
       fail(affected, false);
       return;
     }
@@ -290,55 +298,97 @@ export function createConversationEventMultiplexer(
     }));
   };
 
+  function buildUrlShards(
+    streams: ReadonlyArray<MultiplexedConversationSource>,
+    generation: number,
+  ): Array<{ members: MultiplexedConversationSource[]; url: string }> {
+    const fullUrl = options.api.multiplexedEventsUrl(
+      options.streamClientId,
+      streams.map(member => member.subscription(generation)),
+    );
+    if (fullUrl.length <= MAX_MULTIPLEX_URL_CHARS || streams.length <= 1) {
+      return [{ members: [...streams], url: fullUrl }];
+    }
+    const shards: Array<{ members: MultiplexedConversationSource[]; url: string }> = [];
+    let batch: MultiplexedConversationSource[] = [];
+    let batchUrl = '';
+    for (const member of streams) {
+      const candidate = [...batch, member];
+      const candidateUrl = options.api.multiplexedEventsUrl(
+        options.streamClientId,
+        candidate.map(item => item.subscription(generation)),
+      );
+      if (batch.length > 0 && candidateUrl.length > MAX_MULTIPLEX_URL_CHARS) {
+        shards.push({ members: batch, url: batchUrl });
+        batch = [member];
+        batchUrl = options.api.multiplexedEventsUrl(
+          options.streamClientId,
+          [member.subscription(generation)],
+        );
+      } else {
+        batch = candidate;
+        batchUrl = candidateUrl;
+      }
+    }
+    if (batch.length > 0) shards.push({ members: batch, url: batchUrl });
+    return shards;
+  }
+
   function connect(): void {
     closeConnection();
     if (suspended || !members.size) return;
     const streams = [...members];
     streamGeneration += 1;
-    let native: EventSource;
+    let shards: Array<{ members: MultiplexedConversationSource[]; url: string }>;
     try {
-      const url = options.api.multiplexedEventsUrl(
-        options.streamClientId,
-        streams.map(member => member.subscription(streamGeneration)),
-      );
-      native = (options.eventSourceFactory ?? (value => new EventSource(value)))(url);
+      shards = buildUrlShards(streams, streamGeneration);
     } catch (error) {
       protocolError(error);
       fail(streams, false);
       return;
     }
-    const scope = createLifecycleScope();
-    const current: Connection = { native, members: streams, scope };
-    connection = current;
-    for (const member of streams) member.servedBy = current;
-    scope.add(() => native.close());
-    scope.listen(native, 'open', () => {
-      if (connection !== current) return;
-      for (const member of streams) {
-        if (member.servedBy !== current || member.readyState !== CONNECTING) continue;
-        member.readyState = OPEN;
-        member.dispatchEvent(new Event('open'));
+    for (const shard of shards) {
+      let native: EventSource;
+      try {
+        native = (options.eventSourceFactory ?? (value => new EventSource(value)))(shard.url);
+      } catch (error) {
+        protocolError(error);
+        fail(shard.members, false);
+        continue;
       }
-    });
-    scope.listen(native, 'error', () => {
-      if (connection !== current) return;
-      // A refused response (HTTP error status) is CLOSED. Otherwise the native
-      // retry would replay every stream from its bootstrap cursor, so the
-      // response is replaced from each stream's newest id instead.
-      const refused = native.readyState === CLOSED;
-      const affected = streams.filter(member => member.servedBy === current);
-      closeConnection();
-      if (!refused && !affected.length) {
-        // The response ended after its last stream closed.
-        scheduleConnect();
-        return;
-      }
-      fail(affected, refused);
-    });
-    for (const name of [...CONVERSATION_STREAM_EVENT_NAMES, STREAM_CLOSED_EVENT]) {
-      scope.listen(native, name, event => {
-        if (connection === current) deliver(current, event as MessageEvent<string>);
+      const scope = createLifecycleScope();
+      const current: Connection = { native, members: shard.members, scope };
+      connections.add(current);
+      for (const member of shard.members) member.servedBy = current;
+      scope.add(() => native.close());
+      scope.listen(native, 'open', () => {
+        if (!connections.has(current)) return;
+        for (const member of shard.members) {
+          if (member.servedBy !== current || member.readyState !== CONNECTING) continue;
+          member.readyState = OPEN;
+          member.dispatchEvent(new Event('open'));
+        }
       });
+      scope.listen(native, 'error', () => {
+        if (!connections.has(current)) return;
+        // A refused response (HTTP error status) is CLOSED. Otherwise the native
+        // retry would replay every stream from its bootstrap cursor, so the
+        // response is replaced from each stream's newest id instead.
+        const refused = native.readyState === CLOSED;
+        const affected = shard.members.filter(member => member.servedBy === current);
+        closeSingleConnection(current);
+        if (!refused && !affected.length) {
+          // The response ended after its last stream closed.
+          if (members.size) scheduleConnect();
+          return;
+        }
+        fail(affected, refused);
+      });
+      for (const name of [...CONVERSATION_STREAM_EVENT_NAMES, STREAM_CLOSED_EVENT]) {
+        scope.listen(native, name, event => {
+          if (connections.has(current)) deliver(current, event as MessageEvent<string>);
+        });
+      }
     }
   }
 

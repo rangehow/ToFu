@@ -16,8 +16,12 @@
  * track, so opening a conversation never paints the column centered and then
  * shifts it when the round's input Turn lands. The composer keeps its
  * left-edge lock on the same grant (02-composer-geometry.css). */
-.chat-inner:not(:has([data-turn-context-rail]:not([data-turn-context-rail="absent"]))),
-.chat-container:not(:has([data-turn-context-rail]:not([data-turn-context-rail="absent"]))) ~ .input-area > .input-inner {
+/* The Surface reconciler mirrors `data-turn-context-rail-active="true"` onto
+ * `.chat-inner` and `.chat-container` whenever the latch is `present` or
+ * `pending`, giving O(1) track reservation with zero subtree `:has()` style
+ * invalidation on streaming commits. */
+.chat-inner:not([data-turn-context-rail-active="true"]),
+.chat-container:not([data-turn-context-rail-active="true"]) ~ .input-area > .input-inner {
   --rail-w: 0px !important;
   --rail-gap: 0px !important;
 }
@@ -101,17 +105,19 @@
 }
 
 /* Populated rail hosts sit above later transparent Turn boxes so real
- * pointer clicks reach the rail's controls. */
-.message:has(> .turn-ctx:not([hidden])) { z-index: var(--z-turn-context); }
+ * pointer clicks reach the rail's controls (O(1) data-attr written by
+ * surface-turn-renderer.ts; never a subtree `:has()` selector). */
+.message[data-has-context-rail="true"] { z-index: var(--z-turn-context); }
 
 /* No track (narrow pane, inspector drawer open): the facts fold into one line
  * under the message header instead. */
 .turn-ctx { display: none; }
 @container chatpane (min-width: 1056px) {
-  /* The track extends beyond its host's border box only when a rail is visible
-   * at wide widths; off-screen turns without a visible rail retain
-   * content-visibility: auto from 01-message-surfaces.css. */
-  .message:has(> .turn-ctx:not([hidden])) {
+  /* Lift `content-visibility: auto` ONLY on the 1-3 turns whose rail track
+   * currently covers or intersects the viewport (`data-tctx-in-view="true"`
+   * maintained by IntersectionObserver in info-rail.js). All other off-screen
+   * turns keep `content-visibility: auto` from 01-message-surfaces.css. */
+  .message[data-has-context-rail="true"][data-tctx-in-view="true"] {
     content-visibility: visible;
     contain: layout style;
   }

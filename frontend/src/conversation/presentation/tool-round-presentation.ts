@@ -8,7 +8,7 @@
  * `plainToolStatus`.
  * Dependencies: swarm launch evidence; callers provide Conversation Sync projection values.
  */
-import { swarmLaunchFailure, swarmLaunchReceipt } from './swarm-agent-presentation';
+import { swarmLaunchFailure, swarmLaunchReceipt } from './swarm-launch-summary';
 
 import { isNativeProgramGateway } from './program-gateway-presentation';
 

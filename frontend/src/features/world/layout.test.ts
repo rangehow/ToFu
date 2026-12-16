@@ -194,4 +194,65 @@ describe('open-plan floor', () => {
     expect(second.get('d')).toBe(0);
   });
 
+  it('terminates in <10ms with finite geometry and bounded decor across extreme short viewports (0..400px) and 1..50 teams/pods', () => {
+    const heights = [0, 1, 10, 50, 100, 120, 150, 200, 225, 250, 300, 350, 400];
+    const teamCounts = [1, 2, 4, 9, 16, 25, 50];
+    const podCounts = [1, 4, 9, 16, 25];
+
+    // Sweep viewportHeight 0..400 across 1..50 teams.
+    for (const count of teamCounts) {
+      const teams: TeamShape[] = Array.from({ length: count }, (_, i) => ({
+        key: `/team-${i}`,
+        kind: i === 0 ? 'router' : 'project',
+        seats: ((i % 4) + 1) * SEATS_PER_POD,
+      }));
+      for (const h of heights) {
+        const t0 = performance.now();
+        const { scale, layout } = fitOffice(1280, h, teams);
+        const elapsed = performance.now() - t0;
+        expect(elapsed).toBeLessThan(10);
+        expect(Number.isFinite(scale) && scale > 0).toBe(true);
+        expect(Number.isFinite(layout.width) && layout.width >= 1280 && layout.width <= 16_384).toBe(true);
+        expect(Number.isFinite(layout.height) && layout.height > 0).toBe(true);
+        expect(layout.decor.length).toBeLessThan(2_500);
+        for (const item of layout.decor) {
+          expect(Number.isFinite(item.x) && Number.isFinite(item.y)).toBe(true);
+        }
+      }
+    }
+
+    // Sweep high pod counts (4..25 pods = 2..5 stacked rows whose tagBands screen height floor exceeds 151..377px).
+    for (const pods of podCounts) {
+      const teams: TeamShape[] = [{ key: '/heavy', kind: 'project', seats: pods * SEATS_PER_POD }];
+      for (const h of heights) {
+        const t0 = performance.now();
+        const { scale, layout } = fitOffice(1440, h, teams);
+        const elapsed = performance.now() - t0;
+        expect(elapsed).toBeLessThan(10);
+        expect(Number.isFinite(scale) && scale > 0).toBe(true);
+        expect(Number.isFinite(layout.width) && layout.width <= 16_384).toBe(true);
+        expect(Number.isFinite(layout.height) && layout.height > 0).toBe(true);
+        expect(layout.decor.length).toBeLessThan(1_000);
+      }
+    }
+
+    // Non-finite / zero / negative direct calls never produce NaN, Infinity, or runaway decor.
+    for (const [w, h, s] of [
+      [0, 0, 0],
+      [-100, -50, -1],
+      [NaN, NaN, NaN],
+      [1920, 120, 1e-12],
+      [1e9, 1e9, 1e-9],
+      [1, 1, 1e-6],
+    ] as const) {
+      const fit = fitOffice(w, h, TEAMS);
+      expect(Number.isFinite(fit.scale) && fit.scale > 0).toBe(true);
+      expect(Number.isFinite(fit.layout.width) && Number.isFinite(fit.layout.height)).toBe(true);
+      expect(fit.layout.decor.length).toBeLessThan(2_500);
+      const direct = layoutOffice(w, TEAMS, h, s);
+      expect(Number.isFinite(direct.width) && Number.isFinite(direct.height)).toBe(true);
+      expect(direct.decor.length).toBeLessThan(5_000);
+    }
+  });
+
 });

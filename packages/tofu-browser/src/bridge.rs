@@ -466,11 +466,17 @@ impl BrowserBridge {
         Ok(())
     }
 
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     pub fn device_ext_version(&self, device: &Device) -> Option<String> {
         if device.is_headless() {
             return Some("headless-cdp".to_owned());
         }
-        let state = self.state.lock().expect("browser bridge state");
+        let state = self.lock_state();
         state
             .clients
             .get(device)
@@ -484,7 +490,7 @@ impl BrowserBridge {
         if device.is_headless() {
             return HeadlessCdpBackend::has_capability(capability);
         }
-        let state = self.state.lock().expect("browser bridge state");
+        let state = self.lock_state();
         state
             .clients
             .get(device)
@@ -496,7 +502,7 @@ impl BrowserBridge {
         owner: u64,
         requested: Option<&str>,
     ) -> Result<Device, CommandError> {
-        let state = self.state.lock().expect("browser bridge state");
+        let state = self.lock_state();
         if state.closed {
             return Err(CommandError::Refused(
                 "The selected browser extension is disconnected.".into(),
@@ -546,7 +552,7 @@ impl BrowserBridge {
         timeout: Duration,
         stopped: Arc<dyn Fn() -> bool + Send + Sync>,
     ) -> Result<Ticket, CommandError> {
-        let mut state = self.state.lock().expect("browser bridge state");
+        let mut state = self.lock_state();
         if stopped() {
             return Err(CommandError::Cancelled { entered: false });
         }
@@ -602,7 +608,7 @@ impl BrowserBridge {
                     } else {
                         headless.execute(owner, kind, &params, deadline, &cancel_signal)
                     };
-                    let mut st = bridge_ref.state.lock().expect("browser bridge state");
+                    let mut st = bridge_ref.lock_state();
                     if let Some(pending) = Self::remove(&mut st, &cmd_id) {
                         let final_outcome = if (pending.stopped)() {
                             Err(CommandError::Cancelled { entered: true })
@@ -663,7 +669,9 @@ impl BrowserBridge {
             .entry(device.clone())
             .or_default()
             .push_back(id.clone());
-        state.clients[device].changed.notify_all();
+        if let Some(client) = state.clients.get(device) {
+            client.changed.notify_all();
+        }
         Ok(Ticket {
             id,
             receive,
@@ -687,7 +695,7 @@ impl BrowserBridge {
 
     fn finish(&self, id: &str, error: impl FnOnce(bool) -> CommandError) {
         let cancel_signal = {
-            let mut state = self.state.lock().expect("browser bridge state");
+            let mut state = self.lock_state();
             if let Some(pending) = Self::remove(&mut state, id) {
                 let sig = pending.headless_cancel;
                 let _ = pending.result.send(Err(error(pending.wire.is_none())));
@@ -703,7 +711,7 @@ impl BrowserBridge {
 
     pub fn close(&self) {
         let cancel_signals: Vec<Arc<CancelSignal>> = {
-            let mut state = self.state.lock().expect("browser bridge state");
+            let mut state = self.lock_state();
             state.closed = true;
             state.ready.clear();
             let mut signals = Vec::new();
@@ -742,11 +750,12 @@ impl BrowserBridge {
                 Some(CommandError::Refused(
                     "The browser did not claim the command before its deadline.".into(),
                 ))
-            } else if !state.clients[device]
-                .capabilities
-                .iter()
-                .any(|cap| cap == pending.capability)
-            {
+            } else if state.clients.get(device).is_none_or(|client| {
+                !client
+                    .capabilities
+                    .iter()
+                    .any(|cap| cap == pending.capability)
+            }) {
                 Some(CommandError::Refused(
                     "The browser capability changed before claim.".into(),
                 ))
@@ -768,7 +777,9 @@ impl BrowserBridge {
 
     fn settle(state: &mut State, device: &Device, receipts: &[Value]) {
         for receipt in receipts {
-            let id = receipt["id"].as_str().expect("validated receipt");
+            let Some(id) = receipt["id"].as_str() else {
+                continue;
+            };
             let Some(pending) = state
                 .commands
                 .get(id)
@@ -914,7 +925,7 @@ impl BridgePort for BrowserBridge {
             "extVersion": wire_text(&body["extVersion"], MAX_WIRE_ID).unwrap_or(""),
             "creditHubQuota": crate::stateful_ops::normalize_credit_hub_quota(body.get("creditHubQuota")).unwrap_or_default(),
         });
-        let mut state = self.state.lock().expect("browser bridge state");
+        let mut state = self.lock_state();
         if state.closed {
             return Err(PollError::Unavailable);
         }
@@ -964,14 +975,14 @@ impl BridgePort for BrowserBridge {
             }
             state = changed
                 .wait_timeout(state, remaining)
-                .expect("browser poll wait")
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .0;
         }
         Ok(json!({"ok": true, "client_id": id, "commands": [], "server_time_ms": now_ms()}))
     }
 
     fn status(&self, owner: u64) -> Result<Value, PollError> {
-        let state = self.state.lock().expect("browser bridge state");
+        let state = self.lock_state();
         if state.closed {
             return Err(PollError::Unavailable);
         }

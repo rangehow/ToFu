@@ -1330,6 +1330,10 @@ impl DeliveryHarness {
                     skipped_reason =
                         Some("linked worktree has uncommitted edits; preserving user work".into());
                 } else {
+                    let _ = crate::worktree_prune::reclaim_worktree_target_cache(
+                        &wt_path,
+                        Some(&self.env),
+                    );
                     let wt_str = wt_path.to_string_lossy().into_owned();
                     let rm_out = cl_git(
                         &self.checkout,

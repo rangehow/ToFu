@@ -23,6 +23,11 @@ const _toolRoundsPresenters = createToolRoundsPresenters({
     return String(preview?.title || '');
   },
   translationTarget: () => {
+    if (typeof document !== 'undefined'
+        && document.body?.dataset?.workspace === 'world'
+        && document.body?.dataset?.conversationDock !== 'chat') {
+      return '';
+    }
     const conv = (runtimeScope.conversations || []).find((item) => item?.id === runtimeScope.activeConvId);
     return conv && convAutoTranslate(conv) && typeof runtimeScope._uiTranslateTarget === 'function'
       ? runtimeScope._uiTranslateTarget() : '';

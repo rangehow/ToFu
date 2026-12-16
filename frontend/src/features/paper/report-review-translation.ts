@@ -4,6 +4,7 @@
  */
 import {
   observePaperTask,
+  paperIngestEvent,
   taskReplayIngestPage,
   type PaperPushEvent,
   type PaperPushState,
@@ -199,6 +200,12 @@ export async function setReviewLanguage(lang: string): Promise<void> {
       fallbackIntervalMs: 700,
       isCurrent: () => reviewTranslationIsCurrent(generation, paperId),
       readPage: (id, cursor) => api.translatePoll(id, cursor),
+      onPushEvent(event) {
+        // Error frames are surfaced via the authoritative terminal page read
+        // triggered by observePaperTask; live chunk/done frames ingest immediately.
+        if (event.type === 'error') return;
+        paperIngestEvent(taskState, event, (_s, ev) => applyTranslateEvent(ev));
+      },
       onPage(data, cursor) {
         if (!data.ok) throw new Error(errorText(data.error, 'poll failed'));
         const replay = taskReplayIngestPage(

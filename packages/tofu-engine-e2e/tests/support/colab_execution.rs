@@ -162,7 +162,7 @@ done
     let control = root.join("control.json");
     let log = root.join("resident.log");
     let spawn = || {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_tofu-engine"))
+        let mut child = Command::new(env!("CARGO_BIN_EXE_tofu-engine-e2e-host"))
             .args(["serve", "--storage-config"])
             .arg(&storage)
             .arg("--data-root")

@@ -158,7 +158,10 @@ pub(crate) async fn handle(
                     routes,
                     &Method::GET,
                     "/api/v4/conversations",
-                    Some("meta=1"),
+                    // Align initial bootstrap page with the sidebar window page
+                    // (`_CONV_WINDOW_PAGE = 50` in conversation_list.js); X-Total-Count
+                    // preserves the full total for lazy infinite-scroll pagination.
+                    Some("meta=1&limit=50"),
                     &inner_headers,
                     empty_body,
                     Some(ctx),

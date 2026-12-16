@@ -5,6 +5,7 @@ import { conversationSyncApi } from '../api/conversation-sync.generated';
 import {
   conversationStreamRetryDelayMs,
   createConversationEventMultiplexer,
+  MAX_MULTIPLEX_URL_CHARS,
   type ConversationEventSource,
 } from './conversation-event-multiplexer';
 
@@ -90,6 +91,28 @@ describe('one shared response', () => {
     expect(a.log).toEqual(['open', 'turn.upsert:a-7:a']);
     expect(b.log).toEqual(['open', 'sync.heartbeat:b-2:b']);
     expect(a.source.readyState).toBe(1);
+  });
+
+  it('shards streams across multiple EventSources when the URL would exceed the HTTP 414 safe ceiling', async () => {
+    const { natives, open } = fixture();
+    const opened: Observed[] = [];
+    for (let i = 0; i < 80; i += 1) {
+      opened.push(open(`conv-long-identifier-${String(i).padStart(4, '0')}-${'x'.repeat(32)}`,
+        `cursor-${String(i).padStart(4, '0')}-${'y'.repeat(24)}`));
+    }
+    await settle();
+    expect(natives.length).toBeGreaterThan(1);
+    for (const native of natives) {
+      expect(native.url.length).toBeLessThanOrEqual(MAX_MULTIPLEX_URL_CHARS);
+      native.open();
+    }
+    const totalStreams = natives.reduce((sum, n) => sum + n.streams.length, 0);
+    expect(totalStreams).toBe(80);
+    // Deliver a frame on the last shard and verify it reaches the right subscriber.
+    const lastShard = natives[natives.length - 1];
+    const lastConvId = String(lastShard.streams[lastShard.streams.length - 1].conversationId);
+    lastShard.frame(lastShard.streams.length - 1, 'sync.heartbeat', { conversationId: lastConvId }, 'c-last');
+    expect(opened[opened.length - 1].log).toEqual(['open', `sync.heartbeat:c-last:${lastConvId}`]);
   });
 });
 

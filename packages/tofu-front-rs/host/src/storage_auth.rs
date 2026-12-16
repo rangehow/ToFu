@@ -16,8 +16,10 @@ use crate::auth_mode::{
 };
 use crate::authz::{self, AuthDecision};
 use crate::credential::{select_credential, Source};
+use hmac::{Hmac, Mac};
 use http::HeaderMap;
 use serde_json::{Map, Value};
+use sha2::Sha256;
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::net::SocketAddr;
@@ -31,6 +33,65 @@ use tofu_storage_client::StorageV2Client;
 use tokio::sync::{watch, Semaphore};
 
 const TOKEN_PREFIXES: [&str; 2] = ["tofu_live_", "tofu_admin_"];
+const PUSH_SESSION_COOKIE: &str = "tofu_push_session";
+const SESSION_COOKIE: &str = "tofu_session";
+const DEFAULT_PUSH_PROOF_SECRET: &str = "tofu-native-push-proof";
+
+type HmacSha256 = Hmac<Sha256>;
+
+fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
+    for raw in headers.get_all(http::header::COOKIE) {
+        let Ok(text) = raw.to_str() else {
+            continue;
+        };
+        for pair in text.split(';') {
+            let Some((k, v)) = pair.split_once('=') else {
+                continue;
+            };
+            if k.trim() == name {
+                return Some(v.trim().to_owned());
+            }
+        }
+    }
+    None
+}
+
+/// Verify the HMAC-SHA256 `tofu.origin-proof.<hex>` subprotocol minted by
+/// `routes/pages.rs::compute_push_session` against the HttpOnly `tofu_push_session`
+/// and optional `tofu_session` cookies. Allows reverse-proxied / port-forwarded /
+/// LAN-IP same-site browsers whose `Origin` differs from rewritten `Host`.
+pub(crate) fn has_valid_push_origin_proof(headers: &HeaderMap) -> bool {
+    let Some(proof_hex) = crate::push::socket::extract_push_origin_proof(headers) else {
+        return false;
+    };
+    let Ok(provided_bytes) = hex::decode(proof_hex) else {
+        return false;
+    };
+    if provided_bytes.len() != 32 {
+        return false;
+    }
+    let Some(nonce) = cookie_value(headers, PUSH_SESSION_COOKIE).filter(|s| {
+        s.len() >= 16
+            && s.len() <= 128
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    }) else {
+        return false;
+    };
+    let session_tok = cookie_value(headers, SESSION_COOKIE).unwrap_or_default();
+    let secret = std::env::var("TOFU_PUSH_SECRET")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_PUSH_PROOF_SECRET.to_owned());
+    let Ok(mut mac) = HmacSha256::new_from_slice(secret.as_bytes()) else {
+        return false;
+    };
+    mac.update(b"push-origin-proof:");
+    mac.update(session_tok.as_bytes());
+    mac.update(b":");
+    mac.update(nonce.as_bytes());
+    mac.verify_slice(&provided_bytes).is_ok()
+}
 
 /// Compare two secrets without an early exit on the first differing byte.
 use tofu_bytes_util::constant_time_eq;
@@ -1027,7 +1088,22 @@ impl AuthGate {
         peer: SocketAddr,
         host: &str,
     ) -> GateDecision {
-        if browser_request_is_cross_site(headers, host) {
+        // Explicit cross-site Fetch Metadata always refuses, even if a client
+        // somehow supplied an origin proof.
+        let explicit_cross_site = headers
+            .get("sec-fetch-site")
+            .and_then(|value| value.to_str().ok())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .is_some_and(|site| {
+                let lower = site.to_ascii_lowercase();
+                lower != "same-origin" && lower != "none"
+            });
+        if explicit_cross_site {
+            return GateDecision::ForbiddenCrossSite;
+        }
+        let valid_origin_proof = has_valid_push_origin_proof(headers);
+        if browser_request_is_cross_site(headers, host) && !valid_origin_proof {
             return GateDecision::ForbiddenCrossSite;
         }
         let candidate = select_credential(headers, None);
@@ -1039,7 +1115,9 @@ impl AuthGate {
             }
         }
         // An untrusted hostname pointing at loopback must not acquire an open
-        // local-admin socket. Explicit remote-open mode is the existing opt-in.
+        // local-admin socket. Explicit remote-open mode is the existing opt-in;
+        // a valid server-minted push origin proof also proves the page shell
+        // came from this instance behind a local forwarder / reverse proxy.
         let local_host = host
             .parse::<http::uri::Authority>()
             .ok()
@@ -1053,7 +1131,8 @@ impl AuthGate {
             });
         if self.mode == AuthMode::Open
             && !self.protected_hosts.request_is_tunneled(headers, host)
-            && (self.open_allow_remote || (address_is_loopback(peer) && local_host))
+            && (self.open_allow_remote
+                || (address_is_loopback(peer) && (local_host || valid_origin_proof)))
         {
             return GateDecision::Allow(Some(local_admin_context()));
         }
@@ -2209,6 +2288,106 @@ mod credential_store_tests {
                 .await,
             GateDecision::Allow(Some(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn authorize_push_accepts_valid_origin_proof_across_proxy_host_rewrite_and_rejects_forged(
+    ) {
+        let store = Arc::new(FakeStore {
+            row: Some(row()),
+            validate_error: None,
+            touch_error: None,
+            seen_hash: Mutex::new(None),
+            touches: Mutex::new(Vec::new()),
+        });
+        let gate = AuthGate::with_policy(
+            Arc::new(StorageAuth::with_store(store, 1)),
+            AuthMode::Open,
+            false,
+        );
+        let loopback = SocketAddr::from(([127, 0, 0, 1], 51235));
+        let nonce = "abcdef0123456789abcdef0123456789";
+        let secret = std::env::var("TOFU_PUSH_SECRET")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| DEFAULT_PUSH_PROOF_SECRET.to_owned());
+        let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).unwrap();
+        mac.update(b"push-origin-proof::");
+        mac.update(nonce.as_bytes());
+        let valid_proof = hex::encode(mac.finalize().into_bytes());
+
+        // 1. Reverse-proxied / port-forwarded browser: Origin != Host, valid proof + cookie -> Allow.
+        let mut proxied = HeaderMap::new();
+        proxied.insert(
+            http::header::ORIGIN,
+            http::header::HeaderValue::from_static("https://ide.example.com"),
+        );
+        proxied.insert(
+            http::header::COOKIE,
+            http::header::HeaderValue::from_str(&format!("{PUSH_SESSION_COOKIE}={nonce}")).unwrap(),
+        );
+        proxied.insert(
+            http::header::SEC_WEBSOCKET_PROTOCOL,
+            http::header::HeaderValue::from_str(&format!(
+                "tofu.push.v1, tofu.origin-proof.{valid_proof}"
+            ))
+            .unwrap(),
+        );
+        assert!(matches!(
+            gate.authorize_push(&proxied, loopback, "127.0.0.1:15000")
+                .await,
+            GateDecision::Allow(Some(_))
+        ));
+        // Also works when reverse proxy forwards external/LAN Host to loopback.
+        assert!(matches!(
+            gate.authorize_push(&proxied, loopback, "10.0.0.5:15000")
+                .await,
+            GateDecision::Allow(Some(_))
+        ));
+
+        // 2. Missing proof when Origin != Host -> 403 ForbiddenCrossSite.
+        let mut missing_proof = HeaderMap::new();
+        missing_proof.insert(
+            http::header::ORIGIN,
+            http::header::HeaderValue::from_static("https://evil.example.com"),
+        );
+        missing_proof.insert(
+            http::header::COOKIE,
+            http::header::HeaderValue::from_str(&format!("{PUSH_SESSION_COOKIE}={nonce}")).unwrap(),
+        );
+        assert_eq!(
+            gate.authorize_push(&missing_proof, loopback, "127.0.0.1:15000")
+                .await,
+            GateDecision::ForbiddenCrossSite
+        );
+
+        // 3. Forged proof -> 403 ForbiddenCrossSite.
+        let mut forged = proxied.clone();
+        forged.insert(
+            http::header::SEC_WEBSOCKET_PROTOCOL,
+            http::header::HeaderValue::from_str(&format!(
+                "tofu.push.v1, tofu.origin-proof.{}",
+                "0".repeat(64)
+            ))
+            .unwrap(),
+        );
+        assert_eq!(
+            gate.authorize_push(&forged, loopback, "127.0.0.1:15000")
+                .await,
+            GateDecision::ForbiddenCrossSite
+        );
+
+        // 4. Explicit Sec-Fetch-Site: cross-site -> always 403 even with proof.
+        let mut cross_fetch = proxied.clone();
+        cross_fetch.insert(
+            "sec-fetch-site",
+            http::header::HeaderValue::from_static("cross-site"),
+        );
+        assert_eq!(
+            gate.authorize_push(&cross_fetch, loopback, "127.0.0.1:15000")
+                .await,
+            GateDecision::ForbiddenCrossSite
+        );
     }
 }
 

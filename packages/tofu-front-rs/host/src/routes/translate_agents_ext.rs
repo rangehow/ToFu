@@ -19,9 +19,10 @@
 
 use crate::auth::AuthContext;
 use crate::push::hub::PushHub;
-use crate::routes::execution::{HeadlessTextRequest, HeadlessTextTarget};
+use crate::routes::execution::{HeadlessTextRequest, HeadlessTextTarget, TaskExecutionPort};
 use crate::routes::http_client::{
     request_bytes, resolve_owner_provider_target, validate_public_fetch_url_async,
+    ResolvedProviderTarget,
 };
 use crate::routes::llm_live::generate_image_for_owner;
 use crate::routes::llm_live::task_journal::TaskJournal;
@@ -691,51 +692,14 @@ async fn persist_translation_usage(
     let _ = routes.command("record.put", payload, Some(cmd_id)).await;
 }
 
-async fn translate_chunk(
-    routes: &NativeRoutes,
+async fn execute_llm_translation_target(
+    port: &dyn TaskExecutionPort,
     owner_id: i64,
     tenant: &str,
+    target: &ResolvedProviderTarget,
+    sys_prompt: &str,
     chunk: &str,
-    target_lang: &str,
-    source_lang: &str,
-    mt_cfg: Option<&MtProviderConfig>,
 ) -> Result<(String, String, TranslationUsage), TranslateError> {
-    if let Some(mt) = mt_cfg {
-        return match niutrans_translate(
-            &mt.api_url,
-            &mt.api_key,
-            &mt.app_id,
-            chunk,
-            source_lang,
-            target_lang,
-        )
-        .await
-        {
-            Ok(translated) => Ok((
-                translated,
-                format!("mt:{}", mt.provider),
-                TranslationUsage::default(),
-            )),
-            Err((true, msg)) => Err(TranslateError::Timeout(msg)),
-            Err((false, msg)) => Err(TranslateError::Upstream(msg)),
-        };
-    }
-
-    // Prefer the owner's configured "cheap" tier for translation when no
-    // explicit model was requested, falling back to the default "chat" route.
-    let target =
-        match resolve_owner_provider_target(routes, owner_id, tenant, None, None, "cheap").await {
-            Ok(target) => target,
-            Err(_) => resolve_owner_provider_target(routes, owner_id, tenant, None, None, "chat")
-                .await
-                .map_err(TranslateError::NoSlot)?,
-        };
-    let Some(port) = routes.task_execution() else {
-        return Err(TranslateError::NoSlot(
-            "Headless execution host is unavailable".to_owned(),
-        ));
-    };
-    let sys_prompt = translation_system_prompt(source_lang, target_lang);
     let req = HeadlessTextRequest {
         tenant_id: tenant.to_owned(),
         lineage: "translate_chunk".to_owned(),
@@ -748,7 +712,7 @@ async fn translate_chunk(
             api_key: target.api_key.clone(),
             extra_headers: target.extra_headers.clone(),
         },
-        system_prompt: Some(sys_prompt),
+        system_prompt: Some(sys_prompt.to_owned()),
         messages: vec![json!({ "role": "user", "content": chunk })],
         temperature: Some(0.1),
         max_output_tokens: Some(4096),
@@ -770,6 +734,112 @@ async fn translate_chunk(
         completion_tokens: resp.output_tokens.max(0) as u64,
     };
     Ok((resp.text.trim().to_owned(), resp.model, usage))
+}
+
+fn targets_differ(a: &ResolvedProviderTarget, b: &ResolvedProviderTarget) -> bool {
+    a.provider_id != b.provider_id || a.wire_model != b.wire_model || a.base_url != b.base_url
+}
+
+async fn translate_chunk(
+    routes: &NativeRoutes,
+    owner_id: i64,
+    tenant: &str,
+    chunk: &str,
+    target_lang: &str,
+    source_lang: &str,
+    mt_cfg: Option<&MtProviderConfig>,
+) -> Result<(String, String, TranslationUsage), TranslateError> {
+    let mut mt_error: Option<TranslateError> = None;
+    if let Some(mt) = mt_cfg {
+        match niutrans_translate(
+            &mt.api_url,
+            &mt.api_key,
+            &mt.app_id,
+            chunk,
+            source_lang,
+            target_lang,
+        )
+        .await
+        {
+            Ok(translated) => {
+                return Ok((
+                    translated,
+                    format!("mt:{}", mt.provider),
+                    TranslationUsage::default(),
+                ));
+            }
+            Err((true, msg)) => {
+                eprintln!(
+                    "[translate] MT provider={} timed out ({}); falling back to LLM translation route",
+                    mt.provider, msg
+                );
+                mt_error = Some(TranslateError::Timeout(msg));
+            }
+            Err((false, msg)) => {
+                eprintln!(
+                    "[translate] MT provider={} upstream failed ({}); falling back to LLM translation route",
+                    mt.provider, msg
+                );
+                mt_error = Some(TranslateError::Upstream(msg));
+            }
+        }
+    }
+
+    // Prefer the owner's configured "cheap" tier for translation when no
+    // explicit model was requested, falling back to the default "chat" route
+    // both on resolution error and on upstream execution failure when "chat"
+    // points to a distinct target.
+    let cheap_target = resolve_owner_provider_target(routes, owner_id, tenant, None, None, "cheap")
+        .await
+        .ok();
+    let chat_target =
+        resolve_owner_provider_target(routes, owner_id, tenant, None, None, "chat").await;
+    let mut candidates: Vec<ResolvedProviderTarget> = Vec::with_capacity(2);
+    if let Some(cheap) = cheap_target {
+        candidates.push(cheap);
+    }
+    if let Ok(chat) = chat_target {
+        if candidates
+            .first()
+            .is_none_or(|first| targets_differ(first, &chat))
+        {
+            candidates.push(chat);
+        }
+    } else if candidates.is_empty() {
+        return Err(mt_error.unwrap_or_else(|| TranslateError::NoSlot(chat_target.unwrap_err())));
+    }
+    let Some(port) = routes.task_execution() else {
+        return Err(mt_error.unwrap_or_else(|| {
+            TranslateError::NoSlot("Headless execution host is unavailable".to_owned())
+        }));
+    };
+    let sys_prompt = translation_system_prompt(source_lang, target_lang);
+    let mut last_err: Option<TranslateError> = mt_error;
+    for (idx, target) in candidates.iter().enumerate() {
+        match execute_llm_translation_target(
+            port.as_ref(),
+            owner_id,
+            tenant,
+            target,
+            &sys_prompt,
+            chunk,
+        )
+        .await
+        {
+            Ok(ok) => return Ok(ok),
+            Err(err) => {
+                if idx + 1 < candidates.len() {
+                    eprintln!(
+                        "[translate] tier provider={} model={} failed upstream; retrying fallback chat tier",
+                        target.provider_id, target.model_id
+                    );
+                }
+                last_err = Some(err);
+            }
+        }
+    }
+    Err(last_err
+        .unwrap_or_else(|| TranslateError::NoSlot("No translation route available".to_owned())))
 }
 
 // ── Owner-scoped Durable TranslateTaskStore (zero volatile RAM registry) ──
@@ -3017,6 +3087,23 @@ mod tests {
         let sync_json: Value = serde_json::from_slice(&sync_bytes).unwrap();
         assert_eq!(sync_json["data"]["translated"], json!("纯不翻译中文内容"));
         assert_eq!(sync_json["data"]["model"], json!("passthrough"));
+
+        // Verify targets_differ distinguishes distinct fallback tiers.
+        let cheap = ResolvedProviderTarget {
+            model_id: "cheap-m".into(),
+            wire_model: "cheap-m".into(),
+            provider_id: "p1".into(),
+            base_url: "https://a.invalid".into(),
+            protocol: "openai".into(),
+            api_key: String::new(),
+            extra_headers: Vec::new(),
+            paid_chat: None,
+        };
+        let chat_same = cheap.clone();
+        let mut chat_other = cheap.clone();
+        chat_other.wire_model = "chat-m".into();
+        assert!(!targets_differ(&cheap, &chat_same));
+        assert!(targets_differ(&cheap, &chat_other));
     }
 
     #[tokio::test]

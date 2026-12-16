@@ -3138,6 +3138,7 @@ dependencies = [
  "tofu-manager",
  "tofu-memory",
  "tofu-model-routing",
+ "tofu-project",
  "tofu-search-native",
  "tokio",
  "toml",
@@ -3209,7 +3210,6 @@ dependencies = [
  "tofu-conversation-sync",
  "tofu-core-utils",
  "tofu-db",
- "tofu-front-host",
  "tofu-harness-index",
  "tofu-knowledge-studio",
  "tofu-media-studio",
@@ -3225,8 +3225,6 @@ dependencies = [
  "tofu-runtime-ops",
  "tofu-scheduler",
  "tofu-search-native",
- "tofu-server",
- "tofu-sql-authority",
  "tofu-storage-client",
  "tofu-tasks",
  "tofu-turn-lifecycle",
@@ -3298,6 +3296,32 @@ dependencies = [
  "uuid",
  "zeroize",
  "zstd",
+]
+
+[[package]]
+name = "tofu-engine-e2e"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "libc",
+ "serde_json",
+ "sha2 0.10.9",
+ "tofu-contracts",
+ "tofu-conversation-sync",
+ "tofu-core-rs",
+ "tofu-db",
+ "tofu-front-host",
+ "tofu-knowledge-studio",
+ "tofu-orchestration",
+ "tofu-process-identity",
+ "tofu-project",
+ "tofu-research",
+ "tofu-resource-fabric",
+ "tofu-scheduler",
+ "tofu-server",
+ "tofu-sql-authority",
+ "tofu-storage-client",
+ "tokio",
 ]
 
 [[package]]

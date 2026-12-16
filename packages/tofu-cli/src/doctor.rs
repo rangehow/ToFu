@@ -652,8 +652,167 @@ fn parse_iso8601_utc_epoch(raw: &str) -> Option<f64> {
     (epoch.is_finite() && epoch > 0.0).then_some(epoch)
 }
 
+/// Resolve the effective active storage backend from live health, explicit
+/// `TOFU_STORAGE_BACKEND` config, or on-disk authority detection.
+pub fn resolve_active_storage_backend(
+    storage_reported: Option<&Map<String, Value>>,
+    ambient: &Env,
+    dotenv: &Env,
+    storage_authority: &Value,
+) -> String {
+    if let Some(live_backend) = storage_reported
+        .and_then(|s| s.get("backend"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return live_backend.to_ascii_lowercase();
+    }
+    if let Some(configured) = lookup_setting(ambient, dotenv, "TOFU_STORAGE_BACKEND") {
+        let trimmed = configured.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_ascii_lowercase();
+        }
+    }
+    storage_authority
+        .get("detectedBackend")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "uninitialized".into())
+}
+
+/// Inspect TofuDB online closed-store backup health across candidate backup roots.
+pub fn tofudb_backup_status(
+    project: &Path,
+    storage_data_dir: &Path,
+    ambient: &Env,
+    dotenv: &Env,
+) -> Value {
+    let raw_dir = lookup_setting(ambient, dotenv, "TOFU_SQLITE_SNAPSHOT_DIR").unwrap_or_default();
+    let mut configured_dir = if raw_dir.is_empty() {
+        project.join("data/backups")
+    } else {
+        PathBuf::from(&raw_dir)
+    };
+    if !configured_dir.is_absolute() {
+        configured_dir = project.join(configured_dir);
+    }
+    let max_age_hours = lookup_setting(ambient, dotenv, "TOFU_SQLITE_SNAPSHOT_MAX_AGE_HOURS")
+        .and_then(|s| s.parse::<f64>().ok())
+        .unwrap_or(26.0)
+        .clamp(1.0, 24.0 * 30.0);
+
+    let candidate_dirs = [
+        configured_dir.join("closed"),
+        configured_dir.join("tofudb/closed"),
+        storage_data_dir.join("backups/tofudb/closed"),
+        project.join("data/backups/closed"),
+        project.join("data/backups/tofudb/closed"),
+    ];
+    let now = timing::now();
+    let mut best: Option<(f64, PathBuf, Option<String>, Option<u64>, &'static str)> = None;
+    let mut seen = HashSet::new();
+    let mut snapshot_count = 0usize;
+
+    for closed_dir in candidate_dirs {
+        let canon = canonical_path(&closed_dir);
+        if !seen.insert(canon) || !closed_dir.is_dir() {
+            continue;
+        }
+        let snapshots_dir = closed_dir.join("snapshots");
+        if let Ok(entries) = fs::read_dir(&snapshots_dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with("snapshot-") && name.ends_with(".manifest") {
+                    let path = entry.path();
+                    if let Ok(meta) = fs::symlink_metadata(&path) {
+                        if meta.file_type().is_file() {
+                            snapshot_count += 1;
+                            let mtime = meta
+                                .modified()
+                                .ok()
+                                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                                .map(|d| d.as_secs_f64())
+                                .unwrap_or(0.0);
+                            if best.as_ref().is_none_or(|cur| mtime > cur.0) {
+                                best = Some((
+                                    mtime,
+                                    closed_dir.clone(),
+                                    Some(path.to_string_lossy().into_owned()),
+                                    None,
+                                    "snapshot-manifest-mtime",
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let last_epoch_path = closed_dir.join("LAST_EPOCH");
+        if let Ok(text) = fs::read_to_string(&last_epoch_path) {
+            if let Ok(parsed) = serde_json::from_str::<Value>(&text) {
+                let outcome = parsed.get("outcome").and_then(Value::as_str).unwrap_or("");
+                let manifest = parsed
+                    .get("manifest")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let manifest_exists = manifest.as_deref().is_some_and(|p| Path::new(p).is_file());
+                if outcome == "published" && manifest_exists {
+                    let finished_ts = parsed
+                        .get("finished_unix_ms")
+                        .and_then(Value::as_u64)
+                        .map(|ms| ms as f64 / 1000.0)
+                        .filter(|ts| ts.is_finite() && *ts > 0.0)
+                        .or_else(|| {
+                            fs::metadata(&last_epoch_path)
+                                .ok()
+                                .and_then(|m| m.modified().ok())
+                                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                                .map(|d| d.as_secs_f64())
+                        });
+                    if let Some(ts) = finished_ts {
+                        let seq = parsed.get("durable_sequence").and_then(Value::as_u64);
+                        if best.as_ref().is_none_or(|cur| ts >= cur.0) {
+                            best = Some((ts, closed_dir.clone(), manifest, seq, "last-epoch"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let age_hours = best
+        .as_ref()
+        .map(|item| ((now - item.0).max(0.0) / 3600.0 * 100.0).round() / 100.0);
+    json!({
+        "backend": "tofudb",
+        "snapshotCount": snapshot_count,
+        "storeDir": best.as_ref().map(|b| b.1.to_string_lossy().into_owned()),
+        "latestManifest": best.as_ref().and_then(|b| b.2.clone()),
+        "durableSequence": best.as_ref().and_then(|b| b.3),
+        "latestRecoveryPoint": best.as_ref().map(|b| b.0),
+        "latestRecoveryPointSource": best.as_ref().map(|b| b.4),
+        "latestAgeHours": age_hours,
+        "maxAgeHours": max_age_hours,
+        "fresh": age_hours.is_some_and(|h| h <= max_age_hours),
+    })
+}
+
 /// Cheap canonical SQLite backup freshness and legacy-owner inventory.
 pub fn sqlite_snapshot_status(project: &Path, ambient: &Env, dotenv: &Env) -> Value {
+    sqlite_snapshot_status_for_backend(project, ambient, dotenv, None)
+}
+
+/// Storage-aware SQLite backup status: only marks SQLite snapshots as required
+/// when the active storage backend is actually `sqlite` (never produces false
+/// positives on `tofudb` or `postgres` deployments with a leftover `tofu.db`).
+pub fn sqlite_snapshot_status_for_backend(
+    project: &Path,
+    ambient: &Env,
+    dotenv: &Env,
+    active_backend: Option<&str>,
+) -> Value {
     let deployment_mode = lookup_setting(ambient, dotenv, "TOFU_DEPLOYMENT_MODE")
         .unwrap_or_else(|| "personal".into())
         .to_ascii_lowercase();
@@ -743,9 +902,21 @@ pub fn sqlite_snapshot_status(project: &Path, ambient: &Env, dotenv: &Env) -> Va
             .then_with(|| a.3.cmp(&b.3))
     });
     let age_hours = latest.map(|item| ((now - item.0).max(0.0) / 3600.0 * 100.0).round() / 100.0);
-    let required = deployment_mode != "distributed" && db_path.is_file();
+    let backend_requires_sqlite = match active_backend.map(str::trim) {
+        Some("sqlite") => true,
+        Some("tofudb" | "postgres" | "postgresql" | "uninitialized") => false,
+        _ => true,
+    };
+    let required = deployment_mode != "distributed" && backend_requires_sqlite && db_path.is_file();
+    let skipped_reason = if !backend_requires_sqlite {
+        active_backend.map(|b| format!("active storage backend is {b}"))
+    } else {
+        None
+    };
     json!({
+        "activeBackend": active_backend,
         "required": required,
+        "skippedReason": skipped_reason,
         "destinationConfigured": !raw_dir.is_empty(),
         "databasePath": db_path.to_string_lossy(),
         "snapshotDir": snapshot_dir.to_string_lossy(),
@@ -1477,6 +1648,22 @@ pub fn git_worktree_hygiene_snapshot(project: &Path) -> Value {
         }
     };
 
+    let corrupt_refs_report =
+        tofu_project::worktree_prune::inspect_or_repair_corrupt_git_refs(project, false, None).ok();
+    let corrupt_ref_count = corrupt_refs_report
+        .as_ref()
+        .map(|r| r.corrupt_refs.len() as u64)
+        .unwrap_or(0);
+    let corrupt_ref_names: Vec<String> = corrupt_refs_report
+        .as_ref()
+        .map(|r| {
+            r.corrupt_refs
+                .iter()
+                .map(|item| item.ref_name.clone())
+                .collect()
+        })
+        .unwrap_or_default();
+
     json!({
         "available": true,
         "totalWorktrees": total,
@@ -1486,6 +1673,8 @@ pub fn git_worktree_hygiene_snapshot(project: &Path) -> Value {
         "lockedWorktrees": locked,
         "integrationWorktrees": integration,
         "mergedLinkedWorktrees": merged_linked,
+        "corruptRefCount": corrupt_ref_count,
+        "corruptRefs": corrupt_ref_names,
     })
 }
 
@@ -1616,8 +1805,30 @@ pub fn build_doctor_report(opts: &DoctorOptions) -> Value {
     let (legacy_cron, manager_cron) = read_recovery_cron();
     let memory = cgroup_memory_snapshot(lock.i64_of("pid"));
     let disk = disk_snapshot(&project);
-    let snapshot = sqlite_snapshot_status(&project, &ambient, &dotenv);
     let storage_authority = storage_authority_probe(&project, &storage_data_dir);
+    let storage_reported_for_backup = api_health.get("storage").and_then(Value::as_object);
+    let active_storage_backend = resolve_active_storage_backend(
+        storage_reported_for_backup,
+        &ambient,
+        &dotenv,
+        &storage_authority,
+    );
+    let snapshot = sqlite_snapshot_status_for_backend(
+        &project,
+        &ambient,
+        &dotenv,
+        Some(&active_storage_backend),
+    );
+    let tofudb_backup = if active_storage_backend == "tofudb" {
+        Some(tofudb_backup_status(
+            &project,
+            &storage_data_dir,
+            &ambient,
+            &dotenv,
+        ))
+    } else {
+        None
+    };
     let git_worktrees = git_worktree_hygiene_snapshot(&project);
     let frontend_assets = frontend_assets_hygiene_snapshot(&project);
 
@@ -1904,6 +2115,27 @@ pub fn build_doctor_report(opts: &DoctorOptions) -> Value {
                     msg,
                     Some("run/repair the Database Backup schedule and verify its destination"),
                 );
+            } else if let Some(tdb) = &tofudb_backup {
+                let tofudb_present = storage_authority["tofudbPresent"]
+                    .as_bool()
+                    .unwrap_or(false);
+                if tofudb_present && !tdb["fresh"].as_bool().unwrap_or(false) {
+                    let msg = if let Some(age) = tdb["latestAgeHours"].as_f64() {
+                        format!(
+                            "TofuDB online backup is stale ({age:.1}h > {:.1}h)",
+                            tdb["maxAgeHours"].as_f64().unwrap_or(26.0)
+                        )
+                    } else {
+                        "no verified TofuDB online backup was found".into()
+                    };
+                    push_finding(
+                        &mut findings,
+                        "tofudb_backup_missing_or_stale",
+                        "warning",
+                        msg,
+                        Some("trigger/verify TofuDB online backup under data/backups/closed"),
+                    );
+                }
             }
         }
     }
@@ -1968,6 +2200,18 @@ pub fn build_doctor_report(opts: &DoctorOptions) -> Value {
                     "Git repository has {linked} linked worktree(s) ({merged} already merged into HEAD, {missing} missing, {prunable} prunable, {integration} under data/integration/worktrees)"
                 ),
                 Some("tofu project prune-worktrees --dry-run"),
+            );
+        }
+        let corrupt_refs = git_worktrees["corruptRefCount"].as_u64().unwrap_or(0);
+        if corrupt_refs > 0 {
+            push_finding(
+                &mut findings,
+                "corrupt_git_refs",
+                "warning",
+                format!(
+                    "Git repository has {corrupt_refs} 0-byte corrupt loose ref(s)/reflog(s) that block `git gc`"
+                ),
+                Some("tofu project prune-worktrees --apply"),
             );
         }
     }
@@ -2054,9 +2298,11 @@ pub fn build_doctor_report(opts: &DoctorOptions) -> Value {
         "lock": Value::Object(lock),
         "storageLease": Value::Object(storage_lease),
         "storageAuthority": storage_authority,
+        "activeStorageBackend": active_storage_backend,
         "memory": memory,
         "disk": disk,
         "snapshot": snapshot,
+        "tofudbBackup": tofudb_backup,
         "gitWorktrees": git_worktrees,
         "frontendAssets": frontend_assets,
         "legacyGuardDisabled": guard_flag_disabled,
@@ -2418,5 +2664,68 @@ mod tests {
         assert_eq!(snap["missingWorktrees"], 1, "{snap}");
         assert_eq!(snap["integrationWorktrees"], 1, "{snap}");
         assert_eq!(snap["mergedLinkedWorktrees"], 1, "{snap}");
+        assert_eq!(snap["corruptRefCount"], 0, "{snap}");
+
+        // Plant a 0-byte corrupt loose ref and verify doctor detects it.
+        let corrupt_ref = root.join(".git/refs/heads/worker/asgn-zero");
+        fs::create_dir_all(corrupt_ref.parent().unwrap()).unwrap();
+        fs::write(&corrupt_ref, b"").unwrap();
+        let snap2 = git_worktree_hygiene_snapshot(root);
+        assert_eq!(snap2["corruptRefCount"], 1, "{snap2}");
+        assert_eq!(
+            snap2["corruptRefs"],
+            json!(["refs/heads/worker/asgn-zero"]),
+            "{snap2}"
+        );
+    }
+
+    #[test]
+    fn sqlite_snapshot_status_is_storage_backend_aware_and_tracks_tofudb_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let data_dir = root.join("data");
+        fs::create_dir_all(data_dir.join("tofudb-authority")).unwrap();
+        fs::write(data_dir.join("tofudb-authority/CONTROL"), b"ok").unwrap();
+        // Leftover legacy SQLite file from before cutover:
+        fs::write(data_dir.join("tofu.db"), b"legacy-sqlite").unwrap();
+
+        let empty = Env::new();
+        let auth = storage_authority_probe(root, &data_dir);
+        assert_eq!(auth["detectedBackend"], "tofudb");
+
+        let active = resolve_active_storage_backend(None, &empty, &empty, &auth);
+        assert_eq!(active, "tofudb");
+
+        // When tofudb is active, SQLite snapshot must NOT be required.
+        let sqlite_snap = sqlite_snapshot_status_for_backend(root, &empty, &empty, Some(&active));
+        assert_eq!(sqlite_snap["required"], false, "{sqlite_snap}");
+        assert_eq!(sqlite_snap["activeBackend"], "tofudb", "{sqlite_snap}");
+
+        // When sqlite is explicitly active, SQLite snapshot IS required.
+        let sqlite_active_snap =
+            sqlite_snapshot_status_for_backend(root, &empty, &empty, Some("sqlite"));
+        assert_eq!(sqlite_active_snap["required"], true, "{sqlite_active_snap}");
+
+        // Fresh TofuDB closed-store LAST_EPOCH + manifest reports fresh=true.
+        let closed = data_dir.join("backups/closed");
+        let snaps = closed.join("snapshots");
+        fs::create_dir_all(&snaps).unwrap();
+        let manifest_path = snaps.join("snapshot-0000000000000001-aaaa.manifest");
+        fs::write(&manifest_path, b"{}\n").unwrap();
+        let now_ms = (timing::now() * 1000.0) as u64;
+        fs::write(
+            closed.join("LAST_EPOCH"),
+            json!({
+                "outcome": "published",
+                "finished_unix_ms": now_ms,
+                "durable_sequence": 42,
+                "manifest": manifest_path.to_string_lossy(),
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let tdb = tofudb_backup_status(root, &data_dir, &empty, &empty);
+        assert_eq!(tdb["fresh"], true, "{tdb}");
+        assert_eq!(tdb["durableSequence"], 42, "{tdb}");
     }
 }

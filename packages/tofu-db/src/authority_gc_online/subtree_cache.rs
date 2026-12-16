@@ -399,9 +399,13 @@ impl SubtreeMarkStore {
                 ..OpenRequest::default()
             },
         )?;
+        let next_id = Uuid::new_v4();
         let temp_path = self
             .directory
-            .join(format!(".run-new-subtree-{}", self.instance_id.simple()));
+            .join(format!(".run-new-subtree-{}", next_id.simple()));
+        let next_path = self
+            .directory
+            .join(format!("run-subtree-{}.mark", next_id.simple()));
         let _ = self.vfs.remove_file(&temp_path);
         let mut dest = self.vfs.open(
             &temp_path,
@@ -441,8 +445,18 @@ impl SubtreeMarkStore {
         drop(source);
         sync_all_barrier(dest.as_mut())?;
         drop(dest);
-        self.vfs.rename(&temp_path, &self.path)?;
+        // Publish to a fresh generation path so `rename` never overwrites an
+        // existing destination (portable across POSIX and `DeterministicVfs`),
+        // then unlink the superseded generation.
+        self.vfs.rename(&temp_path, &next_path)?;
         sync_directory_barrier(self.vfs.as_ref(), &self.directory)?;
+        let old_path = std::mem::replace(&mut self.path, next_path);
+        self.instance_id = next_id;
+        match self.vfs.remove_file(&old_path) {
+            Ok(()) => sync_directory_barrier(self.vfs.as_ref(), &self.directory)?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
 
         for (key, offset) in new_offsets {
             if let Some(entry) = self.entries.get_mut(&key) {

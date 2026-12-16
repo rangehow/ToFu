@@ -390,8 +390,10 @@ fn new_sync_lineage_epoch() -> u64 {
 fn decode_counter(value: Option<Vec<u8>>, name: &str) -> io::Result<u64> {
     match value {
         None => Ok(0),
-        Some(value) if value.len() == 8 => Ok(u64::from_le_bytes(value.try_into().unwrap())),
-        Some(_) => Err(invalid_data(name)),
+        Some(value) => {
+            let bytes: [u8; 8] = value.try_into().map_err(|_| invalid_data(name))?;
+            Ok(u64::from_le_bytes(bytes))
+        }
     }
 }
 

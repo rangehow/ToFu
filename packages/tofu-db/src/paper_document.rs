@@ -345,8 +345,8 @@ fn account_registration(
     let mut counts = match db.entity_get(tx, &key)? {
         None => [0u64; 2],
         Some(raw) if raw.len() == 16 => [
-            u64::from_be_bytes(raw[..8].try_into().unwrap()),
-            u64::from_be_bytes(raw[8..].try_into().unwrap()),
+            u64::from_be_bytes(raw[..8].try_into().map_err(|_| corrupt())?),
+            u64::from_be_bytes(raw[8..].try_into().map_err(|_| corrupt())?),
         ],
         _ => return Err(corrupt()),
     };
@@ -442,7 +442,10 @@ pub fn execute(
             if research {
                 source = research_source(db, tx, source)?;
             }
-            let supplied = source.as_object_mut().unwrap().remove("document_id");
+            let supplied = source
+                .as_object_mut()
+                .ok_or_else(|| invalid("paper document source must be an object"))?
+                .remove("document_id");
             let key = format!("{owner}:{}", binding(&source)?);
             if let Some(existing) = get(db, tx, SOURCE, &key)? {
                 let id = existing["document_id"].as_str().ok_or_else(corrupt)?;
@@ -499,7 +502,10 @@ pub fn execute(
         }
         Operation::Resolve => {
             let mut result = Vec::new();
-            for source in p["sources"].as_array().unwrap() {
+            let sources = p["sources"]
+                .as_array()
+                .ok_or_else(|| invalid("paper source lookup requires an array"))?;
+            for source in sources {
                 result.push(
                     get(db, tx, SOURCE, &format!("{owner}:{}", binding(source)?))?
                         .map_or(Value::Null, |row| row["document_id"].clone()),
@@ -557,11 +563,14 @@ pub fn execute(
                         row.completed_published = false;
                         put(db, tx, DOCUMENT, &key, &row, now)?;
                     }
+                    let current_key = current_key
+                        .as_deref()
+                        .ok_or_else(|| invalid("missing paper document conversation key"))?;
                     put(
                         db,
                         tx,
                         CURRENT,
-                        current_key.as_ref().unwrap(),
+                        current_key,
                         &json!({"document_id":row.document_id}),
                         now,
                     )?;
@@ -730,12 +739,10 @@ fn reading(
     if !same_writer && row.reading_revision != expected {
         return Err(conflict("reading position changed in another viewer"));
     }
-    retained::read_document_receipt(
-        db,
-        tx,
-        &row.document_id,
-        state["build_id"].as_str().unwrap(),
-    )?;
+    let build_id = state["build_id"]
+        .as_str()
+        .ok_or_else(|| invalid("invalid reading build identity"))?;
+    retained::read_document_receipt(db, tx, &row.document_id, build_id)?;
     row.reading = Some(state.clone());
     row.reading_revision = row.reading_revision.checked_add(1).ok_or_else(corrupt)?;
     row.reading_writer_id = Some(writer.into());

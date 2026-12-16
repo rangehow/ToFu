@@ -3006,8 +3006,11 @@ impl Engine {
             references[position] = replacement_reference;
             (Some(replacement_id), replacement_file_bytes)
         };
-        let manifest_block_id =
-            self.publish_payload_manifest(PayloadManifest::new(references)?, &[])?;
+        let manifest_block_id = self.publish_payload_manifest_with_gc_notify(
+            PayloadManifest::new(references)?,
+            &[],
+            false,
+        )?;
         let retired_file_bytes = self
             .blocks
             .payload_segment_store()?
@@ -3231,8 +3234,11 @@ impl Engine {
                 (None, 0)
             }
         };
-        let manifest_block_id =
-            self.publish_payload_manifest(PayloadManifest::new(references)?, &[])?;
+        let manifest_block_id = self.publish_payload_manifest_with_gc_notify(
+            PayloadManifest::new(references)?,
+            &[],
+            false,
+        )?;
         let retired_file_bytes = self
             .blocks
             .payload_segment_store()?
@@ -3280,22 +3286,36 @@ impl Engine {
             .payload_manifest
             .as_ref()
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no payload manifest"))?;
-        let mut positions = Vec::with_capacity(victims.len());
+        let segment_positions: std::collections::HashMap<Uuid, usize> = current
+            .segments
+            .iter()
+            .enumerate()
+            .map(|(index, reference)| (reference.segment_id, index))
+            .collect();
+        let mut first = usize::MAX;
+        let mut victim_ids = std::collections::HashSet::with_capacity(victims.len());
         for victim in victims {
-            let position = current
-                .segments
-                .iter()
-                .position(|reference| reference.segment_id == victim.segment_id)
-                .ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::NotFound, "payload segment is not current")
-                })?;
+            let Some(&position) = segment_positions.get(&victim.segment_id) else {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "payload segment is not current",
+                ));
+            };
             if &current.segments[position] != victim {
                 return Err(io::Error::new(
                     io::ErrorKind::WouldBlock,
                     "payload segment catalog moved during the consolidation",
                 ));
             }
-            positions.push(position);
+            if first == usize::MAX {
+                first = position;
+            }
+            if !victim_ids.insert(victim.segment_id) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "segment consolidation victims must be distinct",
+                ));
+            }
         }
         let store = self.blocks.payload_segment_store()?;
         let mut all_excluded_are_clean = true;
@@ -3341,19 +3361,35 @@ impl Engine {
                 "consolidation replacement requires retained blocks",
             ));
         }
-        let first = positions[0];
-        let mut references = current.segments.clone();
-        // Remove victims back-to-front so positions stay valid.
-        let mut sorted_positions = positions.clone();
-        sorted_positions.sort_unstable_by(|a, b| b.cmp(a));
-        for position in sorted_positions {
-            references.remove(position);
+        let mut references = Vec::with_capacity(
+            current
+                .segments
+                .len()
+                .saturating_sub(victim_ids.len())
+                .saturating_add(usize::from(replacement.is_some())),
+        );
+        let mut inserted_replacement = false;
+        for (index, reference) in current.segments.iter().enumerate() {
+            if index == first {
+                if let Some(built) = replacement {
+                    references.push(built);
+                    inserted_replacement = true;
+                }
+            }
+            if !victim_ids.contains(&reference.segment_id) {
+                references.push(*reference);
+            }
         }
-        if let Some(reference) = replacement {
-            references.insert(first.min(references.len()), reference);
+        if !inserted_replacement {
+            if let Some(built) = replacement {
+                references.push(built);
+            }
         }
-        let manifest_block_id =
-            self.publish_payload_manifest(PayloadManifest::new(references)?, &[])?;
+        let manifest_block_id = self.publish_payload_manifest_with_gc_notify(
+            PayloadManifest::new(references)?,
+            &[],
+            false,
+        )?;
         // Both CONTROL slots now name the new catalog, but readers off this
         // mutex may still hold a victim's index or a pre-publication catalog
         // view; park the victims behind the retirement floor like every
@@ -3419,7 +3455,8 @@ impl Engine {
         let mut references = existing_segments.to_vec();
         references.push(built_reference);
         let manifest = PayloadManifest::new(references)?;
-        let manifest_block_id = self.publish_payload_manifest(manifest, sorted_ids)?;
+        let manifest_block_id =
+            self.publish_payload_manifest_with_gc_notify(manifest, sorted_ids, false)?;
         Ok(PayloadCompactionMetrics {
             segment_id: built_reference.segment_id,
             blocks_packed: sorted_ids.len() as u32,
@@ -3480,6 +3517,15 @@ impl Engine {
         manifest: PayloadManifest,
         forbidden_loose_removals: &[BlockId],
     ) -> io::Result<BlockId> {
+        self.publish_payload_manifest_with_gc_notify(manifest, forbidden_loose_removals, true)
+    }
+
+    fn publish_payload_manifest_with_gc_notify(
+        &mut self,
+        manifest: PayloadManifest,
+        forbidden_loose_removals: &[BlockId],
+        notify_gc: bool,
+    ) -> io::Result<BlockId> {
         let _timer = crate::fsync_stats::StageTimer::new(crate::fsync_stats::STAGE_CATALOG_PUBLISH);
         let encoded = manifest.encode()?;
         let manifest_block_id = BlockId::for_payload(&encoded);
@@ -3496,7 +3542,7 @@ impl Engine {
         {
             let _timer =
                 crate::fsync_stats::StageTimer::new(crate::fsync_stats::STAGE_CATALOG_WRITE);
-            self.blocks.put_loose(&encoded)?;
+            self.blocks.put_loose_with_gc_notify(&encoded, notify_gc)?;
         }
         let next =
             ControlState {
@@ -3511,7 +3557,13 @@ impl Engine {
         self.control_dirty = false;
         let install_timer =
             crate::fsync_stats::StageTimer::new(crate::fsync_stats::STAGE_CATALOG_INSTALL);
-        if let Err(error) = self.blocks.install_payload_manifest(manifest.clone()) {
+        let install_result = if notify_gc {
+            self.blocks.install_payload_manifest(manifest.clone())
+        } else {
+            self.blocks
+                .install_payload_manifest_from_online_gc(manifest.clone())
+        };
+        if let Err(error) = install_result {
             self.restart_required
                 .store(true, std::sync::atomic::Ordering::Relaxed);
             return Err(error);
@@ -4500,7 +4552,12 @@ impl Engine {
                 "background publication owns materialization; rotation deferred",
             ));
         }
-        let sealed = snapshot.sealed_log.as_ref().unwrap();
+        let sealed = snapshot.sealed_log.as_ref().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "checkpoint snapshot missing sealed WAL",
+            )
+        })?;
         if self.state.sealed_log.as_ref() != Some(sealed) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -5512,7 +5569,13 @@ pub(crate) fn encode_rotation_segments(
             segments,
         };
         let manifest_pages = manifest.encode_pages()?;
-        let manifest_id = BlockId::for_payload(manifest_pages.last().unwrap());
+        let last_page = manifest_pages.last().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "encoded history manifest produced no pages",
+            )
+        })?;
+        let manifest_id = BlockId::for_payload(last_page);
         Some(Box::new((manifest, manifest_pages, manifest_id)))
     } else {
         None

@@ -170,7 +170,9 @@ pub(super) fn materialize(
     }
     // Splice the validated source bytes without allocating and re-encoding its
     // potentially large payload. This is the former public envelope verbatim.
-    let fields: &Map<String, Value> = envelope.as_object().unwrap();
+    let fields: &Map<String, Value> = envelope
+        .as_object()
+        .ok_or_else(|| invalid_data("attempt sync envelope is malformed"))?;
     let mut output = Vec::with_capacity(raw.len().saturating_add(source.len()));
     output.push(b'{');
     for (index, (field, value)) in fields.iter().enumerate() {

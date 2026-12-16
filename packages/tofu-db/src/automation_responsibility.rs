@@ -173,11 +173,13 @@ pub(crate) fn reserve(
                 let head = json!({"format":STORAGE_FORMAT,"owner":owner,"projectPath":project,"state":state});
                 put(db, tx, HEADS, &key, &head, head_version, now)?;
                 for change in changes {
-                    let logical_key = format!(
-                        "{key}:{}:{}",
-                        change["collection"].as_str().unwrap(),
-                        change["id"].as_str().unwrap()
-                    );
+                    let collection = change["collection"].as_str().ok_or_else(|| {
+                        integrity("Project history change is missing its collection")
+                    })?;
+                    let change_id = change["id"]
+                        .as_str()
+                        .ok_or_else(|| integrity("Project history change is missing its id"))?;
+                    let logical_key = format!("{key}:{collection}:{change_id}");
                     put(db, tx, DOCUMENTS, &logical_key, &change["value"], 0, now)?;
                 }
                 record

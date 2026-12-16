@@ -116,15 +116,16 @@ fn current_creator_evidence(
     if !permits_timer_creator_evidence(conversation, &settings) {
         return Ok(None);
     }
-    let read = json!({
-        "namespace":CREATOR_EVIDENCE_NAMESPACE,"key":format!("{owner}:{timer}"),
-    });
-    let record = super::core::records::record_get_owned(session, read.as_object().unwrap())?;
+    let read = Payload::from_iter([
+        ("namespace".into(), json!(CREATOR_EVIDENCE_NAMESPACE)),
+        ("key".into(), json!(format!("{owner}:{timer}"))),
+    ]);
+    let record = super::core::records::record_get_owned(session, &read)?;
     if record.is_null() {
         return Ok(None);
     }
     let evidence = &record["value"];
-    if !matches_timer_creator_evidence(document.as_object().unwrap(), evidence) {
+    if !document.as_object().is_some_and(|doc| matches_timer_creator_evidence(doc, evidence)) {
         return fail("database_integrity", "Timer creator evidence identity mismatch");
     }
     Ok(Some(evidence.clone()))
@@ -332,13 +333,18 @@ fn timer_create_literal(session: &Session<'_>, payload: &Payload, creation: &Val
     }
     let now = tofu_contracts::utc::format_utc_iso8601(super::core::records::now_ms() / 1000);
     let fields = request.storage_fields(owner as u64, &now);
-    let receipt = timer_create(session, fields.as_object().unwrap())?;
+    let Some(fields_obj) = fields.as_object() else {
+        return fail("database_integrity", "Timer creation fields must be an object");
+    };
+    let receipt = timer_create(session, fields_obj)?;
     if let Some(evidence) = evidence {
-        let record = json!({
-            "namespace":CREATOR_EVIDENCE_NAMESPACE,"key":format!("{owner}:{}", request.timer_id),
-            "expected_version":0,"value":evidence,
-        });
-        super::core::records::record_put_owned(session, record.as_object().unwrap())?;
+        let record = Payload::from_iter([
+            ("namespace".into(), json!(CREATOR_EVIDENCE_NAMESPACE)),
+            ("key".into(), json!(format!("{owner}:{}", request.timer_id))),
+            ("expected_version".into(), json!(0)),
+            ("value".into(), evidence),
+        ]);
+        super::core::records::record_put_owned(session, &record)?;
     }
     Ok(receipt)
 }
@@ -616,7 +622,10 @@ fn start_paid_check(session: &Session<'_>, payload: &Payload, value: &Value) -> 
         return fail("database_forbidden", "Timer lost its exact active owner and instruction");
     }
     super::identity::require_active_wallet_owner(session, &payer.wallet, owner)?;
-    let terms = verified_timer_price(session, owner, payer.price.as_ref().unwrap())?;
+    let Some(price) = payer.price.as_ref() else {
+        return fail("database_protocol_error", "Paid timer check requires a price witness");
+    };
+    let terms = verified_timer_price(session, owner, price)?;
     if !super::billing::timer_check_has_funds(session, &payer.wallet, terms.held_micro)? {
         return Ok(json!({"outcome":"insufficient_funds"}));
     }
@@ -642,8 +651,8 @@ fn verified_timer_price(
     if !price.tenant_label.is_empty() {
         return fail("database_forbidden", "Timer model price escaped the SQLite owner");
     }
-    let lookup = json!({"owner_user_id":owner,"tenant_id":""});
-    let catalog = (super::registry()["model_routing.get"].handler)(session, lookup.as_object().unwrap())?;
+    let lookup = Payload::from_iter([("owner_user_id".into(), json!(owner)), ("tenant_id".into(), json!(""))]);
+    let catalog = (super::registry()["model_routing.get"].handler)(session, &lookup)?;
     let Some(terms) = price.verified_terms(&catalog, owner as u64) else {
         return fail("database_forbidden", "Timer model price changed or is unavailable");
     };
@@ -758,15 +767,27 @@ fn commit_immediate_check(
         super::worker_jobs::start_timer_check(session, owner, &id, request.poll_count, &request.worker_id, None)?;
     let poll_time =
         if request.due { tofu_contracts::utc::format_timestamp_millis(now_ms) } else { request.now.clone() };
-    let body = json!({
-        "timer_id":id, "user_id":owner, "poll_time":poll_time,
-        "poll_id":evaluation_poll_id(&id, request.poll_count), "decision":decision,
-        "reason":reason, "tier":"code", "predicate_matched":i64::from(ready),
-        "evaluation":{"poll_count":request.poll_count,
-            "worker_claim":{"worker_id":evaluation.worker_claim.worker_id,
-                "fencing_token":evaluation.worker_claim.fencing_token}},
-    });
-    timer_poll_commit(session, body.as_object().unwrap())?;
+    let body = Payload::from_iter([
+        ("timer_id".into(), json!(&id)),
+        ("user_id".into(), json!(owner)),
+        ("poll_time".into(), json!(poll_time)),
+        ("poll_id".into(), json!(evaluation_poll_id(&id, request.poll_count))),
+        ("decision".into(), json!(decision)),
+        ("reason".into(), json!(reason)),
+        ("tier".into(), json!("code")),
+        ("predicate_matched".into(), json!(i64::from(ready))),
+        (
+            "evaluation".into(),
+            json!({
+                "poll_count": request.poll_count,
+                "worker_claim": {
+                    "worker_id": evaluation.worker_claim.worker_id,
+                    "fencing_token": evaluation.worker_claim.fencing_token,
+                },
+            }),
+        ),
+    ]);
+    timer_poll_commit(session, &body)?;
     Ok(json!({"outcome":decision,"reason":reason,"poll_count":request.poll_count + 1}))
 }
 

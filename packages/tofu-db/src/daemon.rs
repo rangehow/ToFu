@@ -795,14 +795,17 @@ pub fn serve_supervised<R: Read + Send + 'static, W: Write>(
         Some(fastpath) => match fastpath.prepare(config.at_rest_key.clone()) {
             Ok(lease) => Some(lease),
             Err(error) => {
-                let declined = config.fastpath_admission
+                let refusal = if config.fastpath_admission
                     == crate::fastpath::FastpathAdmission::Auto
                     && !crate::fastpath::relocation_is_fenced(&config.data_dir)
-                    && crate::fastpath::admission_refusal(&error).is_some();
-                if !declined {
+                {
+                    crate::fastpath::admission_refusal(&error)
+                } else {
+                    None
+                };
+                let Some(refusal) = refusal else {
                     return Err(error);
-                }
-                let refusal = crate::fastpath::admission_refusal(&error).unwrap();
+                };
                 // Bounded: the whole readiness line must stay within its cap.
                 let declined = serde_json::json!({
                     "reason": refusal.reason,

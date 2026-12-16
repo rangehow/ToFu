@@ -176,7 +176,9 @@ pub(in super::super) fn compile_timer(
             let fields = creation.storage_fields(owner_user_id, &now);
             crate::timer::Request::CreateLiteral {
                 document: timer_create_document(
-                    fields.as_object().unwrap(),
+                    fields
+                        .as_object()
+                        .ok_or(SemanticExecutionError::InvalidPayload)?,
                     &creation.timer_id,
                     owner_user_id,
                 )?,

@@ -640,11 +640,14 @@ fn cutover(session: &Session<'_>, owner: i64, project: &str, key: &str) -> OpRes
                 }
             }
         }
-        let payload = json!({
-            "user_id":owner,"project_path":project,"expected_revision":write.expected_version,
-            "head":write.value,"changes":plan.changes,
-        });
-        commit(session, payload.as_object().unwrap())?;
+        let payload = Payload::from_iter([
+            ("user_id".into(), json!(owner)),
+            ("project_path".into(), json!(project)),
+            ("expected_revision".into(), json!(write.expected_version)),
+            ("head".into(), write.value),
+            ("changes".into(), json!(plan.changes)),
+        ]);
+        commit(session, &payload)?;
     }
     Ok(json!({"ready":plan.ready}))
 }

@@ -477,10 +477,10 @@ fn read_count(
     database
         .entity_get(tx, &key)?
         .map(|raw| {
-            if raw.len() != 8 {
-                return Err(invalid_data("orchestration count is malformed"));
-            }
-            Ok(u64::from_be_bytes(raw.try_into().unwrap()))
+            let bytes: [u8; 8] = raw
+                .try_into()
+                .map_err(|_| invalid_data("orchestration count is malformed"))?;
+            Ok(u64::from_be_bytes(bytes))
         })
         .transpose()
         .map(|value| value.unwrap_or(0))

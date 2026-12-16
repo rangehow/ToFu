@@ -308,13 +308,17 @@ fn unique_index(
 fn alias_date_token_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?:^|[^a-z0-9])(20\d{6}|\d{6}|20\d{2}|0\d{3})(?:[^a-z0-9]|$)").unwrap()
+        Regex::new(r"(?:^|[^a-z0-9])(20\d{6}|\d{6}|20\d{2}|0\d{3})(?:[^a-z0-9]|$)")
+            .expect("static alias date token regex")
     })
 }
 
 fn alias_quant_suffix_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?i)[-.](?:fp8|fp16|fp32|bf16|int4|int8|awq|gptq)$").unwrap())
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)[-.](?:fp8|fp16|fp32|bf16|int4|int8|awq|gptq)$")
+            .expect("static alias quant suffix regex")
+    })
 }
 
 fn alias_survivor_rank(row: &Map<String, Value>) -> (i32, isize, String) {
@@ -408,7 +412,9 @@ fn merge_trained_model_alias_rows(
                 max_qual = max_qual.max(q);
             }
         }
-        let survivor_row = model_by_ref.get_mut(&survivor).unwrap();
+        let Some(survivor_row) = model_by_ref.get_mut(&survivor) else {
+            continue;
+        };
         survivor_row.insert(
             "capabilities".into(),
             Value::Array(caps_set.into_iter().map(Value::String).collect()),
@@ -938,7 +944,9 @@ pub fn normalize_document(
         if canonical == r || model_by_ref.contains_key(&canonical) {
             continue;
         }
-        let mut row = model_by_ref.remove(&r).unwrap();
+        let Some(mut row) = model_by_ref.remove(&r) else {
+            continue;
+        };
         row.insert("model_id".into(), Value::String(bare.clone()));
         if row.get("display_name").and_then(Value::as_str) == Some(r.model_id.as_str()) {
             row.insert("display_name".into(), Value::String(bare));

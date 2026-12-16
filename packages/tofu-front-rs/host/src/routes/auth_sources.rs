@@ -71,9 +71,9 @@ fn proxy_hostname(proxy: &str) -> String {
     "(set)".to_owned()
 }
 
-fn load_legacy_knowledge_domains(routes: &NativeRoutes) -> HashSet<String> {
-    let path = routes.config_dir().join("site_knowledge.json");
-    let Ok(text) = std::fs::read_to_string(path) else {
+async fn load_legacy_knowledge_domains_async(config_dir: PathBuf) -> HashSet<String> {
+    let path = config_dir.join("site_knowledge.json");
+    let Ok(text) = tokio::fs::read_to_string(path).await else {
         return HashSet::new();
     };
     let Ok(val) = serde_json::from_str::<Value>(&text) else {
@@ -94,13 +94,12 @@ fn load_legacy_knowledge_domains(routes: &NativeRoutes) -> HashSet<String> {
     out
 }
 
-fn read_merged_rows(
-    routes: &NativeRoutes,
+async fn read_merged_rows_async(
+    path: PathBuf,
     catalog: &[Map<String, Value>],
 ) -> Vec<Map<String, Value>> {
-    let path = store_path(routes);
     let mut rows: Vec<Map<String, Value>> = Vec::new();
-    if let Ok(text) = std::fs::read_to_string(&path) {
+    if let Ok(text) = tokio::fs::read_to_string(&path).await {
         if let Ok(Value::Object(store)) = serde_json::from_str::<Value>(&text) {
             if let Some(arr) = store.get("sources").and_then(Value::as_array) {
                 for item in arr {
@@ -451,7 +450,7 @@ pub async fn handle(
     // GET /api/v4/auth-sources
     if path == "/api/v4/auth-sources" && matches!(method, &Method::GET | &Method::HEAD) {
         let catalog = pack_auth_catalog(routes);
-        let mut rows = read_merged_rows(routes, &catalog);
+        let mut rows = read_merged_rows_async(store_path(routes), &catalog).await;
         rows.sort_by(|a, b| {
             let a_en = a.get("enabled").and_then(Value::as_bool).unwrap_or(false);
             let b_en = b.get("enabled").and_then(Value::as_bool).unwrap_or(false);
@@ -467,7 +466,7 @@ pub async fn handle(
                 .unwrap_or("");
             (!a_en).cmp(&(!b_en)).then_with(|| a_lbl.cmp(b_lbl))
         });
-        let knowledge_domains = load_legacy_knowledge_domains(routes);
+        let knowledge_domains = load_legacy_knowledge_domains_async(routes.config_dir()).await;
         let projected: Vec<Value> = rows
             .iter()
             .map(|r| {
@@ -502,7 +501,7 @@ pub async fn handle(
                         return Some(v4_unauthorized(method, path, request_id));
                     };
                     let catalog = pack_auth_catalog(routes);
-                    let rows = read_merged_rows(routes, &catalog);
+                    let rows = read_merged_rows_async(store_path(routes), &catalog).await;
                     let spec = find_spec(&domain, &catalog, &rows);
                     let fields: Vec<_> = spec
                         .get("fields")
@@ -710,7 +709,7 @@ pub async fn handle(
             };
 
         let catalog = pack_auth_catalog(routes);
-        let existing_rows = read_merged_rows(routes, &catalog);
+        let existing_rows = read_merged_rows_async(store_path(routes), &catalog).await;
         if let Some(ref cookies) = parsed_cookies {
             if !cookies.is_empty() {
                 let spec_fields: Vec<Value> = normalized_fields.clone().unwrap_or_else(|| {
@@ -737,11 +736,12 @@ pub async fn handle(
         let dom_clone = dom.clone();
         type UpsertResult =
             Result<(Option<Value>, (Map<String, Value>, Vec<Map<String, Value>>)), String>;
-        let res = update_json_file_atomic(
-            &spath,
-            json!({ "version": STORE_VERSION, "sources": [] }),
-            false,
-            move |current| -> UpsertResult {
+        let res = crate::spawn_blocking(move || {
+            update_json_file_atomic(
+                &spath,
+                json!({ "version": STORE_VERSION, "sources": [] }),
+                false,
+                move |current| -> UpsertResult {
                 let mut rows: Vec<Map<String, Value>> = current
                     .as_object()
                     .and_then(|o| o.get("sources"))
@@ -874,10 +874,12 @@ pub async fn handle(
                 });
                 Ok((Some(next), (snapshot, rows)))
             },
-        );
+        )
+        })
+        .await;
 
         match res {
-            Ok((snapshot, all_rows)) => {
+            Ok(Ok((snapshot, all_rows))) => {
                 let redacted = redact_row(&snapshot, &catalog, &all_rows);
                 return Some(v4_json_response(
                     method,
@@ -886,10 +888,10 @@ pub async fn handle(
                     request_id,
                 ));
             }
-            Err(JsonFileError::Mutator(msg)) => {
+            Ok(Err(JsonFileError::Mutator(msg))) => {
                 return Some(v4_bad_request(method, &msg, path, request_id));
             }
-            Err(_) => {
+            Ok(Err(_)) | Err(_) => {
                 return Some(v4_internal_error(
                     method,
                     "Failed to persist auth source",
@@ -924,11 +926,12 @@ pub async fn handle(
                     let dom = normalize_domain(&domain);
                     let catalog = pack_auth_catalog(routes);
                     let spath = store_path(routes);
-                    let res = update_json_file_atomic(
-                        &spath,
-                        json!({ "version": STORE_VERSION, "sources": [] }),
-                        false,
-                        move |current| -> Result<(Option<Value>, bool), String> {
+                    let res = crate::spawn_blocking(move || {
+                        update_json_file_atomic(
+                            &spath,
+                            json!({ "version": STORE_VERSION, "sources": [] }),
+                            false,
+                            move |current| -> Result<(Option<Value>, bool), String> {
                             let mut rows: Vec<Map<String, Value>> = current
                                 .as_object()
                                 .and_then(|o| o.get("sources"))
@@ -983,9 +986,11 @@ pub async fn handle(
                             });
                             Ok((Some(next), true))
                         },
-                    );
+                    )
+                    })
+                    .await;
                     match res {
-                        Ok(true) => {
+                        Ok(Ok(true)) => {
                             return Some(v4_json_response(
                                 method,
                                 StatusCode::OK,
@@ -993,7 +998,7 @@ pub async fn handle(
                                 request_id,
                             ));
                         }
-                        Ok(false) => {
+                        Ok(Ok(false)) => {
                             return Some(v4_not_found(
                                 method,
                                 &format!("Unknown source: {domain}"),
@@ -1001,7 +1006,7 @@ pub async fn handle(
                                 request_id,
                             ));
                         }
-                        Err(_) => {
+                        Ok(Err(_)) | Err(_) => {
                             return Some(v4_internal_error(
                                 method,
                                 "Failed to toggle auth source",
@@ -1023,11 +1028,12 @@ pub async fn handle(
                 let dom = normalize_domain(&domain);
                 let catalog = pack_auth_catalog(routes);
                 let spath = store_path(routes);
-                let res = update_json_file_atomic(
-                    &spath,
-                    json!({ "version": STORE_VERSION, "sources": [] }),
-                    false,
-                    move |current| -> Result<(Option<Value>, bool), String> {
+                let res = crate::spawn_blocking(move || {
+                    update_json_file_atomic(
+                        &spath,
+                        json!({ "version": STORE_VERSION, "sources": [] }),
+                        false,
+                        move |current| -> Result<(Option<Value>, bool), String> {
                         let mut rows: Vec<Map<String, Value>> = current
                             .as_object()
                             .and_then(|o| o.get("sources"))
@@ -1117,9 +1123,11 @@ pub async fn handle(
                         });
                         Ok((Some(next), true))
                     },
-                );
+                )
+                })
+                .await;
                 match res {
-                    Ok(true) => {
+                    Ok(Ok(true)) => {
                         return Some(v4_json_response(
                             method,
                             StatusCode::OK,
@@ -1127,7 +1135,7 @@ pub async fn handle(
                             request_id,
                         ));
                     }
-                    Ok(false) => {
+                    Ok(Ok(false)) => {
                         return Some(v4_not_found(
                             method,
                             &format!("Unknown source: {domain}"),
@@ -1135,7 +1143,7 @@ pub async fn handle(
                             request_id,
                         ));
                     }
-                    Err(_) => {
+                    Ok(Err(_)) | Err(_) => {
                         return Some(v4_internal_error(
                             method,
                             "Failed to delete auth source",
@@ -1204,7 +1212,7 @@ pub async fn handle(
                                 .filter(|s| !s.is_empty())
                         });
                     let catalog = pack_auth_catalog(routes);
-                    let rows = read_merged_rows(routes, &catalog);
+                    let rows = read_merged_rows_async(store_path(routes), &catalog).await;
                     let spec = find_spec(&domain, &catalog, &rows);
                     let login_url = obj
                         .get("login_url")
@@ -1338,71 +1346,74 @@ pub async fn handle(
                                     let dom_save = domain.clone();
                                     let login_save = login_url.clone();
                                     let now = now_seconds();
-                                    let _ = update_json_file_atomic(
-                                        &file,
-                                        json!({ "version": STORE_VERSION, "sources": [] }),
-                                        true,
-                                        |current| -> Result<(Option<Value>, ()), String> {
-                                            let mut root = match current {
-                                                Value::Object(m) => m,
-                                                _ => Map::new(),
-                                            };
-                                            root.insert(
-                                                "version".to_owned(),
-                                                Value::from(STORE_VERSION),
-                                            );
-                                            let mut sources = root
-                                                .get("sources")
-                                                .and_then(Value::as_array)
-                                                .cloned()
-                                                .unwrap_or_default();
-                                            let mut found = false;
-                                            for item in &mut sources {
-                                                if item
-                                                    .get("domain")
-                                                    .and_then(Value::as_str)
-                                                    .is_some_and(|d| d == dom_save)
-                                                {
-                                                    if let Some(m) = item.as_object_mut() {
-                                                        m.insert(
-                                                            "enabled".to_owned(),
-                                                            Value::Bool(true),
-                                                        );
-                                                        m.entry("access_strategy".to_owned())
-                                                            .or_insert_with(|| {
-                                                                Value::String(
-                                                                    "browser_first".to_owned(),
-                                                                )
-                                                            });
-                                                        m.insert(
-                                                            "updated_at".to_owned(),
-                                                            json!(now),
-                                                        );
+                                    let _ = crate::spawn_blocking(move || {
+                                        update_json_file_atomic(
+                                            &file,
+                                            json!({ "version": STORE_VERSION, "sources": [] }),
+                                            true,
+                                            |current| -> Result<(Option<Value>, ()), String> {
+                                                let mut root = match current {
+                                                    Value::Object(m) => m,
+                                                    _ => Map::new(),
+                                                };
+                                                root.insert(
+                                                    "version".to_owned(),
+                                                    Value::from(STORE_VERSION),
+                                                );
+                                                let mut sources = root
+                                                    .get("sources")
+                                                    .and_then(Value::as_array)
+                                                    .cloned()
+                                                    .unwrap_or_default();
+                                                let mut found = false;
+                                                for item in &mut sources {
+                                                    if item
+                                                        .get("domain")
+                                                        .and_then(Value::as_str)
+                                                        .is_some_and(|d| d == dom_save)
+                                                    {
+                                                        if let Some(m) = item.as_object_mut() {
+                                                            m.insert(
+                                                                "enabled".to_owned(),
+                                                                Value::Bool(true),
+                                                            );
+                                                            m.entry("access_strategy".to_owned())
+                                                                .or_insert_with(|| {
+                                                                    Value::String(
+                                                                        "browser_first".to_owned(),
+                                                                    )
+                                                                });
+                                                            m.insert(
+                                                                "updated_at".to_owned(),
+                                                                json!(now),
+                                                            );
+                                                        }
+                                                        found = true;
+                                                        break;
                                                     }
-                                                    found = true;
-                                                    break;
                                                 }
-                                            }
-                                            if !found {
-                                                sources.push(json!({
-                                                    "domain": dom_save,
-                                                    "label": dom_save,
-                                                    "aliases": [],
-                                                    "enabled": true,
-                                                    "access_strategy": "browser_first",
-                                                    "login_url": login_save,
-                                                    "cookies": [],
-                                                    "proxy": "",
-                                                    "updated_at": now,
-                                                }));
-                                            }
-                                            root.insert(
-                                                "sources".to_owned(),
-                                                Value::Array(sources),
-                                            );
-                                            Ok((Some(Value::Object(root)), ()))
-                                        },
-                                    );
+                                                if !found {
+                                                    sources.push(json!({
+                                                        "domain": dom_save,
+                                                        "label": dom_save,
+                                                        "aliases": [],
+                                                        "enabled": true,
+                                                        "access_strategy": "browser_first",
+                                                        "login_url": login_save,
+                                                        "cookies": [],
+                                                        "proxy": "",
+                                                        "updated_at": now,
+                                                    }));
+                                                }
+                                                root.insert(
+                                                    "sources".to_owned(),
+                                                    Value::Array(sources),
+                                                );
+                                                Ok((Some(Value::Object(root)), ()))
+                                            },
+                                        )
+                                    })
+                                    .await;
                                 }
                                 return Some(v4_json_response(
                                     method,

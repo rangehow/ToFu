@@ -183,11 +183,10 @@ pub fn decode_receipt_response(encoded: &[u8]) -> io::Result<Vec<u8>> {
     if encoded.len() <= payload_start {
         return Err(invalid_data("stored compressed receipt is truncated"));
     }
-    let decoded_length = u32::from_be_bytes(
-        encoded[COMPRESSED_RECEIPT_MAGIC.len()..payload_start]
-            .try_into()
-            .unwrap(),
-    ) as usize;
+    let len_bytes: [u8; 4] = encoded[COMPRESSED_RECEIPT_MAGIC.len()..payload_start]
+        .try_into()
+        .map_err(|_| invalid_data("stored compressed receipt length is truncated"))?;
+    let decoded_length = u32::from_be_bytes(len_bytes) as usize;
     if decoded_length <= RECEIPT_COMPRESSION_THRESHOLD_BYTES {
         return Err(invalid_data("stored compressed receipt length is invalid"));
     }
@@ -250,13 +249,27 @@ impl CommandReceipt {
         if encoded.len() < ENTRY_FIXED_BYTES || !encoded.starts_with(ENTRY_MAGIC) {
             return Err(invalid_data("invalid command receipt entry"));
         }
-        let version = u32::from_le_bytes(encoded[8..12].try_into().unwrap());
-        let operation_length = u16::from_le_bytes(encoded[12..14].try_into().unwrap()) as usize;
+        let version_bytes: [u8; 4] = encoded[8..12]
+            .try_into()
+            .map_err(|_| invalid_data("command receipt version truncated"))?;
+        let op_len_bytes: [u8; 2] = encoded[12..14]
+            .try_into()
+            .map_err(|_| invalid_data("command receipt operation length truncated"))?;
+        let request_digest: [u8; 32] = encoded[16..48]
+            .try_into()
+            .map_err(|_| invalid_data("command receipt request digest truncated"))?;
+        let committed_bytes: [u8; 8] = encoded[48..56]
+            .try_into()
+            .map_err(|_| invalid_data("command receipt timestamp truncated"))?;
+        let response_len_bytes: [u8; 4] = encoded[56..60]
+            .try_into()
+            .map_err(|_| invalid_data("command receipt response length truncated"))?;
+        let version = u32::from_le_bytes(version_bytes);
+        let operation_length = u16::from_le_bytes(op_len_bytes) as usize;
         let response_kind = encoded[14];
         let reserved = encoded[15];
-        let request_digest = encoded[16..48].try_into().unwrap();
-        let committed_at_ms = u64::from_le_bytes(encoded[48..56].try_into().unwrap());
-        let response_length = u32::from_le_bytes(encoded[56..60].try_into().unwrap()) as usize;
+        let committed_at_ms = u64::from_le_bytes(committed_bytes);
+        let response_length = u32::from_le_bytes(response_len_bytes) as usize;
         let expected = ENTRY_FIXED_BYTES
             .checked_add(operation_length)
             .and_then(|length| length.checked_add(response_length))
@@ -287,13 +300,22 @@ impl CommandReceipt {
                 StoredReceiptResponse::Inline(response_bytes.to_vec())
             }
             RESPONSE_BLOB if response_bytes.len() == BLOB_REFERENCE_BYTES => {
-                let logical_bytes = u64::from_le_bytes(response_bytes[64..72].try_into().unwrap());
+                let logical_bytes_arr: [u8; 8] = response_bytes[64..72]
+                    .try_into()
+                    .map_err(|_| invalid_data("receipt blob reference length truncated"))?;
+                let logical_bytes = u64::from_le_bytes(logical_bytes_arr);
                 if logical_bytes == 0 {
                     return Err(invalid_data("receipt blob reference is invalid"));
                 }
+                let blob_id_bytes: [u8; 32] = response_bytes[..32]
+                    .try_into()
+                    .map_err(|_| invalid_data("receipt blob id truncated"))?;
+                let manifest_id_bytes: [u8; 32] = response_bytes[32..64]
+                    .try_into()
+                    .map_err(|_| invalid_data("receipt manifest id truncated"))?;
                 StoredReceiptResponse::Blob(BlobReference {
-                    blob_id: BlobId(response_bytes[..32].try_into().unwrap()),
-                    manifest_block_id: BlockId(response_bytes[32..64].try_into().unwrap()),
+                    blob_id: BlobId(blob_id_bytes),
+                    manifest_block_id: BlockId(manifest_id_bytes),
                     logical_bytes,
                 })
             }
@@ -340,15 +362,24 @@ pub fn decode_receipt_family_record(record: &[u8]) -> io::Result<ReceiptFamilyRe
     if record.len() < 16 + 32 + ENTRY_FIXED_BYTES {
         return Err(invalid_data("truncated command receipt family record"));
     }
-    let tenant_id = u64::from_le_bytes(record[..8].try_into().unwrap());
-    let owner_user_id = u64::from_le_bytes(record[8..16].try_into().unwrap());
+    let tenant_bytes: [u8; 8] = record[..8]
+        .try_into()
+        .map_err(|_| invalid_data("truncated command receipt tenant_id"))?;
+    let owner_bytes: [u8; 8] = record[8..16]
+        .try_into()
+        .map_err(|_| invalid_data("truncated command receipt owner_user_id"))?;
+    let command_key: [u8; 32] = record[16..48]
+        .try_into()
+        .map_err(|_| invalid_data("truncated command receipt key"))?;
+    let tenant_id = u64::from_le_bytes(tenant_bytes);
+    let owner_user_id = u64::from_le_bytes(owner_bytes);
     if tenant_id == 0 || owner_user_id == 0 {
         return Err(invalid_data("invalid command receipt owner scope"));
     }
     Ok(ReceiptFamilyRecord {
         tenant_id,
         owner_user_id,
-        command_key: record[16..48].try_into().unwrap(),
+        command_key,
         receipt: CommandReceipt::decode(&record[48..])?,
     })
 }

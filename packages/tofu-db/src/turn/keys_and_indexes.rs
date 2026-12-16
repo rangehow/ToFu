@@ -307,7 +307,11 @@ pub(crate) fn conversation_identity_records(
         if suffix.len() < 9 {
             return Err(invalid_data("conversation purge tombstone is malformed"));
         }
-        let deleted_at_ms = u64::from_be_bytes(suffix[..8].try_into().unwrap());
+        let deleted_at_ms = u64::from_be_bytes(
+            suffix[..8]
+                .try_into()
+                .map_err(|_| invalid_data("conversation purge tombstone is malformed"))?,
+        );
         let turn_id = decode_tombstone_turn_id(&key, prefix.len())?;
         let attempt_ids = decode_tombstone_attempt_ids(&attempt_id_bytes)?;
         if records
@@ -353,7 +357,10 @@ pub(super) fn scan_conversation_identity_namespace(
             rows.extend(page);
             break;
         }
-        start = after_key(&page.last().unwrap().0, transaction, namespace)?;
+        let Some((last_key, _)) = page.last() else {
+            break;
+        };
+        start = after_key(last_key, transaction, namespace)?;
         rows.extend(page);
     }
     Ok(rows)
@@ -425,12 +432,14 @@ pub(crate) fn conversation_turn_count(
             if key_bytes.len() < 2 {
                 return Err(malformed(()));
             }
-            let conv_len = u16::from_be_bytes(key_bytes[..2].try_into().unwrap()) as usize;
+            let conv_len =
+                u16::from_be_bytes(key_bytes[..2].try_into().map_err(|_| malformed(()))?) as usize;
             let rest = key_bytes.get(2 + conv_len..).ok_or_else(|| malformed(()))?;
             if rest.len() < 2 {
                 return Err(malformed(()));
             }
-            let lane_len = u16::from_be_bytes(rest[..2].try_into().unwrap()) as usize;
+            let lane_len =
+                u16::from_be_bytes(rest[..2].try_into().map_err(|_| malformed(()))?) as usize;
             let lane_bytes = rest.get(2..2 + lane_len).ok_or_else(|| malformed(()))?;
             let lane_id = std::str::from_utf8(lane_bytes).map_err(|_| malformed(()))?;
             decode_u64(
@@ -1463,7 +1472,11 @@ pub(super) fn decode_tombstone_attempt_ids(raw: &[u8]) -> io::Result<Vec<String>
             .map(|attempt_id| vec![attempt_id.to_owned()])
             .map_err(|_| invalid_data("legacy tombstone attempt identity is not UTF-8"));
     }
-    let count = u16::from_le_bytes(raw[8..10].try_into().unwrap()) as usize;
+    let count = u16::from_le_bytes(
+        raw[8..10]
+            .try_into()
+            .map_err(|_| invalid_data("turn tombstone attempt list is malformed"))?,
+    ) as usize;
     if count > MAX_ATTEMPTS_PER_TURN {
         return Err(invalid_data(
             "turn tombstone attempt list exceeds 64 entries",
@@ -1477,7 +1490,11 @@ pub(super) fn decode_tombstone_attempt_ids(raw: &[u8]) -> io::Result<Vec<String>
             .checked_add(2)
             .filter(|end| *end <= raw.len())
             .ok_or_else(|| invalid_data("turn tombstone attempt list is malformed"))?;
-        let length = u16::from_be_bytes(raw[offset..length_end].try_into().unwrap()) as usize;
+        let length = u16::from_be_bytes(
+            raw[offset..length_end]
+                .try_into()
+                .map_err(|_| invalid_data("turn tombstone attempt list is malformed"))?,
+        ) as usize;
         offset = length_end;
         let value_end = offset
             .checked_add(length)
@@ -1524,20 +1541,37 @@ pub(crate) fn encode_attempt_locator(
 
 pub(super) fn decode_attempt_locator(encoded: &[u8]) -> io::Result<AttemptLocator> {
     if encoded.len() == 8 {
-        let owner_user_id = u64::from_be_bytes(encoded.try_into().unwrap());
+        let owner_user_id = u64::from_be_bytes(
+            encoded
+                .try_into()
+                .map_err(|_| invalid_data("attempt claim locator is malformed"))?,
+        );
         if owner_user_id == 0 {
             return Err(invalid_data("legacy attempt claim owner is invalid"));
         }
         return Ok(AttemptLocator::LegacyOwner(owner_user_id));
     }
-    if encoded.len() < ATTEMPT_LOCATOR_FIXED_BYTES
-        || &encoded[..8] != ATTEMPT_LOCATOR_MAGIC
-        || u32::from_le_bytes(encoded[8..12].try_into().unwrap()) != ATTEMPT_CLAIM_LOCATOR_VERSION
-    {
+    if encoded.len() < ATTEMPT_LOCATOR_FIXED_BYTES || &encoded[..8] != ATTEMPT_LOCATOR_MAGIC {
         return Err(invalid_data("attempt claim locator is malformed"));
     }
-    let owner_user_id = u64::from_be_bytes(encoded[12..20].try_into().unwrap());
-    let conversation_length = u16::from_le_bytes(encoded[20..22].try_into().unwrap()) as usize;
+    let version = u32::from_le_bytes(
+        encoded[8..12]
+            .try_into()
+            .map_err(|_| invalid_data("attempt claim locator is malformed"))?,
+    );
+    if version != ATTEMPT_CLAIM_LOCATOR_VERSION {
+        return Err(invalid_data("attempt claim locator is malformed"));
+    }
+    let owner_user_id = u64::from_be_bytes(
+        encoded[12..20]
+            .try_into()
+            .map_err(|_| invalid_data("attempt claim locator is malformed"))?,
+    );
+    let conversation_length = u16::from_le_bytes(
+        encoded[20..22]
+            .try_into()
+            .map_err(|_| invalid_data("attempt claim locator is malformed"))?,
+    ) as usize;
     if owner_user_id == 0 || encoded.len() != ATTEMPT_LOCATOR_FIXED_BYTES + conversation_length {
         return Err(invalid_data("attempt claim locator identity is malformed"));
     }
@@ -1762,7 +1796,7 @@ pub(super) fn scan_lane_compaction_metadata(
                     .filter(|_| key.key_bytes().len() == ordinal_offset + 8)
                     .ok_or_else(|| invalid_data("Turn compaction metadata key is malformed"))?
                     .try_into()
-                    .unwrap(),
+                    .map_err(|_| invalid_data("Turn compaction metadata key is malformed"))?,
             );
             let metadata = CompactTurnMetadata {
                 turn_id: text("turnId")?.to_owned(),
@@ -1843,7 +1877,9 @@ pub(super) fn decode_activity_index_value(encoded: &[u8]) -> io::Result<i128> {
     if encoded.len() != 24 || &encoded[..8] != ACTIVITY_INDEX_MAGIC {
         return Err(invalid_data("Turn activity timestamp index is malformed"));
     }
-    Ok(i128::from_be_bytes(encoded[8..].try_into().unwrap()))
+    Ok(i128::from_be_bytes(encoded[8..].try_into().map_err(
+        |_| invalid_data("Turn activity timestamp index is malformed"),
+    )?))
 }
 
 pub(super) fn effective_activity_timestamp(
@@ -1977,14 +2013,22 @@ pub(super) fn decode_superseded_index_key(key: &EntityKey) -> io::Result<(u64, S
     if encoded.len() < 12 {
         return Err(invalid_data("attempt superseded index key is malformed"));
     }
-    let superseded_at_ms = u64::from_be_bytes(encoded[..8].try_into().unwrap());
+    let superseded_at_ms = u64::from_be_bytes(
+        encoded[..8]
+            .try_into()
+            .map_err(|_| invalid_data("attempt superseded index key is malformed"))?,
+    );
     let mut offset = 8;
     let read_text = |offset: &mut usize| -> io::Result<String> {
         let length_end = offset
             .checked_add(2)
             .filter(|end| *end <= encoded.len())
             .ok_or_else(|| invalid_data("attempt superseded index key is malformed"))?;
-        let length = u16::from_be_bytes(encoded[*offset..length_end].try_into().unwrap()) as usize;
+        let length = u16::from_be_bytes(
+            encoded[*offset..length_end]
+                .try_into()
+                .map_err(|_| invalid_data("attempt superseded index key is malformed"))?,
+        ) as usize;
         *offset = length_end;
         let value_end = offset
             .checked_add(length)
@@ -2019,8 +2063,16 @@ pub(super) fn decode_updated_index_value(value: &[u8]) -> io::Result<(String, u6
     if value.len() < 18 || &value[..8] != UPDATED_INDEX_MAGIC {
         return Err(invalid_data("turn updated index is malformed"));
     }
-    let projection_revision = u64::from_le_bytes(value[8..16].try_into().unwrap());
-    let turn_id_bytes = u16::from_be_bytes(value[16..18].try_into().unwrap()) as usize;
+    let projection_revision = u64::from_le_bytes(
+        value[8..16]
+            .try_into()
+            .map_err(|_| invalid_data("turn updated index is malformed"))?,
+    );
+    let turn_id_bytes = u16::from_be_bytes(
+        value[16..18]
+            .try_into()
+            .map_err(|_| invalid_data("turn updated index is malformed"))?,
+    ) as usize;
     if projection_revision == 0 || value.len() != 18 + turn_id_bytes {
         return Err(invalid_data("turn updated index is malformed"));
     }
@@ -2051,14 +2103,22 @@ pub(super) fn decode_age_index_identity(key: &EntityKey) -> io::Result<(u64, Str
     if encoded.len() < 12 {
         return Err(invalid_data("turn tombstone age key is malformed"));
     }
-    let deleted_at_ms = u64::from_be_bytes(encoded[..8].try_into().unwrap());
+    let deleted_at_ms = u64::from_be_bytes(
+        encoded[..8]
+            .try_into()
+            .map_err(|_| invalid_data("turn tombstone age key is malformed"))?,
+    );
     let mut offset = 8;
     let read_text = |offset: &mut usize| -> io::Result<String> {
         let length_end = offset
             .checked_add(2)
             .filter(|end| *end <= encoded.len())
             .ok_or_else(|| invalid_data("turn tombstone age key is malformed"))?;
-        let length = u16::from_be_bytes(encoded[*offset..length_end].try_into().unwrap()) as usize;
+        let length = u16::from_be_bytes(
+            encoded[*offset..length_end]
+                .try_into()
+                .map_err(|_| invalid_data("turn tombstone age key is malformed"))?,
+        ) as usize;
         *offset = length_end;
         let value_end = offset
             .checked_add(length)
@@ -2091,8 +2151,10 @@ pub(crate) fn after_key(
 pub(super) fn decode_u64(value: Option<Vec<u8>>, description: &str) -> io::Result<u64> {
     match value {
         None => Ok(0),
-        Some(value) if value.len() == 8 => Ok(u64::from_le_bytes(value.try_into().unwrap())),
-        Some(_) => Err(invalid_data(description)),
+        Some(value) => {
+            let bytes: [u8; 8] = value.try_into().map_err(|_| invalid_data(description))?;
+            Ok(u64::from_le_bytes(bytes))
+        }
     }
 }
 
@@ -2131,15 +2193,27 @@ pub(super) fn encode_lane_state(state: &LaneState) -> Vec<u8> {
 pub(super) fn decode_lane_state(value: &[u8], description: &str) -> io::Result<LaneState> {
     if value.len() == 8 {
         return Ok(LaneState {
-            head: u64::from_le_bytes(value.try_into().unwrap()),
+            head: u64::from_le_bytes(value.try_into().map_err(|_| invalid_data(description))?),
             count: None,
             last_turn_id: None,
         });
     }
     if value.len() >= 19 && value[0] == LANE_STATE_MARKER {
-        let head = u64::from_le_bytes(value[1..9].try_into().unwrap());
-        let count = u64::from_le_bytes(value[9..17].try_into().unwrap());
-        let last_len = u16::from_le_bytes(value[17..19].try_into().unwrap()) as usize;
+        let head = u64::from_le_bytes(
+            value[1..9]
+                .try_into()
+                .map_err(|_| invalid_data(description))?,
+        );
+        let count = u64::from_le_bytes(
+            value[9..17]
+                .try_into()
+                .map_err(|_| invalid_data(description))?,
+        );
+        let last_len = u16::from_le_bytes(
+            value[17..19]
+                .try_into()
+                .map_err(|_| invalid_data(description))?,
+        ) as usize;
         if value.len() != 19 + last_len {
             return Err(invalid_data(description));
         }
@@ -2321,7 +2395,9 @@ pub(super) fn sync_change_digest(
         }
     };
     Ok(sync_lineage_hex(u64::from_be_bytes(
-        digest[..8].try_into().unwrap(),
+        digest[..8]
+            .try_into()
+            .map_err(|_| invalid_data("SHA-256 digest prefix is malformed"))?,
     )))
 }
 

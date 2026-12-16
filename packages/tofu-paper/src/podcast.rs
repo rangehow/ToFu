@@ -189,7 +189,9 @@ fn render_py_format(template: &str, vars: &[(&str, &str)]) -> String {
             i += 2;
             continue;
         }
-        let ch = template[i..].chars().next().unwrap();
+        let Some(ch) = template[i..].chars().next() else {
+            break;
+        };
         out.push(ch);
         i += ch.len_utf8();
     }
@@ -289,12 +291,12 @@ fn latex_patterns() -> &'static [Regex] {
     static PATS: OnceLock<Vec<Regex>> = OnceLock::new();
     PATS.get_or_init(|| {
         vec![
-            Regex::new(r"(?s)\$\$[^$]+\$\$").unwrap(),
-            Regex::new(r"\$[^$\n]+\$").unwrap(),
-            Regex::new(r"\\[a-zA-Z]+\s*\{").unwrap(),
-            Regex::new(r"\\[a-zA-Z]+\b").unwrap(),
-            Regex::new(r"\^\s*\{").unwrap(),
-            Regex::new(r"_\s*\{").unwrap(),
+            Regex::new(r"(?s)\$\$[^$]+\$\$").expect("static regex"),
+            Regex::new(r"\$[^$\n]+\$").expect("static regex"),
+            Regex::new(r"\\[a-zA-Z]+\s*\{").expect("static regex"),
+            Regex::new(r"\\[a-zA-Z]+\b").expect("static regex"),
+            Regex::new(r"\^\s*\{").expect("static regex"),
+            Regex::new(r"_\s*\{").expect("static regex"),
         ]
     })
 }
@@ -375,7 +377,8 @@ pub fn check_abbreviations(text: &str, lang: &str) -> Vec<String> {
                     *b = b' ';
                 }
             }
-            masked = String::from_utf8(bytes).unwrap();
+            masked = String::from_utf8(bytes)
+                .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
         }
     }
     issues
@@ -387,7 +390,7 @@ fn re_num() -> &'static Regex {
         Regex::new(
             r"(\d+(?:,\d{3})*(?:\.\d+)?)\s*(%|百分点|个\s*百分点|倍|percent|percentage\s*points?|pp\b)?",
         )
-        .unwrap()
+        .expect("static regex")
     })
 }
 
@@ -421,7 +424,7 @@ pub fn extract_data_numbers(text: &str) -> Vec<Value> {
         if !has_decimal && !has_suffix && value < 11.0 {
             continue;
         }
-        let m_full = cap.get(0).unwrap();
+        let m_full = cap.get_match();
         let ctx_start = text[..m_full.start()]
             .char_indices()
             .rev()
@@ -649,12 +652,14 @@ pub fn check_structure(
 
 fn re_cjk_spoken() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"[\u{4e00}-\u{9fff}\u{3000}-\u{303f}\u{ff00}-\u{ffef}]").unwrap())
+    RE.get_or_init(|| {
+        Regex::new(r"[\u{4e00}-\u{9fff}\u{3000}-\u{303f}\u{ff00}-\u{ffef}]").expect("static regex")
+    })
 }
 
 fn re_latin_word() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"[A-Za-z0-9]+").unwrap())
+    RE.get_or_init(|| Regex::new(r"[A-Za-z0-9]+").expect("static regex"))
 }
 
 pub fn estimate_seconds(text: &str) -> f64 {

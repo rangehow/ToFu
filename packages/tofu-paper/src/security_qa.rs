@@ -297,22 +297,22 @@ const OMITTED_SECTIONS_MARKER: &str = "\n\n[… omitted sections not relevant to
 
 fn ascii_token_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"[a-z0-9]+").unwrap())
+    RE.get_or_init(|| Regex::new(r"[a-z0-9]+").expect("static regex"))
 }
 
 fn cjk_run_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"[\u{3400}-\u{4dbf}\u{4e00}-\u{9fff}]+").unwrap())
+    RE.get_or_init(|| Regex::new(r"[\u{3400}-\u{4dbf}\u{4e00}-\u{9fff}]+").expect("static regex"))
 }
 
 fn md_heading_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?m)^(#{1,6})[ \t\f\v]+(.+?)[ \t\f\v]*$").unwrap())
+    RE.get_or_init(|| Regex::new(r"(?m)^(#{1,6})[ \t\f\v]+(.+?)[ \t\f\v]*$").expect("static regex"))
 }
 
 fn para_split_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\n\s*\n").unwrap())
+    RE.get_or_init(|| Regex::new(r"\n\s*\n").expect("static regex"))
 }
 
 pub fn qa_token_set(s: &str) -> HashSet<String> {
@@ -420,14 +420,14 @@ pub fn bounded_history(history: Option<&[Value]>) -> (Vec<Value>, Value) {
             truncated = true;
             continue;
         };
-        let role = obj.get("role").and_then(Value::as_str);
-        let content_raw = obj.get("content").and_then(Value::as_str);
-        if !matches!(role, Some("user") | Some("assistant")) || content_raw.is_none() {
+        let (Some(role_str @ ("user" | "assistant")), Some(content_raw)) = (
+            obj.get("role").and_then(Value::as_str),
+            obj.get("content").and_then(Value::as_str),
+        ) else {
             truncated = true;
             continue;
-        }
-        let role_str = role.unwrap();
-        let content = content_raw.unwrap().trim();
+        };
+        let content = content_raw.trim();
         if content.is_empty() {
             truncated = true;
             continue;
@@ -515,8 +515,8 @@ pub fn split_into_sections(text: &str) -> Vec<QaSection> {
     }
     let matches: Vec<regex::Captures> = md_heading_re().captures_iter(text).collect();
     let mut sections: Vec<QaSection> = Vec::new();
-    if !matches.is_empty() {
-        let first = matches[0].get(0).unwrap();
+    if let Some(first_caps) = matches.first() {
+        let first = first_caps.get_match();
         if first.start() > 0 {
             let pre = text[..first.start()].trim();
             if !pre.is_empty() {
@@ -529,13 +529,12 @@ pub fn split_into_sections(text: &str) -> Vec<QaSection> {
             }
         }
         for (i, caps) in matches.iter().enumerate() {
-            let full = caps.get(0).unwrap();
+            let full = caps.get_match();
             let start = full.start();
-            let end = if i + 1 < matches.len() {
-                matches[i + 1].get(0).unwrap().start()
-            } else {
-                text.len()
-            };
+            let end = matches
+                .get(i + 1)
+                .map(|nxt| nxt.get_match().start())
+                .unwrap_or(text.len());
             let chunk = text[start..end].trim();
             if chunk.is_empty() {
                 continue;
@@ -935,12 +934,12 @@ pub fn deepen_lang_key(mode: &str, section_idx: i64, ui_lang: &str) -> String {
 
 fn code_fence_dotall_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?s)```.*?```").unwrap())
+    RE.get_or_init(|| Regex::new(r"(?s)```.*?```").expect("static regex"))
 }
 
 fn h23_heading_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?m)^(#{2,3})[ \t\f\v]+(.+?)[ \t\f\v]*$").unwrap())
+    RE.get_or_init(|| Regex::new(r"(?m)^(#{2,3})[ \t\f\v]+(.+?)[ \t\f\v]*$").expect("static regex"))
 }
 
 pub fn extract_report_section(report_md: &str, section_idx: Option<i64>) -> Option<Value> {
@@ -960,17 +959,17 @@ pub fn extract_report_section(report_md: &str, section_idx: Option<i64>) -> Opti
         return None;
     }
     let m = &matches[idx];
-    let full = m.get(0).unwrap();
-    let level = m.get(1).unwrap().as_str().len();
+    let full = m.get_match();
+    let level = m.get(1)?.as_str().len();
     let mut end = report_md.len();
     for nxt in &matches[idx + 1..] {
-        if nxt.get(1).unwrap().as_str().len() <= level {
-            end = nxt.get(0).unwrap().start();
+        if nxt.get(1).is_some_and(|g| g.as_str().len() <= level) {
+            end = nxt.get_match().start();
             break;
         }
     }
     let text = report_md[full.start()..end].trim();
-    let heading_m = m.get(2).unwrap();
+    let heading_m = m.get(2)?;
     let heading = report_md[heading_m.start()..heading_m.end()].trim();
     let sec_body = report_md[full.end()..end].trim();
     let mut hasher = Sha256::new();
@@ -1020,7 +1019,7 @@ pub fn build_deepen_question(
 
 fn blank_para_split_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\n[ \t]*\n+").unwrap())
+    RE.get_or_init(|| Regex::new(r"\n[ \t]*\n+").expect("static regex"))
 }
 
 fn is_sentence_boundary_punct(c: char) -> bool {

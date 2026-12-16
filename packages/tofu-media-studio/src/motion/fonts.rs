@@ -123,7 +123,9 @@ pub fn undeclared_font_families(html: &str) -> Vec<String> {
     let bytes = html.as_bytes();
     let mut bad: Vec<String> = Vec::new();
     for cap in use_family_re().captures_iter(html) {
-        let m0 = cap.get(0).unwrap();
+        let Some(m0) = cap.get(0) else {
+            continue;
+        };
         // Negative lookbehind (?<!-)
         if m0.start() > 0 && bytes[m0.start() - 1] == b'-' {
             continue;

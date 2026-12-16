@@ -47,7 +47,9 @@ pub fn html_unescape(s: &str) -> String {
                 }
             }
         }
-        let ch = s[i..].chars().next().unwrap();
+        let Some(ch) = s[i..].chars().next() else {
+            break;
+        };
         out.push(ch);
         i += ch.len_utf8();
     }
@@ -583,7 +585,9 @@ pub fn replace_html_tags(text: &str, replacement: &str) -> String {
                 continue;
             }
         }
-        let ch = text[i..].chars().next().unwrap();
+        let Some(ch) = text[i..].chars().next() else {
+            break;
+        };
         out.push(ch);
         i += ch.len_utf8();
     }
@@ -603,7 +607,9 @@ pub fn find_html_tags(text: &str) -> Vec<&str> {
                 continue;
             }
         }
-        let ch = text[i..].chars().next().unwrap();
+        let Some(ch) = text[i..].chars().next() else {
+            break;
+        };
         i += ch.len_utf8();
     }
     out

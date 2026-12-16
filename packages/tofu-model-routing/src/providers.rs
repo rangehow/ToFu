@@ -234,9 +234,8 @@ pub fn retain_discovered_models(
         .iter()
         .enumerate()
         .map(|(idx, row)| {
-            let obj = row.as_object().unwrap();
-            let mid = py_text_or_empty(obj.get("model_id")).trim().to_owned();
-            let caps = obj.get("capabilities");
+            let mid = py_text_or_empty(row.get("model_id")).trim().to_owned();
+            let caps = row.get("capabilities");
             let chat = match caps.and_then(Value::as_array) {
                 None => true,
                 Some(arr) => arr.iter().any(|c| c.as_str() == Some("text")),
@@ -519,9 +518,11 @@ pub fn build_discovered_provider_bundle(
     reconcile_catalog_identities(&mut reconcile_doc, Some(&access_id))?;
 
     // Copy reconciled offerings, deployments, credentials back into bundle.
-    for key in ["offerings", "deployments", "credentials"] {
-        if let Some(val) = reconcile_doc.get(key).cloned() {
-            bundle.as_object_mut().unwrap().insert(key.into(), val);
+    if let Some(bobj) = bundle.as_object_mut() {
+        for key in ["offerings", "deployments", "credentials"] {
+            if let Some(val) = reconcile_doc.get(key).cloned() {
+                bobj.insert(key.into(), val);
+            }
         }
     }
     let used: BTreeSet<(String, String)> = bundle
@@ -562,9 +563,10 @@ pub fn build_discovered_provider_bundle(
         .into_iter()
         .map(|c| json!({"creator_id": c, "name": c}))
         .collect();
-    let bobj = bundle.as_object_mut().unwrap();
-    bobj.insert("models".into(), Value::Array(used_models));
-    bobj.insert("creators".into(), Value::Array(creators));
+    if let Some(bobj) = bundle.as_object_mut() {
+        bobj.insert("models".into(), Value::Array(used_models));
+        bobj.insert("creators".into(), Value::Array(creators));
+    }
     Ok(bundle)
 }
 
@@ -1133,7 +1135,13 @@ pub fn preserve_user_configuration(document: &Value, provider_id: &str, bundle: 
             if matches.len() != 1 {
                 continue;
             }
-            let old = old_by_id[&matches.into_iter().next().unwrap()];
+            let Some(old) = matches
+                .into_iter()
+                .next()
+                .and_then(|id| old_by_id.get(&id).copied())
+            else {
+                continue;
+            };
             if old.get("identity_state").and_then(Value::as_str) != Some("confirmed") {
                 continue;
             }

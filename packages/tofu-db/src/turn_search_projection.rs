@@ -189,8 +189,12 @@ fn read_rebuild_generation(
     let stored_key = key(transaction, "search_format", REBUILD_KEY)?;
     match database.entity_get(transaction, &stored_key)? {
         None => Ok(0),
-        Some(raw) if raw.len() == 8 => Ok(u64::from_be_bytes(raw.try_into().unwrap())),
-        Some(_) => Err(invalid_data("search rebuild generation is malformed")),
+        Some(raw) => {
+            let bytes: [u8; 8] = raw
+                .try_into()
+                .map_err(|_| invalid_data("search rebuild generation is malformed"))?;
+            Ok(u64::from_be_bytes(bytes))
+        }
     }
 }
 
@@ -502,7 +506,11 @@ fn read_str<'a>(input: &mut &'a [u8]) -> io::Result<&'a str> {
     if input.len() < 2 {
         return Err(invalid_data("search projection string is truncated"));
     }
-    let length = u16::from_be_bytes(input[..2].try_into().unwrap()) as usize;
+    let length = u16::from_be_bytes(
+        input[..2]
+            .try_into()
+            .map_err(|_| invalid_data("search projection string is truncated"))?,
+    ) as usize;
     *input = &input[2..];
     if input.len() < length {
         return Err(invalid_data("search projection string is truncated"));
@@ -521,7 +529,11 @@ fn take_u64(input: &mut &[u8]) -> io::Result<u64> {
     if input.len() < 8 {
         return Err(invalid_data("search projection integer is truncated"));
     }
-    let value = u64::from_be_bytes(input[..8].try_into().unwrap());
+    let value = u64::from_be_bytes(
+        input[..8]
+            .try_into()
+            .map_err(|_| invalid_data("search projection integer is truncated"))?,
+    );
     *input = &input[8..];
     Ok(value)
 }
@@ -530,7 +542,11 @@ fn take_u16(input: &mut &[u8]) -> io::Result<u16> {
     if input.len() < 2 {
         return Err(invalid_data("search projection integer is truncated"));
     }
-    let value = u16::from_be_bytes(input[..2].try_into().unwrap());
+    let value = u16::from_be_bytes(
+        input[..2]
+            .try_into()
+            .map_err(|_| invalid_data("search projection integer is truncated"))?,
+    );
     *input = &input[2..];
     Ok(value)
 }
@@ -614,7 +630,9 @@ fn decode_header_with_bloom_precheck<'a>(
     if input.len() < BLOOM_BYTES {
         return Err(invalid_data("search conversation bloom is truncated"));
     }
-    let bloom_slice: &[u8; BLOOM_BYTES] = input[..BLOOM_BYTES].try_into().unwrap();
+    let bloom_slice: &[u8; BLOOM_BYTES] = input[..BLOOM_BYTES]
+        .try_into()
+        .map_err(|_| invalid_data("search conversation bloom is truncated"))?;
     finish_decode(&input[BLOOM_BYTES..])?;
     if scope.is_empty() || scope.len() > MAX_GENERATION_BYTES {
         return Err(invalid_data("search header scope is malformed"));
@@ -874,7 +892,11 @@ fn take_u32(input: &mut &[u8]) -> io::Result<u32> {
     if input.len() < 4 {
         return Err(invalid_data("search projection integer is truncated"));
     }
-    let value = u32::from_be_bytes(input[..4].try_into().unwrap());
+    let value = u32::from_be_bytes(
+        input[..4]
+            .try_into()
+            .map_err(|_| invalid_data("search projection integer is truncated"))?,
+    );
     *input = &input[4..];
     Ok(value)
 }
@@ -974,7 +996,9 @@ fn meta_bloom_precheck(
     if input.len() < BLOOM_BYTES {
         return Err(invalid_data("search turn bloom is truncated"));
     }
-    let bloom: &[u8; BLOOM_BYTES] = input[..BLOOM_BYTES].try_into().unwrap();
+    let bloom: &[u8; BLOOM_BYTES] = input[..BLOOM_BYTES]
+        .try_into()
+        .map_err(|_| invalid_data("search turn bloom is truncated"))?;
     input = &input[BLOOM_BYTES..];
     let conversation_id = read_str(&mut input)?;
     let scope = read_str(&mut input)?;
@@ -1016,7 +1040,11 @@ fn decode_meta(mut input: &[u8]) -> io::Result<TurnMeta> {
     if input.len() < 4 {
         return Err(invalid_data("search chunk index is truncated"));
     }
-    let chunk_index = u32::from_be_bytes(input[..4].try_into().unwrap());
+    let chunk_index = u32::from_be_bytes(
+        input[..4]
+            .try_into()
+            .map_err(|_| invalid_data("search chunk index is truncated"))?,
+    );
     input = &input[4..];
     let role = read_string(&mut input)?;
     let match_field = read_string(&mut input)?;
@@ -1413,8 +1441,12 @@ fn partial_count(
     let stored_key = key(transaction, USAGE_NAMESPACE, b"partial_conversations")?;
     match database.entity_get(transaction, &stored_key)? {
         None => Ok(0),
-        Some(raw) if raw.len() == 8 => Ok(u64::from_be_bytes(raw.try_into().unwrap())),
-        _ => Err(invalid_data("search coverage counter is malformed")),
+        Some(raw) => {
+            let bytes: [u8; 8] = raw
+                .try_into()
+                .map_err(|_| invalid_data("search coverage counter is malformed"))?;
+            Ok(u64::from_be_bytes(bytes))
+        }
     }
 }
 
@@ -1442,8 +1474,12 @@ fn read_usage(
 ) -> io::Result<u64> {
     match database.entity_get(transaction, &usage_key(transaction)?)? {
         None => Ok(0),
-        Some(raw) if raw.len() == 8 => Ok(u64::from_be_bytes(raw.try_into().unwrap())),
-        Some(_) => Err(invalid_data("search projection usage is malformed")),
+        Some(raw) => {
+            let bytes: [u8; 8] = raw
+                .try_into()
+                .map_err(|_| invalid_data("search projection usage is malformed"))?;
+            Ok(u64::from_be_bytes(bytes))
+        }
     }
 }
 
@@ -2223,7 +2259,10 @@ impl OpenTurnSearchProjection {
                 if rows.len() < ITEM_SCAN_BATCH {
                     break;
                 }
-                let mut next = rows.last().unwrap().0.key_bytes().to_vec();
+                let Some((last_key, _)) = rows.last() else {
+                    break;
+                };
+                let mut next = last_key.key_bytes().to_vec();
                 next.push(0);
                 start = key(&transaction, ITEM_NAMESPACE, &next)?;
             }
@@ -2477,7 +2516,7 @@ impl OpenTurnSearchProjection {
         // (format: version[1] + kind[1] + flags[1] + revision[8] + charged_bytes[8]),
         // avoiding two redundant full item-entry re-encodes.
         encoded_rows.state[11..19].copy_from_slice(&state.charged_bytes.to_be_bytes());
-        debug_assert_eq!(encoded_rows, encode_item(&state).unwrap());
+        debug_assert_eq!(encoded_rows, encode_item(&state)?);
         self.store_item(transaction, header, encoded_rows, item.key)?;
         header.item_bytes = header
             .item_bytes
@@ -2912,7 +2951,10 @@ impl OpenTurnSearchProjection {
             if rows.len() < GRAM_RETIRE_SCAN_BATCH {
                 return Ok(());
             }
-            let mut next = rows.last().unwrap().0.key_bytes().to_vec();
+            let Some((last_key, _)) = rows.last() else {
+                return Ok(());
+            };
+            let mut next = last_key.key_bytes().to_vec();
             next.push(0);
             start = key(transaction, TURN_META_NAMESPACE, &next)?;
         }
@@ -3131,7 +3173,12 @@ impl OpenTurnSearchProjection {
                     generation_dictionary::retire(&self.database, transaction, &digest)? as i64;
                 return Ok(());
             }
-            let mut next = rows.last().unwrap().0.key_bytes().to_vec();
+            let Some((last_key, _)) = rows.last() else {
+                *gram_delta -=
+                    generation_dictionary::retire(&self.database, transaction, &digest)? as i64;
+                return Ok(());
+            };
+            let mut next = last_key.key_bytes().to_vec();
             next.push(0);
             start = key(transaction, TURN_META_NAMESPACE, &next)?;
         }

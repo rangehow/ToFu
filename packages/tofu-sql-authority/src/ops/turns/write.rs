@@ -3225,8 +3225,8 @@ fn owned_human_task_start(
     {
         return Ok(Value::Null);
     }
-    let request = json!({"task_id":task,"user_id":owner});
-    let job = crate::ops::worker_jobs::worker_job_get(session, request.as_object().unwrap())?;
+    let request = Payload::from_iter([("task_id".into(), json!(task)), ("user_id".into(), json!(owner))]);
+    let job = crate::ops::worker_jobs::worker_job_get(session, &request)?;
     let principal = &job["payload"]["principal"];
     let Some(tenant) = job["tenantId"].as_str() else {
         return Ok(Value::Null);

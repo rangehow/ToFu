@@ -294,7 +294,10 @@ fn publish_observation(
     else {
         return Ok(json!({"outcome":"invalid_reply"}));
     };
-    let poll = crate::semantic_executor::timer_poll_document(fields.as_object().unwrap())
+    let fields_object = fields
+        .as_object()
+        .ok_or_else(|| invalid_input("Invalid paid timer poll"))?;
+    let poll = crate::semantic_executor::timer_poll_document(fields_object)
         .map_err(|_| invalid_input("Invalid paid timer poll"))?;
     super::execute(
         database,

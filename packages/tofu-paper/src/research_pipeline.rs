@@ -130,7 +130,7 @@ fn md_noise_re() -> &'static Regex {
         Regex::new(
             r"(?m)^[ \t\f\v\r\n]{0,3}#{1,6}\s*|^[ \t\f\v\r\n]{0,3}[-*+]\s+|^[ \t\f\v\r\n]{0,3}>\s?|\*\*|__|`{1,3}|\[([^\]]+)\]\([^)]*\)|<[^>]+>",
         )
-        .unwrap()
+        .expect("static regex")
     })
 }
 
@@ -1157,7 +1157,7 @@ fn bounded_candidate_value(value: &Value, depth: usize) -> Value {
 
 fn arxiv_citation_in_text_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\d{4}\.\d{4,5}(?:v\d+)?").unwrap())
+    RE.get_or_init(|| Regex::new(r"\d{4}\.\d{4,5}(?:v\d+)?").expect("static regex"))
 }
 
 fn find_explicit_arxiv_citations(text: &str) -> HashSet<String> {
@@ -1311,14 +1311,15 @@ pub fn repair_candidate(raw: &Value, open_gaps: &Value) -> Value {
                     .unwrap_or("");
                 let citations = find_explicit_arxiv_citations(delta_str);
                 if citations.len() == 1 && citations.is_subset(&evidence) {
-                    let only = citations.into_iter().next().unwrap();
-                    change(
-                        &mut idea,
-                        &mut records,
-                        "corpus_anchor_id",
-                        Value::String(only),
-                        "unique explicit corpus_delta citation verified in linked gap",
-                    );
+                    if let Some(only) = citations.into_iter().next() {
+                        change(
+                            &mut idea,
+                            &mut records,
+                            "corpus_anchor_id",
+                            Value::String(only),
+                            "unique explicit corpus_delta citation verified in linked gap",
+                        );
+                    }
                 }
             }
             _ => {}
@@ -1461,12 +1462,12 @@ pub fn ensure_open_gap_ids(gap_map: &Value) -> Value {
 
 fn survey_word_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"[a-z0-9_-]{3,}").unwrap())
+    RE.get_or_init(|| Regex::new(r"[a-z0-9_-]{3,}").expect("static regex"))
 }
 
 fn survey_cjk_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"[\u{4e00}-\u{9fff}]+").unwrap())
+    RE.get_or_init(|| Regex::new(r"[\u{4e00}-\u{9fff}]+").expect("static regex"))
 }
 
 fn survey_terms_for(value: &str) -> HashSet<String> {
@@ -1534,19 +1535,20 @@ pub fn survey_working_set(paper_inputs: &[Value], direction: &str) -> Vec<Value>
         }
 
         // relevant = max(spans, key=(score, -start))
-        let relevant = spans
+        let Some(relevant) = spans
             .iter()
             .max_by(|a, b| a.0.cmp(&b.0).then_with(|| b.2.cmp(&a.2)))
-            .unwrap();
+        else {
+            continue;
+        };
         // contrary = max(spans, key=(caution, score, -start))
-        let contrary = spans
-            .iter()
-            .max_by(|a, b| {
-                a.1.cmp(&b.1)
-                    .then_with(|| a.0.cmp(&b.0))
-                    .then_with(|| b.2.cmp(&a.2))
-            })
-            .unwrap();
+        let Some(contrary) = spans.iter().max_by(|a, b| {
+            a.1.cmp(&b.1)
+                .then_with(|| a.0.cmp(&b.0))
+                .then_with(|| b.2.cmp(&a.2))
+        }) else {
+            continue;
+        };
 
         let mut chosen_map: BTreeMap<usize, &(usize, bool, usize, String)> = BTreeMap::new();
         chosen_map.insert(relevant.2, relevant);

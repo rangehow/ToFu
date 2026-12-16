@@ -439,8 +439,13 @@ pub fn turn_attempt_dispatch_worker(session: &Session<'_>, payload: &Payload) ->
     let job = if cancel_only {
         let reason =
             if cancel_staged_project_assignment { "project_assignment_revoked" } else { "project_scope_change" };
-        let request = json!({"task_id":task_id,"user_id":user_id,"now_ms":now,"reason":reason});
-        let receipt = crate::ops::worker_jobs::worker_job_request_cancel(session, request.as_object().unwrap())?;
+        let request = Payload::from_iter([
+            ("task_id".into(), json!(&task_id)),
+            ("user_id".into(), json!(user_id)),
+            ("now_ms".into(), json!(now)),
+            ("reason".into(), json!(reason)),
+        ]);
+        let receipt = crate::ops::worker_jobs::worker_job_request_cancel(session, &request)?;
         if receipt["accepted"] != true || receipt["job"]["taskId"] != task_id {
             return fail("database_conflict", "Cancellation-only job was not signaled");
         }

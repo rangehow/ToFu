@@ -100,8 +100,9 @@ pub(crate) fn authorize_record(session: &Session<'_>, operation: &str, payload: 
         return forbidden();
     }
     let route = &draft["routing"];
-    let args = serde_json::json!({"owner_user_id":owner,"tenant_id":""});
-    let authority = (crate::ops::registry()["model_routing.get"].handler)(session, args.as_object().unwrap())?;
+    let args =
+        Payload::from_iter([("owner_user_id".into(), Value::from(owner)), ("tenant_id".into(), Value::from(""))]);
+    let authority = (crate::ops::registry()["model_routing.get"].handler)(session, &args)?;
     let document = &authority["document"];
     let offer = document["offerings"].as_array().and_then(|rows| {
         rows.iter()

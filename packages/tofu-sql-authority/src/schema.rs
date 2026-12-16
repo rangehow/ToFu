@@ -66,15 +66,19 @@ fn migration(version: i64) -> &'static [String] {
 /// `_sql_for_backend` for SQLite: the logical JSONDOC type is TEXT.
 pub fn render_sqlite(sql: &str) -> String {
     static JSONDOC: OnceLock<Regex> = OnceLock::new();
-    JSONDOC.get_or_init(|| Regex::new(r"\bJSONDOC\b").unwrap()).replace_all(sql, "TEXT").into_owned()
+    JSONDOC
+        .get_or_init(|| Regex::new(r"\bJSONDOC\b").expect("static JSONDOC regex"))
+        .replace_all(sql, "TEXT")
+        .into_owned()
 }
 
 /// `_sql_for_backend` for PostgreSQL: JSONDOC -> JSONB, BLOB -> BYTEA, strip WITHOUT ROWID.
 pub fn render_postgres(sql: &str) -> String {
     static JSONDOC: OnceLock<Regex> = OnceLock::new();
     static BLOB: OnceLock<Regex> = OnceLock::new();
-    let step1 = BLOB.get_or_init(|| Regex::new(r"\bBLOB\b").unwrap()).replace_all(sql, "BYTEA");
-    let step2 = JSONDOC.get_or_init(|| Regex::new(r"\bJSONDOC\b").unwrap()).replace_all(&step1, "JSONB");
+    let step1 = BLOB.get_or_init(|| Regex::new(r"\bBLOB\b").expect("static BLOB regex")).replace_all(sql, "BYTEA");
+    let step2 =
+        JSONDOC.get_or_init(|| Regex::new(r"\bJSONDOC\b").expect("static JSONDOC regex")).replace_all(&step1, "JSONB");
     step2.replace(" WITHOUT ROWID", "")
 }
 
@@ -141,7 +145,10 @@ fn table_exists(session: &Session<'_>, table: &str) -> OpResult<bool> {
 
 fn statement_already_applied(session: &Session<'_>, statement: &str) -> OpResult<bool> {
     for retired in &contract().retired_tables {
-        let probe = Regex::new(&format!(r"(^|[^A-Za-z0-9_]){}([^A-Za-z0-9_]|$)", regex::escape(retired))).unwrap();
+        let probe =
+            Regex::new(&format!(r"(^|[^A-Za-z0-9_]){}([^A-Za-z0-9_]|$)", regex::escape(retired))).map_err(|err| {
+                StorageError::new("database_internal", format!("invalid retired-table regex for {retired}: {err}"))
+            })?;
         if probe.is_match(statement) && !table_exists(session, retired)? {
             return Ok(true);
         }
@@ -149,7 +156,7 @@ fn statement_already_applied(session: &Session<'_>, statement: &str) -> OpResult
     static ADD_COLUMN: OnceLock<Regex> = OnceLock::new();
     let pattern = ADD_COLUMN.get_or_init(|| {
         Regex::new(r"(?i)^\s*ALTER\s+TABLE\s+([A-Za-z_][A-Za-z0-9_]*)\s+ADD\s+COLUMN\s+([A-Za-z_][A-Za-z0-9_]*)\b")
-            .unwrap()
+            .expect("static ALTER TABLE ADD COLUMN regex")
     });
     match pattern.captures(statement) {
         None => Ok(false),

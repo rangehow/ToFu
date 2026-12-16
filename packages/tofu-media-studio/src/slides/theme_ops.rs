@@ -463,6 +463,19 @@ pub fn validate_font_roles(fonts: Option<&Value>, require_non_empty: bool) -> Ve
     Vec::new()
 }
 
+fn ensure_object_entry<'a>(
+    map: &'a mut Map<String, Value>,
+    key: impl Into<String>,
+) -> Option<&'a mut Map<String, Value>> {
+    let entry = map
+        .entry(key.into())
+        .or_insert_with(|| Value::Object(Map::new()));
+    if !entry.is_object() {
+        *entry = Value::Object(Map::new());
+    }
+    entry.as_object_mut()
+}
+
 pub fn apply_manifest_theme_mutation(
     manifest: &Value,
     theme_tokens: Option<&Value>,
@@ -477,56 +490,27 @@ pub fn apply_manifest_theme_mutation(
     }
     if let Some(cmap) = colors {
         if !cmap.is_empty() {
-            let theme = data
-                .entry("theme")
-                .or_insert_with(|| Value::Object(Map::new()));
-            if !theme.is_object() {
-                *theme = Value::Object(Map::new());
-            }
-            let palette = theme
-                .as_object_mut()
-                .unwrap()
-                .entry("colors")
-                .or_insert_with(|| Value::Object(Map::new()));
-            if !palette.is_object() {
-                *palette = Value::Object(Map::new());
-            }
-            let pmap = palette.as_object_mut().unwrap();
-            for (k, v) in cmap {
-                if let Some(s) = v.as_str() {
-                    pmap.insert(k.clone(), Value::String(s.trim().to_owned()));
+            if let Some(theme) = ensure_object_entry(&mut data, "theme") {
+                if let Some(pmap) = ensure_object_entry(theme, "colors") {
+                    for (k, v) in cmap {
+                        if let Some(s) = v.as_str() {
+                            pmap.insert(k.clone(), Value::String(s.trim().to_owned()));
+                        }
+                    }
                 }
             }
         }
     }
     if let Some(fmap) = resolved_fonts {
         if !fmap.is_empty() {
-            let theme = data
-                .entry("theme")
-                .or_insert_with(|| Value::Object(Map::new()));
-            if !theme.is_object() {
-                *theme = Value::Object(Map::new());
-            }
-            let styles = theme
-                .as_object_mut()
-                .unwrap()
-                .entry("textStyles")
-                .or_insert_with(|| Value::Object(Map::new()));
-            if !styles.is_object() {
-                *styles = Value::Object(Map::new());
-            }
-            let smap = styles.as_object_mut().unwrap();
-            for (role, family) in fmap {
-                let entry = smap
-                    .entry(role.clone())
-                    .or_insert_with(|| Value::Object(Map::new()));
-                if !entry.is_object() {
-                    *entry = Value::Object(Map::new());
+            if let Some(theme) = ensure_object_entry(&mut data, "theme") {
+                if let Some(smap) = ensure_object_entry(theme, "textStyles") {
+                    for (role, family) in fmap {
+                        if let Some(entry) = ensure_object_entry(smap, role.clone()) {
+                            entry.insert("fontFamily".into(), family.clone());
+                        }
+                    }
                 }
-                entry
-                    .as_object_mut()
-                    .unwrap()
-                    .insert("fontFamily".into(), family.clone());
             }
         }
     }

@@ -381,7 +381,9 @@ pub fn paper_projection(raw: &Value) -> Value {
 
 pub fn merge_paper(papers: &mut Vec<Value>, raw: &Value) -> ResearchResult<Option<Value>> {
     let paper = paper_projection(raw);
-    let pobj = paper.as_object().unwrap();
+    let Some(pobj) = paper.as_object() else {
+        return Ok(None);
+    };
     let has_pid = pobj
         .get("paperId")
         .and_then(Value::as_str)
@@ -411,33 +413,34 @@ pub fn merge_paper(papers: &mut Vec<Value>, raw: &Value) -> ResearchResult<Optio
         }
     }
     if let Some(idx) = prev_idx {
-        let prev = papers[idx].as_object_mut().unwrap();
-        let canonical = prev
-            .get("paperId")
-            .and_then(Value::as_str)
-            .map(ToString::to_string);
-        let status = prev
-            .get("status")
-            .and_then(Value::as_str)
-            .map(ToString::to_string);
-        for (k, v) in pobj {
-            if !v.is_null() && v.as_str() != Some("") {
-                prev.insert(k.clone(), v.clone());
+        if let Some(prev) = papers.get_mut(idx).and_then(Value::as_object_mut) {
+            let canonical = prev
+                .get("paperId")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            let status = prev
+                .get("status")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            for (k, v) in pobj {
+                if !v.is_null() && v.as_str() != Some("") {
+                    prev.insert(k.clone(), v.clone());
+                }
             }
-        }
-        if let Some(c) = canonical.filter(|s| !s.is_empty()) {
-            prev.insert("paperId".into(), Value::String(c));
-        }
-        let new_status = pobj.get("status").and_then(Value::as_str);
-        if let Some(st) = status.filter(|s| !s.is_empty()) {
-            if st != "discovered"
-                && st != "metadata_only"
-                && matches!(new_status, Some("discovered" | "metadata_only"))
-            {
-                prev.insert("status".into(), Value::String(st));
+            if let Some(c) = canonical.filter(|s| !s.is_empty()) {
+                prev.insert("paperId".into(), Value::String(c));
             }
+            let new_status = pobj.get("status").and_then(Value::as_str);
+            if let Some(st) = status.filter(|s| !s.is_empty()) {
+                if st != "discovered"
+                    && st != "metadata_only"
+                    && matches!(new_status, Some("discovered" | "metadata_only"))
+                {
+                    prev.insert("status".into(), Value::String(st));
+                }
+            }
+            return Ok(Some(papers[idx].clone()));
         }
-        return Ok(Some(papers[idx].clone()));
     }
     if papers.len() < MAX_PAPERS {
         papers.push(paper.clone());
@@ -454,24 +457,25 @@ pub fn literature_projection(discovery: &Value) -> ResearchResult<Value> {
         for raw in raw_papers.iter().take(MAX_PAPERS) {
             if raw.is_object() {
                 let mut paper = paper_projection(raw);
-                let po = paper.as_object_mut().unwrap();
-                po.entry("year".to_string()).or_insert(Value::Null);
-                po.entry("citationCount".to_string()).or_insert(Value::Null);
-                for field in ["venue", "metadataSource", "citationCountSource"] {
-                    po.entry(field.to_string())
-                        .or_insert_with(|| Value::String(String::new()));
+                if let Some(po) = paper.as_object_mut() {
+                    po.entry("year".to_string()).or_insert(Value::Null);
+                    po.entry("citationCount".to_string()).or_insert(Value::Null);
+                    for field in ["venue", "metadataSource", "citationCountSource"] {
+                        po.entry(field.to_string())
+                            .or_insert_with(|| Value::String(String::new()));
+                    }
+                    let default_st = if po
+                        .get("arxivId")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.is_empty())
+                    {
+                        "discovered"
+                    } else {
+                        "metadata_only"
+                    };
+                    po.entry("status".to_string())
+                        .or_insert_with(|| Value::String(default_st.to_string()));
                 }
-                let default_st = if po
-                    .get("arxivId")
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| !s.is_empty())
-                {
-                    "discovered"
-                } else {
-                    "metadata_only"
-                };
-                po.entry("status".to_string())
-                    .or_insert_with(|| Value::String(default_st.to_string()));
                 merge_paper(&mut papers, &paper)?;
             }
         }
@@ -624,48 +628,49 @@ pub fn recover_evidence(record: &mut Value) -> ResearchResult<()> {
         .cloned();
     if let Some(disc) = discovery.filter(|v| v.is_object()) {
         let mut projection = literature_projection(&disc)?;
-        let po = projection.as_object_mut().unwrap();
-        let discovered = po
-            .remove("papers")
-            .and_then(|v| v.as_array().cloned())
-            .unwrap_or_default();
-        let old = rec
-            .get("papers")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        let has_edges = rec
-            .get("citation_edges")
-            .and_then(Value::as_array)
-            .is_some_and(|a| !a.is_empty());
-        let mut merged_papers = if has_edges {
-            old.into_iter().take(MAX_PAPERS).collect::<Vec<_>>()
-        } else {
-            discovered.clone()
-        };
-        let to_merge = if has_edges {
-            discovered
-        } else {
-            rec.get("papers")
+        if let Some(po) = projection.as_object_mut() {
+            let discovered = po
+                .remove("papers")
+                .and_then(|v| v.as_array().cloned())
+                .unwrap_or_default();
+            let old = rec
+                .get("papers")
                 .and_then(Value::as_array)
                 .cloned()
-                .unwrap_or_default()
-                .into_iter()
-                .take(MAX_PAPERS)
-                .collect()
-        };
-        for paper in &to_merge {
-            merge_paper(&mut merged_papers, paper)?;
-        }
-        rec.insert("papers".into(), Value::Array(merged_papers));
-        for (k, v) in po.iter() {
-            let empty_existing = rec.get(k).is_none_or(|ev| {
-                ev.is_null()
-                    || ev.as_array().is_some_and(Vec::is_empty)
-                    || ev.as_str().is_some_and(str::is_empty)
-            });
-            if empty_existing {
-                rec.insert(k.clone(), v.clone());
+                .unwrap_or_default();
+            let has_edges = rec
+                .get("citation_edges")
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty());
+            let mut merged_papers = if has_edges {
+                old.into_iter().take(MAX_PAPERS).collect::<Vec<_>>()
+            } else {
+                discovered.clone()
+            };
+            let to_merge = if has_edges {
+                discovered
+            } else {
+                rec.get("papers")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .take(MAX_PAPERS)
+                    .collect()
+            };
+            for paper in &to_merge {
+                merge_paper(&mut merged_papers, paper)?;
+            }
+            rec.insert("papers".into(), Value::Array(merged_papers));
+            for (k, v) in po.iter() {
+                let empty_existing = rec.get(k).is_none_or(|ev| {
+                    ev.is_null()
+                        || ev.as_array().is_some_and(Vec::is_empty)
+                        || ev.as_str().is_some_and(str::is_empty)
+                });
+                if empty_existing {
+                    rec.insert(k.clone(), v.clone());
+                }
             }
         }
     }
@@ -746,10 +751,10 @@ pub fn normalize_workspace(
     raw: &Value,
     revision: i64,
 ) -> ResearchResult<Value> {
-    let mut base = empty_workspace(direction, lang)
-        .as_object()
-        .cloned()
-        .unwrap();
+    let mut base = match empty_workspace(direction, lang) {
+        Value::Object(map) => map,
+        _ => Map::new(),
+    };
     let raw_obj = raw.as_object();
     base.insert("revision".into(), json!(revision.max(0)));
     if let Some(ro) = raw_obj {
@@ -882,7 +887,11 @@ pub fn validate_workspace_save_runs(
             .and_then(Value::as_str)
             .is_some_and(|s| !s.is_empty());
         if has_head {
-            let old = old.unwrap();
+            let Some(old) = old else {
+                return Err(ResearchError::value_error(
+                    "Research receipt history is server-owned",
+                ));
+            };
             let old_st = old
                 .get("execution_status")
                 .and_then(Value::as_str)
@@ -2388,10 +2397,11 @@ pub fn apply_action_result_core(
                 }
             }
             let mut outcome = if outcomes.len() == 1 {
-                outcomes.into_iter().next().unwrap()
+                outcomes.into_iter().next()
             } else {
-                "inconclusive".to_string()
-            };
+                None
+            }
+            .unwrap_or_else(|| "inconclusive".to_string());
             if evidence_receipts
                 .iter()
                 .any(|r| r.get("observation_incomplete").is_some_and(is_truthy_json))

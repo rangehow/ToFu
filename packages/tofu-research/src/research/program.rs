@@ -41,13 +41,15 @@ fn re_capability() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(r"^(literature|experiment|compute|evaluation|figure|manuscript|publication)\.[a-z0-9_.-]+$")
-            .unwrap()
+            .expect("valid static regex: capability")
     })
 }
 
 fn re_source_path() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^[A-Za-z0-9_./-]{1,240}$").unwrap())
+    RE.get_or_init(|| {
+        Regex::new(r"^[A-Za-z0-9_./-]{1,240}$").expect("valid static regex: source_path")
+    })
 }
 
 fn text_field(value: Option<&Value>, maximum: usize) -> String {
@@ -666,7 +668,11 @@ pub fn normalize_run_evidence(value: &Value) -> ResearchResult<Vec<Value>> {
     let mut result = Vec::with_capacity(arr.len());
     let mut seen: HashSet<String> = HashSet::new();
     for (index, row) in arr.iter().enumerate() {
-        let obj = row.as_object().unwrap();
+        let Some(obj) = row.as_object() else {
+            return Err(ResearchError::value_error(
+                "Research run evidence contains malformed records",
+            ));
+        };
         let mut run_id = text_field(obj.get("id"), 96);
         if run_id.is_empty() {
             run_id = format!("run-{}", index + 1);
@@ -806,7 +812,10 @@ pub fn normalize_run_evidence(value: &Value) -> ResearchResult<Vec<Value>> {
 
 pub fn run_result_identity(run: &Value) -> ResearchResult<String> {
     let rows = normalize_run_evidence(&Value::Array(vec![run.clone()]))?;
-    let row = rows[0].as_object().unwrap();
+    let row = rows
+        .first()
+        .and_then(Value::as_object)
+        .ok_or_else(|| ResearchError::value_error("Normalized run evidence must be an object"))?;
     let mut evidence = Map::new();
     for key in [
         "task_id",
@@ -819,18 +828,21 @@ pub fn run_result_identity(run: &Value) -> ResearchResult<String> {
         "remote_job_id",
         "backend",
     ] {
-        evidence.insert(key.into(), row[key].clone());
+        evidence.insert(key.into(), row.get(key).cloned().unwrap_or(Value::Null));
     }
-    let receipts: Vec<Value> = row["tool_receipts"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|r| {
-            let mut m = r.as_object().cloned().unwrap_or_default();
-            m.remove("observed_at");
-            Value::Object(m)
+    let receipts: Vec<Value> = row
+        .get("tool_receipts")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .map(|r| {
+                    let mut m = r.as_object().cloned().unwrap_or_default();
+                    m.remove("observed_at");
+                    Value::Object(m)
+                })
+                .collect()
         })
-        .collect();
+        .unwrap_or_default();
     evidence.insert("tool_receipts".into(), Value::Array(receipts));
     Ok(canonical_digest(&Value::Object(evidence)))
 }
@@ -990,7 +1002,7 @@ pub fn normalize_visuals(value: &Value) -> Vec<Value> {
 }
 
 pub fn default_program_fields() -> Value {
-    let empty_proto = normalize_protocol(&json!({})).unwrap();
+    let empty_proto = normalize_protocol(&json!({})).unwrap_or_else(|_| Value::Object(Map::new()));
     json!({
         "protocol": empty_proto,
         "capability_bindings": [],
@@ -1305,12 +1317,11 @@ pub fn summary_for_program(program: &Value) -> ResearchResult<Value> {
         return empty_history(program);
     }
     if history.get("audit_version").and_then(as_exact_i64) != Some(OBSERVATION_AUDIT_VERSION) {
-        let eligible: i64 = history["outcomes"]
-            .as_object()
-            .unwrap()
-            .values()
-            .filter_map(as_exact_i64)
-            .sum();
+        let eligible: i64 = history
+            .get("outcomes")
+            .and_then(Value::as_object)
+            .map(|m| m.values().filter_map(as_exact_i64).sum())
+            .unwrap_or(0);
         let mut af = Map::new();
         for c in AUDIT_CHECKS {
             af.insert(c.into(), json!(eligible));
@@ -1406,7 +1417,9 @@ pub fn validated_evidence(raw: &Value) -> ResearchResult<(Vec<Value>, Vec<Value>
     let deps = dependency_digests(raw)?;
     let mut runs = normalize_run_evidence(raw.get("runs").unwrap_or(&Value::Null))?;
     for run in &mut runs {
-        let obj = run.as_object_mut().unwrap();
+        let Some(obj) = run.as_object_mut() else {
+            continue;
+        };
         let pd = obj
             .get("protocol_digest")
             .and_then(Value::as_str)
@@ -1457,7 +1470,9 @@ pub fn validated_evidence(raw: &Value) -> ResearchResult<(Vec<Value>, Vec<Value>
 
     for claim in &mut claims {
         let c_ev_dig = claim_evidence_digest(claim, &runs);
-        let cobj = claim.as_object_mut().unwrap();
+        let Some(cobj) = claim.as_object_mut() else {
+            continue;
+        };
         let refs: HashSet<String> = cobj
             .get("evidence_refs")
             .and_then(Value::as_array)
@@ -1548,12 +1563,11 @@ pub fn scientific_dependency_digest(program: &Value) -> ResearchResult<String> {
     let history = summary_for_program(program)?;
     if has_unresolved_evidence(&runs, Some(&history), program.get("protocol")) {
         let eligible: Vec<&Value> = runs.iter().filter(|r| authoritative(r)).collect();
-        let hist_count: i64 = history["outcomes"]
-            .as_object()
-            .unwrap()
-            .values()
-            .filter_map(as_exact_i64)
-            .sum();
+        let hist_count: i64 = history
+            .get("outcomes")
+            .and_then(Value::as_object)
+            .map(|m| m.values().filter_map(as_exact_i64).sum())
+            .unwrap_or(0);
         let mut acc = history["evidence_sum"]
             .as_str()
             .unwrap_or(&"0".repeat(64))
@@ -1616,20 +1630,17 @@ pub fn compilation_current(compilation: &Value, source_digest: &str) -> bool {
 pub fn normalize_program_fields(raw: &Value) -> ResearchResult<Value> {
     let empty_map = Map::new();
     let raw_obj = raw.as_object().unwrap_or(&empty_map);
-    let comp_val = raw_obj
+    let comp = raw_obj
         .get("compilation")
-        .filter(|v| v.is_object())
-        .cloned()
-        .unwrap_or_else(|| json!({}));
-    let comp = comp_val.as_object().unwrap();
+        .and_then(Value::as_object)
+        .unwrap_or(&empty_map);
+    let comp_val = Value::Object(comp.clone());
     let compile_mode = text_field(comp.get("mode"), 40);
     let mut compile_status = text_field(comp.get("status"), 40);
-    let pub_val = raw_obj
+    let pub_obj = raw_obj
         .get("publication")
-        .filter(|v| v.is_object())
-        .cloned()
-        .unwrap_or_else(|| json!({}));
-    let pub_obj = pub_val.as_object().unwrap();
+        .and_then(Value::as_object)
+        .unwrap_or(&empty_map);
     let publish_status = text_field(pub_obj.get("status"), 40);
 
     let source_files = normalize_source_files(raw_obj.get("source_files").unwrap_or(&Value::Null));
@@ -1723,18 +1734,15 @@ pub fn normalize_program_fields(raw: &Value) -> ResearchResult<Value> {
 pub fn readiness(program: &Value) -> ResearchResult<Value> {
     let empty_map = Map::new();
     let pobj = program.as_object().unwrap_or(&empty_map);
-    let protocol_val = pobj
+    let protocol = pobj
         .get("protocol")
-        .filter(|v| v.is_object())
-        .cloned()
-        .unwrap_or_else(|| json!({}));
-    let protocol = protocol_val.as_object().unwrap();
-    let manuscript_val = pobj
+        .and_then(Value::as_object)
+        .unwrap_or(&empty_map);
+    let protocol_val = Value::Object(protocol.clone());
+    let manuscript = pobj
         .get("manuscript")
-        .filter(|v| v.is_object())
-        .cloned()
-        .unwrap_or_else(|| json!({}));
-    let manuscript = manuscript_val.as_object().unwrap();
+        .and_then(Value::as_object)
+        .unwrap_or(&empty_map);
     let (runs, claims) = validated_evidence(program)?;
     let source_files = pobj
         .get("source_files")

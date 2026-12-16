@@ -315,7 +315,10 @@ fn prune_expired(
         if key.len() <= 8 {
             return Err(invalid_data("rate-limit expiry identity is malformed"));
         }
-        let expires_at_ms = u64::from_be_bytes(key[..8].try_into().unwrap());
+        let expires_bytes: [u8; 8] = key[..8]
+            .try_into()
+            .map_err(|_| invalid_data("rate-limit expiry identity is malformed"))?;
+        let expires_at_ms = u64::from_be_bytes(expires_bytes);
         let event_id = std::str::from_utf8(&key[8..])
             .map_err(|_| invalid_data("rate-limit expiry event ID is malformed"))?;
         let (digest, occurred_at_ms, recorded_expiry_ms) = decode_event(encoded)?;

@@ -276,10 +276,10 @@ pub(crate) fn list(
         // Every page uses this transaction's original snapshot and OCC witnesses.
         let rows = database.entity_scan(transaction, &start, &end, MAX_ENTITY_RANGE_ROWS)?;
         let page_count = rows.len();
-        if page_count == 0 {
+        let Some((last_key, _)) = rows.last() else {
             break;
-        }
-        let next_start = rows.last().unwrap().0.clone().exact_range()?.1;
+        };
+        let next_start = last_key.clone().exact_range()?.1;
         for (_, raw) in rows {
             let identity: Value = serde_json::from_slice(&raw)
                 .map_err(|_| invalid_data("provider created index is malformed"))?;

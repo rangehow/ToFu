@@ -708,3 +708,345 @@ fn benchmark_cold_vs_incremental_mark_and_idle_skip() {
     assert_eq!(idle_read_bytes, 0);
     assert_eq!(idle_write_bytes, 0);
 }
+
+#[test]
+fn consecutive_gc_epochs_both_achieve_subtree_cache_hits_without_alternating_thrash() {
+    let vfs = MeasuringVfs::new();
+    let mut db = AuthorityDatabase::initialize_with_vfs(Path::new("/data"), vfs.clone()).unwrap();
+    // Build a deep multi-level B+Tree (4,500 records) so hierarchical internal
+    // nodes (`level >= 2`) and spilled leaf subtrees are both populated.
+    populate_multilevel_tree(&mut db, 4_500);
+    let database = Arc::new(Mutex::new(db));
+
+    let collector = OnlineGarbageCollector::new(test_budget());
+    database
+        .lock()
+        .unwrap()
+        .set_online_garbage_collection(collector.handle());
+
+    // Epoch 1: cold mark warms both spilled leaf subtrees and in-memory
+    // hierarchical internal summaries.
+    let (cold_marks, cold_shape) = collect_marked_ids(&database, &collector);
+    assert!(
+        cold_shape.walked_pages >= 100,
+        "expected deep multi-level tree, got {} pages",
+        cold_shape.walked_pages
+    );
+    {
+        let store_guard = collector.subtree_store.lock().unwrap();
+        let store = store_guard.as_ref().unwrap();
+        assert!(
+            store.entry_count() >= 4,
+            "expected spilled leaf subtrees, got {}",
+            store.entry_count()
+        );
+        assert!(
+            store.internal_entry_count() >= 1,
+            "expected cached hierarchical internal nodes, got {}",
+            store.internal_entry_count()
+        );
+    }
+
+    // Epochs 2 & 3 (two consecutive unchanged epochs): BOTH must achieve 100%
+    // root-level Merkle cache hits (zero alternating miss/thrash).
+    for epoch_num in 2..=3 {
+        let (marks, shape) = collect_marked_ids(&database, &collector);
+        assert_eq!(
+            marks, cold_marks,
+            "epoch {epoch_num} marks must match cold walk bit-for-bit"
+        );
+        assert_eq!(
+            shape.walked_pages, 0,
+            "consecutive unchanged epoch {epoch_num} must hit cached root in O(1), walked={}",
+            shape.walked_pages
+        );
+        assert_eq!(
+            shape.skipped_pages as usize, cold_shape.walked_pages,
+            "consecutive unchanged epoch {epoch_num} must skip every page"
+        );
+    }
+
+    // Epochs 4, 5, 6 (three consecutive epochs, each following a localized write
+    // to a different region of the tree): EVERY epoch must achieve >90% cache
+    // hits and match a fresh cold collector bit-for-bit (never alternating
+    // between 99.9% hit and 97% miss!).
+    for (round, target_key_idx) in [10_u32, 2_250_u32, 4_490_u32].into_iter().enumerate() {
+        {
+            let mut guard = database.lock().unwrap();
+            let mut tx = guard.begin(7, 11).unwrap();
+            let key = EntityKey::new(7, 11, "incgc", &target_key_idx.to_be_bytes()).unwrap();
+            guard
+                .entity_put(
+                    &mut tx,
+                    key,
+                    format!("localized-consecutive-update-{round}").into_bytes(),
+                )
+                .unwrap();
+            guard.commit(tx).unwrap();
+            guard.merge_entity_overlay_fully().unwrap();
+        }
+        let (inc_marks, inc_shape) = collect_marked_ids(&database, &collector);
+        let cold_verify = OnlineGarbageCollector::new(test_budget());
+        let (expected_marks, expected_shape) = collect_marked_ids(&database, &cold_verify);
+        assert_eq!(
+            inc_marks, expected_marks,
+            "round {round} incremental marks must equal cold walk bit-for-bit"
+        );
+        let hit_ratio = inc_shape.skipped_pages as f64
+            / (inc_shape.walked_pages as f64 + inc_shape.skipped_pages as f64);
+        assert!(
+            hit_ratio >= 0.90,
+            "consecutive write epoch round {round} must preserve >=90% subtree cache hit ratio (got {:.2}%, walked={}, skipped={}, cold_walked={})",
+            hit_ratio * 100.0,
+            inc_shape.walked_pages,
+            inc_shape.skipped_pages,
+            expected_shape.walked_pages,
+        );
+    }
+}
+
+#[test]
+fn gc_consolidation_and_reclaim_never_self_trigger_another_epoch_on_idle_db() {
+    let (_vfs, database) = authority();
+    // Create 18 small segments so catalog pressure triggers multi-victim
+    // consolidation (modeling the live `:15000` 3,899-segment catalog pressure).
+    let mut live_ids = Vec::new();
+    {
+        let mut guard = database.lock().unwrap();
+        for i in 0..18_u32 {
+            let payload = format!("consolidate-small-live-{i:03}-{}", "z".repeat(128)).into_bytes();
+            let id = guard.commit_block_payload_for_test(&payload).unwrap();
+            guard.compact_payload_blocks_for_test(&[id]).unwrap();
+            live_ids.push((id, payload));
+        }
+        assert!(guard.payload_segment_count_for_test() >= 18);
+    }
+
+    let mut collector = OnlineGarbageCollector::new(test_budget());
+    collector.min_epoch_interval = Duration::from_millis(5);
+    collector.idle_interval = Duration::from_millis(5);
+    collector.defer_first_epoch(Duration::ZERO);
+    // Pressure floor = 4, expedite floor = 10: all 18 small segments must
+    // consolidate down below 4 in ONE single consolidation epoch (no 8-victim
+    // snowball loop across many epochs!).
+    collector.set_catalog_pressure_floor_for_test(4);
+    collector.set_catalog_expedite_floor_for_test(10);
+
+    let quiescent_flag = Arc::clone(&collector.quiescent);
+    let mutation_gen = Arc::clone(&collector.state_change_generation);
+    let driver =
+        OnlineGarbageCollectionDriver::start_with_collector(&database, collector, false).unwrap();
+
+    // Wait for consolidation + immediate quiescent sleep with zero user writes.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !quiescent_flag.load(Ordering::Acquire) {
+        assert!(
+            Instant::now() < deadline,
+            "driver must settle and enter quiescent sleep after consolidation; metrics={:?}",
+            driver.observer().metrics()
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    let settled_metrics = driver.observer().metrics();
+    let gen_at_settle = mutation_gen.load(Ordering::Acquire);
+    assert!(
+        settled_metrics.total_consolidations >= 1,
+        "catalog-pressure consolidation must have run: {settled_metrics:?}"
+    );
+    let remaining_segments = database.lock().unwrap().payload_segment_count_for_test();
+    assert!(
+        remaining_segments < 4,
+        "format-bounded consolidation must drain below pressure floor (4), got {remaining_segments}"
+    );
+
+    // Wait 25x `min_epoch_interval`: GC's own consolidation manifest publish
+    // and parked segment retirements must NEVER self-trigger another epoch!
+    std::thread::sleep(Duration::from_millis(125));
+    let after_idle = driver.observer().metrics();
+    assert_eq!(
+        after_idle.epochs_completed, settled_metrics.epochs_completed,
+        "GC consolidation/reclaim must NEVER self-trigger another epoch while idle"
+    );
+    assert_eq!(
+        after_idle.marks_built, settled_metrics.marks_built,
+        "zero marks may be rebuilt while idle after consolidation"
+    );
+    assert_eq!(
+        mutation_gen.load(Ordering::Acquire),
+        gen_at_settle,
+        "GC maintenance must not bump user state_change_generation"
+    );
+    assert!(quiescent_flag.load(Ordering::Acquire));
+
+    // Confirm every consolidated live block remains readable.
+    {
+        let guard = database.lock().unwrap();
+        for (id, payload) in &live_ids {
+            assert_eq!(guard.read_block_for_test(*id).unwrap(), *payload);
+        }
+    }
+
+    // Confirm a real user write STILL wakes the quiescent collector immediately.
+    {
+        let mut guard = database.lock().unwrap();
+        let mut tx = guard.begin(7, 11).unwrap();
+        let key = EntityKey::new(7, 11, "incgc", b"post-consolidation-write").unwrap();
+        guard
+            .entity_put(&mut tx, key, b"wakes-idle-gc".to_vec())
+            .unwrap();
+        guard.commit(tx).unwrap();
+    }
+    assert!(
+        mutation_gen.load(Ordering::Acquire) > gen_at_settle,
+        "real user write must advance state_change_generation"
+    );
+    let wake_deadline = Instant::now() + Duration::from_secs(5);
+    while driver.observer().metrics().epochs_completed <= after_idle.epochs_completed {
+        assert!(
+            Instant::now() < wake_deadline,
+            "real user write must wake quiescent driver"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    driver.stop_and_join().unwrap();
+}
+
+#[test]
+fn segment_sweep_scales_with_dirty_work_not_full_archive_size() {
+    // Run the exact same 1-dirty-segment observation + retirement against a
+    // small 8-segment archive and an 8x-larger 64-segment archive (4x old
+    // `MAX_AUTHORITY_GC_PAYLOAD_SEGMENTS_SCANNED = 16`). Prove:
+    //   1. Cold sweep reads scale with archive size (64-seg cold >> 8-seg cold),
+    //   2. Dirty-segment observe & retire epochs on the 64-seg archive achieve
+    //      O(1) `SegmentScanCache` hits across all 64 clean segments so their
+    //      VFS read ops stay O(1) (within ~1.2x of the 8-segment archive and
+    //      < 1/4 of the 64-segment cold sweep), NOT O(archive_segments),
+    //   3. Settled idle epoch performs strictly 0 VFS reads and 0 writes.
+    fn measure_archive(clean_segments: u32) -> (u64, u64, u64, u64, u64) {
+        let vfs = MeasuringVfs::new();
+        let mut db =
+            AuthorityDatabase::initialize_with_vfs(Path::new("/data"), vfs.clone()).unwrap();
+        populate_multilevel_tree(&mut db, 1_200);
+
+        let mut live_check = Vec::new();
+        for seg_idx in 0..clean_segments {
+            let mut payloads = Vec::with_capacity(8);
+            for b in 0..8_u32 {
+                payloads.push(
+                    format!("clean-archive-seg-{seg_idx:03}-blk-{b}-{}", "a".repeat(200))
+                        .into_bytes(),
+                );
+            }
+            let ids = db.commit_block_payloads_for_test(&payloads).unwrap();
+            db.compact_payload_blocks_for_test(&ids).unwrap();
+            if seg_idx == 0 || seg_idx + 1 == clean_segments {
+                live_check.push((ids[0], payloads[0].clone()));
+            }
+        }
+
+        let database = Arc::new(Mutex::new(db));
+        let mut collector = OnlineGarbageCollector::new(test_budget());
+        database
+            .lock()
+            .unwrap()
+            .set_online_garbage_collection(collector.handle());
+
+        // Cold sweep across the whole clean archive.
+        vfs.reset();
+        run_epoch(&mut collector, &database);
+        let (cold_reads, cold_read_bytes, _) = vfs.snapshot();
+
+        // Settle initial setup loose manifest blocks.
+        for _ in 0..4 {
+            run_epoch(&mut collector, &database);
+            if collector.settled_state.is_some() {
+                break;
+            }
+        }
+        assert!(
+            collector.settled_state.is_some(),
+            "clean {clean_segments}-segment archive must reach settled state"
+        );
+
+        // Add 1 single 100%-dead dirty segment without touching clean segments.
+        {
+            let mut guard = database.lock().unwrap();
+            let mut dead_ids = Vec::new();
+            for b in 0..4_u32 {
+                let payload =
+                    format!("dirty-reclaimable-seg-blk-{b}-{}", "d".repeat(256)).into_bytes();
+                dead_ids.push(guard.write_orphan_block_for_test(&payload).unwrap());
+            }
+            guard.compact_payload_blocks_for_test(&dead_ids).unwrap();
+        }
+        assert!(
+            database.lock().unwrap().payload_segment_count_for_test()
+                >= (clean_segments as usize) + 1
+        );
+
+        // Epoch A: observe the 1 dirty segment (all `clean_segments` hit cache).
+        vfs.reset();
+        run_epoch(&mut collector, &database);
+        let (observe_reads, _, _) = vfs.snapshot();
+        assert_eq!(metrics(&collector).total_segments_retired, 0);
+
+        // Epoch B: confirm + retire the 1 dirty segment.
+        vfs.reset();
+        run_epoch(&mut collector, &database);
+        let (retire_reads, _, _) = vfs.snapshot();
+        assert_eq!(
+            metrics(&collector).total_segments_retired,
+            1,
+            "the 1 dirty segment must be retired on confirmation epoch"
+        );
+
+        // Confirm clean archive settles back to 0-I/O IdleSkip.
+        for _ in 0..3 {
+            if collector.settled_state.is_some() {
+                break;
+            }
+            run_epoch(&mut collector, &database);
+        }
+        assert!(collector.settled_state.is_some());
+        vfs.reset();
+        run_epoch(&mut collector, &database);
+        let (idle_reads, idle_read_bytes, idle_write_bytes) = vfs.snapshot();
+        assert_eq!(idle_reads, 0);
+        assert_eq!(idle_read_bytes, 0);
+        assert_eq!(idle_write_bytes, 0);
+
+        let cached_segments = collector.previous.segment_scan_cache.len() as u64;
+        let guard = database.lock().unwrap();
+        for (id, payload) in live_check {
+            assert_eq!(guard.read_block_for_test(id).unwrap(), payload);
+        }
+        (
+            cold_reads,
+            cold_read_bytes,
+            observe_reads,
+            retire_reads,
+            cached_segments,
+        )
+    }
+
+    let (small_cold_reads, _, small_observe_reads, small_retire_reads, small_cached) =
+        measure_archive(8);
+    let (large_cold_reads, _, large_observe_reads, large_retire_reads, large_cached) =
+        measure_archive(64);
+
+    assert!(large_cached >= 64 && small_cached >= 8);
+    assert!(
+        large_cold_reads > small_cold_reads,
+        "cold sweep should reflect 8x archive size (large={large_cold_reads}, small={small_cold_reads})"
+    );
+    assert!(
+        large_observe_reads < large_cold_reads / 4 && large_retire_reads < large_cold_reads / 4,
+        "dirty-segment sweep must be << full cold archive sweep (observe={large_observe_reads}, retire={large_retire_reads}, cold={large_cold_reads})"
+    );
+    assert!(
+        large_observe_reads <= small_observe_reads + 8
+            && large_retire_reads <= small_retire_reads + 8,
+        "8x larger clean archive must NOT grow dirty-segment sweep reads (8-seg observe={small_observe_reads} retire={small_retire_reads}; 64-seg observe={large_observe_reads} retire={large_retire_reads})"
+    );
+}

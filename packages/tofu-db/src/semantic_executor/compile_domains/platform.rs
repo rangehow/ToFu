@@ -165,21 +165,20 @@ pub(in super::super) fn validate_desktop_response(
     let object = value
         .as_object()
         .ok_or_else(|| integrity_failure("desktop egress agent response is not a JSON object"))?;
-    if object.len() != 3
-        || object.get("present").and_then(Value::as_bool).is_none()
-        || object.get("agent_id").and_then(Value::as_str).is_none()
-        || object
-            .get("updated_at_ms")
-            .and_then(Value::as_u64)
-            .is_none()
-    {
+    if object.len() != 3 {
         return Err(integrity_failure(
             "desktop egress agent response has invalid fields",
         ));
     }
-    let present = object["present"].as_bool().unwrap();
-    let agent = object["agent_id"].as_str().unwrap();
-    let updated_at_ms = object["updated_at_ms"].as_u64().unwrap();
+    let (Some(present), Some(agent), Some(updated_at_ms)) = (
+        object.get("present").and_then(Value::as_bool),
+        object.get("agent_id").and_then(Value::as_str),
+        object.get("updated_at_ms").and_then(Value::as_u64),
+    ) else {
+        return Err(integrity_failure(
+            "desktop egress agent response has invalid fields",
+        ));
+    };
     if agent.chars().count() > MAX_DESKTOP_AGENT_ID_CHARACTERS
         || (!present && (!agent.is_empty() || updated_at_ms != 0))
     {

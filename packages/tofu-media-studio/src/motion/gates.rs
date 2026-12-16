@@ -50,27 +50,27 @@ fn banned_rules() -> &'static [(Regex, &'static str)] {
     RULES.get_or_init(|| {
         vec![
             (
-                Regex::new(r"\bDate\.now\s*\(").unwrap(),
+                Regex::new(r"\bDate\.now\s*\(").expect("valid regex"),
                 "Date.now() (render-time clock)",
             ),
             (
-                Regex::new(r"\bperformance\.now\s*\(").unwrap(),
+                Regex::new(r"\bperformance\.now\s*\(").expect("valid regex"),
                 "performance.now() (render-time clock)",
             ),
             (
-                Regex::new(r"\bMath\.random\s*\(").unwrap(),
+                Regex::new(r"\bMath\.random\s*\(").expect("valid regex"),
                 "Math.random() (unseeded randomness)",
             ),
             (
-                Regex::new(r"repeat\s*:\s*-1").unwrap(),
+                Regex::new(r"repeat\s*:\s*-1").expect("valid regex"),
                 "repeat: -1 (infinite loop breaks seek)",
             ),
             (
-                Regex::new(r"\brequestAnimationFrame\s*\(").unwrap(),
+                Regex::new(r"\brequestAnimationFrame\s*\(").expect("valid regex"),
                 "requestAnimationFrame (frame-chained state)",
             ),
             (
-                Regex::new(r"\bsetInterval\s*\(").unwrap(),
+                Regex::new(r"\bsetInterval\s*\(").expect("valid regex"),
                 "setInterval (wall-clock state)",
             ),
         ]

@@ -619,7 +619,7 @@ pub(crate) fn attempt_dispatchable_list(
                 .get(..8)
                 .ok_or_else(|| invalid_data("attempt dispatchable key is malformed"))?
                 .try_into()
-                .unwrap(),
+                .map_err(|_| invalid_data("attempt dispatchable key is malformed"))?,
         );
         if index_key != dispatchable_index_key(transaction, created_at_ms, attempt_id)? {
             return Err(invalid_data("attempt dispatchable key identity differs"));
@@ -699,8 +699,10 @@ pub(crate) fn attempt_dispatchable_list(
         )?;
         let execution_epoch = match database.entity_get(transaction, &epoch_key)? {
             None => 0,
-            Some(raw) if raw.len() == 8 => u64::from_le_bytes(raw.try_into().unwrap()),
-            Some(_) => return Err(invalid_data("conversation execution epoch is malformed")),
+            Some(raw) => u64::from_le_bytes(
+                raw.try_into()
+                    .map_err(|_| invalid_data("conversation execution epoch is malformed"))?,
+            ),
         };
         let config = attempt
             .get("_config")

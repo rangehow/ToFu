@@ -199,12 +199,23 @@ fn decode_chunk(encoded: &[u8], expected_logical_bytes: u32) -> io::Result<Vec<u
     if encoded.len() < CHUNK_HEADER_BYTES || &encoded[..8] != CHUNK_MAGIC {
         return Err(invalid_data("blob chunk magic mismatch"));
     }
-    let version = u32::from_le_bytes(encoded[8..12].try_into().unwrap());
+    let version_bytes: [u8; 4] = encoded[8..12]
+        .try_into()
+        .map_err(|_| invalid_data("blob chunk version truncated"))?;
+    let logical_bytes_arr: [u8; 4] = encoded[16..20]
+        .try_into()
+        .map_err(|_| invalid_data("blob chunk logical_bytes truncated"))?;
+    let payload_bytes_arr: [u8; 4] = encoded[20..24]
+        .try_into()
+        .map_err(|_| invalid_data("blob chunk payload_bytes truncated"))?;
+    let expected_hash: [u8; 32] = encoded[24..56]
+        .try_into()
+        .map_err(|_| invalid_data("blob chunk hash truncated"))?;
+    let version = u32::from_le_bytes(version_bytes);
     let codec = encoded[12];
     let reserved = &encoded[13..16];
-    let logical_bytes = u32::from_le_bytes(encoded[16..20].try_into().unwrap());
-    let payload_bytes = u32::from_le_bytes(encoded[20..24].try_into().unwrap()) as usize;
-    let expected_hash: [u8; 32] = encoded[24..56].try_into().unwrap();
+    let logical_bytes = u32::from_le_bytes(logical_bytes_arr);
+    let payload_bytes = u32::from_le_bytes(payload_bytes_arr) as usize;
     if version != VERSION
         || reserved != [0, 0, 0]
         || logical_bytes != expected_logical_bytes
@@ -275,12 +286,30 @@ impl Manifest {
         if encoded.len() < MANIFEST_HEADER_BYTES || &encoded[..8] != MANIFEST_MAGIC {
             return Err(invalid_data("blob manifest magic mismatch"));
         }
-        let version = u32::from_le_bytes(encoded[8..12].try_into().unwrap());
-        let tenant_id = u64::from_le_bytes(encoded[12..20].try_into().unwrap());
-        let owner_user_id = u64::from_le_bytes(encoded[20..28].try_into().unwrap());
-        let logical_bytes = u64::from_le_bytes(encoded[28..36].try_into().unwrap());
-        let chunk_count = u32::from_le_bytes(encoded[36..40].try_into().unwrap()) as usize;
-        let blob_id = BlobId(encoded[40..72].try_into().unwrap());
+        let version_bytes: [u8; 4] = encoded[8..12]
+            .try_into()
+            .map_err(|_| invalid_data("blob manifest version truncated"))?;
+        let tenant_bytes: [u8; 8] = encoded[12..20]
+            .try_into()
+            .map_err(|_| invalid_data("blob manifest tenant_id truncated"))?;
+        let owner_bytes: [u8; 8] = encoded[20..28]
+            .try_into()
+            .map_err(|_| invalid_data("blob manifest owner_user_id truncated"))?;
+        let logical_bytes_arr: [u8; 8] = encoded[28..36]
+            .try_into()
+            .map_err(|_| invalid_data("blob manifest logical_bytes truncated"))?;
+        let chunk_count_bytes: [u8; 4] = encoded[36..40]
+            .try_into()
+            .map_err(|_| invalid_data("blob manifest chunk_count truncated"))?;
+        let blob_id_bytes: [u8; 32] = encoded[40..72]
+            .try_into()
+            .map_err(|_| invalid_data("blob manifest blob_id truncated"))?;
+        let version = u32::from_le_bytes(version_bytes);
+        let tenant_id = u64::from_le_bytes(tenant_bytes);
+        let owner_user_id = u64::from_le_bytes(owner_bytes);
+        let logical_bytes = u64::from_le_bytes(logical_bytes_arr);
+        let chunk_count = u32::from_le_bytes(chunk_count_bytes) as usize;
+        let blob_id = BlobId(blob_id_bytes);
         let expected_len = chunk_count
             .checked_mul(MANIFEST_ENTRY_BYTES)
             .and_then(|length| MANIFEST_HEADER_BYTES.checked_add(length))
@@ -298,9 +327,14 @@ impl Manifest {
         let mut offset = MANIFEST_HEADER_BYTES;
         let mut summed_bytes = 0_u64;
         for index in 0..chunk_count {
-            let block_id = BlockId(encoded[offset..offset + 32].try_into().unwrap());
-            let chunk_bytes =
-                u32::from_le_bytes(encoded[offset + 32..offset + 36].try_into().unwrap());
+            let block_id_bytes: [u8; 32] = encoded[offset..offset + 32]
+                .try_into()
+                .map_err(|_| invalid_data("blob manifest chunk block_id truncated"))?;
+            let chunk_bytes_arr: [u8; 4] = encoded[offset + 32..offset + 36]
+                .try_into()
+                .map_err(|_| invalid_data("blob manifest chunk length truncated"))?;
+            let block_id = BlockId(block_id_bytes);
+            let chunk_bytes = u32::from_le_bytes(chunk_bytes_arr);
             if chunk_bytes == 0
                 || chunk_bytes as usize > BLOB_CHUNK_BYTES
                 || (index + 1 < chunk_count && chunk_bytes as usize != BLOB_CHUNK_BYTES)

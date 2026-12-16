@@ -115,15 +115,16 @@ pub(crate) fn equal(left: &Value, right: &Value) -> bool {
             match (integer(left), integer(right)) {
                 (Some(l), Some(r)) => l == r,
                 (Some(i), None) | (None, Some(i)) => {
-                    let f = if left.is_f64() {
+                    let float = if left.is_f64() {
                         left.as_f64()
                     } else {
                         right.as_f64()
-                    }
-                    .unwrap();
-                    f.fract() == 0.0
-                        && (-9223372036854775808.0..18446744073709551616.0).contains(&f)
-                        && f as i128 == i
+                    };
+                    float.is_some_and(|f| {
+                        f.fract() == 0.0
+                            && (-9223372036854775808.0..18446744073709551616.0).contains(&f)
+                            && f as i128 == i
+                    })
                 }
                 _ => false,
             }
@@ -294,21 +295,27 @@ pub(crate) fn validate_definition(value: &Value, definition: &str) -> io::Result
         return Err(invalid("invalid paper schema value"));
     }
     if definition == "PaperBuildReceiptV1" {
-        let mut names = std::collections::BTreeSet::new();
-        if value["artifacts"]
+        let artifacts = value["artifacts"]
             .as_array()
-            .unwrap()
-            .iter()
-            .any(|a| !names.insert(a["name"].as_str().unwrap()))
-            || (value["status"] == "success"
-                && (!names.contains("document.pdf")
-                    || value["diagnostics"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .any(|d| d["severity"] == "error")))
-        {
-            return Err(invalid("invalid build artifacts or success diagnostics"));
+            .ok_or_else(|| invalid("invalid build artifacts or success diagnostics"))?;
+        let mut names = std::collections::BTreeSet::new();
+        for artifact in artifacts {
+            let name = artifact["name"]
+                .as_str()
+                .ok_or_else(|| invalid("invalid build artifacts or success diagnostics"))?;
+            if !names.insert(name) {
+                return Err(invalid("invalid build artifacts or success diagnostics"));
+            }
+        }
+        if value["status"] == "success" {
+            let diagnostics = value["diagnostics"]
+                .as_array()
+                .ok_or_else(|| invalid("invalid build artifacts or success diagnostics"))?;
+            if !names.contains("document.pdf")
+                || diagnostics.iter().any(|d| d["severity"] == "error")
+            {
+                return Err(invalid("invalid build artifacts or success diagnostics"));
+            }
         }
     }
     Ok(())
@@ -324,7 +331,10 @@ pub(crate) fn validate(receipt: &Value) -> io::Result<usize> {
     let mut names = std::collections::BTreeSet::new();
     let mut payload_bytes = 0usize;
     for artifact in artifacts {
-        if !names.insert(artifact["name"].as_str().unwrap()) {
+        let name = artifact["name"]
+            .as_str()
+            .ok_or_else(|| invalid("invalid artifact name"))?;
+        if !names.insert(name) {
             return Err(invalid("duplicate paper build artifact"));
         }
         let size =
@@ -339,7 +349,7 @@ pub(crate) fn validate(receipt: &Value) -> io::Result<usize> {
         || !names.contains("document.pdf")
         || receipt["diagnostics"]
             .as_array()
-            .unwrap()
+            .ok_or_else(|| invalid("retained receipt must describe a successful build"))?
             .iter()
             .any(|d| d["severity"] == "error")
     {

@@ -212,11 +212,69 @@ fn require_value_user_id(value: i64, context: &str) -> Result<i64, String> {
     Ok(value)
 }
 
-/// Synthetic full-privilege context for `mode=open` requests. The literal
-/// `local` principal keeps audit and idempotency state stable without a
-/// persisted credential row.
-// TODO(enterprise): single-user `PERSONAL_USER_ID` open-mode shortcut; enterprise deployments
-// run with default-deny auth and explicit tenant/user identity on every request.
+/// Synthetic full-privilege context for personal single-tenant `mode=open`
+/// requests. Rejects non-positive owner ids and refuses any multi-tenant
+/// `tenant_id` (enterprise multi-tenant deployments must use authenticated
+/// principals via [`tenant_principal_context`], never open mode).
+pub fn open_mode_admin_context(
+    owner_user_id: i64,
+    tenant_id: Option<String>,
+) -> Result<AuthContext, String> {
+    let owner = require_value_user_id(owner_user_id, "open-mode admin owner")?;
+    if tenant_id.as_deref().is_some_and(|t| !t.trim().is_empty()) {
+        return Err(
+            "open-mode admin context is forbidden for multi-tenant deployments; authenticate an explicit tenant principal"
+                .to_string(),
+        );
+    }
+    AuthContext {
+        key_id: "local".to_string(),
+        name: "local".to_string(),
+        scopes: BTreeSet::from([ADMIN_SCOPE.to_string()]),
+        rate_limit_rpm: 0,
+        rate_limit_tpd: 0,
+        via_open_mode: true,
+        owner_user_id: Some(owner),
+        account_user_id: String::new(),
+        tenant_id: None,
+    }
+    .validate()
+}
+
+/// Construct a validated, default-deny authenticated principal bound to an
+/// explicit `(tenant_id, owner_user_id)` boundary for multi-tenant deployments.
+pub fn tenant_principal_context(
+    key_id: impl Into<String>,
+    name: impl Into<String>,
+    scopes: BTreeSet<String>,
+    owner_user_id: i64,
+    account_user_id: impl Into<String>,
+    tenant_id: impl Into<String>,
+) -> Result<AuthContext, String> {
+    let key_id = key_id.into().trim().to_string();
+    if key_id.is_empty() {
+        return Err("tenant principal requires a non-empty key_id".to_string());
+    }
+    let tenant = tenant_id.into().trim().to_string();
+    if tenant.is_empty() {
+        return Err("tenant principal requires a non-empty tenant_id".to_string());
+    }
+    AuthContext {
+        key_id,
+        name: name.into(),
+        scopes,
+        rate_limit_rpm: 0,
+        rate_limit_tpd: 0,
+        via_open_mode: false,
+        owner_user_id: Some(owner_user_id),
+        account_user_id: account_user_id.into(),
+        tenant_id: Some(tenant),
+    }
+    .validate()
+}
+
+/// Synthetic full-privilege context for personal loopback `mode=open`
+/// requests, explicitly bound to `PERSONAL_USER_ID` with no tenant scope.
 pub fn local_admin_context() -> AuthContext {
     AuthContext {
         key_id: "local".to_string(),

@@ -164,9 +164,11 @@ pub fn retime_frames(
                 steps.push(median_f64(&band_u));
             }
             let mut cum = Vec::with_capacity(source_frames.len());
-            cum.push(0.0f64);
+            let mut acc = 0.0f64;
+            cum.push(acc);
             for &s in &steps {
-                cum.push(*cum.last().unwrap() + s.abs());
+                acc += s.abs();
+                cum.push(acc);
             }
             let total_d = *cum.last().unwrap_or(&0.0);
             let speed = cfg.speed_px_per_frame.unwrap_or_else(|| {

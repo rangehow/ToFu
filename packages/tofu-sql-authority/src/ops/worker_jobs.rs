@@ -586,12 +586,15 @@ pub(crate) fn start_timer_check(
     if let Some(payer) = &payer {
         payload["payer"] = json!(payer);
     }
-    let body = json!({
-        "task_id":task_id, "user_id":owner, "task_kind":EVALUATION_JOB_KIND,
-        "idempotency_key":task_id, "now_ms":wall_ms(),
-        "payload":payload,
-    });
-    if worker_job_enqueue_owned(session, body.as_object().unwrap())?["created"] != true {
+    let body = Payload::from_iter([
+        ("task_id".into(), json!(&task_id)),
+        ("user_id".into(), json!(owner)),
+        ("task_kind".into(), json!(EVALUATION_JOB_KIND)),
+        ("idempotency_key".into(), json!(&task_id)),
+        ("now_ms".into(), json!(wall_ms())),
+        ("payload".into(), payload),
+    ]);
+    if worker_job_enqueue_owned(session, &body)?["created"] != true {
         return fail("database_conflict", "Timer evaluation Worker already exists");
     }
     session.lock_key("worker_job", &task_id);
@@ -955,13 +958,18 @@ pub(crate) fn retire_recovered_timer(
     if job["status"] == "cancelled" && poll_id.is_none() {
         return Ok(());
     }
-    let request = json!({
-        "task_id":task,"user_id":owner,"worker_id":claim.worker_id,"fencing_token":claim.fencing_token,
-        "terminal_status":if poll_id.is_some() {"succeeded"} else {"cancelled"},
-        "result_ref":poll_id.unwrap_or_default(),"replay_cursor":claim.fencing_token,"now_ms":wall_ms(),
-    });
+    let request = Payload::from_iter([
+        ("task_id".into(), json!(&task)),
+        ("user_id".into(), json!(owner)),
+        ("worker_id".into(), json!(&claim.worker_id)),
+        ("fencing_token".into(), json!(claim.fencing_token)),
+        ("terminal_status".into(), json!(if poll_id.is_some() { "succeeded" } else { "cancelled" })),
+        ("result_ref".into(), json!(poll_id.unwrap_or_default())),
+        ("replay_cursor".into(), json!(claim.fencing_token)),
+        ("now_ms".into(), json!(wall_ms())),
+    ]);
     let epoch = col_str(&row, "lease_authority_epoch")?;
-    if complete_job_with_claim(session, request.as_object().unwrap(), Some(&epoch))?["ok"] != true {
+    if complete_job_with_claim(session, &request, Some(&epoch))?["ok"] != true {
         return fail("database_conflict", "Recovered timer Worker claim changed");
     }
     Ok(())
@@ -1062,10 +1070,13 @@ pub(crate) fn request_timer_evaluation_cancel(
     if job["taskKind"] == EVALUATION_JOB_KIND
         && evaluation_job_identity(owner as u64, &task, &job["payload"]) == Some((timer, count))
     {
-        let request = json!({
-            "task_id":task,"user_id":owner,"now_ms":wall_ms(),"reason":EVALUATION_CANCEL_REASON,
-        });
-        worker_job_request_cancel(session, request.as_object().unwrap())?;
+        let request = Payload::from_iter([
+            ("task_id".into(), json!(&task)),
+            ("user_id".into(), json!(owner)),
+            ("now_ms".into(), json!(wall_ms())),
+            ("reason".into(), json!(EVALUATION_CANCEL_REASON)),
+        ]);
+        worker_job_request_cancel(session, &request)?;
     }
     Ok(())
 }

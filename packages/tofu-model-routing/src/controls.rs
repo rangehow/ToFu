@@ -709,13 +709,18 @@ pub fn reasoning_controls_with_excluded(
     for ((creator, model, provider, offering), states) in groups {
         let supports: BTreeSet<&str> = states.iter().map(|s| s.support.as_str()).collect();
         let support = if supports.len() == 1 {
-            (*supports.iter().next().unwrap()).to_owned()
+            supports
+                .iter()
+                .next()
+                .copied()
+                .unwrap_or("unknown")
+                .to_owned()
         } else {
             "unknown".to_owned()
         };
         let disables: BTreeSet<Option<bool>> = states.iter().map(|s| s.can_disable).collect();
         let disable = if disables.len() == 1 {
-            *disables.iter().next().unwrap()
+            disables.iter().next().copied().flatten()
         } else {
             None
         };

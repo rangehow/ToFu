@@ -207,18 +207,22 @@ fn namespace_prefix_re() -> &'static Regex {
         Regex::new(
             r"(?i)^(?:anthropic|openai|xai|x-ai|meta|google|deepseek(?:-ai)?|mistral(?:ai)?|cohere|ai21|amazon|qwen|minimax(?:ai)?|moonshot(?:ai)?|nvidia|microsoft|bytedance|tencent|zhipu|z-?ai(?:-org)?|alibaba|baai|ibm|openbmb|snowflake|liquid|upstage|stepfun(?:-ai)?|allenai|nous(?:research)?|teknium|stability(?:ai)?|meituan|xiaomi|inclusionai|bailing|thinkingmachines|klingai|kuaishou|runwayml|pixverse|lumalabs)[./]",
         )
-        .unwrap()
+        .expect("static namespace prefix regex")
     })
 }
 
 fn namespace_token_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?i)^([a-z][a-z0-9-]*)[./]").unwrap())
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)^([a-z][a-z0-9-]*)[./]").expect("static namespace token regex")
+    })
 }
 
 fn publisher_path_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?i)^([a-z][a-z0-9-]*)/(.+)$").unwrap())
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)^([a-z][a-z0-9-]*)/(.+)$").expect("static publisher path regex")
+    })
 }
 
 fn relay_publisher_prefix_re() -> &'static Regex {
@@ -227,58 +231,68 @@ fn relay_publisher_prefix_re() -> &'static Regex {
         let mut sorted: Vec<&str> = RELAY_PUBLISHERS.to_vec();
         sorted.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
         let pattern = format!(r"(?i)^(?:{})[-./]", sorted.join("|"));
-        Regex::new(&pattern).unwrap()
+        Regex::new(&pattern).expect("static relay publisher prefix regex")
     })
 }
 
 fn version_revision_suffix_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?i)[-.]v\d+:\d+$").unwrap())
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)[-.]v\d+:\d+$").expect("static version revision suffix regex")
+    })
 }
 
 fn bare_revision_suffix_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"[-.]?\d+:\d+$").unwrap())
+    RE.get_or_init(|| Regex::new(r"[-.]?\d+:\d+$").expect("static bare revision suffix regex"))
 }
 
 fn version_suffix_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?i)[-.]v\d+$").unwrap())
+    RE.get_or_init(|| Regex::new(r"(?i)[-.]v\d+$").expect("static version suffix regex"))
 }
 
 fn vertex_suffix_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?i)@(?:default|\d{8})$").unwrap())
+    RE.get_or_init(|| Regex::new(r"(?i)@(?:default|\d{8})$").expect("static vertex suffix regex"))
 }
 
 fn relay_channel_suffix_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?i)-(?:maas|contributor)$").unwrap())
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)-(?:maas|contributor)$").expect("static relay channel suffix regex")
+    })
 }
 
 fn snapshot_date_suffix_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"20\d{6}$").unwrap())
+    RE.get_or_init(|| Regex::new(r"20\d{6}$").expect("static snapshot date suffix regex"))
 }
 
 fn quant_key_suffix_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?:fp8|fp16|fp32|bf16|int4|int8|awq|gptq)$").unwrap())
+    RE.get_or_init(|| {
+        Regex::new(r"(?:fp8|fp16|fp32|bf16|int4|int8|awq|gptq)$")
+            .expect("static quant key suffix regex")
+    })
 }
 
 fn expert_width_key_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\d{2,3}e").unwrap())
+    RE.get_or_init(|| Regex::new(r"\d{2,3}e").expect("static expert width key regex"))
 }
 
 fn region_name_tag_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?i)\s*\((?:Global|AU|AP|CA|EU|JP|SA|US)\)\s*$").unwrap())
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)\s*\((?:Global|AU|AP|CA|EU|JP|SA|US)\)\s*$")
+            .expect("static region name tag regex")
+    })
 }
 
 fn display_head_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^([A-Za-z0-9]+)[\s\-_./:]").unwrap())
+    RE.get_or_init(|| Regex::new(r"^([A-Za-z0-9]+)[\s\-_./:]").expect("static display head regex"))
 }
 
 fn strip_regional_prefix_once(text: &str) -> (&str, bool) {
@@ -492,8 +506,9 @@ pub fn merge_keys(model_id: &str, display_name: Option<&str>) -> BTreeSet<String
                 let is_publisher = RELAY_PUBLISHERS.contains(&head_lower.as_str())
                     || NAMESPACE_FAMILIES.iter().any(|(k, _)| *k == head_lower);
                 if is_publisher {
-                    let end = caps.get(0).unwrap().end();
-                    candidates.push(display[end..].trim().to_owned());
+                    if let Some(whole) = caps.get(0) {
+                        candidates.push(display[whole.end()..].trim().to_owned());
+                    }
                 }
             }
             for candidate in candidates {

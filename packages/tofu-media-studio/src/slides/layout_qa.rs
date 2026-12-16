@@ -2151,11 +2151,11 @@ pub fn findings_text(findings: &[Value], page_data: Option<&Value>) -> String {
                 continue;
             }
         } else if kind == "text_collision" && has_measured {
-            if let (Some(e0), Some(e1)) = (
+            if let (Some(e0), Some(e1), Some(mp)) = (
                 els.and_then(|a| a.first()).and_then(Value::as_str),
                 els.and_then(|a| a.get(1)).and_then(Value::as_str),
+                measured,
             ) {
-                let mp = measured.unwrap();
                 if let (Some(m0), Some(m1)) = (mp.get(e0), mp.get(e1)) {
                     let (upper, lower, above, below) = if m0["lines"]["top"].as_f64().unwrap_or(0.0)
                         <= m1["lines"]["top"].as_f64().unwrap_or(0.0)

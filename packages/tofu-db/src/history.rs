@@ -252,6 +252,37 @@ fn take<'a>(bytes: &'a [u8], offset: &mut usize, length: usize) -> io::Result<&'
     Ok(value)
 }
 
+fn take_array<const N: usize>(bytes: &[u8], offset: &mut usize) -> io::Result<[u8; N]> {
+    take(bytes, offset, N)?
+        .try_into()
+        .map_err(|_| invalid_data("truncated history data"))
+}
+
+fn take_u32_le(bytes: &[u8], offset: &mut usize) -> io::Result<u32> {
+    Ok(u32::from_le_bytes(take_array(bytes, offset)?))
+}
+
+fn take_u64_le(bytes: &[u8], offset: &mut usize) -> io::Result<u64> {
+    Ok(u64::from_le_bytes(take_array(bytes, offset)?))
+}
+
+fn read_array<const N: usize>(bytes: &[u8], offset: usize, message: &str) -> io::Result<[u8; N]> {
+    offset
+        .checked_add(N)
+        .and_then(|end| bytes.get(offset..end))
+        .ok_or_else(|| invalid_data(message))?
+        .try_into()
+        .map_err(|_| invalid_data(message))
+}
+
+fn read_u32_le(bytes: &[u8], offset: usize, message: &str) -> io::Result<u32> {
+    Ok(u32::from_le_bytes(read_array(bytes, offset, message)?))
+}
+
+fn read_u64_le(bytes: &[u8], offset: usize, message: &str) -> io::Result<u64> {
+    Ok(u64::from_le_bytes(read_array(bytes, offset, message)?))
+}
+
 #[cfg(test)]
 pub(crate) fn build_segments(
     transactions: &[CommittedTransaction],
@@ -352,10 +383,10 @@ fn decode_segment_with<'a, T>(
     {
         return Err(invalid_data("history segment magic or size mismatch"));
     }
-    let version = u32::from_le_bytes(encoded[8..12].try_into().unwrap());
-    let first_sequence = u64::from_le_bytes(encoded[12..20].try_into().unwrap());
-    let parent_hash: [u8; 32] = encoded[20..52].try_into().unwrap();
-    let count = u32::from_le_bytes(encoded[52..56].try_into().unwrap()) as usize;
+    let version = read_u32_le(encoded, 8, "history segment magic or size mismatch")?;
+    let first_sequence = read_u64_le(encoded, 12, "history segment magic or size mismatch")?;
+    let parent_hash: [u8; 32] = read_array(encoded, 20, "history segment magic or size mismatch")?;
+    let count = read_u32_le(encoded, 52, "history segment magic or size mismatch")? as usize;
     if version != SEGMENT_VERSION
         || count == 0
         || count > (encoded.len() - SEGMENT_HEADER_BYTES) / TRANSACTION_HEADER_BYTES
@@ -369,10 +400,9 @@ fn decode_segment_with<'a, T>(
     let mut previous_hash = parent_hash;
     let mut last_sequence = None;
     for index in 0..count {
-        let sequence = u64::from_le_bytes(take(encoded, &mut offset, 8)?.try_into().unwrap());
-        let record_hash: [u8; 32] = take(encoded, &mut offset, 32)?.try_into().unwrap();
-        let envelope_len =
-            u32::from_le_bytes(take(encoded, &mut offset, 4)?.try_into().unwrap()) as usize;
+        let sequence = take_u64_le(encoded, &mut offset)?;
+        let record_hash: [u8; 32] = take_array(encoded, &mut offset)?;
+        let envelope_len = take_u32_le(encoded, &mut offset)? as usize;
         let expected_sequence = first_sequence
             .checked_add(index as u64)
             .ok_or_else(|| invalid_data("history sequence overflow"))?;
@@ -484,8 +514,8 @@ impl HistoryManifest {
         encoded.extend_from_slice(&self.checkpoint_sequence.to_le_bytes());
         encoded.extend_from_slice(&self.checkpoint_hash);
         encoded.extend_from_slice(&(self.segments.len() as u32).to_le_bytes());
-        if indexed {
-            encoded.extend_from_slice(&self.payload_index_root_id.unwrap().0);
+        if let Some(root_id) = self.payload_index_root_id {
+            encoded.extend_from_slice(&root_id.0);
         }
         for segment in &self.segments {
             encoded.extend_from_slice(&segment.block_id.0);
@@ -524,8 +554,11 @@ impl HistoryManifest {
         encoded.extend_from_slice(&(self.segments.len() as u32).to_le_bytes());
         encoded.extend_from_slice(&self.segments[0].parent_hash);
         if indexed {
+            let root_id = self.payload_index_root_id.ok_or_else(|| {
+                invalid_input("indexed history manifest has no payload routing root")
+            })?;
             encoded.push(1);
-            encoded.extend_from_slice(&self.payload_index_root_id.unwrap().0);
+            encoded.extend_from_slice(&root_id.0);
         } else {
             encoded.push(0);
         }
@@ -567,10 +600,10 @@ impl HistoryManifest {
             return Err(invalid_data("invalid history manifest header"));
         }
         let mut offset = MANIFEST_HEADER_BYTES;
-        let first_parent: [u8; 32] = take(encoded, &mut offset, 32)?.try_into().unwrap();
+        let first_parent: [u8; 32] = take_array(encoded, &mut offset)?;
         let payload_index_root_id = match take(encoded, &mut offset, 1)?[0] {
             0 => None,
-            1 => Some(BlockId(take(encoded, &mut offset, 32)?.try_into().unwrap())),
+            1 => Some(BlockId(take_array(encoded, &mut offset)?)),
             _ => {
                 return Err(invalid_data(
                     "invalid history manifest payload root presence",
@@ -579,13 +612,12 @@ impl HistoryManifest {
         };
         let mut entries = Vec::with_capacity(count);
         for _ in 0..count {
-            let block_id = BlockId(take(encoded, &mut offset, 32)?.try_into().unwrap());
-            let first_sequence =
-                u64::from_le_bytes(take(encoded, &mut offset, 8)?.try_into().unwrap());
-            let terminal_hash = take(encoded, &mut offset, 32)?.try_into().unwrap();
+            let block_id = BlockId(take_array(encoded, &mut offset)?);
+            let first_sequence = take_u64_le(encoded, &mut offset)?;
+            let terminal_hash: [u8; 32] = take_array(encoded, &mut offset)?;
             let payload_index_block_id = match take(encoded, &mut offset, 1)?[0] {
                 0 => None,
-                1 => Some(BlockId(take(encoded, &mut offset, 32)?.try_into().unwrap())),
+                1 => Some(BlockId(take_array(encoded, &mut offset)?)),
                 _ => return Err(invalid_data("invalid history payload index presence")),
             };
             entries.push((
@@ -639,10 +671,12 @@ impl HistoryManifest {
         {
             return Err(invalid_data("history manifest magic or size mismatch"));
         }
-        let version = u32::from_le_bytes(encoded[8..12].try_into().unwrap());
-        let checkpoint_sequence = u64::from_le_bytes(encoded[12..20].try_into().unwrap());
-        let checkpoint_hash = encoded[20..52].try_into().unwrap();
-        let count = u32::from_le_bytes(encoded[52..56].try_into().unwrap()) as usize;
+        let version = read_u32_le(encoded, 8, "history manifest magic or size mismatch")?;
+        let checkpoint_sequence =
+            read_u64_le(encoded, 12, "history manifest magic or size mismatch")?;
+        let checkpoint_hash: [u8; 32] =
+            read_array(encoded, 20, "history manifest magic or size mismatch")?;
+        let count = read_u32_le(encoded, 52, "history manifest magic or size mismatch")? as usize;
         if version == COMPACT_MANIFEST_VERSION {
             return Self::decode_compact(encoded, checkpoint_sequence, checkpoint_hash, count);
         }
@@ -674,27 +708,23 @@ impl HistoryManifest {
         }
         let mut offset = MANIFEST_HEADER_BYTES;
         let payload_index_root_id = if version == INDEXED_MANIFEST_VERSION {
-            Some(BlockId(take(encoded, &mut offset, 32)?.try_into().unwrap()))
+            Some(BlockId(take_array(encoded, &mut offset)?))
         } else {
             None
         };
         let mut segments = Vec::with_capacity(count);
         for _ in 0..count {
             let mut reference = HistorySegmentReference {
-                block_id: BlockId(take(encoded, &mut offset, 32)?.try_into().unwrap()),
+                block_id: BlockId(take_array(encoded, &mut offset)?),
                 payload_index_block_id: None,
-                first_sequence: u64::from_le_bytes(
-                    take(encoded, &mut offset, 8)?.try_into().unwrap(),
-                ),
-                last_sequence: u64::from_le_bytes(
-                    take(encoded, &mut offset, 8)?.try_into().unwrap(),
-                ),
-                parent_hash: take(encoded, &mut offset, 32)?.try_into().unwrap(),
-                terminal_hash: take(encoded, &mut offset, 32)?.try_into().unwrap(),
+                first_sequence: take_u64_le(encoded, &mut offset)?,
+                last_sequence: take_u64_le(encoded, &mut offset)?,
+                parent_hash: take_array(encoded, &mut offset)?,
+                terminal_hash: take_array(encoded, &mut offset)?,
             };
             if version == INDEXED_MANIFEST_VERSION {
                 let presence = take(encoded, &mut offset, 1)?[0];
-                let index_id = BlockId(take(encoded, &mut offset, 32)?.try_into().unwrap());
+                let index_id = BlockId(take_array(encoded, &mut offset)?);
                 reference.payload_index_block_id = match presence {
                     0 if index_id == BlockId([0; 32]) => None,
                     1 => Some(index_id),

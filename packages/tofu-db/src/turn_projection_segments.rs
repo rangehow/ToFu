@@ -334,8 +334,7 @@ fn fallback_block_id(segment: &Map<String, Value>, position: usize) -> String {
     if json_truthy(segment.get("terminal")) {
         return format!("{segment_type}:terminal");
     }
-    if segment.get("llmRound").and_then(Value::as_u64).is_some() {
-        let llm_round = segment.get("llmRound").and_then(Value::as_u64).unwrap();
+    if let Some(llm_round) = segment.get("llmRound").and_then(Value::as_u64) {
         let attempt_id = segment.get("attemptId").and_then(Value::as_str);
         let task_id = segment.get("taskId").and_then(Value::as_str);
         let scope = attempt_id.or(task_id).unwrap_or("");
@@ -395,10 +394,12 @@ pub(crate) fn normalize_file_changes(projection: &mut Map<String, Value>) {
         let sidecar = serde_json::json!({"count": count.max(files.len() as u64), "files": files});
         projection.insert("fileChanges".into(), sidecar);
     }
-    let sidecar = projection
+    let Some(sidecar) = projection
         .get_mut("fileChanges")
         .and_then(Value::as_object_mut)
-        .unwrap();
+    else {
+        return;
+    };
     if sidecar
         .get("blockId")
         .and_then(Value::as_str)
@@ -746,7 +747,12 @@ fn build_round_segments(
         batch_emitted_prose = !think.is_empty() || !assistant.is_empty();
     }
     let block = crate::turn::visible_tool_segment(round, index);
-    segments.push(block.as_object().unwrap().clone());
+    segments.push(
+        block
+            .as_object()
+            .expect("visible_tool_segment always returns a JSON object")
+            .clone(),
+    );
     (segments, batch_emitted_prose)
 }
 
@@ -1016,8 +1022,14 @@ fn stable_fields_inner(
                         let occurrence = seen.entry(id.to_owned()).or_default();
                         *occurrence += 1;
                         if *occurrence > covered.get(id).copied().unwrap_or(0) {
-                            let block = crate::turn::visible_tool_segment(round, position);
-                            segments.push(block.as_object().unwrap().clone());
+                            let Value::Object(block) =
+                                crate::turn::visible_tool_segment(round, position)
+                            else {
+                                return Err(integrity(
+                                    "visible tool segment must be a JSON object",
+                                ));
+                            };
+                            segments.push(block);
                             *covered.entry(id.to_owned()).or_default() += 1;
                         }
                     }

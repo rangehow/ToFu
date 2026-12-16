@@ -33,7 +33,7 @@ const OMIT_PARAMS: &[&str] = &[
 
 fn token_pattern_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^[A-Za-z0-9_.-]+$").unwrap())
+    RE.get_or_init(|| Regex::new(r"^[A-Za-z0-9_.-]+$").expect("static token pattern regex"))
 }
 
 fn is_valid_token(s: &str) -> bool {
@@ -291,7 +291,11 @@ pub fn validate_inference_profile(
             RoutingError::routing(format!("{field} numbers must be finite")).with_field(field),
         );
     }
-    let result = value.as_object().unwrap().clone();
+    let Some(result) = value.as_object().cloned() else {
+        return Err(
+            RoutingError::routing(format!("{field}: invalid inference profile")).with_field(field),
+        );
+    };
 
     for (section, low, high, default_keys) in [
         (
@@ -780,17 +784,21 @@ pub fn candidate_inference_metadata(
 
 fn aspect_ratio_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^[1-9][0-9]{0,2}:[1-9][0-9]{0,2}$").unwrap())
+    RE.get_or_init(|| {
+        Regex::new(r"^[1-9][0-9]{0,2}:[1-9][0-9]{0,2}$").expect("static aspect ratio regex")
+    })
 }
 
 fn audio_format_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^[a-z0-9]{1,16}$").unwrap())
+    RE.get_or_init(|| Regex::new(r"^[a-z0-9]{1,16}$").expect("static audio format regex"))
 }
 
 fn media_size_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^([1-9][0-9]{1,4}x[1-9][0-9]{1,4}|auto)$").unwrap())
+    RE.get_or_init(|| {
+        Regex::new(r"^([1-9][0-9]{1,4}x[1-9][0-9]{1,4}|auto)$").expect("static media size regex")
+    })
 }
 
 pub fn validate_media_pricing(value: &Value, field: &str) -> Result<Value, RoutingError> {

@@ -326,7 +326,12 @@ impl<'a> AuthorityGarbageCollectionSession<'a> {
             self.marks = Some(CachedMarks { live, metrics });
             self.stats.mark_builds += 1;
         }
-        let marks = self.marks.as_ref().unwrap();
+        let marks = self.marks.as_ref().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "authority GC mark cache missing after build",
+            )
+        })?;
         let protected = engine.state().payload_manifest_block_id;
         let references = engine.payload_segment_references().to_vec();
         let store = engine.block_store().payload_segment_store()?;
@@ -517,7 +522,12 @@ fn collect_authority_garbage(
         });
         *mark_builds += 1;
     }
-    let marks = cached_marks.as_ref().unwrap();
+    let marks = cached_marks.as_ref().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "authority GC mark cache missing after build",
+        )
+    })?;
     let live = &marks.live;
     let current_payload_manifest = engine.state().payload_manifest_block_id;
     let mark_metrics = MarkMetrics {
@@ -830,7 +840,12 @@ fn collect_authority_garbage(
         });
     }
 
-    let (reference, retained_ids, dead_blocks) = segment_candidate.unwrap();
+    let (reference, retained_ids, dead_blocks) = segment_candidate.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "authority GC segment candidate missing",
+        )
+    })?;
     if !retained_ids.is_empty()
         && mark_metrics
             .spill_bytes

@@ -658,7 +658,10 @@ pub fn device_policy_commit(session: &Session<'_>, payload: &Payload) -> OpResul
             || (has_row
                 && (!py_eq(attr_get(value, "owner")?, &Value::from(owner))
                     || !py_eq(attr_get(value, "nodeId")?, &Value::String(node_id.clone()))))
-            || (state.is_some() && !py_eq(attr_get(value, "state")?, &Value::String(state.unwrap().into())))
+            || match state {
+                Some(expected_state) => !py_eq(attr_get(value, "state")?, &Value::String(expected_state.into())),
+                None => false,
+            }
         {
             return fail("database_conflict", "Device incarnation changed");
         }
@@ -1304,15 +1307,20 @@ pub fn task_results_headless_replay_page(session: &Session<'_>, payload: &Payloa
         return protocol("Invalid headless task replay page");
     }
     let key = &request.key;
-    let selection = json!({"key":key,"user_id":request.user_id});
-    let record = replay_task_result(session, selection.as_object().unwrap(), true)?;
+    let selection = Payload::from_iter([("key".into(), json!(key)), ("user_id".into(), json!(request.user_id))]);
+    let record = replay_task_result(session, &selection, true)?;
     if record.is_null() {
         return Ok(record);
     }
-    let bounds = super::events::event_bounds(session, json!({"task_id":key}).as_object().unwrap())?;
+    let bounds_req = Payload::from_iter([("task_id".into(), json!(key))]);
+    let bounds = super::events::event_bounds(session, &bounds_req)?;
     let rows = if let Some(after) = request.after_sequence(&bounds) {
-        let page = json!({"task_id":key,"after_sequence":after,"limit":request.limit});
-        super::events::event_list(session, page.as_object().unwrap())?
+        let page = Payload::from_iter([
+            ("task_id".into(), json!(key)),
+            ("after_sequence".into(), json!(after)),
+            ("limit".into(), json!(request.limit)),
+        ]);
+        super::events::event_list(session, &page)?
     } else {
         Value::Array(Vec::new())
     };

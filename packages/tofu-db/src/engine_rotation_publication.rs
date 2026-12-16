@@ -57,7 +57,12 @@ impl Engine {
         }
         let result = (|| {
             self.require_usable_authority()?;
-            let sealed = snapshot.sealed_log.as_ref().unwrap();
+            let sealed = snapshot.sealed_log.as_ref().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "checkpoint snapshot missing sealed WAL",
+                )
+            })?;
             if self.state.sealed_log.as_ref() != Some(sealed) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -83,7 +88,13 @@ impl Engine {
                         segments,
                     };
                     let manifest_pages = manifest.encode_pages()?;
-                    let manifest_id = BlockId::for_payload(manifest_pages.last().unwrap());
+                    let last_page = manifest_pages.last().ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "encoded history manifest produced no pages",
+                        )
+                    })?;
+                    let manifest_id = BlockId::for_payload(last_page);
                     (manifest, manifest_pages, manifest_id)
                 };
             let present_manifest_pages: BTreeSet<BlockId> = self

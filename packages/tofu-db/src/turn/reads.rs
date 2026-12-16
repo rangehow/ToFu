@@ -347,15 +347,11 @@ pub(crate) fn list_delta(
     while candidates.len() <= MAX_DELTA_ROWS {
         let page_limit = (MAX_DELTA_ROWS + 1 - candidates.len()).min(INDEX_PAGE_ROWS);
         let rows = database.entity_scan(transaction, &updated_start, &updated_end, page_limit)?;
-        if rows.is_empty() {
+        let Some((last_key, _)) = rows.last() else {
             break;
-        }
+        };
         let row_count = rows.len();
-        let continuation = after_key(
-            &rows.last().unwrap().0,
-            transaction,
-            TURN_UPDATED_INDEX_NAMESPACE,
-        )?;
+        let continuation = after_key(last_key, transaction, TURN_UPDATED_INDEX_NAMESPACE)?;
         for (_, value) in rows {
             candidates.push(decode_updated_index_value(&value)?);
         }
@@ -418,15 +414,11 @@ pub(crate) fn list_delta(
         let page_limit = (MAX_DELTA_ROWS + 1 - deleted_turn_ids.len()).min(INDEX_PAGE_ROWS);
         let rows =
             database.entity_scan(transaction, &tombstone_start, &tombstone_end, page_limit)?;
-        if rows.is_empty() {
+        let Some((last_key, _)) = rows.last() else {
             break;
-        }
+        };
         let row_count = rows.len();
-        let continuation = after_key(
-            &rows.last().unwrap().0,
-            transaction,
-            TURN_TOMBSTONE_NAMESPACE,
-        )?;
+        let continuation = after_key(last_key, transaction, TURN_TOMBSTONE_NAMESPACE)?;
         for (key, _) in rows {
             let turn_id = decode_tombstone_turn_id(&key, conversation.len())?;
             response_bytes = response_bytes
@@ -551,11 +543,11 @@ fn visit_turns_until<T>(
     let mut items = Vec::new();
     for page in 0..MAX_SCAN_PAGES {
         let rows = database.entity_scan(transaction, &start, &end, INDEX_PAGE_ROWS)?;
-        if rows.is_empty() {
+        let Some((last_key, _)) = rows.last() else {
             break;
-        }
+        };
         let row_count = rows.len();
-        let continuation = after_key(&rows.last().unwrap().0, transaction, namespace)?;
+        let continuation = after_key(last_key, transaction, namespace)?;
         for (_, stored) in rows {
             if items.len() == MAX_LIST_ROWS {
                 return Err(crate::resource_exhaustion::domain_bound(
@@ -1878,7 +1870,10 @@ fn round_directory_actor<'a>(
     }
     let mut expected: Value = serde_json::from_slice(&lane_compaction_index_value(document)?)
         .map_err(|_| invalid_data("Turn directory legacy head malformed"))?;
-    let actor = expected.as_object_mut().unwrap().remove("actor").unwrap();
+    let actor = expected
+        .as_object_mut()
+        .and_then(|object| object.remove("actor"))
+        .ok_or_else(|| invalid_data("Turn directory legacy actor malformed"))?;
     if &expected != metadata {
         return Err(invalid_data(
             "Turn directory legacy head differs from target",
@@ -1949,7 +1944,7 @@ pub(crate) fn sync_round_directory(
                         .filter(|_| key.key_bytes().len() == prefix.len() + 8)
                         .ok_or_else(|| invalid_data("Turn directory key malformed"))?
                         .try_into()
-                        .unwrap(),
+                        .map_err(|_| invalid_data("Turn directory key malformed"))?,
                 );
                 let actor = round_directory_actor(
                     database,
@@ -2142,15 +2137,11 @@ pub(crate) fn sync_change_page(
     'pages: while events.len() < limit {
         let page_limit = (limit - events.len()).min(INDEX_PAGE_ROWS);
         let rows = database.entity_scan(transaction, &cursor, &end, page_limit)?;
-        if rows.is_empty() {
+        let Some((last_key, _)) = rows.last() else {
             break;
-        }
+        };
         let row_count = rows.len();
-        let continuation = after_key(
-            &rows.last().unwrap().0,
-            transaction,
-            CONVERSATION_SYNC_EVENT_NAMESPACE,
-        )?;
+        let continuation = after_key(last_key, transaction, CONVERSATION_SYNC_EVENT_NAMESPACE)?;
         for (key, stored) in rows {
             // Same mid-loop deadline contract as `events_list`: replaying a
             // long imported history materializes one payload document per

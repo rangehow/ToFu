@@ -22,32 +22,37 @@ use std::sync::OnceLock;
 
 fn re_doi_prefix() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^(?:https?://(?:dx\.)?doi\.org/|doi:\s*)").unwrap())
+    RE.get_or_init(|| {
+        Regex::new(r"^(?:https?://(?:dx\.)?doi\.org/|doi:\s*)")
+            .expect("valid static regex: doi_prefix")
+    })
 }
 
 fn re_doi_valid() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^10\.\d{4,9}/\S+$").unwrap())
+    RE.get_or_init(|| Regex::new(r"^10\.\d{4,9}/\S+$").expect("valid static regex: doi_valid"))
 }
 
 fn re_iso_date() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^\d{4}-\d{2}-\d{2}(?:T.*)?$").unwrap())
+    RE.get_or_init(|| {
+        Regex::new(r"^\d{4}-\d{2}-\d{2}(?:T.*)?$").expect("valid static regex: iso_date")
+    })
 }
 
 fn re_word_hyphen() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"[\w-]+").unwrap())
+    RE.get_or_init(|| Regex::new(r"[\w-]+").expect("valid static regex: word_hyphen"))
 }
 
 fn re_s2_id() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^[a-zA-Z0-9]{1,64}$").unwrap())
+    RE.get_or_init(|| Regex::new(r"^[a-zA-Z0-9]{1,64}$").expect("valid static regex: s2_id"))
 }
 
 fn re_cap_token() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"[a-z0-9_.-]+").unwrap())
+    RE.get_or_init(|| Regex::new(r"[a-z0-9_.-]+").expect("valid static regex: cap_token"))
 }
 
 pub fn normalize_doi(value: &Value) -> String {
@@ -187,7 +192,10 @@ pub fn crossref_record(item: &Value) -> Value {
 
 fn re_arxiv_in_url() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?i)arxiv(?:\.org/(?:abs|pdf)/|[./:])(\d{4}\.\d{4,5})").unwrap())
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)arxiv(?:\.org/(?:abs|pdf)/|[./:])(\d{4}\.\d{4,5})")
+            .expect("valid static regex: arxiv_in_url")
+    })
 }
 
 /// Reconstruct an abstract string deterministically from an OpenAlex
@@ -535,7 +543,9 @@ impl DiscoveryCorpusState {
         for duplicate in existing.iter().skip(1) {
             if let Some(dup_idx) = self.find_row_idx(duplicate) {
                 let (_, other) = self.rows.remove(dup_idx);
-                let main_idx = self.find_row_idx(&key).unwrap();
+                let Some(main_idx) = self.find_row_idx(&key) else {
+                    continue;
+                };
                 let row = &mut self.rows[main_idx].1;
                 Self::merge_metadata(row, &other);
                 for field in [
@@ -561,20 +571,19 @@ impl DiscoveryCorpusState {
                 if let Some(other_prov) =
                     other.get("retrieval_provenance").and_then(Value::as_array)
                 {
-                    let rp = row
+                    if let Some(rp) = row
                         .get_mut("retrieval_provenance")
                         .and_then(Value::as_array_mut)
-                        .unwrap();
-                    rp.extend(other_prov.iter().cloned());
+                    {
+                        rp.extend(other_prov.iter().cloned());
+                    }
                 }
                 if let Some(other_qf) = other.get("query_families").and_then(Value::as_array) {
-                    let qf = row
-                        .get_mut("query_families")
-                        .and_then(Value::as_array_mut)
-                        .unwrap();
-                    for item in other_qf {
-                        if !qf.contains(item) {
-                            qf.push(item.clone());
+                    if let Some(qf) = row.get_mut("query_families").and_then(Value::as_array_mut) {
+                        for item in other_qf {
+                            if !qf.contains(item) {
+                                qf.push(item.clone());
+                            }
                         }
                     }
                 }
@@ -600,7 +609,9 @@ impl DiscoveryCorpusState {
             self.aliases.insert(id, key.clone());
         }
 
-        let main_idx = self.find_row_idx(&key).unwrap();
+        let Some(main_idx) = self.find_row_idx(&key) else {
+            return (None, false);
+        };
         let row = &mut self.rows[main_idx].1;
         let abstract_val = hit_obj
             .get("abstract")
@@ -657,23 +668,22 @@ impl DiscoveryCorpusState {
             .unwrap_or_else(|| "injected_search".to_string());
         receipt.insert("source".into(), Value::String(truncate_chars(&src_str, 80)));
         let receipt_val = Value::Object(receipt);
-        let rp = row
+        if let Some(rp) = row
             .get_mut("retrieval_provenance")
             .and_then(Value::as_array_mut)
-            .unwrap();
-        if !rp.contains(&receipt_val) {
-            rp.push(receipt_val);
+        {
+            if !rp.contains(&receipt_val) {
+                rp.push(receipt_val);
+            }
         }
         if let Some(fam) = prov_obj
             .and_then(|p| p.get("family"))
             .filter(|v| !value_to_str_or_empty(v).is_empty())
         {
-            let qf = row
-                .get_mut("query_families")
-                .and_then(Value::as_array_mut)
-                .unwrap();
-            if !qf.contains(fam) {
-                qf.push(fam.clone());
+            if let Some(qf) = row.get_mut("query_families").and_then(Value::as_array_mut) {
+                if !qf.contains(fam) {
+                    qf.push(fam.clone());
+                }
             }
         }
 

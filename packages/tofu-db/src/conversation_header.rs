@@ -194,8 +194,12 @@ fn key(
 fn decode_count(value: Option<Vec<u8>>) -> io::Result<u64> {
     match value {
         None => Ok(0),
-        Some(value) if value.len() == 8 => Ok(u64::from_le_bytes(value.try_into().unwrap())),
-        Some(_) => Err(invalid_data("conversation count is malformed")),
+        Some(value) => {
+            let bytes: [u8; 8] = value
+                .try_into()
+                .map_err(|_| invalid_data("conversation count is malformed"))?;
+            Ok(u64::from_le_bytes(bytes))
+        }
     }
 }
 
@@ -255,8 +259,12 @@ pub(crate) fn execution_epoch(
         &execution_epoch_key(transaction, conversation_id)?,
     )? {
         None => Ok(0),
-        Some(value) if value.len() == 8 => Ok(u64::from_le_bytes(value.try_into().unwrap())),
-        Some(_) => Err(invalid_data("conversation execution epoch is malformed")),
+        Some(value) => {
+            let bytes: [u8; 8] = value
+                .try_into()
+                .map_err(|_| invalid_data("conversation execution epoch is malformed"))?;
+            Ok(u64::from_le_bytes(bytes))
+        }
     }
 }
 
@@ -357,8 +365,16 @@ fn decode_trash_age_index_key(key: &EntityKey) -> io::Result<(u64, String)> {
     if encoded.len() < 10 {
         return Err(invalid_data("conversation trash age key is malformed"));
     }
-    let deleted_at_ms = u64::from_be_bytes(encoded[..8].try_into().unwrap());
-    let identity_bytes = u16::from_be_bytes(encoded[8..10].try_into().unwrap()) as usize;
+    let deleted_at_ms = u64::from_be_bytes(
+        encoded[..8]
+            .try_into()
+            .map_err(|_| invalid_data("conversation trash age key is malformed"))?,
+    );
+    let identity_bytes = u16::from_be_bytes(
+        encoded[8..10]
+            .try_into()
+            .map_err(|_| invalid_data("conversation trash age key is malformed"))?,
+    ) as usize;
     if deleted_at_ms == 0 || encoded.len() != 10 + identity_bytes {
         return Err(invalid_data("conversation trash age key is malformed"));
     }
@@ -477,7 +493,11 @@ fn decode_activity_candidate_cursor(encoded: &[u8]) -> io::Result<Vec<u8>> {
             "conversation activity backfill state is malformed",
         ));
     }
-    let cursor_length = u16::from_be_bytes(encoded[8..10].try_into().unwrap()) as usize;
+    let cursor_length = u16::from_be_bytes(
+        encoded[8..10]
+            .try_into()
+            .map_err(|_| invalid_data("conversation activity backfill state is malformed"))?,
+    ) as usize;
     if encoded.len() != 10 + cursor_length {
         return Err(invalid_data(
             "conversation activity backfill state is malformed",
@@ -583,9 +603,21 @@ fn decode_activity_candidate(encoded: &[u8]) -> io::Result<(String, u64, u64)> {
     if encoded.len() < 26 || &encoded[..8] != ACTIVITY_CANDIDATE_MAGIC {
         return Err(invalid_data("conversation activity candidate is malformed"));
     }
-    let created_at_ms = u64::from_be_bytes(encoded[8..16].try_into().unwrap());
-    let updated_at_ms = u64::from_be_bytes(encoded[16..24].try_into().unwrap());
-    let identity_bytes = u16::from_be_bytes(encoded[24..26].try_into().unwrap()) as usize;
+    let created_at_ms = u64::from_be_bytes(
+        encoded[8..16]
+            .try_into()
+            .map_err(|_| invalid_data("conversation activity candidate is malformed"))?,
+    );
+    let updated_at_ms = u64::from_be_bytes(
+        encoded[16..24]
+            .try_into()
+            .map_err(|_| invalid_data("conversation activity candidate is malformed"))?,
+    );
+    let identity_bytes = u16::from_be_bytes(
+        encoded[24..26]
+            .try_into()
+            .map_err(|_| invalid_data("conversation activity candidate is malformed"))?,
+    ) as usize;
     if encoded.len() != 26 + identity_bytes {
         return Err(invalid_data("conversation activity candidate is malformed"));
     }
@@ -2887,10 +2919,9 @@ pub(crate) fn get_anchored_encoded(
         if let Some(sequence) = anchor_sequence {
             page["anchor_sequence"] = json!(sequence);
         }
-        response
-            .as_object_mut()
-            .unwrap()
-            .insert("message_page".to_owned(), page);
+        if let Some(object) = response.as_object_mut() {
+            object.insert("message_page".to_owned(), page);
+        }
     }
     crate::response_json::EncodedResponse::from_value(response)
         .map(Some)

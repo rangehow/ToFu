@@ -164,9 +164,10 @@ fn with_legacy_compaction_fields(projection: Map<String, Value>) -> Map<String, 
     let compaction = compaction.clone();
     let mut result = projection;
     result.insert("_isCompactionSummary".into(), Value::Bool(true));
-    let archive_id = compaction.get("archiveId");
-    if not_none_or_empty(archive_id) {
-        result.insert("_compactionArchiveId".into(), Value::String(python_str(archive_id.unwrap())));
+    if let Some(archive_id) = compaction.get("archiveId") {
+        if not_none_or_empty(Some(archive_id)) {
+            result.insert("_compactionArchiveId".into(), Value::String(python_str(archive_id)));
+        }
     }
     if let Some(value) = compaction.get("estimatedPromptTokens").and_then(nonnegative_int_of_number) {
         result.insert("_estimatedPromptTokens".into(), value);

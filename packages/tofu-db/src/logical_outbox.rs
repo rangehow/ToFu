@@ -95,6 +95,27 @@ fn invalid_data(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
+fn read_array<const N: usize>(bytes: &[u8], offset: usize, message: &str) -> io::Result<[u8; N]> {
+    offset
+        .checked_add(N)
+        .and_then(|end| bytes.get(offset..end))
+        .ok_or_else(|| invalid_data(message))?
+        .try_into()
+        .map_err(|_| invalid_data(message))
+}
+
+fn read_u16_le(bytes: &[u8], offset: usize, message: &str) -> io::Result<u16> {
+    Ok(u16::from_le_bytes(read_array(bytes, offset, message)?))
+}
+
+fn read_u32_le(bytes: &[u8], offset: usize, message: &str) -> io::Result<u32> {
+    Ok(u32::from_le_bytes(read_array(bytes, offset, message)?))
+}
+
+fn read_u64_le(bytes: &[u8], offset: usize, message: &str) -> io::Result<u64> {
+    Ok(u64::from_le_bytes(read_array(bytes, offset, message)?))
+}
+
 fn validate_text(value: &str, maximum: usize) -> bool {
     !value.is_empty() && value.len() <= maximum && !value.as_bytes().contains(&0)
 }
@@ -363,21 +384,23 @@ impl SealedLogicalOutboxRecord {
         if encoded.len() < FIXED_BYTES || !encoded.starts_with(MAGIC) {
             return Err(invalid_data("invalid logical outbox record"));
         }
-        let version = u32::from_le_bytes(encoded[8..12].try_into().unwrap());
-        let sequence = u64::from_le_bytes(encoded[12..20].try_into().unwrap());
-        let tenant_id = u64::from_le_bytes(encoded[20..28].try_into().unwrap());
-        let owner_user_id = u64::from_le_bytes(encoded[28..36].try_into().unwrap());
-        let schema_version = u32::from_le_bytes(encoded[36..40].try_into().unwrap());
-        let registry_version = u32::from_le_bytes(encoded[40..44].try_into().unwrap());
-        let operation_length = u16::from_le_bytes(encoded[44..46].try_into().unwrap()) as usize;
-        let request_id_length = u16::from_le_bytes(encoded[46..48].try_into().unwrap()) as usize;
-        let command_id_length = u16::from_le_bytes(encoded[48..50].try_into().unwrap()) as usize;
-        let reserved = u16::from_le_bytes(encoded[50..52].try_into().unwrap());
-        let request_digest = encoded[52..84].try_into().unwrap();
-        let committed_at_ms = u64::from_le_bytes(encoded[84..92].try_into().unwrap());
-        let encryption_key_id = encoded[92..100].try_into().unwrap();
-        let nonce = encoded[100..112].try_into().unwrap();
-        let ciphertext_length = u32::from_le_bytes(encoded[112..116].try_into().unwrap()) as usize;
+        let version = read_u32_le(encoded, 8, "invalid logical outbox record")?;
+        let sequence = read_u64_le(encoded, 12, "invalid logical outbox record")?;
+        let tenant_id = read_u64_le(encoded, 20, "invalid logical outbox record")?;
+        let owner_user_id = read_u64_le(encoded, 28, "invalid logical outbox record")?;
+        let schema_version = read_u32_le(encoded, 36, "invalid logical outbox record")?;
+        let registry_version = read_u32_le(encoded, 40, "invalid logical outbox record")?;
+        let operation_length = read_u16_le(encoded, 44, "invalid logical outbox record")? as usize;
+        let request_id_length = read_u16_le(encoded, 46, "invalid logical outbox record")? as usize;
+        let command_id_length = read_u16_le(encoded, 48, "invalid logical outbox record")? as usize;
+        let reserved = read_u16_le(encoded, 50, "invalid logical outbox record")?;
+        let request_digest: [u8; 32] = read_array(encoded, 52, "invalid logical outbox record")?;
+        let committed_at_ms = read_u64_le(encoded, 84, "invalid logical outbox record")?;
+        let encryption_key_id: [u8; KEY_ID_BYTES] =
+            read_array(encoded, 92, "invalid logical outbox record")?;
+        let nonce: [u8; NONCE_BYTES] = read_array(encoded, 100, "invalid logical outbox record")?;
+        let ciphertext_length =
+            read_u32_le(encoded, 112, "invalid logical outbox record")? as usize;
         let expected = FIXED_BYTES
             .checked_add(operation_length)
             .and_then(|length| length.checked_add(request_id_length))
@@ -484,10 +507,11 @@ impl StoredLogicalOutboxRecord {
         if encoded.len() < STORED_HEADER_BYTES || !encoded.starts_with(STORED_MAGIC) {
             return Err(invalid_data("invalid stored logical outbox record"));
         }
-        let version = u32::from_le_bytes(encoded[8..12].try_into().unwrap());
+        let version = read_u32_le(encoded, 8, "invalid stored logical outbox record")?;
         let kind = encoded[12];
         let reserved = &encoded[13..16];
-        let logical_bytes = u32::from_le_bytes(encoded[16..20].try_into().unwrap()) as usize;
+        let logical_bytes =
+            read_u32_le(encoded, 16, "invalid stored logical outbox record")? as usize;
         if version != VERSION
             || reserved != [0, 0, 0]
             || logical_bytes == 0
@@ -505,8 +529,12 @@ impl StoredLogicalOutboxRecord {
                 let logical_bytes_u64 = u64::try_from(logical_bytes)
                     .map_err(|_| invalid_data("logical outbox blob length overflow"))?;
                 Ok(Self::Blob(BlobReference {
-                    blob_id: BlobId(body[..32].try_into().unwrap()),
-                    manifest_block_id: BlockId(body[32..64].try_into().unwrap()),
+                    blob_id: BlobId(read_array(body, 0, "invalid stored logical outbox body")?),
+                    manifest_block_id: BlockId(read_array(
+                        body,
+                        32,
+                        "invalid stored logical outbox body",
+                    )?),
                     logical_bytes: logical_bytes_u64,
                 }))
             }
@@ -561,12 +589,12 @@ pub fn decode_logical_outbox_family_record(
     if encoded.len() < FAMILY_HEADER_BYTES || !encoded.starts_with(FAMILY_MAGIC) {
         return Err(invalid_data("invalid logical outbox family record"));
     }
-    let version = u32::from_le_bytes(encoded[8..12].try_into().unwrap());
-    let tenant_id = u64::from_le_bytes(encoded[12..20].try_into().unwrap());
-    let owner_user_id = u64::from_le_bytes(encoded[20..28].try_into().unwrap());
-    let sequence = u64::from_le_bytes(encoded[28..36].try_into().unwrap());
-    let event_id = encoded[36..68].try_into().unwrap();
-    let stored_bytes = u32::from_le_bytes(encoded[68..72].try_into().unwrap()) as usize;
+    let version = read_u32_le(encoded, 8, "invalid logical outbox family record")?;
+    let tenant_id = read_u64_le(encoded, 12, "invalid logical outbox family record")?;
+    let owner_user_id = read_u64_le(encoded, 20, "invalid logical outbox family record")?;
+    let sequence = read_u64_le(encoded, 28, "invalid logical outbox family record")?;
+    let event_id: [u8; 32] = read_array(encoded, 36, "invalid logical outbox family record")?;
+    let stored_bytes = read_u32_le(encoded, 68, "invalid logical outbox family record")? as usize;
     if version != VERSION
         || tenant_id == 0
         || owner_user_id == 0

@@ -229,14 +229,14 @@ fn selected_turn(
             .min(crate::generated_tofudb_ir::MAX_ENTITY_RANGE_ROWS as u64)
             as usize;
         let rows = database.entity_scan(tx, &start, &end, limit)?;
-        if rows.is_empty() {
+        let Some((last_key, _)) = rows.last() else {
             return Err(invalid_data("diagnostic lane rank is missing"));
-        }
+        };
         if remaining < rows.len() as u64 {
             return Ok(rows[remaining as usize].clone());
         }
         remaining -= rows.len() as u64;
-        start = rows.last().unwrap().0.clone().exact_range()?.1;
+        start = last_key.clone().exact_range()?.1;
     }
 }
 
@@ -387,11 +387,14 @@ fn encode_chunk(
     if request.offset > total {
         return Err(invalid_input("diagnostic offset exceeds source"));
     }
+    let index = request
+        .index
+        .ok_or_else(|| invalid_input("diagnostic Turn rank is required"))?;
     let length = (total - request.offset).min(request.limit as u64) as usize;
     let bytes = source.range(span.start + request.offset, length)?;
     let next = request.offset + bytes.len() as u64;
     encode(
-        json!({"revision":revision,"index":request.index.unwrap(),"offset":request.offset,"totalBytes":total,
+        json!({"revision":revision,"index":index,"offset":request.offset,"totalBytes":total,
         "sourceToken":source_token,"data":base64::engine::general_purpose::STANDARD.encode(bytes),"nextOffset":if next < total {Some(next)} else {None}}),
     )
 }
@@ -467,7 +470,9 @@ pub(crate) fn read(
             "document":{"metadata":document,"messages":[],"source":"sidecar"},"turnNative":true}))
         .map(Some);
     }
-    let index = request.index.unwrap();
+    let index = request
+        .index
+        .ok_or_else(|| invalid_input("diagnostic Turn rank is required"))?;
     if index >= count {
         return Err(invalid_input("diagnostic Turn rank is out of range"));
     }

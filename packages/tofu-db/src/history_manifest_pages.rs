@@ -81,7 +81,9 @@ impl HistoryManifest {
             }
             let segments = &self.segments[start..end];
             start = end;
-            let last = segments.last().unwrap();
+            let last = segments
+                .last()
+                .ok_or_else(|| invalid_input("empty history manifest leaf"))?;
             let leaf = HistoryManifest {
                 checkpoint_sequence: last.last_sequence,
                 checkpoint_hash: last.terminal_hash,
@@ -108,7 +110,9 @@ impl HistoryManifest {
                     next.push(children[0]);
                     continue;
                 }
-                let last = children.last().unwrap();
+                let last = children
+                    .last()
+                    .ok_or_else(|| invalid_input("empty history manifest page"))?;
                 let count = children.iter().try_fold(0_u64, |count, child| {
                     count
                         .checked_add(child.segment_count)
@@ -207,7 +211,11 @@ impl HistoryManifest {
                 "history manifest page identity or size mismatch",
             ));
         }
-        let version = u32::from_le_bytes(encoded[8..12].try_into().unwrap());
+        let version = read_u32_le(
+            encoded,
+            8,
+            "history manifest page identity or size mismatch",
+        )?;
         if version != PAGED_MANIFEST_VERSION {
             let leaf = Self::decode(encoded)?;
             return Ok(ManifestPageReferences {
@@ -219,13 +227,13 @@ impl HistoryManifest {
         if encoded.len() < PAGED_HEADER_BYTES {
             return Err(invalid_data("truncated paged history manifest"));
         }
-        let root = BlockId(encoded[61..93].try_into().unwrap());
+        let root = BlockId(read_array(encoded, 61, "truncated paged history manifest")?);
         let payload_index_root_id = match encoded[60] {
             0 if root == BlockId([0; 32]) => None,
             1 => Some(root),
             _ => return Err(invalid_data("invalid paged history payload root presence")),
         };
-        let children = u32::from_le_bytes(encoded[93..97].try_into().unwrap()) as usize;
+        let children = read_u32_le(encoded, 93, "truncated paged history manifest")? as usize;
         if !(2..=CHILDREN_PER_PAGE).contains(&children)
             || encoded.len() != PAGED_HEADER_BYTES + children * 32
         {
@@ -274,23 +282,32 @@ impl HistoryManifest {
                 "history manifest page identity or size mismatch",
             ));
         }
-        let version = u32::from_le_bytes(encoded[8..12].try_into().unwrap());
+        let version = read_u32_le(
+            &encoded,
+            8,
+            "history manifest page identity or size mismatch",
+        )?;
         if version != PAGED_MANIFEST_VERSION {
             return Self::decode(&encoded);
         }
         if encoded.len() < PAGED_HEADER_BYTES {
             return Err(invalid_data("truncated paged history manifest"));
         }
-        let checkpoint_sequence = u64::from_le_bytes(encoded[12..20].try_into().unwrap());
-        let checkpoint_hash = encoded[20..52].try_into().unwrap();
-        let count = u64::from_le_bytes(encoded[52..60].try_into().unwrap());
-        let root = BlockId(encoded[61..93].try_into().unwrap());
+        let checkpoint_sequence = read_u64_le(&encoded, 12, "truncated paged history manifest")?;
+        let checkpoint_hash: [u8; 32] =
+            read_array(&encoded, 20, "truncated paged history manifest")?;
+        let count = read_u64_le(&encoded, 52, "truncated paged history manifest")?;
+        let root = BlockId(read_array(
+            &encoded,
+            61,
+            "truncated paged history manifest",
+        )?);
         let payload_index_root_id = match encoded[60] {
             0 if root == BlockId([0; 32]) => None,
             1 => Some(root),
             _ => return Err(invalid_data("invalid paged history payload root presence")),
         };
-        let children = u32::from_le_bytes(encoded[93..97].try_into().unwrap()) as usize;
+        let children = read_u32_le(&encoded, 93, "truncated paged history manifest")? as usize;
         if checkpoint_sequence == 0
             || count == 0
             || count > checkpoint_sequence

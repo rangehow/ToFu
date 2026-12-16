@@ -153,7 +153,7 @@ fn gram_candidate_set(
         // lazily once a query has gone barren, so spending up to the scan
         // cap to discriminate it fully always beats walking on with a loose
         // candidate list.
-        if set.as_ref().unwrap().is_empty() {
+        if set.as_ref().is_some_and(Vec::is_empty) {
             break;
         }
     }
@@ -437,7 +437,11 @@ pub(crate) fn search_page_with_coverage_in_database(
             if raw.len() != 32 {
                 return Err(invalid_data("search gram exclusion key is malformed"));
             }
-            gram_excluded.insert(u64::from_be_bytes(raw[..8].try_into().unwrap()));
+            gram_excluded.insert(u64::from_be_bytes(
+                raw[..8]
+                    .try_into()
+                    .map_err(|_| invalid_data("search gram exclusion key is malformed"))?,
+            ));
         }
     }
     let mut all_word_blooms: Vec<usize> = word_blooms.iter().flatten().copied().collect();
@@ -464,7 +468,10 @@ pub(crate) fn search_page_with_coverage_in_database(
         let mut bloom_already_checked = false;
         let header = if state.pending.is_some() {
             chunks_read = 0;
-            let (time, id) = state.after.as_ref().unwrap();
+            let (time, id) = state
+                .after
+                .as_ref()
+                .ok_or_else(|| invalid_data("pending search cursor is missing after position"))?;
             let stored_key = header_key(&transaction, *time, id)?;
             let raw = database.entity_get(&mut transaction, &stored_key)?;
             match raw {
@@ -575,7 +582,11 @@ pub(crate) fn search_page_with_coverage_in_database(
                     true
                 } else {
                     let digest = scope_digest(&header.conversation_id, &header.scope);
-                    let fingerprint = u64::from_be_bytes(digest[..8].try_into().unwrap());
+                    let fingerprint = u64::from_be_bytes(
+                        digest[..8]
+                            .try_into()
+                            .map_err(|_| invalid_data("search scope digest is malformed"))?,
+                    );
                     let scope_id =
                         generation_dictionary::lookup(database, &mut transaction, &digest)?
                             .ok_or_else(|| {
@@ -722,12 +733,11 @@ pub(crate) fn search_page_with_coverage_in_database(
             if title_hit || id_hit {
                 pending.best.clear();
             }
-            let (snippet, role, match_field, turn) = if title_hit || (best.is_none() && !id_hit) {
+            let (snippet, role, match_field, turn) = if title_hit {
                 (String::new(), None, "title".to_owned(), None)
             } else if id_hit {
                 (header.conversation_id.clone(), None, "id".to_owned(), None)
-            } else {
-                let (meta, text, lowered_owned, phrase) = best.unwrap();
+            } else if let Some((meta, text, lowered_owned, phrase)) = best {
                 let lowered: &str = lowered_owned.as_deref().unwrap_or(&text);
                 let term = if phrase { query.as_str() } else { words[0] };
                 let turn = (!meta.turn_id.starts_with(ARCHIVED_SOURCE_PREFIX))
@@ -738,6 +748,8 @@ pub(crate) fn search_page_with_coverage_in_database(
                     meta.match_field,
                     turn,
                 )
+            } else {
+                (String::new(), None, "title".to_owned(), None)
             };
             let (turn_id, ordinal) = turn.unzip();
             items.push(ConversationSearchHit {

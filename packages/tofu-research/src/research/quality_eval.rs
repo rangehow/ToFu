@@ -120,7 +120,10 @@ fn efficiency_comparison(pairs: &[Value], quality_pairs: &[Value]) -> Value {
                 excluded.push(json!({"index": index, "reasons": ["quality_pair_excluded"]}));
                 continue;
             };
-            let pobj = pair.as_object().unwrap();
+            let Some(pobj) = pair.as_object() else {
+                excluded.push(json!({"index": index, "reasons": ["quality_pair_excluded"]}));
+                continue;
+            };
             let pair_id = pobj.get("pair_id").cloned().unwrap_or(Value::Null);
             let mut reasons: Vec<String> = Vec::new();
             if qrow.get("system_digests").is_none() {
@@ -206,10 +209,10 @@ fn efficiency_comparison(pairs: &[Value], quality_pairs: &[Value]) -> Value {
                             json!(tv as f64 - cv as f64)
                         }
                     } else {
-                        json!(trt[key].as_f64().unwrap() - ctrl[key].as_f64().unwrap())
+                        json!(trt[key].as_f64().unwrap_or(0.0) - ctrl[key].as_f64().unwrap_or(0.0))
                     }
                 } else {
-                    json!(trt[key].as_f64().unwrap() - ctrl[key].as_f64().unwrap())
+                    json!(trt[key].as_f64().unwrap_or(0.0) - ctrl[key].as_f64().unwrap_or(0.0))
                 };
                 diffs.insert(key.into(), diff);
             }
@@ -411,17 +414,27 @@ pub fn compare_quality(pairs_val: &Value) -> ResearchResult<Value> {
             excluded.push(json!({"index": index, "pair_id": identity, "reasons": reasons}));
             continue;
         }
+        let (Some(cm), Some(tm)) = (
+            control.get("metrics").and_then(Value::as_object),
+            treatment.get("metrics").and_then(Value::as_object),
+        ) else {
+            excluded.push(json!({"index": index, "pair_id": identity, "reasons": ["missing_or_invalid_metrics"]}));
+            continue;
+        };
         let mut diffs = Map::new();
-        let cm = control["metrics"].as_object().unwrap();
-        let tm = treatment["metrics"].as_object().unwrap();
         for key in QUALITY_METRICS {
-            diffs.insert(
-                key.into(),
-                json!(tm[key].as_f64().unwrap() - cm[key].as_f64().unwrap()),
-            );
+            let tv = tm.get(key).and_then(Value::as_f64).unwrap_or(0.0);
+            let cv = cm.get(key).and_then(Value::as_f64).unwrap_or(0.0);
+            diffs.insert(key.into(), json!(tv - cv));
         }
-        let cost_diff =
-            treatment["actual_cost"].as_f64().unwrap() - control["actual_cost"].as_f64().unwrap();
+        let cost_diff = treatment
+            .get("actual_cost")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0)
+            - control
+                .get("actual_cost")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
         let mut row = Map::new();
         row.insert("pair_id".into(), identity);
         row.insert("input_index".into(), json!(index));
@@ -1807,38 +1820,41 @@ pub fn aggregate_research_usage(
 // ── Progress projection (`packages/tofu-research/src/research`) ────────────────────────
 
 pub fn project_progress(previous: &Value, event: &Value, run_id: &str, now_ms: i64) -> Value {
-    let mut value = if previous.is_object() && !previous.as_object().unwrap().is_empty() {
-        previous.clone()
-    } else {
-        json!({
-            "schema_version": 1,
-            "execution_state": "running",
-            "run_id": run_id,
-            "revision": 0,
-            "last_business_progress_at": 0,
-            "blocked_reason": "",
-            "quality_state": "unknown",
-            "stage": "",
-            "activity": "",
-            "artifact_ready": false,
-            "counts": {
-                "discovered": 0,
-                "admitted": 0,
-                "parsed": 0,
-                "cache_hits": 0,
-                "failed": 0,
-                "excerpt_covered": null,
-                "candidates": null,
-                "accepted": null,
-                "rejected": null,
-            },
-        })
+    let mut vobj = match previous.as_object() {
+        Some(prev) if !prev.is_empty() => prev.clone(),
+        _ => {
+            let mut m = Map::new();
+            m.insert("schema_version".into(), json!(1));
+            m.insert("execution_state".into(), json!("running"));
+            m.insert("run_id".into(), json!(run_id));
+            m.insert("revision".into(), json!(0));
+            m.insert("last_business_progress_at".into(), json!(0));
+            m.insert("blocked_reason".into(), json!(""));
+            m.insert("quality_state".into(), json!("unknown"));
+            m.insert("stage".into(), json!(""));
+            m.insert("activity".into(), json!(""));
+            m.insert("artifact_ready".into(), json!(false));
+            m.insert(
+                "counts".into(),
+                json!({
+                    "discovered": 0,
+                    "admitted": 0,
+                    "parsed": 0,
+                    "cache_hits": 0,
+                    "failed": 0,
+                    "excerpt_covered": null,
+                    "candidates": null,
+                    "accepted": null,
+                    "rejected": null,
+                }),
+            );
+            m
+        }
     };
     let ev_type = event.get("type").and_then(Value::as_str).unwrap_or("");
     if matches!(ev_type, "heartbeat" | "ping" | "keepalive") {
-        return value;
+        return Value::Object(vobj);
     }
-    let vobj = value.as_object_mut().unwrap();
     let rev = vobj.get("revision").and_then(Value::as_i64).unwrap_or(0);
     vobj.insert("revision".into(), json!(rev + 1));
     let cur_run = vobj.get("run_id").and_then(Value::as_str).unwrap_or("");
@@ -1917,7 +1933,7 @@ pub fn project_progress(previous: &Value, event: &Value, run_id: &str, now_ms: i
     {
         vobj.insert("artifact_ready".into(), Value::Bool(true));
     }
-    value
+    Value::Object(vobj)
 }
 
 // ── Entailment (`packages/tofu-research/src/research`) ───────────────────────────────

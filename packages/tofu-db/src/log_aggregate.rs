@@ -134,8 +134,12 @@ fn read_sequence(
 ) -> io::Result<u64> {
     match database.entity_get(transaction, &sequence_key(transaction)?)? {
         None => Ok(0),
-        Some(raw) if raw.len() == 8 => Ok(u64::from_le_bytes(raw.try_into().unwrap())),
-        Some(_) => Err(invalid_data("log-aggregate sequence is malformed")),
+        Some(raw) => {
+            let bytes: [u8; 8] = raw
+                .try_into()
+                .map_err(|_| invalid_data("log-aggregate sequence is malformed"))?;
+            Ok(u64::from_le_bytes(bytes))
+        }
     }
 }
 
@@ -348,7 +352,10 @@ pub(crate) fn flush(
             if key_bytes.len() < 9 {
                 return Err(invalid_data("log-aggregate sweep index key is malformed"));
             }
-            let last_seen = u64::from_be_bytes(key_bytes[..8].try_into().unwrap());
+            let last_seen_bytes: [u8; 8] = key_bytes[..8]
+                .try_into()
+                .map_err(|_| invalid_data("log-aggregate sweep index key is malformed"))?;
+            let last_seen = u64::from_be_bytes(last_seen_bytes);
             if last_seen >= cutoff {
                 break;
             }
@@ -429,7 +436,10 @@ pub(crate) fn query(
         if page.len() < page_size {
             break;
         }
-        cursor = next_document_key(transaction, page.last().unwrap().0.key_bytes())?;
+        let Some((last_key, _)) = page.last() else {
+            break;
+        };
+        cursor = next_document_key(transaction, last_key.key_bytes())?;
     }
     let total_rows = matches.len() as u64;
     let total_events = matches.iter().fold(0_u64, |total, document| {

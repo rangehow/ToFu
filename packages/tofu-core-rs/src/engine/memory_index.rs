@@ -433,13 +433,41 @@ fn imported_roots_cache() -> &'static Mutex<HashSet<(String, String, u64)>> {
     CACHE.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
-/// Load live active project memories directly from `.tofu/memory/` (single authority).
-/// Automatically adopts legacy `.tofu/memories/*.md` once when present.
+/// Load live active project memories directly from `.tofu/memory/` (single authority)
+/// using an exact `FileStamp`-invalidated cache (watching manifest, legacy dir, items
+/// dir, every item file, and every anchored `related_path`). Automatically adopts
+/// legacy `.tofu/memories/*.md` once when present.
 pub fn load_project_memory_records(workspace: &Path, owner_user_id: u64) -> Vec<(u64, Value)> {
+    let key = (workspace.to_path_buf(), owner_user_id);
+    if let Some(cached) = project_memory_records_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .filter(|entry| stamps_match(&entry.watched))
+        .map(|entry| entry.value.clone())
+    {
+        return cached;
+    }
+
     let store = tofu_memory::project_memory::ProjectMemoryStore::new(workspace);
     if !store.exists() && workspace.join(".tofu/memories").is_dir() {
         let _ = store.adopt_legacy_flat_memories();
     }
+    let memory_dir = workspace.join(".tofu").join("memory");
+    let manifest_path = memory_dir.join("manifest.json");
+    let items_dir = memory_dir.join("items");
+    let legacy_dir = workspace.join(".tofu").join("memories");
+
+    let mut watched_paths: BTreeMap<PathBuf, ()> = BTreeMap::new();
+    watched_paths.insert(manifest_path, ());
+    watched_paths.insert(items_dir.clone(), ());
+    watched_paths.insert(legacy_dir, ());
+    if let Ok(entries) = std::fs::read_dir(&items_dir) {
+        for entry in entries.flatten() {
+            watched_paths.insert(entry.path(), ());
+        }
+    }
+
     let project_uid = store
         .read_manifest()
         .ok()
@@ -447,12 +475,35 @@ pub fn load_project_memory_records(workspace: &Path, owner_user_id: u64) -> Vec<
         .map(|m| m.project_uid)
         .unwrap_or_default();
     let Ok(items) = store.list_items(false) else {
+        let watched: Vec<(PathBuf, FileStamp)> = watched_paths
+            .into_keys()
+            .map(|p| {
+                let s = FileStamp::of(&p);
+                (p, s)
+            })
+            .collect();
+        project_memory_records_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                key,
+                StampedCacheEntry {
+                    watched,
+                    value: Vec::new(),
+                },
+            );
         return Vec::new();
     };
     let fallback_now = now_unix_ms();
-    items
+    let records: Vec<(u64, Value)> = items
         .into_iter()
         .map(|item| {
+            for rel in &item.related_paths {
+                let trimmed = rel.trim();
+                if !trimmed.is_empty() {
+                    watched_paths.insert(workspace.join(trimmed), ());
+                }
+            }
             let stale = store.check_item_staleness(&item);
             let updated_ms = parse_iso_to_ms(&item.updated_at).unwrap_or(fallback_now);
             let created_ms = parse_iso_to_ms(&item.created_at).unwrap_or(updated_ms);
@@ -486,7 +537,25 @@ pub fn load_project_memory_records(workspace: &Path, owner_user_id: u64) -> Vec<
             });
             (item.revision, rec)
         })
-        .collect()
+        .collect();
+    let watched: Vec<(PathBuf, FileStamp)> = watched_paths
+        .into_keys()
+        .map(|p| {
+            let s = FileStamp::of(&p);
+            (p, s)
+        })
+        .collect();
+    project_memory_records_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(
+            key,
+            StampedCacheEntry {
+                watched,
+                value: records.clone(),
+            },
+        );
+    records
 }
 
 fn parse_iso_to_ms(raw: &str) -> Option<u64> {
@@ -724,7 +793,7 @@ pub fn search_owner_memories_via_authority(
     now_ms: u64,
 ) -> Result<Vec<HybridMemoryHit>, String> {
     ensure_legacy_memories_imported(client, data_root, owner_user_id);
-    let limit = top_k.clamp(1, 100);
+    let limit = top_k.max(1);
     let trimmed = query.trim();
     let project_uid = workspace_project_uid(workspace);
 
@@ -977,6 +1046,21 @@ type SkillsCache = Mutex<
 
 fn enabled_skills_cache() -> &'static SkillsCache {
     static CACHE: OnceLock<SkillsCache> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+type ProjectMemoryRecordsCache =
+    Mutex<HashMap<(PathBuf, u64), StampedCacheEntry<Vec<(u64, Value)>>>>;
+
+fn project_memory_records_cache() -> &'static ProjectMemoryRecordsCache {
+    static CACHE: OnceLock<ProjectMemoryRecordsCache> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+type WorkspaceProjectUidCache = Mutex<HashMap<PathBuf, StampedCacheEntry<Option<String>>>>;
+
+fn workspace_project_uid_cache() -> &'static WorkspaceProjectUidCache {
+    static CACHE: OnceLock<WorkspaceProjectUidCache> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -1369,16 +1453,36 @@ fn infer_project_uid(memories: &[(u64, Value)]) -> Option<String> {
 }
 
 pub(crate) fn workspace_project_uid(workspace: Option<&Path>) -> Option<String> {
-    workspace
-        .filter(|ws| ws.is_dir())
-        .and_then(|ws| {
-            tofu_memory::project_memory::ProjectMemoryStore::new(ws)
-                .read_manifest()
-                .ok()
-                .flatten()
-                .map(|m| m.project_uid)
-        })
-        .filter(|s| !s.is_empty())
+    let ws = workspace.filter(|ws| ws.is_dir())?;
+    let key = ws.to_path_buf();
+    if let Some(cached) = workspace_project_uid_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .filter(|entry| stamps_match(&entry.watched))
+        .map(|entry| entry.value.clone())
+    {
+        return cached;
+    }
+    let manifest_path = ws.join(".tofu").join("memory").join("manifest.json");
+    let stamp = FileStamp::of(&manifest_path);
+    let uid = tofu_memory::project_memory::ProjectMemoryStore::new(ws)
+        .read_manifest()
+        .ok()
+        .flatten()
+        .map(|m| m.project_uid)
+        .filter(|s| !s.is_empty());
+    workspace_project_uid_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(
+            key,
+            StampedCacheEntry {
+                watched: vec![(manifest_path, stamp)],
+                value: uid.clone(),
+            },
+        );
+    uid
 }
 
 fn matches_memory_filters(
@@ -1444,7 +1548,7 @@ pub fn search_memories_hybrid_for_project(
     top_k: usize,
     now_ms: u64,
 ) -> Vec<HybridMemoryHit> {
-    let limit = top_k.clamp(1, 100);
+    let limit = top_k.max(1);
     let mut active: Vec<(String, u64, &Value)> = Vec::new();
     let mut filtered_by_id: HashMap<String, (u64, &Value)> = HashMap::new();
     let mut filtered_active: Vec<(String, u64, &Value)> = Vec::new();
@@ -1738,14 +1842,16 @@ pub fn search_memories_hybrid_for_project(
 
 // ── Mem0 Dedup + 3x Graduation + Zep Bi-Temporal Write Consolidation ────────
 
-fn token_jaccard(a: &str, b: &str) -> f64 {
-    let set_a: HashSet<String> = tokenize(a).into_iter().collect();
+fn token_jaccard_pretokenized(set_a: &HashSet<String>, b: &str) -> f64 {
+    if set_a.is_empty() {
+        return 0.0;
+    }
     let set_b: HashSet<String> = tokenize(b).into_iter().collect();
-    if set_a.is_empty() || set_b.is_empty() {
+    if set_b.is_empty() {
         return 0.0;
     }
     let inter = set_a.intersection(&set_b).count() as f64;
-    let union = set_a.union(&set_b).count() as f64;
+    let union = (set_a.len() + set_b.len()) as f64 - inter;
     if union == 0.0 {
         0.0
     } else {
@@ -1768,7 +1874,8 @@ pub fn consolidate_memory_write(
     let supersedes_target = input.supersedes_id.map(str::trim).filter(|s| !s.is_empty());
 
     // 2. Check for Mem0 near-duplicate merge unless explicitly superseding an old fact.
-    let candidate_text = format!("{} {} {}", input.name, input.description, input.body);
+    // Pre-tokenize the candidate once lazily instead of re-tokenizing on every existing record.
+    let mut candidate_tokens: Option<HashSet<String>> = None;
     let mut matched_dup: Option<(u64, Value, f64)> = None;
     if supersedes_target.is_none() {
         for (version, rec) in existing {
@@ -1788,16 +1895,21 @@ pub fn consolidate_memory_write(
             let existing_name = rec.get("name").and_then(Value::as_str).unwrap_or("");
             let exact_title = !input.name.is_empty()
                 && existing_name.trim().eq_ignore_ascii_case(input.name.trim());
-            let existing_text = format!(
-                "{} {} {}",
-                existing_name,
-                rec.get("description").and_then(Value::as_str).unwrap_or(""),
-                rec.get("body").and_then(Value::as_str).unwrap_or(""),
-            );
             let sim = if exact_title {
                 1.0
             } else {
-                token_jaccard(&candidate_text, &existing_text)
+                let tokens_a = candidate_tokens.get_or_insert_with(|| {
+                    let candidate_text =
+                        format!("{} {} {}", input.name, input.description, input.body);
+                    tokenize(&candidate_text).into_iter().collect()
+                });
+                let existing_text = format!(
+                    "{} {} {}",
+                    existing_name,
+                    rec.get("description").and_then(Value::as_str).unwrap_or(""),
+                    rec.get("body").and_then(Value::as_str).unwrap_or(""),
+                );
+                token_jaccard_pretokenized(tokens_a, &existing_text)
             };
             if sim >= MEM0_DEDUP_JACCARD_THRESHOLD {
                 let replace = matched_dup.as_ref().is_none_or(|(_, _, best)| sim > *best);

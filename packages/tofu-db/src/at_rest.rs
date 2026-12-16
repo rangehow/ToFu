@@ -257,7 +257,9 @@ fn decode_v2_header(
     if header[9..16].iter().any(|byte| *byte != 0) {
         return Err(invalid_data("at-rest v2 header reserved bytes are nonzero"));
     }
-    Ok(header[16..32].try_into().unwrap())
+    header[16..32]
+        .try_into()
+        .map_err(|_| invalid_data("at-rest v2 header uuid truncated"))
 }
 
 fn v2_region_aad(file_uuid: &[u8; 16], region_index: u64, plain_len: u64) -> Vec<u8> {
@@ -398,8 +400,14 @@ impl WalIndex {
                 self.torn_tail = true;
                 break;
             }
-            let frame_plain_offset = u64::from_le_bytes(prefix[0..8].try_into().unwrap());
-            let frame_plain_len = u32::from_le_bytes(prefix[8..12].try_into().unwrap());
+            let offset_bytes: [u8; 8] = prefix[0..8]
+                .try_into()
+                .map_err(|_| invalid_data("at-rest WAL frame offset truncated"))?;
+            let len_bytes: [u8; 4] = prefix[8..12]
+                .try_into()
+                .map_err(|_| invalid_data("at-rest WAL frame length truncated"))?;
+            let frame_plain_offset = u64::from_le_bytes(offset_bytes);
+            let frame_plain_len = u32::from_le_bytes(len_bytes);
             if frame_plain_offset != plain {
                 return Err(invalid_data("at-rest WAL frame offset mismatch"));
             }
@@ -759,8 +767,14 @@ impl EncryptingFile {
         if stored.len() as u64 != entry.phys_len || stored.len() <= WAL_FRAME_OVERHEAD_BYTES {
             return Err(invalid_data("at-rest WAL frame is truncated"));
         }
-        let plain_offset = u64::from_le_bytes(stored[0..8].try_into().unwrap());
-        let plain_len = u32::from_le_bytes(stored[8..12].try_into().unwrap());
+        let offset_bytes: [u8; 8] = stored[0..8]
+            .try_into()
+            .map_err(|_| invalid_data("at-rest WAL frame offset truncated"))?;
+        let len_bytes: [u8; 4] = stored[8..12]
+            .try_into()
+            .map_err(|_| invalid_data("at-rest WAL frame length truncated"))?;
+        let plain_offset = u64::from_le_bytes(offset_bytes);
+        let plain_len = u32::from_le_bytes(len_bytes);
         if plain_offset != entry.plain_offset || plain_len != entry.plain_len {
             return Err(invalid_data("at-rest WAL frame header mismatch"));
         }

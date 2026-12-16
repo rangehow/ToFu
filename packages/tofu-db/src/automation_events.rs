@@ -298,7 +298,10 @@ impl Request {
             .as_object_mut()
             .ok_or_else(|| invalid("invalid event payload"))?
             .remove("delivery");
-        expected.as_object_mut().unwrap().remove("delivery");
+        expected
+            .as_object_mut()
+            .ok_or_else(|| invalid("invalid expected event payload"))?
+            .remove("delivery");
         if id != self.job_id || actual != expected {
             return Err(invalid("event escaped its frozen producer identity"));
         }

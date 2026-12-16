@@ -126,6 +126,20 @@ export function openWorld(): void {
       const project = createProjectEndpoints(createEndpointPorts(apiTransport, () => document.documentElement.lang || 'zh'));
       await project.confirmOwnerQuestionDefault({ coordinatorId, guidanceId });
     },
+    async reviveBoard(request) {
+      const project = createProjectEndpoints(createEndpointPorts(apiTransport, () => document.documentElement.lang || 'zh'));
+      return project.reviveCoordinatorProgress(request);
+    },
+    async archiveLimits(projectPath) {
+      const project = createProjectEndpoints(createEndpointPorts(apiTransport, () => document.documentElement.lang || 'zh'));
+      return project.pruneCoordinatorProgress({
+        path: projectPath,
+        prune_completed: false,
+        prune_cancelled: false,
+        prune_limits: true,
+        prune_orphaned_dispatches: false,
+      });
+    },
     // The dock is the body's data-conversation-dock (01-workspace-dock.css places the column from it).
     dock: mode => {
       if (!leaving) {

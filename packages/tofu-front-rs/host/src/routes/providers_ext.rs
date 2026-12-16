@@ -179,7 +179,10 @@ fn is_valid_routing_identifier(value: &str) -> bool {
     !value.is_empty() && value.chars().count() <= 256 && !value.chars().any(|c| (c as u32) < 32)
 }
 
-pub(crate) fn extract_string_headers(obj: &Map<String, Value>, field: &str) -> Vec<(String, String)> {
+pub(crate) fn extract_string_headers(
+    obj: &Map<String, Value>,
+    field: &str,
+) -> Vec<(String, String)> {
     obj.get(field)
         .and_then(Value::as_object)
         .map(|map| {

@@ -5,7 +5,17 @@ import { createProjectPathWrite } from './project-path-singleflight';
 import { buildProjectContinuityEndpoints } from './project-continuity';
 import type { CoordinatorProgressHistoryGroup, CoordinatorProgressHistoryPage, LeadDeliverablePage } from '../project-coordination.generated';
 
-import type { CoordinatorConversationPage, CoordinatorReportState, CoordinatorReportReadRequest, CoordinationBinding, CoordinatorProgressState, ProjectMessagePage } from '../project-coordination.generated';
+import type {
+  CoordinatorConversationPage,
+  CoordinatorReportState,
+  CoordinatorReportReadRequest,
+  CoordinationBinding,
+  CoordinatorProgressState,
+  CoordinatorProgressWaitDiagnostics,
+  CoordinatorProgressReviveRequest,
+  CoordinatorProgressReviveResponse,
+  ProjectMessagePage,
+} from '../project-coordination.generated';
 export interface CoordinationDeskStatus {
   conversationId: string;
   title: string;
@@ -46,6 +56,9 @@ export interface CoordinationSummaryProgress {
   board: NonNullable<CoordinatorProgressState['board']>;
   commitments?: CoordinatorProgressState['commitments'];
   translation?: CoordinatorProgressState['translation'];
+  taskKeys?: readonly string[];
+  progressEvidence?: CoordinatorProgressState['progressEvidence'];
+  waitDiagnostics?: CoordinatorProgressWaitDiagnostics;
 }
 export interface CoordinationProjectSummary {
   kind: 'router' | 'watchdog' | 'project';
@@ -59,6 +72,7 @@ export interface CoordinationProjectSummary {
   trophies: CoordinationSummaryTrophy[];
   latestReport: CoordinationSummaryReport | null;
   progress: CoordinationSummaryProgress | null;
+  waitDiagnostics?: CoordinatorProgressWaitDiagnostics | null;
   openQuestionsCount: number;
   openQuestions: CoordinationSummaryQuestion[];
 }
@@ -214,6 +228,7 @@ export interface CoordinatorProgressPruneRequest {
   path: string;
   prune_completed?: boolean;
   prune_cancelled?: boolean;
+  prune_limits?: boolean;
   prune_orphaned_dispatches?: boolean;
   cancel_stale_in_progress?: boolean;
   remove_titles?: string[];
@@ -224,11 +239,14 @@ export interface CoordinatorProgressPruneResponse {
   pruned_count: number;
   pruned_completed: number;
   pruned_cancelled: number;
+  pruned_limits?: number;
   pruned_orphans: number;
   remaining_count: number;
   revision: number;
   removed_titles: string[];
 }
+
+export type { CoordinatorProgressReviveRequest, CoordinatorProgressReviveResponse };
 
 export function createProjectEndpoints(ports: EndpointPorts) {
   const { request, get, post, patch, _idempotentResponseWrite } = ports;
@@ -332,6 +350,9 @@ export function createProjectEndpoints(ports: EndpointPorts) {
         { query: { path, ...query }, signal, timeout: COORDINATION_READ_TIMEOUT_MS, onError: 'throw' }),
     pruneCoordinatorProgress: (body: CoordinatorProgressPruneRequest) =>
       post<CoordinatorProgressPruneResponse>('/api/v4/project/coordination/progress/prune', body,
+        { onError: 'throw' }),
+    reviveCoordinatorProgress: (body: CoordinatorProgressReviveRequest) =>
+      post<CoordinatorProgressReviveResponse>('/api/v4/project/coordination/progress/revive', body,
         { onError: 'throw' }),
     // One page of a lead's deliverables, newest first, optionally one task's (a task key, or 'other');
     // every page summarises the items per task (docs/PROJECT_COORDINATION.md, Lead deliverables).

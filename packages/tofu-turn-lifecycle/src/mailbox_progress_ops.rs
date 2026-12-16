@@ -609,6 +609,7 @@ pub fn validate_board_call_rules(p: &Value) -> Result<Value, RpcError> {
             }
             if args.contains_key("changes")
                 || args.contains_key("prune_terminal")
+                || args.contains_key("prune_limits")
                 || args.contains_key("prune_statuses")
                 || args.contains_key("prune_orphaned_dispatches")
             {
@@ -629,6 +630,10 @@ pub fn validate_board_call_rules(p: &Value) -> Result<Value, RpcError> {
             .get("prune_terminal")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        let has_prune_limits = args
+            .get("prune_limits")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let has_prune_statuses = args
             .get("prune_statuses")
             .and_then(Value::as_array)
@@ -640,6 +645,7 @@ pub fn validate_board_call_rules(p: &Value) -> Result<Value, RpcError> {
         let has_any_patch_op = has_changes
             || has_removals
             || has_prune_terminal
+            || has_prune_limits
             || has_prune_statuses
             || has_prune_orphans;
         if !args.contains_key("read")

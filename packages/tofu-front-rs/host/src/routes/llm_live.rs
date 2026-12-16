@@ -895,24 +895,46 @@ pub(crate) fn build_upstream_chat_request_with_options(
         .ok()
         .and_then(|v| v.get("items").cloned())
         .unwrap_or_else(|| Value::Array(non_sys));
+        let is_codex_backend = target
+            .base_url
+            .to_ascii_lowercase()
+            .contains("chatgpt.com/backend-api/codex");
+        if is_codex_backend
+            && !target.wire_model.trim().is_empty()
+            && !hdrs
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case("x-codex-routing-hint"))
+        {
+            hdrs.push((
+                "x-codex-routing-hint".to_owned(),
+                format!("model={}", target.wire_model.trim()),
+            ));
+        }
         let mut body = Map::new();
         body.insert("model".to_owned(), Value::String(target.wire_model.clone()));
         body.insert("input".to_owned(), input_items);
-        body.insert("stream".to_owned(), Value::Bool(stream));
+        body.insert("stream".to_owned(), Value::Bool(stream || is_codex_backend));
         if !instructions_parts.is_empty() {
             body.insert(
                 "instructions".to_owned(),
                 Value::String(instructions_parts.join("\n\n")),
             );
+        } else if is_codex_backend {
+            body.insert(
+                "instructions".to_owned(),
+                Value::String("You are a helpful assistant.".to_owned()),
+            );
         }
-        if let Some(t) = opts.temperature {
-            body.insert("temperature".to_owned(), Value::from(t));
-        }
-        if let Some(tp) = opts.top_p {
-            body.insert("top_p".to_owned(), Value::from(tp));
-        }
-        if let Some(mt) = opts.max_completion_tokens.or(opts.max_tokens) {
-            body.insert("max_output_tokens".to_owned(), Value::from(mt));
+        if !is_codex_backend {
+            if let Some(t) = opts.temperature {
+                body.insert("temperature".to_owned(), Value::from(t));
+            }
+            if let Some(tp) = opts.top_p {
+                body.insert("top_p".to_owned(), Value::from(tp));
+            }
+            if let Some(mt) = opts.max_completion_tokens.or(opts.max_tokens) {
+                body.insert("max_output_tokens".to_owned(), Value::from(mt));
+            }
         }
         if let Some(tl) = opts.tools.and_then(Value::as_array) {
             let openai_tools: Vec<Value> = tl.iter().filter_map(anthropic_tool_to_openai).collect();
@@ -947,7 +969,9 @@ pub(crate) fn build_upstream_chat_request_with_options(
         } else if let Some(effort) = opts.reasoning_effort {
             body.insert("reasoning".to_owned(), json!({"effort": effort}));
         }
-        if let Some(store) = opts.store {
+        if is_codex_backend {
+            body.insert("store".to_owned(), Value::Bool(false));
+        } else if let Some(store) = opts.store {
             body.insert("store".to_owned(), Value::Bool(store));
         }
         if let Some(meta) = opts.metadata {
@@ -1049,6 +1073,33 @@ pub(crate) fn build_upstream_chat_request_with_options(
     (url, hdrs, bytes)
 }
 
+fn extract_responses_sse_terminal(body: &[u8]) -> Option<Value> {
+    let text = std::str::from_utf8(body).ok()?;
+    let mut completed: Option<Value> = None;
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        let Some(data) = line.strip_prefix("data:") else {
+            continue;
+        };
+        let payload = data.trim();
+        if payload.is_empty() || payload == "[DONE]" {
+            continue;
+        }
+        let Ok(ev) = serde_json::from_str::<Value>(payload) else {
+            continue;
+        };
+        if matches!(
+            ev.get("type").and_then(Value::as_str),
+            Some("response.completed" | "response.incomplete" | "response.done")
+        ) {
+            if let Some(resp) = ev.get("response").filter(|v| v.is_object()) {
+                completed = Some(resp.clone());
+            }
+        }
+    }
+    completed
+}
+
 pub(super) fn parse_blocking_completion(
     protocol: &str,
     body: &[u8],
@@ -1056,6 +1107,11 @@ pub(super) fn parse_blocking_completion(
     let raw = serde_json::from_slice::<Value>(body)
         .ok()
         .filter(Value::is_object)
+        .or_else(|| {
+            is_responses_protocol(protocol)
+                .then(|| extract_responses_sse_terminal(body))
+                .flatten()
+        })
         .ok_or("Provider returned invalid JSON.")?;
     let has_finish_reason = |value: &Value| {
         value

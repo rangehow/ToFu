@@ -1664,7 +1664,7 @@ fn prepare_scoped_with_hook(
             headers.extend(extra);
             (
                 to_responses(body, route, owned_media)?,
-                format!("{base}/responses"),
+                tofu_core_utils::provider_endpoint::openai_responses(base),
                 headers,
             )
         }

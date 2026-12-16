@@ -9,12 +9,6 @@ import { installApplicationInteractions, installViewportHeightGuard } from '../a
 // Lazy-loaded receipt/card presenters (zero first-paint cost until such a tool round renders).
 const loadWorkUnitTrackerModule = () => loadLazyFeature(
   'workUnitTracker', () => import('../conversation/ui/work-unit/tracker'));
-// Context rail bridge (info-rail.js); remove when the Surface port takes the rail host directly.
-import {
-  renderTurnContextRailHtml,
-  renderTurnContextRootBranchHtml,
-  renderTurnContextChecklistRowHtml,
-} from '../conversation/ui/turn-context-rail';
 import { prefillWorkUnitComposer } from '../conversation/ui/work-unit/composer';
 import { observeBackendUnavailable, observeStorageUnavailable, resolvePath as resolveWorkUnitResourceUrl } from '../api/transport';
 
@@ -147,9 +141,6 @@ import { createConversationCatalogRevisionGate } from '../conversation/applicati
 
 import { createFolderPresetMutations, folderPresetWorkspace } from '../conversation/application/folder-presets';
 
-// Project settings load with their folder browser and workspace rail when they first open.
-const loadFolderSettingsDialog = () => loadLazyFeature(
-  'folderSettings', () => import('../conversation/ui/folder-settings'));
 import { holdComposerModelNotice, renderComposerModelNotice } from '../conversation/ui/composer-model-notice';
 
 // Temporary shell badge port; remove with the retained new-chat presentation.
@@ -185,10 +176,6 @@ import { createConversationProjectController, captureConversationProject, captur
 import { effectiveThinkingDepth, projectReasoningControl, THINKING_DEPTH_LABELS } from '../features/thinking-depth-policy';
 
 import { createProjectContext } from '../features/conversation-bar/project-context';
-import { createContextMeter } from '../features/conversation-bar/context-meter';
-import {
-  cancelledCompactionNotice, createScheduledCompactions, readCancelledCompaction, scheduledCompactionNotice,
-} from '../features/conversation-bar/scheduled-compaction';
 import { createConversationModelController, captureComposerModel, commitComposerModel } from '../conversation/application/conversation-model';
 import { createBranchComposerSession } from '../conversation/application/branch-composer';
 import {
@@ -214,7 +201,6 @@ import {
 import { createHumanGuidancePresentationStore } from '../conversation/application/human-guidance-presentation';
 
 import { createAuthenticatedChoiceInteractionPorts } from '../conversation/application/choice-interaction';
-import { findQuestionFocus } from '../conversation/application/question-focus';
 
 import { createTurnCommandId } from '../core/turn-command';
 import {
@@ -240,8 +226,6 @@ import {
   createTurnProvenancePresentation,
 } from '../conversation/presentation/turn-provenance';
 import {
-  agentApiRoundCount,
-  latestAgentApiRoundUsage,
   resolveTurnServingRoute,
 
   presentTurnReasoningMapping,
@@ -252,7 +236,7 @@ import {
   conversationTimestampLabels,
   stripNoTranslateTags,
 } from '../conversation/presentation/shell-localization';
-import { mountFolderConfigControls, installFolderConfigInteractions, makeFolderContextMenuAccessible } from '../conversation/ui/folder-config-control';
+import { mountFolderConfigControls, installFolderConfigInteractions } from '../conversation/ui/folder-config-control';
 import {
   createSendStartupLease, createComposerSubmissionGate, awaitSendPreparation, retryTransientSendStartup,
 } from '../core/send-startup';

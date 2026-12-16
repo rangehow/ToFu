@@ -249,3 +249,92 @@ it('rejects when both initial and reload fetches fail and allows a subsequent re
   expect(lookup(i18n.t, 'mobile.medium')).toBe('中');
   expect(fetchMock).toHaveBeenCalledTimes(3);
 });
+
+it('fetches only the lean core catalog on cold boot and lazy-loads domain chunks on demand', async () => {
+  const fetchMock = vi.fn(async (url: string) => {
+    const raw = String(url);
+    if (raw.includes('/zh.generated.core')) {
+      return { ok: true, status: 200, json: async () => ({ 'mobile.medium': '中' }) };
+    }
+    if (raw.includes('/zh.generated.settings')) {
+      return { ok: true, status: 200, json: async () => ({ 'settings.theme': '主题' }) };
+    }
+    if (raw.includes('/en.generated.core')) {
+      return { ok: true, status: 200, json: async () => ({ 'mobile.medium': 'Medium' }) };
+    }
+    if (raw.includes('/en.generated.settings')) {
+      return { ok: true, status: 200, json: async () => ({ 'settings.theme': 'Theme' }) };
+    }
+    throw new Error(`unexpected URL ${raw}`);
+  });
+  vi.stubGlobal('fetch', fetchMock);
+
+  const i18n = await import('./index');
+  await i18n.ready();
+  expect(fetchMock).toHaveBeenCalledTimes(1);
+  expect(String(fetchMock.mock.calls[0][0])).toContain('/zh.generated.core');
+  expect(lookup(i18n.t, 'mobile.medium')).toBe('中');
+
+  // Coalesce concurrent domain loads into one network request.
+  await Promise.all([
+    i18n.ensureI18nDomains('settings'),
+    i18n.ensureI18nDomains('settings'),
+  ]);
+  expect(fetchMock).toHaveBeenCalledTimes(2);
+  expect(String(fetchMock.mock.calls[1][0])).toContain('/zh.generated.settings');
+  expect(lookup(i18n.t, 'settings.theme')).toBe('主题');
+  expect(lookup(i18n.t, 'mobile.medium')).toBe('中');
+
+  // Switching language reloads core AND active domains in parallel.
+  await i18n.setLanguage('en');
+  expect(fetchMock).toHaveBeenCalledTimes(4);
+  expect(lookup(i18n.t, 'mobile.medium')).toBe('Medium');
+  expect(lookup(i18n.t, 'settings.theme')).toBe('Theme');
+});
+
+it('auto-loads lazy domains required by initial DOM attributes during ready()', async () => {
+  const el = document.createElement('div');
+  el.setAttribute('data-i18n', 'relayAdmin.page.navDashboard');
+  document.body.appendChild(el);
+  const fetchMock = vi.fn(async (url: string) => {
+    const raw = String(url);
+    if (raw.includes('/zh.generated.core')) {
+      return { ok: true, status: 200, json: async () => ({ 'mobile.medium': '中' }) };
+    }
+    if (raw.includes('/zh.generated.devices')) {
+      return { ok: true, status: 200, json: async () => ({ 'relayAdmin.page.navDashboard': '控制台' }) };
+    }
+    throw new Error(`unexpected URL ${raw}`);
+  });
+  vi.stubGlobal('fetch', fetchMock);
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+  const i18n = await import('./index');
+  await i18n.ready();
+  expect(el.textContent).toBe('控制台');
+  expect(warn).not.toHaveBeenCalled();
+  el.remove();
+});
+
+it('recovers via fallback fetch on unexpected cross-domain lookup and reports genuinely missing keys', async () => {
+  const fetchMock = vi.fn(async (url: string) => {
+    const raw = String(url);
+    if (raw.includes('/zh.generated.core')) {
+      return { ok: true, status: 200, json: async () => ({ 'mobile.medium': '中' }) };
+    }
+    if (raw.includes('/zh.generated.paper')) {
+      return { ok: true, status: 200, json: async () => ({ 'paper.title': '论文' }) };
+    }
+    throw new Error(`unexpected URL ${raw}`);
+  });
+  vi.stubGlobal('fetch', fetchMock);
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+  const i18n = await import('./index');
+  await i18n.ready();
+  expect(lookup(i18n.t, 'paper.title')).toBe('paper.title');
+  expect(lookup(i18n.t, 'paper.doesNotExist')).toBe('paper.doesNotExist');
+
+  await vi.waitFor(() => expect(lookup(i18n.t, 'paper.title')).toBe('论文'));
+  expect(warn.mock.calls).toEqual([['[i18n] missing zh:paper.doesNotExist']]);
+});

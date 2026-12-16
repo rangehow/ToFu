@@ -49,9 +49,7 @@ function _mountSelectionPopupNow() {
         return promptNewBranch(turnId, title, text);
       },
     });
-    if (typeof retainedCompositionLifecycle !== 'undefined') {
-      retainedCompositionLifecycle.add(_selectionPopup.destroy);
-    }
+    runtimeScope._registerCompositionCleanup?.(_selectionPopup.destroy);
     return _selectionPopup;
   }).catch(() => null);
 }
@@ -74,14 +72,12 @@ function _initSelectionPopup() {
   document.addEventListener('mouseup', onSelectCandidate, { passive: true });
   document.addEventListener('touchend', onSelectCandidate, { passive: true });
   document.addEventListener('keyup', onSelectCandidate, { passive: true });
-  if (typeof retainedCompositionLifecycle !== 'undefined') {
-    retainedCompositionLifecycle.add(() => {
-      document.removeEventListener('mouseup', onSelectCandidate);
-      document.removeEventListener('touchend', onSelectCandidate);
-      document.removeEventListener('keyup', onSelectCandidate);
-      _selectionPopupTriggerAttached = false;
-    });
-  }
+  runtimeScope._registerCompositionCleanup?.(() => {
+    document.removeEventListener('mouseup', onSelectCandidate);
+    document.removeEventListener('touchend', onSelectCandidate);
+    document.removeEventListener('keyup', onSelectCandidate);
+    _selectionPopupTriggerAttached = false;
+  });
 }
 
 // ── Reply quotes: existing send/ACK/rollback owner retains the state. ──
@@ -217,7 +213,8 @@ function _renderConvRefChips() {
     if (inputActions) inputActions.parentElement.insertBefore(container, inputActions);
   }
   const items = _pendingConvRefs.map((ref) => {
-    const localConv = (typeof conversations !== "undefined" ? conversations : []).find(c => c.id === ref.id);
+    const convs = Array.isArray(runtimeScope.conversations) ? runtimeScope.conversations : [];
+    const localConv = convs.find(c => c.id === ref.id);
     const msgCount = localConv
       ? (runtimeScope.ConversationTurnRead?.ordered?.(localConv)?.length
         || localConv._serverTurnCount || 0)
@@ -266,3 +263,14 @@ function _renderConvRefChips() {
   const refBtn = document.getElementById("convRefBtn");
   if (refBtn) refBtn.classList.toggle("has-refs", _pendingConvRefs.length > 0);
 }
+
+runtimeScope._initSelectionPopupImpl = _initSelectionPopup;
+runtimeScope._addReplyQuoteImpl = _addReplyQuote;
+runtimeScope._clearReplyQuoteImpl = clearReplyQuote;
+runtimeScope._consumePendingReplyQuotesImpl = consumePendingReplyQuotes;
+runtimeScope._getPendingReplyQuotesImpl = getPendingReplyQuotes;
+runtimeScope._restorePendingReplyQuotesImpl = restorePendingReplyQuotes;
+runtimeScope._addConvRefImpl = addConvRef;
+runtimeScope._consumePendingConvRefsImpl = consumePendingConvRefs;
+runtimeScope._getPendingConvRefsImpl = getPendingConvRefs;
+runtimeScope._restorePendingConvRefsImpl = restorePendingConvRefs;

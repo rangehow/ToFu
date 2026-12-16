@@ -382,7 +382,9 @@ spines (concurrent rows fused into one slab whose stacked spines read as a curly
 bracket) and dropping the wash ("on" would show only at the row's far edge).
 New Chat is a paper slip with a leading filled caramel plus; the label stays left-aligned and keyboard focus stays visible.
 Message actions retain their icon shelf, localized accessible names and native
-tooltips; Review keeps its visible label. Shared controls remain keyboard and
+tooltips; Review keeps its visible label when present on turns with recorded
+acceptance-review state/criteria (ordinary assistant turns omit it to keep
+everyday chat uncluttered). Shared controls remain keyboard and
 touch accessible.
 
 The assistant byline, narration, process labels, localized **Answer** title and

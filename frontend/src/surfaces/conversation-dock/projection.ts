@@ -112,6 +112,8 @@ export interface DockProjectionInput {
   readonly resourceSummary?: string;
   readonly resourceTone?: string;
   readonly hasProjectBrain?: boolean;
+  readonly workingFactsCount?: number;
+  readonly staleWorkingFactsCount?: number;
   readonly modelLabel?: (modelId: string) => string;
   readonly brandIconHtml?: (modelId: string) => string;
   readonly providerLabel?: (providerId: string) => string;
@@ -508,6 +510,46 @@ function extractCitations(turns: readonly Rec[]): DockCitationItem[] {
   return out;
 }
 
+const WORKING_FACT_TOOL_NAMES = new Set(['record_working_fact', 'read_working_facts']);
+
+/**
+ * Pure heuristic check for working-facts activity already present in turn projections
+ * (used only when an authoritative server summary count has not been supplied yet).
+ */
+export function hasTurnWorkingFactsEvidence(turns: readonly Rec[]): boolean {
+  for (const turn of turns) {
+    const proj = asRec(turn.projection);
+    if (!proj) continue;
+    if (Array.isArray(proj.workingFacts) && proj.workingFacts.length > 0) return true;
+    const segments = Array.isArray(proj.segments) ? proj.segments : [];
+    for (const rawSeg of segments) {
+      const seg = asRec(rawSeg);
+      if (!seg) continue;
+      if (asStr(seg.type) === 'system_note') {
+        const reason = asStr(seg.reason) || asStr(asRec(seg.data)?.reason);
+        if (reason === 'working_facts') return true;
+      }
+    }
+    const rounds = Array.isArray(proj.toolRounds) ? proj.toolRounds : [];
+    for (const rawRound of rounds) {
+      const round = asRec(rawRound);
+      if (!round) continue;
+      const directTool = asStr(round.tool || round.name || round.toolName);
+      if (WORKING_FACT_TOOL_NAMES.has(directTool)) return true;
+      for (const listKey of ['calls', 'tools', 'results'] as const) {
+        const entries = Array.isArray(round[listKey]) ? (round[listKey] as unknown[]) : [];
+        for (const rawEntry of entries) {
+          const entry = asRec(rawEntry);
+          if (!entry) continue;
+          const name = asStr(entry.name || entry.tool || entry.toolName);
+          if (WORKING_FACT_TOOL_NAMES.has(name)) return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
@@ -785,6 +827,14 @@ export function projectConversationDock(input: DockProjectionInput): Conversatio
     : null;
   const tools: readonly TurnContextTool[] = (railModel?.tools.length ? railModel.tools : liveRail?.tools) ?? [];
   const citations = extractCitations(turns);
+  const explicitFactsCount = asNum(input.workingFactsCount);
+  const explicitStaleCount = asNum(input.staleWorkingFactsCount);
+  const workingFactsCount = explicitFactsCount !== null
+    ? Math.max(0, Math.floor(explicitFactsCount))
+    : (hasTurnWorkingFactsEvidence(turns) ? 1 : 0);
+  const staleWorkingFactsCount = explicitStaleCount !== null
+    ? Math.max(0, Math.floor(explicitStaleCount))
+    : 0;
 
   const hasLiveWork = isStreaming || runningCount > 0;
   const pendingTodos = checklist ? Math.max(0, checklist.total - checklist.done) : 0;
@@ -834,6 +884,8 @@ export function projectConversationDock(input: DockProjectionInput): Conversatio
       resourceTone: asStr(input.resourceTone) || 'idle',
       citations,
       hasProjectBrain: Boolean(input.hasProjectBrain),
+      workingFactsCount,
+      staleWorkingFactsCount,
     },
   };
 }

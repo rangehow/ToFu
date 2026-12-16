@@ -233,6 +233,14 @@ pub fn assemble_layer1_system_prompt(input: &Layer1AssemblyInput<'_>) -> Option<
         (!frozen.is_empty()).then_some(frozen)
     } else {
         let mut parts: Vec<String> = Vec::new();
+        if input.profile.is_lean_coding() {
+            if let Some(ws) = input.workspace {
+                let display = ws.to_string_lossy();
+                if !display.is_empty() {
+                    parts.push(format!("<cwd>\n{display}\n</cwd>"));
+                }
+            }
+        }
         let stable_ctx = match input.precomputed_stable_ctx.clone() {
             Some(pre) => Some(pre),
             None if input.profile.is_lean_coding() => {
@@ -2800,6 +2808,40 @@ mod tests {
             "text-only model must receive clean image metadata: {round2_txt_wire}"
         );
 
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn agent_runner_minimal_profile_injects_static_cwd_and_preserves_prefix() {
+        let ws = std::env::temp_dir().join(format!(
+            "tofu-cwd-layer1-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&ws).unwrap();
+        let cfg = StandaloneRunConfig::new(
+            ws.clone(),
+            "muse-ember-1.1".into(),
+            "http://127.0.0.1:1/v1".into(),
+            "sk-test".into(),
+        );
+        let runner = AgentRunner::new(cfg);
+        let (_, _, sys1) = runner.build_surface_and_system_prompt();
+        let (_, _, sys2) = runner.build_surface_and_system_prompt();
+        let sys1 = sys1.expect("minimal profile system prompt");
+        let sys2 = sys2.expect("minimal profile system prompt");
+        assert_eq!(
+            sys1, sys2,
+            "Turn-1 and Turn-2+ Layer-1 must stay byte-identical"
+        );
+        let expected_cwd = format!("<cwd>\n{}\n</cwd>", ws.to_string_lossy());
+        assert!(
+            sys1.contains(&expected_cwd),
+            "lean coding Layer-1 must carry static <cwd> block: {sys1}"
+        );
         let _ = std::fs::remove_dir_all(&ws);
     }
 }

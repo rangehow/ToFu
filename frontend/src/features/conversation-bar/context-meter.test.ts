@@ -6,7 +6,7 @@ const { open, close } = vi.hoisted(() => ({ open: vi.fn(), close: vi.fn() }));
 vi.mock('../working-facts/dialog', () => ({ openWorkingFacts: open }));
 const settle = () => new Promise(resolve => setTimeout(resolve, 0));
 
-it('loads facts only on demand and retires the mounted dialog on navigation and destruction', async () => {
+it('hides working facts by default when none exist and loads on demand when recorded', async () => {
   open.mockReturnValue(close);
   const host = document.createElement('div'); document.body.append(host);
   const snapshot: ContextMeterSnapshot = { used: 0, limit: null, known: false, exact: false, pctRaw: 0,
@@ -16,15 +16,20 @@ it('loads facts only on demand and retires the mounted dialog on navigation and 
     onCompact: vi.fn(), onHistory: vi.fn(), workingFacts });
   try {
     expect(open).not.toHaveBeenCalled(); expect(workingFacts.load).not.toHaveBeenCalled();
-    meter.el.click(); document.querySelector<HTMLButtonElement>('[data-open-working-facts]')!.click();
+    meter.el.click();
+    const factsBtn = document.querySelector<HTMLButtonElement>('[data-open-working-facts]')!;
+    expect(factsBtn.hidden).toBe(true);
+    snapshot.workingFactsCount = 2; meter.update({ ...snapshot });
+    expect(factsBtn.hidden).toBe(false);
+    factsBtn.click();
     snapshot.convId = 'second'; meter.update({ ...snapshot }); await settle(); await settle();
     expect(open).not.toHaveBeenCalled();
-    meter.el.click(); document.querySelector<HTMLButtonElement>('[data-open-working-facts]')!.click();
+    meter.el.click(); factsBtn.click();
     await settle(); await settle();
     expect(open).toHaveBeenCalledWith('second', workingFacts, expect.any(Function));
     snapshot.convId = 'third'; meter.update({ ...snapshot });
     expect(close).toHaveBeenCalledTimes(1);
-    meter.el.click(); document.querySelector<HTMLButtonElement>('[data-open-working-facts]')!.click();
+    meter.el.click(); factsBtn.click();
     await settle(); meter.destroy(); expect(close).toHaveBeenCalledTimes(2);
   } finally { meter.destroy(); host.remove(); }
 });
@@ -130,5 +135,38 @@ it('renders segmented context breakdown and live burn-rate strictly from real te
     });
     expect(track.dataset.segmented).toBeUndefined();
     expect(burn.hidden).toBe(true);
+  } finally { meter.destroy(); host.remove(); }
+});
+
+it('displays localized latest compaction summary in the context popover when available', () => {
+  const host = document.createElement('div'); document.body.append(host);
+  const snapshot: ContextMeterSnapshot = {
+    used: 42_000, limit: 128_000, known: true, exact: true, pctRaw: 0.33,
+    pct: 33, zone: 'ok', compactions: 2, convId: 'conv-latest', busy: false, hasHistory: true,
+    latestCompaction: {
+      archiveId: 'arch-9',
+      trigger: 'window',
+      reasonCode: 'window_threshold',
+      resultStatus: 'completed',
+      resultStrategy: 'l2_summary',
+      tokensBefore: 120_000,
+      tokensAfter: 42_000,
+      tokenCountKind: 'exact',
+    },
+  };
+  const meter = createContextMeter({
+    host,
+    read: () => ({ ...snapshot }),
+    translate: (_, fallback) => fallback,
+    onCompact: vi.fn(),
+    onHistory: vi.fn(),
+  });
+  try {
+    meter.el.click();
+    const latest = document.querySelector<HTMLElement>('#ctxBarPopover .ctx-pop-latest')!;
+    expect(latest.hidden).toBe(false);
+    expect(latest.querySelector('.ctx-pop-latest-title')?.textContent).toBe('Pre-turn auto-compaction');
+    expect(latest.querySelector('.ctx-pop-latest-delta')?.textContent).toBe('120K → 42.0K (-65%)');
+    expect(latest.querySelector('.cd-status-pill')?.textContent).toBe('Compacted');
   } finally { meter.destroy(); host.remove(); }
 });

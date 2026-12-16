@@ -363,6 +363,46 @@
 .turn-ctx .tctx-todo-blocked,
 .turn-ctx .tctx-todo-blocked .tctx-todo-mark { color: var(--error-text); }
 
+/* ── Compaction fact card inside the per-turn context rail ────────────── */
+.turn-ctx .tctx-compaction-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  padding: var(--space-2);
+  border-radius: var(--tctx-radius);
+  background: var(--tctx-fill);
+}
+.turn-ctx .tctx-compaction-title {
+  color: var(--tctx-ink);
+  font-size: var(--font-size-sm);
+  font-weight: var(--weight-medium);
+  line-height: 1.4;
+}
+.turn-ctx .tctx-compaction-delta {
+  color: var(--success-text);
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  font-variant-numeric: tabular-nums;
+}
+.turn-ctx .tctx-compaction-open {
+  align-self: flex-start;
+  display: inline-flex;
+  align-items: center;
+  min-height: 24px;
+  padding: 0 var(--space-2);
+  border: 1px solid var(--accent-border);
+  border-radius: var(--tctx-radius);
+  background: var(--accent-subtle);
+  color: var(--accent);
+  font-family: var(--font-ui);
+  font-size: var(--font-size-xs);
+  font-weight: var(--weight-medium);
+  cursor: pointer;
+}
+.turn-ctx .tctx-compaction-open:hover {
+  border-color: var(--accent);
+}
+
 /* ── Fold: the same facts as one line under the message header ────────────
  * Shown exactly when the pane cannot grant the rail a track. Its DOM home is
  * inside `.message-content`, between header and body: a direct Turn child

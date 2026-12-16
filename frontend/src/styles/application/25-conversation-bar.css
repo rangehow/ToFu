@@ -112,6 +112,11 @@
 .ctx-bar-popover dt {color:var(--text-secondary)}
 .ctx-bar-popover dd {margin:0;text-align:right;overflow-wrap:anywhere}
 .ctx-pop-item {width:100%;text-align:left;padding:var(--space-1) var(--space-2)}
+.ctx-pop-latest {display:flex;flex-direction:column;gap:var(--space-1);margin:0 0 var(--space-2);padding:var(--space-2);border-radius:var(--radius-xs);border:1px solid var(--border-light);background:var(--surface-panel)}
+.ctx-pop-latest-head {display:flex;align-items:center;justify-content:space-between;gap:var(--space-2)}
+.ctx-pop-latest-k {font-size:var(--font-size-xs);color:var(--text-tertiary);font-weight:600}
+.ctx-pop-latest-title {font-size:var(--font-size-sm);font-weight:600;color:var(--text-primary);line-height:1.35}
+.ctx-pop-latest-delta {font-size:var(--font-size-xs);font-family:var(--font-mono);color:var(--success-text);font-variant-numeric:tabular-nums}
 .ctx-pop-status {margin:0 0 var(--space-2);padding:var(--space-1) var(--space-2);border-radius:var(--radius-xs);background:var(--accent-subtle);color:var(--text-secondary);font-size:var(--font-size-sm);line-height:1.4}
 .ctx-pop-compact {border-top:1px solid var(--border)!important;border-radius:0!important}
 .turn-jump-panel {width:340px;padding:var(--space-2)}

@@ -91,6 +91,7 @@ pub fn evaluate_preflight_full(
             return json!({
                 "admitted": false,
                 "reason": "dispatch_guard_head_truncate",
+                "reasonCode": "dispatch_guard",
                 "deferRetry": false,
                 "resultMeta": {},
                 "message": "",
@@ -102,10 +103,12 @@ pub fn evaluate_preflight_full(
         return json!({
             "admitted": false,
             "reason": "nothing_foldable",
+            "reasonCode": "nothing_foldable",
             "deferRetry": true,
             "resultMeta": {
                 "compacted": false,
                 "reason": "nothing_foldable",
+                "reasonCode": "nothing_foldable",
             },
             "message": "Context compaction skipped — no foldable history (preserved turn within the hot-round tail). Messages preserved as-is.",
             "logMessage": format!(
@@ -142,12 +145,14 @@ pub fn evaluate_preflight_full(
         return json!({
             "admitted": false,
             "reason": "low_yield",
+            "reasonCode": "low_yield",
             "deferRetry": true,
             "bestReduction": best_reduction,
             "economics": econ_val,
             "resultMeta": {
                 "compacted": false,
                 "reason": "low_yield",
+                "reasonCode": "low_yield",
                 "foldable_tokens": foldable_tokens,
                 "projected_reduction_ratio": best_reduction,
             },
@@ -187,9 +192,15 @@ pub fn evaluate_preflight_full(
             py_bool_or_none(econ.get("pricing_known")),
             py_bool_or_none(econ.get("summary_cost_known")),
         );
+        let reason_code = if pricing_known_false || summary_cost_known_false {
+            "pricing_unverified"
+        } else {
+            "cache_negative"
+        };
         return json!({
             "admitted": false,
             "reason": "cache_negative",
+            "reasonCode": reason_code,
             "deferRetry": true,
             "bestReduction": best_reduction,
             "paybackRounds": if payback_rounds.is_finite() { json!(payback_rounds) } else { Value::Null },
@@ -198,6 +209,7 @@ pub fn evaluate_preflight_full(
             "resultMeta": {
                 "compacted": false,
                 "reason": "cache_negative",
+                "reasonCode": reason_code,
                 "foldable_tokens": foldable_tokens,
                 "projected_summary_cost_tokens": projected_summary_cost,
                 "economics": econ,
@@ -284,12 +296,14 @@ pub fn evaluate_candidate_with_log(
         return json!({
             "admitted": false,
             "reason": "low_yield",
+            "reasonCode": "low_yield",
             "realizedReduction": realized_reduction,
             "accounting": Value::Object(acc.clone()),
             "adoption": Value::Object(ado.clone()),
             "resultMeta": {
                 "compacted": false,
                 "reason": "low_yield",
+                "reasonCode": "low_yield",
                 "candidate_tokens": candidate_tokens,
                 "realized_reduction_ratio": realized_reduction,
                 "economics": acc,
@@ -328,6 +342,7 @@ pub fn evaluate_candidate_with_log(
         return json!({
             "admitted": false,
             "reason": "cache_negative",
+            "reasonCode": "cache_negative",
             "realizedReduction": realized_reduction,
             "summaryCostTokens": summary_cost_tokens,
             "accounting": Value::Object(acc.clone()),
@@ -335,6 +350,7 @@ pub fn evaluate_candidate_with_log(
             "resultMeta": {
                 "compacted": false,
                 "reason": "cache_negative",
+                "reasonCode": "cache_negative",
                 "candidate_tokens": candidate_tokens,
                 "economics": acc,
                 "adoptionEconomics": ado,
@@ -608,10 +624,12 @@ pub fn force_trigger_plan(
         _ => String::new(),
     };
     let proactive_economic = !force && working_set <= 0 && gate_tokens <= window_threshold;
+    let reason_code = crate::receipt::canonicalize_reason_code(&trigger).unwrap_or("force");
     json!({
         "preserveBudgetTokens": preserve,
         "trigger": trigger,
         "reason": reason,
+        "reasonCode": reason_code,
         "proactiveEconomic": proactive_economic,
     })
 }
@@ -632,6 +650,7 @@ pub fn unadopted_settlement_plan(
             "shouldSettle": summary_announced,
             "status": "declined",
             "outcomeReason": decline_reason,
+            "reasonCode": decline_reason,
         });
     }
     let settle_trigger = matches!(
@@ -647,11 +666,13 @@ pub fn unadopted_settlement_plan(
     } else {
         "summary_failed"
     };
+    let reason_code = crate::receipt::canonicalize_reason_code(outcome).unwrap_or("summary_failed");
     json!({
         "isExpectedDecline": false,
         "shouldSettle": settle_trigger,
         "status": "failed",
         "outcomeReason": outcome,
+        "reasonCode": reason_code,
     })
 }
 

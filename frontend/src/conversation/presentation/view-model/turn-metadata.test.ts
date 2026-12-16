@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import type { TurnProjection, TurnRecord } from '../../../api/conversation-sync.generated';
 import { createTurnState } from '../../domain/turn-store';
 import { selectConversationViewModel } from '../conversation-view-model';
+import { actionsFor, hasRecordedTurnReview } from './turn-metadata';
 import type { TranslationActivity } from './types';
 
 /* The verdict the whole-turn worker recorded on conv mwcuhvl0800rdd. */
@@ -90,5 +91,63 @@ describe('whole-turn translation failure', () => {
       expect(translation.failed).toBe(false);
       expect(translation).not.toHaveProperty('failureDetail');
     }
+  });
+});
+
+describe('turn action decluttering (review action gating)', () => {
+  const noTranslation = {
+    completed: false,
+    available: false,
+    displayMode: 'original' as const,
+    pending: false,
+    failed: false,
+  };
+
+  it('omits review on ordinary streaming and settled assistant turns', () => {
+    const state = createTurnState('ordinary-chat');
+    const runningTurn = { ...reply(), turnId: 'running-reply', status: 'running' as const };
+    const settledTurn = reply();
+    state.turnsById[runningTurn.turnId] = runningTurn;
+    state.turnsById[settledTurn.turnId] = settledTurn;
+    state.laneOrder.main = [runningTurn.turnId, settledTurn.turnId];
+
+    const vm = selectConversationViewModel(state);
+    expect(vm.mainLane.turns[0].actions).toEqual([]);
+    expect(vm.mainLane.turns[1].actions.map((a) => a.action)).not.toContain('review');
+    expect(vm.mainLane.turns[1].actions.map((a) => a.action)).toContain('copy');
+  });
+
+  it('exposes review only when recorded review state or criteria exist on a non-background assistant turn', () => {
+    expect(hasRecordedTurnReview(null)).toBe(false);
+    expect(hasRecordedTurnReview({})).toBe(false);
+    expect(hasRecordedTurnReview({ status: 'unconfigured', criteria: [] })).toBe(false);
+    expect(hasRecordedTurnReview({ requirementsRevision: 0, decisionsRevision: 0 })).toBe(false);
+
+    expect(hasRecordedTurnReview({ status: 'pending', criteria: [] })).toBe(true);
+    expect(hasRecordedTurnReview({ status: 'accepted' })).toBe(true);
+    expect(hasRecordedTurnReview({ criteria: [{ id: 'c1', text: 'Must pass' }] })).toBe(true);
+    expect(hasRecordedTurnReview({ requirementsRevision: 1 })).toBe(true);
+
+    const withReview = actionsFor(
+      'assistant', 'main', null, null, noTranslation, 'completed', undefined, false, false, false,
+      { status: 'pending', criteria: [{ id: 'c1' }] },
+    );
+    expect(withReview.map((a) => a.action)).toContain('review');
+
+    const unconfiguredReview = actionsFor(
+      'assistant', 'main', null, null, noTranslation, 'completed', undefined, false, false, false,
+      { status: 'unconfigured', criteria: [] },
+    );
+    expect(unconfiguredReview.map((a) => a.action)).not.toContain('review');
+
+    const humanWithReview = actionsFor(
+      'human', 'main', null, null, noTranslation, 'completed', undefined, false, false, false, true,
+    );
+    expect(humanWithReview.map((a) => a.action)).not.toContain('review');
+
+    const bgInjectedWithReview = actionsFor(
+      'assistant', 'main', null, null, noTranslation, 'completed', undefined, false, true, false, true,
+    );
+    expect(bgInjectedWithReview.map((a) => a.action)).not.toContain('review');
   });
 });

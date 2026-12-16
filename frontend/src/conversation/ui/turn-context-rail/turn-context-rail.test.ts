@@ -164,4 +164,27 @@ describe('turn context rail', () => {
     expect(row.querySelector('.tctx-row-count')?.textContent).toBe('3/30');
     expect(row.querySelectorAll('.tctx-todo-item')).toHaveLength(24);
   });
+
+  it('renders localized compaction context facts and snapshot action when present on a turn snapshot', () => {
+    const parts = renderTurnContextRailHtml({
+      model: 'claude-opus-4-5',
+      compaction: {
+        archiveId: 'arch-rail-1',
+        trigger: 'working_set',
+        reasonCode: 'working_set_budget',
+        resultStatus: 'completed',
+        tokensBefore: 100_000,
+        tokensAfter: 35_000,
+        tokenCountKind: 'exact',
+      },
+    }, host);
+    expect(parts).not.toBeNull();
+    const rail = mount(parts!.rail);
+    const row = rail.querySelector('.tctx-compaction-row')!;
+    expect(row.querySelector('.tctx-compaction-title')?.textContent).toBe('Working-set compaction');
+    expect(row.querySelector('.tctx-compaction-delta')?.textContent).toBe('100K → 35.0K (-65%)');
+    expect(row.querySelector('.tctx-compaction-open')?.getAttribute('data-operation')).toBe('arch-rail-1');
+    const fold = mount(parts!.fold);
+    expect(fold.textContent).toContain('Working-set compaction');
+  });
 });

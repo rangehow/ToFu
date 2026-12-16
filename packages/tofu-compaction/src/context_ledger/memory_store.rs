@@ -41,6 +41,10 @@ impl MemoryLedgerStore {
     pub fn doc_count(&self) -> usize {
         self.docs.len()
     }
+
+    pub fn archive_mirrors(&self) -> &BTreeMap<String, LegacyArchiveMirror> {
+        &self.archive_mirrors
+    }
 }
 
 impl LedgerStore for MemoryLedgerStore {

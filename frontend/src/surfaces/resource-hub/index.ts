@@ -50,7 +50,7 @@ interface InternalState {
   probingIds: Set<string>;
   deletingIds: Set<string>;
   probingAll: boolean;
-  atlasCollapsed: boolean;
+  atlasCollapsed: boolean | null;
   savingCharter: boolean;
   resettingHealth: boolean;
 }
@@ -78,7 +78,7 @@ export function mountResourceHubSurface(host: HTMLElement, ports: ResourceHubPor
     probingIds: new Set(),
     deletingIds: new Set(),
     probingAll: false,
-    atlasCollapsed: false,
+    atlasCollapsed: null,
     savingCharter: false,
     resettingHealth: false,
   };
@@ -111,7 +111,7 @@ export function mountResourceHubSurface(host: HTMLElement, ports: ResourceHubPor
       probingIds: new Set(internal.probingIds),
       deletingIds: new Set(internal.deletingIds),
       probingAll: internal.probingAll,
-      atlasCollapsed: internal.atlasCollapsed,
+      atlasCollapsed: internal.atlasCollapsed ?? ((hub.resilience?.length ?? 0) === 0),
       canManage: hub.can_manage || ports.store.client.createHubItem !== undefined,
       hasColabPort: typeof ports.openColab === 'function',
       hasRemoteAccessPort: typeof ports.openRemoteAccess === 'function',
@@ -268,7 +268,9 @@ export function mountResourceHubSurface(host: HTMLElement, ports: ResourceHubPor
       }
     },
     onToggleAtlas: () => {
-      internal.atlasCollapsed = !internal.atlasCollapsed;
+      const current = internal.atlasCollapsed
+        ?? ((projectHubFromDevicesSnapshot(internal.snapshot).resilience?.length ?? 0) === 0);
+      internal.atlasCollapsed = !current;
       repaint();
     },
     onOpenRemoteAccess: () => ports.openRemoteAccess?.(),

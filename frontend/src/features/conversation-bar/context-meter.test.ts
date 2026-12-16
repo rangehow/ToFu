@@ -132,3 +132,36 @@ it('renders segmented context breakdown and live burn-rate strictly from real te
     expect(burn.hidden).toBe(true);
   } finally { meter.destroy(); host.remove(); }
 });
+
+it('displays localized latest compaction summary in the context popover when available', () => {
+  const host = document.createElement('div'); document.body.append(host);
+  const snapshot: ContextMeterSnapshot = {
+    used: 42_000, limit: 128_000, known: true, exact: true, pctRaw: 0.33,
+    pct: 33, zone: 'ok', compactions: 2, convId: 'conv-latest', busy: false, hasHistory: true,
+    latestCompaction: {
+      archiveId: 'arch-9',
+      trigger: 'window',
+      reasonCode: 'window_threshold',
+      resultStatus: 'completed',
+      resultStrategy: 'l2_summary',
+      tokensBefore: 120_000,
+      tokensAfter: 42_000,
+      tokenCountKind: 'exact',
+    },
+  };
+  const meter = createContextMeter({
+    host,
+    read: () => ({ ...snapshot }),
+    translate: (_, fallback) => fallback,
+    onCompact: vi.fn(),
+    onHistory: vi.fn(),
+  });
+  try {
+    meter.el.click();
+    const latest = document.querySelector<HTMLElement>('#ctxBarPopover .ctx-pop-latest')!;
+    expect(latest.hidden).toBe(false);
+    expect(latest.querySelector('.ctx-pop-latest-title')?.textContent).toBe('Pre-turn auto-compaction');
+    expect(latest.querySelector('.ctx-pop-latest-delta')?.textContent).toBe('120K → 42.0K (-65%)');
+    expect(latest.querySelector('.cd-status-pill')?.textContent).toBe('Compacted');
+  } finally { meter.destroy(); host.remove(); }
+});

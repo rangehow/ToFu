@@ -1,16 +1,24 @@
 /**
- * Compaction receipt and token-flow DOM projection. Uses typed evidence; never
- * estimates or mutates compaction state.
+ * Compaction receipt and token-flow DOM projection. Uses typed evidence and
+ * the single canonical compaction localization authority; never estimates or
+ * mutates compaction state.
  * Entry points: compactionGlyph, buildCompactionTokenFlow,
  * renderCompactionBlock.
  * Dependencies: conversation-view-model, ports, stable-dom, icons,
- * localized-copy.
+ * localized-copy, features/compaction-snapshot.
  */
 import type { ConversationBlockViewModel } from '../../presentation/conversation-view-model';
 import type { ClassicConversationRendererPorts } from './ports';
 import { preserveDetailsOpen } from './stable-dom';
 import { lineSvgIcon } from './icons';
 import { textFor } from './localized-copy';
+import {
+  adaptFallbackTranslator,
+  buildCompactionPlainExplanation,
+  describeCompactionReason,
+  describeCompactionStatus,
+  describeCompactionStrategy,
+} from '../../../features/compaction-snapshot';
 
 interface CompactionAccounting {
   tokensBefore?: number;
@@ -116,45 +124,99 @@ export function renderCompactionBlock(
 ): void {
   const value = block.value;
   const document = node.ownerDocument;
+  const translate = adaptFallbackTranslator(
+    (key, fallback, vars) => textFor(ports, key, fallback, vars),
+  );
+  const reason = describeCompactionReason(value, translate);
+  const status = describeCompactionStatus(value, translate);
+  const strategy = describeCompactionStrategy(value, translate);
+  const explanation = buildCompactionPlainExplanation(value, translate);
+
   node.className = 'conversation-block conversation-block--compaction';
   const details = document.createElement('details');
   details.className = 'compact-card';
   details.open = preserveDetailsOpen(node, false);
+
   const summary = document.createElement('summary');
   summary.className = 'compact-card-head';
+
   const icon = document.createElement('span');
   icon.className = 'compact-card-icon';
   icon.setAttribute('aria-hidden', 'true');
   icon.appendChild(compactionGlyph(document));
+
+  const titleWrap = document.createElement('span');
+  titleWrap.className = 'compact-card-heading';
   const title = document.createElement('span');
   title.className = 'compact-card-title';
-  title.textContent = textFor(ports, 'compactCard.title', 'Context compacted');
-  summary.append(icon, title);
+  title.textContent = (value.trigger && reason.isKnown)
+    ? reason.title
+    : textFor(ports, 'compactCard.title', 'Context compacted');
+  titleWrap.appendChild(title);
+
+  const statusPill = document.createElement('span');
+  statusPill.className = `cd-status-pill cd-status-${status.tone} compact-card-status`;
+  statusPill.textContent = status.label;
+  titleWrap.appendChild(statusPill);
+
+  if (strategy.kind !== 'none') {
+    const stratChip = document.createElement('span');
+    stratChip.className = `cd-strategy-chip cd-strategy-${strategy.kind} compact-card-strategy`;
+    stratChip.textContent = strategy.label;
+    titleWrap.appendChild(stratChip);
+  }
+
+  summary.append(icon, titleWrap);
+
   const tokenFlow = buildCompactionTokenFlow(document, value, ports);
   if (tokenFlow) summary.appendChild(tokenFlow);
+
   const toggle = document.createElement('span');
   toggle.className = 'compact-card-toggle';
   toggle.textContent = textFor(ports, 'compactCard.expand', 'Expand summary');
   summary.appendChild(toggle);
+
   const body = document.createElement('div');
   body.className = 'compact-card-body';
+
+  if (explanation.why) {
+    const explainBox = document.createElement('div');
+    explainBox.className = 'compact-card-explain';
+    const whyLine = document.createElement('p');
+    whyLine.className = 'compact-card-explain-why';
+    whyLine.textContent = explanation.why;
+    explainBox.appendChild(whyLine);
+    if (explanation.what) {
+      const whatLine = document.createElement('p');
+      whatLine.className = 'compact-card-explain-what';
+      whatLine.textContent = explanation.what;
+      explainBox.appendChild(whatLine);
+    }
+    body.appendChild(explainBox);
+  }
+
   const markdown = document.createElement('div');
   markdown.className = 'md-content';
   markdown.innerHTML = ports.renderSafeMarkdownHtml(
     block.summaryMarkdown.replace(/^##[^\n]*\n+/, ''),
   );
   body.appendChild(markdown);
+
   if (value.archiveId) {
+    const actions = document.createElement('div');
+    actions.className = 'compact-card-actions';
     const view = document.createElement('button');
     view.type = 'button';
     view.className = 'compact-card-view';
     view.dataset.conversationAction = 'open-compaction';
     view.dataset.operation = value.archiveId;
     view.textContent = textFor(
-      ports, 'compactCard.viewSnapshot', 'View pre-compaction snapshot',
+      ports, 'compactCard.viewSnapshot', 'Inspect context snapshot',
     );
-    body.appendChild(view);
+    actions.appendChild(view);
+    body.appendChild(actions);
   }
+
   details.append(summary, body);
   node.replaceChildren(details);
 }

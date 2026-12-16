@@ -32,8 +32,10 @@ use tofu_resource_fabric::{
 };
 
 use super::fs_ops::{looks_binary, resolve_confined_path, workspace_relative_display};
+use super::repo_map::{search_workspace_symbols, SymbolSearchHit};
 
 const DEFAULT_MAX_GREP_RESULTS: usize = 200;
+const DEFAULT_MAX_SYMBOL_RESULTS: usize = 20;
 const MAX_GREP_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_GREP_LINE_CHARS: usize = 300;
 const MAX_GREP_TOTAL_CHARS: usize = 16_000;
@@ -419,6 +421,7 @@ pub(super) fn search_files_schema() -> Value {
         "type": "object",
         "properties": {
             "query": {"type": "string"},
+            "mode": {"type": "string", "enum": ["regex", "symbol", "semantic"]},
             "path": {"type": "string"},
             "glob": {"type": "string"},
             "case_insensitive": {"type": "boolean"},
@@ -1055,6 +1058,69 @@ fn clip_grep_line(line: &str) -> String {
     format!("{prefix} …(truncated)")
 }
 
+fn format_symbol_hit(hit: &SymbolSearchHit) -> String {
+    let span = format!("{}:{}-{}", hit.rel, hit.start_line, hit.end_line);
+    let mut line = format!("{span} [{}] {}", hit.kind, hit.qualified_name);
+    if !hit.signature.is_empty() {
+        line.push_str(" — ");
+        line.push_str(&hit.signature);
+    }
+    if let Some(ref doc) = hit.doc_preview {
+        if !doc.is_empty() {
+            line.push_str(" | ");
+            line.push_str(doc);
+        }
+    }
+    clip_grep_line(&line)
+}
+
+fn run_symbol_search(
+    canonical_root: &Path,
+    search_target: &Path,
+    query: &str,
+    file_glob: Option<&str>,
+    max_results: usize,
+    count_only: bool,
+) -> (String, bool) {
+    let hits = match search_workspace_symbols(
+        canonical_root,
+        search_target,
+        query,
+        file_glob,
+        max_results,
+    ) {
+        Ok(h) => h,
+        Err(err) => return (format!("Error running symbol search: {err}"), true),
+    };
+    if hits.is_empty() {
+        return ("(no matching symbols found)".into(), false);
+    }
+    if count_only {
+        let mut by_file: BTreeMap<String, usize> = BTreeMap::new();
+        for hit in &hits {
+            *by_file.entry(hit.rel.clone()).or_insert(0) += 1;
+        }
+        let mut lines: Vec<String> = by_file
+            .into_iter()
+            .map(|(p, c)| format!("{p}:{c}"))
+            .collect();
+        lines.push(format!("total: {} symbols", hits.len()));
+        return (lines.join("\n"), false);
+    }
+    let lines: Vec<String> = hits.iter().map(format_symbol_hit).collect();
+    (lines.join("\n"), false)
+}
+
+/// Execute a ranked AST symbol / semantic codebase search directly.
+pub fn tool_search_symbols(workspace: &Path, args: &Value) -> (String, bool) {
+    let mut patched = args.clone();
+    if let Some(obj) = patched.as_object_mut() {
+        obj.entry("mode".to_owned())
+            .or_insert_with(|| Value::String("symbol".to_owned()));
+    }
+    run_single_grep(workspace, &patched)
+}
+
 fn run_single_grep(workspace: &Path, args: &Value) -> (String, bool) {
     let Some(query) = args
         .get("query")
@@ -1064,6 +1130,11 @@ fn run_single_grep(workspace: &Path, args: &Value) -> (String, bool) {
     else {
         return ("Error: grep_search requires query or pattern".into(), true);
     };
+    let mode = args
+        .get("mode")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_else(|| "regex".to_owned());
     let raw_path = args
         .get("path")
         .and_then(Value::as_str)
@@ -1108,11 +1179,12 @@ fn run_single_grep(workspace: &Path, args: &Value) -> (String, bool) {
         .or_else(|| args.get("includeIgnored"))
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let max_results = args
+    let explicit_max_results = args
         .get("max_results")
         .or_else(|| args.get("maxResults"))
         .and_then(Value::as_u64)
-        .and_then(|n| usize::try_from(n).ok())
+        .and_then(|n| usize::try_from(n).ok());
+    let max_results = explicit_max_results
         .unwrap_or(DEFAULT_MAX_GREP_RESULTS)
         .clamp(1, 2000);
 
@@ -1129,6 +1201,31 @@ fn run_single_grep(workspace: &Path, args: &Value) -> (String, bool) {
             format!("Error searching {raw_path}: path does not exist"),
             true,
         );
+    }
+
+    match mode.as_str() {
+        "symbol" | "semantic" | "symbols" => {
+            let sym_limit = explicit_max_results
+                .unwrap_or(DEFAULT_MAX_SYMBOL_RESULTS)
+                .clamp(1, 2000);
+            return run_symbol_search(
+                &canonical_root,
+                &search_target,
+                query,
+                file_glob,
+                sym_limit,
+                count_only,
+            );
+        }
+        "regex" | "" => {}
+        other => {
+            return (
+                format!(
+                    "Error: unsupported search mode {other:?} (expected \"regex\", \"symbol\", or \"semantic\")"
+                ),
+                true,
+            );
+        }
     }
 
     // Prefer `rg` when installed on PATH for native SIMD speed, falling back
@@ -1524,6 +1621,68 @@ mod tests {
         assert!(find_out.contains("src/many.rs"), "{find_out}");
         assert!(!find_out.contains("ignored_dir/secret.rs"), "{find_out}");
         assert!(!find_out.contains("debug.log"), "{find_out}");
+
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn search_files_symbol_and_semantic_modes_rank_exact_symbol_spans() {
+        let ws = scratch_dir("symbol_semantic");
+        fs::create_dir_all(ws.join("src/auth")).unwrap();
+        fs::create_dir_all(ws.join("src/billing")).unwrap();
+        fs::write(
+            ws.join("src/auth/jwt.rs"),
+            "/// Verify cryptographic JWT bearer signature and expiration claims.\npub fn verify_jwt_signature(token: &str) -> bool {\n    !token.is_empty()\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            ws.join("src/auth/session.ts"),
+            "/** Refresh OAuth bearer session token with PKCE rotation. */\nexport function refreshSessionToken(refreshCode: string): string {\n  return refreshCode;\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            ws.join("src/billing/invoice.py"),
+            "def calculate_monthly_invoice(seats: int) -> int:\n    \"\"\"Calculate prorated subscription invoice total for workspace seats.\"\"\"\n    return seats * 20\n",
+        )
+        .unwrap();
+
+        let (sym_out, sym_err) = tool_grep_search(
+            &ws,
+            &json!({"query": "jwt signature verification", "mode": "semantic", "max_results": 3}),
+        );
+        assert!(!sym_err, "{sym_out}");
+        let first_line = sym_out.lines().next().unwrap_or("");
+        assert!(
+            first_line.starts_with("src/auth/jwt.rs:2-4 [fn] verify_jwt_signature"),
+            "expected top-1 exact span for verify_jwt_signature, got:\n{sym_out}"
+        );
+
+        // CamelCase query against TypeScript function
+        let (ts_out, ts_err) = tool_grep_search(
+            &ws,
+            &json!({"query": "refresh session token pkce", "mode": "symbol", "glob": "*.ts"}),
+        );
+        assert!(!ts_err, "{ts_out}");
+        assert!(
+            ts_out.contains("src/auth/session.ts:2-4") && ts_out.contains("refreshSessionToken"),
+            "{ts_out}"
+        );
+        assert!(
+            !ts_out.contains("jwt.rs"),
+            "glob filter must apply: {ts_out}"
+        );
+
+        // Python docstring semantic query
+        let (py_out, py_err) = tool_grep_search(
+            &ws,
+            &json!({"query": "prorated subscription invoice seats", "mode": "semantic", "path": "src/billing"}),
+        );
+        assert!(!py_err, "{py_out}");
+        assert!(
+            py_out.contains("src/billing/invoice.py:1-3")
+                && py_out.contains("calculate_monthly_invoice"),
+            "{py_out}"
+        );
 
         let _ = fs::remove_dir_all(&ws);
     }

@@ -409,15 +409,448 @@ fn project_root(schema: &Msg, path: &str) -> R<Msg> {
     Ok(projected)
 }
 
-// ── Kimi applicator normalization ─────────────────────────────────────────
+// ── Grammar-compatible `$defs`/`definitions`/`$ref` inline compiler ────────
 
-const MAP_OF_SCHEMAS: [&str; 5] = [
+const STRIPPED_GRAMMAR_META_KEYS: [&str; 10] = [
     "$defs",
     "definitions",
-    "dependentSchemas",
-    "patternProperties",
-    "properties",
+    "$ref",
+    "$schema",
+    "$id",
+    "$comment",
+    "$vocabulary",
+    "$anchor",
+    "$dynamicAnchor",
+    "$dynamicRef",
 ];
+
+const INLINE_MAP_OF_SCHEMAS: [&str; 3] = ["dependentSchemas", "patternProperties", "properties"];
+
+const INLINE_SINGLE_SCHEMA: [&str; 12] = [
+    "additionalItems",
+    "additionalProperties",
+    "contains",
+    "contentSchema",
+    "else",
+    "if",
+    "items",
+    "not",
+    "propertyNames",
+    "then",
+    "unevaluatedItems",
+    "unevaluatedProperties",
+];
+
+fn pointer_unescape(value: &str) -> String {
+    value.replace("~1", "/").replace("~0", "~")
+}
+
+fn schema_node_needs_inline(value: &Value) -> bool {
+    let Value::Object(map) = value else {
+        return false;
+    };
+    if map
+        .keys()
+        .any(|k| STRIPPED_GRAMMAR_META_KEYS.contains(&k.as_str()))
+    {
+        return true;
+    }
+    for key in INLINE_MAP_OF_SCHEMAS {
+        if let Some(Value::Object(children)) = map.get(key) {
+            if children.values().any(schema_node_needs_inline) {
+                return true;
+            }
+        }
+    }
+    if let Some(Value::Object(deps)) = map.get("dependencies") {
+        if deps.values().any(schema_node_needs_inline) {
+            return true;
+        }
+    }
+    for key in LIST_OF_SCHEMAS {
+        if let Some(Value::Array(items)) = map.get(key) {
+            if items.iter().any(schema_node_needs_inline) {
+                return true;
+            }
+        }
+    }
+    for key in INLINE_SINGLE_SCHEMA {
+        match map.get(key) {
+            Some(child @ Value::Object(_)) if schema_node_needs_inline(child) => return true,
+            Some(Value::Array(items)) if items.iter().any(schema_node_needs_inline) => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Returns true iff any JSON Schema node inside `schema` still declares
+/// `$defs`, `definitions`, or `$ref` (ignoring user property names inside
+/// `properties` and literal data values in `enum`/`const`/`default`).
+pub fn has_schema_defs_or_refs(schema: &Value) -> bool {
+    let Value::Object(map) = schema else {
+        return false;
+    };
+    if map.contains_key("$defs") || map.contains_key("definitions") || map.contains_key("$ref") {
+        return true;
+    }
+    for key in INLINE_MAP_OF_SCHEMAS {
+        if let Some(Value::Object(children)) = map.get(key) {
+            if children.values().any(has_schema_defs_or_refs) {
+                return true;
+            }
+        }
+    }
+    if let Some(Value::Object(deps)) = map.get("dependencies") {
+        if deps.values().any(has_schema_defs_or_refs) {
+            return true;
+        }
+    }
+    for key in LIST_OF_SCHEMAS {
+        if let Some(Value::Array(items)) = map.get(key) {
+            if items.iter().any(has_schema_defs_or_refs) {
+                return true;
+            }
+        }
+    }
+    for key in INLINE_SINGLE_SCHEMA {
+        match map.get(key) {
+            Some(child @ Value::Object(_)) if has_schema_defs_or_refs(child) => return true,
+            Some(Value::Array(items)) if items.iter().any(has_schema_defs_or_refs) => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+struct DefsScope<'a> {
+    root: &'a Value,
+    /// Stack of scoped (`$defs`, `definitions`) maps from outermost to innermost.
+    defs_layers: Vec<&'a Msg>,
+    legacy_layers: Vec<&'a Msg>,
+}
+
+impl<'a> DefsScope<'a> {
+    fn resolve_pointer(&self, reference: &str) -> Option<&'a Value> {
+        if reference == "#" {
+            return Some(self.root);
+        }
+        let pointer = reference.strip_prefix("#/")?;
+        let segments: Vec<String> = pointer.split('/').map(pointer_unescape).collect();
+        if segments.is_empty() {
+            return Some(self.root);
+        }
+        // Check innermost scoped `$defs` / `definitions` first.
+        if segments[0] == "$defs" && segments.len() >= 2 {
+            for layer in self.defs_layers.iter().rev() {
+                if let Some(base) = layer.get(&segments[1]) {
+                    return follow_segments(base, &segments[2..]);
+                }
+            }
+        } else if segments[0] == "definitions" && segments.len() >= 2 {
+            for layer in self.legacy_layers.iter().rev() {
+                if let Some(base) = layer.get(&segments[1]) {
+                    return follow_segments(base, &segments[2..]);
+                }
+            }
+        }
+        follow_segments(self.root, &segments)
+    }
+}
+
+fn follow_segments<'a>(mut current: &'a Value, segments: &[String]) -> Option<&'a Value> {
+    for seg in segments {
+        match current {
+            Value::Object(map) => current = map.get(seg)?,
+            Value::Array(arr) => {
+                let idx = seg.parse::<usize>().ok()?;
+                current = arr.get(idx)?;
+            }
+            _ => return None,
+        }
+    }
+    Some(current)
+}
+
+/// Non-recursive structural fallback emitted when a cyclic `$ref` points to an
+/// ancestor already on the active expansion stack. Preserves coarse JSON type
+/// constraints without emitting `$ref` or `$defs`.
+fn cyclic_ref_fallback(target: &Value) -> Msg {
+    let mut out = Msg::new();
+    let Value::Object(map) = target else {
+        return out;
+    };
+    if let Some(desc) = map.get("description").filter(|v| v.is_string()) {
+        out.insert("description".to_owned(), desc.clone());
+    }
+    if let Some(ty) = map.get("type") {
+        let valid_ty = ty.is_string()
+            || ty
+                .as_array()
+                .is_some_and(|arr| !arr.is_empty() && arr.iter().all(Value::is_string));
+        if valid_ty {
+            out.insert("type".to_owned(), ty.clone());
+            return out;
+        }
+    }
+    for combinator in ["anyOf", "oneOf"] {
+        if let Some(Value::Array(branches)) = map.get(combinator) {
+            let mut shells: Vec<Value> = Vec::new();
+            let mut unconstrained = false;
+            for branch in branches {
+                let Value::Object(bmap) = branch else {
+                    unconstrained = true;
+                    break;
+                };
+                if let Some(bty) = bmap.get("type").filter(|v| v.is_string()) {
+                    let shell = json!({ "type": bty });
+                    if !py_contains(&shells, &shell) {
+                        shells.push(shell);
+                    }
+                } else if bmap.contains_key("properties")
+                    || bmap.contains_key("additionalProperties")
+                {
+                    let shell = json!({ "type": "object" });
+                    if !py_contains(&shells, &shell) {
+                        shells.push(shell);
+                    }
+                } else if bmap.contains_key("items") || bmap.contains_key("prefixItems") {
+                    let shell = json!({ "type": "array" });
+                    if !py_contains(&shells, &shell) {
+                        shells.push(shell);
+                    }
+                } else {
+                    unconstrained = true;
+                    break;
+                }
+            }
+            if !unconstrained && !shells.is_empty() {
+                if shells.len() == 1 {
+                    if let Some(ty) = shells[0].get("type").cloned() {
+                        out.insert("type".to_owned(), ty);
+                    }
+                } else {
+                    out.insert("anyOf".to_owned(), Value::Array(shells));
+                }
+                return out;
+            }
+        }
+    }
+    if map.contains_key("properties") || map.contains_key("additionalProperties") {
+        out.insert("type".to_owned(), json!("object"));
+    } else if map.contains_key("items") || map.contains_key("prefixItems") {
+        out.insert("type".to_owned(), json!("array"));
+    }
+    out
+}
+
+fn expand_schema_node<'a>(
+    node: &'a Value,
+    scope: &mut DefsScope<'a>,
+    resolving: &mut Vec<String>,
+) -> Value {
+    let Value::Object(map) = node else {
+        return node.clone();
+    };
+
+    let pushed_defs = if let Some(Value::Object(d)) = map.get("$defs") {
+        scope.defs_layers.push(d);
+        true
+    } else {
+        false
+    };
+    let pushed_legacy = if let Some(Value::Object(d)) = map.get("definitions") {
+        scope.legacy_layers.push(d);
+        true
+    } else {
+        false
+    };
+
+    let expanded = if let Some(ref_val) = map.get("$ref") {
+        let mut base = match ref_val.as_str() {
+            Some(ref_str) if ref_str.starts_with('#') => {
+                if let Some(target) = scope.resolve_pointer(ref_str) {
+                    if resolving.iter().any(|active| active == ref_str) {
+                        Value::Object(cyclic_ref_fallback(target))
+                    } else {
+                        resolving.push(ref_str.to_owned());
+                        let inlined = expand_schema_node(target, scope, resolving);
+                        resolving.pop();
+                        inlined
+                    }
+                } else {
+                    Value::Object(Msg::new())
+                }
+            }
+            // Non-string `$ref` or external URI: drop `$ref`, keep sibling constraints.
+            _ => Value::Object(Msg::new()),
+        };
+
+        // Expand any Draft 2020-12 sibling keywords alongside `$ref` and merge
+        // them on top of the resolved target object.
+        let siblings = expand_schema_object_fields(map, scope, resolving);
+        if !siblings.is_empty() {
+            let mut merged = match base {
+                Value::Object(m) => m,
+                _ => Msg::new(),
+            };
+            for (k, v) in siblings {
+                merged.insert(k, v);
+            }
+            base = Value::Object(merged);
+        } else if !base.is_object() {
+            base = Value::Object(Msg::new());
+        }
+        base
+    } else {
+        Value::Object(expand_schema_object_fields(map, scope, resolving))
+    };
+
+    if pushed_legacy {
+        scope.legacy_layers.pop();
+    }
+    if pushed_defs {
+        scope.defs_layers.pop();
+    }
+    expanded
+}
+
+fn expand_schema_object_fields<'a>(
+    map: &'a Msg,
+    scope: &mut DefsScope<'a>,
+    resolving: &mut Vec<String>,
+) -> Msg {
+    let mut out = Msg::new();
+    for (key, value) in map {
+        if STRIPPED_GRAMMAR_META_KEYS.contains(&key.as_str()) {
+            continue;
+        }
+        if INLINE_MAP_OF_SCHEMAS.contains(&key.as_str()) {
+            if let Value::Object(children) = value {
+                let mut child_out = Msg::new();
+                for (name, child) in children {
+                    child_out.insert(name.clone(), expand_schema_node(child, scope, resolving));
+                }
+                out.insert(key.clone(), Value::Object(child_out));
+                continue;
+            }
+        }
+        if key == "dependencies" {
+            if let Value::Object(children) = value {
+                let mut child_out = Msg::new();
+                for (name, child) in children {
+                    let expanded = if child.is_object() {
+                        expand_schema_node(child, scope, resolving)
+                    } else {
+                        child.clone()
+                    };
+                    child_out.insert(name.clone(), expanded);
+                }
+                out.insert(key.clone(), Value::Object(child_out));
+                continue;
+            }
+        }
+        if LIST_OF_SCHEMAS.contains(&key.as_str()) {
+            if let Value::Array(items) = value {
+                let expanded: Vec<Value> = items
+                    .iter()
+                    .map(|item| expand_schema_node(item, scope, resolving))
+                    .collect();
+                out.insert(key.clone(), Value::Array(expanded));
+                continue;
+            }
+        }
+        if INLINE_SINGLE_SCHEMA.contains(&key.as_str()) {
+            match value {
+                Value::Object(_) => {
+                    out.insert(key.clone(), expand_schema_node(value, scope, resolving));
+                    continue;
+                }
+                Value::Array(items) => {
+                    let expanded: Vec<Value> = items
+                        .iter()
+                        .map(|item| expand_schema_node(item, scope, resolving))
+                        .collect();
+                    out.insert(key.clone(), Value::Array(expanded));
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        out.insert(key.clone(), value.clone());
+    }
+    out
+}
+
+/// Compile any JSON Schema into a strict grammar-converter-compatible schema by
+/// cycle-safely inlining all local `$defs`/`definitions` and `#/...` `$ref`
+/// pointers and stripping unsupported grammar meta-fields (`$defs`,
+/// `definitions`, `$ref`, `$schema`, `$id`, `$comment`, `$vocabulary`,
+/// `$anchor`, `$dynamicAnchor`, `$dynamicRef`).
+///
+/// Zero-copy/zero-reorder fast path when the schema contains no definitions,
+/// references, or stripped meta-fields.
+pub fn inline_schema_defs(schema: &Value) -> Value {
+    if !schema_node_needs_inline(schema) {
+        return schema.clone();
+    }
+    let mut scope = DefsScope {
+        root: schema,
+        defs_layers: Vec::new(),
+        legacy_layers: Vec::new(),
+    };
+    // Seed `#` on the active stack so self-references to root (`"$ref": "#"`)
+    // break cleanly without duplicating the entire root document.
+    let mut resolving = vec!["#".to_owned()];
+    expand_schema_node(schema, &mut scope, &mut resolving)
+}
+
+fn inline_schema_defs_map(schema: &Msg) -> Msg {
+    let wrapped = Value::Object(schema.clone());
+    if !schema_node_needs_inline(&wrapped) {
+        return schema.clone();
+    }
+    match inline_schema_defs(&wrapped) {
+        Value::Object(map) => map,
+        _ => Msg::new(),
+    }
+}
+
+/// Sanitize a structured-output JSON Schema (for `response_format` /
+/// `json_schema` / `output_config`) so strict upstream grammar compilers never
+/// encounter `$defs`, `definitions`, `$ref`, or unsupported `$`-meta-fields.
+pub fn sanitize_structured_output_schema(schema: &Value) -> Value {
+    inline_schema_defs(schema)
+}
+
+/// Sanitize an OpenAI / Responses `response_format` object in place, compiling
+/// any embedded `json_schema.schema` or top-level `schema` through
+/// [`sanitize_structured_output_schema`].
+pub fn sanitize_response_format(response_format: &Value) -> Value {
+    let Value::Object(map) = response_format else {
+        return response_format.clone();
+    };
+    let mut out = map.clone();
+    if let Some(Value::Object(js)) = out.get_mut("json_schema") {
+        if let Some(inner_schema) = js.get("schema").cloned() {
+            js.insert(
+                "schema".to_owned(),
+                sanitize_structured_output_schema(&inner_schema),
+            );
+        }
+    }
+    if let Some(top_schema) = out.get("schema").cloned() {
+        out.insert(
+            "schema".to_owned(),
+            sanitize_structured_output_schema(&top_schema),
+        );
+    }
+    Value::Object(out)
+}
+
+// ── Kimi applicator normalization ─────────────────────────────────────────
+
+const MAP_OF_SCHEMAS: [&str; 3] = ["dependentSchemas", "patternProperties", "properties"];
 const LIST_OF_SCHEMAS: [&str; 4] = ["allOf", "anyOf", "oneOf", "prefixItems"];
 const SINGLE_SCHEMA: [&str; 11] = [
     "additionalProperties",
@@ -714,9 +1147,7 @@ fn normalize_applicators(schema: &Msg, path: &str) -> R<Msg> {
 
 // ── MFJS subset projection (packages/tofu-core-rs/src/tools_catalog) ─────────────────
 
-const MFJS_KEYS: [&str; 11] = [
-    "$defs",
-    "$ref",
+const MFJS_KEYS: [&str; 9] = [
     "additionalProperties",
     "anyOf",
     "default",
@@ -728,14 +1159,6 @@ const MFJS_KEYS: [&str; 11] = [
     "type",
 ];
 const MFJS_TYPES: [&str; 7] = INSTANCE_TYPES;
-
-fn pointer_escape(value: &str) -> String {
-    value.replace('~', "~0").replace('/', "~1")
-}
-
-fn pointer_unescape(value: &str) -> String {
-    value.replace("~1", "/").replace("~0", "~")
-}
 
 fn enum_kind(value: &Value) -> &'static str {
     match value {
@@ -757,131 +1180,28 @@ fn valid_enum(value: &Value) -> bool {
     !kind.is_empty() && items.iter().all(|item| enum_kind(item) == kind)
 }
 
-struct Definitions {
-    combined: Msg,
-    aliases: Vec<(String, String)>,
-}
+struct MfjsProjection;
 
-/// `_root_definitions`: root `$defs` plus legacy `definitions`, renamed on a
-/// conflicting collision.
-fn root_definitions(schema: &Msg) -> Definitions {
-    let mut combined = Msg::new();
-    let mut aliases = Vec::new();
-    if let Some(Value::Object(modern)) = schema.get("$defs") {
-        combined = modern.clone();
-    }
-    if let Some(Value::Object(legacy)) = schema.get("definitions") {
-        for (name, child) in legacy {
-            let mut target = name.clone();
-            if combined
-                .get(&target)
-                .is_some_and(|known| !py_eq(known, child))
-            {
-                let stem = format!("legacy_{name}");
-                target = stem.clone();
-                let mut suffix = 2;
-                while combined.contains_key(&target) {
-                    target = format!("{stem}_{suffix}");
-                    suffix += 1;
-                }
-            }
-            combined
-                .entry(target.clone())
-                .or_insert_with(|| child.clone());
-            aliases.push((
-                format!("#/definitions/{}", pointer_escape(name)),
-                format!("#/$defs/{}", pointer_escape(&target)),
-            ));
-        }
-    }
-    Definitions { combined, aliases }
-}
-
-/// `_project_ref`: the rewritten reference (empty when it cannot be kept)
-/// and whether it changed.
-fn project_ref(value: &Value, aliases: &[(String, String)], names: &Msg) -> (String, bool) {
-    let Value::String(value) = value else {
-        return (String::new(), true);
-    };
-    let mut rewritten = value.clone();
-    for (old, new) in aliases {
-        if value == old || value.starts_with(&format!("{old}/")) {
-            rewritten = format!("{new}{}", &value[old.len()..]);
-            break;
-        }
-    }
-    if rewritten == "#" {
-        let changed = &rewritten != value;
-        return (rewritten, changed);
-    }
-    let Some(rest) = rewritten.strip_prefix("#/$defs/") else {
-        return (String::new(), true);
-    };
-    let first = rest.split('/').next().unwrap_or("");
-    if !names.contains_key(&pointer_unescape(first)) {
-        return (String::new(), true);
-    }
-    let changed = &rewritten != value;
-    (rewritten, changed)
-}
-
-struct MfjsProjection<'a> {
-    definitions: &'a Definitions,
-}
-
-impl MfjsProjection<'_> {
-    fn project_definitions(&self, path: &str) -> R<Value> {
-        let mut out = Msg::new();
-        for (name, child) in &self.definitions.combined {
-            out.insert(
-                name.clone(),
-                self.node(child, &format!("{path}.$defs.{name}"), false)?,
-            );
-        }
-        Ok(Value::Object(out))
-    }
-
-    /// `_project_node`.
-    fn node(&self, schema: &Value, path: &str, root: bool) -> R<Value> {
+impl MfjsProjection {
+    /// `_project_node`: projects a `$defs`-inlined schema into strict MFJS
+    /// (zero `$defs`, zero `definitions`, zero `$ref`).
+    fn node(&self, schema: &Value, path: &str) -> R<Value> {
         let map = match schema {
             Value::Bool(_) => return Ok(json!({})),
             Value::Object(map) => map,
             _ => return schema_err(format!("{path} must be an object schema")),
         };
         let mut out = Msg::new();
-        let mut definitions_emitted = false;
         let mut saw_pattern_properties = false;
         let mut saw_tuple_items = false;
         for (key, value) in map {
             let key_path = format!("{path}.{key}");
             match key.as_str() {
-                "definitions" => {
-                    if root && value.is_object() && !definitions_emitted {
-                        out.insert("$defs".to_owned(), self.project_definitions(path)?);
-                        definitions_emitted = true;
-                    }
-                }
-                "$defs" => {
-                    if !root || definitions_emitted {
-                        continue;
-                    }
-                    let projected = self.project_definitions(path)?;
-                    if projected.as_object().is_some_and(|m| !m.is_empty()) || value.is_object() {
-                        out.insert("$defs".to_owned(), projected);
-                    }
-                    definitions_emitted = true;
-                }
+                "definitions" | "$defs" | "$ref" => continue,
                 "patternProperties" => saw_pattern_properties = true,
                 "prefixItems" => saw_tuple_items = true,
                 "items" if value.is_array() => saw_tuple_items = true,
                 key if !MFJS_KEYS.contains(&key) => {}
-                "$ref" => {
-                    let (projected, _) =
-                        project_ref(value, &self.definitions.aliases, &self.definitions.combined);
-                    if !projected.is_empty() {
-                        out.insert(key.to_owned(), Value::String(projected));
-                    }
-                }
                 "description" => {
                     if value.is_string() {
                         out.insert(key.to_owned(), value.clone());
@@ -903,7 +1223,7 @@ impl MfjsProjection<'_> {
                     for (name, child) in properties {
                         projected.insert(
                             name.clone(),
-                            self.node(child, &format!("{key_path}.{name}"), false)?,
+                            self.node(child, &format!("{key_path}.{name}"))?,
                         );
                     }
                     out.insert(key.to_owned(), Value::Object(projected));
@@ -924,7 +1244,7 @@ impl MfjsProjection<'_> {
                             }
                             _ => {}
                         }
-                        let child = self.node(branch, &format!("{key_path}[{index}]"), false)?;
+                        let child = self.node(branch, &format!("{key_path}[{index}]"))?;
                         let empty = child.as_object().is_some_and(Map::is_empty);
                         projected.push(child);
                         if empty {
@@ -939,23 +1259,20 @@ impl MfjsProjection<'_> {
                 "additionalProperties" => {
                     let projected = match value {
                         Value::Bool(_) => value.clone(),
-                        Value::Object(_) => self.node(value, &key_path, false)?,
+                        Value::Object(_) => self.node(value, &key_path)?,
                         _ => json!(true),
                     };
                     out.insert(key.to_owned(), projected);
                 }
                 "items" => {
                     let projected = match value {
-                        Value::Object(_) => self.node(value, &key_path, false)?,
+                        Value::Object(_) => self.node(value, &key_path)?,
                         _ => json!({}),
                     };
                     out.insert(key.to_owned(), projected);
                 }
                 _ => unreachable!("every MFJS key is matched above"),
             }
-        }
-        if root && !self.definitions.combined.is_empty() && !definitions_emitted {
-            out.insert("$defs".to_owned(), self.project_definitions(path)?);
         }
         if saw_pattern_properties && out.get("additionalProperties") != Some(&json!(true)) {
             out.insert("additionalProperties".to_owned(), json!(true));
@@ -989,15 +1306,11 @@ impl MfjsProjection<'_> {
 
 /// `project_mfjs_schema`.
 fn project_mfjs(schema: &Msg, path: &str) -> R<Value> {
-    let definitions = root_definitions(schema);
-    MfjsProjection {
-        definitions: &definitions,
-    }
-    .node(&Value::Object(schema.clone()), path, true)
+    MfjsProjection.node(&Value::Object(schema.clone()), path)
 }
 
 /// `_schema_error`: the first documented MFJS violation.
-fn mfjs_error(schema: &Value, path: &str, root: bool, names: &Msg) -> Option<String> {
+fn mfjs_error(schema: &Value, path: &str, root: bool) -> Option<String> {
     let Value::Object(map) = schema else {
         return Some(format!("{path} must be an object schema"));
     };
@@ -1015,8 +1328,6 @@ fn mfjs_error(schema: &Value, path: &str, root: bool, names: &Msg) -> Option<Str
                 "{path}.anyOf cannot remain at a tool-parameter root"
             ));
         }
-    } else if map.contains_key("$defs") {
-        return Some(format!("{path}.$defs is only supported at the schema root"));
     }
     if let Some(raw_type) = present(map, "type") {
         if !raw_type
@@ -1052,12 +1363,6 @@ fn mfjs_error(schema: &Value, path: &str, root: bool, names: &Msg) -> Option<Str
             "{path}.enum must contain one supported scalar type"
         ));
     }
-    if let Some(reference) = present(map, "$ref") {
-        let (projected, changed) = project_ref(reference, &[], names);
-        if changed || projected.is_empty() {
-            return Some(format!("{path}.$ref must target # or a root $defs entry"));
-        }
-    }
     if let Some(required) = present(map, "required") {
         let Some(required) = required
             .as_array()
@@ -1084,7 +1389,7 @@ fn mfjs_error(schema: &Value, path: &str, root: bool, names: &Msg) -> Option<Str
             return Some(format!("{path}.properties must be an object"));
         };
         for (name, child) in properties {
-            let error = mfjs_error(child, &format!("{path}.properties.{name}"), false, names);
+            let error = mfjs_error(child, &format!("{path}.properties.{name}"), false);
             if error.is_some() {
                 return error;
             }
@@ -1095,7 +1400,7 @@ fn mfjs_error(schema: &Value, path: &str, root: bool, names: &Msg) -> Option<Str
             return Some(format!("{path}.anyOf must be a non-empty schema array"));
         };
         for (index, branch) in branches.iter().enumerate() {
-            let error = mfjs_error(branch, &format!("{path}.anyOf[{index}]"), false, names);
+            let error = mfjs_error(branch, &format!("{path}.anyOf[{index}]"), false);
             if error.is_some() {
                 return error;
             }
@@ -1103,32 +1408,16 @@ fn mfjs_error(schema: &Value, path: &str, root: bool, names: &Msg) -> Option<Str
     }
     if let Some(additional) = present(map, "additionalProperties") {
         if !additional.is_boolean() {
-            let error = mfjs_error(
-                additional,
-                &format!("{path}.additionalProperties"),
-                false,
-                names,
-            );
+            let error = mfjs_error(additional, &format!("{path}.additionalProperties"), false);
             if error.is_some() {
                 return error;
             }
         }
     }
     if let Some(items) = present(map, "items") {
-        let error = mfjs_error(items, &format!("{path}.items"), false, names);
+        let error = mfjs_error(items, &format!("{path}.items"), false);
         if error.is_some() {
             return error;
-        }
-    }
-    if let Some(definitions) = present(map, "$defs") {
-        let Value::Object(definitions) = definitions else {
-            return Some(format!("{path}.$defs must be an object"));
-        };
-        for (name, child) in definitions {
-            let error = mfjs_error(child, &format!("{path}.$defs.{name}"), false, names);
-            if error.is_some() {
-                return error;
-            }
         }
     }
     None
@@ -1136,11 +1425,7 @@ fn mfjs_error(schema: &Value, path: &str, root: bool, names: &Msg) -> Option<Str
 
 /// `mfjs_schema_error` at a tool-parameter root.
 fn mfjs_schema_error(schema: &Msg, path: &str) -> Option<String> {
-    let names = match schema.get("$defs") {
-        Some(Value::Object(definitions)) => definitions.clone(),
-        _ => Msg::new(),
-    };
-    mfjs_error(&Value::Object(schema.clone()), path, true, &names)
+    mfjs_error(&Value::Object(schema.clone()), path, true)
 }
 
 // ── strict required/properties check (every model) ────────────────────────
@@ -1231,6 +1516,11 @@ fn wire_tool_schema_error(parameters: Option<&Value>, kimi: bool) -> Option<Stri
     let Value::Object(parameters) = parameters else {
         return Some(format!("{PARAMETERS_PATH} must be an object schema"));
     };
+    if has_schema_defs_or_refs(&Value::Object(parameters.clone())) {
+        return Some(format!(
+            "{PARAMETERS_PATH} contains unexpanded $defs/definitions/$ref"
+        ));
+    }
     required_property_error(parameters, PARAMETERS_PATH, &[]).or_else(|| {
         if kimi {
             mfjs_schema_error(parameters, PARAMETERS_PATH)
@@ -1243,6 +1533,12 @@ fn wire_tool_schema_error(parameters: Option<&Value>, kimi: bool) -> Option<Stri
 /// `_source_wire_tool_schema_error`.
 fn source_wire_tool_schema_error(parameters: Option<&Value>, kimi: bool) -> Option<String> {
     if !kimi {
+        // When source parameters use `$defs`/`definitions`/`$ref`, defer
+        // `required_property_error` until after `normalize_parameters` inlines
+        // all references so root `$ref` targets are resolved before validation.
+        if parameters.is_some_and(schema_node_needs_inline) {
+            return None;
+        }
         return wire_tool_schema_error(parameters, false);
     }
     match parameters {
@@ -1254,8 +1550,9 @@ fn source_wire_tool_schema_error(parameters: Option<&Value>, kimi: bool) -> Opti
     }
 }
 
-/// `_normalize_provider_tool_schema` for a function tool: the projected
-/// `parameters`, or `None` when the source value is kept as is.
+/// `_normalize_provider_tool_schema` for a function tool: inlines all
+/// `$defs`/`definitions`/`$ref` pointers for strict grammar converters,
+/// projects the root object, and applies MFJS normalization for Kimi.
 fn normalize_parameters(parameters: Option<&Value>, kimi: bool) -> R<Option<Value>> {
     let parameters = match parameters {
         None | Some(Value::Null) => return Ok(Some(json!({"type": "object", "properties": {}}))),
@@ -1268,7 +1565,8 @@ fn normalize_parameters(parameters: Option<&Value>, kimi: bool) -> R<Option<Valu
         Some(Value::Object(parameters)) => parameters,
         Some(_) => return Ok(None),
     };
-    let root = project_root(parameters, PARAMETERS_PATH)?;
+    let inlined = inline_schema_defs_map(parameters);
+    let root = project_root(&inlined, PARAMETERS_PATH)?;
     if !kimi {
         return Ok(Some(Value::Object(root)));
     }
@@ -1365,8 +1663,6 @@ const SCHEMA_ROOT_KEY_ORDER: &[&str] = &[
     "oneOf",
     "allOf",
     "not",
-    "$defs",
-    "$ref",
 ];
 
 fn ordered_keys(node: &Map<String, Value>, order: &[&str]) -> Vec<String> {
@@ -1562,5 +1858,150 @@ mod tests {
         );
         let (kept, _) = sanitize_wire_tools(&tools, "glm-5.3").unwrap();
         assert_eq!(kept.len(), 1);
+    }
+
+    #[test]
+    fn inline_schema_defs_expands_nested_arrays_anyof_siblings_and_escaped_pointers() {
+        let schema = json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$id": "https://example.com/order.json",
+            "type": "object",
+            "$defs": {
+                "money/usd~v1": {
+                    "type": "object",
+                    "properties": {
+                        "cents": {"type": "integer"},
+                        "currency": {"type": "string", "enum": ["USD"]}
+                    },
+                    "required": ["cents"]
+                },
+                "item": {
+                    "type": "object",
+                    "properties": {
+                        "sku": {"type": "string"},
+                        "price": {"$ref": "#/$defs/money~1usd~0v1", "description": "Unit price"}
+                    },
+                    "required": ["sku", "price"]
+                }
+            },
+            "definitions": {
+                "note": {"type": "string"}
+            },
+            "properties": {
+                "items": {
+                    "type": "array",
+                    "items": {"$ref": "#/$defs/item"}
+                },
+                "extra": {
+                    "anyOf": [
+                        {"$ref": "#/definitions/note"},
+                        {"type": "null"}
+                    ]
+                },
+                "definitions": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "User property legitimately named definitions"
+                }
+            },
+            "required": ["items"]
+        });
+
+        let compiled = inline_schema_defs(&schema);
+        assert!(compiled.get("$defs").is_none());
+        assert!(compiled.get("definitions").is_none());
+        assert!(compiled.get("$schema").is_none());
+        assert!(compiled.get("$id").is_none());
+        assert!(!has_schema_defs_or_refs(&compiled));
+        assert_eq!(
+            compiled["properties"]["items"]["items"]["properties"]["price"]["properties"]["cents"]
+                ["type"],
+            json!("integer")
+        );
+        assert_eq!(
+            compiled["properties"]["items"]["items"]["properties"]["price"]["description"],
+            json!("Unit price")
+        );
+        assert_eq!(
+            compiled["properties"]["extra"]["anyOf"][0]["type"],
+            json!("string")
+        );
+        // Legitimate user property named `definitions` under `properties` must be preserved!
+        assert_eq!(
+            compiled["properties"]["definitions"]["type"],
+            json!("array")
+        );
+    }
+
+    #[test]
+    fn inline_schema_defs_breaks_direct_mutual_and_root_cycles_without_emitting_defs() {
+        let recursive = json!({
+            "type": "object",
+            "$defs": {
+                "tree": {
+                    "type": ["object", "null"],
+                    "properties": {
+                        "value": {"type": "string"},
+                        "children": {
+                            "type": "array",
+                            "items": {"$ref": "#/$defs/tree"}
+                        }
+                    }
+                },
+                "a": {
+                    "type": "object",
+                    "properties": {"b": {"$ref": "#/$defs/b"}}
+                },
+                "b": {
+                    "type": "object",
+                    "properties": {"a": {"$ref": "#/$defs/a"}}
+                }
+            },
+            "properties": {
+                "root": {"$ref": "#/$defs/tree"},
+                "mutual": {"$ref": "#/$defs/a"},
+                "self_ref": {"$ref": "#"}
+            },
+            "required": ["root"]
+        });
+
+        for model in ["gpt-5.5", "kimi-k3", "glm-5.3", "claude-opus-4.8"] {
+            let tools = [json!({
+                "type": "function",
+                "function": {
+                    "name": "recursive_tool",
+                    "description": "Tests recursion",
+                    "parameters": recursive.clone()
+                }
+            })];
+            let (kept, dropped) = sanitize_wire_tools(&tools, model).unwrap();
+            assert!(dropped.is_empty(), "model={model} dropped={dropped:?}");
+            assert_eq!(kept.len(), 1);
+            let params = &kept[0]["function"]["parameters"];
+            assert!(params.get("$defs").is_none(), "model={model}: {params}");
+            assert!(
+                !has_schema_defs_or_refs(params),
+                "model={model} still has $defs/$ref: {params}"
+            );
+            let raw = serde_json::to_string(params).unwrap();
+            assert!(!raw.contains("\"$defs\""), "model={model}: {raw}");
+            assert!(!raw.contains("\"$ref\""), "model={model}: {raw}");
+        }
+
+        let rf = json!({
+            "type": "json_schema",
+            "json_schema": {
+                "name": "tree_out",
+                "strict": true,
+                "schema": recursive
+            }
+        });
+        let sanitized_rf = sanitize_response_format(&rf);
+        let out_schema = &sanitized_rf["json_schema"]["schema"];
+        assert!(out_schema.get("$defs").is_none());
+        assert!(!has_schema_defs_or_refs(out_schema));
+        let raw_rf = serde_json::to_string(out_schema).unwrap();
+        assert!(!raw_rf.contains("\"$defs\""));
+        assert!(!raw_rf.contains("\"$ref\""));
     }
 }

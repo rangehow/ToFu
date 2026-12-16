@@ -1327,8 +1327,28 @@ server when `--server URL` is passed:
     (`session_start`, `turn_start`, `tool_start`, `tool_end`, `delta`,
     `thinking_delta`, `usage`, `turn_end`, `done`, `error`).
   * `--session FILE.jsonl`: append-only JSONL tree session store
-    (`packages/tofu-core-rs/src/engine/jsonl_session.rs`) supporting branching
-    and `--resume <entry-id>`.
+    (`packages/tofu-core-rs/src/engine/jsonl_session.rs`) supporting branching,
+    `--resume <entry-id>`, and per-entry `workspace_checkpoint_id` bindings
+    captured automatically on mutating turns via shadow-git
+    (`packages/tofu-core-rs/src/engine/tools/checkpoint_git.rs`) without
+    touching the user's `.git/HEAD`, `.git/index`, or `git status`.
+  * Time-machine flags on `tofu run`:
+    * `--diff [NODE|CP]` (or prompt `/diff [NODE]`): print the real net unified
+      diff between a session node / checkpoint and the current workspace.
+    * `--rewind <NODE|CP>` (or prompt `/rewind <NODE>`): atomically restore the
+      workspace to that node's shadow-git checkpoint and move the session leaf.
+    * `--tree [NODE] [--sync-workspace]` (or prompt `/tree [NODE]`): inspect or
+      switch the session branch, optionally syncing workspace files to the
+      branch's bound checkpoint.
+    * Backend/Web callers reuse the same `WorkspaceCheckpointPort` /
+      `ShadowGitCheckpointService` trait & implementation in
+      `packages/tofu-core-rs/src/engine/tools/checkpoint_git.rs`.
+  * **In-memory L1 Context Ledger**: `AgentRunner` binds
+    `InMemoryContextLedgerPort` (`packages/tofu-compaction/src/context_ledger/memory_store.rs`)
+    so OpenAI/Responses wire prefixes stay 100% byte-identical below L0
+    high-water while superseded `read_file`/`edit_file`/`write_file`/`git_status`
+    outputs fold into 24-token `SupersededReceipt` tombstones on high-water
+    sweep with lossless `recall_span` recovery.
   * `--export-atif FILE.json`: atomically writes (sibling temp file +
     `sync_all` + `rename`) a strict Harbor `0.28.0+` `ATIF-v1.7` trajectory
     (with `trajectory_id`, `llm_call_count`, `reasoning_effort`, cached &
@@ -1336,13 +1356,33 @@ server when `--server URL` is passed:
     `tofu run` cancels in-flight provider/tool I/O immediately, flushes all
     completed steps and token metrics to `--export-atif` with
     `exit_reason: "sigterm"|"sigint"`, and exits `143`/`130`.
-* **`tofu chat`** (minimal streaming terminal coding REPL):
+* **`tofu chat`** (interactive terminal coding TUI v2 with graceful non-TTY degradation):
   ```bash
-  tofu chat --cwd . --model claude-sonnet-4-6 --profile minimal [--reasoning-effort low] [--approve] [--resume ID]
+  tofu chat --cwd . --model claude-sonnet-4-6 --profile minimal [--reasoning-effort low] [--approve] [--resume ID] [--server URL]
   ```
-  * Interactive commands: `/model`, `/profile`, `/reasoning [LEVEL|clear]`,
-    `/session`, `/clear`, `/tree`, `/compact`, `/help`, `/exit`; `--approve`
-    prompts interactively before mutating file writes or shell commands.
+  * TTY interactive input: raw-mode multi-line editing (`Shift+Enter` /
+    `Alt+Enter` / trailing `\`), bracketed paste, Up/Down history navigation,
+    `Tab` completion for `/` commands and `@path` fuzzy workspace files (with
+    confined file content injection), and clean fallback to line-buffered stdin
+    when piped / non-TTY.
+  * Streaming terminal renderer: ANSI Markdown & syntax-highlighted code blocks,
+    live elapsed-time tool status spinner, colored inline unified diffs for
+    `edit_file`, and compact bottom status bar (`model | reasoning | ctx% | cache% | cost`).
+  * Per-turn cancellation: `HeadlessSignalGuard` + TTY `Esc`/`Ctrl-C` key
+    watcher bind to the active turn's `CancelToken` so `Ctrl-C`/`Esc` cancels
+    only the active generation/tool call and returns cleanly to the prompt
+    (two consecutive idle `Ctrl-C` presses exit).
+  * Interactive commands: `/diff [NODE]`, `/rewind <NODE>`,
+    `/tree [NODE] [--sync-workspace]`, `/compact` (canonical
+    `packages/tofu-compaction/src/prompt.rs` `SUMMARY_SYSTEM_PROMPT` pipeline
+    preserving `Current Working State`, `Modified Files`, `Errors & Blockers`,
+    and `Ruled Out / Dead Ends`, with deterministic evidence fallback when
+    offline), `/cost`, `/model`, `/profile`, `/reasoning [LEVEL|clear]`,
+    `/session`, `/clear`, `/help`, `/exit`; `--approve` prompts interactively
+    before mutating file writes or shell commands.
+  * Remote `--server URL` mode streams real SSE (`stream: true`) via
+    `/api/v4/agent/run` while preserving full multi-turn conversation history
+    across turns.
 
 > Note: the legacy Python SDK and in-process `import tofu` façade were retired with the Rust cutover (`docs/RUST_REWRITE_EVIDENCE.md`). External callers integrate via `/api/v4/*`, `/v1/*`, `/mcp`, `@rangehow/tofu-sdk`, or the `tofu` CLI.
 

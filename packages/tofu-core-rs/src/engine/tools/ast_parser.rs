@@ -336,6 +336,261 @@ pub fn parse_file(source: &str, lang: Language) -> ParsedFile {
     }
 }
 
+/// Structural/lexical syntax error detected in-process by [`check_syntax`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyntaxDiagnostic {
+    pub line: usize,
+    pub col: usize,
+    pub message: String,
+}
+
+/// Sub-millisecond in-process lexical & structural syntax gate:
+/// - Unclosed block comments (respecting nested comments in Rust/Kotlin/Swift)
+/// - Unclosed string, raw string, triple-quoted, template, and char literals
+/// - Lexically aware delimiter matching (`()`, `[]`, `{}`) outside strings,
+///   comments, lifetimes, and regex literals
+/// - Python indentation (`TabError`, unexpected indent, bad dedent, missing
+///   indented block after `:`) and missing `:` on compound headers
+pub fn check_syntax(source: &str, lang: Language) -> Vec<SyntaxDiagnostic> {
+    check_syntax_inner(source, lang, false)
+}
+
+/// Convenience wrapper selecting the language (and JSX mode) from `path`.
+pub fn check_syntax_for_path(path: &Path, source: &str) -> Vec<SyntaxDiagnostic> {
+    let Some(lang) = Language::from_path(path) else {
+        return Vec::new();
+    };
+    let is_jsx = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("tsx") || ext.eq_ignore_ascii_case("jsx"));
+    check_syntax_inner(source, lang, is_jsx)
+}
+
+fn check_syntax_inner(source: &str, lang: Language, is_jsx: bool) -> Vec<SyntaxDiagnostic> {
+    let line_idx = LineIndex::new(source);
+    let mut diags = Vec::new();
+    let tokens = match lang {
+        Language::Python => lex_python_with_diags(source, &line_idx, Some(&mut diags)),
+        _ => lex_brace_lang_with_diags(source, lang, &line_idx, is_jsx, Some(&mut diags)),
+    };
+    // Skip delimiter/indentation checks if a lexical error (unclosed comment or
+    // string) already consumed subsequent tokens, preventing cascading noise.
+    if !diags.is_empty() {
+        return diags;
+    }
+
+    let skip_cpp_delimiters = matches!(lang, Language::CLike(CLikeFlavor::CCpp))
+        && tokens.iter().any(|tok| {
+            if tok.kind != TokenKind::Preprocessor {
+                return false;
+            }
+            let rest = tok
+                .text(source)
+                .trim_start()
+                .strip_prefix('#')
+                .unwrap_or("")
+                .trim_start();
+            rest.starts_with("else") || rest.starts_with("elif")
+        });
+
+    if !skip_cpp_delimiters {
+        check_balanced_delimiters(&tokens, is_jsx, &mut diags);
+    }
+    if diags.is_empty() && matches!(lang, Language::Python) {
+        check_python_structure(source, &tokens, &mut diags);
+    }
+    diags
+}
+
+fn matching_closer(open: char) -> char {
+    match open {
+        '(' => ')',
+        '[' => ']',
+        '{' => '}',
+        _ => open,
+    }
+}
+
+fn check_balanced_delimiters(
+    tokens: &[Token],
+    braces_only: bool,
+    diags: &mut Vec<SyntaxDiagnostic>,
+) {
+    let mut stack: Vec<(char, usize, usize)> = Vec::new();
+    for tok in tokens {
+        let TokenKind::Punct(ch) = tok.kind else {
+            continue;
+        };
+        if braces_only && ch != '{' && ch != '}' {
+            continue;
+        }
+        match ch {
+            '(' | '[' | '{' => stack.push((ch, tok.line, tok.col)),
+            ')' | ']' | '}' => {
+                if let Some(&(open, open_line, open_col)) = stack.last() {
+                    if matching_closer(open) == ch {
+                        stack.pop();
+                    } else {
+                        diags.push(SyntaxDiagnostic {
+                            line: tok.line,
+                            col: tok.col,
+                            message: format!(
+                                "mismatched delimiter: expected `{}` (opened at line {open_line}:{open_col}), found `{ch}`",
+                                matching_closer(open)
+                            ),
+                        });
+                        if let Some(pos) = stack
+                            .iter()
+                            .rposition(|&(o, _, _)| matching_closer(o) == ch)
+                        {
+                            stack.truncate(pos);
+                        }
+                    }
+                } else {
+                    diags.push(SyntaxDiagnostic {
+                        line: tok.line,
+                        col: tok.col,
+                        message: format!(
+                            "unexpected closing `{ch}` with no matching opening delimiter"
+                        ),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    for (open, line, col) in stack {
+        diags.push(SyntaxDiagnostic {
+            line,
+            col,
+            message: format!(
+                "unclosed `{open}` (expected closing `{}`)",
+                matching_closer(open)
+            ),
+        });
+    }
+}
+
+fn check_python_structure(source: &str, tokens: &[Token], diags: &mut Vec<SyntaxDiagnostic>) {
+    let mut indent_stack: Vec<usize> = vec![0];
+    let mut expect_indent: Option<(usize, usize)> = None;
+    let mut idx = 0usize;
+
+    while idx < tokens.len() {
+        let indent = match tokens[idx].kind {
+            TokenKind::PyNewline(ind) => {
+                idx += 1;
+                ind
+            }
+            _ => 0,
+        };
+        let line_start = idx;
+        while idx < tokens.len() && !matches!(tokens[idx].kind, TokenKind::PyNewline(_)) {
+            idx += 1;
+        }
+        let line_tokens = &tokens[line_start..idx];
+        if line_tokens.is_empty() {
+            continue;
+        }
+        let first = line_tokens[0];
+        let last = line_tokens[line_tokens.len() - 1];
+
+        if let Some((header_line, header_indent)) = expect_indent.take() {
+            if indent <= header_indent {
+                diags.push(SyntaxDiagnostic {
+                    line: first.line,
+                    col: 1,
+                    message: format!("expected an indented block after `:` on line {header_line}"),
+                });
+                while indent_stack.len() > 1 && *indent_stack.last().unwrap() > indent {
+                    indent_stack.pop();
+                }
+            } else {
+                indent_stack.push(indent);
+            }
+        } else {
+            let top = *indent_stack.last().unwrap_or(&0);
+            if indent > top {
+                diags.push(SyntaxDiagnostic {
+                    line: first.line,
+                    col: 1,
+                    message: "unexpected indent".to_owned(),
+                });
+                indent_stack.push(indent);
+            } else if indent < top {
+                while indent_stack.len() > 1 && *indent_stack.last().unwrap() > indent {
+                    indent_stack.pop();
+                }
+                if *indent_stack.last().unwrap_or(&0) != indent {
+                    diags.push(SyntaxDiagnostic {
+                        line: first.line,
+                        col: 1,
+                        message: "unindent does not match any outer indentation level".to_owned(),
+                    });
+                }
+            }
+        }
+
+        let is_async_compound = first.is_ident(source, "async")
+            && line_tokens.get(1).is_some_and(|t| {
+                t.kind == TokenKind::Ident && matches!(t.text(source), "def" | "for" | "with")
+            });
+        let is_hard_compound = is_async_compound
+            || (first.kind == TokenKind::Ident
+                && matches!(
+                    first.text(source),
+                    "def"
+                        | "class"
+                        | "if"
+                        | "elif"
+                        | "else"
+                        | "for"
+                        | "while"
+                        | "try"
+                        | "except"
+                        | "finally"
+                        | "with"
+                ));
+
+        let mut depth: usize = 0;
+        let mut has_top_level_colon = false;
+        let mut last_is_top_level_colon = false;
+        for (pos, tok) in line_tokens.iter().enumerate() {
+            match tok.kind {
+                TokenKind::Punct('(' | '[' | '{') => depth += 1,
+                TokenKind::Punct(')' | ']' | '}') => depth = depth.saturating_sub(1),
+                TokenKind::Punct(':') if depth == 0 => {
+                    has_top_level_colon = true;
+                    if pos + 1 == line_tokens.len() {
+                        last_is_top_level_colon = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if is_hard_compound && !has_top_level_colon {
+            diags.push(SyntaxDiagnostic {
+                line: last.line,
+                col: last.col,
+                message: format!("missing `:` at end of `{}` header", first.text(source)),
+            });
+        }
+        if last_is_top_level_colon {
+            expect_indent = Some((last.line, indent));
+        }
+    }
+
+    if let Some((header_line, _)) = expect_indent {
+        diags.push(SyntaxDiagnostic {
+            line: header_line,
+            col: 1,
+            message: format!("expected an indented block after `:` on line {header_line}"),
+        });
+    }
+}
+
 /// Convenience wrapper to parse by file path extension.
 pub fn parse_file_for_path(path: &Path, source: &str) -> Option<ParsedFile> {
     let lang = Language::from_path(path)?;
@@ -447,8 +702,24 @@ fn is_ident_continue(b: u8, lang: Language) -> bool {
 
 fn lex(source: &str, lang: Language, line_idx: &LineIndex) -> Vec<Token> {
     match lang {
-        Language::Python => lex_python(source, line_idx),
-        _ => lex_brace_lang(source, lang, line_idx),
+        Language::Python => lex_python_with_diags(source, line_idx, None),
+        _ => lex_brace_lang_with_diags(source, lang, line_idx, false, None),
+    }
+}
+
+fn push_diag(
+    diags: &mut Option<&mut Vec<SyntaxDiagnostic>>,
+    source: &str,
+    line_idx: &LineIndex,
+    offset: usize,
+    message: impl Into<String>,
+) {
+    if let Some(out) = diags.as_deref_mut() {
+        out.push(SyntaxDiagnostic {
+            line: line_idx.line_of(offset),
+            col: line_idx.col_of(source, offset),
+            message: message.into(),
+        });
     }
 }
 
@@ -471,7 +742,13 @@ fn push_tok(
     });
 }
 
-fn lex_brace_lang(source: &str, lang: Language, line_idx: &LineIndex) -> Vec<Token> {
+fn lex_brace_lang_with_diags(
+    source: &str,
+    lang: Language,
+    line_idx: &LineIndex,
+    is_jsx: bool,
+    mut diags: Option<&mut Vec<SyntaxDiagnostic>>,
+) -> Vec<Token> {
     let bytes = source.as_bytes();
     let n = bytes.len();
     let mut i = 0usize;
@@ -513,6 +790,7 @@ fn lex_brace_lang(source: &str, lang: Language, line_idx: &LineIndex) -> Vec<Tok
                 continue;
             }
             if bytes[i + 1] == b'*' {
+                let comment_start = i;
                 i += 2;
                 let nested = matches!(
                     lang,
@@ -531,6 +809,15 @@ fn lex_brace_lang(source: &str, lang: Language, line_idx: &LineIndex) -> Vec<Tok
                     } else {
                         i += 1;
                     }
+                }
+                if depth > 0 {
+                    push_diag(
+                        &mut diags,
+                        source,
+                        line_idx,
+                        comment_start,
+                        "unclosed block comment (`/*` without matching `*/`)",
+                    );
                 }
                 continue;
             }
@@ -572,11 +859,17 @@ fn lex_brace_lang(source: &str, lang: Language, line_idx: &LineIndex) -> Vec<Tok
 
         // Rust raw strings `r"..."`, `r#"..."#`, `br#"..."#`, `cr#"..."#`, byte/c strings `b"..."`, `c"..."`, and raw idents `r#ident`
         if matches!(lang, Language::Rust) {
-            if let Some((kind, end_pos)) = try_lex_rust_prefixed(source, i) {
+            if let Some((kind, end_pos, closed)) = try_lex_rust_prefixed(source, i) {
+                if !closed {
+                    push_diag(
+                        &mut diags,
+                        source,
+                        line_idx,
+                        i,
+                        "unclosed Rust string literal",
+                    );
+                }
                 if kind == TokenKind::Ident {
-                    // Raw identifier `r#ident`: emit ident slice without `r#` prefix?
-                    // Keeping the full span `start..end` makes `ident` match accurately if we strip `r#`,
-                    // or store `i + 2..end_pos` so `tok.text()` is the bare identifier name and byte offsets match the name.
                     push_tok(&mut tokens, source, line_idx, kind, i + 2, end_pos);
                 } else {
                     push_tok(&mut tokens, source, line_idx, kind, i, end_pos);
@@ -592,7 +885,16 @@ fn lex_brace_lang(source: &str, lang: Language, line_idx: &LineIndex) -> Vec<Tok
             && i + 1 < n
             && bytes[i + 1] == b'"'
         {
-            if let Some(end_pos) = try_lex_cpp_raw_string(bytes, i) {
+            if let Some((end_pos, closed)) = try_lex_cpp_raw_string(bytes, i) {
+                if !closed {
+                    push_diag(
+                        &mut diags,
+                        source,
+                        line_idx,
+                        i,
+                        "unclosed C++ raw string literal",
+                    );
+                }
                 push_tok(
                     &mut tokens,
                     source,
@@ -619,6 +921,7 @@ fn lex_brace_lang(source: &str, lang: Language, line_idx: &LineIndex) -> Vec<Tok
         {
             let start = i;
             i += 3;
+            let mut closed = false;
             while i < n {
                 if bytes[i] == b'\\' && i + 1 < n {
                     i += 2;
@@ -626,9 +929,19 @@ fn lex_brace_lang(source: &str, lang: Language, line_idx: &LineIndex) -> Vec<Tok
                 }
                 if bytes[i] == b'"' && i + 2 < n && bytes[i + 1] == b'"' && bytes[i + 2] == b'"' {
                     i += 3;
+                    closed = true;
                     break;
                 }
                 i += 1;
+            }
+            if !closed {
+                push_diag(
+                    &mut diags,
+                    source,
+                    line_idx,
+                    start,
+                    "unclosed triple-quoted string literal",
+                );
             }
             push_tok(
                 &mut tokens,
@@ -649,6 +962,7 @@ fn lex_brace_lang(source: &str, lang: Language, line_idx: &LineIndex) -> Vec<Tok
         {
             let start = i;
             i += 2;
+            let mut closed = false;
             while i < n {
                 if bytes[i] == b'"' {
                     if i + 1 < n && bytes[i + 1] == b'"' {
@@ -656,9 +970,19 @@ fn lex_brace_lang(source: &str, lang: Language, line_idx: &LineIndex) -> Vec<Tok
                         continue;
                     }
                     i += 1;
+                    closed = true;
                     break;
                 }
                 i += 1;
+            }
+            if !closed {
+                push_diag(
+                    &mut diags,
+                    source,
+                    line_idx,
+                    start,
+                    "unclosed verbatim string literal",
+                );
             }
             push_tok(
                 &mut tokens,
@@ -675,11 +999,22 @@ fn lex_brace_lang(source: &str, lang: Language, line_idx: &LineIndex) -> Vec<Tok
         if matches!(lang, Language::Go) && b == b'`' {
             let start = i;
             i += 1;
+            let mut closed = false;
             while i < n && bytes[i] != b'`' {
                 i += 1;
             }
             if i < n {
                 i += 1;
+                closed = true;
+            }
+            if !closed {
+                push_diag(
+                    &mut diags,
+                    source,
+                    line_idx,
+                    start,
+                    "unclosed raw string literal",
+                );
             }
             push_tok(
                 &mut tokens,
@@ -696,7 +1031,16 @@ fn lex_brace_lang(source: &str, lang: Language, line_idx: &LineIndex) -> Vec<Tok
         if matches!(lang, Language::TypeScript) && b == b'`' {
             let start = i;
             i += 1;
-            let (end_pos, entered_expr) = scan_js_template_chunk(bytes, i);
+            let (end_pos, entered_expr, closed) = scan_js_template_chunk(bytes, i);
+            if !entered_expr && !closed {
+                push_diag(
+                    &mut diags,
+                    source,
+                    line_idx,
+                    start,
+                    "unclosed template literal",
+                );
+            }
             push_tok(
                 &mut tokens,
                 source,
@@ -727,13 +1071,19 @@ fn lex_brace_lang(source: &str, lang: Language, line_idx: &LineIndex) -> Vec<Tok
             let start = i;
             i += 1;
             let multiline_allowed = matches!(lang, Language::Rust);
+            let mut closed = false;
             while i < n {
                 if bytes[i] == b'\\' && i + 1 < n {
-                    i += 2;
+                    if bytes[i + 1] == b'\r' && i + 2 < n && bytes[i + 2] == b'\n' {
+                        i += 3;
+                    } else {
+                        i += 2;
+                    }
                     continue;
                 }
                 if bytes[i] == b'"' {
                     i += 1;
+                    closed = true;
                     break;
                 }
                 if !multiline_allowed && bytes[i] == b'\n' {
@@ -741,6 +1091,21 @@ fn lex_brace_lang(source: &str, lang: Language, line_idx: &LineIndex) -> Vec<Tok
                     break;
                 }
                 i += 1;
+            }
+            if !closed {
+                if is_jsx {
+                    // Unclosed quote in JSX prose (e.g. `<div>Say "hi</div>; }`):
+                    // do not swallow trailing tokens on the same line.
+                    i = start + 1;
+                    continue;
+                }
+                push_diag(
+                    &mut diags,
+                    source,
+                    line_idx,
+                    start,
+                    "unclosed string literal",
+                );
             }
             push_tok(
                 &mut tokens,
@@ -757,27 +1122,58 @@ fn lex_brace_lang(source: &str, lang: Language, line_idx: &LineIndex) -> Vec<Tok
         if b == b'\'' {
             let start = i;
             if matches!(lang, Language::Rust) {
-                if let Some((kind, end_pos)) = lex_rust_apostrophe(source, i) {
+                if let Some((kind, end_pos, closed)) = lex_rust_apostrophe(source, i) {
+                    if !closed {
+                        push_diag(&mut diags, source, line_idx, start, "unclosed char literal");
+                    }
                     push_tok(&mut tokens, source, line_idx, kind, start, end_pos);
                     i = end_pos;
                     continue;
                 }
             } else if matches!(lang, Language::TypeScript) {
+                // In JSX/TSX text, contractions (`Don't`, `users'`) place an
+                // apostrophe immediately after an ASCII alphanumeric byte; JS
+                // has no identifier-prefixed single-quoted string literals.
+                if is_jsx && start > 0 && bytes[start - 1].is_ascii_alphanumeric() {
+                    i += 1;
+                    continue;
+                }
                 // JS single-quoted string (cannot cross unescaped newline)
                 i += 1;
+                let mut closed = false;
                 while i < n {
                     if bytes[i] == b'\\' && i + 1 < n {
-                        i += 2;
+                        if bytes[i + 1] == b'\r' && i + 2 < n && bytes[i + 2] == b'\n' {
+                            i += 3;
+                        } else {
+                            i += 2;
+                        }
                         continue;
                     }
                     if bytes[i] == b'\'' {
                         i += 1;
+                        closed = true;
                         break;
                     }
                     if bytes[i] == b'\n' {
                         break;
                     }
                     i += 1;
+                }
+                if !closed {
+                    if is_jsx {
+                        // Unclosed prose apostrophe (e.g. `<div>'90s</div>; }`):
+                        // backtrack so we never swallow closing braces on the line.
+                        i = start + 1;
+                        continue;
+                    }
+                    push_diag(
+                        &mut diags,
+                        source,
+                        line_idx,
+                        start,
+                        "unclosed string literal",
+                    );
                 }
                 push_tok(
                     &mut tokens,
@@ -791,6 +1187,7 @@ fn lex_brace_lang(source: &str, lang: Language, line_idx: &LineIndex) -> Vec<Tok
             } else {
                 // C/C++/Java/Go/Kotlin/C#/Swift char/rune literal
                 i += 1;
+                let mut closed = false;
                 while i < n {
                     if bytes[i] == b'\\' && i + 1 < n {
                         i += 2;
@@ -798,12 +1195,22 @@ fn lex_brace_lang(source: &str, lang: Language, line_idx: &LineIndex) -> Vec<Tok
                     }
                     if bytes[i] == b'\'' {
                         i += 1;
+                        closed = true;
                         break;
                     }
                     if bytes[i] == b'\n' {
                         break;
                     }
                     i += 1;
+                }
+                if !closed && !matches!(lang, Language::CLike(CLikeFlavor::Swift)) {
+                    push_diag(
+                        &mut diags,
+                        source,
+                        line_idx,
+                        start,
+                        "unclosed character literal",
+                    );
                 }
                 push_tok(&mut tokens, source, line_idx, TokenKind::CharLit, start, i);
                 continue;
@@ -842,12 +1249,18 @@ fn lex_brace_lang(source: &str, lang: Language, line_idx: &LineIndex) -> Vec<Tok
             continue;
         }
 
-        // Numbers
+        // Numbers (including C++14 digit separators like `1'000'000`)
         if b.is_ascii_digit() {
             let start = i;
             i += 1;
             while i < n
-                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'.')
+                && (bytes[i].is_ascii_alphanumeric()
+                    || bytes[i] == b'_'
+                    || bytes[i] == b'.'
+                    || (matches!(lang, Language::CLike(CLikeFlavor::CCpp))
+                        && bytes[i] == b'\''
+                        && i + 1 < n
+                        && bytes[i + 1].is_ascii_alphanumeric()))
             {
                 // Avoid eating range `..`
                 if bytes[i] == b'.' && i + 1 < n && bytes[i + 1] == b'.' {
@@ -918,7 +1331,16 @@ fn lex_brace_lang(source: &str, lang: Language, line_idx: &LineIndex) -> Vec<Tok
             if closes_template {
                 template_brace_stack.pop();
                 let seg_start = i;
-                let (end_pos, entered_expr) = scan_js_template_chunk(bytes, i);
+                let (end_pos, entered_expr, closed) = scan_js_template_chunk(bytes, i);
+                if !entered_expr && !closed {
+                    push_diag(
+                        &mut diags,
+                        source,
+                        line_idx,
+                        seg_start,
+                        "unclosed template literal",
+                    );
+                }
                 push_tok(
                     &mut tokens,
                     source,
@@ -961,7 +1383,7 @@ fn lex_brace_lang(source: &str, lang: Language, line_idx: &LineIndex) -> Vec<Tok
     tokens
 }
 
-fn try_lex_rust_prefixed(source: &str, i: usize) -> Option<(TokenKind, usize)> {
+fn try_lex_rust_prefixed(source: &str, i: usize) -> Option<(TokenKind, usize, bool)> {
     let bytes = source.as_bytes();
     let n = bytes.len();
     let b = bytes[i];
@@ -994,12 +1416,12 @@ fn try_lex_rust_prefixed(source: &str, i: usize) -> Option<(TokenKind, usize)> {
                         k += 1;
                     }
                     if matched == hashes {
-                        return Some((TokenKind::StringLit, k));
+                        return Some((TokenKind::StringLit, k, true));
                     }
                 }
                 j += 1;
             }
-            return Some((TokenKind::StringLit, n));
+            return Some((TokenKind::StringLit, n, false));
         }
         // Check raw identifier `r#ident` (plen == 1, hashes == 1, followed by ident start)
         if plen == 1 && hashes == 1 && j < n && is_ident_start(bytes[j], Language::Rust) {
@@ -1008,7 +1430,7 @@ fn try_lex_rust_prefixed(source: &str, i: usize) -> Option<(TokenKind, usize)> {
                 let ch = source[k..].chars().next().unwrap();
                 k += ch.len_utf8();
             }
-            return Some((TokenKind::Ident, k));
+            return Some((TokenKind::Ident, k, true));
         }
     }
 
@@ -1021,11 +1443,11 @@ fn try_lex_rust_prefixed(source: &str, i: usize) -> Option<(TokenKind, usize)> {
                 continue;
             }
             if bytes[j] == b'"' {
-                return Some((TokenKind::StringLit, j + 1));
+                return Some((TokenKind::StringLit, j + 1, true));
             }
             j += 1;
         }
-        return Some((TokenKind::StringLit, n));
+        return Some((TokenKind::StringLit, n, false));
     }
 
     // Byte char literal `b'x'` or `b'\n'`
@@ -1037,23 +1459,24 @@ fn try_lex_rust_prefixed(source: &str, i: usize) -> Option<(TokenKind, usize)> {
                 continue;
             }
             if bytes[j] == b'\'' {
-                return Some((TokenKind::CharLit, j + 1));
+                return Some((TokenKind::CharLit, j + 1, true));
             }
             if bytes[j] == b'\n' {
-                break;
+                return Some((TokenKind::CharLit, j, false));
             }
             j += 1;
         }
+        return Some((TokenKind::CharLit, n, false));
     }
 
     None
 }
 
-fn lex_rust_apostrophe(source: &str, i: usize) -> Option<(TokenKind, usize)> {
+fn lex_rust_apostrophe(source: &str, i: usize) -> Option<(TokenKind, usize, bool)> {
     let bytes = source.as_bytes();
     let n = bytes.len();
     if i + 1 >= n {
-        return Some((TokenKind::Punct('\''), i + 1));
+        return Some((TokenKind::Punct('\''), i + 1, true));
     }
     // Escaped char literal `'\n'`, `'\''`, `'\u{...}'`
     if bytes[i + 1] == b'\\' {
@@ -1064,20 +1487,20 @@ fn lex_rust_apostrophe(source: &str, i: usize) -> Option<(TokenKind, usize)> {
                 continue;
             }
             if bytes[j] == b'\'' {
-                return Some((TokenKind::CharLit, j + 1));
+                return Some((TokenKind::CharLit, j + 1, true));
             }
             if bytes[j] == b'\n' {
-                return Some((TokenKind::CharLit, j));
+                return Some((TokenKind::CharLit, j, false));
             }
             j += 1;
         }
-        return Some((TokenKind::CharLit, n));
+        return Some((TokenKind::CharLit, n, false));
     }
     // Single-char literal `'a'`
     if let Some(ch) = source[i + 1..].chars().next() {
         let after = i + 1 + ch.len_utf8();
         if after < n && bytes[after] == b'\'' {
-            return Some((TokenKind::CharLit, after + 1));
+            return Some((TokenKind::CharLit, after + 1, true));
         }
     }
     // Rust lifetime `'a`, `'static`, `'_`
@@ -1087,12 +1510,12 @@ fn lex_rust_apostrophe(source: &str, i: usize) -> Option<(TokenKind, usize)> {
             let ch = source[j..].chars().next().unwrap();
             j += ch.len_utf8();
         }
-        return Some((TokenKind::Lifetime, j));
+        return Some((TokenKind::Lifetime, j, true));
     }
-    Some((TokenKind::Punct('\''), i + 1))
+    Some((TokenKind::Punct('\''), i + 1, true))
 }
 
-fn try_lex_cpp_raw_string(bytes: &[u8], i: usize) -> Option<usize> {
+fn try_lex_cpp_raw_string(bytes: &[u8], i: usize) -> Option<(usize, bool)> {
     let n = bytes.len();
     let mut j = i + 2; // after R"
     let delim_start = j;
@@ -1111,15 +1534,15 @@ fn try_lex_cpp_raw_string(bytes: &[u8], i: usize) -> Option<usize> {
                 && &bytes[after_paren..after_paren + delim.len()] == delim
                 && bytes[after_paren + delim.len()] == b'"'
             {
-                return Some(after_paren + delim.len() + 1);
+                return Some((after_paren + delim.len() + 1, true));
             }
         }
         j += 1;
     }
-    Some(n)
+    Some((n, false))
 }
 
-fn scan_js_template_chunk(bytes: &[u8], mut i: usize) -> (usize, bool) {
+fn scan_js_template_chunk(bytes: &[u8], mut i: usize) -> (usize, bool, bool) {
     let n = bytes.len();
     while i < n {
         if bytes[i] == b'\\' && i + 1 < n {
@@ -1127,14 +1550,14 @@ fn scan_js_template_chunk(bytes: &[u8], mut i: usize) -> (usize, bool) {
             continue;
         }
         if bytes[i] == b'`' {
-            return (i + 1, false);
+            return (i + 1, false, true);
         }
         if bytes[i] == b'$' && i + 1 < n && bytes[i + 1] == b'{' {
-            return (i + 2, true);
+            return (i + 2, true, false);
         }
         i += 1;
     }
-    (n, false)
+    (n, false, false)
 }
 
 fn js_prev_allows_regex(source: &str, prev: Option<&Token>) -> bool {
@@ -1218,7 +1641,11 @@ fn try_lex_js_regex(bytes: &[u8], start: usize) -> Option<usize> {
     None
 }
 
-fn lex_python(source: &str, line_idx: &LineIndex) -> Vec<Token> {
+fn lex_python_with_diags(
+    source: &str,
+    line_idx: &LineIndex,
+    mut diags: Option<&mut Vec<SyntaxDiagnostic>>,
+) -> Vec<Token> {
     let bytes = source.as_bytes();
     let n = bytes.len();
     let mut i = 0usize;
@@ -1231,14 +1658,18 @@ fn lex_python(source: &str, line_idx: &LineIndex) -> Vec<Token> {
             // Measure indentation of this physical line
             let line_start = i;
             let mut indent = 0usize;
+            let mut saw_space = false;
+            let mut saw_tab = false;
             while i < n {
                 match bytes[i] {
                     b' ' => {
                         indent += 1;
+                        saw_space = true;
                         i += 1;
                     }
                     b'\t' => {
                         indent = (indent / 4 + 1) * 4;
+                        saw_tab = true;
                         i += 1;
                     }
                     b'\r' => {
@@ -1265,6 +1696,15 @@ fn lex_python(source: &str, line_idx: &LineIndex) -> Vec<Token> {
                 continue;
             }
             if grouping_depth == 0 {
+                if saw_space && saw_tab {
+                    push_diag(
+                        &mut diags,
+                        source,
+                        line_idx,
+                        line_start,
+                        "inconsistent use of tabs and spaces in indentation",
+                    );
+                }
                 push_tok(
                     &mut tokens,
                     source,
@@ -1305,7 +1745,20 @@ fn lex_python(source: &str, line_idx: &LineIndex) -> Vec<Token> {
         }
 
         // Python string with optional prefix (r, f, b, u, rb, rf, br, fr, case-insensitive)
-        if let Some(end_pos) = try_lex_python_string(bytes, i) {
+        if let Some((end_pos, closed, triple)) = try_lex_python_string(bytes, i) {
+            if !closed {
+                push_diag(
+                    &mut diags,
+                    source,
+                    line_idx,
+                    i,
+                    if triple {
+                        "unclosed triple-quoted string literal"
+                    } else {
+                        "unclosed string literal"
+                    },
+                );
+            }
             push_tok(
                 &mut tokens,
                 source,
@@ -1377,7 +1830,7 @@ fn lex_python(source: &str, line_idx: &LineIndex) -> Vec<Token> {
     tokens
 }
 
-fn try_lex_python_string(bytes: &[u8], i: usize) -> Option<usize> {
+fn try_lex_python_string(bytes: &[u8], i: usize) -> Option<(usize, bool, bool)> {
     let n = bytes.len();
     let mut j = i;
     let mut prefix_len = 0usize;
@@ -1401,28 +1854,32 @@ fn try_lex_python_string(bytes: &[u8], i: usize) -> Option<usize> {
                 continue;
             }
             if bytes[j] == quote && j + 2 < n && bytes[j + 1] == quote && bytes[j + 2] == quote {
-                return Some(j + 3);
+                return Some((j + 3, true, true));
             }
             j += 1;
         }
-        return Some(n);
+        return Some((n, false, true));
     }
     // Single-line string
     j += 1;
     while j < n {
         if bytes[j] == b'\\' && j + 1 < n {
-            j += 2;
+            if bytes[j + 1] == b'\r' && j + 2 < n && bytes[j + 2] == b'\n' {
+                j += 3;
+            } else {
+                j += 2;
+            }
             continue;
         }
         if bytes[j] == quote {
-            return Some(j + 1);
+            return Some((j + 1, true, false));
         }
         if bytes[j] == b'\n' {
-            return Some(j);
+            return Some((j, false, false));
         }
         j += 1;
     }
-    Some(n)
+    Some((n, false, false))
 }
 
 // ── Reference & Call-Site Extraction ─────────────────────────────────────────

@@ -130,6 +130,27 @@ production HTTP/API entrypoint launched by `tofu-manager`, `tofu ctl start`,
   and `POST /api/v4/chat/background-command/{task_id}` coordinate through
   owner/task/round/call-scoped tokens; backgrounded commands stay under server
   shutdown supervision.
+- **Headless execution kernel, process reaping, instant diagnostics & grammar-safe schemas (`packages/tofu-core-rs/`)**:
+  - Managed foreground subprocesses (`packages/tofu-core-rs/src/engine/tools/command.rs`)
+    and stateful Unix PTY sessions (`packages/tofu-core-rs/src/engine/tools/pty_session.rs`)
+    spawn via a process-lifetime spawner thread with `setsid()`, Linux
+    `PR_SET_PDEATHSIG(SIGKILL)`, `oom_score_adj=1000`, `os_sandbox`, and RAII
+    `ProcessGroupReaperGuard` (`SIGTERM -> SIGKILL` over the entire process
+    group and session tree on completion, cancel, timeout, or drop), eliminating
+    orphaned test/build subtrees while keeping `ToolProfile::MinimalCoding`
+    Turn-1 wire schemas unchanged.
+  - Zero-cold-start post-edit diagnostics trigger non-blocking LSP warm-up on
+    the first `read_file` (`packages/tofu-core-rs/src/engine/tools/fs_ops.rs`)
+    and combine warm LSP diagnostics with an in-process sub-millisecond lexical/structural
+    syntax checker (`packages/tofu-core-rs/src/engine/tools/ast_parser.rs`) plus
+    isolated native scripting fallbacks (`packages/tofu-core-rs/src/engine/tools/lsp.rs`,
+    `packages/tofu-core-rs/src/engine/tools/mod.rs`).
+  - Provider wire schema compilation (`packages/tofu-core-rs/src/schema.rs`)
+    runs a cycle-safe `$defs`/`definitions`/`$ref` inline expander
+    (`inline_schema_defs`, `sanitize_wire_tools`,
+    `sanitize_structured_output_schema`, `sanitize_response_format`) so strict
+    upstream grammar converters never receive `$defs`, `definitions`, `$ref`, or
+    unsupported schema meta-fields.
 - **Shared primitives**: `packages/tofu-tasks/` holds stateless task helpers
   (segments, compaction payloads, snapshot replay, wire inspector, mode identity).
   `packages/tofu-runtime/` provides native checkpoint journals, lease control,

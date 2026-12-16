@@ -1,7 +1,17 @@
+use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+#[path = "support/host.rs"]
+mod support_host;
+
+#[test]
+#[ignore = "internal subprocess entrypoint for native_network tests"]
+fn __tofu_mcp_host_child() {
+    support_host::run_child_from_env();
+}
 
 use async_trait::async_trait;
 use serde_json::{json, Value};
@@ -67,8 +77,6 @@ struct WireBinding {
 
 #[test]
 fn native_automation_mcp_reads_verify_owner_and_saved_declaration_before_transport() {
-    use std::process::{Command, Stdio};
-
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
     let storage = root.join("mcp_servers");
@@ -88,17 +96,19 @@ fn native_automation_mcp_reads_verify_owner_and_saved_declaration_before_transpo
         .join("../../tests/fixtures/mcp_sessions/replay_server.mjs");
     let config = json!({"command":"node","args":[replay,fixture,calls,trace],"enabled":true});
     std::fs::write(&settings, json!({"owned":config}).to_string()).unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_tofu-mcp-host"))
-        .args(["--native-network-owner", "7", "--native-network-config"])
-        .arg(root)
-        .env_clear()
-        .env("PATH", std::env::var_os("PATH").unwrap())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut input = child.stdin.take().unwrap();
-    let output = BufReader::new(child.stdout.take().unwrap());
+    let mut child = support_host::spawn_host(
+        &[
+            OsString::from("--native-network-owner"),
+            OsString::from("7"),
+            OsString::from("--native-network-config"),
+            root.as_os_str().to_os_string(),
+        ],
+        true,
+        &[("PATH", std::env::var_os("PATH").unwrap())],
+        &[],
+    );
+    let (mut input, child_stdout) = child.take_io();
+    let output = BufReader::new(child_stdout);
     let (sender, replies) = std::sync::mpsc::channel();
     let reader = std::thread::spawn(move || {
         for line in output.lines() {
@@ -261,7 +271,6 @@ async fn exact_requests_refuse_missing_malformed_or_mismatched_authority() {
 #[test]
 fn owner_pinned_child_serves_network_locally_and_failed_policy_never_hits_loopback() {
     use std::io::Read;
-    use std::process::{Command, Stdio};
 
     let config = tempfile::tempdir().unwrap();
     let settings = config.path().join("server_config.json");
@@ -275,17 +284,21 @@ fn owner_pinned_child_serves_network_locally_and_failed_policy_never_hits_loopba
     .unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_tofu-mcp-host"))
-        .args(["--native-network-owner", "7", "--native-network-config"])
-        .arg(config.path())
-        .env_clear()
-        .env("TOFU_SEARCH_SEARXNG_URL", format!("http://{address}"))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut input = child.stdin.take().unwrap();
-    let output = child.stdout.take().unwrap();
+    let mut child = support_host::spawn_host(
+        &[
+            OsString::from("--native-network-owner"),
+            OsString::from("7"),
+            OsString::from("--native-network-config"),
+            config.path().as_os_str().to_os_string(),
+        ],
+        true,
+        &[(
+            "TOFU_SEARCH_SEARXNG_URL",
+            OsString::from(format!("http://{address}")),
+        )],
+        &[],
+    );
+    let (mut input, output) = child.take_io();
     let (sender, replies) = std::sync::mpsc::channel();
     let reader = std::thread::spawn(move || {
         for line in BufReader::new(output).lines() {
@@ -340,7 +353,7 @@ fn owner_pinned_child_serves_network_locally_and_failed_policy_never_hits_loopba
         listener
     });
 
-    let request = |input: &mut std::process::ChildStdin, id, method, params: Value| {
+    let request = |input: &mut support_host::HostWriter, id, method, params: Value| {
         writeln!(
             input,
             "{}",

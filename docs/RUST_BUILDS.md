@@ -163,6 +163,54 @@ Root `Cargo.toml` sets `[profile.release]` to `opt-level = 3`,
   removing `serde_json/preserve_order` from `tofu-compaction` (rejected because
   `tofu-compaction`'s `behavioral_wave4` contract requires insertion-order JSON).
 
+### Linker pinning, `tofu-core-rs` dev-dependency decoupling, `tofu-mcp-host` unification, and chassis guardrails
+
+- **Problem**:
+  1. No repository `.cargo/config.toml` pinned `lld` on `x86_64-unknown-linux-gnu`, leaving
+     fallback builds exposed to GNU `ld.bfd` (`38.19s` to relink `tofu`).
+  2. `packages/tofu-core-rs/Cargo.toml` listed `tofu-server`, `tofu-front-host`, and
+     `tofu-sql-authority` in `[dev-dependencies]` solely for the resident engine E2E suite
+     (now `packages/tofu-engine-e2e/tests/engine_resident_serve.rs`),
+     forming a circular dev-dependency (`tofu-core-rs -> tofu-server -> tofu-core-rs`) that
+     forced every `cargo test -p tofu-core-rs --lib` to compile `309` units (`66` first-party
+     edges, `143.53s` cold) including the entire HTTP/API/SQL server stack.
+  3. `packages/tofu-mcp/Cargo.toml` still declared a standalone `[[bin]] name = "tofu-mcp-host"`,
+     linking a redundant `142 MiB` standalone release binary even though `Makefile`,
+     `scripts/deploy_local.sh`, `scripts/stage_native_bundle.sh`, and `scripts/release_server.sh`
+     serve `tofu-mcp-host` as a 0-byte multicall hardlink to `tofu-server`.
+  4. No static CI guardrail ratcheted production `Mutex`/`RwLock` poison panics, production
+     `.unwrap()` counts, `contracts/resource_policy_v1.json` class coverage, or zero-Python
+     hygiene.
+- **Decision**:
+  1. Add `.cargo/config.toml` setting `rustflags = ["-C", "link-arg=-fuse-ld=lld"]` for
+     `x86_64-unknown-linux-gnu` without overriding `linker = "gcc"`, preserving rustup's
+     bundled `gcc-ld/ld.lld` search path (`38.19s` GNU `ld.bfd` → **`4.56s` `rust-lld`**,
+     **`8.38x` faster** incremental relink of `tofu`).
+  2. Extract `packages/tofu-engine-e2e/tests/engine_resident_serve.rs` and its 18 support
+     modules under `packages/tofu-engine-e2e/tests/support/` into a
+     dedicated top-level workspace crate `packages/tofu-engine-e2e/` (`tofu-engine-e2e`),
+     removing `tofu-server`, `tofu-front-host`, and `tofu-sql-authority` from
+     `packages/tofu-core-rs/Cargo.toml` `[dev-dependencies]` (`309` → **`223` compiled units**,
+     `66` → **`34` first-party edges**, zero dev-dependency cycle; `make test-engine`,
+     `make test-engine-recovery`, `make test-native`, and `make test-skill-runtime` run both
+     `tofu-core-rs` and `tofu-engine-e2e` so zero tests are lost).
+  3. Make `packages/tofu-mcp` a pure library crate (removing `[[bin]] name = "tofu-mcp-host"`
+     and its standalone entry binary), run its subprocess integration tests over a loopback test harness
+     (`packages/tofu-mcp/tests/support/host.rs`), and keep `tofu-mcp-host` hardlinked to
+     `tofu-server` across `make build-native`, `tofu-xtask ship`, `scripts/release_server.sh`,
+     `scripts/deploy_local.sh`, and `scripts/stage_native_bundle.sh`.
+  4. Add `make guardrails-check` (`scripts/check_chassis_guardrails.mjs` + unit tests in
+     `scripts/check_chassis_guardrails.test.mjs` + monotonic ratchet
+     `docs/chassis_guardrails_baseline.json`) wired into `make ci`, and expose
+     `tofu maintenance prune [--dry-run | --apply]` (`packages/tofu-cli/src/maintenance.rs`)
+     plus 0-byte corrupt Git ref detection/repair (`packages/tofu-project/src/worktree_prune.rs`)
+     strictly within `ResourceClass::Retention`.
+- **Alternatives considered**: Setting `linker = "gcc"` in `.cargo/config.toml` (drops
+  rustc's bundled `-B <sysroot>/.../gcc-ld` path and fails on hosts without system
+  `/usr/bin/ld.lld`); using unstable `-C linker-features=+lld` (rejected on stable rustc);
+  moving `engine_resident_serve.rs` into `packages/tofu-server/tests/` (would couple server
+  crate changes with engine integration tests instead of isolating them in `tofu-engine-e2e`).
+
 Root `Cargo.toml` sets `[profile.dev]` and `[profile.test]` to
 `debug = "line-tables-only"` for workspace crates (retaining full `file:line`
 backtraces) and `debug = 0, opt-level = 2` for third-party dependencies

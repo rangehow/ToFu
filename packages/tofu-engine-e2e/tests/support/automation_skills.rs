@@ -191,7 +191,7 @@ for await (const line of createInterface({input:process.stdin})) {
     let parent_path = std::env::var_os("PATH").unwrap();
     let path =
         std::env::join_paths([bin].into_iter().chain(std::env::split_paths(&parent_path))).unwrap();
-    let mut command = Command::new(env!("CARGO_BIN_EXE_tofu-engine"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_tofu-engine-e2e-host"));
     if !sqlite {
         command.args([
             "serve",

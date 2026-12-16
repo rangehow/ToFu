@@ -712,11 +712,13 @@ impl SshTransport {
         let hash = parts.next().unwrap_or("");
         let size = parts.next().unwrap_or("");
         let seconds = parts.next().unwrap_or("");
-        if hash.len() != 64
-            || !hash.bytes().all(|byte| byte.is_ascii_hexdigit())
-            || size.parse::<u64>().is_err()
-            || seconds.parse::<i64>().is_err()
-        {
+        let (Ok(parsed_size), Ok(parsed_seconds)) = (size.parse::<u64>(), seconds.parse::<i64>())
+        else {
+            return Err(TransportError::Unknown {
+                detail: format!("unparseable remote version line: {line:?}"),
+            });
+        };
+        if hash.len() != 64 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             return Err(TransportError::Unknown {
                 detail: format!("unparseable remote version line: {line:?}"),
             });
@@ -726,8 +728,8 @@ impl SshTransport {
             resource_id: self.resource_id.clone(),
             filesystem_id: self.filesystem_id.clone(),
             relative: String::new(),
-            size: size.parse().unwrap(),
-            mtime_ms: seconds.parse::<i64>().unwrap() * 1000,
+            size: parsed_size,
+            mtime_ms: parsed_seconds * 1000,
             content_sha256: Some(hash.to_string()),
             generation: None,
             authority: VersionAuthority::Ssh,

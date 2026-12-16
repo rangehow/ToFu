@@ -13,7 +13,8 @@ use crate::git_landing_engine::{publication, queue::LandingQueue};
 use crate::git_lanes_engine::{prepare_managed_folder, ManagedFolderOptions};
 use crate::landing_source_pin::{self, SourcePin};
 use crate::worktree_prune::{
-    format_prune_report_human, prune_worktrees, report_to_json, PruneWorktreesOptions,
+    format_prune_report_human, prune_worktrees, reclaim_managed_integration_worktree,
+    report_to_json, PruneWorktreesOptions,
 };
 
 const USAGE: &str = "\
@@ -34,6 +35,7 @@ USAGE:
   tofu-project-cli delivery-status [--into <CHECKOUT>] [--manifest <PATH>]
   tofu-project-cli validate-delivery-manifest [--into <CHECKOUT>] [--manifest <PATH>]
   tofu-project-cli prune-worktrees [--into <CHECKOUT>] [--dry-run | --apply] [--json]
+  tofu-project-cli cancel-worktree <WORKTREE_PATH> [--into <CHECKOUT>] [--json]
   tofu-project-cli version
 ";
 
@@ -387,6 +389,50 @@ fn run_prune_worktrees(args: &[String]) -> Result<bool, String> {
     Ok(report.errors == 0)
 }
 
+fn run_cancel_worktree(args: &[String]) -> Result<bool, String> {
+    let Some(target) = args.first().filter(|v| !v.starts_with('-')) else {
+        return Err("cancel-worktree requires <WORKTREE_PATH>".into());
+    };
+    let mut checkout: Option<std::path::PathBuf> = None;
+    let mut json_output = false;
+    let mut idx = 1usize;
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "--into" => {
+                let value = args.get(idx + 1).ok_or("--into requires a checkout path")?;
+                if checkout.replace(std::path::PathBuf::from(value)).is_some() {
+                    return Err("duplicate cancel-worktree option: --into".into());
+                }
+                idx += 2;
+            }
+            "--json" => {
+                json_output = true;
+                idx += 1;
+            }
+            option => return Err(format!("unexpected cancel-worktree option: {option}")),
+        }
+    }
+    let checkout =
+        checkout.map_or_else(|| env::current_dir().map_err(|error| error.to_string()), Ok)?;
+    let managed_root = checkout.join("data/integration/worktrees");
+    let reclaimed =
+        reclaim_managed_integration_worktree(&checkout, &managed_root, Path::new(target))
+            .map_err(|error| error.to_json_string())?;
+    let payload = json!({
+        "status": if reclaimed { "reclaimed" } else { "preserved" },
+        "worktree": target,
+        "reclaimed": reclaimed,
+    });
+    if json_output {
+        println!("{payload}");
+    } else if reclaimed {
+        println!("Reclaimed settled integration worktree: {target}");
+    } else {
+        println!("Preserved integration worktree (active, dirty, unmerged, or outside managed root): {target}");
+    }
+    Ok(true)
+}
+
 pub fn run_from_env() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     run_from_args(&args)
@@ -465,6 +511,16 @@ pub fn run_from_args(args: &[String]) -> ExitCode {
     }
     if args[0] == "prune-worktrees" {
         return match run_prune_worktrees(&args[1..]) {
+            Ok(true) => ExitCode::SUCCESS,
+            Ok(false) => ExitCode::FAILURE,
+            Err(error) => {
+                eprintln!("{error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if args[0] == "cancel-worktree" {
+        return match run_cancel_worktree(&args[1..]) {
             Ok(true) => ExitCode::SUCCESS,
             Ok(false) => ExitCode::FAILURE,
             Err(error) => {

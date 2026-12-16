@@ -2280,10 +2280,10 @@ if [ "$SMOKE_RC" -ne 0 ]; then
 fi
 
 if [ "$PRUNE_RELEASES" -eq 1 ]; then
-    guard prune node - "$PROJECT/data/releases" <<'NODE'
+    guard prune node - "$PROJECT/data/releases" "$PROJECT/target/release" <<'NODE'
 const fs = require("node:fs");
 const path = require("node:path");
-const root = process.argv[2];
+const [root, releaseDir] = process.argv.slice(2);
 try {
   const currentTarget = fs.realpathSync(path.join(root, "current"));
   const entries = fs.readdirSync(root, { withFileTypes: true })
@@ -2298,6 +2298,24 @@ try {
     const real = fs.realpathSync(e.full);
     if (!keep.has(real)) {
       fs.rmSync(e.full, { recursive: true, force: true });
+    }
+  }
+} catch {}
+try {
+  const liveExes = new Set();
+  if (fs.existsSync("/proc")) {
+    for (const ent of fs.readdirSync("/proc")) {
+      if (!/^\d+$/.test(ent)) continue;
+      try { liveExes.add(fs.realpathSync(fs.readlinkSync(`/proc/${ent}/exe`))); } catch {}
+    }
+  }
+  for (const d of fs.readdirSync(releaseDir, { withFileTypes: true })) {
+    if (!d.isFile() || !d.name.includes(".bak-")) continue;
+    const full = path.join(releaseDir, d.name);
+    let real = full;
+    try { real = fs.realpathSync(full); } catch {}
+    if (!liveExes.has(real)) {
+      try { fs.unlinkSync(full); } catch {}
     }
   }
 } catch {}

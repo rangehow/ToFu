@@ -551,3 +551,31 @@ fn cookie_presence_filters_by_domain_and_policy_and_roundtrips_wire_frames() {
     bridge.close();
     assert_eq!(reply.join().unwrap(), Err(PollError::Unavailable));
 }
+
+#[test]
+fn bridge_recovers_gracefully_when_state_mutex_is_poisoned() {
+    let dir = TempConfigDir::new();
+    let bridge = BrowserBridge::new(dir.0.clone());
+
+    let poisoned_bridge = Arc::clone(&bridge);
+    let _ = thread::spawn(move || {
+        let _guard = poisoned_bridge.state.lock().unwrap();
+        panic!("simulated mutex poison");
+    })
+    .join();
+    assert!(bridge.state.is_poisoned());
+
+    // Every state-touching method must recover without panicking.
+    let status = bridge.status(7).unwrap();
+    assert!(status["clients"].is_array());
+    let dev = Device {
+        owner: 7,
+        id: "ext-1".into(),
+        profile: "default".into(),
+    };
+    assert!(bridge.device_ext_version(&dev).is_none());
+    assert!(!bridge.device_has_capability(&dev, "read"));
+    let _ = bridge.select_device(7, Some("ext-1"));
+    bridge.close();
+    assert_eq!(bridge.status(7), Err(PollError::Unavailable));
+}

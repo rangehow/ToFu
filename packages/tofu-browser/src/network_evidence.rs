@@ -159,8 +159,10 @@ pub fn secret_shape_findings(text: &str) -> Vec<(String, usize)> {
         findings.push(("bearer".to_owned(), char_off));
     }
     for caps in TEXT_SECRET_RE.captures_iter(text) {
-        let full = caps.get(0).unwrap();
-        let g1 = caps.get(1).unwrap().as_str();
+        let (Some(full), Some(g1_match)) = (caps.get(0), caps.get(1)) else {
+            continue;
+        };
+        let g1 = g1_match.as_str();
         let key: String = g1
             .chars()
             .map(|c| c.to_ascii_lowercase())

@@ -1,0 +1,705 @@
+#!/usr/bin/env node
+/**
+ * Chassis anti-regression guardrails & monotonic ratchet gate (pure Node, zero Python).
+ *
+ * Enforces three hard invariants across the unified Rust workspace:
+ *   1. Production Mutex/RwLock/Condvar poison-panic guard (strict monotonic ratchet;
+ *      zero new `.lock()/.read()/.write()/.wait_timeout().unwrap()/.expect()` allowed).
+ *   2. Per-crate production `.unwrap()` baseline ratchet (strictly non-increasing).
+ *   3. `contracts/resource_policy_v1.json` class coverage (Principle 3: only
+ *      `unlimited` | `fixed` | `retention`) + zero tracked Python files regression gate.
+ *
+ * Usage:
+ *   node scripts/check_chassis_guardrails.mjs [--root DIR] [--baseline PATH] [--write-baseline] [--json]
+ */
+
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+export const BASELINE_FORMAT = "tofu.chassis-guardrails/v1";
+export const DEFAULT_BASELINE_REL = "docs/chassis_guardrails_baseline.json";
+const VALID_RESOURCE_CLASSES = new Set(["unlimited", "fixed", "retention"]);
+
+const EXCLUDED_DIR_NAMES = new Set([
+  "tests",
+  "benches",
+  "examples",
+  "target",
+  "vendor",
+  "node_modules",
+  ".git",
+]);
+
+export function isProductionRustFile(relPosixPath) {
+  if (!relPosixPath.endsWith(".rs")) return false;
+  if (relPosixPath.startsWith("packages/tofu-engine-e2e/")) return false;
+  const segments = relPosixPath.split("/");
+  for (let i = 0; i < segments.length - 1; i += 1) {
+    if (EXCLUDED_DIR_NAMES.has(segments[i])) return false;
+  }
+  const base = segments[segments.length - 1];
+  if (
+    base === "build.rs" ||
+    base === "tests.rs" ||
+    base === "test_support.rs" ||
+    base === "test_helpers.rs" ||
+    base === "fixtures.rs" ||
+    base.endsWith("_tests.rs") ||
+    base.endsWith("_test.rs") ||
+    base.startsWith("generated_") ||
+    base.endsWith("_generated.rs")
+  ) {
+    return false;
+  }
+  return segments.includes("src");
+}
+
+function isIdentChar(ch) {
+  return (
+    (ch >= "a" && ch <= "z") ||
+    (ch >= "A" && ch <= "Z") ||
+    (ch >= "0" && ch <= "9") ||
+    ch === "_"
+  );
+}
+
+/**
+ * Strip comments, string/raw-string/char literals, and `#[cfg(test)]` /
+ * `#[cfg(all(..., test, ...))]` / `#[test]` / `#[tokio::test]` items while
+ * preserving exact 1-based line numbers by replacing stripped content with
+ * spaces (retaining newlines).
+ */
+export function stripNonProductionRust(source) {
+  const n = source.length;
+  // Pass 1: mask comments & string/char literals with spaces (preserving \n),
+  // keeping raw source indices 1:1.
+  const masked = new Array(n);
+  let i = 0;
+  while (i < n) {
+    const ch = source[i];
+    const next = i + 1 < n ? source[i + 1] : "";
+
+    // Line comment
+    if (ch === "/" && next === "/") {
+      while (i < n && source[i] !== "\n") {
+        masked[i] = " ";
+        i += 1;
+      }
+      continue;
+    }
+
+    // Nested block comment
+    if (ch === "/" && next === "*") {
+      let depth = 1;
+      masked[i] = " ";
+      masked[i + 1] = " ";
+      i += 2;
+      while (i < n && depth > 0) {
+        if (source[i] === "/" && source[i + 1] === "*") {
+          depth += 1;
+          masked[i] = " ";
+          masked[i + 1] = " ";
+          i += 2;
+        } else if (source[i] === "*" && source[i + 1] === "/") {
+          depth -= 1;
+          masked[i] = " ";
+          masked[i + 1] = " ";
+          i += 2;
+        } else {
+          masked[i] = source[i] === "\n" ? "\n" : " ";
+          i += 1;
+        }
+      }
+      continue;
+    }
+
+    // Raw string literal: r"...", r#"..."#, br#"..."#, cr#"..."#
+    if (
+      (ch === "r" || ((ch === "b" || ch === "c") && next === "r")) &&
+      (i === 0 || !isIdentChar(source[i - 1]))
+    ) {
+      let j = ch === "r" ? i + 1 : i + 2;
+      let hashes = 0;
+      while (j < n && source[j] === "#") {
+        hashes += 1;
+        j += 1;
+      }
+      if (j < n && source[j] === '"') {
+        for (let k = i; k <= j; k += 1) masked[k] = " ";
+        i = j + 1;
+        while (i < n) {
+          if (source[i] === '"') {
+            let match = true;
+            for (let h = 0; h < hashes; h += 1) {
+              if (source[i + 1 + h] !== "#") {
+                match = false;
+                break;
+              }
+            }
+            if (match) {
+              for (let k = 0; k <= hashes; k += 1) masked[i + k] = " ";
+              i += hashes + 1;
+              break;
+            }
+          }
+          masked[i] = source[i] === "\n" ? "\n" : " ";
+          i += 1;
+        }
+        continue;
+      }
+    }
+
+    // Standard / byte string literal
+    if (ch === '"') {
+      masked[i] = " ";
+      i += 1;
+      while (i < n) {
+        if (source[i] === "\\") {
+          masked[i] = " ";
+          if (i + 1 < n) {
+            masked[i + 1] = source[i + 1] === "\n" ? "\n" : " ";
+          }
+          i += 2;
+          continue;
+        }
+        if (source[i] === '"') {
+          masked[i] = " ";
+          i += 1;
+          break;
+        }
+        masked[i] = source[i] === "\n" ? "\n" : " ";
+        i += 1;
+      }
+      continue;
+    }
+
+    // Char literal vs lifetime: `'x'` or `'\n'` or `'\u{...}'`
+    if (ch === "'") {
+      if (i + 2 < n && source[i + 1] === "\\") {
+        let j = i + 2;
+        while (j < n && source[j] !== "'" && source[j] !== "\n") j += 1;
+        if (j < n && source[j] === "'") {
+          for (let k = i; k <= j; k += 1) masked[k] = " ";
+          i = j + 1;
+          continue;
+        }
+      } else if (
+        i + 2 < n &&
+        source[i + 1] !== "'" &&
+        source[i + 1] !== "\n" &&
+        source[i + 2] === "'"
+      ) {
+        masked[i] = " ";
+        masked[i + 1] = " ";
+        masked[i + 2] = " ";
+        i += 3;
+        continue;
+      }
+    }
+
+    masked[i] = ch;
+    i += 1;
+  }
+
+  // Pass 2: mask out items annotated with `#[cfg(test)]`, `#[cfg(...test...)]`,
+  // `#[test]`, or `#[tokio::test...]`.
+  const code = masked.join("");
+  const out = masked.slice();
+  const isTestAttr = (attrBody) => {
+    const compact = attrBody.replace(/\s+/g, "");
+    if (compact === "test" || compact.endsWith("::test") || compact.includes("::test(")) {
+      return true;
+    }
+    if (compact.startsWith("cfg(") && compact.endsWith(")")) {
+      // Match `test` as a standalone cfg predicate token inside `cfg(...)`,
+      // excluding `not(test)`.
+      const inner = compact.slice(4, -1);
+      if (inner.includes("not(test)")) return false;
+      return /(^|[(,])test($|[),])/.test(inner);
+    }
+    return false;
+  };
+
+  let idx = 0;
+  while (idx < n) {
+    if (code[idx] === "#" && code[idx + 1] === "[") {
+      const attrStart = idx;
+      let j = idx + 2;
+      let bracketDepth = 1;
+      while (j < n && bracketDepth > 0) {
+        if (code[j] === "[") bracketDepth += 1;
+        else if (code[j] === "]") bracketDepth -= 1;
+        j += 1;
+      }
+      const attrBody = code.slice(attrStart + 2, j - 1);
+      if (isTestAttr(attrBody)) {
+        // Consume any subsequent stacked attributes `#[...]` before the annotated item.
+        let k = j;
+        while (k < n) {
+          while (k < n && /\s/.test(code[k])) k += 1;
+          if (code[k] === "#" && code[k + 1] === "[") {
+            let d = 1;
+            k += 2;
+            while (k < n && d > 0) {
+              if (code[k] === "[") d += 1;
+              else if (code[k] === "]") d -= 1;
+              k += 1;
+            }
+          } else {
+            break;
+          }
+        }
+        // Advance until either `;` (e.g. `mod tests;`) or the matching `{ ... }` block closes.
+        let parenDepth = 0;
+        let angleOrBracket = 0;
+        let end = k;
+        while (end < n) {
+          const c = code[end];
+          if (c === "(") parenDepth += 1;
+          else if (c === ")" && parenDepth > 0) parenDepth -= 1;
+          else if (c === "[") angleOrBracket += 1;
+          else if (c === "]" && angleOrBracket > 0) angleOrBracket -= 1;
+          else if (c === ";" && parenDepth === 0 && angleOrBracket === 0) {
+            end += 1;
+            break;
+          } else if (c === "{" && parenDepth === 0 && angleOrBracket === 0) {
+            let braceDepth = 1;
+            end += 1;
+            while (end < n && braceDepth > 0) {
+              if (code[end] === "{") braceDepth += 1;
+              else if (code[end] === "}") braceDepth -= 1;
+              end += 1;
+            }
+            break;
+          }
+          end += 1;
+        }
+        for (let m = attrStart; m < end; m += 1) {
+          if (out[m] !== "\n") out[m] = " ";
+        }
+        idx = end;
+        continue;
+      }
+      idx = j;
+      continue;
+    }
+    idx += 1;
+  }
+
+  return out.join("");
+}
+
+function indexToLine(text, index) {
+  let line = 1;
+  for (let i = 0; i < index; i += 1) {
+    if (text[i] === "\n") line += 1;
+  }
+  return line;
+}
+
+/**
+ * Scan one Rust source file's production code for:
+ *  - `lockPoison`: `.lock()/.read()/.write()/.wait()/.wait_timeout(...).unwrap()/.expect(`
+ *  - `unwraps`: `.unwrap()`
+ */
+export function scanRustSource(source, relPath) {
+  const prod = stripNonProductionRust(source);
+  const lockPoison = [];
+  const unwraps = [];
+
+  const lockRe =
+    /\.(?:(lock|read|write)\s*\(\s*\)|(wait|wait_timeout)\s*\([^;{}()]*\))\s*\.\s*(unwrap|expect)\s*\(/g;
+  for (const match of prod.matchAll(lockRe)) {
+    const line = indexToLine(prod, match.index ?? 0);
+    lockPoison.push({
+      file: relPath,
+      line,
+      method: match[1] ?? match[2],
+      panicOp: match[3],
+    });
+  }
+
+  const unwrapRe = /\.\s*unwrap\s*\(\s*\)/g;
+  for (const match of prod.matchAll(unwrapRe)) {
+    const line = indexToLine(prod, match.index ?? 0);
+    unwraps.push({
+      file: relPath,
+      line,
+    });
+  }
+
+  return { lockPoison, unwraps };
+}
+
+function listWorkspaceCrates(root) {
+  const cargoTomlPath = path.join(root, "Cargo.toml");
+  const text = fs.readFileSync(cargoTomlPath, "utf8");
+  const crates = [];
+  let inWorkspace = false;
+  let inMembers = false;
+  for (const rawLine of text.split("\n")) {
+    const line = rawLine.trim();
+    if (line.startsWith("[")) {
+      inWorkspace = line === "[workspace]";
+      inMembers = false;
+      continue;
+    }
+    if (inWorkspace && line.startsWith("members")) {
+      inMembers = true;
+    }
+    if (inMembers) {
+      for (const m of line.matchAll(/"([^"]+)"/g)) {
+        const rel = m[1].trim();
+        if (!rel) continue;
+        const manifestPath = path.join(root, rel, "Cargo.toml");
+        if (!fs.existsSync(manifestPath)) continue;
+        const manifest = fs.readFileSync(manifestPath, "utf8");
+        const nameMatch = manifest.match(/^\s*name\s*=\s*"([^"]+)"/m);
+        if (nameMatch) {
+          crates.push({ name: nameMatch[1], relPath: rel });
+        }
+      }
+      if (line.includes("]")) inMembers = false;
+    }
+  }
+  crates.sort((a, b) => a.name.localeCompare(b.name));
+  return crates;
+}
+
+function walkFiles(dir, root, out = []) {
+  if (!fs.existsSync(dir)) return out;
+  const entries = fs.readdirSync(dir, { withFileTypes: true });
+  entries.sort((a, b) => a.name.localeCompare(b.name));
+  for (const entry of entries) {
+    if (entry.isSymbolicLink()) continue;
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      if (EXCLUDED_DIR_NAMES.has(entry.name)) continue;
+      walkFiles(full, root, out);
+    } else if (entry.isFile()) {
+      out.push(path.relative(root, full).replace(/\\/g, "/"));
+    }
+  }
+  return out;
+}
+
+function findPythonFiles(root) {
+  // Prefer git ls-files when inside a Git checkout so untracked local trees
+  // (like gitignored promo/ or scratch) are never miscounted; fall back to
+  // filesystem walk for synthetic unit-test fixtures.
+  if (fs.existsSync(path.join(root, ".git"))) {
+    try {
+      const stdout = execFileSync(
+        "git",
+        ["-C", root, "ls-files", "--", "*.py", "*.pyc", "*.pyo"],
+        { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+      );
+      return stdout
+        .split("\n")
+        .map((s) => s.trim())
+        .filter(Boolean);
+    } catch {
+      // Fall through to filesystem walk.
+    }
+  }
+  const found = [];
+  const walk = (dir) => {
+    if (!fs.existsSync(dir)) return;
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (entry.isSymbolicLink()) continue;
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        if (
+          entry.name === ".git" ||
+          entry.name === "node_modules" ||
+          entry.name === "target" ||
+          entry.name === "data" ||
+          entry.name === "promo" ||
+          entry.name === "codex"
+        ) {
+          continue;
+        }
+        walk(full);
+      } else if (/\.(py|pyc|pyo)$/i.test(entry.name)) {
+        found.push(path.relative(root, full).replace(/\\/g, "/"));
+      }
+    }
+  };
+  walk(root);
+  found.sort();
+  return found;
+}
+
+export function validateResourcePolicy(root) {
+  const errors = [];
+  const policyPath = path.join(root, "contracts/resource_policy_v1.json");
+  if (!fs.existsSync(policyPath)) {
+    return ["missing contracts/resource_policy_v1.json"];
+  }
+  let doc;
+  try {
+    doc = JSON.parse(fs.readFileSync(policyPath, "utf8"));
+  } catch (err) {
+    return [`contracts/resource_policy_v1.json invalid JSON: ${err.message}`];
+  }
+  if (doc.contract_version !== "tofu.resource-policy/v1") {
+    errors.push(
+      `contracts/resource_policy_v1.json contract_version must be "tofu.resource-policy/v1"`,
+    );
+  }
+  if (!VALID_RESOURCE_CLASSES.has(doc.process_priority?.class)) {
+    errors.push(
+      `contracts/resource_policy_v1.json process_priority.class invalid: ${doc.process_priority?.class}`,
+    );
+  }
+  if (doc.runtime_parallelism?.class !== "unlimited") {
+    errors.push(
+      `contracts/resource_policy_v1.json runtime_parallelism.class must be "unlimited" (Principle 3)`,
+    );
+  }
+  const settings = doc.launch_settings;
+  if (!settings || typeof settings !== "object" || Array.isArray(settings)) {
+    errors.push("contracts/resource_policy_v1.json missing launch_settings object");
+  } else {
+    const keys = Object.keys(settings);
+    if (keys.length === 0) {
+      errors.push("contracts/resource_policy_v1.json launch_settings must not be empty");
+    }
+    for (const key of keys) {
+      const spec = settings[key];
+      if (!spec || typeof spec !== "object") {
+        errors.push(`launch_settings.${key} must be an object`);
+        continue;
+      }
+      if (!VALID_RESOURCE_CLASSES.has(spec.class)) {
+        errors.push(
+          `launch_settings.${key}.class must be one of unlimited|fixed|retention (got ${JSON.stringify(spec.class)})`,
+        );
+      }
+      if (typeof spec.policy_owner !== "string" || spec.policy_owner.trim().length === 0) {
+        errors.push(`launch_settings.${key} missing non-empty policy_owner`);
+      }
+      if (
+        !spec.defaults ||
+        typeof spec.defaults !== "object" ||
+        spec.defaults.personal === undefined ||
+        spec.defaults.distributed === undefined
+      ) {
+        errors.push(`launch_settings.${key} must declare personal and distributed defaults`);
+      }
+    }
+  }
+
+  const rsPolicyPath = path.join(root, "packages/tofu-manager/src/resource_policy.rs");
+  if (fs.existsSync(rsPolicyPath)) {
+    const rsText = fs.readFileSync(rsPolicyPath, "utf8");
+    if (!rsText.includes("contracts/resource_policy_v1.json")) {
+      errors.push(
+        "packages/tofu-manager/src/resource_policy.rs must embed contracts/resource_policy_v1.json as single source of truth",
+      );
+    }
+  }
+  return errors;
+}
+
+export function measureWorkspace(root) {
+  const crates = listWorkspaceCrates(root);
+  const unwrapCounts = {};
+  const lockPoisonCounts = {};
+  const unwrapLocations = {};
+  const lockPoisonLocations = {};
+
+  for (const crate of crates) {
+    const srcDir = path.join(root, crate.relPath, "src");
+    const files = walkFiles(srcDir, root).filter(isProductionRustFile);
+    let unwrapTotal = 0;
+    let lockTotal = 0;
+    const crateUnwraps = [];
+    const crateLocks = [];
+    for (const relPath of files) {
+      const source = fs.readFileSync(path.join(root, relPath), "utf8");
+      const { lockPoison, unwraps } = scanRustSource(source, relPath);
+      unwrapTotal += unwraps.length;
+      lockTotal += lockPoison.length;
+      crateUnwraps.push(...unwraps);
+      crateLocks.push(...lockPoison);
+    }
+    unwrapCounts[crate.name] = unwrapTotal;
+    lockPoisonCounts[crate.name] = lockTotal;
+    unwrapLocations[crate.name] = crateUnwraps;
+    lockPoisonLocations[crate.name] = crateLocks;
+  }
+
+  return {
+    crates: crates.map((c) => c.name),
+    unwrapCounts,
+    lockPoisonCounts,
+    unwrapLocations,
+    lockPoisonLocations,
+  };
+}
+
+export function evaluateGuardrails(root, baselinePath) {
+  const measured = measureWorkspace(root);
+  const errors = [];
+  const tightenHints = [];
+
+  if (!fs.existsSync(baselinePath)) {
+    errors.push(
+      `baseline file missing at ${path.relative(root, baselinePath)}; run: make guardrails-baseline`,
+    );
+  } else {
+    let baseline;
+    try {
+      baseline = JSON.parse(fs.readFileSync(baselinePath, "utf8"));
+    } catch (err) {
+      errors.push(`invalid baseline JSON: ${err.message}`);
+      baseline = null;
+    }
+    if (baseline) {
+      if (baseline.format !== BASELINE_FORMAT) {
+        errors.push(`baseline format must be ${BASELINE_FORMAT}`);
+      }
+      const baseLocks = baseline.lockPoison ?? {};
+      const baseUnwraps = baseline.unwrapCounts ?? {};
+
+      for (const crateName of measured.crates) {
+        const curLock = measured.lockPoisonCounts[crateName] ?? 0;
+        const maxLock = baseLocks[crateName] ?? 0;
+        if (curLock > maxLock) {
+          const sample = (measured.lockPoisonLocations[crateName] ?? [])
+            .slice(0, 10)
+            .map((loc) => `  - ${loc.file}:${loc.line} (.${loc.method}().${loc.panicOp}())`)
+            .join("\n");
+          errors.push(
+            `[lock-poison regression] crate \`${crateName}\` has ${curLock} production lock/condvar unwrap/expect(s) (baseline ceiling: ${maxLock}). Use \`.unwrap_or_else(|p| p.into_inner())\` or return a typed error:\n${sample}`,
+          );
+        } else if (curLock < maxLock) {
+          tightenHints.push(
+            `lockPoison.${crateName}: ${maxLock} -> ${curLock}`,
+          );
+        }
+
+        const curUnwrap = measured.unwrapCounts[crateName] ?? 0;
+        const maxUnwrap = baseUnwraps[crateName] ?? 0;
+        if (curUnwrap > maxUnwrap) {
+          const sample = (measured.unwrapLocations[crateName] ?? [])
+            .slice(0, 10)
+            .map((loc) => `  - ${loc.file}:${loc.line}`)
+            .join("\n");
+          errors.push(
+            `[unwrap-ratchet regression] crate \`${crateName}\` has ${curUnwrap} production \`.unwrap()\` call(s) (baseline ceiling: ${maxUnwrap}):\n${sample}`,
+          );
+        } else if (curUnwrap < maxUnwrap) {
+          tightenHints.push(
+            `unwrapCounts.${crateName}: ${maxUnwrap} -> ${curUnwrap}`,
+          );
+        }
+      }
+    }
+  }
+
+  errors.push(...validateResourcePolicy(root));
+
+  const pyFiles = findPythonFiles(root);
+  if (pyFiles.length > 0) {
+    errors.push(
+      `[zero-python regression] found ${pyFiles.length} tracked Python file(s) in Rust-only repo:\n` +
+        pyFiles.slice(0, 10).map((f) => `  - ${f}`).join("\n"),
+    );
+  }
+
+  return {
+    ok: errors.length === 0,
+    cratesScanned: measured.crates.length,
+    totalProductionUnwraps: Object.values(measured.unwrapCounts).reduce((a, b) => a + b, 0),
+    totalProductionLockPoison: Object.values(measured.lockPoisonCounts).reduce((a, b) => a + b, 0),
+    pythonFiles: pyFiles.length,
+    errors,
+    tightenHints,
+    measured,
+  };
+}
+
+export function writeBaseline(root, baselinePath) {
+  const measured = measureWorkspace(root);
+  const payload = {
+    format: BASELINE_FORMAT,
+    note: "Monotonic non-increasing production panic ratchet generated by `make guardrails-baseline`. Counts may only decrease; never raise ceilings without owner review.",
+    lockPoison: measured.lockPoisonCounts,
+    unwrapCounts: measured.unwrapCounts,
+  };
+  fs.mkdirSync(path.dirname(baselinePath), { recursive: true });
+  fs.writeFileSync(baselinePath, `${JSON.stringify(payload, null, 2)}\n`, "utf8");
+  return payload;
+}
+
+function main() {
+  const args = process.argv.slice(2);
+  let root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+  let baselineOverride = null;
+  let writeMode = false;
+  let jsonMode = false;
+
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (arg === "--root") {
+      root = path.resolve(args[++i] ?? "");
+    } else if (arg === "--baseline") {
+      baselineOverride = args[++i] ?? "";
+    } else if (arg === "--write-baseline") {
+      writeMode = true;
+    } else if (arg === "--json") {
+      jsonMode = true;
+    } else if (arg === "-h" || arg === "--help") {
+      console.log(
+        "Usage: node scripts/check_chassis_guardrails.mjs [--root DIR] [--baseline PATH] [--write-baseline] [--json]",
+      );
+      process.exit(0);
+    } else {
+      console.error(`unknown option: ${arg}`);
+      process.exit(2);
+    }
+  }
+
+  const baselinePath = baselineOverride
+    ? path.resolve(baselineOverride)
+    : path.join(root, DEFAULT_BASELINE_REL);
+
+  if (writeMode) {
+    const payload = writeBaseline(root, baselinePath);
+    const totalUnwraps = Object.values(payload.unwrapCounts).reduce((a, b) => a + b, 0);
+    const totalLocks = Object.values(payload.lockPoison).reduce((a, b) => a + b, 0);
+    console.log(
+      `wrote ${path.relative(root, baselinePath)} (${Object.keys(payload.unwrapCounts).length} crates, lockPoison=${totalLocks}, unwraps=${totalUnwraps})`,
+    );
+    process.exit(0);
+  }
+
+  const result = evaluateGuardrails(root, baselinePath);
+  if (jsonMode) {
+    const { measured: _measured, ...summary } = result;
+    console.log(JSON.stringify(summary, null, 2));
+  } else if (result.ok) {
+    console.log(
+      `chassis guardrails clean: ${result.cratesScanned} crates, lockPoison=${result.totalProductionLockPoison}, unwraps=${result.totalProductionUnwraps}, pythonFiles=0, resourcePolicy=ok`,
+    );
+    for (const hint of result.tightenHints) {
+      console.log(`tighten ${DEFAULT_BASELINE_REL}: ${hint}`);
+    }
+  } else {
+    for (const err of result.errors) {
+      console.error(err);
+    }
+  }
+  process.exit(result.ok ? 0 : 1);
+}
+
+const isMain =
+  process.argv[1] &&
+  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+if (isMain) {
+  main();
+}

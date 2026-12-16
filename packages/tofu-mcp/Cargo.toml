@@ -3,12 +3,8 @@ name = "tofu-mcp"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-description = "Native MCP client and `tofu-mcp-host` over rmcp."
+description = "Native MCP client and `tofu-mcp-host` library over rmcp (served via the `tofu-server` multicall binary)."
 publish = false
-
-[[bin]]
-name = "tofu-mcp-host"
-path = "src/main.rs"
 
 [features]
 default = ["native-network"]

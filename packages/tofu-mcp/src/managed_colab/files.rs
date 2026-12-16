@@ -160,7 +160,7 @@ impl<'a> Connection<'a> {
         let mut source = tokio::fs::File::from_std(source);
         let mut digest = Sha256::new();
         let mut remaining = bytes;
-        let mut piece = vec![0; usize::try_from(bytes.min(GOOGLE_CHUNK_BYTES as u64)).unwrap()];
+        let mut piece = vec![0; bytes.min(GOOGLE_CHUNK_BYTES as u64) as usize];
         for index in 1u64.. {
             let length = remaining.min(GOOGLE_CHUNK_BYTES as u64) as usize;
             source

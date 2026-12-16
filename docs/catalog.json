@@ -678,6 +678,10 @@
       "generator": "packages/tofu-xtask/src/docs_paths.rs"
     },
     {
+      "path": "docs/chassis_guardrails_baseline.json",
+      "generator": "scripts/check_chassis_guardrails.mjs"
+    },
+    {
       "path": "contracts/generated/file_receipts_v1.json",
       "generator": "packages/tofu-xtask/src/schema_ts.rs"
     },

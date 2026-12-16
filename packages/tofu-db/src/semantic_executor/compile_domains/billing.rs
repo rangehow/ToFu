@@ -316,8 +316,8 @@ pub(in super::super) fn compile_billing(
         "billing.payment.record" => {
             let provider = text("provider", 100, true)?;
             let provider_id = text("provider_id", 300, false)?;
-            let payload_json = serde_json::to_vec(&Value::Object(payload.clone()))
-                .map_err(|_| SemanticExecutionError::InvalidPayload)?;
+            let payload_json =
+                serde_json::to_vec(&payload).map_err(|_| SemanticExecutionError::InvalidPayload)?;
             (
                 vec![TransactionIrStep::BillingPaymentRecord {
                     provider,
@@ -332,8 +332,8 @@ pub(in super::super) fn compile_billing(
         }
         "billing.payment.bind" => {
             let payment_id = text("payment_id", 200, true)?;
-            let payload_json = serde_json::to_vec(&Value::Object(payload.clone()))
-                .map_err(|_| SemanticExecutionError::InvalidPayload)?;
+            let payload_json =
+                serde_json::to_vec(&payload).map_err(|_| SemanticExecutionError::InvalidPayload)?;
             (
                 vec![TransactionIrStep::BillingPaymentBind {
                     payment_id,
@@ -346,8 +346,8 @@ pub(in super::super) fn compile_billing(
         }
         "billing.payment.settle" => {
             let payment_id = text("payment_id", 200, true)?;
-            let payload_json = serde_json::to_vec(&Value::Object(payload.clone()))
-                .map_err(|_| SemanticExecutionError::InvalidPayload)?;
+            let payload_json =
+                serde_json::to_vec(&payload).map_err(|_| SemanticExecutionError::InvalidPayload)?;
             (
                 vec![TransactionIrStep::BillingPaymentSettle {
                     payment_id,

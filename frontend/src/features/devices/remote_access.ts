@@ -2,9 +2,11 @@
  *
  * Lets owners expose an intranet/campus ToFu server cleanly to phones and
  * external laptops via Cloudflare Quick Tunnel (zero-account, auto-install
- * `cloudflared`, campus-friendly HTTP/2), Cloudflare Named Tunnel, Tailscale,
- * FRP (`frpc`), or an existing custom public URL—always with token auth
- * enforced and 1-scan mobile QR login + instant revocation.
+ * `cloudflared`, campus-friendly HTTP/2, smart direct fallback on HTTP 429),
+ * Cloudflare Named Tunnel, zero-root userspace Tailscale (auto-install +
+ * QR login + mobile client download QR), FRP (`frpc`, auto-install), custom
+ * public URL, or same-Wi-Fi LAN direct QR—always with token auth enforced and
+ * 1-scan mobile QR login + instant revocation.
  */
 import { request as transportRequest, resolvePath } from '../../api/transport';
 import { t } from '../../i18n';
@@ -14,11 +16,13 @@ import { el } from './dom';
 
 export type TunnelProvider = 'cloudflare_quick' | 'cloudflare_named' | 'tailscale' | 'frp' | 'custom_url';
 export type CloudflareProtocol = 'http2' | 'auto' | 'quic';
+export type RemoteAccessBinary = 'cloudflared' | 'tailscale' | 'frpc';
 
 export interface RemoteAccessConfigView {
   provider: TunnelProvider;
   auto_start: boolean;
   cloudflare_protocol: CloudflareProtocol;
+  direct_mode?: boolean;
   custom_public_url?: string | null;
   has_cloudflare_token: boolean;
   frp_server_addr?: string | null;
@@ -30,12 +34,16 @@ export interface RemoteAccessConfigView {
 }
 
 export interface TunnelRuntimeSnapshot {
-  state: 'stopped' | 'starting' | 'running' | 'error';
+  state: 'stopped' | 'starting' | 'needs_auth' | 'running' | 'error';
   provider: TunnelProvider;
   public_url?: string | null;
   public_host?: string | null;
   started_at_ms?: number | null;
+  auth_url?: string | null;
+  auth_qr?: string | null;
   last_error?: string | null;
+  last_error_code?: string | null;
+  egress_mode?: string | null;
   recent_logs?: string[];
 }
 
@@ -48,10 +56,33 @@ export interface BinaryStatus {
 
 export interface TailscaleProbe {
   installed: boolean;
+  daemon_installed?: boolean;
   running: boolean;
+  managed_userspace?: boolean;
+  backend_state?: string | null;
+  auth_url?: string | null;
   dns_name?: string | null;
   tailscale_ip?: string | null;
   suggested_url?: string | null;
+}
+
+export interface AppDownloadQr {
+  url: string;
+  qr?: string | null;
+}
+
+export interface TailscaleAppQrs {
+  universal: AppDownloadQr;
+  ios: AppDownloadQr;
+  android: AppDownloadQr;
+}
+
+export interface LanConnectPayload {
+  url: string;
+  ip: string;
+  deep_link: string;
+  web_qr?: string | null;
+  app_qr?: string | null;
 }
 
 export interface MobileTokenSummary {
@@ -76,9 +107,13 @@ export interface RemoteAccessStatus {
   runtime: TunnelRuntimeSnapshot;
   binaries: {
     cloudflared: BinaryStatus;
+    tailscale?: BinaryStatus;
     frpc: BinaryStatus;
   };
   tailscale: TailscaleProbe;
+  tailscale_app_qrs?: TailscaleAppQrs | null;
+  lan?: LanConnectPayload | null;
+  proxy_configured?: boolean;
   local_port: number;
   auth_mode: string;
   tunnel_auth_enforced: boolean;
@@ -94,6 +129,7 @@ export interface RemoteAccessConfigPayload {
   provider?: TunnelProvider;
   auto_start?: boolean;
   cloudflare_protocol?: CloudflareProtocol;
+  direct_mode?: boolean;
   custom_public_url?: string | null;
   cloudflare_token?: string;
   clear_cloudflare_token?: boolean;
@@ -108,6 +144,7 @@ export interface RemoteAccessConfigPayload {
 export interface RemoteAccessStartPayload {
   provider?: TunnelProvider;
   cloudflare_protocol?: CloudflareProtocol;
+  direct_mode?: boolean;
   custom_public_url?: string;
 }
 
@@ -129,12 +166,14 @@ export interface MobileLinkResult {
   app_qr?: string | null;
 }
 
-const PROVIDERS: ReadonlyArray<{ id: TunnelProvider; labelKey:
-  | 'devicesPage.remote.provider.cfQuick'
-  | 'devicesPage.remote.provider.cfNamed'
-  | 'devicesPage.remote.provider.tailscale'
-  | 'devicesPage.remote.provider.frp'
-  | 'devicesPage.remote.provider.custom';
+const PROVIDERS: ReadonlyArray<{
+  id: TunnelProvider;
+  labelKey:
+    | 'devicesPage.remote.provider.cfQuick'
+    | 'devicesPage.remote.provider.cfNamed'
+    | 'devicesPage.remote.provider.tailscale'
+    | 'devicesPage.remote.provider.frp'
+    | 'devicesPage.remote.provider.custom';
 }> = [
   { id: 'cloudflare_quick', labelKey: 'devicesPage.remote.provider.cfQuick' },
   { id: 'cloudflare_named', labelKey: 'devicesPage.remote.provider.cfNamed' },
@@ -145,6 +184,24 @@ const PROVIDERS: ReadonlyArray<{ id: TunnelProvider; labelKey:
 
 export interface OpenRemoteAccessOptions {
   openNetworkSettings?: () => void;
+}
+
+function providerLabel(id: TunnelProvider): string {
+  const found = PROVIDERS.find((p) => p.id === id);
+  return found ? t(found.labelKey) : id;
+}
+
+function isRateLimitedRuntime(rt: TunnelRuntimeSnapshot | undefined): boolean {
+  if (!rt || rt.state !== 'error') return false;
+  if (rt.last_error_code === 'quick_tunnel_rate_limited') return true;
+  if (rt.provider !== 'cloudflare_quick') return false;
+  const hay = [rt.last_error || '', ...(rt.recent_logs || [])].join('\n').toLowerCase();
+  return (
+    hay.includes('status 429')
+    || hay.includes('status code 429')
+    || hay.includes('http 429')
+    || hay.includes('429 too many requests')
+  );
 }
 
 export function openRemoteAccess(
@@ -165,7 +222,7 @@ export function openRemoteAccess(
   let status: RemoteAccessStatus | undefined;
   let loading = false;
   let busy = false;
-  let installing = false;
+  let installingBinary: RemoteAccessBinary | null = null;
   let pollTimer: number | null = null;
   let error = '';
   let infoNotice = '';
@@ -173,6 +230,7 @@ export function openRemoteAccess(
   // Editable form state synced from server config
   let provider: TunnelProvider = 'cloudflare_quick';
   let cfProtocol: CloudflareProtocol = 'http2';
+  let directMode = false;
   let customUrlInput = '';
   let cfTokenInput = '';
   let frpAddrInput = '';
@@ -183,7 +241,11 @@ export function openRemoteAccess(
   let mobileLabelInput = 'My Phone';
   let mobileTtlDays = 30;
   let latestMobileLink: MobileLinkResult | null = null;
-  let qrTab: 'browser' | 'app' = 'browser';
+  let latestLanMobileLink: MobileLinkResult | null = null;
+  let qrTab: 'browser' | 'app' | 'lan' = 'browser';
+  let tailscaleAppPlatform: 'universal' | 'ios' | 'android' = 'universal';
+  let lanQrFocused = false;
+  let focusNamedTokenNext = false;
 
   // Owner public-access credentials inline editor state
   let credFormOpen = false;
@@ -209,6 +271,7 @@ export function openRemoteAccess(
   function syncFormFromStatus(next: RemoteAccessStatus): void {
     provider = next.config.provider;
     cfProtocol = next.config.cloudflare_protocol;
+    directMode = Boolean(next.config.direct_mode);
     customUrlInput = next.config.custom_public_url ?? '';
     frpAddrInput = next.config.frp_server_addr ?? '';
     frpPortInput = String(next.config.frp_server_port ?? 7000);
@@ -234,8 +297,8 @@ export function openRemoteAccess(
       status = next;
       if (firstLoad || syncForm) syncFormFromStatus(next);
       clearPoll();
-      if (next.runtime.state === 'starting') {
-        pollTimer = window.setTimeout(() => { void load(false); }, 1800);
+      if (next.runtime.state === 'starting' || next.runtime.state === 'needs_auth') {
+        pollTimer = window.setTimeout(() => { void load(false); }, 2000);
       }
     } catch (err) {
       if (controller.signal.aborted) return;
@@ -251,6 +314,7 @@ export function openRemoteAccess(
     const payload: RemoteAccessConfigPayload = {
       provider,
       cloudflare_protocol: cfProtocol,
+      ...(provider === 'cloudflare_quick' || directMode ? { direct_mode: directMode } : {}),
       custom_public_url: customUrlInput.trim() || null,
     };
     if (cfTokenInput.trim()) payload.cloudflare_token = cfTokenInput.trim();
@@ -267,22 +331,30 @@ export function openRemoteAccess(
     return true;
   }
 
-  async function handleStart(): Promise<void> {
+  async function handleStart(directOverride?: boolean): Promise<void> {
     if (!client.startRemoteAccess) return;
+    if (typeof directOverride === 'boolean') {
+      directMode = directOverride;
+    }
     busy = true;
     error = '';
     infoNotice = '';
     latestMobileLink = null;
+    lanQrFocused = false;
     render();
     try {
       await saveConfig();
-      const res = await client.startRemoteAccess({
+      const startPayload: RemoteAccessStartPayload = {
         provider,
         cloudflare_protocol: cfProtocol,
+        ...(provider === 'cloudflare_quick' && directMode ? { direct_mode: true } : {}),
         ...(customUrlInput.trim() ? { custom_public_url: customUrlInput.trim() } : {}),
-      });
+      };
+      const res = await client.startRemoteAccess(startPayload);
       if (res.runtime.public_url) {
         toast(t('devicesPage.remote.startedToast'), { variant: 'success' });
+      } else if (res.runtime.state === 'needs_auth' && res.runtime.auth_url) {
+        toast(t('devicesPage.remote.tailscaleAuthToast'), { variant: 'info' });
       }
       onChanged?.();
       await load(false);
@@ -313,18 +385,36 @@ export function openRemoteAccess(
     }
   }
 
-  async function handleInstallCloudflared(autoStartAfter = false): Promise<void> {
-    if (!client.installCloudflared) return;
-    installing = true;
+  async function handleInstallBinary(
+    binary: RemoteAccessBinary,
+    autoStartAfter = false,
+  ): Promise<void> {
+    const canRun = client.installRemoteBinary
+      || (binary === 'cloudflared' && client.installCloudflared);
+    if (!canRun) return;
+    installingBinary = binary;
     error = '';
-    infoNotice = t('devicesPage.remote.installingCloudflared');
+    infoNotice = binary === 'tailscale'
+      ? t('devicesPage.remote.installingTailscale')
+      : binary === 'frpc'
+        ? t('devicesPage.remote.installingFrpc')
+        : t('devicesPage.remote.installingCloudflared');
     render();
     let shouldStart = false;
     try {
-      const res = await client.installCloudflared();
+      const res = client.installRemoteBinary
+        ? await client.installRemoteBinary(binary)
+        : await client.installCloudflared!();
       if (res.status === 'installed' || res.status === 'already') {
         infoNotice = '';
-        toast(t('devicesPage.remote.installedCloudflared'), { variant: 'success' });
+        toast(
+          binary === 'tailscale'
+            ? t('devicesPage.remote.installedTailscale')
+            : binary === 'frpc'
+              ? t('devicesPage.remote.installedFrpc')
+              : t('devicesPage.remote.installedCloudflared'),
+          { variant: 'success' },
+        );
         await load(false);
         shouldStart = autoStartAfter && !controller.signal.aborted;
       } else {
@@ -335,7 +425,7 @@ export function openRemoteAccess(
       infoNotice = '';
       error = err instanceof Error ? err.message : String(err);
     } finally {
-      installing = false;
+      installingBinary = null;
       if (!controller.signal.aborted) render();
     }
     if (shouldStart) {
@@ -343,21 +433,32 @@ export function openRemoteAccess(
     }
   }
 
-  async function handleMintMobileLink(copyImmediately = false): Promise<void> {
+  async function handleMintMobileLink(
+    copyImmediately = false,
+    explicitTargetUrl?: string,
+  ): Promise<void> {
     if (!client.mintMobileLink) return;
     busy = true;
     error = '';
     render();
     try {
-      const activeUrl = status?.connect?.url?.trim() || status?.runtime.public_url?.trim() || undefined;
-      latestMobileLink = await client.mintMobileLink({
+      const targetUrl = explicitTargetUrl?.trim()
+        || status?.connect?.url?.trim()
+        || status?.runtime.public_url?.trim()
+        || undefined;
+      const minted = await client.mintMobileLink({
         label: mobileLabelInput.trim() || 'Phone',
         ttl_days: mobileTtlDays,
-        ...(activeUrl ? { url: activeUrl } : {}),
+        ...(targetUrl ? { url: targetUrl } : {}),
       });
-      qrTab = 'browser';
-      if (copyImmediately && latestMobileLink?.login_url) {
-        copyWithToast(latestMobileLink.login_url);
+      if (explicitTargetUrl) {
+        latestLanMobileLink = minted;
+      } else {
+        latestMobileLink = minted;
+        qrTab = 'browser';
+      }
+      if (copyImmediately && minted?.login_url) {
+        copyWithToast(minted.login_url);
       } else {
         toast(t('devicesPage.remote.mobileQrReady'), { variant: 'success' });
       }
@@ -433,8 +534,287 @@ export function openRemoteAccess(
     );
   }
 
+  function renderHeroStatusCard(st: RemoteAccessStatus): HTMLElement {
+    const rt = st.runtime;
+    const rateLimited = isRateLimitedRuntime(rt);
+    const liveUrl = st.connect?.url || rt.public_url || '';
+    const visualState = rateLimited
+      ? 'rate_limited'
+      : rt.state === 'running' && liveUrl
+        ? 'running'
+        : rt.state === 'needs_auth'
+          ? 'needs_auth'
+          : rt.state === 'starting'
+            ? 'starting'
+            : rt.state === 'error'
+              ? 'error'
+              : 'stopped';
+
+    const hero = el('section', 'rh-remote__hero');
+    hero.dataset.state = visualState;
+
+    const topRow = el('div', 'rh-remote__hero-head');
+    const titleGroup = el('div', 'rh-remote__hero-title');
+
+    if (visualState === 'starting') {
+      titleGroup.append(createSpinner({ size: 'sm', label: t('devicesPage.remote.statusStarting') }));
+    } else {
+      const dot = el('span', 'rh-remote__status-dot');
+      dot.dataset.state = visualState;
+      titleGroup.append(dot);
+    }
+
+    const statusBadgeText = visualState === 'running'
+      ? t('devicesPage.remote.statusLive')
+      : visualState === 'starting'
+        ? t('devicesPage.remote.statusStarting')
+        : visualState === 'needs_auth'
+          ? t('devicesPage.remote.statusNeedsAuth')
+          : visualState === 'rate_limited'
+            ? t('devicesPage.remote.statusRateLimited')
+            : visualState === 'error'
+              ? t('devicesPage.remote.statusError')
+              : t('devicesPage.remote.statusStopped');
+
+    titleGroup.append(
+      el('strong', 'rh-remote__hero-state', statusBadgeText),
+      el('span', 'rh-remote__mode-chip', providerLabel(rt.state === 'stopped' ? provider : rt.provider)),
+    );
+    if (rt.egress_mode === 'direct_fallback' && visualState === 'running') {
+      titleGroup.append(el('span', 'rh-remote__mode-chip', t('devicesPage.remote.directFallbackBadge')));
+    }
+
+    const headActions = el('div', 'rh-remote__hero-actions');
+    if (visualState === 'running' && liveUrl) {
+      headActions.append(createButton({
+        label: t('devicesPage.wizard.copy'),
+        variant: 'secondary',
+        size: 'sm',
+        onClick: () => copyWithToast(liveUrl),
+      }));
+    }
+    if (rt.state === 'running' || rt.state === 'starting' || rt.state === 'needs_auth') {
+      headActions.append(createButton({
+        label: t('devicesPage.remote.stopTunnel'),
+        variant: 'danger',
+        size: 'sm',
+        disabled: busy,
+        onClick: () => { void handleStop(); },
+      }));
+    }
+    topRow.append(titleGroup, headActions);
+    hero.append(topRow);
+
+    if (visualState === 'running' && liveUrl) {
+      const urlLine = el('div', 'rh-remote__hero-url');
+      urlLine.append(
+        el('code', 'rh-colab__uri', liveUrl),
+        el('span', 'devices-muted', t('devicesPage.remote.authProtectedNote')),
+      );
+      hero.append(urlLine);
+    } else if (visualState === 'starting') {
+      hero.append(el('p', 'rh-remote__hero-sub', t('devicesPage.remote.startingTunnel')));
+    } else if (visualState === 'needs_auth') {
+      hero.append(el('p', 'rh-remote__hero-sub', t('devicesPage.remote.tailscaleAuthSub')));
+    } else if (visualState === 'stopped') {
+      hero.append(el('p', 'rh-remote__hero-sub', t('devicesPage.remote.introLead')));
+    }
+
+    // Two-step clarity strip: 1. Server Tunnel -> 2. Phone Connect
+    const step1Done = visualState === 'running';
+    const steps = el('div', 'rh-remote__steps');
+    const step1 = el('span', `rh-remote__step-pill${step1Done ? ' is-done' : ' is-current'}`);
+    step1.textContent = t('devicesPage.remote.step1Title');
+    const arrow = el('span', 'rh-remote__step-arrow', '→');
+    const step2 = el('span', `rh-remote__step-pill${step1Done ? ' is-current' : ''}`);
+    step2.textContent = t('devicesPage.remote.step2Title');
+    steps.append(step1, arrow, step2);
+    hero.append(steps);
+
+    return hero;
+  }
+
+  function renderTailscaleAuthQrCard(st: RemoteAccessStatus): HTMLElement | null {
+    const authUrl = st.runtime.auth_url || st.tailscale.auth_url;
+    if (st.runtime.state !== 'needs_auth' || !authUrl) return null;
+
+    const card = el('section', 'rh-colab__step rh-remote__auth-card');
+    card.append(
+      el('strong', '', t('devicesPage.remote.tailscaleAuthTitle')),
+      el('p', 'rh-colab__lead', t('devicesPage.remote.tailscaleAuthHint')),
+    );
+
+    const panel = el('div', 'rh-remote__qr-panel');
+    if (st.runtime.auth_qr) {
+      const img = document.createElement('img');
+      img.src = st.runtime.auth_qr;
+      img.alt = t('devicesPage.remote.tailscaleAuthQrAlt');
+      img.className = 'rh-remote__qr-img';
+      panel.append(img);
+    }
+    const meta = el('div', 'rh-remote__qr-meta');
+    const urlLink = document.createElement('a');
+    urlLink.href = authUrl;
+    urlLink.target = '_blank';
+    urlLink.rel = 'noopener noreferrer';
+    urlLink.className = 'rh-colab__ext-link';
+    urlLink.textContent = authUrl;
+
+    const actions = el('div', 'rh-colab__actions');
+    actions.append(
+      createButton({
+        label: t('devicesPage.remote.copyAuthLink'),
+        variant: 'secondary',
+        size: 'sm',
+        onClick: () => copyWithToast(authUrl),
+      }),
+      createButton({
+        label: t('devicesPage.colab.refresh'),
+        variant: 'ghost',
+        size: 'sm',
+        disabled: busy,
+        onClick: () => { void load(false); },
+      }),
+    );
+    meta.append(urlLink, actions);
+    panel.append(meta);
+    card.append(panel);
+    return card;
+  }
+
+  function renderRateLimitCard(st: RemoteAccessStatus): HTMLElement | null {
+    if (!isRateLimitedRuntime(st.runtime)) return null;
+    const card = el('section', 'rh-colab__step rh-remote__rate-limit-card');
+    card.setAttribute('role', 'alert');
+
+    const attemptedDirect = st.runtime.egress_mode === 'direct_fallback' || st.runtime.egress_mode === 'direct';
+    card.append(
+      el('strong', 'rh-remote__rate-limit-title', t('devicesPage.remote.rateLimitTitle')),
+      el(
+        'p',
+        'rh-colab__lead',
+        attemptedDirect
+          ? t('devicesPage.remote.rateLimitExplainAfterDirect')
+          : t('devicesPage.remote.rateLimitExplain'),
+      ),
+    );
+
+    const actions = el('div', 'rh-remote__recovery-actions');
+    actions.append(
+      createButton({
+        label: attemptedDirect
+          ? t('devicesPage.remote.rateLimitRetryAfterWait')
+          : t('devicesPage.remote.rateLimitRetryDirect'),
+        variant: 'primary',
+        size: 'sm',
+        disabled: busy || installingBinary !== null,
+        onClick: () => {
+          provider = 'cloudflare_quick';
+          void handleStart(true);
+        },
+      }),
+      createButton({
+        label: t('devicesPage.remote.rateLimitSwitchNamed'),
+        variant: 'secondary',
+        size: 'sm',
+        disabled: busy,
+        onClick: () => {
+          provider = 'cloudflare_named';
+          lanQrFocused = false;
+          focusNamedTokenNext = true;
+          render();
+        },
+      }),
+      createButton({
+        label: t('devicesPage.remote.rateLimitSwitchTailscale'),
+        variant: 'secondary',
+        size: 'sm',
+        disabled: busy,
+        onClick: () => {
+          provider = 'tailscale';
+          lanQrFocused = false;
+          render();
+        },
+      }),
+      createButton({
+        label: t('devicesPage.remote.rateLimitShowLanQr'),
+        variant: 'secondary',
+        size: 'sm',
+        disabled: busy,
+        onClick: () => {
+          qrTab = 'lan';
+          lanQrFocused = true;
+          render();
+        },
+      }),
+    );
+    card.append(actions);
+    return card;
+  }
+
+  function renderTailscaleMobileDownloadCard(st: RemoteAccessStatus): HTMLElement | null {
+    const qrs = st.tailscale_app_qrs;
+    if (!qrs) return null;
+    const activeQr = qrs[tailscaleAppPlatform] || qrs.universal;
+    const card = el('div', 'rh-remote__app-download-card');
+    const head = el('div', 'rh-remote__app-download-head');
+    head.append(
+      el('strong', '', t('devicesPage.remote.tailscaleMobileAppTitle')),
+      el('span', 'devices-muted', t('devicesPage.remote.tailscaleMobileAppHint')),
+    );
+
+    const tabs = el('div', 'rh-colab__spec-pills');
+    const platforms: Array<{ id: 'universal' | 'ios' | 'android'; label: string }> = [
+      { id: 'universal', label: t('devicesPage.remote.platformUniversal') },
+      { id: 'ios', label: 'iOS App Store' },
+      { id: 'android', label: 'Android' },
+    ];
+    for (const item of platforms) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = tailscaleAppPlatform === item.id
+        ? 'rh-colab__spec-pill rh-colab__spec-pill--active'
+        : 'rh-colab__spec-pill';
+      btn.textContent = item.label;
+      btn.addEventListener('click', () => {
+        tailscaleAppPlatform = item.id;
+        render();
+      });
+      tabs.append(btn);
+    }
+
+    const panel = el('div', 'rh-remote__qr-panel');
+    if (activeQr.qr) {
+      const img = document.createElement('img');
+      img.src = activeQr.qr;
+      img.alt = t('devicesPage.remote.tailscaleMobileQrAlt');
+      img.className = 'rh-remote__qr-img';
+      panel.append(img);
+    }
+    const meta = el('div', 'rh-remote__qr-meta');
+    const ext = document.createElement('a');
+    ext.href = activeQr.url;
+    ext.target = '_blank';
+    ext.rel = 'noopener noreferrer';
+    ext.className = 'rh-colab__ext-link';
+    ext.textContent = activeQr.url;
+    meta.append(
+      ext,
+      createButton({
+        label: t('devicesPage.wizard.copy'),
+        variant: 'ghost',
+        size: 'sm',
+        onClick: () => copyWithToast(activeQr.url),
+      }),
+    );
+    panel.append(meta);
+    card.append(head, tabs, panel);
+    return card;
+  }
+
   function renderProviderBody(st: RemoteAccessStatus): HTMLElement {
     const box = el('div', 'rh-colab__step');
+    const installing = installingBinary !== null;
     if (provider === 'cloudflare_quick') {
       box.append(el('p', 'rh-colab__lead', t('devicesPage.remote.cfQuickDesc')));
       if (st.binaries.cloudflared.installed) {
@@ -455,15 +835,33 @@ export function openRemoteAccess(
         protoRow.append(pill);
       }
       box.append(protoRow);
+
+      // Egress policy selector: Auto (proxy -> direct fallback on 429) vs Direct (bypass proxy)
+      const egressRow = el('div', 'rh-colab__spec-pills');
+      const autoPill = document.createElement('button');
+      autoPill.type = 'button';
+      autoPill.className = !directMode ? 'rh-colab__spec-pill rh-colab__spec-pill--active' : 'rh-colab__spec-pill';
+      autoPill.textContent = t('devicesPage.remote.egressAuto');
+      autoPill.addEventListener('click', () => { directMode = false; render(); });
+
+      const directPill = document.createElement('button');
+      directPill.type = 'button';
+      directPill.className = directMode ? 'rh-colab__spec-pill rh-colab__spec-pill--active' : 'rh-colab__spec-pill';
+      directPill.textContent = t('devicesPage.remote.egressDirect');
+      directPill.addEventListener('click', () => { directMode = true; render(); });
+      egressRow.append(autoPill, directPill);
+      box.append(egressRow);
     } else if (provider === 'cloudflare_named') {
       box.append(el('p', 'rh-colab__lead', t('devicesPage.remote.cfNamedDesc')));
       if (!st.binaries.cloudflared.installed) {
         box.append(createButton({
-          label: installing ? t('devicesPage.remote.installingShort') : t('devicesPage.remote.installCloudflaredBtn'),
+          label: installingBinary === 'cloudflared'
+            ? t('devicesPage.remote.installingShort')
+            : t('devicesPage.remote.installCloudflaredBtn'),
           variant: 'secondary',
           size: 'sm',
-          disabled: installing || busy,
-          onClick: () => { void handleInstallCloudflared(); },
+          disabled: installing || busy || !st.binaries.cloudflared.auto_install_supported,
+          onClick: () => { void handleInstallBinary('cloudflared', false); },
         }));
       }
       const tokField = el('label', 'rh-colab__field');
@@ -477,6 +875,10 @@ export function openRemoteAccess(
       tokIn.value = cfTokenInput;
       tokIn.addEventListener('input', () => { cfTokenInput = tokIn.value; });
       tokField.append(tokIn);
+      if (focusNamedTokenNext) {
+        focusNamedTokenNext = false;
+        queueMicrotask(() => tokIn.focus());
+      }
 
       const urlField = el('label', 'rh-colab__field');
       urlField.append(el('span', 'rh-colab__field-label', t('devicesPage.remote.publicUrlLabel')));
@@ -491,21 +893,44 @@ export function openRemoteAccess(
     } else if (provider === 'tailscale') {
       box.append(el('p', 'rh-colab__lead', t('devicesPage.remote.tailscaleDesc')));
       const tsInfo = el('div', 'rh-colab__meta-line devices-muted');
-      if (!st.tailscale.installed) {
-        tsInfo.textContent = t('devicesPage.remote.tailscaleNotInstalled');
-      } else if (!st.tailscale.running) {
-        tsInfo.textContent = t('devicesPage.remote.tailscaleNotRunning');
-      } else {
+      const tsBin = st.binaries.tailscale;
+      if (st.tailscale.running) {
         tsInfo.append(
           el('span', '', t('devicesPage.remote.tailscaleReady')),
           el('code', '', st.tailscale.suggested_url || st.tailscale.tailscale_ip || ''),
         );
+      } else if (st.tailscale.installed && (st.tailscale.daemon_installed || tsBin?.installed)) {
+        tsInfo.textContent = t('devicesPage.remote.tailscaleReadyForQrAuth');
+      } else if (tsBin?.auto_install_supported) {
+        tsInfo.textContent = t('devicesPage.remote.tailscaleAutoInstallHint');
+      } else if (st.tailscale.installed) {
+        tsInfo.textContent = t('devicesPage.remote.tailscaleNotRunning');
+      } else {
+        tsInfo.textContent = t('devicesPage.remote.tailscaleNotInstalled');
       }
       box.append(tsInfo);
+      const mobileDownloadCard = renderTailscaleMobileDownloadCard(st);
+      if (mobileDownloadCard) box.append(mobileDownloadCard);
     } else if (provider === 'frp') {
       box.append(el('p', 'rh-colab__lead', t('devicesPage.remote.frpDesc')));
       if (!st.binaries.frpc.installed) {
-        box.append(el('p', 'devices-muted', t('devicesPage.remote.frpcMissingHint')));
+        if (st.binaries.frpc.auto_install_supported) {
+          box.append(createButton({
+            label: installingBinary === 'frpc'
+              ? t('devicesPage.remote.installingShort')
+              : t('devicesPage.remote.installFrpcBtn'),
+            variant: 'secondary',
+            size: 'sm',
+            disabled: installing || busy,
+            onClick: () => { void handleInstallBinary('frpc', false); },
+          }));
+        } else {
+          box.append(el('p', 'devices-muted', t('devicesPage.remote.frpcMissingHint')));
+        }
+      } else {
+        const meta = el('div', 'rh-colab__meta-line devices-muted');
+        meta.append(el('span', '', 'frpc:'), el('code', '', st.binaries.frpc.path || 'PATH'));
+        box.append(meta);
       }
       const addrField = el('label', 'rh-colab__field');
       addrField.append(el('span', 'rh-colab__field-label', t('devicesPage.remote.frpAddrLabel')));
@@ -571,28 +996,57 @@ export function openRemoteAccess(
 
     const actions = el('div', 'rh-colab__actions');
     const needsQuickInstall = provider === 'cloudflare_quick' && !st.binaries.cloudflared.installed;
+    const needsTailscaleInstall = provider === 'tailscale'
+      && !st.tailscale.running
+      && !st.binaries.tailscale?.installed
+      && !(st.tailscale.installed && st.tailscale.daemon_installed);
+    const needsFrpcInstall = provider === 'frp' && !st.binaries.frpc.installed && st.binaries.frpc.auto_install_supported;
+
     if (needsQuickInstall) {
       actions.append(createButton({
-        label: installing
+        label: installingBinary === 'cloudflared'
           ? t('devicesPage.remote.installingShort')
           : t('devicesPage.remote.installAndStartBtn'),
         variant: 'primary',
         size: 'sm',
         disabled: busy || installing || !st.binaries.cloudflared.auto_install_supported,
-        onClick: () => { void handleInstallCloudflared(true); },
+        onClick: () => { void handleInstallBinary('cloudflared', true); },
+      }));
+    } else if (needsTailscaleInstall && st.binaries.tailscale?.auto_install_supported) {
+      actions.append(createButton({
+        label: installingBinary === 'tailscale'
+          ? t('devicesPage.remote.installingShort')
+          : t('devicesPage.remote.installAndStartTailscaleBtn'),
+        variant: 'primary',
+        size: 'sm',
+        disabled: busy || installing,
+        onClick: () => { void handleInstallBinary('tailscale', true); },
+      }));
+    } else if (needsFrpcInstall && frpAddrInput.trim()) {
+      actions.append(createButton({
+        label: installingBinary === 'frpc'
+          ? t('devicesPage.remote.installingShort')
+          : t('devicesPage.remote.installAndStartFrpcBtn'),
+        variant: 'primary',
+        size: 'sm',
+        disabled: busy || installing,
+        onClick: () => { void handleInstallBinary('frpc', true); },
       }));
     } else {
+      const startLabel = st.runtime.state === 'running'
+        ? t('devicesPage.remote.restartTunnel')
+        : provider === 'tailscale' && !st.tailscale.running
+          ? t('devicesPage.remote.startTailscaleAuthBtn')
+          : t('devicesPage.remote.startTunnel');
       actions.append(createButton({
-        label: st.runtime.state === 'running'
-          ? t('devicesPage.remote.restartTunnel')
-          : t('devicesPage.remote.startTunnel'),
+        label: startLabel,
         variant: 'primary',
         size: 'sm',
         disabled: busy || installing,
         onClick: () => { void handleStart(); },
       }));
     }
-    if (st.runtime.state === 'running' || st.runtime.state === 'starting') {
+    if (st.runtime.state === 'running' || st.runtime.state === 'starting' || st.runtime.state === 'needs_auth') {
       actions.append(createButton({
         label: t('devicesPage.remote.stopTunnel'),
         variant: 'danger',
@@ -601,7 +1055,7 @@ export function openRemoteAccess(
         onClick: () => { void handleStop(); },
       }));
     }
-    if (options?.openNetworkSettings && (provider === 'cloudflare_quick' || provider === 'cloudflare_named')) {
+    if (options?.openNetworkSettings && (provider === 'cloudflare_quick' || provider === 'cloudflare_named' || provider === 'tailscale')) {
       actions.append(createButton({
         label: t('devicesPage.hub.openProxySettings'),
         variant: 'ghost',
@@ -744,99 +1198,181 @@ export function openRemoteAccess(
     return sec;
   }
 
+  function renderLanQrPanel(st: RemoteAccessStatus): HTMLElement {
+    const wrap = el('div', 'rh-remote__lan-panel');
+    if (!st.lan) {
+      wrap.append(el('p', 'devices-muted', t('devicesPage.remote.lanUnavailableHint')));
+      return wrap;
+    }
+    const lan = st.lan;
+    wrap.append(el('p', 'devices-muted', t('devicesPage.remote.lanConnectHint')));
+
+    const urlRow = el('div', 'rh-colab__copy-row');
+    urlRow.append(
+      el('code', 'rh-colab__uri', lan.url),
+      createButton({
+        label: t('devicesPage.wizard.copy'),
+        variant: 'ghost',
+        size: 'sm',
+        onClick: () => copyWithToast(lan.url),
+      }),
+    );
+    wrap.append(urlRow);
+
+    const qrPanel = el('div', 'rh-remote__qr-panel');
+    const qrSrc = latestLanMobileLink?.url === lan.url && latestLanMobileLink.login_qr
+      ? latestLanMobileLink.login_qr
+      : lan.web_qr;
+    if (qrSrc) {
+      const img = document.createElement('img');
+      img.src = qrSrc;
+      img.alt = t('devicesPage.remote.lanQrAlt');
+      img.className = 'rh-remote__qr-img';
+      qrPanel.append(img);
+    }
+    const meta = el('div', 'rh-remote__qr-meta');
+    meta.append(
+      el(
+        'strong',
+        '',
+        latestLanMobileLink?.url === lan.url
+          ? t('devicesPage.remote.scanToLoginTitle')
+          : t('devicesPage.remote.lanDirectQrTitle'),
+      ),
+      el('p', 'devices-muted', t('devicesPage.remote.lanSameWifiNote')),
+      createButton({
+        label: t('devicesPage.remote.mintLanLoginQrBtn'),
+        variant: 'primary',
+        size: 'sm',
+        disabled: busy,
+        onClick: () => { void handleMintMobileLink(false, lan.url); },
+      }),
+    );
+    if (latestLanMobileLink?.url === lan.url && latestLanMobileLink.login_url) {
+      meta.append(createButton({
+        label: t('devicesPage.remote.copyLoginLink'),
+        variant: 'secondary',
+        size: 'sm',
+        onClick: () => copyWithToast(latestLanMobileLink!.login_url),
+      }));
+    }
+    qrPanel.append(meta);
+    wrap.append(qrPanel);
+    return wrap;
+  }
+
   function renderMobileConnect(st: RemoteAccessStatus): HTMLElement | null {
     const publicUrl = st.connect?.url || st.runtime.public_url;
-    if (!publicUrl) return null;
+    if (!publicUrl && !st.lan && !lanQrFocused) return null;
     const zh = isZhUi();
 
     const section = el('div', 'rh-colab__step rh-remote__qr-card');
     section.append(
       el('strong', '', t('devicesPage.remote.mobileConnectTitle')),
-      el('p', 'rh-colab__lead', t('devicesPage.remote.mobileConnectLead')),
+      el('p', 'rh-colab__lead', publicUrl
+        ? t('devicesPage.remote.mobileConnectLead')
+        : t('devicesPage.remote.lanOnlyLead')),
     );
 
-    // Primary one-click passwordless actions directly above the bare public URL.
-    const primaryActions = el('div', 'rh-colab__actions');
-    const reuseExisting = Boolean(
-      latestMobileLink?.login_url && latestMobileLink.url === publicUrl,
-    );
-    primaryActions.append(
-      createButton({
-        label: zh
-          ? '复制免密登录链接（推荐，打开即进）'
-          : 'Copy Passwordless Login Link (Recommended)',
-        variant: 'primary',
+    if (publicUrl) {
+      // Primary one-click passwordless actions directly above the bare public URL.
+      const primaryActions = el('div', 'rh-colab__actions');
+      const reuseExisting = Boolean(
+        latestMobileLink?.login_url && latestMobileLink.url === publicUrl,
+      );
+      primaryActions.append(
+        createButton({
+          label: zh
+            ? '复制免密登录链接（推荐，打开即进）'
+            : 'Copy Passwordless Login Link (Recommended)',
+          variant: 'primary',
+          size: 'sm',
+          disabled: busy,
+          onClick: () => {
+            if (reuseExisting && latestMobileLink?.login_url) {
+              copyWithToast(latestMobileLink.login_url);
+            } else {
+              void handleMintMobileLink(true);
+            }
+          },
+        }),
+        createButton({
+          label: zh ? '扫码免密登录' : 'Show Passwordless QR',
+          variant: 'secondary',
+          size: 'sm',
+          disabled: busy,
+          onClick: () => {
+            qrTab = 'browser';
+            if (!reuseExisting) {
+              void handleMintMobileLink(false);
+            } else {
+              render();
+            }
+          },
+        }),
+      );
+      section.append(primaryActions);
+
+      const urlRow = el('div', 'rh-colab__copy-row');
+      const bareCode = el('code', 'rh-colab__uri', publicUrl);
+      bareCode.title = zh
+        ? '直接打开裸公网地址需要输入 ToFu 账号密码；推荐优先使用上方免密登录链接'
+        : 'Opening the bare public URL asks for your ToFu password; prefer the passwordless link above';
+      const bareCopyBtn = createButton({
+        label: t('devicesPage.wizard.copy'),
+        variant: 'ghost',
         size: 'sm',
-        disabled: busy,
-        onClick: () => {
-          if (reuseExisting && latestMobileLink?.login_url) {
-            copyWithToast(latestMobileLink.login_url);
-          } else {
-            void handleMintMobileLink(true);
-          }
-        },
-      }),
-      createButton({
-        label: zh ? '扫码免密登录' : 'Show Passwordless QR',
-        variant: 'secondary',
-        size: 'sm',
-        disabled: busy,
-        onClick: () => {
-          qrTab = 'browser';
-          if (!reuseExisting) {
-            void handleMintMobileLink(false);
-          } else {
-            render();
-          }
-        },
-      }),
-    );
-    section.append(primaryActions);
+        onClick: () => copyWithToast(publicUrl),
+      });
+      bareCopyBtn.title = zh
+        ? '裸链接需账号密码登录；免密请点上方「复制免密登录链接」'
+        : 'Bare URL requires ToFu account password; use the passwordless link button above for 1-click sign-in';
+      urlRow.append(bareCode, bareCopyBtn);
+      section.append(
+        urlRow,
+        el(
+          'p',
+          'devices-muted',
+          zh
+            ? '说明：直接访问上方裸地址需要输入下方配置的 ToFu 账号密码；使用「复制免密登录链接」或「扫码免密登录」可直接免密进入。'
+            : 'Note: Visiting the bare URL above prompts for your ToFu email & password. Use the passwordless link or QR code to enter directly.',
+        ),
+      );
+    }
 
-    const urlRow = el('div', 'rh-colab__copy-row');
-    const bareCode = el('code', 'rh-colab__uri', publicUrl);
-    bareCode.title = zh
-      ? '直接打开裸公网地址需要输入 ToFu 账号密码；推荐优先使用上方免密登录链接'
-      : 'Opening the bare public URL asks for your ToFu password; prefer the passwordless link above';
-    const bareCopyBtn = createButton({
-      label: t('devicesPage.wizard.copy'),
-      variant: 'ghost',
-      size: 'sm',
-      onClick: () => copyWithToast(publicUrl),
-    });
-    bareCopyBtn.title = zh
-      ? '裸链接需账号密码登录；免密请点上方「复制免密登录链接」'
-      : 'Bare URL requires ToFu account password; use the passwordless link button above for 1-click sign-in';
-    urlRow.append(bareCode, bareCopyBtn);
-    section.append(
-      urlRow,
-      el(
-        'p',
-        'devices-muted',
-        zh
-          ? '说明：直接访问上方裸地址需要输入下方配置的 ToFu 账号密码；使用「复制免密登录链接」或「扫码免密登录」可直接免密进入。'
-          : 'Note: Visiting the bare URL above prompts for your ToFu email & password. Use the passwordless link or QR code to enter directly.',
-      ),
-    );
-
+    const activeTab: 'browser' | 'app' | 'lan' = !publicUrl ? 'lan' : qrTab;
     const tabs = el('div', 'rh-colab__mode-tabs');
-    tabs.append(
-      createButton({
-        label: t('devicesPage.remote.tabBrowserQr'),
-        variant: qrTab === 'browser' ? 'primary' : 'ghost',
-        size: 'sm',
-        onClick: () => { qrTab = 'browser'; render(); },
-      }),
-      createButton({
-        label: t('devicesPage.remote.tabAppQr'),
-        variant: qrTab === 'app' ? 'primary' : 'ghost',
-        size: 'sm',
-        onClick: () => { qrTab = 'app'; render(); },
-      }),
-    );
-    section.append(tabs);
+    if (publicUrl) {
+      tabs.append(
+        createButton({
+          label: t('devicesPage.remote.tabBrowserQr'),
+          variant: activeTab === 'browser' ? 'primary' : 'ghost',
+          size: 'sm',
+          onClick: () => { qrTab = 'browser'; render(); },
+        }),
+        createButton({
+          label: t('devicesPage.remote.tabAppQr'),
+          variant: activeTab === 'app' ? 'primary' : 'ghost',
+          size: 'sm',
+          onClick: () => { qrTab = 'app'; render(); },
+        }),
+      );
+    }
+    if (st.lan || lanQrFocused) {
+      tabs.append(
+        createButton({
+          label: t('devicesPage.remote.tabLanQr'),
+          variant: activeTab === 'lan' ? 'primary' : 'ghost',
+          size: 'sm',
+          onClick: () => { qrTab = 'lan'; render(); },
+        }),
+      );
+    }
+    if (tabs.childElementCount > 0) section.append(tabs);
 
-    if (qrTab === 'browser') {
+    if (activeTab === 'lan') {
+      section.append(renderLanQrPanel(st));
+    } else if (activeTab === 'browser') {
       const mintRow = el('div', 'rh-remote__mint-row');
       const labelIn = document.createElement('input');
       labelIn.className = 'rh-colab__input';
@@ -990,43 +1526,37 @@ export function openRemoteAccess(
     }
     if (!status) return;
 
-    // Security & Live Status Banner
-    if (status.runtime.state === 'running' && status.runtime.public_url) {
-      const banner = el('div', 'rh-colab__connected-banner rh-remote__live-banner');
-      const copy = el('div', 'rh-colab__connected-copy');
-      copy.append(
-        el('strong', '', t('devicesPage.remote.liveBannerTitle')),
-        el('span', 'devices-muted', t('devicesPage.remote.authProtectedNote')),
+    // 1. Unified Hero Status Bar & Two-Step Progress Strip
+    body.append(renderHeroStatusCard(status));
+
+    // 2. Interactive Tailscale Auth QR / Cloudflare 429 Recovery / Runtime Error
+    const authCard = renderTailscaleAuthQrCard(status);
+    if (authCard) body.append(authCard);
+
+    const rateLimitCard = renderRateLimitCard(status);
+    if (rateLimitCard) {
+      body.append(rateLimitCard);
+    } else if (status.runtime.state === 'error' && !error) {
+      body.append(
+        createAlert({
+          variant: 'error',
+          title: status.runtime.last_error || t('devicesPage.remote.tunnelErrorFallback'),
+        }).el,
       );
-      banner.append(
-        el('span', 'rh-colab__dot'),
-        copy,
-        createButton({
-          label: t('devicesPage.remote.stopTunnel'),
-          variant: 'danger',
-          size: 'sm',
-          disabled: busy,
-          onClick: () => { void handleStop(); },
-        }),
-      );
-      body.append(banner);
-    } else if (status.runtime.state === 'starting') {
-      const spin = el('div', 'devices-loading ui-row');
-      spin.append(createSpinner({ size: 'sm', label: t('devicesPage.remote.startingTunnel') }), el('span', '', t('devicesPage.remote.startingTunnel')));
-      body.append(spin);
-    } else {
-      body.append(el('p', 'rh-colab__lead', t('devicesPage.remote.introLead')));
     }
 
-    // When a public link is already available, surface the URL & one-scan QR
-    // card immediately at the top so daily viewing and phone scanning require zero scrolling.
+    const hasLivePublicUrl = Boolean(status.connect?.url || status.runtime.public_url);
     const mobileCard = renderMobileConnect(status);
-    if (mobileCard) body.append(mobileCard);
 
-    // Public-access owner credentials status & inline password set/reset panel.
-    body.append(renderOwnerCredentials(status));
+    // When a public link is live (or user explicitly clicked LAN QR), put Step 2 QR card
+    // immediately at the top above provider config for zero-scroll daily phone scanning.
+    if (mobileCard && (hasLivePublicUrl || lanQrFocused)) {
+      body.append(mobileCard);
+    }
 
-    // Provider selector pills & configuration
+    // Step 1: Server Tunnel Provider selector & configuration
+    const step1Section = el('section', 'rh-remote__section-group');
+    step1Section.append(el('h3', 'rh-colab__section-title', t('devicesPage.remote.step1Title')));
     const providerBar = el('div', 'rh-colab__spec-pills');
     for (const p of PROVIDERS) {
       const btn = document.createElement('button');
@@ -1036,15 +1566,24 @@ export function openRemoteAccess(
       btn.addEventListener('click', () => { provider = p.id; render(); });
       providerBar.append(btn);
     }
-    body.append(providerBar);
-    body.append(renderProviderBody(status));
+    step1Section.append(providerBar, renderProviderBody(status));
+    body.append(step1Section);
+
+    // Step 2: Phone Connect card below Step 1 when tunnel is not live yet (e.g., LAN QR always ready)
+    if (mobileCard && !hasLivePublicUrl && !lanQrFocused) {
+      body.append(mobileCard);
+    }
+
+    // Public-access owner credentials status & inline password set/reset panel.
+    body.append(renderOwnerCredentials(status));
 
     const tokenList = renderTokens(status);
     if (tokenList) body.append(tokenList);
 
+    // Secondary collapsed log drawer (never dumped across the main console).
     if (status.runtime.recent_logs?.length) {
       const det = document.createElement('details');
-      det.className = 'devices-drawer__tech';
+      det.className = 'devices-drawer__tech rh-remote__logs-drawer';
       const sum = document.createElement('summary');
       sum.className = 'ui-disclosure';
       sum.classList.add('devices-drawer__tech-summary');

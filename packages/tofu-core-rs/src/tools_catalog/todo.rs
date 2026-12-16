@@ -166,7 +166,10 @@ fn board_projection(
 }
 
 pub fn normalise_state(raw: &Value, legacy_todos: Option<&Value>) -> ToolsResult<Value> {
-    let mut state = empty_state().as_object().unwrap().clone();
+    let mut state = match empty_state() {
+        Value::Object(map) => map,
+        _ => Map::new(),
+    };
     if raw.is_null() {
         if let Some(leg) = legacy_todos {
             if !leg.is_null() {
@@ -713,7 +716,9 @@ pub fn compact_todo_rounds_for_replay(rounds: &[Value]) -> Vec<Value> {
         }
     }
     let mut keep: HashSet<usize> = HashSet::new();
-    keep.insert(*todo_indexes.last().unwrap());
+    if let Some(&last_todo) = todo_indexes.last() {
+        keep.insert(last_todo);
+    }
     if let Some(&last_eff) = effective.last() {
         keep.insert(last_eff);
     }

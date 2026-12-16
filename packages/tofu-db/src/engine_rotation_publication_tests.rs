@@ -1063,6 +1063,57 @@ fn a_rotation_handover_whose_wal_barrier_misses_the_deadline_is_abandoned_withou
     }
 }
 
+/// Sealing the active WAL detaches the shared `WalBarrier` from the already-
+/// synced predecessor before re-pointing that barrier at the empty successor.
+/// Off-mutex predecessor tail trimming must therefore return immediately without
+/// ever waiting on the successor's unsynced barrier (which previously deadlocked
+/// for the full 30s `MAX_BARRIER_WAIT` deadline).
+#[test]
+fn trimming_sealed_predecessor_wal_does_not_wait_on_successor_barrier() {
+    let (vfs, mut engine) = initialized_simulated_engine();
+    engine.attach_rotation_driver();
+    let barrier = crate::wal::WalBarrierShared::buffered_for_test(1024 * 1024);
+    engine.attach_wal_barrier(&barrier).unwrap();
+    engine
+        .commit_transaction(b"predecessor tx", &[b"predecessor payload"])
+        .unwrap();
+    barrier.sync_for_test(vfs.as_ref()).unwrap();
+
+    let mut prepared = match engine.try_prepare_rotation_checkpoint().unwrap() {
+        RotationCheckpointPreparation::Ready(prepared) => prepared,
+        _ => panic!("expected rotation checkpoint preparation to seal active WAL"),
+    };
+    assert_eq!(
+        engine.wal.len(),
+        0,
+        "barrier now tracks the empty successor WAL"
+    );
+
+    // Even with an immediately-expired barrier deadline and no driver syncing
+    // the successor WAL, trimming the already-synced sealed predecessor must
+    // succeed immediately instead of blocking on the successor's barrier.
+    let started = std::time::Instant::now();
+    {
+        let _expired = crate::wal::ExpiredPublicationCovers::on_this_thread();
+        prepared
+            .trim_sealed_predecessor_wal()
+            .expect("sealed predecessor tail trim must not wait on successor barrier");
+    }
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(1),
+        "sealed predecessor trim stalled: {:?}",
+        started.elapsed()
+    );
+
+    // The successor WAL still uses the shared barrier cleanly for new commits.
+    engine
+        .commit_transaction(b"successor tx", &[b"successor payload"])
+        .unwrap();
+    assert!(engine.wal.unsynced_bytes() > 0);
+    barrier.sync_for_test(vfs.as_ref()).unwrap();
+    assert_eq!(engine.wal.unsynced_bytes(), 0);
+}
+
 /// The publication rule itself: a synchronous CONTROL publication waits for
 /// the WAL barrier before its write. A caller that changed no engine state
 /// first (`ControlStaging::Unstaged`) abandons a missed deadline without

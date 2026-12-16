@@ -145,15 +145,30 @@ fn spawn_child_waiter(
 }
 
 #[cfg(target_os = "linux")]
-fn reap_after_sigterm(
+fn child_exited_unreaped(pid: u32) -> bool {
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    // SAFETY: `waitid` with `WEXITED | WNOHANG | WNOWAIT` inspects whether the
+    // direct child has exited WITHOUT reaping it, preserving PID/PGID
+    // reservation until any subsequent `kill(-group, SIGKILL)` completes.
+    let rc = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid as libc::id_t,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+    rc == 0 && unsafe { info.si_pid() } == pid as libc::pid_t
+}
+
+#[cfg(target_os = "linux")]
+fn reap_after_sigterm_until(
     group: libc::pid_t,
     state: &Arc<(Mutex<HandoffStopState>, Condvar)>,
     waiter: JoinHandle<()>,
+    grace_deadline: Instant,
 ) -> io::Result<std::process::ExitStatus> {
-    use super::super::tools::command::REAP_GRACE_MS;
-
     let (lock, cv) = &**state;
-    let grace_deadline = Instant::now() + Duration::from_millis(REAP_GRACE_MS);
     let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     while guard.child_exited.is_none() {
         let now = Instant::now();
@@ -180,6 +195,22 @@ fn reap_after_sigterm(
     drop(guard);
     let _ = waiter.join();
     res
+}
+
+#[cfg(target_os = "linux")]
+fn reap_after_sigterm(
+    group: libc::pid_t,
+    state: &Arc<(Mutex<HandoffStopState>, Condvar)>,
+    waiter: JoinHandle<()>,
+) -> io::Result<std::process::ExitStatus> {
+    use super::super::tools::command::REAP_GRACE_MS;
+
+    reap_after_sigterm_until(
+        group,
+        state,
+        waiter,
+        Instant::now() + Duration::from_millis(REAP_GRACE_MS),
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -250,16 +281,45 @@ pub(super) fn wait_for_handoff_stop(
                 let _ = reply.send(signalled && !timed_out);
             }
             if signalled {
-                // Keep the direct Child unreaped throughout the single grace window
-                // so the process group identity stays reserved until SIGKILL finishes.
-                thread::sleep(Duration::from_millis(REAP_GRACE_MS));
+                // Keep the direct Child unreaped throughout the grace window so
+                // the process group identity stays reserved until SIGKILL
+                // finishes, while waking immediately once pipes close and the
+                // child exits instead of sleeping full REAP_GRACE_MS.
+                let grace_deadline = Instant::now() + Duration::from_millis(REAP_GRACE_MS);
+                let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                while !guard.streams_closed {
+                    let now = Instant::now();
+                    if now >= grace_deadline {
+                        break;
+                    }
+                    let (next, _) = cv
+                        .wait_timeout(guard, grace_deadline.saturating_duration_since(now))
+                        .unwrap_or_else(|e| e.into_inner());
+                    guard = next;
+                }
+                let streams_now_closed = guard.streams_closed;
+                drop(guard);
+                if streams_now_closed && !child_exited_unreaped(pid) {
+                    let waiter = spawn_child_waiter(child, Arc::clone(&state));
+                    return reap_after_sigterm_until(group, &state, waiter, grace_deadline)
+                        .map(|status| (status, timed_out, !timed_out));
+                }
                 // SAFETY: the same direct Child remains unreaped and reserves the
                 // process group identity, even if the leader exited on TERM.
                 unsafe { libc::kill(-group, libc::SIGKILL) };
                 return child.wait().map(|status| (status, timed_out, !timed_out));
             }
             if timed_out {
-                return child.wait().map(|status| (status, false, false));
+                // Even if leader verification failed (e.g. leader already became
+                // a zombie while descendants kept pipes open), the direct Child
+                // is still unreaped and reserves PGID `group` if it owns its
+                // isolated session/process group. SIGKILL lingering descendants
+                // before reaping and preserve `timed_out = true`.
+                if unsafe { libc::getsid(group) == group && libc::getpgid(group) == group } {
+                    // SAFETY: the direct Child is unreaped and owns PGID `group`.
+                    unsafe { libc::kill(-group, libc::SIGKILL) };
+                }
+                return child.wait().map(|status| (status, true, false));
             }
             continue;
         }
@@ -669,5 +729,127 @@ impl BackgroundCommandHandle {
                 self.command_id
             );
         }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    #[test]
+    fn phase1_timeout_preserves_timed_out_and_sigkills_lingering_descendants() {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "sleep 60 & echo $!; exit 0"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        // SAFETY: only async-signal-safe setsid runs before exec.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setsid() < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = cmd.spawn().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let grandchild_pid: libc::pid_t = line.trim().parse().expect("grandchild pid");
+
+        // Wait briefly for the shell leader to become an unreaped zombie while
+        // the grandchild keeps stdout open.
+        let wait_start = Instant::now();
+        while !child_exited_unreaped(child.id()) && wait_start.elapsed() < Duration::from_secs(2) {
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        let state = HandoffStopState::new(false);
+        let pipe_state = Arc::clone(&state);
+        let drainer = thread::spawn(move || {
+            let mut rest = String::new();
+            let _ = std::io::Read::read_to_string(&mut reader, &mut rest);
+            let (lock, cv) = &*pipe_state;
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            guard.streams_closed = true;
+            cv.notify_all();
+        });
+
+        // Deliberately pass a mismatched identity so `signal_verified_process_group_term`
+        // returns false, exercising the Phase-1 timeout fallback branch.
+        let stale_identity = json!({"pid": child.id(), "start_ticks": 0});
+        let deadline = Instant::now() + Duration::from_millis(20);
+        let (_status, timed_out, interrupted) =
+            wait_for_handoff_stop(child, stale_identity, state, Some(deadline)).unwrap();
+        assert!(timed_out, "timeout flag must be preserved");
+        assert!(!interrupted);
+
+        // Grandchild must have been SIGKILLed so the pipe reaches EOF promptly.
+        drainer.join().unwrap();
+        let kill_check_start = Instant::now();
+        let mut grandchild_gone = false;
+        while kill_check_start.elapsed() < Duration::from_secs(2) {
+            let rc = unsafe { libc::kill(grandchild_pid, 0) };
+            if rc != 0 {
+                grandchild_gone = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            grandchild_gone,
+            "lingering process-group descendant {grandchild_pid} survived timeout"
+        );
+    }
+
+    #[test]
+    fn phase1_stop_wakes_promptly_when_streams_close_and_child_exits() {
+        let mut cmd = Command::new("/bin/sleep");
+        cmd.arg("60").stdout(Stdio::piped()).stderr(Stdio::null());
+        // SAFETY: only async-signal-safe setsid runs before exec.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setsid() < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = cmd.spawn().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let identity = tofu_process_identity::checkpoint_writer::capture_pid(child.id()).unwrap();
+        let state = HandoffStopState::new(false);
+        let pipe_state = Arc::clone(&state);
+        let drainer = thread::spawn(move || {
+            let mut buf = Vec::new();
+            let mut r = stdout;
+            let _ = std::io::Read::read_to_end(&mut r, &mut buf);
+            let (lock, cv) = &*pipe_state;
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            guard.streams_closed = true;
+            cv.notify_all();
+        });
+        let stop = HandoffStop::new(None, Arc::clone(&state));
+        let stopper = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(15));
+            assert!(stop.request());
+        });
+        let t0 = Instant::now();
+        let (_status, timed_out, interrupted) =
+            wait_for_handoff_stop(child, identity, state, Some(t0 + Duration::from_secs(10)))
+                .unwrap();
+        stopper.join().unwrap();
+        drainer.join().unwrap();
+        assert!(!timed_out);
+        assert!(interrupted);
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "phase-1 stop stalled: {:?}",
+            t0.elapsed()
+        );
     }
 }

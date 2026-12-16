@@ -1178,6 +1178,9 @@ pub(super) async fn handle_coordination_report_links(
     let mut linked = Vec::new();
     let mut unlinked = Vec::new();
 
+    // Validate every link entry upfront and batch `turn.get` reads (no N+1).
+    let mut parsed_links: Vec<(&str, Vec<String>)> = Vec::with_capacity(links.len());
+    let mut turn_payloads: Vec<Map<String, Value>> = Vec::with_capacity(links.len());
     for entry in links {
         let turn_id = entry
             .as_object()
@@ -1187,23 +1190,6 @@ pub(super) async fn handle_coordination_report_links(
         let Some(turn_id) = turn_id else {
             return v4_bad_request(method, "each link needs a turnId", path, request_id);
         };
-        let mut tq = Map::new();
-        tq.insert(
-            "conversation_id".to_owned(),
-            Value::String(coord_id.clone()),
-        );
-        tq.insert("turn_id".to_owned(), Value::String(turn_id.to_owned()));
-        tq.insert("user_id".to_owned(), Value::from(owner));
-        tq.insert("include_projection".to_owned(), Value::Bool(false));
-        let is_report = match routes.query("turn.get", tq).await {
-            Ok(turn) => coordinator_report::is_report_turn(&turn),
-            Err(err) if err.code == "database_not_found" => false,
-            Err(err) => return v4_storage_problem(method, &err, path, request_id, false),
-        };
-        if !is_report {
-            unlinked.push(json!({"turnId": turn_id, "reason": "not a report of this lead"}));
-            continue;
-        }
         let titles: Vec<String> = match entry.as_object().and_then(|o| o.get("tasks")) {
             Some(Value::String(s)) => vec![s.clone()],
             Some(Value::Array(arr)) => arr
@@ -1213,10 +1199,58 @@ pub(super) async fn handle_coordination_report_links(
                 .collect(),
             _ => Vec::new(),
         };
+        let mut tq = Map::new();
+        tq.insert(
+            "conversation_id".to_owned(),
+            Value::String(coord_id.clone()),
+        );
+        tq.insert("turn_id".to_owned(), Value::String(turn_id.to_owned()));
+        tq.insert("user_id".to_owned(), Value::from(owner));
+        tq.insert("include_projection".to_owned(), Value::Bool(false));
+        turn_payloads.push(tq);
+        parsed_links.push((turn_id, titles));
+    }
+
+    let turn_results = if turn_payloads.is_empty() {
+        Vec::new()
+    } else {
+        routes.query_many_results("turn.get", turn_payloads).await
+    };
+
+    // Resolve tasks for report turns and collect candidate `record.get` probes
+    // so existence checks run in one batched `query_many_results` call.
+    struct PendingLinkPut<'a> {
+        turn_id: &'a str,
+        tkey: String,
+        ttitle: String,
+        full_key: String,
+    }
+    let mut pending_puts: Vec<PendingLinkPut<'_>> = Vec::new();
+    let mut record_payloads: Vec<Map<String, Value>> = Vec::new();
+    let mut link_outcomes: Vec<(&str, Vec<Value>, Vec<String>)> = Vec::new();
+
+    for ((turn_id, titles), turn_result) in parsed_links.into_iter().zip(turn_results) {
+        let is_report = match turn_result {
+            Ok(turn) => coordinator_report::is_report_turn(&turn),
+            Err(err) if err.code == "database_not_found" => false,
+            Err(err) => return v4_storage_problem(method, &err, path, request_id, false),
+        };
+        if !is_report {
+            unlinked.push(json!({"turnId": turn_id, "reason": "not a report of this lead"}));
+            continue;
+        }
         let (tasks, missing) = resolve_report_tasks_pure(&known_tasks, &titles);
         for task in &tasks {
-            let tkey = task.get("key").and_then(Value::as_str).unwrap_or("");
-            let ttitle = task.get("title").and_then(Value::as_str).unwrap_or("");
+            let tkey = task
+                .get("key")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let ttitle = task
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
             let full_key = format!("{prefix}{turn_id}:{tkey}");
             let mut get_p = Map::new();
             get_p.insert(
@@ -1225,53 +1259,75 @@ pub(super) async fn handle_coordination_report_links(
             );
             get_p.insert("key".to_owned(), Value::String(full_key.clone()));
             get_p.insert("user_id".to_owned(), Value::from(owner));
-            let exists = match routes.query("record.get", get_p).await {
-                Ok(Value::Object(_)) => true,
-                Ok(Value::Null) => false,
-                Ok(_) => {
-                    return project_error_response(
-                        method,
-                        path,
-                        request_id,
-                        integrity_err("Invalid report link record").into(),
-                    );
-                }
-                Err(err) if err.code == "database_not_found" => false,
-                Err(err) => return v4_storage_problem(method, &err, path, request_id, false),
-            };
-            if !exists {
-                let mut put_p = Map::new();
-                put_p.insert(
-                    "namespace".to_owned(),
-                    Value::String(coordinator_report::link_namespace().to_owned()),
+            record_payloads.push(get_p);
+            pending_puts.push(PendingLinkPut {
+                turn_id,
+                tkey,
+                ttitle,
+                full_key,
+            });
+        }
+        link_outcomes.push((turn_id, tasks, missing));
+    }
+
+    let record_results = if record_payloads.is_empty() {
+        Vec::new()
+    } else {
+        routes
+            .query_many_results("record.get", record_payloads)
+            .await
+    };
+
+    for (item, existing) in pending_puts.into_iter().zip(record_results) {
+        let exists = match existing {
+            Ok(Value::Object(_)) => true,
+            Ok(Value::Null) => false,
+            Ok(_) => {
+                return project_error_response(
+                    method,
+                    path,
+                    request_id,
+                    integrity_err("Invalid report link record").into(),
                 );
-                put_p.insert("key".to_owned(), Value::String(full_key));
-                put_p.insert("user_id".to_owned(), Value::from(owner));
-                put_p.insert(
-                    "value".to_owned(),
-                    json!({
-                        "owner": owner,
-                        "projectPath": project,
-                        "coordinatorId": coord_id,
-                        "reportTurnId": turn_id,
-                        "task": {"key": tkey, "title": ttitle},
-                        "linkedAt": now_millis(),
-                    }),
-                );
-                put_p.insert("expected_version".to_owned(), Value::from(0));
-                let cmd_id = format!(
-                    "coordinator-report-link:{}",
-                    random_hex(16).unwrap_or_else(|_| now_millis().to_string())
-                );
-                match routes.command("record.put", put_p, Some(cmd_id)).await {
-                    Ok(_) => {}
-                    Err(err) if err.code == "database_conflict" => {}
-                    Err(err) => {
-                        return v4_storage_problem(method, &err, path, request_id, false);
-                    }
+            }
+            Err(err) if err.code == "database_not_found" => false,
+            Err(err) => return v4_storage_problem(method, &err, path, request_id, false),
+        };
+        if !exists {
+            let mut put_p = Map::new();
+            put_p.insert(
+                "namespace".to_owned(),
+                Value::String(coordinator_report::link_namespace().to_owned()),
+            );
+            put_p.insert("key".to_owned(), Value::String(item.full_key));
+            put_p.insert("user_id".to_owned(), Value::from(owner));
+            put_p.insert(
+                "value".to_owned(),
+                json!({
+                    "owner": owner,
+                    "projectPath": project,
+                    "coordinatorId": coord_id,
+                    "reportTurnId": item.turn_id,
+                    "task": {"key": item.tkey, "title": item.ttitle},
+                    "linkedAt": now_millis(),
+                }),
+            );
+            put_p.insert("expected_version".to_owned(), Value::from(0));
+            let cmd_id = format!(
+                "coordinator-report-link:{}",
+                random_hex(16).unwrap_or_else(|_| now_millis().to_string())
+            );
+            match routes.command("record.put", put_p, Some(cmd_id)).await {
+                Ok(_) => {}
+                Err(err) if err.code == "database_conflict" => {}
+                Err(err) => {
+                    return v4_storage_problem(method, &err, path, request_id, false);
                 }
             }
         }
+    }
+
+    for (turn_id, tasks, missing) in link_outcomes {
         if !tasks.is_empty() {
             linked.push(json!({"turnId": turn_id, "tasks": tasks}));
         }
@@ -1483,6 +1539,7 @@ async fn load_dispatch_assignment_records(
                         "limit".to_owned(),
                         json!(PROGRESS_EVIDENCE_ASSIGNMENT_LIMIT),
                     ),
+                    ("include_value".to_owned(), json!(true)),
                 ]),
             )
             .await

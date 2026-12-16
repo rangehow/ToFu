@@ -68,7 +68,30 @@ let aaBusy = false;
 let aaGuideOpen = false;
 let aaError = '';
 let aaRequestGeneration = 0;
-let catalogStatus: CatalogSyncStatus | null = null;
+type ExtendedCatalogSyncStatus = CatalogSyncStatus & {
+  feed_status?: string | null;
+  feed_configured?: boolean;
+};
+
+type ExtendedCatalogSyncOutcome =
+  | 'updated'
+  | 'not_modified'
+  | 'offline_fallback'
+  | 'builtin_with_live_registries'
+  | 'discovered'
+  | 'settings_updated';
+
+type ExtendedCatalogSyncResult = {
+  sync_outcome: ExtendedCatalogSyncOutcome;
+  changed: boolean;
+  discovered_models?: number;
+  upgraded_models: number;
+  confirmed_offerings: number;
+  revision?: number | null;
+  status: ExtendedCatalogSyncStatus;
+};
+
+let catalogStatus: ExtendedCatalogSyncStatus | null = null;
 let catalogLoaded = false;
 let catalogSyncing = false;
 let catalogNotice = '';
@@ -261,7 +284,7 @@ async function triggerCloudCatalogSync(): Promise<void> {
   catalogNotice = '';
   render();
   try {
-    const result = await syncCloudCatalog();
+    const result = (await syncCloudCatalog()) as unknown as ExtendedCatalogSyncResult;
     if (generation !== catalogRequestGeneration) return;
     catalogStatus = result.status;
     catalogLoaded = true;
@@ -279,6 +302,22 @@ async function triggerCloudCatalogSync(): Promise<void> {
         await bridge._loadModelRoutingAuthority(false);
         bridge._renderModelRoutingTabs?.();
       }
+    } else if (result.sync_outcome === 'discovered') {
+      catalogNotice = t('modelCatalog.cloud.builtinLiveDiscoveredNotice', {
+        discovered: Number(result.discovered_models ?? 0),
+        upgraded: result.upgraded_models,
+        offerings: result.confirmed_offerings,
+      });
+      const bridge = featureRegistry as unknown as {
+        _loadModelRoutingAuthority?: (preserveDraft?: boolean) => Promise<unknown>;
+        _renderModelRoutingTabs?: () => void;
+      };
+      if (typeof bridge._loadModelRoutingAuthority === 'function') {
+        await bridge._loadModelRoutingAuthority(false);
+        bridge._renderModelRoutingTabs?.();
+      }
+    } else if (result.sync_outcome === 'builtin_with_live_registries') {
+      catalogNotice = t('modelCatalog.cloud.builtinLiveNotice');
     } else if (result.sync_outcome === 'not_modified') {
       catalogNotice = t('modelCatalog.cloud.upToDateNotice', {
         version: result.status.catalog_version || t('modelCatalog.cloud.sourceBuiltin'),
@@ -303,12 +342,15 @@ function renderCloudCatalogBar(): HTMLElement {
   const main = element('div', 'stg-mc-cloud-main');
   const titleRow = element('div', 'stg-mc-cloud-title-row');
   titleRow.appendChild(element('strong', 'stg-mc-cloud-title', t('modelCatalog.cloud.title')));
+  const isBuiltinLive = !isCloud && catalogStatus?.feed_status === 'builtin_with_live_registries';
   const sourcePill = element(
     'span',
     `stg-mc-cloud-pill ${isCloud ? 'is-cloud' : 'is-builtin'}`,
     isCloud
       ? t('modelCatalog.cloud.sourceCloud', { version: catalogStatus?.catalog_version || '—' })
-      : t('modelCatalog.cloud.sourceBuiltin'),
+      : isBuiltinLive
+        ? t('modelCatalog.cloud.sourceBuiltinLive')
+        : t('modelCatalog.cloud.sourceBuiltin'),
   );
   titleRow.appendChild(sourcePill);
   if (isCloud && catalogStatus?.signature_verified) {

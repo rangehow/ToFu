@@ -463,10 +463,10 @@ pub fn validate_font_roles(fonts: Option<&Value>, require_non_empty: bool) -> Ve
     Vec::new()
 }
 
-fn ensure_object_entry<'a>(
-    map: &'a mut Map<String, Value>,
+fn ensure_object_entry(
+    map: &mut Map<String, Value>,
     key: impl Into<String>,
-) -> Option<&'a mut Map<String, Value>> {
+) -> Option<&mut Map<String, Value>> {
     let entry = map
         .entry(key.into())
         .or_insert_with(|| Value::Object(Map::new()));

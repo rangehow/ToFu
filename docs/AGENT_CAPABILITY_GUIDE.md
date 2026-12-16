@@ -103,7 +103,21 @@ web_search / fetch_url 工具,**直接复用** `_execute_report_tool`(它复用 
 the owning crate's test suite 扫描所有受管代码，并用合成 AST
 样例自测检测器；检测器不再依赖一个真实违规循环留在仓库里。
 
-## 6.  checklist(提交前自查)
+## 6. Standalone Headless `AgentRunner` & `tofu chat` / `tofu run` 底盘接入
+
+单二进制无守护进程模式（`tofu run` / `tofu chat`）同样挂在统一底盘 `packages/tofu-core-rs/src/engine/agent_runner.rs` 上，绝不另起私有循环或私有压缩/撤销实现：
+
+- **L1 取代账本（`InMemoryContextLedgerPort`）**：复用 `packages/tofu-compaction/src/context_ledger/`（`MemoryLedgerStore` + `l1_skeleton` + `reconcile_watermarks` + `context_compiler`）接入 `AgentRunner`。
+  - *Problem*：长程编码 20–60 轮中重复 `read_file`/`edit_file`/`git_status` 输出不断堆积，此前独立模式 `ledger_active=false` 且 `RuntimeOptions.ledger=None`，只能等到 85% 全量重总结。
+  - *Decision*：在 `AgentRunner` 中接入纯内存 `InMemoryContextLedgerPort`（零 DB/零守护进程），水位以下 100% 保持已发送前缀逐字节不变（OpenAI/Responses KV-cache 零失效），跨过 L0 高水位后批量将过期文件读取折叠为 24-token `SupersededReceipt` 墓碑并保留 `recall_span` 无损召回；`/compact` 统一走 `packages/tofu-compaction/src/prompt.rs` 的 `SUMMARY_SYSTEM_PROMPT` 结构化压缩管线（离线时回退到确定性证据提取），完整保留 `Current Working State`、`Modified Files`、`Errors & Blockers`、`Ruled Out / Dead Ends`。
+  - *Alternatives considered*：直接截断消息文本（破坏工具/路径/报错证据）或在每轮前动态重写旧消息（破坏上游 KV-cache 前缀）。
+- **统一时光机（Shadow-Git 检查点 + JSONL 会话树）**：复用 `packages/tofu-core-rs/src/engine/tools/checkpoint_git.rs` 的零干扰影子 Git，通过可复用服务端口 `WorkspaceCheckpointPort` / `ShadowGitCheckpointService` 暴露给 CLI 与后端/Web Diff Drawer。
+  - *Problem*：`tofu chat /tree <NODE>` 此前只切换对话分支，磁盘文件停留在未来状态导致对话与代码分裂。
+  - *Decision*：`AgentRunner` 通过 `ShadowGitCheckpointHook` 在含文件写/命令变更的 Turn 自动捕获前后检查点（零只读开销、绝不修改用户 `.git/HEAD` 或 `.git/index`），并将 `workspace_checkpoint_id` 写入 `packages/tofu-core-rs/src/engine/jsonl_session.rs` 的 `SessionEntry`；`/diff [NODE]`、`/rewind <NODE>` 与 `/tree <NODE> [--sync-workspace]`（以及 `tofu run --diff/--rewind/--tree`）原子同步工作区与对话树。
+  - *Alternatives considered*：对用户真实 `.git` 执行 `git stash`/`git checkout`（破坏用户暂存区与分支状态）。
+- **交互式 TUI v2（`packages/tofu-core-rs/src/engine/headless_cli.rs`）**：TTY 下启用 raw-mode 多行输入、历史导航、`@path` 工作区模糊补全与注入、`/` 命令菜单、流式 ANSI Markdown/代码块高亮、实时工具 spinner、`edit_file` 彩色 inline diff、紧凑底部状态栏（model / reasoning / ctx% / cache% / cost），非 TTY/管道自动优雅降级；`HeadlessSignalGuard` 与 `Esc`/`Ctrl-C` 绑定单轮 `CancelToken`（中断当前轮并返回提示符，连续两次空闲 `Ctrl-C` 退出）；`tofu chat --server URL` 走真实 SSE 多轮延续。
+
+## 7.  checklist(提交前自查)
 
 - [ ] 没有新写 `while` + LLM 调用 + 工具处理的循环(棘轮会红)。
 - [ ] 中止走 `AbortSignal` 三个构造器之一,没有自己读 `task['aborted']` / 自造 Event 谓词。

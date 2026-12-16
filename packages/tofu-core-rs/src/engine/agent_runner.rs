@@ -11,30 +11,63 @@
 //! surface resolver, one session-scoped `read_before_edit` policy, and one
 //! `AgentRunner` over `ProviderPort` / `ToolPort` / `DurableStore` / `EventSink`.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
+use tofu_compaction::anchor::objective_anchor_index;
+use tofu_compaction::context_ledger::l1_skeleton::{
+    extract_error_diagnostics_window, DIAGNOSTICS_MAX_BYTES,
+};
+use tofu_compaction::context_ledger::ops::{
+    load_meta as load_ledger_meta, parse as parse_ledger_op, reset_frame as reset_ledger_frame,
+    LedgerOwner,
+};
+use tofu_compaction::context_ledger::span_ledger::{FrameId, FrameMeta};
+use tofu_compaction::context_ledger::MemoryLedgerStore;
+use tofu_compaction::continuity::{build_continuity, render_continuity};
+use tofu_compaction::layer2_helpers::strip_analysis;
+use tofu_compaction::prompt::{
+    build_summary_user_content, extract_latest_assistant_conclusions, extract_prior_receipt,
+    format_messages_for_summary, SUMMARY_MAX_TOKENS, SUMMARY_SYSTEM_PROMPT,
+};
 use tofu_storage_client::StorageV2Client;
 
 use super::cancel::CancelToken;
-use super::context::{ArtifactOffloadPort, ContextBudgetConfig, ScratchArtifactOffloader};
+use super::checkpoint::message_json;
+use super::compaction::summary_verdict;
+use super::context::{
+    estimate_messages_tokens, estimate_text_tokens, ArtifactOffloadPort, ContextBudgetConfig,
+    ScratchArtifactOffloader,
+};
 use super::jsonl_session::{export_atif_trajectory_with_options, AtifExportOptions};
+use super::ledger_runtime::LedgerStorageConfig;
 use super::memory_index::{
     build_stable_turn1_context, build_static_layer1_context,
     build_turn_tail_injection_with_memories, PASSIVE_BACKGROUND_NOTICE,
 };
 use super::memory_store::MemoryStore;
-use super::ports::{ApprovalGatePort, EventSink, NullEventSink};
+use super::ports::{
+    ApprovalGatePort, ContextLedgerPort, EventSink, HarnessHook, HookDecision, LedgerFrame,
+    LedgerTickets, NullEventSink, PreparedHumanGuidance, ProviderPort, ProviderRequest, StoreError,
+    ToolEventPublisher, ToolPort, WorkingFactInput,
+};
 use super::provider_wire::{
     HttpStreamingTransport, ResilientStreamingProvider, RetryBackoffConfig, WireEndpointTarget,
 };
 use super::redaction::ExactValueRedactor;
 use super::serve::resource_context;
 use super::session::{
-    consolidate_system_messages, run_with_runtime, Ports, RuntimeOptions, SessionConfig,
-    SessionOutcome,
+    consolidate_system_messages, run_with_runtime, LedgerBinding, Ports, RuntimeOptions,
+    SessionConfig, SessionOutcome,
+};
+use super::tool_effect::RecoveryPolicy;
+use super::tools::checkpoint_git::{
+    is_workspace_mutating_tool, CheckpointRecord, ShadowGitCheckpointService,
+    WorkspaceCheckpointPort,
 };
 use super::tools::fs_ops::ReadFileTracker;
 use super::tools::surface::{
@@ -45,7 +78,7 @@ use super::tools::surface::{
     LifecycleSurfaceProjection, SurfaceProfile, ToolProfile, ToolSurfaceOptions,
 };
 use super::tools::{ProductionToolPort, SessionRole};
-use super::types::{Message, Role};
+use super::types::{EffectClass, Message, Role, ToolCall, ToolRun};
 use crate::wire::Protocol;
 
 /// Durable storage namespace holding the session-start frozen Layer-1 system
@@ -538,6 +571,13 @@ pub struct StandaloneRunConfig {
     pub disabled_tools: HashSet<String>,
     pub read_only_roots: Vec<PathBuf>,
     pub allowed_tool_names: Option<HashSet<String>>,
+    /// Automatically capture zero-interference shadow-git checkpoints before
+    /// and after turns that invoke file-writing or command tools.
+    pub auto_checkpoint: bool,
+    /// Optional shadow-git store root (strictly outside workspace). When
+    /// `None`, shares the default `$TMPDIR/tofu-shadow-checkpoints` store with
+    /// `ProductionToolPort`.
+    pub checkpoint_store_root: Option<PathBuf>,
 }
 
 impl StandaloneRunConfig {
@@ -573,6 +613,8 @@ impl StandaloneRunConfig {
             disabled_tools: HashSet::new(),
             read_only_roots: Vec::new(),
             allowed_tool_names: None,
+            auto_checkpoint: true,
+            checkpoint_store_root: None,
         }
     }
 }
@@ -586,6 +628,955 @@ pub struct AgentRunResult {
     pub system_prompt_bytes: usize,
     pub tool_schema_bytes: usize,
     pub atif_trajectory: Value,
+    /// Shadow-git checkpoint captured immediately before the turn's first
+    /// workspace-mutating tool ran (when `auto_checkpoint` is enabled and a
+    /// mutating tool executed).
+    pub pre_turn_checkpoint: Option<CheckpointRecord>,
+    /// Shadow-git checkpoint captured after a workspace-mutating turn finished.
+    pub workspace_checkpoint: Option<CheckpointRecord>,
+}
+
+/// Outcome of structured `/compact` execution via [`AgentRunner::compact_history`].
+#[derive(Debug, Clone)]
+pub struct StructuredCompactionResult {
+    pub summary: String,
+    pub dropped_messages: usize,
+    pub tokens_before: u64,
+    pub tokens_after: u64,
+    pub used_fallback: bool,
+}
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(1)
+        .max(1)
+}
+
+fn ledger_io_err(context: &str, err: std::io::Error) -> StoreError {
+    StoreError {
+        code: "in_memory_ledger_error".to_owned(),
+        message: format!("{context}: {err}"),
+        transient: false,
+        not_dispatched: false,
+    }
+}
+
+struct InMemoryLedgerState {
+    store: MemoryLedgerStore,
+    config: LedgerStorageConfig,
+    seen_groups: HashMap<String, LedgerTickets>,
+}
+
+/// Lightweight pure-Rust in-memory [`ContextLedgerPort`] reusing the single
+/// `tofu_compaction::context_ledger` engine (`l1_skeleton`, `reconcile_watermarks`,
+/// `context_compiler`, `ops`) with zero daemon or database.
+///
+/// Prefix stability guarantee: while L0 stays below `b_l0_high` (60% of
+/// `b_hist`), every previously sent span remains 100% verbatim in L0 so wire
+/// prefixes stay byte-identical across turns and rounds. Once L0 crosses the
+/// high-water mark (or on emergency overflow/cold-resume), older groups sweep
+/// once into L1 skeletons and superseded `read_file`/`edit_file`/`write_file`/
+/// `git_status`/`git_diff` outputs freeze into 24-token tombstones while
+/// post-sweep prefixes remain byte-identical again.
+pub struct InMemoryContextLedgerPort {
+    state: Mutex<InMemoryLedgerState>,
+}
+
+impl InMemoryContextLedgerPort {
+    pub fn new(config: LedgerStorageConfig) -> Self {
+        Self {
+            state: Mutex::new(InMemoryLedgerState {
+                store: MemoryLedgerStore::new("standalone"),
+                config,
+                seen_groups: HashMap::new(),
+            }),
+        }
+    }
+
+    pub fn update_config(&self, config: LedgerStorageConfig) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.config = config;
+    }
+
+    fn frame_payload(config: &LedgerStorageConfig, frame: &LedgerFrame) -> Map<String, Value> {
+        let mut payload = Map::new();
+        payload.insert("owner_user_id".to_owned(), json!(frame.owner_user_id));
+        payload.insert("conversation_id".to_owned(), json!(frame.conversation_id));
+        payload.insert("frame_id".to_owned(), json!(frame.frame_id));
+        payload.insert("b_hist_tokens".to_owned(), json!(config.b_hist_tokens));
+        payload.insert("policy".to_owned(), json!(config.policy));
+        payload
+    }
+
+    /// Retire all spans, watermarks, and tombstones for `frame` (used on
+    /// `/clear`, `/tree`, `/rewind`, `/compact`, or history divergence).
+    pub fn reset_frame(&self, frame: &LedgerFrame) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let owner = LedgerOwner {
+            owner_user_id: frame.owner_user_id,
+            conversation_id: frame.conversation_id.clone(),
+            frame_id: FrameId(frame.frame_id),
+        };
+        let _ = reset_ledger_frame(&mut guard.store, &owner, now_unix_ms());
+        let prefix = format!(
+            "{}:{}:{}:",
+            frame.owner_user_id, frame.conversation_id, frame.frame_id
+        );
+        guard.seen_groups.retain(|k, _| !k.starts_with(&prefix));
+    }
+
+    /// Inspect current [`FrameMeta`] watermarks & frozen tombstones (used by
+    /// diagnostics and behavioral tests).
+    pub fn frame_meta(&self, frame: &LedgerFrame) -> Option<FrameMeta> {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let owner = LedgerOwner {
+            owner_user_id: frame.owner_user_id,
+            conversation_id: frame.conversation_id.clone(),
+            frame_id: FrameId(frame.frame_id),
+        };
+        load_ledger_meta(&mut guard.store, &owner).ok()
+    }
+
+    /// Execute lossless `recall_span` directly against the in-memory ledger.
+    pub fn recall_span(&self, frame: &LedgerFrame, args: &Value) -> Result<String, String> {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut payload = Self::frame_payload(&guard.config, frame);
+        if let Some(obj) = args.as_object() {
+            for key in ["seq_start", "seq_end", "byte_offset", "keyword_filter"] {
+                if let Some(v) = obj.get(key) {
+                    payload.insert(key.to_owned(), v.clone());
+                }
+            }
+            if !payload.contains_key("seq_start") {
+                if let Some(seq) = obj.get("seq") {
+                    payload.insert("seq_start".to_owned(), seq.clone());
+                }
+            }
+        }
+        let op = parse_ledger_op("turn.ledger.recall_span", &payload, frame.owner_user_id)
+            .map_err(|e| format!("invalid recall_span arguments: {e}"))?
+            .ok_or_else(|| "turn.ledger.recall_span unavailable".to_owned())?;
+        let reply = op
+            .execute_on(&mut guard.store)
+            .map_err(|e| format!("recall_span failed: {e}"))?;
+        Ok(reply
+            .get("page_text")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned())
+    }
+
+    /// Execute `rule_board` mutation directly against the in-memory ledger.
+    pub fn mutate_rule_board(&self, frame: &LedgerFrame, args: &Value) -> Result<String, String> {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut payload = Self::frame_payload(&guard.config, frame);
+        if let Some(obj) = args.as_object() {
+            for key in ["op", "key", "value", "updated_by_seq"] {
+                if let Some(v) = obj.get(key) {
+                    payload.insert(key.to_owned(), v.clone());
+                }
+            }
+        }
+        let op = parse_ledger_op("turn.rule_board.mutate", &payload, frame.owner_user_id)
+            .map_err(|e| format!("invalid rule_board arguments: {e}"))?
+            .ok_or_else(|| "turn.rule_board.mutate unavailable".to_owned())?;
+        let reply = op
+            .execute_on(&mut guard.store)
+            .map_err(|e| format!("rule_board failed: {e}"))?;
+        Ok(reply.to_string())
+    }
+}
+
+/// Split a `:bootstrap:` span batch into sequential TurnGroups on `assistant`
+/// boundaries so resumed multi-round histories keep per-round TurnGroup
+/// granularity identical to live execution.
+fn split_bootstrap_span_groups(spans: &[Value], group_token: &str) -> Vec<Vec<Value>> {
+    if !group_token.contains(":bootstrap:") || spans.len() <= 1 {
+        return vec![spans.to_vec()];
+    }
+    let mut groups: Vec<Vec<Value>> = Vec::new();
+    let mut current: Vec<Value> = Vec::new();
+    for span in spans {
+        let role = span.get("role").and_then(Value::as_str).unwrap_or("");
+        if role == "assistant" && !current.is_empty() {
+            groups.push(std::mem::take(&mut current));
+        }
+        current.push(span.clone());
+    }
+    if !current.is_empty() {
+        groups.push(current);
+    }
+    groups
+}
+
+impl ContextLedgerPort for InMemoryContextLedgerPort {
+    fn settle_cold_resume(
+        &self,
+        frame: &LedgerFrame,
+        _resume_token: &str,
+    ) -> Result<(), StoreError> {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut payload = Self::frame_payload(&guard.config, frame);
+        payload.insert("op".to_owned(), json!("settle_cold_resume"));
+        payload.insert("created_at_ms".to_owned(), json!(now_unix_ms()));
+        let op = parse_ledger_op("turn.frame.fold", &payload, frame.owner_user_id)
+            .map_err(|e| ledger_io_err("parse settle_cold_resume", e))?
+            .ok_or_else(|| StoreError {
+                code: "in_memory_ledger_error".into(),
+                message: "turn.frame.fold unsupported".into(),
+                transient: false,
+                not_dispatched: false,
+            })?;
+        op.execute_on(&mut guard.store)
+            .map(|_| ())
+            .map_err(|e| ledger_io_err("execute settle_cold_resume", e))
+    }
+
+    fn append_round_group(
+        &self,
+        frame: &LedgerFrame,
+        group_token: &str,
+        spans: &[Value],
+    ) -> Result<LedgerTickets, StoreError> {
+        if spans.is_empty() {
+            return Ok(LedgerTickets::default());
+        }
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let dedup_key = format!(
+            "{}:{}:{}:{group_token}",
+            frame.owner_user_id, frame.conversation_id, frame.frame_id
+        );
+        if let Some(cached) = guard.seen_groups.get(&dedup_key) {
+            return Ok(cached.clone());
+        }
+
+        let sub_groups = split_bootstrap_span_groups(spans, group_token);
+        let mut tickets = LedgerTickets::default();
+        for batch in sub_groups {
+            if batch.is_empty() {
+                continue;
+            }
+            let mut payload = Self::frame_payload(&guard.config, frame);
+            payload.insert("created_at_ms".to_owned(), json!(now_unix_ms()));
+            payload.insert("spans".to_owned(), Value::Array(batch));
+            let op = parse_ledger_op("turn.ledger.append_group", &payload, frame.owner_user_id)
+                .map_err(|e| ledger_io_err("parse append_group", e))?
+                .ok_or_else(|| StoreError {
+                    code: "in_memory_ledger_error".into(),
+                    message: "turn.ledger.append_group unsupported".into(),
+                    transient: false,
+                    not_dispatched: false,
+                })?;
+            let reply = op
+                .execute_on(&mut guard.store)
+                .map_err(|e| ledger_io_err("execute append_group", e))?;
+            if let Some(t) = reply.get("soft_seal_ticket").filter(|v| !v.is_null()) {
+                tickets.soft_seal = Some(t.clone());
+            }
+            if let Some(t) = reply.get("era_rollup_ticket").filter(|v| !v.is_null()) {
+                tickets.era_rollup = Some(t.clone());
+            }
+            tickets.sync_fallback_episodes += reply
+                .get("sync_fallback_episode_ranges")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+            tickets.sync_fallback_eras += reply
+                .get("sync_fallback_era_ranges")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+        }
+        guard.seen_groups.insert(dedup_key, tickets.clone());
+        Ok(tickets)
+    }
+
+    fn compile_round_context(
+        &self,
+        frame: &LedgerFrame,
+        system_prompt: &str,
+    ) -> Result<Vec<Value>, StoreError> {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut payload = Self::frame_payload(&guard.config, frame);
+        payload.insert("mode".to_owned(), json!("normal"));
+        payload.insert("system_prompt".to_owned(), json!(system_prompt));
+        let op = parse_ledger_op("turn.ledger.compile_view", &payload, frame.owner_user_id)
+            .map_err(|e| ledger_io_err("parse compile_view", e))?
+            .ok_or_else(|| StoreError {
+                code: "in_memory_ledger_error".into(),
+                message: "turn.ledger.compile_view unsupported".into(),
+                transient: false,
+                not_dispatched: false,
+            })?;
+        let reply = op
+            .execute_on(&mut guard.store)
+            .map_err(|e| ledger_io_err("execute compile_view", e))?;
+        Ok(reply
+            .get("messages")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    fn fold_subframe(
+        &self,
+        frame: &LedgerFrame,
+        child_frame_id: u64,
+        receipt_text: &str,
+        _fold_token: &str,
+    ) -> Result<(), StoreError> {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut payload = Self::frame_payload(&guard.config, frame);
+        payload.insert("op".to_owned(), json!("fold"));
+        payload.insert("child_frame_id".to_owned(), json!(child_frame_id));
+        payload.insert("receipt_text".to_owned(), json!(receipt_text));
+        payload.insert("created_at_ms".to_owned(), json!(now_unix_ms()));
+        let op = parse_ledger_op("turn.frame.fold", &payload, frame.owner_user_id)
+            .map_err(|e| ledger_io_err("parse fold_subframe", e))?
+            .ok_or_else(|| StoreError {
+                code: "in_memory_ledger_error".into(),
+                message: "turn.frame.fold unsupported".into(),
+                transient: false,
+                not_dispatched: false,
+            })?;
+        op.execute_on(&mut guard.store)
+            .map(|_| ())
+            .map_err(|e| ledger_io_err("execute fold_subframe", e))
+    }
+
+    fn emergency_compact_context(
+        &self,
+        frame: &LedgerFrame,
+        system_prompt: &str,
+        compact_token: &str,
+    ) -> Result<Option<Vec<Value>>, StoreError> {
+        self.settle_cold_resume(frame, compact_token)?;
+        let compiled = self.compile_round_context(frame, system_prompt)?;
+        Ok((!compiled.is_empty()).then_some(compiled))
+    }
+}
+
+/// Thin standalone [`ToolPort`] adapter wrapping [`ProductionToolPort`] so
+/// `recall_span` and `rule_board` execute directly against the in-memory
+/// [`InMemoryContextLedgerPort`] while every workspace tool delegates verbatim
+/// to [`ProductionToolPort`].
+struct StandaloneLedgerToolPort {
+    inner: ProductionToolPort,
+    ledger: Arc<InMemoryContextLedgerPort>,
+    frame: LedgerFrame,
+}
+
+impl StandaloneLedgerToolPort {
+    fn maybe_run_ledger_tool(
+        &self,
+        call: &ToolCall,
+        parsed_args: Option<&Value>,
+        cancel: &CancelToken,
+    ) -> Option<ToolRun> {
+        match call.name.as_str() {
+            "recall_span" => {
+                if cancel.is_cancelled() {
+                    return Some(ToolRun::Cancelled { entered: false });
+                }
+                let args = parsed_args
+                    .cloned()
+                    .or_else(|| serde_json::from_str::<Value>(&call.arguments).ok())
+                    .unwrap_or_else(|| json!({}));
+                Some(match self.ledger.recall_span(&self.frame, &args) {
+                    Ok(text) => ToolRun::Finished {
+                        output: text,
+                        is_error: false,
+                    },
+                    Err(err) => ToolRun::Finished {
+                        output: format!("Error (recall_span): {err}"),
+                        is_error: true,
+                    },
+                })
+            }
+            "rule_board" => {
+                if cancel.is_cancelled() {
+                    return Some(ToolRun::Cancelled { entered: false });
+                }
+                let args = parsed_args
+                    .cloned()
+                    .or_else(|| serde_json::from_str::<Value>(&call.arguments).ok())
+                    .unwrap_or_else(|| json!({}));
+                Some(match self.ledger.mutate_rule_board(&self.frame, &args) {
+                    Ok(text) => ToolRun::Finished {
+                        output: text,
+                        is_error: false,
+                    },
+                    Err(err) => ToolRun::Finished {
+                        output: format!("Error (rule_board): {err}"),
+                        is_error: true,
+                    },
+                })
+            }
+            _ => None,
+        }
+    }
+}
+
+impl ToolPort for StandaloneLedgerToolPort {
+    fn planner_text_only(&self) -> bool {
+        self.inner.planner_text_only()
+    }
+
+    fn attended_tool_limit(&self) -> Option<u64> {
+        self.inner.attended_tool_limit()
+    }
+
+    fn has_working_facts(&self) -> bool {
+        self.inner.has_working_facts()
+    }
+
+    fn select_working_fact_input(
+        &self,
+        tokens: u64,
+        cancel: &CancelToken,
+    ) -> Option<WorkingFactInput> {
+        self.inner.select_working_fact_input(tokens, cancel)
+    }
+
+    fn prepare_working_fact_input(&self, input: &WorkingFactInput, cancel: &CancelToken) -> bool {
+        self.inner.prepare_working_fact_input(input, cancel)
+    }
+
+    fn confirm_working_fact_input(&self, input: &WorkingFactInput, cancel: &CancelToken) {
+        self.inner.confirm_working_fact_input(input, cancel)
+    }
+
+    fn run_with_live_events(
+        &self,
+        call: &ToolCall,
+        round: u32,
+        operation_id: &str,
+        publish: ToolEventPublisher,
+        cancel: &CancelToken,
+    ) -> ToolRun {
+        if let Some(res) = self.maybe_run_ledger_tool(call, None, cancel) {
+            return res;
+        }
+        self.inner
+            .run_with_live_events(call, round, operation_id, publish, cancel)
+    }
+
+    fn run_with_live_events_in_llm_round(
+        &self,
+        call: &ToolCall,
+        round: u32,
+        llm_round: u32,
+        operation_id: &str,
+        publish: ToolEventPublisher,
+        cancel: &CancelToken,
+    ) -> ToolRun {
+        if let Some(res) = self.maybe_run_ledger_tool(call, None, cancel) {
+            return res;
+        }
+        self.inner.run_with_live_events_in_llm_round(
+            call,
+            round,
+            llm_round,
+            operation_id,
+            publish,
+            cancel,
+        )
+    }
+
+    fn run_with_live_events_in_llm_round_parsed(
+        &self,
+        call: &ToolCall,
+        parsed_args: Option<&Value>,
+        round: u32,
+        llm_round: u32,
+        operation_id: &str,
+        publish: ToolEventPublisher,
+        cancel: &CancelToken,
+    ) -> ToolRun {
+        if let Some(res) = self.maybe_run_ledger_tool(call, parsed_args, cancel) {
+            return res;
+        }
+        self.inner.run_with_live_events_in_llm_round_parsed(
+            call,
+            parsed_args,
+            round,
+            llm_round,
+            operation_id,
+            publish,
+            cancel,
+        )
+    }
+
+    fn prepare_human_guidance<'a>(
+        &'a self,
+        call: &ToolCall,
+        guidance_id: &str,
+        cancel: &'a CancelToken,
+    ) -> Result<Option<PreparedHumanGuidance<'a>>, String> {
+        self.inner.prepare_human_guidance(call, guidance_id, cancel)
+    }
+
+    fn effect_class(&self, name: &str) -> EffectClass {
+        match name {
+            "recall_span" => EffectClass::ReadOnly,
+            "rule_board" => EffectClass::Mutating,
+            _ => self.inner.effect_class(name),
+        }
+    }
+
+    fn recovery_policy(&self, name: &str) -> RecoveryPolicy {
+        match name {
+            "recall_span" | "rule_board" => RecoveryPolicy::from(self.effect_class(name)),
+            _ => self.inner.recovery_policy(name),
+        }
+    }
+
+    fn mutating_target_paths(&self, call: &ToolCall) -> Option<Vec<PathBuf>> {
+        self.inner.mutating_target_paths(call)
+    }
+
+    fn requires_live_events(&self, name: &str) -> bool {
+        self.inner.requires_live_events(name)
+    }
+
+    fn permits_speculation(&self, call: &ToolCall) -> bool {
+        if call.name == "recall_span" {
+            return true;
+        }
+        self.inner.permits_speculation(call)
+    }
+
+    fn permits_speculation_parsed(&self, call: &ToolCall, parsed_args: Option<&Value>) -> bool {
+        if call.name == "recall_span" {
+            return true;
+        }
+        self.inner.permits_speculation_parsed(call, parsed_args)
+    }
+
+    fn stage_offloaded_result(
+        &self,
+        round: u32,
+        call: &ToolCall,
+        artifact: &str,
+        body: &str,
+        preview: &str,
+    ) {
+        self.inner
+            .stage_offloaded_result(round, call, artifact, body, preview)
+    }
+
+    fn committed_result(&self, event: &Value, sequence: Option<u64>, cancel: &CancelToken) {
+        self.inner.committed_result(event, sequence, cancel)
+    }
+
+    fn run(&self, call: &ToolCall, cancel: &CancelToken) -> ToolRun {
+        if let Some(res) = self.maybe_run_ledger_tool(call, None, cancel) {
+            return res;
+        }
+        self.inner.run(call, cancel)
+    }
+
+    fn run_parsed(
+        &self,
+        call: &ToolCall,
+        parsed_args: Option<&Value>,
+        cancel: &CancelToken,
+    ) -> ToolRun {
+        if let Some(res) = self.maybe_run_ledger_tool(call, parsed_args, cancel) {
+            return res;
+        }
+        self.inner.run_parsed(call, parsed_args, cancel)
+    }
+
+    fn run_in_round(&self, call: &ToolCall, round: u32, cancel: &CancelToken) -> ToolRun {
+        if let Some(res) = self.maybe_run_ledger_tool(call, None, cancel) {
+            return res;
+        }
+        self.inner.run_in_round(call, round, cancel)
+    }
+
+    fn run_in_round_parsed(
+        &self,
+        call: &ToolCall,
+        parsed_args: Option<&Value>,
+        round: u32,
+        cancel: &CancelToken,
+    ) -> ToolRun {
+        if let Some(res) = self.maybe_run_ledger_tool(call, parsed_args, cancel) {
+            return res;
+        }
+        self.inner
+            .run_in_round_parsed(call, parsed_args, round, cancel)
+    }
+
+    fn drain_pending_subframe_folds(&self) -> Vec<(u64, String)> {
+        self.inner.drain_pending_subframe_folds()
+    }
+
+    fn drain_pending_tool_images(&self) -> Vec<(String, super::types::MessageImage)> {
+        self.inner.drain_pending_tool_images()
+    }
+
+    fn drain_mcp_catalog_delta(&self) -> Option<super::ports::McpCatalogTailNotice> {
+        self.inner.drain_mcp_catalog_delta()
+    }
+
+    fn on_context_compacted(&self) {
+        self.inner.on_context_compacted()
+    }
+
+    fn take_tool_evidence_delta(
+        &self,
+        tool_call_id: &str,
+    ) -> Option<super::evidence_ledger::ToolEvidenceDelta> {
+        self.inner.take_tool_evidence_delta(tool_call_id)
+    }
+}
+
+#[derive(Default)]
+struct ShadowCheckpointHookState {
+    pre_turn_checkpoint: Option<CheckpointRecord>,
+    mutated: bool,
+}
+
+/// Composable [`HarnessHook`] capturing a zero-interference shadow-git baseline
+/// immediately before a Turn's first workspace-mutating tool executes (zero
+/// subprocess overhead on read-only turns).
+struct ShadowGitCheckpointHook {
+    workspace: PathBuf,
+    service: ShadowGitCheckpointService,
+    turn_id: String,
+    state: Mutex<ShadowCheckpointHookState>,
+}
+
+impl ShadowGitCheckpointHook {
+    fn new(workspace: PathBuf, service: ShadowGitCheckpointService, turn_id: String) -> Self {
+        Self {
+            workspace,
+            service,
+            turn_id,
+            state: Mutex::new(ShadowCheckpointHookState::default()),
+        }
+    }
+
+    fn snapshot_state(&self) -> (Option<CheckpointRecord>, bool) {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        (guard.pre_turn_checkpoint.clone(), guard.mutated)
+    }
+}
+
+impl HarnessHook for ShadowGitCheckpointHook {
+    fn before_tool(&self, _round: u32, call: &ToolCall) -> HookDecision {
+        if !is_workspace_mutating_tool(&call.name) {
+            return HookDecision::Continue;
+        }
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.mutated {
+            guard.mutated = true;
+            if guard.pre_turn_checkpoint.is_none() && self.workspace.is_dir() {
+                let label = format!("before-turn-{}", self.turn_id);
+                if let Ok(rec) = self.service.capture_checkpoint(
+                    &self.workspace,
+                    &label,
+                    Some(&self.turn_id),
+                    true,
+                ) {
+                    guard.pre_turn_checkpoint = Some(rec);
+                }
+            }
+        }
+        HookDecision::Continue
+    }
+}
+
+fn non_system_message_digests(messages: &[Message]) -> Vec<[u8; 32]> {
+    messages
+        .iter()
+        .filter(|m| m.role != Role::System)
+        .map(|m| {
+            let mut hasher = Sha256::new();
+            let role_tag: u8 = match m.role {
+                Role::System => 0,
+                Role::User => 1,
+                Role::Assistant => 2,
+                Role::Tool => 3,
+            };
+            hasher.update([role_tag, u8::from(m.is_meta)]);
+            hasher.update((m.content.len() as u64).to_be_bytes());
+            hasher.update(m.content.as_bytes());
+            if let Some(cid) = &m.tool_call_id {
+                hasher.update(b"|tcid|");
+                hasher.update(cid.as_bytes());
+            }
+            for call in &m.tool_calls {
+                hasher.update(b"|tc|");
+                hasher.update(call.id.as_bytes());
+                hasher.update(b":");
+                hasher.update(call.name.as_bytes());
+                hasher.update(b":");
+                hasher.update(call.arguments.as_bytes());
+            }
+            let out: [u8; 32] = hasher.finalize().into();
+            out
+        })
+        .collect()
+}
+
+/// Build the canonical structured compaction prompt using
+/// [`tofu_compaction::prompt::SUMMARY_SYSTEM_PROMPT`] and
+/// [`tofu_compaction::prompt::format_messages_for_summary`], preserving every
+/// tool call receipt, modified file path, error diagnostic, and user message
+/// within `input_token_budget`.
+pub fn build_structured_compaction_prompt(
+    history: &[Message],
+    conversation_id: &str,
+    input_token_budget: u64,
+) -> Vec<Message> {
+    let serialized: Vec<Value> = history.iter().map(message_json).collect();
+    let anchor_text = objective_anchor_index(&serialized)
+        .and_then(|idx| serialized.get(idx))
+        .and_then(|m| m.get("content").and_then(Value::as_str))
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    let latest_user = history
+        .iter()
+        .rev()
+        .find(|m| m.role == Role::User && !m.is_meta)
+        .map(|m| m.content.trim().to_owned())
+        .unwrap_or_default();
+    let prior_receipt = extract_prior_receipt(&serialized).unwrap_or_default();
+    let latest_conclusions = extract_latest_assistant_conclusions(&serialized);
+    let formatted_ledger = build_continuity(&serialized, None, None, conversation_id)
+        .ok()
+        .map(|state| render_continuity(&state))
+        .unwrap_or_default();
+
+    let system = Message::text(Role::System, SUMMARY_SYSTEM_PROMPT);
+    let effective_budget = input_token_budget.max(4_096);
+    let mut char_budget = (effective_budget as usize).saturating_mul(3);
+    loop {
+        let (formatted_history, _, _) = format_messages_for_summary(&serialized, Some(char_budget));
+        let user_content = build_summary_user_content(
+            &anchor_text,
+            &latest_user,
+            &formatted_history,
+            &formatted_ledger,
+            &prior_receipt,
+            &latest_conclusions,
+        );
+        let prompt = vec![system.clone(), Message::text(Role::User, user_content)];
+        if estimate_messages_tokens(&prompt) <= effective_budget || char_budget <= 1_024 {
+            return prompt;
+        }
+        char_budget /= 2;
+    }
+}
+
+/// Deterministic structured fallback compactor backed by
+/// `tofu_compaction::summary_evidence` & `l1_skeleton::extract_error_diagnostics_window`
+/// used only when the summary provider is offline/unavailable. Preserves all
+/// canonical headings (`Objective`, `Current Working State` with `Modified Files`,
+/// `Errors & Blockers`, `Ruled Out / Dead Ends`, `Pending / Next Steps`) without
+/// dropping tool outcomes, modified paths, or error diagnostics.
+pub fn synthesize_structured_compaction_fallback(history: &[Message]) -> String {
+    let serialized: Vec<Value> = history.iter().map(message_json).collect();
+    let user_requests: Vec<&str> = history
+        .iter()
+        .filter(|m| m.role == Role::User && !m.is_meta && !m.content.trim().is_empty())
+        .map(|m| m.content.trim())
+        .collect();
+    let objective = user_requests
+        .last()
+        .copied()
+        .or_else(|| user_requests.first().copied())
+        .unwrap_or("Continue active workspace task.");
+
+    let mut tool_calls_by_id: HashMap<&str, (&str, &str)> = HashMap::new();
+    let mut modified_files: BTreeSet<String> = BTreeSet::new();
+    let mut inspected_files: BTreeSet<String> = BTreeSet::new();
+    let mut completed_items: Vec<String> = Vec::new();
+    let mut errors_and_blockers: Vec<String> = Vec::new();
+    let mut ruled_out: Vec<String> = Vec::new();
+
+    let extract_paths = |args_json: &str| -> Vec<String> {
+        let Ok(val) = serde_json::from_str::<Value>(args_json) else {
+            return Vec::new();
+        };
+        let mut paths = Vec::new();
+        for key in [
+            "path",
+            "file_path",
+            "filepath",
+            "target_file",
+            "destination",
+            "to",
+            "source",
+            "from",
+        ] {
+            if let Some(p) = val
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                paths.push(p.to_owned());
+            }
+        }
+        if let Some(edits) = val.get("edits").and_then(Value::as_array) {
+            for item in edits {
+                if let Some(p) = item
+                    .get("path")
+                    .or_else(|| item.get("file_path"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    paths.push(p.to_owned());
+                }
+            }
+        }
+        paths
+    };
+
+    for msg in history {
+        if msg.role == Role::Assistant {
+            for call in &msg.tool_calls {
+                tool_calls_by_id.insert(
+                    call.id.as_str(),
+                    (call.name.as_str(), call.arguments.as_str()),
+                );
+            }
+        }
+    }
+
+    for msg in history {
+        if msg.role != Role::Tool {
+            continue;
+        }
+        let cid = msg.tool_call_id.as_deref().unwrap_or("");
+        let (tool_name, args_json) = tool_calls_by_id.get(cid).copied().unwrap_or(("tool", "{}"));
+        let paths = extract_paths(args_json);
+        let trimmed = msg.content.trim();
+        let is_err = trimmed.starts_with("Error")
+            || trimmed.starts_with("[Error")
+            || trimmed.contains("[exit code:")
+            || trimmed.contains("error[E")
+            || trimmed.contains("FAILED")
+            || trimmed.contains("panicked at");
+
+        if !is_err {
+            if is_workspace_mutating_tool(tool_name) && tool_name != "run_command" {
+                for p in &paths {
+                    modified_files.insert(p.clone());
+                }
+                if !paths.is_empty() {
+                    completed_items.push(format!("`{tool_name}` updated {}", paths.join(", ")));
+                }
+            } else if tool_name == "read_file" {
+                for p in &paths {
+                    inspected_files.insert(p.clone());
+                }
+            } else if tool_name == "run_command" {
+                let cmd_label = serde_json::from_str::<Value>(args_json)
+                    .ok()
+                    .and_then(|v| {
+                        v.get("command")
+                            .or_else(|| v.get("cmd"))
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                    })
+                    .unwrap_or_else(|| "command".to_owned());
+                completed_items.push(format!("`run_command` succeeded: `{cmd_label}`"));
+            }
+        } else {
+            let diag = extract_error_diagnostics_window(&msg.content, DIAGNOSTICS_MAX_BYTES);
+            let detail = if !diag.is_empty() {
+                diag
+            } else {
+                trimmed.lines().take(6).collect::<Vec<_>>().join(" | ")
+            };
+            let scope = if !paths.is_empty() {
+                format!(" on {}", paths.join(", "))
+            } else if tool_name == "run_command" {
+                serde_json::from_str::<Value>(args_json)
+                    .ok()
+                    .and_then(|v| {
+                        v.get("command")
+                            .or_else(|| v.get("cmd"))
+                            .and_then(Value::as_str)
+                            .map(|c| format!(" (`{c}`)"))
+                    })
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            errors_and_blockers.push(format!("`{tool_name}`{scope} (call `{cid}`): {detail}"));
+            ruled_out.push(format!(
+                "Invocation `{tool_name}`{scope} failed with observed diagnostic above; do not blindly retry unchanged."
+            ));
+        }
+    }
+
+    let latest_conclusion = extract_latest_assistant_conclusions(&serialized);
+    let mut out = String::new();
+    out.push_str("### Objective\n");
+    out.push_str(objective);
+    out.push_str("\n\n### Binding Constraints & Decisions\n");
+    if user_requests.len() > 1 {
+        for req in user_requests.iter().take(user_requests.len() - 1) {
+            out.push_str("- Prior user request: ");
+            out.push_str(&req.replace('\n', " "));
+            out.push('\n');
+        }
+    }
+    out.push_str("\n### Completed & Verified\n");
+    for item in &completed_items {
+        out.push_str("- ");
+        out.push_str(item);
+        out.push('\n');
+    }
+    if !latest_conclusion.is_empty() {
+        out.push_str("- Latest assistant conclusion: ");
+        out.push_str(&latest_conclusion);
+        out.push('\n');
+    }
+    out.push_str("\n### Current Working State\n");
+    if !modified_files.is_empty() {
+        out.push_str("- Modified Files:\n");
+        for p in &modified_files {
+            out.push_str(&format!("  - `{p}`\n"));
+        }
+    }
+    let read_only_files: Vec<&String> = inspected_files
+        .iter()
+        .filter(|p| !modified_files.contains(*p))
+        .collect();
+    if !read_only_files.is_empty() {
+        out.push_str("- Inspected Files:\n");
+        for p in read_only_files {
+            out.push_str(&format!("  - `{p}`\n"));
+        }
+    }
+    out.push_str("\n### Errors & Blockers\n");
+    for err in &errors_and_blockers {
+        out.push_str("- ");
+        out.push_str(err);
+        out.push('\n');
+    }
+    out.push_str("\n### Ruled Out / Dead Ends\n");
+    for dead in &ruled_out {
+        out.push_str("- ");
+        out.push_str(dead);
+        out.push('\n');
+    }
+    out.push_str("\n### Pending / Next Steps\n");
+    if !errors_and_blockers.is_empty() {
+        out.push_str("- Resolve the errors listed under Errors & Blockers and re-verify.\n");
+    } else {
+        out.push_str("- Continue from the Current Working State toward the Objective.\n");
+    }
+    out
 }
 
 fn shared_standalone_transport() -> Result<Arc<HttpStreamingTransport>, String> {
@@ -603,17 +1594,34 @@ fn shared_standalone_transport() -> Result<Arc<HttpStreamingTransport>, String> 
 ///
 /// Reuses the exact `engine::session::run_with_runtime`, `ResilientStreamingProvider`,
 /// `ProductionToolPort` (`storage_client: None`), `MemoryStore`,
-/// `ScratchArtifactOffloader`, and `ToolProfile` surfaces with zero daemon or DB.
+/// `ScratchArtifactOffloader`, `InMemoryContextLedgerPort`, `ShadowGitCheckpointService`,
+/// and `ToolProfile` surfaces with zero daemon or DB.
 pub struct AgentRunner {
     config: StandaloneRunConfig,
     read_tracker: Arc<Mutex<ReadFileTracker>>,
+    ledger: Arc<InMemoryContextLedgerPort>,
+    last_committed_digests: Mutex<Vec<[u8; 32]>>,
 }
 
 impl AgentRunner {
     pub fn new(config: StandaloneRunConfig) -> Self {
+        let initial_ledger_cfg = LedgerStorageConfig::select_for_model(
+            config.context_window,
+            config.max_tokens,
+            0,
+            None,
+            None,
+            0,
+            false,
+            true,
+            Some(&config.model),
+            Some(&config.provider_id),
+        );
         Self {
             config,
             read_tracker: Arc::new(Mutex::new(ReadFileTracker::default())),
+            ledger: Arc::new(InMemoryContextLedgerPort::new(initial_ledger_cfg)),
+            last_committed_digests: Mutex::new(Vec::new()),
         }
     }
 
@@ -627,6 +1635,138 @@ impl AgentRunner {
 
     pub fn shared_read_tracker(&self) -> Arc<Mutex<ReadFileTracker>> {
         Arc::clone(&self.read_tracker)
+    }
+
+    pub fn clear_read_tracker(&self) {
+        if let Ok(mut tracker) = self.read_tracker.lock() {
+            *tracker = ReadFileTracker::default();
+        }
+    }
+
+    pub fn context_ledger(&self) -> Arc<InMemoryContextLedgerPort> {
+        Arc::clone(&self.ledger)
+    }
+
+    pub fn ledger_frame(&self) -> LedgerFrame {
+        LedgerFrame {
+            owner_user_id: self.config.owner_user_id,
+            conversation_id: self.config.conversation_id.clone(),
+            frame_id: 0,
+        }
+    }
+
+    /// Reset the in-memory L1 context ledger frame (call after `/clear`,
+    /// `/tree`, `/rewind`, or `/compact` so the next turn backfills the active
+    /// branch cleanly).
+    pub fn reset_context_ledger(&self) {
+        self.ledger.reset_frame(&self.ledger_frame());
+        if let Ok(mut digests) = self.last_committed_digests.lock() {
+            digests.clear();
+        }
+    }
+
+    /// Reusable shadow-git checkpoint service bound to this runner's store root.
+    pub fn checkpoint_service(&self) -> ShadowGitCheckpointService {
+        ShadowGitCheckpointService::new(self.config.checkpoint_store_root.clone())
+    }
+
+    /// Resolve effective physical context window for the active model.
+    pub fn resolved_context_window(&self) -> u64 {
+        self.config.context_window.unwrap_or_else(|| {
+            let state = tofu_model_routing::model_info::ModelInfoState::default();
+            tofu_model_routing::model_info::op_static_context_profile(
+                &state,
+                &json!({"model": &self.config.model}),
+            )
+            .ok()
+            .and_then(|v| v.get("window").and_then(Value::as_u64))
+            .filter(|&w| w > 0)
+            .unwrap_or(200_000)
+        })
+    }
+
+    /// Compact `history` through the canonical `tofu-compaction` structured
+    /// summary pipeline (`SUMMARY_SYSTEM_PROMPT`), falling back to lossless
+    /// evidence synthesis only if the provider is unreachable (never when
+    /// cancelled by the user).
+    pub fn compact_history(
+        &self,
+        history: &[Message],
+        cancel: &CancelToken,
+    ) -> Result<StructuredCompactionResult, String> {
+        if history.is_empty() {
+            return Err("nothing to compact".to_owned());
+        }
+        if cancel.is_cancelled() {
+            return Err("compaction cancelled".to_owned());
+        }
+        let tokens_before = estimate_messages_tokens(history);
+        let context_window = self.resolved_context_window();
+        let summary_max = SUMMARY_MAX_TOKENS.max(512) as u64;
+        let input_budget = context_window.saturating_sub(summary_max.min(context_window / 2));
+        let prompt =
+            build_structured_compaction_prompt(history, &self.config.conversation_id, input_budget);
+
+        let wire_model_id = self
+            .config
+            .wire_model
+            .clone()
+            .unwrap_or_else(|| self.config.model.clone());
+        let transport = shared_standalone_transport()?;
+        let target = WireEndpointTarget {
+            wire_model_id,
+            base_url: self.config.provider_url.clone(),
+            api_key: self.config.api_key.clone(),
+            protocol: self.config.protocol,
+            extra_headers: self.config.extra_headers.clone(),
+            inference_profile: None,
+            max_tokens: summary_max,
+            provider_id: self.config.provider_id.clone(),
+            ..WireEndpointTarget::default()
+        };
+        let mut routes: HashMap<String, Vec<WireEndpointTarget>> = HashMap::new();
+        routes.insert(self.config.model.clone(), vec![target]);
+        let provider = ResilientStreamingProvider {
+            routes,
+            transport,
+            retry: RetryBackoffConfig::default(),
+            temperature: None,
+            tools: None,
+            reasoning: None,
+            lineage: format!("{}-compact", self.config.task_id),
+            working_dir: self.config.workspace.to_string_lossy().into_owned(),
+            trace_id: format!("{}-compact", self.config.task_id),
+            sleep_fn: None,
+            circuit_breaker: None,
+            wire_extras: None,
+            oauth_manager: None,
+        };
+
+        let req = ProviderRequest::new(self.config.model.clone(), prompt, 1, false);
+        let outcome = provider.stream(&req, &mut |_| {}, cancel);
+        if cancel.is_cancelled() {
+            return Err("compaction cancelled".to_owned());
+        }
+        let (summary, used_fallback) = match summary_verdict(&outcome) {
+            Ok(raw) => {
+                let cleaned = strip_analysis(&raw).trim().to_owned();
+                if cleaned.is_empty() {
+                    (synthesize_structured_compaction_fallback(history), true)
+                } else {
+                    (cleaned, false)
+                }
+            }
+            Err(_) => (synthesize_structured_compaction_fallback(history), true),
+        };
+        let tokens_after = estimate_text_tokens(&summary);
+        self.reset_context_ledger();
+        Ok(StructuredCompactionResult {
+            summary,
+            dropped_messages: history.len(),
+            tokens_before,
+            tokens_after,
+            used_fallback,
+        })
     }
 
     /// Build the exact Turn-1 wire tools and canonical Layer-1 system prompt for
@@ -664,7 +1804,7 @@ impl AgentRunner {
         let opts = ToolSurfaceOptions {
             role: SessionRole::Unspecified,
             config: &cfg,
-            ledger_active: false,
+            ledger_active: true,
             can_write_worker: true,
             has_git_workspace: self.config.workspace.join(".git").exists(),
             conversation_input_allowed: false,
@@ -790,7 +1930,7 @@ impl AgentRunner {
             oauth_manager: None,
         };
 
-        let mut tools = ProductionToolPort::new(
+        let mut inner_tools = ProductionToolPort::new(
             self.config.workspace.clone(),
             self.config.owner_user_id,
             self.config.task_id.clone(),
@@ -808,9 +1948,16 @@ impl AgentRunner {
         .with_disabled_tools(self.config.disabled_tools.clone());
 
         if !self.config.read_only_roots.is_empty() {
-            tools.read_only_roots = self.config.read_only_roots.clone();
+            inner_tools.read_only_roots = self.config.read_only_roots.clone();
         }
-        tools.seed_read_paths_from_messages(&messages);
+        inner_tools.seed_read_paths_from_messages(&messages);
+
+        let ledger_frame = self.ledger_frame();
+        let tools = StandaloneLedgerToolPort {
+            inner: inner_tools,
+            ledger: Arc::clone(&self.ledger),
+            frame: ledger_frame.clone(),
+        };
 
         let store = MemoryStore::new();
         let redactor = ExactValueRedactor::default();
@@ -818,17 +1965,7 @@ impl AgentRunner {
         let sink: &dyn EventSink = event_sink.unwrap_or(&null_sink);
         let offloader = ScratchArtifactOffloader::new(self.config.scratch_dir.clone());
 
-        let context_window = self.config.context_window.unwrap_or_else(|| {
-            let state = tofu_model_routing::model_info::ModelInfoState::default();
-            tofu_model_routing::model_info::op_static_context_profile(
-                &state,
-                &json!({"model": &self.config.model}),
-            )
-            .ok()
-            .and_then(|v| v.get("window").and_then(Value::as_u64))
-            .filter(|&w| w > 0)
-            .unwrap_or(200_000)
-        });
+        let context_window = self.resolved_context_window();
         let mut budget = ContextBudgetConfig::new(
             self.config.conversation_id.clone(),
             context_window,
@@ -839,6 +1976,45 @@ impl AgentRunner {
             Some(self.config.provider_id.clone()),
         );
         budget.tool_schema_tokens = super::context::estimate_tool_schemas_tokens(Some(&wire_tools));
+
+        let system_prompt_tokens = messages
+            .iter()
+            .filter(|m| m.role == Role::System)
+            .map(|m| estimate_text_tokens(&m.content))
+            .sum::<u64>();
+        let fixed_overhead = budget
+            .tool_schema_tokens
+            .saturating_add(system_prompt_tokens);
+        let ledger_cfg = LedgerStorageConfig::select_for_model(
+            Some(context_window),
+            self.config.max_tokens,
+            fixed_overhead,
+            None,
+            None,
+            0,
+            false,
+            !wire_tools.is_empty(),
+            Some(&self.config.model),
+            Some(&self.config.provider_id),
+        );
+        self.ledger.update_config(ledger_cfg);
+
+        // Preserve warm L0 KV-cache continuity on normal multi-turn extension;
+        // reset the in-memory ledger frame automatically if the caller branched,
+        // rewound, cleared, or compacted history.
+        let incoming_digests = non_system_message_digests(&messages);
+        {
+            let prev = self
+                .last_committed_digests
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let continues_prefix = !prev.is_empty()
+                && incoming_digests.len() >= prev.len()
+                && incoming_digests[..prev.len()] == prev[..];
+            if !continues_prefix {
+                self.ledger.reset_frame(&ledger_frame);
+            }
+        }
 
         let session_cfg = SessionConfig {
             owner_user_id: self.config.owner_user_id,
@@ -859,7 +2035,16 @@ impl AgentRunner {
         }
         let tool_schemas_hash: HashMap<String, Value> = tool_schemas.into_iter().collect();
 
-        let runtime = RuntimeOptions {
+        let checkpoint_service = self.checkpoint_service();
+        let checkpoint_hook = self.config.auto_checkpoint.then(|| {
+            Arc::new(ShadowGitCheckpointHook::new(
+                self.config.workspace.clone(),
+                checkpoint_service.clone(),
+                self.config.task_id.clone(),
+            ))
+        });
+
+        let mut runtime = RuntimeOptions {
             context_budget: Some(budget),
             artifact_offloader: Some(&offloader as &dyn ArtifactOffloadPort),
             approval_gate,
@@ -867,8 +2052,19 @@ impl AgentRunner {
             enable_tool_input_repair: true,
             enable_streaming_tool_exec: true,
             emit_round_usage: true,
+            ledger: Some(LedgerBinding {
+                port: self.ledger.as_ref() as &dyn ContextLedgerPort,
+                worker: None,
+                conversation_id: self.config.conversation_id.clone(),
+                frame_id: 0,
+                append_initial: true,
+                cold_resume: false,
+            }),
             ..RuntimeOptions::default()
         };
+        if let Some(hook) = checkpoint_hook.as_ref() {
+            runtime = runtime.with_hook(Arc::clone(hook) as Arc<dyn HarnessHook>);
+        }
         let pause = |seconds: f64| {
             if seconds <= 0.0 || cancel.is_cancelled() {
                 return;
@@ -907,6 +2103,35 @@ impl AgentRunner {
             &runtime,
             cancel,
         );
+        {
+            let mut prev = self
+                .last_committed_digests
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *prev = non_system_message_digests(&outcome.messages);
+        }
+
+        let (pre_turn_checkpoint, workspace_checkpoint) = match checkpoint_hook {
+            Some(hook) => {
+                let (pre_cp, mutated) = hook.snapshot_state();
+                let post_cp = if mutated && self.config.workspace.is_dir() {
+                    let label = format!("after-turn-{}", self.config.task_id);
+                    checkpoint_service
+                        .capture_checkpoint(
+                            &self.config.workspace,
+                            &label,
+                            Some(&self.config.task_id),
+                            true,
+                        )
+                        .ok()
+                } else {
+                    None
+                };
+                (pre_cp, post_cp)
+            }
+            None => (None, None),
+        };
+
         let cancel_reason = cancel.reason();
         let atif_opts = AtifExportOptions {
             reasoning_effort: normalized_effort,
@@ -932,6 +2157,8 @@ impl AgentRunner {
             system_prompt_bytes,
             tool_schema_bytes,
             atif_trajectory,
+            pre_turn_checkpoint,
+            workspace_checkpoint,
         })
     }
 }

@@ -211,6 +211,65 @@ Root `Cargo.toml` sets `[profile.release]` to `opt-level = 3`,
   moving `engine_resident_serve.rs` into `packages/tofu-server/tests/` (would couple server
   crate changes with engine integration tests instead of isolating them in `tofu-engine-e2e`).
 
+### Portable static `x86_64-unknown-linux-musl` release pipeline and sync HTTP/TLS diet
+
+- **Problem**:
+  1. Release `tofu` binaries compiled on Ubuntu 24.04 (`glibc 2.39`) linked dynamically
+     against `libc.so.6`, `libm.so.6`, `libgcc_s.so.1`, and `/lib64/ld-linux-x86-64.so.2`
+     with 25 `GLIBC_*` symbol versions up to `GLIBC_2.39`. Inside real Docker containers,
+     the glibc binary crashed immediately on `alpine:latest` (`no such file or directory`)
+     and `ubuntu:20.04` (`GLIBC_2.32..2.35` missing), and emitted weak `GLIBC_2.39` stderr
+     warnings on every invocation on `ubuntu:22.04` and Debian 12 Bookworm.
+  2. `.cargo/config.toml` had no `[target.x86_64-unknown-linux-musl]` entry pinning static
+     CRT/relocation flags, and no local `Makefile` or `tofu-xtask` command existed to build
+     musl artifacts with `musl-gcc`, enforce zero `PT_INTERP` / `PT_DYNAMIC` / `GLIBC_*`
+     ELF invariants, and verify execution in real multi-distro containers.
+  3. Synchronous callers still pulled `ureq 2.12` (which embeds duplicate `webpki-roots 0.26`
+     alongside the workspace's `rustls 0.23` + `ring` + `webpki-roots 1.0` stack), and
+     `packages/tofu-cli/src/update.rs` depended directly on `ureq` without routing through
+     `packages/tofu-core-utils/src/network_auth/route_specs.rs`.
+- **Decision**:
+  1. Pin `rustls` (`0.23`, `ring` + `std` + `tls12`, `default-features = false`) and
+     `webpki-roots` (`1`) in root `Cargo.toml` `[workspace.dependencies]`, expose
+     `ProxyEnvironment::resolve_proxy` in `packages/tofu-core-utils/src/network_auth/route_specs.rs`,
+     and add the shared `#![forbid(unsafe_code)]` synchronous HTTP/1.1 + HTTPS transport
+     `packages/tofu-core-utils/src/network_auth/sync_http.rs` (zero new crates in `Cargo.lock`;
+     honors loopback isolation, `NO_PROXY`, `PROXY_BYPASS_DOMAINS`, HTTP/HTTPS proxy `CONNECT`
+     tunneling with Basic auth, cross-origin credential stripping on redirects, streaming
+     `Transfer-Encoding: chunked`, `Range`/`206` resume, and `gzip` decoding).
+  2. Remove `ureq` from `packages/tofu-cli/Cargo.toml` and migrate `packages/tofu-cli/src/update.rs`
+     onto `tofu_core_utils::network_auth::sync_http::SyncHttpClient`. Remaining `ureq` edges
+     are audited explicitly: `packages/tofu-core-rs` retains 5 engine call sites ready for
+     mechanical drop-in migration onto `sync_http`, while leaf binary `packages/tofu-node`
+     retains its standalone sync `ureq` + non-Linux `native-tls` seam (`docs/NETWORK.md`).
+  3. Add `[target.x86_64-unknown-linux-musl]` in `.cargo/config.toml` with
+     `rustflags = ["-C", "target-feature=+crt-static", "-C", "relocation-model=static"]`,
+     and wire `tofu-xtask build-musl` (`packages/tofu-xtask/src/portable_musl.rs`),
+     `scripts/build_portable_musl.sh`, and `Makefile` targets (`make build-portable-cli`,
+     `make build-portable-dist`, `make verify-portable-cli`). The verifier runs `readelf`
+     (`-hW`/`-lW`/`-dW`/`-VW`), `ldd`, `file`, and optional multi-distro Docker smoke checks
+     (`--docker-verify`, failing closed on any non-zero exit or non-empty stderr).
+- **Measured before → after** (commit `24007ef66` baseline on Ubuntu 24.04 x86_64, `musl-gcc` 13.3.0):
+  - **Dependency audit**: `Cargo.lock` stays at `458` packages (`0` new crates added);
+    `tofu-cli` direct normal deps drop `21` → **`20`** (`ureq` removed from `tofu-cli`;
+    normal resolved `tofu-cli` tree `328` → **`327`**; `tofu-server` normal tree `379`).
+    `aws-lc-rs`/`aws-lc-sys` remain absent (`0`); `openssl`/`native-tls` are never compiled
+    on Linux targets (gated to non-Linux `tofu-node`).
+  - **Binary sizes (`tofu`, stripped)**:
+    - Dynamic glibc `--release` (baseline `24007ef66`): `67,521,576 B` (`64.39 MiB`, 25 `GLIBC_*` versions up to `GLIBC_2.39`)
+    - Dynamic glibc `--release` (post-`sync_http` migration while `tofu-core-rs` still retains `ureq`): `67,758,032 B` (`64.62 MiB`)
+    - **Static musl `--release`** (`make build-portable-cli`): **`63,047,536 B` (`60.13 MiB`, `-6.9%` vs glibc)** — `ELF64 EXEC`, `0` `PT_INTERP`, `0` `PT_DYNAMIC`, `0` `NEEDED`, `0` `GLIBC_*`, `ldd: not a dynamic executable`
+    - **Static musl `--profile dist`** (`make build-portable-dist`, thin LTO + `codegen-units = 1`): **`53,548,752 B` (`51.07 MiB`, `-20.7%` / `-13.33 MiB` vs glibc `--release`)** — `ELF64 EXEC`, `0` `PT_INTERP`, `0` `PT_DYNAMIC`, `0` `NEEDED`, `0` `GLIBC_*`
+  - **Static musl server & storage feasibility** (`tofu-xtask build-musl --bin tofu-db --bin tofu-sql-authority --bin tofu-server`, `--release`):
+    - `tofu-db` (`zstd-sys` + `mimalloc`): **`25,092,800 B` (`23.93 MiB`)** — PASS (`0` `GLIBC_*`)
+    - `tofu-sql-authority` (bundled `rusqlite` SQLite3 + `rustls`): **`23,214,160 B` (`22.14 MiB`)** — PASS (`0` `GLIBC_*`)
+    - `tofu-server` (multicall `tofu-server`/`tofu-engine`/`tofu-mcp-host`/`tofu-project-cli`): **`154,836,608 B` (`147.66 MiB`)** — PASS (`0` `GLIBC_*`)
+  - **Real multi-distro Docker verification (`sg docker`, `--network none`)**:
+    `tofu --version`, `tofu --help`, and `tofu doctor --help` all exit **`0` with `0` bytes on stderr**
+    across **`alpine:latest`**, **`ubuntu:18.04`**, **`ubuntu:20.04`**, **`ubuntu:22.04`**, and **`ubuntu:24.04`**
+    (verified on both `--release` and `--profile dist` static musl artifacts; `tofu-xtask build-musl --verify-only --path target/release/tofu` fails closed on the dynamic glibc binary).
+- **Alternatives considered**: Building inside an older glibc (`2.31`) Docker sysroot (still fails on Alpine/musl containers and requires container-in-build orchestration); static-PIE (`relocation-model=pic`) on musl (known startup faults on Ubuntu 22.04 `musl 1.2.2`, see `docs/MONOREPO.md`); rewriting `tofu-node/src/http.rs` onto `reqwest` (would break `tofu-node`'s lightweight sync + macOS/Windows `native-tls` cross-check seam). See `docs/CLI.md` for operator usage and full container portability results.
+
 Root `Cargo.toml` sets `[profile.dev]` and `[profile.test]` to
 `debug = "line-tables-only"` for workspace crates (retaining full `file:line`
 backtraces) and `debug = 0, opt-level = 2` for third-party dependencies

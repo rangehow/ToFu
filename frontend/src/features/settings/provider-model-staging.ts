@@ -21,6 +21,7 @@ import {
 import {
   createProviderSettingsProjection,
   providerWireModelIds,
+  summarizeProviderSupply,
   type ProviderSettingsContext,
 } from './provider-settings-projection';
 
@@ -226,4 +227,113 @@ export async function addProviderModels(
     await ports.persist();
   }
   return added;
+}
+
+export interface BulkEnableOfferingsOutcome {
+  readonly enabledCount: number;
+  readonly offeringIds: ReadonlyArray<string>;
+}
+
+/** Enable all eligible disabled chat offerings on one provider, stamping
+ * `enablement_source: "owner_explicit"`, strictly honoring `revocation_history`
+ * tombstones, and ensuring enabled credentials authorize each enabled model. */
+export function enableProviderDisabledOfferings(
+  document: Partial<ModelRoutingDocument> | null | undefined,
+  providerId: string,
+  targetOfferingIds?: ReadonlySet<string>,
+): BulkEnableOfferingsOutcome {
+  if (!document || !Array.isArray(document.offerings)) {
+    return {enabledCount: 0, offeringIds: []};
+  }
+  const summary = summarizeProviderSupply(document, providerId);
+  const context = createProviderSettingsProjection(document, providerId).context(providerId);
+  if (!summary || !context) return {enabledCount: 0, offeringIds: []};
+  const allowSet = targetOfferingIds ?? new Set(summary.enableableDisabledIds);
+  const enabledIds: string[] = [];
+  const mutableOfferings = document.offerings as ModelRoutingOffering[];
+  const revokedByCred = new Set<string>();
+  for (const rev of document.revocation_history || []) {
+    if (rev.model_revoked) {
+      revokedByCred.add(`${rev.credential_id}\0${rev.creator_id}\0${rev.model_id}`);
+    }
+  }
+
+  for (const row of summary.rows) {
+    if (row.enabled || !allowSet.has(row.offering.offering_id)) continue;
+    const target = mutableOfferings[row.offeringIndex];
+    if (!target) continue;
+    mutableOfferings[row.offeringIndex] = {
+      ...target,
+      enabled: true,
+      enablement_source: 'owner_explicit',
+    };
+    enabledIds.push(row.offering.offering_id);
+    for (const credItem of context.credentials) {
+      if (credItem.row.enabled === false) continue;
+      if (row.pending) {
+        credItem.row.authorization = authorizePendingOffering(
+          credItem.row.authorization, row.offering.offering_id,
+        );
+      } else if (row.creatorId && row.canonical) {
+        if (revokedByCred.has(`${credItem.row.credential_id}\0${row.creatorId}\0${row.canonical}`)) {
+          continue;
+        }
+        credItem.row.authorization = authorizeModel(credItem.row.authorization, {
+          creator_id: row.creatorId,
+          model_id: row.canonical,
+        });
+      }
+    }
+  }
+  return {enabledCount: enabledIds.length, offeringIds: enabledIds};
+}
+
+/** Toggle one offering's `enabled` switch with explicit owner provenance,
+ * ensuring credential authorization when enabling (while respecting revocations). */
+export function toggleProviderOfferingEnabled(
+  document: Partial<ModelRoutingDocument> | null | undefined,
+  providerId: string,
+  offeringId: string,
+  enabled: boolean,
+): boolean {
+  if (!document || !Array.isArray(document.offerings)) return false;
+  const context = createProviderSettingsProjection(document, providerId).context(providerId);
+  if (!context) return false;
+  const item = context.offerings.find(entry => entry.row.offering_id === offeringId);
+  if (!item) return false;
+  if (Boolean(item.row.enabled) === enabled && item.row.enablement_source === 'owner_explicit') {
+    return false;
+  }
+  const mutableOfferings = document.offerings as ModelRoutingOffering[];
+  mutableOfferings[item.index] = {
+    ...item.row,
+    enabled,
+    enablement_source: 'owner_explicit',
+  };
+  if (enabled) {
+    const ref = item.row.identity_state === 'confirmed' ? item.row.model : undefined;
+    const revokedByCred = new Set<string>();
+    for (const rev of document.revocation_history || []) {
+      if (rev.model_revoked) {
+        revokedByCred.add(`${rev.credential_id}\0${rev.creator_id}\0${rev.model_id}`);
+      }
+    }
+    for (const credItem of context.credentials) {
+      if (credItem.row.enabled === false) continue;
+      if (ref?.creator_id && ref?.model_id) {
+        if (revokedByCred.has(`${credItem.row.credential_id}\0${ref.creator_id}\0${ref.model_id}`)) {
+          continue;
+        }
+        credItem.row.authorization = authorizeModel(credItem.row.authorization, {
+          creator_id: ref.creator_id,
+          model_id: ref.model_id,
+        });
+      } else {
+        credItem.row.authorization = authorizePendingOffering(
+          credItem.row.authorization, offeringId,
+        );
+      }
+    }
+  }
+  return true;
 }

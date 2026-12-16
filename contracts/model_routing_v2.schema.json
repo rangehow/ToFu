@@ -320,6 +320,30 @@
       "uniqueItems": true,
       "items": {"$ref": "#/$defs/identifier"}
     },
+    "modelKind": {
+      "description": "Canonical task kind of a Model or Offering so non-chat media, audio, realtime, embedding, reranking, moderation, and auxiliary models never pollute the chat model picker.",
+      "enum": [
+        "chat",
+        "image_generation",
+        "video_generation",
+        "audio_generation",
+        "speech_synthesis",
+        "speech_recognition",
+        "embedding",
+        "reranking",
+        "realtime",
+        "moderation",
+        "auxiliary"
+      ]
+    },
+    "serviceTier": {
+      "description": "Explicit commercial/access tier of an Offering or Deployment so paid/subscription channels and free-tier channels never conflate.",
+      "enum": ["paid", "subscription", "free"]
+    },
+    "enablementSource": {
+      "description": "Provenance of an Offering's enabled switch so explicit owner opt-outs are preserved while default/unreviewed disabled offerings stay discoverable.",
+      "enum": ["owner_explicit", "auto_admitted", "catalog_default"]
+    },
     "pricing": {
       "type": "object",
       "additionalProperties": false,
@@ -435,6 +459,7 @@
         "creator_id": {"$ref": "#/$defs/identifier"},
         "model_id": {"$ref": "#/$defs/identifier"},
         "display_name": {"type": "string", "minLength": 1, "maxLength": 256},
+        "model_kind": {"$ref": "#/$defs/modelKind"},
         "capabilities": {"$ref": "#/$defs/capabilities"},
         "context_window": {"type": "integer", "minimum": 1},
         "max_output_tokens": {"type": "integer", "minimum": 1},
@@ -645,11 +670,14 @@
         "model": {"$ref": "#/$defs/modelRef"},
         "pending_model_id": {"type": "string", "maxLength": 256},
         "enabled": {"type": "boolean"},
+        "enablement_source": {"$ref": "#/$defs/enablementSource"},
         "stale": {"type": "boolean"},
         "free_tier": {
           "type": "boolean",
           "description": "Supply evidence that this Offering is zero-cost/free-tier without fabricating official Model list pricing."
         },
+        "service_tier": {"$ref": "#/$defs/serviceTier"},
+        "model_kind": {"$ref": "#/$defs/modelKind"},
         "capabilities": {"$ref": "#/$defs/capabilities"},
         "context_window": {"type": "integer", "minimum": 1},
         "max_output_tokens": {"type": "integer", "minimum": 1},
@@ -694,6 +722,7 @@
           "type": "boolean",
           "description": "Supply evidence that this upstream wire_model_id is zero-cost/free-tier."
         },
+        "service_tier": {"$ref": "#/$defs/serviceTier"},
         "effort_wire_ids": {
           "type": "object",
           "maxProperties": 16,

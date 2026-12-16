@@ -392,13 +392,24 @@ pub fn compose_with_resident(
     let routes = {
         let install_data = config.data_dir.clone();
         let install_network = resource_network.clone();
-        routes.with_cloudflared_installer(Arc::new(move |owner| {
-            Box::pin(crate::cloudflared_install::install(
-                install_data.clone(),
-                install_network.clone(),
-                owner,
-            ))
-        }))
+        let install_data_multi = config.data_dir.clone();
+        let install_network_multi = resource_network.clone();
+        routes
+            .with_cloudflared_installer(Arc::new(move |owner| {
+                Box::pin(crate::cloudflared_install::install(
+                    install_data.clone(),
+                    install_network.clone(),
+                    owner,
+                ))
+            }))
+            .with_remote_access_installer(Arc::new(move |binary, owner| {
+                Box::pin(crate::cloudflared_install::install_binary(
+                    install_data_multi.clone(),
+                    install_network_multi.clone(),
+                    binary,
+                    owner,
+                ))
+            }))
     };
     let routes = routes
         .with_colab_transport(resource_network.clone())

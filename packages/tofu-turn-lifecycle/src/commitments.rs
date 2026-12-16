@@ -87,7 +87,7 @@ pub fn iso_ms(milliseconds: i64) -> String {
     let dt = Utc
         .timestamp_opt(secs, 0)
         .single()
-        .unwrap_or_else(|| Utc.timestamp_opt(0, 0).unwrap());
+        .unwrap_or(DateTime::UNIX_EPOCH);
     dt.format("%Y-%m-%dT%H:%M:%S+00:00").to_string()
 }
 
@@ -442,7 +442,7 @@ pub fn due_row(owner: i64, coordinator_id: &str, moment_seconds: f64) -> (String
     let local = Local
         .timestamp_opt(secs, nanos.min(999_999_999))
         .single()
-        .unwrap_or_else(|| Local.timestamp_opt(0, 0).unwrap());
+        .unwrap_or_else(|| DateTime::<Utc>::UNIX_EPOCH.with_timezone(&Local));
     let mut due = local
         .with_second(0)
         .and_then(|d| d.with_nanosecond(0))

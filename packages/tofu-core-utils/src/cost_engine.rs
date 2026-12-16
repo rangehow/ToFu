@@ -1401,8 +1401,8 @@ fn evidence_for_row(row: &Value) -> RowEvidence {
         return (None, None, true);
     };
     let quote = rm.get("cost");
-    let population = if has_numbers(quote, POPULATION_KEYS) {
-        let qm = quote.unwrap().as_object().unwrap();
+    let quote_map = quote.and_then(Value::as_object);
+    let population = if let Some(qm) = quote_map.filter(|_| has_numbers(quote, POPULATION_KEYS)) {
         let mut p = Map::new();
         for k in POPULATION_KEYS {
             p.insert((*k).into(), qm[*k].clone());
@@ -1417,18 +1417,17 @@ fn evidence_for_row(row: &Value) -> RowEvidence {
     } else {
         rm.get("usage").and_then(|u| usage_population(u, true))
     };
-    let price = if quote.is_some_and(has_complete_price) {
-        let qm = quote.unwrap().as_object().unwrap();
-        let mut pr = Map::new();
-        for k in AGGREGATE_PRICE_KEYS {
-            if let Some(v) = qm.get(*k) {
-                pr.insert((*k).into(), v.clone());
+    let price = quote_map
+        .filter(|_| quote.is_some_and(has_complete_price))
+        .map(|qm| {
+            let mut pr = Map::new();
+            for k in AGGREGATE_PRICE_KEYS {
+                if let Some(v) = qm.get(*k) {
+                    pr.insert((*k).into(), v.clone());
+                }
             }
-        }
-        Some(pr)
-    } else {
-        None
-    };
+            pr
+        });
     let uncertain = rm.get("pricingEvidence").is_some_and(py_truthy);
     (population, price, uncertain)
 }

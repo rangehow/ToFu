@@ -813,7 +813,7 @@ fn typescript_route(path: &str) -> Result<String, String> {
     let bytes = path.as_bytes();
     let mut rendered = String::with_capacity(path.len() + 16);
     let mut index = 0;
-    while index < bytes.len() {
+    while let Some(ch) = path[index..].chars().next() {
         if bytes[index] == b'{' {
             let start = index + 1;
             if start < bytes.len() && bytes[start].is_ascii_alphabetic() {
@@ -832,7 +832,6 @@ fn typescript_route(path: &str) -> Result<String, String> {
                 }
             }
         }
-        let ch = path[index..].chars().next().unwrap();
         rendered.push(ch);
         index += ch.len_utf8();
     }
@@ -1745,8 +1744,8 @@ impl<'a> ValidatorCompiler<'a> {
         if need_max {
             args.push(max_props.map_or_else(|| "undefined".to_string(), |n| n.to_string()));
         }
-        if need_key {
-            args.push(key_arg.unwrap());
+        if let Some(key) = key_arg {
+            args.push(key);
         }
         Ok(format!("_o({})", args.join(", ")))
     }
@@ -2010,9 +2009,9 @@ impl<'a> ValidatorCompiler<'a> {
             }
         }
 
-        match parts.len() {
-            0 => Ok("_any".to_string()),
-            1 => Ok(parts.pop().unwrap()),
+        match parts.as_slice() {
+            [] => Ok("_any".to_string()),
+            [only] => Ok(only.clone()),
             _ => Ok(format!("_all([{}])", parts.join(", "))),
         }
     }

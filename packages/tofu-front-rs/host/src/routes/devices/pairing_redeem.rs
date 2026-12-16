@@ -5,7 +5,7 @@ use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 
 use http::{HeaderMap, Method, Response, StatusCode};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use tofu_contracts::desktop_pairing::{node_id, Redemption, RECORDS, REDEEM};
 
 use super::pairing_digest;
@@ -154,11 +154,26 @@ pub(crate) async fn handle(
         prefix: token[..18].into(),
     };
     let credential_name = redemption.credential_name();
-    let command = json!({"namespace": RECORDS, (REDEEM): redemption});
+    let redemption_value = match serde_json::to_value(redemption) {
+        Ok(value) => value,
+        Err(_) => {
+            let err = RouteStorageError::new(
+                "database_internal",
+                "Could not serialize desktop pairing redemption",
+                false,
+                None,
+                None,
+            );
+            return v4_storage_problem(method, &err, path, request_id, false);
+        }
+    };
+    let mut command = Map::new();
+    command.insert("namespace".to_owned(), Value::String(RECORDS.to_owned()));
+    command.insert(REDEEM.to_owned(), redemption_value);
     let committed = match routes
         .command(
             "record.put",
-            command.as_object().unwrap().clone(),
+            command,
             Some(format!("desktop-pair-redeem:{key}")),
         )
         .await

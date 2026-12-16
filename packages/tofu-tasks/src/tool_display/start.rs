@@ -1504,8 +1504,8 @@ fn format_domain_start(
         }
         "search_memories" | "recall_memory" => {
             let query = get_trimmed(args, "query");
-            if is_truthy(args.get("memory_id")) {
-                let mid = value_to_py_str(args.get("memory_id").unwrap());
+            if let Some(mid_val) = args.get("memory_id").filter(|v| is_truthy(Some(*v))) {
+                let mid = value_to_py_str(mid_val);
                 format!("Looking up memory: {}", truncate_chars(&mid, 80))
             } else if args.get("mode").and_then(Value::as_str) == Some("owner") {
                 format!("Searching owner memory: {}", truncate_chars(&query, 80))
@@ -1708,8 +1708,10 @@ fn format_domain_start(
             if has_crop {
                 ops.push("crop".to_string());
             }
-            if !has_crop && is_truthy(args.get("zoom")) {
-                let z = args.get("zoom").unwrap();
+            if let Some(z) = args
+                .get("zoom")
+                .filter(|v| !has_crop && is_truthy(Some(*v)))
+            {
                 let zf = match z {
                     Value::Number(n) => n.as_f64(),
                     Value::String(s) => s.trim().parse::<f64>().ok(),
@@ -1720,8 +1722,8 @@ fn format_domain_start(
                     None => ops.push("zoom".to_string()),
                 }
             }
-            if is_truthy(args.get("rotate")) {
-                ops.push(format!("{}°", value_to_py_str(args.get("rotate").unwrap())));
+            if let Some(rot) = args.get("rotate").filter(|v| is_truthy(Some(*v))) {
+                ops.push(format!("{}°", value_to_py_str(rot)));
             }
             if is_truthy(args.get("grid")) {
                 ops.push("grid".to_string());

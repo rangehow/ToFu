@@ -15,7 +15,10 @@ use super::common::{expand_user, opt_bool, opt_i64, opt_str, req_str};
 
 fn version_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"QEMU emulator version\s+(\d+)\.(\d+)(?:\.(\d+))?").unwrap())
+    RE.get_or_init(|| {
+        Regex::new(r"QEMU emulator version\s+(\d+)\.(\d+)(?:\.(\d+))?")
+            .expect("valid static regex: qemu_version")
+    })
 }
 
 pub(super) fn qemu_unavailable(msg: impl Into<String>) -> OpsError {

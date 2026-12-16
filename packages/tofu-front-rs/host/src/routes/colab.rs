@@ -9,7 +9,7 @@ use super::{
 use crate::auth::AuthContext;
 use crate::BoxBody;
 use http::{header, HeaderMap, HeaderValue, Method, Response, StatusCode};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use std::{future::Future, io, pin::Pin};
 use tofu_resource_fabric::changes::{
     change_key, ChangeIntent, ChangeRecord, ColabAllocation, ColabOutcome, Settlement,
@@ -57,10 +57,11 @@ async fn load(
     routes: &NativeRoutes,
     owner: i64,
 ) -> Result<(Authorization, i64), RouteStorageError> {
-    let request = json!({"namespace": NAMESPACE, "key": owner.to_string(), "user_id": owner});
-    let row = routes
-        .query("record.get", request.as_object().unwrap().clone())
-        .await?;
+    let mut request = Map::new();
+    request.insert("namespace".to_owned(), Value::String(NAMESPACE.to_owned()));
+    request.insert("key".to_owned(), Value::String(owner.to_string()));
+    request.insert("user_id".to_owned(), Value::from(owner));
+    let row = routes.query("record.get", request).await?;
     if row.is_null() {
         return Ok((Authorization::default(), 0));
     }
@@ -79,13 +80,17 @@ async fn save(
     revision: i64,
     record: &Authorization,
 ) -> Result<(), RouteStorageError> {
-    let request = json!({
-        "namespace": NAMESPACE, "key": owner.to_string(), "user_id": owner,
-        "expected_version": revision, "value": record,
-    });
-    routes
-        .command("record.put", request.as_object().unwrap().clone(), None)
-        .await?;
+    let mut request = Map::new();
+    request.insert("namespace".to_owned(), Value::String(NAMESPACE.to_owned()));
+    request.insert("key".to_owned(), Value::String(owner.to_string()));
+    request.insert("user_id".to_owned(), Value::from(owner));
+    request.insert("expected_version".to_owned(), Value::from(revision));
+    request.insert(
+        "value".to_owned(),
+        serde_json::to_value(record)
+            .map_err(|_| storage_error("Invalid Colab authorization record."))?,
+    );
+    routes.command("record.put", request, None).await?;
     Ok(())
 }
 
@@ -286,16 +291,15 @@ async fn write_oauth_config_file(
 
 async fn list_ready_allocations(routes: &NativeRoutes, owner: i64, grant_id: &str) -> Vec<Value> {
     let prefix = format!("{owner}:");
-    let request = json!({
-        "namespace": CHANGES_NAMESPACE,
-        "prefix": prefix,
-        "after_key": "",
-        "limit": 200,
-    });
-    let Ok(rows) = routes
-        .query("record.list", request.as_object().unwrap().clone())
-        .await
-    else {
+    let mut request = Map::new();
+    request.insert(
+        "namespace".to_owned(),
+        Value::String(CHANGES_NAMESPACE.to_owned()),
+    );
+    request.insert("prefix".to_owned(), Value::String(prefix));
+    request.insert("after_key".to_owned(), Value::String(String::new()));
+    request.insert("limit".to_owned(), Value::from(200));
+    let Ok(rows) = routes.query("record.list", request).await else {
         return Vec::new();
     };
     let Some(arr) = rows.as_array() else {
@@ -662,17 +666,29 @@ async fn serve(
                 allocation: allocation.clone(),
             },
         };
-        let put_req = json!({
-            "namespace": CHANGES_NAMESPACE,
-            "key": change_key(owner as u64, &allocation_id),
-            "user_id": owner,
-            "expected_version": 0,
-            "value": record,
-        });
+        let Ok(record_value) = serde_json::to_value(record) else {
+            return fail(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "colab_allocation_unavailable",
+                "Could not serialize Colab allocation record.",
+            );
+        };
+        let mut put_req = Map::new();
+        put_req.insert(
+            "namespace".to_owned(),
+            Value::String(CHANGES_NAMESPACE.to_owned()),
+        );
+        put_req.insert(
+            "key".to_owned(),
+            Value::String(change_key(owner as u64, &allocation_id)),
+        );
+        put_req.insert("user_id".to_owned(), Value::from(owner));
+        put_req.insert("expected_version".to_owned(), Value::from(0));
+        put_req.insert("value".to_owned(), record_value);
         if let Err(error) = routes
             .command(
                 "record.put",
-                put_req.as_object().unwrap().clone(),
+                put_req,
                 Some(format!("colab-direct-allocate:{hex}")),
             )
             .await
@@ -826,7 +842,12 @@ async fn serve(
             current.grant = Some(grant);
             match save(routes, owner, revision, &current).await {
                 Ok(()) => return redirect(method, request_id, &resources_path),
-                Err(error) if error.code == "database_conflict" => grant = current.grant.unwrap(),
+                Err(error) if error.code == "database_conflict" => {
+                    let Some(prev) = current.grant.take() else {
+                        return callback_failed();
+                    };
+                    grant = prev;
+                }
                 Err(_) => return callback_failed(),
             }
         }

@@ -201,17 +201,16 @@ fn strip_github_inline_code(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'`' {
+    while let Some(ch) = text[i..].chars().next() {
+        if ch == '`' {
             let run_start = i;
             let mut k = 0;
             while i < bytes.len() && bytes[i] == b'`' {
                 i += 1;
                 k += 1;
             }
-            if i < bytes.len() {
-                let ch_len = text[i..].chars().next().map(char::len_utf8).unwrap_or(1);
-                let search_from = i + ch_len;
+            if let Some(first_after) = text[i..].chars().next() {
+                let search_from = i + first_after.len_utf8();
                 let needle = "`".repeat(k);
                 if let Some(rel) = text[search_from..].find(&needle) {
                     out.push(' ');
@@ -221,7 +220,6 @@ fn strip_github_inline_code(text: &str) -> String {
             }
             out.push_str(&text[run_start..i]);
         } else {
-            let ch = text[i..].chars().next().unwrap();
             out.push(ch);
             i += ch.len_utf8();
         }

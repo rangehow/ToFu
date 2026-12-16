@@ -406,7 +406,7 @@ impl<'a> ProcessScriptedProvider<'a> {
         });
         let handoff_path = ctx.data_root.join("handoff.json");
         let mut file = File::create(&handoff_path).expect("create handoff locator");
-        file.write_all(serde_json::to_string(&handoff).unwrap().as_bytes())
+        file.write_all(handoff.to_string().as_bytes())
             .expect("write handoff locator");
         file.sync_all().expect("sync handoff locator");
 

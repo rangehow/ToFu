@@ -266,12 +266,11 @@ enum Decoded<T> {
 }
 
 fn pool_size_from_budget(budget: &Map<String, Value>) -> usize {
-    match budget.get("maximumConnections") {
-        Some(Value::Number(number)) if number.as_u64().is_some_and(|value| value >= 1) => {
-            (number.as_u64().unwrap() / 2).max(1) as usize
-        }
-        _ => POOL_SIZE_LEAN_FALLBACK,
-    }
+    budget
+        .get("maximumConnections")
+        .and_then(Value::as_u64)
+        .filter(|value| *value >= 1)
+        .map_or(POOL_SIZE_LEAN_FALLBACK, |value| (value / 2).max(1) as usize)
 }
 
 pub(crate) fn unix_ms_after(timeout: Duration) -> u64 {
@@ -1594,10 +1593,18 @@ impl StorageV2Client {
                 "Swarm watch deadline elapsed",
             ));
         }
-        let body = serde_json::json!({"cursor":cursor,"scope":scope});
+        let scope_value = serde_json::to_value(scope).map_err(|error| {
+            StorageError::new(
+                "database_protocol_error",
+                format!("Failed to encode native Swarm watch scope: {error}"),
+            )
+        })?;
+        let mut body = Map::with_capacity(2);
+        body.insert("cursor".to_owned(), cursor);
+        body.insert("scope".to_owned(), scope_value);
         let reply = self.request_once(
             OPERATION,
-            body.as_object().unwrap(),
+            &body,
             Duration::from_secs_f64(remaining),
             None,
             deadline_unix_ms,

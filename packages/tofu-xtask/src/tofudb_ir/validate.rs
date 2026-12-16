@@ -21,8 +21,14 @@ pub(super) fn validate_ir(ir: &Value, catalog: &Value) -> Result<(), String> {
             return Err("invalid command receipt byte budget".into());
         }
     }
-    let max_inline = receipts["maximumInlineBytes"].as_i64().unwrap();
-    let comp_thresh = receipts["compressionThresholdBytes"].as_i64().unwrap();
+    let max_inline = receipts
+        .get("maximumInlineBytes")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| "invalid command receipt byte budget".to_string())?;
+    let comp_thresh = receipts
+        .get("compressionThresholdBytes")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| "invalid command receipt byte budget".to_string())?;
     if !(max_inline < comp_thresh
         && receipts.get("payloadAdmission").and_then(Value::as_str)
             == Some("complete-receipt-without-private-stored-or-decoded-byte-quota"))

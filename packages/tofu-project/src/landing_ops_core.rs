@@ -535,11 +535,15 @@ pub fn cl_classify_step(
             }),
         };
     }
-    let is_reg = |e: Option<(&str, &str)>| matches!(e, Some(("100644" | "100755", _)));
-    if is_reg(old) && is_reg(new) && is_reg(current) {
-        let ours = current.unwrap().0 == "100755";
-        let base = old.unwrap().0 == "100755";
-        let theirs = new.unwrap().0 == "100755";
+    if let (
+        Some((old_mode @ ("100644" | "100755"), _)),
+        Some((new_mode @ ("100644" | "100755"), _)),
+        Some((cur_mode @ ("100644" | "100755"), _)),
+    ) = (old, new, current)
+    {
+        let ours = cur_mode == "100755";
+        let base = old_mode == "100755";
+        let theirs = new_mode == "100755";
         let executable = if ours == base { theirs } else { ours };
         return json!({"decision": "need_merge", "executable": executable});
     }
@@ -1533,15 +1537,16 @@ pub fn cl_finish_generated_steps(
                 "paths": [path],
             });
         }
-        let is_new = !existing_steps.contains_key(path);
+        let existing_step = existing_steps.get(path);
+        let is_new = existing_step.is_none();
         if is_new
             && outputs_b64.get(path) == current_b64.get(path)
             && committed_b64.get(path) == before_b64.get(path)
         {
             continue;
         }
-        let (old_mode, new_mode) = if is_new {
-            (
+        let (old_mode, new_mode) = match existing_step {
+            None => (
                 before_entries
                     .get(path)
                     .and_then(|e| e.get("mode"))
@@ -1550,13 +1555,11 @@ pub fn cl_finish_generated_steps(
                     .get(path)
                     .and_then(|e| e.get("mode"))
                     .and_then(Value::as_str),
-            )
-        } else {
-            let st = existing_steps.get(path).unwrap();
-            (
+            ),
+            Some(st) => (
                 st.get("old_mode").and_then(Value::as_str),
                 st.get("new_mode").and_then(Value::as_str),
-            )
+            ),
         };
         let state_exec = state
             .get("executable")

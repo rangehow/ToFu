@@ -282,15 +282,12 @@ fn normalize_origin(projection: &Map<String, Value>) -> Option<Value> {
         origin.insert("forwardedFrom".into(), Value::Object(forwarded));
     }
 
-    let mut initiator = origin
+    let initiator = origin
         .get("initiator")
         .and_then(Value::as_str)
         .filter(|s| VALID_INITIATORS.contains(s))
-        .map(str::to_owned);
-    if initiator.is_none() {
-        initiator = Some(legacy_initiator(projection));
-    }
-    let initiator = initiator.unwrap();
+        .map(str::to_owned)
+        .unwrap_or_else(|| legacy_initiator(projection));
     let has_legacy_origin = [
         "_initiator",
         "_peerMessage",
@@ -1845,7 +1842,7 @@ pub fn stable_segments_prepare(
         }
     }
 
-    if segments_opt.is_none() {
+    let Some(mut segs) = segments_opt else {
         let mut reserved_vec: Vec<String> = reserved_ids.into_iter().collect();
         reserved_vec.sort();
         return json!({
@@ -1854,9 +1851,7 @@ pub fn stable_segments_prepare(
             "preservedNotes": preserved.into_iter().map(Value::Object).collect::<Vec<_>>(),
             "reservedIds": reserved_vec,
         });
-    }
-
-    let mut segs = segments_opt.unwrap();
+    };
     if action == "append_missing_live" {
         let mut reserved_vec: Vec<String> = reserved_ids.into_iter().collect();
         reserved_vec.sort();
@@ -2207,7 +2202,11 @@ fn tool_rounds_for_browser(tool_rounds: &Value, omit_provider_replay: bool) -> (
             .unwrap_or_default();
         let cid = py_strip(&raw_cid);
         let omit_round_replay = omit_provider_replay && restorable.get(cid).copied() == Some(idx);
-        let trimmed_map = trimmed.as_object().unwrap();
+        let Some(trimmed_map) = trimmed.as_object() else {
+            projected.push(trimmed);
+            changed |= trim_c;
+            continue;
+        };
         let has_private = omit_round_replay
             && BROWSER_PRIVATE_TOOL_ROUND_FIELDS
                 .iter()

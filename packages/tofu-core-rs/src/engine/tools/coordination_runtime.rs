@@ -1886,8 +1886,10 @@ pub(super) fn tool_delegate_project_work(
     //   workers and prefers free-first for this `work_class`, automatically pick
     //   the best healthy (non-cooled) OpenCode free model with full rotation AND
     //   automatic failover back to `native_fallback_model` if free models fail!
-    const OPENCODE_SELECTION: &str = r#"{"runtime":"opencode_acp","subscription":"opencode"}"#;
-    let opencode_selection: Value = serde_json::from_str(OPENCODE_SELECTION).unwrap();
+    let opencode_selection = json!({
+        "runtime": "opencode_acp",
+        "subscription": "opencode",
+    });
     let runtime_arg = args
         .get("runtime")
         .and_then(Value::as_str)

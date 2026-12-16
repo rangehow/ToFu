@@ -254,7 +254,8 @@ fn claude_tool_rename(name: &str) -> Option<&'static str> {
 fn user_id_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"^user_[a-fA-F0-9]{64}_account_[0-9a-f-]{36}_session_[0-9a-f-]{36}$").unwrap()
+        Regex::new(r"^user_[a-fA-F0-9]{64}_account_[0-9a-f-]{36}_session_[0-9a-f-]{36}$")
+            .expect("valid static regex: user_id_re")
     })
 }
 

@@ -109,7 +109,7 @@ fn ts_type(schema: &Value) -> Result<String, String> {
             Ok(format!("{{\n{}\n}}", members.join("\n")))
         }
         Some("number" | "integer") => Ok("number".into()),
-        Some("boolean" | "string" | "null") => Ok(kind.unwrap().into()),
+        Some(prim @ ("boolean" | "string" | "null")) => Ok(prim.into()),
         _ => Err(format!("Unsupported automation schema: {schema}")),
     }
 }

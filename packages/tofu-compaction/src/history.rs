@@ -302,12 +302,13 @@ pub fn collect_history_entries(
         if !prior.is_empty() {
             candidates.extend(prior);
         } else if is_request_message(message) {
-            let content = message.as_object().and_then(|m| m.get("content"));
-            let valid = matches!(content, Some(Value::String(_) | Value::Array(_)))
-                && content.is_some_and(py_is_truthy);
-            if !valid {
+            let Some(content) = message
+                .as_object()
+                .and_then(|m| m.get("content"))
+                .filter(|&c| matches!(c, Value::String(_) | Value::Array(_)) && py_is_truthy(c))
+            else {
                 continue;
-            }
+            };
             let kind = if opening_index == Some(idx) {
                 "opening_request"
             } else {
@@ -315,7 +316,7 @@ pub fn collect_history_entries(
             };
             candidates.push(json!({
                 "kind": kind,
-                "content": content.cloned().unwrap(),
+                "content": content.clone(),
             }));
         }
     }

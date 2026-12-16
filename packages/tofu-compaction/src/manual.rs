@@ -30,8 +30,7 @@ pub fn complete_raw_round(round_value: &Value) -> bool {
         return false;
     };
     obj.get("toolCallId").is_some_and(py_is_truthy)
-        && obj.contains_key("toolContent")
-        && !obj.get("toolContent").unwrap().is_null()
+        && obj.get("toolContent").is_some_and(|v| !v.is_null())
         && !matches!(
             obj.get("status").and_then(Value::as_str),
             Some("running" | "pending")

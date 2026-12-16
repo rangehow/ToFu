@@ -667,17 +667,19 @@ fn resolve_target(
         }
         return Ok(candidate);
     }
-    if resolved_root.is_none() {
-        let canon = fs::canonicalize(root).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                "codex_not_signed_in"
-            } else {
-                "codex_credentials_unreadable"
-            }
-        })?;
-        *resolved_root = Some(canon);
-    }
-    let candidate = resolved_root.as_ref().unwrap().join(name);
+    let candidate = match resolved_root.as_deref() {
+        Some(existing) => existing.join(name),
+        None => {
+            let canon = fs::canonicalize(root).map_err(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    "codex_not_signed_in"
+                } else {
+                    "codex_credentials_unreadable"
+                }
+            })?;
+            resolved_root.insert(canon).join(name)
+        }
+    };
     let meta = fs::symlink_metadata(&candidate).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             "codex_not_signed_in"
@@ -1052,25 +1054,27 @@ pub fn validate_native_codex_source(
                     }
                 },
             );
-        let account = reference
-            .get("account_id")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty());
         let tenant = reference
             .get("tenant_id")
             .and_then(Value::as_str)
             .unwrap_or("");
-        if owner != Some(boundary_owner) || tenant != boundary_tenant || account.is_none() {
+        let Some(account) = reference
+            .get("account_id")
+            .and_then(Value::as_str)
+            .filter(|s| {
+                !s.is_empty() && owner == Some(boundary_owner) && tenant == boundary_tenant
+            })
+        else {
             return Err(OAuthError::credential_unavailable(
                 "credential_source_binding",
                 "tofu_oauth",
                 false,
             ));
-        }
+        };
         let canonical = canonical_sorted_json(&Value::Object(reference.clone()));
         let digest = sha256_hex(canonical.as_bytes());
         return Ok(json!({
-            "account": account.unwrap(),
+            "account": account,
             "identity": ["shared", digest],
         }));
     }
@@ -1082,18 +1086,17 @@ pub fn validate_native_codex_source(
         raw_owner.and_then(|v| if v.is_boolean() { None } else { v.as_i64() })
     };
     let tenant = obj.get("tenant_id").and_then(Value::as_str).unwrap_or("");
-    let account = obj
+    let Some(acc) = obj
         .get("account_id")
         .and_then(Value::as_str)
-        .filter(|s| !s.is_empty());
-    if owner != Some(boundary_owner) || tenant != boundary_tenant || account.is_none() {
+        .filter(|s| !s.is_empty() && owner == Some(boundary_owner) && tenant == boundary_tenant)
+    else {
         return Err(OAuthError::credential_unavailable(
             "credential_source_binding",
             "tofu_oauth",
             false,
         ));
-    }
-    let acc = account.unwrap();
+    };
     Ok(json!({
         "account": acc,
         "identity": ["owned", raw_owner.cloned().unwrap_or(Value::Null), tenant, acc],

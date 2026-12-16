@@ -1072,13 +1072,10 @@ impl StorageProjection for LiveProjection {
                         settlement: Map::new(),
                         error: Value::Null,
                         event_type: "projection_updated".to_owned(),
-                        event_payload: json!({
-                            "updateKind": event["type"],
-                            "phase": Value::Null,
-                        })
-                        .as_object()
-                        .unwrap()
-                        .clone(),
+                        event_payload: Map::from_iter([
+                            ("updateKind".to_owned(), event["type"].clone()),
+                            ("phase".to_owned(), Value::Null),
+                        ]),
                         sequence: seq,
                         now_ms: now_unix_ms(),
                     });
@@ -1111,10 +1108,8 @@ impl StorageProjection for LiveProjection {
             ) {
                 let seq = self.next_sequence.fetch_add(1, Ordering::SeqCst);
                 let base_revision = self.next_revision.fetch_add(1, Ordering::SeqCst);
-                let mut event_payload = json!({"updateKind": event["type"]})
-                    .as_object()
-                    .unwrap()
-                    .clone();
+                let mut event_payload = Map::new();
+                event_payload.insert("updateKind".into(), event["type"].clone());
                 if let Some(phase_value) = derive_live_phase_for_event(
                     event_type_str,
                     false,
@@ -1164,10 +1159,8 @@ impl StorageProjection for LiveProjection {
                 }
                 let seq = self.next_sequence.fetch_add(1, Ordering::SeqCst);
                 let base_revision = self.next_revision.fetch_add(1, Ordering::SeqCst);
-                let event_payload = json!({"updateKind": event["type"]})
-                    .as_object()
-                    .unwrap()
-                    .clone();
+                let event_payload =
+                    Map::from_iter([("updateKind".to_owned(), event["type"].clone())]);
                 let mut patch_ops = vec![json!({
                     "op": "set",
                     "path": ["usage"],
@@ -2230,10 +2223,8 @@ impl StorageProjection for LiveProjection {
             }
             let seq = self.next_sequence.fetch_add(1, Ordering::SeqCst);
             let base_revision = self.next_revision.fetch_add(1, Ordering::SeqCst);
-            let mut event_payload = json!({"updateKind": event["type"]})
-                .as_object()
-                .unwrap()
-                .clone();
+            let mut event_payload = Map::new();
+            event_payload.insert("updateKind".into(), event["type"].clone());
             if let Some(phase_value) = derive_live_phase_for_event(
                 event_type_str,
                 false,
@@ -2325,16 +2316,12 @@ impl StorageProjection for LiveProjection {
         guard.round_seg_spans = round_spans;
         guard.committed_segments = segments.clone();
         guard.delta_touched_text = false;
-        let mut projection = json!({
-            "content": guard.content,
-            "thinking": guard.thinking,
-            "toolRounds": guard.tool_rounds,
-            "segments": segments,
-            "usage": usage_json,
-        })
-        .as_object()
-        .unwrap()
-        .clone();
+        let mut projection = Map::new();
+        projection.insert("content".into(), json!(guard.content));
+        projection.insert("thinking".into(), json!(guard.thinking));
+        projection.insert("toolRounds".into(), json!(guard.tool_rounds));
+        projection.insert("segments".into(), json!(segments));
+        projection.insert("usage".into(), usage_json);
         if let Some(ref model_id) = effective_model {
             projection.insert("model".into(), json!(model_id));
         }
@@ -2528,10 +2515,8 @@ impl StorageProjection for LiveProjection {
                 Map::new(),
             )
         };
-        let mut event_payload = json!({"updateKind": event["type"]})
-            .as_object()
-            .unwrap()
-            .clone();
+        let mut event_payload = Map::new();
+        event_payload.insert("updateKind".into(), event["type"].clone());
         if let Some(phase_value) = derive_live_phase_for_event(
             event_type_str,
             terminal.is_some(),

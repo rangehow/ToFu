@@ -352,10 +352,14 @@ impl Server {
                 );
             }
         }
-        let request = json!({"projectPath": realpath(project), "expectedFingerprint": expected,
-            "binarySha256": candidate_sha256, "source": source,
-            "requestedBy": requested_by.as_str(), "requestId": request_id,
-            "requestedAt": accepted_at});
+        let mut request = Object::new();
+        request.insert("projectPath".into(), json!(realpath(project)));
+        request.insert("expectedFingerprint".into(), json!(expected));
+        request.insert("binarySha256".into(), json!(candidate_sha256));
+        request.insert("source".into(), json!(source));
+        request.insert("requestedBy".into(), json!(requested_by.as_str()));
+        request.insert("requestId".into(), json!(request_id));
+        request.insert("requestedAt".into(), json!(accepted_at));
         audit_log("supervisor_reload_requested", record.to_json());
         if requested_by == ReloadRequester::Unknown {
             slog!(
@@ -371,7 +375,7 @@ impl Server {
             );
         }
         *pending = Some(PendingReload {
-            request: request.as_object().unwrap().clone(),
+            request,
             record,
             image,
             #[cfg(not(unix))]

@@ -546,8 +546,11 @@ pub struct AntigravityRelease {
 pub fn parse_antigravity_release(raw_json: &str) -> Result<AntigravityRelease, OAuthError> {
     static VER_RE: OnceLock<Regex> = OnceLock::new();
     static SHA_RE: OnceLock<Regex> = OnceLock::new();
-    let ver_re = VER_RE.get_or_init(|| Regex::new(r"^[0-9A-Za-z.+_-]{1,64}$").unwrap());
-    let sha_re = SHA_RE.get_or_init(|| Regex::new(r"^[0-9a-fA-F]{128}$").unwrap());
+    let ver_re = VER_RE.get_or_init(|| {
+        Regex::new(r"^[0-9A-Za-z.+_-]{1,64}$").expect("valid static regex: ver_re")
+    });
+    let sha_re = SHA_RE
+        .get_or_init(|| Regex::new(r"^[0-9a-fA-F]{128}$").expect("valid static regex: sha_re"));
 
     let parsed: Value = serde_json::from_str(raw_json)
         .map_err(|_| OAuthError::install_failure("manifest_invalid"))?;

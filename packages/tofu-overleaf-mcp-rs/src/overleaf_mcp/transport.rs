@@ -113,7 +113,7 @@ fn decode_html_entities(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let bytes = input.as_bytes();
     let mut i = 0;
-    while i < bytes.len() {
+    while let Some(ch) = input[i..].chars().next() {
         if bytes[i] == b'&' {
             if let Some(semi_rel) = input[i + 1..].find(';') {
                 let entity = &input[i + 1..i + 1 + semi_rel];
@@ -140,7 +140,6 @@ fn decode_html_entities(input: &str) -> String {
                 }
             }
         }
-        let ch = input[i..].chars().next().unwrap();
         out.push(ch);
         i += ch.len_utf8();
     }

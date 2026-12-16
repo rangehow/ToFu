@@ -45,19 +45,22 @@ fn end_turn_re() -> &'static Regex {
         Regex::new(
             r"(?im)(?:^|\n)[ \t]*\[END_TURN:\s*([a-z_]+)\][ \t]*(?:\n|$)|[ \t]*\[END_TURN:\s*([a-z_]+)\][ \t]*$",
         )
-        .unwrap()
+        .expect("valid static regex: end_turn_re")
     })
 }
 
 fn bare_silent_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?i)^\s*\[SILENT\]\s*$").unwrap())
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)^\s*\[SILENT\]\s*$").expect("valid static regex: bare_silent_re")
+    })
 }
 
 fn legacy_idle_wait_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?i)^(?:No action taken(?:,\s*nothing pending)?|Nothing pending)\.?$").unwrap()
+        Regex::new(r"(?i)^(?:No action taken(?:,\s*nothing pending)?|Nothing pending)\.?$")
+            .expect("valid static regex: legacy_idle_wait_re")
     })
 }
 
@@ -67,18 +70,18 @@ fn tech_kv_re() -> &'static Regex {
         Regex::new(
             r"(?i)\b(?:assignment_id|conversation_id|watch_id|worker_id|worktree|conv_id|run_id|task_id)=[^\s,;)·]+",
         )
-        .unwrap()
+        .expect("valid static regex: tech_kv_re")
     })
 }
 
 fn markdown_code_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"`([^`]+)`").unwrap())
+    RE.get_or_init(|| Regex::new(r"`([^`]+)`").expect("valid static regex: markdown_code_re"))
 }
 
 fn markdown_bold_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\*\*([^*]+)\*\*").unwrap())
+    RE.get_or_init(|| Regex::new(r"\*\*([^*]+)\*\*").expect("valid static regex: markdown_bold_re"))
 }
 
 fn known_machine_header_re() -> &'static Regex {
@@ -87,40 +90,54 @@ fn known_machine_header_re() -> &'static Regex {
         Regex::new(
             r"(?i)^\[(?:Worker Settlement Notice|Project report relay|Project question relay|Project message wake|Watchdog Notice|Watchdog Fault Signal|Watchdog Stalled-Lead Resume|Watchdog Scheduled Recheck|Conversation Watch Event|Restart outcome|Quiet-hours release|Commitment\b)",
         )
-        .unwrap()
+        .expect("valid static regex: known_machine_header_re")
     })
 }
 
 fn generic_bracket_header_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^\[[A-Z][^\]]{2,80}\]").unwrap())
+    RE.get_or_init(|| {
+        Regex::new(r"^\[[A-Z][^\]]{2,80}\]").expect("valid static regex: generic_bracket_header_re")
+    })
 }
 
 fn remaining_attr_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r#"<remaining\s+running="(\d+)"\s+pending="(\d+)"\s*/>"#).unwrap())
+    RE.get_or_init(|| {
+        Regex::new(r#"<remaining\s+running="(\d+)"\s+pending="(\d+)"\s*/>"#)
+            .expect("valid static regex: remaining_attr_re")
+    })
 }
 
 fn edit_head_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^\[(\d+)\]\s+(OK|FAIL|SKIP)\b\s*:?\s*(.*)$").unwrap())
+    RE.get_or_init(|| {
+        Regex::new(r"^\[(\d+)\]\s+(OK|FAIL|SKIP)\b\s*:?\s*(.*)$")
+            .expect("valid static regex: edit_head_re")
+    })
 }
 
 fn edit_op_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"^(\S+)\s+\[(replace|insert_after|insert_before)\]\s*(.*)$").unwrap()
+        Regex::new(r"^(\S+)\s+\[(replace|insert_after|insert_before)\]\s*(.*)$")
+            .expect("valid static regex: edit_op_re")
     })
 }
 
 fn edit_kind_tag_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^\[([a-z][a-z0-9-]*)\]\s*:?\s*(.*)$").unwrap())
+    RE.get_or_init(|| {
+        Regex::new(r"^\[([a-z][a-z0-9-]*)\]\s*:?\s*(.*)$")
+            .expect("valid static regex: edit_kind_tag_re")
+    })
 }
 
 fn edit_legacy_path_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^(\S+?):\s+(.*)$").unwrap())
+    RE.get_or_init(|| {
+        Regex::new(r"^(\S+?):\s+(.*)$").expect("valid static regex: edit_legacy_path_re")
+    })
 }
 
 fn truncate_chars(text: &str, max_chars: usize) -> (String, bool) {

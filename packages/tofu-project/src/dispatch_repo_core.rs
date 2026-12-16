@@ -2043,8 +2043,7 @@ pub fn repo_validate_publication_checks(
     let decision = review
         .and_then(|r| r.get("decision"))
         .and_then(Value::as_str);
-    if matches!(decision, Some("reject" | "rework")) {
-        let d = decision.unwrap();
+    if let Some(d @ ("reject" | "rework")) = decision {
         return json!({
             "ok": false,
             "errorKind": "publication_closed",
@@ -2053,16 +2052,17 @@ pub fn repo_validate_publication_checks(
         });
     }
     let publication = row.get("publication").and_then(Value::as_object);
+    let (Some(pub_obj), Some(rev_obj)) = (publication, review) else {
+        return json!({
+            "ok": false,
+            "errorKind": "awaits_review",
+            "message": "Project publication requires explicit human authorization",
+        });
+    };
     let awaits_human = !matches!(mode, "files" | "project")
-        || publication.is_none()
-        || publication
-            .and_then(|p| p.get("grantRevision"))
-            .and_then(Value::as_i64)
-            != Some(binding_revision)
-        || review.is_none()
+        || pub_obj.get("grantRevision").and_then(Value::as_i64) != Some(binding_revision)
         || decision != Some("accept")
-        || review.and_then(|r| r.get("resultRevision"))
-            != publication.and_then(|p| p.get("resultRevision"));
+        || rev_obj.get("resultRevision") != pub_obj.get("resultRevision");
     if awaits_human {
         return json!({
             "ok": false,
@@ -2070,8 +2070,6 @@ pub fn repo_validate_publication_checks(
             "message": "Project publication requires explicit human authorization",
         });
     }
-    let pub_obj = publication.expect("checked");
-    let rev_obj = review.expect("checked");
     if mode == "project" {
         let del_tid = req
             .get("delegation")
@@ -2332,28 +2330,32 @@ pub fn pd_repo_check_binding(
             "Current coordination binding epoch does not authorize dispatch",
         ));
     };
-    let rev = b.get("revision").and_then(|v| {
+    let Some(rev) = b.get("revision").and_then(|v| {
         if v.is_i64() || v.is_u64() {
             v.as_i64()
         } else {
             None
         }
-    });
+    }) else {
+        return Err(ProjectError::project_dispatch(
+            "Current coordination binding epoch does not authorize dispatch",
+        ));
+    };
     let exp_bad = match expected_revision {
         None | Some(Value::Null) => false,
-        Some(ev) => !(ev.is_i64() || ev.is_u64()) || ev.as_i64() != rev,
+        Some(ev) => !(ev.is_i64() || ev.is_u64()) || ev.as_i64() != Some(rev),
     };
     if b.get("projectPath").and_then(Value::as_str) != Some(project)
         || b.get("conversationId").and_then(Value::as_str) != Some(coordinator_id)
         || b.get("availability").and_then(Value::as_str) != Some("available")
-        || rev.map(|r| r < 1).unwrap_or(true)
+        || rev < 1
         || exp_bad
     {
         return Err(ProjectError::project_dispatch(
             "Current coordination binding epoch does not authorize dispatch",
         ));
     }
-    Ok(rev.unwrap())
+    Ok(rev)
 }
 
 pub fn pd_repo_check_live_request(

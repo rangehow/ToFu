@@ -1442,9 +1442,9 @@ fn replace_markdown_links(input: &str, fmt: impl Fn(&str, &str) -> String) -> St
     let mut out = String::with_capacity(input.len());
     let bytes = input.as_bytes();
     let mut i = 0;
-    while i < bytes.len() {
-        let is_img = bytes[i] == b'!' && i + 1 < bytes.len() && bytes[i + 1] == b'[';
-        if bytes[i] == b'[' || is_img {
+    while let Some(ch) = input[i..].chars().next() {
+        let is_img = ch == '!' && i + 1 < bytes.len() && bytes[i + 1] == b'[';
+        if ch == '[' || is_img {
             let open_bracket = if is_img { i + 1 } else { i };
             if let Some(close_rel) = input[open_bracket + 1..].find(']') {
                 let close_bracket = open_bracket + 1 + close_rel;
@@ -1462,7 +1462,6 @@ fn replace_markdown_links(input: &str, fmt: impl Fn(&str, &str) -> String) -> St
                 }
             }
         }
-        let ch = input[i..].chars().next().unwrap();
         out.push(ch);
         i += ch.len_utf8();
     }
@@ -1509,9 +1508,9 @@ fn inline_markdown_to_telegram_html(line: &str) -> String {
     let mut out = String::with_capacity(line.len() + 16);
     let mut i = 0;
     let bytes = line.as_bytes();
-    while i < bytes.len() {
+    while let Some(ch) = line[i..].chars().next() {
         // Inline code: `...`
-        if bytes[i] == b'`' {
+        if ch == '`' {
             if let Some(end_rel) = line[i + 1..].find('`') {
                 let code = &line[i + 1..i + 1 + end_rel];
                 out.push_str("<code>");
@@ -1533,7 +1532,7 @@ fn inline_markdown_to_telegram_html(line: &str) -> String {
             }
         }
         // Link: [label](url)
-        if bytes[i] == b'[' {
+        if ch == '[' {
             if let Some(cb_rel) = line[i + 1..].find(']') {
                 let cb = i + 1 + cb_rel;
                 if cb + 1 < bytes.len() && bytes[cb + 1] == b'(' {
@@ -1554,7 +1553,6 @@ fn inline_markdown_to_telegram_html(line: &str) -> String {
                 }
             }
         }
-        let ch = line[i..].chars().next().unwrap();
         match ch {
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),

@@ -1487,7 +1487,12 @@ pub(super) fn run(
                 "",
                 model,
             );
-            let mut terminal = serde_json::to_value(done).unwrap();
+            let mut terminal = serde_json::to_value(done).map_err(|err| {
+                failure(
+                    "external_runtime_protocol_error",
+                    format!("Failed serializing Antigravity cancellation event: {err}"),
+                )
+            })?;
             usage_fields(&mut terminal);
             (terminal, "cancelled", "aborted", "aborted", json!({}))
         }

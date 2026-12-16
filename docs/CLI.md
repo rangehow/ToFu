@@ -8,9 +8,23 @@ and subcommand dispatcher (`packages/tofu-cli/AGENTS.md`).
 ## Core command groups
 
 - **Headless agent execution**: `tofu run` and `tofu chat` execute the native
-  `tofu-core-rs` agent loop directly in-process (supporting `--profile minimal`,
+  `tofu-core-rs` agent loop directly in-process (`packages/tofu-core-rs/src/engine/agent_runner.rs`,
+  `packages/tofu-core-rs/src/engine/headless_cli.rs`), supporting `--profile minimal|coding|full`,
   `--sandbox auto|workspace|none`, `--command-timeout`, `--reasoning-effort`,
-  and atomic `--export-atif`).
+  `--output-schema <FILE>` (JSON Schema validation + automatic conformance retry),
+  `--verify-cmd <CMD>` (automated post-turn verification & repair), `--fork <NODE>`,
+  `--mcp-config <FILE>` (plus repo `.mcp.json` / `.tofu/mcp.json` discovery via `McpHostClient`),
+  `--hooks <FILE>` (declarative `.tofu/hooks.json` / `~/.tofu/hooks.json` `PreToolUse` /
+  `PostToolUse` / `Stop` hooks in `packages/tofu-core-rs/src/engine/hooks_declarative.rs`),
+  ambient provider/API-key/local-`tofu-server` auto-detection, persistent cross-turn PTY
+  sessions, interactive `/fork`, `/plan`, `/mcp`, `/hooks` slash commands, and atomic
+  `--export-atif`.
+- **Native ACP v1 IDE server**: `tofu acp` (`packages/tofu-cli/src/acp_serve.rs`)
+  exposes a JSON-RPC 2.0 Agent Client Protocol (ACP v1) server over stdio driving
+  `AgentRunner`, `JsonlTreeSession`, `ApprovalGatePort` (`session/request_permission`),
+  and `ShadowGitCheckpointService` (`initialize`, `session/new`, `session/load`,
+  `session/fork`, `session/list`, `session/close`, `session/prompt` streaming deltas &
+  file diffs, and `session/cancel`) for Zed, JetBrains, Neovim, and VS Code.
 - **Lifecycle control**: `tofu ctl <start|stop|restart|status|reload|logs|health|doctor|ensure|install-recovery|login-url|support-bundle|inspect-conversation|prepare-frontend>`
   and `tofu manager` manage the local `tofu-server` / storage runtime over
   loopback HTTP (`packages/tofu-cli/src/http_client.rs`, zero ambient proxy).

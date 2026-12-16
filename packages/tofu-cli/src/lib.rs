@@ -18,6 +18,7 @@
 //! - `tofu <serve|engine|db|sql-authority|node|mcp-host|project|fabric> ...`
 //!   — deterministic sibling -> repo target -> `PATH` discovery + Unix `exec`
 
+pub mod acp_serve;
 pub mod approval;
 pub mod bootstrap;
 pub mod bootstrap_install;
@@ -234,7 +235,8 @@ Usage: tofu <COMMAND> [ARGS...]
 
 Core commands:
   run                  Run standalone headless coding agent (zero daemon/DB; JSONL + ATIF)
-  chat                 Interactive streaming terminal coding REPL (/model, /tree, /compact)
+  chat                 Interactive streaming terminal coding REPL (/model, /tree, /fork, /plan, /mcp, /hooks, /compact)
+  acp                  Native JSON-RPC 2.0 ACP v1 IDE server over stdio (Zed, JetBrains, Neovim, VS Code)
   manager              Run the Rust lifecycle manager in-process
   ctl <ACTION>         Control the lifecycle manager (start|stop|restart|status|reload|logs|health|doctor|ensure|install-recovery|login-url|support-bundle|inspect-conversation)
   companion <ACTION>   Daily-driver desktop companion (status|autostart|health|restart|logs|update|quick-ask|clipboard-to-chat|screen-to-chat|hotkey)
@@ -319,6 +321,7 @@ pub fn run(args: &[String]) -> i32 {
         "-V" | "--version" | "version" => cmd_version(rest),
         "run" => tofu_core_rs::engine::headless_cli::run_headless_cli_code(rest),
         "chat" => tofu_core_rs::engine::headless_cli::run_chat_cli_code(rest),
+        "acp" => acp_serve::run(rest),
         "manager" => manager_cmd::run(args, rest),
         "ctl" => ctl::run(rest),
         "companion" => companion::run(rest),

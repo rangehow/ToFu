@@ -9,6 +9,7 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
+use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
@@ -17,10 +18,50 @@ use super::{
     lock_shard_for, normalize_fingerprint_text, normalize_relative_repo_path, ActorClass,
     ConversationSyncWatermark, CreateMemoryRequest, EvidenceAnchor, MemoryKind, ProjectMemoryError,
     ProjectMemoryItem, ProjectMemoryManifest, ProjectMemoryStore, ProjectStateDoc, ReviewState,
-    RuleEntry, TombstoneEntry, TrustClass, UpdateStateRequest, Visibility,
+    RuleEntry, StaleAnchor, TombstoneEntry, TrustClass, UpdateStateRequest, Visibility,
 };
 use crate::redact::redact_all_secrets;
 use crate::storage::now_iso_utc;
+
+/// Recurrence count at which a recurring lesson/decision materializes a
+/// reviewable `SKILL.md` / `AGENTS.md` graduation draft.
+pub const GRADUATION_RECURRENCE_THRESHOLD: u64 = 3;
+
+/// Subdirectory under `.tofu/memory/` holding reviewable graduation drafts.
+pub const PROJECT_MEMORY_GRADUATIONS_DIR: &str = "graduations";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StaleItemSummary {
+    pub id: String,
+    pub kind: MemoryKind,
+    pub title: String,
+    pub owner_locked: bool,
+    pub stale_anchors: Vec<StaleAnchor>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnchorRevalidationReport {
+    pub checked_items: usize,
+    pub fresh_items: usize,
+    pub stale_items: Vec<StaleItemSummary>,
+    pub marked_stale_ids: Vec<String>,
+    pub refreshed_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GraduationDraft {
+    pub memory_id: String,
+    pub title: String,
+    pub recurrence_count: u64,
+    pub skill_draft_path: PathBuf,
+    pub agents_snippet_path: PathBuf,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MaintenanceReport {
+    pub revalidation: AnchorRevalidationReport,
+    pub graduation_drafts: Vec<GraduationDraft>,
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct EpisodeCrystallizeInput {
@@ -420,7 +461,7 @@ impl ProjectMemoryStore {
             }
             body.push_str(&rejected_block);
 
-            let evidence = vec![EvidenceAnchor {
+            let mut evidence = vec![EvidenceAnchor {
                 kind: "compaction_episode".to_owned(),
                 r#ref: None,
                 path: None,
@@ -433,6 +474,11 @@ impl ProjectMemoryStore {
                 era_id: None,
                 note: Some("Auto-distilled from online episode compaction".to_owned()),
             }];
+            for rel in &related_paths {
+                if let Some(file_anchor) = self.build_repo_file_anchor(rel, None) {
+                    evidence.push(file_anchor);
+                }
+            }
 
             match self.create_item_no_rebuild_locked(
                 CreateMemoryRequest {
@@ -814,6 +860,18 @@ impl ProjectMemoryStore {
         batch.flush(self, &mut manifest, watermark_changed)?;
         Ok(total)
     }
+
+    /// Run automated Git-diff / blob-OID anchor revalidation and materialize
+    /// reviewable `SKILL.md` / `AGENTS_SNIPPET.md` graduation drafts for all
+    /// 3x-recurred lessons in one maintenance pass.
+    pub fn maintain_and_revalidate(&self) -> Result<MaintenanceReport, ProjectMemoryError> {
+        let revalidation = self.revalidate_anchors()?;
+        let graduation_drafts = self.materialize_graduation_drafts()?;
+        Ok(MaintenanceReport {
+            revalidation,
+            graduation_drafts,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -980,6 +1038,117 @@ mod tests {
         let multiple =
             "<project_state>first</project_state> Keep me <project_state>second</project_state>!";
         assert_eq!(sanitize_compaction_text(multiple), "Keep me !");
+    }
+
+    #[test]
+    fn git_blob_oid_anchor_revalidation_and_3x_graduation_drafts_work_end_to_end() {
+        let ws = temp_workspace("git-blob-and-grad");
+        fs::create_dir_all(ws.join("src")).unwrap();
+        fs::write(ws.join("src/lib.rs"), "hello\n").unwrap();
+        let store = ProjectMemoryStore::new(&ws);
+
+        // Verify exact Git blob OID matches standard git hash-object output.
+        assert_eq!(
+            store.git_blob_oid("src/lib.rs").as_deref(),
+            Some("ce013625030ba8dba906f756967f9e9ca394464a")
+        );
+
+        // Create an inferred pending lesson anchored to src/lib.rs.
+        let card = store
+            .create_item(CreateMemoryRequest {
+                id: Some("les-cargo-offline".into()),
+                kind: MemoryKind::Lesson,
+                title: "Always run cargo test with locked offline".into(),
+                summary: Some("Use --locked --offline to avoid network stalls.".into()),
+                body: "## Fix\nRun `cargo test --locked --offline` in CI.".into(),
+                tags: vec!["cargo".into(), "testing".into()],
+                related_paths: vec!["src/lib.rs".into()],
+                evidence: Vec::new(),
+                trust: Some(TrustClass::Inferred),
+                review_state: Some(ReviewState::Pending),
+                visibility: Some(Visibility::RepoShared),
+                supersedes_id: None,
+                source_fingerprint: None,
+                author_agent: Some("tofu-distiller".into()),
+                actor: ActorClass::Compaction,
+            })
+            .unwrap();
+        assert_eq!(card.review_state, ReviewState::Pending);
+        assert!(card.evidence.iter().any(
+            |e| e.r#ref.as_deref() == Some("git_blob:ce013625030ba8dba906f756967f9e9ca394464a")
+        ));
+
+        // Initially fresh.
+        let r1 = store.revalidate_anchors().unwrap();
+        assert_eq!(r1.checked_items, 1);
+        assert_eq!(r1.fresh_items, 1);
+        assert!(r1.stale_items.is_empty());
+
+        // Mutate anchored file -> git_blob_changed detected & annotated on inferred card.
+        fs::write(ws.join("src/lib.rs"), "hello v2\n").unwrap();
+        let r2 = store.revalidate_anchors().unwrap();
+        assert_eq!(r2.stale_items.len(), 1);
+        assert_eq!(
+            r2.stale_items[0].stale_anchors[0].reason,
+            "git_blob_changed"
+        );
+        assert_eq!(r2.marked_stale_ids, vec!["les-cargo-offline"]);
+        let marked = store.get_item("les-cargo-offline").unwrap().unwrap();
+        assert!(marked
+            .status_reason
+            .as_deref()
+            .is_some_and(|s| s.starts_with("stale_anchor:")));
+
+        // Restore anchored file -> stale marker cleared automatically.
+        fs::write(ws.join("src/lib.rs"), "hello\n").unwrap();
+        let r3 = store.revalidate_anchors().unwrap();
+        assert_eq!(r3.fresh_items, 1);
+        assert_eq!(r3.refreshed_ids, vec!["les-cargo-offline"]);
+        let clean = store.get_item("les-cargo-offline").unwrap().unwrap();
+        assert!(clean.status_reason.is_none());
+
+        // Recurrence 1 -> 2 -> 3 triggers reviewable SKILL.md + AGENTS_SNIPPET.md drafts!
+        let (c2, d2) = store
+            .record_recurrence(
+                "les-cargo-offline",
+                None,
+                &["ci".into()],
+                &[],
+                &[],
+                ActorClass::Compaction,
+            )
+            .unwrap();
+        assert_eq!(c2.recurrence_count, 2);
+        assert!(d2.is_none());
+
+        let (c3, d3) = store
+            .record_recurrence(
+                "les-cargo-offline",
+                Some("Verified again in workspace build."),
+                &[],
+                &[],
+                &[],
+                ActorClass::Compaction,
+            )
+            .unwrap();
+        assert_eq!(c3.recurrence_count, 3);
+        let draft = d3.expect("3x recurrence must materialize graduation draft");
+        assert!(draft.skill_draft_path.is_file());
+        assert!(draft.agents_snippet_path.is_file());
+        let skill_text = fs::read_to_string(&draft.skill_draft_path).unwrap();
+        assert!(skill_text.contains("enabled: false"));
+        assert!(skill_text.contains("draft: true"));
+        assert!(skill_text.contains("recurrence_count: 3"));
+        assert!(skill_text.contains("src/lib.rs"));
+        let agents_text = fs::read_to_string(&draft.agents_snippet_path).unwrap();
+        assert!(agents_text.contains("Always run cargo test with locked offline"));
+
+        // Maintenance pass is idempotent.
+        let maint = store.maintain_and_revalidate().unwrap();
+        assert_eq!(maint.graduation_drafts.len(), 1);
+        assert_eq!(maint.revalidation.fresh_items, 1);
+
+        fs::remove_dir_all(&ws).unwrap();
     }
 
     #[test]

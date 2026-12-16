@@ -991,6 +991,26 @@ pub const SLASH_COMMANDS: &[SlashCommandSpec] = &[
         description: "Display session tree or switch active branch (optionally syncing files)",
     },
     SlashCommandSpec {
+        name: "/fork",
+        args: "[NODE]",
+        description: "Fork current branch (or NODE) into an independent session file",
+    },
+    SlashCommandSpec {
+        name: "/plan",
+        args: "[on|off|status]",
+        description: "Toggle read-only Plan Mode (disables workspace-mutating tools)",
+    },
+    SlashCommandSpec {
+        name: "/mcp",
+        args: "[reload]",
+        description: "Show discovered .mcp.json servers/tools or reload connections",
+    },
+    SlashCommandSpec {
+        name: "/hooks",
+        args: "[reload]",
+        description: "Show loaded .tofu/hooks.json lifecycle rules or reload from disk",
+    },
+    SlashCommandSpec {
         name: "/compact",
         args: "",
         description: "Compact older history via tofu-compaction structured summary",
@@ -2458,11 +2478,56 @@ pub fn execute_rewind_command(
     Ok((rewound, messages))
 }
 
-// ── Env / Usage / Remote Multi-Turn SSE Helpers ──────────────────────────────
+// ── Env / Usage / JSON Schema / Ambient Provider Helpers ─────────────────────
 
-fn resolve_api_key(api_key_env: Option<&str>, protocol: crate::wire::Protocol) -> String {
+/// Fixed conformance retry budget for `--output-schema` and `--verify-cmd`
+/// (`ResourceClass::Fixed`).
+const CONFORMANCE_RETRY_BUDGET: usize = 2;
+
+const PLAN_MODE_MUTATING_TOOLS: &[&str] = &[
+    "write_file",
+    "edit_file",
+    "multi_edit",
+    "delete_file",
+    "move_file",
+    "apply_patch",
+    "run_command",
+];
+
+const PLAN_MODE_SYSTEM_NOTE: &str = "\
+[Plan Mode Active: Workspace-mutating tools are disabled. Inspect files, search code, and produce a concise, actionable implementation plan without modifying workspace files.]";
+
+/// Resolve API key for standalone CLI / ACP sessions based on explicit
+/// `--api-key-env`, inferred wire protocol, and provider URL.
+pub fn resolve_default_api_key(
+    api_key_env: Option<&str>,
+    protocol: crate::wire::Protocol,
+    provider_url: &str,
+) -> String {
     if let Some(var) = api_key_env {
         if let Ok(val) = std::env::var(var) {
+            if !val.trim().is_empty() {
+                return val;
+            }
+        }
+    }
+    let url_l = provider_url.to_ascii_lowercase();
+    if url_l.contains("openrouter.ai") {
+        if let Ok(val) = std::env::var("OPENROUTER_API_KEY") {
+            if !val.trim().is_empty() {
+                return val;
+            }
+        }
+    }
+    if url_l.contains("deepseek.com") {
+        if let Ok(val) = std::env::var("DEEPSEEK_API_KEY") {
+            if !val.trim().is_empty() {
+                return val;
+            }
+        }
+    }
+    if url_l.starts_with("http://127.0.0.1") || url_l.starts_with("http://localhost") {
+        if let Ok(val) = std::env::var("TOFU_API_KEY") {
             if !val.trim().is_empty() {
                 return val;
             }
@@ -2473,7 +2538,13 @@ fn resolve_api_key(api_key_env: Option<&str>, protocol: crate::wire::Protocol) -
             &["ANTHROPIC_API_KEY", "TOFU_API_KEY", "OPENAI_API_KEY"]
         }
         crate::wire::Protocol::Gemini => &["GEMINI_API_KEY", "GOOGLE_API_KEY", "TOFU_API_KEY"],
-        _ => &["OPENAI_API_KEY", "TOFU_API_KEY", "ANTHROPIC_API_KEY"],
+        _ => &[
+            "OPENAI_API_KEY",
+            "TOFU_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "OPENROUTER_API_KEY",
+            "DEEPSEEK_API_KEY",
+        ],
     };
     for var in fallbacks {
         if let Ok(val) = std::env::var(var) {
@@ -2485,26 +2556,578 @@ fn resolve_api_key(api_key_env: Option<&str>, protocol: crate::wire::Protocol) -
     String::new()
 }
 
-fn resolve_default_provider_url() -> String {
-    for var in ["TOFU_PROVIDER_URL", "OPENAI_BASE_URL", "OPENAI_API_BASE"] {
-        if let Ok(val) = std::env::var(var) {
-            if !val.trim().is_empty() {
-                return val;
-            }
+/// Fast loopback probe for a live local `tofu-server` (default port 15000) or
+/// local Ollama daemon (port 11434), returning `(base_url, optional_first_model)`.
+fn probe_local_loopback_server(port: u16) -> Option<(String, Option<String>)> {
+    use std::net::{SocketAddr, TcpStream};
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    TcpStream::connect_timeout(&addr, Duration::from_millis(120)).ok()?;
+    let base_url = format!("http://127.0.0.1:{port}/v1");
+    let models_url = format!("{base_url}/models");
+    let mut req = ureq::get(&models_url).timeout(Duration::from_millis(250));
+    if let Ok(key) = std::env::var("TOFU_API_KEY") {
+        if !key.trim().is_empty() {
+            req = req.set("Authorization", &format!("Bearer {}", key.trim()));
         }
     }
-    "https://api.openai.com/v1".to_owned()
+    let first_model = req
+        .call()
+        .ok()
+        .and_then(|resp| resp.into_string().ok())
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|v| {
+            v.get("data")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.first())
+                .and_then(|item| item.get("id").and_then(Value::as_str))
+                .map(str::to_owned)
+        });
+    Some((base_url, first_model))
 }
 
-fn resolve_default_model() -> String {
-    for var in ["TOFU_MODEL", "OPENAI_MODEL"] {
-        if let Ok(val) = std::env::var(var) {
-            if !val.trim().is_empty() {
-                return val;
+fn normalize_ollama_base_url(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let with_scheme = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        trimmed.to_owned()
+    } else {
+        format!("http://{trimmed}")
+    };
+    if with_scheme.ends_with("/v1") {
+        with_scheme
+    } else {
+        format!("{with_scheme}/v1")
+    }
+}
+
+/// Pure, unit-testable ambient provider URL & default model resolver checking:
+/// 1. Explicit URL/model env vars (`TOFU_*`, `OPENAI_*`, `ANTHROPIC_*`,
+///    `GEMINI_*`, `OPENROUTER_*`, `DEEPSEEK_*`, `OLLAMA_HOST`, `TOFU_API_URL`),
+/// 2. Ambient provider API keys (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`,
+///    `GEMINI_API_KEY`/`GOOGLE_API_KEY`, `OPENROUTER_API_KEY`, `DEEPSEEK_API_KEY`),
+/// 3. Local running `tofu-server` (loopback `TOFU_PORT` / `15000`),
+/// 4. Local running Ollama (`11434`),
+/// 5. Fallback (`https://api.openai.com/v1`, `gpt-4o`).
+fn resolve_ambient_provider_and_model_with<E, P>(env_var: E, probe_local: P) -> (String, String)
+where
+    E: Fn(&str) -> Option<String>,
+    P: Fn(u16) -> Option<(String, Option<String>)>,
+{
+    let non_empty = |k: &str| -> Option<String> {
+        env_var(k)
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+    };
+
+    let explicit_model = non_empty("TOFU_MODEL")
+        .or_else(|| non_empty("OPENAI_MODEL"))
+        .or_else(|| non_empty("ANTHROPIC_MODEL"))
+        .or_else(|| non_empty("GEMINI_MODEL"))
+        .or_else(|| non_empty("OPENROUTER_MODEL"))
+        .or_else(|| non_empty("DEEPSEEK_MODEL"))
+        .or_else(|| non_empty("OLLAMA_MODEL"));
+
+    // 1. Explicit provider base URL overrides.
+    if let Some(url) = non_empty("TOFU_PROVIDER_URL")
+        .or_else(|| non_empty("OPENAI_BASE_URL"))
+        .or_else(|| non_empty("OPENAI_API_BASE"))
+    {
+        return (url, explicit_model.unwrap_or_else(|| "gpt-4o".to_owned()));
+    }
+    if let Some(url) = non_empty("ANTHROPIC_BASE_URL") {
+        return (
+            url,
+            explicit_model.unwrap_or_else(|| "claude-sonnet-4-6".to_owned()),
+        );
+    }
+    if let Some(url) = non_empty("GEMINI_BASE_URL") {
+        return (
+            url,
+            explicit_model.unwrap_or_else(|| "gemini-2.5-pro".to_owned()),
+        );
+    }
+    if let Some(url) = non_empty("OPENROUTER_BASE_URL") {
+        return (
+            url,
+            explicit_model.unwrap_or_else(|| "anthropic/claude-sonnet-4-6".to_owned()),
+        );
+    }
+    if let Some(url) = non_empty("DEEPSEEK_BASE_URL") {
+        return (
+            url,
+            explicit_model.unwrap_or_else(|| "deepseek-chat".to_owned()),
+        );
+    }
+    if let Some(host) = non_empty("OLLAMA_HOST") {
+        return (
+            normalize_ollama_base_url(&host),
+            explicit_model.unwrap_or_else(|| "qwen2.5-coder".to_owned()),
+        );
+    }
+    if let Some(api_url) = non_empty("TOFU_API_URL") {
+        let base = api_url.trim_end_matches('/');
+        let v1 = if base.ends_with("/v1") {
+            base.to_owned()
+        } else {
+            format!("{base}/v1")
+        };
+        return (v1, explicit_model.unwrap_or_else(|| "gpt-4o".to_owned()));
+    }
+
+    // 2. Ambient cloud provider API keys (zero-friction out-of-the-box detection).
+    if non_empty("OPENAI_API_KEY").is_some() {
+        return (
+            "https://api.openai.com/v1".to_owned(),
+            explicit_model.unwrap_or_else(|| "gpt-4o".to_owned()),
+        );
+    }
+    if non_empty("ANTHROPIC_API_KEY").is_some() {
+        return (
+            "https://api.anthropic.com/v1".to_owned(),
+            explicit_model.unwrap_or_else(|| "claude-sonnet-4-6".to_owned()),
+        );
+    }
+    if non_empty("GEMINI_API_KEY").is_some() || non_empty("GOOGLE_API_KEY").is_some() {
+        return (
+            "https://generativelanguage.googleapis.com/v1beta".to_owned(),
+            explicit_model.unwrap_or_else(|| "gemini-2.5-pro".to_owned()),
+        );
+    }
+    if non_empty("OPENROUTER_API_KEY").is_some() {
+        return (
+            "https://openrouter.ai/api/v1".to_owned(),
+            explicit_model.unwrap_or_else(|| "anthropic/claude-sonnet-4-6".to_owned()),
+        );
+    }
+    if non_empty("DEEPSEEK_API_KEY").is_some() {
+        return (
+            "https://api.deepseek.com/v1".to_owned(),
+            explicit_model.unwrap_or_else(|| "deepseek-chat".to_owned()),
+        );
+    }
+
+    // 3. Local running `tofu-server` loopback auto-detection.
+    let tofu_port = non_empty("TOFU_PORT")
+        .and_then(|s| s.parse::<u16>().ok())
+        .filter(|&p| p > 0)
+        .unwrap_or(15000);
+    if let Some((url, probed_model)) = probe_local(tofu_port) {
+        return (
+            url,
+            explicit_model
+                .or(probed_model)
+                .unwrap_or_else(|| "gpt-4o".to_owned()),
+        );
+    }
+
+    // 4. Local running Ollama loopback auto-detection.
+    if let Some((url, probed_model)) = probe_local(11434) {
+        return (
+            url,
+            explicit_model
+                .or(probed_model)
+                .unwrap_or_else(|| "qwen2.5-coder".to_owned()),
+        );
+    }
+
+    // 5. Fallback defaults.
+    (
+        "https://api.openai.com/v1".to_owned(),
+        explicit_model.unwrap_or_else(|| "gpt-4o".to_owned()),
+    )
+}
+
+/// Resolve the default provider base URL using ambient env keys and local server detection.
+pub fn resolve_default_provider_url() -> String {
+    resolve_ambient_provider_and_model_with(|k| std::env::var(k).ok(), probe_local_loopback_server)
+        .0
+}
+
+/// Resolve the default model identifier using ambient env keys and local server detection.
+pub fn resolve_default_model() -> String {
+    resolve_ambient_provider_and_model_with(|k| std::env::var(k).ok(), probe_local_loopback_server)
+        .1
+}
+
+/// Extract a JSON value from model output (accepting raw JSON or a fenced
+/// ` ```json ... ``` ` block).
+pub fn extract_json_value_from_output(raw: &str) -> Result<Value, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("model output is empty (expected JSON)".to_owned());
+    }
+    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+        return Ok(val);
+    }
+    // Extract first fenced code block (` ```json ` or ` ``` `).
+    if let Some(start) = trimmed.find("```") {
+        let after = &trimmed[start + 3..];
+        let body_start = after.find('\n').map_or(0, |i| i + 1);
+        let rest = &after[body_start..];
+        if let Some(end) = rest.find("```") {
+            let block = rest[..end].trim();
+            if let Ok(val) = serde_json::from_str::<Value>(block) {
+                return Ok(val);
             }
         }
     }
-    "gpt-4o".to_owned()
+    // Try scanning outermost `{ ... }` or `[ ... ]`.
+    for (open, close) in [('{', '}'), ('[', ']')] {
+        if let (Some(s), Some(e)) = (trimmed.find(open), trimmed.rfind(close)) {
+            if e > s {
+                if let Ok(val) = serde_json::from_str::<Value>(&trimmed[s..=e]) {
+                    return Ok(val);
+                }
+            }
+        }
+    }
+    Err("model output is not valid JSON".to_owned())
+}
+
+/// Pure-Rust JSON Schema validator for `--output-schema <FILE>` supporting
+/// `type`, `nullable`, `enum`, `const`, `required`, `properties`,
+/// `additionalProperties`, `items`, `minItems`, `maxItems`, `minLength`,
+/// `maxLength`, `pattern`, numeric bounds, `allOf`, `anyOf`, `oneOf`, `not`,
+/// and local JSON Pointer `$ref` (`#/$defs/...`, `#/definitions/...`).
+pub fn validate_json_against_schema(instance: &Value, schema: &Value) -> Result<(), Vec<String>> {
+    let mut errors = Vec::new();
+    validate_schema_node(instance, schema, schema, "$", &mut errors, 0);
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors)
+    }
+}
+
+fn resolve_local_ref<'a>(root: &'a Value, ref_str: &str) -> Option<&'a Value> {
+    let pointer = ref_str.strip_prefix('#')?;
+    if pointer.is_empty() {
+        return Some(root);
+    }
+    root.pointer(pointer)
+}
+
+fn matches_json_type(instance: &Value, type_name: &str) -> bool {
+    match type_name {
+        "null" => instance.is_null(),
+        "boolean" => instance.is_boolean(),
+        "integer" => {
+            instance.is_i64()
+                || instance.is_u64()
+                || instance
+                    .as_f64()
+                    .is_some_and(|f| f.is_finite() && f.fract() == 0.0)
+        }
+        "number" => instance.is_number(),
+        "string" => instance.is_string(),
+        "array" => instance.is_array(),
+        "object" => instance.is_object(),
+        _ => true,
+    }
+}
+
+fn validate_schema_node(
+    instance: &Value,
+    schema: &Value,
+    root: &Value,
+    path: &str,
+    errors: &mut Vec<String>,
+    depth: usize,
+) {
+    if depth > 64 {
+        errors.push(format!("{path}: schema recursion limit exceeded"));
+        return;
+    }
+    if let Some(b) = schema.as_bool() {
+        if !b {
+            errors.push(format!("{path}: schema disallows any value"));
+        }
+        return;
+    }
+    let Some(obj) = schema.as_object() else {
+        return;
+    };
+
+    if let Some(ref_str) = obj.get("$ref").and_then(Value::as_str) {
+        if let Some(target) = resolve_local_ref(root, ref_str) {
+            validate_schema_node(instance, target, root, path, errors, depth + 1);
+        } else {
+            errors.push(format!("{path}: unresolved schema $ref {ref_str:?}"));
+        }
+    }
+
+    if let Some(expected_const) = obj.get("const") {
+        if instance != expected_const {
+            errors.push(format!(
+                "{path}: expected constant {expected_const}, got {instance}"
+            ));
+        }
+    }
+
+    if let Some(enum_vals) = obj.get("enum").and_then(Value::as_array) {
+        if !enum_vals.iter().any(|v| v == instance) {
+            errors.push(format!(
+                "{path}: value {instance} is not in allowed enum {enum_vals:?}"
+            ));
+        }
+    }
+
+    let nullable = obj
+        .get("nullable")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if let Some(type_val) = obj.get("type") {
+        let ok = if nullable && instance.is_null() {
+            true
+        } else {
+            match type_val {
+                Value::String(t) => matches_json_type(instance, t),
+                Value::Array(arr) => arr
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .any(|t| matches_json_type(instance, t)),
+                _ => true,
+            }
+        };
+        if !ok {
+            errors.push(format!("{path}: expected type {type_val}, got {instance}"));
+        }
+    }
+
+    if let Some(s) = instance.as_str() {
+        let len = s.chars().count();
+        if let Some(min_l) = obj.get("minLength").and_then(Value::as_u64) {
+            if (len as u64) < min_l {
+                errors.push(format!("{path}: string length {len} < minLength {min_l}"));
+            }
+        }
+        if let Some(max_l) = obj.get("maxLength").and_then(Value::as_u64) {
+            if (len as u64) > max_l {
+                errors.push(format!("{path}: string length {len} > maxLength {max_l}"));
+            }
+        }
+        if let Some(pat) = obj.get("pattern").and_then(Value::as_str) {
+            if let Ok(re) = regex::Regex::new(pat) {
+                if !re.is_match(s) {
+                    errors.push(format!("{path}: string does not match pattern {pat:?}"));
+                }
+            }
+        }
+    }
+
+    if let Some(n) = instance.as_f64() {
+        if let Some(min) = obj.get("minimum").and_then(Value::as_f64) {
+            if n < min {
+                errors.push(format!("{path}: number {n} < minimum {min}"));
+            }
+        }
+        if let Some(max) = obj.get("maximum").and_then(Value::as_f64) {
+            if n > max {
+                errors.push(format!("{path}: number {n} > maximum {max}"));
+            }
+        }
+        if let Some(ex_min) = obj.get("exclusiveMinimum").and_then(Value::as_f64) {
+            if n <= ex_min {
+                errors.push(format!("{path}: number {n} <= exclusiveMinimum {ex_min}"));
+            }
+        }
+        if let Some(ex_max) = obj.get("exclusiveMaximum").and_then(Value::as_f64) {
+            if n >= ex_max {
+                errors.push(format!("{path}: number {n} >= exclusiveMaximum {ex_max}"));
+            }
+        }
+    }
+
+    if let Some(arr) = instance.as_array() {
+        if let Some(min_i) = obj.get("minItems").and_then(Value::as_u64) {
+            if (arr.len() as u64) < min_i {
+                errors.push(format!(
+                    "{path}: array len {} < minItems {min_i}",
+                    arr.len()
+                ));
+            }
+        }
+        if let Some(max_i) = obj.get("maxItems").and_then(Value::as_u64) {
+            if (arr.len() as u64) > max_i {
+                errors.push(format!(
+                    "{path}: array len {} > maxItems {max_i}",
+                    arr.len()
+                ));
+            }
+        }
+        if let Some(items_schema) = obj.get("items") {
+            for (idx, elem) in arr.iter().enumerate() {
+                let child_path = format!("{path}[{idx}]");
+                validate_schema_node(elem, items_schema, root, &child_path, errors, depth + 1);
+            }
+        }
+    }
+
+    if let Some(map) = instance.as_object() {
+        if let Some(min_p) = obj.get("minProperties").and_then(Value::as_u64) {
+            if (map.len() as u64) < min_p {
+                errors.push(format!(
+                    "{path}: object properties {} < minProperties {min_p}",
+                    map.len()
+                ));
+            }
+        }
+        if let Some(max_p) = obj.get("maxProperties").and_then(Value::as_u64) {
+            if (map.len() as u64) > max_p {
+                errors.push(format!(
+                    "{path}: object properties {} > maxProperties {max_p}",
+                    map.len()
+                ));
+            }
+        }
+        if let Some(req) = obj.get("required").and_then(Value::as_array) {
+            for key in req.iter().filter_map(Value::as_str) {
+                if !map.contains_key(key) {
+                    errors.push(format!("{path}: missing required property {key:?}"));
+                }
+            }
+        }
+        let props = obj.get("properties").and_then(Value::as_object);
+        if let Some(props_map) = props {
+            for (k, prop_schema) in props_map {
+                if let Some(v) = map.get(k) {
+                    let child_path = format!("{path}.{k}");
+                    validate_schema_node(v, prop_schema, root, &child_path, errors, depth + 1);
+                }
+            }
+        }
+        if let Some(addl) = obj.get("additionalProperties") {
+            for (k, v) in map {
+                if props.is_some_and(|p| p.contains_key(k)) {
+                    continue;
+                }
+                let child_path = format!("{path}.{k}");
+                match addl {
+                    Value::Bool(false) => {
+                        errors.push(format!(
+                            "{child_path}: additional property {k:?} not allowed"
+                        ));
+                    }
+                    Value::Bool(true) => {}
+                    subschema => {
+                        validate_schema_node(v, subschema, root, &child_path, errors, depth + 1);
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(all_of) = obj.get("allOf").and_then(Value::as_array) {
+        for sub in all_of {
+            validate_schema_node(instance, sub, root, path, errors, depth + 1);
+        }
+    }
+    if let Some(any_of) = obj.get("anyOf").and_then(Value::as_array) {
+        let matched = any_of.iter().any(|sub| {
+            let mut sub_errs = Vec::new();
+            validate_schema_node(instance, sub, root, path, &mut sub_errs, depth + 1);
+            sub_errs.is_empty()
+        });
+        if !matched {
+            errors.push(format!("{path}: value does not satisfy anyOf subschemas"));
+        }
+    }
+    if let Some(one_of) = obj.get("oneOf").and_then(Value::as_array) {
+        let count = one_of
+            .iter()
+            .filter(|sub| {
+                let mut sub_errs = Vec::new();
+                validate_schema_node(instance, sub, root, path, &mut sub_errs, depth + 1);
+                sub_errs.is_empty()
+            })
+            .count();
+        if count != 1 {
+            errors.push(format!(
+                "{path}: expected value to satisfy exactly 1 oneOf subschema, matched {count}"
+            ));
+        }
+    }
+    if let Some(not_schema) = obj.get("not") {
+        let mut sub_errs = Vec::new();
+        validate_schema_node(instance, not_schema, root, path, &mut sub_errs, depth + 1);
+        if sub_errs.is_empty() {
+            errors.push(format!(
+                "{path}: value unexpectedly matched `not` subschema"
+            ));
+        }
+    }
+}
+
+fn run_verify_shell_command(workspace: &Path, cmd: &str) -> Result<(i32, String, String), String> {
+    let mut command = {
+        #[cfg(unix)]
+        {
+            let mut c = Command::new("sh");
+            c.arg("-c").arg(cmd);
+            c
+        }
+        #[cfg(not(unix))]
+        {
+            let mut c = Command::new("cmd");
+            c.arg("/C").arg(cmd);
+            c
+        }
+    };
+    if workspace.is_dir() {
+        command.current_dir(workspace);
+    }
+    let output = command
+        .output()
+        .map_err(|e| format!("failed spawning --verify-cmd `{cmd}`: {e}"))?;
+    let code = output.status.code().unwrap_or(1);
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    Ok((code, stdout, stderr))
+}
+
+fn fork_session_to_new_file(
+    source: &JsonlTreeSession,
+    workspace: &Path,
+    model: &str,
+    profile: &str,
+    target_node: Option<&str>,
+) -> Result<JsonlTreeSession, String> {
+    let mut cloned = source.clone();
+    if let Some(node_id) = target_node {
+        if !cloned.checkout_node(node_id) {
+            return Err(format!("unknown session node {node_id:?}"));
+        }
+    }
+    let msgs = cloned.active_branch_messages();
+    let active_cp = cloned.active_leaf_checkpoint().map(str::to_owned);
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let parent_dir = source
+        .path()
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(JsonlTreeSession::default_sessions_dir);
+    let fork_path = parent_dir.join(format!("{}-fork-{ts}.jsonl", source.session_id()));
+    let mut forked = JsonlTreeSession::open_or_create(&fork_path, workspace, model, profile)
+        .map_err(|e| {
+            format!(
+                "failed creating forked session {}: {e}",
+                fork_path.display()
+            )
+        })?;
+    let last_idx = msgs.len().saturating_sub(1);
+    for (idx, msg) in msgs.iter().enumerate() {
+        let cp = if idx == last_idx {
+            active_cp.clone()
+        } else {
+            None
+        };
+        forked
+            .append_message_with_checkpoint(msg, cp)
+            .map_err(|e| format!("failed copying history into forked session: {e}"))?;
+    }
+    Ok(forked)
 }
 
 fn print_run_usage() {
@@ -2528,7 +3151,13 @@ Options:
       --diff [NODE]           Show real net workspace diff from NODE/checkpoint (no LLM call)
       --rewind <NODE>         Atomically rewind workspace + session tree to NODE (requires --session)
       --tree [NODE]           Show session tree or checkout NODE (--sync-workspace to restore files)
-      --sync-workspace        With --tree <NODE>, also rewind workspace files to NODE's checkpoint
+      --fork <NODE>           Fork a new branch from NODE inside --session (supports --sync-workspace)
+      --sync-workspace        With --tree/--fork <NODE>, also rewind workspace files to NODE's checkpoint
+      --output-schema <FILE>  Validate final JSON output against JSON Schema with automatic conformance retry
+      --verify-cmd <CMD>      Run shell verification command after completion; auto-repair on non-zero exit
+      --mcp-config <FILE>     Load standalone .mcp.json server definitions (repeatable)
+      --hooks <FILE>          Load declarative hooks JSON (.tofu/hooks.json format)
+      --no-hooks              Disable auto-discovery of ~/.tofu/hooks.json & .tofu/hooks.json
       --export-atif <FILE>    Export ATIF-v1.7 trajectory JSON atomically (flushes on SIGTERM/SIGINT)
       --system <TEXT>         Additional custom system prompt text
       --max-tokens <N>        Max output tokens per round (default: 16384)
@@ -2553,11 +3182,15 @@ Options:
       --model <MODEL>         Model identifier (default: $TOFU_MODEL / $OPENAI_MODEL / gpt-4o)
       --cwd <DIR>             Workspace directory (default: current directory)
       --resume <ID|FILE>      Resume or create a named JSONL tree session
+      --fork <NODE>           With --resume, fork from NODE into a new branch/session
       --profile <PROFILE>     Tool profile: minimal | coding | full (default: coding)
       --reasoning-effort <L>  Reasoning effort: off | none | minimal | low | medium | high | xhigh | max
-      --provider-url <URL>    Provider base URL (default: $TOFU_PROVIDER_URL / $OPENAI_BASE_URL)
-      --api-key-env <VAR>     Env var holding provider API key (default: OPENAI_API_KEY)
+      --provider-url <URL>    Provider base URL (default: ambient key / local tofu-server / OpenAI)
+      --api-key-env <VAR>     Env var holding provider API key (default: auto-detected)
       --protocol <PROTO>      Wire protocol: openai | responses | anthropic | gemini (auto)
+      --mcp-config <FILE>     Load standalone .mcp.json server definitions (repeatable)
+      --hooks <FILE>          Load declarative hooks JSON (.tofu/hooks.json format)
+      --no-hooks              Disable auto-discovery of ~/.tofu/hooks.json & .tofu/hooks.json
       --approve               Prompt interactively [y/N/a] before file writes and run_command
       --server <URL>          Execute multi-turn streaming SSE turns against a remote ToFu server
   -h, --help                  Show this help
@@ -2571,6 +3204,10 @@ Interactive commands & features:
   /diff [NODE [TO_NODE]]      Show real net workspace diff from a session node or checkpoint
   /rewind <NODE>              Atomically restore workspace files and checkout session node
   /tree [NODE] [--sync-workspace|--no-sync] Display session tree or switch active branch
+  /fork [NODE]                Fork current branch (or NODE) into an independent session file
+  /plan [on|off|status]       Toggle read-only Plan Mode (disables workspace-mutating tools)
+  /mcp [reload]               Show discovered .mcp.json servers/tools or reload connections
+  /hooks [reload]             Show loaded .tofu/hooks.json rules or reload from disk
   /compact                    Compact older history via tofu-compaction structured summary
   /model [MODEL]              Show or switch active model
   /profile [minimal|coding|full] Show or switch tool profile
@@ -2944,6 +3581,12 @@ pub fn run_headless_cli_code(args: &[String]) -> i32 {
     let mut server_url: Option<String> = None;
     let mut time_machine_action: Option<RunTimeMachineAction> = None;
     let mut sync_workspace_flag = false;
+    let mut output_schema_path: Option<PathBuf> = None;
+    let mut fork_node: Option<String> = None;
+    let mut verify_cmd: Option<String> = None;
+    let mut mcp_config_paths: Vec<PathBuf> = Vec::new();
+    let mut hooks_config_path: Option<PathBuf> = None;
+    let mut disable_auto_hooks = false;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -3203,6 +3846,49 @@ pub fn run_headless_cli_code(args: &[String]) -> i32 {
                 }
                 server_url = Some(args[i].clone());
             }
+            "--output-schema" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("tofu run: --output-schema requires a JSON Schema file path");
+                    return 2;
+                }
+                output_schema_path = Some(PathBuf::from(&args[i]));
+            }
+            "--fork" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("tofu run: --fork requires a session node ID");
+                    return 2;
+                }
+                fork_node = Some(args[i].clone());
+            }
+            "--verify-cmd" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("tofu run: --verify-cmd requires a shell command string");
+                    return 2;
+                }
+                verify_cmd = Some(args[i].clone());
+            }
+            "--mcp-config" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("tofu run: --mcp-config requires a file path");
+                    return 2;
+                }
+                mcp_config_paths.push(PathBuf::from(&args[i]));
+            }
+            "--hooks" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("tofu run: --hooks requires a hooks JSON file path");
+                    return 2;
+                }
+                hooks_config_path = Some(PathBuf::from(&args[i]));
+            }
+            "--no-hooks" => {
+                disable_auto_hooks = true;
+            }
             other if other.starts_with('-') => {
                 eprintln!("tofu run: unknown option {other:?}");
                 return 2;
@@ -3391,6 +4077,68 @@ pub fn run_headless_cli_code(args: &[String]) -> i32 {
         }
     }
 
+    // Validate explicit `--output-schema`, `--hooks`, and `--mcp-config` files up front.
+    let output_schema: Option<Value> = if let Some(ref schema_path) = output_schema_path {
+        let raw = match fs::read_to_string(schema_path) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!(
+                    "tofu run: failed to read --output-schema {}: {e}",
+                    schema_path.display()
+                );
+                return 2;
+            }
+        };
+        match serde_json::from_str::<Value>(&raw) {
+            Ok(v) if v.is_object() || v.is_boolean() => Some(v),
+            Ok(_) => {
+                eprintln!(
+                    "tofu run: --output-schema {} must be a JSON Schema object",
+                    schema_path.display()
+                );
+                return 2;
+            }
+            Err(e) => {
+                eprintln!(
+                    "tofu run: invalid JSON in --output-schema {}: {e}",
+                    schema_path.display()
+                );
+                return 2;
+            }
+        }
+    } else {
+        None
+    };
+
+    if let Some(ref hooks_file) = hooks_config_path {
+        if let Err(err) = super::hooks_declarative::DeclarativeHookConfig::load_file(hooks_file) {
+            eprintln!("tofu run: --hooks: {err}");
+            return 2;
+        }
+    }
+    for mcp_file in &mcp_config_paths {
+        let raw = match fs::read_to_string(mcp_file) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!(
+                    "tofu run: failed to read --mcp-config {}: {e}",
+                    mcp_file.display()
+                );
+                return 2;
+            }
+        };
+        if let Err(err) = super::agent_runner::parse_standalone_mcp_config_json(&raw, mcp_file) {
+            eprintln!("tofu run: --mcp-config: {err}");
+            return 2;
+        }
+    }
+
+    // Handle `--fork <NODE>` against `--session <FILE.jsonl>`.
+    if fork_node.is_some() && session_path.is_none() {
+        eprintln!("tofu run: --fork requires --session <FILE.jsonl>");
+        return 2;
+    }
+
     // Read piped stdin when prompt was omitted.
     if prompt.is_none() && !io::stdin().is_terminal() {
         let mut buf = String::new();
@@ -3398,10 +4146,6 @@ pub fn run_headless_cli_code(args: &[String]) -> i32 {
             prompt = Some(buf);
         }
     }
-    let Some(prompt_text) = prompt.filter(|s| !s.trim().is_empty()) else {
-        eprintln!("tofu run: missing prompt (pass -p PROMPT, positional argument, or pipe stdin)");
-        return 2;
-    };
 
     let model = model.unwrap_or_else(resolve_default_model);
 
@@ -3418,11 +4162,58 @@ pub fn run_headless_cli_code(args: &[String]) -> i32 {
         None => None,
     };
 
+    if let Some(ref target_node) = fork_node {
+        if let Some(sess) = session.as_mut() {
+            if sync_workspace_flag {
+                if let Err(err) =
+                    execute_rewind_command(&workspace, sess, &checkpoint_service, target_node)
+                {
+                    eprintln!("tofu run --fork: {err}");
+                    return 1;
+                }
+            } else if !sess.checkout_node(target_node) {
+                eprintln!("tofu run --fork: unknown session node {target_node:?}");
+                return 1;
+            }
+            if prompt.as_deref().is_none_or(|p| p.trim().is_empty()) {
+                if mode == OutputMode::Json {
+                    println!(
+                        "{}",
+                        json!({
+                            "type": "fork",
+                            "session_id": sess.session_id(),
+                            "forked_from": target_node,
+                            "active_messages": sess.active_branch_messages().len(),
+                        })
+                    );
+                } else {
+                    println!(
+                        "Forked session {} at node {} ({} active messages)",
+                        sess.session_id(),
+                        target_node,
+                        sess.active_branch_messages().len()
+                    );
+                }
+                return 0;
+            }
+        }
+    }
+
+    let Some(prompt_text) = prompt.filter(|s| !s.trim().is_empty()) else {
+        eprintln!("tofu run: missing prompt (pass -p PROMPT, positional argument, or pipe stdin)");
+        return 2;
+    };
+
     let mut history: Vec<Message> = session
         .as_ref()
         .map(JsonlTreeSession::active_branch_messages)
         .unwrap_or_default();
-    let (expanded_prompt, _) = expand_at_file_references(&prompt_text, &workspace);
+    let (mut expanded_prompt, _) = expand_at_file_references(&prompt_text, &workspace);
+    if let Some(ref schema) = output_schema {
+        expanded_prompt.push_str(&format!(
+            "\n\n<output_schema_requirement>\nReturn ONLY valid JSON conforming strictly to this JSON Schema (no surrounding prose):\n{schema}\n</output_schema_requirement>"
+        ));
+    }
     let user_msg = Message::text(Role::User, expanded_prompt);
     history.push(user_msg.clone());
     let prior_len = history.len();
@@ -3447,7 +4238,7 @@ pub fn run_headless_cli_code(args: &[String]) -> i32 {
 
     let provider_url = provider_url.unwrap_or_else(resolve_default_provider_url);
     let protocol = infer_protocol(&provider_url, &model, protocol_arg.as_deref());
-    let api_key = resolve_api_key(api_key_env.as_deref(), protocol);
+    let api_key = resolve_default_api_key(api_key_env.as_deref(), protocol, &provider_url);
 
     let mut run_cfg =
         StandaloneRunConfig::new(workspace.clone(), model.clone(), provider_url, api_key);
@@ -3461,6 +4252,11 @@ pub fn run_headless_cli_code(args: &[String]) -> i32 {
     run_cfg.sandbox_mode = sandbox_mode;
     run_cfg.default_command_timeout = command_timeout;
     run_cfg.checkpoint_store_root = checkpoint_store_root;
+    run_cfg.mcp_config_paths = mcp_config_paths;
+    run_cfg.hooks_config_path = hooks_config_path;
+    if disable_auto_hooks {
+        run_cfg.enable_auto_hooks = Some(false);
+    }
     if let Some(sess) = session.as_ref() {
         run_cfg.conversation_id = sess.session_id().to_owned();
     }
@@ -3479,11 +4275,12 @@ pub fn run_headless_cli_code(args: &[String]) -> i32 {
             Arc::new(AtomicBool::new(false)),
         )
     });
+
+    // Build `(wire_tools, wire_extras, system_prompt)` ONCE and reuse the exact
+    // `PreparedSurface` inside `run_turn_with_prepared` (zero duplicate setup and
+    // zero discarded `serde_json::to_string` allocation).
+    let prepared_surface = runner.prepare_surface();
     if let Some(sink) = &ndjson_sink {
-        let (wire_tools, _, sys) = runner.build_surface_and_system_prompt();
-        let tool_bytes = serde_json::to_string(&wire_tools)
-            .map(|s| s.len())
-            .unwrap_or(0);
         let mut start_ev = json!({
             "type": "session_start",
             "timestamp": utc_rfc3339_now(),
@@ -3492,9 +4289,9 @@ pub fn run_headless_cli_code(args: &[String]) -> i32 {
             "profile": profile.as_str(),
             "sandbox_mode": sandbox_mode.effective_str(),
             "cwd": workspace.to_string_lossy(),
-            "wire_tools": wire_tools.len(),
-            "tool_schema_bytes": tool_bytes,
-            "system_prompt_bytes": sys.as_ref().map_or(0, String::len),
+            "wire_tools": prepared_surface.wire_tools.len(),
+            "tool_schema_bytes": prepared_surface.tool_schema_bytes,
+            "system_prompt_bytes": prepared_surface.system_prompt_bytes,
         });
         if let Some(eff) = reasoning_effort {
             if let Some(obj) = start_ev.as_object_mut() {
@@ -3514,72 +4311,220 @@ pub fn run_headless_cli_code(args: &[String]) -> i32 {
         _ => None,
     };
 
-    let result = match runner.run_turn(&history, sink_ref, None, &cancel) {
-        Ok(res) => res,
-        Err(err) => {
-            if let Some(sess) = session.as_mut() {
-                let _ = sess.append_message(&user_msg);
+    let mut result =
+        match runner.run_turn_with_prepared(prepared_surface, &history, sink_ref, None, &cancel) {
+            Ok(res) => res,
+            Err(err) => {
+                if let Some(sess) = session.as_mut() {
+                    let _ = sess.append_message(&user_msg);
+                }
+                if let Some(atif_path) = export_atif_path {
+                    let sig_reason = signal_guard.signal_reason();
+                    let fallback_outcome = SessionOutcome {
+                        kind: if sig_reason.is_some() {
+                            TerminalKind::Aborted
+                        } else {
+                            TerminalKind::Error
+                        },
+                        terminal_committed: false,
+                        settlement_error: None,
+                        pending_terminal: None,
+                        pending_steer_acks: Vec::new(),
+                        pending_steer_requeues: Vec::new(),
+                        control_errors: Vec::new(),
+                        finish_reason: Some(sig_reason.unwrap_or("error").to_owned()),
+                        content: String::new(),
+                        end_turn_reason: None,
+                        silent: false,
+                        error_kind: Some(sig_reason.unwrap_or("runner_error").to_owned()),
+                        error_detail: Some(err.clone()),
+                        request_count: 0,
+                        requests: Vec::new(),
+                        tools: Vec::new(),
+                        fallbacks: Vec::new(),
+                        billing_labels: Vec::new(),
+                        usage_rounds: Vec::new(),
+                        usage_totals: Default::default(),
+                        events: Vec::new(),
+                        messages: history.clone(),
+                    };
+                    let atif = export_atif_trajectory_with_options(
+                        &runner.config().conversation_id,
+                        &model,
+                        profile.as_str(),
+                        Some(&workspace),
+                        &fallback_outcome,
+                        &AtifExportOptions {
+                            reasoning_effort,
+                            exit_reason: Some(sig_reason.unwrap_or("error")),
+                            interrupted: sig_reason.is_some(),
+                            trajectory_id: Some(&runner.config().task_id),
+                            notes: Some(&err),
+                        },
+                    );
+                    let _ = write_atif_atomic(&atif_path, &atif);
+                }
+                if let Some(sink) = &ndjson_sink {
+                    sink.emit_line(&json!({
+                        "type": "error",
+                        "timestamp": utc_rfc3339_now(),
+                        "detail": err,
+                    }));
+                } else {
+                    eprintln!("tofu run: {err}");
+                }
+                let exit_code = signal_guard.received_signal().map_or(1, |sig| 128 + sig);
+                drop(signal_guard);
+                return exit_code;
             }
-            if let Some(atif_path) = export_atif_path {
-                let sig_reason = signal_guard.signal_reason();
-                let fallback_outcome = SessionOutcome {
-                    kind: if sig_reason.is_some() {
-                        TerminalKind::Aborted
-                    } else {
-                        TerminalKind::Error
-                    },
-                    terminal_committed: false,
-                    settlement_error: None,
-                    pending_terminal: None,
-                    pending_steer_acks: Vec::new(),
-                    pending_steer_requeues: Vec::new(),
-                    control_errors: Vec::new(),
-                    finish_reason: Some(sig_reason.unwrap_or("error").to_owned()),
-                    content: String::new(),
-                    end_turn_reason: None,
-                    silent: false,
-                    error_kind: Some(sig_reason.unwrap_or("runner_error").to_owned()),
-                    error_detail: Some(err.clone()),
-                    request_count: 0,
-                    requests: Vec::new(),
-                    tools: Vec::new(),
-                    fallbacks: Vec::new(),
-                    billing_labels: Vec::new(),
-                    usage_rounds: Vec::new(),
-                    usage_totals: Default::default(),
-                    events: Vec::new(),
-                    messages: history.clone(),
-                };
-                let atif = export_atif_trajectory_with_options(
-                    &runner.config().conversation_id,
-                    &model,
-                    profile.as_str(),
-                    Some(&workspace),
-                    &fallback_outcome,
-                    &AtifExportOptions {
-                        reasoning_effort,
-                        exit_reason: Some(sig_reason.unwrap_or("error")),
-                        interrupted: sig_reason.is_some(),
-                        trajectory_id: Some(&runner.config().task_id),
-                        notes: Some(&err),
-                    },
-                );
-                let _ = write_atif_atomic(&atif_path, &atif);
+        };
+
+    // Automatic `--output-schema` JSON Schema validation + conformance retry loop.
+    let mut post_check_error: Option<String> = None;
+    if let Some(ref schema) = output_schema {
+        if result.outcome.kind == TerminalKind::Done && !cancel.is_cancelled() {
+            let mut schema_attempt = 0usize;
+            loop {
+                match extract_json_value_from_output(&result.output).and_then(|val| {
+                    validate_json_against_schema(&val, schema)
+                        .map(|()| val)
+                        .map_err(|errs| errs.join("; "))
+                }) {
+                    Ok(valid_json) => {
+                        if let Ok(normalized) = serde_json::to_string(&valid_json) {
+                            result.output = normalized;
+                        }
+                        if let Some(sink) = &ndjson_sink {
+                            sink.emit_line(&json!({
+                                "type": "output_schema_check",
+                                "timestamp": utc_rfc3339_now(),
+                                "attempt": schema_attempt + 1,
+                                "valid": true,
+                            }));
+                        }
+                        break;
+                    }
+                    Err(validation_err) => {
+                        if let Some(sink) = &ndjson_sink {
+                            sink.emit_line(&json!({
+                                "type": "output_schema_check",
+                                "timestamp": utc_rfc3339_now(),
+                                "attempt": schema_attempt + 1,
+                                "valid": false,
+                                "error": validation_err,
+                            }));
+                        }
+                        if schema_attempt >= CONFORMANCE_RETRY_BUDGET || cancel.is_cancelled() {
+                            post_check_error = Some(format!(
+                                "--output-schema validation failed after {} attempt(s): {validation_err}",
+                                schema_attempt + 1
+                            ));
+                            break;
+                        }
+                        schema_attempt += 1;
+                        let mut retry_history: Vec<Message> = result
+                            .outcome
+                            .messages
+                            .iter()
+                            .filter(|m| m.role != Role::System)
+                            .cloned()
+                            .collect();
+                        retry_history.push(Message::text(
+                            Role::User,
+                            format!(
+                                "Your previous JSON output failed schema validation: {validation_err}\n\
+                                 Respond ONLY with valid JSON strictly matching the required schema:\n{schema}"
+                            ),
+                        ));
+                        match runner.run_turn(&retry_history, sink_ref, None, &cancel) {
+                            Ok(next_res) => {
+                                result = next_res;
+                            }
+                            Err(e) => {
+                                post_check_error =
+                                    Some(format!("--output-schema retry failed: {e}"));
+                                break;
+                            }
+                        }
+                    }
+                }
             }
-            if let Some(sink) = &ndjson_sink {
-                sink.emit_line(&json!({
-                    "type": "error",
-                    "timestamp": utc_rfc3339_now(),
-                    "detail": err,
-                }));
-            } else {
-                eprintln!("tofu run: {err}");
-            }
-            let exit_code = signal_guard.received_signal().map_or(1, |sig| 128 + sig);
-            drop(signal_guard);
-            return exit_code;
         }
-    };
+    }
+
+    // Automatic `--verify-cmd <CMD>` post-turn verification + repair loop.
+    if post_check_error.is_none() {
+        if let Some(ref cmd_str) = verify_cmd {
+            if result.outcome.kind == TerminalKind::Done && !cancel.is_cancelled() {
+                let mut verify_attempt = 0usize;
+                loop {
+                    match run_verify_shell_command(&workspace, cmd_str) {
+                        Ok((code, stdout_txt, stderr_txt)) => {
+                            let passed = code == 0;
+                            if let Some(sink) = &ndjson_sink {
+                                sink.emit_line(&json!({
+                                    "type": "verify_cmd",
+                                    "timestamp": utc_rfc3339_now(),
+                                    "command": cmd_str,
+                                    "attempt": verify_attempt + 1,
+                                    "exit_code": code,
+                                    "passed": passed,
+                                    "stdout": stdout_txt,
+                                    "stderr": stderr_txt,
+                                }));
+                            }
+                            if passed {
+                                break;
+                            }
+                            if verify_attempt >= CONFORMANCE_RETRY_BUDGET || cancel.is_cancelled() {
+                                post_check_error = Some(format!(
+                                    "--verify-cmd `{cmd_str}` failed (exit {code}) after {} attempt(s)",
+                                    verify_attempt + 1
+                                ));
+                                break;
+                            }
+                            verify_attempt += 1;
+                            let mut repair_history: Vec<Message> = result
+                                .outcome
+                                .messages
+                                .iter()
+                                .filter(|m| m.role != Role::System)
+                                .cloned()
+                                .collect();
+                            repair_history.push(Message::text(
+                                Role::User,
+                                format!(
+                                    "Verification command `{cmd_str}` failed with exit code {code}.\n\
+                                     STDOUT:\n{stdout_txt}\n\
+                                     STDERR:\n{stderr_txt}\n\
+                                     Please diagnose and fix the failure cleanly."
+                                ),
+                            ));
+                            match runner.run_turn(&repair_history, sink_ref, None, &cancel) {
+                                Ok(next_res) => {
+                                    result = next_res;
+                                }
+                                Err(e) => {
+                                    post_check_error =
+                                        Some(format!("--verify-cmd repair turn failed: {e}"));
+                                    break;
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            post_check_error = Some(e);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(err) = post_check_error {
+        result.outcome.error_kind = Some("verification_failed".to_owned());
+        result.outcome.error_detail = Some(err);
+    }
 
     if let Some(sink) = &text_sink {
         sink.finish();
@@ -3735,6 +4680,10 @@ pub fn run_chat_cli_with_reader<R: BufRead>(
     let mut protocol_arg: Option<String> = None;
     let mut require_approval = false;
     let mut server_url: Option<String> = None;
+    let mut fork_node: Option<String> = None;
+    let mut mcp_config_paths: Vec<PathBuf> = Vec::new();
+    let mut hooks_config_path: Option<PathBuf> = None;
+    let mut disable_auto_hooks = false;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -3837,12 +4786,62 @@ pub fn run_chat_cli_with_reader<R: BufRead>(
                 }
                 server_url = Some(args[i].clone());
             }
+            "--fork" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("tofu chat: --fork requires a session node ID");
+                    return 2;
+                }
+                fork_node = Some(args[i].clone());
+            }
+            "--mcp-config" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("tofu chat: --mcp-config requires a file path");
+                    return 2;
+                }
+                mcp_config_paths.push(PathBuf::from(&args[i]));
+            }
+            "--hooks" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("tofu chat: --hooks requires a hooks JSON file path");
+                    return 2;
+                }
+                hooks_config_path = Some(PathBuf::from(&args[i]));
+            }
+            "--no-hooks" => {
+                disable_auto_hooks = true;
+            }
             other => {
                 eprintln!("tofu chat: unknown option {other:?}");
                 return 2;
             }
         }
         i += 1;
+    }
+
+    if let Some(ref hooks_file) = hooks_config_path {
+        if let Err(err) = super::hooks_declarative::DeclarativeHookConfig::load_file(hooks_file) {
+            eprintln!("tofu chat: --hooks: {err}");
+            return 2;
+        }
+    }
+    for mcp_file in &mcp_config_paths {
+        let raw = match fs::read_to_string(mcp_file) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!(
+                    "tofu chat: failed to read --mcp-config {}: {e}",
+                    mcp_file.display()
+                );
+                return 2;
+            }
+        };
+        if let Err(err) = super::agent_runner::parse_standalone_mcp_config_json(&raw, mcp_file) {
+            eprintln!("tofu chat: --mcp-config: {err}");
+            return 2;
+        }
     }
 
     let explicit_cwd = cwd.is_some();
@@ -3852,7 +4851,7 @@ pub fn run_chat_cli_with_reader<R: BufRead>(
     let model = model.unwrap_or_else(resolve_default_model);
     let provider_url = provider_url.unwrap_or_else(resolve_default_provider_url);
     let protocol = infer_protocol(&provider_url, &model, protocol_arg.as_deref());
-    let api_key = resolve_api_key(api_key_env.as_deref(), protocol);
+    let api_key = resolve_default_api_key(api_key_env.as_deref(), protocol, &provider_url);
 
     let session_file = match resume_id {
         Some(ref id) => JsonlTreeSession::resolve_session_path(id),
@@ -3873,6 +4872,21 @@ pub fn run_chat_cli_with_reader<R: BufRead>(
                 return 1;
             }
         };
+    if let Some(ref target_node) = fork_node {
+        match fork_session_to_new_file(
+            &session,
+            &workspace,
+            &model,
+            profile.as_str(),
+            Some(target_node.as_str()),
+        ) {
+            Ok(forked) => session = forked,
+            Err(err) => {
+                eprintln!("tofu chat --fork: {err}");
+                return 1;
+            }
+        }
+    }
 
     let checkpoint_store_root = default_persistent_checkpoint_store_root(&workspace);
     let mut run_cfg =
@@ -3882,8 +4896,16 @@ pub fn run_chat_cli_with_reader<R: BufRead>(
     run_cfg.reasoning_effort = reasoning_effort.map(str::to_owned);
     run_cfg.conversation_id = session.session_id().to_owned();
     run_cfg.checkpoint_store_root = checkpoint_store_root;
+    run_cfg.mcp_config_paths = mcp_config_paths;
+    run_cfg.hooks_config_path = hooks_config_path;
+    if disable_auto_hooks {
+        run_cfg.enable_auto_hooks = Some(false);
+    }
     let mut runner = AgentRunner::new(run_cfg);
     let checkpoint_service = runner.checkpoint_service();
+    let mut plan_mode_active = false;
+    let mut saved_disabled_tools: HashSet<String> = HashSet::new();
+    let mut saved_system_prompt: Option<String> = None;
 
     let is_tty = allow_tty && io::stdin().is_terminal() && io::stderr().is_terminal();
     let color = is_tty && std::env::var_os("NO_COLOR").is_none();
@@ -4190,6 +5212,115 @@ pub fn run_chat_cli_with_reader<R: BufRead>(
                     }
                     continue;
                 }
+                "/fork" => {
+                    let current_model = runner.config().model.clone();
+                    let current_profile = runner.config().profile.as_str().to_owned();
+                    match fork_session_to_new_file(
+                        &session,
+                        &workspace,
+                        &current_model,
+                        &current_profile,
+                        arg1,
+                    ) {
+                        Ok(forked) => {
+                            let new_id = forked.session_id().to_owned();
+                            let new_path = forked.path().display().to_string();
+                            history = forked.active_branch_messages();
+                            session = forked;
+                            runner.config_mut().conversation_id = new_id.clone();
+                            runner.reset_context_ledger();
+                            eprintln!(
+                                "{}✓ Forked into session {} ({}) | {} active messages{}",
+                                pal.green,
+                                new_id,
+                                new_path,
+                                history.len(),
+                                pal.reset
+                            );
+                        }
+                        Err(err) => eprintln!("fork error: {err}"),
+                    }
+                    continue;
+                }
+                "/mcp" => {
+                    if matches!(arg1, Some("reload" | "refresh")) {
+                        let _ = runner.reload_mcp();
+                        eprintln!("Reloaded MCP servers.");
+                    }
+                    println!("{}", runner.mcp_summary());
+                    continue;
+                }
+                "/hooks" => {
+                    if matches!(arg1, Some("reload" | "refresh")) {
+                        match runner.reload_declarative_hooks() {
+                            Ok(_) => eprintln!("Reloaded declarative hooks."),
+                            Err(err) => eprintln!("hooks reload error: {err}"),
+                        }
+                    }
+                    println!("{}", runner.hooks_summary());
+                    continue;
+                }
+                "/plan" => {
+                    let desired = match arg1.map(|s| s.to_ascii_lowercase()).as_deref() {
+                        Some("on" | "enable" | "true") => Some(true),
+                        Some("off" | "disable" | "false") => Some(false),
+                        Some("status") => None,
+                        None => Some(!plan_mode_active),
+                        Some(other) => {
+                            eprintln!("Usage: /plan [on|off|status] (got {other:?})");
+                            continue;
+                        }
+                    };
+                    if let Some(enable) = desired {
+                        if enable && !plan_mode_active {
+                            saved_disabled_tools = runner.config().disabled_tools.clone();
+                            saved_system_prompt = runner.config().system_prompt.clone();
+                            for tool in PLAN_MODE_MUTATING_TOOLS {
+                                runner
+                                    .config_mut()
+                                    .disabled_tools
+                                    .insert((*tool).to_owned());
+                            }
+                            let combined_sys = match saved_system_prompt.as_deref() {
+                                Some(base) if !base.trim().is_empty() => {
+                                    format!("{base}\n\n{PLAN_MODE_SYSTEM_NOTE}")
+                                }
+                                _ => PLAN_MODE_SYSTEM_NOTE.to_owned(),
+                            };
+                            runner.config_mut().system_prompt = Some(combined_sys);
+                            runner.reset_context_ledger();
+                            plan_mode_active = true;
+                            eprintln!(
+                                "{}Plan Mode ON{} (workspace-mutating tools disabled).",
+                                pal.cyan, pal.reset
+                            );
+                        } else if !enable && plan_mode_active {
+                            runner.config_mut().disabled_tools = saved_disabled_tools.clone();
+                            runner.config_mut().system_prompt = saved_system_prompt.clone();
+                            runner.reset_context_ledger();
+                            plan_mode_active = false;
+                            eprintln!(
+                                "{}Plan Mode OFF{} (workspace tools restored).",
+                                pal.green, pal.reset
+                            );
+                        } else {
+                            eprintln!(
+                                "Plan Mode is already {}.",
+                                if plan_mode_active { "ON" } else { "OFF" }
+                            );
+                        }
+                    } else {
+                        eprintln!(
+                            "Plan Mode: {}",
+                            if plan_mode_active {
+                                "ON (read-only)"
+                            } else {
+                                "OFF"
+                            }
+                        );
+                    }
+                    continue;
+                }
                 "/compact" => {
                     if history.len() <= 2 {
                         eprintln!("History is already compact ({} messages).", history.len());
@@ -4451,5 +5582,270 @@ mod sandbox_and_timeout_cli_tests {
         );
         assert_eq!(run_headless_cli_code(&["--command-timeout".into()]), 2);
         assert_eq!(run_headless_cli_code(&["--help".into()]), 0);
+    }
+
+    #[test]
+    fn json_schema_validator_checks_types_required_enum_pattern_refs_and_nested() {
+        let schema = json!({
+            "type": "object",
+            "required": ["status", "items"],
+            "additionalProperties": false,
+            "properties": {
+                "status": { "type": "string", "enum": ["ok", "fail"] },
+                "count": { "type": "integer", "minimum": 0 },
+                "tag": { "type": "string", "pattern": "^v[0-9]+$" },
+                "items": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": { "$ref": "#/$defs/entry" }
+                }
+            },
+            "$defs": {
+                "entry": {
+                    "type": "object",
+                    "required": ["name"],
+                    "properties": {
+                        "name": { "type": "string", "minLength": 2 }
+                    }
+                }
+            }
+        });
+
+        let valid = json!({
+            "status": "ok",
+            "count": 3,
+            "tag": "v12",
+            "items": [{ "name": "alpha" }]
+        });
+        assert!(validate_json_against_schema(&valid, &schema).is_ok());
+
+        let invalid = json!({
+            "status": "unknown",
+            "extra": true,
+            "tag": "bad",
+            "items": [{ "name": "x" }]
+        });
+        let errs = validate_json_against_schema(&invalid, &schema).unwrap_err();
+        assert!(errs.iter().any(|e| e.contains("enum")));
+        assert!(errs.iter().any(|e| e.contains("additional property")));
+        assert!(errs.iter().any(|e| e.contains("pattern")));
+        assert!(errs.iter().any(|e| e.contains("minLength")));
+    }
+
+    #[test]
+    fn ambient_provider_and_model_detection_handles_keys_and_local_server() {
+        // Explicit override wins over ambient keys.
+        let (url, model) = resolve_ambient_provider_and_model_with(
+            |k| match k {
+                "TOFU_PROVIDER_URL" => Some("https://custom.example/v1".into()),
+                "TOFU_MODEL" => Some("my-model".into()),
+                "ANTHROPIC_API_KEY" => Some("sk-ant".into()),
+                _ => None,
+            },
+            |_| None,
+        );
+        assert_eq!(url, "https://custom.example/v1");
+        assert_eq!(model, "my-model");
+
+        // Ambient Anthropic key auto-selects Anthropic URL + Claude model.
+        let (url, model) = resolve_ambient_provider_and_model_with(
+            |k| (k == "ANTHROPIC_API_KEY").then(|| "sk-ant".into()),
+            |_| None,
+        );
+        assert_eq!(url, "https://api.anthropic.com/v1");
+        assert_eq!(model, "claude-sonnet-4-6");
+
+        // Ambient Gemini key auto-selects Gemini endpoint + model.
+        let (url, model) = resolve_ambient_provider_and_model_with(
+            |k| (k == "GEMINI_API_KEY").then(|| "gem-key".into()),
+            |_| None,
+        );
+        assert_eq!(url, "https://generativelanguage.googleapis.com/v1beta");
+        assert_eq!(model, "gemini-2.5-pro");
+
+        // Local running tofu-server detected when no cloud API keys are set.
+        let (url, model) = resolve_ambient_provider_and_model_with(
+            |_| None,
+            |port| {
+                (port == 15000).then(|| {
+                    (
+                        "http://127.0.0.1:15000/v1".to_owned(),
+                        Some("local-tofu-model".to_owned()),
+                    )
+                })
+            },
+        );
+        assert_eq!(url, "http://127.0.0.1:15000/v1");
+        assert_eq!(model, "local-tofu-model");
+    }
+
+    #[test]
+    fn output_schema_flag_retries_on_non_conformant_json_until_valid() {
+        use std::net::TcpListener;
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let ws =
+            std::env::temp_dir().join(format!("tofu-schema-cli-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(&ws).unwrap();
+        let schema_path = ws.join("out.schema.json");
+        fs::write(
+            &schema_path,
+            json!({
+                "type": "object",
+                "required": ["answer", "confidence"],
+                "additionalProperties": false,
+                "properties": {
+                    "answer": { "type": "string" },
+                    "confidence": { "type": "number", "minimum": 0.0, "maximum": 1.0 }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let make_sse = |text: &str| {
+            let c1 = json!({
+                "id": "chatcmpl-s",
+                "object": "chat.completion.chunk",
+                "created": 1,
+                "model": "test-model",
+                "choices": [{"index": 0, "delta": {"role": "assistant", "content": text}, "finish_reason": null}]
+            });
+            let c2 = json!({
+                "id": "chatcmpl-s",
+                "object": "chat.completion.chunk",
+                "created": 1,
+                "model": "test-model",
+                "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]
+            });
+            format!("data: {c1}\n\ndata: {c2}\n\ndata: [DONE]\n\n")
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let responses = vec![
+            // Attempt 1: missing required `confidence` field -> must trigger automatic retry!
+            make_sse("{\"answer\":\"partial\"}"),
+            // Attempt 2: valid JSON conforming to schema -> succeeds!
+            make_sse("```json\n{\"answer\":\"42\",\"confidence\":0.95}\n```"),
+        ];
+        let captured = Arc::new(Mutex::new(Vec::<String>::new()));
+        let cap_bg = Arc::clone(&captured);
+        let srv = thread::spawn(move || {
+            for sse in responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                let head_end;
+                loop {
+                    let n = stream.read(&mut buf).unwrap();
+                    if n == 0 {
+                        head_end = raw.len();
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        head_end = pos + 4;
+                        break;
+                    }
+                }
+                let head = String::from_utf8_lossy(&raw[..head_end]);
+                let cl = head
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                while raw.len() < head_end + cl {
+                    let n = stream.read(&mut buf).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                }
+                cap_bg
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&raw[head_end..]).into_owned());
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{sse}"
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let code = run_headless_cli_code(&[
+            "--cwd".into(),
+            ws.to_string_lossy().into_owned(),
+            "--provider-url".into(),
+            format!("http://{addr}/v1"),
+            "--model".into(),
+            "test-model".into(),
+            "--output-schema".into(),
+            schema_path.to_string_lossy().into_owned(),
+            "--mode".into(),
+            "json".into(),
+            "-p".into(),
+            "Compute the answer".into(),
+        ]);
+        srv.join().unwrap();
+
+        assert_eq!(code, 0, "--output-schema conformance retry must exit 0");
+        let reqs = captured.lock().unwrap();
+        assert_eq!(
+            reqs.len(),
+            2,
+            "must issue 1 conformance retry after schema failure"
+        );
+        assert!(
+            reqs[1].contains("missing required property") && reqs[1].contains("confidence"),
+            "retry request must feed exact schema violation back to model: {}",
+            reqs[1]
+        );
+
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn chat_slash_commands_include_fork_mcp_hooks_and_plan() {
+        for name in ["/fork", "/mcp", "/hooks", "/plan"] {
+            assert!(
+                !complete_slash_commands(name).is_empty(),
+                "slash command {name} must be registered for Tab completion & /help"
+            );
+        }
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let ws =
+            std::env::temp_dir().join(format!("tofu-chat-slash-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(&ws).unwrap();
+        let sess_path = ws.join("chat.jsonl");
+        let input = b"/plan on\n/plan status\n/plan off\n/mcp\n/hooks\n/fork\n/exit\n";
+        let mut cursor = io::Cursor::new(&input[..]);
+        let code = run_chat_cli_with_reader(
+            &[
+                "--cwd".into(),
+                ws.to_string_lossy().into_owned(),
+                "--resume".into(),
+                sess_path.to_string_lossy().into_owned(),
+                "--provider-url".into(),
+                "http://127.0.0.1:1/v1".into(),
+                "--model".into(),
+                "test-model".into(),
+            ],
+            &mut cursor,
+            false,
+        );
+        assert_eq!(code, 0);
+        let _ = fs::remove_dir_all(&ws);
     }
 }

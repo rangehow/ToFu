@@ -413,19 +413,16 @@ async fn load_dispatch_records_for_prune(
     );
     let mut records = Vec::new();
     if segmented {
-        let mut after_id: Option<String> = None;
+        let mut after_id = String::new();
         loop {
-            let mut q = Map::from_iter([
+            let q = Map::from_iter([
                 ("user_id".to_owned(), json!(owner)),
                 ("project_path".to_owned(), json!(project)),
                 ("collection".to_owned(), json!("indexes")),
                 ("prefix".to_owned(), json!("assignments:order:")),
-                ("reverse".to_owned(), json!(true)),
-                ("limit".to_owned(), json!(200)),
+                ("after_key".to_owned(), json!(after_id)),
+                ("limit".to_owned(), Value::from(DISPATCH_PAGE_ROWS)),
             ]);
-            if let Some(ref cursor) = after_id {
-                q.insert("after_key".to_owned(), json!(cursor));
-            }
             let page = routes
                 .query("project.dispatch.list", q)
                 .await
@@ -475,39 +472,57 @@ async fn load_dispatch_records_for_prune(
                     }
                 }
             }
-            if page_len < 200 {
+            if (page_len as i64) < DISPATCH_PAGE_ROWS {
                 break;
             }
             match last_key {
-                Some(k) if after_id.as_deref() != Some(k.as_str()) => after_id = Some(k),
+                Some(k) if !k.is_empty() && after_id != k => after_id = k,
                 _ => break,
             }
         }
     }
     if records.is_empty() {
-        let direct_list = routes
-            .query(
-                "project.dispatch.list",
-                Map::from_iter([
-                    ("user_id".to_owned(), json!(owner)),
-                    ("project_path".to_owned(), json!(project)),
-                    ("collection".to_owned(), json!("assignments")),
-                    ("limit".to_owned(), json!(500)),
-                ]),
-            )
-            .await
-            .ok()
-            .and_then(|v| v.as_array().cloned())
-            .unwrap_or_default();
-        for entry in direct_list {
-            let val = entry.get("value").unwrap_or(&Value::Null);
-            let row = if val.get("record").is_some_and(Value::is_object) {
-                val["record"].clone()
-            } else {
-                val.clone()
-            };
-            if row.is_object() && row.get("id").and_then(Value::as_str).is_some() {
-                records.push(row);
+        let mut after_id = String::new();
+        loop {
+            let direct_list = routes
+                .query(
+                    "project.dispatch.list",
+                    Map::from_iter([
+                        ("user_id".to_owned(), json!(owner)),
+                        ("project_path".to_owned(), json!(project)),
+                        ("collection".to_owned(), json!("assignments")),
+                        ("prefix".to_owned(), json!("")),
+                        ("after_key".to_owned(), json!(after_id)),
+                        ("limit".to_owned(), Value::from(DISPATCH_PAGE_ROWS)),
+                        ("include_value".to_owned(), json!(true)),
+                    ]),
+                )
+                .await
+                .ok()
+                .and_then(|v| v.as_array().cloned())
+                .unwrap_or_default();
+            let page_len = direct_list.len();
+            let last_key = direct_list
+                .last()
+                .and_then(|e| e.get("key").and_then(Value::as_str))
+                .map(str::to_owned);
+            for entry in direct_list {
+                let val = entry.get("value").unwrap_or(&Value::Null);
+                let row = if val.get("record").is_some_and(Value::is_object) {
+                    val["record"].clone()
+                } else {
+                    val.clone()
+                };
+                if row.is_object() && row.get("id").and_then(Value::as_str).is_some() {
+                    records.push(row);
+                }
+            }
+            if (page_len as i64) < DISPATCH_PAGE_ROWS {
+                break;
+            }
+            match last_key {
+                Some(k) if !k.is_empty() && after_id != k => after_id = k,
+                _ => break,
             }
         }
     }
@@ -1167,7 +1182,32 @@ mod tests {
                     Ok(Value::Array(self.active_jobs.lock().unwrap().clone()))
                 }
                 "project.dispatch.get" => Ok(Value::Null),
-                "project.dispatch.list" => Ok(Value::Array(Vec::new())),
+                "project.dispatch.list" => {
+                    // Strictly mirror `tofu-db/src/semantic_project_dispatch.rs`:
+                    // `limit` must be within `1..=DISPATCH_PAGE_ROWS` (64),
+                    // `reverse` is not part of the `project.dispatch.list` contract,
+                    // and non-index collections require `include_value: true` to return payloads.
+                    let limit = payload
+                        .get("limit")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(DISPATCH_PAGE_ROWS);
+                    assert!(
+                        (1..=DISPATCH_PAGE_ROWS).contains(&limit),
+                        "project.dispatch.list limit {limit} exceeds contract PAGE_ROWS ({DISPATCH_PAGE_ROWS})"
+                    );
+                    assert!(
+                        !payload.contains_key("reverse"),
+                        "project.dispatch.list does not accept `reverse`"
+                    );
+                    if payload.get("collection").and_then(Value::as_str) == Some("assignments") {
+                        assert_eq!(
+                            payload.get("include_value").and_then(Value::as_bool),
+                            Some(true),
+                            "project.dispatch.list on assignments must set include_value=true"
+                        );
+                    }
+                    Ok(Value::Array(Vec::new()))
+                }
                 other => Err(RouteStorageError::new(
                     "unsupported",
                     format!("unexpected query {other}"),

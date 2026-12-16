@@ -40,7 +40,8 @@ fn scan_code_tokens(text: &str, touched: &mut BTreeSet<String>, anchors: &mut BT
             continue;
         }
         if [
-            ".rs", ".py", ".ts", ".js", ".json", ".toml", ".yaml", ".md", ".sh",
+            ".rs", ".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".css", ".html", ".json",
+            ".toml", ".yaml", ".yml", ".md", ".sh", ".sql",
         ]
         .iter()
         .any(|extension| token.ends_with(extension))
@@ -95,6 +96,35 @@ fn extract_tool_call_brief(
                 return format!("{tool_name}({clean_path})");
             }
         }
+        for array_key in ["reads", "edits", "paths"] {
+            if let Some(items) = map.get(array_key).and_then(Value::as_array) {
+                let mut extracted = Vec::new();
+                for item in items {
+                    let path_opt = item.as_str().or_else(|| {
+                        item.as_object().and_then(|obj| {
+                            ["path", "file_path", "filepath", "target_file"]
+                                .iter()
+                                .find_map(|k| obj.get(*k).and_then(Value::as_str))
+                        })
+                    });
+                    if let Some(path) = path_opt.map(str::trim).filter(|p| !p.is_empty()) {
+                        let clean_path = utf8_prefix_by_bytes(path, 120).to_owned();
+                        if touched.len() < 32 {
+                            touched.insert(clean_path.clone());
+                        }
+                        if anchors.len() < 40 {
+                            anchors.insert(clean_path.to_ascii_lowercase());
+                        }
+                        if !extracted.contains(&clean_path) && extracted.len() < 3 {
+                            extracted.push(clean_path);
+                        }
+                    }
+                }
+                if !extracted.is_empty() {
+                    return format!("{tool_name}({})", extracted.join(", "));
+                }
+            }
+        }
         for key in ["command", "cmd", "query", "url"] {
             if let Some(command) = map
                 .get(key)
@@ -123,10 +153,18 @@ pub fn synthesize_deterministic_episode(
     let mut touched = BTreeSet::new();
     let mut anchors = BTreeSet::new();
     let mut unresolved = Vec::new();
+    let mut seen_unresolved = BTreeSet::new();
 
     for span in spans {
         match &span.role {
             SpanRole::User => {
+                // Skip injected runtime boilerplate envelopes (`is_meta` user
+                // wrappers like `<system_turn_context>`, `<archived_conversation_ledger>`,
+                // `<compaction_handoff>`) so deterministic fallback preserves genuine
+                // user intent instead of polluting the narrative with meta noise.
+                if span.is_meta {
+                    continue;
+                }
                 let excerpt =
                     utf8_prefix_by_bytes(span.l1_stub_text.trim(), 180).replace('\n', " ");
                 if !excerpt.is_empty() && narrative.len() < 2600 {
@@ -138,12 +176,15 @@ pub fn synthesize_deterministic_episode(
                     utf8_prefix_by_bytes(span.l1_stub_text.trim(), 160).replace('\n', " ");
                 let mut call_briefs = Vec::with_capacity(span.tool_calls.len());
                 for call in &span.tool_calls {
-                    call_briefs.push(extract_tool_call_brief(
+                    let brief = extract_tool_call_brief(
                         &call.name,
                         &call.arguments_l1_json,
                         &mut touched,
                         &mut anchors,
-                    ));
+                    );
+                    if call_briefs.last() != Some(&brief) {
+                        call_briefs.push(brief);
+                    }
                     scan_code_tokens(&call.arguments_l1_json, &mut touched, &mut anchors);
                 }
                 if narrative.len() < 2850 {
@@ -174,10 +215,13 @@ pub fn synthesize_deterministic_episode(
             } if *is_error && unresolved.len() < 8 => {
                 let error_excerpt =
                     utf8_prefix_by_bytes(span.l1_stub_text.trim(), 220).replace('\n', " ");
-                unresolved.push(format!(
-                    "[seq={} tool_err:{}] {}",
-                    span.seq_no, tool_name, error_excerpt
-                ));
+                let dedup_key = format!("{tool_name}\0{}", error_excerpt.to_ascii_lowercase());
+                if seen_unresolved.insert(dedup_key) {
+                    unresolved.push(format!(
+                        "[seq={} tool_err:{}] {}",
+                        span.seq_no, tool_name, error_excerpt
+                    ));
+                }
             }
             _ => {}
         }
@@ -220,6 +264,7 @@ pub fn synthesize_deterministic_era(
 ) -> EraBlock {
     let mut summary = String::with_capacity(2048);
     let mut milestones = Vec::new();
+    let mut seen_decisions = BTreeSet::new();
     let mut anchors = BTreeSet::new();
     let seq_start = episodes
         .first()
@@ -238,9 +283,10 @@ pub fn synthesize_deterministic_era(
             episode.episode_id, episode.covered_seq_range.0, episode.covered_seq_range.1, brief
         );
         for decision in &episode.pinned_decisions {
-            if milestones.len() < 24 {
+            let norm = decision.trim().to_ascii_lowercase();
+            if !norm.is_empty() && milestones.len() < 24 && seen_decisions.insert(norm) {
                 milestones.push(clip_trimmed(
-                    &format!("[ep={}] {decision}", episode.episode_id),
+                    &format!("[ep={}] {}", episode.episode_id, decision.trim()),
                     320,
                 ));
             }

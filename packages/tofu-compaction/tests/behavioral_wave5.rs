@@ -6,7 +6,20 @@
 use std::collections::HashSet;
 
 use serde_json::{json, Value};
-use tofu_compaction::{methods, orchestration_helpers, receipt, tokens};
+use tofu_compaction::{
+    context_ledger::{
+        fallback_seal::{synthesize_deterministic_episode, synthesize_deterministic_era},
+        l1_skeleton::build_l1_content_stub,
+        ops::{parse as parse_op, LedgerOp},
+        span_ledger::{
+            ArchiveOrigin, EpisodeBlock, FrameId, LineageKey, SpanRecord, SpanRole, ToolCallSpec,
+            TurnGroupId,
+        },
+        MemoryLedgerStore,
+    },
+    handoff, history, methods, orchestration_helpers, receipt, summary_policy, tokens,
+    wave2_compact,
+};
 
 fn user(text: &str) -> Value {
     json!({"role": "user", "content": text})
@@ -558,4 +571,413 @@ fn routing_join_buckets_requires_exactly_one_identity_match_per_member() {
         &HashSet::from(["audio".to_owned()])
     )
     .is_empty());
+}
+
+#[test]
+fn structured_receipt_closed_taxonomy_covers_triggers_skips_fallbacks_and_failures() {
+    // 1. Live context.rs shape: top-level summary_route + context_budget.hardCeiling/tokensBefore/tokensAfter.
+    let native_auto = receipt::build_compaction_receipt(&json!({
+        "trigger": "window",
+        "status": "completed",
+        "strategy": "turns",
+        "implementation": "native",
+        "mode": "turns",
+        "summary_generated": true,
+        "summary_text": "### Objective\nShip clean receipts",
+        "summary_route": {
+            "modelId": "claude-haiku",
+            "providerId": "anthropic",
+            "policy": "active_conversation_model",
+            "reason": "auto_compaction",
+        },
+        "context_budget": {
+            "tokensBefore": 120_000,
+            "tokensAfter": 36_000,
+            "hardCeiling": 150_000,
+            "contextWindowTokens": 200_000,
+        },
+        "summarized_messages": 18,
+        "preserved_turns": 3,
+        "folded_tool_rounds": 4,
+    }));
+    assert_eq!(native_auto["reasonCode"], "window_threshold");
+    assert_eq!(native_auto["phase"], "pre_turn");
+    assert_eq!(native_auto["layer"], "L2");
+    assert_eq!(native_auto["summary"]["route"]["modelId"], "claude-haiku");
+    assert_eq!(native_auto["summary"]["route"]["providerId"], "anthropic");
+    assert_eq!(native_auto["contextBudget"]["hardCeilingTokens"], 150_000);
+    assert_eq!(native_auto["contextBudget"]["reserveTokens"], 50_000);
+    assert_eq!(native_auto["tokenBreakdown"]["before"], 120_000);
+    assert_eq!(native_auto["tokenBreakdown"]["after"], 36_000);
+    assert_eq!(native_auto["tokenBreakdown"]["saved"], 84_000);
+    assert_eq!(native_auto["tokenBreakdown"]["reductionPct"], 70.0);
+    assert_eq!(native_auto["itemCounts"]["summarizedMessages"], 18);
+    assert_eq!(native_auto["itemCounts"]["preservedTurns"], 3);
+    assert_eq!(native_auto["itemCounts"]["foldedToolRounds"], 4);
+
+    // 2. Skip / decline receipts map cleanly without leaking raw English phrases.
+    let skipped = receipt::build_compaction_receipt(&json!({
+        "trigger": "working_set",
+        "status": "declined",
+        "strategy": "unchanged",
+        "outcome_reason": "Context compaction skipped — foldable history cannot repay the warm-cache rewrite.",
+        "tokens_before": 90_000,
+        "tokens_after": 90_000,
+    }));
+    assert_eq!(skipped["reasonCode"], "cache_negative");
+    assert_eq!(skipped["layer"], "none");
+    assert_eq!(skipped["tokenBreakdown"]["saved"], 0);
+
+    // 3. Fallback & deterministic recovery receipts.
+    let fallback = receipt::build_compaction_receipt(&json!({
+        "trigger": "window",
+        "status": "completed",
+        "strategy": "selective_summary",
+        "implementation": "deterministic_recovery_receipt",
+        "summary_generated": false,
+    }));
+    assert_eq!(fallback["reasonCode"], "fallback_seal");
+
+    let head_trunc = wave2_compact::compact_head_truncate_settlement(&json!({
+        "adopted": true,
+        "trigger": "dispatch_guard",
+        "tokens_before": 180_000,
+        "msgs_before": 24,
+        "dropped_messages": 6,
+        "meta_reason": "cache_negative",
+        "messages": [{"role": "user", "content": "hi"}],
+    }));
+    assert_eq!(
+        head_trunc["receipt"]["reasonCode"],
+        "economic_declined_over_window"
+    );
+    assert_eq!(head_trunc["receipt"]["layer"], "recovery");
+    assert_eq!(head_trunc["receipt"]["phase"], "mid_turn");
+    assert_eq!(head_trunc["receipt"]["tokenBreakdown"]["before"], 180_000);
+    assert_eq!(head_trunc["receipt"]["itemCounts"]["droppedMessages"], 6);
+
+    // 4. Every failure code resolves deterministically from _summaryFailure or outcomeReason.
+    let failed = receipt::build_compaction_receipt(&json!({
+        "trigger": "manual",
+        "status": "failed",
+        "strategy": "unchanged",
+        "summary_generated": false,
+        "summary_usage": {
+            "_summaryAttempts": [{
+                "modelId": "m",
+                "providerId": "p",
+                "status": "failed",
+                "providerReached": true
+            }],
+            "_summaryFailure": {
+                "code": "summary_rate_limited",
+                "statusCode": 429
+            }
+        }
+    }));
+    assert_eq!(failed["reasonCode"], "summary_rate_limited");
+    assert_eq!(failed["phase"], "manual");
+
+    // 5. Unknown free-form reason falls back cleanly to trigger or closed "unknown" code.
+    let unknown_only = receipt::build_compaction_receipt(&json!({
+        "trigger": "alien_future_trigger",
+        "status": "pending",
+        "strategy": "unknown_strategy",
+        "outcome_reason": "some completely unmapped verbose error",
+    }));
+    assert!(receipt::CANONICAL_REASON_CODES
+        .contains(&unknown_only["reasonCode"].as_str().unwrap_or("")));
+    assert_eq!(unknown_only["reasonCode"], "unknown");
+}
+
+#[test]
+fn summary_policy_emits_structured_reason_codes_across_all_branches() {
+    let nothing = summary_policy::evaluate_preflight_full(
+        50_000,
+        0,
+        &json!({}),
+        2.0,
+        &json!("cadence"),
+        0,
+        1_000,
+        &json!({}),
+        false,
+        0.15,
+        "",
+        Some(false),
+        "window",
+        false,
+        false,
+    );
+    assert_eq!(nothing["reasonCode"], "nothing_foldable");
+    assert_eq!(nothing["resultMeta"]["reasonCode"], "nothing_foldable");
+
+    let low_yield = summary_policy::evaluate_preflight(
+        100_000,
+        5_000,
+        &json!({"dropped_tokens": 5_000, "payback_rounds": 1.0, "pricing_known": true}),
+        2.0,
+        &json!("cadence"),
+        0,
+        500,
+        &json!({}),
+        false,
+        0.20,
+    );
+    assert_eq!(low_yield["reasonCode"], "low_yield");
+
+    let unverified = summary_policy::evaluate_preflight(
+        100_000,
+        40_000,
+        &json!({"dropped_tokens": 40_000, "payback_rounds": 1.0, "pricing_known": false}),
+        2.0,
+        &json!("cadence"),
+        0,
+        500,
+        &json!({}),
+        true,
+        0.10,
+    );
+    assert_eq!(unverified["reason"], "cache_negative");
+    assert_eq!(unverified["reasonCode"], "pricing_unverified");
+
+    let force_plan = summary_policy::force_trigger_plan(
+        None, None, false, 120_000, 180_000, 120_000, 125_000, None, 0.3,
+    );
+    assert_eq!(force_plan["trigger"], "working_set");
+    assert_eq!(force_plan["reasonCode"], "working_set_budget");
+
+    let init_deferred = wave2_compact::compact_init_context(
+        &[json!({
+            "role": "assistant",
+            "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}]
+        })],
+        "conv-1",
+        "",
+        200_000,
+        16_000,
+        8_000,
+        0.3,
+        16,
+        None,
+        None,
+        None,
+        "",
+        8,
+    );
+    assert_eq!(init_deferred["deferred"], true);
+    assert_eq!(init_deferred["reasonCode"], "open_tool_batch");
+}
+
+#[test]
+fn ledger_mirror_episode_archive_emits_canonical_structured_receipt() {
+    let mut store = MemoryLedgerStore::new("tenant-1");
+    let append_payload = json!({
+        "user_id": 7,
+        "conversation_id": "conv-mirror",
+        "created_at_ms": 1_000,
+        "b_hist_tokens": 100_000,
+        "spans": [
+            {"role": "user", "content_text": "Audit packages/tofu-compaction/src/receipt.rs"},
+            {"role": "assistant", "content_text": "Audited receipt builder and fixed top-level route handling."}
+        ]
+    });
+    let append_op: LedgerOp = parse_op(
+        "turn.ledger.append_group",
+        append_payload.as_object().expect("obj"),
+        7,
+    )
+    .expect("parse append")
+    .expect("append op");
+    append_op.execute_on(&mut store).expect("append ok");
+
+    let seal_payload = json!({
+        "user_id": 7,
+        "conversation_id": "conv-mirror",
+        "expected_prev_sealed_seq": 0,
+        "covered_seq_range": [1, 2],
+        "fallback_deterministic": true,
+        "b_hist_tokens": 100_000
+    });
+    let seal_op: LedgerOp = parse_op(
+        "turn.compaction.seal_episode",
+        seal_payload.as_object().expect("obj"),
+        7,
+    )
+    .expect("parse seal")
+    .expect("seal op");
+    seal_op.execute_on(&mut store).expect("seal ok");
+
+    assert_eq!(store.archive_mirrors().len(), 1);
+    let mirror = store.archive_mirrors().values().next().expect("mirror");
+    let receipt_val: Value = serde_json::from_slice(&mirror.receipt_json).expect("receipt json");
+    // Legacy keys remain intact.
+    assert_eq!(receipt_val["schema_version"], "tofu.episode-seal/v1");
+    assert_eq!(receipt_val["origin"], "deterministic_fallback");
+    // Canonical structured fields are populated cleanly.
+    assert_eq!(
+        receipt_val["schemaVersion"],
+        receipt::COMPACTION_RECEIPT_SCHEMA_VERSION
+    );
+    assert_eq!(receipt_val["status"], "completed");
+    assert_eq!(receipt_val["trigger"], "episode_seal");
+    assert_eq!(receipt_val["reasonCode"], "fallback_seal");
+    assert_eq!(receipt_val["strategy"], "fallback_seal");
+    assert_eq!(receipt_val["layer"], "L2");
+    assert_eq!(receipt_val["phase"], "background");
+    assert_eq!(receipt_val["itemCounts"]["archivedSpans"], 2);
+    assert!(
+        receipt_val["tokenBreakdown"]["before"]
+            .as_u64()
+            .unwrap_or(0)
+            > 0
+    );
+}
+
+#[test]
+fn fallback_seal_and_l1_stub_and_history_dedup_eliminate_boilerplate_duplication() {
+    // 1. Meta user spans do not pollute fallback episode narrative; duplicate tool calls/errors dedup.
+    let meta_span = SpanRecord {
+        owner_user_id: 1,
+        seq_no: 1,
+        frame_id: FrameId(0),
+        turn_group_id: TurnGroupId(1),
+        role: SpanRole::User,
+        is_meta: true,
+        reasoning_blocks: Vec::new(),
+        content_text: "<system_turn_context>ephemeral noise</system_turn_context>".into(),
+        content_bytes: None,
+        images: Vec::new(),
+        videos: Vec::new(),
+        l0_recalled_attachment: None,
+        content_sha256: [1; 32],
+        tool_calls: Vec::new(),
+        lineage_key: LineageKey::TurnContext,
+        raw_token_cost: 20,
+        l1_stub_text: "<system_turn_context>ephemeral noise</system_turn_context>".into(),
+        l1_token_cost: 20,
+        created_at_ms: 1,
+    };
+    let mut real_user = meta_span.clone();
+    real_user.seq_no = 2;
+    real_user.is_meta = false;
+    real_user.lineage_key = LineageKey::None;
+    real_user.content_text =
+        "Redesign frontend/src/features/compaction-snapshot.ts and styles.css".into();
+    real_user.l1_stub_text = real_user.content_text.clone();
+
+    let mut asst = real_user.clone();
+    asst.seq_no = 3;
+    asst.role = SpanRole::Assistant;
+    asst.content_text.clear();
+    asst.l1_stub_text.clear();
+    asst.tool_calls = vec![
+        ToolCallSpec {
+            id: "c1".into(),
+            name: "edit_file".into(),
+            arguments_json:
+                r#"{"edits":[{"path":"frontend/src/features/compaction-snapshot.ts"}]}"#.into(),
+            arguments_l1_json:
+                r#"{"edits":[{"path":"frontend/src/features/compaction-snapshot.ts"}]}"#.into(),
+        },
+        ToolCallSpec {
+            id: "c2".into(),
+            name: "edit_file".into(),
+            arguments_json:
+                r#"{"edits":[{"path":"frontend/src/features/compaction-snapshot.ts"}]}"#.into(),
+            arguments_l1_json:
+                r#"{"edits":[{"path":"frontend/src/features/compaction-snapshot.ts"}]}"#.into(),
+        },
+    ];
+
+    let mut err1 = real_user.clone();
+    err1.seq_no = 4;
+    err1.role = SpanRole::ToolResult {
+        tool_call_id: "c1".into(),
+        tool_name: "run_command".into(),
+        is_error: true,
+    };
+    err1.l1_stub_text = "error: compilation failed".into();
+    let mut err2 = err1.clone();
+    err2.seq_no = 5;
+
+    let ep = synthesize_deterministic_episode(
+        1,
+        FrameId(0),
+        (1, 5),
+        &[meta_span.clone(), real_user, asst, err1, err2],
+    );
+    assert!(!ep.objective_narrative.contains("ephemeral noise"));
+    assert!(ep.objective_narrative.contains("compaction-snapshot.ts"));
+    assert!(ep
+        .touched_files_and_symbols
+        .contains(&"styles.css".to_owned()));
+    assert_eq!(
+        ep.unresolved_threads.len(),
+        1,
+        "duplicate errors deduplicated"
+    );
+
+    // 2. Era milestone deduplication across episodes.
+    let ep_dup = |id: u64| EpisodeBlock {
+        episode_id: id,
+        frame_id: FrameId(0),
+        covered_seq_range: (id * 2, id * 2 + 1),
+        objective_narrative: format!("ep {id}"),
+        pinned_decisions: vec!["Keep Rust-only workspace".into()],
+        rejected_alternatives: Vec::new(),
+        touched_files_and_symbols: Vec::new(),
+        unresolved_threads: Vec::new(),
+        anchor_terms: Vec::new(),
+        token_cost: 50,
+        origin: ArchiveOrigin::AsyncModelSummary,
+    };
+    let era =
+        synthesize_deterministic_era(1, FrameId(0), (1, 3), &[ep_dup(1), ep_dup(2), ep_dup(3)]);
+    assert_eq!(era.global_milestones.len(), 1);
+
+    // 3. L1 single-line oversized JSON takes non-overlapping head and tail; 5-line oversized omits duplicate tail.
+    let role = SpanRole::ToolResult {
+        tool_call_id: "c1".into(),
+        tool_name: "fetch".into(),
+        is_error: false,
+    };
+    let single_line = format!("START-{}-END", "a".repeat(2_000));
+    let single_stub = build_l1_content_stub(1, &role, &single_line, &[0x22; 32]);
+    assert!(single_stub.contains("START-"));
+    assert!(single_stub.contains("--- TAIL ---"));
+    assert!(single_stub.contains("-END"));
+
+    let short_lines = (0..5)
+        .map(|i| format!("line-{i}: {}", "b".repeat(180)))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let short_stub = build_l1_content_stub(2, &role, &short_lines, &[0x33; 32]);
+    assert!(short_stub.contains("--- HEAD ---"));
+    assert!(!short_stub.contains("--- TAIL ---"));
+
+    // 4. History collector deduplicates repeated user requests while preserving opening_request first.
+    let msgs = vec![
+        json!({"role": "user", "content": "Ship Track 8"}),
+        json!({"role": "user", "content": "Ship Track 8"}),
+        json!({"role": "user", "content": "Fix i18n"}),
+        json!({"role": "user", "content": "Fix i18n"}),
+    ];
+    let entries = history::collect_history_entries(&msgs, Some(0), 4096, 8);
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0]["kind"], "opening_request");
+    assert_eq!(entries[0]["content"], "Ship Track 8");
+    assert_eq!(entries[1]["content"], "Fix i18n");
+
+    // 5. Handoff strips accidental nested <compaction_handoff> envelope.
+    let wrapped = format!(
+        "<compaction_handoff>\n{}\n\n### Objective\nClean handoff\n</compaction_handoff>",
+        handoff::HANDOFF_GUIDANCE
+    );
+    let msg =
+        handoff::make_compaction_handoff(&wrapped, "pre_turn", None, "", "").expect("handoff");
+    let content = msg["content"].as_str().unwrap_or("");
+    assert_eq!(content.matches("<compaction_handoff>").count(), 1);
+    assert_eq!(content.matches("</compaction_handoff>").count(), 1);
+    assert!(content.contains("### Objective\nClean handoff"));
 }

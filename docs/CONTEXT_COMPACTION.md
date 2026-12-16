@@ -280,6 +280,17 @@ compiled view).
 
 **Alternatives rejected:** Matching historical tool calls by heuristic text scanning or time-based dedup TTLs (non-deterministic and violates AGENTS.md Principle 5).
 
+#### Structured closed-taxonomy receipts, continuity deduplication & single-authority presentation (2026-12-16)
+
+**Problem:** Compaction receipts and ledger archive mirrors left UI surfaces to infer causes from raw English diagnostic sentences, cryptic snake_case codes, or missing legacy status/strategy fields (`resultStatus: "legacy"`). Meanwhile, `fallback_seal`, L1 stubs, history carriers, and handoff envelopes had minor boilerplate duplication edge cases, and multiple UI views formatted triggers and statuses independently.
+
+**Decision:**
+- **Closed-taxonomy structured receipts (`packages/tofu-compaction/src/receipt.rs`, `summary_policy.rs`, `wave2_compact.rs`, `context_ledger/ops.rs`):** Every compaction receipt, skip, fallback, recovery, failure, and ledger `mirror_episode_archive` record emits canonical structured fields (`reasonCode` from `CANONICAL_REASON_CODES`, `layer`, `phase`, `tokenBreakdown`, `itemCounts`, plus `ledgerEpisode` anchors for ledger seals) while preserving full backward compatibility with legacy keys and accepting top-level `summary_route` / `context_budget.hardCeiling` inputs cleanly.
+- **Algorithmic continuity hygiene (zero new tuning knobs — Principle 5):** `fallback_seal.rs` skips meta boilerplate envelopes, extracts multi-file path arrays and broader source extensions, and deduplicates consecutive identical tool briefs, unresolved threads, and era milestones; `l1_skeleton.rs` avoids overlapping head/tail slices on short or 1–2 line payloads; `history.rs` deduplicates identical user content while preserving the opening request; `handoff.rs` strips nested `<compaction_handoff>` envelopes.
+- **Single-authority localized UI presentation (`frontend/src/features/compaction-snapshot.ts`):** One pure canonical mapper translates 100% of closed-taxonomy reason codes, triggers, statuses, strategies, layers, phases, route reasons, and roles across all 7 locales (`frontend/src/i18n/locales/*.json`), with graceful localized fallback for unknown future backend codes and collapsible technical receipts. Shared by the Context Snapshot & Compaction History drawer (`frontend/src/runtime/sections/compaction-viewer.js`), inline compaction block (`frontend/src/conversation/ui/renderers/compaction-block.ts`), context meter popover (`frontend/src/features/conversation-bar/context-meter.ts`), and turn context rail (`frontend/src/conversation/ui/turn-context-rail/`).
+
+**Alternatives rejected:** Parsing raw English log strings per UI component (duplicates logic and violates Design Principle 4), hiding diagnostic codes completely (reduces engineer debuggability; collapsible `<details>` preserves full raw metadata), or adding truncation/budget tuning knobs (violates Design Principle 5).
+
 
 ### Manual admission ownership
 

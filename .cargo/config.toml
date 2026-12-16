@@ -6,3 +6,9 @@
 # `-B <sysroot>/lib/rustlib/x86_64-unknown-linux-gnu/bin/gcc-ld` search path.
 [target.x86_64-unknown-linux-gnu]
 rustflags = ["-C", "link-arg=-fuse-ld=lld"]
+
+# Static musl builds pin static CRT and static relocation so output ELFs carry
+# zero PT_INTERP / PT_DYNAMIC / GLIBC_* symbols and execute cleanly across
+# Alpine, Ubuntu 18.04–24.04, Debian, and distroless/scratch containers.
+[target.x86_64-unknown-linux-musl]
+rustflags = ["-C", "target-feature=+crt-static", "-C", "relocation-model=static"]

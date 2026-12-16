@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde_json::{json, Value};
+use tofu_core_utils::network_auth::sync_http::SyncHttpClient;
 use tofu_core_utils::self_update::{
     DownloadChoice, HostPlatform, ReleaseChannel, ReleaseError, ReleaseManifest,
     ReleaseSigningKeypair, ReleaseSlotStore, TrustedReleaseKeys, UpdatePlan,
@@ -265,12 +266,11 @@ fn candidate_manifest_urls(opts: &UpdateOptions, channel: ReleaseChannel) -> Vec
     urls
 }
 
-fn build_http_agent() -> ureq::Agent {
-    ureq::AgentBuilder::new()
-        .timeout_connect(CONNECT_TIMEOUT)
-        .timeout_read(READ_TIMEOUT)
-        .user_agent(&format!("tofu-updater/{}", crate::BUILTIN_APP_VERSION))
-        .build()
+fn build_http_agent() -> SyncHttpClient {
+    SyncHttpClient::new()
+        .connect_timeout(CONNECT_TIMEOUT)
+        .read_timeout(READ_TIMEOUT)
+        .user_agent(format!("tofu-updater/{}", crate::BUILTIN_APP_VERSION))
 }
 
 fn file_url_to_path(url: &str) -> Option<PathBuf> {
@@ -278,7 +278,11 @@ fn file_url_to_path(url: &str) -> Option<PathBuf> {
     Some(PathBuf::from(stripped))
 }
 
-fn fetch_bytes_once(agent: &ureq::Agent, url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
+fn fetch_bytes_once(
+    agent: &SyncHttpClient,
+    url: &str,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
     if let Some(path) = file_url_to_path(url) {
         let meta = fs::metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         if meta.len() as usize > max_bytes {
@@ -290,17 +294,9 @@ fn fetch_bytes_once(agent: &ureq::Agent, url: &str, max_bytes: usize) -> Result<
         .get(url)
         .call()
         .map_err(|e| format!("GET {url}: {e}"))?;
-    let mut reader = response
-        .into_reader()
-        .take((max_bytes as u64).saturating_add(1));
-    let mut buf = Vec::new();
-    reader
-        .read_to_end(&mut buf)
-        .map_err(|e| format!("read {url}: {e}"))?;
-    if buf.len() > max_bytes {
-        return Err(format!("{url} exceeded {max_bytes}-byte limit"));
-    }
-    Ok(buf)
+    response
+        .into_bytes_bounded(max_bytes)
+        .map_err(|e| format!("read {url}: {e}"))
 }
 
 struct VerifiedManifest {
@@ -367,7 +363,7 @@ fn fetch_and_verify_manifest(
 
 /// Download an artifact across mirrors with HTTP `Range` resume support on `.part`.
 fn download_artifact_resumable(
-    agent: &ureq::Agent,
+    agent: &SyncHttpClient,
     urls: &[String],
     choice: &DownloadChoice,
     dest_path: &Path,
@@ -397,7 +393,7 @@ fn download_artifact_resumable(
 
         let mut req = agent.get(url);
         if resume_from > 0 {
-            req = req.set("Range", &format!("bytes={resume_from}-"));
+            req = req.header("Range", format!("bytes={resume_from}-"));
         }
         let response = match req.call() {
             Ok(resp) => resp,

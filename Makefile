@@ -12,7 +12,8 @@
 #    make ship-plan     — dry-run: show exact minimal build vs reuse plan against the live server
 #    make deploy        — one-command incremental build, publish, reload & verify
 #    make deploy-frontend — fast frontend-only rebuild + live attestation (no Rust compile, no downtime)
-#    make build-native  — build all production binaries into target/release/
+#    make build-native       — build all production binaries into target/release/
+#    make build-portable-cli — build & statically verify portable x86_64-unknown-linux-musl `tofu` binary
 #    make test          — run fast core workspace suites
 #    make test-full     — run ALL crates in the unified Cargo workspace
 #    make lint          — cargo fmt --all -- --check (covers 100% of crates)
@@ -26,7 +27,7 @@ CARGO ?= cargo
 TOFU ?= $(CARGO) run --quiet --locked -p tofu-cli --bin tofu --
 RUST_TEST = $(CARGO) test --locked --offline --no-fail-fast
 
-.PHONY: help status verify-live ship ship-plan deploy deploy-frontend build-native build-dist desktop-bundle check-rust-locks test test-behavior test-full test-native test-unit test-api test-api-core test-server test-execution-host test-engine test-storage test-tofudb test-sql-authority test-project test-contracts test-contract-wiring test-tool-presentation-contract test-mcp test-trading test-runtime-ops test-harness-index test-chaos test-engine-recovery test-storage-recovery test-slow test-visual test-e2e test-skill-runtime test-source-bound build-frontend-tools test-frontend test-sdk test-all test-coverage lint clippy fmt healthcheck stop ci smoke contracts contracts-check package-map package-map-check package-map-baseline docs-paths docs-paths-baseline docs-paths-check architecture-check guardrails-check guardrails-baseline retired-tests-check
+.PHONY: help status verify-live ship ship-plan deploy deploy-frontend build-native build-dist build-portable-cli build-portable-dist verify-portable-cli desktop-bundle check-rust-locks test test-behavior test-full test-native test-unit test-api test-api-core test-server test-execution-host test-engine test-storage test-tofudb test-sql-authority test-project test-contracts test-contract-wiring test-tool-presentation-contract test-mcp test-trading test-runtime-ops test-harness-index test-chaos test-engine-recovery test-storage-recovery test-slow test-visual test-e2e test-skill-runtime test-source-bound build-frontend-tools test-frontend test-sdk test-all test-coverage lint clippy fmt healthcheck stop ci smoke contracts contracts-check package-map package-map-check package-map-baseline docs-paths docs-paths-baseline docs-paths-check architecture-check guardrails-check guardrails-baseline retired-tests-check
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | \
@@ -77,6 +78,15 @@ build-dist: ## Build LTO-optimized multicall distribution binaries into target/d
 		-p tofu-server --bin tofu-server \
 		-p tofu-overleaf-mcp --bin tofu-overleaf-mcp \
 		-p tofu-node --bin tofu-node
+
+build-portable-cli: ## Build & verify 100% static x86_64-unknown-linux-musl `tofu` binary (zero GLIBC)
+	@$(CARGO) run --quiet --locked --offline -p tofu-xtask -- build-musl --bin tofu $(MUSL_ARGS)
+
+build-portable-dist: ## Build & verify LTO-optimized static x86_64-unknown-linux-musl `tofu` binary
+	@$(CARGO) run --quiet --locked --offline -p tofu-xtask -- build-musl --dist --bin tofu $(MUSL_ARGS)
+
+verify-portable-cli: ## Verify static ELF + real multi-distro Docker execution (alpine, ubuntu:20.04, ubuntu:22.04)
+	@$(CARGO) run --quiet --locked --offline -p tofu-xtask -- build-musl --verify-only --docker-verify --bin tofu $(MUSL_ARGS)
 
 desktop-bundle: ## Build the native desktop archive (and .deb on Debian/Ubuntu)
 	bash scripts/build_desktop_bundle.sh

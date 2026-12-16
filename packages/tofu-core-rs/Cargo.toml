@@ -63,9 +63,6 @@ ureq = { version = "2.12", default-features = false, features = ["tls"] }
 
 [dev-dependencies]
 tofu-db = { path = "../tofu-db", default-features = false }
-tofu-sql-authority = { path = "../tofu-sql-authority" }
-tofu-server = { path = "../tofu-server" }
-tofu-front-host = { path = "../tofu-front-rs/host" }
 
 # Uses unsafe code; intentionally does not inherit the workspace
 # unsafe_code = "forbid" lint.

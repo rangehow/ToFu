@@ -294,6 +294,30 @@ if [ "$RUN_BUILD" -eq 1 ]; then
                 mv -f "$tmp" "$dst"
             fi
         done
+        # Reclaim stale *.bak-* files (e.g. tofu-db.bak-YYYYMMDD) not mapped by any live process.
+        node - "${CARGO_TARGET_DIR:-$PROJECT/target}/release" <<'NODE' || true
+const fs = require("node:fs");
+const path = require("node:path");
+const releaseDir = process.argv[2];
+try {
+  const liveExes = new Set();
+  if (fs.existsSync("/proc")) {
+    for (const ent of fs.readdirSync("/proc")) {
+      if (!/^\d+$/.test(ent)) continue;
+      try { liveExes.add(fs.realpathSync(fs.readlinkSync(`/proc/${ent}/exe`))); } catch {}
+    }
+  }
+  for (const d of fs.readdirSync(releaseDir, { withFileTypes: true })) {
+    if (!d.isFile() || !d.name.includes(".bak-")) continue;
+    const full = path.join(releaseDir, d.name);
+    let real = full;
+    try { real = fs.realpathSync(full); } catch {}
+    if (!liveExes.has(real)) {
+      try { fs.unlinkSync(full); } catch {}
+    }
+  }
+} catch {}
+NODE
     )
 else
     say "--no-build: hashing the artifacts already in $PROJECT/target/release/"

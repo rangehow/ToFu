@@ -151,9 +151,12 @@ pub fn http_origin(url: &str) -> Result<(String, String, u16), BrowserError> {
             "JSON source URLs must be absolute HTTP(S) URLs without credentials",
         )
     })?;
-    let host = parts.hostname();
+    let Some(host) = parts.hostname() else {
+        return Err(BrowserError::value_error(
+            "JSON source URLs must be absolute HTTP(S) URLs without credentials",
+        ));
+    };
     if !matches!(parts.scheme.as_str(), "http" | "https")
-        || host.is_none()
         || parts.username().is_some()
         || parts.password().is_some()
     {
@@ -162,7 +165,7 @@ pub fn http_origin(url: &str) -> Result<(String, String, u16), BrowserError> {
         ));
     }
     let default_port = if parts.scheme == "https" { 443 } else { 80 };
-    Ok((parts.scheme, host.unwrap(), port.unwrap_or(default_port)))
+    Ok((parts.scheme, host, port.unwrap_or(default_port)))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

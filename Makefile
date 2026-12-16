@@ -26,7 +26,7 @@ CARGO ?= cargo
 TOFU ?= $(CARGO) run --quiet --locked -p tofu-cli --bin tofu --
 RUST_TEST = $(CARGO) test --locked --offline --no-fail-fast
 
-.PHONY: help status verify-live ship ship-plan deploy deploy-frontend build-native build-dist desktop-bundle check-rust-locks test test-behavior test-full test-native test-unit test-api test-api-core test-server test-execution-host test-engine test-storage test-tofudb test-sql-authority test-project test-contracts test-contract-wiring test-tool-presentation-contract test-mcp test-trading test-runtime-ops test-harness-index test-chaos test-engine-recovery test-storage-recovery test-slow test-visual test-e2e test-skill-runtime test-source-bound build-frontend-tools test-frontend test-sdk test-all test-coverage lint clippy fmt healthcheck stop ci smoke contracts contracts-check package-map package-map-check package-map-baseline docs-paths docs-paths-baseline docs-paths-check architecture-check retired-tests-check
+.PHONY: help status verify-live ship ship-plan deploy deploy-frontend build-native build-dist desktop-bundle check-rust-locks test test-behavior test-full test-native test-unit test-api test-api-core test-server test-execution-host test-engine test-storage test-tofudb test-sql-authority test-project test-contracts test-contract-wiring test-tool-presentation-contract test-mcp test-trading test-runtime-ops test-harness-index test-chaos test-engine-recovery test-storage-recovery test-slow test-visual test-e2e test-skill-runtime test-source-bound build-frontend-tools test-frontend test-sdk test-all test-coverage lint clippy fmt healthcheck stop ci smoke contracts contracts-check package-map package-map-check package-map-baseline docs-paths docs-paths-baseline docs-paths-check architecture-check guardrails-check guardrails-baseline retired-tests-check
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | \
@@ -109,7 +109,7 @@ test-full: check-rust-locks ## Run ALL crates in the unified Cargo workspace
 	$(RUST_TEST_PARALLEL) --with-server-test-authority -p tofu-db --then --workspace --exclude tofu-db
 
 test-native: ## Run the composed native runtime suites
-	$(RUST_TEST_PARALLEL) --with-server-test-authority -p tofu-db --then -p tofu-front-host -p tofu-server -p tofu-core-rs -p tofu-sql-authority -p tofu-project -p tofu-contracts -p tofu-mcp -p tofu-trading -p tofu-runtime-ops -p tofu-harness-index
+	$(RUST_TEST_PARALLEL) --with-server-test-authority -p tofu-db --then -p tofu-front-host -p tofu-server -p tofu-core-rs -p tofu-engine-e2e -p tofu-sql-authority -p tofu-project -p tofu-contracts -p tofu-mcp -p tofu-trading -p tofu-runtime-ops -p tofu-harness-index
 
 test-trading: ## Verify native historical replay, fees, fills and equity calculations
 	$(RUST_TEST_PARALLEL) -p tofu-trading
@@ -130,7 +130,7 @@ test-execution-host: ## Run the native task owner suite (hosted in tofu-server)
 	$(RUST_TEST_PARALLEL) -p tofu-server --test native_host --test storage_backed
 
 test-engine: ## Run the resident Rust engine suite
-	$(RUST_TEST_PARALLEL) -p tofu-core-rs
+	$(RUST_TEST_PARALLEL) -p tofu-core-rs -p tofu-engine-e2e
 
 test-storage: ## Run both storage authority suites
 	$(RUST_TEST_PARALLEL) -p tofu-db --then -p tofu-sql-authority
@@ -170,7 +170,7 @@ test-harness-index: ## Verify hybrid search recall, cache parity and latency
 test-chaos: test-engine-recovery test-storage-recovery ## Exercise real engine and storage process recovery
 
 test-engine-recovery: ## Exercise the resident engine and its recovery contracts
-	$(RUST_TEST_PARALLEL) -p tofu-core-rs --test engine_resident_serve --test engine_restart_projection --test engine_storage_v2
+	$(RUST_TEST_PARALLEL) -p tofu-engine-e2e --test engine_resident_serve --then -p tofu-core-rs --test engine_restart_projection --test engine_storage_v2
 
 test-storage-recovery: ## Verify that an acknowledged write survives abrupt storage exit
 	$(RUST_TEST) -p tofu-db --test online_backup_process restarted_daemon_recovers_an_acknowledged_write_and_can_back_it_up
@@ -191,7 +191,7 @@ test-e2e: test-api test-chaos ## Run HTTP and process-recovery integration suite
 
 test-skill-runtime: ## Verify the resident skill provider with local Node fixtures
 	$(RUST_TEST) -p tofu-core-rs --lib engine::serve::automation::skill_source -- --include-ignored
-	$(RUST_TEST) -p tofu-core-rs --test engine_resident_serve automation_skills:: -- --include-ignored
+	$(RUST_TEST) -p tofu-engine-e2e --test engine_resident_serve automation_skills:: -- --include-ignored
 
 test-all: test-full contracts-check package-map-check docs-paths-check test-frontend test-sdk test-skill-runtime ## Run Rust, browser, SDK and contract verification
 
@@ -268,6 +268,13 @@ docs-paths-check: ## Check the docs path baseline and catalog references
 architecture-check: ## Verify the normal dependency graph and storage-engine boundary
 	$(CARGO) run --locked --offline -p tofu-xtask -- architecture
 
+guardrails-check: ## Enforce production lock-poison/unwrap ratchets, resource policy coverage, and zero-Python gate
+	node scripts/check_chassis_guardrails.mjs
+	node --test scripts/check_chassis_guardrails.test.mjs
+
+guardrails-baseline: ## Tighten docs/chassis_guardrails_baseline.json to current production panic counts
+	node scripts/check_chassis_guardrails.mjs --write-baseline
+
 bench: ## Run the pure-Rust reproducible benchmark suite (release profile)
 	$(CARGO) run --locked --offline -p tofu-xtask -- bench --release
 
@@ -288,7 +295,7 @@ healthcheck: ## Run the Rust healthcheck
 stop: ## Stop the running Tofu server through the Rust manager
 	$(TOFU) ctl stop
 
-ci: fmt check-rust-locks package-map-check docs-paths-check architecture-check contracts-check test-full ## Run formatting, lock/map/doc/contract gates and full workspace tests
+ci: fmt check-rust-locks package-map-check docs-paths-check architecture-check guardrails-check contracts-check test-full ## Run formatting, lock/map/doc/contract/guardrail gates and full workspace tests
 
 smoke: ## Rust smoke tests
 	$(CARGO) test --workspace --locked --offline -- smoke

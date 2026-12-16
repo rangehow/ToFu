@@ -77,6 +77,14 @@ fn named_path() -> io::Result<String> {
 
 type Connections = Arc<Mutex<Option<HashMap<usize, Arc<TcpStream>>>>>;
 
+fn lock_connections(
+    connections: &Connections,
+) -> std::sync::MutexGuard<'_, Option<HashMap<usize, Arc<TcpStream>>>> {
+    connections
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// A listener and its client sockets, scoped to the running command.
 pub struct WebForward {
     authority: String,
@@ -140,7 +148,7 @@ impl WebForward {
 
 impl Drop for WebForward {
     fn drop(&mut self) {
-        if let Some(connections) = self.connections.lock().unwrap().take() {
+        if let Some(connections) = lock_connections(&self.connections).take() {
             for socket in connections.values() {
                 let _ = socket.shutdown(Shutdown::Both);
             }
@@ -199,7 +207,7 @@ fn accept_connections(
         // of the application's local port.
         let key = Arc::as_ptr(&socket) as usize;
         {
-            let mut connections = connections.lock().unwrap();
+            let mut connections = lock_connections(&connections);
             let Some(connections) = connections.as_mut() else {
                 break;
             };
@@ -226,7 +234,7 @@ struct Connection {
 
 impl Drop for Connection {
     fn drop(&mut self) {
-        if let Some(connections) = self.connections.lock().unwrap().as_mut() {
+        if let Some(connections) = lock_connections(&self.connections).as_mut() {
             connections.remove(&self.key);
         }
     }
@@ -248,7 +256,7 @@ fn serve(
         Ok(page) => page,
         Err(status) => return refuse(&mut socket, status),
     };
-    if registration.connections.lock().unwrap().is_none() {
+    if lock_connections(&registration.connections).is_none() {
         return Ok(());
     }
     match reader(&page) {
@@ -516,5 +524,27 @@ mod tests {
             assert!(!truncated.contains("\r\nLocation:"));
             assert!(truncated.ends_with("\r\n3\r\npar\r\n"));
         }
+    }
+
+    #[test]
+    fn connections_mutex_recovers_from_poison_without_panicking_in_drop() {
+        let connections: Connections = Arc::new(Mutex::new(Some(HashMap::new())));
+        let poisoned = Arc::clone(&connections);
+        let _ = thread::spawn(move || {
+            let _guard = poisoned.lock().unwrap();
+            panic!("simulated connection lock poison");
+        })
+        .join();
+        assert!(connections.is_poisoned());
+
+        // Connection::drop and lock_connections must recover cleanly without aborting.
+        {
+            let _reg = Connection {
+                key: 42,
+                connections: Arc::clone(&connections),
+            };
+        }
+        assert!(lock_connections(&connections).take().is_some());
+        assert!(lock_connections(&connections).is_none());
     }
 }

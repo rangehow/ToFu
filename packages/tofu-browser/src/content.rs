@@ -660,13 +660,15 @@ fn nested_fields(
         .values()
         .filter(|c| c.is_object() || c.is_array())
         .collect();
-    while !queue.is_empty() && found.len() < wanted.len() {
+    while found.len() < wanted.len() {
+        let Some(value) = queue.pop_front() else {
+            break;
+        };
         if work.nodes <= 0 {
             work.truncated = true;
             break;
         }
         work.nodes -= 1;
-        let value = queue.pop_front().unwrap();
         match value {
             Value::Array(arr) => {
                 for child in arr {
@@ -714,8 +716,10 @@ pub fn project_records(
     let mut units: Option<HashSet<String>> = None;
     let query_lower = target.query.to_lowercase();
 
-    while !stack.is_empty() && work.nodes > 0 && out.len() < 100 {
-        let value = stack.pop().unwrap();
+    while work.nodes > 0 && out.len() < 100 {
+        let Some(value) = stack.pop() else {
+            break;
+        };
         work.nodes -= 1;
         match value {
             Value::Array(arr) => {
@@ -1122,10 +1126,9 @@ pub fn collect_content(
     }
     if dom_sufficient && target.kind != "list" && representation != "data" {
         receipt["content"] = Value::String(dom.clone());
-        receipt["evidence"]
-            .as_array_mut()
-            .unwrap()
-            .push(json!({"strategy": "rendered_dom", "url": obs_page}));
+        if let Some(ev) = receipt["evidence"].as_array_mut() {
+            ev.push(json!({"strategy": "rendered_dom", "url": obs_page}));
+        }
     }
 
     let mut records: Vec<Value> = Vec::new();
@@ -1151,10 +1154,9 @@ pub fn collect_content(
         );
         if !projected.is_empty() {
             records.extend(projected);
-            receipt["evidence"]
-                .as_array_mut()
-                .unwrap()
-                .push(json!({"strategy": "rendered_dom", "url": obs_page}));
+            if let Some(ev) = receipt["evidence"].as_array_mut() {
+                ev.push(json!({"strategy": "rendered_dom", "url": obs_page}));
+            }
         }
     }
 
@@ -1259,9 +1261,10 @@ pub fn collect_content(
                         accepted_network.push(json!([Value::Object(row.clone()), cleaned]));
                     }
                 }
-                let ev = receipt["evidence"].as_array_mut().unwrap();
-                if ev.len() < 12 {
-                    ev.push(json!({"strategy": strategy, "url": redact_url_str(&url)}));
+                if let Some(ev) = receipt["evidence"].as_array_mut() {
+                    if ev.len() < 12 {
+                        ev.push(json!({"strategy": strategy, "url": redact_url_str(&url)}));
+                    }
                 }
                 if let Some(row) = api_row_opt {
                     if row
@@ -1403,17 +1406,16 @@ pub fn collect_content(
     let media_unread = receipt["coverage"]["media_unread"]
         .as_bool()
         .unwrap_or(false);
-    let has_missing = !receipt["coverage"]["missing_fields"]
+    let has_missing = receipt["coverage"]["missing_fields"]
         .as_array()
-        .unwrap()
-        .is_empty();
+        .is_some_and(|a| !a.is_empty());
     if usable && (has_stop || truncated || media_unread || has_missing) {
         receipt["status"] = json!("partial");
     }
     if truncated && !blocked {
         receipt["coverage"]["stop_reason"] = json!("budget_exhausted");
     }
-    if !has_content && receipt["records"].as_array().unwrap().is_empty() {
+    if !has_content && receipt["records"].as_array().is_none_or(Vec::is_empty) {
         receipt["coverage"]["scope"] = json!("none");
         receipt["evidence"] = json!([]);
         accepted_network.clear();

@@ -135,8 +135,9 @@ impl FilePrefix {
         max_bytes: usize,
     ) -> io::Result<(u64, usize)> {
         validate_limit(max_bytes)?;
-        let total_bytes = u64::from_be_bytes(header[..8].try_into().unwrap());
-        let size = u32::from_be_bytes(header[8..].try_into().unwrap()) as usize;
+        let [b0, b1, b2, b3, b4, b5, b6, b7, s0, s1, s2, s3] = header;
+        let total_bytes = u64::from_be_bytes([b0, b1, b2, b3, b4, b5, b6, b7]);
+        let size = u32::from_be_bytes([s0, s1, s2, s3]) as usize;
         if size as u64 != total_bytes.min(max_bytes as u64) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,

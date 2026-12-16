@@ -1,0 +1,8 @@
+# Repository-wide Cargo build configuration.
+#
+# Use LLVM's lld linker on Linux x86_64 (`rustup` ships bundled `gcc-ld/ld.lld`
+# on Rust 1.90+, and older toolchains resolve system `ld.lld` when present).
+# Deliberately do NOT override `linker = "gcc"` so rustc preserves its bundled
+# `-B <sysroot>/lib/rustlib/x86_64-unknown-linux-gnu/bin/gcc-ld` search path.
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-C", "link-arg=-fuse-ld=lld"]

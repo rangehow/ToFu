@@ -35,6 +35,7 @@ pub mod healthcheck;
 pub mod http_client;
 pub mod keys;
 pub mod login_url;
+pub mod maintenance;
 pub mod manager_cmd;
 pub mod mcp_serve;
 pub mod plugin;
@@ -238,6 +239,7 @@ Core commands:
   conv <ACTION>        Supervise owned conversations (snapshot|list|tail|create|send|steer|answer|resume|stop|watch)
   inspect-conversation Read one conversation and its matching log evidence (alias of `tofu ctl inspect-conversation`)
   doctor               Read-only server, lock, storage-lease, and Rust binary diagnostics
+  maintenance <ACTION> Unified ResourceClass::Retention hygiene reclamation (prune [--dry-run|--apply])
   healthcheck          Project checkout audit or live `--runtime` health probe
   bootstrap            Foreground native server launcher with SIGKILL watchdog & status page
   install <ACTION>     Native source installer & bounded execution tooling (source|exec)
@@ -324,6 +326,7 @@ pub fn run(args: &[String]) -> i32 {
         "plugin" => plugin::run(rest),
         "inspect-conversation" => ctl::run(&args[1..]),
         "doctor" => run_top_level_doctor(rest),
+        "maintenance" => maintenance::run(rest),
         "healthcheck" => healthcheck::run(rest),
         "bootstrap" => bootstrap::run(rest),
         "install" => bootstrap_install::run_cli(rest),

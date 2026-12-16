@@ -432,6 +432,54 @@ pub(super) fn prune_old_releases(root: &Path) {
             }
         }
     }
+    prune_stale_release_backups(&target_dir(root).join("release"));
+}
+
+/// Reclaim stale `*.bak-*` backup copies (e.g. `tofu-db.bak-YYYYMMDD`) in
+/// `target/release/` that are not mapped by any live process executable.
+/// Strictly `ResourceClass::Retention` hygiene cleanup; never removes active
+/// binaries or live `/proc/*/exe` targets.
+pub(super) fn prune_stale_release_backups(release_dir: &Path) -> usize {
+    let Ok(entries) = fs::read_dir(release_dir) else {
+        return 0;
+    };
+    let mut live_exes = BTreeSet::new();
+    #[cfg(target_os = "linux")]
+    if let Ok(procs) = fs::read_dir("/proc") {
+        for proc_entry in procs.flatten() {
+            let name = proc_entry.file_name();
+            if name
+                .to_str()
+                .is_some_and(|s| s.bytes().all(|b| b.is_ascii_digit()))
+            {
+                if let Ok(exe) = fs::read_link(proc_entry.path().join("exe")) {
+                    live_exes.insert(fs::canonicalize(&exe).unwrap_or(exe));
+                }
+            }
+        }
+    }
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.contains(".bak-") {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        let canon = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        if live_exes.contains(&canon) {
+            continue;
+        }
+        if fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -665,17 +713,26 @@ pub(super) fn build_and_activate_release(
         .to_owned();
 
     let release_dir = target_dir(root).join("release");
-    if plan.build.uses_multicall_engine() {
+    let link_multicall_alias = |alias: &str| -> Result<(), String> {
         let server_path = release_dir.join("tofu-server");
-        let engine_path = release_dir.join("tofu-engine");
-        let tmp_link =
-            release_dir.join(format!(".tofu-engine.multicall-tmp.{}", std::process::id()));
+        if !server_path.is_file() {
+            return Ok(());
+        }
+        let alias_path = release_dir.join(alias);
+        let tmp_link = release_dir.join(format!(".{alias}.multicall-tmp.{}", std::process::id()));
         let _ = fs::remove_file(&tmp_link);
         fs::hard_link(&server_path, &tmp_link)
             .or_else(|_| fs::copy(&server_path, &tmp_link).map(|_| ()))
-            .map_err(|e| format!("hardlink multicall tofu-engine -> tofu-server: {e}"))?;
-        fs::rename(&tmp_link, &engine_path)
-            .map_err(|e| format!("publish multicall tofu-engine: {e}"))?;
+            .map_err(|e| format!("hardlink multicall {alias} -> tofu-server: {e}"))?;
+        fs::rename(&tmp_link, &alias_path).map_err(|e| format!("publish multicall {alias}: {e}"))
+    };
+    if plan.build.uses_multicall_engine() {
+        link_multicall_alias("tofu-engine")?;
+    }
+    if plan.build.server {
+        // Keep `tofu-mcp-host` synced as a 0-byte multicall hardlink to
+        // `tofu-server` (single build truth; no standalone 142 MiB binary).
+        link_multicall_alias("tofu-mcp-host")?;
     }
     let prev_slot = fs::canonicalize(root.join("data/releases/current")).ok();
     let pick_bin = |built: bool, target_name: &str, slot_name: &str| -> Result<PathBuf, String> {

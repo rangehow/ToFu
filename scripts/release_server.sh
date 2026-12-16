@@ -157,6 +157,12 @@ if [ ! -x "$REL/tofu-server" ]; then
     chmod 0755 "$REL/tofu-server.new"
     mv -f "$REL/tofu-server.new" "$REL/tofu-server"
 fi
+# Always maintain the 0-byte multicall hardlink for `tofu-mcp-host` inside the
+# release slot (single build truth: `tofu-server` argv[0] dispatch).
+if [ ! "$REL/tofu-server" -ef "$REL/tofu-mcp-host" ]; then
+    ln -f "$REL/tofu-server" "$REL/tofu-mcp-host.new"
+    mv -f "$REL/tofu-mcp-host.new" "$REL/tofu-mcp-host"
+fi
 if [ -n "$ENGINE_BIN" ]; then
     ENGINE_SHA="$(sha256sum "$ENGINE_BIN" | awk '{print $1}')"
     if [ "$ENGINE_SHA" = "$SHA" ]; then

@@ -228,13 +228,19 @@ pub fn build_page_command(method: &str, args: &Value) -> Result<Value, BrowserEr
             ("read_tab", Some("read"), Some("read"), 30, true)
         }
         "click" => {
-            let coord_x = args.get("x").and_then(Value::as_f64);
-            let coord_y = args.get("y").and_then(Value::as_f64);
-            let has_coords = matches!((coord_x, coord_y), (Some(x), Some(y)) if x.is_finite() && y.is_finite() && x >= 0.0 && y >= 0.0);
-            params = target_params(args, !has_coords)?;
-            if has_coords {
-                params.insert("x".into(), json!(coord_x.unwrap()));
-                params.insert("y".into(), json!(coord_y.unwrap()));
+            let valid_coords = match (
+                args.get("x").and_then(Value::as_f64),
+                args.get("y").and_then(Value::as_f64),
+            ) {
+                (Some(x), Some(y)) if x.is_finite() && y.is_finite() && x >= 0.0 && y >= 0.0 => {
+                    Some((x, y))
+                }
+                _ => None,
+            };
+            params = target_params(args, valid_coords.is_none())?;
+            if let Some((x, y)) = valid_coords {
+                params.insert("x".into(), json!(x));
+                params.insert("y".into(), json!(y));
             }
             maybe_add_frame_id(&mut params, args);
             ("page_click", Some("click"), Some("write"), 25, true)

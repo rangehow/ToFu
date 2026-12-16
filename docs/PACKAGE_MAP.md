@@ -26,11 +26,12 @@ See [CRATE_STRUCTURE.md](CRATE_STRUCTURE.md) for the crate census and the mixed-
 | `tofu-core-rs` | [`packages/tofu-core-rs`](../packages/tofu-core-rs) | Resident agent execution core: model rounds, tool effects, settlement, fallback, checkpoints, compaction admission, provider wire and durable replay. Hosted by tofu-server's execution_host module and run by the resident tofu-engine. | — | root | [AGENTS.md](../packages/tofu-core-rs/AGENTS.md) | `cargo test --locked --offline -p tofu-core-rs` |
 | `tofu-core-utils` | [`packages/tofu-core-utils`](../packages/tofu-core-utils) | First-party shared utilities: artifacts, design-system data, cost experiments, durable workers, error envelopes, file history, key stats, model catalog, pricing and related helpers. | — | root | [AGENTS.md](../packages/tofu-core-utils/AGENTS.md) | `cargo test --locked --offline -p tofu-core-utils` |
 | `tofu-db` | [`packages/tofu-db`](../packages/tofu-db) | Native TofuDB storage authority: semantic operations, WAL, B+Tree entities, turn/search projections, online GC and backup, and crash recovery. | — | root | [AGENTS.md](../packages/tofu-db/AGENTS.md) | `cargo test --locked --offline -p tofu-db` |
+| `tofu-engine-e2e` | [`packages/tofu-engine-e2e`](../packages/tofu-engine-e2e) | Cross-stack resident tofu-engine end-to-end integration tests (tofu-core-rs + tofu-server + tofu-front-host + tofu-db + tofu-sql-authority), separated from tofu-core-rs to eliminate its circular dev-dependency graph. | `tofu-engine-e2e-host` | root | [AGENTS.md](../packages/tofu-engine-e2e/AGENTS.md) | `cargo test --locked --offline -p tofu-engine-e2e` |
 | `tofu-front-host` | [`packages/tofu-front-rs/host`](../packages/tofu-front-rs/host) | Native HTTP/SSE/WS front door: auth gate, v4 routes, conversation SSE, static assets and push integration. Composed by tofu-server. | — | root | [AGENTS.md](../packages/tofu-front-rs/host/AGENTS.md) | `cargo test --locked --offline -p tofu-front-host` |
 | `tofu-harness-index` | [`packages/tofu-harness-index`](../packages/tofu-harness-index) | Transactional COW-KV-backed hybrid search index (Okapi BM25 + pure-Rust HNSW vector ANN + RRF) | — | root | [AGENTS.md](../packages/tofu-harness-index/AGENTS.md) | `cargo test --locked --offline -p tofu-harness-index` |
 | `tofu-knowledge-studio` | [`packages/tofu-knowledge-studio`](../packages/tofu-knowledge-studio) | First-party translation, skills, knowledge and daily-report studio engine. | — | root | [AGENTS.md](../packages/tofu-knowledge-studio/AGENTS.md) | `cargo test --locked --offline -p tofu-knowledge-studio` |
 | `tofu-manager` | [`packages/tofu-manager`](../packages/tofu-manager) | Lifecycle supervisor: manager HTTP protocol, restart commit point, resident-service ownership and engine certification gate. | `tofu-manager` | root | [AGENTS.md](../packages/tofu-manager/AGENTS.md) | `cargo test --locked --offline -p tofu-manager` |
-| `tofu-mcp` | [`packages/tofu-mcp`](../packages/tofu-mcp) | Native MCP client and `tofu-mcp-host` over rmcp. | `tofu-mcp-host` | root | [AGENTS.md](../packages/tofu-mcp/AGENTS.md) | `cargo test --locked --offline -p tofu-mcp` |
+| `tofu-mcp` | [`packages/tofu-mcp`](../packages/tofu-mcp) | Native MCP client and `tofu-mcp-host` library over rmcp (served via the `tofu-server` multicall binary). | — | root | [AGENTS.md](../packages/tofu-mcp/AGENTS.md) | `cargo test --locked --offline -p tofu-mcp` |
 | `tofu-media-studio` | [`packages/tofu-media-studio`](../packages/tofu-media-studio) | First-party media studio engine for slides (PPTD/HTML/SVG/layout QA/patching/authoring/coverage) and motion video (SRT/storyboard/timeline/shot recipes/gates/subtitles/audio cues/FFmpeg graphs). | — | root | [AGENTS.md](../packages/tofu-media-studio/AGENTS.md) | `cargo test --locked --offline -p tofu-media-studio` |
 | `tofu-memory` | [`packages/tofu-memory`](../packages/tofu-memory) | Pure-Rust memory engine (tokenization, BM25, contracts, frontmatter, storage, prefetch, owner-memory, profile consolidation, working facts) for Tofu | — | root | [AGENTS.md](../packages/tofu-memory/AGENTS.md) | `cargo test --locked --offline -p tofu-memory` |
 | `tofu-model-routing` | [`packages/tofu-model-routing`](../packages/tofu-model-routing) | First-party model-routing engine: candidate compiler, migration and provider admission. | — | root | [AGENTS.md](../packages/tofu-model-routing/AGENTS.md) | `cargo test --locked --offline -p tofu-model-routing` |
@@ -54,9 +55,9 @@ See [CRATE_STRUCTURE.md](CRATE_STRUCTURE.md) for the crate census and the mixed-
 | `tofu-turn-lifecycle` | [`packages/tofu-turn-lifecycle`](../packages/tofu-turn-lifecycle) | First-party Turn lifecycle, projection, batch state machine and conversation domain engine. | — | root | [AGENTS.md](../packages/tofu-turn-lifecycle/AGENTS.md) | `cargo test --locked --offline -p tofu-turn-lifecycle` |
 | `tofu-xtask` | [`packages/tofu-xtask`](../packages/tofu-xtask) | Rust/TypeScript contract and package-map generators for Tofu machine-readable contracts and repository navigation. | `tofu-xtask` | root | [AGENTS.md](../packages/tofu-xtask/AGENTS.md) | `cargo test --locked --offline -p tofu-xtask` |
 
-40 crates. `Role` is the manifest description; `Owner guide` prefers
+41 crates. `Role` is the manifest description; `Owner guide` prefers
 `AGENTS.md` over `README.md`.
-40 crates name an owner guide; 0 do not yet.
+41 crates name an owner guide; 0 do not yet.
 
 ## Key modules
 
@@ -77,6 +78,7 @@ Up to the first eight `pub mod` declarations from the crate's `lib.rs`.
 | `tofu-core-rs` | `call_ids`, `canonical`, `engine`, `engine_cli`, `family`, `pyjson`, `reasoning`, `round`, … |
 | `tofu-core-utils` | `artifacts`, `catalog_bundle`, `cost_engine`, `cost_experiments`, `design_sys`, `error`, `experiments`, `git_checkpoint`, … |
 | `tofu-db` | `at_rest`, `authority`, `authority_gc`, `authority_gc_online`, `authority_watch`, `verify`, `background_pack`, `backup`, … |
+| `tofu-engine-e2e` | — |
 | `tofu-front-host` | `auth`, `auth_mode`, `authz`, `conversation_sse`, `cors`, `credential`, `desktop_domain`, `frontend_bundle`, … |
 | `tofu-harness-index` | `bm25`, `cache`, `hybrid`, `kv`, `tokenizer`, `vector` |
 | `tofu-knowledge-studio` | `daily_report`, `error`, `knowledge`, `skills`, `util`, `zip_util` |

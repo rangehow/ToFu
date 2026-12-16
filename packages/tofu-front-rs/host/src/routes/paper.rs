@@ -64,6 +64,7 @@ mod folders_library;
 mod media_caches;
 mod notes_review;
 mod poll_lookup;
+mod project_overview;
 mod synctex;
 
 use builds::{
@@ -114,6 +115,9 @@ use poll_lookup::{
     handle_paper_abort_idle, handle_paper_task_stop, handle_podcast_lookup, handle_recommend_abort,
     handle_report_lookup, handle_translate_lookup, handle_translate_pdf_status,
     handle_video_lookup,
+};
+use project_overview::{
+    handle_paper_project_asset, handle_paper_projects_list, handle_project_paper_overview,
 };
 use synctex::{
     parse_geometry_text_bottom_bp, parse_pdf_mediabox_height, parse_synctex_raw,
@@ -226,6 +230,9 @@ enum PaperRoute {
         build_id: String,
         name: String,
     },
+    ProjectPaperOverview(String),
+    PaperProjectsList,
+    PaperProjectAsset,
 }
 
 fn match_route(path: &str) -> Option<PaperRoute> {
@@ -437,6 +444,22 @@ fn match_route(path: &str) -> Option<PaperRoute> {
                     build_id: percent_decode_segment(raw_build)?,
                     name: percent_decode_segment(raw_name)?,
                 });
+            }
+        }
+        return None;
+    }
+    if path == "/api/v4/paper/projects" {
+        return Some(PaperRoute::PaperProjectsList);
+    }
+    if path == "/api/v4/paper/project-asset" {
+        return Some(PaperRoute::PaperProjectAsset);
+    }
+    if let Some(rest) = path.strip_prefix("/api/v4/projects/") {
+        if let Some(raw_proj) = rest.strip_suffix("/paper-overview") {
+            if !raw_proj.is_empty() && !raw_proj.contains('/') {
+                return Some(PaperRoute::ProjectPaperOverview(percent_decode_segment(
+                    raw_proj,
+                )?));
             }
         }
         return None;
@@ -995,6 +1018,44 @@ pub(crate) async fn handle(
                 request_id,
             )
             .await
+        }
+        PaperRoute::ProjectPaperOverview(project_id) => {
+            if !matches!(method, &Method::GET | &Method::HEAD) {
+                return None;
+            }
+            Some(
+                handle_project_paper_overview(
+                    routes,
+                    &project_id,
+                    method,
+                    path,
+                    query,
+                    headers,
+                    principal,
+                    request_id,
+                )
+                .await,
+            )
+        }
+        PaperRoute::PaperProjectsList => {
+            if !matches!(method, &Method::GET | &Method::HEAD) {
+                return None;
+            }
+            Some(
+                handle_paper_projects_list(routes, method, path, headers, principal, request_id)
+                    .await,
+            )
+        }
+        PaperRoute::PaperProjectAsset => {
+            if !matches!(method, &Method::GET | &Method::HEAD) {
+                return None;
+            }
+            Some(
+                handle_paper_project_asset(
+                    routes, method, path, query, headers, principal, request_id,
+                )
+                .await,
+            )
         }
     }
 }

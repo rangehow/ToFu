@@ -5,6 +5,7 @@ import { renderPaperWorkbench } from './workbench';
 import { destroyPaperEvidence } from './evidence';
 import { destroyReaderPrefsDismiss } from './reader-prefs';
 import { destroyMediaModelUi } from './media-model-ui';
+import { syncPageNavUI } from './pdf-viewer';
 type JsonObject = Record<string, unknown>;
 
 interface ReportView extends JsonObject {
@@ -242,8 +243,12 @@ export function installPaperLifecycle(): void {
   listen(document, 'mouseup', onMouseUp);
   listen(window, 'beforeunload', onBeforeUnload);
   listen(window, 'katex:loaded', onKatexLoaded);
+  listen(window, 'tofu:paper-pdf-loaded', () => {
+    if (globals().paperMode && featureRegistry._paperActiveTab === 'overview') renderPaperWorkbench();
+  });
   listen(window, 'tofu:language-change', () => {
     destroyPaperEvidence();
+    syncPageNavUI();
     if (globals().paperMode) globals()._renderPaperQA?.();
     if (globals().paperMode && featureRegistry._paperActiveTab === 'overview') renderPaperWorkbench();
   });

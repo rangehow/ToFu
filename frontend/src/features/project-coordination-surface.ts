@@ -24,6 +24,7 @@ import { createCoordinatorConversationId } from './coordinator-conversation-id';
 import type { ProjectCoordinationPorts } from './project-coordination';
 import type { CoordinationBinding } from '../api/project-coordination.generated';
 import { getSharedPageWakeCoordinator } from '../core/page-wake-coordinator';
+import { createProjectPaperShowcase, type ProjectPaperShowcaseHandle } from './paper/project-paper-showcase';
 import '../styles/application/33-project-coordination.css';
 
 // Sidebar and Worker chats need only the summary, not the board view.
@@ -110,6 +111,7 @@ export function createProjectCoordinationSurface(ports: {
    * its value once per visit. */
   let boardCard: { key: string; card: CoordinatorProgressCard; workerModel?: RouterWorkerModelControl;
     resourceCharter?: RouterResourceCharterControl; deliverables?: { destroy(): void } } | undefined;
+  let paperShowcase: { path: string; handle: ProjectPaperShowcaseHandle } | undefined;
   /* A task history open over the board re-reads when the shown board advances. */
   let shownBoardRevision = 0;
   const boardListeners = new Set<() => void>();
@@ -117,6 +119,7 @@ export function createProjectCoordinationSurface(ports: {
   function dropBoardCard() {
     boardCard?.workerModel?.destroy(); boardCard?.resourceCharter?.destroy(); boardCard?.deliverables?.destroy(); boardCard?.card.el.remove();
     boardCard = undefined; shownBoardRevision = 0; renderedBoard = '';
+    paperShowcase?.handle.destroy(); paperShowcase = undefined;
   }
   /* Each task of the board expands to its reports and files. The helper loads on
    * the board's first paint, off the startup path, and lives as long as the card. */
@@ -454,7 +457,9 @@ export function createProjectCoordinationSurface(ports: {
         }
       } else dropBoardCard();
       ports.sidebar.replaceChildren();
-      for (const child of [...ports.canvas.childNodes]) if (child !== boardCard?.card.el) child.remove();
+      for (const child of [...ports.canvas.childNodes]) {
+        if (child !== boardCard?.card.el && child !== paperShowcase?.handle.el) child.remove();
+      }
       if (ports.mode !== 'canvas' && norm(ports.sidebarPath()) === norm(scope.path)) {
         const available = binding?.availability === 'available';
         if (available) coordinatorByPath.set(norm(scope.path), binding!.conversationId);
@@ -617,6 +622,16 @@ export function createProjectCoordinationSurface(ports: {
             const first = shownBoardRevision === 0;
             shownBoardRevision = progressBoard.revision;
             if (!first) for (const changed of [...boardListeners]) changed();
+          }
+          if (scope.path && paperShowcase?.path !== scope.path) {
+            paperShowcase?.handle.destroy();
+            paperShowcase = {
+              path: scope.path,
+              handle: createProjectPaperShowcase({ projectPath: scope.path, variant: 'coordinator', attachTo: ports.canvas }),
+            };
+          }
+          if (paperShowcase && !paperShowcase.handle.el.hidden && paperShowcase.handle.el.parentNode !== ports.canvas) {
+            ports.canvas.prepend(paperShowcase.handle.el);
           }
           if (boardCard.card.el.parentNode !== ports.canvas) ports.canvas.append(boardCard.card.el);
           const body = ports.canvas.querySelector('.coordinator-progress-body');

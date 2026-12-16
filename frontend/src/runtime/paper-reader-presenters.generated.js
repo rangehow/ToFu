@@ -1921,7 +1921,7 @@ async function _paperUploadFile(file) {
   renderLibrary();
 
   var viewer = document.getElementById('paperPdfViewer');
-  if (viewer) viewer.innerHTML = '<div class="paper-loading"><div class="paper-loading-spinner"></div><div>Uploading & parsing PDF…</div></div>';
+  if (viewer) viewer.innerHTML = '<div class="paper-loading"><div class="paper-loading-spinner"></div><div>' + escapeHtml(t('paper.uploadingPdf')) + '</div></div>';
 
   try {
     // Single round-trip: server saves the PDF, parses text, AND extracts
@@ -1977,7 +1977,7 @@ async function _paperUploadFile(file) {
       runtimeScope._setActivePaperId('');
     }
     renderLibrary();
-    if (viewer) viewer.innerHTML = '<div class="paper-error">Upload failed: ' + escapeHtml(e.message) + '</div>';
+    if (viewer) viewer.innerHTML = '<div class="paper-error">' + escapeHtml(t('paper.uploadFailed', { error: e.message || '' })) + '</div>';
   } finally {
     _paperLoading = false;
   }

@@ -257,9 +257,9 @@ fn decode_v2_header(
     if header[9..16].iter().any(|byte| *byte != 0) {
         return Err(invalid_data("at-rest v2 header reserved bytes are nonzero"));
     }
-    header[16..32]
-        .try_into()
-        .map_err(|_| invalid_data("at-rest v2 header uuid truncated"))
+    let mut uuid = [0u8; 16];
+    uuid.copy_from_slice(&header[16..32]);
+    Ok(uuid)
 }
 
 fn v2_region_aad(file_uuid: &[u8; 16], region_index: u64, plain_len: u64) -> Vec<u8> {

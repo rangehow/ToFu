@@ -25,13 +25,11 @@
   }
   function sidebarPath() {
     var folder = sidebarFolder();
-    if (folder) return norm(folder.projectPaths?.[0] || folder.projectPath || '');
-    // The uncategorized view lists only chats outside every folder: an open
-    // chat filed in a project folder must not claim the slot of its card.
-    var conv = typeof getActiveConv === 'function' ? getActiveConv() : null;
-    var filed = !!conv?.folderId && typeof getFolders === 'function'
-      && getFolders().some(function (item) { return item.id === conv.folderId; });
-    return filed ? '' : projectPath();
+    // The uncategorized view (!folder) has no selected project folder: its
+    // sidebar leader slot always belongs to the Global Router (总负责人), never
+    // to an unfiled chat's working directory, a stale projectState path, or a
+    // pre-load race before GET /api/v4/router or getFolders() resolves.
+    return folder ? norm(folder.projectPaths?.[0] || folder.projectPath || '') : '';
   }
   function scope(sidebarOnly) {
     var resolvePath = sidebarOnly ? sidebarPath : projectPath;
@@ -287,6 +285,7 @@
       // One connection generation for both surfaces: stale joined reads are
       // retired here, before either surface's synchronous reconnect refresh.
       resetProjectReadEpoch(true);
+      globalRouter.recover?.();
       for (var listener of Array.from(projectReadListeners)) listener('reconnect');
     }) : null;
   }
@@ -424,6 +423,7 @@
   runtimeScope.recoverProjectCoordination = function () {
     resetProjectReadEpoch(false);
     surface.recover(); sidebarSurface.recover();
+    globalRouter.recover?.();
   };
   // Reached from the main coordinator's card and settings, never as list rows.
   runtimeScope.routerConversationIds = function () {

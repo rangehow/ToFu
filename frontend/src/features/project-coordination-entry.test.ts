@@ -250,9 +250,13 @@ it('bridges the main coordinator card and health checks to their typed owners an
     expect(card.getAttribute('aria-current')).toBe('page');
     active = { id: 'coordinator-watchdog', projectPath: '/data/router/1/.tofu-watchdog' }; runtime.presenceRefresh();
     expect(projectBar.hidden).toBe(true);
+    // Uncategorized view (no folder selected) ALWAYS keeps the Global Router
+    // card visible even when the open chat carries a working directory or
+    // references a deleted folder, while the chat canvas still shows #projectBar.
     active = { id: 'ordinary', projectPath: '/project' }; runtime.presenceRefresh();
     expect(projectBar.hidden).toBe(false);
-    expect(slot.hidden).toBe(true);
+    expect(slot.hidden).toBe(false);
+    expect(document.querySelector('#projectCoordinatorEntry .coordination-leader')).toBeNull();
     // A project folder shows its own coordinator in that slot instead.
     active = null; folder = 'project-folder'; runtime.presenceRefresh();
     expect(slot.hidden).toBe(true);
@@ -262,9 +266,10 @@ it('bridges the main coordinator card and health checks to their typed owners an
     active = { id: 'filed', projectPath: '/project', folderId: 'project-folder' }; runtime.presenceRefresh();
     expect(slot.hidden).toBe(false);
     expect(document.querySelector('#projectCoordinatorEntry .coordination-leader')).toBeNull();
-    // A folder id naming no known folder leaves the chat uncategorized.
+    // A folder id naming no known folder still leaves the uncategorized sidebar on Global Router.
     active = { id: 'orphan', projectPath: '/project', folderId: 'deleted-folder' }; runtime.presenceRefresh();
-    expect(slot.hidden).toBe(true);
+    expect(slot.hidden).toBe(false);
+    expect(document.querySelector('#projectCoordinatorEntry .coordination-leader')).toBeNull();
   } finally { window.dispatchEvent(new Event('pagehide')); }
   expect(document.querySelector('.global-router-card')).toBeNull();
   expect(document.querySelector('.router-watchdog')).toBeNull();
@@ -497,16 +502,16 @@ it.each([
 });
 
 it.each([
-  ['the Global Router', '/data/router/1', 'coordinator-router', false, true],
-  ['the Watchdog', '/data/router/1/.tofu-watchdog', 'coordinator-watchdog', false, false],
-  ['a Project Router', '/project', 'leader', true, true],
-])('with no folder selected, %s gets a project Coordinator row only when the main coordinator card does not stand in', async (
-  _name, path, id, row, board) => {
+  ['the Global Router', '/data/router/1', 'coordinator-router', true],
+  ['the Watchdog', '/data/router/1/.tofu-watchdog', 'coordinator-watchdog', false],
+  ['a Project Router', '/project', 'leader', true],
+])('with no folder selected (uncategorized), %s keeps the Global Router card in the sidebar while rendering canvas board=%s', async (
+  _name, path, id, board) => {
   document.body.innerHTML = '<div id="convList"></div><div id="presenceStrip"></div>';
   const reads = coordinatorReads();
   reads.coordination.mockResolvedValue({ ...facts.coordination, projectPath: path, conversationId: id });
   reads.coordinatorProgress.mockResolvedValue({ ...facts.coordinatorProgress, projectPath: path, conversationId: id });
-  const stub = 'const createGlobalRouterEntry = () => ({ refresh() {}, destroy() {}, home() { return "/data/router/1"; }, conversationId() { return "coordinator-router"; } });\n'
+  const stub = 'const createGlobalRouterEntry = () => ({ refresh() {}, recover() {}, destroy() {}, home() { return "/data/router/1"; }, conversationId() { return "coordinator-router"; } });\n'
     + 'const createRouterWatchdogEntry = () => ({ refresh() {}, destroy() {}, location() { return "/data/router/1/.tofu-watchdog"; }, conversationId() { return "coordinator-watchdog"; } });\n';
   new Function('runtimeScope', 'pushSubscribe', 'pushUnsubscribe', 'createProjectCoordinationSurface', 'createSameTaskReadJoin',
     'openProjectCoordinationWorkspace', 'getActiveConv', 'Api', 'getFolders', 'getActiveFolderId',
@@ -518,11 +523,10 @@ it.each([
     await vi.waitFor(() => expect(reads.coordination).toHaveBeenCalledWith(path, expect.any(AbortSignal)));
     await vi.waitFor(() => expect(!!document.querySelector('#presenceStrip .coordinator-progress')).toBe(board));
     await nextTask();
-    // The main coordinator's card already stands in that slot for the router home and the
-    // Watchdog; a project row would label them a project Coordinator.
-    expect(document.querySelector(`#projectCoordinatorEntry [data-coordinator-id="${id}"]`) !== null).toBe(row);
-    if (!row) expect(document.getElementById('projectCoordinatorEntry')!.childElementCount).toBe(0);
-    expect(document.getElementById('globalRouterEntry')!.hidden).toBe(row);
+    // Uncategorized sidebar always keeps the Global Router card and never replaces it
+    // with a project Coordinator card (which cannot even create one without a folder).
+    expect(document.getElementById('projectCoordinatorEntry')!.childElementCount).toBe(0);
+    expect(document.getElementById('globalRouterEntry')!.hidden).toBe(false);
   } finally { window.dispatchEvent(new Event('pagehide')); }
 });
 

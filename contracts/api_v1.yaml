@@ -17753,6 +17753,300 @@ paths:
       - bearerAuth:
         - conversations
       x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/conversations/{conv_id}/checkpoints:
+    get:
+      operationId: listConversationCheckpoints
+      tags:
+      - conversations
+      summary: List shadow-git turn checkpoints with changed-file stats
+      description: Returns shadow-git workspace turn checkpoints recorded for the owned conversation's workspace, including changed-file counts and line insertion/deletion statistics.
+      parameters:
+      - name: conv_id
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not Found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth:
+        - conversations
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/conversations/{conv_id}/checkpoints/{checkpoint_id}/diff:
+    get:
+      operationId: diffConversationCheckpoint
+      tags:
+      - conversations
+      summary: Compute authoritative unified diff for a shadow-git checkpoint
+      description: Returns structured per-file and unified diffs for a shadow-git checkpoint compared against its parent checkpoint (default), the current live workspace, or another checkpoint.
+      parameters:
+      - name: conv_id
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: checkpoint_id
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: compare
+        in: query
+        required: false
+        schema:
+          type: string
+          enum:
+          - parent
+          - workspace
+          - checkpoint
+      - name: to
+        in: query
+        required: false
+        schema:
+          type: string
+      - name: path
+        in: query
+        required: false
+        schema:
+          type: string
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not Found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth:
+        - conversations
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/conversations/{conv_id}/checkpoints/{checkpoint_id}/revert-file:
+    post:
+      operationId: revertConversationCheckpointFile
+      tags:
+      - conversations
+      summary: Restore a single workspace-confined file from a shadow-git checkpoint
+      description: Atomically restores one workspace-relative file to its state in the selected checkpoint, optionally capturing a pre-revert safety checkpoint.
+      parameters:
+      - name: conv_id
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: checkpoint_id
+        in: path
+        required: true
+        schema:
+          type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+              - path
+              properties:
+                path:
+                  type: string
+                branch:
+                  type: boolean
+                branchLabel:
+                  type: string
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not Found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth:
+        - conversations
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/conversations/{conv_id}/checkpoints/{checkpoint_id}/rewind:
+    post:
+      operationId: rewindConversationCheckpoint
+      tags:
+      - conversations
+      summary: Rewind workspace to a shadow-git checkpoint (with optional branch snapshot)
+      description: Atomically rewinds the conversation's workspace to the selected shadow-git checkpoint, optionally creating a safety branch checkpoint of the current live workspace first so zero work is lost.
+      parameters:
+      - name: conv_id
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: checkpoint_id
+        in: path
+        required: true
+        schema:
+          type: string
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                branch:
+                  type: boolean
+                branchLabel:
+                  type: string
+                paths:
+                  type: array
+                  items:
+                    type: string
+                dryRun:
+                  type: boolean
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not Found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth:
+        - conversations
+      x-tofu-http-response-contract: tofu.api/v4
   /api/v4/conversations/pending-resume:
     get:
       operationId: api_v1_conversations_v4_list_pending_resume_4_get

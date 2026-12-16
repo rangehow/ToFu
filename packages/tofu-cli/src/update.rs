@@ -1007,6 +1007,99 @@ fn cmd_sign(args: &[String]) -> i32 {
     0
 }
 
+/// Programmatic fail-closed Ed25519 verification helper shared by `tofu update`
+/// and `tofu companion update`.
+pub fn verify_manifest_signature_bytes(
+    manifest_bytes: &[u8],
+    signature_bytes: &[u8],
+    pubkey_override: Option<&Path>,
+) -> Result<(ReleaseManifest, String), String> {
+    let manifest = ReleaseManifest::parse_bytes(manifest_bytes).map_err(|e| e.to_string())?;
+    let env_keys = std::env::var("TOFU_RELEASE_PUBLIC_KEYS").ok();
+    let trusted = TrustedReleaseKeys::load_with_overrides(pubkey_override, env_keys.as_deref())
+        .map_err(|e| e.to_string())?;
+    let key_id = trusted
+        .verify_manifest(manifest_bytes, signature_bytes)
+        .map_err(|e| e.to_string())?;
+    Ok((manifest, key_id))
+}
+
+/// Programmatic status check for `tofu companion`.
+pub fn status_update_json(project: Option<&Path>) -> Result<Value, String> {
+    let opts = UpdateOptions {
+        project: project.map(Path::to_path_buf),
+        json: true,
+        ..UpdateOptions::default()
+    };
+    cmd_status(&opts)
+}
+
+/// Programmatic fail-closed Ed25519 update check for `tofu companion`.
+pub fn check_update_json(
+    project: Option<&Path>,
+    channel: Option<&str>,
+    manifest_url: Option<&str>,
+    pubkey: Option<&Path>,
+) -> Result<Value, String> {
+    let parsed_channel = match channel {
+        Some(raw) if !raw.trim().is_empty() => Some(
+            ReleaseChannel::parse(raw.trim())
+                .ok_or_else(|| format!("invalid channel `{raw}` (use stable|beta|nightly)"))?,
+        ),
+        _ => None,
+    };
+    let opts = UpdateOptions {
+        project: project.map(Path::to_path_buf),
+        channel: parsed_channel,
+        manifest_url: manifest_url.map(str::to_owned),
+        pubkey: pubkey.map(Path::to_path_buf),
+        allow_unsigned: false,
+        json: true,
+        ..UpdateOptions::default()
+    };
+    cmd_check(&opts)
+}
+
+/// Programmatic fail-closed Ed25519 update stage/apply for `tofu companion`.
+pub fn apply_update_json(
+    project: Option<&Path>,
+    channel: Option<&str>,
+    manifest_url: Option<&str>,
+    pubkey: Option<&Path>,
+    stage_only: bool,
+    no_restart: bool,
+) -> Result<Value, String> {
+    let parsed_channel = match channel {
+        Some(raw) if !raw.trim().is_empty() => Some(
+            ReleaseChannel::parse(raw.trim())
+                .ok_or_else(|| format!("invalid channel `{raw}` (use stable|beta|nightly)"))?,
+        ),
+        _ => None,
+    };
+    let opts = UpdateOptions {
+        project: project.map(Path::to_path_buf),
+        channel: parsed_channel,
+        manifest_url: manifest_url.map(str::to_owned),
+        pubkey: pubkey.map(Path::to_path_buf),
+        allow_unsigned: false,
+        no_restart,
+        json: true,
+        ..UpdateOptions::default()
+    };
+    cmd_apply(&opts, stage_only)
+}
+
+/// Programmatic atomic rollback for `tofu companion`.
+pub fn rollback_update_json(project: Option<&Path>, no_restart: bool) -> Result<Value, String> {
+    let opts = UpdateOptions {
+        project: project.map(Path::to_path_buf),
+        no_restart,
+        json: true,
+        ..UpdateOptions::default()
+    };
+    cmd_rollback(&opts)
+}
+
 fn cmd_verify(args: &[String]) -> i32 {
     let mut manifest_path: Option<PathBuf> = None;
     let mut sig_path: Option<PathBuf> = None;
@@ -1341,6 +1434,118 @@ mod tests {
                 .unwrap()
                 .trim(),
             "1.0.0"
+        );
+    }
+
+    #[test]
+    fn ed25519_verification_rejects_tampered_manifest_and_untrusted_key() {
+        let tmp = TempDir::new().unwrap();
+        let secret_a = tmp.path().join("key-a-secret.json");
+        let pubkey_a = tmp.path().join("key-a-public.json");
+        let secret_b = tmp.path().join("key-b-secret.json");
+        let pubkey_b = tmp.path().join("key-b-public.json");
+        assert_eq!(
+            run_cli(&[
+                "keygen".into(),
+                "--secret".into(),
+                secret_a.to_string_lossy().into(),
+                "--public".into(),
+                pubkey_a.to_string_lossy().into(),
+            ]),
+            0
+        );
+        assert_eq!(
+            run_cli(&[
+                "keygen".into(),
+                "--secret".into(),
+                secret_b.to_string_lossy().into(),
+                "--public".into(),
+                pubkey_b.to_string_lossy().into(),
+            ]),
+            0
+        );
+
+        let host = HostPlatform::detect();
+        let platform_key = host.primary_target();
+        let manifest = ReleaseManifest {
+            schema: RELEASE_MANIFEST_SCHEMA.to_owned(),
+            version: "2.0.0".to_owned(),
+            tag: "v2.0.0".to_owned(),
+            channel: ReleaseChannel::Stable,
+            published_at: "2026-12-16T00:00:00Z".to_owned(),
+            git_commit: None,
+            min_supported_version: None,
+            rollout_percent: 100,
+            notes_url: None,
+            mirrors: vec![format!("file://{}", tmp.path().display())],
+            components: BTreeMap::new(),
+            platforms: BTreeMap::from([(
+                platform_key.clone(),
+                PlatformArtifact {
+                    file: format!("tofu-2.0.0-{platform_key}.tar.zst"),
+                    sha256: "a".repeat(64),
+                    size: 1234,
+                    compression: ArchiveCompression::Zstd,
+                    fallback_file: None,
+                    fallback_sha256: None,
+                    fallback_size: None,
+                    fallback_compression: None,
+                    min_glibc: None,
+                    binaries: BTreeMap::new(),
+                },
+            )]),
+        };
+        let manifest_path = tmp.path().join("release-manifest.json");
+        let raw = serde_json::to_vec_pretty(&manifest).unwrap();
+        fs::write(&manifest_path, &raw).unwrap();
+        assert_eq!(
+            run_cli(&[
+                "sign".into(),
+                "--manifest".into(),
+                manifest_path.to_string_lossy().into(),
+                "--secret".into(),
+                secret_a.to_string_lossy().into(),
+            ]),
+            0
+        );
+        let sig_path = PathBuf::from(format!("{}.sig", manifest_path.display()));
+        let sig_bytes = fs::read(&sig_path).unwrap();
+
+        // Valid signature passes with key A.
+        let (verified, key_id) = verify_manifest_signature_bytes(&raw, &sig_bytes, Some(&pubkey_a))
+            .expect("matching Ed25519 key verifies");
+        assert_eq!(verified.version, "2.0.0");
+        assert!(!key_id.is_empty());
+
+        // Untrusted key B fails closed.
+        assert!(
+            verify_manifest_signature_bytes(&raw, &sig_bytes, Some(&pubkey_b)).is_err(),
+            "manifest signed by key A must fail verification under key B"
+        );
+
+        // Tampered manifest bytes fail closed under key A.
+        let tampered = String::from_utf8(raw.clone())
+            .unwrap()
+            .replace("2.0.0", "2.0.1");
+        assert!(
+            verify_manifest_signature_bytes(tampered.as_bytes(), &sig_bytes, Some(&pubkey_a))
+                .is_err(),
+            "tampered manifest must fail Ed25519 verification"
+        );
+
+        // Programmatic `check_update_json` also fails closed on tampered file:// manifest.
+        fs::write(&manifest_path, tampered.as_bytes()).unwrap();
+        let manifest_url = format!("file://{}", manifest_path.display());
+        let err = check_update_json(
+            Some(tmp.path()),
+            Some("stable"),
+            Some(&manifest_url),
+            Some(&pubkey_a),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_ascii_lowercase().contains("signature"),
+            "expected signature verification error, got: {err}"
         );
     }
 }

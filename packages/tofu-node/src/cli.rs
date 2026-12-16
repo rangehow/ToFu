@@ -5,7 +5,7 @@ use crate::links::NodeLinks;
 use crate::permissions::Permissions;
 use crate::poll::{run_link, LinkOptions};
 use crate::util::Stop;
-use crate::{autostart, config, host_identity, links, log, pairing, post_install, tray};
+use crate::{autostart, companion, config, host_identity, links, log, pairing, post_install, tray};
 use serde_json::{json, Map, Value};
 use std::process::ExitCode;
 use std::time::Duration;
@@ -128,6 +128,7 @@ fn parse(argv: &[String]) -> Result<Args, String> {
 fn node_main(argv: &[String]) -> ExitCode {
     match argv.first().map(String::as_str) {
         Some("autostart") => return autostart_main(&argv[1..]),
+        Some("companion") => return companion_main(&argv[1..]),
         Some("config") => return config_main(&argv[1..]),
         Some("fetch") => return crate::peer_page::run(&argv[1..]),
         #[cfg(unix)]
@@ -317,6 +318,7 @@ enum AutostartMode {
 #[derive(Debug, PartialEq, Eq)]
 struct AutostartArgs {
     mode: AutostartMode,
+    backend: Option<String>,
     app_path: Option<String>,
     extra_args: Vec<String>,
     cwd: Option<String>,
@@ -324,10 +326,11 @@ struct AutostartArgs {
 }
 
 const AUTOSTART_USAGE: &str =
-    "usage: tofu node autostart [--enable | --disable | --status] [--app-path PATH] [--arg ARG]... [--cwd PATH] [--json]";
+    "usage: tofu node autostart [--enable | --disable | --status] [--backend auto|desktop|systemd] [--app-path PATH] [--arg ARG]... [--cwd PATH] [--json]";
 
 fn parse_autostart_args(argv: &[String]) -> Result<AutostartArgs, String> {
     let mut mode: Option<AutostartMode> = None;
+    let mut backend = None;
     let mut app_path = None;
     let mut extra_args = Vec::new();
     let mut cwd = None;
@@ -354,6 +357,7 @@ fn parse_autostart_args(argv: &[String]) -> Result<AutostartArgs, String> {
                 }
                 mode = Some(AutostartMode::Status);
             }
+            "--backend" => backend = Some(next_flag_value(&mut it, flag, inline)?),
             "--app-path" => app_path = Some(next_flag_value(&mut it, flag, inline)?),
             "--arg" => extra_args.push(next_flag_value(&mut it, flag, inline)?),
             "--cwd" => cwd = Some(next_flag_value(&mut it, flag, inline)?),
@@ -367,6 +371,7 @@ fn parse_autostart_args(argv: &[String]) -> Result<AutostartArgs, String> {
     }
     Ok(AutostartArgs {
         mode: mode.unwrap_or(AutostartMode::Status),
+        backend,
         app_path,
         extra_args,
         cwd,
@@ -379,9 +384,29 @@ fn autostart_main(argv: &[String]) -> ExitCode {
         Ok(args) => args,
         Err(message) => return subcommand_usage_error("autostart", AUTOSTART_USAGE, &message),
     };
+    let use_systemd = match args.backend.as_deref() {
+        None => false,
+        Some(raw) => match autostart::AutostartKind::parse_linux_selector(raw) {
+            Ok(autostart::AutostartKind::LinuxSystemdUser) => true,
+            Ok(_) => false,
+            Err(err) => return autostart_error(args.json, &err),
+        },
+    };
     let outcome = match args.mode {
-        AutostartMode::Status => autostart::status(),
-        AutostartMode::Disable => autostart::disable(),
+        AutostartMode::Status => {
+            if use_systemd {
+                autostart::status_systemd()
+            } else {
+                autostart::status()
+            }
+        }
+        AutostartMode::Disable => {
+            if use_systemd {
+                autostart::disable_systemd()
+            } else {
+                autostart::disable()
+            }
+        }
         AutostartMode::Enable => {
             let app = match args.app_path {
                 Some(path) => path,
@@ -404,7 +429,11 @@ fn autostart_main(argv: &[String]) -> ExitCode {
                     .map(|p| p.to_string_lossy().into_owned())
                     .unwrap_or_default()
             });
-            autostart::enable(&full_argv, &cwd)
+            if use_systemd {
+                autostart::enable_systemd(&full_argv, &cwd)
+            } else {
+                autostart::enable(&full_argv, &cwd)
+            }
         }
     };
     match outcome {
@@ -437,6 +466,315 @@ fn autostart_error(as_json: bool, err: &autostart::AutostartError) -> ExitCode {
         eprintln!("tofu node autostart: error: {err}");
     }
     ExitCode::from(1)
+}
+
+const COMPANION_USAGE: &str = "usage: tofu node companion <ACTION> [OPTIONS]
+  health [--server URL] [--json]
+  restart [--server URL] [--json]
+  logs [--open] [--json]
+  update <check|apply|stage> [--channel NAME] [--manifest-url URL] [--pubkey PATH] [--json]
+  quick-ask <PROMPT> [--conv ID] [--server URL] [--json]
+  clipboard-to-chat [--prompt TEXT] [--conv ID] [--server URL] [--json]
+  screen-to-chat [--prompt TEXT] [--conv ID] [--server URL] [--json]
+  hotkey [--spec COMBO] [--json]";
+
+fn companion_main(argv: &[String]) -> ExitCode {
+    let Some(action) = argv.first().map(String::as_str) else {
+        println!("{COMPANION_USAGE}");
+        return ExitCode::SUCCESS;
+    };
+    if matches!(action, "-h" | "--help" | "help") {
+        println!("{COMPANION_USAGE}");
+        return ExitCode::SUCCESS;
+    }
+    let rest = &argv[1..];
+    let mut as_json = false;
+    let mut server: Option<String> = None;
+    let mut conv_id: Option<String> = None;
+    let mut prompt_text: Option<String> = None;
+    let mut open_flag = false;
+    let mut channel: Option<String> = None;
+    let mut manifest_url: Option<String> = None;
+    let mut pubkey: Option<std::path::PathBuf> = None;
+    let mut hotkey_spec: Option<String> = None;
+    let mut positional: Vec<String> = Vec::new();
+    let mut it = rest.iter();
+    while let Some(arg) = it.next() {
+        let (flag, inline) = split_flag(arg);
+        match flag {
+            "--json" => as_json = true,
+            "--open" => open_flag = true,
+            "--server" | "--api-url" => match next_flag_value(&mut it, flag, inline) {
+                Ok(v) => server = Some(v),
+                Err(e) => return subcommand_usage_error("companion", COMPANION_USAGE, &e),
+            },
+            "--conv" => match next_flag_value(&mut it, flag, inline) {
+                Ok(v) => conv_id = Some(v),
+                Err(e) => return subcommand_usage_error("companion", COMPANION_USAGE, &e),
+            },
+            "--prompt" => match next_flag_value(&mut it, flag, inline) {
+                Ok(v) => prompt_text = Some(v),
+                Err(e) => return subcommand_usage_error("companion", COMPANION_USAGE, &e),
+            },
+            "--channel" => match next_flag_value(&mut it, flag, inline) {
+                Ok(v) => channel = Some(v),
+                Err(e) => return subcommand_usage_error("companion", COMPANION_USAGE, &e),
+            },
+            "--manifest-url" => match next_flag_value(&mut it, flag, inline) {
+                Ok(v) => manifest_url = Some(v),
+                Err(e) => return subcommand_usage_error("companion", COMPANION_USAGE, &e),
+            },
+            "--pubkey" => match next_flag_value(&mut it, flag, inline) {
+                Ok(v) => pubkey = Some(std::path::PathBuf::from(v)),
+                Err(e) => return subcommand_usage_error("companion", COMPANION_USAGE, &e),
+            },
+            "--spec" => match next_flag_value(&mut it, flag, inline) {
+                Ok(v) => hotkey_spec = Some(v),
+                Err(e) => return subcommand_usage_error("companion", COMPANION_USAGE, &e),
+            },
+            "-h" | "--help" => {
+                println!("{COMPANION_USAGE}");
+                return ExitCode::SUCCESS;
+            }
+            other if other.starts_with('-') => {
+                return subcommand_usage_error(
+                    "companion",
+                    COMPANION_USAGE,
+                    &format!("unrecognized option: {other}"),
+                );
+            }
+            other => positional.push(other.to_owned()),
+        }
+    }
+
+    match action {
+        "health" => {
+            let ctrl = companion::LocalServerController::new(
+                companion::LocalServerConfig::from_env(server.as_deref()),
+            );
+            let report = ctrl.probe_health();
+            if as_json {
+                println!("{}", report.to_json());
+            } else {
+                println!(
+                    "local server: {} ({}) — {}",
+                    report.state.as_str(),
+                    report.server_url,
+                    report.detail
+                );
+            }
+            if report.ready {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            }
+        }
+        "restart" => {
+            let ctrl = companion::LocalServerController::new(
+                companion::LocalServerConfig::from_env(server.as_deref()),
+            );
+            match ctrl.restart_server() {
+                Ok(report) => {
+                    if as_json {
+                        println!("{}", report.to_json());
+                    } else {
+                        println!("{}", report.detail);
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    if as_json {
+                        println!("{}", json!({"ok": false, "error": err}));
+                    } else {
+                        eprintln!("tofu node companion restart: {err}");
+                    }
+                    ExitCode::from(1)
+                }
+            }
+        }
+        "logs" => {
+            let ctrl = companion::LocalServerController::new(
+                companion::LocalServerConfig::from_env(server.as_deref()),
+            );
+            let res = if open_flag {
+                ctrl.open_logs_with(companion::open_path_in_os)
+            } else {
+                ctrl.resolve_log_target()
+            };
+            match res {
+                Ok(path) => {
+                    if as_json {
+                        println!(
+                            "{}",
+                            json!({"ok": true, "path": path.to_string_lossy(), "opened": open_flag})
+                        );
+                    } else {
+                        println!("{}", path.display());
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    if as_json {
+                        println!("{}", json!({"ok": false, "error": err}));
+                    } else {
+                        eprintln!("tofu node companion logs: {err}");
+                    }
+                    ExitCode::from(1)
+                }
+            }
+        }
+        "update" => {
+            let sub = positional.first().map(String::as_str).unwrap_or("check");
+            let svc = companion::CompanionUpdateService::new();
+            let req = companion::CompanionUpdateRequest {
+                channel,
+                manifest_url,
+                pubkey,
+                stage_only: sub == "stage",
+                ..companion::CompanionUpdateRequest::default()
+            };
+            match sub {
+                "check" => match svc.check(&req) {
+                    Ok(report) => {
+                        if as_json {
+                            println!("{}", report.to_json());
+                        } else {
+                            println!("{}", report.summary);
+                        }
+                        ExitCode::SUCCESS
+                    }
+                    Err(err) => {
+                        if as_json {
+                            println!("{}", json!({"ok": false, "error": err}));
+                        } else {
+                            eprintln!("tofu node companion update check: {err}");
+                        }
+                        ExitCode::from(1)
+                    }
+                },
+                "apply" | "stage" => match svc.apply(&req) {
+                    Ok(report) => {
+                        if as_json {
+                            println!("{}", report.to_json());
+                        } else {
+                            println!("{}", report.summary);
+                        }
+                        ExitCode::SUCCESS
+                    }
+                    Err(err) => {
+                        if as_json {
+                            println!("{}", json!({"ok": false, "error": err}));
+                        } else {
+                            eprintln!("tofu node companion update {sub}: {err}");
+                        }
+                        ExitCode::from(1)
+                    }
+                },
+                other => subcommand_usage_error(
+                    "companion",
+                    COMPANION_USAGE,
+                    &format!("unknown update action {other:?} (expected check|apply|stage)"),
+                ),
+            }
+        }
+        "quick-ask" => {
+            let text = prompt_text.unwrap_or_else(|| positional.join(" "));
+            let bridge = companion::QuickAskBridge::from_env(server.as_deref(), None);
+            match bridge.ask_prompt(&text, conv_id.as_deref()) {
+                Ok(res) => {
+                    if as_json {
+                        println!("{}", res.to_json());
+                    } else {
+                        println!("{}", res.chat_url);
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    if as_json {
+                        println!("{}", json!({"ok": false, "error": err.to_string()}));
+                    } else {
+                        eprintln!("tofu node companion quick-ask: {err}");
+                    }
+                    ExitCode::from(1)
+                }
+            }
+        }
+        "clipboard-to-chat" => {
+            let extra =
+                prompt_text.or_else(|| (!positional.is_empty()).then(|| positional.join(" ")));
+            let bridge = companion::QuickAskBridge::from_env(server.as_deref(), None);
+            match bridge.clipboard_to_chat(extra.as_deref(), conv_id.as_deref()) {
+                Ok(res) => {
+                    if as_json {
+                        println!("{}", res.to_json());
+                    } else {
+                        println!("{}", res.chat_url);
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    if as_json {
+                        println!("{}", json!({"ok": false, "error": err.to_string()}));
+                    } else {
+                        eprintln!("tofu node companion clipboard-to-chat: {err}");
+                    }
+                    ExitCode::from(1)
+                }
+            }
+        }
+        "screen-to-chat" => {
+            let extra =
+                prompt_text.or_else(|| (!positional.is_empty()).then(|| positional.join(" ")));
+            let bridge = companion::QuickAskBridge::from_env(server.as_deref(), None);
+            match bridge.screen_to_chat(extra.as_deref(), conv_id.as_deref(), Some(1600)) {
+                Ok(res) => {
+                    if as_json {
+                        println!("{}", res.to_json());
+                    } else {
+                        println!("{}", res.chat_url);
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    if as_json {
+                        println!("{}", json!({"ok": false, "error": err.to_string()}));
+                    } else {
+                        eprintln!("tofu node companion screen-to-chat: {err}");
+                    }
+                    ExitCode::from(1)
+                }
+            }
+        }
+        "hotkey" => {
+            let spec = match hotkey_spec {
+                Some(raw) => match companion::HotkeySpec::parse(&raw) {
+                    Ok(s) => s,
+                    Err(err) => return subcommand_usage_error("companion", COMPANION_USAGE, &err),
+                },
+                None => companion::default_quick_ask_hotkey(),
+            };
+            let guard = companion::start_global_hotkey_listener(spec, std::sync::Arc::new(|| {}));
+            if as_json {
+                println!("{}", guard.status().to_json());
+            } else {
+                let status = guard.status().to_json();
+                println!(
+                    "hotkey {} -> {} ({})",
+                    status["hotkey"].as_str().unwrap_or(""),
+                    status["mode"].as_str().unwrap_or("unknown"),
+                    status["reason"]
+                        .as_str()
+                        .unwrap_or(status["backend"].as_str().unwrap_or("ready"))
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        other => subcommand_usage_error(
+            "companion",
+            COMPANION_USAGE,
+            &format!("unknown companion action {other:?}"),
+        ),
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]

@@ -40,6 +40,18 @@ node_modules/
 __pycache__/
 ";
 
+/// Canonical Git empty tree OID used as baseline when diffing the first checkpoint.
+pub const EMPTY_TREE_OID: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+
+/// Per-file diff summary attached to a [`CheckpointRecord`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckpointFileStat {
+    pub path: String,
+    pub status: String,
+    pub insertions: usize,
+    pub deletions: usize,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CheckpointRecord {
     pub id: String,
@@ -51,6 +63,16 @@ pub struct CheckpointRecord {
     pub commit_oid: String,
     pub file_count: usize,
     pub changed_files: usize,
+    #[serde(default)]
+    pub parent_id: Option<String>,
+    #[serde(default)]
+    pub summary: Option<String>,
+    #[serde(default)]
+    pub insertions: usize,
+    #[serde(default)]
+    pub deletions: usize,
+    #[serde(default)]
+    pub files: Vec<CheckpointFileStat>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -183,15 +205,40 @@ fn ensure_shadow_repo(canonical_ws: &Path, store_dir: &Path) -> Result<PathBuf, 
             ));
         }
     }
-    sync_shadow_excludes(canonical_ws, &git_dir)?;
+    sync_shadow_excludes(canonical_ws, store_dir, &git_dir)?;
     Ok(git_dir)
 }
 
-fn sync_shadow_excludes(canonical_ws: &Path, git_dir: &Path) -> Result<(), String> {
+fn sync_shadow_excludes(
+    canonical_ws: &Path,
+    store_dir: &Path,
+    git_dir: &Path,
+) -> Result<(), String> {
     let info_dir = git_dir.join("info");
     fs::create_dir_all(&info_dir)
         .map_err(|err| format!("failed creating shadow info dir: {err}"))?;
     let mut rules = String::from(DEFAULT_SHADOW_EXCLUDES);
+    // If the shadow store itself lives under the workspace tree (e.g., repo-local
+    // `data/shadow-checkpoints`), exclude it so snapshots never recurse into themselves.
+    let canon_store = fs::canonicalize(store_dir).unwrap_or_else(|_| store_dir.to_path_buf());
+    if let Ok(rel) = canon_store.strip_prefix(canonical_ws) {
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        let trimmed = rel_str.trim_matches('/');
+        if !trimmed.is_empty() {
+            rules.push('/');
+            rules.push_str(trimmed);
+            rules.push_str("/\n");
+        }
+        if let Some(parent_rel) = rel.parent() {
+            let parent_str = parent_rel.to_string_lossy().replace('\\', "/");
+            let parent_trimmed = parent_str.trim_matches('/');
+            if !parent_trimmed.is_empty() && parent_trimmed.ends_with("shadow-checkpoints") {
+                rules.push('/');
+                rules.push_str(parent_trimmed);
+                rules.push_str("/\n");
+            }
+        }
+    }
     // Honor the workspace repo's local `.git/info/exclude` (read-only) if present.
     let ws_exclude = canonical_ws.join(".git").join("info").join("exclude");
     if ws_exclude.is_file() {
@@ -301,16 +348,111 @@ fn list_tree_entries(
     Ok(map)
 }
 
-fn count_tree_diff_files(git_dir: &Path, from_tree: &str, to_tree: &str) -> usize {
-    let Ok(raw) = run_shadow_git(
+fn parse_name_status_z(raw: &[u8]) -> BTreeMap<String, String> {
+    let mut statuses = BTreeMap::new();
+    let parts: Vec<&[u8]> = raw.split(|&b| b == 0).filter(|s| !s.is_empty()).collect();
+    let mut i = 0;
+    while i + 1 < parts.len() {
+        let code = String::from_utf8_lossy(parts[i]);
+        let status = match code.chars().next().unwrap_or('M') {
+            'A' => "added",
+            'D' => "deleted",
+            'R' | 'C' => {
+                // Rename/copy emits status, old_path, new_path.
+                if i + 2 < parts.len() {
+                    let path = String::from_utf8_lossy(parts[i + 2]).into_owned();
+                    statuses.insert(path, "modified".to_owned());
+                    i += 3;
+                    continue;
+                }
+                "modified"
+            }
+            _ => "modified",
+        };
+        let path = String::from_utf8_lossy(parts[i + 1]).into_owned();
+        statuses.insert(path, status.to_owned());
+        i += 2;
+    }
+    statuses
+}
+
+fn compute_tree_diff_stats(
+    git_dir: &Path,
+    prev_tree: Option<&str>,
+    to_tree: &str,
+) -> (Vec<CheckpointFileStat>, usize, usize) {
+    let from_tree = prev_tree.unwrap_or(EMPTY_TREE_OID);
+    let statuses = run_shadow_git(
         git_dir,
         None,
         None,
-        &["diff-tree", "-r", "-z", "--name-only", from_tree, to_tree],
+        &[
+            "diff-tree",
+            "-r",
+            "-z",
+            "--no-renames",
+            "--name-status",
+            from_tree,
+            to_tree,
+        ],
+    )
+    .map(|raw| parse_name_status_z(&raw))
+    .unwrap_or_default();
+
+    let Ok(numstat_raw) = run_shadow_git(
+        git_dir,
+        None,
+        None,
+        &[
+            "diff-tree",
+            "-r",
+            "-z",
+            "--no-renames",
+            "--numstat",
+            from_tree,
+            to_tree,
+        ],
     ) else {
-        return 0;
+        return (Vec::new(), 0, 0);
     };
-    raw.split(|&b| b == 0).filter(|s| !s.is_empty()).count()
+
+    let mut files = Vec::new();
+    let mut total_insertions = 0usize;
+    let mut total_deletions = 0usize;
+    for rec in numstat_raw.split(|&b| b == 0) {
+        if rec.is_empty() {
+            continue;
+        }
+        let line = String::from_utf8_lossy(rec);
+        let mut cols = line.splitn(3, '\t');
+        let Some(add_s) = cols.next() else {
+            continue;
+        };
+        let Some(del_s) = cols.next() else {
+            continue;
+        };
+        let Some(path) = cols.next() else {
+            continue;
+        };
+        if path.is_empty() || path_touches_dot_git(path) {
+            continue;
+        }
+        let insertions = add_s.parse::<usize>().unwrap_or(0);
+        let deletions = del_s.parse::<usize>().unwrap_or(0);
+        total_insertions = total_insertions.saturating_add(insertions);
+        total_deletions = total_deletions.saturating_add(deletions);
+        let status = statuses
+            .get(path)
+            .cloned()
+            .unwrap_or_else(|| "modified".to_owned());
+        files.push(CheckpointFileStat {
+            path: path.to_owned(),
+            status,
+            insertions,
+            deletions,
+        });
+    }
+    (files, total_insertions, total_deletions)
 }
 
 fn load_manifest(store_dir: &Path) -> Vec<CheckpointRecord> {
@@ -329,38 +471,43 @@ fn save_manifest(store_dir: &Path, records: &[CheckpointRecord]) -> Result<(), S
         .map_err(|err| format!("failed saving checkpoint manifest: {err}"))
 }
 
-fn resolve_checkpoint_tree(
-    records: &[CheckpointRecord],
+fn resolve_checkpoint_record<'a>(
+    records: &'a [CheckpointRecord],
     selector: &str,
-) -> Result<(String, String), String> {
+) -> Result<&'a CheckpointRecord, String> {
     let sel = selector.trim();
     if sel.is_empty() || sel.eq_ignore_ascii_case("latest") {
-        let last = records
+        return records
             .last()
-            .ok_or_else(|| "no checkpoints exist for this workspace yet".to_owned())?;
-        return Ok((last.id.clone(), last.tree_oid.clone()));
+            .ok_or_else(|| "no checkpoints exist for this workspace yet".to_owned());
     }
-    // Exact ID or tree/commit OID match
     if let Some(rec) = records
         .iter()
         .rev()
         .find(|r| r.id == sel || r.tree_oid == sel || r.commit_oid == sel)
     {
-        return Ok((rec.id.clone(), rec.tree_oid.clone()));
+        return Ok(rec);
     }
-    // Unambiguous prefix match on ID or tree OID
     let matches: Vec<&CheckpointRecord> = records
         .iter()
         .filter(|r| r.id.starts_with(sel) || r.tree_oid.starts_with(sel))
         .collect();
     match matches.as_slice() {
-        [single] => Ok((single.id.clone(), single.tree_oid.clone())),
+        [single] => Ok(single),
         [] => Err(format!("checkpoint {sel:?} not found")),
         _ => Err(format!(
             "checkpoint prefix {sel:?} is ambiguous ({} matches)",
             matches.len()
         )),
     }
+}
+
+fn resolve_checkpoint_tree(
+    records: &[CheckpointRecord],
+    selector: &str,
+) -> Result<(String, String), String> {
+    let rec = resolve_checkpoint_record(records, selector)?;
+    Ok((rec.id.clone(), rec.tree_oid.clone()))
 }
 
 fn path_touches_dot_git(rel: &str) -> bool {
@@ -547,8 +694,15 @@ pub fn tool_workspace_checkpoint(
                         .filter(|s| !s.is_empty())
                         .map(str::to_owned)
                 });
+            let prev_id = records.last().map(|r| r.id.clone());
             let prev_commit = records.last().map(|r| r.commit_oid.as_str());
             let prev_tree = records.last().map(|r| r.tree_oid.as_str());
+            let summary = args
+                .get("summary")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
             let commit_oid = match create_shadow_commit(&git_dir, &tree_oid, prev_commit, &label) {
                 Ok(oid) => oid,
                 Err(err) => return (format!("Error committing shadow checkpoint: {err}"), true),
@@ -563,10 +717,9 @@ pub fn tool_workspace_checkpoint(
                 Err(err) => return (format!("Error inspecting checkpoint tree: {err}"), true),
             };
             let file_count = entries.len();
-            let changed_files = match prev_tree {
-                Some(prev) => count_tree_diff_files(&git_dir, prev, &tree_oid),
-                None => file_count,
-            };
+            let (files, insertions, deletions) =
+                compute_tree_diff_stats(&git_dir, prev_tree, &tree_oid);
+            let changed_files = files.len();
             let record = CheckpointRecord {
                 id,
                 seq,
@@ -577,6 +730,11 @@ pub fn tool_workspace_checkpoint(
                 commit_oid,
                 file_count,
                 changed_files,
+                parent_id: prev_id,
+                summary,
+                insertions,
+                deletions,
+                files,
             };
             records.push(record.clone());
             if let Err(err) = save_manifest(&store_dir, &records) {
@@ -1181,6 +1339,40 @@ pub struct WorkspaceRewindResult {
     pub dry_run: bool,
 }
 
+/// Target comparison mode for [`ShadowGitCheckpointService::diff_checkpoint_target`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DiffCompareTarget {
+    /// Diff from the checkpoint's parent (or empty tree for baseline) into the checkpoint.
+    Parent,
+    /// Diff from the checkpoint into the current live workspace.
+    Workspace,
+    /// Diff from the checkpoint into another named checkpoint.
+    Checkpoint(String),
+}
+
+/// Receipt returned by [`ShadowGitCheckpointService::revert_file`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceRevertFileResult {
+    pub checkpoint_id: String,
+    pub path: String,
+    pub restored: Vec<String>,
+    pub removed: Vec<String>,
+    pub unchanged_count: usize,
+    pub safety_checkpoint: Option<CheckpointRecord>,
+}
+
+/// Receipt returned by [`ShadowGitCheckpointService::branch_and_rewind`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceBranchRewindResult {
+    pub checkpoint_id: String,
+    pub tree_oid: String,
+    pub branch_checkpoint: Option<CheckpointRecord>,
+    pub restored: Vec<String>,
+    pub removed: Vec<String>,
+    pub unchanged_count: usize,
+    pub dry_run: bool,
+}
+
 /// Single authority classifier for tools that may mutate files inside a
 /// workspace and therefore trigger automatic shadow-git checkpoint capture on a
 /// Turn boundary.
@@ -1195,6 +1387,7 @@ pub fn is_workspace_mutating_tool(tool_name: &str) -> bool {
             | "apply_patch"
             | "run_command"
             | "workspace_rewind"
+            | "managed_file_write"
     )
 }
 
@@ -1291,32 +1484,23 @@ impl ShadowGitCheckpointService {
         Ok(records.into_iter().last())
     }
 
-    /// Return `true` when the live workspace tree OID is byte-for-byte
-    /// identical to `checkpoint_selector` without creating a new commit.
-    pub fn workspace_matches_checkpoint(
+    /// Look up one recorded checkpoint by exact ID, tree/commit OID, prefix, or `"latest"`.
+    pub fn get_checkpoint(
         &self,
         workspace: &Path,
-        checkpoint_selector: &str,
-    ) -> Result<bool, String> {
-        let canonical_ws = fs::canonicalize(workspace)
-            .map_err(|err| format!("workspace root unavailable: {err}"))?;
-        let store_dir = shadow_store_dir(&canonical_ws, self.store_root.as_deref());
-        let store_lock = lock_store(&store_dir);
-        let _guard = store_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let records = load_manifest(&store_dir);
-        let (_, target_tree) = resolve_checkpoint_tree(&records, checkpoint_selector)?;
-        let git_dir = ensure_shadow_repo(&canonical_ws, &store_dir)?;
-        let live_tree = capture_workspace_tree(&git_dir, &canonical_ws)?;
-        Ok(live_tree == target_tree)
+        selector: &str,
+    ) -> Result<CheckpointRecord, String> {
+        let records = self.list_checkpoints(workspace)?;
+        resolve_checkpoint_record(&records, selector).cloned()
     }
-}
 
-impl WorkspaceCheckpointPort for ShadowGitCheckpointService {
-    fn capture_checkpoint(
+    /// Capture a checkpoint with optional turn metadata and summary.
+    pub fn capture_checkpoint_with_summary(
         &self,
         workspace: &Path,
         label: &str,
         turn_id: Option<&str>,
+        summary: Option<&str>,
         deduplicate: bool,
     ) -> Result<CheckpointRecord, String> {
         let canonical_ws = fs::canonicalize(workspace)
@@ -1346,6 +1530,11 @@ impl WorkspaceCheckpointPort for ShadowGitCheckpointService {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
+        let effective_summary = summary
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let prev_id = records.last().map(|r| r.id.clone());
         let prev_commit = records.last().map(|r| r.commit_oid.as_str());
         let prev_tree = records.last().map(|r| r.tree_oid.as_str());
         let commit_oid = create_shadow_commit(&git_dir, &tree_oid, prev_commit, &effective_label)?;
@@ -1361,10 +1550,9 @@ impl WorkspaceCheckpointPort for ShadowGitCheckpointService {
 
         let entries = list_tree_entries(&git_dir, &tree_oid)?;
         let file_count = entries.len();
-        let changed_files = match prev_tree {
-            Some(prev) => count_tree_diff_files(&git_dir, prev, &tree_oid),
-            None => file_count,
-        };
+        let (files, insertions, deletions) =
+            compute_tree_diff_stats(&git_dir, prev_tree, &tree_oid);
+        let changed_files = files.len();
         let record = CheckpointRecord {
             id,
             seq,
@@ -1375,10 +1563,415 @@ impl WorkspaceCheckpointPort for ShadowGitCheckpointService {
             commit_oid,
             file_count,
             changed_files,
+            parent_id: prev_id,
+            summary: effective_summary,
+            insertions,
+            deletions,
+            files,
         };
         records.push(record.clone());
         save_manifest(&store_dir, &records)?;
         Ok(record)
+    }
+
+    /// Compute an authoritative unified diff for `checkpoint_selector` compared
+    /// against its parent checkpoint, the current live workspace, or another
+    /// target checkpoint.
+    pub fn diff_checkpoint_target(
+        &self,
+        workspace: &Path,
+        checkpoint_selector: &str,
+        compare: DiffCompareTarget,
+        paths: &[String],
+    ) -> Result<WorkspaceDiffResult, String> {
+        let canonical_ws = fs::canonicalize(workspace)
+            .map_err(|err| format!("workspace root unavailable: {err}"))?;
+        let raw_paths = if paths.is_empty() {
+            None
+        } else {
+            Some(Value::Array(
+                paths.iter().map(|p| Value::String(p.clone())).collect(),
+            ))
+        };
+        let filters = normalize_filter_paths(workspace, &canonical_ws, raw_paths.as_ref())?;
+        let store_dir = shadow_store_dir(&canonical_ws, self.store_root.as_deref());
+        let store_lock = lock_store(&store_dir);
+        let _guard = store_lock.lock().unwrap_or_else(|e| e.into_inner());
+
+        let records = load_manifest(&store_dir);
+        let target = resolve_checkpoint_record(&records, checkpoint_selector)?;
+        let git_dir = ensure_shadow_repo(&canonical_ws, &store_dir)?;
+
+        let (from_id, from_tree, to_label, to_tree) = match compare {
+            DiffCompareTarget::Parent => {
+                let parent = target
+                    .parent_id
+                    .as_deref()
+                    .and_then(|pid| records.iter().find(|r| r.id == pid))
+                    .or_else(|| {
+                        let idx = records.iter().position(|r| r.id == target.id)?;
+                        idx.checked_sub(1).and_then(|p| records.get(p))
+                    });
+                match parent {
+                    Some(p) => (
+                        p.id.clone(),
+                        p.tree_oid.clone(),
+                        target.id.clone(),
+                        target.tree_oid.clone(),
+                    ),
+                    None => (
+                        "empty".to_owned(),
+                        EMPTY_TREE_OID.to_owned(),
+                        target.id.clone(),
+                        target.tree_oid.clone(),
+                    ),
+                }
+            }
+            DiffCompareTarget::Workspace => (
+                target.id.clone(),
+                target.tree_oid.clone(),
+                "workspace".to_owned(),
+                capture_workspace_tree(&git_dir, &canonical_ws)?,
+            ),
+            DiffCompareTarget::Checkpoint(other) => {
+                let (other_id, other_tree) = resolve_checkpoint_tree(&records, &other)?;
+                (
+                    target.id.clone(),
+                    target.tree_oid.clone(),
+                    other_id,
+                    other_tree,
+                )
+            }
+        };
+
+        diff_trees(
+            &git_dir, &from_id, &from_tree, &to_label, &to_tree, &filters,
+        )
+    }
+
+    /// Atomically restore one confined workspace-relative file to its state in
+    /// `checkpoint_selector`, optionally capturing a pre-revert safety
+    /// checkpoint so the revert itself is one-click undoable.
+    pub fn revert_file(
+        &self,
+        workspace: &Path,
+        checkpoint_selector: &str,
+        relative_path: &str,
+        create_safety_checkpoint: bool,
+    ) -> Result<WorkspaceRevertFileResult, String> {
+        let trimmed = relative_path.trim();
+        if trimmed.is_empty() {
+            return Err("file path must be non-empty".to_owned());
+        }
+        let canonical_ws = fs::canonicalize(workspace)
+            .map_err(|err| format!("workspace root unavailable: {err}"))?;
+        let resolved = resolve_confined_path(workspace, trimmed)?;
+        let rel = workspace_relative_display(&canonical_ws, &resolved);
+        if rel.is_empty() || rel == "." || path_touches_dot_git(&rel) {
+            return Err(format!("refusing to revert protected path {trimmed:?}"));
+        }
+
+        // Validate target checkpoint exists before creating any safety snapshot.
+        let target = self.get_checkpoint(workspace, checkpoint_selector)?;
+        let safety_checkpoint = if create_safety_checkpoint {
+            Some(self.capture_checkpoint_with_summary(
+                workspace,
+                &format!("before-revert-{}", target.id),
+                None,
+                Some(&format!(
+                    "Safety snapshot before reverting {rel} to {}",
+                    target.id
+                )),
+                true,
+            )?)
+        } else {
+            None
+        };
+        let rewind =
+            self.rewind_checkpoint(workspace, &target.id, std::slice::from_ref(&rel), false)?;
+        Ok(WorkspaceRevertFileResult {
+            checkpoint_id: rewind.checkpoint_id,
+            path: rel,
+            restored: rewind.restored,
+            removed: rewind.removed,
+            unchanged_count: rewind.unchanged_count,
+            safety_checkpoint,
+        })
+    }
+
+    /// Rewind the workspace to `checkpoint_selector`, optionally snapshotting
+    /// the current workspace first (`branch = true`) so zero work is ever lost.
+    pub fn branch_and_rewind(
+        &self,
+        workspace: &Path,
+        checkpoint_selector: &str,
+        branch: bool,
+        branch_label: Option<&str>,
+        paths: &[String],
+        dry_run: bool,
+    ) -> Result<WorkspaceBranchRewindResult, String> {
+        // Resolve the target checkpoint BEFORE potentially appending a branch snapshot
+        // so selectors like `"latest"` refer to the user's intended target.
+        let target = self.get_checkpoint(workspace, checkpoint_selector)?;
+        let branch_checkpoint = if branch && !dry_run {
+            let label = branch_label
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("branch-before-rewind-{}", target.id));
+            let summary = format!("Saved workspace state before rewinding to {}", target.id);
+            Some(self.capture_checkpoint_with_summary(
+                workspace,
+                &label,
+                None,
+                Some(&summary),
+                true,
+            )?)
+        } else {
+            None
+        };
+        let rewind = self.rewind_checkpoint(workspace, &target.id, paths, dry_run)?;
+        Ok(WorkspaceBranchRewindResult {
+            checkpoint_id: rewind.checkpoint_id,
+            tree_oid: rewind.tree_oid,
+            branch_checkpoint,
+            restored: rewind.restored,
+            removed: rewind.removed,
+            unchanged_count: rewind.unchanged_count,
+            dry_run: rewind.dry_run,
+        })
+    }
+
+    /// Return `true` when the live workspace tree OID is byte-for-byte
+    /// identical to `checkpoint_selector` without creating a new commit.
+    pub fn workspace_matches_checkpoint(
+        &self,
+        workspace: &Path,
+        checkpoint_selector: &str,
+    ) -> Result<bool, String> {
+        let canonical_ws = fs::canonicalize(workspace)
+            .map_err(|err| format!("workspace root unavailable: {err}"))?;
+        let store_dir = shadow_store_dir(&canonical_ws, self.store_root.as_deref());
+        let store_lock = lock_store(&store_dir);
+        let _guard = store_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let records = load_manifest(&store_dir);
+        let (_, target_tree) = resolve_checkpoint_tree(&records, checkpoint_selector)?;
+        let git_dir = ensure_shadow_repo(&canonical_ws, &store_dir)?;
+        let live_tree = capture_workspace_tree(&git_dir, &canonical_ws)?;
+        Ok(live_tree == target_tree)
+    }
+}
+
+fn diff_trees(
+    git_dir: &Path,
+    from_id: &str,
+    from_tree: &str,
+    to_label: &str,
+    to_tree: &str,
+    filters: &[String],
+) -> Result<WorkspaceDiffResult, String> {
+    let mut stat_args: Vec<&str> = vec![
+        "diff-tree",
+        "-r",
+        "--stat",
+        "--no-color",
+        from_tree,
+        to_tree,
+    ];
+    if !filters.is_empty() {
+        stat_args.push("--");
+        for f in filters {
+            stat_args.push(f.as_str());
+        }
+    }
+    let stat = String::from_utf8_lossy(&run_shadow_git(git_dir, None, None, &stat_args)?)
+        .trim_end()
+        .to_owned();
+    if stat.is_empty() {
+        return Ok(WorkspaceDiffResult {
+            from_id: from_id.to_owned(),
+            to_label: to_label.to_owned(),
+            stat: String::new(),
+            unified_patch: String::new(),
+            files: Vec::new(),
+            has_changes: false,
+        });
+    }
+
+    let mut patch_args: Vec<&str> = vec!["diff-tree", "-r", "-p", "--no-color", from_tree, to_tree];
+    if !filters.is_empty() {
+        patch_args.push("--");
+        for f in filters {
+            patch_args.push(f.as_str());
+        }
+    }
+    let unified_patch = String::from_utf8_lossy(&run_shadow_git(git_dir, None, None, &patch_args)?)
+        .trim_end()
+        .to_owned();
+    let files = parse_unified_diff_files(&unified_patch);
+    Ok(WorkspaceDiffResult {
+        from_id: from_id.to_owned(),
+        to_label: to_label.to_owned(),
+        stat,
+        unified_patch,
+        files,
+        has_changes: true,
+    })
+}
+
+/// Composable turn-boundary shadow-git checkpoint hook shared across
+/// `tofu-engine serve` (`execute_job.rs`) and `tofu-server` (`execution_host`).
+///
+/// Captures a deduplicated pre-turn baseline lazily before the first
+/// workspace-mutating tool executes (zero overhead on read-only turns), and
+/// records the post-turn checkpoint with turn metadata (`turn_id`, timestamp,
+/// summary, changed file list + insertions/deletions) on [`Self::finalize_turn`].
+pub struct TurnShadowCheckpointHook {
+    workspace: PathBuf,
+    service: ShadowGitCheckpointService,
+    turn_id: String,
+    state: Mutex<TurnShadowCheckpointState>,
+}
+
+#[derive(Default)]
+struct TurnShadowCheckpointState {
+    pre_turn_checkpoint: Option<CheckpointRecord>,
+    mutated: bool,
+    mutating_tools: Vec<String>,
+}
+
+impl TurnShadowCheckpointHook {
+    pub fn new(workspace: PathBuf, service: ShadowGitCheckpointService, turn_id: String) -> Self {
+        Self {
+            workspace,
+            service,
+            turn_id,
+            state: Mutex::new(TurnShadowCheckpointState::default()),
+        }
+    }
+
+    pub fn workspace(&self) -> &Path {
+        &self.workspace
+    }
+
+    pub fn service(&self) -> &ShadowGitCheckpointService {
+        &self.service
+    }
+
+    pub fn pre_turn_checkpoint(&self) -> Option<CheckpointRecord> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pre_turn_checkpoint
+            .clone()
+    }
+
+    pub fn was_mutated(&self) -> bool {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).mutated
+    }
+
+    /// Record the post-turn shadow-git checkpoint when any workspace-mutating
+    /// tool ran during the turn and the live workspace differs from the
+    /// pre-turn baseline.
+    pub fn finalize_turn(&self, summary: Option<&str>) -> Option<CheckpointRecord> {
+        let (mutated, pre_tree_oid, tools_used) = {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                guard.mutated,
+                guard
+                    .pre_turn_checkpoint
+                    .as_ref()
+                    .map(|c| c.tree_oid.clone()),
+                guard.mutating_tools.clone(),
+            )
+        };
+        if !mutated || !self.workspace.is_dir() {
+            return None;
+        }
+        let clean_summary = summary
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(collapse_turn_summary)
+            .or_else(|| {
+                (!tools_used.is_empty())
+                    .then(|| format!("Workspace updated via {}", tools_used.join(", ")))
+            });
+        let label = format!("turn-{}", self.turn_id);
+        let record = self
+            .service
+            .capture_checkpoint_with_summary(
+                &self.workspace,
+                &label,
+                Some(&self.turn_id),
+                clean_summary.as_deref(),
+                true,
+            )
+            .ok()?;
+        // If nothing actually changed on disk relative to the pre-turn baseline,
+        // `deduplicate = true` returns the pre-turn checkpoint; treat as no-op.
+        if pre_tree_oid.as_deref() == Some(record.tree_oid.as_str()) {
+            return None;
+        }
+        Some(record)
+    }
+}
+
+fn collapse_turn_summary(raw: &str) -> String {
+    let single_line = raw
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut out: String = single_line.chars().take(180).collect();
+    if single_line.chars().count() > 180 {
+        out.push('…');
+    }
+    out
+}
+
+impl super::super::ports::HarnessHook for TurnShadowCheckpointHook {
+    fn before_tool(
+        &self,
+        _round: u32,
+        call: &super::super::types::ToolCall,
+    ) -> super::super::ports::HookDecision {
+        if !is_workspace_mutating_tool(&call.name) {
+            return super::super::ports::HookDecision::Continue;
+        }
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.mutating_tools.iter().any(|t| t == &call.name) {
+            guard.mutating_tools.push(call.name.clone());
+        }
+        if !guard.mutated {
+            guard.mutated = true;
+            if guard.pre_turn_checkpoint.is_none() && self.workspace.is_dir() {
+                let label = format!("before-turn-{}", self.turn_id);
+                let summary = format!("Pre-turn baseline before {}", call.name);
+                if let Ok(rec) = self.service.capture_checkpoint_with_summary(
+                    &self.workspace,
+                    &label,
+                    Some(&self.turn_id),
+                    Some(&summary),
+                    true,
+                ) {
+                    guard.pre_turn_checkpoint = Some(rec);
+                }
+            }
+        }
+        super::super::ports::HookDecision::Continue
+    }
+}
+
+impl WorkspaceCheckpointPort for ShadowGitCheckpointService {
+    fn capture_checkpoint(
+        &self,
+        workspace: &Path,
+        label: &str,
+        turn_id: Option<&str>,
+        deduplicate: bool,
+    ) -> Result<CheckpointRecord, String> {
+        self.capture_checkpoint_with_summary(workspace, label, turn_id, None, deduplicate)
     }
 
     fn list_checkpoints(&self, workspace: &Path) -> Result<Vec<CheckpointRecord>, String> {
@@ -1397,80 +1990,11 @@ impl WorkspaceCheckpointPort for ShadowGitCheckpointService {
         to_selector: Option<&str>,
         paths: &[String],
     ) -> Result<WorkspaceDiffResult, String> {
-        let canonical_ws = fs::canonicalize(workspace)
-            .map_err(|err| format!("workspace root unavailable: {err}"))?;
-        let raw_paths = if paths.is_empty() {
-            None
-        } else {
-            Some(Value::Array(
-                paths.iter().map(|p| Value::String(p.clone())).collect(),
-            ))
+        let compare = match to_selector.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(sel) => DiffCompareTarget::Checkpoint(sel.to_owned()),
+            None => DiffCompareTarget::Workspace,
         };
-        let filters = normalize_filter_paths(workspace, &canonical_ws, raw_paths.as_ref())?;
-        let store_dir = shadow_store_dir(&canonical_ws, self.store_root.as_deref());
-        let store_lock = lock_store(&store_dir);
-        let _guard = store_lock.lock().unwrap_or_else(|e| e.into_inner());
-
-        let records = load_manifest(&store_dir);
-        let (from_id, from_tree) = resolve_checkpoint_tree(&records, from_selector)?;
-        let git_dir = ensure_shadow_repo(&canonical_ws, &store_dir)?;
-        let (to_label, to_tree) = match to_selector.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(sel) => resolve_checkpoint_tree(&records, sel)?,
-            None => (
-                "workspace".to_owned(),
-                capture_workspace_tree(&git_dir, &canonical_ws)?,
-            ),
-        };
-
-        let mut stat_args: Vec<&str> = vec![
-            "diff-tree",
-            "-r",
-            "--stat",
-            "--no-color",
-            &from_tree,
-            &to_tree,
-        ];
-        if !filters.is_empty() {
-            stat_args.push("--");
-            for f in &filters {
-                stat_args.push(f.as_str());
-            }
-        }
-        let stat = String::from_utf8_lossy(&run_shadow_git(&git_dir, None, None, &stat_args)?)
-            .trim_end()
-            .to_owned();
-        if stat.is_empty() {
-            return Ok(WorkspaceDiffResult {
-                from_id,
-                to_label,
-                stat: String::new(),
-                unified_patch: String::new(),
-                files: Vec::new(),
-                has_changes: false,
-            });
-        }
-
-        let mut patch_args: Vec<&str> =
-            vec!["diff-tree", "-r", "-p", "--no-color", &from_tree, &to_tree];
-        if !filters.is_empty() {
-            patch_args.push("--");
-            for f in &filters {
-                patch_args.push(f.as_str());
-            }
-        }
-        let unified_patch =
-            String::from_utf8_lossy(&run_shadow_git(&git_dir, None, None, &patch_args)?)
-                .trim_end()
-                .to_owned();
-        let files = parse_unified_diff_files(&unified_patch);
-        Ok(WorkspaceDiffResult {
-            from_id,
-            to_label,
-            stat,
-            unified_patch,
-            files,
-            has_changes: true,
-        })
+        self.diff_checkpoint_target(workspace, from_selector, compare, paths)
     }
 
     fn rewind_checkpoint(
@@ -1781,5 +2305,150 @@ mod tests {
 
         let _ = fs::remove_dir_all(&ws);
         let _ = fs::remove_dir_all(&store);
+    }
+
+    #[test]
+    fn turn_hook_records_rich_stats_diff_parent_revert_file_and_branch_rewind() {
+        use super::super::super::ports::{HarnessHook, HookDecision};
+        use super::super::super::types::ToolCall;
+
+        let ws = make_temp_dir("tofu-ckpt-hook");
+        let store = make_temp_dir("tofu-ckpt-store-hook");
+        fs::create_dir_all(ws.join("src")).unwrap();
+        fs::write(
+            ws.join("src/lib.rs"),
+            "pub fn answer() -> i32 {\n    41\n}\n",
+        )
+        .unwrap();
+        fs::write(ws.join("README.md"), "# Demo\n").unwrap();
+
+        let service = ShadowGitCheckpointService::new(Some(store.clone()));
+
+        // Read-only turn triggers zero checkpoints.
+        let ro_hook = TurnShadowCheckpointHook::new(ws.clone(), service.clone(), "turn-ro".into());
+        assert_eq!(
+            ro_hook.before_tool(
+                1,
+                &ToolCall {
+                    id: "c0".into(),
+                    name: "read_file".into(),
+                    arguments: "{}".into(),
+                }
+            ),
+            HookDecision::Continue
+        );
+        assert!(!ro_hook.was_mutated());
+        assert!(ro_hook.finalize_turn(Some("read only")).is_none());
+        assert!(service.list_checkpoints(&ws).unwrap().is_empty());
+
+        // Mutating turn captures baseline before first write + post-turn checkpoint with stats.
+        let hook = TurnShadowCheckpointHook::new(ws.clone(), service.clone(), "turn-1".into());
+        hook.before_tool(
+            1,
+            &ToolCall {
+                id: "c1".into(),
+                name: "edit_file".into(),
+                arguments: "{}".into(),
+            },
+        );
+        assert!(hook.was_mutated());
+        let baseline = hook.pre_turn_checkpoint().expect("baseline checkpoint");
+        assert_eq!(baseline.turn_id.as_deref(), Some("turn-1"));
+
+        fs::write(
+            ws.join("src/lib.rs"),
+            "pub fn answer() -> i32 {\n    42\n}\n\npub fn extra() -> bool {\n    true\n}\n",
+        )
+        .unwrap();
+        fs::write(ws.join("src/new_mod.rs"), "pub const VERSION: u32 = 1;\n").unwrap();
+
+        let turn_cp = hook
+            .finalize_turn(Some("Updated answer to 42 and added new_mod"))
+            .expect("post-turn checkpoint");
+        assert_eq!(turn_cp.turn_id.as_deref(), Some("turn-1"));
+        assert_eq!(turn_cp.parent_id.as_deref(), Some(baseline.id.as_str()));
+        assert_eq!(
+            turn_cp.summary.as_deref(),
+            Some("Updated answer to 42 and added new_mod")
+        );
+        assert_eq!(turn_cp.changed_files, 2);
+        assert!(turn_cp.insertions >= 6, "insertions={}", turn_cp.insertions);
+        assert_eq!(turn_cp.deletions, 1);
+        assert_eq!(turn_cp.files.len(), 2);
+
+        // Diff vs parent shows exactly what turn-1 changed.
+        let diff_parent = service
+            .diff_checkpoint_target(&ws, &turn_cp.id, DiffCompareTarget::Parent, &[])
+            .unwrap();
+        assert!(diff_parent.has_changes);
+        assert_eq!(diff_parent.from_id, baseline.id);
+        assert_eq!(diff_parent.to_label, turn_cp.id);
+        assert_eq!(diff_parent.files.len(), 2);
+
+        // Single-file revert restores only src/lib.rs with safety snapshot & refuses traversal.
+        assert!(service
+            .revert_file(&ws, &baseline.id, "../escape.rs", false)
+            .is_err());
+        assert!(service
+            .revert_file(&ws, &baseline.id, ".git/HEAD", false)
+            .is_err());
+
+        let reverted = service
+            .revert_file(&ws, &baseline.id, "src/lib.rs", true)
+            .unwrap();
+        assert_eq!(reverted.path, "src/lib.rs");
+        assert_eq!(reverted.restored, vec!["src/lib.rs".to_owned()]);
+        assert!(reverted.safety_checkpoint.is_some());
+        assert!(fs::read_to_string(ws.join("src/lib.rs"))
+            .unwrap()
+            .contains("41"));
+        // Untouched file remains intact.
+        assert!(ws.join("src/new_mod.rs").is_file());
+
+        // Branch & rewind to baseline saves current workspace before rewinding so zero work is lost!
+        fs::write(ws.join("src/wip.rs"), "// precious wip\n").unwrap();
+        let rewound = service
+            .branch_and_rewind(&ws, &baseline.id, true, Some("wip-branch"), &[], false)
+            .unwrap();
+        let branch_cp = rewound
+            .branch_checkpoint
+            .expect("branch checkpoint captured before rewind");
+        assert_eq!(branch_cp.label, "wip-branch");
+        assert!(!ws.join("src/wip.rs").exists());
+        assert!(!ws.join("src/new_mod.rs").exists());
+
+        // Undoing back to branch_cp recovers the WIP file cleanly!
+        let undo = service
+            .branch_and_rewind(&ws, &branch_cp.id, false, None, &[], false)
+            .unwrap();
+        assert!(undo.branch_checkpoint.is_none());
+        assert_eq!(
+            fs::read_to_string(ws.join("src/wip.rs")).unwrap(),
+            "// precious wip\n"
+        );
+
+        let _ = fs::remove_dir_all(&ws);
+        let _ = fs::remove_dir_all(&store);
+    }
+
+    #[test]
+    fn shadow_store_inside_workspace_excludes_itself() {
+        let ws = make_temp_dir("tofu-ckpt-self-excl");
+        let internal_store_root = ws.join("data");
+        fs::create_dir_all(&internal_store_root).unwrap();
+        fs::write(ws.join("hello.txt"), "hello\n").unwrap();
+
+        let service = ShadowGitCheckpointService::new(Some(internal_store_root));
+        let cp1 = service
+            .capture_checkpoint_with_summary(&ws, "cp1", Some("t1"), None, false)
+            .unwrap();
+        let cp2 = service
+            .capture_checkpoint_with_summary(&ws, "cp2", Some("t2"), None, true)
+            .unwrap();
+        // Because the store excludes itself, the second capture sees an identical tree!
+        assert_eq!(cp1.tree_oid, cp2.tree_oid);
+        assert_eq!(cp1.id, cp2.id);
+
+        let _ = fs::remove_dir_all(&ws);
     }
 }

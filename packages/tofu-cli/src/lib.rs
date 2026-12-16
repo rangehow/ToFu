@@ -25,6 +25,7 @@ pub mod bootstrap_providers;
 pub mod bootstrap_status;
 pub mod bounded_exec;
 pub mod catalog_bundle;
+pub mod companion;
 pub mod conv;
 pub mod ctl;
 pub mod desktop_launcher;
@@ -236,6 +237,7 @@ Core commands:
   chat                 Interactive streaming terminal coding REPL (/model, /tree, /compact)
   manager              Run the Rust lifecycle manager in-process
   ctl <ACTION>         Control the lifecycle manager (start|stop|restart|status|reload|logs|health|doctor|ensure|install-recovery|login-url|support-bundle|inspect-conversation)
+  companion <ACTION>   Daily-driver desktop companion (status|autostart|health|restart|logs|update|quick-ask|clipboard-to-chat|screen-to-chat|hotkey)
   conv <ACTION>        Supervise owned conversations (snapshot|list|tail|create|send|steer|answer|resume|stop|watch)
   inspect-conversation Read one conversation and its matching log evidence (alias of `tofu ctl inspect-conversation`)
   doctor               Read-only server, lock, storage-lease, and Rust binary diagnostics
@@ -319,6 +321,7 @@ pub fn run(args: &[String]) -> i32 {
         "chat" => tofu_core_rs::engine::headless_cli::run_chat_cli_code(rest),
         "manager" => manager_cmd::run(args, rest),
         "ctl" => ctl::run(rest),
+        "companion" => companion::run(rest),
         "conv" => conv::run(rest),
         "mcp-serve" => mcp_serve::run(rest),
         "keys" => keys::run(rest),

@@ -1,5 +1,7 @@
 // @vitest-environment jsdom
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { setLanguage } from '../../i18n';
+import zhMessages from '../../i18n/locales/zh.json';
 import {
   MEDIA_GENERATION_CONTRACT_VERSION,
   type MediaCapabilitiesCatalog,
@@ -20,6 +22,19 @@ import {
   wireUnifiedMediaCardInteractions,
 } from './media-card';
 import { UnifiedMediaStudioController, type MediaStudioApiClient } from './composer-bar';
+
+beforeAll(async () => {
+  const prevFetch = globalThis.fetch;
+  globalThis.fetch = vi.fn(async () => new Response(JSON.stringify(zhMessages), {
+    status: 200,
+    headers: { 'content-type': 'application/json' },
+  })) as unknown as typeof fetch;
+  try {
+    await setLanguage('zh');
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
+});
 
 function sampleCatalog(): MediaCapabilitiesCatalog {
   return {
@@ -563,6 +578,311 @@ describe('UnifiedMediaStudioController', () => {
       kind: 'video',
     }));
     shareController.dispose();
+
+    controller.dispose();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    Object.defineProperty(document, 'hidden', { configurable: true, value: false });
+  });
+
+  it('cleans up document click and visibilitychange listeners on dispose and supports clean remount', () => {
+    const mockApi = {
+      capabilities: vi.fn().mockResolvedValue(sampleCatalog()),
+      listGenerations: vi.fn().mockResolvedValue({ generations: [], total: 0 }),
+      createGeneration: vi.fn(),
+      getGeneration: vi.fn(),
+      cancelGeneration: vi.fn(),
+      assetUrl: (id: string) => `/api/v4/media/assets/${id}`,
+    } as unknown as MediaStudioApiClient;
+
+    const addSpy = vi.spyOn(document, 'addEventListener');
+    const controller = new UnifiedMediaStudioController(document, { api: mockApi });
+    const toolbar = document.getElementById('igModeToolbar')!;
+    controller.mountToolbar(toolbar);
+    controller.setCatalog(sampleCatalog());
+
+    const clickCall = addSpy.mock.calls.find(([type]) => type === 'click');
+    const signal = (clickCall?.[2] as AddEventListenerOptions | undefined)?.signal;
+    expect(signal).toBeTruthy();
+    expect(signal?.aborted).toBe(false);
+
+    // Open advanced popover, outside click closes it while mounted.
+    toolbar.querySelector<HTMLButtonElement>('[data-ms-action="toggle-advanced"]')?.click();
+    expect(controller.getState().advancedOpen).toBe(true);
+    document.body.click();
+    expect(controller.getState().advancedOpen).toBe(false);
+
+    // Re-open, then dispose(): AbortSignal aborts and outside clicks no longer touch controller state.
+    toolbar.querySelector<HTMLButtonElement>('[data-ms-action="toggle-advanced"]')?.click();
+    expect(controller.getState().advancedOpen).toBe(true);
+    controller.dispose();
+    expect(signal?.aborted).toBe(true);
+    document.body.click();
+    expect(controller.getState().advancedOpen).toBe(true);
+
+    // Remounting binds a fresh non-aborted signal without duplicating listeners.
+    controller.mountToolbar(toolbar);
+    document.body.click();
+    expect(controller.getState().advancedOpen).toBe(false);
+    controller.dispose();
+    addSpy.mockRestore();
+  });
+
+  it('never fires overlapping poll requests and pauses polling while document.hidden is true', async () => {
+    vi.useFakeTimers();
+    let resolveFirstPoll!: (job: MediaGenerationJob) => void;
+    const firstPollPromise = new Promise<MediaGenerationJob>((resolve) => {
+      resolveFirstPoll = resolve;
+    });
+
+    const baseJob: MediaGenerationJob = {
+      generation_id: 'mgen_poll_guard',
+      owner_user_id: 1,
+      tenant_id: 'default',
+      modality: 'video',
+      status: 'rendering',
+      progress_percent: 20,
+      stage_message: 'Rendering…',
+      prompt: 'Ocean waves',
+      model_id: 'veo-3.1-generate-preview',
+      creator_id: 'google',
+      wire_model_id: 'veo-3.1-generate-preview',
+      provider_id: 'oauth_google_gemini',
+      provider_name: 'Google Gemini OAuth',
+      provider_adapter: 'google_gemini',
+      execution_protocol: 'async_poll',
+      subscription_source: sampleCatalog().subscriptions[0],
+      params: {},
+      input_refs: [],
+      assets: [],
+      created_at_ms: 1000,
+      updated_at_ms: 1000,
+    };
+
+    const getSpy = vi.fn()
+      .mockReturnValueOnce(firstPollPromise)
+      .mockResolvedValue({ ...baseJob, status: 'ready', progress_percent: 100 });
+    const mockApi = {
+      capabilities: vi.fn().mockResolvedValue(sampleCatalog()),
+      listGenerations: vi.fn().mockResolvedValue({ generations: [], total: 0 }),
+      createGeneration: vi.fn().mockResolvedValue(baseJob),
+      getGeneration: getSpy,
+      cancelGeneration: vi.fn(),
+      assetUrl: (id: string) => `/api/v4/media/assets/${id}`,
+    } as unknown as MediaStudioApiClient;
+
+    const controller = new UnifiedMediaStudioController(document, {
+      api: mockApi,
+    });
+    controller.mountToolbar(document.getElementById('igModeToolbar'));
+    controller.setCatalog(sampleCatalog());
+    controller.setModality('video');
+
+    await controller.submitFromPrompt('Ocean waves');
+    expect(getSpy).toHaveBeenCalledTimes(0);
+
+    // First interval fires 1st getGeneration; while it stays pending, advancing 4x interval MUST NOT overlap.
+    await vi.advanceTimersByTimeAsync(2500);
+    expect(getSpy).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(getSpy).toHaveBeenCalledTimes(1);
+
+    // Hide tab before settling 1st request -> next poll must stay paused while hidden.
+    Object.defineProperty(document, 'hidden', { configurable: true, value: true });
+    document.dispatchEvent(new Event('visibilitychange'));
+    resolveFirstPoll({ ...baseJob, progress_percent: 55 });
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(getSpy).toHaveBeenCalledTimes(1);
+
+    // Waking the tab immediately polls once and settles the job.
+    Object.defineProperty(document, 'hidden', { configurable: true, value: false });
+    document.dispatchEvent(new Event('visibilitychange'));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(getSpy).toHaveBeenCalledTimes(2);
+    expect(controller.getState().jobs[0].status).toBe('ready');
+
+    controller.dispose();
+  });
+
+  it('preserves lit-html DOM identity & input focus across re-renders and escapes XSS payloads safely', () => {
+    const mockApi = {
+      capabilities: vi.fn().mockResolvedValue(sampleCatalog()),
+      listGenerations: vi.fn().mockResolvedValue({ generations: [], total: 0 }),
+      createGeneration: vi.fn(),
+      getGeneration: vi.fn(),
+      cancelGeneration: vi.fn(),
+      assetUrl: (id: string) => `/api/v4/media/assets/${id}`,
+    } as unknown as MediaStudioApiClient;
+
+    const controller = new UnifiedMediaStudioController(document, { api: mockApi });
+    const toolbar = document.getElementById('igModeToolbar')!;
+    controller.mountToolbar(toolbar);
+    controller.setCatalog(sampleCatalog());
+
+    // Open advanced popover and focus numeric seed input, then re-render toolbar -> focus & node survive!
+    toolbar.querySelector<HTMLButtonElement>('[data-ms-action="toggle-advanced"]')?.click();
+    const seedInput = toolbar.querySelector<HTMLInputElement>('[data-ms-param-input="seed"]')!;
+    expect(seedInput).toBeTruthy();
+    seedInput.focus();
+    expect(document.activeElement).toBe(seedInput);
+
+    controller.renderToolbar();
+    expect(toolbar.querySelector('[data-ms-param-input="seed"]')).toBe(seedInput);
+    expect(document.activeElement).toBe(seedInput);
+
+    // Render gallery & lightbox with hostile XSS strings and javascript: URL.
+    const xssPrompt = '<img src=x onerror=alert(1)>';
+    const xssModel = '<script>alert(2)</script>';
+    const xssError = '"><svg onload=alert(3)>';
+    controller.openGallery('all');
+    (controller as unknown as { upsertJob: (job: MediaGenerationJob) => void }).upsertJob({
+      generation_id: 'mgen_xss_fail',
+      owner_user_id: 1,
+      tenant_id: 'default',
+      modality: 'image',
+      status: 'failed',
+      progress_percent: 0,
+      stage_message: xssError,
+      error: xssError,
+      prompt: xssPrompt,
+      model_id: xssModel,
+      creator_id: 'google',
+      wire_model_id: xssModel,
+      provider_id: 'oauth_google_gemini',
+      provider_name: 'Google',
+      provider_adapter: 'google_gemini',
+      execution_protocol: 'sync',
+      subscription_source: sampleCatalog().subscriptions[0],
+      params: {},
+      input_refs: [],
+      assets: [],
+      created_at_ms: 1000,
+      updated_at_ms: 1000,
+    });
+    (controller as unknown as { upsertJob: (job: MediaGenerationJob) => void }).upsertJob({
+      generation_id: 'mgen_xss_ready',
+      owner_user_id: 1,
+      tenant_id: 'default',
+      modality: 'image',
+      status: 'ready',
+      progress_percent: 100,
+      stage_message: 'ok',
+      prompt: xssPrompt,
+      model_id: xssModel,
+      creator_id: 'google',
+      wire_model_id: xssModel,
+      provider_id: 'oauth_google_gemini',
+      provider_name: 'Google',
+      provider_adapter: 'google_gemini',
+      execution_protocol: 'sync',
+      subscription_source: sampleCatalog().subscriptions[0],
+      params: {},
+      input_refs: [],
+      assets: [{
+        asset_id: 'a_xss',
+        owner_user_id: 1,
+        generation_id: 'mgen_xss_ready',
+        modality: 'image',
+        mime_type: 'image/png',
+        filename: 'a_xss.png',
+        size_bytes: 128,
+        sha256: 'abc',
+        asset_url: 'javascript:alert(9)',
+        created_at_ms: 1000,
+      }],
+      created_at_ms: 1001,
+      updated_at_ms: 1001,
+    });
+    const overlay = document.querySelector<HTMLElement>('.ms-gallery-overlay')!;
+    expect(overlay.querySelector('script')).toBeNull();
+    expect(overlay.querySelector('[onerror], [onload]')).toBeNull();
+    expect(overlay.textContent).toContain(xssModel);
+    expect(overlay.textContent).toContain(xssPrompt);
+    expect(overlay.textContent).toContain(xssError);
+    overlay.querySelectorAll('img').forEach((img) => {
+      expect(img.getAttribute('src') || '').not.toContain('javascript:');
+    });
+
+    // Lightbox sanitizes javascript: URLs and escapes caption text.
+    controller.openImageLightbox('javascript:alert(4)', xssPrompt);
+    const lightboxImg = document.querySelector<HTMLImageElement>('.ms-lightbox-img')!;
+    expect(lightboxImg.getAttribute('src') || '').not.toContain('javascript:');
+    expect(document.querySelector('.ms-lightbox script')).toBeNull();
+    expect(document.querySelector('.ms-lightbox-caption')?.textContent).toBe(xssPrompt);
+
+    controller.dispose();
+  });
+
+  it('dispatches cross-studio handoffs to Paper and receives external Paper/Slide assets safely', () => {
+    const submitIntentSpy = vi.fn();
+    const enterSpy = vi.fn();
+    const focusSpy = vi.fn();
+    const mockApi = {
+      capabilities: vi.fn().mockResolvedValue(sampleCatalog()),
+      listGenerations: vi.fn().mockResolvedValue({ generations: [], total: 0 }),
+      createGeneration: vi.fn(),
+      getGeneration: vi.fn(),
+      cancelGeneration: vi.fn(),
+      assetUrl: (id: string) => `/api/v4/media/assets/${id}`,
+    } as unknown as MediaStudioApiClient;
+
+    const controller = new UnifiedMediaStudioController(document, {
+      api: mockApi,
+      submitIntent: submitIntentSpy,
+      enterCreativeMode: enterSpy,
+      focusPromptInput: focusSpy,
+      getActiveConversationId: () => 'conv-42',
+    });
+    controller.mountToolbar(document.getElementById('igModeToolbar'));
+    controller.setCatalog(sampleCatalog());
+
+    // Media Studio -> Paper workspace handoff
+    controller.handoffToPaper({
+      generationId: 'mgen_fig_1',
+      modality: 'image',
+      status: 'ready',
+      prompt: 'Transformer architecture diagram',
+      modelId: 'gemini-3.1-flash-image-preview',
+      assets: [{ assetId: 'asset_fig_1', url: '/api/v4/media/assets/asset_fig_1', modality: 'image', ok: true }],
+    });
+    expect(submitIntentSpy).toHaveBeenCalledWith(
+      'conv-42',
+      expect.objectContaining({
+        intent: 'paper.chat.ask',
+        params: expect.objectContaining({
+          assetId: 'asset_fig_1',
+          assetUrl: '/api/v4/media/assets/asset_fig_1',
+        }),
+      }),
+    );
+
+    // Paper figure -> Media Studio handoff
+    controller.receiveExternalAsset({
+      modality: 'image',
+      assetUrl: '/api/paper/figures/fig-2.png',
+      name: 'Figure 2',
+      prompt: 'Clean vector diagram of attention routing',
+      sourceStudio: 'paper',
+    });
+    expect(enterSpy).toHaveBeenCalledTimes(1);
+    expect(focusSpy).toHaveBeenCalledWith('Clean vector diagram of attention routing');
+    expect(controller.getState().inputRefs).toEqual([
+      expect.objectContaining({
+        role: 'reference_image',
+        url: '/api/paper/figures/fig-2.png',
+        name: 'Figure 2',
+      }),
+    ]);
+
+    // Malicious javascript: URL with no prompt is rejected safely.
+    const refsBefore = controller.getState().inputRefs.length;
+    controller.receiveExternalAsset({
+      modality: 'image',
+      assetUrl: 'javascript:alert(1)',
+    });
+    expect(controller.getState().inputRefs).toHaveLength(refsBefore);
 
     controller.dispose();
   });

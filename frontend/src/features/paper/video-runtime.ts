@@ -1,6 +1,7 @@
 import { destroyVideoArtifact } from './video-artifact';
 import { featureRegistry } from '../../feature-registry';
 import type { I18nKey } from '../../i18n';
+import { html, safeLitRender } from './lit-render';
 import { createPaperTaskObserver, type PaperTaskSnapshot } from './push-transport';
 import {
   adoptMediaModel,
@@ -105,10 +106,12 @@ export async function initVideoTab(force = false): Promise<void> {
   const initHash = state.paperHash;
   if (!state.paperHash) {
     state.status = 'idle';
-    const escape = globals()._pvEsc ?? ((value: unknown) => String(value ?? ''));
-    host.innerHTML = '<div class="paper-report-empty"><p>'
-      + escape(translate('paper.reportNoText', 'No paper text available. Load a PDF first.'))
-      + '</p></div>';
+    safeLitRender(
+      html`<div class="paper-report-empty">
+        <p>${translate('paper.reportNoText', 'No paper text available. Load a PDF first.')}</p>
+      </div>`,
+      host,
+    );
     return;
   }
   seedMediaModel('video');

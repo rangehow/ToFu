@@ -2,17 +2,19 @@
  * - Delegated click handling on pure `motion-card/{cinema,production}.ts` cards
  *   (`zoom` lightbox, one-click `approve-quote`, `use-cheaper`, visual candidate tasting grid,
  *   `quick-prompt` revision & cross-deliverable handoffs for Video, Slides/PPTX, and Reports)
- * - Auto-surfacing Deliverable Studio Bar (`#deliverableStudioBar`) that stays completely hidden
- *   on ordinary chat and automatically appears whenever a conversation (plain chat, project chat,
- *   or delegated Worker session) produces Cinema, Slides/PPTX, or Document deliverables.
+ * - Auto-surfacing Deliverable Studio Bar (`#deliverableStudioBar`) rendered declaratively via
+ *   `lit-html` (zero `.innerHTML` wipes, preserving media playback state & focus across refreshes)
+ * - Deterministic `AbortController` teardown (`dispose()`) for document-level listeners & timers
+ * - Seamless cross-studio handoffs into Media Studio (`refine-in-media`) and Paper Reader (`open-in-paper`)
  */
-import '../../../styles/application/09-cinema-studio.css';
+import "../../../styles/application/09-cinema-studio.css";
+import { html, nothing, repeat, safeLitRender } from "./lit-render";
 import {
   submitTurnIntent,
   type TurnIntentName,
   type TypedTurnIntent,
 } from "../../application/turn-intent";
-import { escapeHtml } from "../../../html-safety";
+import { featureRegistry } from "../../../feature-registry";
 import { t, type I18nKey } from "../../../i18n";
 import type { SlideStudioApi } from "./studio-types";
 
@@ -24,8 +26,12 @@ export interface CinemaApiFacade extends SlideStudioApi {
 }
 
 function closeMediaLightboxModal(doc: Document): void {
-  const lb = doc.getElementById("cinemaLightbox");
-  if (lb) lb.remove();
+  const lb = doc.getElementById("cinemaLightbox") as (HTMLElement & { __videoTheaterAbort?: AbortController }) | null;
+  if (lb) {
+    lb.__videoTheaterAbort?.abort();
+    lb.__videoTheaterAbort = undefined;
+    lb.remove();
+  }
 }
 
 export interface CinemaDirectorPorts {
@@ -37,6 +43,8 @@ export interface CinemaDirectorPorts {
   showToast?(message: string, type?: string): void;
   onVisibilityChange?(): void;
   onSnapshotChange?(): void;
+  openInMediaStudio?(payload: { modality?: "image" | "video"; assetUrl: string; name?: string; prompt?: string }): void;
+  openInPaperReader?(pdfUrl: string, fileName: string): void;
 }
 
 interface WorkspaceStage {
@@ -90,23 +98,30 @@ const STAGE_LABEL_KEYS: Readonly<Record<string, I18nKey>> = {
   final: "deliverable.stageFinal",
 };
 
-const STARTER_INTENTS: Readonly<Record<string, TypedTurnIntent>> = {
-  forensics: {
-    intent: "cinema.starter",
-    params: { mode: "forensics" },
-    displayLabel: "拉片拆解参考短片并制定分镜方案",
-  },
-  scratch: {
-    intent: "cinema.starter",
-    params: { mode: "scratch" },
-    displayLabel: "策划并制作 15 秒电影级短片（先出分镜与报价）",
-  },
-  score: {
-    intent: "cinema.starter",
-    params: { mode: "score" },
-    displayLabel: "规划分轨卡点配乐并报价",
-  },
-};
+function starterIntentFor(key: string): TypedTurnIntent | null {
+  if (key === "forensics") {
+    return {
+      intent: "cinema.starter",
+      params: { mode: "forensics" },
+      displayLabel: t("deliverable.starterForensics"),
+    };
+  }
+  if (key === "scratch") {
+    return {
+      intent: "cinema.starter",
+      params: { mode: "scratch" },
+      displayLabel: t("deliverable.starterScratch"),
+    };
+  }
+  if (key === "score") {
+    return {
+      intent: "cinema.starter",
+      params: { mode: "score" },
+      displayLabel: t("deliverable.starterScore"),
+    };
+  }
+  return null;
+}
 
 function unwrapData<T>(resp: unknown): T | null {
   if (!resp || typeof resp !== "object") return null;
@@ -117,6 +132,7 @@ function unwrapData<T>(resp: unknown): T | null {
 
 export function createCinemaDirectorController(ports: CinemaDirectorPorts) {
   let installed = false;
+  let installAbort: AbortController | null = null;
   let refreshTimer: ReturnType<typeof setTimeout> | null = null;
   let refreshSeq = 0;
   let drawerOpen = false;
@@ -139,6 +155,37 @@ export function createCinemaDirectorController(ports: CinemaDirectorPorts) {
       const msg = err instanceof Error ? err.message : String(err);
       ports.showToast?.(msg, "error");
     });
+  }
+
+  function handoffToMediaStudio(payload: {
+    modality?: "image" | "video";
+    assetUrl: string;
+    name?: string;
+    prompt?: string;
+  }): void {
+    if (ports.openInMediaStudio) {
+      ports.openInMediaStudio(payload);
+      return;
+    }
+    const opener = featureRegistry._openInMediaStudio as ((p: typeof payload) => void) | undefined;
+    if (opener) {
+      opener(payload);
+      return;
+    }
+    void import("../../../features/media-studio/composer-bar").then(({ openAssetInMediaStudio }) => {
+      openAssetInMediaStudio(payload);
+    });
+  }
+
+  function handoffToPaperReader(pdfUrl: string, fileName: string): void {
+    if (ports.openInPaperReader) {
+      ports.openInPaperReader(pdfUrl, fileName);
+      return;
+    }
+    const enterPaper = featureRegistry.enterPaperMode as ((url?: string, name?: string) => void | Promise<void>) | undefined;
+    if (typeof enterPaper === "function") {
+      void enterPaper(pdfUrl, fileName);
+    }
   }
 
   function setBarVisibility(doc: Document, visible: boolean): void {
@@ -199,11 +246,11 @@ export function createCinemaDirectorController(ports: CinemaDirectorPorts) {
       const approveBtn = bar.querySelector<HTMLButtonElement>('[data-cinema-action="approve-quote"]');
       if (approveBtn) {
         approveBtn.disabled = true;
-        approveBtn.textContent = "✓ 已批准";
+        approveBtn.textContent = t("deliverable.quoteApproved");
       }
       const status = bar.querySelector<HTMLElement>("[data-cinema-status]");
       if (status && !status.textContent) {
-        status.textContent = "预算已签署并生效";
+        status.textContent = t("deliverable.quoteSignedStatus");
       }
     });
   }
@@ -237,50 +284,51 @@ export function createCinemaDirectorController(ports: CinemaDirectorPorts) {
         const stages = Array.isArray(snap?.stages) && snap.stages.length
           ? snap.stages
           : Object.keys(STAGE_LABEL_KEYS).map((id, idx) => ({ id, status: idx === 0 ? "active" : "pending" }));
-        stepper.innerHTML = stages
-          .map((st) => {
-            const id = String(st.id || "");
-            const status = String(st.status || "pending");
-            const key = STAGE_LABEL_KEYS[id];
-            const label = key ? t(key, {} as never) : id;
-            return `<span class="cinema-stage-pill cinema-stage-${escapeHtml(status)}" data-stage="${escapeHtml(id)}">${escapeHtml(label)}</span>`;
-          })
-          .join("");
+        safeLitRender(
+          html`${repeat(
+            stages,
+            (st, idx) => `${st.id || idx}`,
+            (st) => {
+              const id = String(st.id || "");
+              const status = String(st.status || "pending");
+              const key = STAGE_LABEL_KEYS[id];
+              const label = key ? t(key, {} as never) : id;
+              return html`<span class=${`cinema-stage-pill cinema-stage-${status}`} data-stage=${id}>${label}</span>`;
+            },
+          )}`,
+          stepper,
+        );
       }
     }
 
     if (summaryPills) {
-      const pills: string[] = [];
-      if (slides.length > 0) {
-        pills.push(
-          `<button type="button" class="deliverable-pill deliverable-pill-slides" data-cinema-action="open-drawer-filter" data-drawer-filter="slides">📊 PPT (${slides.length})</button>`,
-        );
-      }
       const videoCount = artifacts.filter((a) => a.kind === "video").length;
-      if (videoCount > 0) {
-        pills.push(
-          `<button type="button" class="deliverable-pill deliverable-pill-media" data-cinema-action="open-drawer-filter" data-drawer-filter="video">🎬 视频 (${videoCount})</button>`,
-        );
-      }
       const audioCount = artifacts.filter((a) => a.kind === "audio").length;
-      if (audioCount > 0) {
-        pills.push(
-          `<button type="button" class="deliverable-pill deliverable-pill-media" data-cinema-action="open-drawer-filter" data-drawer-filter="audio">🔊 音频 (${audioCount})</button>`,
-        );
-      }
-      if (documents.length > 0) {
-        pills.push(
-          `<button type="button" class="deliverable-pill deliverable-pill-doc" data-cinema-action="open-drawer-filter" data-drawer-filter="document">📄 报告 (${documents.length})</button>`,
-        );
-      }
-      summaryPills.innerHTML = pills.join("");
-      summaryPills.hidden = pills.length === 0;
+      const hasAny = slides.length > 0 || videoCount > 0 || audioCount > 0 || documents.length > 0;
+      safeLitRender(
+        html`
+          ${slides.length > 0
+            ? html`<button type="button" class="deliverable-pill deliverable-pill-slides" data-cinema-action="open-drawer-filter" data-drawer-filter="slides">${t("deliverable.pillSlides", { count: slides.length })}</button>`
+            : nothing}
+          ${videoCount > 0
+            ? html`<button type="button" class="deliverable-pill deliverable-pill-media" data-cinema-action="open-drawer-filter" data-drawer-filter="video">${t("deliverable.pillVideo", { count: videoCount })}</button>`
+            : nothing}
+          ${audioCount > 0
+            ? html`<button type="button" class="deliverable-pill deliverable-pill-media" data-cinema-action="open-drawer-filter" data-drawer-filter="audio">${t("deliverable.pillAudio", { count: audioCount })}</button>`
+            : nothing}
+          ${documents.length > 0
+            ? html`<button type="button" class="deliverable-pill deliverable-pill-doc" data-cinema-action="open-drawer-filter" data-drawer-filter="document">${t("deliverable.pillDocument", { count: documents.length })}</button>`
+            : nothing}
+        `,
+        summaryPills,
+      );
+      summaryPills.hidden = !hasAny;
     }
 
     if (spendEl) {
       spendEl.hidden = !(hasCinema || totalUsd > 0);
       spendEl.textContent = `$${totalUsd.toFixed(2)}`;
-      spendEl.title = `本会话累计生成花费 $${totalUsd.toFixed(4)} USD`;
+      spendEl.title = t("deliverable.spendTooltip", { amount: totalUsd.toFixed(4) });
     }
 
     approvedHashes = new Set(
@@ -307,7 +355,10 @@ export function createCinemaDirectorController(ports: CinemaDirectorPorts) {
     const allArtifacts = (Array.isArray(snap?.artifacts) ? snap.artifacts : [])
       .filter((a) => a.kind !== "subtitle");
     if (!allArtifacts.length || !api || !convId) {
-      drawer.innerHTML = `<div class="cinema-drawer-empty">工作区暂无交付物。直接在对话中要求生成视频、PPT 或报告即可自动收纳到这里。</div>`;
+      safeLitRender(
+        html`<div class="cinema-drawer-empty">${t("deliverable.drawerEmpty")}</div>`,
+        drawer,
+      );
       return;
     }
     const counts = {
@@ -322,91 +373,162 @@ export function createCinemaDirectorController(ports: CinemaDirectorPorts) {
       drawerFilter = "all";
     }
     const rawFilterDefs: { id: typeof drawerFilter; label: string; count: number }[] = [
-      { id: "all", label: "全部", count: counts.all },
-      { id: "slides", label: "📊 PPT", count: counts.slides },
-      { id: "video", label: "🎬 视频", count: counts.video },
-      { id: "audio", label: "🔊 音频", count: counts.audio },
-      { id: "image", label: "🖼️ 素材", count: counts.image },
-      { id: "document", label: "📄 文档", count: counts.document },
+      { id: "all", label: t("deliverable.filterAll"), count: counts.all },
+      { id: "slides", label: t("deliverable.filterSlides"), count: counts.slides },
+      { id: "video", label: t("deliverable.filterVideo"), count: counts.video },
+      { id: "audio", label: t("deliverable.filterAudio"), count: counts.audio },
+      { id: "image", label: t("deliverable.filterImage"), count: counts.image },
+      { id: "document", label: t("deliverable.filterDocument"), count: counts.document },
     ];
     const filterDefs = rawFilterDefs.filter((f) => f.id === "all" || f.count > 0);
-    const filterTabsHtml = filterDefs.length > 2
-      ? `<div class="cinema-drawer-tabs" role="tablist">`
-        + filterDefs.map((f) =>
-          `<button type="button" role="tab" aria-selected="${drawerFilter === f.id ? "true" : "false"}"`
-          + ` class="cinema-drawer-tab${drawerFilter === f.id ? " active" : ""}"`
-          + ` data-cinema-action="drawer-filter" data-drawer-filter="${f.id}">${escapeHtml(f.label)} (${f.count})</button>`,
-        ).join("")
-        + `</div>`
-      : "";
 
     const artifacts = drawerFilter === "all"
       ? allArtifacts
       : allArtifacts.filter((a) => a.kind === drawerFilter);
 
-    const itemsHtml = artifacts
-      .map((art) => {
-        const p = String(art.path || "");
-        const name = String(art.name || p);
-        const kind = String(art.kind || "");
-        const url = api.cinemaFileUrl(convId, p);
-        if (kind === "slides") {
-          const slideMeta = [
-            typeof art.slide_count === "number" ? `${art.slide_count} 页` : "",
-            art.theme_preset || "",
-          ].filter(Boolean).join(" · ");
-          return `<div class="cinema-drawer-item cinema-drawer-doc-item">`
-            + `<div class="cinema-drawer-doc-badge">📊 PPTX${art.editable ? " · 可编辑" : ""}</div>`
-            + `<span class="cinema-drawer-name" title="${escapeHtml(p)}">${escapeHtml(name)}</span>`
-            + (slideMeta ? `<span class="cinema-drawer-submeta">${escapeHtml(slideMeta)}</span>` : "")
-            + `<div class="cinema-drawer-doc-actions">`
-            + `<button type="button" class="cinema-link-btn" data-cinema-action="open-slide-studio"`
-            + ` data-deck-path="${escapeHtml(p)}" data-slide-page="1" data-conv-id="${escapeHtml(convId)}">✨ 预览编辑</button>`
-            + `<a class="cinema-media-dl" href="${escapeHtml(url)}" download="${escapeHtml(name)}">⬇ 下载</a>`
-            + `</div></div>`;
-        }
-        if (kind === "document") {
-          const intentParams = JSON.stringify({ path: p, maxPages: 8 });
-          return `<div class="cinema-drawer-item cinema-drawer-doc-item">`
-            + `<div class="cinema-drawer-doc-badge">📄 PDF</div>`
-            + `<span class="cinema-drawer-name" title="${escapeHtml(p)}">${escapeHtml(name)}</span>`
-            + `<div class="cinema-drawer-doc-actions">`
-            + `<a class="cinema-media-dl" href="${escapeHtml(url)}" download="${escapeHtml(name)}">⬇ 下载</a>`
-            + `<button type="button" class="cinema-link-btn" data-cinema-action="submit-intent" data-cinema-intent="slides.from_report" data-cinema-params="${escapeHtml(intentParams)}" data-cinema-label="${escapeHtml(`将报告 ${name} 转为可编辑 PPT`)}">转 PPT</button>`
-            + `</div></div>`;
-        }
-        if (kind === "image") {
-          return `<button type="button" class="cinema-drawer-item cinema-drawer-img-item" data-cinema-action="zoom"`
-            + ` data-cinema-src="${escapeHtml(url)}" data-cinema-caption="${escapeHtml(p)}">`
-            + `<img src="${escapeHtml(url)}" alt="${escapeHtml(name)}" loading="lazy" />`
-            + `<span class="cinema-drawer-name">${escapeHtml(name)}</span>`
-            + `</button>`;
-        }
-        if (kind === "video") {
-          const vttUrl = art.subtitle_vtt ? api.cinemaFileUrl(convId, art.subtitle_vtt) : "";
-          const track = vttUrl
-            ? `<track kind="subtitles" srclang="zh" label="字幕" src="${escapeHtml(vttUrl)}" default />`
-            : "";
-          return `<div class="cinema-drawer-item cinema-drawer-media-item">`
-            + `<video src="${escapeHtml(url)}" controls playsinline preload="metadata" crossorigin="use-credentials">${track}</video>`
-            + `<span class="cinema-drawer-name" title="${escapeHtml(p)}">${escapeHtml(name)}${vttUrl ? " · 💬" : ""}</span>`
-            + `<div class="cinema-drawer-doc-actions">`
-            + `<button type="button" class="cinema-link-btn" data-cinema-action="zoom-video"`
-            + ` data-cinema-src="${escapeHtml(url)}"`
-            + ` data-video-path="${escapeHtml(p)}"`
-            + (vttUrl ? ` data-cinema-vtt="${escapeHtml(vttUrl)}"` : "")
-            + ` data-cinema-caption="${escapeHtml(p)}">⛶ 放大</button>`
-            + `<a class="cinema-media-dl" href="${escapeHtml(url)}" download="${escapeHtml(name)}">⬇ 下载</a>`
-            + `</div></div>`;
-        }
-        return `<div class="cinema-drawer-item cinema-drawer-media-item">`
-          + `<div class="cinema-drawer-doc-badge">🔊 音频</div>`
-          + `<audio src="${escapeHtml(url)}" controls preload="metadata"></audio>`
-          + `<span class="cinema-drawer-name" title="${escapeHtml(p)}">${escapeHtml(name)}</span>`
-          + `</div>`;
-      })
-      .join("");
-    drawer.innerHTML = filterTabsHtml + `<div class="cinema-drawer-strip">${itemsHtml}</div>`;
+    safeLitRender(
+      html`
+        ${filterDefs.length > 2
+          ? html`<div class="cinema-drawer-tabs" role="tablist">
+              ${repeat(
+                filterDefs,
+                (f) => f.id,
+                (f) => html`<button
+                  type="button"
+                  role="tab"
+                  aria-selected=${drawerFilter === f.id ? "true" : "false"}
+                  class=${`cinema-drawer-tab${drawerFilter === f.id ? " active" : ""}`}
+                  data-cinema-action="drawer-filter"
+                  data-drawer-filter=${f.id}
+                >${`${f.label} (${f.count})`}</button>`,
+              )}
+            </div>`
+          : nothing}
+        <div class="cinema-drawer-strip">
+          ${repeat(
+            artifacts,
+            (art, idx) => `${art.kind || ""}:${art.path || art.name || idx}`,
+            (art) => {
+              const p = String(art.path || "");
+              const name = String(art.name || p);
+              const kind = String(art.kind || "");
+              const url = api.cinemaFileUrl(convId, p);
+              if (kind === "slides") {
+                const slideMeta = [
+                  typeof art.slide_count === "number" ? t("deliverable.slideCount", { count: art.slide_count }) : "",
+                  art.theme_preset || "",
+                ].filter(Boolean).join(" · ");
+                return html`<div class="cinema-drawer-item cinema-drawer-doc-item">
+                  <div class="cinema-drawer-doc-badge">${`${t("deliverable.badgePptx")}${art.editable ? ` · ${t("deliverable.badgeEditable")}` : ""}`}</div>
+                  <span class="cinema-drawer-name" title=${p}>${name}</span>
+                  ${slideMeta ? html`<span class="cinema-drawer-submeta">${slideMeta}</span>` : nothing}
+                  <div class="cinema-drawer-doc-actions">
+                    <button
+                      type="button"
+                      class="cinema-link-btn"
+                      data-cinema-action="open-slide-studio"
+                      data-deck-path=${p}
+                      data-slide-page="1"
+                      data-conv-id=${convId}
+                    >${t("deliverable.actionPreviewEdit")}</button>
+                    <a class="cinema-media-dl" href=${url} download=${name}>${t("deliverable.actionDownload")}</a>
+                  </div>
+                </div>`;
+              }
+              if (kind === "document" || kind === "pdf") {
+                const intentParams = JSON.stringify({ path: p, maxPages: 8 });
+                const isPdf = /\.pdf$/i.test(p) || /\.pdf$/i.test(name);
+                return html`<div class="cinema-drawer-item cinema-drawer-doc-item">
+                  <div class="cinema-drawer-doc-badge">${t("deliverable.badgePdf")}</div>
+                  <span class="cinema-drawer-name" title=${p}>${name}</span>
+                  <div class="cinema-drawer-doc-actions">
+                    <a class="cinema-media-dl" href=${url} download=${name}>${t("deliverable.actionDownload")}</a>
+                    ${isPdf
+                      ? html`<button
+                          type="button"
+                          class="cinema-link-btn"
+                          data-cinema-action="open-in-paper"
+                          data-cinema-src=${url}
+                          data-cinema-name=${name}
+                        >${t("deliverable.actionOpenInPaper")}</button>`
+                      : nothing}
+                    <button
+                      type="button"
+                      class="cinema-link-btn"
+                      data-cinema-action="submit-intent"
+                      data-cinema-intent="slides.from_report"
+                      data-cinema-params=${intentParams}
+                      data-cinema-label=${t("deliverable.reportToSlidesIntent", { name })}
+                    >${t("deliverable.actionToSlides")}</button>
+                  </div>
+                </div>`;
+              }
+              if (kind === "image") {
+                return html`<div class="cinema-drawer-item cinema-drawer-img-item">
+                  <button
+                    type="button"
+                    class="cinema-drawer-img-trigger"
+                    data-cinema-action="zoom"
+                    data-cinema-src=${url}
+                    data-cinema-caption=${p}
+                  >
+                    <img src=${url} alt=${name} loading="lazy" />
+                    <span class="cinema-drawer-name">${name}</span>
+                  </button>
+                  <div class="cinema-drawer-doc-actions">
+                    <button
+                      type="button"
+                      class="cinema-link-btn"
+                      data-cinema-action="refine-in-media"
+                      data-cinema-src=${url}
+                      data-cinema-name=${name}
+                      data-cinema-modality="image"
+                    >${t("deliverable.actionRefineMedia")}</button>
+                  </div>
+                </div>`;
+              }
+              if (kind === "video") {
+                const vttUrl = art.subtitle_vtt ? api.cinemaFileUrl(convId, art.subtitle_vtt) : "";
+                return html`<div class="cinema-drawer-item cinema-drawer-media-item">
+                  <video src=${url} controls playsinline preload="metadata" crossorigin="use-credentials">
+                    ${vttUrl
+                      ? html`<track kind="subtitles" srclang="zh" label=${t("deliverable.subtitleTrackLabel")} src=${vttUrl} default />`
+                      : nothing}
+                  </video>
+                  <span class="cinema-drawer-name" title=${p}>${`${name}${vttUrl ? " · 💬" : ""}`}</span>
+                  <div class="cinema-drawer-doc-actions">
+                    <button
+                      type="button"
+                      class="cinema-link-btn"
+                      data-cinema-action="zoom-video"
+                      data-cinema-src=${url}
+                      data-video-path=${p}
+                      data-cinema-vtt=${vttUrl || nothing}
+                      data-cinema-caption=${p}
+                    >${t("deliverable.actionZoom")}</button>
+                    <button
+                      type="button"
+                      class="cinema-link-btn"
+                      data-cinema-action="refine-in-media"
+                      data-cinema-src=${url}
+                      data-cinema-name=${name}
+                      data-cinema-modality="video"
+                    >${t("deliverable.actionRefineMedia")}</button>
+                    <a class="cinema-media-dl" href=${url} download=${name}>${t("deliverable.actionDownload")}</a>
+                  </div>
+                </div>`;
+              }
+              return html`<div class="cinema-drawer-item cinema-drawer-media-item">
+                <div class="cinema-drawer-doc-badge">${t("deliverable.badgeAudio")}</div>
+                <audio src=${url} controls preload="metadata"></audio>
+                <span class="cinema-drawer-name" title=${p}>${name}</span>
+              </div>`;
+            },
+          )}
+        </div>
+      `,
+      drawer,
+    );
   }
 
   async function refresh(explicitConvId?: string): Promise<void> {
@@ -434,14 +556,12 @@ export function createCinemaDirectorController(ports: CinemaDirectorPorts) {
       ports.onSnapshotChange?.();
     } catch {
       if (seq !== refreshSeq) return;
-      // Non-fatal: keep bar hidden if workspace cannot be inspected.
       renderToolbarSnapshot(document, null);
       ports.onSnapshotChange?.();
     }
   }
 
   function scheduleRefresh(): void {
-    // A fresh deliverable card rendered — re-surface the bar even if previously collapsed.
     dismissedConvId = "";
     if (refreshTimer) clearTimeout(refreshTimer);
     refreshTimer = setTimeout(() => {
@@ -459,17 +579,17 @@ export function createCinemaDirectorController(ports: CinemaDirectorPorts) {
     const statusEl = bar?.querySelector<HTMLElement>("[data-cinema-status]");
     const api = ports.getApi();
     if (!quoteHash || !convId || !api) {
-      ports.showToast?.("请先发送一条消息创建会话后再批准预算", "warning");
+      ports.showToast?.(t("deliverable.quoteNeedConv"), "warning");
       return;
     }
     const maxUsd = Number(capInput?.value || btn.dataset.baseUsd || "1");
     if (!Number.isFinite(maxUsd) || maxUsd <= 0) {
-      ports.showToast?.("请输入有效的预算上限（美元）", "error");
+      ports.showToast?.(t("deliverable.quoteInvalidCap"), "error");
       return;
     }
     btn.disabled = true;
     const prevLabel = btn.textContent || "";
-    btn.textContent = "签署中…";
+    btn.textContent = t("deliverable.quoteSigning");
     try {
       const body: Record<string, unknown> = {
         conv_id: convId,
@@ -480,21 +600,22 @@ export function createCinemaDirectorController(ports: CinemaDirectorPorts) {
       await api.cinemaApproveQuote(body);
       approvedHashes.add(quoteHash);
       bar?.classList.add("cinema-approved");
-      btn.textContent = `✓ 已批准 ($${maxUsd.toFixed(2)})`;
-      if (statusEl) statusEl.textContent = "服务端已签名并落盘 approvals.json";
-      ports.showToast?.(`预算上限 $${maxUsd.toFixed(2)} 已批准，导演将继续生成`, "success");
+      const amount = maxUsd.toFixed(2);
+      btn.textContent = t("deliverable.quoteApprovedAmount", { amount });
+      if (statusEl) statusEl.textContent = t("deliverable.quoteSavedStatus");
+      ports.showToast?.(t("deliverable.quoteApprovedToast", { amount }), "success");
       void refresh(convId);
       dispatchIntent({
         intent: "cinema.quote.approve",
         params: { quoteHash, maxUsd },
-        displayLabel: `已批准预算报价（上限 $${maxUsd.toFixed(2)} USD），继续生成`,
+        displayLabel: t("deliverable.quoteApproveIntent", { amount }),
       }, convId);
     } catch (err) {
       btn.disabled = false;
       btn.textContent = prevLabel;
       const msg = err instanceof Error ? err.message : String(err);
-      if (statusEl) statusEl.textContent = `批准失败：${msg}`;
-      ports.showToast?.(`批准预算失败：${msg}`, "error");
+      if (statusEl) statusEl.textContent = t("deliverable.quoteApproveFailed", { error: msg });
+      ports.showToast?.(t("deliverable.quoteApproveFailedToast", { error: msg }), "error");
     }
   }
 
@@ -532,43 +653,56 @@ export function createCinemaDirectorController(ports: CinemaDirectorPorts) {
     });
 
     if (!ratings.length) {
-      ports.showToast?.("请先为至少一张候选图点选 👍 留用 / 👎 淘汰 或特征标签", "warning");
+      ports.showToast?.(t("deliverable.tasteSelectFirst"), "warning");
       return;
     }
 
     btn.disabled = true;
     const prevLabel = btn.textContent || "";
-    btn.textContent = "提交中…";
+    btn.textContent = t("deliverable.tasteSubmitting");
     try {
       const body: Record<string, unknown> = { conv_id: convId, ratings };
       if (projectDir) body.project_dir = projectDir;
       await api.cinemaSubmitTaste(body);
-      btn.textContent = "✓ 品鉴已同步";
-      if (statusEl) statusEl.textContent = `已保存 ${ratings.length} 条品鉴至 taste_summary.json`;
+      btn.textContent = t("deliverable.tasteSynced");
+      if (statusEl) statusEl.textContent = t("deliverable.tasteSavedStatus", { count: ratings.length });
       void refresh(convId);
       const summaryParts = [
-        likedNames.length ? `留用：${likedNames.join("、")}` : "",
-        rejectedNames.length ? `淘汰：${rejectedNames.join("、")}` : "",
+        likedNames.length ? t("deliverable.tasteLiked", { names: likedNames.join(", ") }) : "",
+        rejectedNames.length ? t("deliverable.tasteRejected", { names: rejectedNames.join(", ") }) : "",
       ].filter(Boolean);
       dispatchIntent({
         intent: "cinema.taste.submit",
         params: { liked: likedNames, rejected: rejectedNames, count: ratings.length },
         displayLabel: summaryParts.length
-          ? `已提交画面品鉴（${summaryParts.join("；")}）`
-          : `已提交 ${ratings.length} 项候选画面品鉴`,
+          ? t("deliverable.tasteIntentSummary", { summary: summaryParts.join("; ") })
+          : t("deliverable.tasteIntentCount", { count: ratings.length }),
       }, convId);
     } catch (err) {
       btn.disabled = false;
       btn.textContent = prevLabel;
       const msg = err instanceof Error ? err.message : String(err);
-      if (statusEl) statusEl.textContent = `提交失败：${msg}`;
-      ports.showToast?.(`提交品鉴失败：${msg}`, "error");
+      if (statusEl) statusEl.textContent = t("deliverable.tasteSubmitFailed", { error: msg });
+      ports.showToast?.(t("deliverable.tasteSubmitFailedToast", { error: msg }), "error");
     }
+  }
+
+  function dispose(): void {
+    if (refreshTimer) {
+      clearTimeout(refreshTimer);
+      refreshTimer = null;
+    }
+    installAbort?.abort();
+    installAbort = null;
+    installed = false;
   }
 
   function install(doc: Document): void {
     if (installed || !doc) return;
     installed = true;
+    const AbortCtor = doc.defaultView?.AbortController ?? AbortController;
+    installAbort = new AbortCtor();
+    const { signal } = installAbort;
 
     doc.addEventListener("click", (ev) => {
       const target = (ev.target as HTMLElement | null)?.closest<HTMLElement>("[data-cinema-action]");
@@ -589,6 +723,26 @@ export function createCinemaDirectorController(ports: CinemaDirectorPorts) {
           videoPath: target.dataset.videoPath || "",
           convId: target.dataset.convId || ports.getConvId() || "",
         });
+        return;
+      }
+      if (action === "refine-in-media") {
+        ev.preventDefault();
+        const assetUrl = target.dataset.cinemaSrc || "";
+        if (!assetUrl) return;
+        const modality = target.dataset.cinemaModality === "video" ? "video" : "image";
+        handoffToMediaStudio({
+          modality,
+          assetUrl,
+          name: target.dataset.cinemaName || "",
+          prompt: target.dataset.cinemaCaption || "",
+        });
+        return;
+      }
+      if (action === "open-in-paper") {
+        ev.preventDefault();
+        const pdfUrl = target.dataset.cinemaSrc || "";
+        const name = target.dataset.cinemaName || "";
+        if (pdfUrl) handoffToPaperReader(pdfUrl, name);
         return;
       }
       if (action === "video-speed") {
@@ -654,7 +808,7 @@ export function createCinemaDirectorController(ports: CinemaDirectorPorts) {
         dispatchIntent({
           intent: "cinema.quote.cheaper",
           params: { quoteHash: qh },
-          displayLabel: "切换为更经济的认证模型档位并重新报价",
+          displayLabel: t("deliverable.quoteCheaperIntent"),
         });
         return;
       }
@@ -712,7 +866,7 @@ export function createCinemaDirectorController(ports: CinemaDirectorPorts) {
       if (action === "starter") {
         ev.preventDefault();
         const key = target.dataset.cinemaStarter || "";
-        const starterIntent = STARTER_INTENTS[key];
+        const starterIntent = starterIntentFor(key);
         if (starterIntent) dispatchIntent(starterIntent);
         return;
       }
@@ -736,13 +890,13 @@ export function createCinemaDirectorController(ports: CinemaDirectorPorts) {
           }
         }
       }
-    });
+    }, { signal });
 
     doc.addEventListener("keydown", (ev) => {
       if (ev.key === "Escape") {
         closeLightbox(doc);
       }
-    });
+    }, { signal });
   }
 
   function launchSlideStudio(doc: Document, deckPath: string, convId: string, page = 1): void {
@@ -760,6 +914,7 @@ export function createCinemaDirectorController(ports: CinemaDirectorPorts) {
           sendPrompt: ports.sendPrompt,
           showToast: ports.showToast,
           onDeckMutated: () => { void refresh(convId); },
+          onRefineImageInMediaStudio: (payload) => handoffToMediaStudio({ modality: "image", ...payload }),
           onOpenVideo: (videoPath, vttPath, caption) => {
             openLightbox(
               doc,
@@ -783,6 +938,7 @@ export function createCinemaDirectorController(ports: CinemaDirectorPorts) {
 
   return Object.freeze({
     install,
+    dispose,
     refresh,
     scheduleRefresh,
     getSnapshot: () => lastSnapshot,

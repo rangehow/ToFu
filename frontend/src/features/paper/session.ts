@@ -1,7 +1,7 @@
 import { showWorkspace, releaseWorkspace } from '../../application-shell/page-host';
 import { featureRegistry } from '../../feature-registry';
-import { escapeHtml as escape } from '../../html-safety';
 import type { I18nKey } from '../../i18n';
+import { clearLitContainer, html, safeLitRender } from './lit-render';
 import { mountPaperWorkbench, syncPaperWorkbench, openPaperWorkbench, leavePaperWorkbench } from './workbench';
 
 import { scheduleAnimationFrame } from '../../conversation/ui/animation-frame-scheduler';
@@ -14,9 +14,6 @@ function globals(): PaperSessionWindow {
 
 let enterGeneration = 0;
 let tabGeneration = 0;
-
-const BACK_ICON = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="19" y1="12" x2="5" y2="12"/><polyline points="12 19 5 12 12 5"/></svg>';
-const PAPER_ICON = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/><line x1="8" y1="7" x2="16" y2="7"/><line x1="8" y1="11" x2="14" y2="11"/></svg>';
 
 function translate(key: I18nKey, fallback: string): string {
   const value = globals().t?.(key);
@@ -48,10 +45,15 @@ function setModeChrome(active: boolean): void {
   const button = document.getElementById('paperModeBtn');
   if (button) {
     button.classList.toggle('active', active);
-    button.innerHTML = active
-      ? `${BACK_ICON}<span class="topbar-tool-label">${translate('topbar.backToChat', 'Back')}</span>`
-      : `${PAPER_ICON}<span class="topbar-tool-label">${translate('topbar.paper', 'Paper')}</span>`;
-    button.title = active ? 'Back to Chat' : translate('paper.title', 'Paper Reader');
+    safeLitRender(
+      active
+        ? html`<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="19" y1="12" x2="5" y2="12"></line><polyline points="12 19 5 12 12 5"></polyline></svg><span class="topbar-tool-label">${translate('topbar.backToChat', 'Back')}</span>`
+        : html`<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"></path><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"></path><line x1="8" y1="7" x2="16" y2="7"></line><line x1="8" y1="11" x2="14" y2="11"></line></svg><span class="topbar-tool-label">${translate('topbar.paper', 'Paper')}</span>`,
+      button,
+    );
+    button.title = active
+      ? translate('topbar.backToChat', 'Back to Chat')
+      : translate('paper.title', 'Paper Reader');
   }
 }
 
@@ -208,7 +210,7 @@ export function exitPaperMode(): void {
     if (stream) stream.pollTimer = null;
   }
   const viewer = document.getElementById('paperPdfViewer');
-  if (viewer) viewer.innerHTML = '';
+  if (viewer) clearLitContainer(viewer);
   state.debugLog?.('Paper Mode: EXIT', 'info');
 }
 
@@ -221,9 +223,12 @@ function paintNoText(view: LooseObject | null | undefined): void {
     ? document.getElementById(String(view.containerId))
     : null;
   if (container) {
-    container.innerHTML = '<div class="paper-report-empty"><p>'
-      + escape(translate('paper.reportNoText', 'No paper text available. Load a PDF first.'))
-      + '</p></div>';
+    safeLitRender(
+      html`<div class="paper-report-empty">
+        <p>${translate('paper.reportNoText', 'No paper text available. Load a PDF first.')}</p>
+      </div>`,
+      container,
+    );
   }
 }
 

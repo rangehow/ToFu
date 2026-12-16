@@ -77,20 +77,54 @@ export function createPaperTaskObserver(ports: PaperTaskObserverPorts) {
   let busy: { generation: number } | null = null;
   let pollTimer: number | null = null;
   let activityTimer: number | null = null;
+  let activityWanted = false;
+  let visibilityCleanup: (() => void) | null = null;
 
+  const isDocumentHidden = (): boolean => (
+    typeof document !== 'undefined' && document.hidden === true
+  );
+  const clearActivityTimer = (): void => {
+    if (activityTimer != null) window.clearInterval(activityTimer);
+    activityTimer = null;
+  };
+  const armActivityTimer = (): void => {
+    if (!activityWanted || activityTimer != null || isDocumentHidden()) return;
+    activityTimer = window.setInterval(ports.presentation.activity, MEDIA_ACTIVITY_TICK_MS);
+  };
+  const ensureVisibilityListener = (): void => {
+    if (visibilityCleanup || typeof document === 'undefined' || typeof document.addEventListener !== 'function') {
+      return;
+    }
+    const onVisibilityChange = (): void => {
+      if (!activityWanted) return;
+      if (isDocumentHidden()) {
+        clearActivityTimer();
+      } else {
+        ports.presentation.activity();
+        armActivityTimer();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    visibilityCleanup = () => {
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
+  };
   const stopPoll = (): void => {
     if (pollTimer != null) window.clearTimeout(pollTimer);
     pollTimer = null;
   };
   const startActivity = (): void => {
-    if (activityTimer != null) return;
-    activityTimer = window.setInterval(ports.presentation.activity, MEDIA_ACTIVITY_TICK_MS);
+    activityWanted = true;
+    ensureVisibilityListener();
+    armActivityTimer();
   };
   const stop = (): void => {
     generation += 1;
+    activityWanted = false;
     stopPoll();
-    if (activityTimer != null) window.clearInterval(activityTimer);
-    activityTimer = null;
+    clearActivityTimer();
+    visibilityCleanup?.();
+    visibilityCleanup = null;
     paperDetachPush(replay);
   };
   const reset = (): void => {

@@ -8,6 +8,7 @@
  * Zero neon/gacha styling; strict design-token geometry and WCAG AA contrast
  * across Dark, Light, and Tofu themes.
  */
+import { t } from '../../i18n';
 import type {
   MediaAsset,
   MediaGenerationJob,
@@ -78,6 +79,7 @@ export interface MediaCardActionHandlers {
   onSharePublic?: (card: UnifiedMediaCardModel, asset?: UnifiedMediaAssetView) => void;
   onImportSlides?: (card: UnifiedMediaCardModel, asset?: UnifiedMediaAssetView) => void;
   onImportVideo?: (card: UnifiedMediaCardModel, asset?: UnifiedMediaAssetView) => void;
+  onImportPaper?: (card: UnifiedMediaCardModel, asset?: UnifiedMediaAssetView) => void;
 }
 
 function escapeHtml(raw: string): string {
@@ -189,7 +191,7 @@ function renderProvenancePillsHtml(card: UnifiedMediaCardModel): string {
   }
   if (typeof card.actualCostUsd === 'number' && Number.isFinite(card.actualCostUsd)) {
     if (card.actualCostUsd === 0 && card.subscriptionSource?.channel_tier === 0) {
-      pills.push('<span class="ms-pill ms-pill-included">订阅内</span>');
+      pills.push(`<span class="ms-pill ms-pill-included">${escapeHtml(t('mediaStudio.card.includedPill'))}</span>`);
     } else if (card.actualCostUsd > 0) {
       const sym = card.currency === 'CNY' ? '¥' : '$';
       pills.push(`<span class="ms-pill ms-pill-mono">${sym}${card.actualCostUsd.toFixed(4)}</span>`);
@@ -209,32 +211,35 @@ function renderActionBarHtml(card: UnifiedMediaCardModel, primaryAsset?: Unified
 
   if (dlUrl) {
     actions.push(
-      `<a class="ms-action-btn" href="${escapeHtml(dlUrl)}" download="${escapeHtml(dlName)}" rel="noopener" title="下载资产">下载</a>`,
+      `<a class="ms-action-btn" href="${escapeHtml(dlUrl)}" download="${escapeHtml(dlName)}" rel="noopener" title="${escapeHtml(t('mediaStudio.card.downloadTitle'))}">${escapeHtml(t('mediaStudio.card.download'))}</a>`,
     );
   }
   if (assetUrl && (card.modality === 'image' || card.modality === 'video')) {
     actions.push(
-      `<button type="button" class="ms-action-btn" data-media-action="remix" data-gen-id="${escapeHtml(card.generationId)}" data-asset-url="${escapeHtml(assetUrl)}" data-asset-id="${escapeHtml(primaryAsset?.assetId || '')}" data-modality="${card.modality}">Remix 重绘</button>`,
+      `<button type="button" class="ms-action-btn" data-media-action="remix" data-gen-id="${escapeHtml(card.generationId)}" data-asset-url="${escapeHtml(assetUrl)}" data-asset-id="${escapeHtml(primaryAsset?.assetId || '')}" data-modality="${card.modality}">${escapeHtml(t('mediaStudio.card.remix'))}</button>`,
     );
   }
   if (assetUrl) {
     actions.push(
-      `<button type="button" class="ms-action-btn" data-media-action="insert-chat" data-gen-id="${escapeHtml(card.generationId)}" data-asset-url="${escapeHtml(assetUrl)}" data-asset-id="${escapeHtml(primaryAsset?.assetId || '')}" data-modality="${card.modality}" data-prompt="${escapeHtml(card.prompt)}">插入对话</button>`,
+      `<button type="button" class="ms-action-btn" data-media-action="insert-chat" data-gen-id="${escapeHtml(card.generationId)}" data-asset-url="${escapeHtml(assetUrl)}" data-asset-id="${escapeHtml(primaryAsset?.assetId || '')}" data-modality="${card.modality}" data-prompt="${escapeHtml(card.prompt)}">${escapeHtml(t('mediaStudio.card.insertChat'))}</button>`,
     );
   }
   if (primaryAsset?.assetId) {
     actions.push(
-      `<button type="button" class="ms-action-btn" data-media-action="share-public" data-gen-id="${escapeHtml(card.generationId)}" data-asset-url="${escapeHtml(assetUrl)}" data-asset-id="${escapeHtml(primaryAsset.assetId)}" data-mime="${escapeHtml(primaryAsset.mimeType || '')}" data-filename="${escapeHtml(primaryAsset.filename || '')}" data-modality="${card.modality}" data-prompt="${escapeHtml(card.prompt)}">公网分享</button>`,
+      `<button type="button" class="ms-action-btn" data-media-action="share-public" data-gen-id="${escapeHtml(card.generationId)}" data-asset-url="${escapeHtml(assetUrl)}" data-asset-id="${escapeHtml(primaryAsset.assetId)}" data-mime="${escapeHtml(primaryAsset.mimeType || '')}" data-filename="${escapeHtml(primaryAsset.filename || '')}" data-modality="${card.modality}" data-prompt="${escapeHtml(card.prompt)}">${escapeHtml(t('mediaStudio.card.sharePublic'))}</button>`,
     );
   }
   if (assetUrl && card.modality === 'image') {
     actions.push(
-      `<button type="button" class="ms-action-btn" data-media-action="import-slides" data-gen-id="${escapeHtml(card.generationId)}" data-asset-url="${escapeHtml(assetUrl)}" data-prompt="${escapeHtml(card.prompt)}">导入幻灯片</button>`,
+      `<button type="button" class="ms-action-btn" data-media-action="import-slides" data-gen-id="${escapeHtml(card.generationId)}" data-asset-url="${escapeHtml(assetUrl)}" data-prompt="${escapeHtml(card.prompt)}">${escapeHtml(t('mediaStudio.card.importSlides'))}</button>`,
     );
   }
   if (assetUrl) {
     actions.push(
-      `<button type="button" class="ms-action-btn" data-media-action="import-video" data-gen-id="${escapeHtml(card.generationId)}" data-asset-url="${escapeHtml(assetUrl)}" data-modality="${card.modality}" data-prompt="${escapeHtml(card.prompt)}">导入解说视频</button>`,
+      `<button type="button" class="ms-action-btn" data-media-action="import-video" data-gen-id="${escapeHtml(card.generationId)}" data-asset-url="${escapeHtml(assetUrl)}" data-modality="${card.modality}" data-prompt="${escapeHtml(card.prompt)}">${escapeHtml(t('mediaStudio.card.importVideo'))}</button>`,
+    );
+    actions.push(
+      `<button type="button" class="ms-action-btn" data-media-action="import-paper" data-gen-id="${escapeHtml(card.generationId)}" data-asset-url="${escapeHtml(assetUrl)}" data-asset-id="${escapeHtml(primaryAsset?.assetId || '')}" data-modality="${card.modality}" data-prompt="${escapeHtml(card.prompt)}">${escapeHtml(t('mediaStudio.card.openInPaper'))}</button>`,
     );
   }
   if (!actions.length) return '';
@@ -243,15 +248,13 @@ function renderActionBarHtml(card: UnifiedMediaCardModel, primaryAsset?: Unified
 
 /**
  * Render one complete Calm Editorial multimodal card as pure HTML string
- * (consumed directly by `motion-card/cinema.ts` for Agent tool calls AND as the
- * template basis for gallery / composer DOM rendering).
+ * (consumed directly by string-based Agent tool receipts in `motion-card/cinema.ts`).
  */
 export function renderUnifiedMediaCardHtml(card: UnifiedMediaCardModel): string {
   const active = !isTerminalStatus(card.status);
   const safeAssets = (card.assets || []).filter((a) => a.ok !== false && Boolean(sanitizeMediaCardUrl(a.url)));
   const firstAsset = safeAssets[0];
 
-  // 1. In-flight persistent async progress card.
   if (active && safeAssets.length === 0) {
     const pct = Math.max(4, Math.min(100, Number(card.progressPercent ?? 12)));
     const steps = buildProgressSteps(card.status);
@@ -260,38 +263,36 @@ export function renderUnifiedMediaCardHtml(card: UnifiedMediaCardModel): string 
       .join('');
     return `<article class="ms-card ms-card-progress" data-generation-id="${escapeHtml(card.generationId)}" data-modality="${card.modality}" data-status="${card.status}">`
       + `<header class="ms-card-head">`
-      + `<div class="ms-card-title-row"><span class="ms-status-dot is-live"></span><span class="ms-card-stage">${escapeHtml(card.stageMessage || '正在生成…')}</span><span class="ms-card-pct">${pct}%</span></div>`
+      + `<div class="ms-card-title-row"><span class="ms-status-dot is-live"></span><span class="ms-card-stage">${escapeHtml(card.stageMessage || t('mediaStudio.card.generating'))}</span><span class="ms-card-pct">${pct}%</span></div>`
       + renderProvenancePillsHtml(card)
       + `</header>`
       + `<div class="ms-progress-track" role="progressbar" aria-valuenow="${pct}" aria-valuemin="0" aria-valuemax="100"><div class="ms-progress-fill" style="width:${pct}%"></div></div>`
       + `<div class="ms-stepper">${stepsHtml}</div>`
       + `<p class="ms-card-prompt">${escapeHtml(card.prompt)}</p>`
-      + `<footer class="ms-card-foot"><button type="button" class="ms-action-btn ms-action-danger" data-media-action="cancel" data-gen-id="${escapeHtml(card.generationId)}">取消任务</button></footer>`
+      + `<footer class="ms-card-foot"><button type="button" class="ms-action-btn ms-action-danger" data-media-action="cancel" data-gen-id="${escapeHtml(card.generationId)}">${escapeHtml(t('mediaStudio.card.cancelTask'))}</button></footer>`
       + `</article>`;
   }
 
-  // 2. Failed or cancelled card with clean Retry action.
   if ((card.status === 'failed' || card.status === 'cancelled') && safeAssets.length === 0) {
     const isCancel = card.status === 'cancelled';
     return `<article class="ms-card ms-card-error" data-generation-id="${escapeHtml(card.generationId)}" data-modality="${card.modality}" data-status="${card.status}">`
       + `<header class="ms-card-head">`
-      + `<div class="ms-card-title-row"><span class="ms-status-dot is-err"></span><span class="ms-card-stage">${isCancel ? '任务已取消' : '生成未完成'}</span></div>`
+      + `<div class="ms-card-title-row"><span class="ms-status-dot is-err"></span><span class="ms-card-stage">${escapeHtml(isCancel ? t('mediaStudio.card.cancelledTitle') : t('mediaStudio.card.failedTitle'))}</span></div>`
       + renderProvenancePillsHtml(card)
       + `</header>`
-      + `<p class="ms-error-detail">${escapeHtml(card.error || (isCancel ? '用户取消了生成任务' : '上游服务未返回有效媒体资产'))}</p>`
+      + `<p class="ms-error-detail">${escapeHtml(card.error || (isCancel ? t('mediaStudio.card.cancelledDetail') : t('mediaStudio.card.failedDetail')))}</p>`
       + `<footer class="ms-card-foot">`
-      + `<button type="button" class="ms-action-btn ms-action-primary" data-media-action="retry" data-gen-id="${escapeHtml(card.generationId)}">重新生成</button>`
+      + `<button type="button" class="ms-action-btn ms-action-primary" data-media-action="retry" data-gen-id="${escapeHtml(card.generationId)}">${escapeHtml(t('mediaStudio.card.retry'))}</button>`
       + `</footer>`
       + `</article>`;
   }
 
-  // 3. Settled visual / audio / video surface.
   let bodyHtml = '';
   if (card.modality === 'image') {
     const multi = safeAssets.length > 1;
     const compareToggle = multi
-      ? `<div class="ms-compare-bar"><span class="ms-compare-count">共 ${safeAssets.length} 张对比</span>`
-        + `<button type="button" class="ms-action-btn" data-media-action="toggle-compare" data-gen-id="${escapeHtml(card.generationId)}">${card.compareMode ? '网格视图' : '并排对比'}</button></div>`
+      ? `<div class="ms-compare-bar"><span class="ms-compare-count">${escapeHtml(t('mediaStudio.card.compareCount', { count: safeAssets.length }))}</span>`
+        + `<button type="button" class="ms-action-btn" data-media-action="toggle-compare" data-gen-id="${escapeHtml(card.generationId)}">${escapeHtml(card.compareMode ? t('mediaStudio.card.gridView') : t('mediaStudio.card.compareView'))}</button></div>`
       : '';
     const gridClass = multi
       ? `ms-image-grid ${card.compareMode ? 'is-compare' : `is-cols-${Math.min(safeAssets.length, 2)}`}`
@@ -301,8 +302,8 @@ export function renderUnifiedMediaCardHtml(card: UnifiedMediaCardModel): string 
       const dims = asset.width && asset.height ? `${asset.width}×${asset.height}` : '';
       const badgeParts = [asset.model && asset.model !== card.modelId ? asset.model : '', dims, compactSize(asset.sizeBytes)].filter(Boolean);
       return `<figure class="ms-image-tile" data-slot-idx="${idx}">`
-        + `<button type="button" class="ms-image-btn" data-media-action="preview" data-conversation-action="preview-generated-image" data-operation="${idx}" data-src="${escapeHtml(url)}" data-caption="${escapeHtml(card.prompt)}" aria-label="${escapeHtml(card.prompt || '查看大图')}">`
-        + `<img src="${escapeHtml(url)}" alt="${escapeHtml(card.prompt || 'Generated image')}" loading="lazy" />`
+        + `<button type="button" class="ms-image-btn" data-media-action="preview" data-conversation-action="preview-generated-image" data-operation="${idx}" data-src="${escapeHtml(url)}" data-caption="${escapeHtml(card.prompt)}" aria-label="${escapeHtml(card.prompt || t('mediaStudio.card.viewFullImage'))}">`
+        + `<img src="${escapeHtml(url)}" alt="${escapeHtml(card.prompt || t('mediaStudio.card.generatedImageAlt'))}" loading="lazy" />`
         + `</button>`
         + (badgeParts.length ? `<figcaption class="ms-tile-caption">${escapeHtml(badgeParts.join(' · '))}</figcaption>` : '')
         + `</figure>`;
@@ -320,20 +321,19 @@ export function renderUnifiedMediaCardHtml(card: UnifiedMediaCardModel): string 
       + (metaTags.length ? `<div class="ms-stage-caption">${escapeHtml(metaTags.join(' · '))}</div>` : '')
       + `</div>`;
   } else {
-    // Music & Speech: bespoke Calm Editorial SVG waveform player.
     const url = sanitizeMediaCardUrl(firstAsset?.url);
     const seed = `${card.generationId}:${card.prompt}:${card.modelId}`;
     const totalDur = typeof firstAsset?.durationSeconds === 'number' ? formatAudioClock(firstAsset.durationSeconds) : '--:--';
     const lyricsHtml = card.lyrics
-      ? `<details class="ms-lyrics-box"><summary class="ui-disclosure">查看歌词 / 文本</summary><pre class="ms-lyrics-body">${escapeHtml(card.lyrics)}</pre></details>`
+      ? `<details class="ms-lyrics-box"><summary class="ui-disclosure">${escapeHtml(t('mediaStudio.card.viewLyrics'))}</summary><pre class="ms-lyrics-body">${escapeHtml(card.lyrics)}</pre></details>`
       : '';
     bodyHtml = `<div class="ms-audio-player" data-audio-src="${escapeHtml(url)}">`
       + `<audio class="ms-audio-native" src="${escapeHtml(url)}" preload="metadata"></audio>`
-      + `<button type="button" class="ms-audio-play-btn" data-media-action="audio-toggle" aria-label="播放 / 暂停">`
+      + `<button type="button" class="ms-audio-play-btn" data-media-action="audio-toggle" aria-label="${escapeHtml(t('mediaStudio.card.audioPlayPause'))}">`
       + `<svg class="ms-audio-icon-play" width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4"/></svg>`
       + `<svg class="ms-audio-icon-pause" width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></svg>`
       + `</button>`
-      + `<div class="ms-wave-wrap" data-media-action="audio-seek" role="slider" tabindex="0" aria-label="音频进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">`
+      + `<div class="ms-wave-wrap" data-media-action="audio-seek" role="slider" tabindex="0" aria-label="${escapeHtml(t('mediaStudio.card.audioSeek'))}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">`
       + renderWaveformSvgHtml(seed, 0)
       + `</div>`
       + `<span class="ms-audio-time"><span class="ms-audio-curr">00:00</span> / <span class="ms-audio-dur">${escapeHtml(totalDur)}</span></span>`
@@ -427,11 +427,20 @@ export function ensureDocumentMediaCardDelegation(doc: Document | null | undefin
       if (grid) {
         const nextCompare = !grid.classList.contains('is-compare');
         grid.classList.toggle('is-compare', nextCompare);
-        compareBtn.textContent = nextCompare ? '网格视图' : '并排对比';
+        compareBtn.textContent = nextCompare
+          ? t('mediaStudio.card.gridView')
+          : t('mediaStudio.card.compareView');
       }
     }
   });
 }
+
+interface WiredCardRegistry {
+  cardLookup: (generationId: string) => UnifiedMediaCardModel | undefined;
+  handlers: MediaCardActionHandlers;
+}
+
+const _wiredCardRoots = new WeakMap<HTMLElement, WiredCardRegistry>();
 
 /**
  * Hydrate interactive audio waveform playback, side-by-side compare toggle,
@@ -441,8 +450,10 @@ export function wireUnifiedMediaCardInteractions(
   root: HTMLElement,
   cardLookup: (generationId: string) => UnifiedMediaCardModel | undefined,
   handlers: MediaCardActionHandlers = {},
+  options?: { signal?: AbortSignal },
 ): void {
-  // 1. Wire HTML5 audio elements <-> SVG waveform bars.
+  const signal = options?.signal;
+  // 1. Wire HTML5 audio elements <-> SVG waveform bars (idempotent per player node).
   root.querySelectorAll<HTMLElement>('.ms-audio-player').forEach((player) => {
     if (player.dataset.msAudioWired === '1') return;
     player.dataset.msAudioWired = '1';
@@ -467,21 +478,22 @@ export function wireUnifiedMediaCardInteractions(
       });
     };
 
+    const listenerOpts = signal ? { signal } : undefined;
     playBtn.addEventListener('click', () => {
       if (audio.paused) {
         void audio.play().catch(() => {});
       } else {
         audio.pause();
       }
-    });
-    audio.addEventListener('play', () => player.classList.add('is-playing'));
-    audio.addEventListener('pause', () => player.classList.remove('is-playing'));
+    }, listenerOpts);
+    audio.addEventListener('play', () => player.classList.add('is-playing'), listenerOpts);
+    audio.addEventListener('pause', () => player.classList.remove('is-playing'), listenerOpts);
     audio.addEventListener('ended', () => {
       player.classList.remove('is-playing');
       syncBars();
-    });
-    audio.addEventListener('loadedmetadata', syncBars);
-    audio.addEventListener('timeupdate', syncBars);
+    }, listenerOpts);
+    audio.addEventListener('loadedmetadata', syncBars, listenerOpts);
+    audio.addEventListener('timeupdate', syncBars, listenerOpts);
     waveWrap.addEventListener('click', (ev) => {
       if (!Number.isFinite(audio.duration) || audio.duration <= 0) return;
       const rect = waveWrap.getBoundingClientRect();
@@ -489,19 +501,33 @@ export function wireUnifiedMediaCardInteractions(
       const ratio = Math.min(1, Math.max(0, (ev.clientX - rect.left) / rect.width));
       audio.currentTime = ratio * audio.duration;
       syncBars();
-    });
+    }, listenerOpts);
   });
 
-  // 2. Wire delegated button actions once per root.
-  if (root.dataset.msCardActionsWired === '1') return;
+  // 2. Refresh lookup/handlers registry and wire delegated actions once per root.
+  const existing = _wiredCardRoots.get(root);
+  if (existing) {
+    existing.cardLookup = cardLookup;
+    existing.handlers = handlers;
+    return;
+  }
+  const registry: WiredCardRegistry = { cardLookup, handlers };
+  _wiredCardRoots.set(root, registry);
   root.dataset.msCardActionsWired = '1';
+  if (signal) {
+    signal.addEventListener('abort', () => {
+      _wiredCardRoots.delete(root);
+      delete root.dataset.msCardActionsWired;
+    }, { once: true });
+  }
   root.addEventListener('click', (ev) => {
     const target = (ev.target as HTMLElement | null)?.closest<HTMLElement>('[data-media-action]');
     if (!target) return;
     const action = target.dataset.mediaAction;
     if (!action || action === 'audio-toggle' || action === 'audio-seek') return;
     const genId = target.dataset.genId || target.closest<HTMLElement>('[data-generation-id]')?.dataset.generationId || '';
-    const card = cardLookup(genId);
+    const card = registry.cardLookup(genId);
+    const activeHandlers = registry.handlers;
 
     if (action === 'toggle-compare') {
       const article = target.closest<HTMLElement>('.ms-card');
@@ -509,31 +535,33 @@ export function wireUnifiedMediaCardInteractions(
       if (grid) {
         const nextCompare = !grid.classList.contains('is-compare');
         grid.classList.toggle('is-compare', nextCompare);
-        target.textContent = nextCompare ? '网格视图' : '并排对比';
+        target.textContent = nextCompare
+          ? t('mediaStudio.card.gridView')
+          : t('mediaStudio.card.compareView');
       }
       return;
     }
-    if (action === 'preview' && card && handlers.onPreviewImage) {
+    if (action === 'preview' && card && activeHandlers.onPreviewImage) {
       const idx = Number(target.dataset.operation || '0') || 0;
       const asset = card.assets[idx] || card.assets[0];
-      if (asset) handlers.onPreviewImage(asset, idx, card);
+      if (asset) activeHandlers.onPreviewImage(asset, idx, card);
       return;
     }
-    if (action === 'cancel' && handlers.onCancel && genId) {
-      handlers.onCancel(genId);
+    if (action === 'cancel' && activeHandlers.onCancel && genId) {
+      activeHandlers.onCancel(genId);
       return;
     }
-    if (action === 'retry' && card && handlers.onRetry) {
-      handlers.onRetry(card);
+    if (action === 'retry' && card && activeHandlers.onRetry) {
+      activeHandlers.onRetry(card);
       return;
     }
-    if (action === 'remix' && handlers.onRemix) {
+    if (action === 'remix' && activeHandlers.onRemix) {
       if (card) {
-        handlers.onRemix(card, card.assets[0]);
+        activeHandlers.onRemix(card, card.assets[0]);
       } else {
         const assetUrl = target.dataset.assetUrl || '';
         const modality = (target.dataset.modality as MediaModality) || 'image';
-        handlers.onRemix({
+        activeHandlers.onRemix({
           generationId: genId,
           modality,
           status: 'ready',
@@ -544,7 +572,7 @@ export function wireUnifiedMediaCardInteractions(
       }
       return;
     }
-    if (action === 'insert-chat' && handlers.onInsertChat) {
+    if (action === 'insert-chat' && activeHandlers.onInsertChat) {
       const assetUrl = target.dataset.assetUrl || card?.assets[0]?.url || '';
       const modality = (target.dataset.modality as MediaModality) || card?.modality || 'image';
       const synthetic: UnifiedMediaCardModel = card || {
@@ -555,10 +583,10 @@ export function wireUnifiedMediaCardInteractions(
         modelId: '',
         assets: assetUrl ? [{ url: assetUrl, assetId: target.dataset.assetId || undefined, modality, ok: true }] : [],
       };
-      handlers.onInsertChat(synthetic, synthetic.assets[0]);
+      activeHandlers.onInsertChat(synthetic, synthetic.assets[0]);
       return;
     }
-    if (action === 'share-public' && handlers.onSharePublic) {
+    if (action === 'share-public' && activeHandlers.onSharePublic) {
       const assetUrl = target.dataset.assetUrl || card?.assets[0]?.url || '';
       const modality = (target.dataset.modality as MediaModality) || card?.modality || 'image';
       const synthetic: UnifiedMediaCardModel = card || {
@@ -576,10 +604,10 @@ export function wireUnifiedMediaCardInteractions(
           ok: true,
         }] : [],
       };
-      handlers.onSharePublic(synthetic, synthetic.assets[0]);
+      activeHandlers.onSharePublic(synthetic, synthetic.assets[0]);
       return;
     }
-    if (action === 'import-slides' && handlers.onImportSlides) {
+    if (action === 'import-slides' && activeHandlers.onImportSlides) {
       const assetUrl = target.dataset.assetUrl || card?.assets[0]?.url || '';
       const synthetic: UnifiedMediaCardModel = card || {
         generationId: genId,
@@ -589,10 +617,10 @@ export function wireUnifiedMediaCardInteractions(
         modelId: '',
         assets: assetUrl ? [{ url: assetUrl, modality: 'image', ok: true }] : [],
       };
-      handlers.onImportSlides(synthetic, synthetic.assets[0]);
+      activeHandlers.onImportSlides(synthetic, synthetic.assets[0]);
       return;
     }
-    if (action === 'import-video' && handlers.onImportVideo) {
+    if (action === 'import-video' && activeHandlers.onImportVideo) {
       const assetUrl = target.dataset.assetUrl || card?.assets[0]?.url || '';
       const modality = (target.dataset.modality as MediaModality) || card?.modality || 'image';
       const synthetic: UnifiedMediaCardModel = card || {
@@ -603,20 +631,21 @@ export function wireUnifiedMediaCardInteractions(
         modelId: '',
         assets: assetUrl ? [{ url: assetUrl, modality, ok: true }] : [],
       };
-      handlers.onImportVideo(synthetic, synthetic.assets[0]);
+      activeHandlers.onImportVideo(synthetic, synthetic.assets[0]);
+      return;
     }
-  });
-}
-
-/** Render a Calm Editorial DOM element for one `UnifiedMediaCardModel`. */
-export function renderUnifiedMediaCardElement(
-  doc: Document,
-  card: UnifiedMediaCardModel,
-  handlers: MediaCardActionHandlers = {},
-): HTMLElement {
-  const host = doc.createElement('div');
-  host.className = 'ms-card-host';
-  host.innerHTML = renderUnifiedMediaCardHtml(card);
-  wireUnifiedMediaCardInteractions(host, () => card, handlers);
-  return host;
+    if (action === 'import-paper' && activeHandlers.onImportPaper) {
+      const assetUrl = target.dataset.assetUrl || card?.assets[0]?.url || '';
+      const modality = (target.dataset.modality as MediaModality) || card?.modality || 'image';
+      const synthetic: UnifiedMediaCardModel = card || {
+        generationId: genId,
+        modality,
+        status: 'ready',
+        prompt: target.dataset.prompt || '',
+        modelId: '',
+        assets: assetUrl ? [{ url: assetUrl, assetId: target.dataset.assetId || undefined, modality, ok: true }] : [],
+      };
+      activeHandlers.onImportPaper(synthetic, synthetic.assets[0]);
+    }
+  }, signal ? { signal } : undefined);
 }

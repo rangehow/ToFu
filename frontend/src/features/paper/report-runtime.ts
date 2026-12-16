@@ -4,9 +4,9 @@
  * Installs its retained-runtime command boundary through featureRegistry;
  * depends on the i18n and Paper API ports.
  */
-import { escapeHtml } from '../../html-safety';
 import { paperSourceRetryRequired } from './source-start';
 import { ensurePaperHeadlessSession } from './headless-session';
+import { html, safeLitRender } from './lit-render';
 import { makeReportStreamState } from './report-events';
 import { mountReportReader, renderReportReady } from './report-reader';
 import {
@@ -132,8 +132,16 @@ export function setReportLanguage(lang: string, kind = 'report'): void {
   }
 }
 
-function escapeReportHtml(value: unknown): string {
-  return escapeHtml(value);
+function translatePaper(key: string, fallback: string, params?: Record<string, unknown>): string {
+  const fn = globals().t as ((k: string, p?: Record<string, unknown>) => string) | undefined;
+  if (typeof fn === 'function') {
+    const out = String(fn(key, params));
+    if (out && out !== key) return out;
+  }
+  return params
+    ? fallback.replace(/\{([A-Za-z0-9_]+)\}/g, (token, name: string) => (
+      name in params ? String(params[name]) : token))
+    : fallback;
 }
 
 function applyResolvedReport(
@@ -250,12 +258,14 @@ export async function loadOrGenerateReport(
 
   const container = document.getElementById(String(view.containerId || ''));
   if (container) {
-    const loading = typeof target.t === 'function'
-      ? String(target.t('paper.loadingReport'))
-      : 'Loading…';
-    container.innerHTML =
-      '<div class="paper-loading"><div class="paper-loading-spinner"></div>'
-      + `<div>${escapeReportHtml(loading)}</div></div>`;
+    const loading = translatePaper('paper.loadingReport', 'Loading…');
+    safeLitRender(
+      html`<div class="paper-loading">
+        <div class="paper-loading-spinner"></div>
+        <div>${loading}</div>
+      </div>`,
+      container,
+    );
   }
 
   let resolved: LooseObject | null = null;
@@ -303,15 +313,18 @@ function reportGenerateAction(view: LooseObject): string {
 }
 
 function renderMissingPaperText(container: HTMLElement): void {
-  const target = globals();
-  const title = typeof target.t === 'function'
-    ? String(target.t('paper.reportNoText'))
-    : 'No paper text available.';
-  container.innerHTML =
-    `<div class="paper-report-empty"><p>${escapeReportHtml(title)}</p>`
-    + '<p style="opacity:0.6;font-size:12px;margin-top:6px">'
-    + 'The PDF may be scanned/image-only, or parsing failed. Try re-uploading.'
-    + '</p></div>';
+  const title = translatePaper('paper.reportNoText', 'No paper text available.');
+  const hint = translatePaper(
+    'paper.reportNoTextHint',
+    'The PDF may be scanned or image-only, or parsing failed. Try re-uploading.',
+  );
+  safeLitRender(
+    html`<div class="paper-report-empty">
+      <p>${title}</p>
+      <p style="opacity:0.6;font-size:12px;margin-top:6px">${hint}</p>
+    </div>`,
+    container,
+  );
 }
 
 /** Start or join one report-family task with same-paper generation fencing. */
@@ -355,9 +368,13 @@ export async function generatePaperReport(
   }
 
   if (!target._paperParsedText) {
-    container.innerHTML =
-      '<div class="paper-loading"><div class="paper-loading-spinner"></div>'
-      + '<div>Recovering paper text…</div></div>';
+    safeLitRender(
+      html`<div class="paper-loading">
+        <div class="paper-loading-spinner"></div>
+        <div>${translatePaper('paper.recoveringText', 'Recovering paper text…')}</div>
+      </div>`,
+      container,
+    );
     let available = false;
     try {
       available = typeof target._ensurePaperText === 'function'
@@ -474,11 +491,17 @@ export async function generatePaperReport(
     console.warn('[Paper:Report] start failed:', error);
     view.stream = null;
     target._syncReportToolbar?.(false, view);
-    container.innerHTML =
-      `<div class="paper-error">Failed: ${escapeReportHtml(errorText(error, 'Start failed'))}`
-      + `<br><button data-tofu-action="${retryAction}" class="paper-retry-btn">`
-      + `${escapeReportHtml(typeof target.t === 'function' ? target.t('paper.retry') : 'Retry')}`
-      + '</button></div>';
+    safeLitRender(
+      html`<div class="paper-error">
+        ${translatePaper('paper.reportStartFailed', 'Failed: {error}', {
+          error: errorText(error, 'Start failed'),
+        })}<br />
+        <button type="button" data-tofu-action=${retryAction} class="paper-retry-btn">
+          ${translatePaper('paper.retry', 'Retry')}
+        </button>
+      </div>`,
+      container,
+    );
   }
 }
 

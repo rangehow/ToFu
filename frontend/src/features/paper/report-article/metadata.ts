@@ -4,6 +4,7 @@
 import { featureRegistry } from '../../../feature-registry';
 import { escapeHtml } from '../../../html-safety';
 import { t, type I18nKey } from '../../../i18n';
+import { html, nothing, safeLitRender, type TemplateResult } from '../lit-render';
 
 /** Fields consumed by this view, not a separate producer/wire contract. */
 export interface ReportFinishMetadata {
@@ -100,6 +101,43 @@ export function renderReportFinishTag(
     + parts.join('') + '</div>';
 }
 
+function renderReportFinishTagTemplate(
+  meta: ReportFinishMetadata | null | undefined,
+  ports: ReportMetadataPresentation = presentation(),
+): TemplateResult | null {
+  if (!meta?.model) return null;
+  const translate = ports.translate;
+  let cost = '';
+  let costTitle = translate('paper.finishCostTitle');
+  const hasPasses = meta.secondPasses && typeof meta.totalCostCny === 'number'
+    && meta.totalCostCny > 0;
+  const cny = hasPasses ? meta.totalCostCny : meta.costCny;
+  const usd = hasPasses ? meta.totalCostUsd : meta.costUsd;
+  if (typeof cny === 'number' && cny > 0) {
+    cost = ports.formatCny?.(cny) ?? `¥${cny.toFixed(4)}`;
+  } else if (typeof usd === 'number' && usd > 0) {
+    cost = `$${usd.toFixed(4)}`;
+  }
+  if (hasPasses) costTitle = reportCostBreakdown(meta, ports) || costTitle;
+  const inputTokens = meta.promptTokens || 0;
+  const outputTokens = meta.completionTokens || 0;
+  const formatTokens = (value: number): string => {
+    if (value >= 1000000) return `${(value / 1000000).toFixed(1)}M`;
+    if (value >= 1000) return `${(value / 1000).toFixed(1)}k`;
+    return String(value);
+  };
+  return html`<div class="paper-report-finish-tag" role="contentinfo">
+    <span class="paper-finish-label">${translate('paper.finishGeneratedBy')}</span>
+    <span class="paper-finish-model" title=${translate('paper.finishModelTitle')}><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2a3 3 0 0 0-3 3v1a3 3 0 0 0-3 3 3 3 0 0 0 0 6 3 3 0 0 0 3 3v1a3 3 0 0 0 6 0v-1a3 3 0 0 0 3-3 3 3 0 0 0 0-6 3 3 0 0 0-3-3V5a3 3 0 0 0-3-3z"></path></svg>${meta.model}</span>
+    ${cost
+      ? html`<span class="paper-finish-cost" title=${costTitle}>${cost}</span>`
+      : nothing}
+    ${inputTokens || outputTokens
+      ? html`<span class="paper-finish-tokens" title=${translate('paper.finishTokensTitle')}>${formatTokens(inputTokens)} → ${formatTokens(outputTokens)} tok</span>`
+      : nothing}
+  </div>`;
+}
+
 /** Reconcile only the article's completion tag; keep body and interaction nodes.
  * Exact DOM equality avoids replacing an unchanged tag on replay. */
 export function syncReportFinishTag(
@@ -111,13 +149,13 @@ export function syncReportFinishTag(
     ? container : container.querySelector('.paper-report-article');
   if (!article) return false;
   const current = article.querySelector(':scope > .paper-report-finish-tag');
-  const html = renderReportFinishTag(meta, ports);
-  if (!html) {
+  const template = renderReportFinishTagTemplate(meta, ports);
+  if (!template) {
     current?.remove();
     return Boolean(current);
   }
   const wrapper = article.ownerDocument.createElement('div');
-  wrapper.innerHTML = html;
+  safeLitRender(template, wrapper);
   const next = wrapper.firstElementChild!;
   if (current?.isEqualNode(next)) return false;
   if (current) current.replaceWith(next);

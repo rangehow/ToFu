@@ -1,7 +1,8 @@
 /** Chat/PDF split presentation. The shared PdfReader owns PDF resources;
  * this instance owns controls, focus, responsive layout and secondary drawers.
  */
-import { ReaderNavigation, readerButton, readerIcon as icon, readerIcons as icons, showReaderSearch, showReaderOutline } from './reader-controls';
+import { ReaderNavigation, readerButton, readerIconNode, readerIcons as icons, showReaderSearch, showReaderOutline } from './reader-controls';
+import { createSvgIcon } from './lit-render';
 import '../../styles/application/24-paper-preview-sources.css';
 import '../../styles/application/24-paper-preview-problems.css';
 import '../../styles/application/24-paper-preview-layout.css';
@@ -25,7 +26,10 @@ import { PREVIEW_CHAT_PERCENT, clampPreviewSplit, persistPreviewSplit, readPrevi
 import { prefillAndSendChatMessage, submitPaperChatIntent } from './chat-composer';
 import { nudgePreviewRebuild, registerPreviewRebuild } from './preview-rebuild';
 
-const AI_SPARKLE_SVG = '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l1.9 5.7L19.6 10.6l-5.7 1.9L12 18.2l-1.9-5.7-5.7-1.9 5.7-1.9z"/><path d="M19 15l.9 2.6 2.6.9-2.6.9L19 22l-.9-2.6-2.6-.9 2.6-.9z"/></svg>';
+const AI_SPARKLE_PATHS = [
+  'M12 3l1.9 5.7L19.6 10.6l-5.7 1.9L12 18.2l-1.9-5.7-5.7-1.9 5.7-1.9z',
+  'M19 15l.9 2.6 2.6.9-2.6.9L19 22l-.9-2.6-2.6-.9 2.6-.9z',
+] as const;
 
 interface PanelOptions {
   host: HTMLElement; api: PaperBuildApi; close(): void; refresh(): void;
@@ -108,7 +112,7 @@ export class PaperPreviewPanel {
     });
     this.follow.setAttribute('aria-pressed', 'false');
     this.follow.disabled = true; this.follow.title = this.tr('preview.followUnavailable');
-    this.download.className = 'paper-preview-button'; this.download.innerHTML = icon('download');
+    this.download.className = 'paper-preview-button'; this.download.replaceChildren(readerIconNode('download', this.download.ownerDocument));
     this.download.setAttribute('aria-label', this.tr('preview.download'));
     this.download.title = this.tr('preview.download'); this.download.hidden = true;
     this.search = this.button(this.tr('preview.search'), '', () => this.showSearch(), 'search');
@@ -570,8 +574,10 @@ export class PaperPreviewPanel {
         const assist = document.createElement('button');
         assist.type = 'button';
         assist.className = 'paper-preview-problem-assist';
-        assist.innerHTML = AI_SPARKLE_SVG;
-        assist.append(this.tr('paperEdit.errorAssist'));
+        assist.replaceChildren(
+          createSvgIcon(assist.ownerDocument, { width: 11, height: 11, paths: AI_SPARKLE_PATHS }),
+          assist.ownerDocument.createTextNode(this.tr('paperEdit.errorAssist')),
+        );
         assist.title = this.tr('paperEdit.errorAssist');
         assist.setAttribute('aria-label', this.tr('paperEdit.errorAssist'));
         assist.onclick = () => this.sendErrorAssist(row);

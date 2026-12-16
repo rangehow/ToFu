@@ -457,6 +457,7 @@ export async function createPaperSourceEditor(
       destroyed = true;
       if (statusTimer) clearTimeout(statusTimer);
       document.removeEventListener('keydown', onKeydown, true);
+      host.removeEventListener('scroll', hideBubble);
       adapter.setSaveCommand(null);
       adapter.destroy();
       element.remove();

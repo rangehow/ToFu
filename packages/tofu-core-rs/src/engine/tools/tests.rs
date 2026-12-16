@@ -2897,6 +2897,174 @@ fn nested_agents_md_discovered_lazily_once_per_turn_across_read_edit_and_patch()
 }
 
 #[test]
+fn container_root_grant_allows_outside_write_edit_and_shell_while_default_confines() {
+    let ws = temp_workspace("container-sandbox-ws");
+    let outside = temp_workspace("container-sandbox-outside");
+    let outside_file = outside.join("result.csv");
+    let shell_file = outside.join("from_shell.txt");
+    let cancel = CancelToken::new();
+
+    // 1. Default ProductionToolPort confines write_file strictly inside `ws`.
+    let strict_port = ProductionToolPort::new(ws.clone(), 7, "t-strict", None, None);
+    let strict_write = strict_port.run(
+        &ToolCall {
+            id: "w-strict".into(),
+            name: "write_file".into(),
+            arguments: json!({
+                "path": outside_file.to_string_lossy(),
+                "content": "blocked\n"
+            })
+            .to_string(),
+        },
+        &cancel,
+    );
+    assert!(
+        matches!(strict_write, ToolRun::Finished { is_error: true, .. }),
+        "strict workspace port must refuse outside write_file: {strict_write:?}"
+    );
+    assert!(!outside_file.exists());
+
+    // 2. Granting `/` via extra_workspace_roots (as `tofu run` does in OCI containers
+    //    or `--sandbox none`) permits write_file, edit_file, read_file, AND run_command
+    //    on outside container paths (`/results/...`, `/tmp/...`) while keeping cwd = `ws`.
+    let mut container_port = ProductionToolPort::new(ws.clone(), 7, "t-container", None, None)
+        .with_read_before_edit(true);
+    container_port
+        .extra_workspace_roots
+        .push(PathBuf::from("/"));
+
+    let ok_write = container_port.run(
+        &ToolCall {
+            id: "w-ok".into(),
+            name: "write_file".into(),
+            arguments: json!({
+                "path": outside_file.to_string_lossy(),
+                "content": "col1,col2\n1,old\n"
+            })
+            .to_string(),
+        },
+        &cancel,
+    );
+    assert!(
+        matches!(
+            ok_write,
+            ToolRun::Finished {
+                is_error: false,
+                ..
+            }
+        ),
+        "container mode write_file to outside path failed: {ok_write:?}"
+    );
+
+    let ok_read = container_port.run(
+        &ToolCall {
+            id: "r-ok".into(),
+            name: "read_file".into(),
+            arguments: json!({"path": outside_file.to_string_lossy()}).to_string(),
+        },
+        &cancel,
+    );
+    assert!(
+        matches!(
+            ok_read,
+            ToolRun::Finished {
+                is_error: false,
+                ..
+            }
+        ),
+        "container mode read_file failed: {ok_read:?}"
+    );
+
+    let ok_edit = container_port.run(
+        &ToolCall {
+            id: "e-ok".into(),
+            name: "edit_file".into(),
+            arguments: json!({
+                "path": outside_file.to_string_lossy(),
+                "target": "1,old",
+                "replacement": "1,new"
+            })
+            .to_string(),
+        },
+        &cancel,
+    );
+    assert!(
+        matches!(
+            ok_edit,
+            ToolRun::Finished {
+                is_error: false,
+                ..
+            }
+        ),
+        "container mode edit_file failed: {ok_edit:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(&outside_file).unwrap(),
+        "col1,col2\n1,new\n"
+    );
+
+    let ok_cmd = container_port.run(
+        &ToolCall {
+            id: "c-ok".into(),
+            name: "run_command".into(),
+            arguments: json!({
+                "command": format!("pwd && echo container-ok > '{}'", shell_file.display())
+            })
+            .to_string(),
+        },
+        &cancel,
+    );
+    let ToolRun::Finished {
+        output: cmd_out,
+        is_error: false,
+    } = ok_cmd
+    else {
+        panic!("container mode run_command failed: {ok_cmd:?}");
+    };
+    assert!(
+        cmd_out.contains(&ws.canonicalize().unwrap().to_string_lossy().into_owned()),
+        "cwd must remain workspace: {cmd_out}"
+    );
+    assert_eq!(
+        fs::read_to_string(&shell_file).unwrap().trim(),
+        "container-ok"
+    );
+
+    // 3. Static delete_guard allows removing non-shallow temp files outside workspace
+    //    in container mode while still refusing catastrophic shallow/workspace deletes.
+    fs::create_dir_all(ws.join(".git")).unwrap();
+    assert!(
+        command::evaluate_static_command_guards("rm -rf /tmp/maptest", &ws, &ws).is_some(),
+        "default workspace guard must still block deleting outside workspace"
+    );
+    assert!(
+        command::evaluate_static_command_guards_with_roots(
+            "rm -rf /tmp/maptest",
+            &ws,
+            &ws,
+            &[PathBuf::from("/")],
+        )
+        .is_none(),
+        "container mode must allow deleting non-shallow temp dirs like /tmp/maptest"
+    );
+    for catastrophic in ["rm -rf /", "rm -rf /tmp", "rm -rf .", "rm -rf .git"] {
+        assert!(
+            command::evaluate_static_command_guards_with_roots(
+                catastrophic,
+                &ws,
+                &ws,
+                &[PathBuf::from("/")],
+            )
+            .is_some(),
+            "catastrophic delete `{catastrophic}` must stay blocked even in container mode"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&ws);
+    let _ = fs::remove_dir_all(&outside);
+}
+
+#[test]
 fn ptc_read_file_never_returns_context_dedup_stub_or_poisons_llm_dedup() {
     let ws = std::env::temp_dir().join(format!(
         "tofu-ptc-read-dedup-{}-{}",

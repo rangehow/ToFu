@@ -578,6 +578,12 @@ pub struct StandaloneRunConfig {
     /// `None`, shares the default `$TMPDIR/tofu-shadow-checkpoints` store with
     /// `ProductionToolPort`.
     pub checkpoint_store_root: Option<PathBuf>,
+    /// OS write sandbox mode (defaults to `Workspace` for library/server callers;
+    /// standalone `tofu run` sets `Auto` so OCI containers use the container boundary).
+    pub sandbox_mode: super::tools::os_sandbox::SandboxMode,
+    /// Optional default wall-clock timeout applied to `run_command` calls that
+    /// do not pass an explicit `timeout_seconds` argument.
+    pub default_command_timeout: Option<std::time::Duration>,
 }
 
 impl StandaloneRunConfig {
@@ -615,6 +621,8 @@ impl StandaloneRunConfig {
             allowed_tool_names: None,
             auto_checkpoint: true,
             checkpoint_store_root: None,
+            sandbox_mode: super::tools::os_sandbox::SandboxMode::Workspace,
+            default_command_timeout: None,
         }
     }
 }
@@ -1949,6 +1957,15 @@ impl AgentRunner {
 
         if !self.config.read_only_roots.is_empty() {
             inner_tools.read_only_roots = self.config.read_only_roots.clone();
+        }
+        if self.config.sandbox_mode.allows_full_filesystem() {
+            let fs_root = PathBuf::from("/");
+            if !inner_tools.extra_workspace_roots.contains(&fs_root) {
+                inner_tools.extra_workspace_roots.push(fs_root);
+            }
+        }
+        if let Some(cmd_timeout) = self.config.default_command_timeout {
+            inner_tools.default_command_timeout = Some(cmd_timeout);
         }
         inner_tools.seed_read_paths_from_messages(&messages);
 

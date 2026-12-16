@@ -2534,6 +2534,9 @@ Options:
       --max-tokens <N>        Max output tokens per round (default: 16384)
       --temperature <F>       Sampling temperature
       --context-window <N>    Explicit context window override
+      --sandbox <MODE>        OS sandbox mode: auto | workspace | none (default: auto)
+      --no-sandbox            Alias for --sandbox none (trusted container/CI mode)
+      --command-timeout <S>   Default per-command timeout in seconds when omitted by model
       --server <URL>          Execute remotely via a ToFu server POST /api/v4/agent/run
   -h, --help                  Show this help"
     );
@@ -2936,6 +2939,8 @@ pub fn run_headless_cli_code(args: &[String]) -> i32 {
     let mut max_tokens: u64 = 16_384;
     let mut temperature: Option<f64> = None;
     let mut context_window: Option<u64> = None;
+    let mut sandbox_mode = super::tools::os_sandbox::SandboxMode::Auto;
+    let mut command_timeout: Option<std::time::Duration> = None;
     let mut server_url: Option<String> = None;
     let mut time_machine_action: Option<RunTimeMachineAction> = None;
     let mut sync_workspace_flag = false;
@@ -3144,6 +3149,48 @@ pub fn run_headless_cli_code(args: &[String]) -> i32 {
                     Ok(v) if v > 0 => context_window = Some(v),
                     _ => {
                         eprintln!("tofu run: invalid --context-window {:?}", args[i]);
+                        return 2;
+                    }
+                }
+            }
+            "--sandbox" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("tofu run: --sandbox requires auto|workspace|none");
+                    return 2;
+                }
+                match super::tools::os_sandbox::SandboxMode::parse(&args[i]) {
+                    Some(m) => sandbox_mode = m,
+                    None => {
+                        eprintln!(
+                            "tofu run: invalid --sandbox {:?} (expected auto|workspace|none)",
+                            args[i]
+                        );
+                        return 2;
+                    }
+                }
+            }
+            "--no-sandbox" => {
+                sandbox_mode = super::tools::os_sandbox::SandboxMode::None;
+            }
+            "--command-timeout" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("tofu run: --command-timeout requires seconds (> 0)");
+                    return 2;
+                }
+                match args[i].parse::<f64>() {
+                    Ok(secs) if secs.is_finite() && secs > 0.0 => {
+                        match std::time::Duration::try_from_secs_f64(secs) {
+                            Ok(d) => command_timeout = Some(d),
+                            Err(_) => {
+                                eprintln!("tofu run: invalid --command-timeout {:?}", args[i]);
+                                return 2;
+                            }
+                        }
+                    }
+                    _ => {
+                        eprintln!("tofu run: invalid --command-timeout {:?}", args[i]);
                         return 2;
                     }
                 }
@@ -3411,6 +3458,8 @@ pub fn run_headless_cli_code(args: &[String]) -> i32 {
     run_cfg.max_tokens = max_tokens;
     run_cfg.temperature = temperature;
     run_cfg.context_window = context_window;
+    run_cfg.sandbox_mode = sandbox_mode;
+    run_cfg.default_command_timeout = command_timeout;
     run_cfg.checkpoint_store_root = checkpoint_store_root;
     if let Some(sess) = session.as_ref() {
         run_cfg.conversation_id = sess.session_id().to_owned();
@@ -3441,6 +3490,7 @@ pub fn run_headless_cli_code(args: &[String]) -> i32 {
             "session_id": runner.config().conversation_id,
             "model": model,
             "profile": profile.as_str(),
+            "sandbox_mode": sandbox_mode.effective_str(),
             "cwd": workspace.to_string_lossy(),
             "wire_tools": wire_tools.len(),
             "tool_schema_bytes": tool_bytes,
@@ -4374,4 +4424,32 @@ pub fn run_chat_cli_with_reader<R: BufRead>(
     }
 
     exit_code
+}
+
+#[cfg(test)]
+mod sandbox_and_timeout_cli_tests {
+    use super::*;
+
+    #[test]
+    fn tofu_run_rejects_invalid_sandbox_and_command_timeout_flags() {
+        assert_eq!(
+            run_headless_cli_code(&["--sandbox".into(), "invalid-mode".into()]),
+            2
+        );
+        assert_eq!(run_headless_cli_code(&["--sandbox".into()]), 2);
+        assert_eq!(
+            run_headless_cli_code(&["--command-timeout".into(), "0".into()]),
+            2
+        );
+        assert_eq!(
+            run_headless_cli_code(&["--command-timeout".into(), "-5".into()]),
+            2
+        );
+        assert_eq!(
+            run_headless_cli_code(&["--command-timeout".into(), "nan".into()]),
+            2
+        );
+        assert_eq!(run_headless_cli_code(&["--command-timeout".into()]), 2);
+        assert_eq!(run_headless_cli_code(&["--help".into()]), 0);
+    }
 }

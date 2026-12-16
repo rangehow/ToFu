@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 
 use super::inspect::{
     build_frontend_bundle, git_head, measure_frontend_bundle, run_smoke_gate, sha256_file,
-    target_dir, EPHEMERAL_STARTUP_TIMEOUT,
+    short_hash, target_dir, EPHEMERAL_STARTUP_TIMEOUT,
 };
 use super::planner::{ProbeOutcome, VerifyCmdOutcome};
 use super::probe::{http_get_json, parse_probe_spec, run_probes, run_verify_cmds, tail_lines};
@@ -676,8 +676,8 @@ pub(crate) fn run_verify_live(args: &[String], root: &Path) -> Result<ExitCode, 
             "verify-live: {} in {:.1}s (server={}, manifest={}, restart={})",
             if overall_ok { "VERIFIED" } else { "FAILED" },
             total_ms as f64 / 1000.0,
-            &expected_binary_sha[..12],
-            &expected_manifest_sha[..12],
+            short_hash(&expected_binary_sha),
+            short_hash(&expected_manifest_sha),
             if restart_checked {
                 if restart_ok {
                     "ok (new bootId)"

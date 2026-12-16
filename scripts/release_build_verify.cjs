@@ -768,12 +768,59 @@ function insideInactiveCfg(content, literal, ranges) {
   return found > 0;
 }
 
+// Returns true iff `content` contains at least one active (non-comment,
+// non-attribute, non-inactive-cfg) string literal equal to `literal`.
+// Used to confirm a literal introduced by an ancestor commit still survives in
+// active release source at the target `revision` (e.g. wasn't subsequently
+// deleted or moved behind `#[cfg(test)]`).
+function hasActiveLiteralInSource(content, literal, ranges) {
+  if (content === null) return false;
+  const quoted = `"${literal}"`;
+  if (!content.includes(quoted)) return false;
+  let offset = 0;
+  for (const rawLine of content.split("\n")) {
+    const lineLen = rawLine.length;
+    if (!/^\s*(\/\/|\/\*|\*|#\[|#!\[)/.test(rawLine) && rawLine.includes(quoted)) {
+      if (literalsOnLine(rawLine).includes(literal)) {
+        let searchFrom = 0;
+        while (true) {
+          const rel = rawLine.indexOf(quoted, searchFrom);
+          if (rel === -1) break;
+          const start = offset + rel;
+          const end = start + quoted.length;
+          const excluded = ranges.some(([s, stop]) => start >= s && end <= stop);
+          if (!excluded) return true;
+          searchFrom = rel + 1;
+        }
+      }
+    }
+    offset += lineLen + 1;
+  }
+  return false;
+}
+
 function deriveRoleLiterals(project, dirs, revision, target) {
   const literals = [];
   if (!dirs.length) return { literals, scannedRevisions: 0 };
   const log = git(project, ["log", `-n${SCAN_REVISIONS}`, "--format=%H", revision, "--", ...dirs]);
   if (!log) return { literals, scannedRevisions: 0 };
   const revisions = log.split("\n").map((line) => line.trim()).filter((line) => /^[0-9a-f]{40}$/.test(line));
+  const contentCache = new Map();
+  const contentAt = (revisionSpec, file) => {
+    const key = `${revisionSpec}\0${file}`;
+    if (contentCache.has(key)) return contentCache.get(key);
+    const text = git(project, ["cat-file", "-p", `${revisionSpec}:${file}`]);
+    contentCache.set(key, text);
+    return text;
+  };
+  const inactiveRangesCache = new Map();
+  const inactiveRangesFor = (revisionSpec, file, text) => {
+    const key = `${revisionSpec}\0${file}`;
+    if (inactiveRangesCache.has(key)) return inactiveRangesCache.get(key);
+    const ranges = inactiveCfgRanges(text);
+    inactiveRangesCache.set(key, ranges);
+    return ranges;
+  };
   let scanned = 0;
   for (const rev of revisions) {
     if (literals.length >= target) break;
@@ -786,22 +833,6 @@ function deriveRoleLiterals(project, dirs, revision, target) {
       "show", "--first-parent", "--unified=0", "--no-color", "--no-ext-diff", "--no-renames", "--format=%H", rev, "--", ...dirs,
     ]);
     if (!diff) continue;
-    const contentCache = new Map();
-    const contentAt = (revisionSpec, file) => {
-      const key = `${revisionSpec}\0${file}`;
-      if (contentCache.has(key)) return contentCache.get(key);
-      const text = git(project, ["cat-file", "-p", `${revisionSpec}:${file}`]);
-      contentCache.set(key, text);
-      return text;
-    };
-    const inactiveRangesCache = new Map();
-    const inactiveRangesFor = (revisionSpec, file, text) => {
-      const key = `${revisionSpec}\0${file}`;
-      if (inactiveRangesCache.has(key)) return inactiveRangesCache.get(key);
-      const ranges = inactiveCfgRanges(text);
-      inactiveRangesCache.set(key, ranges);
-      return ranges;
-    };
     let file = null;
     // One literal per file per revision: three literals from three different
     // commits are three independent witnesses that these bytes were compiled
@@ -828,12 +859,19 @@ function deriveRoleLiterals(project, dirs, revision, target) {
       // in any binary.
       if (/^\s*(\/\/|\/\*|\*|#\[|#!\[)/.test(codeLine)) continue;
       const content = contentAt(rev, file);
+      const headContent = rev === revision ? content : contentAt(revision, file);
+      // Skip files deleted before `revision`: their literals cannot exist in
+      // binaries compiled from `revision`.
+      if (headContent === null) continue;
       // `refs` naming a file the diff says was added: fine, there is no parent
       // version, so every literal on the line is new.
       for (const literal of literalsOnLine(codeLine)) {
         if (literals.some((chosen) => chosen.literal === literal)) continue;
         if (literals.some((chosen) => chosen.literal.includes(literal) || literal.includes(chosen.literal))) continue;
         if (content !== null && insideInactiveCfg(content, literal, inactiveRangesFor(rev, file, content))) continue;
+        // Must still exist in active compiled source at `revision` (not deleted
+        // or moved into `#[cfg(test)]` by a later commit).
+        if (!hasActiveLiteralInSource(headContent, literal, inactiveRangesFor(revision, file, headContent))) continue;
         const parent = contentAt(`${rev}^`, file);
         // Introduced, not moved: the parent revision of this file must not
         // already contain the literal. A moved line is not evidence of a tree.
@@ -1260,19 +1298,24 @@ function planFromOptions(rest) {
       return JSON.parse(rest["plan-json"]);
     } catch (error) {
       process.stderr.write(`release_build_verify: --plan-json is not JSON: ${error.message}\n`);
-      process.exit(2);
+      return null;
     }
   }
   if (rest["plan-file"]) {
     const text = readText(rest["plan-file"]);
     if (text === null) {
       process.stderr.write(`release_build_verify: cannot read --plan-file ${rest["plan-file"]}\n`);
-      process.exit(2);
+      return null;
     }
-    return JSON.parse(text);
+    try {
+      return JSON.parse(text);
+    } catch (error) {
+      process.stderr.write(`release_build_verify: --plan-file is not JSON: ${error.message}\n`);
+      return null;
+    }
   }
   process.stderr.write("release_build_verify: --plan-json or --plan-file is required\n");
-  process.exit(2);
+  return null;
 }
 
 function restrictRoles(plan, rolesOption) {
@@ -1285,23 +1328,35 @@ function main() {
   const parsed = parseArgv(process.argv.slice(2));
   const rest = parsed.rest;
   const project = String(rest.project || process.cwd());
-  const plan = restrictRoles(planFromOptions(rest), rest.roles);
+  const rawPlan = planFromOptions(rest);
+  if (!rawPlan) {
+    process.exitCode = 2;
+    return;
+  }
+  const plan = restrictRoles(rawPlan, rest.roles);
   const targetDir = rest["target-dir"] || "";
   const revision = String(rest.revision || "").trim().toLowerCase();
   if (!/^[0-9a-f]{40}$/.test(revision)) {
     process.stderr.write(`release_build_verify: --revision must be a full 40-hex revision (got '${revision}')\n`);
-    process.exit(2);
+    process.exitCode = 2;
+    return;
   }
 
+  // Never call `process.exit(...)` immediately after `process.stdout.write(...)`:
+  // piped stdout is asynchronous in Node.js, so payloads >8KB can be truncated
+  // before the stream flushes. Setting `process.exitCode` and returning lets
+  // Node drain stdout/stderr completely before exiting.
   if (parsed.command === "verify") {
     const verification = verifyArtifacts({ project, plan, revision, targetDir, scope: rest.scope });
     process.stdout.write(`${JSON.stringify(verification, null, 2)}\n`);
-    process.exit(verification.verified ? 0 : 7);
+    process.exitCode = verification.verified ? 0 : 7;
+    return;
   }
   if (parsed.command === "coverage") {
     const result = coverage({ project, plan, revision, targetDir, receiptsDir: rest.receipts || "" });
     process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
-    process.exit(result.covered ? 0 : 33);
+    process.exitCode = result.covered ? 0 : 33;
+    return;
   }
   if (parsed.command === "derive") {
     const workspace = loadWorkspace(project);
@@ -1319,12 +1374,13 @@ function main() {
       };
     }
     process.stdout.write(`${JSON.stringify(out, null, 2)}\n`);
-    process.exit(0);
+    process.exitCode = 0;
+    return;
   }
   process.stderr.write(
     "usage: release_build_verify.cjs verify|coverage|derive --project DIR --plan-json J --revision REV [--target-dir DIR] [--roles a,b]\n",
   );
-  process.exit(2);
+  process.exitCode = 2;
 }
 
 module.exports = {

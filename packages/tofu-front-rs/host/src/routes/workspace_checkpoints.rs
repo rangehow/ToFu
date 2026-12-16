@@ -15,8 +15,12 @@
 //! - Zero path traversal: every file filter, revert target, rewind path, and
 //!   restored symlink is strictly confined inside the canonical workspace root
 //!   and can never touch `.git/`.
-//! - Exact on-disk store compatibility with `tofu-core-rs`'s
-//!   `ShadowGitCheckpointService` (`<data_dir>/shadow-checkpoints/<sha256[..16]>`).
+//! - Single HTTP/Web checkpoint authority for list, diff, single-file revert,
+//!   and branch-and-rewind routes with exact on-disk store parity
+//!   (`<data_dir>/shadow-checkpoints/<sha256[..16]>`) and `.lock` coordination
+//!   alongside `tofu-core-rs`'s Turn-capture `ShadowGitCheckpointService` (kept
+//!   decoupled from `tofu-core-rs` to avoid adding a heavy engine dependency to
+//!   `tofu-front-host`).
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, OpenOptions};
@@ -1659,8 +1663,7 @@ pub(crate) async fn handle(
             };
             let ws_display = ws.to_string_lossy().into_owned();
             let list_res =
-                tokio::task::spawn_blocking(move || list_checkpoints_blocking(&ws, &data_dir))
-                    .await;
+                crate::spawn_blocking(move || list_checkpoints_blocking(&ws, &data_dir)).await;
             let records = match list_res {
                 Ok(Ok(records)) => records,
                 Ok(Err(err)) => return Some(op_error_response(method, err, path, request_id)),
@@ -1734,7 +1737,7 @@ pub(crate) async fn handle(
                 .collect();
 
             let cp_id_clone = checkpoint_id.clone();
-            let diff_res = tokio::task::spawn_blocking(move || {
+            let diff_res = crate::spawn_blocking(move || {
                 diff_checkpoint_blocking(
                     &ws,
                     &data_dir,
@@ -1840,7 +1843,7 @@ pub(crate) async fn handle(
 
             let cp_id_clone = checkpoint_id.clone();
             let rel_clone = rel_path.clone();
-            let revert_res = tokio::task::spawn_blocking(move || {
+            let revert_res = crate::spawn_blocking(move || {
                 let (clean_rel, _) = resolve_confined_relative_path(&ws, &rel_clone)?;
                 let default_label = format!("before-revert-{cp_id_clone}");
                 let effective_label = branch_label
@@ -1959,7 +1962,7 @@ pub(crate) async fn handle(
             };
 
             let cp_id_clone = checkpoint_id.clone();
-            let rewind_res = tokio::task::spawn_blocking(move || {
+            let rewind_res = crate::spawn_blocking(move || {
                 rewind_checkpoint_blocking(
                     &ws,
                     &data_dir,

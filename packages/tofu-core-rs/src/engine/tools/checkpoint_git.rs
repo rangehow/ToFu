@@ -664,83 +664,33 @@ pub fn tool_workspace_checkpoint(
             (payload.to_string(), false)
         }
         "create" => {
-            let git_dir = match ensure_shadow_repo(&canonical_ws, &store_dir) {
-                Ok(d) => d,
-                Err(err) => return (format!("Error creating checkpoint: {err}"), true),
-            };
-            let tree_oid = match capture_workspace_tree(&git_dir, &canonical_ws) {
-                Ok(oid) => oid,
-                Err(err) => return (format!("Error capturing workspace snapshot: {err}"), true),
-            };
-            let mut records = load_manifest(&store_dir);
-            let seq = records.last().map_or(1, |r| r.seq + 1);
             let label = args
                 .get("label")
                 .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .unwrap_or_else(|| format!("checkpoint-{seq:04}"));
+                .unwrap_or("");
             let turn_id = args
                 .get("turn_id")
                 .or_else(|| args.get("turnId"))
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .or_else(|| {
-                    default_turn_id
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_owned)
-                });
-            let prev_id = records.last().map(|r| r.id.clone());
-            let prev_commit = records.last().map(|r| r.commit_oid.as_str());
-            let prev_tree = records.last().map(|r| r.tree_oid.as_str());
+                .or_else(|| default_turn_id.map(str::trim).filter(|s| !s.is_empty()));
             let summary = args
                 .get("summary")
                 .and_then(Value::as_str)
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned);
-            let commit_oid = match create_shadow_commit(&git_dir, &tree_oid, prev_commit, &label) {
-                Ok(oid) => oid,
-                Err(err) => return (format!("Error committing shadow checkpoint: {err}"), true),
-            };
-            let short = &tree_oid[..8.min(tree_oid.len())];
-            let id = format!("cp-{seq:04}-{short}");
-            let ref_name = format!("refs/tofu/checkpoints/{id}");
-            let _ = run_shadow_git(&git_dir, None, None, &["update-ref", &ref_name, &commit_oid]);
-
-            let entries = match list_tree_entries(&git_dir, &tree_oid) {
-                Ok(m) => m,
-                Err(err) => return (format!("Error inspecting checkpoint tree: {err}"), true),
-            };
-            let file_count = entries.len();
-            let (files, insertions, deletions) =
-                compute_tree_diff_stats(&git_dir, prev_tree, &tree_oid);
-            let changed_files = files.len();
-            let record = CheckpointRecord {
-                id,
-                seq,
+                .filter(|s| !s.is_empty());
+            match capture_checkpoint_locked(
+                &canonical_ws,
+                &store_dir,
                 label,
                 turn_id,
-                timestamp_ms: now_unix_ms(),
-                tree_oid,
-                commit_oid,
-                file_count,
-                changed_files,
-                parent_id: prev_id,
                 summary,
-                insertions,
-                deletions,
-                files,
-            };
-            records.push(record.clone());
-            if let Err(err) = save_manifest(&store_dir, &records) {
-                return (format!("Error saving checkpoint manifest: {err}"), true);
+                false,
+            ) {
+                Ok(record) => (json!({"status": "ok", "checkpoint": record}).to_string(), false),
+                Err(err) => (format!("Error creating checkpoint: {err}"), true),
             }
-            (json!({"status": "ok", "checkpoint": record}).to_string(), false)
         }
         other => (
             format!("Error: unknown workspace_checkpoint action {other:?} (expected \"create\" or \"list\")"),
@@ -803,22 +753,8 @@ pub fn tool_workspace_diff(
         },
     };
 
-    let mut stat_args: Vec<&str> = vec![
-        "diff-tree",
-        "-r",
-        "--stat",
-        "--no-color",
-        &from_tree,
-        &to_tree,
-    ];
-    if !filters.is_empty() {
-        stat_args.push("--");
-        for f in &filters {
-            stat_args.push(f.as_str());
-        }
-    }
-    let stat_out = match run_shadow_git(&git_dir, None, None, &stat_args) {
-        Ok(b) => String::from_utf8_lossy(&b).trim_end().to_owned(),
+    let stat_out = match run_diff_tree_output(&git_dir, "--stat", &from_tree, &to_tree, &filters) {
+        Ok(s) => s,
         Err(err) => return (format!("Error running workspace_diff stat: {err}"), true),
     };
     if stat_out.is_empty() {
@@ -834,16 +770,8 @@ pub fn tool_workspace_diff(
         );
     }
 
-    let mut patch_args: Vec<&str> =
-        vec!["diff-tree", "-r", "-p", "--no-color", &from_tree, &to_tree];
-    if !filters.is_empty() {
-        patch_args.push("--");
-        for f in &filters {
-            patch_args.push(f.as_str());
-        }
-    }
-    let patch_out = match run_shadow_git(&git_dir, None, None, &patch_args) {
-        Ok(b) => String::from_utf8_lossy(&b).trim_end().to_owned(),
+    let patch_out = match run_diff_tree_output(&git_dir, "-p", &from_tree, &to_tree, &filters) {
+        Ok(s) => s,
         Err(err) => return (format!("Error running workspace_diff patch: {err}"), true),
     };
     (
@@ -1350,7 +1278,10 @@ pub enum DiffCompareTarget {
     Checkpoint(String),
 }
 
-/// Receipt returned by [`ShadowGitCheckpointService::revert_file`].
+/// Receipt returned by [`ShadowGitCheckpointService::revert_file`] (test-only
+/// parity helper; production HTTP single-file revert is owned by
+/// `packages/tofu-front-rs/host/src/routes/workspace_checkpoints.rs`).
+#[cfg(test)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkspaceRevertFileResult {
     pub checkpoint_id: String,
@@ -1474,16 +1405,6 @@ impl ShadowGitCheckpointService {
         }
     }
 
-    pub fn store_root(&self) -> Option<&Path> {
-        self.store_root.as_deref()
-    }
-
-    /// Return the most recent recorded checkpoint for `workspace`, if any.
-    pub fn latest_checkpoint(&self, workspace: &Path) -> Result<Option<CheckpointRecord>, String> {
-        let records = self.list_checkpoints(workspace)?;
-        Ok(records.into_iter().last())
-    }
-
     /// Look up one recorded checkpoint by exact ID, tree/commit OID, prefix, or `"latest"`.
     pub fn get_checkpoint(
         &self,
@@ -1508,70 +1429,14 @@ impl ShadowGitCheckpointService {
         let store_dir = shadow_store_dir(&canonical_ws, self.store_root.as_deref());
         let store_lock = lock_store(&store_dir);
         let _guard = store_lock.lock().unwrap_or_else(|e| e.into_inner());
-
-        let git_dir = ensure_shadow_repo(&canonical_ws, &store_dir)?;
-        let tree_oid = capture_workspace_tree(&git_dir, &canonical_ws)?;
-        let mut records = load_manifest(&store_dir);
-        if deduplicate {
-            if let Some(last) = records.last() {
-                if last.tree_oid == tree_oid {
-                    return Ok(last.clone());
-                }
-            }
-        }
-        let seq = records.last().map_or(1, |r| r.seq + 1);
-        let trimmed_label = label.trim();
-        let effective_label = if trimmed_label.is_empty() {
-            format!("checkpoint-{seq:04}")
-        } else {
-            trimmed_label.to_owned()
-        };
-        let effective_turn_id = turn_id
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        let effective_summary = summary
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        let prev_id = records.last().map(|r| r.id.clone());
-        let prev_commit = records.last().map(|r| r.commit_oid.as_str());
-        let prev_tree = records.last().map(|r| r.tree_oid.as_str());
-        let commit_oid = create_shadow_commit(&git_dir, &tree_oid, prev_commit, &effective_label)?;
-        let short = &tree_oid[..8.min(tree_oid.len())];
-        let id = format!("cp-{seq:04}-{short}");
-        let ref_name = format!("refs/tofu/checkpoints/{id}");
-        let _ = run_shadow_git(
-            &git_dir,
-            None,
-            None,
-            &["update-ref", &ref_name, &commit_oid],
-        );
-
-        let entries = list_tree_entries(&git_dir, &tree_oid)?;
-        let file_count = entries.len();
-        let (files, insertions, deletions) =
-            compute_tree_diff_stats(&git_dir, prev_tree, &tree_oid);
-        let changed_files = files.len();
-        let record = CheckpointRecord {
-            id,
-            seq,
-            label: effective_label,
-            turn_id: effective_turn_id,
-            timestamp_ms: now_unix_ms(),
-            tree_oid,
-            commit_oid,
-            file_count,
-            changed_files,
-            parent_id: prev_id,
-            summary: effective_summary,
-            insertions,
-            deletions,
-            files,
-        };
-        records.push(record.clone());
-        save_manifest(&store_dir, &records)?;
-        Ok(record)
+        capture_checkpoint_locked(
+            &canonical_ws,
+            &store_dir,
+            label,
+            turn_id,
+            summary,
+            deduplicate,
+        )
     }
 
     /// Compute an authoritative unified diff for `checkpoint_selector` compared
@@ -1652,6 +1517,12 @@ impl ShadowGitCheckpointService {
     /// Atomically restore one confined workspace-relative file to its state in
     /// `checkpoint_selector`, optionally capturing a pre-revert safety
     /// checkpoint so the revert itself is one-click undoable.
+    ///
+    /// Scoped to `#[cfg(test)]`: production HTTP single-file revert is owned by
+    /// `packages/tofu-front-rs/host/src/routes/workspace_checkpoints.rs`, so
+    /// keeping this parity helper test-only avoids LLVM dead-code stripping in
+    /// release binaries.
+    #[cfg(test)]
     pub fn revert_file(
         &self,
         workspace: &Path,
@@ -1762,6 +1633,103 @@ impl ShadowGitCheckpointService {
     }
 }
 
+fn capture_checkpoint_locked(
+    canonical_ws: &Path,
+    store_dir: &Path,
+    label: &str,
+    turn_id: Option<&str>,
+    summary: Option<&str>,
+    deduplicate: bool,
+) -> Result<CheckpointRecord, String> {
+    let git_dir = ensure_shadow_repo(canonical_ws, store_dir)?;
+    let tree_oid = capture_workspace_tree(&git_dir, canonical_ws)?;
+    let mut records = load_manifest(store_dir);
+    if deduplicate {
+        if let Some(last) = records.last() {
+            if last.tree_oid == tree_oid {
+                return Ok(last.clone());
+            }
+        }
+    }
+    let seq = records.last().map_or(1, |r| r.seq + 1);
+    let trimmed_label = label.trim();
+    let effective_label = if trimmed_label.is_empty() {
+        format!("checkpoint-{seq:04}")
+    } else {
+        trimmed_label.to_owned()
+    };
+    let effective_turn_id = turn_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let effective_summary = summary
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let prev_id = records.last().map(|r| r.id.clone());
+    let prev_commit = records.last().map(|r| r.commit_oid.as_str());
+    let prev_tree = records.last().map(|r| r.tree_oid.as_str());
+    let commit_oid = create_shadow_commit(&git_dir, &tree_oid, prev_commit, &effective_label)?;
+    let short = &tree_oid[..8.min(tree_oid.len())];
+    let id = format!("cp-{seq:04}-{short}");
+    let ref_name = format!("refs/tofu/checkpoints/{id}");
+    let _ = run_shadow_git(
+        &git_dir,
+        None,
+        None,
+        &["update-ref", &ref_name, &commit_oid],
+    );
+
+    let entries = list_tree_entries(&git_dir, &tree_oid)?;
+    let file_count = entries.len();
+    let (files, insertions, deletions) = compute_tree_diff_stats(&git_dir, prev_tree, &tree_oid);
+    let changed_files = files.len();
+    let record = CheckpointRecord {
+        id,
+        seq,
+        label: effective_label,
+        turn_id: effective_turn_id,
+        timestamp_ms: now_unix_ms(),
+        tree_oid,
+        commit_oid,
+        file_count,
+        changed_files,
+        parent_id: prev_id,
+        summary: effective_summary,
+        insertions,
+        deletions,
+        files,
+    };
+    records.push(record.clone());
+    save_manifest(store_dir, &records)?;
+    Ok(record)
+}
+
+fn run_diff_tree_output(
+    git_dir: &Path,
+    mode_flag: &str,
+    from_tree: &str,
+    to_tree: &str,
+    filters: &[String],
+) -> Result<String, String> {
+    let mut args: Vec<&str> = vec![
+        "diff-tree",
+        "-r",
+        mode_flag,
+        "--no-color",
+        from_tree,
+        to_tree,
+    ];
+    if !filters.is_empty() {
+        args.push("--");
+        for f in filters {
+            args.push(f.as_str());
+        }
+    }
+    let raw = run_shadow_git(git_dir, None, None, &args)?;
+    Ok(String::from_utf8_lossy(&raw).trim_end().to_owned())
+}
+
 fn diff_trees(
     git_dir: &Path,
     from_id: &str,
@@ -1770,23 +1738,7 @@ fn diff_trees(
     to_tree: &str,
     filters: &[String],
 ) -> Result<WorkspaceDiffResult, String> {
-    let mut stat_args: Vec<&str> = vec![
-        "diff-tree",
-        "-r",
-        "--stat",
-        "--no-color",
-        from_tree,
-        to_tree,
-    ];
-    if !filters.is_empty() {
-        stat_args.push("--");
-        for f in filters {
-            stat_args.push(f.as_str());
-        }
-    }
-    let stat = String::from_utf8_lossy(&run_shadow_git(git_dir, None, None, &stat_args)?)
-        .trim_end()
-        .to_owned();
+    let stat = run_diff_tree_output(git_dir, "--stat", from_tree, to_tree, filters)?;
     if stat.is_empty() {
         return Ok(WorkspaceDiffResult {
             from_id: from_id.to_owned(),
@@ -1798,16 +1750,7 @@ fn diff_trees(
         });
     }
 
-    let mut patch_args: Vec<&str> = vec!["diff-tree", "-r", "-p", "--no-color", from_tree, to_tree];
-    if !filters.is_empty() {
-        patch_args.push("--");
-        for f in filters {
-            patch_args.push(f.as_str());
-        }
-    }
-    let unified_patch = String::from_utf8_lossy(&run_shadow_git(git_dir, None, None, &patch_args)?)
-        .trim_end()
-        .to_owned();
+    let unified_patch = run_diff_tree_output(git_dir, "-p", from_tree, to_tree, filters)?;
     let files = parse_unified_diff_files(&unified_patch);
     Ok(WorkspaceDiffResult {
         from_id: from_id.to_owned(),
@@ -1850,14 +1793,7 @@ impl TurnShadowCheckpointHook {
         }
     }
 
-    pub fn workspace(&self) -> &Path {
-        &self.workspace
-    }
-
-    pub fn service(&self) -> &ShadowGitCheckpointService {
-        &self.service
-    }
-
+    #[cfg(test)]
     pub fn pre_turn_checkpoint(&self) -> Option<CheckpointRecord> {
         self.state
             .lock()
@@ -1866,6 +1802,7 @@ impl TurnShadowCheckpointHook {
             .clone()
     }
 
+    #[cfg(test)]
     pub fn was_mutated(&self) -> bool {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).mutated
     }

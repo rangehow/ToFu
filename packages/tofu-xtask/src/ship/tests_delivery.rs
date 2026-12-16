@@ -145,6 +145,7 @@ fn loopback_http_probes_inspect_live_and_digest_helpers_work_hermetically() {
     let mgr_dir = root.join("data/releases/manager-current");
     fs::create_dir_all(&mgr_dir).unwrap();
     fs::write(mgr_dir.join("tofu-manager"), b"mgr-bytes").unwrap();
+    fs::write(slot.join("tofu-db"), b"tofudb-bytes").unwrap();
     let fe_dir = root.join("static/vite");
     fs::create_dir_all(&fe_dir).unwrap();
     fs::write(fe_dir.join("manifest.json"), manifest_body).unwrap();
@@ -168,10 +169,12 @@ fn loopback_http_probes_inspect_live_and_digest_helpers_work_hermetically() {
     assert!(snap.release_slot_verified);
     assert!(snap.has_slot_server && snap.has_slot_engine && snap.has_slot_sql_authority);
     assert!(snap.has_slot_manager);
+    assert!(snap.has_tofu_db);
     assert_eq!(
         snap.manager_published_sha.as_deref(),
         Some(sha256_bytes(b"mgr-bytes").as_str())
     );
+    assert!(snap.tofu_db_sha.is_some());
     assert!(snap.frontend_bundle_present && snap.live_frontend_ok && !snap.live_frontend_degraded);
 }
 
@@ -189,14 +192,16 @@ fn provenance_prune_verify_cmds_scripts_and_cli_parsing_behave_deterministically
     }
     assert!(!scratch.exists());
 
-    // Provenance JSON with and without manager + empty vs populated cargo args
+    // Provenance JSON with and without tofu-db/manager + empty vs populated cargo args
     let srv = root.join("srv");
     let eng = root.join("eng");
     let sql = root.join("sql");
+    let db = root.join("tofu-db");
     let mgr = root.join("mgr");
     fs::write(&srv, b"server-bin").unwrap();
     fs::write(&eng, b"engine-bin").unwrap();
     fs::write(&sql, b"sql-bin").unwrap();
+    fs::write(&db, b"tofudb-bin").unwrap();
     fs::write(&mgr, b"mgr-bin").unwrap();
     let fe_info = json!({
         "manifestSha256": "a".repeat(64),
@@ -218,6 +223,7 @@ fn provenance_prune_verify_cmds_scripts_and_cli_parsing_behave_deterministically
         &srv,
         &eng,
         &sql,
+        Some(&db),
         Some(&mgr),
         &fe_info,
         &binding,
@@ -228,7 +234,11 @@ fn provenance_prune_verify_cmds_scripts_and_cli_parsing_behave_deterministically
     assert_eq!(prov["verified"], true);
     assert_eq!(prov["literalsChecked"], 12);
     assert_eq!(prov["verificationScope"], "own");
-    assert_eq!(prov["artifacts"].as_array().unwrap().len(), 5);
+    let prov_artifacts = prov["artifacts"].as_array().unwrap();
+    assert_eq!(prov_artifacts.len(), 6);
+    assert!(prov_artifacts
+        .iter()
+        .any(|a| a["role"] == "tofu-db" && a["sha256"] == sha256_bytes(b"tofudb-bin")));
     assert_eq!(prov["frontend"]["entryChunk"], "assets/index.js");
 
     let reused_prov = build_provenance_json(
@@ -238,6 +248,7 @@ fn provenance_prune_verify_cmds_scripts_and_cli_parsing_behave_deterministically
         &srv,
         &eng,
         &sql,
+        None,
         None,
         &fe_info,
         &binding,
@@ -334,6 +345,7 @@ fn provenance_prune_verify_cmds_scripts_and_cli_parsing_behave_deterministically
         "a".repeat(40).as_str(),
         "http://127.0.0.1:15000",
         "1".repeat(64).as_str(),
+        "6".repeat(64).as_str(),
         "2".repeat(64).as_str(),
         1234,
         "boot-1234567890",
@@ -354,6 +366,7 @@ fn provenance_prune_verify_cmds_scripts_and_cli_parsing_behave_deterministically
         "a".repeat(40).as_str(),
         "http://127.0.0.1:15000",
         "1".repeat(64).as_str(),
+        "6".repeat(64).as_str(),
         "2".repeat(64).as_str(),
         1234,
         "boot-1234567890",
@@ -470,15 +483,18 @@ fn verify_release_bytes_and_provenance_gate_honest_and_stale_artifacts() {
     let srv = root.join("tofu-server");
     let eng = root.join("tofu-engine");
     let sql = root.join("tofu-sql-authority");
+    let db = root.join("tofu-db");
     let mgr = root.join("tofu-manager");
     fs::write(&srv, b"same-multicall-bytes").unwrap();
     fs::write(&eng, b"same-multicall-bytes").unwrap();
     fs::write(&sql, b"sql-bytes").unwrap();
+    fs::write(&db, b"tofudb-bytes").unwrap();
     fs::write(&mgr, b"mgr-bytes").unwrap();
 
     let srv_sha = sha256_file(&srv).unwrap();
     let eng_sha = sha256_file(&eng).unwrap();
-    let multicall_plan = build_verify_plan_json(&srv, &srv_sha, &eng, &eng_sha, &sql, Some(&mgr));
+    let multicall_plan =
+        build_verify_plan_json(&srv, &srv_sha, &eng, &eng_sha, &sql, Some(&db), Some(&mgr));
     assert_eq!(
         multicall_plan["multicallLinks"].as_array().unwrap().len(),
         1
@@ -493,8 +509,19 @@ fn verify_release_bytes_and_provenance_gate_honest_and_stale_artifacts() {
         !multicall_argv.contains(&"tofu-core-rs"),
         "multicall engine must resolve via multicallLinks rather than standalone tofu-core-rs"
     );
+    assert!(
+        multicall_argv.contains(&"tofu-db"),
+        "tofu-db must be included in verify plan commandArgv when present"
+    );
+    assert_eq!(multicall_plan["artifacts"].as_array().unwrap().len(), 5);
+    assert!(multicall_plan["artifacts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|a| a["role"] == "tofu-db"));
 
-    let standalone_plan = build_verify_plan_json(&srv, &srv_sha, &eng, &"9".repeat(64), &sql, None);
+    let standalone_plan =
+        build_verify_plan_json(&srv, &srv_sha, &eng, &"9".repeat(64), &sql, None, None);
     assert!(standalone_plan["multicallLinks"]
         .as_array()
         .unwrap()
@@ -506,6 +533,7 @@ fn verify_release_bytes_and_provenance_gate_honest_and_stale_artifacts() {
         .filter_map(|v| v.as_str())
         .collect();
     assert!(standalone_argv.contains(&"tofu-core-rs"));
+    assert!(!standalone_argv.contains(&"tofu-db"));
     assert_eq!(standalone_plan["artifacts"].as_array().unwrap().len(), 3);
 
     // Stub verifier: honest pass
@@ -609,6 +637,7 @@ fn verify_release_bytes_and_provenance_gate_honest_and_stale_artifacts() {
         &srv,
         &eng,
         &sql,
+        Some(&db),
         Some(&mgr),
         &fe_info,
         &ByteBindingProof {
@@ -642,6 +671,7 @@ fn verify_release_bytes_and_provenance_gate_honest_and_stale_artifacts() {
         &srv,
         &eng,
         &sql,
+        Some(&db),
         Some(&mgr),
         &fe_info,
         &proof,
@@ -659,6 +689,14 @@ fn verify_release_bytes_and_provenance_gate_honest_and_stale_artifacts() {
         root,
     )
     .unwrap();
+    let written_receipt: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(slot_dir.join("deploy-receipt.json")).unwrap())
+            .unwrap();
+    let receipt_artifacts = written_receipt["build"]["artifacts"].as_array().unwrap();
+    assert!(
+        receipt_artifacts.iter().any(|a| a["role"] == "tofu-db"),
+        "deploy-receipt.json must attest tofu-db artifact"
+    );
 }
 
 #[test]
@@ -808,4 +846,205 @@ fn prune_stale_frontend_assets_keeps_current_and_previous_manifests_and_fails_cl
     let fail_closed_report = prune_stale_frontend_assets(root);
     assert_eq!(fail_closed_report.removed_files, 0);
     assert!(assets_dir.join("orphan-during-corrupt.js").is_file());
+}
+
+#[test]
+fn release_build_verify_cli_flushes_large_piped_stdout_json_without_truncation() {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    let script = repo_root.join("scripts/release_build_verify.cjs");
+    assert!(script.is_file(), "missing {}", script.display());
+
+    let head = std::process::Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(repo_root)
+        .output()
+        .unwrap();
+    assert!(head.status.success());
+    let revision = String::from_utf8_lossy(&head.stdout).trim().to_owned();
+
+    // Construct a 40-role plan referencing `tofu-server` (whose workspace closure
+    // lists ~40 crates) so both `derive` (exit 0) and `verify` (exit 7) emit >16KB
+    // of pretty-printed JSON over a non-TTY pipe. Previously `process.stdout.write`
+    // followed immediately by `process.exit(...)` truncated >8KB piped JSON.
+    let artifacts: Vec<serde_json::Value> = (0..40)
+        .map(|idx| {
+            json!({
+                "role": format!("server-copy-{idx:02}"),
+                "kind": "file",
+                "path": "target/release/tofu-server",
+            })
+        })
+        .collect();
+    let plan = json!({
+        "commandArgv": ["build", "--release", "-p", "tofu-server", "--bin", "tofu-server"],
+        "artifacts": artifacts,
+    });
+    let plan_str = plan.to_string();
+
+    let derive_out = std::process::Command::new("node")
+        .args([
+            script.to_string_lossy().as_ref(),
+            "derive",
+            "--project",
+            repo_root.to_string_lossy().as_ref(),
+            "--revision",
+            &revision,
+            "--plan-json",
+            &plan_str,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        derive_out.status.success(),
+        "derive failed: {}",
+        String::from_utf8_lossy(&derive_out.stderr)
+    );
+    assert!(
+        derive_out.stdout.len() > 16_384,
+        "expected >16KB JSON payload to exercise pipe flush, got {} bytes",
+        derive_out.stdout.len()
+    );
+    let derive_doc: serde_json::Value =
+        serde_json::from_slice(&derive_out.stdout).expect("piped derive JSON must not truncate");
+    assert_eq!(derive_doc.as_object().unwrap().len(), 40);
+
+    // Also verify non-zero exit path (`verify` exit 7 against an empty target-dir)
+    // flushes >16KB JSON cleanly before exiting.
+    let empty_target = tempfile::tempdir().unwrap();
+    let verify_out = std::process::Command::new("node")
+        .args([
+            script.to_string_lossy().as_ref(),
+            "verify",
+            "--project",
+            repo_root.to_string_lossy().as_ref(),
+            "--revision",
+            &revision,
+            "--target-dir",
+            empty_target.path().to_string_lossy().as_ref(),
+            "--plan-json",
+            &plan_str,
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(verify_out.status.code(), Some(7));
+    assert!(
+        verify_out.stdout.len() > 16_384,
+        "expected >16KB verify JSON payload, got {} bytes",
+        verify_out.stdout.len()
+    );
+    let verify_doc: serde_json::Value =
+        serde_json::from_slice(&verify_out.stdout).expect("piped verify JSON must not truncate");
+    assert_eq!(verify_doc["verified"], false);
+    assert_eq!(verify_doc["binaries"].as_array().unwrap().len(), 40);
+    assert_eq!(verify_doc["failures"].as_array().unwrap().len(), 40);
+}
+
+#[test]
+fn release_build_verify_derive_skips_historical_literals_moved_to_cfg_test_or_deleted() {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    let script = repo_root.join("scripts/release_build_verify.cjs");
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+
+    git(&["init"]);
+    git(&["config", "user.name", "Test"]);
+    git(&["config", "user.email", "test@example.com"]);
+    fs::create_dir_all(dir.join("src")).unwrap();
+    fs::write(
+        dir.join("src/lib.rs"),
+        "pub fn active_fn() -> &'static str { \"active sentinel literal kept across commits\" }\n",
+    )
+    .unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-m", "init"]);
+
+    fs::write(
+        dir.join("src/lib.rs"),
+        concat!(
+            "pub fn active_fn() -> &'static str { \"active sentinel literal kept across commits\" }\n",
+            "pub fn orphan_fn() -> &'static str { \"orphan literal later moved into cfg test\" }\n",
+            "pub fn deleted_fn() -> &'static str { \"deleted production literal no longer present\" }\n",
+        ),
+    )
+    .unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-m", "add orphan and deleted"]);
+
+    fs::write(
+        dir.join("src/lib.rs"),
+        concat!(
+            "pub fn active_fn() -> &'static str { \"active sentinel literal kept across commits\" }\n",
+            "pub fn live_fn() -> &'static str { \"live production literal added in head commit\" }\n",
+            "#[cfg(test)]\n",
+            "mod tests {\n",
+            "    pub fn orphan_fn() -> &'static str { \"orphan literal later moved into cfg test\" }\n",
+            "}\n",
+        ),
+    )
+    .unwrap();
+    git(&["add", "."]);
+    git(&[
+        "commit",
+        "-m",
+        "move orphan into cfg test and delete dead code",
+    ]);
+    let rev = git(&["rev-parse", "HEAD"]);
+
+    let probe = std::process::Command::new("node")
+        .args([
+            "-e",
+            "const { deriveRoleLiterals } = require(process.argv[1]);\
+             const out = deriveRoleLiterals(process.argv[2], ['src'], process.argv[3], 5);\
+             process.stdout.write(JSON.stringify(out.literals.map(x => x.literal)));",
+            script.to_string_lossy().as_ref(),
+            dir.to_string_lossy().as_ref(),
+            &rev,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        probe.status.success(),
+        "node probe failed: {}",
+        String::from_utf8_lossy(&probe.stderr)
+    );
+    let literals: Vec<String> = serde_json::from_slice(&probe.stdout).unwrap();
+    assert!(
+        literals.contains(&"live production literal added in head commit".to_owned()),
+        "missing live head literal: {literals:?}"
+    );
+    assert!(
+        literals.contains(&"active sentinel literal kept across commits".to_owned()),
+        "missing active ancestor literal: {literals:?}"
+    );
+    assert!(
+        !literals.contains(&"orphan literal later moved into cfg test".to_owned()),
+        "cfg(test) literal leaked from ancestor commit: {literals:?}"
+    );
+    assert!(
+        !literals.contains(&"deleted production literal no longer present".to_owned()),
+        "deleted literal leaked from ancestor commit: {literals:?}"
+    );
 }

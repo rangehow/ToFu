@@ -1361,7 +1361,7 @@ function _startBuildWatch() {
     catch (_e) { /* storage disabled — no-op */ }
   };
   window.addEventListener('pagehide', _persistLastActiveConv);
-  document.addEventListener('visibilitychange', () => {
+  const _onHidePersist = () => {
     // The Android shell-hide flip arrives as a synthetic visibilitychange
     // with document.visibilityState still 'visible' — persist on it too, so
     // a backgrounded-then-killed app still restores the last conversation.
@@ -1369,7 +1369,12 @@ function _startBuildWatch() {
         || runtimeScope.nativeVisibility?.isHidden() === true) {
       _persistLastActiveConv();
     }
-  });
+  };
+  if (runtimeScope.PageWakeCoordinator?.subscribe) {
+    runtimeScope.PageWakeCoordinator.subscribe(_onHidePersist);
+  } else {
+    document.addEventListener('visibilitychange', _onHidePersist);
+  }
 
   /* Resolve this tab's storage owner before any push subscriber is wired.
    * Conversation and folder invalidations compare
@@ -1437,7 +1442,7 @@ function _startBuildWatch() {
    * core/conversation_invalidation.js. */
   // ── Tab visibility: resume pending translations when user switches back ──
   let _translateResumeTimer = null;
-  document.addEventListener('visibilitychange', () => {
+  const _onTranslateVisible = () => {
     if (document.visibilityState === 'visible'
         && runtimeScope.nativeVisibility?.isHidden() !== true && activeConvId) {
       // Small delay to let the page settle after tab switch; coalesce repeated wakes.
@@ -1445,12 +1450,16 @@ function _startBuildWatch() {
       _translateResumeTimer = setTimeout(() => {
         _translateResumeTimer = null;
         if (activeConvId) {
-          console.log(`%c[Translate] 👁 Tab visible — checking pending translations for conv=${activeConvId.slice(0,8)}`, 'color:#8b5cf6');
           _resumePendingTranslations(activeConvId);
         }
       }, 500);
     }
-  });
+  };
+  if (runtimeScope.PageWakeCoordinator?.onWake) {
+    runtimeScope.PageWakeCoordinator.onWake(_onTranslateVisible);
+  } else {
+    document.addEventListener('visibilitychange', _onTranslateVisible);
+  }
 
   // ── Theme init ──
   applyTheme(_getCurrentTheme());

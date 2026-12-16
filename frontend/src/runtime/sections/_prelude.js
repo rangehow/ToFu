@@ -89,7 +89,6 @@ import { createModelGroupPolicy } from '../core/model-group';
 import { modelDisplayUnits } from '../core/model-display-fold';
 import { createRecentModelsController } from '../core/recent-models';
 import { createRoleAvatarIcons } from '../core/role-avatar-icons';
-import { createCookieCaptureConsentController } from '../core/cookie-capture-consent';
 import { createBuildWatchController } from '../core/build-watch-controller';
 import { toast as showUiToast } from '../ui';
 import {
@@ -97,11 +96,6 @@ import {
   createNativeVisibility,
 } from '../core/native-bridge';
 import { clientLogFlushBaseDelayMs, createClientLogFlushScheduler } from '../core/client-log-flush-scheduler';
-import {
-  crashContext, crashEnvironment, freezeEvidenceFromReport, installPageCrashInputs,
-  newPageInstanceId, startPageCrashJournal,
-} from '../core/page-crash-journal';
-import { browserSessionId } from '../core/page-crash-origin';
 import { TRANSLATION_CLAIMS } from '../core/translation-claim-registry';
 import {
   buildTurnSubmissionExtra,
@@ -165,15 +159,28 @@ import { createConversationSurfaceController } from '../conversation/application
 import { createAnimationFrameScheduler, createCoalescedRender } from '../conversation/ui/animation-frame-scheduler';
 import { entityRecordValues, entityRecordKeys, isPublishedEntityRecord } from '../core/entity-record';
 import { createConversationStartup } from '../conversation/application/conversation-startup';
-import {
-  createPendingResumePrompter,
-  pickPendingResumeTurn,
-} from '../conversation/application/pending-resume';
-import {
-  laterTurnsDiscardCommandId,
-  laterTurnsRefusal,
-  reviewLaterTurnsDiscard,
-} from '../conversation/application/later-turns-discard';
+const loadPendingResumeModule = () => import('../conversation/application/pending-resume');
+const loadLaterTurnsDiscardModule = () => import('../conversation/application/later-turns-discard');
+let _loadedLaterTurnsDiscard = null;
+async function ensureLaterTurnsDiscardModule() {
+  if (!_loadedLaterTurnsDiscard) _loadedLaterTurnsDiscard = await loadLaterTurnsDiscardModule();
+  return _loadedLaterTurnsDiscard;
+}
+async function reviewLaterTurnsDiscard(...args) {
+  const mod = await ensureLaterTurnsDiscardModule();
+  return mod.reviewLaterTurnsDiscard(...args);
+}
+function laterTurnsDiscardCommandId(...args) {
+  return _loadedLaterTurnsDiscard?.laterTurnsDiscardCommandId?.(...args) ?? createTurnCommandId();
+}
+async function laterTurnsRefusal(...args) {
+  const mod = await ensureLaterTurnsDiscardModule();
+  return mod.laterTurnsRefusal(...args);
+}
+async function pickPendingResumeTurn(...args) {
+  const mod = await loadPendingResumeModule();
+  return mod.pickPendingResumeTurn(...args);
+}
 import { createConversationProjectController, captureConversationProject, captureProjectStatus, projectStatusMatchesWorkspace, noteConversationProjectChoice, protectHydratingProjectSettings, withProjectHydration } from '../conversation/application/conversation-project';
 import { effectiveThinkingDepth, projectReasoningControl, THINKING_DEPTH_LABELS } from '../features/thinking-depth-policy';
 
@@ -904,18 +911,27 @@ const cookieCaptureConsentLifecycle = createLifecycleScope();
 cookieCaptureConsentLifecycle.listen(window, 'pagehide', (event) => {
   if (!event.persisted) cookieCaptureConsentLifecycle.destroy();
 });
-queueMicrotask(() => {
+// Post-paint lazy subscription for cookie-capture consent push prompts so boot pays zero bytes.
+const _startCookieCaptureConsent = () => {
   if (cookieCaptureConsentLifecycle.signal.aborted) return;
-  const controller = createCookieCaptureConsentController({
-    subscribe: (channel, taskId, handler) =>
-      pushSubscribe(channel, taskId, handler),
-    unsubscribe: (channel, taskId, handler) =>
-      pushUnsubscribe(channel, taskId, handler),
-    showToast: (message, kind) => showToast(message, kind),
-    translate: (key) => t(key),
-  });
-  cookieCaptureConsentLifecycle.add(() => controller.destroy());
-});
+  void import('../core/cookie-capture-consent').then(({ createCookieCaptureConsentController }) => {
+    if (cookieCaptureConsentLifecycle.signal.aborted) return;
+    const controller = createCookieCaptureConsentController({
+      subscribe: (channel, taskId, handler) =>
+        pushSubscribe(channel, taskId, handler),
+      unsubscribe: (channel, taskId, handler) =>
+        pushUnsubscribe(channel, taskId, handler),
+      showToast: (message, kind) => showToast(message, kind),
+      translate: (key) => t(key),
+    });
+    cookieCaptureConsentLifecycle.add(() => controller.destroy());
+  }).catch(() => {});
+};
+if (typeof requestAnimationFrame === 'function') {
+  requestAnimationFrame(_startCookieCaptureConsent);
+} else {
+  queueMicrotask(_startCookieCaptureConsent);
+}
 // Demand-loaded saved-Flow picker & catalogue: zero first-paint bytes until
 // the user opens the Flow menu or resumes a conversation with a custom Flow.
 let _loadedOrchestrationFlowPicker = null;
@@ -1203,42 +1219,51 @@ const conversationStartup = createConversationStartup({
   },
 });
 const initActiveTasks = () => conversationStartup.initialize();
-/* Restart batch-resume prompt (pending-resume.ts owns the policy; this is the
- * retained bridge): after a server stop interrupted in-flight generations,
- * offer one dialog to resume them instead of per-conversation "继续" clicks.
- * Copy resolves through literal t('…') keys so check_i18n_usage sees them. */
-const pendingResumePrompter = createPendingResumePrompter({
-  loadPending: async () => {
-    const data = await Api.conversations.pendingResume();
-    return data && typeof data === 'object' ? data : null;
-  },
-  dismiss: (conversationIds) => (
-    Api.conversations.dismissPendingResume(conversationIds)
-  ),
-  showChoice: (config) => showChoice(config),
-  resumeConversation: (conversationId) => (
-    _resumeInterruptedConversationById(conversationId)
-  ),
-  openConversation: (conversationId) => {
-    if (typeof loadConversation === 'function') loadConversation(conversationId);
-  },
-  notify: (message) => {
-    if (typeof showToast === 'function') showToast(message, 'success');
-  },
-  copy: {
-    title: () => t('pendingResume.title'),
-    message: (count) => t('pendingResume.message', { count }),
-    resumeAll: (count) => t('pendingResume.resumeAll', { count }),
-    later: () => t('pendingResume.later'),
-    resumedToast: (count) => t('pendingResume.resumedToast', { count }),
-    conversationLabel: (conversation) => (
-      String(conversation?.title || '').trim() || t('toast.untitledConv')
-    ),
-  },
-  warn: (message, error) => { console.warn(message, error); },
-});
+/* Restart batch-resume prompt (pending-resume.ts owns the policy; loaded lazily
+ * only when maybeShow() runs after boot, paying zero initial bundle bytes). */
+let _pendingResumePrompterPromise = null;
+function _ensurePendingResumePrompter() {
+  if (!_pendingResumePrompterPromise) {
+    _pendingResumePrompterPromise = loadPendingResumeModule().then(({ createPendingResumePrompter }) => (
+      createPendingResumePrompter({
+        loadPending: async () => {
+          const data = await Api.conversations.pendingResume();
+          return data && typeof data === 'object' ? data : null;
+        },
+        dismiss: (conversationIds) => (
+          Api.conversations.dismissPendingResume(conversationIds)
+        ),
+        showChoice: (config) => showChoice(config),
+        resumeConversation: (conversationId) => (
+          _resumeInterruptedConversationById(conversationId)
+        ),
+        openConversation: (conversationId) => {
+          if (typeof loadConversation === 'function') loadConversation(conversationId);
+        },
+        notify: (message) => {
+          if (typeof showToast === 'function') showToast(message, 'success');
+        },
+        copy: {
+          title: () => t('pendingResume.title'),
+          message: (count) => t('pendingResume.message', { count }),
+          resumeAll: (count) => t('pendingResume.resumeAll', { count }),
+          later: () => t('pendingResume.later'),
+          resumedToast: (count) => t('pendingResume.resumedToast', { count }),
+          conversationLabel: (conversation) => (
+            String(conversation?.title || '').trim() || t('toast.untitledConv')
+          ),
+        },
+        warn: (message, error) => { console.warn(message, error); },
+      })
+    )).catch((error) => {
+      _pendingResumePrompterPromise = null;
+      throw error;
+    });
+  }
+  return _pendingResumePrompterPromise;
+}
 runtimeScope.PendingResume = Object.freeze({
-  maybeShow: () => pendingResumePrompter.maybeShow(),
+  maybeShow: () => _ensurePendingResumePrompter().then((prompter) => prompter.maybeShow()),
 });
 const modelCapabilityTaxonomy = createModelCapabilityTaxonomy();
 const {

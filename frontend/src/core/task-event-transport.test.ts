@@ -17,6 +17,7 @@ describe('canonical push-first task event transport', () => {
     delete (featureRegistry as Record<string, unknown>).pushUnsubscribe;
     delete (featureRegistry as Record<string, unknown>).pushIsConnected;
     delete (featureRegistry as Record<string, unknown>).pushOnReconnect;
+    delete (featureRegistry as Record<string, unknown>).pushOnStatusChange;
     delete (featureRegistry as Record<string, unknown>).ConversationTurnStore;
   });
 
@@ -117,5 +118,69 @@ describe('canonical push-first task event transport', () => {
     reconnectListener();
     await taskPromise;
     expect(readPage).toHaveBeenCalledTimes(2);
+  });
+
+  it('arms fallback polling immediately when PushHub drops mid-flight and cancels it on reconnect', async () => {
+    let connected = true;
+    const statusListeners = new Set<(up: boolean) => void>();
+    const reconnectListeners = new Set<() => void>();
+    const setConnected = (up: boolean): void => {
+      if (connected === up) return;
+      connected = up;
+      for (const fn of statusListeners) fn(up);
+      if (up) for (const fn of reconnectListeners) fn();
+    };
+    (featureRegistry as Record<string, unknown>).pushSubscribe = vi.fn();
+    (featureRegistry as Record<string, unknown>).pushUnsubscribe = vi.fn();
+    (featureRegistry as Record<string, unknown>).pushIsConnected = () => connected;
+    (featureRegistry as Record<string, unknown>).pushOnReconnect = vi.fn((fn: () => void) => {
+      reconnectListeners.add(fn);
+      return () => reconnectListeners.delete(fn);
+    });
+    (featureRegistry as Record<string, unknown>).pushOnStatusChange = vi.fn((fn: (up: boolean) => void) => {
+      statusListeners.add(fn);
+      return () => statusListeners.delete(fn);
+    });
+
+    const state: TaskPushState = {};
+    const readPage = vi.fn()
+      .mockResolvedValueOnce(Response.json({ ok: true, status: 'running', done: false, events: [], next_cursor: 0 }))
+      .mockResolvedValueOnce(Response.json({ ok: true, status: 'running', done: false, events: [], next_cursor: 0 }))
+      .mockResolvedValueOnce(Response.json({ ok: true, status: 'done', done: true, events: [], next_cursor: 1 }));
+
+    const taskPromise = observePushFirstTask({
+      channel: 'paper',
+      taskId: 'paper-drop-1',
+      fallbackIntervalMs: 500,
+      state,
+      isCurrent: () => true,
+      readPage,
+      onPage: (page, cursor) => {
+        const replay = ingestTaskReplayPage(state, page, () => true, cursor);
+        return { nextCursor: replay.nextCursor, settled: replay.done };
+      },
+    });
+
+    // Starts connected -> zero timers armed.
+    await vi.advanceTimersByTimeAsync(0);
+    expect(readPage).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
+
+    // Mid-flight push drop -> fallback timer MUST be armed immediately so observer never hangs.
+    setConnected(false);
+    expect(vi.getTimerCount()).toBe(1);
+
+    await vi.advanceTimersByTimeAsync(500);
+    expect(readPage).toHaveBeenCalledTimes(2);
+    // Still disconnected -> arms next fallback timer.
+    expect(vi.getTimerCount()).toBe(1);
+
+    // Push recovers -> cancels fallback timer and reconciles once -> settles.
+    setConnected(true);
+    await taskPromise;
+    expect(readPage).toHaveBeenCalledTimes(3);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(statusListeners.size).toBe(0);
+    expect(reconnectListeners.size).toBe(0);
   });
 });

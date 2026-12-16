@@ -170,6 +170,8 @@
 !/scripts/forward_proxy_response_close_guard.cjs
 !/scripts/check_chassis_guardrails.mjs
 !/scripts/check_chassis_guardrails.test.mjs
+!/scripts/check_frontend_responsiveness_invariants.mjs
+!/scripts/frontend_responsiveness_gate.mjs
 # debug/ = standalone scratch scripts (never imported by the app); tracked
 # *.log already ignored below, this covers the .json/.png/.md/.html too.
 # NOTE: contents-level (/debug/*), NOT dir-level (/debug/) — git never descends

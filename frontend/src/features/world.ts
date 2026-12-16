@@ -62,10 +62,16 @@ type OpenAtQuestion = (conversationId: string, question: { turnId: string; ordin
 type AnswerPorts = (conversationId: string, turnId: string,
   options?: { deferDisplayTranslation?: boolean }) => ChoicePorts;
 
+let activeWorldPage: ReturnType<typeof mountWorld> | null = null;
+
 export function openWorld(): void {
   // Arriving in the office (the classic top bar's link, an address or the landing) makes it the landing view.
   rememberLanding('world');
   if (hasMountedWorkspace('world')) { showWorkspace('world'); return; }
+  if (activeWorldPage) {
+    activeWorldPage.dispose();
+    activeWorldPage = null;
+  }
   const legacy = featureRegistry as unknown as Record<string, any>;
   if (legacy.paperMode) legacy.exitPaperMode?.();
   if (legacy.imageGenMode) legacy.exitImageGenMode?.();
@@ -122,7 +128,12 @@ export function openWorld(): void {
     },
     // The dock is the body's data-conversation-dock (01-workspace-dock.css places the column from it).
     dock: mode => {
-      if (!leaving) document.body.dataset.conversationDock = mode;
+      if (!leaving) {
+        document.body.dataset.conversationDock = mode;
+        if (mode === 'chat') {
+          (readLiveRuntimeBinding('flushDeferredPresence') as (() => void) | undefined)?.();
+        }
+      }
     },
     setDockWide: wide => {
       if (leaving) return;
@@ -162,16 +173,21 @@ export function openWorld(): void {
     push: pushPort(),
   };
   page = mountWorld(root, shell);
+  activeWorldPage = page;
   // The dock belongs to the office: leaving it leaves no dock behind in the next workspace.
   mountWorkspacePage(() => {
     leaving = true;
     cancelPendingReveal();
+    if (activeWorldPage === page) activeWorldPage = null;
     page?.dispose();
     delete document.body.dataset.conversationDock;
     delete document.body.dataset.dockWide;
     const open = handoff;
     handoff = null;
     open?.();
+    queueMicrotask(() => {
+      (readLiveRuntimeBinding('flushDeferredPresence') as (() => void) | undefined)?.();
+    });
   }, page.route);
 }
 (featureRegistry as unknown as Record<string, unknown>).openWorld = openWorld;

@@ -98,4 +98,27 @@ describe('backend-unavailable transport gate', () => {
     expect(failure).toBeInstanceOf(ApiError);
     expect((failure as ApiError).code).toBe('network');
   });
+
+  it('coalesces concurrent signal-bearing GETs without aborting remaining waiters', async () => {
+    let resolveFetch!: (response: Response) => void;
+    const fetchMock = vi.fn(() => new Promise<Response>((resolve) => {
+      resolveFetch = resolve;
+    }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const a = new AbortController();
+    const b = new AbortController();
+    const reqA = request('/api/v4/router', { coalesce: true, signal: a.signal });
+    const reqB = request('/api/v4/router', { coalesce: true, signal: b.signal });
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    a.abort(new DOMException('caller a left', 'AbortError'));
+    await expect(reqA).rejects.toMatchObject({ name: 'AbortError' });
+
+    resolveFetch(new Response(JSON.stringify({ ok: true, availability: 'available' }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    }));
+    await expect(reqB).resolves.toEqual({ ok: true, availability: 'available' });
+  });
 });

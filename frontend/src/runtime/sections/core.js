@@ -287,9 +287,22 @@ function scrollChatToBottom() {
 function _updateScrollToBottomBtn() {
   document.getElementById("scrollToBottomBtn")?.classList.toggle("visible", !isNearBottom(120));
 }
+let _scrollToBottomBtnFrame = 0;
+function _scheduleScrollToBottomBtnUpdate() {
+  if (typeof requestAnimationFrame !== "function") {
+    _updateScrollToBottomBtn();
+    return;
+  }
+  if (_scrollToBottomBtnFrame) return;
+  _scrollToBottomBtnFrame = requestAnimationFrame(() => {
+    _scrollToBottomBtnFrame = 0;
+    _updateScrollToBottomBtn();
+  });
+}
 if (typeof window !== "undefined") {
   runtimeScope.scrollChatToBottom = scrollChatToBottom;
   runtimeScope._updateScrollToBottomBtn = _updateScrollToBottomBtn;
+  runtimeScope._scheduleScrollToBottomBtnUpdate = _scheduleScrollToBottomBtnUpdate;
 }
 
 function getToolRoundsFromMsg(msg) {

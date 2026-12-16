@@ -42,4 +42,16 @@ describe('office commons', () => {
       expect(piece.y + piece.h).toBeLessThanOrEqual(area.y + area.h);
     }
   });
+
+  it('rejects non-finite or undersized areas and bounds pathological dimensions', () => {
+    expect(furnishArea({ x: 0, y: 0, w: NaN, h: 300 }, 1)).toEqual([]);
+    expect(furnishArea({ x: 0, y: 0, w: Infinity, h: 300 }, 1)).toEqual([]);
+    expect(furnishArea({ x: 0, y: 0, w: 50, h: 50 }, -7)).toEqual([]);
+    const huge = furnishArea({ x: 0, y: 0, w: 1e9, h: 1e9 }, 0);
+    expect(huge.length).toBeGreaterThan(0);
+    expect(huge.length).toBeLessThan(100_000);
+    for (const piece of huge) {
+      expect(Number.isFinite(piece.x) && Number.isFinite(piece.y)).toBe(true);
+    }
+  });
 });

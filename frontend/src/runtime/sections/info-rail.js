@@ -341,11 +341,21 @@
    * rail appearing). The pane height changes with the window and composer.
    * Resizes are measured before the frame paints; structure changes take a
    * pass coalesced to the next frame; nothing runs on scroll. */
+  /* Matches `@container chatpane (min-width: 1056px)` in 23-reading-context-rail.css. */
+  const _RAIL_VISIBLE_MIN_WIDTH_PX = 1056;
   let _railTracksScheduled = false;
   let _railTracksObserved = [];
   let _railTracksRO = null;
-  let _railTracksMO = null;
   let _railTracksHadVisible = false;
+  /* Per-container IntersectionObserver tracking which turns intersect the
+   * viewport so only the 1-3 visible rounds (plus the single covering host
+   * above the viewport top) receive `data-tctx-in-view="true"` (lifting
+   * content-visibility: auto). Every other off-screen turn keeps
+   * content-visibility: auto untouched. */
+  const _railContainerIO = new WeakMap();
+  const _railVisibleTurns = new WeakMap();
+  const _railObservedTurns = new WeakSet();
+  const _railActiveInViewHosts = new WeakMap();
   /* The length last written per track: a fractional px value does not
    * round-trip through the CSSOM serializer, so compare with the write. */
   const _railTrackLength = new WeakMap();
@@ -354,6 +364,86 @@
     if (_railTrackLength.get(rail) === length) return;
     _railTrackLength.set(rail, length);
     rail.style.height = length === null ? '' : length + 'px';
+  }
+
+  function _syncVisibleRailHosts(cont) {
+    const visible = _railVisibleTurns.get(cont);
+    const desired = new Set();
+    if (visible && visible.size > 0) {
+      let firstVisible = null;
+      for (const turn of visible) {
+        if (!turn.isConnected) {
+          visible.delete(turn);
+          continue;
+        }
+        if (turn.dataset?.hasContextRail === 'true') desired.add(turn);
+        if (!firstVisible || (firstVisible.compareDocumentPosition(turn) & Node.DOCUMENT_POSITION_PRECEDING)) {
+          firstVisible = turn;
+        }
+      }
+      if (firstVisible && firstVisible.dataset?.hasContextRail !== 'true') {
+        for (let prev = firstVisible.previousElementSibling; prev; prev = prev.previousElementSibling) {
+          if (prev.dataset?.hasContextRail === 'true') {
+            desired.add(prev);
+            break;
+          }
+        }
+      }
+    }
+    if (desired.size === 0) {
+      // First paint before IntersectionObserver delivers initial entries:
+      // keep only the latest railed turn active so the tail rail paints cleanly.
+      const railed = cont.querySelectorAll('.message[data-has-context-rail="true"]');
+      if (railed.length > 0) desired.add(railed[railed.length - 1]);
+    }
+    let prevActive = _railActiveInViewHosts.get(cont);
+    if (!prevActive) {
+      prevActive = new Set();
+      _railActiveInViewHosts.set(cont, prevActive);
+    }
+    let changed = false;
+    for (const host of prevActive) {
+      if (!desired.has(host)) {
+        if (host.isConnected && 'tctxInView' in host.dataset) delete host.dataset.tctxInView;
+        prevActive.delete(host);
+        changed = true;
+      }
+    }
+    for (const host of desired) {
+      if (!prevActive.has(host)) {
+        if (host.dataset.tctxInView !== 'true') host.dataset.tctxInView = 'true';
+        prevActive.add(host);
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
+  function _ensureContainerIntersectionObserver(cont) {
+    if (typeof IntersectionObserver !== 'function') return null;
+    let io = _railContainerIO.get(cont);
+    if (!io) {
+      const visibleSet = new Set();
+      _railVisibleTurns.set(cont, visibleSet);
+      io = new IntersectionObserver((entries) => {
+        for (let i = 0; i < entries.length; i += 1) {
+          const entry = entries[i];
+          if (entry.isIntersecting) visibleSet.add(entry.target);
+          else visibleSet.delete(entry.target);
+        }
+        if (_syncVisibleRailHosts(cont)) _scheduleRailTracks();
+      }, { root: cont, rootMargin: '120px 0px' });
+      _railContainerIO.set(cont, io);
+    }
+    const turns = cont.querySelectorAll('.conversation-turn');
+    for (let i = 0; i < turns.length; i += 1) {
+      const turn = turns[i];
+      if (!_railObservedTurns.has(turn)) {
+        _railObservedTurns.add(turn);
+        io.observe(turn);
+      }
+    }
+    return io;
   }
 
   /* Writes only track lengths, the pane height and paint state, none of
@@ -367,18 +457,36 @@
       _railTracksHadVisible = false;
       return;
     }
+    const hasIO = typeof IntersectionObserver === 'function';
     let anyLive = false;
     const plan = [];
     for (const cont of containers) {
       const paneClientH = cont.clientHeight;
       if (paneClientH <= 0) continue;
+      const railVisible = cont.clientWidth >= _RAIL_VISIBLE_MIN_WIDTH_PX;
+      const nextRailVisible = railVisible ? 'true' : 'false';
+      const writeRailVisible = cont.dataset.railVisible !== nextRailVisible;
       const paneHeight = paneClientH + 'px';
       const writePaneH = cont.style.getPropertyValue('--tctx-pane-h') !== paneHeight;
       const hidden = [];
       const live = [];
-      for (const rail of cont.querySelectorAll('.turn-ctx')) {
-        if (rail.hidden || rail.offsetParent === null) hidden.push(rail);
-        else live.push(rail);
+      if (!railVisible) {
+        for (const rail of cont.querySelectorAll('.turn-ctx')) hidden.push(rail);
+      } else {
+        if (hasIO) {
+          _ensureContainerIntersectionObserver(cont);
+          _syncVisibleRailHosts(cont);
+        }
+        for (const rail of cont.querySelectorAll('.turn-ctx')) {
+          if (rail.hidden) {
+            hidden.push(rail);
+            continue;
+          }
+          const host = rail.parentElement;
+          if (hasIO && host && host.dataset?.tctxInView !== 'true') continue;
+          if (rail.offsetParent === null) hidden.push(rail);
+          else live.push(rail);
+        }
       }
       if (live.length) anyLive = true;
       const transcript = live.length ? cont.querySelector('.chat-inner') : null;
@@ -391,11 +499,12 @@
         const end = Math.max(transcript.getBoundingClientRect().bottom,
           contR.top + cont.clientTop + paneClientH - cont.scrollTop);
         /* Pre-index the next visible railed sibling per host in one linear pass
-         * (querySelectorAll preserves DOM order), eliminating O(N^2) sibling scans
-         * while preserving exact per-lane sibling boundaries. */
+         * across all railed hosts in this container so in-view tracks end cleanly
+         * at the next railed round even when that next round is still off-screen. */
         const nextHostByHost = new Map();
         const lastHostByLane = new Map();
-        for (const rail of live) {
+        for (const rail of cont.querySelectorAll('.turn-ctx')) {
+          if (rail.hidden) continue;
           const host = rail.parentElement;
           const lane = host?.parentElement;
           if (!host || !lane) continue;
@@ -440,10 +549,11 @@
             length: Math.max(0, nextTop - rail.getBoundingClientRect().top) };
         });
       }
-      plan.push({ cont, paneHeight, writePaneH, hidden, tracks });
+      plan.push({ cont, paneHeight, writePaneH, nextRailVisible, writeRailVisible, hidden, tracks });
     }
     _railTracksHadVisible = anyLive;
     for (const item of plan) {
+      if (item.writeRailVisible) item.cont.dataset.railVisible = item.nextRailVisible;
       if (item.writePaneH) item.cont.style.setProperty('--tctx-pane-h', item.paneHeight);
       for (const rail of item.hidden) {
         /* Fold mode / empty rail: drop its track so a re-granted rail
@@ -489,42 +599,12 @@
     _scheduleRailTracks();
   }
 
-  function _onRailTrackMutations(mutations) {
-    if (!_railTracksHadVisible) {
-      let relevant = false;
-      for (let i = 0; i < mutations.length; i += 1) {
-        const m = mutations[i];
-        if (m.type === 'attributes') {
-          const el = m.target;
-          if (el && el.nodeType === 1 && (
-            el.classList?.contains('turn-ctx')
-            || (m.attributeName === 'hidden' && !el.hidden && el.querySelector?.('.turn-ctx:not([hidden])'))
-          )) {
-            relevant = true;
-            break;
-          }
-        } else if (m.type === 'childList') {
-          for (let j = 0; j < m.addedNodes.length; j += 1) {
-            const n = m.addedNodes[j];
-            if (n.nodeType !== 1) continue;
-            if (n.classList?.contains('turn-ctx')
-                || (n.childElementCount > 0 && n.querySelector?.('.turn-ctx:not([hidden])'))) {
-              relevant = true;
-              break;
-            }
-          }
-          if (relevant) break;
-        }
-      }
-      if (!relevant) return;
-    }
-    _scheduleRailTracks();
-  }
-
   /* chat-inner's box changes with streaming growth and every content resize;
    * the chat container's with the window, sidebar, drawer and composer (the
    * pane height). Track writes never change these observed boxes, so the
-   * observer cannot self-feed. */
+   * observer cannot self-feed. Explicit commit notifications
+   * (`runtimeScope.scheduleRailTracks`) replace the old subtree MutationObserver
+   * on `.chat-container` so streaming tokens never wake a DOM mutation scan. */
   function _observeRailTrackLayout() {
     if (typeof ResizeObserver === 'undefined') return;
     const nodes = [];
@@ -532,6 +612,7 @@
       nodes.push(c);
       const inner = c.querySelector('.chat-inner');
       if (inner) nodes.push(inner);
+      _ensureContainerIntersectionObserver(c);
     });
     const same = nodes.length === _railTracksObserved.length
       && nodes.every((n, i) => n === _railTracksObserved[i]);
@@ -540,18 +621,6 @@
     else _railTracksRO = new ResizeObserver(_onRailTrackResize);
     _railTracksObserved = nodes;
     nodes.forEach((n) => _railTracksRO.observe(n));
-    /* A new absolute rail (or a hidden rail becoming populated) need not
-     * resize chat-inner. Watch structure/visibility, never our own style or
-     * class writes, so reconciliation also gets one coalesced pass. The
-     * observer shares the resize observer's rebinding lifecycle. */
-    if (typeof MutationObserver !== 'undefined') {
-      if (_railTracksMO) _railTracksMO.disconnect();
-      else _railTracksMO = new MutationObserver(_onRailTrackMutations);
-      nodes.filter((n) => n.classList.contains('chat-container')).forEach((n) => {
-        _railTracksMO.observe(n, { childList: true, subtree: true,
-          attributes: true, attributeFilter: ['hidden', 'open'] });
-      });
-    }
   }
 
   function _scheduleRailTracks() {
@@ -883,6 +952,7 @@
   runtimeScope.updateTurnCtxTodos = updateTurnCtxTodos;
   runtimeScope.activateTurnCtxConversation = activateTurnCtxConversation;
   runtimeScope.readLiveTurnCtxTodos = () => _liveTodos.slice();
+  runtimeScope.scheduleRailTracks = _scheduleRailTracks;
 
   /* Browser lifecycle: clicks (delegated), one boot pass, and the resize /
    * mutation observers (re)bound by every pass for layout changes. Scrolling

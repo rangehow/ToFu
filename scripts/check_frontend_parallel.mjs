@@ -66,6 +66,7 @@ function buildCheckTasks({ includeUnit, only }) {
     { name: 'check:note-presentation', cmd: nodeBin, args: ['scripts/gen_system_note_presentation.mjs', '--check'] },
     { name: 'check:note-parity', cmd: nodeBin, args: ['scripts/check_note_presentation_parity.mjs'] },
     { name: 'check:rich-response-contract', cmd: nodeBin, args: ['frontend/scripts/generate-rich-response.mjs', '--check'] },
+    { name: 'check:responsiveness-invariants', cmd: nodeBin, args: ['scripts/check_frontend_responsiveness_invariants.mjs'] },
   ];
 
   if (only && only.size > 0) {

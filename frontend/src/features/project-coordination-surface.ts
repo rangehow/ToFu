@@ -16,6 +16,7 @@ import { createRouterResourceCharter, type RouterResourceCharterControl } from '
 import { createCoordinatorConversationId } from './coordinator-conversation-id';
 import type { ProjectCoordinationPorts } from './project-coordination';
 import type { CoordinationBinding } from '../api/project-coordination.generated';
+import { getSharedPageWakeCoordinator } from '../core/page-wake-coordinator';
 import '../styles/application/33-project-coordination.css';
 
 // Sidebar and Worker chats need only the summary, not the board view.
@@ -242,8 +243,7 @@ export function createProjectCoordinationSurface(ports: {
   function recoverBinding() {
     if (document.visibilityState !== 'hidden' && !recover()) unreadInView?.();
   }
-  window.addEventListener('online', recoverBinding);
-  document.addEventListener('visibilitychange', recoverBinding);
+  const stopWake = getSharedPageWakeCoordinator().onWake(recoverBinding, { immediate: true });
   // Painted facts carry no language, so a switch repaints the row and the board in the new one.
   const repaintLanguage = () => { rendered = ''; renderedBoard = ''; void refresh(true); };
   window.addEventListener('tofu:language-change', repaintLanguage);
@@ -675,8 +675,7 @@ export function createProjectCoordinationSurface(ports: {
   return { refresh, recover, coordinatorId, observeProgress, destroy() {
     alive = false; generation++; flight?.abort(); flight = null; pending = false; unreadInView = null;
     dropBoardCard();
-    window.removeEventListener('online', recoverBinding);
-    document.removeEventListener('visibilitychange', recoverBinding);
+    stopWake();
     window.removeEventListener('tofu:language-change', repaintLanguage);
     unsubscribe?.(); coordinatorByPath.clear(); settled = undefined; confirmedCoordinator = ''; boardListeners.clear();
     ports.sidebar.replaceChildren(); ports.canvas.replaceChildren();

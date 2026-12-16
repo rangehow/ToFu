@@ -35,6 +35,40 @@ pub const PUSH_SERVER_RELEASE_CLOSE_CODE: u16 = 1001;
 pub const WEBSOCKET_MAX_MESSAGE_BYTES: usize = 64 * 1024;
 /// WebSocket endpoint path.
 pub const PUSH_PATH: &str = "/api/push";
+/// Negotiated WebSocket subprotocol for `/api/push`.
+pub const PUSH_SUBPROTOCOL: &str = "tofu.push.v1";
+/// Subprotocol prefix carrying the session-bound same-origin proof (never echoed).
+pub const PUSH_ORIGIN_PROOF_PREFIX: &str = "tofu.origin-proof.";
+
+/// Select the negotiated `/api/push` subprotocol from `Sec-WebSocket-Protocol`.
+/// Echoes only [`PUSH_SUBPROTOCOL`], never any `tofu.origin-proof.*` entry.
+pub fn select_push_subprotocol(headers: &http::HeaderMap) -> Option<String> {
+    headers
+        .get_all(http::header::SEC_WEBSOCKET_PROTOCOL)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .any(|value| value.trim() == PUSH_SUBPROTOCOL)
+        .then(|| PUSH_SUBPROTOCOL.to_owned())
+}
+
+/// Extract a hex-encoded `tofu.origin-proof.<hex>` token from `Sec-WebSocket-Protocol`.
+pub fn extract_push_origin_proof(headers: &http::HeaderMap) -> Option<&str> {
+    headers
+        .get_all(http::header::SEC_WEBSOCKET_PROTOCOL)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .map(str::trim)
+        .find_map(|token| {
+            let proof = token.strip_prefix(PUSH_ORIGIN_PROOF_PREFIX)?;
+            if proof.len() == 64 && proof.bytes().all(|b| b.is_ascii_hexdigit()) {
+                Some(proof)
+            } else {
+                None
+            }
+        })
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct PushTiming {
@@ -263,5 +297,47 @@ fn handle_client_frame(
             handle.enqueue_control(Arc::from(Value::Object(pong).to_string()));
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use http::header::HeaderValue;
+
+    #[test]
+    fn select_subprotocol_echoes_only_push_v1_never_origin_proof() {
+        let proof = "a".repeat(64);
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            http::header::SEC_WEBSOCKET_PROTOCOL,
+            HeaderValue::from_str(&format!(
+                "{PUSH_SUBPROTOCOL}, {PUSH_ORIGIN_PROOF_PREFIX}{proof}"
+            ))
+            .unwrap(),
+        );
+        assert_eq!(
+            select_push_subprotocol(&headers).as_deref(),
+            Some(PUSH_SUBPROTOCOL)
+        );
+        assert_eq!(extract_push_origin_proof(&headers), Some(proof.as_str()));
+
+        let mut proof_only = http::HeaderMap::new();
+        proof_only.insert(
+            http::header::SEC_WEBSOCKET_PROTOCOL,
+            HeaderValue::from_str(&format!("{PUSH_ORIGIN_PROOF_PREFIX}{proof}")).unwrap(),
+        );
+        assert_eq!(select_push_subprotocol(&proof_only), None);
+        assert_eq!(extract_push_origin_proof(&proof_only), Some(proof.as_str()));
+    }
+
+    #[test]
+    fn extract_origin_proof_rejects_malformed_tokens() {
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            http::header::SEC_WEBSOCKET_PROTOCOL,
+            HeaderValue::from_static("tofu.push.v1, tofu.origin-proof.not-hex"),
+        );
+        assert_eq!(extract_push_origin_proof(&headers), None);
     }
 }

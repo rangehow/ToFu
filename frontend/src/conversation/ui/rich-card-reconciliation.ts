@@ -52,7 +52,13 @@ function ensureScrollTracker(doc: Document): Set<HTMLElement> {
   return tracked;
 }
 
-const PROGRAMMATIC_SCROLL_SELECTOR = 'pre, textarea';
+/** Register an element whose scroll position was mutated programmatically without a scroll event. */
+export function noteScrolledElement(element: HTMLElement | null | undefined): void {
+  if (!element || !element.isConnected) return;
+  const tracked = ensureScrollTracker(element.ownerDocument);
+  if (element.scrollTop !== 0 || element.scrollLeft !== 0) tracked.add(element);
+  else tracked.delete(element);
+}
 
 function explicitIdentityKey(element: Element): string | null {
   const isCmdBlock = element.classList.contains('ptool-cmd-block');
@@ -551,33 +557,32 @@ function captureReaderState(
   }
   const scrolled: Array<{ element: HTMLElement; top: number; left: number }> = [];
   if (preserveScroll) {
+    // Only inspect elements that actually received a passive capture `scroll`
+    // event (or called noteScrolledElement). Reading scrollTop/scrollLeft on
+    // unscrolled roots or <pre>/<textarea> leaves forces a synchronous layout
+    // flush on every single reconciled card during streaming and switching.
     const tracked = ensureScrollTracker(document);
-    let seen: Set<HTMLElement> | null = null;
-    const record = (element: HTMLElement): void => {
-      const top = element.scrollTop;
-      const left = element.scrollLeft;
-      if (top !== 0 || left !== 0) {
-        if (!seen) seen = new Set<HTMLElement>();
-        if (!seen.has(element)) {
-          seen.add(element);
-          scrolled.push({ element, top, left });
-        }
-      }
-    };
-    record(root);
     if (tracked.size > 0) {
+      let seen: Set<HTMLElement> | null = null;
+      const record = (element: HTMLElement): void => {
+        const top = element.scrollTop;
+        const left = element.scrollLeft;
+        if (top !== 0 || left !== 0) {
+          if (!seen) seen = new Set<HTMLElement>();
+          if (!seen.has(element)) {
+            seen.add(element);
+            scrolled.push({ element, top, left });
+          }
+        }
+      };
       for (const element of tracked) {
         if (!element.isConnected) {
           tracked.delete(element);
           continue;
         }
-        if (root.contains(element)) record(element);
+        if (element === root || root.contains(element)) record(element);
       }
     }
-    // Also check intrinsic scrollable leaf elements (`pre, textarea`) so
-    // programmatic scrollTop mutations without a browser scroll event survive.
-    const candidates = root.querySelectorAll<HTMLElement>(PROGRAMMATIC_SCROLL_SELECTOR);
-    for (let i = 0; i < candidates.length; i += 1) record(candidates[i]);
   }
   if (!focused && !selected && scrolled.length === 0) return () => {};
   return () => {

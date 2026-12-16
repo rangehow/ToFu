@@ -3,6 +3,32 @@
  * Durable rosters scope session status rows; transient cards enrich, never hide,
  * model/clock/tool receipts. No transport, routing, timers or durable writes.
  */
+import {
+  SWARM_ACTIVE_PHASES,
+  SWARM_QUEUED_PHASES,
+  isSwarmAdmissionWait,
+  swarmAgentBrief,
+  swarmAgentPhaseLabel,
+  swarmAgentStatus,
+  swarmAgentWaitLabel,
+  swarmLaunchFailure,
+  swarmLaunchReceipt,
+  swarmRoundIsActive,
+  swarmRoundStatusIsActive,
+  type SwarmLabelText,
+} from './swarm-launch-summary';
+
+export {
+  swarmAgentBrief,
+  swarmAgentPhaseLabel,
+  swarmAgentWaitLabel,
+  swarmLaunchFailure,
+  swarmLaunchReceipt,
+  swarmRoundIsActive,
+  swarmRoundStatusIsActive,
+  type SwarmLabelText,
+};
+
 type Row = Record<string, any>;
 const row = (value: unknown): Row => value && typeof value === 'object'
   && !Array.isArray(value) ? value as Row : {};
@@ -11,128 +37,15 @@ const rows = (value: unknown): Row[] => Array.isArray(value)
 const terminal = (status: unknown): boolean => [
   'done', 'completed', 'failed', 'error', 'aborted', 'cancelled', 'canceled', 'interrupted',
 ].includes(String(status ?? ''));
-
-/* A worker's own chat loop forwards its PHASE values (packages/tofu-core-rs/src,
- * chat domain) beside the swarm's words; each is evidence of a running worker. */
-const forwardedChatPhases = [
-  'llm_thinking', 'tool_exec', 'waiting_model', 'stream_stalled', 'executor_queued',
-  'working', 'compacting', 'todo_continuation', 'intent_stall_nudge',
-  'tool_history_restored', 'tool_authority',
-];
-const activePhases = new Set([
-  'running', 'starting', 'thinking', 'tool_use', 'writing', 'searching',
-  'coding', 'analyzing', 'retrying', ...forwardedChatPhases,
-]);
-const queuedPhases = new Set(['pending', 'queued', 'waiting']);
-
-const admissionWait = (agent: Row): boolean => queuedPhases.has(String(agent.status || ''))
-  && ['capacity', 'dependencies'].includes(agent.waitReason);
-
-/** Phase-only start frames are worker evidence, never still-queued stubs. */
-function agentStatus(agent: Row): string {
-  const status = String(agent.status || '');
-  if (terminal(status)) return status === 'completed' ? 'done' : status;
-  if (status === 'stalled') return status;
-  if (admissionWait(agent)) return 'pending';
-  if (activePhases.has(status) || activePhases.has(String(agent.phase || ''))) return 'running';
-  if (queuedPhases.has(status) || (!status && queuedPhases.has(agent.phase))) return 'pending';
-  return status || 'unknown';
-}
-
-/** A non-admitted worker is not idle by choice; show the evidenced blocker. */
-export function swarmAgentWaitLabel(agent: Row,
-  tt: (key: string, fallback: string) => string): string {
-  if (agentStatus(agent) !== 'pending') return '';
-  if (agent.waitReason === 'dependencies') return tt('swarm.wait.dependencies', 'Waiting for prerequisites');
-  if (agent.waitReason === 'capacity') return tt('swarm.wait.capacity', 'Waiting for capacity');
-  return tt('swarm.wait.pending', 'Waiting to start');
-}
-
-export type SwarmLabelText = (key: string, fallback: string,
-  args?: Readonly<Record<string, string | number>>) => string;
-
-const phaseWords: Readonly<Record<string, readonly [string, string]>> = {
-  thinking: ['swarm.phase.thinking', 'Thinking…'],
-  llm_thinking: ['swarm.phase.thinking', 'Thinking…'],
-  writing: ['swarm.phase.writing', 'Writing…'],
-  tool_use: ['swarm.phase.tool_use', 'Using tools'],
-  tool_exec: ['swarm.phase.tool_use', 'Using tools'],
-  searching: ['swarm.phase.searching', 'Searching…'],
-  coding: ['swarm.phase.coding', 'Coding…'],
-  analyzing: ['swarm.phase.analyzing', 'Analyzing…'],
-  retrying: ['swarm.phase.retrying', 'Retrying…'],
-  waiting_model: ['swarm.phase.waitingModel', 'Waiting for model…'],
-  stream_stalled: ['swarm.phase.streamStalled', 'Model output stalled'],
-  compacting: ['swarm.phase.compacting', 'Compacting context…'],
-  executor_queued: ['swarm.wait.capacity', 'Waiting for capacity'],
-};
-
-/** One status word per agent state for every surface that names it. The same
- * state arrives in two vocabularies (the swarm's `tool_use`, the forwarded
- * `tool_exec`), so both read as one word, and an unknown live phase reads as
- * plain work: a raw phase value never reaches the reader. Terminal status
- * outranks a phase stranded at a live value. */
-export function swarmAgentPhaseLabel(agent: Row, tt: SwarmLabelText): string {
-  const status = agentStatus(agent);
-  if (status === 'done') return tt('swarm.phase.complete', 'Complete');
-  if (status === 'failed' || status === 'error') return tt('swarm.phase.failed', 'Failed');
-  if (status === 'interrupted') return tt('swarm.phase.interrupted', 'Interrupted by restart');
-  if (['aborted', 'cancelled', 'canceled'].includes(status)) return tt('swarm.phase.aborted', 'Cancelled');
-  if (status === 'stalled') {
-    // The backend judged this agent silent; its measured silence says why.
-    const silent = Math.round(Number(agent.stallSilentSeconds));
-    return silent > 0
-      ? tt('swarm.phase.stalledSilent', 'Stalled · silent {seconds}s', { seconds: silent })
-      : tt('swarm.phase.stalled', 'Stalled');
-  }
-  if (status === 'pending') return swarmAgentWaitLabel(agent, tt);
-  if (status !== 'running') return tt('swarm.phase.noResult', 'No result');
-  const [key, fallback] = phaseWords[String(agent.phase || '')] ?? ['swarm.phase.running', 'Working…'];
-  return tt(key, fallback);
-}
-
-/** What an agent does, as readers see it before opening its full instructions:
- * the instruction's opening line. Cards and the dock share this one brief. */
-export function swarmAgentBrief(objective: unknown): string {
-  return String(objective ?? '').trim().split('\n', 1)[0].trim();
-}
+const activePhases = SWARM_ACTIVE_PHASES;
+const queuedPhases = SWARM_QUEUED_PHASES;
+const admissionWait = isSwarmAdmissionWait;
+const agentStatus = swarmAgentStatus;
 
 /** Log identity is display-only; routing continues to use the canonical spec ID. */
 export function swarmAgentLogId(agent: Row): string {
   const id = String(agent.id || agent.agentId || '');
   return id ? `agent-${agent.role || 'general'}-${id}` : '';
-}
-
-export function swarmLaunchReceipt(round: Row): Row {
-  try {
-    const payload = row(typeof round.toolContent === 'string'
-      ? JSON.parse(round.toolContent) : round.toolContent);
-    if (Array.isArray(payload.agents)) return payload;
-    if (payload.contractVersion !== 'tofu.tool-result/v2'
-        && !(payload.contractVersion === undefined && typeof payload.summary === 'string')) return {};
-    return rows(payload.items).find(item => Array.isArray(item.agents)) ?? {};
-  } catch { return {}; }
-}
-
-/** Launch errors are persisted tool evidence, not an empty running swarm.
- * Do not invent a roster from requested agents: launch may fail before admission.
- */
-export function swarmLaunchFailure(round: Row): string {
-
-  if (round.toolName !== 'spawn_agents' && !round._swarm) return '';
-  if (swarmLaunchReceipt(round).agents?.length || row(round._swarmSnapshot).agents?.length) return '';
-  const raw = typeof round.toolContent === 'string' ? round.toolContent.trim() : '';
-  if (/^Swarm tool error:/i.test(raw)) return raw;
-  try {
-    const payload = row(typeof round.toolContent === 'string' ? JSON.parse(raw) : round.toolContent);
-    if (payload.status === 'error' || payload.isError === true) {
-      const detail = payload.summary || payload.error;
-      if (typeof detail === 'string') return detail;
-    }
-  } catch { /* Plain error text remains the legacy authority. */ }
-  if (round.status === 'error' || round.status === 'failed') return raw || String(round.error || '');
-  const failure = rows(round.results).find(result => result.isError === true);
-  return failure ? String(failure.error || failure.text || failure.snippet || '') : '';
 }
 
 /** Missing run evidence is unbound; an execution id is only a legacy lookup alias. */
@@ -197,20 +110,6 @@ export function swarmLaunchSelection(rounds: readonly Row[], frame: Row): SwarmL
     ? { kind: 'matched', round: unbound[0] } : { kind: 'ambiguous' };
   if (scoped.some(round => ended(round) && matchesRun(round))) return { kind: 'ended' };
   return { kind: 'absent' };
-}
-
-const activeRoundStatuses = new Set(['searching', 'executing', 'running', 'pending', 'queued']);
-
-/** Canonical in-flight tool-round statuses for swarm launch rows. */
-export function swarmRoundStatusIsActive(status: unknown): boolean {
-  return activeRoundStatuses.has(String(status ?? '').toLowerCase());
-}
-
-/** Launch-tool completion is not child completion; UI-only flags may be absent. */
-export function swarmRoundIsActive(round: Row, agents: Row[]): boolean {
-  if (swarmLaunchFailure(round) || row(round._swarmSnapshot).settled || round._swarmEndTime) return false;
-  return Boolean(round._swarmActive || round._asyncRunning || swarmRoundStatusIsActive(round.status)
-    || agents.some(agent => ['running', 'pending'].includes(agentStatus(agent))));
 }
 
 export function swarmRoundNeedsRecovery(round: Row): boolean {

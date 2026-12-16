@@ -231,6 +231,26 @@ export function createSurfaceLaneReconciler(ports: SurfaceReconcilerPorts) {
 
   let commitHasVisibleContextRail = false;
   let commitHasVisibleLaterBoundary = false;
+  let railHostInner: HTMLElement | null = null;
+  let railHostContainer: HTMLElement | null = null;
+  const syncTurnContextRailHost = (active: boolean): void => {
+    const nextInner = root.closest<HTMLElement>('.chat-inner');
+    const nextContainer = root.closest<HTMLElement>('.chat-container');
+    if (railHostInner && railHostInner !== nextInner && 'turnContextRailActive' in railHostInner.dataset) {
+      delete railHostInner.dataset.turnContextRailActive;
+    }
+    if (railHostContainer && railHostContainer !== nextContainer && 'turnContextRailActive' in railHostContainer.dataset) {
+      delete railHostContainer.dataset.turnContextRailActive;
+    }
+    railHostInner = nextInner;
+    railHostContainer = nextContainer;
+    for (const host of [nextInner, nextContainer]) {
+      if (!host) continue;
+      if (active) setStableData(host, 'turnContextRailActive', 'true');
+      else if ('turnContextRailActive' in host.dataset) delete host.dataset.turnContextRailActive;
+    }
+  };
+  let lastRailSignature = '';
 
   const renderBlockBoundary = (
     content: HTMLElement,
@@ -503,9 +523,18 @@ export function createSurfaceLaneReconciler(ports: SurfaceReconcilerPorts) {
       if (commitHasVisibleContextRail) {
         turnContextRailConversationId = viewModel.conversationId;
       }
-      setStableData(root, 'turnContextRail', turnContextRailConversationId === viewModel.conversationId
-        ? 'present' : contextTrackDemand(mainLaneEvidence));
+      const railState = turnContextRailConversationId === viewModel.conversationId
+        ? 'present' : contextTrackDemand(mainLaneEvidence);
+      setStableData(root, 'turnContextRail', railState);
+      syncTurnContextRailHost(railState !== 'absent');
       setStableData(root, 'hasLaterContent', String(commitHasVisibleLaterBoundary));
+      const railSignature = `${viewModel.conversationId}:${railState}:${mountedTurnIds.length}:${commitHasVisibleContextRail ? 1 : 0}`;
+      if (railSignature !== lastRailSignature) {
+        lastRailSignature = railSignature;
+        const scheduleRailTracks = (root.ownerDocument.defaultView as
+          (Window & { scheduleRailTracks?: () => void }) | null)?.scheduleRailTracks;
+        scheduleRailTracks?.();
+      }
     });
     options.onCommit?.(mountedTurnIds);
   };
@@ -550,6 +579,10 @@ export function createSurfaceLaneReconciler(ports: SurfaceReconcilerPorts) {
       narrationChoices.clear();
     },
     clearDomState() {
+      syncTurnContextRailHost(false);
+      railHostInner = null;
+      railHostContainer = null;
+      lastRailSignature = '';
       laneTurnContainers.clear();
       mountedTurnIds = [];
       clearBlockWindows();

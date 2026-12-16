@@ -486,6 +486,12 @@ export function createSurfaceTurnRenderer(
     const noContext = !Array.from(contextCard.children).some(child =>
       !(child as HTMLElement).hidden && hasRenderableContent(child as HTMLElement));
     if (contextRail.hidden !== noContext) contextRail.hidden = noContext;
+    if (noContext) {
+      if ('hasContextRail' in turnNode.dataset) delete turnNode.dataset.hasContextRail;
+      if ('tctxInView' in turnNode.dataset) delete turnNode.dataset.tctxInView;
+    } else {
+      setStableData(turnNode, 'hasContextRail', 'true');
+    }
 
     placeAt(turnNode, avatar, 0);
     placeAt(turnNode, content, 1);

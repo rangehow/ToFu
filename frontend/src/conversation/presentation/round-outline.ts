@@ -18,7 +18,7 @@ import { effectiveGatewayToolArgs } from './execution-gateway';
 import { isNativeProgramGateway } from './program-gateway-presentation';
 import { summarizeProgramBatch, type ProgramBatchSummary } from './program-batch-presentation';
 
-import { swarmLaunchFailure } from './swarm-agent-presentation';
+import { swarmLaunchFailure } from './swarm-launch-summary';
 
 type RecordValue = Readonly<Record<string, unknown>>;
 const record = (value: unknown): RecordValue => value !== null

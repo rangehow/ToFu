@@ -605,20 +605,50 @@ pub fn validate_board_call_rules(p: &Value) -> Result<Value, RpcError> {
                 "read does not accept summary or expected_revision",
             ));
         }
-        if args.contains_key("tasks") && !args.contains_key("summary") {
-            return Err(crate::error::value(
-                "summary is required for a complete replacement; use changes for a partial update",
-            ));
+        if args.contains_key("tasks") {
+            if !args.contains_key("summary") {
+                return Err(crate::error::value(
+                    "summary is required for a complete replacement; use changes for a partial update",
+                ));
+            }
+            if args.contains_key("changes")
+                || args.contains_key("prune_terminal")
+                || args.contains_key("prune_statuses")
+                || args.contains_key("prune_orphaned_dispatches")
+            {
+                return Err(crate::error::value(
+                    "tasks complete replacement cannot be combined with changes or prune flags",
+                ));
+            }
         }
-        if args.contains_key("remove_titles") && !args.contains_key("tasks") {
-            return Err(crate::error::value(
-                "remove_titles is only for a complete replacement using tasks",
-            ));
-        }
-        if args
+        let has_changes = args
             .get("changes")
             .and_then(Value::as_array)
-            .is_some_and(Vec::is_empty)
+            .is_some_and(|a| !a.is_empty());
+        let has_removals = args
+            .get("remove_titles")
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty());
+        let has_prune_terminal = args
+            .get("prune_terminal")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let has_prune_statuses = args
+            .get("prune_statuses")
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty());
+        let has_prune_orphans = args
+            .get("prune_orphaned_dispatches")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let has_any_patch_op = has_changes
+            || has_removals
+            || has_prune_terminal
+            || has_prune_statuses
+            || has_prune_orphans;
+        if !args.contains_key("read")
+            && !args.contains_key("tasks")
+            && !has_any_patch_op
             && !args.contains_key("summary")
         {
             return Err(crate::error::value(
@@ -673,6 +703,19 @@ pub fn plan_check_blockers(p: &Value) -> Result<Value, RpcError> {
         }
         let kind = blocker.get("kind").and_then(Value::as_str).unwrap_or("");
         if kind == "active_dispatch" || kind == "blocked_by_dependency" {
+            // Only validate newly added or modified assignment blockers on open
+            // rows: an existing row carrying forward its prior stale/expired
+            // assignment blocker (e.g., while editing its progress note or
+            // closing/pruning other rows) must never trap the board update.
+            let carried_unchanged = previous.iter().any(|prev| {
+                prev.as_object().is_some_and(|pobj| {
+                    pobj.get("title").and_then(Value::as_str) == Some(title)
+                        && pobj.get("blocker") == Some(blocker)
+                })
+            });
+            if carried_unchanged {
+                continue;
+            }
             checks.push(json!({
                 "title": title,
                 "kind": kind,
@@ -1483,12 +1526,31 @@ mod tests {
                 "summary is required for a complete replacement; use changes for a partial update"
             ))
         );
+        // Patch mode allows remove_titles, prune_terminal, prune_statuses, and prune_orphaned_dispatches.
         assert_eq!(
             validate_board_call_rules(
                 &json!({"arguments": {"remove_titles": ["A"], "changes": []}, "blocker_payloads": payloads})
             ),
+            Ok(Value::Bool(true))
+        );
+        assert_eq!(
+            validate_board_call_rules(
+                &json!({"arguments": {"prune_terminal": true}, "blocker_payloads": payloads})
+            ),
+            Ok(Value::Bool(true))
+        );
+        assert_eq!(
+            validate_board_call_rules(
+                &json!({"arguments": {"prune_orphaned_dispatches": true}, "blocker_payloads": payloads})
+            ),
+            Ok(Value::Bool(true))
+        );
+        assert_eq!(
+            validate_board_call_rules(
+                &json!({"arguments": {"tasks": [], "summary": "x", "prune_terminal": true}, "blocker_payloads": payloads})
+            ),
             Err(crate::error::value(
-                "remove_titles is only for a complete replacement using tasks"
+                "tasks complete replacement cannot be combined with changes or prune flags"
             ))
         );
         assert_eq!(
@@ -1506,13 +1568,18 @@ mod tests {
             "value_error"
         );
 
-        // plan_check_blockers
+        // plan_check_blockers: validates newly added assignment blockers, skips carried-over stale blockers & closed rows.
         let checks = plan_check_blockers(&json!({
             "tasks": [
                 {"title": "T1", "status": "pending", "blocker": {"kind": "active_dispatch", "assignmentId": "a1"}},
-                {"title": "T2", "status": "pending", "blocker": {"kind": "blocked_by_dependency", "assignmentId": "a2", "revision": 3}}
+                {"title": "T2", "status": "pending", "blocker": {"kind": "blocked_by_dependency", "assignmentId": "a2", "revision": 3}},
+                {"title": "Legacy", "status": "in_progress", "progress": "note updated", "blocker": {"kind": "active_dispatch", "assignmentId": "a-expired"}},
+                {"title": "Closed", "status": "completed"}
             ],
-            "previous": [],
+            "previous": [
+                {"title": "Legacy", "status": "in_progress", "progress": "old note", "blocker": {"kind": "active_dispatch", "assignmentId": "a-expired"}},
+                {"title": "Closed", "status": "in_progress", "blocker": {"kind": "active_dispatch", "assignmentId": "a-dead"}}
+            ],
             "blocker_payloads": payloads,
             "pending_help": "help"
         }))

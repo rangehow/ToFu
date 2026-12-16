@@ -53488,6 +53488,98 @@ paths:
       - bearerAuth:
         - conversations
       x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/project/coordination/progress/prune:
+    post:
+      operationId: api_v1_project_brain_v4_project_coordinator_progress_prune_post
+      tags:
+      - project
+      summary: Prune finished, orphaned, or named tasks off the Coordinator task board while preserving task history
+      description: ''
+      parameters: []
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      ok:
+                        type: boolean
+                        const: false
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+                description: Generic projected product JSON success. Data preserves the domain JSON value.
+                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
+                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads
+                  and empty responses retain their declared boundaries.
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not Found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '409':
+          description: Conflict
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Too Many Requests
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+            X-RateLimit-Remaining-Requests:
+              schema:
+                type: integer
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      security:
+      - bearerAuth:
+        - conversations
+      x-tofu-http-response-contract: tofu.api/v4
   /api/v4/project/coordination/deliverables:
     get:
       operationId: api_v1_project_brain_v4_project_lead_deliverables_read_6_get

@@ -1,0 +1,1544 @@
+//! Owner-facing 1-click Coordinator task-board hygiene & prune route:
+//! `POST /api/v4/project/coordination/progress/prune`.
+//!
+//! Enforces explicit `owner_id` + default-deny scope authz (`conversations`),
+//! verifies Worker liveness against canonical `worker_job.active.list`,
+//! `project.worker.assignment.v1`, and `project.dispatch` (never dropping or
+//! cancelling genuinely live running workers), writes durable task history into
+//! `PROGRESS_HISTORY_NAMESPACE`, commits the pruned head atomically via CAS
+//! `record.put`, and notifies `PushHub` (`coordinator_progress`).
+
+use super::*;
+use tofu_contracts::project_dispatch::{DispatchDocument, CUTOVER_FORMAT, LEGACY_NAMESPACE};
+use tofu_project::dispatch_repo_ext::seg_key;
+use tofu_turn_lifecycle::commitments::merge_commitments;
+use tofu_turn_lifecycle::progress::{build_translation, stored_translations};
+use tofu_turn_lifecycle::task_history::{
+    apply_board, is_indexed, plan_transition_in_memory, progress_head_key as canonical_head_key,
+    scope_prefix,
+};
+
+const WORKER_ASSIGNMENT_NAMESPACE: &str = "project.worker.assignment.v1";
+
+#[derive(Debug)]
+struct PruneRequest {
+    project: String,
+    prune_completed: bool,
+    prune_cancelled: bool,
+    prune_orphaned_dispatches: bool,
+    cancel_stale_in_progress: bool,
+    remove_titles: Vec<String>,
+    summary: Option<String>,
+}
+
+fn parse_optional_bool(obj: &Map<String, Value>, field: &str) -> Result<bool, String> {
+    match obj.get(field) {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(_) => Err(format!("{field} must be a boolean")),
+    }
+}
+
+fn parse_prune_request(obj: &Map<String, Value>) -> Result<PruneRequest, String> {
+    const ALLOWED: [&str; 7] = [
+        "path",
+        "prune_completed",
+        "prune_cancelled",
+        "prune_orphaned_dispatches",
+        "cancel_stale_in_progress",
+        "remove_titles",
+        "summary",
+    ];
+    for key in obj.keys() {
+        if !ALLOWED.contains(&key.as_str()) {
+            return Err(format!("Unexpected field: {key}"));
+        }
+    }
+    let raw_path = obj
+        .get("path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "path is required".to_owned())?;
+    if raw_path.chars().count() > 4096 {
+        return Err("path must contain 1–4096 characters".to_owned());
+    }
+    let project = normalize_project_path(raw_path);
+    if project.is_empty() {
+        return Err("path is required".to_owned());
+    }
+    let prune_completed = parse_optional_bool(obj, "prune_completed")?;
+    let prune_cancelled = parse_optional_bool(obj, "prune_cancelled")?;
+    let prune_orphaned_dispatches = parse_optional_bool(obj, "prune_orphaned_dispatches")?;
+    let cancel_stale_in_progress = parse_optional_bool(obj, "cancel_stale_in_progress")?;
+
+    let mut remove_titles = Vec::new();
+    if let Some(raw_titles) = obj.get("remove_titles") {
+        let Some(arr) = raw_titles.as_array() else {
+            return Err("remove_titles must be an array of strings".to_owned());
+        };
+        for item in arr {
+            let Some(title) = item.as_str() else {
+                return Err("remove_titles entries must be strings".to_owned());
+            };
+            let trimmed = title.trim();
+            if trimmed.is_empty() || trimmed.contains(['\r', '\n']) {
+                return Err(
+                    "remove_titles entries must be non-empty single-line strings".to_owned(),
+                );
+            }
+            remove_titles.push(trimmed.to_owned());
+        }
+    }
+
+    let summary = match obj.get("summary") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() || trimmed.contains(['\r', '\n']) || trimmed.chars().count() > 240
+            {
+                return Err(
+                    "summary must be a non-empty single-line string (<=240 chars)".to_owned(),
+                );
+            }
+            Some(trimmed.to_owned())
+        }
+        Some(_) => return Err("summary must be a string".to_owned()),
+    };
+
+    if !prune_completed
+        && !prune_cancelled
+        && !prune_orphaned_dispatches
+        && !cancel_stale_in_progress
+        && remove_titles.is_empty()
+    {
+        return Err(
+            "Specify at least one prune option (prune_completed, prune_cancelled, prune_orphaned_dispatches, cancel_stale_in_progress) or non-empty remove_titles"
+                .to_owned(),
+        );
+    }
+
+    Ok(PruneRequest {
+        project,
+        prune_completed,
+        prune_cancelled,
+        prune_orphaned_dispatches,
+        cancel_stale_in_progress,
+        remove_titles,
+        summary,
+    })
+}
+
+struct LiveAssignmentSnapshot {
+    /// Assignment IDs backed by a genuinely live Worker job right now.
+    live_assignment_ids: HashSet<String>,
+    /// Assignment IDs verified as non-live (terminal or missing live Worker job).
+    orphaned_or_terminal_ids: HashSet<String>,
+    /// Task keys explicitly linked via `boardTaskKeys` to a live assignment.
+    live_task_keys: HashSet<String>,
+    /// Task keys explicitly linked via `boardTaskKeys` to an orphaned assignment.
+    orphaned_task_keys: HashSet<String>,
+}
+
+async fn load_live_assignment_snapshot(
+    routes: &NativeRoutes,
+    owner: i64,
+    project: &str,
+    binding: &CoordinationBinding,
+) -> Result<LiveAssignmentSnapshot, RouteStorageError> {
+    // Fail closed if live worker jobs cannot be queried: never falsely classify a
+    // genuinely live Worker as orphaned on a transient storage failure.
+    let active_jobs_val = routes
+        .query(
+            "worker_job.active.list",
+            Map::from_iter([
+                ("user_id".to_owned(), Value::from(owner)),
+                (
+                    "task_kinds".to_owned(),
+                    json!(["conversation-attempt", "conversation-plan"]),
+                ),
+            ]),
+        )
+        .await?;
+    let mut active_by_task = HashSet::new();
+    let mut active_by_conv = HashSet::new();
+    if let Some(jobs) = active_jobs_val.as_array() {
+        for job in jobs {
+            if let Some(tid) = job
+                .get("task_id")
+                .or_else(|| job.get("taskId"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                active_by_task.insert(tid.to_owned());
+            }
+            if let Some(cid) = job
+                .get("conversation_id")
+                .or_else(|| job.get("conversationId"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                active_by_conv.insert(cid.to_owned());
+            }
+        }
+    }
+
+    let mut live_assignment_ids = HashSet::new();
+    let mut orphaned_or_terminal_ids = HashSet::new();
+    let mut live_task_keys = HashSet::new();
+    let mut orphaned_task_keys = HashSet::new();
+    let mut waiting_deps_rows: Vec<(String, Vec<String>, Vec<String>)> = Vec::new();
+
+    // 1. Paginated scan of canonical `project.worker.assignment.v1`.
+    let mut after_key: Option<String> = None;
+    loop {
+        let mut q = Map::from_iter([
+            (
+                "namespace".to_owned(),
+                Value::String(WORKER_ASSIGNMENT_NAMESPACE.to_owned()),
+            ),
+            ("user_id".to_owned(), Value::from(owner)),
+            ("limit".to_owned(), Value::from(200)),
+        ]);
+        if let Some(ref cursor) = after_key {
+            q.insert("after_key".to_owned(), Value::String(cursor.clone()));
+        }
+        let page = routes
+            .query("record.list", q)
+            .await?
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let page_len = page.len();
+        let last_key = page
+            .last()
+            .and_then(|e| e.get("key").and_then(Value::as_str))
+            .map(str::to_owned);
+        for entry in page {
+            let Some(val) = entry.get("value").and_then(Value::as_object) else {
+                continue;
+            };
+            let row_proj = val
+                .get("project_path")
+                .or_else(|| val.get("projectPath"))
+                .and_then(Value::as_str)
+                .map(normalize_project_path)
+                .unwrap_or_default();
+            let parent_conv = val
+                .get("parent_conversation_id")
+                .or_else(|| val.get("parentConversationId"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if row_proj != project && parent_conv != binding.conversation_id {
+                continue;
+            }
+            let Some(aid) = val
+                .get("assignment_id")
+                .or_else(|| val.get("assignmentId"))
+                .and_then(Value::as_str)
+                .or_else(|| entry.get("key").and_then(Value::as_str))
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+            else {
+                continue;
+            };
+            let conv_id = val
+                .get("worker_conversation_id")
+                .or_else(|| val.get("workerConversationId"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let task_id = val
+                .get("task_id")
+                .or_else(|| val.get("taskId"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let status = val.get("status").and_then(Value::as_str).unwrap_or("");
+            let board_keys: Vec<String> = val
+                .get("boardTaskKeys")
+                .or_else(|| val.get("board_task_keys"))
+                .or_else(|| val.get("taskKeys"))
+                .or_else(|| val.get("task_keys"))
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            let has_live_job = (!task_id.is_empty() && active_by_task.contains(task_id))
+                || (!conv_id.is_empty() && active_by_conv.contains(conv_id));
+            if has_live_job {
+                live_assignment_ids.insert(aid);
+                for key in board_keys {
+                    live_task_keys.insert(key);
+                }
+            } else if status == "waiting_dependencies" {
+                let deps: Vec<String> = val
+                    .get("depends_on")
+                    .or_else(|| val.get("dependsOn"))
+                    .or_else(|| val.get("dependencies"))
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                waiting_deps_rows.push((aid, deps, board_keys));
+            } else {
+                orphaned_or_terminal_ids.insert(aid);
+                if matches!(
+                    status,
+                    "running"
+                        | "active"
+                        | "queued"
+                        | "pending"
+                        | "failed"
+                        | "cancelled"
+                        | "aborted"
+                        | "revoked"
+                        | "rejected"
+                ) {
+                    for key in board_keys {
+                        orphaned_task_keys.insert(key);
+                    }
+                }
+            }
+        }
+        if page_len < 200 {
+            break;
+        }
+        match last_key {
+            Some(k) if after_key.as_deref() != Some(k.as_str()) => after_key = Some(k),
+            _ => break,
+        }
+    }
+
+    // 2. Canonical `project.dispatch` (`assignments` segmented / direct / legacy).
+    let dispatch_records = load_dispatch_records_for_prune(routes, owner, project).await;
+    for row in dispatch_records {
+        let Some(aid) = row
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+        else {
+            continue;
+        };
+        let req = &row["request"];
+        let recipient_id = req["recipientId"].as_str().unwrap_or("");
+        let revoked = row["grant"]["revoked"].as_bool().unwrap_or(false);
+        let attempt_task_id = row["execution"]["attemptId"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(|id| format!("conversation-attempt:{id}"));
+        let board_keys: Vec<String> = req
+            .get("boardTaskKeys")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let has_live_job = !revoked
+            && (attempt_task_id
+                .as_deref()
+                .is_some_and(|tid| active_by_task.contains(tid))
+                || (!recipient_id.is_empty() && active_by_conv.contains(recipient_id)));
+        if has_live_job {
+            live_assignment_ids.insert(aid);
+            for key in board_keys {
+                live_task_keys.insert(key);
+            }
+        } else {
+            orphaned_or_terminal_ids.insert(aid);
+            for key in board_keys {
+                orphaned_task_keys.insert(key);
+            }
+        }
+    }
+
+    // Resolve `waiting_dependencies`: keep live if ANY upstream dependency is live;
+    // otherwise classify as orphaned.
+    for (aid, deps, board_keys) in waiting_deps_rows {
+        if deps.iter().any(|dep| live_assignment_ids.contains(dep)) {
+            live_assignment_ids.insert(aid);
+            for key in board_keys {
+                live_task_keys.insert(key);
+            }
+        } else {
+            orphaned_or_terminal_ids.insert(aid);
+            for key in board_keys {
+                orphaned_task_keys.insert(key);
+            }
+        }
+    }
+
+    Ok(LiveAssignmentSnapshot {
+        live_assignment_ids,
+        orphaned_or_terminal_ids,
+        live_task_keys,
+        orphaned_task_keys,
+    })
+}
+
+async fn load_dispatch_records_for_prune(
+    routes: &NativeRoutes,
+    owner: i64,
+    project: &str,
+) -> Vec<Value> {
+    let head = routes
+        .query(
+            "project.dispatch.get",
+            Map::from_iter([
+                ("user_id".to_owned(), json!(owner)),
+                ("project_path".to_owned(), json!(project)),
+                ("collection".to_owned(), json!("head")),
+                ("id".to_owned(), json!("root")),
+            ]),
+        )
+        .await
+        .ok()
+        .unwrap_or(Value::Null);
+    let segmented = matches!(
+        head["value"]["state"]["phase"].as_str(),
+        Some("copied" | "ready")
+    );
+    let mut records = Vec::new();
+    if segmented {
+        let mut after_id: Option<String> = None;
+        loop {
+            let mut q = Map::from_iter([
+                ("user_id".to_owned(), json!(owner)),
+                ("project_path".to_owned(), json!(project)),
+                ("collection".to_owned(), json!("indexes")),
+                ("prefix".to_owned(), json!("assignments:order:")),
+                ("reverse".to_owned(), json!(true)),
+                ("limit".to_owned(), json!(200)),
+            ]);
+            if let Some(ref cursor) = after_id {
+                q.insert("after_key".to_owned(), json!(cursor));
+            }
+            let page = routes
+                .query("project.dispatch.list", q)
+                .await
+                .ok()
+                .and_then(|v| v.as_array().cloned())
+                .unwrap_or_default();
+            let page_len = page.len();
+            let last_key = page
+                .last()
+                .and_then(|e| e.get("key").and_then(Value::as_str))
+                .map(str::to_owned);
+            let ids: Vec<(String, String)> = page
+                .iter()
+                .filter_map(|entry| {
+                    let id = entry["value"]["id"].as_str().filter(|s| !s.is_empty())?;
+                    Some((id.to_owned(), seg_key(id)))
+                })
+                .collect();
+            if !ids.is_empty() {
+                let mut batch_payloads = Vec::with_capacity(ids.len() * 2);
+                for (id, hashed) in &ids {
+                    batch_payloads.push(Map::from_iter([
+                        ("user_id".to_owned(), json!(owner)),
+                        ("project_path".to_owned(), json!(project)),
+                        ("collection".to_owned(), json!("assignments")),
+                        ("id".to_owned(), json!(id)),
+                    ]));
+                    batch_payloads.push(Map::from_iter([
+                        ("user_id".to_owned(), json!(owner)),
+                        ("project_path".to_owned(), json!(project)),
+                        ("collection".to_owned(), json!("assignments")),
+                        ("id".to_owned(), json!(hashed)),
+                    ]));
+                }
+                let batch_results = routes
+                    .query_many("project.dispatch.get", batch_payloads)
+                    .await
+                    .ok();
+                let mut iter = batch_results.into_iter().flatten();
+                for (id, hashed) in &ids {
+                    let direct = iter.next().unwrap_or(Value::Null);
+                    let seg = iter.next().unwrap_or(Value::Null);
+                    if let Ok(Some(doc)) =
+                        DispatchDocument::resolve_envelopes(id, hashed, direct, seg)
+                    {
+                        records.push(doc.into_record());
+                    }
+                }
+            }
+            if page_len < 200 {
+                break;
+            }
+            match last_key {
+                Some(k) if after_id.as_deref() != Some(k.as_str()) => after_id = Some(k),
+                _ => break,
+            }
+        }
+    }
+    if records.is_empty() {
+        let direct_list = routes
+            .query(
+                "project.dispatch.list",
+                Map::from_iter([
+                    ("user_id".to_owned(), json!(owner)),
+                    ("project_path".to_owned(), json!(project)),
+                    ("collection".to_owned(), json!("assignments")),
+                    ("limit".to_owned(), json!(500)),
+                ]),
+            )
+            .await
+            .ok()
+            .and_then(|v| v.as_array().cloned())
+            .unwrap_or_default();
+        for entry in direct_list {
+            let val = entry.get("value").unwrap_or(&Value::Null);
+            let row = if val.get("record").is_some_and(Value::is_object) {
+                val["record"].clone()
+            } else {
+                val.clone()
+            };
+            if row.is_object() && row.get("id").and_then(Value::as_str).is_some() {
+                records.push(row);
+            }
+        }
+    }
+    if records.is_empty() {
+        let legacy = routes
+            .query(
+                "record.get",
+                Map::from_iter([
+                    ("namespace".to_owned(), json!(LEGACY_NAMESPACE)),
+                    (
+                        "key".to_owned(),
+                        json!(dispatch_project_key(owner, project)),
+                    ),
+                    ("user_id".to_owned(), json!(owner)),
+                ]),
+            )
+            .await
+            .ok()
+            .unwrap_or(Value::Null);
+        let value = &legacy["value"];
+        let snapshot = if value["format"] == CUTOVER_FORMAT {
+            &value["original"]
+        } else {
+            value
+        };
+        if let Some(arr) = snapshot.get("assignments").and_then(Value::as_array) {
+            records.extend(arr.iter().cloned());
+        }
+    }
+    records
+}
+
+async fn load_scope_history_index(
+    routes: &NativeRoutes,
+    owner: i64,
+    prefix: &str,
+) -> Result<Map<String, Value>, RouteStorageError> {
+    let mut indexed = Map::new();
+    let mut after_key: Option<String> = None;
+    loop {
+        let mut q = Map::from_iter([
+            (
+                "namespace".to_owned(),
+                Value::String(PROGRESS_HISTORY_NAMESPACE.to_owned()),
+            ),
+            ("prefix".to_owned(), Value::String(prefix.to_owned())),
+            ("user_id".to_owned(), Value::from(owner)),
+            ("limit".to_owned(), Value::from(200)),
+        ]);
+        if let Some(ref cursor) = after_key {
+            q.insert("after_key".to_owned(), Value::String(cursor.clone()));
+        }
+        let page = routes
+            .query("record.list", q)
+            .await?
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let page_len = page.len();
+        let last_key = page
+            .last()
+            .and_then(|e| e.get("key").and_then(Value::as_str))
+            .map(str::to_owned);
+        for row in page {
+            let rkey = row.get("key").and_then(Value::as_str).unwrap_or("");
+            let short_key = rkey.strip_prefix(prefix).unwrap_or(rkey);
+            if !short_key.is_empty() {
+                if let Some(val) = row.get("value").filter(|v| v.is_object()) {
+                    indexed.insert(short_key.to_owned(), val.clone());
+                }
+            }
+        }
+        if page_len < 200 {
+            break;
+        }
+        match last_key {
+            Some(k) if after_key.as_deref() != Some(k.as_str()) => after_key = Some(k),
+            _ => break,
+        }
+    }
+    Ok(indexed)
+}
+
+pub(super) async fn handle_coordination_progress_prune(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let owner = match require_scope_owner(method, path, principal, "conversations", request_id) {
+        Ok(id) => id,
+        Err(resp) => return *resp,
+    };
+    let body_obj = match parse_json_body(body, headers, true, true, None) {
+        Ok(val) => val,
+        Err(msg) => return v4_bad_request(method, &msg, path, request_id),
+    };
+    let req = match parse_prune_request(&body_obj) {
+        Ok(r) => r,
+        Err(msg) => return v4_bad_request(method, &msg, path, request_id),
+    };
+
+    let binding = match read_coordination_binding(routes, owner, &req.project).await {
+        Ok(b) => b,
+        Err(err) => return project_error_response(method, path, request_id, err),
+    };
+    if binding.availability == "unbound" || binding.conversation_id.is_empty() {
+        return v4_json_response(
+            method,
+            StatusCode::OK,
+            &json!({
+                "pruned_count": 0,
+                "pruned_completed": 0,
+                "pruned_cancelled": 0,
+                "pruned_orphans": 0,
+                "remaining_count": 0,
+                "revision": 0,
+                "removed_titles": [],
+            }),
+            request_id,
+        );
+    }
+
+    let live_snapshot = if req.prune_orphaned_dispatches || req.cancel_stale_in_progress {
+        match load_live_assignment_snapshot(routes, owner, &req.project, &binding).await {
+            Ok(snap) => Some(snap),
+            Err(err) => return v4_storage_problem(method, &err, path, request_id, false),
+        }
+    } else {
+        None
+    };
+
+    let scope_json = json!({
+        "owner": owner,
+        "projectPath": req.project,
+        "coordinatorId": binding.conversation_id,
+        "bindingRevision": binding.revision,
+    });
+    let head_key = canonical_head_key(owner as u64, &req.project);
+    let history_prefix = scope_prefix(&scope_json);
+
+    let mut cas_error: Option<RouteStorageError> = None;
+    for attempt in 0..8usize {
+        let raw_head = match routes
+            .query(
+                "record.get",
+                Map::from_iter([
+                    (
+                        "namespace".to_owned(),
+                        Value::String(PROGRESS_HEAD_NAMESPACE.to_owned()),
+                    ),
+                    ("key".to_owned(), Value::String(head_key.clone())),
+                    ("user_id".to_owned(), Value::from(owner)),
+                ]),
+            )
+            .await
+        {
+            Ok(val) => val,
+            Err(err) => return v4_storage_problem(method, &err, path, request_id, false),
+        };
+        let expected_version = raw_head.get("version").and_then(Value::as_u64).unwrap_or(0);
+        let head_val = raw_head.get("value").cloned().unwrap_or(Value::Null);
+        let scope_matches = head_val.get("scope") == Some(&scope_json);
+        let old_board = if scope_matches {
+            head_val.get("board").cloned().unwrap_or(Value::Null)
+        } else {
+            Value::Null
+        };
+        if !old_board.is_object() {
+            return v4_json_response(
+                method,
+                StatusCode::OK,
+                &json!({
+                    "pruned_count": 0,
+                    "pruned_completed": 0,
+                    "pruned_cancelled": 0,
+                    "pruned_orphans": 0,
+                    "remaining_count": 0,
+                    "revision": 0,
+                    "removed_titles": [],
+                }),
+                request_id,
+            );
+        }
+
+        let old_tasks = old_board
+            .get("tasks")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let old_revision = old_board
+            .get("revision")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        if old_tasks.is_empty() {
+            return v4_json_response(
+                method,
+                StatusCode::OK,
+                &json!({
+                    "pruned_count": 0,
+                    "pruned_completed": 0,
+                    "pruned_cancelled": 0,
+                    "pruned_orphans": 0,
+                    "remaining_count": 0,
+                    "revision": old_revision,
+                    "removed_titles": [],
+                }),
+                request_id,
+            );
+        }
+
+        let mut indexed = match load_scope_history_index(routes, owner, &history_prefix).await {
+            Ok(idx) => idx,
+            Err(err) => return v4_storage_problem(method, &err, path, request_id, false),
+        };
+        if let Some(delta) = head_val.get("historyDelta").and_then(Value::as_array) {
+            for entry in delta {
+                if let Some(key) = entry.get("key").and_then(Value::as_str) {
+                    if !is_indexed(indexed.get(key), entry) {
+                        indexed.insert(key.to_owned(), entry.clone());
+                    }
+                }
+            }
+        }
+        let previous_keys: Vec<String> = match head_val
+            .get("taskKeys")
+            .and_then(Value::as_array)
+            .filter(|arr| arr.len() == old_tasks.len())
+        {
+            Some(arr) => arr
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect(),
+            None => plan_transition_in_memory(&Value::Null, &[], &old_board, &indexed, false),
+        };
+        // Ensure every currently active board task has a history record before pruning
+        // so zero historical audit data is ever lost even on legacy heads.
+        if !previous_keys.iter().all(|k| indexed.contains_key(k)) {
+            let _ = apply_board(
+                &mut indexed,
+                &scope_json,
+                &Value::Null,
+                &[],
+                &old_board,
+                &previous_keys,
+                None,
+            );
+        }
+
+        let mut explicit_remove_counts: HashMap<String, usize> = HashMap::new();
+        for title in &req.remove_titles {
+            *explicit_remove_counts.entry(title.clone()).or_insert(0) += 1;
+        }
+
+        let mut remaining_tasks: Vec<Value> = Vec::with_capacity(old_tasks.len());
+        let mut pruned_completed: usize = 0;
+        let mut pruned_cancelled: usize = 0;
+        let mut pruned_orphans: usize = 0;
+        let mut removed_titles: Vec<String> = Vec::new();
+        let mut cancelled_stale: usize = 0;
+
+        for (task, tkey) in old_tasks.iter().zip(previous_keys.iter()) {
+            let title = task
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let status = task.get("status").and_then(Value::as_str).unwrap_or("");
+            let blocker_aid = task
+                .get("blocker")
+                .filter(|b| b.get("kind").and_then(Value::as_str) == Some("active_dispatch"))
+                .and_then(|b| b.get("assignmentId"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let history_aid = indexed
+                .get(tkey)
+                .and_then(|h| h.get("lastAssignmentId"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty());
+
+            let has_live_worker = live_snapshot.as_ref().is_some_and(|snap| {
+                blocker_aid.is_some_and(|aid| snap.live_assignment_ids.contains(aid))
+                    || history_aid.is_some_and(|aid| snap.live_assignment_ids.contains(aid))
+                    || snap.live_task_keys.contains(tkey)
+            });
+
+            let is_orphaned_dispatch = status == "in_progress"
+                && !has_live_worker
+                && live_snapshot.as_ref().is_some_and(|snap| {
+                    if let Some(aid) = blocker_aid {
+                        // Missing from all assignment stores OR verified non-live/terminal.
+                        !snap.live_assignment_ids.contains(aid)
+                            || snap.orphaned_or_terminal_ids.contains(aid)
+                    } else {
+                        snap.orphaned_task_keys.contains(tkey)
+                    }
+                });
+
+            // Explicit `remove_titles` takes effect unless the row is a genuinely live worker.
+            let mut explicit_drop = false;
+            if let Some(rem) = explicit_remove_counts.get_mut(&title) {
+                if *rem > 0 && !has_live_worker {
+                    *rem -= 1;
+                    explicit_drop = true;
+                }
+            }
+
+            if req.prune_completed && status == "completed" {
+                pruned_completed += 1;
+                removed_titles.push(title);
+                continue;
+            }
+            if req.prune_cancelled && status == "cancelled" {
+                pruned_cancelled += 1;
+                removed_titles.push(title);
+                continue;
+            }
+            if req.prune_orphaned_dispatches && is_orphaned_dispatch {
+                pruned_orphans += 1;
+                removed_titles.push(title);
+                continue;
+            }
+            if explicit_drop {
+                if status == "completed" {
+                    pruned_completed += 1;
+                } else if status == "cancelled" {
+                    pruned_cancelled += 1;
+                } else if is_orphaned_dispatch {
+                    pruned_orphans += 1;
+                }
+                removed_titles.push(title);
+                continue;
+            }
+            if req.cancel_stale_in_progress && status == "in_progress" && !has_live_worker {
+                let mut cancelled = task.clone();
+                if let Some(obj) = cancelled.as_object_mut() {
+                    obj.insert("status".to_owned(), Value::String("cancelled".to_owned()));
+                    obj.insert(
+                        "reason".to_owned(),
+                        Value::String(
+                            "Cancelled as stale in-progress task without a live Worker".to_owned(),
+                        ),
+                    );
+                    obj.remove("blocker");
+                }
+                cancelled_stale += 1;
+                remaining_tasks.push(cancelled);
+                continue;
+            }
+            remaining_tasks.push(task.clone());
+        }
+
+        let summary_changed = req.summary.as_deref().is_some_and(|next_sum| {
+            old_board.get("summary").and_then(Value::as_str) != Some(next_sum)
+        });
+        if removed_titles.is_empty() && cancelled_stale == 0 && !summary_changed {
+            return v4_json_response(
+                method,
+                StatusCode::OK,
+                &json!({
+                    "pruned_count": 0,
+                    "pruned_completed": 0,
+                    "pruned_cancelled": 0,
+                    "pruned_orphans": 0,
+                    "remaining_count": old_tasks.len(),
+                    "revision": old_revision,
+                    "removed_titles": [],
+                }),
+                request_id,
+            );
+        }
+
+        let next_revision = old_revision.saturating_add(1);
+        let old_updated = old_board
+            .get("updatedAt")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        let next_updated = now_millis().max(old_updated.saturating_add(1));
+        let next_summary = req.summary.clone().unwrap_or_else(|| {
+            old_board
+                .get("summary")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned()
+        });
+
+        let next_board = json!({
+            "summary": next_summary,
+            "tasks": remaining_tasks,
+            "revision": next_revision,
+            "updatedAt": next_updated,
+        });
+        let next_commitments = match merge_commitments(
+            &old_board,
+            &next_board,
+            head_val.get("commitments").unwrap_or(&Value::Null),
+            next_updated,
+        ) {
+            Ok(c) => c,
+            Err(err) => {
+                return v4_internal_error(
+                    method,
+                    &format!("Failed to update board commitments: {}", err.message),
+                    path,
+                    request_id,
+                );
+            }
+        };
+        let next_keys =
+            plan_transition_in_memory(&old_board, &previous_keys, &next_board, &indexed, true);
+        let changed_history_keys = match apply_board(
+            &mut indexed,
+            &scope_json,
+            &old_board,
+            &previous_keys,
+            &next_board,
+            &next_keys,
+            None,
+        ) {
+            Ok(keys) => keys,
+            Err(err) => {
+                return v4_internal_error(
+                    method,
+                    &format!("Failed to update durable task history: {}", err.message),
+                    path,
+                    request_id,
+                );
+            }
+        };
+
+        let mut history_delta: Vec<Value> = changed_history_keys
+            .iter()
+            .filter_map(|k| indexed.get(k).cloned())
+            .collect();
+        history_delta.sort_by(|a, b| a["key"].as_str().cmp(&b["key"].as_str()));
+
+        // Persist durable history entries first so zero history is ever lost on prune.
+        for entry in &history_delta {
+            let Some(short_key) = entry.get("key").and_then(Value::as_str) else {
+                continue;
+            };
+            let full_key = format!("{history_prefix}{short_key}");
+            let put_hist = Map::from_iter([
+                (
+                    "namespace".to_owned(),
+                    Value::String(PROGRESS_HISTORY_NAMESPACE.to_owned()),
+                ),
+                ("key".to_owned(), Value::String(full_key)),
+                ("user_id".to_owned(), Value::from(owner)),
+                ("value".to_owned(), entry.clone()),
+            ]);
+            if let Err(err) = routes
+                .command(
+                    "record.put",
+                    put_hist,
+                    Some(format!(
+                        "progress-prune-hist:{request_id}:{attempt}:{short_key}"
+                    )),
+                )
+                .await
+            {
+                return v4_storage_problem(method, &err, path, request_id, false);
+            }
+        }
+
+        let mut next_head = Map::from_iter([
+            ("scope".to_owned(), scope_json.clone()),
+            ("board".to_owned(), next_board),
+            (
+                "taskKeys".to_owned(),
+                Value::Array(next_keys.into_iter().map(Value::String).collect()),
+            ),
+            ("historyDelta".to_owned(), Value::Array(history_delta)),
+            ("commitments".to_owned(), Value::Array(next_commitments)),
+        ]);
+        if let Some(target) = head_val
+            .get("translation")
+            .and_then(|tr| tr.get("target"))
+            .and_then(Value::as_str)
+        {
+            let map = stored_translations(&head_val, Some(target));
+            if let Some(tr) = build_translation(Some(target), &map, &next_head["board"]) {
+                next_head.insert("translation".to_owned(), tr);
+            }
+        }
+
+        let put_head = Map::from_iter([
+            (
+                "namespace".to_owned(),
+                Value::String(PROGRESS_HEAD_NAMESPACE.to_owned()),
+            ),
+            ("key".to_owned(), Value::String(head_key.clone())),
+            ("user_id".to_owned(), Value::from(owner)),
+            ("expected_version".to_owned(), Value::from(expected_version)),
+            ("value".to_owned(), Value::Object(next_head)),
+        ]);
+        match routes
+            .command(
+                "record.put",
+                put_head,
+                Some(format!("progress-prune-head:{request_id}:{attempt}")),
+            )
+            .await
+        {
+            Ok(_) => {
+                routes.notify_conv_changed(owner, &binding.conversation_id, None, false);
+                routes.notify_project_push(
+                    owner,
+                    &req.project,
+                    &json!({
+                        "type": "project_brain_changed",
+                        "projectSequence": now_millis(),
+                        "projectKey": req.project,
+                        "kind": "coordinator_progress",
+                        "conversationId": binding.conversation_id,
+                        "revision": next_revision,
+                    }),
+                );
+                let remaining_count = remaining_tasks.len();
+                let pruned_count = removed_titles.len();
+                return v4_json_response(
+                    method,
+                    StatusCode::OK,
+                    &json!({
+                        "pruned_count": pruned_count,
+                        "pruned_completed": pruned_completed,
+                        "pruned_cancelled": pruned_cancelled,
+                        "pruned_orphans": pruned_orphans,
+                        "remaining_count": remaining_count,
+                        "revision": next_revision,
+                        "removed_titles": removed_titles,
+                    }),
+                    request_id,
+                );
+            }
+            Err(err) if err.code == "database_conflict" || err.retryable => {
+                cas_error = Some(err);
+                continue;
+            }
+            Err(err) => return v4_storage_problem(method, &err, path, request_id, false),
+        }
+    }
+
+    let conflict = cas_error.unwrap_or_else(|| {
+        RouteStorageError::new(
+            "database_conflict",
+            "Task progress board changed concurrently; retry prune",
+            false,
+            None,
+            None,
+        )
+    });
+    v4_storage_problem(method, &conflict, path, request_id, false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::AuthContext;
+    use crate::routes::ApiStoragePort;
+    use http_body_util::BodyExt;
+    use std::collections::BTreeSet;
+    use std::sync::{Arc, Mutex};
+
+    struct MockPruneStore {
+        records: Mutex<HashMap<(String, String), (Value, u64)>>,
+        conversations: Mutex<HashMap<String, Value>>,
+        active_jobs: Mutex<Vec<Value>>,
+        fail_active_jobs: Mutex<bool>,
+    }
+
+    impl MockPruneStore {
+        fn new() -> Self {
+            Self {
+                records: Mutex::new(HashMap::new()),
+                conversations: Mutex::new(HashMap::new()),
+                active_jobs: Mutex::new(Vec::new()),
+                fail_active_jobs: Mutex::new(false),
+            }
+        }
+
+        fn insert_record(&self, ns: &str, key: &str, val: Value, version: u64) {
+            self.records
+                .lock()
+                .unwrap()
+                .insert((ns.to_owned(), key.to_owned()), (val, version));
+        }
+
+        fn insert_conv(&self, conv_id: &str, project_path: &str) {
+            self.conversations.lock().unwrap().insert(
+                conv_id.to_owned(),
+                json!({
+                    "id": conv_id,
+                    "settings": { "projectPath": project_path },
+                }),
+            );
+        }
+    }
+
+    impl ApiStoragePort for MockPruneStore {
+        fn query(
+            &self,
+            operation: &str,
+            payload: &Map<String, Value>,
+        ) -> Result<Value, RouteStorageError> {
+            match operation {
+                "record.get" => {
+                    let ns = payload["namespace"].as_str().unwrap_or("");
+                    let key = payload["key"].as_str().unwrap_or("");
+                    let guard = self.records.lock().unwrap();
+                    match guard.get(&(ns.to_owned(), key.to_owned())) {
+                        Some((val, ver)) => Ok(json!({"key": key, "value": val, "version": ver})),
+                        None => Ok(Value::Null),
+                    }
+                }
+                "record.list" => {
+                    let ns = payload["namespace"].as_str().unwrap_or("");
+                    let prefix = payload.get("prefix").and_then(Value::as_str).unwrap_or("");
+                    let guard = self.records.lock().unwrap();
+                    let mut rows: Vec<(String, Value, u64)> = guard
+                        .iter()
+                        .filter(|((rns, rkey), _)| rns == ns && rkey.starts_with(prefix))
+                        .map(|((_, rkey), (val, ver))| (rkey.clone(), val.clone(), *ver))
+                        .collect();
+                    rows.sort_by(|a, b| a.0.cmp(&b.0));
+                    Ok(Value::Array(
+                        rows.into_iter()
+                            .map(|(k, v, ver)| json!({"key": k, "value": v, "version": ver}))
+                            .collect(),
+                    ))
+                }
+                "conversation.get" => {
+                    let cid = payload["conv_id"].as_str().unwrap_or("");
+                    Ok(self
+                        .conversations
+                        .lock()
+                        .unwrap()
+                        .get(cid)
+                        .cloned()
+                        .unwrap_or(Value::Null))
+                }
+                "worker_job.active.list" => {
+                    if *self.fail_active_jobs.lock().unwrap() {
+                        return Err(RouteStorageError::new(
+                            "storage_unavailable",
+                            "worker_job.active.list unavailable",
+                            true,
+                            None,
+                            None,
+                        ));
+                    }
+                    Ok(Value::Array(self.active_jobs.lock().unwrap().clone()))
+                }
+                "project.dispatch.get" => Ok(Value::Null),
+                "project.dispatch.list" => Ok(Value::Array(Vec::new())),
+                other => Err(RouteStorageError::new(
+                    "unsupported",
+                    format!("unexpected query {other}"),
+                    false,
+                    None,
+                    None,
+                )),
+            }
+        }
+
+        fn command(
+            &self,
+            operation: &str,
+            payload: &Map<String, Value>,
+            _command_id: Option<&str>,
+        ) -> Result<Value, RouteStorageError> {
+            match operation {
+                "record.put" => {
+                    let ns = payload["namespace"].as_str().unwrap_or("").to_owned();
+                    let key = payload["key"].as_str().unwrap_or("").to_owned();
+                    let val = payload["value"].clone();
+                    let expected = payload.get("expected_version").and_then(Value::as_u64);
+                    let mut guard = self.records.lock().unwrap();
+                    let current_ver = guard.get(&(ns.clone(), key.clone())).map_or(0, |(_, v)| *v);
+                    if let Some(exp) = expected {
+                        if exp != current_ver {
+                            return Err(RouteStorageError::new(
+                                "database_conflict",
+                                "version mismatch",
+                                false,
+                                None,
+                                None,
+                            ));
+                        }
+                    }
+                    let next_ver = current_ver + 1;
+                    guard.insert((ns, key), (val, next_ver));
+                    Ok(json!({"version": next_ver}))
+                }
+                other => Err(RouteStorageError::new(
+                    "unsupported",
+                    format!("unexpected command {other}"),
+                    false,
+                    None,
+                    None,
+                )),
+            }
+        }
+    }
+
+    fn owner_principal(owner: i64, scopes: &[&str]) -> AuthContext {
+        AuthContext {
+            key_id: "test-key".to_owned(),
+            name: "owner".to_owned(),
+            scopes: scopes
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect::<BTreeSet<_>>(),
+            rate_limit_rpm: 0,
+            rate_limit_tpd: 0,
+            via_open_mode: false,
+            owner_user_id: Some(owner),
+            account_user_id: "owner-acct".to_owned(),
+            tenant_id: Some("tenant-1".to_owned()),
+        }
+    }
+
+    async fn read_json(resp: Response<BoxBody>) -> (StatusCode, Value) {
+        let status = resp.status();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        (status, body)
+    }
+
+    fn seed_board(store: &MockPruneStore, owner: i64, project: &str) -> (String, String, Value) {
+        let norm = normalize_project_path(project);
+        let (_, bkey) = coordination_identity(owner, &norm)
+            .ok()
+            .expect("valid coordination identity");
+        store.insert_conv("coord-1", &norm);
+        store.insert_record(
+            COORDINATION_NAMESPACE,
+            &bkey,
+            json!({
+                "owner": owner,
+                "user_id": owner,
+                "projectPath": norm,
+                "conversationId": "coord-1",
+                "availability": "available",
+            }),
+            1,
+        );
+        let scope = json!({
+            "owner": owner,
+            "projectPath": norm,
+            "coordinatorId": "coord-1",
+            "bindingRevision": 1,
+        });
+        let board = json!({
+            "summary": "Bloated board",
+            "revision": 4,
+            "updatedAt": 1_750_000_000_000i64,
+            "tasks": [
+                {"title": "Done A", "status": "completed"},
+                {"title": "Done B", "status": "completed"},
+                {"title": "Cancelled C", "status": "cancelled", "reason": "obsolete"},
+                {
+                    "title": "Live worker D",
+                    "status": "in_progress",
+                    "blocker": {"kind": "active_dispatch", "assignmentId": "aid-live"},
+                },
+                {
+                    "title": "Orphaned zombie E",
+                    "status": "in_progress",
+                    "blocker": {"kind": "active_dispatch", "assignmentId": "aid-missing"},
+                },
+                {
+                    "title": "Dead worker F",
+                    "status": "in_progress",
+                    "blocker": {"kind": "active_dispatch", "assignmentId": "aid-dead"},
+                },
+                {
+                    "title": "Pending G",
+                    "status": "pending",
+                    "blocker": {"kind": "next_action", "action": "run tests"},
+                },
+                {
+                    "title": "Manual stale H",
+                    "status": "in_progress",
+                    "progress": "left over",
+                },
+            ],
+        });
+        let mut indexed = Map::new();
+        let keys = plan_transition_in_memory(&Value::Null, &[], &board, &indexed, true);
+        let changed =
+            apply_board(&mut indexed, &scope, &Value::Null, &[], &board, &keys, None).unwrap();
+        let prefix = scope_prefix(&scope);
+        for key in &changed {
+            store.insert_record(
+                PROGRESS_HISTORY_NAMESPACE,
+                &format!("{prefix}{key}"),
+                indexed[key].clone(),
+                1,
+            );
+        }
+        let head_key = canonical_head_key(owner as u64, &norm);
+        store.insert_record(
+            PROGRESS_HEAD_NAMESPACE,
+            &head_key,
+            json!({
+                "scope": scope,
+                "board": board,
+                "taskKeys": keys,
+                "historyDelta": changed.iter().map(|k| indexed[k].clone()).collect::<Vec<_>>(),
+                "commitments": [],
+            }),
+            2,
+        );
+        // Seed live & dead assignments.
+        store.insert_record(
+            WORKER_ASSIGNMENT_NAMESPACE,
+            &format!("{owner}:aid-live"),
+            json!({
+                "assignment_id": "aid-live",
+                "project_path": norm,
+                "parent_conversation_id": "coord-1",
+                "worker_conversation_id": "worker-live",
+                "task_id": "conversation-attempt:live-att",
+                "status": "running",
+            }),
+            1,
+        );
+        store.insert_record(
+            WORKER_ASSIGNMENT_NAMESPACE,
+            &format!("{owner}:aid-dead"),
+            json!({
+                "assignment_id": "aid-dead",
+                "project_path": norm,
+                "parent_conversation_id": "coord-1",
+                "worker_conversation_id": "worker-dead",
+                "task_id": "conversation-attempt:dead-att",
+                "status": "running",
+            }),
+            1,
+        );
+        store.active_jobs.lock().unwrap().push(json!({
+            "task_id": "conversation-attempt:live-att",
+            "conversation_id": "worker-live",
+            "status": "running",
+        }));
+        (norm, head_key, scope)
+    }
+
+    #[tokio::test]
+    async fn progress_prune_enforces_authz_prunes_atomically_keeps_live_workers_and_preserves_history(
+    ) {
+        let owner = 42i64;
+        let store = Arc::new(MockPruneStore::new());
+        let (project, head_key, scope) = seed_board(&store, owner, "/repo/hygiene");
+        let routes = NativeRoutes::with_store(Arc::clone(&store) as Arc<dyn ApiStoragePort>);
+        let route_path = "/api/v4/project/coordination/progress/prune";
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            http::header::CONTENT_TYPE,
+            http::HeaderValue::from_static("application/json"),
+        );
+
+        // 1. Default-deny authz: unauthenticated -> 401; wrong scope -> 403.
+        let body = serde_json::to_vec(&json!({"path": project, "prune_completed": true})).unwrap();
+        let (st, _) = read_json(
+            handle_coordination_progress_prune(
+                &routes,
+                &Method::POST,
+                route_path,
+                &headers,
+                &body,
+                None,
+                "req-unauth",
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+        let wrong_scope = owner_principal(owner, &["read:only"]);
+        let (st, _) = read_json(
+            handle_coordination_progress_prune(
+                &routes,
+                &Method::POST,
+                route_path,
+                &headers,
+                &body,
+                Some(&wrong_scope),
+                "req-forbid",
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+
+        let auth = owner_principal(owner, &["conversations"]);
+
+        // 2. Empty action payload -> 400.
+        let empty_body = serde_json::to_vec(&json!({"path": project})).unwrap();
+        let (st, _) = read_json(
+            handle_coordination_progress_prune(
+                &routes,
+                &Method::POST,
+                route_path,
+                &headers,
+                &empty_body,
+                Some(&auth),
+                "req-empty",
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        // 3. Fail-closed when `worker_job.active.list` fails during orphan pruning.
+        *store.fail_active_jobs.lock().unwrap() = true;
+        let orphan_body = serde_json::to_vec(&json!({
+            "path": project,
+            "prune_orphaned_dispatches": true,
+        }))
+        .unwrap();
+        let (st, _) = read_json(
+            handle_coordination_progress_prune(
+                &routes,
+                &Method::POST,
+                route_path,
+                &headers,
+                &orphan_body,
+                Some(&auth),
+                "req-fail-closed",
+            )
+            .await,
+        )
+        .await;
+        assert!(
+            st.is_server_error(),
+            "must fail closed when active worker jobs cannot be queried: {st}"
+        );
+        *store.fail_active_jobs.lock().unwrap() = false;
+
+        // 4. Full prune: completed + cancelled + orphaned dispatches + cancel_stale_in_progress
+        //    + attempt to remove_titles a LIVE worker ("Live worker D" must be protected!).
+        let prune_body = serde_json::to_vec(&json!({
+            "path": project,
+            "prune_completed": true,
+            "prune_cancelled": true,
+            "prune_orphaned_dispatches": true,
+            "cancel_stale_in_progress": true,
+            "remove_titles": ["Live worker D"],
+            "summary": "Owner cleaned board",
+        }))
+        .unwrap();
+        let (st, res) = read_json(
+            handle_coordination_progress_prune(
+                &routes,
+                &Method::POST,
+                route_path,
+                &headers,
+                &prune_body,
+                Some(&auth),
+                "req-prune-1",
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "prune failed: {res}");
+        let data = &res["data"];
+        assert_eq!(data["pruned_completed"], json!(2));
+        assert_eq!(data["pruned_cancelled"], json!(1));
+        assert_eq!(data["pruned_orphans"], json!(2)); // Orphaned zombie E + Dead worker F
+        assert_eq!(data["pruned_count"], json!(5));
+        assert_eq!(data["remaining_count"], json!(3)); // Live worker D, Pending G, Manual stale H (cancelled)
+        assert_eq!(data["revision"], json!(5));
+        let removed: Vec<&str> = data["removed_titles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(removed.contains(&"Done A"));
+        assert!(removed.contains(&"Done B"));
+        assert!(removed.contains(&"Cancelled C"));
+        assert!(removed.contains(&"Orphaned zombie E"));
+        assert!(removed.contains(&"Dead worker F"));
+        assert!(
+            !removed.contains(&"Live worker D"),
+            "genuinely live worker must NEVER be dropped"
+        );
+
+        // 5. Inspect committed board head + durable task history.
+        let recs = store.records.lock().unwrap();
+        let (head, ver) = recs
+            .get(&(PROGRESS_HEAD_NAMESPACE.to_owned(), head_key))
+            .expect("head persisted");
+        assert_eq!(*ver, 3);
+        let tasks = head["board"]["tasks"].as_array().unwrap();
+        assert_eq!(tasks.len(), 3);
+        assert_eq!(tasks[0]["title"], json!("Live worker D"));
+        assert_eq!(tasks[0]["status"], json!("in_progress"));
+        assert_eq!(tasks[1]["title"], json!("Pending G"));
+        assert_eq!(tasks[2]["title"], json!("Manual stale H"));
+        assert_eq!(tasks[2]["status"], json!("cancelled"));
+
+        // Verify ALL 8 original tasks exist in PROGRESS_HISTORY_NAMESPACE (zero history loss!).
+        let prefix = scope_prefix(&scope);
+        let history_titles: HashSet<String> = recs
+            .iter()
+            .filter(|((ns, k), _)| ns == PROGRESS_HISTORY_NAMESPACE && k.starts_with(&prefix))
+            .filter_map(|(_, (v, _))| v["title"].as_str().map(str::to_owned))
+            .collect();
+        assert_eq!(history_titles.len(), 8);
+        for expected in [
+            "Done A",
+            "Done B",
+            "Cancelled C",
+            "Live worker D",
+            "Orphaned zombie E",
+            "Dead worker F",
+            "Pending G",
+            "Manual stale H",
+        ] {
+            assert!(
+                history_titles.contains(expected),
+                "missing durable history for {expected}"
+            );
+        }
+    }
+}

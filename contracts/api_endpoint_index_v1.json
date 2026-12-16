@@ -13317,6 +13317,27 @@
     },
     {
       "method": "POST",
+      "path": "/api/v4/project/coordination/progress/prune",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Prune finished, orphaned, or named tasks off the Coordinator task board while preserving task history",
+      "tags": [
+        "project"
+      ],
+      "scope": "conversations",
+      "public": false,
+      "requiredScopes": [
+        "conversations"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/projects/progress_prune.rs",
+      "handler": "project_coordinator_progress_prune",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/projects/progress_prune.rs"
+      ]
+    },
+    {
+      "method": "POST",
       "path": "/api/v4/project/coordination/report-links",
       "transport": "http",
       "responseContract": "tofu.api/v4",

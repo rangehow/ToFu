@@ -63,7 +63,7 @@ pub(super) fn short_id(prefix: &str, seed: &str) -> String {
     format!("{prefix}-{}", &hex[..12])
 }
 
-pub(super) fn normalize_project_path(raw: &str) -> String {
+pub(in crate::engine) fn normalize_project_path(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return String::new();
@@ -1603,6 +1603,31 @@ pub(super) fn tool_delegate_project_work(
         return ToolRun::RefusedBeforeEntry {
             reason: format!("{:?} is not permitted to delegate project work", cc.role),
         };
+    }
+    // Surface an explicit diagnostic if the owner explicitly disabled
+    // `delegate_project_work` on this conversation or revoked `assign` on the
+    // persisted project binding policy.
+    if let Ok(conv_doc) = read_conversation_doc(
+        cc.storage.client,
+        cc.storage.owner_user_id,
+        cc.storage.conversation_id,
+        false,
+    ) {
+        let disabled = conv_doc
+            .get("settings")
+            .or_else(|| conv_doc.pointer("/metadata/settings"))
+            .and_then(|s| s.get("disabledTools").or_else(|| s.get("disabled_tools")))
+            .and_then(Value::as_array)
+            .is_some_and(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .any(|name| name == "delegate_project_work")
+            });
+        if disabled {
+            return ToolRun::RefusedBeforeEntry {
+                reason: "Owner explicitly disabled `delegate_project_work` in this conversation's `disabledTools` setting; re-enable it in conversation settings to dispatch Workers.".into(),
+            };
+        }
     }
     let Some(objective) = args
         .get("objective")
@@ -3540,11 +3565,19 @@ pub fn settle_delegated_worker_attempt(
         ));
     }
     if role == "global_router_l0" {
-        notice.push_str("\n\nReview the Worker's evidence (`review_project_work` / `get_project_assignment`), update board state (`update_task_progress`) so no dead worker stays marked in_progress, fan out ALL ready independent follow-up/recovery tasks in parallel in ONE turn (`ResourceClass::Unlimited`, picking cost-optimal `work_class`: `bulk_free` for inspection/search, `standard_coding`/`deep_reasoning` for complex implementation, `independent_review` for review), or reply concisely to tell the owner (non-`[SILENT]` replies on the Global Router are delivered to the owner's connected command chat; output `[SILENT]` alone when nothing needs to disturb the owner, and use `report_to_user` with kind `progress|decision|blocked|delivery` for durable Tofu deliverable cards).");
+        notice.push_str("\n\nReview the Worker's evidence (`review_project_work` / `get_project_assignment`), update board state (`update_task_progress` — use `prune_terminal: true`, `prune_orphaned_dispatches: true`, or patch-mode `remove_titles` to keep the active board crisp while preserving 100% of durable task history), fan out ALL ready independent follow-up/recovery tasks in parallel in ONE turn (`ResourceClass::Unlimited`, picking cost-optimal `work_class`: `bulk_free` for inspection/search, `standard_coding`/`deep_reasoning` for complex implementation, `independent_review` for review), or reply concisely to tell the owner (non-`[SILENT]` replies on the Global Router are delivered to the owner's connected command chat; output `[SILENT]` alone when nothing needs to disturb the owner, and use `report_to_user` with kind `progress|decision|blocked|delivery` for durable Tofu deliverable cards).");
     } else if mapped_status != "completed" {
-        notice.push_str("\n\nThis Worker ended without completing its deliverable. Immediately reconcile the task board (`update_task_progress` — never leave a dead worker masquerading as in_progress), and if live Workers = 0 while ready or orphaned tasks remain, fan out ALL independent ready/recovery tasks in parallel in ONE turn (`delegate_project_work` with explicit `board_task_keys` and cost-optimal `work_class`: `bulk_free` for simple checks/search, `standard_coding`/`deep_reasoning` for complex architecture/coding, `independent_review` for review), or report a verified blocker to the owner (`report_to_user`).");
+        notice.push_str("\n\nThis Worker ended without completing its deliverable. Immediately reconcile the task board (`update_task_progress` — never leave a dead worker masquerading as in_progress; use `prune_terminal: true`, `prune_orphaned_dispatches: true`, or patch-mode `remove_titles` to clear finished/orphaned rows while preserving durable task history), and if live Workers = 0 while ready or orphaned tasks remain, fan out ALL independent ready/recovery tasks in parallel in ONE turn (`delegate_project_work` with explicit `board_task_keys` and cost-optimal `work_class`: `bulk_free` for simple checks/search, `standard_coding`/`deep_reasoning` for complex architecture/coding, `independent_review` for review), or report a verified blocker to the owner (`report_to_user`).");
     } else {
-        notice.push_str("\n\nReview the Worker's evidence (`review_project_work` / `get_project_assignment`), update the task board (`update_task_progress`), fan out ALL remaining ready independent tasks in parallel in ONE turn (`ResourceClass::Unlimited` with explicit `board_task_keys` and cost-optimal `work_class`), or report verified delivery to the owner (`report_to_user` with kind `progress|decision|blocked|delivery`).");
+        notice.push_str("\n\nReview the Worker's evidence (`review_project_work` / `get_project_assignment`), update the task board (`update_task_progress` — use `prune_terminal: true`, `prune_orphaned_dispatches: true`, or patch-mode `remove_titles` to keep the active board uncluttered while preserving durable task history), fan out ALL remaining ready independent tasks in parallel in ONE turn (`ResourceClass::Unlimited` with explicit `board_task_keys` and cost-optimal `work_class`), or report verified delivery to the owner (`report_to_user` with kind `progress|decision|blocked|delivery`).");
+    }
+    if !parent_project.is_empty() {
+        if let Some(hygiene) =
+            board_hygiene_wake_notice(client, owner, &parent_project, parent_conv_id)
+        {
+            notice.push_str("\n\n");
+            notice.push_str(&hygiene);
+        }
     }
 
     let attempt_token = resolved_attempt_key.as_deref().unwrap_or("initial");
@@ -3563,6 +3596,121 @@ pub fn settle_delegated_worker_attempt(
         "peer_msg",
         &wake_cmd,
     );
+}
+
+/// Inspect the bound Coordinator's current `project.coordinator.progress.v1`
+/// board and live Worker jobs, returning a concise proactive board-hygiene
+/// wake notice whenever orphaned `active_dispatch` rows or any finished
+/// (`completed`/`cancelled`) rows exist on the active board.
+pub(crate) fn board_hygiene_wake_notice(
+    client: &StorageV2Client,
+    owner: u64,
+    project_path: &str,
+    coordinator_id: &str,
+) -> Option<String> {
+    let norm = normalize_project_path(project_path);
+    if norm.is_empty() {
+        return None;
+    }
+    let head_key = tofu_turn_lifecycle::progress::head_key(owner as i64, &norm);
+    let row = record_get(
+        client,
+        owner,
+        tofu_contracts::coordinator_board::namespace(),
+        &head_key,
+    )
+    .ok()?;
+    let head = row.get("value").filter(|v| v.is_object())?;
+    if head.pointer("/scope/coordinatorId").and_then(Value::as_str) != Some(coordinator_id) {
+        return None;
+    }
+    let board = head.get("board").filter(|v| v.is_object())?;
+    let tasks = board.get("tasks").and_then(Value::as_array)?;
+
+    // Identify candidate open `active_dispatch` rows and cross-check liveness
+    // against authoritative `worker_job.active.list` and assignment records.
+    let mut dispatch_ids: Vec<&str> = Vec::new();
+    for task in tasks {
+        let status = task.get("status").and_then(Value::as_str).unwrap_or("");
+        if !matches!(status, "pending" | "in_progress") {
+            continue;
+        }
+        if task.pointer("/blocker/kind").and_then(Value::as_str) == Some("active_dispatch") {
+            if let Some(aid) = task
+                .pointer("/blocker/assignmentId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                dispatch_ids.push(aid);
+            }
+        }
+    }
+
+    let orphaned_count = if dispatch_ids.is_empty() {
+        0
+    } else {
+        let (jobs_ok, live_tasks, live_convs) =
+            match list_active_conversation_jobs(client, owner, None) {
+                Ok(jobs) => {
+                    let mut lt = HashSet::new();
+                    let mut lc = HashSet::new();
+                    for job in &jobs {
+                        if let Some(tid) = job_task_id(job) {
+                            lt.insert(tid.to_owned());
+                        }
+                        if let Some(cid) = job_conversation_id(job) {
+                            lc.insert(cid.to_owned());
+                        }
+                    }
+                    (true, lt, lc)
+                }
+                Err(_) => (false, HashSet::new(), HashSet::new()),
+            };
+        let mut count = 0usize;
+        for aid in dispatch_ids {
+            let is_orphan = match find_assignment(client, owner, aid) {
+                Ok(Some((_, doc, _))) => {
+                    let st = doc["status"].as_str().unwrap_or("");
+                    if matches!(
+                        st,
+                        "completed"
+                            | "done"
+                            | "failed"
+                            | "cancelled"
+                            | "aborted"
+                            | "revoked"
+                            | "rejected"
+                    ) {
+                        true
+                    } else if jobs_ok {
+                        let wconv = doc["worker_conversation_id"].as_str().unwrap_or("");
+                        let tid = doc["task_id"].as_str().unwrap_or("");
+                        let is_live = (!tid.is_empty() && live_tasks.contains(tid))
+                            || (!wconv.is_empty() && live_convs.contains(wconv));
+                        !is_live
+                    } else {
+                        false
+                    }
+                }
+                Ok(None) => {
+                    let in_dispatch =
+                        project_dispatch_get(client, owner, &norm, "assignments", aid)
+                            .ok()
+                            .and_then(|r| r.get("value").cloned())
+                            .is_some_and(|v| v.is_object());
+                    !in_dispatch
+                }
+                Err(_) => false,
+            };
+            if is_orphan {
+                count += 1;
+            }
+        }
+        count
+    };
+
+    tofu_turn_lifecycle::continuation::board_hygiene_notice(board, orphaned_count)
 }
 
 fn infer_model_family(model_id: &str) -> Option<String> {
@@ -5993,15 +6141,42 @@ pub(super) fn tool_control_conversation(cc: &CoordinationContext<'_>, args: &Val
                         .is_some_and(|s| !s.trim().is_empty())
                     {
                         cfg.insert("sessionRole".into(), json!("project_coordinator_l1"));
-                    } else if let (Some(root), Some(proj)) = (
-                        cc.data_root,
-                        settings.get("projectPath").and_then(Value::as_str),
-                    ) {
+                    } else if let Some(proj) = settings
+                        .get("projectPath")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
                         let norm = normalize_project_path(proj);
-                        if norm == router_home_path(root, cc.storage.owner_user_id) {
+                        if cc.data_root.is_some_and(|root| {
+                            norm == router_home_path(root, cc.storage.owner_user_id)
+                        }) {
                             cfg.insert("sessionRole".into(), json!("global_router_l0"));
-                        } else if norm == watchdog_home_path(root, cc.storage.owner_user_id) {
+                        } else if cc.data_root.is_some_and(|root| {
+                            norm == watchdog_home_path(root, cc.storage.owner_user_id)
+                        }) {
                             cfg.insert("sessionRole".into(), json!("watchdog"));
+                        } else if let Ok(binding_row) = record_get(
+                            cc.storage.client,
+                            cc.storage.owner_user_id,
+                            COORDINATION_BINDING_NAMESPACE,
+                            &binding_key(cc.storage.owner_user_id, &norm),
+                        ) {
+                            let val = &binding_row["value"];
+                            let avail = val
+                                .get("availability")
+                                .and_then(Value::as_str)
+                                .unwrap_or("available");
+                            if avail == "available"
+                                && val["conversationId"].as_str() == Some(conv_id)
+                            {
+                                cfg.insert("sessionRole".into(), json!("project_coordinator_l1"));
+                                if let Some(rev) =
+                                    binding_row.get("version").and_then(Value::as_u64)
+                                {
+                                    cfg.insert("coordinatorBindingRevision".into(), json!(rev));
+                                }
+                            }
                         }
                     }
                 }
@@ -6730,7 +6905,16 @@ pub(super) fn tool_send_project_message(cc: &CoordinationContext<'_>, args: &Val
                 wake_cfg.insert("coordinatorBindingRevision".into(), json!(rev));
             }
         }
-        let notice = tofu_turn_lifecycle::project_domain::render_wake_notice(1);
+        let mut notice = tofu_turn_lifecycle::project_domain::render_wake_notice(1);
+        if let Some(hygiene) = board_hygiene_wake_notice(
+            cc.storage.client,
+            cc.storage.owner_user_id,
+            &recipient_project,
+            &recipient_conv_id,
+        ) {
+            notice.push_str("\n\n");
+            notice.push_str(&hygiene);
+        }
         let msg_id = prepared["message_id"].as_str().unwrap_or("");
         let wake_cmd = format!(
             "project-message-wake:{}",

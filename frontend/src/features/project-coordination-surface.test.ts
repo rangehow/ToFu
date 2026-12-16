@@ -779,7 +779,7 @@ it('a language switch repaints the sidebar row and the pinned task board in the 
     expect(card.querySelector('.coordinator-progress-tally')?.textContent).toBe('zh:coordinatorProgress.sidebar.active');
     expect(card.querySelector('.coordinator-progress-task-status')?.textContent).toMatch(/^zh:coordinatorProgress\.status\./);
     expect([...card.querySelectorAll('.coordinator-progress-commands button')].map(button => button.textContent))
-      .toEqual(['zh:chat.bilingualOriginal', 'zh:coordinatorProgress.history']);
+      .toEqual(['zh:chat.bilingualOriginal', 'zh:coordinatorProgress.pruneAction', 'zh:coordinatorProgress.history']);
     const row = f.sidebar.querySelector<HTMLElement>('.coordination-leader')!;
     expect(row.querySelector('.coordination-leader-label')?.textContent).toBe('zh:projectCoordination.coordinator');
     expect(row.querySelector('.coordination-leader-meta')?.textContent).toBe('zh:coordinatorProgress.sidebar.active');
@@ -1042,5 +1042,45 @@ it('surfaces stalled in_progress counts in the sidebar headline when progressEvi
     await f.surface.refresh();
     expect(f.sidebar.querySelector('.coordination-leader-meta')?.textContent)
       .toBe('coordinatorProgress.sidebar.active · coordinatorProgress.sidebar.stalled');
+  } finally { f.surface.destroy(); }
+});
+
+it('wires the 1-click prune action in the pinned task board to prune finished/orphaned tasks and refresh immediately', async () => {
+  const f = fixture('canvas');
+  const prune = vi.fn(async () => ({
+    pruned_count: 1,
+    pruned_completed: 1,
+    pruned_cancelled: 0,
+    pruned_orphans: 0,
+    remaining_count: 1,
+    revision: 3,
+    removed_titles: ['Fix folder creation'],
+  }));
+  f.ports.progress!.prune = prune;
+  try {
+    await f.surface.refresh();
+    const btn = f.canvas.querySelector<HTMLButtonElement>('[data-action="prune-board"]');
+    expect(btn).not.toBeNull();
+    const cleanedBoard: CoordinatorProgressBoard = {
+      revision: 3,
+      updatedAt: Date.UTC(2026, 10, 2, 10, 0),
+      summary: 'Board cleaned',
+      tasks: [{ title: 'Check upload errors', status: 'in_progress' }],
+    };
+    vi.mocked(f.ports.progress!.read).mockResolvedValueOnce({
+      projectPath: '/project',
+      conversationId: 'leader',
+      bindingRevision: 4,
+      board: cleanedBoard,
+    });
+    btn!.click();
+    await vi.waitFor(() => expect(prune).toHaveBeenCalledWith({
+      path: '/project',
+      prune_completed: true,
+      prune_cancelled: true,
+      prune_orphaned_dispatches: true,
+    }));
+    await vi.waitFor(() => expect(f.canvas.querySelector('[data-action="prune-board"]')).toBeNull());
+    expect(f.canvas.querySelector('.coordinator-progress-summary')?.textContent).toBe('Board cleaned');
   } finally { f.surface.destroy(); }
 });

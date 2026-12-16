@@ -210,6 +210,26 @@ export interface ProjectMemoryImportResponse {
   snapshot: ProjectMemorySnapshotResponse;
 }
 
+export interface CoordinatorProgressPruneRequest {
+  path: string;
+  prune_completed?: boolean;
+  prune_cancelled?: boolean;
+  prune_orphaned_dispatches?: boolean;
+  cancel_stale_in_progress?: boolean;
+  remove_titles?: string[];
+  summary?: string;
+}
+
+export interface CoordinatorProgressPruneResponse {
+  pruned_count: number;
+  pruned_completed: number;
+  pruned_cancelled: number;
+  pruned_orphans: number;
+  remaining_count: number;
+  revision: number;
+  removed_titles: string[];
+}
+
 export function createProjectEndpoints(ports: EndpointPorts) {
   const { request, get, post, patch, _idempotentResponseWrite } = ports;
   const setPaths = createProjectPathWrite(request);
@@ -310,6 +330,9 @@ export function createProjectEndpoints(ports: EndpointPorts) {
       signal?: AbortSignal) =>
       get<CoordinatorProgressHistoryPage>('/api/v4/project/coordination/progress/history',
         { query: { path, ...query }, signal, timeout: COORDINATION_READ_TIMEOUT_MS, onError: 'throw' }),
+    pruneCoordinatorProgress: (body: CoordinatorProgressPruneRequest) =>
+      post<CoordinatorProgressPruneResponse>('/api/v4/project/coordination/progress/prune', body,
+        { onError: 'throw' }),
     // One page of a lead's deliverables, newest first, optionally one task's (a task key, or 'other');
     // every page summarises the items per task (docs/PROJECT_COORDINATION.md, Lead deliverables).
     // No client deadline: the first projection of a lead's deliverables walks its lane (8-18 s on a loaded

@@ -1164,6 +1164,54 @@ pub fn progress_orphaned(rows: &[Value]) -> Vec<String> {
     orphaned
 }
 
+/// Concise proactive hygiene notice emitted whenever a Coordinator wakes with
+/// orphaned `active_dispatch` rows or any finished (`completed`/`cancelled`) rows
+/// still cluttering the active board. Zero tuning hyperparameters: triggers on
+/// `orphaned_count > 0 || completed + cancelled > 0`.
+pub fn board_hygiene_notice(board: &Value, orphaned_count: usize) -> Option<String> {
+    let tasks = board.get("tasks").and_then(Value::as_array)?;
+    if tasks.is_empty() {
+        return None;
+    }
+    let mut completed = 0usize;
+    let mut cancelled = 0usize;
+    for task in tasks {
+        match task.get("status").and_then(Value::as_str) {
+            Some("completed") => completed += 1,
+            Some("cancelled") => cancelled += 1,
+            _ => {}
+        }
+    }
+    let terminal = completed + cancelled;
+    if orphaned_count == 0 && terminal == 0 {
+        return None;
+    }
+    let mut findings = Vec::new();
+    if orphaned_count > 0 {
+        findings.push(format!(
+            "{orphaned_count} orphaned active_dispatch row(s) with no live Worker"
+        ));
+    }
+    if terminal > 0 {
+        findings.push(format!(
+            "{terminal} finished row(s) ({completed} completed, {cancelled} cancelled) out of {} total",
+            tasks.len()
+        ));
+    }
+    let mut flags = Vec::new();
+    if terminal > 0 {
+        flags.push("\"prune_terminal\": true");
+    }
+    if orphaned_count > 0 {
+        flags.push("\"prune_orphaned_dispatches\": true");
+    }
+    Some(format!(
+        "[Board hygiene: {}; clean in one call with update_task_progress({{{}}}) or patch-mode remove_titles — 100% of durable task history is preserved.]",
+        findings.join("; "),
+        flags.join(", ")
+    ))
+}
+
 pub fn progress_stalled_and_unverified(rows: &[Value]) -> (Vec<String>, Vec<String>) {
     let mut stalled = Vec::new();
     let mut unverified = Vec::new();
@@ -1594,5 +1642,20 @@ mod tests {
         assert_eq!(stalled, vec!["k1".to_owned(), "k4".to_owned()]);
         assert_eq!(unverified, vec!["k2".to_owned()]);
         assert_eq!(progress_orphaned(&rows), vec!["k4".to_owned()]);
+
+        // board_hygiene_notice: None on clean open-only board, concise summary when terminal or orphaned rows exist.
+        let clean_board = json!({"tasks": [{"title": "Live", "status": "in_progress"}]});
+        assert_eq!(board_hygiene_notice(&clean_board, 0), None);
+        let dirty_board = json!({"tasks": [
+            {"title": "Done", "status": "completed"},
+            {"title": "Drop", "status": "cancelled"},
+            {"title": "Stuck", "status": "in_progress"}
+        ]});
+        let notice = board_hygiene_notice(&dirty_board, 1).unwrap();
+        assert!(notice.contains("1 orphaned active_dispatch"));
+        assert!(notice.contains("2 finished row(s) (1 completed, 1 cancelled)"));
+        assert!(notice.contains("\"prune_terminal\": true"));
+        assert!(notice.contains("\"prune_orphaned_dispatches\": true"));
+        assert!(notice.contains("remove_titles"));
     }
 }

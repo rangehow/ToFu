@@ -72,6 +72,7 @@ mod coordination_summary;
 mod dispatch_dag;
 mod history_and_continuity;
 mod memory;
+mod progress_prune;
 mod shared_files_handlers;
 
 pub(super) use brain::{brain_command, read_brain_projection};
@@ -266,6 +267,7 @@ enum ProjectsRoute {
     CoordinationBudget,
     CoordinationProgress,
     CoordinationProgressHistory,
+    CoordinationProgressPrune,
     CoordinationDeliverables,
     CoordinationAssignments,
     CoordinationScopeChanges,
@@ -319,6 +321,9 @@ fn match_route(path: &str) -> Option<ProjectsRoute> {
         "/api/v4/project/coordination/progress" => Some(ProjectsRoute::CoordinationProgress),
         "/api/v4/project/coordination/progress/history" => {
             Some(ProjectsRoute::CoordinationProgressHistory)
+        }
+        "/api/v4/project/coordination/progress/prune" => {
+            Some(ProjectsRoute::CoordinationProgressPrune)
         }
         "/api/v4/project/coordination/deliverables" => {
             Some(ProjectsRoute::CoordinationDeliverables)
@@ -387,6 +392,7 @@ pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
                         | "/api/v4/project/coordination/create"
                         | "/api/v4/project/coordination/reports/read"
                         | "/api/v4/project/coordination/report-links"
+                        | "/api/v4/project/coordination/progress/prune"
                         | "/api/v4/project/coordination/responsibilities/pause"
                         | "/api/v4/project/coordination/responsibilities/cancel"
                         | "/api/v4/project/coordination/responsibilities/reconcile"
@@ -539,6 +545,12 @@ pub(crate) async fn handle(
             )
             .await
         }
+        (&Method::POST, ProjectsRoute::CoordinationProgressPrune) => Some(
+            progress_prune::handle_coordination_progress_prune(
+                routes, method, path, headers, body, principal, request_id,
+            )
+            .await,
+        ),
         (&Method::GET | &Method::HEAD, ProjectsRoute::CoordinationDeliverables) => {
             handle_coordination_deliverables(
                 routes, method, path, query, headers, principal, request_id,

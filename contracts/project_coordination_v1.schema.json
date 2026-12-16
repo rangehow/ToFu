@@ -676,10 +676,13 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "summary": {"$ref": "#/$defs/progressRequest/properties/summary", "description": "Overall progress for the human. Required for the first board or a full replacement; omitted in a change-only update keeps it."},
-        "tasks": {"$ref": "#/$defs/progressRequest/properties/tasks", "description": "Complete replacement in display order. Use only to initialize, reorder, rename or explicitly remove rows. For an existing board, first read the complete current board in this turn; reconcile any changes before replacing it. List each intentionally omitted title in remove_titles."},
-        "remove_titles": {"type": "array", "items": {"$ref": "#/$defs/progressTask/properties/title"}, "description": "For a complete replacement only: explicitly list each task title omitted from the previously read board. Repeat a title for each omitted duplicate. Omit or use [] when no task is removed."},
-        "changes": {"type": "array", "items": {"$ref": "#/$defs/progressTaskChange"}, "description": "Only the tasks that changed, by exact title. Specify changed fields only; new titles need status and append in this order. Other tasks and fields stay unchanged. Use [] with summary for a summary-only update."},
+        "summary": {"$ref": "#/$defs/progressRequest/properties/summary", "description": "Overall progress for the human. Required for the first board or a full replacement; omitted in a patch/prune update keeps it."},
+        "tasks": {"$ref": "#/$defs/progressRequest/properties/tasks", "description": "Complete replacement in display order. Use only to initialize, reorder, or rename rows. For an existing board, first read the complete current board in this turn; reconcile any changes before replacing it. List each intentionally omitted title in remove_titles."},
+        "remove_titles": {"type": "array", "items": {"$ref": "#/$defs/progressTask/properties/title"}, "description": "Exact task titles to remove from the active board (repeat a title for each duplicate to remove). Works in patch mode (with or without changes) and in complete replacement mode (tasks), where every omitted title must be listed. Removed tasks stay preserved in durable task history."},
+        "prune_terminal": {"type": "boolean", "description": "Patch mode: when true, archive and remove all completed and cancelled rows from the active board in one call while preserving 100% of their durable task history."},
+        "prune_statuses": {"type": "array", "uniqueItems": true, "items": {"type": "string", "enum": ["completed", "cancelled"]}, "description": "Patch mode: archive and remove rows matching the listed terminal statuses (completed, cancelled) off the active board while preserving 100% of their durable task history."},
+        "prune_orphaned_dispatches": {"type": "boolean", "description": "Patch mode: when true, cleanly remove open rows whose active_dispatch assignment is verified missing or terminal (never touches genuinely live running workers), preserving durable task history."},
+        "changes": {"type": "array", "items": {"$ref": "#/$defs/progressTaskChange"}, "description": "Only the tasks that changed, by exact title. Specify changed fields only; new titles need status and append in this order. Other tasks and fields stay unchanged. Can be combined with remove_titles, prune_terminal, prune_statuses, prune_orphaned_dispatches, and/or summary. Use [] with summary for a summary-only update."},
         "read": {"type": "object", "additionalProperties": false, "properties": {
           "title": {"$ref": "#/$defs/progressTask/properties/title", "description": "Only rows with this exact title. Omit for the complete board."}
         }, "description": "Read the current board without changing it. Use {} for the complete board; a title-filtered read cannot authorize a full replacement."},
@@ -909,6 +912,35 @@
         "unverifiedTaskKeys": {"type": "array", "items": {"$ref": "#/$defs/progressHistoryKey"}, "description": "Task keys of in-progress rows whose phase is unverified: no assignment is linked and the row states no typed wait, so nothing proves a Worker runs. Unknown ownership, not a claim that the work is idle."},
         "translation": {"$ref": "#/$defs/progressTranslation"},
         "taskKeys": {"type": "array", "items": {"$ref": "#/$defs/progressHistoryKey"}, "description": "History identity of each board task, in board order (progressHead.taskKeys; for a head written before task history, each title's first identity). The browser matches a task's deliverables by it."}
+      }
+    },
+    "progressPruneRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Owner-scoped atomic cleanup of finished, orphaned, or named tasks off a project's active Coordinator board while preserving 100% of durable task history.",
+      "required": ["path"],
+      "properties": {
+        "path": {"type": "string", "minLength": 1, "maxLength": 4096},
+        "prune_completed": {"type": "boolean"},
+        "prune_cancelled": {"type": "boolean"},
+        "prune_orphaned_dispatches": {"type": "boolean"},
+        "cancel_stale_in_progress": {"type": "boolean"},
+        "remove_titles": {"type": "array", "items": {"$ref": "#/$defs/progressTask/properties/title"}},
+        "summary": {"$ref": "#/$defs/progressText"}
+      }
+    },
+    "progressPruneResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["pruned_count", "pruned_completed", "pruned_cancelled", "pruned_orphans", "remaining_count", "revision", "removed_titles"],
+      "properties": {
+        "pruned_count": {"type": "integer", "minimum": 0},
+        "pruned_completed": {"type": "integer", "minimum": 0},
+        "pruned_cancelled": {"type": "integer", "minimum": 0},
+        "pruned_orphans": {"type": "integer", "minimum": 0},
+        "remaining_count": {"type": "integer", "minimum": 0},
+        "revision": {"type": "integer", "minimum": 0},
+        "removed_titles": {"type": "array", "items": {"type": "string"}}
       }
     },
     "coordinationDeskStatus": {

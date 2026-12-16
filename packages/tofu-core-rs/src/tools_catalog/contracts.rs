@@ -313,7 +313,7 @@ pub fn argument_alternatives_rule(tool_name: &str) -> Option<ArgumentAlternative
         "update_task_progress" => Some(ArgumentAlternativesRule {
             names: &["changes", "tasks", "read"],
             exactly_one: true,
-            next_action: "Pass changes for a patch, tasks with summary for replacement, or read={} to inspect without writing.",
+            next_action: "Pass changes/remove_titles/prune_terminal/prune_statuses/prune_orphaned_dispatches for a patch, tasks with summary for replacement, or read={} to inspect without writing.",
         }),
         "browser_preview_page" => Some(ArgumentAlternativesRule {
             names: &["path", "url"],
@@ -438,6 +438,47 @@ pub fn check_argument_alternatives(tool_name: &str, value: &Value) -> ToolsResul
     let Some(map) = value.as_object() else {
         return Ok(());
     };
+    if tool_name == "update_task_progress" {
+        let has_read = map.get("read").is_some_and(|v| !v.is_null());
+        let has_tasks = map.get("tasks").is_some_and(|v| !v.is_null());
+        let has_patch = map.get("changes").is_some_and(|v| !v.is_null())
+            || (!has_tasks && map.get("remove_titles").is_some_and(|v| !v.is_null()))
+            || map.get("prune_terminal") == Some(&Value::Bool(true))
+            || map.get("prune_statuses").is_some_and(|v| !v.is_null())
+            || map.get("prune_orphaned_dispatches") == Some(&Value::Bool(true));
+        let mut modes: Vec<&str> = Vec::new();
+        if has_patch {
+            modes.push("changes/prune/remove_titles");
+        }
+        if has_tasks {
+            modes.push("tasks");
+        }
+        if has_read {
+            modes.push("read");
+        }
+        if modes.is_empty() {
+            return Err(ToolsError::contract_error(
+                "missing_required_arguments",
+                "Missing required arguments: exactly one of changes/remove_titles/prune_terminal/prune_orphaned_dispatches, tasks, or read.",
+                "$",
+                true,
+                rule.next_action,
+            ));
+        }
+        if modes.len() > 1 {
+            return Err(ToolsError::contract_error(
+                "invalid_argument_value",
+                format!(
+                    "Pass only one of changes/prune/remove_titles, tasks, read; got {}.",
+                    modes.join(", ")
+                ),
+                "$",
+                true,
+                rule.next_action,
+            ));
+        }
+        return Ok(());
+    }
     let given: Vec<&str> = rule
         .names
         .iter()

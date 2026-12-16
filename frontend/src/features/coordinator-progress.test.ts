@@ -9,6 +9,15 @@ import type {
   CoordinatorProgressBoard, CoordinatorProgressState, CoordinatorProgressTranslation,
 } from '../api/project-coordination.generated';
 vi.mock('../i18n', () => ({ t: (key: string, args?: Record<string, unknown>) => (args ? `${key}:${JSON.stringify(args)}` : key) }));
+const toastSpy = vi.fn();
+vi.mock('../ui', async () => {
+  const actual = await vi.importActual<typeof import('../ui')>('../ui');
+  return { ...actual, toast: (...args: unknown[]) => toastSpy(...args) };
+});
+const transportSpy = vi.fn();
+vi.mock('../api/transport', () => ({
+  request: (...args: unknown[]) => transportSpy(...args),
+}));
 const { readFileSync } = await vi.importActual<{ readFileSync(path: string, encoding: 'utf8'): string }>('node:fs');
 
 const board: CoordinatorProgressBoard = {
@@ -566,4 +575,116 @@ it('defers mounting 350 collapsed finished rows until the finished disclosure is
   expect(fold.querySelector('summary')?.textContent).toBe('coordinatorProgress.finished:{"count":350}');
   fold.open = true; fold.dispatchEvent(new Event('toggle'));
   expect(card.el.querySelectorAll('.coordinator-progress-task')).toHaveLength(351);
+});
+
+it('shows the 1-click prune action only when finished or orphaned tasks exist, calls prune, toasts exact counts, and handles errors', async () => {
+  toastSpy.mockReset();
+  transportSpy.mockReset();
+  const card = createCoordinatorProgress(ports());
+
+  // 1. Clean board with ONLY live in_progress + pending rows -> NO prune button rendered.
+  const cleanBoard: CoordinatorProgressBoard = {
+    revision: 5,
+    updatedAt: Date.UTC(2026, 10, 2, 10, 0),
+    summary: 'All active',
+    tasks: [
+      { title: 'Active task', status: 'in_progress' },
+      { title: 'Next step', status: 'pending', blocker: { kind: 'next_action', action: 'run tests' } },
+    ],
+  };
+  const liveEvidence: NonNullable<CoordinatorProgressState['progressEvidence']> = [
+    { taskKey: KEY_A, status: 'in_progress', phase: 'active', live: true, assignmentId: 'a-live', conversationId: 'w-live' },
+    { taskKey: KEY_B, status: 'pending', phase: 'ready_to_dispatch', live: false },
+  ];
+  const prunePort = vi.fn(async () => ({
+    pruned_count: 3,
+    pruned_completed: 1,
+    pruned_cancelled: 1,
+    pruned_orphans: 1,
+    remaining_count: 2,
+    revision: 6,
+    removed_titles: ['Fix the folder dialog', 'Old spike', 'Orphaned row'],
+  }));
+  card.render(
+    { kind: 'board', board: cleanBoard, taskKeys: [KEY_A, KEY_B], progressEvidence: liveEvidence, projectPath: '/repo/clean' },
+    { ...actions(), prune: prunePort },
+  );
+  expect(card.el.querySelector('[data-action="prune-board"]')).toBeNull();
+
+  // 2. Board with orphaned in_progress row (even with 0 finished tasks) -> prune button appears!
+  const orphanEvidence: NonNullable<CoordinatorProgressState['progressEvidence']> = [
+    { taskKey: KEY_A, status: 'in_progress', phase: 'orphaned', live: false, failureReason: 'assignment_not_found' },
+    { taskKey: KEY_B, status: 'pending', phase: 'ready_to_dispatch', live: false },
+  ];
+  card.render(
+    { kind: 'board', board: cleanBoard, taskKeys: [KEY_A, KEY_B], progressEvidence: orphanEvidence, projectPath: '/repo/clean' },
+    { ...actions(), prune: prunePort },
+  );
+  const orphanBtn = card.el.querySelector<HTMLButtonElement>('[data-action="prune-board"]');
+  expect(orphanBtn).not.toBeNull();
+  expect(orphanBtn?.getAttribute('aria-label')).toBe('coordinatorProgress.pruneActionAria:{"count":1}');
+
+  // 3. Clicking prune disables button while in-flight, calls actionPorts.prune, and toasts exact counts!
+  let resolvePrune!: (v: Awaited<ReturnType<typeof prunePort>>) => void;
+  prunePort.mockImplementationOnce(() => new Promise(resolve => { resolvePrune = resolve; }));
+  orphanBtn!.click();
+  expect(orphanBtn!.disabled).toBe(true);
+  expect(orphanBtn!.getAttribute('aria-busy')).toBe('true');
+  // Second click while in-flight is ignored.
+  orphanBtn!.click();
+  expect(prunePort).toHaveBeenCalledTimes(1);
+  resolvePrune({
+    pruned_count: 3,
+    pruned_completed: 1,
+    pruned_cancelled: 1,
+    pruned_orphans: 1,
+    remaining_count: 2,
+    revision: 6,
+    removed_titles: ['Fix the folder dialog', 'Old spike', 'Orphaned row'],
+  });
+  await vi.waitFor(() => expect(orphanBtn!.disabled).toBe(false));
+  expect(orphanBtn!.getAttribute('aria-busy')).toBeNull();
+  expect(toastSpy).toHaveBeenCalledWith(
+    'coordinatorProgress.prunedToast:{"count":3,"remaining":2}',
+    { variant: 'success' },
+  );
+
+  // 4. Direct projectPath fallback posts to /api/v4/project/coordination/progress/prune and calls retry() to refresh!
+  toastSpy.mockReset();
+  transportSpy.mockResolvedValueOnce({
+    pruned_count: 2,
+    pruned_completed: 1,
+    pruned_cancelled: 1,
+    pruned_orphans: 0,
+    remaining_count: 3,
+    revision: 7,
+    removed_titles: ['Fix the folder dialog', 'Old spike'],
+  });
+  const directActions = actions();
+  card.render({ kind: 'board', board, projectPath: '/repo/direct' }, directActions);
+  const directBtn = card.el.querySelector<HTMLButtonElement>('[data-action="prune-board"]')!;
+  expect(directBtn.textContent).toBe('coordinatorProgress.pruneAction');
+  directBtn.click();
+  await vi.waitFor(() => expect(directActions.retry).toHaveBeenCalledOnce());
+  expect(transportSpy).toHaveBeenCalledWith('/api/v4/project/coordination/progress/prune', {
+    method: 'POST',
+    json: {
+      path: '/repo/direct',
+      prune_completed: true,
+      prune_cancelled: true,
+      prune_orphaned_dispatches: true,
+    },
+    onError: 'throw',
+  });
+  expect(toastSpy).toHaveBeenCalledWith(
+    'coordinatorProgress.prunedToast:{"count":2,"remaining":3}',
+    { variant: 'success' },
+  );
+
+  // 5. Failure surfaces warning toast without crashing.
+  toastSpy.mockReset();
+  const failPrune = vi.fn(async () => { throw new Error('Storage busy'); });
+  card.render({ kind: 'board', board, projectPath: '/repo/direct' }, { ...actions(), prune: failPrune });
+  card.el.querySelector<HTMLButtonElement>('[data-action="prune-board"]')!.click();
+  await vi.waitFor(() => expect(toastSpy).toHaveBeenCalledWith('Storage busy', { variant: 'warning' }));
 });

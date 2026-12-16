@@ -902,6 +902,12 @@ impl FrontHost {
                         &request_id,
                     ));
                 }
+                "/apple-touch-icon.png" | "/apple-touch-icon-precomposed.png" => {
+                    return Ok(with_request_id(
+                        self.apple_touch_icon(method, headers).await,
+                        &request_id,
+                    ));
+                }
                 "/sw.js" => {
                     return Ok(with_request_id(
                         self.root_static_file(
@@ -1050,6 +1056,39 @@ impl FrontHost {
                 &file,
                 StaticOptions {
                     content_type: content_type(&file),
+                    cache_control: "public, max-age=86400",
+                    is_font: false,
+                    advertise_accept_ranges: false,
+                    cache_representation: true,
+                },
+            )
+            .await
+        {
+            return response;
+        }
+        static_http::serve_bytes(
+            method,
+            headers,
+            Bytes::from_static(FAVICON_SVG.as_bytes()),
+            StaticOptions {
+                content_type: Some(HeaderValue::from_static("image/svg+xml; charset=utf-8")),
+                cache_control: "public, max-age=86400",
+                is_font: false,
+                advertise_accept_ranges: false,
+                cache_representation: true,
+            },
+        )
+    }
+
+    async fn apple_touch_icon(&self, method: &Method, headers: &HeaderMap) -> Response<BoxBody> {
+        let file = self.static_root.join("icons").join("pwa-192.png");
+        if let Some(response) = self
+            .serve_optional_file(
+                method,
+                headers,
+                &file,
+                StaticOptions {
+                    content_type: Some(HeaderValue::from_static("image/png")),
                     cache_control: "public, max-age=86400",
                     is_font: false,
                     advertise_accept_ranges: false,

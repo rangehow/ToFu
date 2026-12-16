@@ -16,19 +16,24 @@
  * every derived locale to be complete and usable.
  *
  * Outputs: contract.generated.ts (key and placeholder types),
- * languages.generated.ts (language descriptors with catalog URLs), and one
- * compact delivery JSON per language. Vite serves the JSON as content-hashed
- * data, so thousands of messages never enter the JavaScript parse path.
+ * languages.generated.ts (language descriptors with core + domain catalog URLs),
+ * compact full delivery JSON (`<lang>.generated.json`, retained for tests/tools),
+ * a lean cold-boot core catalog (`<lang>.generated.core.json`), and per-domain
+ * lazy JSON chunks (`<lang>.generated.<domain>.json`). Vite serves only the
+ * split core + domain JSONs as content-hashed data, so thousands of messages
+ * never enter the JavaScript parse path or block cold boot.
  */
 
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { i18nDataAttributes } from './i18n_html_templates.mjs';
 
 const repositoryRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const i18nDirectory = path.join(repositoryRoot, 'frontend/src/i18n');
 const manifestPath = path.join(i18nDirectory, 'languages.json');
+const indexHtmlPath = path.join(repositoryRoot, 'index.html');
 const localeDirectory = path.join(i18nDirectory, 'locales');
 const outputPath = path.join(i18nDirectory, 'contract.generated.ts');
 const languagesOutputPath = path.join(i18nDirectory, 'languages.generated.ts');
@@ -39,6 +44,179 @@ const languageTagPattern = /^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$/;
 const keyPattern = /^[A-Za-z0-9_.-]+$/;
 const placeholderPattern = /\{([A-Za-z0-9_]+)\}/g;
 const translationRemediation = 'update the derived locale files in frontend/src/i18n/locales/ and run: npm run generate:i18n';
+
+/**
+ * Lazy i18n domain partitions loaded on demand in parallel with their owning
+ * feature chunks (`frontend/src/application.ts` -> `ensureI18nDomains`).
+ * Every key in a locale belongs to either `core` or exactly one domain below.
+ * Keys referenced by `index.html` or eager boot/chat code remain in `core` via
+ * `readBootCorePinnedKeys()`, guaranteeing zero cold-boot missing-key flicker.
+ */
+export const I18N_DOMAINS = Object.freeze([
+  Object.freeze({
+    name: 'settings',
+    prefixes: Object.freeze([
+      'settings.', 'toolsInv.', 'modelCatalog.', 'mcp.',
+      'providerCatalog.', 'skills.', 'memory.',
+    ]),
+  }),
+  Object.freeze({
+    name: 'devices',
+    prefixes: Object.freeze(['devicesPage.', 'relayAdmin.']),
+  }),
+  Object.freeze({
+    name: 'orch',
+    prefixes: Object.freeze(['orch.']),
+  }),
+  Object.freeze({
+    name: 'paper',
+    prefixes: Object.freeze(['paper.']),
+  }),
+  Object.freeze({
+    name: 'world',
+    prefixes: Object.freeze([
+      'world.', 'projectCoordination.', 'coordinatorProgress.', 'projectMemory.',
+    ]),
+  }),
+  Object.freeze({
+    name: 'project-brain',
+    prefixes: Object.freeze(['projectBrain.']),
+  }),
+  Object.freeze({
+    name: 'update',
+    prefixes: Object.freeze(['update.']),
+  }),
+  Object.freeze({
+    name: 'compaction-viewer',
+    prefixes: Object.freeze([
+      'compactionViewer.', 'compaction.snapshot.', 'compaction.history.',
+    ]),
+  }),
+  Object.freeze({
+    name: 'knowledge',
+    prefixes: Object.freeze(['knowledge.']),
+  }),
+  Object.freeze({
+    name: 'media',
+    prefixes: Object.freeze(['mediaStudio.', 'slideStudio.']),
+  }),
+  Object.freeze({
+    name: 'extras',
+    prefixes: Object.freeze(['myday.', 'ri.', 'onboard.', 'trading.']),
+  }),
+]);
+
+/** Keys under a lazy domain prefix that eager boot/chat/idle code reads directly. */
+const EAGER_BOOT_PINNED_KEYS = new Set([
+  // application.ts
+  'settings.language',
+  'modelCatalog.aa.statusUnavailable',
+  // boot-splash.ts
+  'update.phase.frontend_assets',
+  'update.phase.storage_boundary',
+  'update.phase.storage_authority_sql',
+  'update.phase.storage_sidecar',
+  'update.phase.storage_recovery',
+  'update.phase.model_routing',
+  'update.phase.critical_imports',
+  'update.phase.background_workers',
+  'update.phase.optional_services',
+  'update.phase.readiness',
+  'update.phase.execution_service',
+  'update.phase.building_server',
+  // retained app-runtime.js eager sections
+  'settings.costExperiment',
+  'settings.costExperimentArmControl',
+  'settings.costExperimentArmOptimized',
+  'settings.matrixProviderModels',
+  'settings.oauthProviderCodex',
+  'orch.ai.send',
+  'paper.send',
+  'projectCoordination.coordinator',
+  'projectCoordination.refresh',
+  'world.role.router',
+  'world.role.watchdog',
+  'ri.openTip',
+  // eager conversation renderers & tool cards
+  'devicesPage.change.review',
+  'devicesPage.change.moveWorkspace',
+  'devicesPage.change.applied',
+  'projectCoordination.status.cancelled',
+  'projectCoordination.status.done',
+  'projectCoordination.status.running',
+  'coordinatorProgress.title',
+  'knowledge.searchFailed',
+  'knowledge.contentLoading',
+  'ri.statusUnknown',
+  'ri.toolAnchorTip',
+  // classic chat idle devices pill (avoids downloading full 60 KB devices domain at idle)
+  'devicesPage.add',
+  'devicesPage.colab.refresh',
+  'devicesPage.dock.drivesShort',
+  'devicesPage.dock.openHub',
+  'devicesPage.dock.peekTitle',
+  'devicesPage.dock.readySummary',
+  'devicesPage.hub.cat.compute',
+  'devicesPage.hub.cat.knowledge',
+  'devicesPage.hub.cat.network',
+  'devicesPage.hub.cat.nodes',
+  'devicesPage.hub.cat.storage',
+  'devicesPage.hub.cat.subscriptions',
+  'devicesPage.hub.domesticDrivesShort',
+  'devicesPage.hub.mobileConnectBtn',
+  'devicesPage.hub.mobileConnectLive',
+  'devicesPage.pill.attention',
+  'devicesPage.pill.label',
+  'devicesPage.pill.loading',
+  'devicesPage.pill.online',
+  'devicesPage.pill.unreachable',
+  'devicesPage.remote.pillShort',
+  'devicesPage.remote.title',
+  // cross-domain shared titles & labels (ui-nav, resource-hub, trading-replays)
+  'devicesPage.title',
+  'knowledge.title',
+  'memory.title',
+  'memory.all',
+  'myday.title',
+  'orch.shell.title',
+  'compactionViewer.loading',
+]);
+
+async function readBootCorePinnedKeys() {
+  const pinned = new Set(EAGER_BOOT_PINNED_KEYS);
+  const indexHtml = await fs.readFile(indexHtmlPath, 'utf8');
+  for (const match of indexHtml.matchAll(i18nDataAttributes)) {
+    pinned.add(match[1]);
+  }
+  return pinned;
+}
+
+function domainForCatalogKey(key, corePinnedKeys) {
+  if (corePinnedKeys.has(key)) return null;
+  for (const domain of I18N_DOMAINS) {
+    for (const prefix of domain.prefixes) {
+      if (key.startsWith(prefix)) return domain.name;
+    }
+  }
+  return null;
+}
+
+function splitDeliveryMessages(messages, corePinnedKeys) {
+  const core = {};
+  const domains = Object.fromEntries(I18N_DOMAINS.map(({ name }) => [name, {}]));
+  for (const key in messages) {
+    if (!Object.prototype.hasOwnProperty.call(messages, key)) continue;
+    const domain = domainForCatalogKey(key, corePinnedKeys);
+    if (domain) domains[domain][key] = messages[key];
+    else core[key] = messages[key];
+  }
+  return { core, domains };
+}
+
+function domainVarName(code, domainName) {
+  const camel = domainName.replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
+  return `${code}${camel[0].toUpperCase()}${camel.slice(1)}DomainUrl`;
+}
 
 function relativeToRepository(value) {
   return path.relative(repositoryRoot, value).split(path.sep).join('/');
@@ -208,9 +386,19 @@ export async function readI18nCatalog() {
     }
   }
 
+  const corePinnedKeys = await readBootCorePinnedKeys();
+  const splitDelivery = new Map();
+  for (const [language, messages] of delivery) {
+    splitDelivery.set(language, splitDeliveryMessages(messages, corePinnedKeys));
+  }
+
   const digest = crypto.createHash('sha256');
-  digest.update('tofu-i18n-catalog-v2\0');
+  digest.update('tofu-i18n-catalog-v3\0');
   digest.update(manifest.source);
+  digest.update('\0');
+  digest.update(JSON.stringify(I18N_DOMAINS));
+  digest.update('\0');
+  digest.update(JSON.stringify([...corePinnedKeys].sort()));
   digest.update('\0');
   for (const locale of locales) {
     digest.update(`${locale.language}\0`);
@@ -224,6 +412,8 @@ export async function readI18nCatalog() {
     manifest,
     paramsByKey,
     delivery,
+    splitDelivery,
+    corePinnedKeys,
     derivedProblems,
   };
 }
@@ -284,6 +474,7 @@ function renderContract(catalog) {
 
 function renderLanguages(catalog) {
   const { languages, defaultLanguage } = catalog.manifest;
+  const domainNames = I18N_DOMAINS.map(({ name }) => name);
   const lines = [
     '/**',
     ' * Generated by scripts/gen_i18n_contract.mjs.',
@@ -292,10 +483,24 @@ function renderLanguages(catalog) {
     ' */',
     '',
     ...languages.map(({ code }) => (
-      `import ${code}CatalogUrl from './generated/${code}${deliverySuffix}?url';`
+      `import ${code}CatalogUrl from './generated/${code}.generated.core.json?url';`
     )),
+    ...languages.flatMap(({ code }) => domainNames.map((domain) => (
+      `import ${domainVarName(code, domain)} from './generated/${code}.generated.${domain}.json?url';`
+    ))),
     '',
     `export type UiLanguage = ${languages.map(({ code }) => JSON.stringify(code)).join(' | ')};`,
+    `export type I18nDomain = ${domainNames.map((name) => JSON.stringify(name)).join(' | ')};`,
+    '',
+    'export const I18N_DOMAINS: readonly I18nDomain[] = Object.freeze([',
+    `  ${domainNames.map((name) => JSON.stringify(name)).join(', ')},`,
+    ']);',
+    '',
+    'export const I18N_DOMAIN_PREFIXES: ReadonlyArray<readonly [prefix: string, domain: I18nDomain]> = Object.freeze([',
+    ...I18N_DOMAINS.flatMap(({ name, prefixes }) => prefixes.map((prefix) => (
+      `  Object.freeze([${JSON.stringify(prefix)}, ${JSON.stringify(name)}] as const),`
+    ))),
+    ']);',
     '',
     'export interface UiLanguageDescriptor {',
     '  readonly code: UiLanguage;',
@@ -303,17 +508,25 @@ function renderLanguages(catalog) {
     '  readonly tag: string;',
     '  /** Endonym shown in the language picker. */',
     '  readonly name: string;',
-    '  /** Content-hashed URL of the compact delivery catalog. */',
+    '  /** Content-hashed URL of the lean cold-boot core delivery catalog. */',
     '  readonly catalogUrl: string;',
+    '  /** Content-hashed URLs of per-domain lazy delivery catalogs. */',
+    '  readonly domainUrls: Readonly<Record<I18nDomain, string>>;',
     '}',
     '',
     `export const DEFAULT_UI_LANGUAGE: UiLanguage = ${JSON.stringify(defaultLanguage)};`,
     '',
     'export const UI_LANGUAGES: readonly UiLanguageDescriptor[] = Object.freeze([',
-    ...languages.map(({ code, tag, name }) => (
-      `  Object.freeze({ code: ${JSON.stringify(code)}, tag: ${JSON.stringify(tag)}, `
-      + `name: ${JSON.stringify(name)}, catalogUrl: ${code}CatalogUrl }),`
-    )),
+    ...languages.map(({ code, tag, name }) => {
+      const domainEntries = domainNames
+        .map((domain) => `${JSON.stringify(domain)}: ${domainVarName(code, domain)}`)
+        .join(', ');
+      return (
+        `  Object.freeze({ code: ${JSON.stringify(code)}, tag: ${JSON.stringify(tag)}, `
+        + `name: ${JSON.stringify(name)}, catalogUrl: ${code}CatalogUrl, `
+        + `domainUrls: Object.freeze({ ${domainEntries} }) }),`
+      );
+    }),
     ']);',
     '',
   ];
@@ -325,10 +538,24 @@ export async function generateI18nContract({ check = false } = {}) {
   const artifacts = [
     [outputPath, renderContract(catalog)],
     [languagesOutputPath, renderLanguages(catalog)],
-    ...catalog.manifest.languages.map(({ code }) => [
-      path.join(deliveryDirectory, `${code}${deliverySuffix}`),
-      `${JSON.stringify(catalog.delivery.get(code))}\n`,
-    ]),
+    ...catalog.manifest.languages.flatMap(({ code }) => {
+      const split = catalog.splitDelivery.get(code);
+      return [
+        // Retain full delivery catalog for tests/tools importing <lang>.generated.json directly.
+        [
+          path.join(deliveryDirectory, `${code}${deliverySuffix}`),
+          `${JSON.stringify(catalog.delivery.get(code))}\n`,
+        ],
+        [
+          path.join(deliveryDirectory, `${code}.generated.core.json`),
+          `${JSON.stringify(split.core)}\n`,
+        ],
+        ...I18N_DOMAINS.map(({ name }) => [
+          path.join(deliveryDirectory, `${code}.generated.${name}.json`),
+          `${JSON.stringify(split.domains[name])}\n`,
+        ]),
+      ];
+    }),
   ];
   const stale = [];
   for (const [artifactPath, expected] of artifacts) {
@@ -342,7 +569,7 @@ export async function generateI18nContract({ check = false } = {}) {
   }
   const declared = new Set(artifacts.map(([artifactPath]) => artifactPath));
   const strays = (await fs.readdir(deliveryDirectory).catch(() => []))
-    .filter((name) => name.endsWith(deliverySuffix))
+    .filter((name) => name.endsWith('.json') && name.includes('.generated.'))
     .map((name) => path.join(deliveryDirectory, name))
     .filter((artifactPath) => !declared.has(artifactPath));
   const derivedProblems = describeDerivedProblems(catalog);

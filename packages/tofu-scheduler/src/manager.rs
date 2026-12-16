@@ -137,6 +137,7 @@ pub fn validate_cron_schedule(
             "Invalid cron expression (need 5 fields): {expression}"
         ));
     }
+    crate::cron::validate_cron_expression(expression)?;
     cron_matches_fields(
         expression,
         minute as i32,
@@ -1358,8 +1359,20 @@ mod tests {
         );
         let impossible_minute = validate_schedule("60 * * * *", "2026-11-30T09:00:00").unwrap_err();
         assert!(
-            impossible_minute.contains("does not match any date in the next year"),
-            "expected unmatchable-date message, got: {impossible_minute}"
+            impossible_minute.contains("Cron field must stay within 0..59"),
+            "expected out-of-bounds minute error, got: {impossible_minute}"
+        );
+        let oom_range =
+            validate_schedule("0-2147483647 * * * *", "2026-11-30T09:00:00").unwrap_err();
+        assert!(
+            oom_range.contains("Cron field must stay within 0..59"),
+            "expected OOM range rejection, got: {oom_range}"
+        );
+        let neg_step =
+            validate_schedule("2147483647-0/-1 * * * *", "2026-11-30T09:00:00").unwrap_err();
+        assert!(
+            neg_step.contains("Cron step must be a positive integer"),
+            "expected negative step rejection, got: {neg_step}"
         );
     }
 

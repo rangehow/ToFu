@@ -8,13 +8,20 @@ import type {
   ModelRoutingCredentialMetadata,
   ModelRoutingDeployment,
   ModelRoutingDocument,
+  ModelRoutingEnablementSource,
   ModelRoutingMediaPricing,
   ModelRoutingModel,
+  ModelRoutingModelKind,
   ModelRoutingOffering,
   ModelRoutingPricing,
   ModelRoutingProvider,
   ModelRoutingProviderAccess,
+  ModelRoutingServiceTier,
 } from '../../api/api-v1-model-routing.generated';
+
+const NON_CHAT_CAPS = new Set<string>([
+  'image_gen', 'video_gen', 'audio_gen', 'embedding', 'reranking', 'transcription', 'tts',
+]);
 
 interface IndexedRoutingRow<T> {
   readonly row: T;
@@ -28,6 +35,9 @@ interface ModelMetadata {
   /** Registered media prices, else the maintained official projection. */
   readonly modelMediaPricing: Record<string, ModelRoutingMediaPricing>;
   readonly modelLifecycles: Record<string, ModelRoutingModel['lifecycle']>;
+  readonly modelKinds: Record<string, ModelRoutingModelKind | string>;
+  readonly modelRegistrationStates: Record<string, ModelRoutingModel['registration_state']>;
+  readonly creatorNames: Record<string, string>;
 }
 
 export interface ProviderSettingsContext extends ModelMetadata {
@@ -58,12 +68,21 @@ function indexRowsBy<T>(
   return groups;
 }
 
-function catalogMetadata(models: ReadonlyArray<ModelRoutingModel>): ModelMetadata {
+function catalogMetadata(
+  models: ReadonlyArray<ModelRoutingModel>,
+  creators: ReadonlyArray<{creator_id: string; name?: string}> = [],
+): ModelMetadata {
   const modelNames: ModelMetadata['modelNames'] = {};
   const modelReleaseDates: ModelMetadata['modelReleaseDates'] = {};
   const modelListPricing: ModelMetadata['modelListPricing'] = {};
   const modelMediaPricing: ModelMetadata['modelMediaPricing'] = {};
   const modelLifecycles: ModelMetadata['modelLifecycles'] = {};
+  const modelKinds: ModelMetadata['modelKinds'] = {};
+  const modelRegistrationStates: ModelMetadata['modelRegistrationStates'] = {};
+  const creatorNames: ModelMetadata['creatorNames'] = {};
+  for (const creator of creators) {
+    if (creator.creator_id) creatorNames[creator.creator_id] = creator.name || creator.creator_id;
+  }
   for (const model of models) {
     const key = (model.creator_id || '') + '::' + (model.model_id || '');
     modelNames[key] = model.display_name || model.model_id;
@@ -72,8 +91,13 @@ function catalogMetadata(models: ReadonlyArray<ModelRoutingModel>): ModelMetadat
     const mediaPricing = model.media_pricing || model.official_media_pricing;
     if (mediaPricing) modelMediaPricing[key] = mediaPricing;
     if (model.lifecycle) modelLifecycles[key] = model.lifecycle;
+    if (model.model_kind) modelKinds[key] = model.model_kind;
+    if (model.registration_state) modelRegistrationStates[key] = model.registration_state;
   }
-  return {modelNames, modelReleaseDates, modelListPricing, modelMediaPricing, modelLifecycles};
+  return {
+    modelNames, modelReleaseDates, modelListPricing, modelMediaPricing,
+    modelLifecycles, modelKinds, modelRegistrationStates, creatorNames,
+  };
 }
 
 function deploymentsByAccess(
@@ -118,7 +142,7 @@ export function createProviderSettingsProjection(
   const credentials = indexRowsBy(value.credentials || [], row => row.provider_access_id, includeAccess);
   const offerings = indexRowsBy(value.offerings || [], row => row.provider_access_id, includeAccess);
   const deployments = deploymentsByAccess(value, includeAccess);
-  const metadata = catalogMetadata(value.models || []);
+  const metadata = catalogMetadata(value.models || [], value.creators || []);
   return {
     context(providerId) {
       // The current card UI selects the first access for a provider. Preserve
@@ -143,8 +167,18 @@ export interface ProviderSupplyRow {
   readonly offering: ModelRoutingOffering;
   readonly offeringIndex: number;
   readonly canonical: string;
+  readonly displayName: string;
+  readonly creatorId: string;
+  readonly creatorName: string;
   readonly pending: boolean;
+  readonly unregistered: boolean;
   readonly retired: boolean;
+  readonly enabled: boolean;
+  readonly stale: boolean;
+  readonly modelKind: ModelRoutingModelKind | string;
+  readonly isChat: boolean;
+  readonly serviceTier: ModelRoutingServiceTier;
+  readonly enablementSource?: ModelRoutingEnablementSource;
   readonly releaseDate: string;
   readonly pricing: ModelRoutingPricing | null;
   readonly catalogPrice: boolean;
@@ -153,6 +187,31 @@ export interface ProviderSupplyRow {
   readonly wireIds: ReadonlyArray<string>;
   readonly deploymentByWire: Readonly<Record<string, number>>;
   readonly capabilities: ReadonlyArray<string>;
+}
+
+function inferTierForRow(
+  offering: ModelRoutingOffering,
+  providerId: string,
+  credKinds: ReadonlySet<string>,
+): ModelRoutingServiceTier {
+  if (offering.service_tier === 'free' || offering.service_tier === 'subscription' || offering.service_tier === 'paid') {
+    return offering.service_tier;
+  }
+  if (offering.free_tier) return 'free';
+  if (
+    providerId.startsWith('oauth_')
+    || providerId.startsWith('sub_')
+    || providerId.startsWith('local_cli:')
+    || providerId === 'opencode_go'
+    || providerId.includes('token_plan')
+    || providerId.includes('coding_plan')
+    || credKinds.has('oauth')
+    || credKinds.has('subscription')
+    || credKinds.has('local_identity')
+  ) {
+    return 'subscription';
+  }
+  return 'paid';
 }
 
 /** Preserve supply and request-name order, including legacy disabled routes. */
@@ -165,6 +224,7 @@ export function providerSupplyRows(context: ProviderSettingsContext | null): Pro
     if (!group) byOffering.set(id, group = []);
     group.push(deployment);
   }
+  const credKinds = new Set(context.credentials.map(c => c.row.kind).filter(Boolean));
   const rows: ProviderSupplyRow[] = [];
   for (const item of context.offerings) {
     const offering = item.row;
@@ -181,19 +241,135 @@ export function providerSupplyRows(context: ProviderSettingsContext | null): Pro
       wireIds.add(wire);
       deploymentByWire[wire] = deployment.index;
     }
-    const modelKey = pending ? '' : (String(offering.model?.creator_id || '') + '::' + canonical);
+    const creatorId = pending ? '' : String(offering.model?.creator_id || '');
+    const modelKey = pending ? '' : (creatorId + '::' + canonical);
+    const displayName = pending
+      ? (offering.upstream_display_name || canonical)
+      : (context.modelNames[modelKey] || offering.upstream_display_name || canonical);
+    const creatorName = creatorId ? (context.creatorNames[creatorId] || creatorId) : '';
+    const capabilities = (offering.capabilities || []).slice();
+    const modelKind = offering.model_kind || (!pending ? context.modelKinds[modelKey] : undefined) || 'chat';
+    const isChat = modelKind === 'chat' && !capabilities.some(cap => NON_CHAT_CAPS.has(cap));
+    const regState = !pending ? context.modelRegistrationStates[modelKey] : undefined;
+    const unregistered = pending || Boolean(regState && regState !== 'ready');
     rows.push({
-      offering, offeringIndex: item.index, canonical, pending,
+      offering, offeringIndex: item.index, canonical, displayName, creatorId, creatorName,
+      pending, unregistered,
       retired: !pending && context.modelLifecycles[modelKey] === 'retired',
+      enabled: Boolean(offering.enabled),
+      stale: Boolean(offering.stale),
+      modelKind,
+      isChat,
+      serviceTier: inferTierForRow(offering, context.provider.provider_id, credKinds),
+      enablementSource: offering.enablement_source,
       releaseDate: pending ? '' : (context.modelReleaseDates[modelKey] || ''),
       pricing: pending ? null : (offering.actual_pricing || context.modelListPricing[modelKey] || null),
       catalogPrice: !pending && !offering.actual_pricing && !!context.modelListPricing[modelKey],
       mediaPricing: pending ? null : (context.modelMediaPricing[modelKey] || null),
       wireIds: [...wireIds], deploymentByWire,
-      capabilities: (offering.capabilities || []).slice(),
+      capabilities,
     });
   }
   return rows;
+}
+
+export interface ProviderSupplySummary {
+  readonly providerId: string;
+  readonly total: number;
+  readonly enabled: number;
+  readonly disabled: number;
+  readonly chatTotal: number;
+  readonly chatEnabled: number;
+  readonly chatDisabled: number;
+  readonly nonChatCount: number;
+  readonly pendingCount: number;
+  readonly freeCount: number;
+  readonly paidCount: number;
+  readonly subscriptionCount: number;
+  readonly enableableDisabledIds: ReadonlyArray<string>;
+  readonly rows: ReadonlyArray<ProviderSupplyRow>;
+}
+
+/** Compute authoritative supply counts and enableable disabled offering IDs for
+ * one provider, strictly respecting `revocation_history` tombstones. */
+export function summarizeProviderSupply(
+  document: Partial<ModelRoutingDocument> | null | undefined,
+  providerId: string,
+): ProviderSupplySummary | null {
+  const context = createProviderSettingsProjection(document, providerId).context(providerId);
+  if (!context) return null;
+  const rows = providerSupplyRows(context).filter(row => !row.stale && row.wireIds.length > 0);
+  const enabledCredIds = context.credentials
+    .filter(c => c.row.enabled !== false)
+    .map(c => c.row.credential_id);
+  const revokedModels = new Set<string>();
+  const revokedWires = new Set<string>();
+  for (const rev of document?.revocation_history || []) {
+    if (rev.model_revoked) {
+      revokedModels.add(`${rev.credential_id}\0${rev.creator_id}\0${rev.model_id}`);
+    }
+    for (const wire of rev.excluded_wire_model_ids || []) {
+      revokedWires.add(`${rev.credential_id}\0${rev.creator_id}\0${rev.model_id}\0${wire.toLowerCase()}`);
+    }
+  }
+  const isFullyRevoked = (row: ProviderSupplyRow): boolean => {
+    if (!enabledCredIds.length || row.pending || !row.creatorId) return false;
+    return enabledCredIds.every(credId => {
+      if (revokedModels.has(`${credId}\0${row.creatorId}\0${row.canonical}`)) return true;
+      return row.wireIds.length > 0 && row.wireIds.every(wire =>
+        revokedWires.has(`${credId}\0${row.creatorId}\0${row.canonical}\0${wire.toLowerCase()}`),
+      );
+    });
+  };
+
+  let enabled = 0;
+  let disabled = 0;
+  let chatTotal = 0;
+  let chatEnabled = 0;
+  let chatDisabled = 0;
+  let nonChatCount = 0;
+  let pendingCount = 0;
+  let freeCount = 0;
+  let paidCount = 0;
+  let subscriptionCount = 0;
+  const enableableDisabledIds: string[] = [];
+
+  for (const row of rows) {
+    if (row.enabled) enabled++; else disabled++;
+    if (row.isChat) {
+      chatTotal++;
+      if (row.enabled) chatEnabled++; else chatDisabled++;
+    } else {
+      nonChatCount++;
+    }
+    if (row.unregistered) pendingCount++;
+    if (row.serviceTier === 'free') freeCount++;
+    else if (row.serviceTier === 'paid') paidCount++;
+    else subscriptionCount++;
+
+    const modelDisabled = !row.pending
+      && context.modelRegistrationStates[`${row.creatorId}::${row.canonical}`] === 'disabled';
+    if (!row.enabled && row.isChat && !row.retired && !modelDisabled && !isFullyRevoked(row)) {
+      enableableDisabledIds.push(row.offering.offering_id);
+    }
+  }
+
+  return {
+    providerId,
+    total: rows.length,
+    enabled,
+    disabled,
+    chatTotal,
+    chatEnabled,
+    chatDisabled,
+    nonChatCount,
+    pendingCount,
+    freeCount,
+    paidCount,
+    subscriptionCount,
+    enableableDisabledIds,
+    rows,
+  };
 }
 
 /** Staging compares raw request names; display-only trimming belongs to rows. */

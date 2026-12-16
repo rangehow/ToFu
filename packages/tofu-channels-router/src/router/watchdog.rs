@@ -357,32 +357,34 @@ fn aggregate_board_progress(payload: &Value) -> Value {
     // Optional live open question IDs supplied by snapshot caller so fabricated
     // or resolved `needs_owner_decision.questionId` values are cross-checked
     // deterministically even if an upstream evidence row still said `waiting`.
-    let active_question_ids: Option<BTreeSet<String>> =
-        if let Some(arr) = payload.get("open_question_ids").and_then(Value::as_array) {
-            Some(
-                arr.iter()
-                    .filter_map(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToString::to_string)
-                    .collect(),
-            )
-        } else if let Some(arr) = payload.get("open_questions").and_then(Value::as_array) {
-            Some(
-                arr.iter()
-                    .filter_map(|q| {
-                        q.get("guidanceId")
-                            .or_else(|| q.get("questionId"))
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(ToString::to_string)
-                    })
-                    .collect(),
-            )
-        } else {
-            None
-        };
+    let active_question_ids: Option<BTreeSet<String>> = payload
+        .get("open_question_ids")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .collect()
+        })
+        .or_else(|| {
+            payload
+                .get("open_questions")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|q| {
+                            q.get("guidanceId")
+                                .or_else(|| q.get("questionId"))
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(ToString::to_string)
+                        })
+                        .collect()
+                })
+        });
 
     let mut in_progress_total = 0usize;
     let mut in_progress_active = 0usize;

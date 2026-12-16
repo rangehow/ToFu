@@ -159,3 +159,7 @@ function updateActiveTurn() {
   const inner = document.getElementById('chatInner');
   if (container && inner) _turnNavigation?.updateActive(container, inner);
 }
+
+runtimeScope._scrollToTurnImpl = scrollToTurn;
+runtimeScope._buildTurnNavImpl = buildTurnNav;
+runtimeScope._updateActiveTurnImpl = updateActiveTurn;

@@ -1269,35 +1269,18 @@ fn render_typescript_client(document: &Object, api_major: i64) -> Result<String,
         implementation_lines.push(format!("  async {name}({}) {{", impl_params.join(", ")));
 
         if let Some(req_schema) = &operation.request_schema {
-            let validator = if operation.idempotent_retry {
-                "snapshotConversationCommand"
+            if operation.idempotent_retry {
+                implementation_lines.push(format!(
+                    "    const command = snapshotConversationCommand('{req_schema}', body);"
+                ));
             } else {
-                "assertConversationSyncSchema"
-            };
-            implementation_lines.push(format!(
-                "    const command = {validator}<{req_schema}>('{req_schema}', body);"
-            ));
-        }
-
-        let mut request_options = vec![
-            "...options".to_string(),
-            format!("method: '{}'", operation.method),
-        ];
-        if operation.request_schema.is_some() {
-            request_options.push("json: command".to_string());
-        } else if operation.request_body_present {
-            request_options.push("json: {}".to_string());
-        }
-        if let Some(timeout_val) = &operation.timeout_ms {
-            let timeout = timeout_val
-                .as_i64()
-                .filter(|v| *v >= 0)
-                .ok_or_else(|| format!("{name} has an invalid x-tofu-client-timeout-ms"))?;
-            request_options.push(format!("timeout: {timeout}"));
+                implementation_lines.push(format!(
+                    "    const command = assertConversationSyncSchema<{req_schema}>('{req_schema}', body);"
+                ));
+            }
         }
 
         let route = typescript_request_route(operation)?;
-        let options_line = format!("      {{ {} }},", request_options.join(", "));
         if operation.idempotent_retry {
             let has_command_id = operation
                 .request_schema
@@ -1313,12 +1296,46 @@ fn render_typescript_client(document: &Object, api_major: i64) -> Result<String,
                     "{name} requests idempotent retry without required commandId"
                 ));
             }
+            let mut request_options = vec![
+                "...options".to_string(),
+                format!("method: '{}'", operation.method),
+                "headers".to_string(),
+                "body: command.body".to_string(),
+                "json: undefined".to_string(),
+            ];
+            if let Some(timeout_val) = &operation.timeout_ms {
+                let timeout = timeout_val
+                    .as_i64()
+                    .filter(|v| *v >= 0)
+                    .ok_or_else(|| format!("{name} has an invalid x-tofu-client-timeout-ms"))?;
+                request_options.push(format!("timeout: {timeout}"));
+            }
+            let options_line = format!("      {{ {} }},", request_options.join(", "));
+            implementation_lines
+                .push("    const headers = commandRequestHeaders(options.headers);".to_string());
             implementation_lines
                 .push("    const value = await idempotentCommand(() => request<unknown>(".into());
             implementation_lines.push(format!("      {route},"));
             implementation_lines.push(options_line);
             implementation_lines.push("    ), command, options);".to_string());
         } else {
+            let mut request_options = vec![
+                "...options".to_string(),
+                format!("method: '{}'", operation.method),
+            ];
+            if operation.request_schema.is_some() {
+                request_options.push("json: command".to_string());
+            } else if operation.request_body_present {
+                request_options.push("json: {}".to_string());
+            }
+            if let Some(timeout_val) = &operation.timeout_ms {
+                let timeout = timeout_val
+                    .as_i64()
+                    .filter(|v| *v >= 0)
+                    .ok_or_else(|| format!("{name} has an invalid x-tofu-client-timeout-ms"))?;
+                request_options.push(format!("timeout: {timeout}"));
+            }
+            let options_line = format!("      {{ {} }},", request_options.join(", "));
             implementation_lines.push("    const value = await request<unknown>(".to_string());
             implementation_lines.push(format!("      {route},"));
             implementation_lines.push(options_line);
@@ -2401,11 +2418,27 @@ export function assertConversationSyncSchema<T>(schemaName: string, value: unkno
   return _assert<T>(schemaName, fn, value);
 }
 
-function snapshotConversationCommand<T>(schemaName: string, value: unknown): T {
-  const validated = assertConversationSyncSchema<T>(schemaName, value);
-  // Retry the exact accepted document even if application code mutates its
-  // original object while the first network attempt is in flight.
-  return JSON.parse(JSON.stringify(validated)) as T;
+interface SerializedConversationCommand {
+  readonly commandId: string;
+  readonly body: string;
+}
+
+function snapshotConversationCommand(
+  schemaName: string, value: unknown,
+): SerializedConversationCommand {
+  const validated = assertConversationSyncSchema<{ commandId: string }>(schemaName, value);
+  // Serialize the accepted document once into an immutable JSON string so
+  // every retry sends the exact same payload without re-parsing or re-stringifying,
+  // even if application code mutates its original object while in flight.
+  return { commandId: validated.commandId, body: JSON.stringify(validated) };
+}
+
+function commandRequestHeaders(
+  input?: Record<string, string>,
+): Record<string, string> {
+  const headers: Record<string, string> = { ...(input || {}) };
+  headers['Content-Type'] ||= 'application/json';
+  return headers;
 }
 
 export const decodeConversationSyncSnapshot = (value: unknown): ConversationSyncSnapshot =>
@@ -2575,5 +2608,23 @@ mod tests {
             ["x-tofu-client-fixed-query"] = serde_json::json!({"undeclared": "refs"});
         let err = render_typescript(&loaded).unwrap_err();
         assert!(err.contains("fixes undeclared query"), "{err}");
+    }
+
+    #[test]
+    fn idempotent_commands_serialize_body_once_without_json_roundtrip() {
+        let root = repo_root();
+        let contract_yaml = fs::read_to_string(root.join(CONTRACT)).expect("read contract");
+        let release_yaml =
+            fs::read_to_string(root.join(API_RELEASE_CONTRACT)).expect("read release");
+        let loaded = load(&contract_yaml, &release_yaml).expect("load contract");
+        let rendered = render_typescript(&loaded).expect("render ts");
+        assert!(
+            !rendered.contains("JSON.parse(JSON.stringify("),
+            "idempotent commands must serialize once without JSON.parse(JSON.stringify(...)) roundtrip"
+        );
+        assert!(
+            rendered.contains("body: command.body, json: undefined"),
+            "idempotent commands must pass pre-serialized immutable command.body across retries"
+        );
     }
 }

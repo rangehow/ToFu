@@ -202,28 +202,34 @@ pub const PTC_PROGRAM_MANUAL: &str = "In JavaScript, no imports/timers/files/pro
 
 pub fn execute_schema(include_program: bool) -> Value {
     let mut action = execute_tools_schema(false);
-    let func = action["function"].as_object_mut().unwrap();
-    func.insert("name".into(), Value::String(EXECUTE_NAME.into()));
-    let props = func["parameters"]["properties"].as_object_mut().unwrap();
-    props.remove("execution");
-    props.insert(
-        "input".into(),
-        json!({
-            "type": "string",
-            "minLength": 1,
-            "description": if include_program {
-                "Raw JSON batch or async JS body (tools.invoke/call/parallel, return JSON; not a shell). Mutually exclusive with calls."
-            } else {
-                "Raw JSON batch {\"calls\":[...]}. Mutually exclusive with calls."
-            },
-        }),
-    );
-    let description = if include_program {
-        "Run discovered or batched tools via `calls` (array of {name, arguments}) or `input` (JSON batch or async JS using await tools.invoke(name, args); call search_tools(query=\"execute\") for full JS API). Permissions and approvals apply."
-    } else {
-        "Run discovered or batched tools via `calls` (array of {name, arguments}) or `input` (raw JSON batch). Use search_tools to discover hidden tool schemas. Permissions and approvals apply."
-    };
-    func.insert("description".into(), Value::String(description.to_owned()));
+    if let Some(func) = action.get_mut("function").and_then(Value::as_object_mut) {
+        func.insert("name".into(), Value::String(EXECUTE_NAME.into()));
+        if let Some(props) = func
+            .get_mut("parameters")
+            .and_then(|p| p.get_mut("properties"))
+            .and_then(Value::as_object_mut)
+        {
+            props.remove("execution");
+            props.insert(
+                "input".into(),
+                json!({
+                    "type": "string",
+                    "minLength": 1,
+                    "description": if include_program {
+                        "Raw JSON batch or async JS body (tools.invoke/call/parallel, return JSON; not a shell). Mutually exclusive with calls."
+                    } else {
+                        "Raw JSON batch {\"calls\":[...]}. Mutually exclusive with calls."
+                    },
+                }),
+            );
+        }
+        let description = if include_program {
+            "Run discovered or batched tools via `calls` (array of {name, arguments}) or `input` (JSON batch or async JS using await tools.invoke(name, args); call search_tools(query=\"execute\") for full JS API). Permissions and approvals apply."
+        } else {
+            "Run discovered or batched tools via `calls` (array of {name, arguments}) or `input` (raw JSON batch). Use search_tools to discover hidden tool schemas. Permissions and approvals apply."
+        };
+        func.insert("description".into(), Value::String(description.to_owned()));
+    }
     action
 }
 
@@ -568,11 +574,11 @@ pub fn project_moonshot_root_object(
                 merged_properties.insert(name, Value::Object(Map::new()));
             } else if unique.len() > 1 {
                 merged_properties.insert(name, json!({"anyOf": unique}));
-            } else {
-                merged_properties.insert(name, unique.into_iter().next().unwrap());
+            } else if let Some(first) = unique.into_iter().next() {
+                merged_properties.insert(name, first);
             }
-        } else {
-            merged_properties.insert(name, unique.into_iter().next().unwrap());
+        } else if let Some(first) = unique.into_iter().next() {
+            merged_properties.insert(name, first);
         }
     }
 
@@ -697,11 +703,10 @@ pub fn normalize_provider_schema_anyof_types(
                     );
                 };
                 for (key, value) in bm {
-                    if !merged.contains_key(key) {
+                    let Some(current) = merged.get(key).cloned() else {
                         merged.insert(key.clone(), value.clone());
                         continue;
-                    }
-                    let current = merged.get(key).unwrap().clone();
+                    };
                     if &current == value {
                         continue;
                     }
@@ -826,21 +831,27 @@ pub fn normalize_provider_schema_anyof_types(
         repairs.push(format!("{path}.const"));
     }
 
-    if result.get("type").is_some_and(Value::is_array) && !result.contains_key("anyOf") {
-        let type_names = match schema_type_names(result.get("type").unwrap(), path) {
-            Ok(t) => t,
-            Err(err) => return (Value::Object(schema.clone()), repairs, err, true),
-        };
-        result.remove("type");
-        result.insert(
-            "anyOf".into(),
-            Value::Array(type_names.into_iter().map(|n| json!({"type": n})).collect()),
-        );
-        changed = true;
-        repairs.push(format!("{path}.type"));
+    if !result.contains_key("anyOf") {
+        if let Some(raw_type) = result.get("type").filter(|v| v.is_array()) {
+            let type_names = match schema_type_names(raw_type, path) {
+                Ok(t) => t,
+                Err(err) => return (Value::Object(schema.clone()), repairs, err, true),
+            };
+            result.remove("type");
+            result.insert(
+                "anyOf".into(),
+                Value::Array(type_names.into_iter().map(|n| json!({"type": n})).collect()),
+            );
+            changed = true;
+            repairs.push(format!("{path}.type"));
+        }
     }
 
-    if result.contains_key("type") && result.contains_key("anyOf") {
+    if let Some(parent_type_val) = result
+        .contains_key("anyOf")
+        .then(|| result.get("type").cloned())
+        .flatten()
+    {
         let Some(any_of) = result.get("anyOf").and_then(Value::as_array).cloned() else {
             return (
                 Value::Object(schema.clone()),
@@ -857,7 +868,6 @@ pub fn normalize_provider_schema_anyof_types(
                 true,
             );
         }
-        let parent_type_val = result.get("type").unwrap().clone();
         let parent_types = match schema_type_names(&parent_type_val, path) {
             Ok(t) => t,
             Err(err) => return (Value::Object(schema.clone()), Vec::new(), err, true),
@@ -880,15 +890,8 @@ pub fn normalize_provider_schema_anyof_types(
                     true,
                 );
             };
-            if !bm.contains_key("type") {
-                let mut nb = Map::new();
-                nb.insert("type".into(), parent_type_val.clone());
-                for (k, v) in bm {
-                    nb.insert(k.clone(), v.clone());
-                }
-                normalized_branches.push(Value::Object(nb));
-            } else {
-                let branch_types = match schema_type_names(bm.get("type").unwrap(), &branch_path) {
+            if let Some(branch_type_val) = bm.get("type") {
+                let branch_types = match schema_type_names(branch_type_val, &branch_path) {
                     Ok(t) => t,
                     Err(err) => return (Value::Object(schema.clone()), Vec::new(), err, true),
                 };
@@ -904,6 +907,13 @@ pub fn normalize_provider_schema_anyof_types(
                 let mut nb = bm.clone();
                 nb.insert("type".into(), norm_type);
                 normalized_branches.push(Value::Object(nb));
+            } else {
+                let mut nb = Map::new();
+                nb.insert("type".into(), parent_type_val.clone());
+                for (k, v) in bm {
+                    nb.insert(k.clone(), v.clone());
+                }
+                normalized_branches.push(Value::Object(nb));
             }
         }
         if normalized_branches.is_empty() {
@@ -917,29 +927,24 @@ pub fn normalize_provider_schema_anyof_types(
         repairs.push(path.to_string());
     }
 
-    if result.contains_key("anyOf") {
+    if let Some(any_of) = result.get("anyOf").and_then(Value::as_array).cloned() {
         let sibling_keys: Vec<&str> = ["properties", "required", "additionalProperties"]
             .iter()
             .copied()
             .filter(|k| result.contains_key(*k))
             .collect();
-        let can_fold = !sibling_keys.is_empty()
-            && result
-                .get("anyOf")
-                .and_then(Value::as_array)
-                .is_some_and(|arr| !arr.is_empty() && arr.iter().all(Value::is_object));
+        let can_fold =
+            !sibling_keys.is_empty() && !any_of.is_empty() && any_of.iter().all(Value::is_object);
         if can_fold {
-            let any_of = result
-                .get("anyOf")
-                .and_then(Value::as_array)
-                .unwrap()
-                .clone();
             let parent_props = result.get("properties").and_then(Value::as_object).cloned();
             let parent_req = result.get("required").and_then(Value::as_array).cloned();
             let parent_add = result.get("additionalProperties").cloned();
             let mut folded: Vec<Value> = Vec::with_capacity(any_of.len());
             for branch in any_of {
-                let bm = branch.as_object().unwrap();
+                let Some(bm) = branch.as_object() else {
+                    folded.push(branch);
+                    continue;
+                };
                 if let Some(bt) = bm.get("type") {
                     let btypes = match schema_type_names(bt, path) {
                         Ok(t) => t,
@@ -1120,9 +1125,11 @@ pub fn normalize_provider_tool_schema(
     let replace_params = |new_params: Value| -> Value {
         let mut norm_tool = tool_map.clone();
         if has_function {
-            let mut norm_fn = tool_map["function"].as_object().unwrap().clone();
-            norm_fn.insert(schema_key.into(), new_params);
-            norm_tool.insert("function".into(), Value::Object(norm_fn));
+            if let Some(mut norm_fn) = tool_map.get("function").and_then(Value::as_object).cloned()
+            {
+                norm_fn.insert(schema_key.into(), new_params);
+                norm_tool.insert("function".into(), Value::Object(norm_fn));
+            }
         } else {
             norm_tool.insert(schema_key.into(), new_params);
         }
@@ -1157,31 +1164,45 @@ pub fn normalize_provider_tool_schema(
         return (tool.clone(), Vec::new(), String::new(), true);
     };
 
+    // Inline all `$defs`/`definitions`/`$ref` upfront so neither standard
+    // providers nor Kimi MFJS projection ever re-emit `$defs`/`$ref` to strict
+    // upstream grammar converters.
+    let inlined_params = crate::schema::inline_schema_defs(&Value::Object(params_map.clone()));
+    let defs_inlined = inlined_params.as_object() != Some(params_map);
+    let effective_params = inlined_params.as_object().unwrap_or(params_map);
+
     let (root_val, mut repairs, err, root_unchanged) =
-        project_moonshot_root_object(params_map, path);
+        project_moonshot_root_object(effective_params, path);
+    if defs_inlined {
+        repairs.insert(0, format!("{path}.$defs"));
+    }
     if !err.is_empty() {
         return (tool.clone(), repairs, err, true);
     }
     let mut normalized = root_val;
-    let mut unchanged = root_unchanged;
+    let mut unchanged = root_unchanged && !defs_inlined;
 
     if kimi {
-        let (nested_val, nested_repairs, nested_err, nested_unchanged) =
-            normalize_provider_schema_anyof_types(normalized.as_object().unwrap(), path);
-        repairs.extend(nested_repairs);
-        if !nested_err.is_empty() {
-            return (tool.clone(), repairs, nested_err, true);
+        if let Some(norm_obj) = normalized.as_object() {
+            let (nested_val, nested_repairs, nested_err, nested_unchanged) =
+                normalize_provider_schema_anyof_types(norm_obj, path);
+            repairs.extend(nested_repairs);
+            if !nested_err.is_empty() {
+                return (tool.clone(), repairs, nested_err, true);
+            }
+            normalized = nested_val;
+            unchanged = unchanged && nested_unchanged;
         }
-        normalized = nested_val;
-        unchanged = unchanged && nested_unchanged;
 
         let proj = project_mfjs_schema(&normalized, path);
         repairs.extend(proj.repairs);
         if !proj.error.is_empty() {
             return (tool.clone(), repairs, proj.error, true);
         }
-        normalized = proj.schema;
-        unchanged = unchanged && proj.unchanged;
+        let post_inlined = crate::schema::inline_schema_defs(&proj.schema);
+        let post_changed = post_inlined != proj.schema;
+        normalized = post_inlined;
+        unchanged = unchanged && proj.unchanged && !post_changed;
     }
 
     if unchanged {
@@ -1473,6 +1494,9 @@ pub fn wire_tool_schema_error(tool: &Value, kimi: bool) -> String {
     let Some(pm) = params.as_object() else {
         return format!("{path} must be an object schema");
     };
+    if crate::schema::has_schema_defs_or_refs(params) {
+        return format!("{path} contains unexpanded $defs/definitions/$ref");
+    }
     let err = required_property_error(pm, path, &HashSet::new());
     if !err.is_empty() {
         return err;
@@ -1484,9 +1508,6 @@ pub fn wire_tool_schema_error(tool: &Value, kimi: bool) -> String {
 }
 
 pub fn source_wire_tool_schema_error(tool: &Value, kimi: bool) -> String {
-    if !kimi {
-        return wire_tool_schema_error(tool, false);
-    }
     let Some(map) = tool.as_object() else {
         return String::new();
     };
@@ -1497,6 +1518,12 @@ pub fn source_wire_tool_schema_error(tool: &Value, kimi: bool) -> String {
     } else {
         (map.get("parameters"), "$.parameters")
     };
+    if !kimi {
+        if parameters.is_some_and(crate::schema::has_schema_defs_or_refs) {
+            return String::new();
+        }
+        return wire_tool_schema_error(tool, false);
+    }
     match parameters {
         None | Some(Value::Null) | Some(Value::Bool(true)) => String::new(),
         Some(Value::Bool(false)) => format!("{path} does not permit object tool arguments"),
@@ -1887,5 +1914,44 @@ mod tests {
             vec!["execute_tools"]
         );
         assert_eq!(execute_schema(false)["function"]["name"], "execute");
+    }
+
+    #[test]
+    fn sanitize_wire_tools_inlines_defs_and_never_reemits_defs_or_refs() {
+        let tools = vec![json!({
+            "type": "function",
+            "function": {
+                "name": "nested_defs_tool",
+                "parameters": {
+                    "type": "object",
+                    "$defs": {
+                        "Item": {
+                            "type": "object",
+                            "properties": {"id": {"type": "string"}},
+                            "required": ["id"]
+                        }
+                    },
+                    "properties": {
+                        "item": {"$ref": "#/$defs/Item"}
+                    },
+                    "required": ["item"]
+                }
+            }
+        })];
+        for kimi in [false, true] {
+            let res = sanitize_wire_tools(&tools, kimi);
+            let out = res["tools"].as_array().unwrap();
+            assert_eq!(out.len(), 1, "kimi={kimi}: {res}");
+            let params = &out[0]["function"]["parameters"];
+            assert!(
+                !crate::schema::has_schema_defs_or_refs(params),
+                "kimi={kimi} re-emitted $defs/$ref: {params}"
+            );
+            assert_eq!(
+                params["properties"]["item"]["properties"]["id"]["type"],
+                "string"
+            );
+            assert_eq!(wire_tool_schema_error(&out[0], kimi), "");
+        }
     }
 }

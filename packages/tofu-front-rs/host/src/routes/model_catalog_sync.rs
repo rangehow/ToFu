@@ -135,10 +135,68 @@ async fn validate_feed_url_async(raw: &str, trust: FeedUrlTrust) -> Result<Strin
     Ok(normalized)
 }
 
-fn resolve_status_feed_url(meta: &CatalogOverlayMeta) -> Option<String> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FeedUrlOrigin {
+    /// Explicitly passed in the HTTP request body (`feed_url`).
+    ExplicitRequest,
+    /// Explicitly configured via server environment (`TOFU_MODEL_CATALOG_URL` or `TOFU_RELEASES_BASE`).
+    ExplicitEnv,
+    /// Previously persisted custom feed URL in `meta.feed_url` (distinct from `DEFAULT_CATALOG_FEED_URL`).
+    PersistedCustom,
+    /// Unconfigured built-in default GitHub release feed URL (`DEFAULT_CATALOG_FEED_URL`).
+    UnconfiguredDefault,
+}
+
+impl FeedUrlOrigin {
+    fn is_explicit(self) -> bool {
+        !matches!(self, Self::UnconfiguredDefault)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum FetchError {
+    HttpStatus(u16),
+    Transport(String),
+}
+
+impl FetchError {
+    fn is_not_found(&self) -> bool {
+        matches!(self, Self::HttpStatus(404))
+    }
+
+    fn message(&self) -> String {
+        match self {
+            Self::HttpStatus(code) => format!("catalog feed returned HTTP {code}"),
+            Self::Transport(detail) => detail.clone(),
+        }
+    }
+}
+
+const LEGACY_UNCONFIGURED_404_ERROR: &str = "catalog feed returned HTTP 404";
+
+fn is_stale_unconfigured_default_404(last_error: Option<&str>, origin: FeedUrlOrigin) -> bool {
+    !origin.is_explicit()
+        && last_error
+            .map(str::trim)
+            .is_some_and(|msg| msg == LEGACY_UNCONFIGURED_404_ERROR)
+}
+
+fn format_explicit_feed_error(feed_url: &str, origin: FeedUrlOrigin, err: &FetchError) -> String {
+    if matches!(origin, FeedUrlOrigin::ExplicitRequest) && err.is_not_found() {
+        if let Ok(parsed) = url::Url::parse(feed_url) {
+            if let Some(host) = parsed.host_str() {
+                return format!("custom catalog feed ({host}) returned HTTP 404");
+            }
+        }
+        return "custom catalog feed returned HTTP 404".to_owned();
+    }
+    err.message()
+}
+
+fn resolve_status_feed(meta: &CatalogOverlayMeta) -> (Option<String>, FeedUrlOrigin) {
     if let Some(env_url) = env_non_empty("TOFU_MODEL_CATALOG_URL") {
         if let Ok(valid) = validate_feed_url_syntax(&env_url, true) {
-            return Some(valid);
+            return (Some(valid), FeedUrlOrigin::ExplicitEnv);
         }
     }
     if let Some(saved) = meta
@@ -148,7 +206,9 @@ fn resolve_status_feed_url(meta: &CatalogOverlayMeta) -> Option<String> {
         .filter(|s| !s.is_empty())
     {
         if let Ok(valid) = validate_feed_url_syntax(saved, false) {
-            return Some(valid);
+            if valid != DEFAULT_CATALOG_FEED_URL {
+                return (Some(valid), FeedUrlOrigin::PersistedCustom);
+            }
         }
     }
     if let Some(base) = env_non_empty("TOFU_RELEASES_BASE") {
@@ -157,24 +217,27 @@ fn resolve_status_feed_url(meta: &CatalogOverlayMeta) -> Option<String> {
             base.trim_end_matches('/')
         );
         if let Ok(valid) = validate_feed_url_syntax(&candidate, false) {
-            return Some(valid);
+            return (Some(valid), FeedUrlOrigin::ExplicitEnv);
         }
     }
-    Some(DEFAULT_CATALOG_FEED_URL.to_owned())
+    (
+        Some(DEFAULT_CATALOG_FEED_URL.to_owned()),
+        FeedUrlOrigin::UnconfiguredDefault,
+    )
 }
 
 async fn resolve_feed_url_for_sync(
     explicit: Option<&str>,
     meta: &CatalogOverlayMeta,
-) -> Result<(String, bool), String> {
+) -> Result<(String, bool, FeedUrlOrigin), String> {
     if let Some(url) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
         let validated = validate_feed_url_async(url, FeedUrlTrust::HttpBody).await?;
-        return Ok((validated, true));
+        return Ok((validated, true, FeedUrlOrigin::ExplicitRequest));
     }
     if let Some(env_url) = env_non_empty("TOFU_MODEL_CATALOG_URL") {
         let validated = validate_feed_url_async(&env_url, FeedUrlTrust::ServerEnv).await?;
         let persistable = !validated.starts_with("file://");
-        return Ok((validated, persistable));
+        return Ok((validated, persistable, FeedUrlOrigin::ExplicitEnv));
     }
     if let Some(saved) = meta
         .feed_url
@@ -183,7 +246,9 @@ async fn resolve_feed_url_for_sync(
         .filter(|s| !s.is_empty())
     {
         if let Ok(valid) = validate_feed_url_async(saved, FeedUrlTrust::PublicHttps).await {
-            return Ok((valid, true));
+            if valid != DEFAULT_CATALOG_FEED_URL {
+                return Ok((valid, true, FeedUrlOrigin::PersistedCustom));
+            }
         }
     }
     if let Some(base) = env_non_empty("TOFU_RELEASES_BASE") {
@@ -192,9 +257,13 @@ async fn resolve_feed_url_for_sync(
             base.trim_end_matches('/')
         );
         let validated = validate_feed_url_async(&candidate, FeedUrlTrust::PublicHttps).await?;
-        return Ok((validated, true));
+        return Ok((validated, true, FeedUrlOrigin::ExplicitEnv));
     }
-    Ok((DEFAULT_CATALOG_FEED_URL.to_owned(), true))
+    Ok((
+        DEFAULT_CATALOG_FEED_URL.to_owned(),
+        true,
+        FeedUrlOrigin::UnconfiguredDefault,
+    ))
 }
 
 fn file_url_to_path(url: &str) -> Option<PathBuf> {
@@ -461,7 +530,7 @@ fn codex_cache_paths_ordered(config_dir: &Path, allow_host_files: bool) -> Vec<P
     }
     // Prefer the freshest cache first so newer Codex CLI launches immediately
     // supply authoritative metadata before falling back to older caches.
-    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
     candidates.into_iter().map(|(_, p)| p).collect()
 }
 
@@ -1555,7 +1624,7 @@ pub(crate) fn maybe_spawn_background_auto_discovery(
             // 1. Non-blocking conditional-ETag cloud catalog bundle check (fail-soft).
             let mut newly_synced_overlay = None;
             let existing_meta = load_overlay_meta(&config_dir);
-            if let Ok((feed_url, persistable)) =
+            if let Ok((feed_url, persistable, feed_origin)) =
                 resolve_feed_url_for_sync(None, &existing_meta).await
             {
                 let if_none_match = if existing_meta.feed_url.as_deref() == Some(feed_url.as_str())
@@ -1565,39 +1634,53 @@ pub(crate) fn maybe_spawn_background_auto_discovery(
                 } else {
                     None
                 };
-                if let Ok(FetchOutcome::Updated { body, etag }) =
-                    fetch_bundle_with_etag(&feed_url, if_none_match).await
-                {
-                    if let Ok(trusted) = load_trusted_catalog_keys(None) {
-                        let detached = if bundle_has_inline_signature(&body) {
-                            None
-                        } else {
-                            fetch_optional_detached_sig(&feed_url).await
-                        };
-                        if let Ok(verified) =
-                            verify_bundle_bytes(&body, detached.as_deref(), &trusted)
-                        {
-                            if let Ok(ov) = apply_verified_bundle_to_memory(&verified) {
-                                let meta = CatalogOverlayMeta {
-                                    catalog_version: Some(verified.catalog_version.clone()),
-                                    published_at: Some(verified.published_at.clone()),
-                                    synced_at: Some(now_seconds() as i64),
-                                    etag,
-                                    feed_url: if persistable {
-                                        Some(feed_url)
-                                    } else {
-                                        existing_meta.feed_url
-                                    },
-                                    verified_key_id: Some(verified.verified_key_id.clone()),
-                                    bundle_sha256: Some(verified.bundle_sha256.clone()),
-                                    last_error: None,
-                                };
-                                let _ = persist_verified_overlay_atomic(&config_dir, &body, &meta);
-                                invalidate_reconcile_cache(&config_dir, owner, &tenant);
-                                newly_synced_overlay = Some(ov);
+                match fetch_bundle_with_etag(&feed_url, if_none_match).await {
+                    Ok(FetchOutcome::Updated { body, etag }) => {
+                        if let Ok(trusted) = load_trusted_catalog_keys(None) {
+                            let detached = if bundle_has_inline_signature(&body) {
+                                None
+                            } else {
+                                fetch_optional_detached_sig(&feed_url).await
+                            };
+                            if let Ok(verified) =
+                                verify_bundle_bytes(&body, detached.as_deref(), &trusted)
+                            {
+                                if let Ok(ov) = apply_verified_bundle_to_memory(&verified) {
+                                    let meta = CatalogOverlayMeta {
+                                        catalog_version: Some(verified.catalog_version.clone()),
+                                        published_at: Some(verified.published_at.clone()),
+                                        synced_at: Some(now_seconds() as i64),
+                                        etag,
+                                        feed_url: if persistable {
+                                            Some(feed_url)
+                                        } else {
+                                            existing_meta.feed_url
+                                        },
+                                        verified_key_id: Some(verified.verified_key_id.clone()),
+                                        bundle_sha256: Some(verified.bundle_sha256.clone()),
+                                        last_error: None,
+                                    };
+                                    let _ =
+                                        persist_verified_overlay_atomic(&config_dir, &body, &meta);
+                                    invalidate_reconcile_cache(&config_dir, owner, &tenant);
+                                    newly_synced_overlay = Some(ov);
+                                }
                             }
                         }
                     }
+                    Err(err)
+                        if !feed_origin.is_explicit()
+                            && err.is_not_found()
+                            && is_stale_unconfigured_default_404(
+                                existing_meta.last_error.as_deref(),
+                                feed_origin,
+                            ) =>
+                    {
+                        let mut cleaned = existing_meta;
+                        cleaned.last_error = None;
+                        let _ = persist_overlay_meta_atomic(&config_dir, &cleaned);
+                    }
+                    _ => {}
                 }
             }
 
@@ -1634,7 +1717,14 @@ pub(crate) fn build_catalog_sync_status_for_owner(
     let active = active_catalog_overlay();
     let snapshot = build_active_catalog_snapshot(routes);
     let (builtin_models, effective_pricing_count) = builtin_catalog_counts(routes);
-    let feed_url = resolve_status_feed_url(&meta);
+    let (feed_url, feed_origin) = resolve_status_feed(&meta);
+    let effective_last_error =
+        if is_stale_unconfigured_default_404(meta.last_error.as_deref(), feed_origin) {
+            None
+        } else {
+            meta.last_error.clone()
+        };
+    let feed_configured = feed_origin.is_explicit();
     let auto_state = owner
         .map(|o| load_auto_discovery_state(&config_dir, o, tenant_id))
         .unwrap_or_default();
@@ -1652,6 +1742,8 @@ pub(crate) fn build_catalog_sync_status_for_owner(
     if let Some(overlay) = active {
         json!({
             "source": "cloud_overlay",
+            "feed_status": "cloud_overlay",
+            "feed_configured": feed_configured,
             "catalog_version": overlay.catalog_version,
             "catalog_digest": snapshot.digest,
             "published_at": overlay.published_at,
@@ -1663,15 +1755,24 @@ pub(crate) fn build_catalog_sync_status_for_owner(
             "supported_schema_version": SUPPORTED_CATALOG_BUNDLE_SCHEMA_VERSION,
             "model_count": overlay.models.len(),
             "pricing_count": effective_pricing_count,
-            "last_error": meta.last_error,
+            "last_error": effective_last_error,
             "auto_discovery_enabled": auto_state.auto_discovery_enabled,
             "last_auto_sync_at": auto_state.last_auto_sync_at,
             "last_live_discovery_at": auto_state.last_live_discovery_at,
             "last_discovery_summary": summary_json,
         })
     } else {
+        let feed_status = if effective_last_error.is_some() {
+            "custom_feed_error"
+        } else if feed_configured {
+            "custom_feed_pending"
+        } else {
+            "builtin_with_live_registries"
+        };
         json!({
             "source": "builtin",
+            "feed_status": feed_status,
+            "feed_configured": feed_configured,
             "catalog_version": Value::Null,
             "catalog_digest": snapshot.digest,
             "published_at": Value::Null,
@@ -1683,7 +1784,7 @@ pub(crate) fn build_catalog_sync_status_for_owner(
             "supported_schema_version": SUPPORTED_CATALOG_BUNDLE_SCHEMA_VERSION,
             "model_count": builtin_models,
             "pricing_count": effective_pricing_count,
-            "last_error": meta.last_error,
+            "last_error": effective_last_error,
             "auto_discovery_enabled": auto_state.auto_discovery_enabled,
             "last_auto_sync_at": auto_state.last_auto_sync_at,
             "last_live_discovery_at": auto_state.last_live_discovery_at,
@@ -1716,20 +1817,20 @@ enum FetchOutcome {
 async fn fetch_bundle_with_etag(
     url: &str,
     if_none_match: Option<&str>,
-) -> Result<FetchOutcome, String> {
+) -> Result<FetchOutcome, FetchError> {
     if let Some(path) = file_url_to_path(url) {
         let meta = tokio::fs::metadata(&path)
             .await
-            .map_err(|e| format!("read {}: {e}", path.display()))?;
+            .map_err(|e| FetchError::Transport(format!("read {}: {e}", path.display())))?;
         if meta.len() as usize > MAX_CATALOG_BUNDLE_BYTES {
-            return Err(format!(
+            return Err(FetchError::Transport(format!(
                 "{} exceeds {MAX_CATALOG_BUNDLE_BYTES}-byte catalog limit",
                 path.display()
-            ));
+            )));
         }
         let bytes = tokio::fs::read(&path)
             .await
-            .map_err(|e| format!("read {}: {e}", path.display()))?;
+            .map_err(|e| FetchError::Transport(format!("read {}: {e}", path.display())))?;
         let computed_etag = format!("\"sha256:{}\"", sha256_hex(&bytes));
         if let Some(prev) = if_none_match {
             if prev.trim() == computed_etag {
@@ -1765,7 +1866,7 @@ async fn fetch_bundle_with_etag(
         None,
     )
     .await
-    .map_err(|e| format!("catalog feed fetch failed: {}", e.detail))?;
+    .map_err(|e| FetchError::Transport(format!("catalog feed fetch failed: {}", e.detail)))?;
 
     let resp_etag = response
         .headers
@@ -1780,7 +1881,7 @@ async fn fetch_bundle_with_etag(
         });
     }
     if !(200..300).contains(&response.status) {
-        return Err(format!("catalog feed returned HTTP {}", response.status));
+        return Err(FetchError::HttpStatus(response.status));
     }
     Ok(FetchOutcome::Updated {
         body: response.body,
@@ -1898,7 +1999,7 @@ pub(crate) async fn handle_post_catalog_sync(
     }
 
     let existing_meta = load_overlay_meta(&config_dir);
-    let (feed_url, persistable_feed_url) =
+    let (feed_url, persistable_feed_url, feed_origin) =
         match resolve_feed_url_for_sync(explicit_feed, &existing_meta).await {
             Ok(resolved) => resolved,
             Err(msg) => return v4_bad_request(method, &msg, path, request_id),
@@ -1914,12 +2015,95 @@ pub(crate) async fn handle_post_catalog_sync(
         None
     };
 
+    let fetch_result = fetch_bundle_with_etag(&feed_url, if_none_match).await;
+    finish_catalog_sync_with_fetch(
+        routes,
+        method,
+        path,
+        request_id,
+        owner,
+        tenant_id,
+        force,
+        discover_providers,
+        existing_meta,
+        feed_url,
+        persistable_feed_url,
+        feed_origin,
+        fetch_result,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn finish_catalog_sync_with_fetch(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    request_id: &str,
+    owner: i64,
+    tenant_id: &str,
+    force: bool,
+    discover_providers: bool,
+    existing_meta: CatalogOverlayMeta,
+    feed_url: String,
+    persistable_feed_url: bool,
+    feed_origin: FeedUrlOrigin,
+    fetch_result: Result<FetchOutcome, FetchError>,
+) -> Response<BoxBody> {
+    let config_dir = routes.config_dir();
     let now = now_seconds() as i64;
-    let fetched = match fetch_bundle_with_etag(&feed_url, if_none_match).await {
+    let fetched = match fetch_result {
         Ok(outcome) => outcome,
-        Err(err_msg) => {
-            // Offline / unreachable fallback: keep active verified overlay or builtin intact,
-            // and NEVER overwrite the persisted `feed_url` with an untrusted/failed URL.
+        Err(fetch_err) => {
+            // Unconfigured default GitHub release feed returning HTTP 404 means no signed
+            // cloud bundle asset has been published yet — NOT an error. Clear any stale
+            // default-404 error and cleanly reconcile built-in catalog + live public
+            // registries (`models.dev`, `openrouter.ai`) + configured provider `/models`
+            // + host Codex cache.
+            if !feed_origin.is_explicit() && fetch_err.is_not_found() {
+                let mut clean_meta = existing_meta;
+                if clean_meta.catalog_version.is_none() {
+                    if let Some(active) = active_catalog_overlay() {
+                        clean_meta.catalog_version = Some(active.catalog_version.clone());
+                        clean_meta.published_at = Some(active.published_at.clone());
+                        clean_meta.verified_key_id = Some(active.verified_key_id.clone());
+                    }
+                }
+                clean_meta.last_error = None;
+                let _ = persist_overlay_meta_atomic(&config_dir, &clean_meta);
+                let disc = run_full_owner_auto_discovery(
+                    routes,
+                    owner,
+                    tenant_id,
+                    force,
+                    ReconcileScope::Targeted,
+                    None,
+                )
+                .await;
+                let status = build_catalog_sync_status_for_owner(routes, Some(owner), tenant_id);
+                return v4_json_response(
+                    method,
+                    StatusCode::OK,
+                    &json!({
+                        "sync_outcome": if disc.changed { "discovered" } else { "builtin_with_live_registries" },
+                        "changed": disc.changed,
+                        "discovered_models": disc.discovered_models,
+                        "upgraded_models": disc.upgraded_models,
+                        "confirmed_offerings": disc.confirmed_offerings,
+                        "surfaced_curated_offerings": disc.surfaced_curated_offerings,
+                        "providers_scanned": disc.providers_scanned,
+                        "providers_failed": disc.providers_failed,
+                        "revision": disc.revision,
+                        "status": status,
+                    }),
+                    request_id,
+                );
+            }
+
+            // Explicit custom feed error or real offline/transport failure: keep active
+            // verified overlay or builtin intact, report the real error, and NEVER
+            // overwrite the persisted `feed_url` with an untrusted/failed URL.
+            let err_msg = format_explicit_feed_error(&feed_url, feed_origin, &fetch_err);
             let mut fallback_meta = existing_meta;
             if fallback_meta.catalog_version.is_none() {
                 if let Some(active) = active_catalog_overlay() {
@@ -3104,6 +3288,193 @@ mod tests {
 
         server_handle.abort();
         std::env::remove_var("TOFU_PUBLIC_MODEL_METADATA_URLS");
+        std::env::remove_var("TOFU_MODEL_CATALOG_URL");
+    }
+
+    #[tokio::test]
+    async fn unconfigured_default_feed_404_falls_back_cleanly_while_explicit_custom_404_reports_error(
+    ) {
+        let _guard = ENV_LOCK.lock().await;
+        clear_catalog_overlay();
+        clear_pricing_overlay();
+        std::env::remove_var("TOFU_MODEL_CATALOG_URL");
+        std::env::remove_var("TOFU_RELEASES_BASE");
+
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let config_dir = data_dir.join("config");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+
+        // Seed a legacy stale `last_error = "catalog feed returned HTTP 404"` from
+        // an unconfigured default feed (both with default feed_url and with None).
+        persist_overlay_meta_atomic(
+            &config_dir,
+            &CatalogOverlayMeta {
+                feed_url: Some(DEFAULT_CATALOG_FEED_URL.to_owned()),
+                last_error: Some("catalog feed returned HTTP 404".to_owned()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let store = Arc::new(InMemoryRoutingStore::new(json!({})));
+        let routes = NativeRoutes::with_store(store.clone())
+            .with_data_dir(&data_dir)
+            .with_project_root(&repo_root);
+        let auth = crate::auth::local_admin_context();
+        let headers = HeaderMap::new();
+
+        // 1. GET /status immediately suppresses stale unconfigured default 404!
+        let status_resp = handle_get_catalog_status(
+            &routes,
+            &Method::GET,
+            "/api/v4/model-routing/catalog/status",
+            &headers,
+            Some(&auth),
+            "req-404-status-1",
+        )
+        .await;
+        assert_eq!(status_resp.status(), StatusCode::OK);
+        let status_json = read_body_json(status_resp).await;
+        assert_eq!(status_json["data"]["source"], json!("builtin"));
+        assert_eq!(
+            status_json["data"]["feed_status"],
+            json!("builtin_with_live_registries")
+        );
+        assert_eq!(status_json["data"]["feed_configured"], json!(false));
+        assert!(
+            status_json["data"]["last_error"].is_null(),
+            "stale unconfigured default 404 must never surface as last_error: {status_json}"
+        );
+
+        // 2. Syncing with unconfigured default feed returning HTTP 404 clears disk last_error
+        //    and returns clean `builtin_with_live_registries` outcome (never an error).
+        let existing_meta = load_overlay_meta(&config_dir);
+        let resp_default_404 = finish_catalog_sync_with_fetch(
+            &routes,
+            &Method::POST,
+            "/api/v4/model-routing/catalog/sync",
+            "req-404-sync-1",
+            1,
+            "",
+            false,
+            false,
+            existing_meta,
+            DEFAULT_CATALOG_FEED_URL.to_owned(),
+            true,
+            FeedUrlOrigin::UnconfiguredDefault,
+            Err(FetchError::HttpStatus(404)),
+        )
+        .await;
+        assert_eq!(resp_default_404.status(), StatusCode::OK);
+        let default_payload = read_body_json(resp_default_404).await;
+        assert_eq!(
+            default_payload["data"]["sync_outcome"],
+            json!("builtin_with_live_registries")
+        );
+        assert_eq!(
+            default_payload["data"]["status"]["feed_status"],
+            json!("builtin_with_live_registries")
+        );
+        assert!(default_payload["data"]["status"]["last_error"].is_null());
+        assert_eq!(load_overlay_meta(&config_dir).last_error, None);
+
+        // 3. Explicitly configured custom request `feed_url` returning HTTP 404 STILL reports
+        //    the real 404 error clearly both in sync response and subsequent GET /status.
+        let existing_meta = load_overlay_meta(&config_dir);
+        let resp_custom_404 = finish_catalog_sync_with_fetch(
+            &routes,
+            &Method::POST,
+            "/api/v4/model-routing/catalog/sync",
+            "req-404-sync-2",
+            1,
+            "",
+            true,
+            false,
+            existing_meta,
+            "https://catalog.example.com/missing-bundle.json".to_owned(),
+            true,
+            FeedUrlOrigin::ExplicitRequest,
+            Err(FetchError::HttpStatus(404)),
+        )
+        .await;
+        assert_eq!(resp_custom_404.status(), StatusCode::OK);
+        let custom_payload = read_body_json(resp_custom_404).await;
+        assert_eq!(
+            custom_payload["data"]["sync_outcome"],
+            json!("offline_fallback")
+        );
+        assert_eq!(
+            custom_payload["data"]["status"]["feed_status"],
+            json!("custom_feed_error")
+        );
+        let custom_err = custom_payload["data"]["status"]["last_error"]
+            .as_str()
+            .expect("explicit custom feed 404 must populate last_error");
+        assert!(
+            custom_err.contains("404") && custom_err.contains("catalog.example.com"),
+            "unexpected custom 404 error: {custom_err}"
+        );
+
+        let status_after_custom = handle_get_catalog_status(
+            &routes,
+            &Method::GET,
+            "/api/v4/model-routing/catalog/status",
+            &headers,
+            Some(&auth),
+            "req-404-status-2",
+        )
+        .await;
+        let status_after_custom_json = read_body_json(status_after_custom).await;
+        assert_eq!(
+            status_after_custom_json["data"]["last_error"].as_str(),
+            Some(custom_err)
+        );
+        assert_eq!(
+            status_after_custom_json["data"]["feed_status"],
+            json!("custom_feed_error")
+        );
+
+        // 4. Explicit server env `TOFU_MODEL_CATALOG_URL` returning HTTP 404 also surfaces error.
+        std::env::set_var(
+            "TOFU_MODEL_CATALOG_URL",
+            "https://mirror.example.org/catalog.json",
+        );
+        let existing_meta = load_overlay_meta(&config_dir);
+        let resp_env_404 = finish_catalog_sync_with_fetch(
+            &routes,
+            &Method::POST,
+            "/api/v4/model-routing/catalog/sync",
+            "req-404-sync-3",
+            1,
+            "",
+            true,
+            false,
+            existing_meta,
+            "https://mirror.example.org/catalog.json".to_owned(),
+            true,
+            FeedUrlOrigin::ExplicitEnv,
+            Err(FetchError::HttpStatus(404)),
+        )
+        .await;
+        let env_payload = read_body_json(resp_env_404).await;
+        assert_eq!(
+            env_payload["data"]["sync_outcome"],
+            json!("offline_fallback")
+        );
+        assert_eq!(
+            env_payload["data"]["status"]["feed_configured"],
+            json!(true)
+        );
+        assert_eq!(
+            env_payload["data"]["status"]["feed_status"],
+            json!("custom_feed_error")
+        );
+        assert_eq!(
+            env_payload["data"]["status"]["last_error"],
+            json!("catalog feed returned HTTP 404")
+        );
         std::env::remove_var("TOFU_MODEL_CATALOG_URL");
     }
 }

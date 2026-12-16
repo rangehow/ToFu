@@ -210,6 +210,7 @@ export function createConversationEventMultiplexer(
       retryTimer = null;
       closeConnection();
       for (const member of [...members]) {
+        if (member.readyState !== CLOSED) member.readyState = CONNECTING;
         member.suspended = true;
         member.dispatchEvent(new Event('suspend'));
       }

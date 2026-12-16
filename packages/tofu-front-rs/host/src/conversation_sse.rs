@@ -69,6 +69,19 @@ const VALID_ORIGIN_INITIATORS: [&str; 9] = [
     "swarm",
     "channel",
 ];
+/// `TurnOrigin` properties from `contracts/conversation_sync_v3.yaml`.
+const VALID_ORIGIN_FIELDS: [&str; 10] = [
+    "blockId",
+    "initiator",
+    "sourceConversationId",
+    "peerHuman",
+    "brain",
+    "autopilotRunId",
+    "boardTaskId",
+    "scheduledTaskId",
+    "channel",
+    "forwardedFrom",
+];
 
 const HEADER_X_ACCEL_BUFFERING: HeaderName = HeaderName::from_static("x-accel-buffering");
 const HEADER_X_TOFU_TASK_KIND: HeaderName = HeaderName::from_static("x-tofu-task-kind");
@@ -2742,19 +2755,21 @@ fn strip_payload_provider_replay(payload: &mut Map<String, Value>) {
     }
 }
 
-/// Defensively fold any legacy top-level `projection.initiator` into
+/// Defensively sanitize `projection.origin` against `TurnOrigin` contract
+/// properties and fold any legacy top-level `projection.initiator` into
 /// `projection.origin` so neither historical stored rows nor live sync
-/// events can leak an undeclared top-level `initiator` field across the
-/// `ConversationSyncSnapshot` / `ConversationSyncEvent` wire contract.
+/// events can leak undeclared fields (e.g. `origin.sourceTurnId` or top-level
+/// `initiator`) across the `ConversationSyncSnapshot` / `ConversationSyncEvent`
+/// wire contract.
 pub(crate) fn fold_legacy_projection_initiator(projection: &mut Map<String, Value>) {
-    let Some(raw_initiator) = projection.remove("initiator") else {
-        return;
-    };
+    let raw_initiator = projection.remove("initiator");
     let declared = raw_initiator
-        .as_str()
+        .as_ref()
+        .and_then(Value::as_str)
         .map(str::trim)
         .filter(|value| VALID_ORIGIN_INITIATORS.contains(value));
     if let Some(origin) = projection.get_mut("origin").and_then(Value::as_object_mut) {
+        origin.retain(|key, _| VALID_ORIGIN_FIELDS.contains(&key.as_str()));
         if origin
             .get("blockId")
             .and_then(Value::as_str)
@@ -2775,6 +2790,9 @@ pub(crate) fn fold_legacy_projection_initiator(projection: &mut Map<String, Valu
     }
     if projection.get("origin").is_some() {
         projection.remove("origin");
+    }
+    if raw_initiator.is_none() {
+        return;
     }
     let effective = declared.or_else(|| {
         projection
@@ -2863,9 +2881,10 @@ fn fold_patch_projection_initiator(patch: &mut Value) {
             .to_owned();
         let path_info = op_obj.get("path").and_then(Value::as_array).map(|path| {
             let first = path.first().and_then(Value::as_str).map(str::to_owned);
-            (path.len(), first)
+            let second = path.get(1).and_then(Value::as_str).map(str::to_owned);
+            (path.len(), first, second)
         });
-        let Some((len, first)) = path_info else {
+        let Some((len, first, second)) = path_info else {
             return true;
         };
         if len == 0 && op_name == "set" {
@@ -2873,6 +2892,26 @@ fn fold_patch_projection_initiator(patch: &mut Value) {
                 fold_projection_value_initiator(val);
             }
             return true;
+        }
+        if len == 1 && first.as_deref() == Some("origin") && op_name == "set" {
+            if let Some(origin) = op_obj.get_mut("value").and_then(Value::as_object_mut) {
+                origin.retain(|key, _| VALID_ORIGIN_FIELDS.contains(&key.as_str()));
+                if origin
+                    .get("blockId")
+                    .and_then(Value::as_str)
+                    .is_none_or(str::is_empty)
+                {
+                    origin.insert("blockId".to_owned(), Value::String("origin".to_owned()));
+                }
+            }
+            return true;
+        }
+        if len >= 2 && first.as_deref() == Some("origin") {
+            if let Some(field) = second.as_deref() {
+                if !VALID_ORIGIN_FIELDS.contains(&field) {
+                    return false;
+                }
+            }
         }
         if len == 1 && first.as_deref() == Some("initiator") {
             if op_name == "set" && !has_origin_op {
@@ -4356,6 +4395,94 @@ mod tests {
             tofu_contracts::turn_steer::TOOL_REJECTION_ATTEMPTED_MAX_CHARS
         );
         assert_eq!(ops[2]["value"]["author"]["text"], json!("patch steer"));
+    }
+
+    #[test]
+    fn build_changes_page_strips_undeclared_origin_source_turn_id_without_top_level_initiator() {
+        let stored = json!({
+            "head": 2,
+            "authorityEpoch": EPOCH,
+            "headDigest": DIGEST,
+            "anchorDigest": Value::Null,
+            "hasMore": false,
+            "changeDigests": [DIGEST, DIGEST],
+            "events": [
+                {
+                    "type": "turn.upsert",
+                    "syncSeq": 1,
+                    "payload": {
+                        "turns": [{
+                            "turnId": "t-corrupt-origin",
+                            "projection": {
+                                "content": "router relay wake",
+                                "origin": {
+                                    "initiator": "peer",
+                                    "sourceTurnId": "relay-task-123",
+                                    "sourceConversationId": "conv-src"
+                                }
+                            }
+                        }]
+                    }
+                },
+                {
+                    "type": "attempt.event",
+                    "syncSeq": 2,
+                    "payload": {
+                        "event": {
+                            "payload": {
+                                "projectionPatch": {
+                                    "version": 1,
+                                    "baseRevision": 1,
+                                    "targetRevision": 2,
+                                    "operations": [
+                                        {
+                                            "op": "set",
+                                            "path": ["origin"],
+                                            "value": {
+                                                "initiator": "peer",
+                                                "sourceTurnId": "relay-task-456"
+                                            }
+                                        },
+                                        {
+                                            "op": "set",
+                                            "path": ["origin", "sourceTurnId"],
+                                            "value": "relay-task-789"
+                                        }
+                                    ]
+                                }
+                            }
+                        }
+                    }
+                }
+            ]
+        });
+        let page = build_changes_page(
+            "conv-1",
+            7,
+            &ReplayPosition::start(),
+            &stored,
+            PayloadOptions::default(),
+            &EmptySyncStore,
+        )
+        .expect("builds page");
+        let upsert_origin = &page.events[0]["payload"]["turns"][0]["projection"]["origin"];
+        assert_eq!(
+            upsert_origin,
+            &json!({
+                "blockId": "origin",
+                "initiator": "peer",
+                "sourceConversationId": "conv-src"
+            })
+        );
+        let ops = page.events[1]["payload"]["event"]["payload"]["projectionPatch"]["operations"]
+            .as_array()
+            .unwrap();
+        assert_eq!(ops.len(), 1);
+        assert_eq!(ops[0]["path"], json!(["origin"]));
+        assert_eq!(
+            ops[0]["value"],
+            json!({"blockId": "origin", "initiator": "peer"})
+        );
     }
 
     #[tokio::test]

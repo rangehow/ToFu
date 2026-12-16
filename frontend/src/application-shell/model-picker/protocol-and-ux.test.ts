@@ -1,0 +1,473 @@
+// @vitest-environment jsdom
+import { beforeEach, describe, expect, it } from 'vitest';
+import type { ModelRoutingDocument } from '../../api/api-v1-model-routing.generated';
+import {
+  enableProviderDisabledOfferings,
+  toggleProviderOfferingEnabled,
+} from '../../features/settings/provider-model-staging';
+import { summarizeProviderSupply } from '../../features/settings/provider-settings-projection';
+import {
+  createModelPicker,
+  projectDisabledProviderSummaries,
+  projectModelPickerCatalog,
+  type ModelPickerPorts,
+  type PickerModel,
+  type PickerSelection,
+} from './index';
+import { planModelPicker } from './plan';
+
+const TRANSLATIONS: Record<string, string> = {
+  'modelPicker.groupByCreator': '按模型厂商',
+  'modelPicker.groupByProvider': '按服务商',
+  'modelPicker.filterAll': '全部',
+  'modelPicker.filterDirect': '直连 API·订阅',
+  'modelPicker.filterFree': '免费',
+  'modelPicker.filterThinking': '推理',
+  'modelPicker.autoProvider': '自动服务商',
+  'modelPicker.autoProviderSummary': '自动 · {provider} +{more}',
+  'modelPicker.channelApi': 'API直连',
+  'modelPicker.channelSubscription': '订阅',
+  'modelPicker.channelCli': '本机CLI',
+  'modelPicker.freeBadge': '免费',
+  'modelPicker.paidBadge': '付费',
+  'modelPicker.disabledOfferingsSummary': '{provider} 另有 {count} 个已授权模型未启用 → 前往启用',
+  'modelPicker.disabledOfferingsMulti': '{provider} 等 {providers} 个服务商共有 {count} 个已授权模型未启用 → 前往启用',
+  'modelPicker.providerDisabledCount': '+{count} 未启用',
+  'modelPicker.filterEmpty': '当前筛选条件下无匹配模型',
+  'modelPicker.filterReset': '显示全部',
+  'msg.tooManyModels': '模型太多？去设置中管理',
+  'toolbar.recentModels': '最近使用',
+};
+
+function translate(key: string, params?: Record<string, unknown>): string {
+  const tpl = TRANSLATIONS[key];
+  if (!tpl) return key;
+  return tpl.replace(/\{(\w+)\}/g, (_, k: string) => String(params?.[k] ?? ''));
+}
+
+function buildRealisticRoutingDoc(): ModelRoutingDocument {
+  return {
+    contract_version: 'tofu.model-routing/v2',
+    revision: 12,
+    creators: [
+      { creator_id: 'meta', name: 'Meta' },
+      { creator_id: 'deepseek', name: 'DeepSeek' },
+      { creator_id: 'opencode', name: 'OpenCode' },
+      { creator_id: 'google', name: 'Google' },
+      { creator_id: 'openai', name: 'OpenAI' },
+    ],
+    models: [
+      {
+        creator_id: 'meta',
+        model_id: 'muse-ember-1.1',
+        display_name: 'Muse Ember 1.1',
+        model_kind: 'chat',
+        capabilities: ['text', 'thinking'],
+        context_window: 1_048_576,
+        quality_rank: 88,
+        registration_state: 'ready',
+      },
+      {
+        creator_id: 'deepseek',
+        model_id: 'deepseek-v4.1-flash',
+        display_name: 'DeepSeek V4.1 Flash',
+        model_kind: 'chat',
+        capabilities: ['text', 'vision', 'thinking'],
+        context_window: 1_048_576,
+        quality_rank: 92,
+        registration_state: 'ready',
+      },
+      {
+        creator_id: 'opencode',
+        model_id: 'minimax-m2.5',
+        display_name: 'MiniMax M2.5 Free',
+        model_kind: 'chat',
+        capabilities: ['text'],
+        context_window: 200_000,
+        quality_rank: 70,
+        registration_state: 'ready',
+      },
+      {
+        creator_id: 'google',
+        model_id: 'nano-banana-pro-preview',
+        display_name: 'Nano Banana Pro Preview',
+        model_kind: 'image_generation',
+        capabilities: ['image_gen'],
+        context_window: 32_768,
+        quality_rank: 0.5,
+        registration_state: 'pending_metadata',
+      },
+      {
+        creator_id: 'openai',
+        model_id: 'gpt-realtime-mini',
+        display_name: 'GPT Realtime Mini',
+        model_kind: 'realtime',
+        capabilities: ['text'],
+        context_window: 128_000,
+        quality_rank: 0.5,
+        registration_state: 'pending_metadata',
+      },
+      {
+        creator_id: 'deepseek',
+        model_id: 'deepseek-disabled-chat',
+        display_name: 'DeepSeek Disabled Chat',
+        model_kind: 'chat',
+        capabilities: ['text', 'thinking'],
+        context_window: 1_048_576,
+        quality_rank: 85,
+        registration_state: 'ready',
+      },
+      {
+        creator_id: 'deepseek',
+        model_id: 'deepseek-revoked-chat',
+        display_name: 'DeepSeek Revoked Chat',
+        model_kind: 'chat',
+        capabilities: ['text'],
+        context_window: 1_048_576,
+        quality_rank: 80,
+        registration_state: 'ready',
+      },
+    ],
+    providers: [
+      { provider_id: 'opencode_go', name: 'OpenCode Go', scope: 'public', brand: 'opencode' },
+      { provider_id: 'local_cli:opencode', name: 'OpenCode (CLI)', scope: 'public', brand: 'opencode' },
+      { provider_id: 'openai', name: 'OpenAI Direct', scope: 'owner', brand: 'openai' },
+    ],
+    provider_accesses: [
+      { provider_access_id: 'pa_ocgo', provider_id: 'opencode_go', enabled: true, quota_policy: {} },
+      { provider_access_id: 'pa_cli', provider_id: 'local_cli:opencode', enabled: true, quota_policy: {} },
+      { provider_access_id: 'pa_oa', provider_id: 'openai', enabled: true, quota_policy: {} },
+    ],
+    connections: [
+      {
+        connection_id: 'c_ocgo', provider_access_id: 'pa_ocgo',
+        base_url: 'https://opencode.ai/zen/go/v1', protocol: 'openai', enabled: true, priority: 100, extra_headers: {},
+      },
+      {
+        connection_id: 'c_cli', provider_access_id: 'pa_cli',
+        base_url: 'local-cli://opencode', protocol: 'local_cli', enabled: true, priority: 100, extra_headers: {},
+      },
+      {
+        connection_id: 'c_oa', provider_access_id: 'pa_oa',
+        base_url: 'https://api.openai.com/v1', protocol: 'openai', enabled: true, priority: 100, extra_headers: {},
+      },
+    ],
+    credentials: [
+      {
+        credential_id: 'k_ocgo', provider_access_id: 'pa_ocgo', kind: 'api_key',
+        secret_reference: 'sec_ocgo', key_hint: 'sk-go', enabled: true,
+        authorization: {
+          connection_ids: ['c_ocgo'],
+          models: [
+            { creator_id: 'meta', model_id: 'muse-ember-1.1' },
+            { creator_id: 'deepseek', model_id: 'deepseek-v4.1-flash' },
+          ],
+        },
+        quota_policy: {},
+      },
+      {
+        credential_id: 'k_cli', provider_access_id: 'pa_cli', kind: 'local_identity',
+        secret_reference: '', key_hint: 'Local CLI', enabled: true,
+        authorization: {
+          connection_ids: ['c_cli'],
+          models: [
+            { creator_id: 'meta', model_id: 'muse-ember-1.1' },
+            { creator_id: 'opencode', model_id: 'minimax-m2.5' },
+          ],
+        },
+        quota_policy: {},
+      },
+      {
+        credential_id: 'k_oa', provider_access_id: 'pa_oa', kind: 'api_key',
+        secret_reference: 'sec_oa', key_hint: 'sk-oa', enabled: true,
+        authorization: {
+          connection_ids: ['c_oa'],
+          models: [{ creator_id: 'openai', model_id: 'gpt-realtime-mini' }],
+        },
+        quota_policy: {},
+      },
+    ],
+    offerings: [
+      {
+        offering_id: 'off_ocgo_muse', provider_access_id: 'pa_ocgo', identity_state: 'confirmed',
+        model: { creator_id: 'meta', model_id: 'muse-ember-1.1' },
+        enabled: true, service_tier: 'subscription', model_kind: 'chat',
+        capabilities: ['text', 'thinking'], context_window: 1_048_576, priority: 100,
+      },
+      {
+        offering_id: 'off_cli_muse_free', provider_access_id: 'pa_cli', identity_state: 'confirmed',
+        model: { creator_id: 'meta', model_id: 'muse-ember-1.1' },
+        enabled: true, free_tier: true, service_tier: 'free', model_kind: 'chat',
+        capabilities: ['text', 'thinking'], context_window: 1_048_576, priority: 10,
+      },
+      {
+        offering_id: 'off_cli_muse_sub', provider_access_id: 'pa_cli', identity_state: 'confirmed',
+        model: { creator_id: 'meta', model_id: 'muse-ember-1.1' },
+        enabled: true, service_tier: 'subscription', model_kind: 'chat',
+        capabilities: ['text', 'thinking'], context_window: 1_048_576, priority: 50,
+      },
+      {
+        offering_id: 'off_ocgo_ds', provider_access_id: 'pa_ocgo', identity_state: 'confirmed',
+        model: { creator_id: 'deepseek', model_id: 'deepseek-v4.1-flash' },
+        enabled: true, service_tier: 'subscription', model_kind: 'chat',
+        capabilities: ['text', 'vision', 'thinking'], context_window: 1_048_576, priority: 100,
+      },
+      {
+        offering_id: 'off_cli_m25_free', provider_access_id: 'pa_cli', identity_state: 'confirmed',
+        model: { creator_id: 'opencode', model_id: 'minimax-m2.5' },
+        enabled: true, free_tier: true, service_tier: 'free', model_kind: 'chat',
+        capabilities: ['text'], context_window: 200_000, priority: 10,
+      },
+      {
+        offering_id: 'off_ocgo_banana', provider_access_id: 'pa_ocgo', identity_state: 'confirmed',
+        model: { creator_id: 'google', model_id: 'nano-banana-pro-preview' },
+        enabled: true, service_tier: 'subscription', model_kind: 'image_generation',
+        capabilities: ['image_gen'], context_window: 32_768, priority: 100,
+      },
+      {
+        offering_id: 'off_oa_rt', provider_access_id: 'pa_oa', identity_state: 'confirmed',
+        model: { creator_id: 'openai', model_id: 'gpt-realtime-mini' },
+        enabled: true, service_tier: 'paid', model_kind: 'realtime',
+        capabilities: ['text'], context_window: 128_000, priority: 100,
+      },
+      {
+        offering_id: 'off_ocgo_disabled', provider_access_id: 'pa_ocgo', identity_state: 'confirmed',
+        model: { creator_id: 'deepseek', model_id: 'deepseek-disabled-chat' },
+        enabled: false, enablement_source: 'catalog_default', service_tier: 'subscription', model_kind: 'chat',
+        capabilities: ['text', 'thinking'], context_window: 1_048_576, priority: 100,
+      },
+      {
+        offering_id: 'off_ocgo_revoked', provider_access_id: 'pa_ocgo', identity_state: 'confirmed',
+        model: { creator_id: 'deepseek', model_id: 'deepseek-revoked-chat' },
+        enabled: false, enablement_source: 'owner_explicit', service_tier: 'subscription', model_kind: 'chat',
+        capabilities: ['text'], context_window: 1_048_576, priority: 100,
+      },
+    ],
+    deployments: [
+      { deployment_id: 'd1', offering_id: 'off_ocgo_muse', connection_id: 'c_ocgo', wire_model_id: 'muse-ember-1.1', service_tier: 'subscription', identity_confidence: 'high', probe_status: 'passed', priority: 100 },
+      { deployment_id: 'd2', offering_id: 'off_cli_muse_free', connection_id: 'c_cli', wire_model_id: 'opencode/muse-ember-1.1-free', free_tier: true, service_tier: 'free', identity_confidence: 'high', probe_status: 'passed', priority: 10 },
+      { deployment_id: 'd3', offering_id: 'off_cli_muse_sub', connection_id: 'c_cli', wire_model_id: 'opencode-go/muse-ember-1.1', service_tier: 'subscription', identity_confidence: 'high', probe_status: 'passed', priority: 50 },
+      { deployment_id: 'd4', offering_id: 'off_ocgo_ds', connection_id: 'c_ocgo', wire_model_id: 'deepseek-v4.1-flash', service_tier: 'subscription', identity_confidence: 'high', probe_status: 'passed', priority: 100 },
+      { deployment_id: 'd5', offering_id: 'off_cli_m25_free', connection_id: 'c_cli', wire_model_id: 'opencode/minimax-m2.5-free', free_tier: true, service_tier: 'free', identity_confidence: 'high', probe_status: 'passed', priority: 10 },
+      { deployment_id: 'd6', offering_id: 'off_ocgo_banana', connection_id: 'c_ocgo', wire_model_id: 'models/nano-banana-pro-preview', service_tier: 'subscription', identity_confidence: 'medium', probe_status: 'unprobed', priority: 100 },
+      { deployment_id: 'd7', offering_id: 'off_oa_rt', connection_id: 'c_oa', wire_model_id: 'gpt-realtime-mini', service_tier: 'paid', identity_confidence: 'medium', probe_status: 'unprobed', priority: 100 },
+      { deployment_id: 'd8', offering_id: 'off_ocgo_disabled', connection_id: 'c_ocgo', wire_model_id: 'deepseek-disabled-chat', service_tier: 'subscription', identity_confidence: 'high', probe_status: 'unprobed', priority: 100 },
+      { deployment_id: 'd9', offering_id: 'off_ocgo_revoked', connection_id: 'c_ocgo', wire_model_id: 'deepseek-revoked-chat', service_tier: 'subscription', identity_confidence: 'high', probe_status: 'unprobed', priority: 100 },
+    ],
+    revocation_history: [
+      {
+        credential_id: 'k_ocgo',
+        creator_id: 'deepseek',
+        model_id: 'deepseek-revoked-chat',
+        model_revoked: true,
+        excluded_wire_model_ids: [],
+      },
+    ],
+  };
+}
+
+describe('Model-routing protocol projection, By-Creator/By-Provider picker & Settings supply controls', () => {
+  beforeEach(() => {
+    window.localStorage.clear();
+  });
+
+  it('keeps paid/subscription routes untainted by free deployments and filters non-chat model_kind in chat planner', () => {
+    const doc = buildRealisticRoutingDoc();
+    // Simulate a legacy offering that has BOTH a paid deployment and a free deployment without service_tier.
+    const legacyDoc: ModelRoutingDocument = structuredClone(doc);
+    (legacyDoc.offerings[0] as { service_tier?: unknown }).service_tier = undefined;
+    (legacyDoc.deployments as unknown as Array<Record<string, unknown>>).push({
+      deployment_id: 'd_legacy_free',
+      offering_id: 'off_ocgo_muse',
+      connection_id: 'c_ocgo',
+      wire_model_id: 'muse-ember-1.1-free',
+      free_tier: true,
+      identity_confidence: 'high',
+      probe_status: 'passed',
+      priority: 100,
+    });
+
+    const rows = projectModelPickerCatalog(legacyDoc, []);
+    const muse = rows.find(r => r.model_id === 'muse-ember-1.1')!;
+    expect(muse).toBeTruthy();
+    expect(muse.free_tier).toBe(false);
+    expect(muse.has_direct_option).toBe(true);
+    expect(muse.has_free_option).toBe(true);
+    const ocgoOpt = muse.provider_options?.find(o => o.provider_id === 'opencode_go')!;
+    expect(ocgoOpt.free_tier).toBe(false);
+    expect(ocgoOpt.channel_kind).toBe('subscription');
+
+    // projectModelPickerCatalog retains image_gen for _hasImageGenModel(), while planModelPicker excludes non-chat kinds!
+    expect(rows.some(r => r.model_id === 'nano-banana-pro-preview')).toBe(true);
+    expect(rows.some(r => r.model_id === 'gpt-realtime-mini')).toBe(true);
+
+    const ports: ModelPickerPorts = {
+      document,
+      window,
+      list: document.createElement('div'),
+      selection: () => ({ modelId: '', preferredProviderId: '', modelRef: null, externalRuntime: null }),
+      hiddenModels: () => new Set(),
+      isChatModel: m => !(m.capabilities || []).includes('image_gen'),
+      groupKey: m => m.creator_id || 'other',
+      groupLabel: (_k, m) => m.creator_name || 'Other',
+      recentIds: () => [],
+      shortName: id => id,
+      brand: m => m.brand || 'generic',
+      icon: () => '<svg></svg>',
+      text: translate,
+      select: () => {},
+      openSettings: () => {},
+    };
+    const plan = planModelPicker(rows, ports, 'by_creator');
+    const visibleIds = plan.visible.map(m => m.model_id);
+    expect(visibleIds).toContain('muse-ember-1.1');
+    expect(visibleIds).toContain('deepseek-v4.1-flash');
+    expect(visibleIds).not.toContain('nano-banana-pro-preview');
+    expect(visibleIds).not.toContain('gpt-realtime-mini');
+  });
+
+  it('supports By-Creator informative Auto chip, By-Provider grouping, quick filter pills, search disambiguation, and disabled-offering footer', () => {
+    document.body.innerHTML = `
+      <div id="presetWrapper">
+        <button id="presetToggle" aria-expanded="false"></button>
+        <div id="presetDropdown">
+          <div id="presetDropdownSearch"><input id="presetDropdownSearchInput" /></div>
+          <div id="presetDropdownList"></div>
+        </div>
+      </div>
+    `;
+    const list = document.getElementById('presetDropdownList') as HTMLElement;
+    const selected: PickerModel[] = [];
+    const openedSettings: Array<string | undefined> = [];
+    const selection: PickerSelection = { modelId: '', preferredProviderId: '', modelRef: null, externalRuntime: null };
+
+    const doc = buildRealisticRoutingDoc();
+    const models = projectModelPickerCatalog(doc, []);
+    const disabledSummaries = projectDisabledProviderSummaries(doc);
+    expect(disabledSummaries).toHaveLength(1);
+    expect(disabledSummaries[0].provider_id).toBe('opencode_go');
+    expect(disabledSummaries[0].disabled_count).toBe(2);
+
+    const picker = createModelPicker({
+      document,
+      window,
+      list,
+      selection: () => selection,
+      hiddenModels: () => new Set(),
+      isChatModel: m => !(m.capabilities || []).includes('image_gen'),
+      groupKey: m => m.creator_id || 'other',
+      groupLabel: (_k, m) => m.creator_name || 'Other',
+      recentIds: () => [],
+      shortName: id => id,
+      brand: m => m.brand || 'generic',
+      icon: () => '<svg></svg>',
+      text: translate,
+      select: m => { selected.push(m); },
+      openSettings: target => { openedSettings.push(target); },
+    });
+
+    picker.populate(models, { routingDocument: doc });
+
+    // 1. Default By-Creator view shows informative Auto summary on multi-provider `Muse Ember 1.1`!
+    const museRow = list.querySelector<HTMLElement>('.preset-dropdown-item[data-value="muse-ember-1.1"]')!;
+    expect(museRow.querySelector('.ps-dd-provider-chip-label')?.textContent).toContain('自动 · OpenCode Go +1');
+
+    // Clicking chip opens rich Provider Menu with protocol & tier badges (`订阅` vs `本机CLI` + `免费`)!
+    museRow.querySelector<HTMLButtonElement>('button.ps-dd-provider-chip')!.click();
+    const menuItems = Array.from(document.querySelectorAll<HTMLElement>('#psProviderMenu .ps-dd-provider-menu-item'));
+    expect(menuItems.some(el => el.textContent?.includes('OpenCode Go') && el.textContent?.includes('订阅'))).toBe(true);
+    expect(menuItems.some(el => el.textContent?.includes('OpenCode (CLI)') && el.textContent?.includes('本机CLI') && el.textContent?.includes('免费'))).toBe(true);
+    picker.closeProvider();
+
+    // 2. Searching "opencode" in By-Creator view surfaces `Meta · Muse Ember 1.1` (not only Free models)!
+    picker.filter('opencode');
+    const visibleAfterSearch = Array.from(list.querySelectorAll<HTMLElement>('.preset-dropdown-item'))
+      .filter(el => el.style.display !== 'none')
+      .map(el => el.dataset.value);
+    expect(visibleAfterSearch).toContain('muse-ember-1.1');
+    expect(visibleAfterSearch).toContain('deepseek-v4.1-flash');
+    expect(visibleAfterSearch).toContain('minimax-m2.5');
+    picker.filter('');
+
+    // 3. Quick filter pills work cleanly (`免费` vs `直连 API·订阅` vs `推理`).
+    const freePill = document.querySelector<HTMLButtonElement>('.ps-dd-filter-pill[data-quick-filter="free"]')!;
+    freePill.click();
+    const freeVisible = Array.from(list.querySelectorAll<HTMLElement>('.preset-dropdown-item'))
+      .filter(el => el.style.display !== 'none')
+      .map(el => el.dataset.value);
+    expect(freeVisible).toContain('muse-ember-1.1');
+    expect(freeVisible).toContain('minimax-m2.5');
+    expect(freeVisible).not.toContain('deepseek-v4.1-flash');
+
+    const directPill = document.querySelector<HTMLButtonElement>('.ps-dd-filter-pill[data-quick-filter="direct"]')!;
+    directPill.click();
+    const directVisible = Array.from(list.querySelectorAll<HTMLElement>('.preset-dropdown-item'))
+      .filter(el => el.style.display !== 'none')
+      .map(el => el.dataset.value);
+    expect(directVisible).toContain('muse-ember-1.1');
+    expect(directVisible).toContain('deepseek-v4.1-flash');
+    expect(directVisible).not.toContain('minimax-m2.5');
+
+    document.querySelector<HTMLButtonElement>('.ps-dd-filter-pill[data-quick-filter="all"]')!.click();
+
+    // 4. Disabled offerings footer banner appears and opens Settings -> Providers!
+    const disabledBanner = list.querySelector<HTMLButtonElement>('.ps-dd-disabled-notice')!;
+    expect(disabledBanner).not.toBeNull();
+    expect(disabledBanner.textContent).toContain('OpenCode Go');
+    expect(disabledBanner.textContent).toContain('2');
+    disabledBanner.click();
+    expect(openedSettings).toEqual(['providers']);
+
+    // 5. Switching to By-Provider mode groups directly under `OpenCode Go (2)` and persists in localStorage!
+    const byProviderBtn = document.querySelector<HTMLButtonElement>('.ps-dd-mode-btn[data-group-mode="by_provider"]')!;
+    byProviderBtn.click();
+    expect(window.localStorage.getItem('tofu_model_picker_group_mode')).toBe('by_provider');
+    const sections = Array.from(list.querySelectorAll<HTMLElement>('.ps-dd-section-label'))
+      .map(el => el.textContent || '');
+    expect(sections[0]).toContain('OpenCode Go (2)');
+    expect(sections[0]).toContain('+2 未启用');
+
+    // Selecting `Muse Ember 1.1` under `OpenCode Go` pins `provider_id: 'opencode_go'` and displays Meta creator chip!
+    const ocgoSectionKey = JSON.stringify(['provider', 'opencode_go']);
+    const ocgoMuse = Array.from(list.querySelectorAll<HTMLElement>('.preset-dropdown-item'))
+      .find(el => el.dataset.section === ocgoSectionKey && el.dataset.value === 'muse-ember-1.1')!;
+    expect(ocgoMuse.querySelector('.ps-dd-provider-chip--creator')?.textContent).toBe('Meta');
+    ocgoMuse.click();
+    expect(selected[0].provider_id).toBe('opencode_go');
+    expect(selected[0].model_id).toBe('muse-ember-1.1');
+
+    picker.destroy();
+  });
+
+  it('summarizes provider supply accurately and bulk-enables disabled chat models while honoring revocation tombstones', () => {
+    const doc = buildRealisticRoutingDoc();
+    const summary = summarizeProviderSupply(doc, 'opencode_go')!;
+    expect(summary.total).toBe(5); // 2 enabled chat + 1 image_gen + 2 disabled chat
+    expect(summary.enabled).toBe(3);
+    expect(summary.disabled).toBe(2);
+    expect(summary.chatTotal).toBe(4);
+    expect(summary.nonChatCount).toBe(1);
+    // Only `off_ocgo_disabled` is eligible for bulk enable — `off_ocgo_revoked` is blocked by revocation_history!
+    expect(summary.enableableDisabledIds).toEqual(['off_ocgo_disabled']);
+
+    const outcome = enableProviderDisabledOfferings(doc, 'opencode_go');
+    expect(outcome.enabledCount).toBe(1);
+    expect(outcome.offeringIds).toEqual(['off_ocgo_disabled']);
+
+    const enabledOff = doc.offerings.find(o => o.offering_id === 'off_ocgo_disabled')!;
+    expect(enabledOff.enabled).toBe(true);
+    expect(enabledOff.enablement_source).toBe('owner_explicit');
+    const revokedOff = doc.offerings.find(o => o.offering_id === 'off_ocgo_revoked')!;
+    expect(revokedOff.enabled).toBe(false);
+
+    // Enabled credential received the newly enabled model grant, never the revoked model!
+    const cred = doc.credentials.find(c => c.credential_id === 'k_ocgo')!;
+    expect(cred.authorization.models.some(m => m.model_id === 'deepseek-disabled-chat')).toBe(true);
+    expect(cred.authorization.models.some(m => m.model_id === 'deepseek-revoked-chat')).toBe(false);
+
+    // Individual toggle stamps owner_explicit cleanly.
+    expect(toggleProviderOfferingEnabled(doc, 'opencode_go', 'off_ocgo_disabled', false)).toBe(true);
+    expect(doc.offerings.find(o => o.offering_id === 'off_ocgo_disabled')?.enabled).toBe(false);
+    expect(doc.offerings.find(o => o.offering_id === 'off_ocgo_disabled')?.enablement_source).toBe('owner_explicit');
+  });
+});

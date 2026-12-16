@@ -8,6 +8,7 @@ import { openGdrive } from '../../features/devices/gdrive';
 import { openRemoteAccess } from '../../features/devices/remote_access';
 import type { DevicesClient } from '../../features/devices/client';
 import { mountResourceHubSurface } from './index';
+import { buildHighlightLines, humanSummaryLine, resolveHubStats } from './stats';
 
 beforeAll(() => {
   HTMLDialogElement.prototype.showModal = function showModal(this: HTMLDialogElement) { this.open = true; };
@@ -254,10 +255,33 @@ function fakeStore(hub: HubSnapshot) {
 }
 
 describe('resource-hub surface', () => {
-  it('renders 6 pillars, filters by category/search, opens Colab, and probes custom cloud drives', async () => {
+  it('renders executive KPI summary, 4 human category pills, filters by health/group/search, opens Colab, probes drives, and moves verbose details to Inspector', async () => {
     const host = document.createElement('div');
     document.body.append(host);
-    const { store, client } = fakeStore(sampleHub());
+    const hub = sampleHub();
+    (hub as HubSnapshot & { stats?: unknown }).stats = {
+      total: 4,
+      by_health: { online: 3, healthy: 3, attention: 1, degraded: 1, offline: 0, unconfigured: 0 },
+      by_category: {
+        compute_gpu: { total: 1, online: 1, attention: 0, offline: 0 },
+        hosts_ssh: { total: 1, online: 1, attention: 0, offline: 0 },
+        storage_drives: { total: 1, online: 1, attention: 0, offline: 0 },
+        services_tools: { total: 1, online: 0, attention: 1, offline: 0 },
+        devices_remote: { total: 0, online: 0, attention: 0, offline: 0 },
+      },
+      highlights: {
+        gpu_count: 2,
+        gpu_vram_total_gib: 48,
+        mounted_drives: 1,
+        connected_hosts: 1,
+        running_services: 0,
+        paired_devices: 0,
+        remote_access_active: false,
+        free_models: 0,
+        knowledge_sources: 0,
+      },
+    };
+    const { store, client } = fakeStore(hub);
     const openColab = vi.fn();
     const openDevice = vi.fn();
     const openSettingsTab = vi.fn();
@@ -275,20 +299,42 @@ describe('resource-hub surface', () => {
 
     try {
       expect(host.getAttribute('data-surface')).toBe('resource-hub');
-      expect(host.querySelectorAll('[data-hub-pillar]')).toHaveLength(6);
+      // Executive KPI strip + health distribution bar + quiet capacity highlights
+      expect(host.querySelector('[data-hub-summary="true"]')).not.toBeNull();
+      expect(host.querySelector('[data-hub-kpi="all"] .rh-kpi__value')?.textContent).toBe('4');
+      expect(host.querySelector('[data-hub-kpi="online"] .rh-kpi__value')?.textContent).toBe('3');
+      expect(host.querySelector('[data-hub-kpi="attention"] .rh-kpi__value')?.textContent).toBe('1');
+      expect(host.querySelector('[data-hub-kpi="offline"] .rh-kpi__value')?.textContent).toBe('0');
+      expect(host.querySelector('[data-hub-health-bar="true"]')).not.toBeNull();
+      const highlightText = host.querySelector('[data-hub-highlights="true"]')?.textContent ?? '';
+      expect(highlightText).toContain('devicesPage.hub.hlGpuVram');
+      expect(highlightText).toContain('devicesPage.hub.hlConnectedHosts');
+      expect(highlightText).toContain('devicesPage.hub.hlMountedDrives');
+
+      // 4 human-first category group pills + 4 calm 3-line cards (no raw path dumps on cards!)
+      expect(host.querySelectorAll('[data-hub-group]')).toHaveLength(4);
+      expect(host.querySelectorAll('article.rh-card')).toHaveLength(4);
+      expect(host.querySelectorAll('article.rh-card code.rh-card__path')).toHaveLength(0);
+
+      // Click Attention KPI -> instant health filter down to degraded proxy card
+      host.querySelector<HTMLButtonElement>('[data-hub-kpi="attention"]')!.click();
+      expect(host.querySelectorAll('article.rh-card')).toHaveLength(1);
+      expect(host.querySelector('article.rh-card')?.getAttribute('data-resource-id')).toBe('proxy:main');
+      // Clicking Attention KPI again toggles back to all
+      host.querySelector<HTMLButtonElement>('[data-hub-kpi="attention"]')!.click();
       expect(host.querySelectorAll('article.rh-card')).toHaveLength(4);
 
-      // Click Compute pillar -> filters down to Google Colab card
-      host.querySelector<HTMLButtonElement>('[data-hub-pillar="compute"]')!.click();
-      expect(host.querySelectorAll('article.rh-card')).toHaveLength(1);
-      expect(host.querySelector('article.rh-card')?.getAttribute('data-resource-id')).toBe('colab:managed');
+      // Click Compute & Hosts pill -> shows Home host + Google Colab
+      host.querySelector<HTMLButtonElement>('[data-hub-group="compute_hosts"]')!.click();
+      expect(host.querySelectorAll('article.rh-card')).toHaveLength(2);
+      expect(host.querySelector('article[data-resource-id="colab:managed"]')).not.toBeNull();
 
       // Primary action on Colab card triggers openColab port
       host.querySelector<HTMLButtonElement>('article[data-resource-id="colab:managed"] .ui-btn--primary')!.click();
       expect(openColab).toHaveBeenCalledOnce();
 
-      // Switch to Storage pillar -> probe Google Drive item
-      host.querySelector<HTMLButtonElement>('[data-hub-pillar="storage"]')!.click();
+      // Switch to Storage & Drives pill -> probe Google Drive item and inspect verbose details in drawer
+      host.querySelector<HTMLButtonElement>('[data-hub-group="storage_drives"]')!.click();
       const driveCard = host.querySelector('article[data-resource-id="custom:gdrive-work"]')!;
       expect(driveCard).not.toBeNull();
       const probeBtn = [...driveCard.querySelectorAll<HTMLButtonElement>('button')]
@@ -297,8 +343,17 @@ describe('resource-hub surface', () => {
       probeBtn!.click();
       await vi.waitFor(() => expect(client.probeHubItem).toHaveBeenCalledWith('gdrive-work'));
 
-      // Reset filter via search for "proxy" -> click Configure -> jumps to network tab
-      host.querySelector<HTMLButtonElement>('[data-hub-pillar="storage"]')!.click();
+      // Clicking Details chevron opens slide-over Inspector containing full mount path, endpoint, and raw ID
+      driveCard.querySelector<HTMLButtonElement>('[data-hub-inspect="true"]')!.click();
+      const inspector = document.querySelector<HTMLDialogElement>('dialog.rh-inspector-shell[open]')!;
+      expect(inspector).not.toBeNull();
+      expect(inspector.textContent).toContain('/mnt/gdrive');
+      expect(inspector.textContent).toContain('gdrive://research');
+      expect(inspector.textContent).toContain('custom:gdrive-work');
+      inspector.close();
+
+      // Reset group filter via clicking active pill -> search for "proxy" -> click Configure -> jumps to network tab
+      host.querySelector<HTMLButtonElement>('[data-hub-group="storage_drives"]')!.click();
       const search = host.querySelector<HTMLInputElement>('[data-focus-key="hub-search"]')!;
       search.value = 'proxy';
       search.dispatchEvent(new Event('input'));
@@ -756,9 +811,9 @@ describe('resource-hub surface', () => {
     });
 
     try {
+      // Auto-expanded because resilience has an active cooled supply
       expect(host.querySelector('[data-hub-waterfall="true"]')).not.toBeNull();
       expect(host.querySelectorAll('[data-supply-tier]')).toHaveLength(3);
-      expect(host.querySelector('.rh-tier-tag--free')).not.toBeNull();
       expect(host.querySelectorAll('[data-opportunity-id]')).toHaveLength(2);
 
       // Change strategy pill to balanced
@@ -861,10 +916,11 @@ describe('resource-hub surface', () => {
     });
 
     try {
-      // Domestic badge & Browse Files button render on Baidu card
+      // Clean 3-line Baidu card renders Browse Files primary action + Details chevron without badge sprawl
       const baiduCard = host.querySelector('article[data-resource-id="custom:baidu-main"]')!;
       expect(baiduCard).not.toBeNull();
-      expect(baiduCard.querySelector('.rh-badge-cn')).not.toBeNull();
+      expect(baiduCard.querySelector('[data-hub-inspect="true"]')).not.toBeNull();
+      expect(baiduCard.querySelector('.rh-card__path')).toBeNull();
 
       // Open unified Cloud Drive Browser modal -> list & preview notes.md
       const browseBtn = baiduCard.querySelector<HTMLButtonElement>('.ui-btn--primary')!;
@@ -917,5 +973,53 @@ describe('resource-hub surface', () => {
     } finally {
       ctrl.dispose();
     }
+  });
+
+  it('prefers server stats, formats GPU VRAM/drive/host highlights, and keeps card summaries free of raw paths or URLs', () => {
+    const hub = sampleHub();
+    (hub as HubSnapshot & { stats?: unknown }).stats = {
+      total: 4,
+      by_health: { online: 3, healthy: 3, attention: 1, degraded: 1, offline: 0, unconfigured: 0 },
+      by_category: {
+        compute_gpu: { total: 1, online: 1, attention: 0, offline: 0 },
+        hosts_ssh: { total: 1, online: 1, attention: 0, offline: 0 },
+        storage_drives: { total: 1, online: 1, attention: 0, offline: 0 },
+        services_tools: { total: 1, online: 0, attention: 1, offline: 0 },
+        devices_remote: { total: 0, online: 0, attention: 0, offline: 0 },
+      },
+      highlights: {
+        gpu_count: 2,
+        gpu_vram_free_gib: 32,
+        gpu_vram_total_gib: 48,
+        mounted_drives: 3,
+        connected_hosts: 2,
+        running_services: 4,
+        paired_devices: 1,
+        remote_access_active: true,
+        free_models: 0,
+        knowledge_sources: 0,
+      },
+    };
+    const stats = resolveHubStats(hub);
+    expect(stats.total).toBe(4);
+    expect(stats.by_health.online).toBe(3);
+
+    const highlights = buildHighlightLines(stats, hub.summary.highlights);
+    expect(highlights[0]).toBe('devicesPage.hub.hlGpuVramFree');
+    expect(highlights).toContain('devicesPage.hub.hlMountedDrives');
+    expect(highlights).toContain('devicesPage.hub.hlConnectedHosts');
+    expect(highlights).toContain('devicesPage.hub.hlRunningServices');
+    expect(highlights).toContain('devicesPage.hub.hlPairedDevices');
+    expect(highlights).toContain('devicesPage.remote.highlightLive');
+
+    // Legacy fallback when hub.stats is absent still partitions health and categories accurately
+    const legacyStats = resolveHubStats(sampleHub());
+    expect(legacyStats.total).toBe(4);
+    expect(legacyStats.by_health.online + legacyStats.by_health.attention + legacyStats.by_health.offline).toBe(4);
+
+    const driveItem = hub.items.find((i) => i.id === 'custom:gdrive-work')!;
+    const summary = humanSummaryLine(driveItem);
+    expect(summary).not.toContain('/mnt/gdrive');
+    expect(summary).not.toContain('https://');
   });
 });

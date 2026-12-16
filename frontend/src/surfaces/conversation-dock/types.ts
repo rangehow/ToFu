@@ -137,6 +137,11 @@ export interface DockCitationItem {
   readonly kind: 'citation' | 'conv-ref' | 'memory';
 }
 
+export interface DockWorkingFactsSummary {
+  readonly total: number;
+  readonly stale: number;
+}
+
 export interface DockContextModel {
   readonly projectActive: boolean;
   readonly projectFileCount: number;
@@ -147,6 +152,8 @@ export interface DockContextModel {
   readonly resourceTone: string;
   readonly citations: readonly DockCitationItem[];
   readonly hasProjectBrain: boolean;
+  readonly workingFactsCount: number;
+  readonly staleWorkingFactsCount: number;
 }
 
 export interface ConversationDockModel {

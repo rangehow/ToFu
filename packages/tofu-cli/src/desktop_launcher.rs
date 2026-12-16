@@ -617,19 +617,34 @@ fn stop_worker(host: &str, port: u16, project: &Path) {
     let _ = http_client::post_json(host, port, "/stop", &body, 15.0);
 }
 
-fn spawn_tray(
+fn build_tray_command(
     project: &Path,
     binary: &Path,
     url: &str,
     token: &str,
+    manager_port: u16,
     logs: &Path,
-) -> io::Result<Child> {
+) -> Command {
     let mut command = command_line(binary);
     command
         .args(["--tray", "--local-server", url])
         .current_dir(project)
         .env("TOFU_PROJECT_PATH", project)
-        .env("TOFU_DESKTOP_AGENT_TOKEN", token);
+        .env("TOFU_DESKTOP_AGENT_TOKEN", token)
+        .env("TOFU_SUPERVISOR_PORT", manager_port.to_string())
+        .env("TOFU_LOGS_DIR", logs);
+    command
+}
+
+fn spawn_tray(
+    project: &Path,
+    binary: &Path,
+    url: &str,
+    token: &str,
+    manager_port: u16,
+    logs: &Path,
+) -> io::Result<Child> {
+    let mut command = build_tray_command(project, binary, url, token, manager_port, logs);
     command.stdout(open_log(logs)).stderr(open_log(logs));
     command.spawn()
 }
@@ -890,20 +905,22 @@ pub fn run(args: &[String]) -> i32 {
 
     let mut tray = if options.tray {
         match discover_node(&project, options.node.clone()) {
-            Some(binary) => match spawn_tray(&project, &binary, &url, &token, &logs) {
-                Ok(child) => {
-                    #[cfg(windows)]
-                    if let Some(ref job) = process_job {
-                        let _ = job.assign_child(&child);
+            Some(binary) => {
+                match spawn_tray(&project, &binary, &url, &token, manager_port, &logs) {
+                    Ok(child) => {
+                        #[cfg(windows)]
+                        if let Some(ref job) = process_job {
+                            let _ = job.assign_child(&child);
+                        }
+                        eprintln!("[desktop] tray node started: {}", binary.display());
+                        Some(child)
                     }
-                    eprintln!("[desktop] tray node started: {}", binary.display());
-                    Some(child)
+                    Err(error) => {
+                        eprintln!("[desktop] tray unavailable ({error}); server keeps running");
+                        None
+                    }
                 }
-                Err(error) => {
-                    eprintln!("[desktop] tray unavailable ({error}); server keeps running");
-                    None
-                }
-            },
+            }
             None => {
                 eprintln!("[desktop] tofu-node not found; server keeps running without a tray");
                 None

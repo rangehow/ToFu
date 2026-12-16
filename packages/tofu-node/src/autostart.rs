@@ -18,6 +18,49 @@ pub const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 /// Stable registry identity: replaces any entry written by the retired agent-only app in place.
 pub const RUN_VALUE: &str = "TofuAgent";
 pub const LABEL: &str = "com.tofu.agent";
+pub const SYSTEMD_UNIT_NAME: &str = "tofu-companion.service";
+
+/// Concrete OS login-startup mechanism.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AutostartKind {
+    LinuxDesktop,
+    LinuxSystemdUser,
+    MacosLaunchAgent,
+    WindowsRegistry,
+}
+
+impl AutostartKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            AutostartKind::LinuxDesktop => "linux-desktop",
+            AutostartKind::LinuxSystemdUser => "linux-systemd-user",
+            AutostartKind::MacosLaunchAgent => "macos-launchagent",
+            AutostartKind::WindowsRegistry => "windows-registry",
+        }
+    }
+
+    pub fn parse_linux_selector(raw: &str) -> Result<Self, AutostartError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" | "desktop" | "xdg" | "linux-desktop" => Ok(AutostartKind::LinuxDesktop),
+            "systemd" | "systemd-user" | "linux-systemd-user" => {
+                Ok(AutostartKind::LinuxSystemdUser)
+            }
+            other => Err(AutostartError::Value(format!(
+                "unknown autostart backend {other:?} (expected desktop or systemd)"
+            ))),
+        }
+    }
+}
+
+/// Platform-neutral login-startup backend trait (enables deterministic testing
+/// across Linux `.desktop`, Linux systemd user units, macOS LaunchAgents, and
+/// Windows Registry Run keys without mutating the live user home).
+pub trait AutostartBackend {
+    fn kind(&self) -> AutostartKind;
+    fn status(&self) -> Result<AutostartStatus, AutostartError>;
+    fn enable(&self, argv: &[String], cwd: &str) -> Result<AutostartStatus, AutostartError>;
+    fn disable(&self) -> Result<AutostartStatus, AutostartError>;
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AutostartError {
@@ -101,6 +144,79 @@ pub fn linux_entry_path(
         None => home.join(".config"),
     };
     Ok(config_root.join("autostart").join("tofu-agent.desktop"))
+}
+
+/// Resolve the Linux systemd user unit path (`$XDG_CONFIG_HOME/systemd/user/tofu-companion.service`).
+pub fn linux_systemd_unit_path(
+    home: &Path,
+    xdg_config_home: Option<&str>,
+) -> Result<PathBuf, AutostartError> {
+    let config_root = match xdg_config_home.filter(|v| !v.is_empty()) {
+        Some(raw) => {
+            let path = PathBuf::from(raw);
+            if !path.is_absolute() {
+                return Err(AutostartError::Value(
+                    "XDG_CONFIG_HOME must be absolute".into(),
+                ));
+            }
+            path
+        }
+        None => home.join(".config"),
+    };
+    Ok(config_root
+        .join("systemd")
+        .join("user")
+        .join(SYSTEMD_UNIT_NAME))
+}
+
+/// Systemd `ExecStart=` quoting (double-quoted with backslash, quote, and `%` escaping).
+pub fn systemd_quote(value: &str) -> Result<String, AutostartError> {
+    if value.contains('\n') || value.contains('\r') || value.contains('\0') {
+        return Err(AutostartError::Value(
+            "Autostart argument contains a forbidden control character".into(),
+        ));
+    }
+    let escaped = value
+        .replace('\\', r"\\")
+        .replace('"', r#"\""#)
+        .replace('%', "%%");
+    Ok(format!("\"{escaped}\""))
+}
+
+/// Render a Linux `systemd --user` service unit for login autostart.
+pub fn render_systemd_user_unit(argv: &[String], cwd: &str) -> Result<String, AutostartError> {
+    if argv.is_empty() || argv[0].is_empty() {
+        return Err(AutostartError::Value(
+            "Autostart app path must not be empty".into(),
+        ));
+    }
+    if cwd.contains('\n') || cwd.contains('\r') || cwd.contains('\0') {
+        return Err(AutostartError::Value(
+            "Autostart working directory contains a newline".into(),
+        ));
+    }
+    let quoted: Result<Vec<String>, _> = argv.iter().map(|a| systemd_quote(a)).collect();
+    let exec_start = quoted?.join(" ");
+    let mut unit = format!(
+        "[Unit]\n\
+         Description=Tofu Desktop Companion\n\
+         After=graphical-session.target network-online.target\n\
+         \n\
+         [Service]\n\
+         Type=simple\n\
+         ExecStart={exec_start}\n"
+    );
+    if !cwd.is_empty() {
+        unit.push_str(&format!("WorkingDirectory={}\n", systemd_quote(cwd)?));
+    }
+    unit.push_str(
+        "Restart=on-failure\n\
+         RestartSec=5\n\
+         \n\
+         [Install]\n\
+         WantedBy=default.target\n",
+    );
+    Ok(unit)
 }
 
 /// Resolve the macOS LaunchAgent plist path.
@@ -269,6 +385,228 @@ pub fn apply_file_entry(
     }
     config::write_atomic(target, bytes)
         .map_err(|err| AutostartError::Io(format!("write {}: {err}", target.display())))
+}
+
+/// File-backed autostart backend covering Linux XDG `.desktop`, Linux systemd
+/// user units, and macOS LaunchAgents inside an explicitly supplied home root.
+#[derive(Debug, Clone)]
+pub struct FileAutostartBackend {
+    kind: AutostartKind,
+    home: PathBuf,
+    xdg_config_home: Option<String>,
+}
+
+impl FileAutostartBackend {
+    pub fn linux_desktop(home: PathBuf, xdg_config_home: Option<String>) -> Self {
+        Self {
+            kind: AutostartKind::LinuxDesktop,
+            home,
+            xdg_config_home,
+        }
+    }
+
+    pub fn linux_systemd(home: PathBuf, xdg_config_home: Option<String>) -> Self {
+        Self {
+            kind: AutostartKind::LinuxSystemdUser,
+            home,
+            xdg_config_home,
+        }
+    }
+
+    pub fn macos_launchagent(home: PathBuf) -> Self {
+        Self {
+            kind: AutostartKind::MacosLaunchAgent,
+            home,
+            xdg_config_home: None,
+        }
+    }
+
+    pub fn entry_path(&self) -> Result<PathBuf, AutostartError> {
+        match self.kind {
+            AutostartKind::LinuxDesktop => {
+                linux_entry_path(&self.home, self.xdg_config_home.as_deref())
+            }
+            AutostartKind::LinuxSystemdUser => {
+                linux_systemd_unit_path(&self.home, self.xdg_config_home.as_deref())
+            }
+            AutostartKind::MacosLaunchAgent => Ok(macos_entry_path(&self.home)),
+            AutostartKind::WindowsRegistry => Err(AutostartError::Value(
+                "WindowsRegistry is not file-backed".into(),
+            )),
+        }
+    }
+
+    fn platform_label(&self) -> &'static str {
+        match self.kind {
+            AutostartKind::LinuxDesktop | AutostartKind::LinuxSystemdUser => "linux",
+            AutostartKind::MacosLaunchAgent => "macos",
+            AutostartKind::WindowsRegistry => "windows",
+        }
+    }
+}
+
+impl AutostartBackend for FileAutostartBackend {
+    fn kind(&self) -> AutostartKind {
+        self.kind
+    }
+
+    fn status(&self) -> Result<AutostartStatus, AutostartError> {
+        let target = self.entry_path()?;
+        Ok(AutostartStatus {
+            supported: true,
+            enabled: target.is_file(),
+            platform: self.platform_label(),
+            entry: Some(target.display().to_string()),
+        })
+    }
+
+    fn enable(&self, argv: &[String], cwd: &str) -> Result<AutostartStatus, AutostartError> {
+        let target = self.entry_path()?;
+        let payload = match self.kind {
+            AutostartKind::LinuxDesktop => render_desktop_entry(argv, cwd)?,
+            AutostartKind::LinuxSystemdUser => render_systemd_user_unit(argv, cwd)?,
+            AutostartKind::MacosLaunchAgent => render_launchagent_plist(argv, cwd)?,
+            AutostartKind::WindowsRegistry => {
+                return Err(AutostartError::Value(
+                    "WindowsRegistry is not file-backed".into(),
+                ))
+            }
+        };
+        apply_file_entry(&target, true, Some(payload.as_bytes()))?;
+        Ok(AutostartStatus {
+            supported: true,
+            enabled: true,
+            platform: self.platform_label(),
+            entry: Some(target.display().to_string()),
+        })
+    }
+
+    fn disable(&self) -> Result<AutostartStatus, AutostartError> {
+        let target = self.entry_path()?;
+        apply_file_entry(&target, false, None)?;
+        Ok(AutostartStatus {
+            supported: true,
+            enabled: false,
+            platform: self.platform_label(),
+            entry: Some(target.display().to_string()),
+        })
+    }
+}
+
+/// Abstract Windows `HKCU` Registry store so Run-key management is cleanly
+/// unit-testable on every OS without mutating real registry hives.
+pub trait WindowsRegistryStore {
+    fn get_string(&self, key: &str, value: &str) -> Result<Option<String>, AutostartError>;
+    fn set_string(&self, key: &str, value: &str, data: &str) -> Result<(), AutostartError>;
+    fn delete_value(&self, key: &str, value: &str) -> Result<(), AutostartError>;
+}
+
+/// Windows `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` autostart backend.
+pub struct WindowsRegistryAutostartBackend<S: WindowsRegistryStore> {
+    store: S,
+    run_key: String,
+    run_value: String,
+}
+
+impl<S: WindowsRegistryStore> WindowsRegistryAutostartBackend<S> {
+    pub fn new(store: S) -> Self {
+        Self {
+            store,
+            run_key: RUN_KEY.to_owned(),
+            run_value: RUN_VALUE.to_owned(),
+        }
+    }
+
+    pub fn entry_label(&self) -> String {
+        format!(r"HKCU\{}\{}", self.run_key, self.run_value)
+    }
+
+    pub fn store(&self) -> &S {
+        &self.store
+    }
+}
+
+impl<S: WindowsRegistryStore> AutostartBackend for WindowsRegistryAutostartBackend<S> {
+    fn kind(&self) -> AutostartKind {
+        AutostartKind::WindowsRegistry
+    }
+
+    fn status(&self) -> Result<AutostartStatus, AutostartError> {
+        let existing = self.store.get_string(&self.run_key, &self.run_value)?;
+        Ok(AutostartStatus {
+            supported: true,
+            enabled: existing.is_some(),
+            platform: "windows",
+            entry: Some(self.entry_label()),
+        })
+    }
+
+    fn enable(&self, argv: &[String], _cwd: &str) -> Result<AutostartStatus, AutostartError> {
+        if argv.is_empty() || argv[0].is_empty() {
+            return Err(AutostartError::Value(
+                "Autostart app path must not be empty".into(),
+            ));
+        }
+        let cmdline = windows_cmdline(argv);
+        self.store
+            .set_string(&self.run_key, &self.run_value, &cmdline)?;
+        Ok(AutostartStatus {
+            supported: true,
+            enabled: true,
+            platform: "windows",
+            entry: Some(self.entry_label()),
+        })
+    }
+
+    fn disable(&self) -> Result<AutostartStatus, AutostartError> {
+        self.store.delete_value(&self.run_key, &self.run_value)?;
+        Ok(AutostartStatus {
+            supported: true,
+            enabled: false,
+            platform: "windows",
+            entry: Some(self.entry_label()),
+        })
+    }
+}
+
+/// Linux systemd user unit entrypoints (optional alternative to `.desktop` autostart).
+#[cfg(target_os = "linux")]
+pub fn status_systemd() -> Result<AutostartStatus, AutostartError> {
+    let xdg = std::env::var("XDG_CONFIG_HOME").ok();
+    FileAutostartBackend::linux_systemd(config::home_dir(), xdg).status()
+}
+
+#[cfg(target_os = "linux")]
+pub fn enable_systemd(argv: &[String], cwd: &str) -> Result<AutostartStatus, AutostartError> {
+    let xdg = std::env::var("XDG_CONFIG_HOME").ok();
+    FileAutostartBackend::linux_systemd(config::home_dir(), xdg).enable(argv, cwd)
+}
+
+#[cfg(target_os = "linux")]
+pub fn disable_systemd() -> Result<AutostartStatus, AutostartError> {
+    let xdg = std::env::var("XDG_CONFIG_HOME").ok();
+    FileAutostartBackend::linux_systemd(config::home_dir(), xdg).disable()
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn status_systemd() -> Result<AutostartStatus, AutostartError> {
+    Err(AutostartError::Value(
+        "systemd user units are only supported on Linux".into(),
+    ))
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn enable_systemd(_argv: &[String], _cwd: &str) -> Result<AutostartStatus, AutostartError> {
+    Err(AutostartError::Value(
+        "systemd user units are only supported on Linux".into(),
+    ))
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn disable_systemd() -> Result<AutostartStatus, AutostartError> {
+    Err(AutostartError::Value(
+        "systemd user units are only supported on Linux".into(),
+    ))
 }
 
 #[cfg(target_os = "linux")]
@@ -635,5 +973,119 @@ mod tests {
             assert!(err_disable.message().contains("symlink"));
             assert_eq!(fs::read_to_string(&other).unwrap(), "keep");
         }
+    }
+
+    #[test]
+    fn linux_systemd_unit_and_file_backends_operate_strictly_inside_temp_home() {
+        let fake_home = tempfile::tempdir().unwrap();
+        let argv = vec![
+            "/opt/Tofu App/tofu".to_owned(),
+            "desktop".to_owned(),
+            "--no-browser".to_owned(),
+        ];
+
+        // 1. Linux .desktop backend inside temp home
+        let desktop = FileAutostartBackend::linux_desktop(fake_home.path().to_path_buf(), None);
+        assert_eq!(desktop.kind(), AutostartKind::LinuxDesktop);
+        assert!(!desktop.status().unwrap().enabled);
+        let enabled = desktop.enable(&argv, "/work/dir").unwrap();
+        assert!(enabled.enabled);
+        assert!(desktop.entry_path().unwrap().is_file());
+        assert!(desktop.status().unwrap().enabled);
+        let disabled = desktop.disable().unwrap();
+        assert!(!disabled.enabled);
+        assert!(!desktop.entry_path().unwrap().exists());
+
+        // 2. Linux systemd user unit backend inside temp home
+        let systemd = FileAutostartBackend::linux_systemd(fake_home.path().to_path_buf(), None);
+        assert_eq!(systemd.kind(), AutostartKind::LinuxSystemdUser);
+        assert!(!systemd.status().unwrap().enabled);
+        let st = systemd.enable(&argv, "/work/dir").unwrap();
+        assert!(st.enabled);
+        let unit_text = fs::read_to_string(systemd.entry_path().unwrap()).unwrap();
+        assert!(unit_text.contains("[Unit]\nDescription=Tofu Desktop Companion\n"));
+        assert!(
+            unit_text.contains("ExecStart=\"/opt/Tofu App/tofu\" \"desktop\" \"--no-browser\"\n")
+        );
+        assert!(unit_text.contains("WorkingDirectory=\"/work/dir\"\n"));
+        assert!(unit_text.contains("WantedBy=default.target\n"));
+        assert!(!systemd.disable().unwrap().enabled);
+
+        // 3. macOS LaunchAgent backend inside temp home
+        let macos = FileAutostartBackend::macos_launchagent(fake_home.path().to_path_buf());
+        assert_eq!(macos.kind(), AutostartKind::MacosLaunchAgent);
+        assert!(!macos.status().unwrap().enabled);
+        let mac_st = macos.enable(&argv, "/Users/demo").unwrap();
+        assert!(mac_st.enabled);
+        assert_eq!(mac_st.platform, "macos");
+        let plist = fs::read_to_string(macos.entry_path().unwrap()).unwrap();
+        assert!(plist.contains("<string>/opt/Tofu App/tofu</string>"));
+        assert!(!macos.disable().unwrap().enabled);
+    }
+
+    #[test]
+    fn windows_registry_backend_round_trips_with_in_memory_store() {
+        use std::collections::HashMap;
+        use std::sync::Mutex;
+
+        #[derive(Default)]
+        struct MemRegistry(Mutex<HashMap<(String, String), String>>);
+
+        impl WindowsRegistryStore for MemRegistry {
+            fn get_string(&self, key: &str, value: &str) -> Result<Option<String>, AutostartError> {
+                Ok(self
+                    .0
+                    .lock()
+                    .unwrap()
+                    .get(&(key.to_owned(), value.to_owned()))
+                    .cloned())
+            }
+            fn set_string(&self, key: &str, value: &str, data: &str) -> Result<(), AutostartError> {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .insert((key.to_owned(), value.to_owned()), data.to_owned());
+                Ok(())
+            }
+            fn delete_value(&self, key: &str, value: &str) -> Result<(), AutostartError> {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .remove(&(key.to_owned(), value.to_owned()));
+                Ok(())
+            }
+        }
+
+        let backend = WindowsRegistryAutostartBackend::new(MemRegistry::default());
+        assert_eq!(backend.kind(), AutostartKind::WindowsRegistry);
+        assert!(!backend.status().unwrap().enabled);
+
+        let st = backend
+            .enable(
+                &[
+                    r"C:\Program Files\Tofu\tofu.exe".into(),
+                    "desktop".into(),
+                    "--no-browser".into(),
+                ],
+                r"C:\Program Files\Tofu",
+            )
+            .unwrap();
+        assert!(st.enabled);
+        assert_eq!(st.platform, "windows");
+        assert_eq!(
+            backend
+                .store()
+                .get_string(RUN_KEY, RUN_VALUE)
+                .unwrap()
+                .as_deref(),
+            Some(r#""C:\Program Files\Tofu\tofu.exe" desktop --no-browser"#)
+        );
+        assert!(backend.status().unwrap().enabled);
+
+        assert!(!backend.disable().unwrap().enabled);
+        assert!(!backend.status().unwrap().enabled);
+
+        let err = backend.enable(&[], "").unwrap_err();
+        assert_eq!(err.kind(), "value");
     }
 }

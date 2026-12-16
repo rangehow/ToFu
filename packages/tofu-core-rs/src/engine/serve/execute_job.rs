@@ -2921,6 +2921,28 @@ fn execute_conversation_attempt(
         None
     };
 
+    let turn_shadow_checkpoint_hook = if has_project_workspace && tools.workspace.is_dir() {
+        let checkpoint_service =
+            super::super::tools::checkpoint_git::ShadowGitCheckpointService::with_edit_mutex(
+                Some(ctx.data_root.clone()),
+                Arc::clone(&tools.file_mutex),
+            );
+        Some(Arc::new(
+            super::super::tools::checkpoint_git::TurnShadowCheckpointHook::new(
+                tools.workspace.clone(),
+                checkpoint_service,
+                turn_id.to_owned(),
+            ),
+        ))
+    } else {
+        None
+    };
+
+    let mut runtime_hooks: Vec<Arc<dyn super::super::ports::HarnessHook>> = Vec::new();
+    if let Some(ref hook) = turn_shadow_checkpoint_hook {
+        runtime_hooks.push(Arc::clone(hook) as Arc<dyn super::super::ports::HarnessHook>);
+    }
+
     let runtime_opts = RuntimeOptions {
         context_budget,
         scheduled_summary: None,
@@ -2936,7 +2958,7 @@ fn execute_conversation_attempt(
         require_action_on_open_work,
         omit_trace_history: true,
         fallback_models: route_context.fallback_models,
-        hooks: Vec::new(),
+        hooks: runtime_hooks,
     };
 
     let pause_cancel = cancel.clone();
@@ -3676,6 +3698,11 @@ fn execute_conversation_attempt(
     };
 
     drop(deadline_watch);
+    if let (Some(hook), Ok(ref session_outcome)) = (&turn_shadow_checkpoint_hook, &outcome) {
+        let summary_opt = (!session_outcome.content.trim().is_empty())
+            .then_some(session_outcome.content.as_str());
+        let _ = hook.finalize_turn(summary_opt);
+    }
     match outcome {
         Ok(session_outcome) => {
             if !session_outcome.terminal_committed {

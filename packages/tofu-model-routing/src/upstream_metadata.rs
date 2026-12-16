@@ -98,8 +98,12 @@ fn extract_context_window(obj: &Map<String, Value>) -> Option<i64> {
             }
         }
     }
-    if let Some(limits) = obj.get("limits").and_then(as_plain_object) {
-        for key in ["context_window", "context", "input_tokens"] {
+    if let Some(limits) = obj
+        .get("limits")
+        .or_else(|| obj.get("limit"))
+        .and_then(as_plain_object)
+    {
+        for key in ["context_window", "context", "input_tokens", "input"] {
             if let Some(n) = parse_positive_int(limits.get(key)) {
                 return Some(n);
             }
@@ -127,7 +131,11 @@ fn extract_max_output_tokens(obj: &Map<String, Value>) -> Option<i64> {
             }
         }
     }
-    if let Some(limits) = obj.get("limits").and_then(as_plain_object) {
+    if let Some(limits) = obj
+        .get("limits")
+        .or_else(|| obj.get("limit"))
+        .and_then(as_plain_object)
+    {
         for key in ["output", "max_output_tokens", "output_tokens"] {
             if let Some(n) = parse_positive_int(limits.get(key)) {
                 return Some(n);
@@ -156,7 +164,10 @@ fn map_modality_token(token: &str) -> Option<&'static str> {
 }
 
 fn extract_pricing(obj: &Map<String, Value>) -> Option<Value> {
-    let p = obj.get("pricing").and_then(as_plain_object)?;
+    let p = obj
+        .get("pricing")
+        .or_else(|| obj.get("cost"))
+        .and_then(as_plain_object)?;
 
     // Case 1: Already structured per_million_tokens `{input, output, currency?, unit?}`.
     if let (Some(inp), Some(out)) = (
@@ -363,8 +374,21 @@ pub fn extract_upstream_model_metadata(row: &Value) -> Option<UpstreamModelMetad
         }
     }
 
-    // 2. Direct `input_modalities` (Codex cache / OpenAI-compatible).
+    // 2. Direct `input_modalities` (Codex cache / OpenAI-compatible) or `modalities.input` (models.dev).
     if let Some(mods) = obj.get("input_modalities").and_then(Value::as_array) {
+        for m in mods {
+            if let Some(s) = m.as_str().and_then(map_modality_token) {
+                caps.insert(s.to_owned());
+                saw_declared_caps = true;
+            }
+        }
+    }
+    if let Some(mods) = obj
+        .get("modalities")
+        .and_then(as_plain_object)
+        .and_then(|m| m.get("input"))
+        .and_then(Value::as_array)
+    {
         for m in mods {
             if let Some(s) = m.as_str().and_then(map_modality_token) {
                 caps.insert(s.to_owned());
@@ -406,8 +430,12 @@ pub fn extract_upstream_model_metadata(row: &Value) -> Option<UpstreamModelMetad
         }
     }
 
-    // 5. Google Gemini `/v1beta/models` (`thinking: true`, `supportedGenerationMethods`).
-    if obj.get("thinking").and_then(Value::as_bool) == Some(true) || inference_profile.is_some() {
+    // 5. Google Gemini `/v1beta/models` (`thinking: true`, `supportedGenerationMethods`)
+    //    and `models.dev` (`reasoning: true`).
+    if obj.get("thinking").and_then(Value::as_bool) == Some(true)
+        || obj.get("reasoning").and_then(Value::as_bool) == Some(true)
+        || inference_profile.is_some()
+    {
         caps.insert("thinking".to_owned());
         saw_declared_caps = true;
     }

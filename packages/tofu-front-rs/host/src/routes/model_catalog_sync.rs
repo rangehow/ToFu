@@ -14,11 +14,12 @@
 //! - `GET` / `HEAD` `/api/v4/model-routing/catalog/status`
 //! - `POST` `/api/v4/model-routing/catalog/sync`
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use http::{HeaderMap, Method, Response, StatusCode};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use tofu_core_utils::catalog_bundle::{
     load_and_verify_persisted_overlay, load_overlay_meta, load_trusted_catalog_keys,
@@ -26,17 +27,30 @@ use tofu_core_utils::catalog_bundle::{
     CatalogBundleError, CatalogOverlayMeta, VerifiedCatalogBundle,
     SUPPORTED_CATALOG_BUNDLE_SCHEMA_VERSION,
 };
-use tofu_core_utils::pricing::{effective_pricing_tables, install_pricing_overlay};
+use tofu_core_utils::pricing::{
+    active_pricing_overlay_version, effective_pricing_tables, effective_pricing_tables_digest,
+    install_pricing_overlay,
+};
+use tofu_model_routing::auto_discovery::{
+    apply_live_discovered_models, build_builtin_catalog_snapshot,
+    reconcile_document_with_builtin_and_curated_scoped, BuiltinCatalogSnapshot,
+    CuratedOfferingSpec, PublicModelMetadataIndex, ReconcileScope,
+};
 use tofu_model_routing::catalog_overlay::{
     active_catalog_overlay, install_catalog_overlay, reconcile_document_with_catalog_overlay,
     CatalogOverlay,
 };
+use tofu_model_routing::upstream_metadata::extract_upstream_model_metadata;
 
 use crate::auth::AuthContext;
 use crate::routes::http_client::{
-    request_bytes_public_validated_redirects, validate_public_https_fetch_url_async,
+    request_bytes, request_bytes_public_validated_redirects, validate_public_https_fetch_url_async,
 };
-use crate::routes::providers_ext::{commit_candidate_document, load_authority_document};
+use crate::routes::oauth_local_tokens::read_local_token;
+use crate::routes::providers_ext::{
+    commit_candidate_document, decrypt_credential_secret_from_store, extract_string_headers,
+    load_authority_document, merge_header_pairs, provider_templates_doc, DecryptedCredential,
+};
 use crate::routes::{
     now_seconds, parse_json_body, require_owner_id, sha256_hex, v4_bad_request,
     v4_conditional_read_response, v4_json_response, v4_problem_with_code, v4_unauthorized,
@@ -49,6 +63,16 @@ const DEFAULT_CATALOG_FEED_URL: &str =
 const CATALOG_FETCH_TIMEOUT_SECS: u64 = 20;
 const MAX_CATALOG_BUNDLE_BYTES: usize = 8 * 1024 * 1024;
 const DETACHED_SIG_MAX_BYTES: usize = 16 * 1024;
+/// Daily provider & cloud catalog detection cadence per `docs/MODEL_REGISTRATION.md`.
+const DAILY_DISCOVERY_CADENCE_SECS: i64 = 86_400;
+const PROVIDER_LIST_TIMEOUT_SECS: u64 = 15;
+const MAX_PROVIDER_LIST_BYTES: usize = 4 * 1024 * 1024;
+const MAX_PUBLIC_REGISTRY_BYTES: usize = 16 * 1024 * 1024;
+const DEFAULT_MODELS_DEV_URL: &str = "https://models.dev/api.json";
+const DEFAULT_OPENROUTER_MODELS_URL: &str = "https://openrouter.ai/api/v1/models";
+const CODEX_MODELS_CLIENT_VERSION: &str = "0.100.0";
+const AUTO_DISCOVERY_STATE_FILE: &str = "model_auto_discovery_state.json";
+const PUBLIC_METADATA_CACHE_FILE: &str = "public_model_metadata_cache.json";
 
 fn env_non_empty(key: &str) -> Option<String> {
     std::env::var(key)
@@ -226,29 +250,1282 @@ pub fn bootstrap_persisted_catalog_overlay(config_dir: &Path) -> bool {
     }
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub(crate) struct AutoDiscoverySummary {
+    #[serde(default)]
+    pub(crate) discovered_models: usize,
+    #[serde(default)]
+    pub(crate) upgraded_models: usize,
+    #[serde(default)]
+    pub(crate) confirmed_offerings: usize,
+    #[serde(default)]
+    pub(crate) surfaced_curated_offerings: usize,
+    #[serde(default)]
+    pub(crate) providers_scanned: usize,
+    #[serde(default)]
+    pub(crate) providers_failed: usize,
+    #[serde(default)]
+    pub(crate) catalog_version: Option<String>,
+    #[serde(default)]
+    pub(crate) ran_at: Option<i64>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct AutoDiscoveryOwnerState {
+    #[serde(default = "default_true")]
+    pub(crate) auto_discovery_enabled: bool,
+    #[serde(default)]
+    pub(crate) last_reconciled_digest: Option<String>,
+    #[serde(default)]
+    pub(crate) last_auto_sync_at: Option<i64>,
+    #[serde(default)]
+    pub(crate) last_live_discovery_at: Option<i64>,
+    #[serde(default)]
+    pub(crate) last_summary: AutoDiscoverySummary,
+}
+
+impl Default for AutoDiscoveryOwnerState {
+    fn default() -> Self {
+        Self {
+            auto_discovery_enabled: true,
+            last_reconciled_digest: None,
+            last_auto_sync_at: None,
+            last_live_discovery_at: None,
+            last_summary: AutoDiscoverySummary::default(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct AutoDiscoveryStateFile {
+    #[serde(default)]
+    owners: BTreeMap<String, AutoDiscoveryOwnerState>,
+}
+
+fn owner_state_key(owner: i64, tenant_id: &str) -> String {
+    if tenant_id.is_empty() {
+        owner.to_string()
+    } else {
+        format!("{tenant_id}:{owner}")
+    }
+}
+
+fn write_json_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("create {}: {e}", parent.display()))?;
+    }
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)
+        .map_err(|e| format!("tempfile in {}: {e}", parent.display()))?;
+    use std::io::Write;
+    tmp.write_all(bytes)
+        .map_err(|e| format!("write {}: {e}", path.display()))?;
+    let _ = tmp.as_file().sync_all();
+    tmp.persist(path)
+        .map_err(|e| format!("persist {}: {e}", path.display()))?;
+    Ok(())
+}
+
+fn load_auto_discovery_state(
+    config_dir: &Path,
+    owner: i64,
+    tenant_id: &str,
+) -> AutoDiscoveryOwnerState {
+    let path = config_dir.join(AUTO_DISCOVERY_STATE_FILE);
+    let Ok(bytes) = std::fs::read(&path) else {
+        return AutoDiscoveryOwnerState::default();
+    };
+    let Ok(parsed) = serde_json::from_slice::<AutoDiscoveryStateFile>(&bytes) else {
+        return AutoDiscoveryOwnerState::default();
+    };
+    parsed
+        .owners
+        .get(&owner_state_key(owner, tenant_id))
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn update_auto_discovery_state(
+    config_dir: &Path,
+    owner: i64,
+    tenant_id: &str,
+    mutate: impl FnOnce(&mut AutoDiscoveryOwnerState),
+) -> AutoDiscoveryOwnerState {
+    static FILE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    let _guard = FILE_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let path = config_dir.join(AUTO_DISCOVERY_STATE_FILE);
+    let mut file: AutoDiscoveryStateFile = std::fs::read(&path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    let entry = file
+        .owners
+        .entry(owner_state_key(owner, tenant_id))
+        .or_default();
+    mutate(entry);
+    let snapshot = entry.clone();
+    if let Ok(bytes) = serde_json::to_vec_pretty(&file) {
+        let _ = write_json_atomic(&path, &bytes);
+    }
+    snapshot
+}
+
+type SnapshotCacheKey = (PathBuf, [u8; 32], Option<String>, Option<String>);
+
+fn snapshot_cache() -> &'static RwLock<Option<(SnapshotCacheKey, Arc<BuiltinCatalogSnapshot>)>> {
+    static CACHE: OnceLock<RwLock<Option<(SnapshotCacheKey, Arc<BuiltinCatalogSnapshot>)>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(None))
+}
+
+pub(crate) fn build_active_catalog_snapshot(routes: &NativeRoutes) -> Arc<BuiltinCatalogSnapshot> {
+    let active_overlay = active_catalog_overlay();
+    let overlay_ver = active_overlay.as_ref().map(|o| o.catalog_version.clone());
+    let key: SnapshotCacheKey = (
+        routes.project_root(),
+        effective_pricing_tables_digest(),
+        active_pricing_overlay_version(),
+        overlay_ver,
+    );
+    if let Ok(guard) = snapshot_cache().read() {
+        if let Some((cached_key, cached_snap)) = guard.as_ref() {
+            if cached_key == &key {
+                return Arc::clone(cached_snap);
+            }
+        }
+    }
+    let templates = provider_templates_doc()
+        .get("items")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let inputs = crate::routes::model_routing::projection_inputs(routes);
+    let snap = Arc::new(build_builtin_catalog_snapshot(
+        &templates,
+        &inputs.defaults,
+        &inputs.official_pricing_rows,
+        &inputs.media_facts,
+        active_overlay.as_deref(),
+    ));
+    if let Ok(mut guard) = snapshot_cache().write() {
+        *guard = Some((key, Arc::clone(&snap)));
+    }
+    snap
+}
+
+fn codex_cache_fingerprint(config_dir: &Path) -> String {
+    let path = config_dir.join("oauth").join("codex_models_cache.json");
+    match std::fs::metadata(&path) {
+        Ok(meta) => {
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_secs());
+            format!("{}:{mtime}", meta.len())
+        }
+        Err(_) => "none".to_owned(),
+    }
+}
+
+/// Build curated model specs for `oauth_codex` by combining any cached live
+/// `codex_models_cache.json` entries with `tofu_oauth::cloaking::codex_tier_models`
+/// so newly shipped models (such as `gpt-6.3-astra`) always surface even when a
+/// local disk cache predates their launch.
+fn load_codex_curated_specs(config_dir: &Path, plan: &str) -> Vec<CuratedOfferingSpec> {
+    let mut specs: Vec<CuratedOfferingSpec> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    let cache_path = config_dir.join("oauth").join("codex_models_cache.json");
+    if let Ok(bytes) = std::fs::read(&cache_path) {
+        if let Ok(parsed) = serde_json::from_slice::<Value>(&bytes) {
+            if let Some(raw_models) = parsed.get("models").and_then(Value::as_array) {
+                for entry in raw_models {
+                    if entry.get("supported_in_api").and_then(Value::as_bool) == Some(false)
+                        || entry.get("visibility").and_then(Value::as_str) == Some("hide")
+                    {
+                        continue;
+                    }
+                    let Some(meta) = extract_upstream_model_metadata(entry) else {
+                        continue;
+                    };
+                    let lower = meta.raw_id.to_ascii_lowercase();
+                    if lower.is_empty() || !seen.insert(lower) {
+                        continue;
+                    }
+                    let provenance = meta.provenance().to_owned();
+                    specs.push(CuratedOfferingSpec {
+                        creator_id: "openai".to_owned(),
+                        model_id: meta.raw_id.clone(),
+                        wire_model_id: meta.raw_id.clone(),
+                        display_name: meta.display_name,
+                        capabilities: meta.capabilities,
+                        context_window: meta.context_window,
+                        max_output_tokens: meta.max_output_tokens,
+                        inference_profile: meta.inference_profile,
+                        metadata_provenance: Some(provenance),
+                    });
+                }
+            }
+        }
+    }
+
+    for model_id in tofu_oauth::cloaking::codex_tier_models(plan) {
+        let lower = model_id.to_ascii_lowercase();
+        if seen.insert(lower) {
+            specs.push(CuratedOfferingSpec {
+                creator_id: "openai".to_owned(),
+                model_id: model_id.to_owned(),
+                wire_model_id: model_id.to_owned(),
+                display_name: None,
+                capabilities: vec![
+                    "text".to_owned(),
+                    "vision".to_owned(),
+                    "thinking".to_owned(),
+                ],
+                context_window: None,
+                max_output_tokens: None,
+                inference_profile: None,
+                metadata_provenance: Some("official_catalog".to_owned()),
+            });
+        }
+    }
+
+    specs
+}
+
+fn detect_codex_plan(routes: &NativeRoutes, doc: &Value) -> String {
+    if let Some(tok) = read_local_token(routes, "codex") {
+        if let Some(plan) = tok
+            .get("plan_type")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return plan.to_owned();
+        }
+    }
+    if let Some(tiers) = doc.get("subscription_tiers").and_then(Value::as_object) {
+        if let Some(plan) = tiers
+            .get("codex")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return plan.to_owned();
+        }
+    }
+    "pro".to_owned()
+}
+
+type ReconcileCacheKey = (PathBuf, i64, String);
+
+fn reconciled_digest_cache() -> &'static RwLock<HashMap<ReconcileCacheKey, (String, String)>> {
+    static CACHE: OnceLock<RwLock<HashMap<ReconcileCacheKey, (String, String)>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn reconcile_in_flight() -> &'static Mutex<HashSet<ReconcileCacheKey>> {
+    static LOCK: OnceLock<Mutex<HashSet<ReconcileCacheKey>>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+#[cfg(not(test))]
+fn background_discovery_in_flight() -> &'static Mutex<HashSet<ReconcileCacheKey>> {
+    static LOCK: OnceLock<Mutex<HashSet<ReconcileCacheKey>>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn invalidate_reconcile_cache(config_dir: &Path, owner: i64, tenant_id: &str) {
+    if let Ok(mut guard) = reconciled_digest_cache().write() {
+        guard.remove(&(config_dir.to_path_buf(), owner, tenant_id.to_owned()));
+    }
+}
+
+/// Idempotent automatic built-in + active cloud catalog reconciliation invoked
+/// on startup/first-load of an owner's `tofu.model-routing/v2` document.
+///
+/// Fast-paths in O(1) once the owner's document is reconciled for the active
+/// catalog digest + Codex cache stamp. Uses `ReconcileScope::Targeted` so
+/// synthetic/unrelated documents are never spuriously modified while real
+/// owners immediately get `pending_identity` upgrades (`hy4-flash`, `step-5`,
+/// `MiniMax-M4`, `glm-5.4`) and newly shipped curated models (`gpt-6.3-astra`,
+/// `deepseek-v4.1-flash-1214`).
+pub(crate) async fn ensure_owner_builtin_catalog_reconciled(
+    routes: &NativeRoutes,
+    owner: i64,
+    tenant_id: &str,
+) {
+    let config_dir = routes.config_dir();
+    let snapshot = build_active_catalog_snapshot(routes);
+    let codex_stamp = codex_cache_fingerprint(&config_dir);
+    let cache_key = (config_dir.clone(), owner, tenant_id.to_owned());
+
+    if let Ok(guard) = reconciled_digest_cache().read() {
+        if let Some((cached_digest, cached_codex)) = guard.get(&cache_key) {
+            if cached_digest == &snapshot.digest && cached_codex == &codex_stamp {
+                return;
+            }
+        }
+    }
+
+    // Coalesce concurrent requests for the same owner.
+    {
+        let mut inflight = reconcile_in_flight()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !inflight.insert(cache_key.clone()) {
+            return;
+        }
+    }
+
+    struct InFlightDrop(ReconcileCacheKey);
+    impl Drop for InFlightDrop {
+        fn drop(&mut self) {
+            if let Ok(mut inflight) = reconcile_in_flight().lock() {
+                inflight.remove(&self.0);
+            }
+        }
+    }
+    let _guard = InFlightDrop(cache_key.clone());
+
+    let dummy_method = Method::GET;
+    let dummy_path = "/api/v4/model-routing";
+    let Ok((current_rev, current_doc)) =
+        load_authority_document(routes, &dummy_method, dummy_path, "auto-reconcile", owner, tenant_id)
+            .await
+    else {
+        return;
+    };
+    let has_existing_doc = current_doc
+        .as_object()
+        .is_some_and(|m| !m.is_empty() && m.get("contract_version").is_some());
+    if !has_existing_doc {
+        if let Ok(mut guard) = reconciled_digest_cache().write() {
+            guard.insert(cache_key, (snapshot.digest.clone(), codex_stamp));
+        }
+        return;
+    }
+
+    let inputs = crate::routes::model_routing::projection_inputs(routes);
+    let plan = detect_codex_plan(routes, &current_doc);
+    let codex_curated = load_codex_curated_specs(&config_dir, &plan);
+    let mut candidate = current_doc.clone();
+    let report = match reconcile_document_with_builtin_and_curated_scoped(
+        &mut candidate,
+        &snapshot,
+        &codex_curated,
+        &inputs.defaults,
+        &inputs.official_pricing_rows,
+        &inputs.media_facts,
+        &BTreeSet::new(),
+        ReconcileScope::Targeted,
+    ) {
+        Ok(r) => r,
+        Err(_) => return,
+    };
+
+    if report.changed {
+        if commit_candidate_document(
+            routes,
+            &dummy_method,
+            dummy_path,
+            "auto-reconcile",
+            owner,
+            tenant_id,
+            current_rev,
+            &current_doc,
+            candidate,
+            false,
+            false,
+        )
+        .await
+        .is_ok()
+        {
+            routes.notify_model_routing_changed(owner);
+            let now = now_seconds() as i64;
+            let cat_ver = active_catalog_overlay().map(|o| o.catalog_version.clone());
+            update_auto_discovery_state(&config_dir, owner, tenant_id, |st| {
+                st.last_reconciled_digest = Some(snapshot.digest.clone());
+                st.last_summary.upgraded_models = report.upgraded_models;
+                st.last_summary.confirmed_offerings = report.confirmed_offerings;
+                st.last_summary.surfaced_curated_offerings = report.surfaced_curated_offerings;
+                st.last_summary.catalog_version = cat_ver;
+                st.last_summary.ran_at = Some(now);
+            });
+        } else {
+            // Leave cache unmarked so a transient CAS conflict retries cleanly.
+            return;
+        }
+    }
+
+    if let Ok(mut guard) = reconciled_digest_cache().write() {
+        guard.insert(cache_key, (snapshot.digest.clone(), codex_stamp));
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct PublicRegistryCacheEntry {
+    #[serde(default)]
+    etag: Option<String>,
+    #[serde(default)]
+    fetched_at: Option<i64>,
+    #[serde(default)]
+    payload: Value,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct PublicRegistryCacheFile {
+    #[serde(default)]
+    sources: BTreeMap<String, PublicRegistryCacheEntry>,
+}
+
+fn public_registry_sources() -> Vec<(String, String, bool)> {
+    if let Some(raw) = env_non_empty("TOFU_PUBLIC_MODEL_METADATA_URLS") {
+        let mut out = Vec::new();
+        for part in raw.split(',') {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let fmt = if trimmed.contains("openrouter") {
+                "openrouter"
+            } else {
+                "models_dev"
+            };
+            let is_file = trimmed.starts_with("file://");
+            out.push((trimmed.to_owned(), fmt.to_owned(), is_file));
+        }
+        return out;
+    }
+    vec![
+        (DEFAULT_MODELS_DEV_URL.to_owned(), "models_dev".to_owned(), false),
+        (
+            DEFAULT_OPENROUTER_MODELS_URL.to_owned(),
+            "openrouter".to_owned(),
+            false,
+        ),
+    ]
+}
+
+async fn fetch_public_registry_source(
+    url: &str,
+    allow_file: bool,
+    if_none_match: Option<&str>,
+) -> Result<FetchOutcome, String> {
+    if let Some(path) = file_url_to_path(url) {
+        if !allow_file {
+            return Err("file:// public registry only permitted via server env".to_owned());
+        }
+        let meta = tokio::fs::metadata(&path)
+            .await
+            .map_err(|e| format!("read {}: {e}", path.display()))?;
+        if meta.len() as usize > MAX_PUBLIC_REGISTRY_BYTES {
+            return Err(format!(
+                "{} exceeds public registry byte limit",
+                path.display()
+            ));
+        }
+        let bytes = tokio::fs::read(&path)
+            .await
+            .map_err(|e| format!("read {}: {e}", path.display()))?;
+        let computed_etag = format!("\"sha256:{}\"", sha256_hex(&bytes));
+        if let Some(prev) = if_none_match {
+            if prev.trim() == computed_etag {
+                return Ok(FetchOutcome::NotModified {
+                    etag: Some(computed_etag),
+                });
+            }
+        }
+        return Ok(FetchOutcome::Updated {
+            body: bytes,
+            etag: Some(computed_etag),
+        });
+    }
+    validate_public_https_fetch_url_async(url, None).await?;
+    let mut req_headers = vec![
+        ("Accept".to_owned(), "application/json".to_owned()),
+        (
+            "User-Agent".to_owned(),
+            format!("Tofu/{}", env!("CARGO_PKG_VERSION")),
+        ),
+    ];
+    if let Some(etag) = if_none_match.map(str::trim).filter(|s| !s.is_empty()) {
+        req_headers.push(("If-None-Match".to_owned(), etag.to_owned()));
+    }
+    let resp = request_bytes_public_validated_redirects(
+        "GET",
+        url,
+        &req_headers,
+        None,
+        CATALOG_FETCH_TIMEOUT_SECS,
+        MAX_PUBLIC_REGISTRY_BYTES,
+        true,
+        None,
+    )
+    .await
+    .map_err(|e| e.detail)?;
+    let resp_etag = resp
+        .headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("etag"))
+        .map(|(_, v)| v.trim().to_owned())
+        .filter(|v| !v.is_empty());
+    if resp.status == 304 {
+        return Ok(FetchOutcome::NotModified {
+            etag: resp_etag.or_else(|| if_none_match.map(str::to_owned)),
+        });
+    }
+    if !(200..300).contains(&resp.status) {
+        return Err(format!("public metadata registry returned HTTP {}", resp.status));
+    }
+    Ok(FetchOutcome::Updated {
+        body: resp.body,
+        etag: resp_etag,
+    })
+}
+
+/// Conditional-`ETag` read of public open model metadata registries
+/// (`https://models.dev/api.json` & `https://openrouter.ai/api/v1/models`)
+/// cached on disk under `<config_dir>/public_model_metadata_cache.json`.
+/// Fail-soft on all network errors; strictly provides `upstream_reported`
+/// enrichment and never fabricates `official_catalog`.
+async fn load_or_refresh_public_metadata_index(
+    config_dir: &Path,
+    force_refresh: bool,
+) -> PublicModelMetadataIndex {
+    let cache_path = config_dir.join(PUBLIC_METADATA_CACHE_FILE);
+    let mut cache: PublicRegistryCacheFile = tokio::fs::read(&cache_path)
+        .await
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    let now = now_seconds() as i64;
+    let mut cache_dirty = false;
+
+    for (url, format, allow_file) in public_registry_sources() {
+        let existing = cache.sources.get(&url);
+        let stale = force_refresh
+            || existing.is_none()
+            || existing
+                .and_then(|e| e.fetched_at)
+                .is_none_or(|ts| now - ts >= DAILY_DISCOVERY_CADENCE_SECS);
+        if !stale {
+            continue;
+        }
+        let etag = if force_refresh {
+            None
+        } else {
+            existing.and_then(|e| e.etag.as_deref())
+        };
+        match fetch_public_registry_source(&url, allow_file, etag).await {
+            Ok(FetchOutcome::NotModified { etag: new_etag }) => {
+                if let Some(entry) = cache.sources.get_mut(&url) {
+                    entry.fetched_at = Some(now);
+                    if new_etag.is_some() {
+                        entry.etag = new_etag;
+                    }
+                    cache_dirty = true;
+                }
+            }
+            Ok(FetchOutcome::Updated { body, etag: new_etag }) => {
+                if let Ok(parsed) = serde_json::from_slice::<Value>(&body) {
+                    cache.sources.insert(
+                        url.clone(),
+                        PublicRegistryCacheEntry {
+                            etag: new_etag,
+                            fetched_at: Some(now),
+                            payload: parsed,
+                        },
+                    );
+                    cache_dirty = true;
+                }
+            }
+            Err(_) => {
+                // Fail-soft: keep cached copy (if any) without blocking discovery.
+            }
+        }
+        let _ = format;
+    }
+
+    if cache_dirty {
+        if let Ok(bytes) = serde_json::to_vec(&cache) {
+            let _ = write_json_atomic(&cache_path, &bytes);
+        }
+    }
+
+    let mut index = PublicModelMetadataIndex::default();
+    for (url, format, _) in public_registry_sources() {
+        if let Some(entry) = cache.sources.get(&url) {
+            if !entry.payload.is_null() {
+                if format == "openrouter" {
+                    index.ingest_openrouter_payload(&entry.payload);
+                } else {
+                    index.ingest_models_dev_payload(&entry.payload);
+                }
+            }
+        }
+    }
+    index
+}
+
+struct LiveProviderDiscoveryTarget {
+    provider_id: String,
+    provider_access_id: String,
+    connection_id: String,
+    brand: Option<String>,
+    base_url: String,
+    protocol: String,
+    conn_headers: Vec<(String, String)>,
+    cred_kind: String,
+    secret_reference: String,
+}
+
+fn collect_live_discovery_targets(doc: &Value) -> Vec<LiveProviderDiscoveryTarget> {
+    let Some(doc_obj) = doc.as_object() else {
+        return Vec::new();
+    };
+    let brand_by_provider: HashMap<&str, Option<&str>> = doc_obj
+        .get("providers")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_object)
+                .filter_map(|p| {
+                    let pid = p.get("provider_id")?.as_str()?;
+                    let brand = p.get("brand").and_then(Value::as_str);
+                    Some((pid, brand))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut out = Vec::new();
+    let Some(accesses) = doc_obj.get("provider_accesses").and_then(Value::as_array) else {
+        return out;
+    };
+    for access in accesses.iter().filter_map(Value::as_object) {
+        if access.get("enabled").and_then(Value::as_bool) != Some(true) {
+            continue;
+        }
+        let provider_id = access
+            .get("provider_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        let access_id = access
+            .get("provider_access_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        if provider_id.is_empty() || access_id.is_empty() || provider_id.starts_with("local_cli:") {
+            continue;
+        }
+
+        let mut conns: Vec<&Map<String, Value>> = doc_obj
+            .get("connections")
+            .and_then(Value::as_array)
+            .map(|rows| {
+                rows.iter()
+                    .filter_map(Value::as_object)
+                    .filter(|c| {
+                        c.get("provider_access_id").and_then(Value::as_str)
+                            == Some(access_id.as_str())
+                            && c.get("enabled").and_then(Value::as_bool) != Some(false)
+                            && c.get("protocol").and_then(Value::as_str) != Some("local_cli")
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        conns.sort_by_key(|c| c.get("priority").and_then(Value::as_i64).unwrap_or(100));
+        let Some(primary_conn) = conns.into_iter().find(|c| {
+            c.get("base_url")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .and_then(|raw| url::Url::parse(raw).ok())
+                .is_some_and(|u| matches!(u.scheme(), "http" | "https"))
+        }) else {
+            continue;
+        };
+        let Some(first_cred) = doc_obj
+            .get("credentials")
+            .and_then(Value::as_array)
+            .and_then(|rows| {
+                rows.iter().filter_map(Value::as_object).find(|c| {
+                    c.get("provider_access_id").and_then(Value::as_str) == Some(access_id.as_str())
+                        && c.get("enabled").and_then(Value::as_bool) == Some(true)
+                })
+            })
+        else {
+            continue;
+        };
+
+        let connection_id = primary_conn
+            .get("connection_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let base_url = primary_conn
+            .get("base_url")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .trim_end_matches('/')
+            .to_owned();
+        let protocol = primary_conn
+            .get("protocol")
+            .and_then(Value::as_str)
+            .unwrap_or("openai")
+            .trim()
+            .to_ascii_lowercase();
+        let conn_headers = extract_string_headers(primary_conn, "extra_headers");
+        let cred_kind = first_cred
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or("api_key")
+            .to_owned();
+        let secret_reference = first_cred
+            .get("secret_reference")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        let brand = brand_by_provider
+            .get(provider_id.as_str())
+            .copied()
+            .flatten()
+            .map(str::to_owned);
+
+        out.push(LiveProviderDiscoveryTarget {
+            provider_id,
+            provider_access_id: access_id,
+            connection_id,
+            brand,
+            base_url,
+            protocol,
+            conn_headers,
+            cred_kind,
+            secret_reference,
+        });
+    }
+    out
+}
+
+async fn fetch_live_provider_models(
+    routes: &NativeRoutes,
+    owner: i64,
+    tenant_id: &str,
+    target: &LiveProviderDiscoveryTarget,
+) -> Result<Vec<Value>, String> {
+    let is_codex = target.provider_id == "oauth_codex"
+        || target.base_url.contains("chatgpt.com/backend-api/codex");
+
+    // Resolve credential headers/token cleanly without ever logging secrets.
+    let decrypted = if target.secret_reference.is_empty()
+        || target.secret_reference.starts_with("oauth_")
+        || target.cred_kind == "local_identity"
+    {
+        DecryptedCredential {
+            api_key: String::new(),
+            oauth: String::new(),
+            extra_headers: Vec::new(),
+        }
+    } else {
+        decrypt_credential_secret_from_store(
+            routes.store_arc(),
+            routes.config_dir(),
+            owner,
+            tenant_id.to_owned(),
+            target.cred_kind.clone(),
+            target.secret_reference.clone(),
+        )
+        .await
+        .unwrap_or(DecryptedCredential {
+            api_key: String::new(),
+            oauth: String::new(),
+            extra_headers: Vec::new(),
+        })
+    };
+
+    let mut base_headers = vec![("Accept".to_owned(), "application/json".to_owned())];
+    let merged_conn = merge_header_pairs(&base_headers, &target.conn_headers);
+    let mut req_headers = merge_header_pairs(&merged_conn, &decrypted.extra_headers);
+    let mut models_url = format!("{}/models", target.base_url);
+
+    if is_codex {
+        let local_codex = read_local_token(routes, "codex");
+        let bearer = if !decrypted.oauth.is_empty() {
+            decrypted.oauth.clone()
+        } else if !decrypted.api_key.is_empty() {
+            decrypted.api_key.clone()
+        } else {
+            local_codex
+                .as_ref()
+                .and_then(|t| t.get("access_token"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_owned()
+        };
+        if bearer.is_empty() {
+            return Err("codex oauth access token unavailable".to_owned());
+        }
+        models_url = format!(
+            "{}/models?client_version={CODEX_MODELS_CLIENT_VERSION}",
+            target.base_url
+        );
+        req_headers.push(("Authorization".to_owned(), format!("Bearer {bearer}")));
+        if let Some(acct) = local_codex
+            .as_ref()
+            .and_then(|t| t.get("account_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            req_headers.push(("chatgpt-account-id".to_owned(), acct.to_owned()));
+        }
+    } else {
+        let token = if !decrypted.api_key.is_empty() {
+            decrypted.api_key.clone()
+        } else if !decrypted.oauth.is_empty() {
+            decrypted.oauth.clone()
+        } else if target.provider_id == "oauth_claude" {
+            read_local_token(routes, "claude")
+                .and_then(|t| t.get("access_token").and_then(Value::as_str).map(str::to_owned))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let is_gemini_native = (target.protocol == "gemini"
+            || target.base_url.contains("generativelanguage.googleapis.com"))
+            && !target.base_url.ends_with("/openai");
+        let is_anthropic =
+            target.protocol == "anthropic" || target.protocol == "anthropic_messages";
+
+        if !token.is_empty() {
+            if is_anthropic {
+                if target.cred_kind == "oauth" {
+                    req_headers.push(("Authorization".to_owned(), format!("Bearer {token}")));
+                } else if !req_headers
+                    .iter()
+                    .any(|(k, _)| k.eq_ignore_ascii_case("x-api-key"))
+                {
+                    req_headers.push(("x-api-key".to_owned(), token));
+                }
+                if !req_headers
+                    .iter()
+                    .any(|(k, _)| k.eq_ignore_ascii_case("anthropic-version"))
+                {
+                    req_headers.push(("anthropic-version".to_owned(), "2023-06-01".to_owned()));
+                }
+            } else if is_gemini_native {
+                if !req_headers
+                    .iter()
+                    .any(|(k, _)| k.eq_ignore_ascii_case("x-goog-api-key"))
+                {
+                    req_headers.push(("x-goog-api-key".to_owned(), token));
+                }
+            } else if !req_headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+            {
+                req_headers.push(("Authorization".to_owned(), format!("Bearer {token}")));
+            }
+        }
+        base_headers.clear();
+    }
+
+    let response = request_bytes(
+        "GET",
+        &models_url,
+        &req_headers,
+        None,
+        PROVIDER_LIST_TIMEOUT_SECS,
+        true,
+        MAX_PROVIDER_LIST_BYTES,
+    )
+    .await
+    .map_err(|e| e.detail)?;
+    if !(200..300).contains(&response.status) {
+        return Err(format!("HTTP {}", response.status));
+    }
+    let payload: Value =
+        serde_json::from_slice(&response.body).map_err(|e| format!("invalid JSON: {e}"))?;
+
+    // Refresh local Codex cache atomically when Codex `/models` succeeds.
+    if is_codex && payload.get("models").and_then(Value::as_array).is_some() {
+        let cache_path = routes
+            .config_dir()
+            .join("oauth")
+            .join("codex_models_cache.json");
+        let _ = write_json_atomic(&cache_path, &response.body);
+    }
+
+    let listed = payload
+        .get("data")
+        .and_then(Value::as_array)
+        .or_else(|| payload.get("models").and_then(Value::as_array))
+        .cloned()
+        .or_else(|| payload.as_array().cloned())
+        .unwrap_or_default();
+    Ok(listed)
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct FullAutoDiscoveryOutcome {
+    pub(crate) discovered_models: usize,
+    pub(crate) upgraded_models: usize,
+    pub(crate) confirmed_offerings: usize,
+    pub(crate) surfaced_curated_offerings: usize,
+    pub(crate) providers_scanned: usize,
+    pub(crate) providers_failed: usize,
+    pub(crate) changed: bool,
+    pub(crate) revision: Option<i64>,
+}
+
+/// Run built-in + active cloud catalog reconciliation + live connected provider
+/// `/models` discovery + public `models.dev`/OpenRouter fallback enrichment for
+/// one owner, committing atomically and broadcasting `model_routing.changed`.
+pub(crate) async fn run_full_owner_auto_discovery(
+    routes: &NativeRoutes,
+    owner: i64,
+    tenant_id: &str,
+    force_public_registry_refresh: bool,
+    scope: ReconcileScope,
+    newly_synced_cloud_overlay: Option<&CatalogOverlay>,
+) -> FullAutoDiscoveryOutcome {
+    let mut outcome = FullAutoDiscoveryOutcome::default();
+    let config_dir = routes.config_dir();
+    let dummy_method = Method::POST;
+    let dummy_path = "/api/v4/model-routing/catalog/sync";
+
+    let Ok((current_rev, current_doc)) =
+        load_authority_document(routes, &dummy_method, dummy_path, "auto-discover", owner, tenant_id)
+            .await
+    else {
+        return outcome;
+    };
+    let has_existing_doc = current_doc
+        .as_object()
+        .is_some_and(|m| !m.is_empty() && m.get("contract_version").is_some());
+    if !has_existing_doc {
+        return outcome;
+    }
+
+    let owner_state = load_auto_discovery_state(&config_dir, owner, tenant_id);
+    let snapshot = build_active_catalog_snapshot(routes);
+    let inputs = crate::routes::model_routing::projection_inputs(routes);
+    let plan = detect_codex_plan(routes, &current_doc);
+    let codex_curated = load_codex_curated_specs(&config_dir, &plan);
+
+    let mut candidate = current_doc.clone();
+    if let Some(cloud_ov) = newly_synced_cloud_overlay {
+        if let Ok(cloud_rec) = reconcile_document_with_catalog_overlay(
+            &mut candidate,
+            cloud_ov,
+            &inputs.defaults,
+            &inputs.official_pricing_rows,
+            &inputs.media_facts,
+            &BTreeSet::new(),
+        ) {
+            outcome.upgraded_models += cloud_rec.upgraded_models;
+            outcome.confirmed_offerings += cloud_rec.confirmed_offerings;
+            if cloud_rec.changed {
+                outcome.changed = true;
+            }
+        }
+    }
+    if let Ok(rec) = reconcile_document_with_builtin_and_curated_scoped(
+        &mut candidate,
+        &snapshot,
+        &codex_curated,
+        &inputs.defaults,
+        &inputs.official_pricing_rows,
+        &inputs.media_facts,
+        &BTreeSet::new(),
+        scope,
+    ) {
+        outcome.upgraded_models += rec.upgraded_models;
+        outcome.confirmed_offerings += rec.confirmed_offerings;
+        outcome.surfaced_curated_offerings += rec.surfaced_curated_offerings;
+        if rec.changed {
+            outcome.changed = true;
+        }
+    }
+
+    let targets = collect_live_discovery_targets(&candidate);
+    if !targets.is_empty() {
+        let public_registry =
+            load_or_refresh_public_metadata_index(&config_dir, force_public_registry_refresh).await;
+        let reg_ref = (!public_registry.is_empty()).then_some(&public_registry);
+
+        for target in &targets {
+            outcome.providers_scanned += 1;
+            match fetch_live_provider_models(routes, owner, tenant_id, target).await {
+                Ok(rows) if !rows.is_empty() => {
+                    if let Ok(disc) = apply_live_discovered_models(
+                        &mut candidate,
+                        &target.provider_id,
+                        &target.provider_access_id,
+                        &target.connection_id,
+                        target.brand.as_deref(),
+                        &rows,
+                        &snapshot,
+                        reg_ref,
+                        owner_state.auto_discovery_enabled,
+                    ) {
+                        outcome.discovered_models += disc.discovered_new_models;
+                        outcome.upgraded_models += disc.upgraded_official;
+                        if disc.changed {
+                            outcome.changed = true;
+                        }
+                    }
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    outcome.providers_failed += 1;
+                }
+            }
+        }
+    }
+
+    if outcome.changed {
+        match commit_candidate_document(
+            routes,
+            &dummy_method,
+            dummy_path,
+            "auto-discover",
+            owner,
+            tenant_id,
+            current_rev,
+            &current_doc,
+            candidate,
+            false,
+            false,
+        )
+        .await
+        {
+            Ok((rev, _)) => {
+                outcome.revision = Some(rev);
+                routes.notify_model_routing_changed(owner);
+            }
+            Err(err_resp) => {
+                use http_body_util::BodyExt;
+                let status = err_resp.status();
+                let detail = err_resp
+                    .into_body()
+                    .collect()
+                    .await
+                    .ok()
+                    .map(|b| String::from_utf8_lossy(&b.to_bytes()).into_owned())
+                    .unwrap_or_default();
+                eprintln!(
+                    "[auto-discovery] owner document commit failed (HTTP {status}): {detail}"
+                );
+                outcome.changed = false;
+            }
+        }
+    }
+
+    let now = now_seconds() as i64;
+    let cat_ver = active_catalog_overlay().map(|o| o.catalog_version.clone());
+    update_auto_discovery_state(&config_dir, owner, tenant_id, |st| {
+        st.last_reconciled_digest = Some(snapshot.digest.clone());
+        st.last_live_discovery_at = Some(now);
+        st.last_auto_sync_at = Some(now);
+        st.last_summary = AutoDiscoverySummary {
+            discovered_models: outcome.discovered_models,
+            upgraded_models: outcome.upgraded_models,
+            confirmed_offerings: outcome.confirmed_offerings,
+            surfaced_curated_offerings: outcome.surfaced_curated_offerings,
+            providers_scanned: outcome.providers_scanned,
+            providers_failed: outcome.providers_failed,
+            catalog_version: cat_ver,
+            ran_at: Some(now),
+        };
+    });
+    if let Ok(mut guard) = reconciled_digest_cache().write() {
+        let codex_stamp = codex_cache_fingerprint(&config_dir);
+        guard.insert(
+            (config_dir, owner, tenant_id.to_owned()),
+            (snapshot.digest.clone(), codex_stamp),
+        );
+    }
+
+    outcome
+}
+
+/// Non-blocking startup & daily background auto-discovery trigger.
+///
+/// Reuses the existing request-driven lifecycle (zero second polling loop),
+/// respects the owner's `auto_discovery_enabled` setting and the daily cadence
+/// (`86_400` s), coalesces concurrent triggers via single-flight lock, and
+/// fails soft on all network errors.
+pub(crate) fn maybe_spawn_background_auto_discovery(
+    routes: &NativeRoutes,
+    owner: i64,
+    tenant_id: &str,
+) {
+    #[cfg(test)]
+    {
+        let _ = (routes, owner, tenant_id);
+        return;
+    }
+
+    #[cfg(not(test))]
+    {
+        if env_non_empty("TOFU_DISABLE_BACKGROUND_AUTO_DISCOVERY").as_deref() == Some("1") {
+            return;
+        }
+        let config_dir = routes.config_dir();
+        let state = load_auto_discovery_state(&config_dir, owner, tenant_id);
+        if !state.auto_discovery_enabled {
+            return;
+        }
+        let now = now_seconds() as i64;
+        if let Some(last) = state.last_auto_sync_at {
+            if now - last < DAILY_DISCOVERY_CADENCE_SECS {
+                return;
+            }
+        }
+        let key = (config_dir.clone(), owner, tenant_id.to_owned());
+        {
+            let mut inflight = background_discovery_in_flight()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if !inflight.insert(key.clone()) {
+                return;
+            }
+        }
+
+        let bg_routes = routes
+            .clone_for_background(routes.store_arc(), routes.data_dir(), None)
+            .with_project_root(routes.project_root());
+        let tenant = tenant_id.to_owned();
+        crate::spawn_task(async move {
+            struct BgGuard(ReconcileCacheKey);
+            impl Drop for BgGuard {
+                fn drop(&mut self) {
+                    if let Ok(mut inflight) = background_discovery_in_flight().lock() {
+                        inflight.remove(&self.0);
+                    }
+                }
+            }
+            let _guard = BgGuard(key);
+
+            // 1. Non-blocking conditional-ETag cloud catalog bundle check (fail-soft).
+            let mut newly_synced_overlay = None;
+            let existing_meta = load_overlay_meta(&config_dir);
+            if let Ok((feed_url, persistable)) =
+                resolve_feed_url_for_sync(None, &existing_meta).await
+            {
+                let if_none_match = if existing_meta.feed_url.as_deref() == Some(feed_url.as_str())
+                    || (!persistable && existing_meta.etag.is_some())
+                {
+                    existing_meta.etag.as_deref()
+                } else {
+                    None
+                };
+                if let Ok(FetchOutcome::Updated { body, etag }) =
+                    fetch_bundle_with_etag(&feed_url, if_none_match).await
+                {
+                    if let Ok(trusted) = load_trusted_catalog_keys(None) {
+                        let detached = if bundle_has_inline_signature(&body) {
+                            None
+                        } else {
+                            fetch_optional_detached_sig(&feed_url).await
+                        };
+                        if let Ok(verified) =
+                            verify_bundle_bytes(&body, detached.as_deref(), &trusted)
+                        {
+                            if let Ok(ov) = apply_verified_bundle_to_memory(&verified) {
+                                let meta = CatalogOverlayMeta {
+                                    catalog_version: Some(verified.catalog_version.clone()),
+                                    published_at: Some(verified.published_at.clone()),
+                                    synced_at: Some(now_seconds() as i64),
+                                    etag,
+                                    feed_url: if persistable {
+                                        Some(feed_url)
+                                    } else {
+                                        existing_meta.feed_url
+                                    },
+                                    verified_key_id: Some(verified.verified_key_id.clone()),
+                                    bundle_sha256: Some(verified.bundle_sha256.clone()),
+                                    last_error: None,
+                                };
+                                let _ = persist_verified_overlay_atomic(&config_dir, &body, &meta);
+                                invalidate_reconcile_cache(&config_dir, owner, &tenant);
+                                newly_synced_overlay = Some(ov);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 2. Run built-in + active cloud catalog reconcile + live provider discovery.
+            let _ = run_full_owner_auto_discovery(
+                &bg_routes,
+                owner,
+                &tenant,
+                false,
+                ReconcileScope::Targeted,
+                newly_synced_overlay.as_deref(),
+            )
+            .await;
+        });
+    }
+}
+
 fn builtin_catalog_counts(routes: &NativeRoutes) -> (usize, usize) {
-    let defaults_count = crate::routes::model_routing::projection_inputs(routes)
-        .defaults
-        .exact
-        .len();
+    let snapshot = build_active_catalog_snapshot(routes);
     let pricing_count = effective_pricing_tables()
         .get("model_pricing")
         .and_then(Value::as_object)
         .map_or(0, Map::len);
-    (defaults_count, pricing_count)
+    (snapshot.overlay.models.len(), pricing_count)
 }
 
-pub(crate) fn build_catalog_sync_status(routes: &NativeRoutes) -> Value {
+pub(crate) fn build_catalog_sync_status_for_owner(
+    routes: &NativeRoutes,
+    owner: Option<i64>,
+    tenant_id: &str,
+) -> Value {
     let config_dir = routes.config_dir();
     let meta = load_overlay_meta(&config_dir);
     let active = active_catalog_overlay();
+    let snapshot = build_active_catalog_snapshot(routes);
     let (builtin_models, effective_pricing_count) = builtin_catalog_counts(routes);
     let feed_url = resolve_status_feed_url(&meta);
+    let auto_state = owner
+        .map(|o| load_auto_discovery_state(&config_dir, o, tenant_id))
+        .unwrap_or_default();
+    let summary_json = json!({
+        "discovered_models": auto_state.last_summary.discovered_models,
+        "upgraded_models": auto_state.last_summary.upgraded_models,
+        "confirmed_offerings": auto_state.last_summary.confirmed_offerings,
+        "surfaced_curated_offerings": auto_state.last_summary.surfaced_curated_offerings,
+        "providers_scanned": auto_state.last_summary.providers_scanned,
+        "providers_failed": auto_state.last_summary.providers_failed,
+        "catalog_version": auto_state.last_summary.catalog_version,
+        "ran_at": auto_state.last_summary.ran_at,
+    });
 
     if let Some(overlay) = active {
         json!({
             "source": "cloud_overlay",
             "catalog_version": overlay.catalog_version,
+            "catalog_digest": snapshot.digest,
             "published_at": overlay.published_at,
             "synced_at": meta.synced_at,
             "etag": meta.etag,
@@ -259,11 +1536,16 @@ pub(crate) fn build_catalog_sync_status(routes: &NativeRoutes) -> Value {
             "model_count": overlay.models.len(),
             "pricing_count": effective_pricing_count,
             "last_error": meta.last_error,
+            "auto_discovery_enabled": auto_state.auto_discovery_enabled,
+            "last_auto_sync_at": auto_state.last_auto_sync_at,
+            "last_live_discovery_at": auto_state.last_live_discovery_at,
+            "last_discovery_summary": summary_json,
         })
     } else {
         json!({
             "source": "builtin",
             "catalog_version": Value::Null,
+            "catalog_digest": snapshot.digest,
             "published_at": Value::Null,
             "synced_at": meta.synced_at,
             "etag": meta.etag,
@@ -274,6 +1556,10 @@ pub(crate) fn build_catalog_sync_status(routes: &NativeRoutes) -> Value {
             "model_count": builtin_models,
             "pricing_count": effective_pricing_count,
             "last_error": meta.last_error,
+            "auto_discovery_enabled": auto_state.auto_discovery_enabled,
+            "last_auto_sync_at": auto_state.last_auto_sync_at,
+            "last_live_discovery_at": auto_state.last_live_discovery_at,
+            "last_discovery_summary": summary_json,
         })
     }
 }
@@ -286,10 +1572,11 @@ pub(crate) async fn handle_get_catalog_status(
     principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Response<BoxBody> {
-    if require_owner_id(principal).is_none() {
+    let Some(owner) = require_owner_id(principal) else {
         return v4_unauthorized(method, path, request_id);
-    }
-    let data = build_catalog_sync_status(routes);
+    };
+    let tenant_id = crate::routes::tenant_id_str(principal);
+    let data = build_catalog_sync_status_for_owner(routes, Some(owner), &tenant_id);
     v4_conditional_read_response(method, headers, &data, request_id)
 }
 
@@ -438,6 +1725,17 @@ pub(crate) async fn handle_post_catalog_sync(
         .get("force")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let discover_providers = parsed
+        .get("discover_providers")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let settings_only = parsed
+        .get("settings_only")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let auto_discovery_toggle = parsed
+        .get("auto_discovery_enabled")
+        .and_then(Value::as_bool);
     let explicit_feed = parsed
         .get("feed_url")
         .and_then(Value::as_str)
@@ -445,6 +1743,32 @@ pub(crate) async fn handle_post_catalog_sync(
         .filter(|s| !s.is_empty());
 
     let config_dir = routes.config_dir();
+    if let Some(enabled) = auto_discovery_toggle {
+        update_auto_discovery_state(&config_dir, owner, tenant_id, |st| {
+            st.auto_discovery_enabled = enabled;
+        });
+        if settings_only || (!discover_providers && !force && explicit_feed.is_none()) {
+            let status = build_catalog_sync_status_for_owner(routes, Some(owner), tenant_id);
+            return v4_json_response(
+                method,
+                StatusCode::OK,
+                &json!({
+                    "sync_outcome": "settings_updated",
+                    "changed": false,
+                    "discovered_models": 0,
+                    "upgraded_models": 0,
+                    "confirmed_offerings": 0,
+                    "surfaced_curated_offerings": 0,
+                    "providers_scanned": 0,
+                    "providers_failed": 0,
+                    "revision": Value::Null,
+                    "status": status,
+                }),
+                request_id,
+            );
+        }
+    }
+
     let existing_meta = load_overlay_meta(&config_dir);
     let (feed_url, persistable_feed_url) =
         match resolve_feed_url_for_sync(explicit_feed, &existing_meta).await {
@@ -478,15 +1802,48 @@ pub(crate) async fn handle_post_catalog_sync(
             }
             fallback_meta.last_error = Some(err_msg);
             let _ = persist_overlay_meta_atomic(&config_dir, &fallback_meta);
-            let status = build_catalog_sync_status(routes);
+            if discover_providers {
+                let disc = run_full_owner_auto_discovery(
+                    routes,
+                    owner,
+                    tenant_id,
+                    force,
+                    ReconcileScope::Targeted,
+                    None,
+                )
+                .await;
+                let status = build_catalog_sync_status_for_owner(routes, Some(owner), tenant_id);
+                return v4_json_response(
+                    method,
+                    StatusCode::OK,
+                    &json!({
+                        "sync_outcome": if disc.changed { "discovered" } else { "offline_fallback" },
+                        "changed": disc.changed,
+                        "discovered_models": disc.discovered_models,
+                        "upgraded_models": disc.upgraded_models,
+                        "confirmed_offerings": disc.confirmed_offerings,
+                        "surfaced_curated_offerings": disc.surfaced_curated_offerings,
+                        "providers_scanned": disc.providers_scanned,
+                        "providers_failed": disc.providers_failed,
+                        "revision": disc.revision,
+                        "status": status,
+                    }),
+                    request_id,
+                );
+            }
+            let status = build_catalog_sync_status_for_owner(routes, Some(owner), tenant_id);
             return v4_json_response(
                 method,
                 StatusCode::OK,
                 &json!({
                     "sync_outcome": "offline_fallback",
                     "changed": false,
+                    "discovered_models": 0,
                     "upgraded_models": 0,
                     "confirmed_offerings": 0,
+                    "surfaced_curated_offerings": 0,
+                    "providers_scanned": 0,
+                    "providers_failed": 0,
                     "revision": Value::Null,
                     "status": status,
                 }),
@@ -505,15 +1862,48 @@ pub(crate) async fn handle_post_catalog_sync(
             }
             meta.last_error = None;
             let _ = persist_overlay_meta_atomic(&config_dir, &meta);
-            let status = build_catalog_sync_status(routes);
+            if discover_providers {
+                let disc = run_full_owner_auto_discovery(
+                    routes,
+                    owner,
+                    tenant_id,
+                    force,
+                    ReconcileScope::Targeted,
+                    None,
+                )
+                .await;
+                let status = build_catalog_sync_status_for_owner(routes, Some(owner), tenant_id);
+                return v4_json_response(
+                    method,
+                    StatusCode::OK,
+                    &json!({
+                        "sync_outcome": if disc.changed { "discovered" } else { "not_modified" },
+                        "changed": disc.changed,
+                        "discovered_models": disc.discovered_models,
+                        "upgraded_models": disc.upgraded_models,
+                        "confirmed_offerings": disc.confirmed_offerings,
+                        "surfaced_curated_offerings": disc.surfaced_curated_offerings,
+                        "providers_scanned": disc.providers_scanned,
+                        "providers_failed": disc.providers_failed,
+                        "revision": disc.revision,
+                        "status": status,
+                    }),
+                    request_id,
+                );
+            }
+            let status = build_catalog_sync_status_for_owner(routes, Some(owner), tenant_id);
             v4_json_response(
                 method,
                 StatusCode::OK,
                 &json!({
                     "sync_outcome": "not_modified",
                     "changed": false,
+                    "discovered_models": 0,
                     "upgraded_models": 0,
                     "confirmed_offerings": 0,
+                    "surfaced_curated_offerings": 0,
+                    "providers_scanned": 0,
+                    "providers_failed": 0,
                     "revision": Value::Null,
                     "status": status,
                 }),
@@ -611,14 +2001,36 @@ pub(crate) async fn handle_post_catalog_sync(
                     request_id,
                 );
             }
+            invalidate_reconcile_cache(&config_dir, owner, tenant_id);
 
             // Idempotently reconcile the owner's model-routing v2 authority without
             // overwriting user switches, priorities, credentials, or revocations.
+            let mut discovered_models = 0usize;
             let mut upgraded_models = 0usize;
             let mut confirmed_offerings = 0usize;
+            let mut surfaced_curated_offerings = 0usize;
+            let mut providers_scanned = 0usize;
+            let mut providers_failed = 0usize;
             let mut committed_revision: Option<i64> = None;
 
-            if let Ok((current_rev, current_doc)) =
+            if discover_providers {
+                let disc = run_full_owner_auto_discovery(
+                    routes,
+                    owner,
+                    tenant_id,
+                    force,
+                    ReconcileScope::Targeted,
+                    Some(overlay.as_ref()),
+                )
+                .await;
+                discovered_models = disc.discovered_models;
+                upgraded_models = disc.upgraded_models;
+                confirmed_offerings = disc.confirmed_offerings;
+                surfaced_curated_offerings = disc.surfaced_curated_offerings;
+                providers_scanned = disc.providers_scanned;
+                providers_failed = disc.providers_failed;
+                committed_revision = disc.revision;
+            } else if let Ok((current_rev, current_doc)) =
                 load_authority_document(routes, method, path, request_id, owner, tenant_id).await
             {
                 let has_existing_doc = current_doc
@@ -667,15 +2079,19 @@ pub(crate) async fn handle_post_catalog_sync(
             }
 
             routes.notify_model_routing_changed(owner);
-            let status = build_catalog_sync_status(routes);
+            let status = build_catalog_sync_status_for_owner(routes, Some(owner), tenant_id);
             v4_json_response(
                 method,
                 StatusCode::OK,
                 &json!({
                     "sync_outcome": "updated",
                     "changed": true,
+                    "discovered_models": discovered_models,
                     "upgraded_models": upgraded_models,
                     "confirmed_offerings": confirmed_offerings,
+                    "surfaced_curated_offerings": surfaced_curated_offerings,
+                    "providers_scanned": providers_scanned,
+                    "providers_failed": providers_failed,
                     "revision": committed_revision,
                     "status": status,
                 }),
@@ -1223,5 +2639,333 @@ mod tests {
             Some(original_feed),
             "failed sync must never overwrite persisted feed_url"
         );
+    }
+
+    #[tokio::test]
+    async fn startup_builtin_reconciliation_upgrades_opencode_pending_and_surfaces_astra_and_ds1214()
+    {
+        let _guard = ENV_LOCK.lock().await;
+        clear_catalog_overlay();
+        clear_pricing_overlay();
+
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        std::fs::create_dir_all(data_dir.join("config")).unwrap();
+
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        let initial_doc = json!({
+            "contract_version": "tofu.model-routing/v2",
+            "revision": 1,
+            "creators": [],
+            "models": [],
+            "providers": [
+                {"provider_id": "opencode_go", "name": "OpenCode Go", "brand": "opencode", "scope": "owner"},
+                {"provider_id": "oauth_codex", "name": "Codex", "brand": "openai", "scope": "owner"},
+                {"provider_id": "deepseek", "name": "DeepSeek", "brand": "deepseek", "scope": "owner"}
+            ],
+            "provider_accesses": [
+                {"provider_access_id": "pa_oc", "provider_id": "opencode_go", "enabled": true, "quota_policy": {}},
+                {"provider_access_id": "pa_codex", "provider_id": "oauth_codex", "enabled": true, "quota_policy": {}},
+                {"provider_access_id": "pa_ds", "provider_id": "deepseek", "enabled": true, "quota_policy": {}}
+            ],
+            "connections": [
+                {"connection_id": "c_oc", "provider_access_id": "pa_oc", "base_url": "https://opencode.ai/inference/go/openai/v1", "protocol": "openai", "enabled": true, "priority": 10, "extra_headers": {}},
+                {"connection_id": "c_codex", "provider_access_id": "pa_codex", "base_url": "https://chatgpt.com/backend-api/codex", "protocol": "openai_responses", "enabled": true, "priority": 10, "extra_headers": {}},
+                {"connection_id": "c_ds", "provider_access_id": "pa_ds", "base_url": "https://api.deepseek.com", "protocol": "openai", "enabled": true, "priority": 10, "extra_headers": {}}
+            ],
+            "credentials": [
+                {"credential_id": "k_oc", "provider_access_id": "pa_oc", "kind": "api_key", "secret_reference": "mrs_oc", "key_hint": "sk-...", "enabled": true, "quota_policy": {}, "authorization": {"connection_ids": ["c_oc"], "models": []}},
+                {"credential_id": "k_codex", "provider_access_id": "pa_codex", "kind": "oauth", "secret_reference": "mrs_codex", "key_hint": "oauth", "enabled": true, "quota_policy": {}, "authorization": {"connection_ids": ["c_codex"], "models": []}},
+                {"credential_id": "k_ds", "provider_access_id": "pa_ds", "kind": "api_key", "secret_reference": "mrs_ds", "key_hint": "sk-...", "enabled": true, "quota_policy": {}, "authorization": {"connection_ids": ["c_ds"], "models": []}}
+            ],
+            "offerings": [
+                {"offering_id": "o_hy4", "provider_access_id": "pa_oc", "identity_state": "pending_identity", "pending_model_id": "hy4-flash", "enabled": false, "priority": 77, "capabilities": ["text"], "context_window": 32768},
+                {"offering_id": "o_step5", "provider_access_id": "pa_oc", "identity_state": "pending_identity", "pending_model_id": "step-5", "enabled": false, "priority": 88, "capabilities": ["text"], "context_window": 32768},
+                {"offering_id": "o_mm4", "provider_access_id": "pa_oc", "identity_state": "pending_identity", "pending_model_id": "minimax-m4", "enabled": false, "priority": 55, "capabilities": ["text"], "context_window": 32768},
+                {"offering_id": "o_glm54", "provider_access_id": "pa_oc", "identity_state": "pending_identity", "pending_model_id": "glm-5.4", "enabled": true, "priority": 44, "capabilities": ["text"], "context_window": 32768}
+            ],
+            "deployments": [
+                {"deployment_id": "d_hy4", "offering_id": "o_hy4", "connection_id": "c_oc", "wire_model_id": "hy4-flash", "identity_confidence": "pending", "probe_status": "unprobed", "priority": 0},
+                {"deployment_id": "d_step5", "offering_id": "o_step5", "connection_id": "c_oc", "wire_model_id": "step-5", "identity_confidence": "pending", "probe_status": "unprobed", "priority": 0},
+                {"deployment_id": "d_mm4", "offering_id": "o_mm4", "connection_id": "c_oc", "wire_model_id": "minimax-m4", "identity_confidence": "pending", "probe_status": "unprobed", "priority": 0},
+                {"deployment_id": "d_glm54", "offering_id": "o_glm54", "connection_id": "c_oc", "wire_model_id": "glm-5.4", "identity_confidence": "pending", "probe_status": "unprobed", "priority": 0}
+            ]
+        });
+
+        let store = Arc::new(InMemoryRoutingStore::new(initial_doc));
+        let routes = NativeRoutes::with_store(store.clone())
+            .with_data_dir(&data_dir)
+            .with_project_root(&repo_root);
+
+        ensure_owner_builtin_catalog_reconciled(&routes, 1, "").await;
+        assert_eq!(*store.revision.lock().unwrap(), 2);
+
+        let doc = store.document.lock().unwrap().clone();
+        // Verify all 4 pending_identity offerings upgraded while preserving owner `enabled: false` and priorities.
+        for (oid, expected_model, expected_enabled, expected_prio) in [
+            ("o_hy4", "hy4-flash", false, 77),
+            ("o_step5", "step-5", false, 88),
+            ("o_mm4", "MiniMax-M4", false, 55),
+            ("o_glm54", "glm-5.4", true, 44),
+        ] {
+            let off = doc["offerings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|o| o["offering_id"] == oid)
+                .unwrap_or_else(|| panic!("missing {oid}"));
+            assert_eq!(off["identity_state"], json!("confirmed"), "{oid}");
+            assert_eq!(off["model"]["model_id"], json!(expected_model), "{oid}");
+            assert_eq!(off["enabled"], json!(expected_enabled), "{oid}");
+            assert_eq!(off["priority"], json!(expected_prio), "{oid}");
+        }
+
+        // Verify `gpt-6.3-astra` surfaced on `oauth_codex` and `deepseek-v4.1-flash-1214` surfaced on `deepseek`.
+        assert!(doc["offerings"].as_array().unwrap().iter().any(|o| {
+            o["provider_access_id"] == "pa_codex"
+                && o["model"]["creator_id"] == "openai"
+                && o["model"]["model_id"] == "gpt-6.3-astra"
+                && o["enabled"] == true
+        }));
+        assert!(doc["offerings"].as_array().unwrap().iter().any(|o| {
+            o["provider_access_id"] == "pa_ds"
+                && o["model"]["creator_id"] == "deepseek"
+                && o["model"]["model_id"] == "deepseek-v4.1-flash-1214"
+                && o["enabled"] == true
+        }));
+        for (cid, mid) in [
+            ("openai", "gpt-6.3-astra"),
+            ("deepseek", "deepseek-v4.1-flash-1214"),
+        ] {
+            let m = doc["models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|m| m["creator_id"] == cid && m["model_id"] == mid)
+                .unwrap_or_else(|| panic!("{cid}/{mid} missing"));
+            assert_eq!(m["registration_state"], json!("ready"), "{cid}/{mid}: {m}");
+        }
+
+        // Second call is an O(1) idempotent no-op (revision stays 2).
+        ensure_owner_builtin_catalog_reconciled(&routes, 1, "").await;
+        assert_eq!(*store.revision.lock().unwrap(), 2);
+    }
+
+    #[tokio::test]
+    async fn one_click_discover_providers_enriches_unseen_future_model_and_toggles_auto_discovery()
+    {
+        let _guard = ENV_LOCK.lock().await;
+        clear_catalog_overlay();
+        clear_pricing_overlay();
+
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        std::fs::create_dir_all(data_dir.join("config")).unwrap();
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+
+        // Local mock OpenAI-compatible `/v1/models` endpoint returning bare IDs
+        // including an unseen future model and non-chat endpoints.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mock_body = serde_json::to_string(&json!({
+            "object": "list",
+            "data": [
+                {"id": "gpt-6.9-future"},
+                {"id": "tts-1-hd"},
+                {"id": "text-embedding-3-large"},
+                {"id": "omni-moderation-latest"},
+                {"id": "whisper-1"},
+                {"id": "gpt-4o-realtime-preview"}
+            ]
+        }))
+        .unwrap();
+        let server_handle = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    mock_body.len(),
+                    mock_body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.flush().await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        // Local `file://` public models.dev registry with real specs for `gpt-6.9-future`.
+        let reg_path = tmp.path().join("models_dev.json");
+        std::fs::write(
+            &reg_path,
+            serde_json::to_vec(&json!({
+                "openai": {
+                    "id": "openai",
+                    "models": {
+                        "gpt-6.9-future": {
+                            "id": "gpt-6.9-future",
+                            "name": "GPT-6.9 Future",
+                            "reasoning": true,
+                            "modalities": { "input": ["text", "image"], "output": ["text"] },
+                            "cost": { "input": 10.0, "output": 50.0, "cache_read": 0.5 },
+                            "limit": { "context": 2_000_000, "output": 256_000 }
+                        }
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::env::set_var(
+            "TOFU_PUBLIC_MODEL_METADATA_URLS",
+            format!("file://{}", reg_path.display()),
+        );
+        std::env::set_var(
+            "TOFU_MODEL_CATALOG_URL",
+            "file:///nonexistent-tofu-catalog-for-discovery-test.json",
+        );
+
+        let initial_doc = json!({
+            "contract_version": "tofu.model-routing/v2",
+            "revision": 1,
+            "creators": [{"creator_id": "openai", "name": "OpenAI"}],
+            "models": [],
+            "providers": [
+                {"provider_id": "custom_relay", "name": "Local Relay", "brand": "openai", "scope": "owner"}
+            ],
+            "provider_accesses": [
+                {"provider_access_id": "pa_relay", "provider_id": "custom_relay", "enabled": true, "quota_policy": {}}
+            ],
+            "connections": [
+                {"connection_id": "c_relay", "provider_access_id": "pa_relay", "base_url": format!("http://{addr}/v1"), "protocol": "openai", "enabled": true, "priority": 0, "extra_headers": {}}
+            ],
+            "credentials": [
+                {"credential_id": "k_relay", "provider_access_id": "pa_relay", "kind": "local_identity", "secret_reference": "mrs_local", "key_hint": "local", "enabled": true, "quota_policy": {}, "authorization": {"connection_ids": ["c_relay"], "models": []}}
+            ],
+            "offerings": [],
+            "deployments": []
+        });
+
+        let store = Arc::new(InMemoryRoutingStore::new(initial_doc));
+        let routes = NativeRoutes::with_store(store.clone())
+            .with_data_dir(&data_dir)
+            .with_project_root(&repo_root);
+        let auth = crate::auth::local_admin_context();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            http::header::CONTENT_TYPE,
+            http::HeaderValue::from_static("application/json"),
+        );
+
+        let body = serde_json::to_vec(&json!({ "discover_providers": true, "force": true })).unwrap();
+        let resp = handle_post_catalog_sync(
+            &routes,
+            &Method::POST,
+            "/api/v4/model-routing/catalog/sync",
+            &headers,
+            &body,
+            "req-disc-1",
+            1,
+            "",
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let payload = read_body_json(resp).await;
+        assert_eq!(payload["data"]["sync_outcome"], json!("discovered"));
+        assert_eq!(payload["data"]["changed"], json!(true));
+        assert!(payload["data"]["discovered_models"].as_u64().unwrap() >= 1);
+        assert_eq!(payload["data"]["providers_scanned"], json!(1));
+        assert_eq!(payload["data"]["status"]["auto_discovery_enabled"], json!(true));
+
+        let stored_doc = store.document.lock().unwrap().clone();
+        let future_model = stored_doc["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["creator_id"] == "openai" && m["model_id"] == "gpt-6.9-future")
+            .expect("gpt-6.9-future discovered");
+        assert_eq!(future_model["registration_state"], json!("pending_metadata"));
+        assert_eq!(
+            future_model["metadata_provenance"],
+            json!("upstream_reported")
+        );
+        assert_eq!(future_model["context_window"], json!(2_000_000));
+        assert_eq!(future_model["max_output_tokens"], json!(256_000));
+
+        let future_off = stored_doc["offerings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["model"]["model_id"] == "gpt-6.9-future")
+            .expect("gpt-6.9-future offering admitted");
+        assert_eq!(future_off["enabled"], json!(true));
+        assert_eq!(
+            future_off["metadata_provenance"],
+            json!("upstream_reported")
+        );
+        assert_eq!(future_off["actual_pricing"]["input"], json!(10.0));
+        assert_eq!(future_off["actual_pricing"]["output"], json!(50.0));
+
+        // Verify non-chat endpoints are never chat-picker eligible.
+        for off in stored_doc["offerings"].as_array().unwrap() {
+            let mid = off["model"]["model_id"].as_str().unwrap_or("");
+            if matches!(
+                mid,
+                "tts-1-hd"
+                    | "text-embedding-3-large"
+                    | "omni-moderation-latest"
+                    | "whisper-1"
+                    | "gpt-4o-realtime-preview"
+            ) {
+                assert!(
+                    !tofu_model_routing::auto_discovery::is_chat_picker_eligible_offering(
+                        off, None
+                    ),
+                    "non-chat {mid} leaked into chat picker"
+                );
+            }
+        }
+
+        // Toggle `auto_discovery_enabled = false` and verify persistence via GET /status.
+        let toggle_body = serde_json::to_vec(&json!({
+            "auto_discovery_enabled": false,
+            "settings_only": true
+        }))
+        .unwrap();
+        let toggle_resp = handle_post_catalog_sync(
+            &routes,
+            &Method::POST,
+            "/api/v4/model-routing/catalog/sync",
+            &headers,
+            &toggle_body,
+            "req-disc-2",
+            1,
+            "",
+        )
+        .await;
+        assert_eq!(toggle_resp.status(), StatusCode::OK);
+        let toggle_json = read_body_json(toggle_resp).await;
+        assert_eq!(toggle_json["data"]["sync_outcome"], json!("settings_updated"));
+        assert_eq!(
+            toggle_json["data"]["status"]["auto_discovery_enabled"],
+            json!(false)
+        );
+
+        let status_resp = handle_get_catalog_status(
+            &routes,
+            &Method::GET,
+            "/api/v4/model-routing/catalog/status",
+            &headers,
+            Some(&auth),
+            "req-disc-3",
+        )
+        .await;
+        assert_eq!(status_resp.status(), StatusCode::OK);
+        let status_json = read_body_json(status_resp).await;
+        assert_eq!(status_json["data"]["auto_discovery_enabled"], json!(false));
+
+        server_handle.abort();
+        std::env::remove_var("TOFU_PUBLIC_MODEL_METADATA_URLS");
+        std::env::remove_var("TOFU_MODEL_CATALOG_URL");
     }
 }

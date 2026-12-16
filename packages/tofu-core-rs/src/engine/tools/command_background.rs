@@ -20,7 +20,7 @@ use crate::engine::types::ToolRun;
 
 pub(super) fn missing_destination() -> ToolRun {
     ToolRun::RefusedBeforeEntry {
-        reason: "Error (no_saved_conversation): Background command completion requires a Turn in its own saved conversation. Run the command without background:true.".into(),
+        reason: "Error (no_saved_conversation): Background command completion requires a Turn in its own saved conversation. Run the command without background:true, or use a stateful PTY session via run_command(pty=true, session_id=...) for interactive/persistent shells.".into(),
     }
 }
 

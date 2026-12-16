@@ -24,12 +24,16 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value};
 
-use super::ast_parser::{extract_doc_comment, parse_file, Language, SymbolNode};
+use super::ast_parser::{
+    check_syntax_for_path, extract_doc_comment, parse_file, Language, SymbolNode,
+};
+use super::command::execute_native_program_with_env;
 use super::fs_ops::{
     atomic_write_file, looks_binary, resolve_confined_path, workspace_relative_display,
     FileEditMutex,
 };
 use super::repo_map::{index_workspace_ast, IndexedSourceFile};
+use crate::engine::cancel::CancelToken;
 
 const LSP_REQUEST_TIMEOUT: Duration = Duration::from_millis(2500);
 const LSP_DIAGNOSTIC_WAIT: Duration = Duration::from_millis(450);
@@ -702,29 +706,91 @@ fn get_or_spawn_session(canonical_root: &Path, lang: LspLang) -> Option<Arc<LspS
     spawned
 }
 
-fn binary_on_path(bin: &str) -> bool {
-    let Some(path_var) = std::env::var_os("PATH") else {
-        return false;
-    };
+fn find_binary_on_path(bin: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_var) {
         let candidate = dir.join(bin);
         if candidate.is_file() {
-            return true;
+            return Some(candidate);
         }
         #[cfg(windows)]
         {
             let exe = dir.join(format!("{bin}.exe"));
             if exe.is_file() {
-                return true;
+                return Some(exe);
             }
         }
     }
-    false
+    None
 }
 
-/// Non-blocking LSP warm-up invoked after a file edit when no warm server is
-/// running yet for `(workspace, lang)`. Never stalls the edit and deduplicates
-/// via the single-flight pool.
+fn binary_on_path(bin: &str) -> bool {
+    find_binary_on_path(bin).is_some()
+}
+
+fn warm_trigger_counts() -> &'static Mutex<HashMap<(PathBuf, LspLang), u64>> {
+    static COUNTS: OnceLock<Mutex<HashMap<(PathBuf, LspLang), u64>>> = OnceLock::new();
+    COUNTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Number of times `warm_session_async` has been triggered for `(workspace, file_lang)`.
+pub fn warm_trigger_count(workspace: &Path, file: &Path) -> u64 {
+    let Some(lang) = LspLang::from_path(file) else {
+        return 0;
+    };
+    let Ok(canonical_root) = fs::canonicalize(workspace) else {
+        return 0;
+    };
+    warm_trigger_counts()
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&(canonical_root, lang)).copied())
+        .unwrap_or(0)
+}
+
+/// Returns true if an LSP session for `(workspace, file_lang)` is currently
+/// warm or spawning in the single-flight pool.
+pub fn is_session_warm_or_spawning(workspace: &Path, file: &Path) -> bool {
+    let Some(lang) = LspLang::from_path(file) else {
+        return false;
+    };
+    let Ok(canonical_root) = fs::canonicalize(workspace) else {
+        return false;
+    };
+    let Ok(pool) = lsp_pool().lock() else {
+        return false;
+    };
+    match pool.get(&(canonical_root, lang)) {
+        Some(PoolSlot::Ready(sess)) => !sess.is_closed(),
+        Some(PoolSlot::Spawning(_)) => true,
+        None => false,
+    }
+}
+
+/// Warm and register a custom LSP server command into the session pool for
+/// `(workspace, file_lang)` (used by live mock-LSP integration tests without
+/// mutating process-global `PATH`).
+pub fn register_warm_session_with_command(
+    workspace: &Path,
+    file: &Path,
+    bin: &str,
+    args: &[&str],
+) -> Result<(), String> {
+    let lang = LspLang::from_path(file)
+        .ok_or_else(|| format!("unsupported LSP file extension: {}", file.display()))?;
+    let canonical_root = fs::canonicalize(workspace)
+        .map_err(|err| format!("cannot canonicalize workspace: {err}"))?;
+    let session = LspSession::spawn_command(&canonical_root, bin, args, lang.language_id())?;
+    let mut pool = lsp_pool()
+        .lock()
+        .map_err(|_| "LSP pool lock poisoned".to_owned())?;
+    pool.insert((canonical_root, lang), PoolSlot::Ready(session));
+    Ok(())
+}
+
+/// Non-blocking LSP warm-up invoked on first `read_file` of a code file (and on
+/// post-edit miss) when no warm server is running yet for `(workspace, lang)`.
+/// Never stalls the read/edit and deduplicates via the single-flight pool.
 pub fn warm_session_async(workspace: &Path, edited_file: &Path) {
     let Some(lang) = LspLang::from_path(edited_file) else {
         return;
@@ -732,6 +798,9 @@ pub fn warm_session_async(workspace: &Path, edited_file: &Path) {
     let Ok(canonical_root) = fs::canonicalize(workspace) else {
         return;
     };
+    if let Ok(mut counts) = warm_trigger_counts().lock() {
+        *counts.entry((canonical_root.clone(), lang)).or_insert(0) += 1;
+    }
     {
         let Ok(pool) = lsp_pool().lock() else {
             return;
@@ -754,23 +823,43 @@ pub fn warm_session_async(workspace: &Path, edited_file: &Path) {
         });
 }
 
-/// If a warm LSP server exists for this `(workspace, file_language)`, sync the
-/// edited file and return concise error/warning diagnostics (never spawns a
-/// cold server during ordinary edits so `edit_file`/`write_file` stay fast).
-pub fn post_edit_lsp_diagnostics(workspace: &Path, edited_file: &Path) -> Option<String> {
-    let lang = LspLang::from_path(edited_file)?;
-    let canonical_root = fs::canonicalize(workspace).ok()?;
-    let session = get_warm_session(&canonical_root, lang)?;
-    let text = fs::read_to_string(edited_file).ok()?;
+/// Outcome of querying a warm LSP server after a file mutation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PostEditLspStatus {
+    /// A warm LSP session checked the file and reported errors/warnings.
+    WarmDiagnostics(String),
+    /// A warm LSP session checked the file and reported zero errors/warnings.
+    WarmClean,
+    /// No warm LSP session was ready yet for this `(workspace, file_language)`.
+    NotWarm,
+}
+
+/// Check a warm LSP session for post-edit diagnostics without spawning a cold
+/// server synchronously.
+pub fn post_edit_lsp_status(workspace: &Path, edited_file: &Path) -> PostEditLspStatus {
+    let Some(lang) = LspLang::from_path(edited_file) else {
+        return PostEditLspStatus::NotWarm;
+    };
+    let Ok(canonical_root) = fs::canonicalize(workspace) else {
+        return PostEditLspStatus::NotWarm;
+    };
+    let Some(session) = get_warm_session(&canonical_root, lang) else {
+        return PostEditLspStatus::NotWarm;
+    };
+    let Ok(text) = fs::read_to_string(edited_file) else {
+        return PostEditLspStatus::WarmClean;
+    };
     let since = session.state.0.lock().map(|g| g.diag_epoch).unwrap_or(0);
-    let uri = session.sync_document(edited_file, lang, &text).ok()?;
+    let Ok(uri) = session.sync_document(edited_file, lang, &text) else {
+        return PostEditLspStatus::NotWarm;
+    };
     let diags = session.wait_diagnostics(&uri, since, LSP_DIAGNOSTIC_WAIT);
     let important: Vec<&LspDiagnostic> = diags
         .iter()
         .filter(|d| matches!(d.severity, "error" | "warning"))
         .collect();
     if important.is_empty() {
-        return None;
+        return PostEditLspStatus::WarmClean;
     }
     let rel = workspace_relative_display(&canonical_root, edited_file);
     let mut out = format!("[LSP Diagnostics for {rel}]");
@@ -780,7 +869,175 @@ pub fn post_edit_lsp_diagnostics(workspace: &Path, edited_file: &Path) -> Option
             d.line, d.col, d.severity, d.message
         ));
     }
-    Some(out)
+    PostEditLspStatus::WarmDiagnostics(out)
+}
+
+/// If a warm LSP server exists for this `(workspace, file_language)`, sync the
+/// edited file and return concise error/warning diagnostics (never spawns a
+/// cold server during ordinary edits so `edit_file`/`write_file` stay fast).
+pub fn post_edit_lsp_diagnostics(workspace: &Path, edited_file: &Path) -> Option<String> {
+    match post_edit_lsp_status(workspace, edited_file) {
+        PostEditLspStatus::WarmDiagnostics(out) => Some(out),
+        PostEditLspStatus::WarmClean | PostEditLspStatus::NotWarm => None,
+    }
+}
+
+fn format_ast_syntax_diagnostics(
+    rel: &str,
+    diags: &[super::ast_parser::SyntaxDiagnostic],
+) -> String {
+    let mut out = format!("[Diagnostics for {rel}]");
+    for d in diags {
+        out.push_str(&format!("\n  {}:{}: [error] {}", d.line, d.col, d.message));
+    }
+    out
+}
+
+fn native_script_syntax_diagnostics(
+    workspace: &Path,
+    edited_file: &Path,
+    rel: &str,
+) -> Option<String> {
+    let ext = edited_file
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)?;
+
+    static PYCACHE_SEQ: AtomicI64 = AtomicI64::new(1);
+    let cancel = CancelToken::new();
+
+    match ext.as_str() {
+        "py" | "pyi" => {
+            let py = find_binary_on_path("python3")?;
+            let seq = PYCACHE_SEQ.fetch_add(1, Ordering::Relaxed);
+            let pycache_tmp =
+                std::env::temp_dir().join(format!("tofu-pycheck-{}-{seq}", std::process::id()));
+            let _ = fs::create_dir_all(&pycache_tmp);
+            let mut cmd = Command::new(py);
+            cmd.arg("-B")
+                .arg("-m")
+                .arg("py_compile")
+                .arg(edited_file)
+                .current_dir(workspace);
+            let mut extra_env = BTreeMap::new();
+            extra_env.insert(
+                "PYTHONPYCACHEPREFIX".to_owned(),
+                pycache_tmp.to_string_lossy().into_owned(),
+            );
+            let output =
+                execute_native_program_with_env(&mut cmd, extra_env, LSP_REQUEST_TIMEOUT, &cancel)
+                    .ok();
+            let _ = fs::remove_dir_all(&pycache_tmp);
+            let output = output?;
+            if output.status.success() {
+                return None;
+            }
+            let raw = String::from_utf8_lossy(&output.stderr);
+            let summary = summarize_native_syntax_error(&raw, edited_file, rel);
+            (!summary.is_empty()).then(|| format!("[Diagnostics for {rel}]\n{summary}"))
+        }
+        "js" | "mjs" | "cjs" => {
+            let node = find_binary_on_path("node")?;
+            let mut cmd = Command::new(node);
+            cmd.arg("--check").arg(edited_file).current_dir(workspace);
+            let output = execute_native_program_with_env(
+                &mut cmd,
+                BTreeMap::new(),
+                LSP_REQUEST_TIMEOUT,
+                &cancel,
+            )
+            .ok()?;
+            if output.status.success() {
+                return None;
+            }
+            let raw = String::from_utf8_lossy(&output.stderr);
+            // CommonJS vs ESM ambiguity on bare `.js` without `"type": "module"` is not a
+            // syntax bug in the edited file; skip only that specific module-loader message.
+            if ext == "js"
+                && (raw.contains("Cannot use import statement outside a module")
+                    || raw.contains("To load an ES module"))
+            {
+                return None;
+            }
+            let summary = summarize_native_syntax_error(&raw, edited_file, rel);
+            (!summary.is_empty()).then(|| format!("[Diagnostics for {rel}]\n{summary}"))
+        }
+        "sh" | "bash" => {
+            let shell_name = if ext == "bash" { "bash" } else { "sh" };
+            let shell = find_binary_on_path(shell_name)?;
+            let mut cmd = Command::new(shell);
+            cmd.arg("-n").arg(edited_file).current_dir(workspace);
+            let output = execute_native_program_with_env(
+                &mut cmd,
+                BTreeMap::new(),
+                LSP_REQUEST_TIMEOUT,
+                &cancel,
+            )
+            .ok()?;
+            if output.status.success() {
+                return None;
+            }
+            let raw = String::from_utf8_lossy(&output.stderr);
+            let summary = summarize_native_syntax_error(&raw, edited_file, rel);
+            (!summary.is_empty()).then(|| format!("[Diagnostics for {rel}]\n{summary}"))
+        }
+        _ => None,
+    }
+}
+
+fn summarize_native_syntax_error(stderr: &str, edited_file: &Path, rel: &str) -> String {
+    let abs = edited_file.to_string_lossy();
+    let lines: Vec<String> = stderr
+        .lines()
+        .map(str::trim_end)
+        .filter(|line| {
+            let t = line.trim();
+            !t.is_empty() && !t.starts_with("Node.js v")
+        })
+        .map(|line| {
+            let cleaned = line.replace(abs.as_ref(), rel);
+            format!("  [error] {}", cleaned.trim())
+        })
+        .collect();
+    lines.join("\n")
+}
+
+/// Zero-cold-start post-edit diagnostics pipeline:
+/// 1. Query any warm LSP session (already pre-warmed by `read_file`); return
+///    live semantic diagnostics immediately if present.
+/// 2. On cold LSP miss, trigger non-blocking `warm_session_async`.
+/// 3. Run sub-millisecond in-process AST structural syntax verification
+///    (`ast_parser::check_syntax_for_path`) across all supported languages.
+/// 4. When no warm LSP checked the file and in-process AST found no errors,
+///    fall back to fast native syntax validation (`python3 -m py_compile`,
+///    `node --check`, `sh -n` / `bash -n`) if the interpreter exists on `PATH`.
+pub fn post_edit_instant_diagnostics(workspace: &Path, edited_file: &Path) -> Option<String> {
+    let lsp_status = post_edit_lsp_status(workspace, edited_file);
+    if let PostEditLspStatus::WarmDiagnostics(diag) = lsp_status {
+        return Some(diag);
+    }
+    let warm_checked = matches!(lsp_status, PostEditLspStatus::WarmClean);
+    if !warm_checked {
+        warm_session_async(workspace, edited_file);
+    }
+
+    let bytes = fs::read(edited_file).ok()?;
+    if looks_binary(&bytes) {
+        return None;
+    }
+    let text = String::from_utf8(bytes).ok()?;
+    let canonical_root = fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+    let rel = workspace_relative_display(&canonical_root, edited_file);
+
+    let ast_diags = check_syntax_for_path(edited_file, &text);
+    if !ast_diags.is_empty() {
+        return Some(format_ast_syntax_diagnostics(&rel, &ast_diags));
+    }
+
+    if !warm_checked {
+        return native_script_syntax_diagnostics(&canonical_root, edited_file, &rel);
+    }
+    None
 }
 
 // ── Atomic WorkspaceEdit Engine (changes + documentChanges) ──────────────────

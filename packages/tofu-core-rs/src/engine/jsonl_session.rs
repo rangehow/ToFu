@@ -212,6 +212,8 @@ pub struct SessionEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_id: Option<String>,
     pub timestamp: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_checkpoint_id: Option<String>,
     #[serde(flatten)]
     pub kind: SessionEntryKind,
 }
@@ -380,9 +382,77 @@ impl JsonlTreeSession {
         self.entries.len()
     }
 
+    pub fn entries(&self) -> &[SessionEntry] {
+        &self.entries
+    }
+
+    pub fn entry(&self, id: &str) -> Option<&SessionEntry> {
+        self.entries.iter().find(|e| e.id == id)
+    }
+
+    /// Resolve the shadow-git `workspace_checkpoint_id` active at `node_id` by
+    /// inspecting `node_id` first and walking up `parent_id` ancestors.
+    pub fn checkpoint_for_node(&self, node_id: &str) -> Option<&str> {
+        let by_id: HashMap<&str, &SessionEntry> =
+            self.entries.iter().map(|e| (e.id.as_str(), e)).collect();
+        let mut cursor = Some(node_id);
+        let mut guard = 0usize;
+        while let Some(id) = cursor {
+            guard += 1;
+            if guard > self.entries.len().saturating_add(1) {
+                break;
+            }
+            let entry = by_id.get(id)?;
+            if let Some(cp) = entry
+                .workspace_checkpoint_id
+                .as_deref()
+                .filter(|s| !s.is_empty())
+            {
+                return Some(cp);
+            }
+            cursor = entry.parent_id.as_deref();
+        }
+        None
+    }
+
+    /// Return the checkpoint ID active at the current leaf node, if any.
+    pub fn active_leaf_checkpoint(&self) -> Option<&str> {
+        self.leaf_id
+            .as_deref()
+            .and_then(|id| self.checkpoint_for_node(id))
+    }
+
+    /// Walk up the active branch and return the newest ancestor checkpoint ID
+    /// that differs from `current_cp_id` (used by `/diff` to show the latest
+    /// turn's net changes when the live workspace has no newer manual edits).
+    pub fn previous_distinct_checkpoint(&self, current_cp_id: &str) -> Option<&str> {
+        let leaf = self.leaf_id.as_deref()?;
+        let by_id: HashMap<&str, &SessionEntry> =
+            self.entries.iter().map(|e| (e.id.as_str(), e)).collect();
+        let mut cursor = Some(leaf);
+        let mut guard = 0usize;
+        while let Some(id) = cursor {
+            guard += 1;
+            if guard > self.entries.len().saturating_add(1) {
+                break;
+            }
+            let entry = by_id.get(id)?;
+            if let Some(cp) = entry
+                .workspace_checkpoint_id
+                .as_deref()
+                .filter(|s| !s.is_empty() && *s != current_cp_id)
+            {
+                return Some(cp);
+            }
+            cursor = entry.parent_id.as_deref();
+        }
+        None
+    }
+
     fn append_entry(
         &mut self,
         parent_id: Option<String>,
+        workspace_checkpoint_id: Option<String>,
         kind: SessionEntryKind,
     ) -> io::Result<String> {
         let id = format!("n{:04}", self.next_seq);
@@ -391,6 +461,7 @@ impl JsonlTreeSession {
             id: id.clone(),
             parent_id,
             timestamp: utc_rfc3339_now(),
+            workspace_checkpoint_id: workspace_checkpoint_id.filter(|s| !s.trim().is_empty()),
             kind,
         };
         let mut file = OpenOptions::new()
@@ -406,9 +477,18 @@ impl JsonlTreeSession {
     }
 
     pub fn append_message(&mut self, message: &Message) -> io::Result<String> {
+        self.append_message_with_checkpoint(message, None)
+    }
+
+    pub fn append_message_with_checkpoint(
+        &mut self,
+        message: &Message,
+        workspace_checkpoint_id: Option<String>,
+    ) -> io::Result<String> {
         let parent = self.leaf_id.clone();
         self.append_entry(
             parent,
+            workspace_checkpoint_id,
             SessionEntryKind::Message {
                 message: StoredMessage::from(message),
             },
@@ -420,6 +500,7 @@ impl JsonlTreeSession {
         let parent = self.leaf_id.clone();
         self.append_entry(
             parent,
+            None,
             SessionEntryKind::ModelChange {
                 model: model.to_owned(),
             },
@@ -431,6 +512,7 @@ impl JsonlTreeSession {
         let parent = self.leaf_id.clone();
         self.append_entry(
             parent,
+            None,
             SessionEntryKind::ProfileChange {
                 profile: profile.to_owned(),
             },
@@ -442,9 +524,19 @@ impl JsonlTreeSession {
         summary: &str,
         dropped_messages: usize,
     ) -> io::Result<String> {
+        self.append_compaction_with_checkpoint(summary, dropped_messages, None)
+    }
+
+    pub fn append_compaction_with_checkpoint(
+        &mut self,
+        summary: &str,
+        dropped_messages: usize,
+        workspace_checkpoint_id: Option<String>,
+    ) -> io::Result<String> {
         let parent = self.leaf_id.clone();
         self.append_entry(
             parent,
+            workspace_checkpoint_id,
             SessionEntryKind::Compaction {
                 summary: summary.to_owned(),
                 dropped_messages,
@@ -456,6 +548,7 @@ impl JsonlTreeSession {
     /// in the append-only JSONL log).
     pub fn reset_branch(&mut self, reason: &str) -> io::Result<String> {
         self.append_entry(
+            None,
             None,
             SessionEntryKind::BranchReset {
                 reason: reason.to_owned(),
@@ -586,7 +679,11 @@ impl JsonlTreeSession {
                     } => format!("[compact dropped={dropped_messages}]"),
                     SessionEntryKind::BranchReset { reason } => format!("[clear: {reason}]"),
                 };
-                out.push_str(&format!("{marker} {indent}{} {label}\n", node.id));
+                let cp_badge = match node.workspace_checkpoint_id.as_deref() {
+                    Some(cp) if !cp.is_empty() => format!(" [cp: {cp}]"),
+                    _ => String::new(),
+                };
+                out.push_str(&format!("{marker} {indent}{} {label}{cp_badge}\n", node.id));
                 visit(&Some(node.id.clone()), depth + 1, leaf_id, children, out);
             }
         }

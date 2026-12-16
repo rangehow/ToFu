@@ -9,7 +9,7 @@ export function isBootSendBlocked(): boolean { return blockedOwners.size > 0; }
 export function setBootSendBlocked(owner: BootOwner, blocked: boolean): void {
   const before = isBootSendBlocked();
   if (blocked) blockedOwners.add(owner); else blockedOwners.delete(owner);
-  if (before !== isBootSendBlocked()) for (const listener of listeners) listener();
+  if (before !== isBootSendBlocked()) for (const listener of [...listeners]) listener();
 }
 export function subscribeBootReadiness(listener: () => void): () => void {
   listeners.add(listener);

@@ -273,7 +273,7 @@ export function attachPendingComposerIntent(
       }
     }
   }
-  for (const listener of pendingIntentListeners) {
+  for (const listener of [...pendingIntentListeners]) {
     listener(pendingComposerIntent);
   }
   return pendingComposerIntent;
@@ -296,7 +296,7 @@ export function clearPendingComposerIntent(doc?: Document): void {
   if (targetDoc) {
     renderComposerIntentChip(targetDoc, null);
   }
-  for (const listener of pendingIntentListeners) {
+  for (const listener of [...pendingIntentListeners]) {
     listener(null);
   }
 }

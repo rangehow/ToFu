@@ -50,7 +50,7 @@ function collectObservedConversationTools(): readonly ObservedConversationTool[]
 const listeners = new Set<(rules: readonly string[]) => void>();
 Object.assign(featureRegistry, {
   _onConversationDisabledToolsChanged: (rules: readonly string[]) => {
-    for (const cb of listeners) {
+    for (const cb of [...listeners]) {
       try { cb(rules); } catch { /* Listener failure cannot block composer updates. */ }
     }
   },

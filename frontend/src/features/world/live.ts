@@ -734,7 +734,7 @@ export function createWorldLive(onChange: () => void, push: PushPort | null): Wo
       releases.push(push.subscribe('project', frame => {
         if ((frame?.kind === 'lead_deliverable' || frame?.kind === 'coordinator_report')
             && typeof frame.conversationId === 'string') {
-          for (const listener of deliverableListeners) listener(frame.conversationId);
+          for (const listener of [...deliverableListeners]) listener(frame.conversationId);
           schedulePayrollHint();
           if (frame.kind === 'lead_deliverable') return;
         }
@@ -764,7 +764,7 @@ export function createWorldLive(onChange: () => void, push: PushPort | null): Wo
         readActivity();
         if (conversationsLoaded) readConversations();
         for (const team of state.teams) refreshTeam(team);
-        for (const listener of deliverableListeners) listener('', 'reconnect');
+        for (const listener of [...deliverableListeners]) listener('', 'reconnect');
       }));
     }
     readFacts();

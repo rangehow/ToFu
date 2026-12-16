@@ -3582,7 +3582,7 @@ const _push = (() => {
     if (typeof value !== 'string' || value.length > 180 ||
         !/^main-[A-Za-z0-9_-]+\.js$/.test(value) || value === _lastBuildId) return;
     _lastBuildId = value;
-    for (const fn of _buildIdListeners) {
+    for (const fn of [..._buildIdListeners]) {
       try { fn(value); }
       catch (e) { console.error('[Push] build-id listener error:', e); }
     }
@@ -3591,13 +3591,13 @@ const _push = (() => {
   function _emitLatency() {
     // Stamp each reading for diagnostics and late-subscriber presentation.
     const reading = getLatency();
-    for (const fn of _latencyListeners) {
+    for (const fn of [..._latencyListeners]) {
       try { fn(reading); }
       catch (e) { console.error('[Push] latency listener error:', e); }
     }
     if (_connected !== _lastPublishedConnected) {
       _lastPublishedConnected = _connected;
-      for (const fn of _statusListeners) {
+      for (const fn of [..._statusListeners]) {
         try { fn(_connected); }
         catch (e) { console.error('[Push] status listener error:', e); }
       }
@@ -4056,7 +4056,7 @@ const _push = (() => {
        *   device's change), so a reconnect must trigger an immediate
        *   reconciliation — this is the third "回来即新" resume trigger. */
       if (_everConnected) {
-        for (const fn of _reconnectListeners) {
+        for (const fn of [..._reconnectListeners]) {
           try { fn(); } catch (e) { console.error('[Push] reconnect listener error:', e); }
         }
       }
@@ -4099,7 +4099,7 @@ const _push = (() => {
       const key = _key(channel, taskId);
       const handlers = _handlers.get(key);
       if (handlers) {
-        for (const fn of handlers) {
+        for (const fn of [...handlers]) {
           try { fn(frame); } catch (e) { console.error('[Push] Handler error:', e); }
         }
       }
@@ -4112,7 +4112,7 @@ const _push = (() => {
       if (globalKey !== key) {
         const globalHandlers = _handlers.get(globalKey);
         if (globalHandlers) {
-          for (const fn of globalHandlers) {
+          for (const fn of [...globalHandlers]) {
             try { fn(frame); } catch (e) { console.error('[Push] Global handler error:', e); }
           }
         }
@@ -6966,13 +6966,16 @@ function _ensureToolRoundsLoaded() {
       const realCard = runtimeScope._toolCardPresentationImpl;
       if (realCard && !_toolCardUnsubscribeReal && typeof realCard.subscribe === 'function') {
         _toolCardUnsubscribeReal = realCard.subscribe(() => {
-          for (const listener of _toolCardProxyListeners) {
+          // Snapshot before iterating: repaint listeners (renderProgramBlock /
+          // renderToolBlock) unsubscribe and re-subscribe a new closure, which
+          // would otherwise cause an infinite live-Set iteration loop.
+          for (const listener of [..._toolCardProxyListeners]) {
             try { listener(); } catch (error) { console.warn('[ToolCards] listener error:', error); }
           }
         });
       }
       _hydratePendingToolRounds();
-      for (const listener of _toolCardProxyListeners) {
+      for (const listener of [..._toolCardProxyListeners]) {
         try { listener(); } catch (error) { console.warn('[ToolCards] hydration listener error:', error); }
       }
       if (typeof activeConvId === 'string' && activeConvId) {

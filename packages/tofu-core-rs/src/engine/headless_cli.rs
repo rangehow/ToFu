@@ -1,16 +1,21 @@
-//! Standalone single-binary headless CLI (`tofu run` & `tofu chat`).
+//! Standalone single-binary headless CLI (`tofu run` & `tofu chat` TUI v2).
 //!
 //! Runs completely self-contained with zero daemon and zero database by driving
-//! [`super::agent_runner::AgentRunner`] in-process over `MemoryStore` +
-//! `ProductionToolPort` + `ScratchArtifactOffloader`, with optional `--server URL`
-//! forwarding to a live ToFu server's `/api/v4/agent/run`.
+//! [`super::agent_runner::AgentRunner`] in-process over `MemoryStore`,
+//! `ProductionToolPort`, `InMemoryContextLedgerPort`,
+//! `ShadowGitCheckpointService`, and `ScratchArtifactOffloader`, with optional
+//! `--server URL` streaming SSE multi-turn forwarding to a live ToFu server's
+//! `/api/v4/agent/run`.
 
-use std::collections::HashSet;
-use std::io::{self, BufRead, IsTerminal, Read, Write};
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{Command, ExitCode};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
@@ -19,6 +24,8 @@ use super::agent_runner::{
     VALID_REASONING_EFFORTS,
 };
 use super::cancel::CancelToken;
+use super::context::estimate_messages_tokens;
+use super::cost::{estimate_raw_usage_cost_usd, extract_usage_counts, TurnUsageTotals};
 use super::jsonl_session::{
     export_atif_trajectory_with_options, utc_rfc3339_now, write_atif_atomic, AtifExportOptions,
     JsonlTreeSession,
@@ -26,15 +33,20 @@ use super::jsonl_session::{
 use super::ports::{ApprovalDecision, ApprovalGatePort, EventSink};
 use super::session::SessionOutcome;
 use super::settlement::TerminalKind;
+use super::tools::checkpoint_git::{
+    default_persistent_checkpoint_store_root, ShadowGitCheckpointService, WorkspaceCheckpointPort,
+    WorkspaceRewindResult,
+};
+use super::tools::fs_ops::{resolve_confined_path, workspace_relative_display};
 use super::tools::surface::ToolProfile;
 use super::types::{Message, Role, ToolCall};
 
 /// Process-wide exclusion flag ensuring concurrent in-process unit tests do not
-/// race on POSIX `sigaction` installation while real `tofu run` processes always
-/// install the audited `SIGTERM`/`SIGINT` self-pipe handler.
+/// race on POSIX `sigaction` installation while real `tofu run` / `tofu chat`
+/// processes always install the audited `SIGTERM`/`SIGINT` self-pipe handler.
 static HEADLESS_SIGNAL_ACTIVE: AtomicBool = AtomicBool::new(false);
 
-struct HeadlessSignalGuard {
+pub struct HeadlessSignalGuard {
     #[cfg(any(unix, windows))]
     _inner: Option<super::serve::signals::SignalGuard>,
     owns_slot: bool,
@@ -42,7 +54,7 @@ struct HeadlessSignalGuard {
 }
 
 impl HeadlessSignalGuard {
-    fn install(cancel: &CancelToken) -> Self {
+    pub fn install(cancel: &CancelToken) -> Self {
         let received_sig = Arc::new(AtomicI32::new(0));
         #[cfg(any(unix, windows))]
         {
@@ -94,12 +106,23 @@ impl HeadlessSignalGuard {
         }
     }
 
-    fn received_signal(&self) -> Option<i32> {
+    pub fn received_signal(&self) -> Option<i32> {
         let sig = self.received_sig.load(Ordering::SeqCst);
         (sig > 0).then_some(sig)
     }
 
-    fn signal_reason(&self) -> Option<&'static str> {
+    pub fn is_sigterm(&self) -> bool {
+        #[cfg(any(unix, windows))]
+        {
+            self.received_signal() == Some(libc::SIGTERM)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            false
+        }
+    }
+
+    pub fn signal_reason(&self) -> Option<&'static str> {
         let sig = self.received_signal()?;
         #[cfg(any(unix, windows))]
         {
@@ -131,6 +154,1044 @@ impl Drop for HeadlessSignalGuard {
     }
 }
 
+// ── ANSI Palette, Streaming Markdown Formatter & Colored Diff Renderer ───────
+
+#[derive(Debug, Clone, Copy)]
+struct AnsiPalette {
+    reset: &'static str,
+    bold: &'static str,
+    dim: &'static str,
+    italic: &'static str,
+    cyan: &'static str,
+    green: &'static str,
+    red: &'static str,
+    yellow: &'static str,
+    magenta: &'static str,
+    blue: &'static str,
+    gray: &'static str,
+}
+
+impl AnsiPalette {
+    const fn new(enabled: bool) -> Self {
+        if enabled {
+            Self {
+                reset: "\x1b[0m",
+                bold: "\x1b[1m",
+                dim: "\x1b[2m",
+                italic: "\x1b[3m",
+                cyan: "\x1b[36m",
+                green: "\x1b[32m",
+                red: "\x1b[31m",
+                yellow: "\x1b[33m",
+                magenta: "\x1b[35m",
+                blue: "\x1b[34m",
+                gray: "\x1b[90m",
+            }
+        } else {
+            Self {
+                reset: "",
+                bold: "",
+                dim: "",
+                italic: "",
+                cyan: "",
+                green: "",
+                red: "",
+                yellow: "",
+                magenta: "",
+                blue: "",
+                gray: "",
+            }
+        }
+    }
+}
+
+fn is_code_keyword(lang: &str, word: &str) -> bool {
+    let lang_l = lang.to_ascii_lowercase();
+    match lang_l.as_str() {
+        "rs" | "rust" => matches!(
+            word,
+            "fn" | "let"
+                | "mut"
+                | "pub"
+                | "struct"
+                | "enum"
+                | "impl"
+                | "trait"
+                | "match"
+                | "if"
+                | "else"
+                | "for"
+                | "while"
+                | "loop"
+                | "return"
+                | "use"
+                | "mod"
+                | "const"
+                | "static"
+                | "async"
+                | "await"
+                | "where"
+                | "type"
+                | "self"
+                | "Self"
+                | "true"
+                | "false"
+                | "Some"
+                | "None"
+                | "Ok"
+                | "Err"
+        ),
+        "ts" | "tsx" | "js" | "jsx" | "typescript" | "javascript" => matches!(
+            word,
+            "function"
+                | "const"
+                | "let"
+                | "var"
+                | "export"
+                | "import"
+                | "from"
+                | "return"
+                | "if"
+                | "else"
+                | "for"
+                | "while"
+                | "switch"
+                | "case"
+                | "async"
+                | "await"
+                | "class"
+                | "interface"
+                | "type"
+                | "true"
+                | "false"
+                | "null"
+                | "undefined"
+                | "new"
+                | "try"
+                | "catch"
+        ),
+        "py" | "python" => matches!(
+            word,
+            "def"
+                | "class"
+                | "import"
+                | "from"
+                | "return"
+                | "if"
+                | "elif"
+                | "else"
+                | "for"
+                | "while"
+                | "with"
+                | "as"
+                | "try"
+                | "except"
+                | "async"
+                | "await"
+                | "True"
+                | "False"
+                | "None"
+                | "yield"
+                | "in"
+                | "not"
+                | "and"
+                | "or"
+        ),
+        "sh" | "bash" | "zsh" | "shell" => matches!(
+            word,
+            "if" | "then"
+                | "else"
+                | "fi"
+                | "for"
+                | "do"
+                | "done"
+                | "while"
+                | "case"
+                | "esac"
+                | "export"
+                | "local"
+                | "return"
+                | "set"
+                | "exit"
+        ),
+        "sql" => matches!(
+            word.to_ascii_uppercase().as_str(),
+            "SELECT"
+                | "FROM"
+                | "WHERE"
+                | "INSERT"
+                | "INTO"
+                | "UPDATE"
+                | "DELETE"
+                | "CREATE"
+                | "TABLE"
+                | "JOIN"
+                | "LEFT"
+                | "RIGHT"
+                | "ON"
+                | "AND"
+                | "OR"
+                | "ORDER"
+                | "BY"
+                | "GROUP"
+                | "LIMIT"
+                | "VALUES"
+                | "SET"
+        ),
+        _ => matches!(
+            word,
+            "fn" | "def"
+                | "func"
+                | "function"
+                | "let"
+                | "const"
+                | "var"
+                | "pub"
+                | "struct"
+                | "class"
+                | "enum"
+                | "impl"
+                | "return"
+                | "if"
+                | "else"
+                | "for"
+                | "while"
+                | "match"
+                | "switch"
+                | "import"
+                | "export"
+                | "async"
+                | "await"
+                | "true"
+                | "false"
+                | "null"
+                | "None"
+        ),
+    }
+}
+
+fn highlight_code_line(lang: &str, line: &str, pal: &AnsiPalette) -> String {
+    if pal.reset.is_empty() {
+        return line.to_owned();
+    }
+    let trimmed = line.trim_start();
+    if trimmed.starts_with("//") || trimmed.starts_with('#') || trimmed.starts_with("-- ") {
+        return format!("{}{line}{}", pal.gray, pal.reset);
+    }
+    let mut out = String::with_capacity(line.len() + 32);
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        // Line comment start
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            out.push_str(pal.gray);
+            out.push_str(&line[i..]);
+            out.push_str(pal.reset);
+            break;
+        }
+        // Quoted string literal
+        if b == b'"' || b == b'\'' {
+            let quote = b;
+            let start = i;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == quote {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            out.push_str(pal.green);
+            out.push_str(&line[start..i]);
+            out.push_str(pal.reset);
+            continue;
+        }
+        // Identifier / keyword
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let word = &line[start..i];
+            if is_code_keyword(lang, word) {
+                out.push_str(pal.magenta);
+                out.push_str(word);
+                out.push_str(pal.reset);
+            } else {
+                out.push_str(word);
+            }
+            continue;
+        }
+        // Numeric literal
+        if b.is_ascii_digit() {
+            let start = i;
+            i += 1;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'.')
+            {
+                i += 1;
+            }
+            out.push_str(pal.yellow);
+            out.push_str(&line[start..i]);
+            out.push_str(pal.reset);
+            continue;
+        }
+        // Copy one valid UTF-8 scalar cleanly
+        let ch = line[i..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn format_inline_markdown(line: &str, pal: &AnsiPalette) -> String {
+    if pal.reset.is_empty() {
+        return line.to_owned();
+    }
+    let mut out = String::with_capacity(line.len() + 16);
+    let chars: Vec<char> = line.chars().collect();
+    let mut i = 0usize;
+    let mut in_code = false;
+    let mut in_bold = false;
+    while i < chars.len() {
+        if chars[i] == '`' {
+            in_code = !in_code;
+            if in_code {
+                out.push_str(pal.cyan);
+            } else {
+                out.push_str(pal.reset);
+                if in_bold {
+                    out.push_str(pal.bold);
+                }
+            }
+            out.push('`');
+            i += 1;
+            continue;
+        }
+        if !in_code && i + 1 < chars.len() && chars[i] == '*' && chars[i + 1] == '*' {
+            in_bold = !in_bold;
+            if in_bold {
+                out.push_str(pal.bold);
+            } else {
+                out.push_str(pal.reset);
+            }
+            i += 2;
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    if in_code || in_bold {
+        out.push_str(pal.reset);
+    }
+    out
+}
+
+/// Incremental streaming ANSI Markdown & code-block syntax highlighter.
+///
+/// When `color` is `false` (non-TTY / `NO_COLOR`), passes every chunk through
+/// verbatim with zero escape sequences.
+pub struct MarkdownStreamFormatter {
+    pal: AnsiPalette,
+    color: bool,
+    in_code_fence: bool,
+    fence_lang: String,
+    line_buf: String,
+}
+
+impl MarkdownStreamFormatter {
+    pub fn new(color: bool) -> Self {
+        Self {
+            pal: AnsiPalette::new(color),
+            color,
+            in_code_fence: false,
+            fence_lang: String::new(),
+            line_buf: String::new(),
+        }
+    }
+
+    fn format_complete_line(&mut self, line: &str) -> String {
+        let trimmed = line.trim_start();
+        if let Some(after_fence) = trimmed.strip_prefix("```") {
+            if !self.in_code_fence {
+                self.in_code_fence = true;
+                self.fence_lang = after_fence.trim().to_owned();
+                let label = if self.fence_lang.is_empty() {
+                    "code".to_owned()
+                } else {
+                    self.fence_lang.clone()
+                };
+                return format!(
+                    "{}┌─ {label} ─────────────────────────{}",
+                    self.pal.gray, self.pal.reset
+                );
+            } else {
+                self.in_code_fence = false;
+                self.fence_lang.clear();
+                return format!(
+                    "{}└──────────────────────────────────{}",
+                    self.pal.gray, self.pal.reset
+                );
+            }
+        }
+        if self.in_code_fence {
+            let highlighted = highlight_code_line(&self.fence_lang, line, &self.pal);
+            return format!("{}│{} {highlighted}", self.pal.gray, self.pal.reset);
+        }
+        if let Some(rest) = trimmed.strip_prefix("### ") {
+            return format!(
+                "{}{}{}{}",
+                self.pal.bold,
+                self.pal.cyan,
+                format_inline_markdown(rest, &self.pal),
+                self.pal.reset
+            );
+        }
+        if let Some(rest) = trimmed.strip_prefix("## ") {
+            return format!(
+                "{}{}{}{}",
+                self.pal.bold,
+                self.pal.blue,
+                format_inline_markdown(rest, &self.pal),
+                self.pal.reset
+            );
+        }
+        if let Some(rest) = trimmed.strip_prefix("# ") {
+            return format!(
+                "{}{}{}{}",
+                self.pal.bold,
+                self.pal.cyan,
+                format_inline_markdown(rest, &self.pal),
+                self.pal.reset
+            );
+        }
+        if let Some(rest) = trimmed.strip_prefix("> ") {
+            return format!(
+                "{}│ {}{}{}",
+                self.pal.gray,
+                self.pal.italic,
+                format_inline_markdown(rest, &self.pal),
+                self.pal.reset
+            );
+        }
+        let leading_ws = &line[..line.len() - trimmed.len()];
+        if let Some(rest) = trimmed
+            .strip_prefix("- ")
+            .or_else(|| trimmed.strip_prefix("* "))
+        {
+            return format!(
+                "{leading_ws}{}•{} {}",
+                self.pal.cyan,
+                self.pal.reset,
+                format_inline_markdown(rest, &self.pal)
+            );
+        }
+        format_inline_markdown(line, &self.pal)
+    }
+
+    pub fn push(&mut self, chunk: &str) -> String {
+        if !self.color {
+            return chunk.to_owned();
+        }
+        self.line_buf.push_str(chunk);
+        let mut out = String::new();
+        while let Some(nl_pos) = self.line_buf.find('\n') {
+            let line: String = self.line_buf.drain(..=nl_pos).collect();
+            let without_nl = line.trim_end_matches('\n').trim_end_matches('\r');
+            out.push_str(&self.format_complete_line(without_nl));
+            out.push('\n');
+        }
+        out
+    }
+
+    pub fn finish(&mut self) -> String {
+        if !self.color || self.line_buf.is_empty() {
+            return String::new();
+        }
+        let trailing = std::mem::take(&mut self.line_buf);
+        self.format_complete_line(trailing.trim_end_matches('\r'))
+    }
+}
+
+/// Colorize a unified diff (`git diff-tree -r -p` / `workspace_diff`) for TTY
+/// terminals while returning untouched plain text when `color == false`.
+pub fn render_colored_unified_diff(diff_text: &str, color: bool) -> String {
+    if !color {
+        return diff_text.to_owned();
+    }
+    let pal = AnsiPalette::new(true);
+    let mut out = String::with_capacity(diff_text.len() + 64);
+    for (idx, line) in diff_text.lines().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        if line.starts_with("diff --git ")
+            || line.starts_with("--- ")
+            || line.starts_with("+++ ")
+            || line.starts_with("# ")
+        {
+            out.push_str(pal.bold);
+            out.push_str(pal.cyan);
+            out.push_str(line);
+            out.push_str(pal.reset);
+        } else if line.starts_with("@@ ") {
+            out.push_str(pal.magenta);
+            out.push_str(line);
+            out.push_str(pal.reset);
+        } else if line.starts_with('+') {
+            out.push_str(pal.green);
+            out.push_str(line);
+            out.push_str(pal.reset);
+        } else if line.starts_with('-') {
+            out.push_str(pal.red);
+            out.push_str(line);
+            out.push_str(pal.reset);
+        } else {
+            out.push_str(pal.dim);
+            out.push_str(line);
+            out.push_str(pal.reset);
+        }
+    }
+    out
+}
+
+/// Render a colored inline unified diff preview for `edit_file` / `multi_edit` /
+/// `write_file` tool calls directly from their JSON arguments.
+pub fn render_edit_file_inline_diff(
+    tool_name: &str,
+    tool_args_json: &str,
+    color: bool,
+) -> Option<String> {
+    let val: Value = serde_json::from_str(tool_args_json).ok()?;
+    let pal = AnsiPalette::new(color);
+    let mut out = String::new();
+
+    if tool_name == "write_file" {
+        let path = val
+            .get("path")
+            .or_else(|| val.get("file_path"))
+            .and_then(Value::as_str)?;
+        let content = val.get("content").and_then(Value::as_str).unwrap_or("");
+        let line_count = content.lines().count();
+        out.push_str(&format!(
+            "  {}┌─ write {path} (+{line_count} lines){}\n",
+            pal.cyan, pal.reset
+        ));
+        for line in content.lines().take(12) {
+            out.push_str(&format!("  {}+ {line}{}\n", pal.green, pal.reset));
+        }
+        if line_count > 12 {
+            out.push_str(&format!(
+                "  {}… ({} more lines){}\n",
+                pal.gray,
+                line_count - 12,
+                pal.reset
+            ));
+        }
+        return Some(out);
+    }
+
+    if !matches!(tool_name, "edit_file" | "multi_edit") {
+        return None;
+    }
+
+    let default_path = val
+        .get("path")
+        .or_else(|| val.get("file_path"))
+        .and_then(Value::as_str)
+        .unwrap_or("file");
+
+    let mut hunks: Vec<(&str, &str, &str)> = Vec::new();
+    if let Some(edits) = val.get("edits").and_then(Value::as_array) {
+        for item in edits {
+            let p = item
+                .get("path")
+                .or_else(|| item.get("file_path"))
+                .and_then(Value::as_str)
+                .unwrap_or(default_path);
+            let old = item
+                .get("target")
+                .or_else(|| item.get("old_text"))
+                .or_else(|| item.get("old_string"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let new = item
+                .get("replacement")
+                .or_else(|| item.get("new_text"))
+                .or_else(|| item.get("new_string"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            hunks.push((p, old, new));
+        }
+    } else {
+        let old = val
+            .get("target")
+            .or_else(|| val.get("old_text"))
+            .or_else(|| val.get("old_string"))
+            .and_then(Value::as_str)?;
+        let new = val
+            .get("replacement")
+            .or_else(|| val.get("new_text"))
+            .or_else(|| val.get("new_string"))
+            .and_then(Value::as_str)?;
+        hunks.push((default_path, old, new));
+    }
+
+    if hunks.is_empty() {
+        return None;
+    }
+    for (path, old, new) in hunks {
+        out.push_str(&format!("  {}┌─ diff {path}{}\n", pal.cyan, pal.reset));
+        for line in old.lines() {
+            out.push_str(&format!("  {}- {line}{}\n", pal.red, pal.reset));
+        }
+        for line in new.lines() {
+            out.push_str(&format!("  {}+ {line}{}\n", pal.green, pal.reset));
+        }
+    }
+    Some(out)
+}
+
+// ── Session Telemetry & Compact Bottom Status Bar ────────────────────────────
+
+#[derive(Debug, Clone)]
+pub struct ChatStatusMetrics {
+    pub model: String,
+    pub reasoning: Option<String>,
+    pub context_window: u64,
+    pub last_prompt_tokens: u64,
+    pub total_prompt_tokens: u64,
+    pub total_completion_tokens: u64,
+    pub total_cache_read_tokens: u64,
+    pub total_cache_write_tokens: u64,
+    pub total_reasoning_tokens: u64,
+    pub total_cost_usd: f64,
+    pub rounds: u32,
+}
+
+impl ChatStatusMetrics {
+    pub fn new(model: String, reasoning: Option<String>, context_window: u64) -> Self {
+        Self {
+            model,
+            reasoning,
+            context_window: context_window.max(1),
+            last_prompt_tokens: 0,
+            total_prompt_tokens: 0,
+            total_completion_tokens: 0,
+            total_cache_read_tokens: 0,
+            total_cache_write_tokens: 0,
+            total_reasoning_tokens: 0,
+            total_cost_usd: 0.0,
+            rounds: 0,
+        }
+    }
+
+    pub fn record_raw_usage(&mut self, usage: &Value) {
+        if !usage.is_object() {
+            return;
+        }
+        let counts = extract_usage_counts(usage);
+        let cost = estimate_raw_usage_cost_usd(&self.model, usage);
+        if counts.input_tokens > 0 {
+            self.last_prompt_tokens = counts.input_tokens;
+        }
+        self.total_prompt_tokens = self.total_prompt_tokens.saturating_add(counts.input_tokens);
+        self.total_completion_tokens = self
+            .total_completion_tokens
+            .saturating_add(counts.output_tokens);
+        self.total_cache_read_tokens = self
+            .total_cache_read_tokens
+            .saturating_add(counts.cache_read_tokens);
+        self.total_cache_write_tokens = self
+            .total_cache_write_tokens
+            .saturating_add(counts.cache_write_tokens);
+        self.total_reasoning_tokens = self
+            .total_reasoning_tokens
+            .saturating_add(counts.thinking_tokens);
+        self.total_cost_usd += cost;
+        self.rounds = self.rounds.saturating_add(1);
+    }
+
+    pub fn record_round_usage_event(&mut self, event: &Value) {
+        if let Some(usage) = event.get("usage").filter(|v| v.is_object()) {
+            self.record_raw_usage(usage);
+            return;
+        }
+        let input = event
+            .get("inputTokens")
+            .or_else(|| event.get("prompt_tokens"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let output = event
+            .get("outputTokens")
+            .or_else(|| event.get("completion_tokens"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let cache_read = event
+            .get("cacheReadTokens")
+            .or_else(|| event.get("cache_read_tokens"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let cache_write = event
+            .get("cacheWriteTokens")
+            .or_else(|| event.get("cache_write_tokens"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let thinking = event
+            .get("thinkingTokens")
+            .or_else(|| event.get("reasoning_tokens"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let cost = event
+            .get("costUsd")
+            .or_else(|| event.get("cost_usd"))
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+        if input == 0 && output == 0 && cache_read == 0 && cost == 0.0 {
+            return;
+        }
+        if input > 0 {
+            self.last_prompt_tokens = input;
+        }
+        self.total_prompt_tokens = self.total_prompt_tokens.saturating_add(input);
+        self.total_completion_tokens = self.total_completion_tokens.saturating_add(output);
+        self.total_cache_read_tokens = self.total_cache_read_tokens.saturating_add(cache_read);
+        self.total_cache_write_tokens = self.total_cache_write_tokens.saturating_add(cache_write);
+        self.total_reasoning_tokens = self.total_reasoning_tokens.saturating_add(thinking);
+        self.total_cost_usd += cost;
+        self.rounds = self.rounds.saturating_add(1);
+    }
+
+    pub fn record_turn_totals(&mut self, totals: &TurnUsageTotals) {
+        if totals.rounds == 0 && totals.input_tokens == 0 && totals.output_tokens == 0 {
+            return;
+        }
+        if totals.input_tokens > 0 && self.last_prompt_tokens == 0 {
+            self.last_prompt_tokens = totals.input_tokens / u64::from(totals.rounds.max(1));
+        }
+        if self.rounds == 0 {
+            self.total_prompt_tokens = self.total_prompt_tokens.saturating_add(totals.input_tokens);
+            self.total_completion_tokens = self
+                .total_completion_tokens
+                .saturating_add(totals.output_tokens);
+            self.total_cache_read_tokens = self
+                .total_cache_read_tokens
+                .saturating_add(totals.cache_read_tokens);
+            self.total_cache_write_tokens = self
+                .total_cache_write_tokens
+                .saturating_add(totals.cache_write_tokens);
+            self.total_reasoning_tokens = self
+                .total_reasoning_tokens
+                .saturating_add(totals.thinking_tokens);
+            self.total_cost_usd += totals.estimated_cost_usd;
+            self.rounds = self.rounds.saturating_add(totals.rounds);
+        }
+    }
+
+    pub fn context_pct(&self, history_estimated_tokens: u64) -> f64 {
+        let active_tokens = if self.last_prompt_tokens > 0 {
+            self.last_prompt_tokens.max(history_estimated_tokens)
+        } else {
+            history_estimated_tokens
+        };
+        ((active_tokens as f64) / (self.context_window.max(1) as f64) * 100.0).clamp(0.0, 999.0)
+    }
+
+    pub fn cache_hit_pct(&self) -> f64 {
+        if self.total_prompt_tokens == 0 {
+            0.0
+        } else {
+            ((self.total_cache_read_tokens as f64) / (self.total_prompt_tokens as f64) * 100.0)
+                .clamp(0.0, 100.0)
+        }
+    }
+
+    pub fn format_status_bar(&self, history_estimated_tokens: u64, color: bool) -> String {
+        let pal = AnsiPalette::new(color);
+        let reasoning = self.reasoning.as_deref().unwrap_or("default");
+        let ctx_pct = self.context_pct(history_estimated_tokens);
+        let cache_pct = self.cache_hit_pct();
+        let ctx_color = if ctx_pct >= 80.0 {
+            pal.red
+        } else if ctx_pct >= 60.0 {
+            pal.yellow
+        } else {
+            pal.green
+        };
+        format!(
+            "{}[{}{}{} │ reasoning:{}{}{} │ ctx {}{:.0}%{} │ cache {}{:.0}%{} │ {}${:.4}{}]{}",
+            pal.gray,
+            pal.cyan,
+            self.model,
+            pal.gray,
+            pal.magenta,
+            reasoning,
+            pal.gray,
+            ctx_color,
+            ctx_pct,
+            pal.gray,
+            pal.green,
+            cache_pct,
+            pal.gray,
+            pal.yellow,
+            self.total_cost_usd,
+            pal.gray,
+            pal.reset,
+        )
+    }
+
+    pub fn format_cost_report(&self, history_estimated_tokens: u64) -> String {
+        format!(
+            "Session Cost & Usage\n  model:            {}\n  reasoning:        {}\n  rounds:           {}\n  prompt_tokens:    {} (cached: {} | {:.1}% hit)\n  cache_write:      {}\n  completion_tokens:{} (reasoning: {})\n  context_usage:    ~{:.1}% of {} window\n  estimated_cost:   ${:.6}",
+            self.model,
+            self.reasoning.as_deref().unwrap_or("default"),
+            self.rounds,
+            self.total_prompt_tokens,
+            self.total_cache_read_tokens,
+            self.cache_hit_pct(),
+            self.total_cache_write_tokens,
+            self.total_completion_tokens,
+            self.total_reasoning_tokens,
+            self.context_pct(history_estimated_tokens),
+            self.context_window,
+            self.total_cost_usd,
+        )
+    }
+}
+
+// ── Slash Command Menu & Fuzzy `@path` Workspace File Injection ──────────────
+
+#[derive(Debug, Clone, Copy)]
+pub struct SlashCommandSpec {
+    pub name: &'static str,
+    pub args: &'static str,
+    pub description: &'static str,
+}
+
+pub const SLASH_COMMANDS: &[SlashCommandSpec] = &[
+    SlashCommandSpec {
+        name: "/diff",
+        args: "[NODE [TO_NODE]]",
+        description: "Show real net workspace diff from a session node or checkpoint",
+    },
+    SlashCommandSpec {
+        name: "/rewind",
+        args: "<NODE>",
+        description: "Atomically restore workspace files and switch active session node",
+    },
+    SlashCommandSpec {
+        name: "/tree",
+        args: "[NODE] [--sync-workspace|--no-sync]",
+        description: "Display session tree or switch active branch (optionally syncing files)",
+    },
+    SlashCommandSpec {
+        name: "/compact",
+        args: "",
+        description: "Compact older history via tofu-compaction structured summary",
+    },
+    SlashCommandSpec {
+        name: "/model",
+        args: "[MODEL]",
+        description: "Show or switch active model",
+    },
+    SlashCommandSpec {
+        name: "/profile",
+        args: "[minimal|coding|full]",
+        description: "Show or switch tool profile",
+    },
+    SlashCommandSpec {
+        name: "/reasoning",
+        args: "[LEVEL|clear]",
+        description: "Show, switch, or clear reasoning effort",
+    },
+    SlashCommandSpec {
+        name: "/cost",
+        args: "",
+        description: "Show cumulative token usage, cache hit rate, context %, and cost",
+    },
+    SlashCommandSpec {
+        name: "/session",
+        args: "",
+        description: "Show session ID, JSONL path, active leaf, and checkpoint",
+    },
+    SlashCommandSpec {
+        name: "/clear",
+        args: "",
+        description: "Start a clean branch in the append-only session tree",
+    },
+    SlashCommandSpec {
+        name: "/help",
+        args: "",
+        description: "Show interactive commands and keybindings",
+    },
+    SlashCommandSpec {
+        name: "/exit",
+        args: "",
+        description: "Quit interactive chat",
+    },
+];
+
+pub fn complete_slash_commands(prefix: &str) -> Vec<&'static SlashCommandSpec> {
+    let trimmed = prefix.trim();
+    if !trimmed.starts_with('/') {
+        return Vec::new();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    SLASH_COMMANDS
+        .iter()
+        .filter(|spec| spec.name.starts_with(&lower))
+        .collect()
+}
+
+/// Collect workspace-relative file paths for `@path` fuzzy completion,
+/// preferring `git ls-files` inside Git repos (fast on FUSE mounts) and falling
+/// back to a bounded walk skipping `.git`/`target`/`node_modules`/`.venv`.
+pub fn collect_workspace_files(workspace: &Path) -> Vec<String> {
+    if workspace.join(".git").exists() {
+        if let Ok(out) = Command::new("git")
+            .current_dir(workspace)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .args(["ls-files", "--cached", "--others", "--exclude-standard"])
+            .output()
+        {
+            if out.status.success() {
+                let mut files: Vec<String> = String::from_utf8_lossy(&out.stdout)
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .map(str::to_owned)
+                    .collect();
+                files.sort();
+                files.dedup();
+                return files;
+            }
+        }
+    }
+    let mut out = Vec::new();
+    let mut stack = vec![workspace.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if matches!(
+                name,
+                ".git" | "target" | "node_modules" | ".venv" | "__pycache__"
+            ) {
+                continue;
+            }
+            if path.is_dir() {
+                stack.push(path);
+            } else if let Ok(rel) = path.strip_prefix(workspace) {
+                out.push(rel.to_string_lossy().replace('\\', "/"));
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Fuzzy-rank workspace paths matching `query` (exact basename > prefix >
+/// substring > subsequence).
+pub fn fuzzy_match_workspace_paths(query: &str, files: &[String]) -> Vec<String> {
+    let q = query.trim().trim_start_matches("./").to_ascii_lowercase();
+    if q.is_empty() {
+        return files.to_vec();
+    }
+    let mut scored: Vec<(u8, usize, &String)> = Vec::new();
+    for path in files {
+        let lower = path.to_ascii_lowercase();
+        let basename = lower.rsplit('/').next().unwrap_or(&lower);
+        if basename == q || lower == q {
+            scored.push((0, path.len(), path));
+        } else if basename.starts_with(&q) || lower.starts_with(&q) {
+            scored.push((1, path.len(), path));
+        } else if lower.contains(&q) {
+            scored.push((2, path.len(), path));
+        } else {
+            // Ordered subsequence match
+            let mut q_chars = q.chars();
+            let mut target = q_chars.next();
+            for ch in lower.chars() {
+                if Some(ch) == target {
+                    target = q_chars.next();
+                    if target.is_none() {
+                        break;
+                    }
+                }
+            }
+            if target.is_none() {
+                scored.push((3, path.len(), path));
+            }
+        }
+    }
+    scored.sort_by(|a, b| (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2)));
+    scored.into_iter().map(|(_, _, p)| p.clone()).collect()
+}
+
+/// Expand `@path/to/file` workspace references inside user input into confined
+/// `<attached_file path="...">` context blocks, returning `(expanded_prompt,
+/// attached_relative_paths)`. Email-like tokens (`foo@bar.com`) and escaping
+/// paths (`@../etc/passwd`, `@.git/config`) are safely ignored.
+pub fn expand_at_file_references(input: &str, workspace: &Path) -> (String, Vec<String>) {
+    let canonical_ws = fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+    let mut attached: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut blocks: Vec<String> = Vec::new();
+
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'@' && (i == 0 || bytes[i - 1].is_ascii_whitespace()) {
+            let start = i + 1;
+            let mut end = start;
+            while end < bytes.len()
+                && !bytes[end].is_ascii_whitespace()
+                && !matches!(bytes[end], b',' | b';' | b')' | b']' | b'}' | b'"' | b'\'')
+            {
+                end += 1;
+            }
+            let raw = input[start..end].trim_end_matches(['.', ':', '?', '!']);
+            if !raw.is_empty() && !raw.contains(".git") {
+                if let Ok(resolved) = resolve_confined_path(workspace, raw) {
+                    if resolved.is_file() {
+                        let rel = workspace_relative_display(&canonical_ws, &resolved);
+                        if !rel.contains(".git") && seen.insert(rel.clone()) {
+                            if let Ok(content) = fs::read_to_string(&resolved) {
+                                attached.push(rel.clone());
+                                blocks.push(format!(
+                                    "<attached_file path=\"{rel}\">\n{content}\n</attached_file>"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            i = end;
+            continue;
+        }
+        i += 1;
+    }
+
+    if blocks.is_empty() {
+        (input.to_owned(), attached)
+    } else {
+        (format!("{input}\n\n{}", blocks.join("\n\n")), attached)
+    }
+}
+
+// ── Streaming Event Sinks (NDJSON & Interactive TUI v2) ──────────────────────
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OutputMode {
     Text,
@@ -140,12 +1201,14 @@ enum OutputMode {
 /// Real-time structured NDJSON event sink for `tofu run --mode json`.
 struct NdjsonEventSink {
     out: Mutex<io::Stdout>,
+    seen_tool_ends: Mutex<HashSet<String>>,
 }
 
 impl NdjsonEventSink {
     fn new() -> Self {
         Self {
             out: Mutex::new(io::stdout()),
+            seen_tool_ends: Mutex::new(HashSet::new()),
         }
     }
 
@@ -163,20 +1226,32 @@ impl EventSink for NdjsonEventSink {
         let ev_type = event.get("type").and_then(Value::as_str).unwrap_or("event");
         let mapped = match ev_type {
             "delta" | "content_delta" => {
-                let text = event
-                    .get("content")
-                    .or_else(|| event.get("delta"))
-                    .or_else(|| event.get("text"))
+                if let Some(think) = event
+                    .get("thinking")
                     .and_then(Value::as_str)
-                    .unwrap_or("");
-                if text.is_empty() {
-                    return;
+                    .filter(|s| !s.is_empty())
+                {
+                    json!({
+                        "type": "thinking_delta",
+                        "timestamp": utc_rfc3339_now(),
+                        "text": think,
+                    })
+                } else {
+                    let text = event
+                        .get("content")
+                        .or_else(|| event.get("delta"))
+                        .or_else(|| event.get("text"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if text.is_empty() {
+                        return;
+                    }
+                    json!({
+                        "type": "delta",
+                        "timestamp": utc_rfc3339_now(),
+                        "text": text,
+                    })
                 }
-                json!({
-                    "type": "delta",
-                    "timestamp": utc_rfc3339_now(),
-                    "text": text,
-                })
             }
             "thinking" | "thinking_delta" => {
                 let text = event
@@ -210,27 +1285,37 @@ impl EventSink for NdjsonEventSink {
                     .unwrap_or(Value::Null),
                 "query": event.get("query").cloned().unwrap_or(Value::Null),
             }),
-            "tool_end" | "tool_result" => json!({
-                "type": "tool_end",
-                "timestamp": utc_rfc3339_now(),
-                "tool": event
-                    .get("toolName")
-                    .or_else(|| event.get("tool"))
-                    .or_else(|| event.get("name"))
-                    .cloned()
-                    .unwrap_or(Value::Null),
-                "call_id": event
+            "tool_end" | "tool_result" | "tool_complete" => {
+                let call_id_val = event
                     .get("toolCallId")
                     .or_else(|| event.get("call_id"))
                     .cloned()
-                    .unwrap_or(Value::Null),
-                "is_error": event
-                    .get("isError")
-                    .or_else(|| event.get("is_error"))
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
-            }),
-            "round_usage" => json!({
+                    .unwrap_or(Value::Null);
+                if let Some(cid) = call_id_val.as_str().filter(|s| !s.is_empty()) {
+                    if let Ok(mut seen) = self.seen_tool_ends.lock() {
+                        if !seen.insert(cid.to_owned()) {
+                            return;
+                        }
+                    }
+                }
+                json!({
+                    "type": "tool_end",
+                    "timestamp": utc_rfc3339_now(),
+                    "tool": event
+                        .get("toolName")
+                        .or_else(|| event.get("tool"))
+                        .or_else(|| event.get("name"))
+                        .cloned()
+                        .unwrap_or(Value::Null),
+                    "call_id": call_id_val,
+                    "is_error": event
+                        .get("isError")
+                        .or_else(|| event.get("is_error"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                })
+            }
+            "round_usage" | "usage" => json!({
                 "type": "usage",
                 "timestamp": utc_rfc3339_now(),
                 "usage": event.get("usage").cloned().unwrap_or_else(|| event.clone()),
@@ -241,26 +1326,138 @@ impl EventSink for NdjsonEventSink {
     }
 }
 
-/// Real-time terminal streaming sink for `tofu run --mode text` and `tofu chat`.
-struct TerminalTextSink {
-    streamed_any_text: AtomicBool,
-    show_tools_stderr: bool,
+struct ActiveToolInfo {
+    name: String,
+    query: String,
+    args_json: String,
+    started_at: Instant,
 }
 
-impl TerminalTextSink {
-    fn new(show_tools_stderr: bool) -> Self {
+struct TuiStreamInner {
+    md: MarkdownStreamFormatter,
+    pal: AnsiPalette,
+    color: bool,
+    is_tty: bool,
+    show_tools: bool,
+    streamed_any_text: bool,
+    active_tools: HashMap<String, ActiveToolInfo>,
+    completed_ids: HashSet<String>,
+    spinner_stop: Option<Arc<AtomicBool>>,
+    spinner_handle: Option<thread::JoinHandle<()>>,
+    approval_paused: Arc<AtomicBool>,
+}
+
+impl TuiStreamInner {
+    fn stop_spinner(&mut self) {
+        if let Some(flag) = self.spinner_stop.take() {
+            flag.store(true, Ordering::Release);
+        }
+        if let Some(handle) = self.spinner_handle.take() {
+            let _ = handle.join();
+        }
+        if self.is_tty {
+            let mut err = io::stderr();
+            let _ = write!(err, "\r\x1b[2K");
+            let _ = err.flush();
+        }
+    }
+
+    fn start_spinner(&mut self, label: String, started_at: Instant) {
+        self.stop_spinner();
+        if !self.is_tty || !self.show_tools {
+            return;
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let paused_bg = Arc::clone(&self.approval_paused);
+        let pal = self.pal;
+        let handle = thread::spawn(move || {
+            const FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+            let mut idx = 0usize;
+            while !stop_bg.load(Ordering::Acquire) {
+                if !paused_bg.load(Ordering::Acquire) {
+                    let elapsed = started_at.elapsed().as_secs_f64();
+                    let frame = FRAMES[idx % FRAMES.len()];
+                    idx = idx.wrapping_add(1);
+                    let mut err = io::stderr();
+                    let _ = write!(
+                        err,
+                        "\r\x1b[2K{}{frame}{} {label} {}({elapsed:.1}s){}",
+                        pal.cyan, pal.reset, pal.gray, pal.reset
+                    );
+                    let _ = err.flush();
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+        });
+        self.spinner_stop = Some(stop);
+        self.spinner_handle = Some(handle);
+    }
+
+    fn flush_markdown_tail(&mut self) {
+        let tail = self.md.finish();
+        if !tail.is_empty() {
+            let mut out = io::stdout();
+            let _ = out.write_all(tail.as_bytes());
+            let _ = out.flush();
+        }
+    }
+}
+
+/// Real-time streaming terminal renderer for `tofu chat` (TUI v2) and `tofu run --mode text`.
+struct TuiStreamSink {
+    inner: Mutex<TuiStreamInner>,
+    status: Option<Arc<Mutex<ChatStatusMetrics>>>,
+}
+
+impl TuiStreamSink {
+    fn new(
+        show_tools: bool,
+        is_tty: bool,
+        color: bool,
+        status: Option<Arc<Mutex<ChatStatusMetrics>>>,
+        approval_paused: Arc<AtomicBool>,
+    ) -> Self {
         Self {
-            streamed_any_text: AtomicBool::new(false),
-            show_tools_stderr,
+            inner: Mutex::new(TuiStreamInner {
+                md: MarkdownStreamFormatter::new(color),
+                pal: AnsiPalette::new(color),
+                color,
+                is_tty,
+                show_tools,
+                streamed_any_text: false,
+                active_tools: HashMap::new(),
+                completed_ids: HashSet::new(),
+                spinner_stop: None,
+                spinner_handle: None,
+                approval_paused,
+            }),
+            status,
         }
     }
 
     fn streamed_text(&self) -> bool {
-        self.streamed_any_text.load(Ordering::Relaxed)
+        self.inner
+            .lock()
+            .map(|g| g.streamed_any_text)
+            .unwrap_or(false)
+    }
+
+    fn finish(&self) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.stop_spinner();
+            guard.flush_markdown_tail();
+        }
     }
 }
 
-impl EventSink for TerminalTextSink {
+impl Drop for TuiStreamSink {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
+impl EventSink for TuiStreamSink {
     fn publish(&self, event: &Value) {
         let ev_type = event.get("type").and_then(Value::as_str).unwrap_or("");
         match ev_type {
@@ -272,29 +1469,173 @@ impl EventSink for TerminalTextSink {
                     .and_then(Value::as_str)
                 {
                     if !text.is_empty() {
-                        self.streamed_any_text.store(true, Ordering::Relaxed);
-                        let mut out = io::stdout();
-                        let _ = out.write_all(text.as_bytes());
-                        let _ = out.flush();
+                        if let Ok(mut guard) = self.inner.lock() {
+                            guard.stop_spinner();
+                            guard.streamed_any_text = true;
+                            let formatted = guard.md.push(text);
+                            if !formatted.is_empty() {
+                                let mut out = io::stdout();
+                                let _ = out.write_all(formatted.as_bytes());
+                                let _ = out.flush();
+                            }
+                        }
                     }
                 }
             }
-            "tool_start" if self.show_tools_stderr => {
-                let tool = event
-                    .get("toolName")
-                    .or_else(|| event.get("tool"))
-                    .or_else(|| event.get("name"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("tool");
-                let query = event.get("query").and_then(Value::as_str).unwrap_or("");
-                let mut err = io::stderr();
-                if query.is_empty() {
-                    let _ = writeln!(err, "\n[{tool}]");
-                } else {
-                    let clipped: String = query.chars().take(120).collect();
-                    let _ = writeln!(err, "\n[{tool}: {clipped}]");
+            "tool_start" => {
+                if let Ok(mut guard) = self.inner.lock() {
+                    if !guard.show_tools {
+                        return;
+                    }
+                    guard.flush_markdown_tail();
+                    let call_id = event
+                        .get("toolCallId")
+                        .or_else(|| event.get("call_id"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    let tool = event
+                        .get("toolName")
+                        .or_else(|| event.get("tool"))
+                        .or_else(|| event.get("name"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("tool")
+                        .to_owned();
+                    let query = event
+                        .get("query")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    let args_json = event
+                        .get("toolArgs")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    let started_at = Instant::now();
+                    let clipped_query: String = query.chars().take(96).collect();
+                    let label = if clipped_query.is_empty() {
+                        tool.clone()
+                    } else {
+                        format!("{tool} {clipped_query}")
+                    };
+                    if !call_id.is_empty() {
+                        guard.active_tools.insert(
+                            call_id,
+                            ActiveToolInfo {
+                                name: tool.clone(),
+                                query: clipped_query.clone(),
+                                args_json,
+                                started_at,
+                            },
+                        );
+                    }
+                    if guard.is_tty {
+                        guard.start_spinner(label, started_at);
+                    } else {
+                        let mut err = io::stderr();
+                        if clipped_query.is_empty() {
+                            let _ = writeln!(err, "\n[{tool}]");
+                        } else {
+                            let _ = writeln!(err, "\n[{tool}: {clipped_query}]");
+                        }
+                        let _ = err.flush();
+                    }
                 }
-                let _ = err.flush();
+            }
+            "tool_complete" | "tool_end" => {
+                if let Ok(mut guard) = self.inner.lock() {
+                    if !guard.show_tools {
+                        return;
+                    }
+                    let call_id = event
+                        .get("toolCallId")
+                        .or_else(|| event.get("call_id"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    if !call_id.is_empty() && !guard.completed_ids.insert(call_id.clone()) {
+                        return;
+                    }
+                    guard.stop_spinner();
+                    let info = if !call_id.is_empty() {
+                        guard.active_tools.remove(&call_id)
+                    } else {
+                        None
+                    };
+                    let tool = event
+                        .get("toolName")
+                        .or_else(|| event.get("tool"))
+                        .or_else(|| event.get("name"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                        .or_else(|| info.as_ref().map(|i| i.name.clone()))
+                        .unwrap_or_else(|| "tool".to_owned());
+                    let query = info
+                        .as_ref()
+                        .map(|i| i.query.clone())
+                        .or_else(|| {
+                            event
+                                .get("query")
+                                .and_then(Value::as_str)
+                                .map(|s| s.chars().take(96).collect())
+                        })
+                        .unwrap_or_default();
+                    let is_error = event
+                        .get("isError")
+                        .or_else(|| event.get("is_error"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let elapsed_s = match (
+                        event.get("tStart").and_then(Value::as_f64),
+                        event.get("tEnd").and_then(Value::as_f64),
+                    ) {
+                        (Some(s), Some(e)) if e >= s => (e - s) / 1000.0,
+                        _ => info
+                            .as_ref()
+                            .map_or(0.0, |i| i.started_at.elapsed().as_secs_f64()),
+                    };
+                    let pal = guard.pal;
+                    let (icon, icon_color) = if is_error {
+                        ("✗", pal.red)
+                    } else {
+                        ("✓", pal.green)
+                    };
+                    let mut err = io::stderr();
+                    if query.is_empty() {
+                        let _ = writeln!(
+                            err,
+                            "{icon_color}{icon}{} {}{tool}{} {}({elapsed_s:.2}s){}",
+                            pal.reset, pal.bold, pal.reset, pal.gray, pal.reset
+                        );
+                    } else {
+                        let _ = writeln!(
+                            err,
+                            "{icon_color}{icon}{} {}{tool}{} {query} {}({elapsed_s:.2}s){}",
+                            pal.reset, pal.bold, pal.reset, pal.gray, pal.reset
+                        );
+                    }
+                    if !is_error {
+                        if let Some(args_json) = info
+                            .as_ref()
+                            .map(|i| i.args_json.as_str())
+                            .filter(|s| !s.is_empty())
+                        {
+                            if let Some(diff_preview) =
+                                render_edit_file_inline_diff(&tool, args_json, guard.color)
+                            {
+                                let _ = write!(err, "{diff_preview}");
+                            }
+                        }
+                    }
+                    let _ = err.flush();
+                }
+            }
+            "round_usage" | "usage" => {
+                if let Some(status) = &self.status {
+                    if let Ok(mut metrics) = status.lock() {
+                        metrics.record_round_usage_event(event);
+                    }
+                }
             }
             _ => {}
         }
@@ -305,10 +1646,11 @@ impl EventSink for TerminalTextSink {
 struct TerminalApprovalGate {
     always_allow: AtomicBool,
     require_tools: HashSet<String>,
+    approval_paused: Arc<AtomicBool>,
 }
 
 impl TerminalApprovalGate {
-    fn new() -> Self {
+    fn new(approval_paused: Arc<AtomicBool>) -> Self {
         let require_tools: HashSet<String> = [
             "write_file",
             "edit_file",
@@ -324,6 +1666,7 @@ impl TerminalApprovalGate {
         Self {
             always_allow: AtomicBool::new(false),
             require_tools,
+            approval_paused,
         }
     }
 }
@@ -345,31 +1688,777 @@ impl ApprovalGatePort for TerminalApprovalGate {
         if self.always_allow.load(Ordering::Relaxed) {
             return ApprovalDecision::Approved;
         }
-        let preview: String = call.arguments.chars().take(180).collect();
-        let mut err = io::stderr();
-        let _ = write!(
-            err,
-            "\nApprove `{}` ({preview})? [y/N/a(lways)]: ",
-            call.name
-        );
-        let _ = err.flush();
-        let mut line = String::new();
-        if io::stdin().read_line(&mut line).is_err() {
-            return ApprovalDecision::Denied("interactive approval stdin closed".into());
-        }
-        if cancel.is_cancelled() {
-            return ApprovalDecision::Cancelled;
-        }
-        match line.trim().to_ascii_lowercase().as_str() {
-            "y" | "yes" => ApprovalDecision::Approved,
-            "a" | "always" => {
-                self.always_allow.store(true, Ordering::Relaxed);
-                ApprovalDecision::Approved
+        self.approval_paused.store(true, Ordering::Release);
+        let decision = (|| {
+            let preview: String = call.arguments.chars().take(180).collect();
+            let mut err = io::stderr();
+            let _ = write!(
+                err,
+                "\r\x1b[2K\nApprove `{}` ({preview})? [y/N/a(lways)]: ",
+                call.name
+            );
+            let _ = err.flush();
+            let mut line = String::new();
+            if io::stdin().read_line(&mut line).is_err() {
+                return ApprovalDecision::Denied("interactive approval stdin closed".into());
             }
-            _ => ApprovalDecision::Denied(format!("User denied `{}`", call.name)),
+            if cancel.is_cancelled() {
+                return ApprovalDecision::Cancelled;
+            }
+            match line.trim().to_ascii_lowercase().as_str() {
+                "y" | "yes" => ApprovalDecision::Approved,
+                "a" | "always" => {
+                    self.always_allow.store(true, Ordering::Relaxed);
+                    ApprovalDecision::Approved
+                }
+                _ => ApprovalDecision::Denied(format!("User denied `{}`", call.name)),
+            }
+        })();
+        self.approval_paused.store(false, Ordering::Release);
+        decision
+    }
+}
+
+// ── POSIX Raw-Mode Interactive Editor & Turn Escape Watcher ──────────────────
+
+#[cfg(unix)]
+struct RawModeGuard {
+    fd: libc::c_int,
+    original: libc::termios,
+    bracketed_paste: bool,
+}
+
+#[cfg(unix)]
+impl RawModeGuard {
+    fn enter(keep_isig: bool, bracketed_paste: bool) -> io::Result<Self> {
+        let fd = libc::STDIN_FILENO;
+        let mut original: libc::termios = unsafe { std::mem::zeroed() };
+        if unsafe { libc::tcgetattr(fd, &mut original) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut raw = original;
+        raw.c_lflag &= !(libc::ICANON | libc::ECHO | libc::IEXTEN);
+        if !keep_isig {
+            raw.c_lflag &= !libc::ISIG;
+        }
+        raw.c_iflag &= !(libc::IXON | libc::ICRNL);
+        raw.c_cc[libc::VMIN] = 1;
+        raw.c_cc[libc::VTIME] = 0;
+        if unsafe { libc::tcsetattr(fd, libc::TCSAFLUSH, &raw) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if bracketed_paste {
+            let mut err = io::stderr();
+            let _ = err.write_all(b"\x1b[?2004h");
+            let _ = err.flush();
+        }
+        Ok(Self {
+            fd,
+            original,
+            bracketed_paste,
+        })
+    }
+}
+
+#[cfg(unix)]
+impl Drop for RawModeGuard {
+    fn drop(&mut self) {
+        if self.bracketed_paste {
+            let mut err = io::stderr();
+            let _ = err.write_all(b"\x1b[?2004l");
+            let _ = err.flush();
+        }
+        unsafe {
+            let _ = libc::tcsetattr(self.fd, libc::TCSAFLUSH, &self.original);
         }
     }
 }
+
+/// Watches for `Esc` (or `Ctrl-C`) during an active TTY turn without blocking
+/// stdin permanently, cancelling only the single active turn's [`CancelToken`].
+struct TurnEscCancelGuard {
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl TurnEscCancelGuard {
+    fn start(
+        is_tty: bool,
+        cancel: &CancelToken,
+        approval_paused: Arc<AtomicBool>,
+        has_approval_gate: bool,
+    ) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        #[cfg(unix)]
+        if is_tty && !has_approval_gate {
+            let stop_bg = Arc::clone(&stop);
+            let cancel_bg = cancel.clone();
+            let paused_bg = approval_paused;
+            let handle = thread::spawn(move || {
+                let Ok(_raw) = RawModeGuard::enter(true, false) else {
+                    return;
+                };
+                let mut pfd = libc::pollfd {
+                    fd: libc::STDIN_FILENO,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let mut byte = [0u8; 1];
+                while !stop_bg.load(Ordering::Acquire) && !cancel_bg.is_cancelled() {
+                    if paused_bg.load(Ordering::Acquire) {
+                        thread::sleep(Duration::from_millis(50));
+                        continue;
+                    }
+                    let rc = unsafe { libc::poll(&mut pfd, 1, 50) };
+                    if rc > 0 && (pfd.revents & libc::POLLIN) != 0 {
+                        let n =
+                            unsafe { libc::read(libc::STDIN_FILENO, byte.as_mut_ptr().cast(), 1) };
+                        if n == 1 {
+                            match byte[0] {
+                                0x03 => {
+                                    cancel_bg.cancel("sigint");
+                                    break;
+                                }
+                                0x1b => {
+                                    // Bare Esc cancels the current turn; drain
+                                    // any trailing escape sequence bytes if present.
+                                    let mut extra = [0u8; 8];
+                                    let more = unsafe { libc::poll(&mut pfd, 1, 15) };
+                                    if more > 0 && (pfd.revents & libc::POLLIN) != 0 {
+                                        let _ = unsafe {
+                                            libc::read(
+                                                libc::STDIN_FILENO,
+                                                extra.as_mut_ptr().cast(),
+                                                extra.len(),
+                                            )
+                                        };
+                                    } else {
+                                        cancel_bg.cancel("escape");
+                                        break;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            });
+            return Self {
+                stop,
+                handle: Some(handle),
+            };
+        }
+        #[cfg(not(unix))]
+        let _ = (is_tty, cancel, approval_paused, has_approval_gate);
+        Self { stop, handle: None }
+    }
+}
+
+impl Drop for TurnEscCancelGuard {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum EditorEvent {
+    Submit(String),
+    Eof,
+    DoubleCtrlC,
+}
+
+struct TuiInputEditor {
+    history: Vec<String>,
+    idle_ctrl_c_armed: bool,
+    workspace: PathBuf,
+    color: bool,
+}
+
+impl TuiInputEditor {
+    fn new(workspace: PathBuf, color: bool) -> Self {
+        Self {
+            history: Vec::new(),
+            idle_ctrl_c_armed: false,
+            workspace,
+            color,
+        }
+    }
+
+    fn record_history(&mut self, entry: &str) {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if self.history.last().map(String::as_str) != Some(trimmed) {
+            self.history.push(trimmed.to_owned());
+        }
+    }
+
+    #[cfg(unix)]
+    fn read_tty_input(&mut self, status_line: &str) -> io::Result<EditorEvent> {
+        let _raw = RawModeGuard::enter(false, true)?;
+        let pal = AnsiPalette::new(self.color);
+        let mut buf = String::new();
+        let mut cursor = 0usize;
+        let mut hist_pos: Option<usize> = None;
+        let mut saved_draft = String::new();
+        let mut completion_hint = String::new();
+        let mut in_paste = false;
+        let mut workspace_files_cache: Option<Vec<String>> = None;
+
+        let render =
+            |buf: &str, cursor: usize, hint: &str, status_line: &str, prev_lines: &mut usize| {
+                let mut err = io::stderr();
+                if *prev_lines > 0 {
+                    let _ = write!(err, "\x1b[{}A", *prev_lines);
+                }
+                let _ = write!(err, "\r\x1b[J");
+                let mut lines_drawn = 0usize;
+                if !status_line.is_empty() {
+                    let _ = write!(err, "{status_line}\r\n");
+                    lines_drawn += 1;
+                }
+                let prompt_prefix = format!("{}{}>{} ", pal.bold, pal.cyan, pal.reset);
+                let cont_prefix = format!("{}…{} ", pal.gray, pal.reset);
+                let display_lines: Vec<&str> = buf.split('\n').collect();
+                for (idx, line) in display_lines.iter().enumerate() {
+                    if idx == 0 {
+                        let _ = write!(err, "{prompt_prefix}{line}");
+                    } else {
+                        let _ = write!(err, "\r\n{cont_prefix}{line}");
+                        lines_drawn += 1;
+                    }
+                }
+                if !hint.is_empty() {
+                    for hline in hint.lines() {
+                        let _ = write!(err, "\r\n{}{hline}{}", pal.gray, pal.reset);
+                        lines_drawn += 1;
+                    }
+                }
+                // Move cursor back to the editing line/column if hint or trailing lines exist
+                let before_cursor = &buf[..cursor.min(buf.len())];
+                let cursor_line = before_cursor.matches('\n').count();
+                let cursor_col = before_cursor
+                    .rsplit('\n')
+                    .next()
+                    .map(|s| s.chars().count())
+                    .unwrap_or(0);
+                let hint_lines = if hint.is_empty() {
+                    0
+                } else {
+                    hint.lines().count()
+                };
+                let total_edit_lines = display_lines.len().saturating_sub(1);
+                let move_up = (total_edit_lines - cursor_line) + hint_lines;
+                if move_up > 0 {
+                    let _ = write!(err, "\x1b[{move_up}A");
+                }
+                let col_offset = 2 + cursor_col;
+                let _ = write!(err, "\r");
+                if col_offset > 0 {
+                    let _ = write!(err, "\x1b[{col_offset}C");
+                }
+                let _ = err.flush();
+                *prev_lines = lines_drawn.saturating_sub(move_up);
+            };
+
+        let mut prev_lines = 0usize;
+        {
+            let mut err = io::stderr();
+            let _ = write!(err, "\r\n");
+            let _ = err.flush();
+        }
+        render(&buf, cursor, &completion_hint, status_line, &mut prev_lines);
+
+        let mut stdin = io::stdin();
+        let mut byte_buf = [0u8; 1];
+        loop {
+            if stdin.read(&mut byte_buf)? == 0 {
+                let mut err = io::stderr();
+                let _ = write!(err, "\r\n");
+                let _ = err.flush();
+                return Ok(EditorEvent::Eof);
+            }
+            let b = byte_buf[0];
+
+            // Handle Ctrl-C
+            if b == 0x03 {
+                if !buf.is_empty() {
+                    buf.clear();
+                    cursor = 0;
+                    completion_hint.clear();
+                    self.idle_ctrl_c_armed = false;
+                    render(&buf, cursor, &completion_hint, status_line, &mut prev_lines);
+                    continue;
+                }
+                if self.idle_ctrl_c_armed {
+                    let mut err = io::stderr();
+                    let _ = write!(err, "\r\n");
+                    let _ = err.flush();
+                    return Ok(EditorEvent::DoubleCtrlC);
+                }
+                self.idle_ctrl_c_armed = true;
+                completion_hint = "Press Ctrl-C again (or /exit) to quit.".to_owned();
+                render(&buf, cursor, &completion_hint, status_line, &mut prev_lines);
+                continue;
+            }
+            self.idle_ctrl_c_armed = false;
+
+            // Ctrl-D on empty buffer exits cleanly
+            if b == 0x04 && buf.is_empty() {
+                let mut err = io::stderr();
+                let _ = write!(err, "\r\n");
+                let _ = err.flush();
+                return Ok(EditorEvent::Eof);
+            }
+
+            // Ctrl-J inserts newline (multiline editing)
+            if b == 0x0a {
+                buf.insert(cursor, '\n');
+                cursor += 1;
+                completion_hint.clear();
+                render(&buf, cursor, &completion_hint, status_line, &mut prev_lines);
+                continue;
+            }
+
+            // Enter (\r): submit unless inside bracketed paste or backslash continuation
+            if b == 0x0d {
+                if in_paste {
+                    buf.insert(cursor, '\n');
+                    cursor += 1;
+                    render(&buf, cursor, &completion_hint, status_line, &mut prev_lines);
+                    continue;
+                }
+                if buf.ends_with('\\') && cursor == buf.len() {
+                    buf.pop();
+                    cursor = cursor.saturating_sub(1);
+                    buf.insert(cursor, '\n');
+                    cursor += 1;
+                    completion_hint.clear();
+                    render(&buf, cursor, &completion_hint, status_line, &mut prev_lines);
+                    continue;
+                }
+                completion_hint.clear();
+                render(&buf, buf.len(), "", status_line, &mut prev_lines);
+                let mut err = io::stderr();
+                let _ = write!(err, "\r\n");
+                let _ = err.flush();
+                return Ok(EditorEvent::Submit(buf));
+            }
+
+            // Backspace (0x7f / 0x08)
+            if b == 0x7f || b == 0x08 {
+                if cursor > 0 {
+                    let prev_char_start = buf[..cursor]
+                        .char_indices()
+                        .next_back()
+                        .map(|(i, _)| i)
+                        .unwrap_or(0);
+                    buf.drain(prev_char_start..cursor);
+                    cursor = prev_char_start;
+                }
+                completion_hint.clear();
+                render(&buf, cursor, &completion_hint, status_line, &mut prev_lines);
+                continue;
+            }
+
+            // Ctrl-A (Home), Ctrl-E (End), Ctrl-U (clear line), Ctrl-K (kill to end), Ctrl-W (kill word)
+            if b == 0x01 {
+                cursor = buf[..cursor].rfind('\n').map_or(0, |p| p + 1);
+                render(&buf, cursor, &completion_hint, status_line, &mut prev_lines);
+                continue;
+            }
+            if b == 0x05 {
+                cursor = buf[cursor..]
+                    .find('\n')
+                    .map_or(buf.len(), |rel| cursor + rel);
+                render(&buf, cursor, &completion_hint, status_line, &mut prev_lines);
+                continue;
+            }
+            if b == 0x15 {
+                let line_start = buf[..cursor].rfind('\n').map_or(0, |p| p + 1);
+                buf.drain(line_start..cursor);
+                cursor = line_start;
+                completion_hint.clear();
+                render(&buf, cursor, &completion_hint, status_line, &mut prev_lines);
+                continue;
+            }
+            if b == 0x0b {
+                let line_end = buf[cursor..]
+                    .find('\n')
+                    .map_or(buf.len(), |rel| cursor + rel);
+                buf.drain(cursor..line_end);
+                completion_hint.clear();
+                render(&buf, cursor, &completion_hint, status_line, &mut prev_lines);
+                continue;
+            }
+            if b == 0x17 {
+                if cursor > 0 {
+                    let mut start = cursor;
+                    while start > 0 && buf.as_bytes()[start - 1].is_ascii_whitespace() {
+                        start -= 1;
+                    }
+                    while start > 0 && !buf.as_bytes()[start - 1].is_ascii_whitespace() {
+                        start -= 1;
+                    }
+                    buf.drain(start..cursor);
+                    cursor = start;
+                }
+                completion_hint.clear();
+                render(&buf, cursor, &completion_hint, status_line, &mut prev_lines);
+                continue;
+            }
+
+            // Tab completion (`/` slash commands & `@path` fuzzy workspace files)
+            if b == b'\t' {
+                let before = &buf[..cursor];
+                if before.starts_with('/') && !before.contains(char::is_whitespace) {
+                    let matches = complete_slash_commands(before);
+                    if matches.len() == 1 {
+                        let completed = format!("{} ", matches[0].name);
+                        buf.replace_range(..cursor, &completed);
+                        cursor = completed.len();
+                        completion_hint.clear();
+                    } else if !matches.is_empty() {
+                        completion_hint = matches
+                            .iter()
+                            .map(|m| {
+                                if m.args.is_empty() {
+                                    format!("  {}  — {}", m.name, m.description)
+                                } else {
+                                    format!("  {} {}  — {}", m.name, m.args, m.description)
+                                }
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                    }
+                } else if let Some(at_pos) = before.rfind('@') {
+                    let valid_boundary =
+                        at_pos == 0 || before.as_bytes()[at_pos - 1].is_ascii_whitespace();
+                    let query = &before[at_pos + 1..];
+                    if valid_boundary && !query.contains(char::is_whitespace) {
+                        let files = workspace_files_cache
+                            .get_or_insert_with(|| collect_workspace_files(&self.workspace));
+                        let matches = fuzzy_match_workspace_paths(query, files);
+                        if matches.len() == 1 {
+                            let replacement = format!("@{} ", matches[0]);
+                            buf.replace_range(at_pos..cursor, &replacement);
+                            cursor = at_pos + replacement.len();
+                            completion_hint.clear();
+                        } else if !matches.is_empty() {
+                            let replacement = format!("@{}", matches[0]);
+                            buf.replace_range(at_pos..cursor, &replacement);
+                            cursor = at_pos + replacement.len();
+                            completion_hint = matches
+                                .iter()
+                                .take(8)
+                                .map(|p| format!("  @{p}"))
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                        }
+                    }
+                }
+                render(&buf, cursor, &completion_hint, status_line, &mut prev_lines);
+                continue;
+            }
+
+            // Escape sequences (Arrows, Alt+Enter, Shift+Enter CSI-u, Bracketed Paste, Delete)
+            if b == 0x1b {
+                let mut pfd = libc::pollfd {
+                    fd: libc::STDIN_FILENO,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let ready = unsafe { libc::poll(&mut pfd, 1, 25) };
+                if ready <= 0 {
+                    completion_hint.clear();
+                    render(&buf, cursor, &completion_hint, status_line, &mut prev_lines);
+                    continue;
+                }
+                let mut next = [0u8; 1];
+                if stdin.read(&mut next)? == 0 {
+                    continue;
+                }
+                if next[0] == b'\r' || next[0] == b'\n' {
+                    // Alt+Enter -> newline
+                    buf.insert(cursor, '\n');
+                    cursor += 1;
+                    completion_hint.clear();
+                    render(&buf, cursor, &completion_hint, status_line, &mut prev_lines);
+                    continue;
+                }
+                if next[0] == b'[' {
+                    let mut seq = Vec::new();
+                    for _ in 0..12 {
+                        let mut ch = [0u8; 1];
+                        if stdin.read(&mut ch)? == 0 {
+                            break;
+                        }
+                        seq.push(ch[0]);
+                        if ch[0].is_ascii_alphabetic() || ch[0] == b'~' {
+                            break;
+                        }
+                    }
+                    match seq.as_slice() {
+                        b"200~" => {
+                            in_paste = true;
+                        }
+                        b"201~" => {
+                            in_paste = false;
+                        }
+                        b"13;2u" | b"13;5u" => {
+                            // Shift+Enter / Ctrl+Enter -> newline
+                            buf.insert(cursor, '\n');
+                            cursor += 1;
+                        }
+                        b"A" => {
+                            // Up arrow: history navigation
+                            if !self.history.is_empty() {
+                                match hist_pos {
+                                    None => {
+                                        saved_draft = buf.clone();
+                                        let idx = self.history.len() - 1;
+                                        hist_pos = Some(idx);
+                                        buf = self.history[idx].clone();
+                                        cursor = buf.len();
+                                    }
+                                    Some(idx) if idx > 0 => {
+                                        let next_idx = idx - 1;
+                                        hist_pos = Some(next_idx);
+                                        buf = self.history[next_idx].clone();
+                                        cursor = buf.len();
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        b"B" => {
+                            // Down arrow: history navigation
+                            if let Some(idx) = hist_pos {
+                                if idx + 1 < self.history.len() {
+                                    let next_idx = idx + 1;
+                                    hist_pos = Some(next_idx);
+                                    buf = self.history[next_idx].clone();
+                                    cursor = buf.len();
+                                } else {
+                                    hist_pos = None;
+                                    buf = saved_draft.clone();
+                                    cursor = buf.len();
+                                }
+                            }
+                        }
+                        b"C" => {
+                            // Right arrow
+                            if cursor < buf.len() {
+                                if let Some(ch) = buf[cursor..].chars().next() {
+                                    cursor += ch.len_utf8();
+                                }
+                            }
+                        }
+                        b"D" => {
+                            // Left arrow
+                            if cursor > 0 {
+                                cursor = buf[..cursor]
+                                    .char_indices()
+                                    .next_back()
+                                    .map(|(i, _)| i)
+                                    .unwrap_or(0);
+                            }
+                        }
+                        b"H" => {
+                            cursor = buf[..cursor].rfind('\n').map_or(0, |p| p + 1);
+                        }
+                        b"F" => {
+                            cursor = buf[cursor..]
+                                .find('\n')
+                                .map_or(buf.len(), |rel| cursor + rel);
+                        }
+                        b"3~" => {
+                            // Delete key
+                            if cursor < buf.len() {
+                                if let Some(ch) = buf[cursor..].chars().next() {
+                                    buf.drain(cursor..cursor + ch.len_utf8());
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    completion_hint.clear();
+                    render(&buf, cursor, &completion_hint, status_line, &mut prev_lines);
+                }
+                continue;
+            }
+
+            // Regular UTF-8 character input
+            if b >= 0x20 {
+                let needed = if b < 0x80 {
+                    1
+                } else if (b & 0xE0) == 0xC0 {
+                    2
+                } else if (b & 0xF0) == 0xE0 {
+                    3
+                } else {
+                    4
+                };
+                let mut utf8 = vec![b];
+                for _ in 1..needed {
+                    let mut cont = [0u8; 1];
+                    if stdin.read(&mut cont)? == 1 {
+                        utf8.push(cont[0]);
+                    }
+                }
+                if let Ok(s) = std::str::from_utf8(&utf8) {
+                    buf.insert_str(cursor, s);
+                    cursor += s.len();
+                }
+                // Live `/` command hint while typing a slash prefix
+                if buf.starts_with('/') && !buf.contains(char::is_whitespace) {
+                    let matches = complete_slash_commands(&buf);
+                    completion_hint = matches
+                        .iter()
+                        .take(6)
+                        .map(|m| {
+                            if m.args.is_empty() {
+                                format!("  {}  — {}", m.name, m.description)
+                            } else {
+                                format!("  {} {}  — {}", m.name, m.args, m.description)
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                } else {
+                    completion_hint.clear();
+                }
+                render(&buf, cursor, &completion_hint, status_line, &mut prev_lines);
+            }
+        }
+    }
+
+    fn read_next<R: BufRead>(
+        &mut self,
+        is_tty: bool,
+        reader: &mut R,
+        status_line: &str,
+    ) -> io::Result<EditorEvent> {
+        #[cfg(unix)]
+        if is_tty {
+            return self.read_tty_input(status_line);
+        }
+        let _ = (is_tty, status_line);
+        let mut line = String::new();
+        {
+            let mut err = io::stderr();
+            let _ = write!(err, "\n> ");
+            let _ = err.flush();
+        }
+        let n = reader.read_line(&mut line)?;
+        if n == 0 {
+            return Ok(EditorEvent::Eof);
+        }
+        Ok(EditorEvent::Submit(line))
+    }
+}
+
+// ── Shared Time-Machine Helpers (`/diff`, `/rewind`, `/tree`) ────────────────
+
+/// Compute net workspace diff against a session node ID, checkpoint ID, or
+/// active leaf checkpoint.
+pub fn execute_diff_command(
+    workspace: &Path,
+    session: Option<&JsonlTreeSession>,
+    service: &ShadowGitCheckpointService,
+    from_arg: Option<&str>,
+    to_arg: Option<&str>,
+    color: bool,
+) -> Result<String, String> {
+    let resolve_sel = |raw: &str| -> Result<String, String> {
+        if let Some(sess) = session {
+            if sess.entry(raw).is_some() {
+                return sess
+                    .checkpoint_for_node(raw)
+                    .map(str::to_owned)
+                    .ok_or_else(|| format!("node {raw:?} has no workspace checkpoint yet"));
+            }
+        }
+        Ok(raw.to_owned())
+    };
+
+    let (from_cp, to_cp) = match (from_arg, to_arg) {
+        (Some(f), Some(t)) => (resolve_sel(f)?, Some(resolve_sel(t)?)),
+        (Some(f), None) => (resolve_sel(f)?, None),
+        (None, _) => {
+            let active_cp = session
+                .and_then(JsonlTreeSession::active_leaf_checkpoint)
+                .map(str::to_owned);
+            match active_cp {
+                Some(leaf_cp) => {
+                    // If the live workspace matches the active leaf checkpoint,
+                    // show the latest turn's net diff against the previous
+                    // distinct checkpoint on the branch (if one exists).
+                    let matches_live = service
+                        .workspace_matches_checkpoint(workspace, &leaf_cp)
+                        .unwrap_or(false);
+                    if matches_live {
+                        if let Some(prev_cp) = session
+                            .and_then(|s| s.previous_distinct_checkpoint(&leaf_cp))
+                            .map(str::to_owned)
+                        {
+                            (prev_cp, None)
+                        } else {
+                            (leaf_cp, None)
+                        }
+                    } else {
+                        (leaf_cp, None)
+                    }
+                }
+                None => ("latest".to_owned(), None),
+            }
+        }
+    };
+
+    let diff = service.diff_checkpoint(workspace, &from_cp, to_cp.as_deref(), &[])?;
+    if !diff.has_changes {
+        return Ok(format!(
+            "# workspace diff ({} -> {})\n(no differences)",
+            diff.from_id, diff.to_label
+        ));
+    }
+    let raw = format!(
+        "# workspace diff ({} -> {})\n{}\n\n{}",
+        diff.from_id, diff.to_label, diff.stat, diff.unified_patch
+    );
+    Ok(render_colored_unified_diff(&raw, color))
+}
+
+/// Atomically rewind workspace files to `node_id`'s shadow-git checkpoint AND
+/// switch `session`'s active branch leaf to `node_id`.
+pub fn execute_rewind_command(
+    workspace: &Path,
+    session: &mut JsonlTreeSession,
+    service: &ShadowGitCheckpointService,
+    node_id: &str,
+) -> Result<(WorkspaceRewindResult, Vec<Message>), String> {
+    if session.entry(node_id).is_none() {
+        return Err(format!("unknown session node {node_id:?}"));
+    }
+    let cp_id = session
+        .checkpoint_for_node(node_id)
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            format!("node {node_id:?} has no workspace checkpoint recorded in this branch")
+        })?;
+    let rewound = service.rewind_checkpoint(workspace, &cp_id, &[], false)?;
+    if !session.checkout_node(node_id) {
+        return Err(format!("failed checking out session node {node_id:?}"));
+    }
+    let messages = session.active_branch_messages();
+    Ok((rewound, messages))
+}
+
+// ── Env / Usage / Remote Multi-Turn SSE Helpers ──────────────────────────────
 
 fn resolve_api_key(api_key_env: Option<&str>, protocol: crate::wire::Protocol) -> String {
     if let Some(var) = api_key_env {
@@ -435,7 +2524,11 @@ Options:
       --profile <PROFILE>     Tool profile: minimal | coding | full (default: minimal)
       --reasoning-effort <L>  Reasoning effort: off | none | minimal | low | medium | high | xhigh | max
       --mode <MODE>           Output mode: text | json (default: text; json streams NDJSON)
-      --session <FILE.jsonl>  Append-only JSONL tree session file (resume + append)
+      --session <FILE.jsonl>  Append-only JSONL tree session file (resume + append + checkpoints)
+      --diff [NODE]           Show real net workspace diff from NODE/checkpoint (no LLM call)
+      --rewind <NODE>         Atomically rewind workspace + session tree to NODE (requires --session)
+      --tree [NODE]           Show session tree or checkout NODE (--sync-workspace to restore files)
+      --sync-workspace        With --tree <NODE>, also rewind workspace files to NODE's checkpoint
       --export-atif <FILE>    Export ATIF-v1.7 trajectory JSON atomically (flushes on SIGTERM/SIGINT)
       --system <TEXT>         Additional custom system prompt text
       --max-tokens <N>        Max output tokens per round (default: 16384)
@@ -451,7 +2544,7 @@ fn print_chat_usage() {
         "\
 Usage: tofu chat [OPTIONS]
 
-Minimal streaming terminal coding REPL powered by AgentRunner (zero daemon, zero DB).
+Interactive streaming terminal coding agent TUI v2 powered by AgentRunner (zero daemon, zero DB).
 
 Options:
       --model <MODEL>         Model identifier (default: $TOFU_MODEL / $OPENAI_MODEL / gpt-4o)
@@ -463,26 +2556,277 @@ Options:
       --api-key-env <VAR>     Env var holding provider API key (default: OPENAI_API_KEY)
       --protocol <PROTO>      Wire protocol: openai | responses | anthropic | gemini (auto)
       --approve               Prompt interactively [y/N/a] before file writes and run_command
-      --server <URL>          Execute turns against a remote ToFu server
+      --server <URL>          Execute multi-turn streaming SSE turns against a remote ToFu server
   -h, --help                  Show this help
 
-Interactive commands:
+Interactive commands & features:
+  @path/to/file               Fuzzy Tab-complete and attach workspace file content
+  Alt+Enter / Ctrl+J / \\      Insert newline for multi-line editing (Up/Down for history)
+  Ctrl-C / Esc (in turn)      Cancel only the current generation/tool call and return to prompt
+  Ctrl-C x2 (idle)            Exit cleanly
+
+  /diff [NODE [TO_NODE]]      Show real net workspace diff from a session node or checkpoint
+  /rewind <NODE>              Atomically restore workspace files and checkout session node
+  /tree [NODE] [--sync-workspace|--no-sync] Display session tree or switch active branch
+  /compact                    Compact older history via tofu-compaction structured summary
   /model [MODEL]              Show or switch active model
   /profile [minimal|coding|full] Show or switch tool profile
   /reasoning [LEVEL|clear]    Show, switch, or clear reasoning effort
-  /session                    Show session ID, JSONL path, model, and message count
+  /cost                       Show cumulative tokens, cache hit rate, context %, and cost
+  /session                    Show session ID, JSONL path, leaf node, and checkpoint
   /clear                      Start a clean branch in the session tree
-  /tree [NODE_ID]             Display session tree (or switch active branch to NODE_ID)
-  /compact                    Compact older history into a concise summary node
   /help                       Show commands
   /exit                       Quit REPL"
     );
 }
 
+/// Result of one multi-turn streaming remote `--server` chat turn.
+#[derive(Debug, Clone)]
+pub struct RemoteServerTurnResult {
+    pub content: String,
+    pub usage: Option<Value>,
+    pub cancelled: bool,
+}
+
+fn serialize_messages_for_remote(history: &[Message]) -> Vec<Value> {
+    history
+        .iter()
+        .filter(|m| m.role != Role::System)
+        .map(|m| {
+            let role = match m.role {
+                Role::System => "system",
+                Role::User => "user",
+                Role::Assistant => "assistant",
+                Role::Tool => "tool",
+            };
+            let mut obj = serde_json::Map::new();
+            obj.insert("role".into(), json!(role));
+            obj.insert("content".into(), json!(m.content));
+            if let Some(cid) = m.tool_call_id.as_deref() {
+                obj.insert("tool_call_id".into(), json!(cid));
+            }
+            Value::Object(obj)
+        })
+        .collect()
+}
+
+/// Execute one multi-turn turn against `POST {server_url}/api/v4/agent/run`
+/// sending the FULL conversation `history` and requesting real SSE streaming
+/// (`stream: true`), while remaining compatible with JSON responses.
+#[allow(clippy::too_many_arguments)]
+pub fn run_remote_server_chat_turn(
+    server_url: &str,
+    history: &[Message],
+    conversation_id: &str,
+    cwd: &Path,
+    model: &str,
+    profile: ToolProfile,
+    reasoning_effort: Option<&str>,
+    include_workspace: bool,
+    sink: &dyn EventSink,
+    cancel: &CancelToken,
+) -> Result<RemoteServerTurnResult, String> {
+    let url = format!("{}/api/v4/agent/run", server_url.trim_end_matches('/'));
+    let api_key = std::env::var("TOFU_API_KEY").unwrap_or_default();
+    let messages_json = serialize_messages_for_remote(history);
+    let mut payload = json!({
+        "conversation_id": conversation_id,
+        "model": model,
+        "messages": messages_json,
+        "stream": true,
+        "trajectory": "summary",
+    });
+    if include_workspace {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("workspace".into(), json!(cwd.to_string_lossy()));
+            obj.insert("profile".into(), json!(profile.as_str()));
+        }
+    }
+    if let Some(eff) = reasoning_effort {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("reasoning_effort".into(), json!(eff));
+        }
+    }
+
+    let mut req = ureq::post(&url)
+        .set("Content-Type", "application/json")
+        .set("Accept", "text/event-stream, application/json");
+    if !api_key.is_empty() {
+        req = req.set("Authorization", &format!("Bearer {api_key}"));
+    }
+    let body_str = payload.to_string();
+    let resp = match req.send_string(&body_str) {
+        Ok(r) => r,
+        Err(ureq::Error::Status(code, resp)) => {
+            let err_body = resp.into_string().unwrap_or_default();
+            return Err(format!("HTTP {code}: {err_body}"));
+        }
+        Err(e) => return Err(format!("request to {url} failed: {e}")),
+    };
+
+    let content_type = resp.content_type().to_ascii_lowercase();
+    if content_type.contains("text/event-stream") {
+        let mut reader = BufReader::new(resp.into_reader());
+        let mut line = String::new();
+        let mut content = String::new();
+        let mut last_usage: Option<Value> = None;
+        let mut cancelled = false;
+        loop {
+            if cancel.is_cancelled() {
+                cancelled = true;
+                break;
+            }
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(err) => {
+                    if cancel.is_cancelled() {
+                        cancelled = true;
+                        break;
+                    }
+                    return Err(format!("SSE stream read error: {err}"));
+                }
+            }
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with(':') {
+                continue;
+            }
+            let Some(data) = trimmed
+                .strip_prefix("data:")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            if data == "[DONE]" {
+                break;
+            }
+            let Ok(frame) = serde_json::from_str::<Value>(data) else {
+                continue;
+            };
+            if let Some(err_msg) = frame
+                .pointer("/error/message")
+                .or_else(|| frame.get("error"))
+                .and_then(Value::as_str)
+            {
+                return Err(format!("server stream error: {err_msg}"));
+            }
+            // 1. OpenAI-compatible SSE relay frames from `/api/v4/agent/run` (`stream_headless_task`)
+            if let Some(choices) = frame.get("choices").and_then(Value::as_array) {
+                if let Some(first) = choices.first() {
+                    if let Some(delta_txt) = first
+                        .pointer("/delta/content")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        content.push_str(delta_txt);
+                        sink.publish(&json!({"type": "delta", "content": delta_txt}));
+                    }
+                    if let Some(think_txt) = first
+                        .pointer("/delta/reasoning_content")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        sink.publish(&json!({"type": "delta", "thinking": think_txt}));
+                    }
+                }
+            }
+            // 2. ToFu structured SSE event frames (`delta`, `tool_start`, `tool_end`, `usage`, `done`)
+            if let Some(ev_type) = frame.get("type").and_then(Value::as_str) {
+                match ev_type {
+                    "delta" | "content_delta" => {
+                        if let Some(delta_txt) = frame
+                            .get("content")
+                            .or_else(|| frame.get("delta"))
+                            .or_else(|| frame.get("text"))
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                        {
+                            content.push_str(delta_txt);
+                        }
+                        sink.publish(&frame);
+                    }
+                    "tool_start" | "tool_end" | "tool_complete" | "tool_result" => {
+                        sink.publish(&frame);
+                    }
+                    "usage" | "round_usage" => {
+                        let u = frame.get("usage").cloned().unwrap_or_else(|| frame.clone());
+                        last_usage = Some(u.clone());
+                        sink.publish(&json!({"type": "usage", "usage": u}));
+                    }
+                    "done" => {
+                        if content.is_empty() {
+                            if let Some(out) = frame
+                                .get("output")
+                                .or_else(|| frame.get("content"))
+                                .and_then(Value::as_str)
+                            {
+                                content.push_str(out);
+                                sink.publish(&json!({"type": "delta", "content": out}));
+                            }
+                        }
+                        if let Some(u) = frame.get("usage").filter(|v| v.is_object()) {
+                            last_usage = Some(u.clone());
+                            sink.publish(&json!({"type": "usage", "usage": u}));
+                        }
+                        break;
+                    }
+                    "error" => {
+                        let detail = frame
+                            .get("detail")
+                            .or_else(|| frame.get("message"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("remote agent stream failed");
+                        return Err(detail.to_owned());
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(u) = frame.get("usage").filter(|v| v.is_object()) {
+                last_usage = Some(u.clone());
+                sink.publish(&json!({"type": "usage", "usage": u}));
+            }
+        }
+        return Ok(RemoteServerTurnResult {
+            content,
+            usage: last_usage,
+            cancelled,
+        });
+    }
+
+    // JSON response fallback (e.g., server executed synchronous builtin AgentRunner route)
+    let resp_str = resp
+        .into_string()
+        .map_err(|e| format!("failed reading response: {e}"))?;
+    let body: Value =
+        serde_json::from_str(&resp_str).map_err(|e| format!("invalid JSON response: {e}"))?;
+    let data = body.get("data").unwrap_or(&body);
+    let text = data
+        .get("output")
+        .or_else(|| data.get("content"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    if !text.is_empty() {
+        sink.publish(&json!({"type": "delta", "content": &text}));
+    }
+    let usage = data.get("usage").filter(|v| v.is_object()).cloned();
+    if let Some(u) = &usage {
+        sink.publish(&json!({"type": "usage", "usage": u}));
+    }
+    Ok(RemoteServerTurnResult {
+        content: text,
+        usage,
+        cancelled: cancel.is_cancelled(),
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_remote_server_agent(
     server_url: &str,
-    prompt: &str,
+    history: &[Message],
+    conversation_id: &str,
     cwd: &Path,
     model: &str,
     profile: ToolProfile,
@@ -493,8 +2837,9 @@ fn run_remote_server_agent(
     let url = format!("{}/api/v4/agent/run", server_url.trim_end_matches('/'));
     let api_key = std::env::var("TOFU_API_KEY").unwrap_or_default();
     let mut payload = json!({
+        "conversation_id": conversation_id,
         "model": model,
-        "messages": [{"role": "user", "content": prompt}],
+        "messages": serialize_messages_for_remote(history),
         "workspace": cwd.to_string_lossy(),
         "profile": profile.as_str(),
         "trajectory": if export_atif.is_some() { "atif" } else { "summary" },
@@ -557,9 +2902,21 @@ fn run_remote_server_agent(
     0
 }
 
+// ── `tofu run` Entry Point ───────────────────────────────────────────────────
+
 /// Entry point for `tofu run` / `tofu-engine run` returning an `ExitCode`.
 pub fn run_headless_cli(args: &[String]) -> ExitCode {
     ExitCode::from(run_headless_cli_code(args).clamp(0, 255) as u8)
+}
+
+#[derive(Debug, Clone)]
+enum RunTimeMachineAction {
+    Diff(Option<String>),
+    Rewind(String),
+    Tree {
+        node_id: Option<String>,
+        sync_workspace: bool,
+    },
 }
 
 /// Entry point for `tofu run` returning a numeric exit code (`0`, `1`, `2`).
@@ -580,6 +2937,8 @@ pub fn run_headless_cli_code(args: &[String]) -> i32 {
     let mut temperature: Option<f64> = None;
     let mut context_window: Option<u64> = None;
     let mut server_url: Option<String> = None;
+    let mut time_machine_action: Option<RunTimeMachineAction> = None;
+    let mut sync_workspace_flag = false;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -697,6 +3056,40 @@ pub fn run_headless_cli_code(args: &[String]) -> i32 {
                 }
                 session_path = Some(PathBuf::from(&args[i]));
             }
+            "--diff" => {
+                let maybe_node = args
+                    .get(i + 1)
+                    .filter(|next| !next.starts_with('-'))
+                    .cloned();
+                if maybe_node.is_some() {
+                    i += 1;
+                }
+                time_machine_action = Some(RunTimeMachineAction::Diff(maybe_node));
+            }
+            "--rewind" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("tofu run: --rewind requires a session node ID");
+                    return 2;
+                }
+                time_machine_action = Some(RunTimeMachineAction::Rewind(args[i].clone()));
+            }
+            "--tree" => {
+                let maybe_node = args
+                    .get(i + 1)
+                    .filter(|next| !next.starts_with('-'))
+                    .cloned();
+                if maybe_node.is_some() {
+                    i += 1;
+                }
+                time_machine_action = Some(RunTimeMachineAction::Tree {
+                    node_id: maybe_node,
+                    sync_workspace: false,
+                });
+            }
+            "--sync-workspace" => {
+                sync_workspace_flag = true;
+            }
             "--export-atif" => {
                 i += 1;
                 if i >= args.len() {
@@ -779,6 +3172,178 @@ pub fn run_headless_cli_code(args: &[String]) -> i32 {
         i += 1;
     }
 
+    let workspace =
+        cwd.unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    let workspace = workspace.canonicalize().unwrap_or(workspace);
+    let color = io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
+
+    // Also accept `/diff`, `/rewind`, `/tree` passed as the prompt string on `tofu run`.
+    if time_machine_action.is_none() {
+        if let Some(ref p) = prompt {
+            let trimmed = p.trim();
+            if trimmed.starts_with('/') {
+                let mut parts = trimmed.split_whitespace();
+                match parts.next() {
+                    Some("/diff") => {
+                        time_machine_action =
+                            Some(RunTimeMachineAction::Diff(parts.next().map(str::to_owned)));
+                    }
+                    Some("/rewind") => {
+                        if let Some(node) = parts.next() {
+                            time_machine_action =
+                                Some(RunTimeMachineAction::Rewind(node.to_owned()));
+                        }
+                    }
+                    Some("/tree") => {
+                        let node_id = parts
+                            .next()
+                            .filter(|s| !s.starts_with('-'))
+                            .map(str::to_owned);
+                        let sync =
+                            trimmed.contains("--sync-workspace") || trimmed.contains("--sync");
+                        time_machine_action = Some(RunTimeMachineAction::Tree {
+                            node_id,
+                            sync_workspace: sync,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    let checkpoint_store_root = session_path
+        .as_ref()
+        .and_then(|_| default_persistent_checkpoint_store_root(&workspace));
+    let checkpoint_service = ShadowGitCheckpointService::new(checkpoint_store_root.clone());
+
+    if let Some(mut action) = time_machine_action {
+        if let RunTimeMachineAction::Tree {
+            ref mut sync_workspace,
+            ..
+        } = action
+        {
+            *sync_workspace |= sync_workspace_flag;
+        }
+        let mut session = match session_path.as_ref() {
+            Some(path) => match JsonlTreeSession::load(path.clone()) {
+                Ok(s) => Some(s),
+                Err(e) => {
+                    eprintln!("tofu run: failed to load session {}: {e}", path.display());
+                    return 1;
+                }
+            },
+            None => None,
+        };
+        match action {
+            RunTimeMachineAction::Diff(node) => {
+                match execute_diff_command(
+                    &workspace,
+                    session.as_ref(),
+                    &checkpoint_service,
+                    node.as_deref(),
+                    None,
+                    mode == OutputMode::Text && color,
+                ) {
+                    Ok(rendered) => {
+                        if mode == OutputMode::Json {
+                            println!("{}", json!({ "type": "diff", "diff": rendered }));
+                        } else {
+                            println!("{rendered}");
+                        }
+                        return 0;
+                    }
+                    Err(err) => {
+                        eprintln!("tofu run --diff: {err}");
+                        return 1;
+                    }
+                }
+            }
+            RunTimeMachineAction::Rewind(node) => {
+                let Some(sess) = session.as_mut() else {
+                    eprintln!("tofu run --rewind requires --session <FILE.jsonl>");
+                    return 2;
+                };
+                match execute_rewind_command(&workspace, sess, &checkpoint_service, &node) {
+                    Ok((rewound, active_msgs)) => {
+                        if mode == OutputMode::Json {
+                            println!(
+                                "{}",
+                                json!({
+                                    "type": "rewind",
+                                    "node_id": node,
+                                    "checkpoint_id": rewound.checkpoint_id,
+                                    "tree_oid": rewound.tree_oid,
+                                    "restored": rewound.restored,
+                                    "removed": rewound.removed,
+                                    "active_messages": active_msgs.len(),
+                                })
+                            );
+                        } else {
+                            println!(
+                                "Rewound workspace to {} ({}) | restored={} removed={} | active_messages={}",
+                                node,
+                                rewound.checkpoint_id,
+                                rewound.restored.len(),
+                                rewound.removed.len(),
+                                active_msgs.len()
+                            );
+                        }
+                        return 0;
+                    }
+                    Err(err) => {
+                        eprintln!("tofu run --rewind: {err}");
+                        return 1;
+                    }
+                }
+            }
+            RunTimeMachineAction::Tree {
+                node_id,
+                sync_workspace,
+            } => {
+                let Some(sess) = session.as_mut() else {
+                    eprintln!("tofu run --tree requires --session <FILE.jsonl>");
+                    return 2;
+                };
+                if let Some(target) = node_id {
+                    if sync_workspace {
+                        match execute_rewind_command(&workspace, sess, &checkpoint_service, &target)
+                        {
+                            Ok((rewound, msgs)) => {
+                                println!(
+                                    "Checked out {} and synced workspace ({}, restored={}, removed={}, active_messages={})",
+                                    target,
+                                    rewound.checkpoint_id,
+                                    rewound.restored.len(),
+                                    rewound.removed.len(),
+                                    msgs.len()
+                                );
+                                return 0;
+                            }
+                            Err(err) => {
+                                eprintln!("tofu run --tree: {err}");
+                                return 1;
+                            }
+                        }
+                    } else if sess.checkout_node(&target) {
+                        println!(
+                            "Checked out {} ({} active messages)",
+                            target,
+                            sess.active_branch_messages().len()
+                        );
+                        return 0;
+                    } else {
+                        eprintln!("tofu run --tree: unknown node {target:?}");
+                        return 1;
+                    }
+                } else {
+                    print!("{}", sess.render_tree());
+                    return 0;
+                }
+            }
+        }
+    }
+
     // Read piped stdin when prompt was omitted.
     if prompt.is_none() && !io::stdin().is_terminal() {
         let mut buf = String::new();
@@ -791,27 +3356,7 @@ pub fn run_headless_cli_code(args: &[String]) -> i32 {
         return 2;
     };
 
-    let workspace =
-        cwd.unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-    let workspace = workspace.canonicalize().unwrap_or(workspace);
     let model = model.unwrap_or_else(resolve_default_model);
-
-    if let Some(ref srv) = server_url {
-        return run_remote_server_agent(
-            srv,
-            &prompt_text,
-            &workspace,
-            &model,
-            profile,
-            reasoning_effort,
-            mode,
-            export_atif_path.as_ref(),
-        );
-    }
-
-    let provider_url = provider_url.unwrap_or_else(resolve_default_provider_url);
-    let protocol = infer_protocol(&provider_url, &model, protocol_arg.as_deref());
-    let api_key = resolve_api_key(api_key_env.as_deref(), protocol);
 
     let mut session = match session_path {
         Some(ref path) => {
@@ -830,12 +3375,32 @@ pub fn run_headless_cli_code(args: &[String]) -> i32 {
         .as_ref()
         .map(JsonlTreeSession::active_branch_messages)
         .unwrap_or_default();
-    let user_msg = Message::text(Role::User, prompt_text);
-    if let Some(sess) = session.as_mut() {
-        let _ = sess.append_message(&user_msg);
-    }
-    history.push(user_msg);
+    let (expanded_prompt, _) = expand_at_file_references(&prompt_text, &workspace);
+    let user_msg = Message::text(Role::User, expanded_prompt);
+    history.push(user_msg.clone());
     let prior_len = history.len();
+
+    if let Some(ref srv) = server_url {
+        let conv_id = session
+            .as_ref()
+            .map(|s| s.session_id().to_owned())
+            .unwrap_or_else(|| format!("run-{}", std::process::id()));
+        return run_remote_server_agent(
+            srv,
+            &history,
+            &conv_id,
+            &workspace,
+            &model,
+            profile,
+            reasoning_effort,
+            mode,
+            export_atif_path.as_ref(),
+        );
+    }
+
+    let provider_url = provider_url.unwrap_or_else(resolve_default_provider_url);
+    let protocol = infer_protocol(&provider_url, &model, protocol_arg.as_deref());
+    let api_key = resolve_api_key(api_key_env.as_deref(), protocol);
 
     let mut run_cfg =
         StandaloneRunConfig::new(workspace.clone(), model.clone(), provider_url, api_key);
@@ -846,6 +3411,7 @@ pub fn run_headless_cli_code(args: &[String]) -> i32 {
     run_cfg.max_tokens = max_tokens;
     run_cfg.temperature = temperature;
     run_cfg.context_window = context_window;
+    run_cfg.checkpoint_store_root = checkpoint_store_root;
     if let Some(sess) = session.as_ref() {
         run_cfg.conversation_id = sess.session_id().to_owned();
     }
@@ -855,7 +3421,15 @@ pub fn run_headless_cli_code(args: &[String]) -> i32 {
     let signal_guard = HeadlessSignalGuard::install(&cancel);
 
     let ndjson_sink = (mode == OutputMode::Json).then(NdjsonEventSink::new);
-    let text_sink = (mode == OutputMode::Text).then(|| TerminalTextSink::new(false));
+    let text_sink = (mode == OutputMode::Text).then(|| {
+        TuiStreamSink::new(
+            false,
+            io::stdout().is_terminal(),
+            color,
+            None,
+            Arc::new(AtomicBool::new(false)),
+        )
+    });
     if let Some(sink) = &ndjson_sink {
         let (wire_tools, _, sys) = runner.build_surface_and_system_prompt();
         let tool_bytes = serde_json::to_string(&wire_tools)
@@ -893,6 +3467,9 @@ pub fn run_headless_cli_code(args: &[String]) -> i32 {
     let result = match runner.run_turn(&history, sink_ref, None, &cancel) {
         Ok(res) => res,
         Err(err) => {
+            if let Some(sess) = session.as_mut() {
+                let _ = sess.append_message(&user_msg);
+            }
             if let Some(atif_path) = export_atif_path {
                 let sig_reason = signal_guard.signal_reason();
                 let fallback_outcome = SessionOutcome {
@@ -954,16 +3531,35 @@ pub fn run_headless_cli_code(args: &[String]) -> i32 {
         }
     };
 
-    // Append newly produced non-system messages into the JSONL tree session.
+    if let Some(sink) = &text_sink {
+        sink.finish();
+    }
+
+    // Persist user message (with pre-turn shadow-git checkpoint) and all new
+    // assistant/tool messages (with post-turn shadow-git checkpoint on the leaf).
     if let Some(sess) = session.as_mut() {
+        let pre_cp_id = result
+            .pre_turn_checkpoint
+            .as_ref()
+            .map(|c| c.id.clone())
+            .or_else(|| sess.active_leaf_checkpoint().map(str::to_owned));
+        let _ = sess.append_message_with_checkpoint(&user_msg, pre_cp_id);
         let non_system: Vec<&Message> = result
             .outcome
             .messages
             .iter()
             .filter(|m| m.role != Role::System)
             .collect();
-        for msg in non_system.into_iter().skip(prior_len) {
-            let _ = sess.append_message(msg);
+        let new_msgs: Vec<&Message> = non_system.into_iter().skip(prior_len).collect();
+        let last_idx = new_msgs.len().saturating_sub(1);
+        let post_cp_id = result.workspace_checkpoint.as_ref().map(|c| c.id.clone());
+        for (idx, msg) in new_msgs.into_iter().enumerate() {
+            let cp = if idx == last_idx {
+                post_cp_id.clone()
+            } else {
+                None
+            };
+            let _ = sess.append_message_with_checkpoint(msg, cp);
         }
     }
 
@@ -992,6 +3588,7 @@ pub fn run_headless_cli_code(args: &[String]) -> i32 {
                     "finish_reason": result.outcome.finish_reason,
                     "exit_reason": result.atif_trajectory.pointer("/extra/exit_reason"),
                     "rounds": result.outcome.request_count,
+                    "workspace_checkpoint_id": result.workspace_checkpoint.as_ref().map(|c| &c.id),
                     "usage": {
                         "prompt_tokens": result.outcome.usage_totals.input_tokens,
                         "completion_tokens": result.outcome.usage_totals.output_tokens,
@@ -1021,6 +3618,7 @@ pub fn run_headless_cli_code(args: &[String]) -> i32 {
                         "wire_tools": result.wire_tools.len(),
                         "system_prompt_bytes": result.system_prompt_bytes,
                         "tool_schema_bytes": result.tool_schema_bytes,
+                        "workspace_checkpoint_id": result.workspace_checkpoint.as_ref().map(|c| &c.id),
                     }));
                 }
             }
@@ -1055,13 +3653,28 @@ pub fn run_headless_cli_code(args: &[String]) -> i32 {
     exit_code
 }
 
+// ── `tofu chat` Interactive TUI v2 Entry Point ───────────────────────────────
+
 /// Entry point for `tofu chat` / `tofu-engine chat` returning an `ExitCode`.
 pub fn run_chat_cli(args: &[String]) -> ExitCode {
     ExitCode::from(run_chat_cli_code(args).clamp(0, 255) as u8)
 }
 
-/// Entry point for `tofu chat` streaming terminal coding REPL returning a numeric exit code.
+/// Entry point for `tofu chat` interactive terminal coding TUI v2 returning a
+/// numeric exit code.
 pub fn run_chat_cli_code(args: &[String]) -> i32 {
+    let stdin = io::stdin();
+    let mut reader = stdin.lock();
+    run_chat_cli_with_reader(args, &mut reader, true)
+}
+
+/// Testable entry point for `tofu chat` driving the exact REPL loop from any
+/// [`BufRead`] source (with `allow_tty = false` for deterministic non-TTY tests).
+pub fn run_chat_cli_with_reader<R: BufRead>(
+    args: &[String],
+    reader: &mut R,
+    allow_tty: bool,
+) -> i32 {
     let mut cwd: Option<PathBuf> = None;
     let mut model: Option<String> = None;
     let mut resume_id: Option<String> = None;
@@ -1182,6 +3795,7 @@ pub fn run_chat_cli_code(args: &[String]) -> i32 {
         i += 1;
     }
 
+    let explicit_cwd = cwd.is_some();
     let workspace =
         cwd.unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
     let workspace = workspace.canonicalize().unwrap_or(workspace);
@@ -1210,19 +3824,38 @@ pub fn run_chat_cli_code(args: &[String]) -> i32 {
             }
         };
 
+    let checkpoint_store_root = default_persistent_checkpoint_store_root(&workspace);
     let mut run_cfg =
         StandaloneRunConfig::new(workspace.clone(), model.clone(), provider_url, api_key);
     run_cfg.protocol = protocol;
     run_cfg.profile = profile;
     run_cfg.reasoning_effort = reasoning_effort.map(str::to_owned);
     run_cfg.conversation_id = session.session_id().to_owned();
+    run_cfg.checkpoint_store_root = checkpoint_store_root;
     let mut runner = AgentRunner::new(run_cfg);
-    let approval_gate = require_approval.then(TerminalApprovalGate::new);
+    let checkpoint_service = runner.checkpoint_service();
+
+    let is_tty = allow_tty && io::stdin().is_terminal() && io::stderr().is_terminal();
+    let color = is_tty && std::env::var_os("NO_COLOR").is_none();
+    let pal = AnsiPalette::new(color);
+    let approval_paused = Arc::new(AtomicBool::new(false));
+    let approval_gate =
+        require_approval.then(|| TerminalApprovalGate::new(Arc::clone(&approval_paused)));
+
+    let status_metrics = Arc::new(Mutex::new(ChatStatusMetrics::new(
+        runner.config().model.clone(),
+        runner.config().reasoning_effort.clone(),
+        runner.resolved_context_window(),
+    )));
 
     let mut history = session.active_branch_messages();
     eprintln!(
-        "ToFu chat | model={} | profile={} | reasoning={} | cwd={} | session={} ({} msgs)",
+        "{}ToFu chat{} | model={}{}{} | profile={} | reasoning={} | cwd={} | session={} ({} msgs)",
+        pal.bold,
+        pal.reset,
+        pal.cyan,
         runner.config().model,
+        pal.reset,
         runner.config().profile.as_str(),
         runner
             .config()
@@ -1233,46 +3866,70 @@ pub fn run_chat_cli_code(args: &[String]) -> i32 {
         session.session_id(),
         history.len(),
     );
-    eprintln!("Type a message or /help (/model, /profile, /reasoning, /session, /clear, /tree, /compact, /exit).");
+    eprintln!(
+        "{}Type a message, @path to attach files, or /help (/diff, /rewind, /tree, /compact, /model, /reasoning, /cost, /exit).{}",
+        pal.gray, pal.reset
+    );
 
-    let stdin = io::stdin();
-    let mut reader = stdin.lock();
-    let mut line = String::new();
+    let mut editor = TuiInputEditor::new(workspace.clone(), color);
     let mut turn_counter: u64 = 1;
+    let mut exit_code: i32 = 0;
 
     loop {
-        line.clear();
-        {
-            let mut err = io::stderr();
-            let _ = write!(err, "\n> ");
-            let _ = err.flush();
-        }
-        match reader.read_line(&mut line) {
-            Ok(0) => break,
-            Ok(_) => {}
+        let status_line = if is_tty {
+            let est_tokens = estimate_messages_tokens(&history);
+            status_metrics
+                .lock()
+                .map(|m| m.format_status_bar(est_tokens, color))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+
+        let raw_input = match editor.read_next(is_tty, reader, &status_line) {
+            Ok(EditorEvent::Submit(text)) => text,
+            Ok(EditorEvent::Eof) | Ok(EditorEvent::DoubleCtrlC) => break,
             Err(e) => {
                 eprintln!("tofu chat: stdin error: {e}");
                 break;
             }
-        }
-        let trimmed = line.trim();
+        };
+        let trimmed = raw_input.trim();
         if trimmed.is_empty() {
             continue;
         }
+        editor.record_history(trimmed);
+
         if trimmed.starts_with('/') {
             let mut parts = trimmed.split_whitespace();
             let cmd = parts.next().unwrap_or("");
-            let arg = parts.next();
+            let arg1 = parts.next();
+            let arg2 = parts.next();
             match cmd {
                 "/exit" | "/quit" => break,
                 "/help" => {
-                    eprintln!("Commands: /model [M], /profile [minimal|coding|full], /reasoning [LEVEL|clear], /session, /clear, /tree [NODE], /compact, /exit");
+                    eprintln!("Commands:");
+                    for spec in SLASH_COMMANDS {
+                        if spec.args.is_empty() {
+                            eprintln!("  {:28} {}", spec.name, spec.description);
+                        } else {
+                            let usage = format!("{} {}", spec.name, spec.args);
+                            eprintln!("  {:28} {}", usage, spec.description);
+                        }
+                    }
+                    eprintln!(
+                        "Keys: Tab completes /commands & @paths | Alt+Enter / Ctrl-J / trailing \\ inserts newline | Ctrl-C / Esc cancels active turn | Ctrl-C x2 exits."
+                    );
                     continue;
                 }
                 "/model" => {
-                    if let Some(new_model) = arg {
+                    if let Some(new_model) = arg1 {
                         runner.config_mut().model = new_model.to_owned();
                         let _ = session.append_model_change(new_model);
+                        if let Ok(mut m) = status_metrics.lock() {
+                            m.model = new_model.to_owned();
+                            m.context_window = runner.resolved_context_window();
+                        }
                         eprintln!("Switched model to {new_model}");
                     } else {
                         eprintln!("Current model: {}", runner.config().model);
@@ -1280,7 +3937,7 @@ pub fn run_chat_cli_code(args: &[String]) -> i32 {
                     continue;
                 }
                 "/profile" => {
-                    if let Some(raw) = arg {
+                    if let Some(raw) = arg1 {
                         if let Some(new_profile) = ToolProfile::parse(raw) {
                             runner.config_mut().profile = new_profile;
                             let _ = session.append_profile_change(new_profile.as_str());
@@ -1294,13 +3951,19 @@ pub fn run_chat_cli_code(args: &[String]) -> i32 {
                     continue;
                 }
                 "/reasoning" => {
-                    if let Some(raw) = arg {
+                    if let Some(raw) = arg1 {
                         if raw.eq_ignore_ascii_case("clear") || raw.eq_ignore_ascii_case("default")
                         {
                             runner.config_mut().reasoning_effort = None;
+                            if let Ok(mut m) = status_metrics.lock() {
+                                m.reasoning = None;
+                            }
                             eprintln!("Cleared explicit reasoning effort (provider default).");
                         } else if let Some(eff) = parse_reasoning_effort(raw) {
                             runner.config_mut().reasoning_effort = Some(eff.to_owned());
+                            if let Ok(mut m) = status_metrics.lock() {
+                                m.reasoning = Some(eff.to_owned());
+                            }
                             eprintln!("Switched reasoning effort to {eff}");
                         } else {
                             eprintln!(
@@ -1320,9 +3983,16 @@ pub fn run_chat_cli_code(args: &[String]) -> i32 {
                     }
                     continue;
                 }
+                "/cost" => {
+                    let est_tokens = estimate_messages_tokens(&history);
+                    if let Ok(m) = status_metrics.lock() {
+                        println!("{}", m.format_cost_report(est_tokens));
+                    }
+                    continue;
+                }
                 "/session" => {
                     eprintln!(
-                        "session_id={} path={} model={} profile={} reasoning={} leaf={} active_messages={} entries={}",
+                        "session_id={} path={} model={} profile={} reasoning={} leaf={} checkpoint={} active_messages={} entries={}",
                         session.session_id(),
                         session.path().display(),
                         runner.config().model,
@@ -1333,6 +4003,7 @@ pub fn run_chat_cli_code(args: &[String]) -> i32 {
                             .as_deref()
                             .unwrap_or("default"),
                         session.leaf_id().unwrap_or("none"),
+                        session.active_leaf_checkpoint().unwrap_or("none"),
                         history.len(),
                         session.entry_count(),
                     );
@@ -1341,19 +4012,128 @@ pub fn run_chat_cli_code(args: &[String]) -> i32 {
                 "/clear" => {
                     let _ = session.reset_branch("user_clear");
                     history.clear();
+                    runner.reset_context_ledger();
+                    if let Ok(mut m) = status_metrics.lock() {
+                        m.last_prompt_tokens = 0;
+                    }
                     eprintln!("Started clean branch in session {}", session.session_id());
                     continue;
                 }
-                "/tree" => {
-                    if let Some(node_id) = arg {
-                        if session.checkout_node(node_id) {
-                            history = session.active_branch_messages();
+                "/diff" => {
+                    match execute_diff_command(
+                        &workspace,
+                        Some(&session),
+                        &checkpoint_service,
+                        arg1,
+                        arg2,
+                        color,
+                    ) {
+                        Ok(diff_text) => println!("{diff_text}"),
+                        Err(err) => eprintln!("diff error: {err}"),
+                    }
+                    continue;
+                }
+                "/rewind" => {
+                    let Some(node_id) = arg1 else {
+                        eprintln!("Usage: /rewind <NODE_ID> (inspect nodes with /tree)");
+                        continue;
+                    };
+                    match execute_rewind_command(
+                        &workspace,
+                        &mut session,
+                        &checkpoint_service,
+                        node_id,
+                    ) {
+                        Ok((rewound, new_history)) => {
+                            history = new_history;
+                            runner.reset_context_ledger();
+                            runner.clear_read_tracker();
+                            if let Ok(mut m) = status_metrics.lock() {
+                                m.last_prompt_tokens = 0;
+                            }
                             eprintln!(
-                                "Checked out node {node_id} ({} active messages)",
-                                history.len()
+                                "{}✓ Rewound workspace + conversation to {} ({}){} | restored={} removed={} | active_messages={}",
+                                pal.green,
+                                node_id,
+                                rewound.checkpoint_id,
+                                pal.reset,
+                                rewound.restored.len(),
+                                rewound.removed.len(),
+                                history.len(),
                             );
-                        } else {
+                        }
+                        Err(err) => eprintln!("rewind error: {err}"),
+                    }
+                    continue;
+                }
+                "/tree" => {
+                    if let Some(node_id) = arg1 {
+                        let sync_flag = matches!(arg2, Some("--sync-workspace" | "--sync" | "-s"));
+                        let no_sync_flag = matches!(arg2, Some("--no-sync" | "--chat-only"));
+                        if session.entry(node_id).is_none() {
                             eprintln!("Unknown node {node_id:?}");
+                            continue;
+                        }
+                        let target_cp = session.checkpoint_for_node(node_id).map(str::to_owned);
+                        let workspace_differs = target_cp.as_deref().is_some_and(|cp| {
+                            !checkpoint_service
+                                .workspace_matches_checkpoint(&workspace, cp)
+                                .unwrap_or(true)
+                        });
+                        let should_sync = if sync_flag {
+                            true
+                        } else if no_sync_flag || !workspace_differs {
+                            false
+                        } else if is_tty {
+                            let mut err = io::stderr();
+                            let _ = write!(
+                                err,
+                                "Node {node_id} has workspace checkpoint {} which differs from disk. Sync workspace files too? [y/N]: ",
+                                target_cp.as_deref().unwrap_or("")
+                            );
+                            let _ = err.flush();
+                            let mut ans = String::new();
+                            let _ = reader.read_line(&mut ans);
+                            matches!(ans.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+                        } else {
+                            false
+                        };
+                        if should_sync {
+                            match execute_rewind_command(
+                                &workspace,
+                                &mut session,
+                                &checkpoint_service,
+                                node_id,
+                            ) {
+                                Ok((rewound, new_history)) => {
+                                    history = new_history;
+                                    runner.reset_context_ledger();
+                                    runner.clear_read_tracker();
+                                    eprintln!(
+                                        "Checked out {node_id} and restored workspace ({}, restored={}, removed={}, {} active messages)",
+                                        rewound.checkpoint_id,
+                                        rewound.restored.len(),
+                                        rewound.removed.len(),
+                                        history.len()
+                                    );
+                                }
+                                Err(err) => eprintln!("tree sync error: {err}"),
+                            }
+                        } else if session.checkout_node(node_id) {
+                            history = session.active_branch_messages();
+                            runner.reset_context_ledger();
+                            if workspace_differs {
+                                eprintln!(
+                                    "Checked out {node_id} ({} active messages). Workspace differs from {}; run `/rewind {node_id}` or `/tree {node_id} --sync-workspace` to restore files.",
+                                    history.len(),
+                                    target_cp.as_deref().unwrap_or("checkpoint"),
+                                );
+                            } else {
+                                eprintln!(
+                                    "Checked out node {node_id} ({} active messages)",
+                                    history.len()
+                                );
+                            }
                         }
                     } else {
                         print!("{}", session.render_tree());
@@ -1365,30 +4145,48 @@ pub fn run_chat_cli_code(args: &[String]) -> i32 {
                         eprintln!("History is already compact ({} messages).", history.len());
                         continue;
                     }
-                    let dropped = history.len();
-                    let mut summary_lines = Vec::new();
-                    for msg in &history {
-                        if matches!(msg.role, Role::User | Role::Assistant) && !msg.is_meta {
-                            let role = if msg.role == Role::User {
-                                "User"
-                            } else {
-                                "Assistant"
-                            };
-                            let snippet: String =
-                                msg.content.replace('\n', " ").chars().take(200).collect();
-                            if !snippet.is_empty() {
-                                summary_lines.push(format!("- {role}: {snippet}"));
+                    let cancel = CancelToken::new();
+                    let signal_guard = HeadlessSignalGuard::install(&cancel);
+                    let active_cp = session.active_leaf_checkpoint().map(str::to_owned);
+                    eprintln!(
+                        "Compacting {} messages via structured tofu-compaction pipeline...",
+                        history.len()
+                    );
+                    match runner.compact_history(&history, &cancel) {
+                        Ok(compacted) => {
+                            let _ = session.append_compaction_with_checkpoint(
+                                &compacted.summary,
+                                compacted.dropped_messages,
+                                active_cp,
+                            );
+                            history = session.active_branch_messages();
+                            if let Ok(mut m) = status_metrics.lock() {
+                                m.last_prompt_tokens = compacted.tokens_after;
                             }
+                            let mode_note = if compacted.used_fallback {
+                                " (deterministic evidence fallback)"
+                            } else {
+                                ""
+                            };
+                            eprintln!(
+                                "{}✓ Compacted {} messages (~{} -> ~{} tokens){mode_note}.{}",
+                                pal.green,
+                                compacted.dropped_messages,
+                                compacted.tokens_before,
+                                compacted.tokens_after,
+                                pal.reset,
+                            );
+                        }
+                        Err(err) => {
+                            if signal_guard.is_sigterm() {
+                                exit_code = 128 + signal_guard.received_signal().unwrap_or(15);
+                                drop(signal_guard);
+                                break;
+                            }
+                            eprintln!("Compaction aborted: {err}");
                         }
                     }
-                    let summary = if summary_lines.is_empty() {
-                        "Earlier session turns compacted.".to_owned()
-                    } else {
-                        summary_lines.join("\n")
-                    };
-                    let _ = session.append_compaction(&summary, dropped);
-                    history = session.active_branch_messages();
-                    eprintln!("Compacted {dropped} messages into 1 summary node.");
+                    drop(signal_guard);
                     continue;
                 }
                 other => {
@@ -1398,53 +4196,182 @@ pub fn run_chat_cli_code(args: &[String]) -> i32 {
             }
         }
 
+        // Expand `@path` workspace file references before dispatching the turn.
+        let (expanded_prompt, attached_files) = expand_at_file_references(trimmed, &workspace);
+        if !attached_files.is_empty() {
+            eprintln!(
+                "{}Attached: {}{}",
+                pal.gray,
+                attached_files.join(", "),
+                pal.reset
+            );
+        }
+
+        let user_msg = Message::text(Role::User, expanded_prompt);
+        history.push(user_msg.clone());
+        let prior_len = history.len();
+
+        let cancel = CancelToken::new();
+        let signal_guard = HeadlessSignalGuard::install(&cancel);
+        let esc_guard = TurnEscCancelGuard::start(
+            is_tty,
+            &cancel,
+            Arc::clone(&approval_paused),
+            approval_gate.is_some(),
+        );
+        let sink = TuiStreamSink::new(
+            true,
+            is_tty,
+            color,
+            Some(Arc::clone(&status_metrics)),
+            Arc::clone(&approval_paused),
+        );
+
         if let Some(ref srv) = server_url {
-            let _ = run_remote_server_agent(
+            let remote_res = run_remote_server_chat_turn(
                 srv,
-                trimmed,
+                &history,
+                session.session_id(),
                 &workspace,
                 &runner.config().model,
                 runner.config().profile,
                 runner.config().reasoning_effort.as_deref(),
-                OutputMode::Text,
-                None,
+                explicit_cwd,
+                &sink,
+                &cancel,
             );
+            sink.finish();
+            drop(esc_guard);
+            let is_sigterm = signal_guard.is_sigterm();
+            let sig_code = signal_guard.received_signal();
+            drop(signal_guard);
+
+            match remote_res {
+                Ok(res) => {
+                    if !sink.streamed_text() && !res.content.is_empty() {
+                        print!("{}", res.content);
+                    }
+                    println!();
+                    let active_cp = session.active_leaf_checkpoint().map(str::to_owned);
+                    let _ = session.append_message_with_checkpoint(&user_msg, active_cp.clone());
+                    if !res.content.is_empty() {
+                        let asst = Message::text(Role::Assistant, res.content);
+                        let _ = session.append_message_with_checkpoint(&asst, active_cp);
+                        history.push(asst);
+                    }
+                    if res.cancelled || cancel.is_cancelled() {
+                        if is_sigterm {
+                            exit_code = 128 + sig_code.unwrap_or(15);
+                            break;
+                        }
+                        eprintln!(
+                            "{}[Interrupted — returned to prompt]{}",
+                            pal.yellow, pal.reset
+                        );
+                    }
+                }
+                Err(err) => {
+                    history.pop();
+                    if is_sigterm {
+                        exit_code = 128 + sig_code.unwrap_or(15);
+                        break;
+                    }
+                    if cancel.is_cancelled() {
+                        eprintln!(
+                            "{}[Interrupted — returned to prompt]{}",
+                            pal.yellow, pal.reset
+                        );
+                    } else {
+                        eprintln!("\n{}Error:{} {err}", pal.red, pal.reset);
+                    }
+                }
+            }
             continue;
         }
-
-        let user_msg = Message::text(Role::User, trimmed.to_owned());
-        let _ = session.append_message(&user_msg);
-        history.push(user_msg);
-        let prior_len = history.len();
 
         runner.config_mut().task_id = format!("{}-t{turn_counter}", session.session_id());
         turn_counter += 1;
 
-        let cancel = CancelToken::new();
-        let sink = TerminalTextSink::new(true);
         let gate_ref = approval_gate.as_ref().map(|g| g as &dyn ApprovalGatePort);
-        match runner.run_turn(&history, Some(&sink), gate_ref, &cancel) {
+        let turn_res = runner.run_turn(&history, Some(&sink), gate_ref, &cancel);
+        sink.finish();
+        drop(esc_guard);
+        let is_sigterm = signal_guard.is_sigterm();
+        let sig_code = signal_guard.received_signal();
+        drop(signal_guard);
+
+        match turn_res {
             Ok(result) => {
                 if !sink.streamed_text() && !result.output.is_empty() {
-                    print!("{}", result.output);
+                    let mut fmt = MarkdownStreamFormatter::new(color);
+                    let rendered = fmt.push(&result.output);
+                    let tail = fmt.finish();
+                    print!("{rendered}{tail}");
                 }
-                println!();
+                if sink.streamed_text() || !result.output.is_empty() {
+                    println!();
+                }
+                if let Ok(mut m) = status_metrics.lock() {
+                    m.record_turn_totals(&result.outcome.usage_totals);
+                }
+                let pre_cp_id = result
+                    .pre_turn_checkpoint
+                    .as_ref()
+                    .map(|c| c.id.clone())
+                    .or_else(|| session.active_leaf_checkpoint().map(str::to_owned));
+                let _ = session.append_message_with_checkpoint(&user_msg, pre_cp_id);
                 let non_system: Vec<Message> = result
                     .outcome
                     .messages
                     .into_iter()
                     .filter(|m| m.role != Role::System)
                     .collect();
-                for msg in non_system.iter().skip(prior_len) {
-                    let _ = session.append_message(msg);
+                let new_msgs: Vec<&Message> = non_system.iter().skip(prior_len).collect();
+                let last_idx = new_msgs.len().saturating_sub(1);
+                let post_cp_id = result.workspace_checkpoint.as_ref().map(|c| c.id.clone());
+                for (idx, msg) in new_msgs.into_iter().enumerate() {
+                    let cp = if idx == last_idx {
+                        post_cp_id.clone()
+                    } else {
+                        None
+                    };
+                    let _ = session.append_message_with_checkpoint(msg, cp);
                 }
                 history = non_system;
+                if let Some(cp) = result.workspace_checkpoint.as_ref() {
+                    eprintln!(
+                        "{}Checkpoint {} captured ({} changed file(s)){}",
+                        pal.gray, cp.id, cp.changed_files, pal.reset
+                    );
+                }
+                if cancel.is_cancelled() || result.outcome.kind == TerminalKind::Aborted {
+                    if is_sigterm {
+                        exit_code = 128 + sig_code.unwrap_or(15);
+                        break;
+                    }
+                    eprintln!(
+                        "{}[Interrupted — returned to prompt]{}",
+                        pal.yellow, pal.reset
+                    );
+                }
             }
             Err(err) => {
-                eprintln!("\nError: {err}");
+                history.pop();
+                if is_sigterm {
+                    exit_code = 128 + sig_code.unwrap_or(15);
+                    break;
+                }
+                if cancel.is_cancelled() {
+                    eprintln!(
+                        "{}[Interrupted — returned to prompt]{}",
+                        pal.yellow, pal.reset
+                    );
+                } else {
+                    eprintln!("\n{}Error:{} {err}", pal.red, pal.reset);
+                }
             }
         }
     }
 
-    0
+    exit_code
 }

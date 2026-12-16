@@ -1063,8 +1063,8 @@ fn now_ms(created_at_ms: u64) -> u64 {
 #[doc(hidden)]
 pub fn load_meta(store: &mut impl LedgerStore, owner: &LedgerOwner) -> io::Result<FrameMeta> {
     let key = frame_key(&owner.conversation_id, owner.frame_id)?;
-    match read_doc(store, META_NAMESPACE, &key)? {
-        Some((value, _)) => serde_json::from_value(value)
+    match store.read_doc_bytes(META_NAMESPACE, &key)? {
+        Some((bytes, _)) => serde_json::from_slice(&bytes)
             .map_err(|_| invalid_data("ledger frame meta is malformed")),
         None => Ok(FrameMeta::new(owner.frame_id, None)),
     }
@@ -1090,8 +1090,8 @@ pub fn load_rules(
     frame_id: FrameId,
 ) -> io::Result<RuleBoard> {
     let key = frame_key(conversation_id, frame_id)?;
-    match read_doc(store, RULE_BOARD_NAMESPACE, &key)? {
-        Some((value, _)) => serde_json::from_value(value)
+    match store.read_doc_bytes(RULE_BOARD_NAMESPACE, &key)? {
+        Some((bytes, _)) => serde_json::from_slice(&bytes)
             .map_err(|_| invalid_data("ledger rule board is malformed")),
         None => Ok(RuleBoard::default()),
     }
@@ -1112,8 +1112,8 @@ fn store_rules(
 
 fn load_head(store: &mut impl LedgerStore, owner: &LedgerOwner) -> io::Result<FrameHead> {
     let key = frame_key(&owner.conversation_id, owner.frame_id)?;
-    match read_doc(store, HEAD_NAMESPACE, &key)? {
-        Some((value, _)) => serde_json::from_value(value)
+    match store.read_doc_bytes(HEAD_NAMESPACE, &key)? {
+        Some((bytes, _)) => serde_json::from_slice(&bytes)
             .map_err(|_| invalid_data("ledger frame head is malformed")),
         None => Ok(FrameHead::default()),
     }
@@ -1154,15 +1154,19 @@ pub fn read_span(
     seq_no: SeqNo,
 ) -> io::Result<Option<SpanRecord>> {
     let logical = span_key(&owner.conversation_id, owner.frame_id, seq_no)?;
-    match read_doc(store, SPAN_NAMESPACE, &logical)? {
-        Some((value, _)) => serde_json::from_value(value)
+    match store.read_doc_bytes(SPAN_NAMESPACE, &logical)? {
+        Some((bytes, _)) => serde_json::from_slice(&bytes)
             .map(Some)
             .map_err(|_| invalid_data("span record is malformed")),
         None => Ok(None),
     }
 }
 
-fn read_spans_range(
+/// Contiguous range scan over `SPAN_NAMESPACE` for `[seq_start, seq_end]`,
+/// deserializing each row directly from raw JSON bytes via
+/// `serde_json::from_slice::<SpanRecord>` (eliminating N+1 point lookups and
+/// intermediate `serde_json::Value` trees).
+pub fn scan_spans_range(
     store: &mut impl LedgerStore,
     owner: &LedgerOwner,
     seq_start: SeqNo,
@@ -1173,20 +1177,36 @@ fn read_spans_range(
     }
     let prefix = frame_prefix(&owner.conversation_id, owner.frame_id)?;
     let logical_start = format!("{prefix}{seq_start:016x}");
-    let logical_end = format!("{prefix}{:016x}", seq_end.saturating_add(1));
-    let mut spans = Vec::new();
-    for (_, value) in scan_doc_range(
-        store,
+    let logical_end =
+        (seq_end != u64::MAX).then(|| format!("{prefix}{:016x}", seq_end.saturating_add(1)));
+    let rows = store.scan_doc_bytes_range(
         SPAN_NAMESPACE,
-        &logical_start,
-        &logical_end,
+        &prefix,
+        Some(&logical_start),
+        logical_end.as_deref(),
         MAX_SPAN_BYTES,
-    )? {
-        spans.push(
-            serde_json::from_value(value).map_err(|_| invalid_data("span record is malformed"))?,
-        );
+    )?;
+    let mut spans = Vec::with_capacity(rows.len());
+    for (_, bytes) in rows {
+        let span: SpanRecord =
+            serde_json::from_slice(&bytes).map_err(|_| invalid_data("span record is malformed"))?;
+        if span.seq_no >= seq_start && span.seq_no <= seq_end {
+            spans.push(span);
+        }
+    }
+    if !spans.windows(2).all(|w| w[0].seq_no <= w[1].seq_no) {
+        spans.sort_by_key(|span| span.seq_no);
     }
     Ok(spans)
+}
+
+fn read_spans_range(
+    store: &mut impl LedgerStore,
+    owner: &LedgerOwner,
+    seq_start: SeqNo,
+    seq_end: SeqNo,
+) -> io::Result<Vec<SpanRecord>> {
+    scan_spans_range(store, owner, seq_start, seq_end)
 }
 
 fn read_span_metas_range(
@@ -1202,22 +1222,126 @@ fn read_span_metas_range(
     let logical_start = (seq_start > 1).then(|| format!("{prefix}{seq_start:016x}"));
     let logical_end =
         (seq_end != u64::MAX).then(|| format!("{prefix}{:016x}", seq_end.saturating_add(1)));
-    let mut metas = Vec::new();
-    for (_, value) in store.scan_doc_range(
+    let rows = store.scan_doc_bytes_range(
         SPAN_META_NAMESPACE,
         &prefix,
         logical_start.as_deref(),
         logical_end.as_deref(),
         SPAN_META_MAX_BYTES,
-    )? {
-        let meta: SpanMeta = serde_json::from_value(value)
+    )?;
+    let mut metas = Vec::with_capacity(rows.len());
+    for (_, bytes) in rows {
+        let meta: SpanMeta = serde_json::from_slice(&bytes)
             .map_err(|_| invalid_data("span metadata is malformed"))?;
         if meta.seq_no >= seq_start && meta.seq_no <= seq_end {
             metas.push(meta);
         }
     }
-    metas.sort_by_key(|meta| meta.seq_no);
+    if !metas.windows(2).all(|w| w[0].seq_no <= w[1].seq_no) {
+        metas.sort_by_key(|meta| meta.seq_no);
+    }
     Ok(metas)
+}
+
+/// Deterministic `(ledger_generation, sealed_count, active_watermark)` tuple
+/// capturing every `FrameMeta` invariant that affects `CompileMode::Normal`
+/// rendering of previously appended spans. When unchanged across consecutive
+/// `append_group` commits (and no passive recall was attached), the caller can
+/// append new delta messages directly to its cached view without recompiling.
+pub fn view_state_watermark(meta: &FrameMeta) -> (u64, u64, u64) {
+    let mut hasher = Sha256::new();
+    hasher.update(b"tofu.ledger.view_gen.v1\0");
+    hasher.update(meta.saved_l0_start_group.0.to_le_bytes());
+    hasher.update(meta.projected_sealed_seq.to_le_bytes());
+    hasher.update(meta.projected_era_id_upto.to_le_bytes());
+    hasher.update(meta.projected_era_covered_ep.to_le_bytes());
+    hasher.update(meta.evicted_era_upto.to_le_bytes());
+    hasher.update(meta.evicted_seq_upto.to_le_bytes());
+    hasher.update(meta.anchored_rule_revision.to_le_bytes());
+    hasher.update([u8::from(meta.latest_episode_id == 0)]);
+    hasher.update((meta.pinned_tombstones.len() as u64).to_le_bytes());
+    for (&old_seq, &newer_seq) in &meta.pinned_tombstones {
+        hasher.update(old_seq.to_le_bytes());
+        hasher.update(newer_seq.to_le_bytes());
+    }
+    hasher.update((meta.forced_stub_seqs.len() as u64).to_le_bytes());
+    for &seq in &meta.forced_stub_seqs {
+        hasher.update(seq.to_le_bytes());
+    }
+    hasher.update((meta.forced_micro_stub_seqs.len() as u64).to_le_bytes());
+    for &seq in &meta.forced_micro_stub_seqs {
+        hasher.update(seq.to_le_bytes());
+    }
+    let digest = hasher.finalize();
+    let mut gen_bytes = [0u8; 8];
+    gen_bytes.copy_from_slice(&digest[..8]);
+    (
+        u64::from_le_bytes(gen_bytes),
+        meta.projected_sealed_seq,
+        meta.saved_l0_start_group.0,
+    )
+}
+
+/// Materialize spans for `metas`: spans where `needs_full[i]` is false use the
+/// inline `SpanMeta` preview (zero `SPAN_NAMESPACE` I/O); when exactly one span
+/// requires its full blob, use a direct point lookup; when multiple spans
+/// require full blobs, execute ONE contiguous `scan_spans_range` and merge-join
+/// in O(N) without N+1 point lookups or intermediate `Value` trees.
+fn materialize_selected_spans(
+    store: &mut impl LedgerStore,
+    owner: &LedgerOwner,
+    metas: &[SpanMeta],
+    needs_full: &[bool],
+) -> io::Result<Vec<SpanRecord>> {
+    let mut needed_count = 0usize;
+    let mut first_seq: Option<SeqNo> = None;
+    let mut last_seq: SeqNo = 0;
+    for (span_meta, &need) in metas.iter().zip(needs_full.iter()) {
+        if need {
+            needed_count = needed_count.saturating_add(1);
+            if first_seq.is_none() {
+                first_seq = Some(span_meta.seq_no);
+            }
+            last_seq = span_meta.seq_no;
+        }
+    }
+    let mut spans = Vec::with_capacity(metas.len());
+    if needed_count == 0 {
+        for span_meta in metas {
+            spans.push(span_meta.to_inline_span_record(owner));
+        }
+        return Ok(spans);
+    }
+    if needed_count == 1 {
+        for (span_meta, &need) in metas.iter().zip(needs_full.iter()) {
+            if need {
+                if let Some(full) = read_span(store, owner, span_meta.seq_no)? {
+                    spans.push(full);
+                }
+            } else {
+                spans.push(span_meta.to_inline_span_record(owner));
+            }
+        }
+        return Ok(spans);
+    }
+    let start_seq = first_seq.unwrap_or(0);
+    let full_spans = scan_spans_range(store, owner, start_seq, last_seq)?;
+    let mut scanned = full_spans.into_iter().peekable();
+    for (span_meta, &need) in metas.iter().zip(needs_full.iter()) {
+        if need {
+            while scanned.peek().is_some_and(|s| s.seq_no < span_meta.seq_no) {
+                let _ = scanned.next();
+            }
+            if scanned.peek().is_some_and(|s| s.seq_no == span_meta.seq_no) {
+                if let Some(full) = scanned.next() {
+                    spans.push(full);
+                }
+            }
+        } else {
+            spans.push(span_meta.to_inline_span_record(owner));
+        }
+    }
+    Ok(spans)
 }
 
 /// All span metadata of one frame at or above `seq_after`, grouped by
@@ -2198,6 +2322,11 @@ fn append_spans(
     }
     let seq_start = built.first().map(|span| span.seq_no).unwrap_or(0);
     let seq_end = built.last().map(|span| span.seq_no).unwrap_or(0);
+    let has_recalled_attachment = built.iter().any(|span| {
+        span.l0_recalled_attachment
+            .as_deref()
+            .is_some_and(|text| !text.is_empty())
+    });
     for span in &built {
         store_span(store, request_owner, span, at_ms)?;
         if !span.is_meta {
@@ -2244,6 +2373,8 @@ fn append_spans(
     reclaim_cold_horizon_span_blobs(store, request_owner, &mut meta)?;
     store_meta(store, request_owner, &meta, at_ms)?;
 
+    let (ledger_generation, sealed_count, active_watermark) = view_state_watermark(&meta);
+
     Ok(json!({
         "seq_start": seq_start,
         "seq_end": seq_end,
@@ -2252,6 +2383,10 @@ fn append_spans(
         "latest_sealed_seq": meta.latest_sealed_seq,
         "latest_episode_id": meta.latest_episode_id,
         "latest_era_id": meta.latest_era_id,
+        "ledger_generation": ledger_generation,
+        "sealed_count": sealed_count,
+        "active_watermark": active_watermark,
+        "has_recalled_attachment": has_recalled_attachment,
         "soft_seal_ticket": outcome.soft_seal_ticket,
         "era_rollup_ticket": outcome.era_rollup_ticket,
         "sync_fallback_episode_ranges": outcome.sync_fallback_episode_ranges,
@@ -2435,11 +2570,15 @@ impl LedgerOp {
                 if bounds.era_id_lte > bounds.era_id_gt {
                     let start = format!("{prefix}{:016x}", bounds.era_id_gt.saturating_add(1));
                     let end = format!("{prefix}{:016x}", bounds.era_id_lte.saturating_add(1));
-                    for (_, value) in
-                        scan_doc_range(store, ERA_NAMESPACE, &start, &end, 1024 * 1024)?
-                    {
+                    for (_, bytes) in store.scan_doc_bytes_range(
+                        ERA_NAMESPACE,
+                        &prefix,
+                        Some(&start),
+                        Some(&end),
+                        1024 * 1024,
+                    )? {
                         eras.push(
-                            serde_json::from_value(value)
+                            serde_json::from_slice(&bytes)
                                 .map_err(|_| invalid_data("ledger era is malformed"))?,
                         );
                     }
@@ -2448,10 +2587,14 @@ impl LedgerOp {
                 if bounds.episode_id_gt < u64::MAX {
                     let start = format!("{prefix}{:016x}", bounds.episode_id_gt.saturating_add(1));
                     let end = format!("{prefix}ffffffffffffffff");
-                    for (_, value) in
-                        scan_doc_range(store, EPISODE_NAMESPACE, &start, &end, 1024 * 1024)?
-                    {
-                        let episode: EpisodeBlock = serde_json::from_value(value)
+                    for (_, bytes) in store.scan_doc_bytes_range(
+                        EPISODE_NAMESPACE,
+                        &prefix,
+                        Some(&start),
+                        Some(&end),
+                        1024 * 1024,
+                    )? {
+                        let episode: EpisodeBlock = serde_json::from_slice(&bytes)
                             .map_err(|_| invalid_data("ledger episode is malformed"))?;
                         if episode.covered_seq_range.1 <= bounds.episode_end_seq_lte {
                             episodes.push(episode);
@@ -2476,31 +2619,30 @@ impl LedgerOp {
                     })
                     .map(|span| span.seq_no)
                     .unwrap_or(0);
-                let mut spans = Vec::with_capacity(metas.len());
-                for span_meta in &metas {
-                    let base_mode =
-                        resolve_span_render_mode(&meta, span_meta.turn_group_id, span_meta.seq_no);
-                    let render_mode = match (request.mode, base_mode) {
-                        (CompileMode::ColdHandoff, SpanRenderMode::L0Verbatim) => {
-                            SpanRenderMode::L1Stub
-                        }
-                        (_, resolved) => resolved,
-                    };
-                    let needs_reasoning = matches!(span_meta.role, SpanRole::Assistant)
-                        && request.mode == CompileMode::Normal
-                        && span_meta.seq_no > last_user_wire_seq;
-                    let needs_full_span = render_mode == SpanRenderMode::L0Verbatim
-                        || needs_reasoning
-                        || (render_mode == SpanRenderMode::L1Stub
-                            && span_meta.l1_preview.is_none());
-                    if needs_full_span {
-                        if let Some(full) = read_span(store, &request.owner, span_meta.seq_no)? {
-                            spans.push(full);
-                        }
-                    } else {
-                        spans.push(span_meta.to_inline_span_record(&request.owner));
-                    }
-                }
+                let needs_full: Vec<bool> = metas
+                    .iter()
+                    .map(|span_meta| {
+                        let base_mode = resolve_span_render_mode(
+                            &meta,
+                            span_meta.turn_group_id,
+                            span_meta.seq_no,
+                        );
+                        let render_mode = match (request.mode, base_mode) {
+                            (CompileMode::ColdHandoff, SpanRenderMode::L0Verbatim) => {
+                                SpanRenderMode::L1Stub
+                            }
+                            (_, resolved) => resolved,
+                        };
+                        let needs_reasoning = matches!(span_meta.role, SpanRole::Assistant)
+                            && request.mode == CompileMode::Normal
+                            && span_meta.seq_no > last_user_wire_seq;
+                        render_mode == SpanRenderMode::L0Verbatim
+                            || needs_reasoning
+                            || (render_mode == SpanRenderMode::L1Stub
+                                && span_meta.l1_preview.is_none())
+                    })
+                    .collect();
+                let spans = materialize_selected_spans(store, &request.owner, &metas, &needs_full)?;
                 let view = compile_view_readonly(
                     &request.system_prompt,
                     request.mode,
@@ -2510,22 +2652,31 @@ impl LedgerOp {
                     &episodes,
                     &spans,
                 );
-                Ok(serde_json::to_value(&view)
-                    .map_err(|_| invalid_data("compiled view cannot be encoded"))?)
+                let (ledger_generation, sealed_count, active_watermark) =
+                    view_state_watermark(&meta);
+                let last_span_is_l0 = request.mode == CompileMode::Normal
+                    && spans
+                        .last()
+                        .is_some_and(|span| span.turn_group_id >= meta.saved_l0_start_group);
+                let mut encoded = serde_json::to_value(&view)
+                    .map_err(|_| invalid_data("compiled view cannot be encoded"))?;
+                if let Some(obj) = encoded.as_object_mut() {
+                    obj.insert("ledger_generation".to_owned(), json!(ledger_generation));
+                    obj.insert("sealed_count".to_owned(), json!(sealed_count));
+                    obj.insert("active_watermark".to_owned(), json!(active_watermark));
+                    obj.insert("last_span_is_l0".to_owned(), json!(last_span_is_l0));
+                }
+                Ok(encoded)
             }
             LedgerOp::LoadSlice(request) => match &request.kind {
                 LoadSliceKind::EpisodeSpans { seq_start, seq_end } => {
                     let metas = read_span_metas_range(store, &request.owner, *seq_start, *seq_end)?;
-                    let mut spans = Vec::with_capacity(metas.len());
-                    for span_meta in &metas {
-                        if span_meta.l1_preview.is_some() {
-                            spans.push(span_meta.to_inline_span_record(&request.owner));
-                        } else if let Some(full) =
-                            read_span(store, &request.owner, span_meta.seq_no)?
-                        {
-                            spans.push(full);
-                        }
-                    }
+                    let needs_full: Vec<bool> = metas
+                        .iter()
+                        .map(|span_meta| span_meta.l1_preview.is_none())
+                        .collect();
+                    let spans =
+                        materialize_selected_spans(store, &request.owner, &metas, &needs_full)?;
                     let slice = build_episode_span_slice(&spans, LOAD_SLICE_MAX_BYTES);
                     Ok(serde_json::to_value(&slice)
                         .map_err(|_| invalid_data("episode slice cannot be encoded"))?)
@@ -3237,4 +3388,312 @@ fn next_child_frame(store: &mut impl LedgerStore, conversation_id: &str) -> io::
         }
     }
     Ok(FrameId(highest.saturating_add(1)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::context_ledger::MemoryLedgerStore;
+
+    /// Counting wrapper around `MemoryLedgerStore` storing raw JSON bytes
+    /// natively so `scan_doc_bytes_range` and `read_doc_bytes` never construct
+    /// intermediate `serde_json::Value` trees.
+    #[derive(Default)]
+    struct CountingByteStore {
+        inner: MemoryLedgerStore,
+        raw_docs: BTreeMap<(String, String), (Vec<u8>, u64)>,
+        span_point_reads: usize,
+        span_range_scans: usize,
+        span_value_scans: usize,
+    }
+
+    impl LedgerStore for CountingByteStore {
+        fn tenant_id_str(&self) -> String {
+            self.inner.tenant_id_str()
+        }
+
+        fn read_doc(
+            &mut self,
+            namespace: &str,
+            logical_key: &str,
+        ) -> io::Result<Option<(Value, u64)>> {
+            if namespace == SPAN_NAMESPACE {
+                self.span_point_reads += 1;
+            }
+            self.inner.read_doc(namespace, logical_key)
+        }
+
+        fn read_doc_bytes(
+            &mut self,
+            namespace: &str,
+            logical_key: &str,
+        ) -> io::Result<Option<(Vec<u8>, u64)>> {
+            if namespace == SPAN_NAMESPACE {
+                self.span_point_reads += 1;
+            }
+            Ok(self
+                .raw_docs
+                .get(&(namespace.to_owned(), logical_key.to_owned()))
+                .cloned())
+        }
+
+        fn write_doc(
+            &mut self,
+            namespace: &str,
+            logical_key: &str,
+            value: &Value,
+            updated_at_ms: u64,
+        ) -> io::Result<()> {
+            let bytes = serde_json::to_vec(value)
+                .map_err(|_| invalid_data("test write_doc encode failed"))?;
+            let key = (namespace.to_owned(), logical_key.to_owned());
+            let next_ver = self
+                .raw_docs
+                .get(&key)
+                .map_or(1, |(_, v)| v.saturating_add(1));
+            self.raw_docs.insert(key, (bytes, next_ver));
+            self.inner
+                .write_doc(namespace, logical_key, value, updated_at_ms)
+        }
+
+        fn delete_doc(&mut self, namespace: &str, logical_key: &str) -> io::Result<()> {
+            self.raw_docs
+                .remove(&(namespace.to_owned(), logical_key.to_owned()));
+            self.inner.delete_doc(namespace, logical_key)
+        }
+
+        fn scan_doc_range(
+            &mut self,
+            namespace: &str,
+            logical_prefix: &str,
+            logical_start: Option<&str>,
+            logical_end: Option<&str>,
+            maximum_bytes: usize,
+        ) -> io::Result<Vec<(String, Value)>> {
+            if namespace == SPAN_NAMESPACE {
+                self.span_value_scans += 1;
+            }
+            self.inner.scan_doc_range(
+                namespace,
+                logical_prefix,
+                logical_start,
+                logical_end,
+                maximum_bytes,
+            )
+        }
+
+        fn scan_doc_bytes_range(
+            &mut self,
+            namespace: &str,
+            logical_prefix: &str,
+            logical_start: Option<&str>,
+            logical_end: Option<&str>,
+            maximum_bytes: usize,
+        ) -> io::Result<Vec<(String, Vec<u8>)>> {
+            if namespace == SPAN_NAMESPACE {
+                self.span_range_scans += 1;
+            }
+            let mut out = Vec::new();
+            for ((ns, key), (bytes, _)) in &self.raw_docs {
+                if ns.as_str() != namespace {
+                    continue;
+                }
+                if !logical_prefix.is_empty() && !key.starts_with(logical_prefix) {
+                    continue;
+                }
+                if let Some(start) = logical_start {
+                    if key.as_str() < start {
+                        continue;
+                    }
+                }
+                if let Some(end) = logical_end {
+                    if key.as_str() >= end {
+                        continue;
+                    }
+                }
+                if bytes.len() > maximum_bytes {
+                    return Err(invalid_input("row exceeds bound"));
+                }
+                out.push((key.clone(), bytes.clone()));
+            }
+            Ok(out)
+        }
+
+        fn has_any_in_prefix(&mut self, namespace: &str, logical_prefix: &str) -> io::Result<bool> {
+            self.inner.has_any_in_prefix(namespace, logical_prefix)
+        }
+
+        fn retire_prefix(&mut self, namespace: &str, logical_prefix: &str) -> io::Result<()> {
+            self.raw_docs
+                .retain(|(ns, k), _| !(ns == namespace && k.starts_with(logical_prefix)));
+            self.inner.retire_prefix(namespace, logical_prefix)
+        }
+
+        fn put_raw(&mut self, namespace: &str, logical_key: &str, value: &[u8]) -> io::Result<()> {
+            self.inner.put_raw(namespace, logical_key, value)
+        }
+
+        fn get_raw_exists(&mut self, namespace: &str, logical_key: &str) -> io::Result<bool> {
+            self.inner.get_raw_exists(namespace, logical_key)
+        }
+
+        fn scan_raw_keys_reverse(
+            &mut self,
+            namespace: &str,
+            logical_prefix: &str,
+            limit: usize,
+        ) -> io::Result<Vec<String>> {
+            self.inner
+                .scan_raw_keys_reverse(namespace, logical_prefix, limit)
+        }
+
+        fn doc_logical_bytes(
+            &mut self,
+            namespace: &str,
+            logical_key: &str,
+        ) -> io::Result<Option<u64>> {
+            self.inner.doc_logical_bytes(namespace, logical_key)
+        }
+
+        fn read_working_facts_doc(&mut self, digest: &str) -> io::Result<Option<Value>> {
+            self.inner.read_working_facts_doc(digest)
+        }
+
+        fn latest_legacy_compaction_summary(
+            &mut self,
+            conversation_id: &str,
+        ) -> io::Result<Option<String>> {
+            self.inner.latest_legacy_compaction_summary(conversation_id)
+        }
+
+        fn mirror_episode_archive(&mut self, mirror: LegacyArchiveMirror) -> io::Result<()> {
+            self.inner.mirror_episode_archive(mirror)
+        }
+
+        fn delete_ledger_archive_mirrors(
+            &mut self,
+            conversation_id: &str,
+            archive_ids: &BTreeSet<String>,
+        ) -> io::Result<u64> {
+            self.inner
+                .delete_ledger_archive_mirrors(conversation_id, archive_ids)
+        }
+    }
+
+    #[test]
+    fn compile_view_uses_single_contiguous_typed_span_scan_and_stable_watermark() {
+        let mut store = CountingByteStore::default();
+        let owner_id = 7u64;
+        let conv = "conv-scan-n-to-1";
+
+        // Seed 1 user turn + 10 tool rounds (21 spans total).
+        let seed_payload = json!({
+            "owner_user_id": owner_id,
+            "conversation_id": conv,
+            "frame_id": 0,
+            "b_hist_tokens": 120_000,
+            "spans": [
+                {"role": "user", "content_text": "Investigate 10 files"}
+            ]
+        });
+        let r0 = parse(
+            "turn.ledger.append_group",
+            seed_payload.as_object().unwrap(),
+            owner_id,
+        )
+        .unwrap()
+        .unwrap()
+        .execute_on(&mut store)
+        .unwrap();
+        let gen0 = r0["ledger_generation"].as_u64().unwrap();
+        let sealed0 = r0["sealed_count"].as_u64().unwrap();
+        let wm0 = r0["active_watermark"].as_u64().unwrap();
+        assert_eq!(sealed0, 0);
+        assert_eq!(wm0, 1);
+
+        for round in 1..=10u32 {
+            let payload = json!({
+                "owner_user_id": owner_id,
+                "conversation_id": conv,
+                "frame_id": 0,
+                "b_hist_tokens": 120_000,
+                "spans": [
+                    {
+                        "role": "assistant",
+                        "content_text": format!("round {round}"),
+                        "tool_calls": [{
+                            "id": format!("call-{round}"),
+                            "name": "read_file",
+                            "arguments_json": format!("{{\"path\":\"src/f{round}.rs\"}}")
+                        }]
+                    },
+                    {
+                        "role": "tool_result",
+                        "tool_call_id": format!("call-{round}"),
+                        "tool_name": "read_file",
+                        "tool_arguments_json": format!("{{\"path\":\"src/f{round}.rs\"}}"),
+                        "content_text": format!("body of f{round}.rs"),
+                        "is_error": false
+                    }
+                ]
+            });
+            let reply = parse(
+                "turn.ledger.append_group",
+                payload.as_object().unwrap(),
+                owner_id,
+            )
+            .unwrap()
+            .unwrap()
+            .execute_on(&mut store)
+            .unwrap();
+            assert_eq!(
+                reply["ledger_generation"].as_u64().unwrap(),
+                gen0,
+                "normal disjoint tool round {round} must preserve ledger_generation"
+            );
+            assert_eq!(reply["sealed_count"].as_u64().unwrap(), sealed0);
+            assert_eq!(reply["active_watermark"].as_u64().unwrap(), wm0);
+            assert_eq!(reply["has_recalled_attachment"].as_bool(), Some(false));
+        }
+
+        // Compile view across all 21 active L0 spans: MUST perform 0 point reads
+        // and exactly 1 contiguous typed byte-range scan (N -> 1)!
+        store.span_point_reads = 0;
+        store.span_range_scans = 0;
+        store.span_value_scans = 0;
+        let compile_payload = json!({
+            "owner_user_id": owner_id,
+            "conversation_id": conv,
+            "frame_id": 0,
+            "mode": "normal"
+        });
+        let compiled = parse(
+            "turn.ledger.compile_view",
+            compile_payload.as_object().unwrap(),
+            owner_id,
+        )
+        .unwrap()
+        .unwrap()
+        .execute_on(&mut store)
+        .unwrap();
+
+        assert_eq!(
+            store.span_point_reads, 0,
+            "multi-span compile_view must eliminate N+1 read_span point lookups"
+        );
+        assert_eq!(
+            store.span_range_scans, 1,
+            "multi-span compile_view must collapse N span reads into exactly 1 contiguous scan"
+        );
+        assert_eq!(
+            store.span_value_scans, 0,
+            "direct serde_json::from_slice must bypass scan_doc_range Value construction"
+        );
+        assert_eq!(compiled["ledger_generation"].as_u64(), Some(gen0));
+        assert_eq!(compiled["sealed_count"].as_u64(), Some(sealed0));
+        assert_eq!(compiled["active_watermark"].as_u64(), Some(wm0));
+        assert_eq!(compiled["last_span_is_l0"].as_bool(), Some(true));
+        // 1 empty system message + 1 user + 20 assistant/tool spans = 22 messages.
+        assert_eq!(compiled["messages"].as_array().unwrap().len(), 22);
+    }
 }

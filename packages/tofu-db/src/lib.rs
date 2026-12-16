@@ -18,6 +18,36 @@ mod allocator_diagnostics;
 static EMBEDDED_ALLOCATOR: allocator_diagnostics::AccountingMiMalloc =
     allocator_diagnostics::AccountingMiMalloc::new();
 
+/// Returns freed heap arenas back to the OS immediately after major bulk drops
+/// (GC epoch completion, catalog location table replacement). Calls mimalloc's
+/// program-wide arena collection (`mi_collect(true)`) and, on Linux GNU targets,
+/// glibc `malloc_trim(0)` for C-allocated buffers (e.g. zstd contexts). Safe
+/// no-op when a thread's mimalloc heap has not been initialized.
+pub(crate) fn reclaim_allocator_memory() {
+    // Reference `mimalloc::MiMalloc` so `libmimalloc-sys` stays linked even in
+    // default rlib builds without `embedded-mimalloc`.
+    let _keep_linked = std::hint::black_box(mimalloc::MiMalloc);
+    extern "C" {
+        fn mi_collect(force: bool);
+    }
+    // SAFETY: `mi_collect(true)` is exported by `libmimalloc-sys`, checks heap
+    // initialization internally, and safely collects/purges freed arenas.
+    unsafe {
+        mi_collect(true);
+    }
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        extern "C" {
+            fn malloc_trim(pad: libc::size_t) -> libc::c_int;
+        }
+        // SAFETY: `malloc_trim(0)` is a thread-safe glibc entry point that
+        // releases free heap pages to the OS without affecting live allocations.
+        unsafe {
+            let _ = malloc_trim(0);
+        }
+    }
+}
+
 mod artifact;
 pub mod at_rest;
 pub mod authority;

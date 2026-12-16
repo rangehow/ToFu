@@ -3159,12 +3159,30 @@ impl Engine {
     /// Re-validates catalog currency and the relink fence under the hold;
     /// contention or any re-reference of an excluded block defers the whole
     /// rewrite with `WouldBlock` so a later epoch retries from fresh marks.
+    #[cfg(test)]
     pub(crate) fn finish_segment_reclaim(
         &mut self,
         segment_id: Uuid,
         expected: &PayloadSegmentReference,
         retained_ids: &[BlockId],
         replacement: Option<PayloadSegmentReference>,
+    ) -> io::Result<PayloadSegmentGcMetrics> {
+        self.finish_segment_reclaim_collecting_dead(
+            segment_id,
+            expected,
+            retained_ids,
+            replacement,
+            &mut Vec::new(),
+        )
+    }
+
+    pub(crate) fn finish_segment_reclaim_collecting_dead(
+        &mut self,
+        segment_id: Uuid,
+        expected: &PayloadSegmentReference,
+        retained_ids: &[BlockId],
+        replacement: Option<PayloadSegmentReference>,
+        dead_out: &mut Vec<BlockId>,
     ) -> io::Result<PayloadSegmentGcMetrics> {
         self.require_usable_authority()?;
         self.require_physical_maintenance_available()?;
@@ -3185,11 +3203,12 @@ impl Engine {
                 "payload segment catalog moved during the online rewrite",
             ));
         }
-        let retired_segment = self
+        // Read the dying segment's verified index without admitting it to
+        // `OpenSegmentCache` or building a throwaway Bloom filter.
+        let (all_block_ids, _) = self
             .blocks
             .payload_segment_store()?
-            .open_segment_cached(segment_id)?;
-        let all_block_ids = retired_segment.block_ids().collect::<Vec<_>>();
+            .verified_index_block_ids_and_lengths(expected)?;
         let mut retained_ids = retained_ids.to_vec();
         retained_ids.sort_unstable();
         if retained_ids.windows(2).any(|pair| pair[0] == pair[1])
@@ -3209,12 +3228,12 @@ impl Engine {
             ));
         }
         let retained_set = retained_ids.iter().copied().collect::<BTreeSet<_>>();
-        if self.blocks.any_relinked(
-            all_block_ids
-                .iter()
-                .copied()
-                .filter(|block_id| !retained_set.contains(block_id)),
-        )? {
+        let excluded_ids: Vec<BlockId> = all_block_ids
+            .iter()
+            .copied()
+            .filter(|block_id| !retained_set.contains(block_id))
+            .collect();
+        if self.blocks.any_relinked(excluded_ids.iter().copied())? {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 "relinked block inside the reclaim victim; defer to the next epoch",
@@ -3249,6 +3268,7 @@ impl Engine {
                 "retired payload segment size changed after verification",
             ));
         }
+        dead_out.extend(excluded_ids);
         Ok(PayloadSegmentGcMetrics {
             retired_segment_id: segment_id,
             replacement_segment_id,
@@ -3268,11 +3288,12 @@ impl Engine {
     /// re-reference defers with `WouldBlock` for a later epoch. Victims are
     /// parked for the deferred-retirement sweep once both CONTROL slots name
     /// the new catalog.
-    pub(crate) fn finish_segment_consolidation(
+    pub(crate) fn finish_segment_consolidation_collecting_dead(
         &mut self,
         victims: &[PayloadSegmentReference],
         retained_per_victim: &[Vec<BlockId>],
         replacement: Option<PayloadSegmentReference>,
+        dead_out: &mut Vec<BlockId>,
     ) -> io::Result<SegmentConsolidationMetrics> {
         self.require_usable_authority()?;
         self.require_physical_maintenance_available()?;
@@ -3320,11 +3341,9 @@ impl Engine {
         let store = self.blocks.payload_segment_store()?;
         let mut all_excluded_are_clean = true;
         let mut total_retained = 0_usize;
+        let mut excluded_ids = Vec::new();
         for (victim, retained_ids) in victims.iter().zip(retained_per_victim.iter()) {
-            let all_block_ids = store
-                .open_segment(victim.segment_id)?
-                .block_ids()
-                .collect::<Vec<_>>();
+            let (all_block_ids, _) = store.verified_index_block_ids_and_lengths(victim)?;
             let mut retained_ids = retained_ids.clone();
             retained_ids.sort_unstable();
             if retained_ids.windows(2).any(|pair| pair[0] == pair[1])
@@ -3338,12 +3357,17 @@ impl Engine {
                 ));
             }
             let retained_set = retained_ids.iter().copied().collect::<BTreeSet<_>>();
-            if self.blocks.any_relinked(
+            let start = excluded_ids.len();
+            excluded_ids.extend(
                 all_block_ids
                     .iter()
                     .copied()
                     .filter(|block_id| !retained_set.contains(block_id)),
-            )? {
+            );
+            if self
+                .blocks
+                .any_relinked(excluded_ids[start..].iter().copied())?
+            {
                 all_excluded_are_clean = false;
                 break;
             }
@@ -3406,6 +3430,7 @@ impl Engine {
             }
             retired_file_bytes += bytes;
         }
+        dead_out.extend(excluded_ids);
         Ok(SegmentConsolidationMetrics {
             victims: victims.len() as u32,
             replacement_segment_id: replacement.map(|reference| reference.segment_id),

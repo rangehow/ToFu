@@ -230,7 +230,7 @@ fn exercise_compaction_view(sqlite: bool, model_quote: ModelQuote, drop_retireme
             | ModelQuote::RepeatedIncompleteReply
     );
     let registered_capacity = if tool_schema_floor {
-        8000
+        1024
     } else if ordinary_automatic || matches!(model_quote, ModelQuote::AutomaticRestart) {
         AUTOMATIC_FIXTURE_CONTEXT_WINDOW
     } else {
@@ -310,7 +310,7 @@ fn exercise_compaction_view(sqlite: bool, model_quote: ModelQuote, drop_retireme
                 "enabled":true,"stale":false,"priority":1,"actual_pricing":{"currency":"USD",
                     "unit":"per_million_tokens","input":0,"output":0,"cache_read":0,"cache_write":price}}],
             "deployments":[{"deployment_id":"local","offering_id":"local","connection_id":"local",
-                "wire_model_id":"exact-registered-wire","priority":1,"max_output_tokens":2048,
+                "wire_model_id":"exact-registered-wire","priority":1,"max_output_tokens":if tool_schema_floor { 256 } else { 2048 },
                 "identity_confidence":"high","probe_status":"passed"}],
             "revocation_history":[],
         });

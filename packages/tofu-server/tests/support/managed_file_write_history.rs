@@ -1540,20 +1540,64 @@ fn verify_model_file_effect(
             (wire, request)
         };
         let (mut wire, request) = receive();
-        let schema = request["tools"].as_array().and_then(|tools| {
+        let eager_schema = request["tools"].as_array().and_then(|tools| {
             tools
                 .iter()
                 .find(|tool| tool["function"]["name"] == "inspect_tool_effect")
-                .cloned()
+                .map(|tool| tool["function"]["parameters"].clone())
         });
-        if schema.is_none() {
+        let parameters = if let Some(params) = eager_schema {
+            Some(params)
+        } else {
+            let has_gateway = request["tools"].as_array().is_some_and(|tools| {
+                tools
+                    .iter()
+                    .any(|t| t["function"]["name"] == "search_tools")
+                    && tools.iter().any(|t| t["function"]["name"] == "execute")
+            });
+            if !has_gateway {
+                send(
+                    &mut wire,
+                    json!({"content":"The inspection tool is unavailable."}),
+                    "stop",
+                );
+                return (None, Value::Null);
+            }
+            send(
+                &mut wire,
+                json!({"tool_calls":[{
+                    "index":0,"id":"search-inspect-effect","type":"function",
+                    "function":{"name":"search_tools","arguments":"{\"query\":\"inspect_tool_effect\"}"}
+                }]}),
+                "tool_calls",
+            );
+            let (next_wire, after_search) = receive();
+            wire = next_wire;
+            after_search["messages"]
+                .as_array()
+                .and_then(|msgs| {
+                    msgs.iter().find(|m| {
+                        m["role"] == "tool" && m["tool_call_id"] == "search-inspect-effect"
+                    })
+                })
+                .and_then(|m| m["content"].as_str())
+                .and_then(|text| serde_json::from_str::<Value>(text).ok())
+                .and_then(|doc| {
+                    doc["items"]
+                        .as_array()?
+                        .iter()
+                        .find(|item| item["name"] == "inspect_tool_effect")
+                        .and_then(|item| item.get("arguments_schema").cloned())
+                })
+        };
+        let Some(parameters) = parameters else {
             send(
                 &mut wire,
                 json!({"content":"The inspection tool is unavailable."}),
                 "stop",
             );
             return (None, Value::Null);
-        }
+        };
         let calls = [
             ("inspect-exact", normal),
             ("inspect-path", with_path),
@@ -1575,7 +1619,7 @@ fn verify_model_file_effect(
             json!({"content":"File publication evidence checked.\n[END_TURN: done]"}),
             "stop",
         );
-        (schema, returned)
+        (Some(parameters), returned)
     });
     let request = json!({
         "commandId":format!("inspect-file-publication-{conversation}"),
@@ -1593,9 +1637,9 @@ fn verify_model_file_effect(
     let accepted = json_response(&response, 200);
     let attempt = accepted["data"]["attempt"]["attemptId"].as_str().unwrap();
     wait_for_resident_attempt(client, attempt, resident, log);
-    let (schema, returned) = provider.join().unwrap();
-    let schema = schema.expect("registered inspect_tool_effect on an ordinary managed Turn");
-    let parameters = &schema["function"]["parameters"];
+    let (parameters, returned) = provider.join().unwrap();
+    let parameters =
+        parameters.expect("registered inspect_tool_effect on an ordinary managed Turn");
     assert_eq!(parameters["required"], json!(["operation_id"]));
     assert_eq!(parameters["additionalProperties"], false);
     assert_eq!(

@@ -610,6 +610,10 @@ pub(super) struct ReadDedupContext<'a> {
     pub tracker: &'a Mutex<ReadFileTracker>,
     pub call_id: &'a str,
     pub compaction_epoch: u64,
+    /// When true (e.g. child `tools.read_file` inside a JS PTC sandbox), never
+    /// emit `[unchanged: ..., already in context]` stubs and never populate the
+    /// LLM-context dedup cache — only record `mark_path_seen` for `read_before_edit`.
+    pub mark_seen_only: bool,
 }
 
 // ── Tool handlers: read_file, write_file, edit_file ──────────────────────────
@@ -656,15 +660,18 @@ fn read_single_file(
         ));
     }
 
-    let content_sha256: Option<[u8; 32]> = if dedup.is_some() && payload.local_meta.is_some() {
-        Some(Sha256::digest(&bytes).into())
-    } else {
-        None
-    };
+    let content_sha256: Option<[u8; 32]> =
+        if dedup.is_some_and(|ctx| !ctx.mark_seen_only) && payload.local_meta.is_some() {
+            Some(Sha256::digest(&bytes).into())
+        } else {
+            None
+        };
 
-    let matched_dedup_receipt = if let (Some(ctx), Some((resolved, mtime_ns)), Some(sha)) =
-        (dedup, payload.local_meta.as_ref(), content_sha256.as_ref())
-    {
+    let matched_dedup_receipt = if let (Some(ctx), Some((resolved, mtime_ns)), Some(sha)) = (
+        dedup.filter(|ctx| !ctx.mark_seen_only),
+        payload.local_meta.as_ref(),
+        content_sha256.as_ref(),
+    ) {
         ctx.tracker.lock().ok().and_then(|tracker| {
             tracker
                 .lookup_fresh(
@@ -778,22 +785,24 @@ fn read_single_file(
         }
     }
 
-    if let (Some(ctx), Some((resolved, mtime_ns)), Some(sha)) =
-        (dedup, payload.local_meta, content_sha256)
-    {
+    if let (Some(ctx), Some((resolved, mtime_ns))) = (dedup, payload.local_meta) {
         if let Ok(mut tracker) = ctx.tracker.lock() {
-            tracker.record_read(
-                resolved,
-                range_key,
-                SeenReadEntry {
-                    content_sha256: sha,
-                    mtime_ns,
-                    size: total_bytes,
-                    call_id: ctx.call_id.to_owned(),
-                    compaction_epoch: ctx.compaction_epoch,
-                    enclosing_full_file,
-                },
-            );
+            if ctx.mark_seen_only {
+                tracker.mark_path_seen(resolved);
+            } else if let Some(sha) = content_sha256 {
+                tracker.record_read(
+                    resolved,
+                    range_key,
+                    SeenReadEntry {
+                        content_sha256: sha,
+                        mtime_ns,
+                        size: total_bytes,
+                        call_id: ctx.call_id.to_owned(),
+                        compaction_epoch: ctx.compaction_epoch,
+                        enclosing_full_file,
+                    },
+                );
+            }
         }
     }
 

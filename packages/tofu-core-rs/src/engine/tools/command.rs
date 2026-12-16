@@ -774,6 +774,7 @@ pub struct CommandOutcome {
     pub signal: Option<i32>,
     pub timed_out: bool,
     pub cancelled: bool,
+    pub interrupted: bool,
     pub backgrounded: bool,
     pub background_command_id: Option<String>,
     pub error_kind: Option<String>,
@@ -787,7 +788,11 @@ impl CommandOutcome {
         if self.backgrounded {
             return false;
         }
-        self.timed_out || self.cancelled || self.error_kind.is_some() || self.exit_code != Some(0)
+        self.timed_out
+            || self.cancelled
+            || self.interrupted
+            || self.error_kind.is_some()
+            || self.exit_code != Some(0)
     }
 
     pub fn format_tool_output(&self, _command: &str) -> String {
@@ -808,6 +813,7 @@ impl CommandOutcome {
         let is_clean_zero = self.exit_code == Some(0)
             && !self.timed_out
             && !self.cancelled
+            && !self.interrupted
             && self.signal.is_none()
             && self.error_kind.is_none();
         if is_clean_zero {
@@ -818,14 +824,18 @@ impl CommandOutcome {
         if self.timed_out {
             status_lines.push("[Command timed out]".to_owned());
         }
-        if self.cancelled {
+        if self.interrupted && !self.cancelled {
+            status_lines.push("[Command interrupted by user]".to_owned());
+        } else if self.cancelled {
             status_lines.push("[Command cancelled]".to_owned());
         }
         if let Some(sig) = self.signal {
             status_lines.push(format!("[Terminated by signal {sig}]"));
         }
         match self.exit_code {
-            None if self.cancelled => status_lines.push("[exit status unavailable]".to_owned()),
+            None if self.cancelled || self.interrupted => {
+                status_lines.push("[exit status unavailable]".to_owned())
+            }
             Some(0) => {}
             Some(code) => status_lines.push(format!("[exit code: {code}]")),
             None if !self.timed_out && self.signal.is_none() => {
@@ -2005,7 +2015,7 @@ pub(super) fn execute_native_program_with_env(
         registry: None,
     };
     let outcome = execute_prepared_command(command, &spec, cancel, false, None);
-    let failure = if outcome.cancelled {
+    let failure = if outcome.cancelled || outcome.interrupted {
         Some(std::io::ErrorKind::Interrupted)
     } else if outcome.timed_out {
         Some(std::io::ErrorKind::TimedOut)
@@ -2087,6 +2097,7 @@ fn execute_prepared_command_with_background(
             signal: None,
             timed_out: false,
             cancelled: true,
+            interrupted: false,
             backgrounded: false,
             background_command_id: None,
             error_kind: Some("cancelled".to_owned()),
@@ -2103,6 +2114,7 @@ fn execute_prepared_command_with_background(
                 signal: None,
                 timed_out: false,
                 cancelled: false,
+                interrupted: false,
                 backgrounded: false,
                 background_command_id: None,
                 error_kind: Some("invalid_environment".to_owned()),
@@ -2236,6 +2248,7 @@ fn execute_prepared_command_with_background(
                 signal: None,
                 timed_out: false,
                 cancelled: false,
+                interrupted: false,
                 backgrounded: false,
                 background_command_id: None,
                 error_kind: Some("spawn_failed".to_owned()),
@@ -2365,6 +2378,7 @@ fn execute_prepared_command_with_background(
     let mut auto_handoff_from: Option<Instant> = None;
     let mut timed_out = false;
     let mut cancelled = false;
+    let mut interrupted = false;
     let final_status: Option<std::process::ExitStatus>;
 
     // Case A: no background-handoff owner (`spec.registry.is_none()`). Move `child`
@@ -2383,8 +2397,12 @@ fn execute_prepared_command_with_background(
             if let Some(res) = wake.take_exit() {
                 match res {
                     Ok(status) => {
-                        if cancel.is_cancelled() || interrupt.is_cancelled() {
+                        if cancel.is_cancelled() {
                             cancelled = true;
+                        } else if interrupt.is_cancelled() {
+                            interrupted = true;
+                        }
+                        if cancelled || interrupted {
                             #[cfg(unix)]
                             if pgid > 0 {
                                 signal_process_group(pgid, libc::SIGKILL);
@@ -2399,11 +2417,15 @@ fn execute_prepared_command_with_background(
                 break;
             }
             let now = Instant::now();
-            let hit_cancel = cancel.is_cancelled() || interrupt.is_cancelled();
+            let hit_turn_cancel = cancel.is_cancelled();
+            let hit_user_interrupt = !hit_turn_cancel && interrupt.is_cancelled();
+            let hit_cancel = hit_turn_cancel || hit_user_interrupt;
             let hit_timeout = deadline.is_some_and(|limit| now >= limit);
             if hit_cancel || hit_timeout {
-                if hit_cancel {
+                if hit_turn_cancel {
                     cancelled = true;
+                } else if hit_user_interrupt {
+                    interrupted = true;
                 } else {
                     timed_out = true;
                 }
@@ -2467,6 +2489,7 @@ fn execute_prepared_command_with_background(
                 signal: None,
                 timed_out: false,
                 cancelled: cancel.is_cancelled(),
+                interrupted: !cancel.is_cancelled() && interrupt.is_cancelled(),
                 backgrounded: false,
                 background_command_id: None,
                 error_kind: Some("wait_failed".to_owned()),
@@ -2497,8 +2520,12 @@ fn execute_prepared_command_with_background(
             }
             match try_status {
                 Ok(Some(status)) => {
-                    if cancel.is_cancelled() || interrupt.is_cancelled() {
+                    if cancel.is_cancelled() {
                         cancelled = true;
+                    } else if interrupt.is_cancelled() {
+                        interrupted = true;
+                    }
+                    if cancelled || interrupted {
                         #[cfg(unix)]
                         if pgid > 0 {
                             // SAFETY: ensure no background grandchild survives in the cancelled
@@ -2532,6 +2559,7 @@ fn execute_prepared_command_with_background(
                         signal: None,
                         timed_out: false,
                         cancelled: cancel.is_cancelled(),
+                        interrupted: !cancel.is_cancelled() && interrupt.is_cancelled(),
                         backgrounded: false,
                         background_command_id: None,
                         error_kind: Some("wait_failed".to_owned()),
@@ -2543,7 +2571,11 @@ fn execute_prepared_command_with_background(
             }
 
             if cancel.is_cancelled() || interrupt.is_cancelled() {
-                cancelled = true;
+                if cancel.is_cancelled() {
+                    cancelled = true;
+                } else {
+                    interrupted = true;
+                }
                 #[cfg(unix)]
                 {
                     final_status = reap_process_group(&mut child, pgid).ok();
@@ -2725,6 +2757,7 @@ fn execute_prepared_command_with_background(
                             signal: None,
                             timed_out: false,
                             cancelled: false,
+                            interrupted: false,
                             backgrounded: true,
                             background_command_id: Some(bg_id),
                             error_kind: None,
@@ -2794,6 +2827,8 @@ fn execute_prepared_command_with_background(
 
     let error_kind = if cancelled {
         Some("cancelled".to_owned())
+    } else if interrupted {
+        Some("interrupted".to_owned())
     } else if timed_out {
         Some("timeout".to_owned())
     } else if signal.is_some() {
@@ -2809,6 +2844,7 @@ fn execute_prepared_command_with_background(
         signal,
         timed_out,
         cancelled,
+        interrupted,
         backgrounded: false,
         background_command_id: None,
         error_kind,
@@ -3182,9 +3218,6 @@ pub(super) fn tool_run_command_with_background(
         // Background receipt `[backgrounded: command_id=... pid=...]` is already
         // emitted cleanly by `format_tool_output`; no redundant JSON footer.
     }
-    if outcome.cancelled && !output.contains("[Command cancelled]") {
-        output.push_str("\n[Command interrupted by user]");
-    }
     ToolRun::Finished {
         output,
         is_error: outcome.is_error(),
@@ -3352,6 +3385,7 @@ mod tests {
             signal: None,
             timed_out: false,
             cancelled: false,
+            interrupted: false,
             backgrounded: false,
             background_command_id: None,
             error_kind: None,
@@ -3602,6 +3636,7 @@ mod tests {
             signal: None,
             timed_out: false,
             cancelled: false,
+            interrupted: false,
             backgrounded: false,
             background_command_id: None,
             error_kind: None,
@@ -3620,6 +3655,7 @@ mod tests {
             signal: None,
             timed_out: false,
             cancelled: false,
+            interrupted: false,
             backgrounded: false,
             background_command_id: None,
             error_kind: None,
@@ -4015,6 +4051,156 @@ mod stdin_tests {
         assert_eq!(missing3, None);
         assert_eq!(env3.get("BETA_VER").map(String::as_str), Some("22"));
         assert!(!env3.contains_key("ALPHA_VER"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn command_outcome_distinguishes_user_interrupt_from_turn_cancel() {
+        let interrupted_outcome = CommandOutcome {
+            exit_code: None,
+            signal: Some(15),
+            timed_out: false,
+            cancelled: false,
+            interrupted: true,
+            backgrounded: false,
+            background_command_id: None,
+            error_kind: Some("interrupted".to_owned()),
+            stdout: "partial-before-interrupt\n".into(),
+            stderr: String::new(),
+            pid: Some(42),
+        };
+        assert!(interrupted_outcome.is_error());
+        let interrupted_text = interrupted_outcome.format_tool_output("sleep 30");
+        assert!(
+            interrupted_text.contains("partial-before-interrupt"),
+            "{interrupted_text}"
+        );
+        assert!(
+            interrupted_text.contains("[Command interrupted by user]"),
+            "user interrupt must emit [Command interrupted by user], got: {interrupted_text}"
+        );
+        assert!(
+            !interrupted_text.contains("[Command cancelled]"),
+            "user interrupt must not emit [Command cancelled], got: {interrupted_text}"
+        );
+
+        let cancelled_outcome = CommandOutcome {
+            exit_code: None,
+            signal: Some(15),
+            timed_out: false,
+            cancelled: true,
+            interrupted: false,
+            backgrounded: false,
+            background_command_id: None,
+            error_kind: Some("cancelled".to_owned()),
+            stdout: "partial-before-cancel\n".into(),
+            stderr: String::new(),
+            pid: Some(43),
+        };
+        assert!(cancelled_outcome.is_error());
+        let cancelled_text = cancelled_outcome.format_tool_output("sleep 30");
+        assert!(
+            cancelled_text.contains("[Command cancelled]"),
+            "whole-turn cancel must emit [Command cancelled], got: {cancelled_text}"
+        );
+        assert!(
+            !cancelled_text.contains("[Command interrupted by user]"),
+            "whole-turn cancel must not emit [Command interrupted by user], got: {cancelled_text}"
+        );
+
+        // Verify tofu-tasks display classifies both consistently as interrupted.
+        let disp_interrupted = tofu_tasks::tool_display::format_tool_result(
+            "run_command",
+            &json!({"command": "sleep 30"}),
+            &interrupted_text,
+            true,
+        );
+        let meta_interrupted = &disp_interrupted.results.expect("command meta")[0];
+        assert_eq!(meta_interrupted["interrupted"], json!(true));
+        assert_eq!(meta_interrupted["badge"], json!("interrupted"));
+
+        let disp_cancelled = tofu_tasks::tool_display::format_tool_result(
+            "run_command",
+            &json!({"command": "sleep 30"}),
+            &cancelled_text,
+            true,
+        );
+        let meta_cancelled = &disp_cancelled.results.expect("command meta")[0];
+        assert_eq!(meta_cancelled["interrupted"], json!(true));
+        assert_eq!(meta_cancelled["badge"], json!("interrupted"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn foreground_interrupt_sets_interrupted_without_cancelling_turn() {
+        let dir = std::env::temp_dir().join(format!(
+            "tofu-fg-interrupt-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ready = dir.join("ready");
+        let registry = ActiveTurnRegistry::new();
+        let cancel = CancelToken::new();
+        let _turn = registry
+            .register(ActiveTurnRegistration {
+                owner_user_id: 7,
+                task_id: "task-intr".into(),
+                conversation_id: "conv-intr".into(),
+                turn_id: "turn-intr".into(),
+                attempt_id: "attempt-intr".into(),
+                status: "running".into(),
+                cancel: cancel.clone(),
+                pid: None,
+            })
+            .unwrap();
+
+        let dir_clone = dir.clone();
+        let registry_clone = Arc::clone(&registry);
+        let cancel_clone = cancel.clone();
+        let handle = thread::spawn(move || {
+            tool_run_command(
+                &dir_clone,
+                7,
+                "task-intr",
+                "call-intr",
+                Some(registry_clone),
+                Some(Duration::from_secs(10)),
+                None,
+                None,
+                Duration::from_secs(1),
+                &json!({
+                    "command": "printf 'partial-before-interrupt\\n'; touch ready; sleep 30"
+                }),
+                &cancel_clone,
+            )
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !ready.is_file() {
+            assert!(Instant::now() < deadline, "command did not become ready");
+            thread::sleep(Duration::from_millis(10));
+        }
+        let reply = registry
+            .interrupt_owned(7, "task-intr", "user_interrupt")
+            .expect("registered task");
+        assert_eq!(reply["interrupted"], json!(true), "{reply}");
+        let run = handle.join().unwrap();
+        assert!(
+            !cancel.is_cancelled(),
+            "foreground interrupt must not cancel the whole turn"
+        );
+        let ToolRun::Finished { output, is_error } = run else {
+            panic!("expected Finished after foreground interrupt, got {run:?}");
+        };
+        assert!(is_error);
+        assert!(output.contains("partial-before-interrupt"), "{output}");
+        assert!(output.contains("[Command interrupted by user]"), "{output}");
+        assert!(!output.contains("[Command cancelled]"), "{output}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

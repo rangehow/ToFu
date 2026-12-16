@@ -436,24 +436,79 @@ fn verify(sqlite: bool, survey: Option<SurveyFixture>) {
             + usize::from(remaining_reduce)
             + usize::from(multi_synthesis);
         for call_index in 0..calls {
-            let (socket, _) = listener.accept().unwrap();
-            socket
-                .set_read_timeout(Some(Duration::from_secs(10)))
-                .unwrap();
-            let mut reader = BufReader::new(socket);
-            let mut size = 0;
-            for line in reader.by_ref().lines() {
-                let line = line.unwrap();
-                if line.is_empty() {
-                    break;
+            let (mut reader, mut body) = {
+                let (socket, _) = listener.accept().unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(10)))
+                    .unwrap();
+                let mut reader = BufReader::new(socket);
+                let mut size = 0;
+                for line in reader.by_ref().lines() {
+                    let line = line.unwrap();
+                    if line.is_empty() {
+                        break;
+                    }
+                    if let Some(length) = line.to_ascii_lowercase().strip_prefix("content-length:")
+                    {
+                        size = length.trim().parse::<usize>().unwrap();
+                    }
                 }
-                if let Some(length) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                    size = length.trim().parse::<usize>().unwrap();
+                let mut bytes = vec![0; size];
+                reader.read_exact(&mut bytes).unwrap();
+                let body: Value = serde_json::from_slice(&bytes).unwrap();
+                (reader, body)
+            };
+            if call_index == 0 {
+                let eager = body["tools"].as_array().is_some_and(|tools| {
+                    tools
+                        .iter()
+                        .any(|tool| tool["function"]["name"] == "produce_research")
+                });
+                if !eager {
+                    assert!(
+                        body["tools"].as_array().is_some_and(|tools| {
+                            tools
+                                .iter()
+                                .any(|t| t["function"]["name"] == "search_tools")
+                                && tools.iter().any(|t| t["function"]["name"] == "execute")
+                        }),
+                        "missing search_tools/execute gateway on Round-0 wire: {body}"
+                    );
+                    let search_data = json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"search-produce-research",
+                        "type":"function","function":{"name":"search_tools","arguments":"{\"query\":\"produce_research\"}"}}]},
+                        "finish_reason":"tool_calls"}],"usage":{"prompt_tokens":5,"completion_tokens":4,"total_tokens":9}});
+                    let search_stream = format!("data: {search_data}\n\ndata: [DONE]\n\n");
+                    let search_response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{search_stream}",
+                        search_stream.len()
+                    );
+                    reader
+                        .get_mut()
+                        .write_all(search_response.as_bytes())
+                        .unwrap();
+                    let (socket, _) = listener.accept().unwrap();
+                    socket
+                        .set_read_timeout(Some(Duration::from_secs(10)))
+                        .unwrap();
+                    let mut next_reader = BufReader::new(socket);
+                    let mut size = 0;
+                    for line in next_reader.by_ref().lines() {
+                        let line = line.unwrap();
+                        if line.is_empty() {
+                            break;
+                        }
+                        if let Some(length) =
+                            line.to_ascii_lowercase().strip_prefix("content-length:")
+                        {
+                            size = length.trim().parse::<usize>().unwrap();
+                        }
+                    }
+                    let mut bytes = vec![0; size];
+                    next_reader.read_exact(&mut bytes).unwrap();
+                    body = serde_json::from_slice(&bytes).unwrap();
+                    reader = next_reader;
                 }
             }
-            let mut bytes = vec![0; size];
-            reader.read_exact(&mut bytes).unwrap();
-            let body: Value = serde_json::from_slice(&bytes).unwrap();
             seen.send(body.clone()).unwrap();
             let data = if call_index == 0 {
                 let args = json!({"direction":"Compare toy methods","seed_arxiv_ids":mock_seeds});
@@ -584,11 +639,24 @@ fn verify(sqlite: bool, survey: Option<SurveyFixture>) {
     let first = captured
         .recv_timeout(Duration::from_secs(20))
         .unwrap_or_else(|error| panic!("{error}: {}", std::fs::read_to_string(&log).unwrap()));
-    assert!(first["tools"]
+    let eager_research = first["tools"]
         .as_array()
         .unwrap()
         .iter()
-        .any(|tool| tool["function"]["name"] == "produce_research"));
+        .any(|tool| tool["function"]["name"] == "produce_research");
+    let searched_research = first["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["role"] == "tool" && m["tool_call_id"] == "search-produce-research")
+        .and_then(|m| m["content"].as_str())
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        .and_then(|doc| doc["items"].as_array().cloned())
+        .is_some_and(|items| items.iter().any(|item| item["name"] == "produce_research"));
+    assert!(
+        eager_research || searched_research,
+        "produce_research must be advertised eagerly or discoverable via search_tools: {first}"
+    );
     let second = captured
         .recv_timeout(Duration::from_secs(20))
         .unwrap_or_else(|error| panic!("{error}: {}", std::fs::read_to_string(&log).unwrap()));
@@ -596,7 +664,7 @@ fn verify(sqlite: bool, survey: Option<SurveyFixture>) {
         .as_array()
         .unwrap()
         .iter()
-        .find(|message| message["role"] == "tool")
+        .find(|message| message["role"] == "tool" && message["tool_call_id"] == "research-tool")
         .unwrap();
     let tool_result: Value =
         serde_json::from_str(tool_result["content"].as_str().unwrap()).unwrap();

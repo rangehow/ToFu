@@ -698,12 +698,33 @@ pub(crate) async fn handle(
 
             let candidates = direction_read_candidates(&direction);
             let mut rows: Vec<Value> = Vec::new();
-            for (phash, _) in candidates {
-                let mut payload = Map::new();
-                payload.insert("user_id".to_owned(), Value::from(owner_id));
-                payload.insert("paper_hash".to_owned(), Value::String(phash));
-                payload.insert("lang".to_owned(), Value::String(lang.clone()));
-                match routes.query("research.artifacts.get", payload).await {
+            let payloads: Vec<Map<String, Value>> = candidates
+                .into_iter()
+                .map(|(phash, _)| {
+                    let mut payload = Map::new();
+                    payload.insert("user_id".to_owned(), Value::from(owner_id));
+                    payload.insert("paper_hash".to_owned(), Value::String(phash));
+                    payload.insert("lang".to_owned(), Value::String(lang.clone()));
+                    payload
+                })
+                .collect();
+            let results = match payloads.len() {
+                0 => Vec::new(),
+                1 => {
+                    let mut iter = payloads.into_iter();
+                    match iter.next() {
+                        Some(p) => vec![routes.query("research.artifacts.get", p).await],
+                        None => Vec::new(),
+                    }
+                }
+                _ => {
+                    routes
+                        .query_many_results("research.artifacts.get", payloads)
+                        .await
+                }
+            };
+            for result in results {
+                match result {
                     Ok(Value::Array(list)) if !list.is_empty() => {
                         rows = list;
                         break;
@@ -973,12 +994,33 @@ pub(crate) async fn handle(
             let norm_lang = if lang == "zh" { "zh" } else { "en" };
             let candidates = direction_read_candidates(&direction);
             let mut source_files: Vec<(String, Vec<u8>)> = Vec::new();
-            for (phash, _) in candidates {
-                let mut payload = Map::new();
-                payload.insert("user_id".to_owned(), Value::from(owner_id));
-                payload.insert("paper_hash".to_owned(), Value::String(phash));
-                payload.insert("lang".to_owned(), Value::String(norm_lang.to_owned()));
-                match routes.query("research.workspace.get", payload).await {
+            let payloads: Vec<Map<String, Value>> = candidates
+                .into_iter()
+                .map(|(phash, _)| {
+                    let mut payload = Map::new();
+                    payload.insert("user_id".to_owned(), Value::from(owner_id));
+                    payload.insert("paper_hash".to_owned(), Value::String(phash));
+                    payload.insert("lang".to_owned(), Value::String(norm_lang.to_owned()));
+                    payload
+                })
+                .collect();
+            let results = match payloads.len() {
+                0 => Vec::new(),
+                1 => {
+                    let mut iter = payloads.into_iter();
+                    match iter.next() {
+                        Some(p) => vec![routes.query("research.workspace.get", p).await],
+                        None => Vec::new(),
+                    }
+                }
+                _ => {
+                    routes
+                        .query_many_results("research.workspace.get", payloads)
+                        .await
+                }
+            };
+            for result in results {
+                match result {
                     Ok(Value::Object(row)) => {
                         if let Some(files) = row
                             .get("workspace")
@@ -1219,6 +1261,8 @@ pub(crate) async fn handle(
                         break;
                     }
                     let count = rows.len();
+                    let mut eligible: Vec<(String, String, Map<String, Value>)> = Vec::new();
+                    let mut term_payloads: Vec<Map<String, Value>> = Vec::new();
                     for row in rows {
                         let Some(key) = row.get("key").and_then(Value::as_str) else {
                             continue;
@@ -1255,13 +1299,30 @@ pub(crate) async fn handle(
                             Value::String(TERMINAL_NAMESPACE.to_owned()),
                         );
                         term_payload.insert("key".to_owned(), Value::String(expected_key.clone()));
-                        let settled = match routes.query("record.get", term_payload).await {
+                        term_payloads.push(term_payload);
+                        eligible.push((tid.to_owned(), expected_key, binding.clone()));
+                    }
+                    let term_results = match term_payloads.len() {
+                        0 => Vec::new(),
+                        1 => {
+                            let mut iter = term_payloads.into_iter();
+                            match iter.next() {
+                                Some(p) => vec![routes.query("record.get", p).await],
+                                None => Vec::new(),
+                            }
+                        }
+                        _ => routes.query_many_results("record.get", term_payloads).await,
+                    };
+                    for ((tid, expected_key, binding), term_result) in
+                        eligible.into_iter().zip(term_results)
+                    {
+                        let settled = match term_result {
                             Ok(term_row) if !term_row.is_null() => {
                                 extract_v1_record_value(&term_row).is_ok_and(|term_val| {
                                     term_val.get("user_id").and_then(Value::as_i64)
                                         == Some(owner_id)
                                         && term_val.get("task_id").and_then(Value::as_str)
-                                            == Some(tid)
+                                            == Some(tid.as_str())
                                         && term_val.get("direction_hash").and_then(Value::as_str)
                                             == Some(scope.as_str())
                                         && term_val.get("lang").and_then(Value::as_str)
@@ -1274,7 +1335,7 @@ pub(crate) async fn handle(
                             tasks.push(json!({
                                 "taskId": tid,
                                 "key": expected_key,
-                                "binding": Value::Object(binding.clone()),
+                                "binding": Value::Object(binding),
                                 "status": "unfinished",
                             }));
                         }
@@ -1526,6 +1587,8 @@ pub(crate) async fn handle(
                 }
             }
             let mut effects = Vec::with_capacity(rows.len());
+            let mut validated_intents = Vec::with_capacity(rows.len());
+            let mut obs_payloads = Vec::with_capacity(rows.len());
             let mut prev_key = cursor;
             for row in &rows {
                 let intent = match extract_v1_record_value(row) {
@@ -1556,7 +1619,22 @@ pub(crate) async fn handle(
                     Value::String(OBSERVATIONS_NAMESPACE.to_owned()),
                 );
                 obs_payload.insert("key".to_owned(), Value::String(key.to_owned()));
-                let obs_row = match routes.query("record.get", obs_payload).await {
+                obs_payloads.push(obs_payload);
+                validated_intents.push(intent);
+            }
+            let obs_results = match obs_payloads.len() {
+                0 => Vec::new(),
+                1 => {
+                    let mut iter = obs_payloads.into_iter();
+                    match iter.next() {
+                        Some(p) => vec![routes.query("record.get", p).await],
+                        None => Vec::new(),
+                    }
+                }
+                _ => routes.query_many_results("record.get", obs_payloads).await,
+            };
+            for (intent, obs_result) in validated_intents.into_iter().zip(obs_results) {
+                let obs_row = match obs_result {
                     Ok(v) => v,
                     Err(err) => {
                         return Some(v4_storage_problem(method, &err, path, request_id, false));
@@ -1728,6 +1806,8 @@ pub(crate) async fn handle(
                 }
             }
             let mut calls = Vec::with_capacity(rows.len());
+            let mut validated_intents = Vec::with_capacity(rows.len());
+            let mut usage_payloads = Vec::with_capacity(rows.len());
             let mut prev_key = cursor;
             for row in &rows {
                 let intent = match extract_v1_record_value(row) {
@@ -1758,7 +1838,28 @@ pub(crate) async fn handle(
                     Value::String(MODEL_USAGE_NAMESPACE.to_owned()),
                 );
                 usage_payload.insert("key".to_owned(), Value::String(key.to_owned()));
-                let usage_row = match routes.query("record.get", usage_payload).await {
+                usage_payloads.push(usage_payload);
+                validated_intents.push((intent, ordinal));
+            }
+            let usage_results = match usage_payloads.len() {
+                0 => Vec::new(),
+                1 => {
+                    let mut iter = usage_payloads.into_iter();
+                    match iter.next() {
+                        Some(p) => vec![routes.query("record.get", p).await],
+                        None => Vec::new(),
+                    }
+                }
+                _ => {
+                    routes
+                        .query_many_results("record.get", usage_payloads)
+                        .await
+                }
+            };
+            for ((intent, ordinal), usage_result) in
+                validated_intents.into_iter().zip(usage_results)
+            {
+                let usage_row = match usage_result {
                     Ok(v) => v,
                     Err(err) => {
                         return Some(v4_storage_problem(method, &err, path, request_id, false));
@@ -1926,17 +2027,34 @@ pub(crate) async fn handle(
             let mut hasher = Sha256::new();
             let mut total_chars: usize = 0;
             let expected_total_chars = result_chars as usize;
-            for part_idx in 0..(part_count as usize) {
-                let mut part_payload = Map::new();
-                part_payload.insert(
-                    "namespace".to_owned(),
-                    Value::String(PARTS_NAMESPACE.to_owned()),
-                );
-                part_payload.insert(
-                    "key".to_owned(),
-                    Value::String(format!("{key}:{result_digest}:{part_idx}")),
-                );
-                let part_row = match routes.query("record.get", part_payload).await {
+            let part_count_usize = part_count as usize;
+            let part_payloads: Vec<Map<String, Value>> = (0..part_count_usize)
+                .map(|part_idx| {
+                    let mut part_payload = Map::new();
+                    part_payload.insert(
+                        "namespace".to_owned(),
+                        Value::String(PARTS_NAMESPACE.to_owned()),
+                    );
+                    part_payload.insert(
+                        "key".to_owned(),
+                        Value::String(format!("{key}:{result_digest}:{part_idx}")),
+                    );
+                    part_payload
+                })
+                .collect();
+            let part_results = match part_payloads.len() {
+                0 => Vec::new(),
+                1 => {
+                    let mut iter = part_payloads.into_iter();
+                    match iter.next() {
+                        Some(p) => vec![routes.query("record.get", p).await],
+                        None => Vec::new(),
+                    }
+                }
+                _ => routes.query_many_results("record.get", part_payloads).await,
+            };
+            for (part_idx, part_result) in part_results.into_iter().enumerate() {
+                let part_row = match part_result {
                     Ok(v) => v,
                     Err(err) => {
                         return Some(v4_storage_problem(method, &err, path, request_id, false));

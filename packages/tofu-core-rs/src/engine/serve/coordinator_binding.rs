@@ -150,23 +150,41 @@ pub(crate) fn resolve_scope_with_turn(
 
     let mut found: Option<(String, String, Value, u64)> = None;
     let mut last_read_err: Option<(String, String, String)> = None;
-    for candidate in &candidate_projects {
-        let digest = format!("{:x}", Sha256::digest(candidate.as_bytes()));
-        let key = format!("{owner}:{digest}");
-        let query = json!({
-            "namespace": COORDINATION_BINDING_NAMESPACE,
-            "key": key,
-            "user_id": owner,
-        });
-        match client.query("record.get", query.as_object(), None, None) {
+    let candidate_queries: Vec<(String, String, serde_json::Map<String, Value>)> =
+        candidate_projects
+            .iter()
+            .map(|candidate| {
+                let digest = format!("{:x}", Sha256::digest(candidate.as_bytes()));
+                let key = format!("{owner}:{digest}");
+                let mut payload = serde_json::Map::new();
+                payload.insert(
+                    "namespace".to_owned(),
+                    Value::String(COORDINATION_BINDING_NAMESPACE.to_owned()),
+                );
+                payload.insert("key".to_owned(), Value::String(key.clone()));
+                payload.insert("user_id".to_owned(), json!(owner));
+                (candidate.clone(), key, payload)
+            })
+            .collect();
+    let results = if candidate_queries.len() == 1 {
+        vec![client.query("record.get", Some(&candidate_queries[0].2), None, None)]
+    } else {
+        let reqs: Vec<(&str, Option<&serde_json::Map<String, Value>>)> = candidate_queries
+            .iter()
+            .map(|(_, _, payload)| ("record.get", Some(payload)))
+            .collect();
+        client.query_many_refs(&reqs, None)
+    };
+    for ((candidate, key, _), result) in candidate_queries.into_iter().zip(results) {
+        match result {
             Ok(row) => {
                 if let Some(version) = row["version"].as_u64().filter(|v| *v > 0) {
-                    found = Some((candidate.clone(), key, row, version));
+                    found = Some((candidate, key, row, version));
                     break;
                 }
             }
             Err(error) => {
-                last_read_err = Some((candidate.clone(), key, error.message));
+                last_read_err = Some((candidate, key, error.message));
             }
         }
     }

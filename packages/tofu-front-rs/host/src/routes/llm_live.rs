@@ -30,7 +30,7 @@ use tokio::sync::mpsc;
 mod client_task;
 mod direct_chat_billing;
 pub(crate) mod task_journal;
-use task_journal::{TaskJournal, TaskJournalMode};
+use task_journal::{PendingDeltaFuture, TaskJournal, TaskJournalMode};
 
 const X_TOFU_TASK_ID: HeaderName = HeaderName::from_static("x-tofu-task-id");
 const MAX_UPSTREAM_JSON_BYTES: usize = super::execution::MAX_AUXILIARY_RESPONSE_BYTES;
@@ -1191,6 +1191,138 @@ async fn persist_task_upsert(
     Ok(journal)
 }
 
+struct RelayPumpOutcome {
+    content: String,
+    terminal_chunk: Option<OpenAiRelayChunk>,
+    aborted: bool,
+    journal_error: Option<RouteStorageError>,
+}
+
+/// Forward SSE chunks immediately while coalescing replay delta commits behind
+/// at most one in-flight storage write (zero timers, zero debounce). Flushes
+/// all pending deltas synchronously before returning so terminal checkpoints
+/// and `[DONE]` frames always observe durable delta completion.
+async fn pump_headless_stream_with_coalescing(
+    journal: &mut TaskJournal,
+    owner: i64,
+    task_id: &str,
+    protocol: &str,
+    completion_id: &str,
+    model_id: &str,
+    chunk_kind: &'static str,
+    lines: &mut mpsc::Receiver<String>,
+    sender: &mpsc::Sender<Bytes>,
+) -> RelayPumpOutcome {
+    enum Step {
+        Line(Option<String>),
+        CommitDone(Result<Value, RouteStorageError>),
+    }
+
+    let mut content = String::new();
+    let mut pending_delta = String::new();
+    let mut inflight_commit: Option<PendingDeltaFuture> = None;
+    let mut terminal_chunk = None;
+    let mut aborted = false;
+    let mut journal_error = None;
+
+    loop {
+        if is_task_abort_requested(owner, task_id) {
+            aborted = true;
+            break;
+        }
+        let step = if let Some(commit) = inflight_commit.as_mut() {
+            tokio::select! {
+                biased;
+                res = commit => Step::CommitDone(res),
+                line = lines.recv() => Step::Line(line),
+            }
+        } else {
+            Step::Line(lines.recv().await)
+        };
+        match step {
+            Step::CommitDone(res) => {
+                inflight_commit = None;
+                if let Err(error) = journal.finish_delta_commit(res) {
+                    if matches!(journal.adopt_durable_stop().await, Ok(true)) {
+                        aborted = true;
+                    } else {
+                        journal_error = Some(error);
+                    }
+                    break;
+                }
+                if !pending_delta.is_empty() {
+                    let batch = std::mem::take(&mut pending_delta);
+                    inflight_commit = Some(journal.start_delta_commit(&batch));
+                }
+            }
+            Step::Line(None) => break,
+            Step::Line(Some(line)) => {
+                if is_task_abort_requested(owner, task_id) {
+                    aborted = true;
+                    break;
+                }
+                let Some(chunk) = translate_sse_line_to_openai_chunk(
+                    protocol,
+                    &line,
+                    completion_id,
+                    model_id,
+                    chunk_kind,
+                ) else {
+                    continue;
+                };
+                if let Some(delta) = &chunk.delta {
+                    content.push_str(delta);
+                    if !delta.is_empty() {
+                        pending_delta.push_str(delta);
+                        if inflight_commit.is_none() {
+                            let batch = std::mem::take(&mut pending_delta);
+                            inflight_commit = Some(journal.start_delta_commit(&batch));
+                        }
+                    }
+                }
+                if chunk.finish_reason.is_some() {
+                    terminal_chunk = Some(chunk);
+                } else if !sender.is_closed() {
+                    let _ = sender.send(Bytes::from(chunk.frame)).await;
+                }
+            }
+        }
+    }
+
+    // Synchronous flush of any in-flight commit and coalesced tail BEFORE
+    // returning to terminal checkpoint / `[DONE]` emission.
+    if journal_error.is_none() {
+        if let Some(commit) = inflight_commit.take() {
+            if let Err(error) = journal.finish_delta_commit(commit.await) {
+                if !aborted {
+                    if matches!(journal.adopt_durable_stop().await, Ok(true)) {
+                        aborted = true;
+                    } else {
+                        journal_error = Some(error);
+                    }
+                }
+            }
+        }
+    }
+    if journal_error.is_none() && !aborted && !pending_delta.is_empty() {
+        let tail = std::mem::take(&mut pending_delta);
+        if let Err(error) = journal.append_delta(&tail).await {
+            if matches!(journal.adopt_durable_stop().await, Ok(true)) {
+                aborted = true;
+            } else {
+                journal_error = Some(error);
+            }
+        }
+    }
+
+    RelayPumpOutcome {
+        content,
+        terminal_chunk,
+        aborted,
+        journal_error,
+    }
+}
+
 /// Relay one headless provider stream and persist the same output for replay.
 fn stream_headless_task(
     mut journal: TaskJournal,
@@ -1212,42 +1344,29 @@ fn stream_headless_task(
         let provider = crate::spawn_task(async move {
             stream_post_lines(&url, &headers, body, DEFAULT_LLM_TIMEOUT_SECS, line_tx).await
         });
-        let mut content = String::new();
-        let mut terminal_chunk = None;
-        let mut aborted = false;
-        while let Some(line) = lines.recv().await {
-            if is_task_abort_requested(owner, &task_id) {
-                aborted = true;
-                break;
-            }
-            let Some(chunk) = translate_sse_line_to_openai_chunk(
-                &target.protocol,
-                &line,
-                &completion_id,
-                &target.model_id,
-                chunk_kind,
-            ) else {
-                continue;
-            };
-            if let Some(delta) = &chunk.delta {
-                if let Err(error) = journal.append_delta(delta).await {
-                    if matches!(journal.adopt_durable_stop().await, Ok(true)) {
-                        aborted = true;
-                        break;
-                    }
-                    drop(lines);
-                    clear_task_abort_requested(owner, &task_id);
-                    let _ = sender.send(sse_task_error(&error.message)).await;
-                    let _ = provider.await;
-                    return;
-                }
-                content.push_str(delta);
-            }
-            if chunk.finish_reason.is_some() {
-                terminal_chunk = Some(chunk);
-            } else if !sender.is_closed() {
-                let _ = sender.send(Bytes::from(chunk.frame)).await;
-            }
+        let RelayPumpOutcome {
+            content,
+            terminal_chunk,
+            mut aborted,
+            journal_error,
+        } = pump_headless_stream_with_coalescing(
+            &mut journal,
+            owner,
+            &task_id,
+            &target.protocol,
+            &completion_id,
+            &target.model_id,
+            chunk_kind,
+            &mut lines,
+            &sender,
+        )
+        .await;
+        if let Some(error) = journal_error {
+            drop(lines);
+            clear_task_abort_requested(owner, &task_id);
+            let _ = sender.send(sse_task_error(&error.message)).await;
+            let _ = provider.await;
+            return;
         }
         drop(lines);
         let result = provider.await;
@@ -1330,25 +1449,155 @@ struct OpenAiRelayChunk {
     finish_reason: Option<String>,
 }
 
-fn translate_sse_line_to_openai_chunk(
+enum ParsedSseLine<'a> {
+    Ignore,
+    Done {
+        has_data_prefix: bool,
+    },
+    Json {
+        has_data_prefix: bool,
+        raw: &'a str,
+        value: Value,
+    },
+    InvalidJson {
+        has_data_prefix: bool,
+    },
+}
+
+fn parse_sse_line(line: &str) -> ParsedSseLine<'_> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with(':') || trimmed.starts_with("event:") {
+        return ParsedSseLine::Ignore;
+    }
+    let (has_data_prefix, data_str) = match trimmed.strip_prefix("data:") {
+        Some(rest) => (true, rest.trim()),
+        None => (false, trimmed),
+    };
+    if data_str == "[DONE]" {
+        return ParsedSseLine::Done { has_data_prefix };
+    }
+    match serde_json::from_str::<Value>(data_str) {
+        Ok(value) => ParsedSseLine::Json {
+            has_data_prefix,
+            raw: data_str,
+            value,
+        },
+        Err(_) => ParsedSseLine::InvalidJson { has_data_prefix },
+    }
+}
+
+/// Single-parse mirror of `tofu_contracts::direct_model_pricing::OpenAiChatUsage`
+/// operating on an already-parsed `&ParsedSseLine` so direct streams parse each
+/// SSE `data:` payload once instead of up to three times.
+#[derive(Default)]
+struct ParsedOpenAiChatUsage {
+    finish_reason: Option<String>,
+    usage: Option<Value>,
+    done: bool,
+    invalid: bool,
+}
+
+impl ParsedOpenAiChatUsage {
+    fn observe_parsed(&mut self, parsed: &ParsedSseLine<'_>) {
+        match parsed {
+            ParsedSseLine::Ignore
+            | ParsedSseLine::Done {
+                has_data_prefix: false,
+            }
+            | ParsedSseLine::Json {
+                has_data_prefix: false,
+                ..
+            }
+            | ParsedSseLine::InvalidJson {
+                has_data_prefix: false,
+            } => {}
+            ParsedSseLine::Done {
+                has_data_prefix: true,
+            } => {
+                if self.done {
+                    self.invalid = true;
+                } else {
+                    self.done = true;
+                }
+            }
+            ParsedSseLine::InvalidJson {
+                has_data_prefix: true,
+            } => {
+                self.invalid = true;
+            }
+            ParsedSseLine::Json {
+                has_data_prefix: true,
+                value: event,
+                ..
+            } => {
+                if self.done {
+                    self.invalid = true;
+                    return;
+                }
+                if !event.is_object() || event.get("error").is_some_and(|error| !error.is_null()) {
+                    self.invalid = true;
+                    return;
+                }
+                if let Some(choices) = event.get("choices") {
+                    match choices.as_array().map(Vec::as_slice) {
+                        Some([choice])
+                            if choice.is_object()
+                                && choice.get("index").is_none_or(|index| index == 0) =>
+                        {
+                            if let Some(reason) = choice
+                                .get("finish_reason")
+                                .filter(|reason| !reason.is_null())
+                            {
+                                match reason.as_str() {
+                                    Some(reason)
+                                        if self
+                                            .finish_reason
+                                            .as_deref()
+                                            .is_none_or(|seen| seen == reason) =>
+                                    {
+                                        self.finish_reason = Some(reason.to_owned());
+                                    }
+                                    _ => self.invalid = true,
+                                }
+                            }
+                        }
+                        Some([]) => {}
+                        _ => self.invalid = true,
+                    }
+                }
+                if let Some(usage) = event.get("usage").filter(|usage| !usage.is_null()) {
+                    if !usage.is_object() || self.usage.as_ref().is_some_and(|seen| seen != usage) {
+                        self.invalid = true;
+                    } else if self.usage.is_none() {
+                        self.usage = Some(usage.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    fn finish(self, terminal_reason: &str) -> Option<Value> {
+        self.usage.filter(|_| {
+            self.done && !self.invalid && self.finish_reason.as_deref() == Some(terminal_reason)
+        })
+    }
+}
+
+fn translate_parsed_sse_to_openai_chunk(
     protocol: &str,
-    line: &str,
+    parsed: &ParsedSseLine<'_>,
     completion_id: &str,
     model: &str,
     object_kind: &str,
 ) -> Option<OpenAiRelayChunk> {
-    let trimmed = line.trim();
-    if trimmed.is_empty() || trimmed.starts_with(':') || trimmed.starts_with("event:") {
+    let ParsedSseLine::Json {
+        raw: data_str,
+        value: parsed,
+        ..
+    } = parsed
+    else {
         return None;
-    }
-    let data_str = trimmed
-        .strip_prefix("data:")
-        .map(str::trim)
-        .unwrap_or(trimmed);
-    if data_str == "[DONE]" {
-        return None;
-    }
-    let parsed: Value = serde_json::from_str(data_str).ok()?;
+    };
     if parsed.get("error").is_some_and(|error| !error.is_null()) {
         return None;
     }
@@ -1402,6 +1651,17 @@ fn translate_sse_line_to_openai_chunk(
         frame: format!("data: {data_str}\n\n"),
         finish_reason,
     })
+}
+
+fn translate_sse_line_to_openai_chunk(
+    protocol: &str,
+    line: &str,
+    completion_id: &str,
+    model: &str,
+    object_kind: &str,
+) -> Option<OpenAiRelayChunk> {
+    let parsed = parse_sse_line(line);
+    translate_parsed_sse_to_openai_chunk(protocol, &parsed, completion_id, model, object_kind)
 }
 
 /// Run one JSON completion through the shared provider request and response codecs.
@@ -1959,21 +2219,26 @@ async fn handle_chat_stream_direct(
         });
         let mut terminal_chunk = None;
         let mut anthropic_stopped = false;
-        let mut paid_usage = tofu_contracts::direct_model_pricing::OpenAiChatUsage::default();
+        let is_anthropic = is_anthropic_protocol(&protocol);
+        let mut paid_usage = ParsedOpenAiChatUsage::default();
         while let Some(line) = line_rx.recv().await {
+            let parsed = parse_sse_line(&line);
             if settlement.is_some() {
-                paid_usage.observe(&line);
+                paid_usage.observe_parsed(&parsed);
             }
-            if is_anthropic_protocol(&protocol) {
-                anthropic_stopped |= line
-                    .trim()
-                    .strip_prefix("data:")
-                    .and_then(|data| serde_json::from_str::<Value>(data.trim()).ok())
-                    .is_some_and(|event| event["type"] == "message_stop");
+            if is_anthropic {
+                anthropic_stopped |= matches!(
+                    &parsed,
+                    ParsedSseLine::Json {
+                        has_data_prefix: true,
+                        value,
+                        ..
+                    } if value.get("type").and_then(Value::as_str) == Some("message_stop")
+                );
             }
-            if let Some(chunk) = translate_sse_line_to_openai_chunk(
+            if let Some(chunk) = translate_parsed_sse_to_openai_chunk(
                 &protocol,
-                &line,
+                &parsed,
                 &completion_id,
                 &model_id,
                 "chat.completion.chunk",
@@ -3272,5 +3537,230 @@ mod stream_options_tests {
             build_upstream_chat_request(&target, &messages, None, false, None, None, None);
         let parsed_sync: Value = serde_json::from_slice(&sync_body).unwrap();
         assert!(parsed_sync.get("stream_options").is_none());
+    }
+
+    #[test]
+    fn single_parse_usage_matches_contract_openai_chat_usage_and_anthropic_stop() {
+        let cases: &[(&[&str], &str)] = &[
+            (
+                &[
+                    ": keepalive",
+                    "event: message",
+                    r#"data: {"choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":null}]}"#,
+                    r#"data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#,
+                    r#"data: {"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}"#,
+                    "data: [DONE]",
+                ],
+                "stop",
+            ),
+            (
+                &[
+                    r#"data: {"choices":[{"index":0,"finish_reason":"length"}],"usage":{"prompt_tokens":3,"completion_tokens":2}}"#,
+                    "data: [DONE]",
+                    "data: {\"choices\":[]}",
+                ],
+                "length",
+            ),
+            (
+                &[
+                    r#"data: {"error":{"message":"boom"}}"#,
+                    r#"data: {"choices":[{"index":0,"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}"#,
+                    "data: [DONE]",
+                ],
+                "stop",
+            ),
+            (
+                &[
+                    "data: not-json",
+                    r#"data: {"choices":[{"index":0,"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}"#,
+                    "data: [DONE]",
+                ],
+                "stop",
+            ),
+        ];
+        for (lines, reason) in cases {
+            let mut contract = tofu_contracts::direct_model_pricing::OpenAiChatUsage::default();
+            let mut single = ParsedOpenAiChatUsage::default();
+            for line in *lines {
+                contract.observe(line);
+                let parsed = parse_sse_line(line);
+                single.observe_parsed(&parsed);
+            }
+            assert_eq!(single.finish(reason), contract.finish(reason));
+        }
+
+        let stop_parsed = parse_sse_line(r#"data: {"type":"message_stop"}"#);
+        assert!(matches!(
+            &stop_parsed,
+            ParsedSseLine::Json {
+                has_data_prefix: true,
+                value,
+                ..
+            } if value.get("type").and_then(Value::as_str) == Some("message_stop")
+        ));
+        let delta_parsed = parse_sse_line(
+            r#"data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"ok"}}"#,
+        );
+        let translated = translate_parsed_sse_to_openai_chunk(
+            "anthropic",
+            &delta_parsed,
+            "cmpl-1",
+            "claude",
+            "chat.completion.chunk",
+        )
+        .expect("anthropic delta translates");
+        assert_eq!(translated.delta.as_deref(), Some("ok"));
+    }
+
+    #[tokio::test]
+    async fn headless_stream_forwards_immediately_and_coalesces_deltas_behind_slow_storage() {
+        use crate::routes::ApiStoragePort;
+        use std::sync::Mutex;
+        use tokio::sync::Notify;
+
+        struct SlowFirstCommitStore {
+            first_entered: Arc<Notify>,
+            release_first: Arc<Notify>,
+            appended: Arc<Mutex<Vec<(u64, String)>>>,
+        }
+
+        impl ApiStoragePort for SlowFirstCommitStore {
+            fn query(
+                &self,
+                _name: &str,
+                _payload: &Map<String, Value>,
+            ) -> Result<Value, RouteStorageError> {
+                Ok(json!({}))
+            }
+
+            fn command(
+                &self,
+                name: &str,
+                payload: &Map<String, Value>,
+                _command_id: Option<&str>,
+            ) -> Result<Value, RouteStorageError> {
+                if name == "event.append" {
+                    let seq = payload["sequence"].as_u64().unwrap_or(0);
+                    let content = payload["event"]["content"]
+                        .as_str()
+                        .unwrap_or("")
+                        .to_owned();
+                    self.appended.lock().unwrap().push((seq, content));
+                    return Ok(json!({
+                        "task_id": payload["task_id"],
+                        "sequence": seq,
+                        "inserted": true,
+                    }));
+                }
+                Ok(json!({}))
+            }
+
+            fn command_async<'a>(
+                &'a self,
+                name: &'a str,
+                payload: &'a Map<String, Value>,
+                _command_id: Option<&'a str>,
+            ) -> Option<crate::routes::storage_port::StorageFuture<'a, Value>> {
+                let first_entered = Arc::clone(&self.first_entered);
+                let release_first = Arc::clone(&self.release_first);
+                let appended = Arc::clone(&self.appended);
+                let name = name.to_owned();
+                let seq = payload["sequence"].as_u64().unwrap_or(0);
+                let task_id = payload["task_id"].clone();
+                let content = payload["event"]["content"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_owned();
+                Some(Box::pin(async move {
+                    if name == "event.append" {
+                        if seq == 1 {
+                            first_entered.notify_one();
+                            release_first.notified().await;
+                        }
+                        appended.lock().unwrap().push((seq, content));
+                        return Ok(json!({
+                            "task_id": task_id,
+                            "sequence": seq,
+                            "inserted": true,
+                        }));
+                    }
+                    Ok(json!({}))
+                }))
+            }
+        }
+
+        let first_entered = Arc::new(Notify::new());
+        let release_first = Arc::new(Notify::new());
+        let appended = Arc::new(Mutex::new(Vec::new()));
+        let store: Arc<dyn ApiStoragePort> = Arc::new(SlowFirstCommitStore {
+            first_entered: Arc::clone(&first_entered),
+            release_first: Arc::clone(&release_first),
+            appended: Arc::clone(&appended),
+        });
+        let mut journal = TaskJournal::new(store, 7, "task-coalesce", Some("c1"), "gpt-4.1", &[]);
+        let (line_tx, mut line_rx) = mpsc::channel::<String>(16);
+        let (out_tx, mut out_rx) = mpsc::channel::<Bytes>(16);
+
+        let pump = tokio::spawn(async move {
+            pump_headless_stream_with_coalescing(
+                &mut journal,
+                7,
+                "task-coalesce",
+                "openai",
+                "cmpl-1",
+                "gpt-4.1",
+                "chat.completion.chunk",
+                &mut line_rx,
+                &out_tx,
+            )
+            .await
+        });
+
+        // Push 5 delta tokens; the first starts the slow storage commit.
+        for tok in ["a", "b", "c", "d", "e"] {
+            line_tx
+                .send(format!(
+                    r#"data: {{"choices":[{{"index":0,"delta":{{"content":"{tok}"}},"finish_reason":null}}]}}"#
+                ))
+                .await
+                .unwrap();
+        }
+        // Wait until commit #1 is definitely in flight inside storage.
+        first_entered.notified().await;
+
+        // All 5 SSE chunks MUST already reach the client without waiting on commit #1!
+        for expected in ["a", "b", "c", "d", "e"] {
+            let frame = out_rx
+                .recv()
+                .await
+                .expect("SSE chunk forwarded immediately");
+            let text = std::str::from_utf8(&frame).unwrap();
+            assert!(text.contains(expected), "expected {expected} in {text}");
+        }
+
+        // Send terminal chunk and close stream, then release the slow commit.
+        line_tx
+            .send(r#"data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#.into())
+            .await
+            .unwrap();
+        drop(line_tx);
+        release_first.notify_one();
+
+        let outcome = pump.await.unwrap();
+        assert!(outcome.journal_error.is_none());
+        assert!(!outcome.aborted);
+        assert_eq!(outcome.content, "abcde");
+        assert_eq!(
+            outcome
+                .terminal_chunk
+                .as_ref()
+                .and_then(|c| c.finish_reason.as_deref()),
+            Some("stop")
+        );
+
+        // Commit #1 wrote "a"; the 4 tokens arriving while commit #1 was in
+        // flight coalesced into ONE second commit "bcde" before pump returned!
+        let commits = appended.lock().unwrap().clone();
+        assert_eq!(commits, vec![(1, "a".to_owned()), (2, "bcde".to_owned())]);
     }
 }

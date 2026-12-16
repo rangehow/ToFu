@@ -8,7 +8,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde_json::{json, Value};
 
 use super::inspect::{
-    build_frontend_bundle, git_head, measure_frontend_bundle, sha256_bytes, sha256_file,
+    build_frontend_bundle, git_head, hash_files_dedup, measure_frontend_bundle, sha256_bytes,
     short_hash, target_dir, LIVE_DIGEST_TIMEOUT,
 };
 use super::planner::ShipPlan;
@@ -203,40 +203,26 @@ pub(super) fn verify_release_bytes(
     })
 }
 
-pub(super) fn build_provenance_json(
+pub(super) fn build_provenance_json_with_digests(
     head_at_start: &str,
     head_at_finish: &str,
     cargo_args: &[String],
-    server_bin: &Path,
-    engine_bin: &Path,
-    sql_bin: &Path,
-    tofu_db_bin: Option<&Path>,
-    manager_bin: Option<&Path>,
+    file_artifacts: &[(&str, &Path, &str, u64)],
     frontend_info: &Value,
     binding: &ByteBindingProof,
-) -> Result<Value, String> {
-    let mut artifacts = Vec::new();
-    let mut add_file = |role: &str, path: &Path| -> Result<(), String> {
-        let sha = sha256_file(path)?;
-        let size = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-        artifacts.push(json!({
-            "role": role,
-            "path": path.to_string_lossy(),
-            "kind": "file",
-            "sha256": sha,
-            "size": size,
-        }));
-        Ok(())
-    };
-    add_file("server", server_bin)?;
-    add_file("engine", engine_bin)?;
-    add_file("sql-authority", sql_bin)?;
-    if let Some(db) = tofu_db_bin {
-        add_file("tofu-db", db)?;
-    }
-    if let Some(mgr) = manager_bin {
-        add_file("manager", mgr)?;
-    }
+) -> Value {
+    let mut artifacts: Vec<Value> = file_artifacts
+        .iter()
+        .map(|(role, path, sha, size)| {
+            json!({
+                "role": role,
+                "path": path.to_string_lossy(),
+                "kind": "file",
+                "sha256": sha,
+                "size": size,
+            })
+        })
+        .collect();
 
     let manifest_sha = frontend_info
         .get("manifestSha256")
@@ -284,7 +270,7 @@ pub(super) fn build_provenance_json(
         command.join(" ")
     };
 
-    Ok(json!({
+    json!({
         "provider": "tofu-xtask-ship",
         "command": command_str,
         "locked": true,
@@ -309,7 +295,48 @@ pub(super) fn build_provenance_json(
             "entries": entries,
             "entryChunk": entry_chunk,
         },
-    }))
+    })
+}
+
+#[allow(dead_code)]
+pub(super) fn build_provenance_json(
+    head_at_start: &str,
+    head_at_finish: &str,
+    cargo_args: &[String],
+    server_bin: &Path,
+    engine_bin: &Path,
+    sql_bin: &Path,
+    tofu_db_bin: Option<&Path>,
+    manager_bin: Option<&Path>,
+    frontend_info: &Value,
+    binding: &ByteBindingProof,
+) -> Result<Value, String> {
+    let mut entries: Vec<(&str, &Path)> = vec![
+        ("server", server_bin),
+        ("engine", engine_bin),
+        ("sql-authority", sql_bin),
+    ];
+    if let Some(db) = tofu_db_bin {
+        entries.push(("tofu-db", db));
+    }
+    if let Some(mgr) = manager_bin {
+        entries.push(("manager", mgr));
+    }
+    let paths: Vec<&Path> = entries.iter().map(|(_, path)| *path).collect();
+    let digests = hash_files_dedup(&paths)?;
+    let file_artifacts: Vec<(&str, &Path, &str, u64)> = entries
+        .iter()
+        .zip(digests.iter())
+        .map(|((role, path), (sha, size))| (*role, *path, sha.as_str(), *size))
+        .collect();
+    Ok(build_provenance_json_with_digests(
+        head_at_start,
+        head_at_finish,
+        cargo_args,
+        &file_artifacts,
+        frontend_info,
+        binding,
+    ))
 }
 
 pub(super) fn poll_live_digest(
@@ -814,12 +841,29 @@ pub(super) fn build_and_activate_release(
         None
     };
 
-    let expected_server_sha = sha256_file(&server_bin)?;
-    let engine_sha = sha256_file(&engine_bin)?;
-    let tofu_db_sha = match tofu_db_bin.as_deref() {
-        Some(p) => sha256_file(p)?,
-        None => String::new(),
-    };
+    // Hash every distinct release binary ONCE concurrently with `(dev, ino)`
+    // hardlink deduplication (avoiding duplicate 154 MiB reads across
+    // `tofu-server`/`tofu-engine` and between verify-plan & provenance).
+    let mut role_paths: Vec<(&str, &Path)> = vec![
+        ("server", &server_bin),
+        ("engine", &engine_bin),
+        ("sql-authority", &sql_bin),
+    ];
+    let tofu_db_idx = tofu_db_bin.as_deref().map(|p| {
+        let idx = role_paths.len();
+        role_paths.push(("tofu-db", p));
+        idx
+    });
+    if let Some(p) = manager_bin.as_deref() {
+        role_paths.push(("manager", p));
+    }
+    let hash_paths: Vec<&Path> = role_paths.iter().map(|(_, p)| *p).collect();
+    let digests = hash_files_dedup(&hash_paths)?;
+    let expected_server_sha = digests[0].0.clone();
+    let engine_sha = digests[1].0.clone();
+    let tofu_db_sha = tofu_db_idx
+        .map(|idx| digests[idx].0.clone())
+        .unwrap_or_default();
     let verify_script = root.join("scripts/release_build_verify.cjs");
     let verify_plan = build_verify_plan_json(
         &server_bin,
@@ -837,18 +881,19 @@ pub(super) fn build_and_activate_release(
         );
     }
     let binding = verify_release_bytes(root, &verify_script, head_at_start, &verify_plan, scratch)?;
-    let provenance_json = build_provenance_json(
+    let file_artifacts: Vec<(&str, &Path, &str, u64)> = role_paths
+        .iter()
+        .zip(digests.iter())
+        .map(|((role, path), (sha, size))| (*role, *path, sha.as_str(), *size))
+        .collect();
+    let provenance_json = build_provenance_json_with_digests(
         head_at_start,
         &head_at_finish,
         &cargo_args,
-        &server_bin,
-        &engine_bin,
-        &sql_bin,
-        tofu_db_bin.as_deref(),
-        manager_bin.as_deref(),
+        &file_artifacts,
         &frontend_info,
         &binding,
-    )?;
+    );
 
     // Publish release slot atomically via existing release_server.sh --no-restart.
     let mut pub_args = vec![

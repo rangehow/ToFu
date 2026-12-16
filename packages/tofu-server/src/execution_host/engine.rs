@@ -8,7 +8,7 @@
 
 use std::any::Any;
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use serde_json::Value;
@@ -403,31 +403,61 @@ fn report_from_outcome(
     }
 }
 
+/// Tracks which steer `blockId`s originated from durable storage versus the
+/// live-only host lane so dual-written steers (present in both `inner` and
+/// `control`) are always confirmed/requeued on BOTH lanes, while live-only
+/// steers never hit `inner` (where `StorageV2DurableStore::requeue_steers`
+/// requires a committed durable source record).
+#[derive(Default)]
+struct SteerProvenance {
+    stored: HashSet<String>,
+    live_only: HashSet<String>,
+}
+
 /// Merge this process's live steer lane over the task's durable store. Storage
 /// records stay owned by the durable store; live records stay owned by the
-/// host and are confirmed/requeued without being written into storage by this
-/// adapter (the steer API's commit owner does that).
+/// host. When a steer is dual-written into both lanes with the same `blockId`,
+/// confirmation and requeue are forwarded to both lanes so neither drops or
+/// stalls the steer.
 struct LiveSteerStore {
     inner: Arc<dyn DurableStore>,
     control: Arc<TaskControl>,
+    provenance: Mutex<SteerProvenance>,
 }
 
 impl LiveSteerStore {
     fn new(inner: Arc<dyn DurableStore>, control: Arc<TaskControl>) -> Self {
-        Self { inner, control }
+        Self {
+            inner,
+            control,
+            provenance: Mutex::new(SteerProvenance::default()),
+        }
     }
 
-    fn split<'a>(&self, steers: &'a [Value]) -> (Vec<Value>, Vec<&'a Value>) {
+    /// Partition `steers` into the `blockId`s owned by `self.control` and the
+    /// steer records that must also be forwarded to `self.inner`. Dual-written
+    /// steers appear in BOTH outputs; steers observed exclusively from the live
+    /// lane are routed to `self.control` only.
+    fn route_targets(&self, steers: &[Value]) -> (Vec<String>, Vec<Value>) {
         let live: HashSet<String> = self.control.live_block_ids().into_iter().collect();
-        let mut live_items = Vec::new();
+        let provenance = self.provenance.lock().unwrap_or_else(|e| e.into_inner());
+        let mut live_ids = Vec::new();
         let mut stored_items = Vec::new();
         for steer in steers {
             match steer.get("blockId").and_then(Value::as_str) {
-                Some(block) if live.contains(block) => live_items.push(steer.clone()),
-                _ => stored_items.push(steer),
+                Some(block) => {
+                    let is_live = live.contains(block);
+                    if is_live {
+                        live_ids.push(block.to_owned());
+                    }
+                    if !provenance.live_only.contains(block) {
+                        stored_items.push(steer.clone());
+                    }
+                }
+                None => stored_items.push(steer.clone()),
             }
         }
-        (live_items, stored_items)
+        (live_ids, stored_items)
     }
 }
 
@@ -467,9 +497,17 @@ impl DurableStore for LiveSteerStore {
                     .map(str::to_owned)
             })
             .collect();
+        let mut provenance = self.provenance.lock().unwrap_or_else(|e| e.into_inner());
+        for block in &seen {
+            provenance.live_only.remove(block);
+            provenance.stored.insert(block.clone());
+        }
         for record in self.control.live_records() {
             if let Some(block) = record.get("blockId").and_then(Value::as_str) {
                 if seen.insert(block.to_owned()) {
+                    if !provenance.stored.contains(block) {
+                        provenance.live_only.insert(block.to_owned());
+                    }
                     records.push(record);
                 }
             }
@@ -478,34 +516,31 @@ impl DurableStore for LiveSteerStore {
     }
 
     fn confirm_steers(&self, steers: &[Value]) -> Result<(), StoreError> {
-        let (live, stored) = self.split(steers);
-        if !live.is_empty() {
-            let ids: Vec<String> = live
-                .iter()
-                .filter_map(|s| s.get("blockId").and_then(Value::as_str).map(str::to_owned))
-                .collect();
-            self.control.confirm_steers(&ids);
+        let (live_ids, stored) = self.route_targets(steers);
+        if !stored.is_empty() {
+            self.inner.confirm_steers(&stored)?;
         }
-        if stored.is_empty() {
-            return Ok(());
+        if !live_ids.is_empty() {
+            self.control.confirm_steers(&live_ids);
         }
-        let stored: Vec<Value> = stored.into_iter().cloned().collect();
-        self.inner.confirm_steers(&stored)
+        let mut provenance = self.provenance.lock().unwrap_or_else(|e| e.into_inner());
+        for steer in steers {
+            if let Some(block) = steer.get("blockId").and_then(Value::as_str) {
+                provenance.stored.remove(block);
+                provenance.live_only.remove(block);
+            }
+        }
+        Ok(())
     }
 
     fn requeue_steers(&self, steers: &[Value]) -> Result<(), StoreError> {
-        let (live, stored) = self.split(steers);
-        if !live.is_empty() {
-            let ids: Vec<String> = live
-                .iter()
-                .filter_map(|s| s.get("blockId").and_then(Value::as_str).map(str::to_owned))
-                .collect();
-            self.control.requeue_steers(&ids);
+        let (live_ids, stored) = self.route_targets(steers);
+        if !live_ids.is_empty() {
+            self.control.requeue_steers(&live_ids);
         }
         if stored.is_empty() {
             return Ok(());
         }
-        let stored: Vec<Value> = stored.into_iter().cloned().collect();
         self.inner.requeue_steers(&stored)
     }
 }
@@ -954,24 +989,66 @@ mod tests {
         assert!(!control.live_block_ids().contains(&"live-1".to_owned()));
         assert_eq!(store.snapshot()["confirmedSteers"], json!([stored_only]));
 
-        // Live-only confirm does not hit inner store.
+        // Dual-written shared-1 confirm reaches BOTH TaskControl AND inner store.
         adapter
-            .confirm_steers(&[shared])
-            .expect("confirm live only");
+            .confirm_steers(&[shared.clone()])
+            .expect("confirm dual-written");
+        assert!(!control.live_block_ids().contains(&"shared-1".to_owned()));
         assert_eq!(
-            store.snapshot()["confirmedSteers"]
-                .as_array()
-                .unwrap()
-                .len(),
-            1
+            store.snapshot()["confirmedSteers"],
+            json!([stored_only, shared])
         );
 
-        // requeue_steers routes live-2 to TaskControl and stored-1 to inner store.
+        // requeue_steers returns live-2 back to TaskControl's live pending queue
+        // (without touching inner store) and routes stored-1 to inner store.
         adapter
-            .requeue_steers(&[live_requeue, stored_only.clone()])
+            .requeue_steers(&[live_requeue.clone(), stored_only.clone()])
             .expect("requeue mixed");
-        assert!(!control.live_block_ids().contains(&"live-2".to_owned()));
+        assert!(control.live_block_ids().contains(&"live-2".to_owned()));
+        assert_eq!(control.queued_steers(), 1);
         assert_eq!(store.snapshot()["requeuedSteers"], json!([stored_only]));
+
+        // Live-only requeued steer is yielded again on the next take_steers().
+        let retaken = adapter.take_steers().expect("retake requeued live steer");
+        assert!(retaken.iter().any(|v| v["blockId"] == "live-2"));
+    }
+
+    #[test]
+    fn live_steer_store_dual_written_requeue_and_confirm_reach_both_lanes() {
+        let store = Arc::new(MemoryStore::new());
+        let dual = json!({"blockId": "dual-1", "deliveryState": "pending", "text": "steer both"});
+        store.push_steer(dual.clone());
+
+        let control = TaskControl::new(sample_request().identity);
+        assert!(control.enqueue_steer(dual.clone()));
+
+        let adapter = LiveSteerStore::new(
+            Arc::clone(&store) as Arc<dyn DurableStore>,
+            Arc::clone(&control),
+        );
+
+        let taken = adapter.take_steers().expect("take dual steer");
+        assert_eq!(taken.len(), 1);
+        assert_eq!(taken[0]["blockId"], "dual-1");
+
+        // Requeuing a dual-written steer must requeue in BOTH control and inner store.
+        adapter
+            .requeue_steers(&[dual.clone()])
+            .expect("requeue dual steer");
+        assert_eq!(control.queued_steers(), 1);
+        assert!(control.live_block_ids().contains(&"dual-1".to_owned()));
+        assert_eq!(store.snapshot()["requeuedSteers"], json!([dual]));
+
+        // Next round sees it once again, and confirming reaches BOTH lanes.
+        let taken_again = adapter.take_steers().expect("retake dual steer");
+        assert_eq!(taken_again.len(), 1);
+        assert_eq!(taken_again[0]["blockId"], "dual-1");
+
+        adapter
+            .confirm_steers(&[dual.clone()])
+            .expect("confirm dual steer");
+        assert!(!control.live_block_ids().contains(&"dual-1".to_owned()));
+        assert_eq!(store.snapshot()["confirmedSteers"], json!([dual]));
     }
 
     #[test]

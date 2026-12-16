@@ -466,22 +466,36 @@ pub(super) async fn read(
         references,
         turn_of_artifact,
     } = turn_facts(routes, owner, conversation, project).await?;
+    let mut pending_refs = Vec::new();
+    let mut payloads = Vec::new();
     for reference in references {
         let Some(id) = reference["turnId"]
             .as_str()
             .filter(|id| !seen.contains(*id))
+            .map(str::to_owned)
         else {
             continue;
         };
-        let Some(source) = reference["coordinatorId"].as_str() else {
+        let Some(source) = reference["coordinatorId"].as_str().map(str::to_owned) else {
             continue;
         };
-        let payload = Map::from_iter([
+        payloads.push(Map::from_iter([
             ("conversation_id".into(), json!(source)),
             ("user_id".into(), json!(owner)),
             ("turn_id".into(), json!(id)),
-        ]);
-        let turn = match routes.query("turn.get", payload).await {
+        ]));
+        pending_refs.push((reference, id, source));
+    }
+    let turn_results = match payloads.len() {
+        0 => Vec::new(),
+        1 => vec![routes.query("turn.get", payloads.remove(0)).await],
+        _ => routes.query_many_results("turn.get", payloads).await,
+    };
+    for ((reference, id, source), turn_result) in pending_refs.into_iter().zip(turn_results) {
+        if seen.contains(id.as_str()) {
+            continue;
+        }
+        let turn = match turn_result {
             Ok(turn) => turn,
             Err(error) if inaccessible(&error) => continue,
             Err(error) => return Err(error.into()),
@@ -489,12 +503,12 @@ pub(super) async fn read(
         let kind = deliverables::report_kind(&turn, &spec.report_kinds);
         if kind.is_empty()
             || reference["kind"].as_str() != Some(kind.as_str())
-            || turn["turnId"].as_str() != Some(id)
-            || turn["conversationId"].as_str() != Some(source)
+            || turn["turnId"].as_str() != Some(id.as_str())
+            || turn["conversationId"].as_str() != Some(source.as_str())
         {
             continue;
         }
-        seen.insert(id.to_owned());
+        seen.insert(id);
         items.push(deliverables::report_item(
             &turn,
             reference["projectPath"].as_str().unwrap_or_default(),

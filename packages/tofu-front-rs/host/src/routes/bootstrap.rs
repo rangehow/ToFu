@@ -12,9 +12,9 @@ use serde_json::{json, Value};
 
 use crate::auth::AuthContext;
 use crate::routes::{
-    conversations, conversations_ext, folders, meta, model_routing, parse_query_pairs,
+    conversations, conversations_ext, folders, meta, model_routing, oauth, parse_query_pairs,
     require_owner_id, server_config, users, v4_bad_request, v4_conditional_read_response,
-    v4_unauthorized, NativeRoutes,
+    v4_json_response_with_headers, v4_unauthorized, NativeRoutes,
 };
 use crate::BoxBody;
 
@@ -88,6 +88,107 @@ async fn unwrap_v4_data(resp: Option<Response<BoxBody>>) -> Option<Value> {
     unwrap_v4_data_with_headers(resp).await.0
 }
 
+fn proxy_url_has_credentials(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let has_scheme = trimmed.find("://").is_some_and(|pos| {
+        pos > 0
+            && trimmed[..pos]
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    });
+    let parsed = if has_scheme {
+        url::Url::parse(trimmed)
+    } else {
+        let candidate = trimmed.strip_prefix("//").unwrap_or(trimmed);
+        url::Url::parse(&format!("http://{candidate}"))
+    };
+    if let Ok(parsed) = parsed {
+        return !parsed.username().is_empty() || parsed.password().is_some();
+    }
+    // Fail closed on malformed proxy URLs containing `@` (e.g. unencoded `#` in password).
+    let after_scheme = if has_scheme {
+        trimmed.split_once("://").map_or(trimmed, |(_, rest)| rest)
+    } else {
+        trimmed
+    };
+    after_scheme.contains('@')
+}
+
+/// Settings consumes `bootstrap.serverConfig` directly via `Api.serverConfig.get()`
+/// and posts `mt_provider.api_key` back on save, so stripping it here would risk
+/// wiping the admin's key; instead disable caching/ETag/gzip whenever any
+/// unredacted secret or proxy credential is embedded in `serverConfig`.
+fn server_config_contains_secret(server_cfg: &Value) -> bool {
+    if server_cfg
+        .pointer("/mt_provider/api_key")
+        .and_then(Value::as_str)
+        .is_some_and(|key| !key.is_empty())
+    {
+        return true;
+    }
+    let Some(network) = server_cfg.get("network").and_then(Value::as_object) else {
+        return false;
+    };
+    for key in [
+        "http_proxy",
+        "https_proxy",
+        "env_http_proxy",
+        "env_https_proxy",
+    ] {
+        if network
+            .get(key)
+            .and_then(Value::as_str)
+            .is_some_and(proxy_url_has_credentials)
+        {
+            return true;
+        }
+    }
+    network
+        .get("proxy_pool")
+        .and_then(Value::as_array)
+        .is_some_and(|pool| {
+            pool.iter().any(|entry| {
+                entry
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .is_some_and(proxy_url_has_credentials)
+            })
+        })
+}
+
+fn preloaded_model_routing_for_server_config(
+    captured_raw: Option<Value>,
+    routing_doc: Option<&Value>,
+    epoch_changed: bool,
+) -> Value {
+    let projected_offerings = || {
+        routing_doc
+            .and_then(|doc| doc.pointer("/model_routing/offerings"))
+            .cloned()
+    };
+    match captured_raw {
+        Some(mut raw) => {
+            if epoch_changed {
+                if let Some(offerings) = projected_offerings() {
+                    if let Some(doc) = raw.get_mut("document").and_then(Value::as_object_mut) {
+                        doc.insert("offerings".to_owned(), offerings);
+                    } else {
+                        raw = json!({ "document": { "offerings": offerings } });
+                    }
+                }
+            }
+            raw
+        }
+        None => match projected_offerings() {
+            Some(offerings) => json!({ "document": { "offerings": offerings } }),
+            None => Value::Null,
+        },
+    }
+}
+
 pub(crate) async fn handle(
     routes: &NativeRoutes,
     method: &Method,
@@ -104,7 +205,7 @@ pub(crate) async fn handle(
     let Some(ctx) = principal else {
         return Some(v4_unauthorized(method, path, request_id));
     };
-    let Some(_owner_id) = require_owner_id(Some(ctx)) else {
+    let Some(owner_id) = require_owner_id(Some(ctx)) else {
         return Some(v4_unauthorized(method, path, request_id));
     };
     let exclusions = match parse_exclusions(query) {
@@ -122,8 +223,7 @@ pub(crate) async fn handle(
         identity_resp,
         ui_lang_resp,
         auth_mode_resp,
-        server_config_resp,
-        model_routing_resp,
+        (server_cfg, routing_doc),
         folders_resp,
         conversations_resp,
         pending_resume_resp,
@@ -157,30 +257,50 @@ pub(crate) async fn handle(
             Some(ctx),
             request_id,
         ),
-        server_config::handle(
-            routes,
-            &Method::GET,
-            "/api/v4/server-config",
-            None,
-            &inner_headers,
-            empty_body,
-            Some(ctx),
-            request_id,
-        ),
         async {
             if exclusions.model_routing {
-                None
-            } else {
-                model_routing::handle(
+                let cfg_resp = server_config::handle_get_with_model_routing(
                     routes,
                     &Method::GET,
-                    "/api/v4/model-routing",
-                    None,
-                    &inner_headers,
+                    "/api/v4/server-config",
                     Some(ctx),
                     request_id,
+                    None,
                 )
-                .await
+                .await;
+                (unwrap_v4_data(cfg_resp).await, None)
+            } else {
+                let epoch_before = model_routing::model_routing_epoch(owner_id);
+                let (mr_resp, captured_raw) = oauth::with_captured_model_routing_row(
+                    owner_id,
+                    model_routing::handle(
+                        routes,
+                        &Method::GET,
+                        "/api/v4/model-routing",
+                        None,
+                        &inner_headers,
+                        Some(ctx),
+                        request_id,
+                    ),
+                )
+                .await;
+                let routing_doc = unwrap_v4_data(mr_resp).await;
+                let epoch_changed = model_routing::model_routing_epoch(owner_id) != epoch_before;
+                let preloaded = preloaded_model_routing_for_server_config(
+                    captured_raw,
+                    routing_doc.as_ref(),
+                    epoch_changed,
+                );
+                let cfg_resp = server_config::handle_get_with_model_routing(
+                    routes,
+                    &Method::GET,
+                    "/api/v4/server-config",
+                    Some(ctx),
+                    request_id,
+                    Some(&preloaded),
+                )
+                .await;
+                (unwrap_v4_data(cfg_resp).await, routing_doc)
             }
         },
         folders::handle(
@@ -236,8 +356,6 @@ pub(crate) async fn handle(
         identity,
         ui_language,
         auth_mode,
-        server_cfg,
-        routing_doc,
         folder_list,
         (conv_catalog, conv_headers),
         pending_resume,
@@ -245,8 +363,6 @@ pub(crate) async fn handle(
         unwrap_v4_data(identity_resp),
         unwrap_v4_data(ui_lang_resp),
         unwrap_v4_data(auth_mode_resp),
-        unwrap_v4_data(server_config_resp),
-        unwrap_v4_data(model_routing_resp),
         unwrap_v4_data(folders_resp),
         unwrap_v4_data_with_headers(conversations_resp),
         unwrap_v4_data(pending_resume_resp),
@@ -270,9 +386,23 @@ pub(crate) async fn handle(
         "pendingResume": pending_resume,
     });
 
-    Some(v4_conditional_read_response(
-        method, headers, &payload, request_id,
-    ))
+    if server_cfg
+        .as_ref()
+        .is_some_and(server_config_contains_secret)
+    {
+        Some(v4_json_response_with_headers(
+            method,
+            StatusCode::OK,
+            &payload,
+            request_id,
+            Some("private, no-store"),
+            &[],
+        ))
+    } else {
+        Some(v4_conditional_read_response(
+            method, headers, &payload, request_id,
+        ))
+    }
 }
 
 #[cfg(test)]
@@ -492,7 +622,9 @@ mod tests {
         .await
         .unwrap();
         let baseline_gets = gets.swap(0, Ordering::SeqCst);
-        tenant_gets.store(0, Ordering::SeqCst);
+        let baseline_tenant_gets = tenant_gets.swap(0, Ordering::SeqCst);
+        assert_eq!(baseline_gets, 1);
+        assert_eq!(baseline_tenant_gets, 1);
 
         // Excluded bootstrap omits modelRouting, keeps storageReady=true, and skips model_routing::handle.
         let excl = dispatch_bootstrap(
@@ -519,7 +651,7 @@ mod tests {
         assert!(excl_data["modelRouting"].is_null());
         assert!(excl_data["serverConfig"].is_object());
         assert_eq!(excl_data["identity"]["authenticated"], true);
-        assert_eq!(tenant_gets.load(Ordering::SeqCst), 0);
+        assert_eq!(tenant_gets.load(Ordering::SeqCst), baseline_tenant_gets);
         assert_eq!(gets.swap(0, Ordering::SeqCst), baseline_gets);
 
         // Duplicate allowlisted entry is accepted; empty exclude stays full.
@@ -583,6 +715,470 @@ mod tests {
             serde_json::from_slice(&full.into_body().collect().await.unwrap().to_bytes()).unwrap();
         assert!(full_body["data"]["modelRouting"].is_object());
         assert_eq!(full_body["data"]["ready"]["storageReady"], true);
-        assert!(tenant_gets.load(Ordering::SeqCst) >= 1);
+        assert_eq!(gets.load(Ordering::SeqCst), 1);
+        assert_eq!(tenant_gets.load(Ordering::SeqCst), 1);
+    }
+
+    struct TenantRoutingStore {
+        calls: std::sync::Mutex<Vec<(i64, String)>>,
+        rows: std::collections::HashMap<(i64, String), Value>,
+    }
+
+    impl ApiStoragePort for TenantRoutingStore {
+        fn query(
+            &self,
+            operation: &str,
+            payload: &Map<String, Value>,
+        ) -> Result<Value, RouteStorageError> {
+            if operation == "model_routing.get" {
+                let owner = payload
+                    .get("owner_user_id")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                let tenant = payload
+                    .get("tenant_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                self.calls.lock().unwrap().push((owner, tenant.clone()));
+                return Ok(self
+                    .rows
+                    .get(&(owner, tenant))
+                    .cloned()
+                    .unwrap_or(Value::Null));
+            }
+            StubStore.query(operation, payload)
+        }
+
+        fn command(
+            &self,
+            operation: &str,
+            payload: &Map<String, Value>,
+            command_id: Option<&str>,
+        ) -> Result<Value, RouteStorageError> {
+            StubStore.command(operation, payload, command_id)
+        }
+    }
+
+    fn routes_with_mode(
+        dir: &std::path::Path,
+        mode: crate::auth_mode::AuthMode,
+        store: Arc<dyn ApiStoragePort>,
+    ) -> Arc<NativeRoutes> {
+        NativeRoutes::with_store(store)
+            .with_data_dir(dir)
+            .with_auth_mode_provider(Arc::new(move || crate::auth_mode::AuthModeState {
+                mode,
+                since: 0.0,
+                set_by: "test".into(),
+                source: "test",
+            }))
+    }
+
+    fn valid_routing_row(context_window: u64, verified_ag: bool) -> Value {
+        let mut doc = json!({
+            "contract_version": "tofu.model-routing/v2",
+            "revision": 1,
+            "creators": [{"creator_id": "acme", "name": "Acme"}],
+            "models": [{
+                "creator_id": "acme",
+                "model_id": "alpha",
+                "display_name": "Alpha",
+                "capabilities": ["text"],
+                "context_window": context_window,
+                "quality_rank": 1,
+                "lifecycle": "active",
+            }],
+            "providers": [{"provider_id": "acme", "display_name": "Acme"}],
+            "provider_accesses": [{
+                "provider_access_id": "pa-acme",
+                "provider_id": "acme",
+            }],
+            "connections": [],
+            "credentials": [],
+            "offerings": [{
+                "offering_id": "off-alpha",
+                "provider_access_id": "pa-acme",
+                "identity_state": "confirmed",
+                "model": {"creator_id": "acme", "model_id": "alpha"},
+                "capabilities": ["text"],
+                "context_window": context_window,
+                "enabled": true,
+            }],
+            "deployments": [],
+        });
+        if verified_ag {
+            let bound = tofu_oauth::accounts::accounts_bind_local_cli(
+                &[],
+                "antigravity",
+                "test-bootstrap-ag",
+                4_102_444_800.0,
+            )
+            .unwrap();
+            doc["subscription_accounts"] = bound["rows"].clone();
+        }
+        json!({"revision": 1, "document": doc})
+    }
+
+    #[tokio::test]
+    async fn bootstrap_uses_no_store_when_server_config_has_secret_and_keeps_etag_otherwise() {
+        let tmp = tempfile::tempdir().unwrap();
+        let routes = routes_with_mode(
+            tmp.path(),
+            crate::auth_mode::AuthMode::Private,
+            Arc::new(StubStore),
+        );
+        std::fs::create_dir_all(routes.config_dir()).unwrap();
+
+        let admin = AuthContext {
+            key_id: "sess-admin".into(),
+            name: "admin".into(),
+            scopes: BTreeSet::from(["admin".into()]),
+            rate_limit_rpm: 0,
+            rate_limit_tpd: 0,
+            via_open_mode: false,
+            owner_user_id: Some(1),
+            account_user_id: String::new(),
+            tenant_id: None,
+        };
+        let member = AuthContext {
+            scopes: BTreeSet::from(["conversations".into()]),
+            ..admin.clone()
+        };
+        let mut gzip_headers = HeaderMap::new();
+        gzip_headers.insert(http::header::ACCEPT_ENCODING, "gzip".parse().unwrap());
+        gzip_headers.insert(http::header::IF_NONE_MATCH, "W/\"stale\"".parse().unwrap());
+
+        // 1. Clean config -> private, no-cache + ETag + 304.
+        std::fs::write(
+            routes.config_dir().join("server_config.json"),
+            serde_json::to_vec(&json!({
+                "proxy_config": {"http_proxy": "http://127.0.0.1:8080", "https_proxy": ""},
+                "mt_provider": {"provider": "niutrans", "api_key": "", "enabled": false},
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let clean = handle(
+            &routes,
+            &Method::GET,
+            BOOTSTRAP_PATH,
+            None,
+            &HeaderMap::new(),
+            Some(&admin),
+            "req-clean",
+            0,
+        )
+        .await
+        .unwrap();
+        assert_eq!(clean.status(), StatusCode::OK);
+        assert_eq!(
+            clean
+                .headers()
+                .get(http::header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("private, no-cache")
+        );
+        let etag = clean
+            .headers()
+            .get(http::header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .unwrap()
+            .to_owned();
+        let mut cond = HeaderMap::new();
+        cond.insert(http::header::IF_NONE_MATCH, etag.parse().unwrap());
+        let not_mod = handle(
+            &routes,
+            &Method::GET,
+            BOOTSTRAP_PATH,
+            None,
+            &cond,
+            Some(&admin),
+            "req-clean-304",
+            0,
+        )
+        .await
+        .unwrap();
+        assert_eq!(not_mod.status(), StatusCode::NOT_MODIFIED);
+
+        // 2. Admin non-empty mt_provider.api_key -> private, no-store, no ETag, no gzip.
+        std::fs::write(
+            routes.config_dir().join("server_config.json"),
+            serde_json::to_vec(&json!({
+                "mt_provider": {
+                    "provider": "niutrans",
+                    "api_key": "mt-bootstrap-secret",
+                    "api_url": "https://mt.example",
+                    "enabled": true,
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let secret_resp = handle(
+            &routes,
+            &Method::GET,
+            BOOTSTRAP_PATH,
+            None,
+            &gzip_headers,
+            Some(&admin),
+            "req-mt-secret",
+            0,
+        )
+        .await
+        .unwrap();
+        assert_eq!(secret_resp.status(), StatusCode::OK);
+        assert_eq!(
+            secret_resp
+                .headers()
+                .get(http::header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("private, no-store")
+        );
+        assert!(secret_resp.headers().get(http::header::ETAG).is_none());
+        assert!(secret_resp
+            .headers()
+            .get(http::header::CONTENT_ENCODING)
+            .is_none());
+        let secret_body: Value =
+            serde_json::from_slice(&secret_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(
+            secret_body["data"]["serverConfig"]["mt_provider"]["api_key"],
+            "mt-bootstrap-secret"
+        );
+
+        // Non-admin does not receive mt_provider.api_key, so ETag caching remains intact.
+        let member_resp = handle(
+            &routes,
+            &Method::GET,
+            BOOTSTRAP_PATH,
+            None,
+            &HeaderMap::new(),
+            Some(&member),
+            "req-member-secret-cfg",
+            0,
+        )
+        .await
+        .unwrap();
+        assert_eq!(member_resp.status(), StatusCode::OK);
+        assert_eq!(
+            member_resp
+                .headers()
+                .get(http::header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("private, no-cache")
+        );
+        assert!(member_resp.headers().get(http::header::ETAG).is_some());
+
+        // 3. Proxy URL credentials (http_proxy, https_proxy, proxy_pool) -> private, no-store.
+        for (label, cfg) in [
+            (
+                "http_proxy",
+                json!({"proxy_config": {"http_proxy": "http://alice:pw@proxy.example:8080"}}),
+            ),
+            (
+                "https_proxy",
+                json!({"proxy_config": {"https_proxy": "http://bob:pw@proxy.example:8443"}}),
+            ),
+            (
+                "proxy_pool",
+                json!({"proxy_pool": [{"id": "p1", "url": "socks5://carol:pw@proxy.example:1080", "enabled": true}]}),
+            ),
+        ] {
+            std::fs::write(
+                routes.config_dir().join("server_config.json"),
+                serde_json::to_vec(&cfg).unwrap(),
+            )
+            .unwrap();
+            let resp = handle(
+                &routes,
+                &Method::GET,
+                BOOTSTRAP_PATH,
+                None,
+                &gzip_headers,
+                Some(&admin),
+                "req-proxy-secret",
+                0,
+            )
+            .await
+            .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{label}");
+            assert_eq!(
+                resp.headers()
+                    .get(http::header::CACHE_CONTROL)
+                    .and_then(|v| v.to_str().ok()),
+                Some("private, no-store"),
+                "{label}"
+            );
+            assert!(resp.headers().get(http::header::ETAG).is_none(), "{label}");
+            assert!(
+                resp.headers().get(http::header::CONTENT_ENCODING).is_none(),
+                "{label}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn bootstrap_deduplicates_model_routing_get_and_propagates_tenant_id() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut rows = std::collections::HashMap::new();
+        rows.insert((1, String::new()), valid_routing_row(200_000, true));
+        rows.insert((42, "t-iso".to_owned()), valid_routing_row(64_000, false));
+        let store = Arc::new(TenantRoutingStore {
+            calls: std::sync::Mutex::new(Vec::new()),
+            rows,
+        });
+        let routes = routes_with_mode(
+            tmp.path(),
+            crate::auth_mode::AuthMode::Private,
+            store.clone(),
+        );
+
+        let personal_admin = AuthContext {
+            key_id: "sess-personal".into(),
+            name: "owner".into(),
+            scopes: BTreeSet::from(["admin".into()]),
+            rate_limit_rpm: 0,
+            rate_limit_tpd: 0,
+            via_open_mode: false,
+            owner_user_id: Some(1),
+            account_user_id: String::new(),
+            tenant_id: None,
+        };
+        // Warm the one-time builtin catalog reconciliation cache inside model_catalog_sync
+        // (matching `model_routing::tests`, which checks single `model_routing.get` once warm).
+        let _ = model_routing::handle(
+            &routes,
+            &Method::GET,
+            "/api/v4/model-routing",
+            None,
+            &HeaderMap::new(),
+            Some(&personal_admin),
+            "warm-personal",
+        )
+        .await
+        .unwrap();
+        store.calls.lock().unwrap().clear();
+
+        let resp = dispatch_bootstrap(
+            &routes,
+            None,
+            &HeaderMap::new(),
+            Some(&personal_admin),
+            "req-personal-bootstrap",
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(*store.calls.lock().unwrap(), vec![(1, String::new())]);
+        let body: Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(
+            body["data"]["serverConfig"]["context"]["per_model"]["alpha"],
+            200_000
+        );
+        assert!(body["data"]["modelRouting"]["model_routing"]
+            .get("subscription_accounts")
+            .is_none());
+        #[cfg(unix)]
+        assert!(body["data"]["serverConfig"]["external_runtimes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["subscription"] == "antigravity" && item["connected"] == true));
+
+        // Tenant-scoped admin: bare bootstrap and excluded bootstrap each query once with "t-iso".
+        let tenant_admin = AuthContext {
+            owner_user_id: Some(42),
+            tenant_id: Some("t-iso".into()),
+            ..personal_admin.clone()
+        };
+        let _ = model_routing::handle(
+            &routes,
+            &Method::GET,
+            "/api/v4/model-routing",
+            None,
+            &HeaderMap::new(),
+            Some(&tenant_admin),
+            "warm-tenant",
+        )
+        .await
+        .unwrap();
+        store.calls.lock().unwrap().clear();
+
+        let resp = dispatch_bootstrap(
+            &routes,
+            None,
+            &HeaderMap::new(),
+            Some(&tenant_admin),
+            "req-tenant-bootstrap",
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(*store.calls.lock().unwrap(), vec![(42, "t-iso".to_owned())]);
+        let body: Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(
+            body["data"]["serverConfig"]["context"]["per_model"]["alpha"],
+            64_000
+        );
+
+        store.calls.lock().unwrap().clear();
+        let excl = dispatch_bootstrap(
+            &routes,
+            Some("exclude=modelRouting"),
+            &HeaderMap::new(),
+            Some(&tenant_admin),
+            "req-tenant-bootstrap-excl",
+        )
+        .await;
+        assert_eq!(excl.status(), StatusCode::OK);
+        assert_eq!(*store.calls.lock().unwrap(), vec![(42, "t-iso".to_owned())]);
+        let excl_body: Value =
+            serde_json::from_slice(&excl.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert!(excl_body["data"]["modelRouting"].is_null());
+        assert_eq!(
+            excl_body["data"]["serverConfig"]["context"]["per_model"]["alpha"],
+            64_000
+        );
+    }
+
+    #[test]
+    fn server_config_secret_detector_covers_mt_key_and_proxy_credentials() {
+        assert!(!server_config_contains_secret(&json!({})));
+        assert!(!server_config_contains_secret(&json!({
+            "mt_provider": {"api_key": ""},
+            "network": {
+                "http_proxy": "http://127.0.0.1:17890",
+                "https_proxy": "http://proxy.example:8080/path?x=a@b",
+                "env_http_proxy": "proxy.example:8080",
+                "env_https_proxy": "proxy.example:8080/path?x=a@b",
+                "proxy_pool": [{"url": "socks5h://127.0.0.1:1080"}],
+            }
+        })));
+        assert!(server_config_contains_secret(&json!({
+            "mt_provider": {"api_key": "k"}
+        })));
+        for candidate in [
+            "http://user:pass@proxy.example:8080",
+            "http://user@proxy.example:8080",
+            "http://:pass@proxy.example:8080",
+            "user:pass@proxy.example:8080",
+            "//user:pass@proxy.example:8080",
+            "http://user:p#ss@proxy.example:8080",
+        ] {
+            assert!(
+                server_config_contains_secret(&json!({
+                    "network": {"env_http_proxy": candidate}
+                })),
+                "{candidate}"
+            );
+            assert!(
+                server_config_contains_secret(&json!({
+                    "network": {"env_https_proxy": candidate}
+                })),
+                "{candidate}"
+            );
+        }
     }
 }

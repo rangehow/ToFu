@@ -13,10 +13,10 @@ use crate::routes::capabilities::read_features_flags;
 use crate::routes::http_client::ip_is_public;
 use crate::routes::pricing::load_pricing_data;
 use crate::routes::{
-    now_millis, parse_json_body, query_param, require_owner_id, update_json_file_atomic,
-    v4_bad_request, v4_conditional_read_response, v4_forbidden, v4_internal_error,
-    v4_json_response, v4_problem_with_code, v4_storage_problem, v4_unauthorized, JsonFileError,
-    NativeRoutes,
+    now_millis, parse_json_body, query_param, require_owner_id, tenant_id_str,
+    update_json_file_atomic, v4_bad_request, v4_conditional_read_response, v4_forbidden,
+    v4_internal_error, v4_json_response, v4_json_response_with_headers, v4_problem_with_code,
+    v4_storage_problem, v4_unauthorized, JsonFileError, NativeRoutes,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
@@ -256,7 +256,7 @@ pub(crate) async fn handle(
             .await
         }
         (&Method::GET | &Method::HEAD, "/api/v4/server-config") => {
-            handle_get_server_config(routes, method, path, headers, principal, request_id).await
+            handle_get_server_config(routes, method, path, principal, request_id, None).await
         }
         (&Method::POST, "/api/v4/server-config") => {
             handle_post_server_config(routes, method, path, headers, body, principal, request_id)
@@ -384,13 +384,32 @@ fn search_gateway_view(routes: &NativeRoutes, saved: &Map<String, Value>) -> Val
     Value::Object(view)
 }
 
+pub(super) async fn handle_get_with_model_routing(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+    preloaded_model_routing: Option<&Value>,
+) -> Option<Response<BoxBody>> {
+    handle_get_server_config(
+        routes,
+        method,
+        path,
+        principal,
+        request_id,
+        preloaded_model_routing,
+    )
+    .await
+}
+
 async fn handle_get_server_config(
     routes: &NativeRoutes,
     method: &Method,
     path: &str,
-    headers: &HeaderMap,
     principal: Option<&AuthContext>,
     request_id: &str,
+    preloaded_model_routing: Option<&Value>,
 ) -> Option<Response<BoxBody>> {
     let Some(owner_id) = require_owner_id(principal) else {
         return Some(v4_unauthorized(method, path, request_id));
@@ -603,57 +622,66 @@ async fn handle_get_server_config(
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
+    let fetched_model_routing: Value;
+    let model_routing_row: &Value = match preloaded_model_routing {
+        Some(row) => row,
+        None => {
+            let tenant_id = tenant_id_str(principal);
+            let mr_payload = super::model_routing::model_routing_boundary(owner_id, &tenant_id);
+            fetched_model_routing = routes
+                .query("model_routing.get", mr_payload)
+                .await
+                .unwrap_or(Value::Null);
+            &fetched_model_routing
+        }
+    };
     let mut per_model_ctx = Map::new();
+    if let Some(offerings) = model_routing_row
+        .pointer("/document/offerings")
+        .and_then(Value::as_array)
     {
-        let mut mr_payload = Map::new();
-        mr_payload.insert("owner_user_id".to_owned(), Value::from(owner_id));
-        mr_payload.insert("tenant_id".to_owned(), Value::String(String::new()));
-        if let Ok(mr_val) = routes.query("model_routing.get", mr_payload).await {
-            if let Some(offerings) = mr_val
-                .pointer("/document/offerings")
-                .and_then(Value::as_array)
-            {
-                for off in offerings {
-                    if off.get("enabled").and_then(Value::as_bool) == Some(false) {
-                        continue;
-                    }
-                    let ctx_win = off
-                        .get("context_window")
-                        .or_else(|| off.get("contextWindow"))
-                        .or_else(|| off.pointer("/limits/context_window"))
-                        .or_else(|| off.pointer("/limits/max_context_tokens"))
-                        .and_then(Value::as_u64)
-                        .filter(|&v| v > 0);
-                    let Some(limit) = ctx_win else {
-                        continue;
-                    };
-                    let pid = off.get("provider_id").and_then(Value::as_str).unwrap_or("");
-                    let mid = off
-                        .pointer("/model/model_id")
-                        .and_then(Value::as_str)
-                        .or_else(|| off.get("wire_model_id").and_then(Value::as_str))
-                        .unwrap_or("");
-                    if mid.is_empty() {
-                        continue;
-                    }
-                    if !pid.is_empty() {
-                        per_model_ctx.insert(format!("{pid}::{mid}"), Value::from(limit));
-                    }
-                    per_model_ctx
-                        .entry(mid.to_owned())
-                        .or_insert_with(|| Value::from(limit));
-                }
+        for off in offerings {
+            if off.get("enabled").and_then(Value::as_bool) == Some(false) {
+                continue;
             }
+            let ctx_win = off
+                .get("context_window")
+                .or_else(|| off.get("contextWindow"))
+                .or_else(|| off.pointer("/limits/context_window"))
+                .or_else(|| off.pointer("/limits/max_context_tokens"))
+                .and_then(Value::as_u64)
+                .filter(|&v| v > 0);
+            let Some(limit) = ctx_win else {
+                continue;
+            };
+            let pid = off.get("provider_id").and_then(Value::as_str).unwrap_or("");
+            let mid = off
+                .pointer("/model/model_id")
+                .and_then(Value::as_str)
+                .or_else(|| off.get("wire_model_id").and_then(Value::as_str))
+                .unwrap_or("");
+            if mid.is_empty() {
+                continue;
+            }
+            if !pid.is_empty() {
+                per_model_ctx.insert(format!("{pid}::{mid}"), Value::from(limit));
+            }
+            per_model_ctx
+                .entry(mid.to_owned())
+                .or_insert_with(|| Value::from(limit));
         }
     }
     context_policy.insert("per_model".to_owned(), Value::Object(per_model_ctx));
 
     let feature_flags = read_features_flags(routes);
-    let mut external_runtimes: Vec<_> =
-        super::oauth::antigravity_runtime_catalog(routes, principal)
-            .await
-            .into_iter()
-            .collect();
+    let mut external_runtimes: Vec<_> = super::oauth::antigravity_runtime_catalog_with_doc(
+        routes,
+        principal,
+        Some(model_routing_row),
+    )
+    .await
+    .into_iter()
+    .collect();
     if let Some(opencode) = super::oauth::opencode_runtime_catalog(routes, principal).await {
         external_runtimes.push(opencode);
     }
@@ -706,8 +734,15 @@ async fn handle_get_server_config(
         "capability_taxonomy": sdoc.get("capability_taxonomy").cloned().unwrap_or_else(|| json!({})),
         "cost_experiment": cost_experiment,
     });
-    Some(v4_conditional_read_response(
-        method, headers, &payload, request_id,
+    // Admin responses may carry plaintext `mt_provider.api_key` and raw proxy URLs,
+    // so never allow browser HTTP cache storage, ETag revalidation, or gzip framing.
+    Some(v4_json_response_with_headers(
+        method,
+        StatusCode::OK,
+        &payload,
+        request_id,
+        Some("private, no-store"),
+        &[],
     ))
 }
 
@@ -1940,5 +1975,280 @@ mod tests {
             !raw_text.contains("error sending request"),
             "raw reqwest error leaked: {raw_text}"
         );
+    }
+
+    struct RecordingRoutingStore {
+        calls: std::sync::Mutex<Vec<(i64, String)>>,
+        row: Value,
+        fail: bool,
+    }
+
+    impl ApiStoragePort for RecordingRoutingStore {
+        fn query(
+            &self,
+            operation: &str,
+            payload: &Map<String, Value>,
+        ) -> Result<Value, RouteStorageError> {
+            if operation == "model_routing.get" {
+                let owner = payload
+                    .get("owner_user_id")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                let tenant = payload
+                    .get("tenant_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                self.calls.lock().unwrap().push((owner, tenant.clone()));
+                if self.fail {
+                    return Err(RouteStorageError::new(
+                        "database_unavailable",
+                        "boom",
+                        true,
+                        None,
+                        None,
+                    ));
+                }
+                return Ok(self.row.clone());
+            }
+            Ok(Value::Null)
+        }
+
+        fn command(
+            &self,
+            _: &str,
+            _: &Map<String, Value>,
+            _: Option<&str>,
+        ) -> Result<Value, RouteStorageError> {
+            Ok(json!({}))
+        }
+    }
+
+    fn routes_with_store(
+        dir: &std::path::Path,
+        mode: AuthMode,
+        store: Arc<dyn ApiStoragePort>,
+    ) -> Arc<NativeRoutes> {
+        NativeRoutes::with_store(store)
+            .with_data_dir(dir)
+            .with_auth_mode_provider(Arc::new(move || AuthModeState {
+                mode,
+                since: 0.0,
+                set_by: "test".into(),
+                source: "test",
+            }))
+    }
+
+    #[tokio::test]
+    async fn server_config_get_is_private_no_store_without_etag_or_gzip() {
+        let tmp = tempfile::tempdir().unwrap();
+        let routes = routes_with_mode(tmp.path(), AuthMode::Private);
+        std::fs::create_dir_all(routes.config_dir()).unwrap();
+        std::fs::write(
+            routes.config_dir().join("server_config.json"),
+            serde_json::to_vec(&json!({
+                "mt_provider": {
+                    "provider": "niutrans",
+                    "api_key": "mt_live_secret",
+                    "api_url": "https://mt.example",
+                    "enabled": true,
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let admin = principal(&["admin"], None);
+        let member = principal(&["chat"], None);
+        let mut req_headers = HeaderMap::new();
+        req_headers.insert(http::header::ACCEPT_ENCODING, "gzip".parse().unwrap());
+        req_headers.insert(
+            http::header::IF_NONE_MATCH,
+            "W/\"anything\"".parse().unwrap(),
+        );
+
+        for (label, actor) in [("admin", &admin), ("member", &member)] {
+            let resp = handle(
+                &routes,
+                &Method::GET,
+                "/api/v4/server-config",
+                None,
+                &req_headers,
+                b"",
+                Some(actor),
+                "r-cache",
+            )
+            .await
+            .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{label}");
+            assert_eq!(
+                resp.headers()
+                    .get(http::header::CACHE_CONTROL)
+                    .and_then(|v| v.to_str().ok()),
+                Some("private, no-store"),
+                "{label}"
+            );
+            assert!(resp.headers().get(http::header::ETAG).is_none(), "{label}");
+            assert!(
+                resp.headers().get(http::header::CONTENT_ENCODING).is_none(),
+                "{label}"
+            );
+            let (_, body) = read_json_resp(resp).await;
+            if label == "admin" {
+                assert_eq!(body["data"]["mt_provider"]["api_key"], "mt_live_secret");
+            } else {
+                assert_eq!(body["data"]["mt_provider"]["api_key"], "");
+            }
+        }
+
+        let head = handle(
+            &routes,
+            &Method::HEAD,
+            "/api/v4/server-config",
+            None,
+            &req_headers,
+            b"",
+            Some(&admin),
+            "r-head",
+        )
+        .await
+        .unwrap();
+        assert_eq!(head.status(), StatusCode::OK);
+        assert_eq!(
+            head.headers()
+                .get(http::header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("private, no-store")
+        );
+        assert!(head.headers().get(http::header::ETAG).is_none());
+    }
+
+    #[tokio::test]
+    async fn server_config_passes_tenant_id_and_queries_model_routing_once() {
+        let bound = tofu_oauth::accounts::accounts_bind_local_cli(
+            &[],
+            "antigravity",
+            "test-ag-subject",
+            4_102_444_800.0,
+        )
+        .unwrap();
+        let row = json!({
+            "revision": 1,
+            "document": {
+                "offerings": [{
+                    "provider_id": "acme",
+                    "model": {"creator_id": "acme", "model_id": "alpha"},
+                    "context_window": 128_000,
+                    "enabled": true,
+                }],
+                "subscription_accounts": bound["rows"],
+            }
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(RecordingRoutingStore {
+            calls: std::sync::Mutex::new(Vec::new()),
+            row: row.clone(),
+            fail: false,
+        });
+        let routes = routes_with_store(tmp.path(), AuthMode::Private, store.clone());
+
+        // Tenant-scoped admin must forward its tenant_id (never "") and query once.
+        let tenant_admin = principal(&["admin"], Some("tenant-alpha"));
+        let (st, body) = read_json_resp(
+            handle(
+                &routes,
+                &Method::GET,
+                "/api/v4/server-config",
+                None,
+                &HeaderMap::new(),
+                b"",
+                Some(&tenant_admin),
+                "r-tenant",
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(
+            *store.calls.lock().unwrap(),
+            vec![(1, "tenant-alpha".to_owned())]
+        );
+        assert_eq!(body["data"]["context"]["per_model"]["alpha"], 128_000);
+        assert_eq!(body["data"]["context"]["per_model"]["acme::alpha"], 128_000);
+
+        // Personal admin (where supports_antigravity is true on unix) must still query only once
+        // while projecting the verified Antigravity runtime from the same read.
+        store.calls.lock().unwrap().clear();
+        let personal_admin = principal(&["admin"], None);
+        let (st, body) = read_json_resp(
+            handle(
+                &routes,
+                &Method::GET,
+                "/api/v4/server-config",
+                None,
+                &HeaderMap::new(),
+                b"",
+                Some(&personal_admin),
+                "r-personal",
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(*store.calls.lock().unwrap(), vec![(1, String::new())]);
+        #[cfg(unix)]
+        assert!(body["data"]["external_runtimes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["subscription"] == "antigravity" && item["connected"] == true));
+
+        // Even when model_routing.get errors, server-config must not issue a second query.
+        let err_store = Arc::new(RecordingRoutingStore {
+            calls: std::sync::Mutex::new(Vec::new()),
+            row,
+            fail: true,
+        });
+        let err_routes = routes_with_store(tmp.path(), AuthMode::Private, err_store.clone());
+        let (st, body) = read_json_resp(
+            handle(
+                &err_routes,
+                &Method::GET,
+                "/api/v4/server-config",
+                None,
+                &HeaderMap::new(),
+                b"",
+                Some(&personal_admin),
+                "r-err",
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(err_store.calls.lock().unwrap().len(), 1);
+        assert_eq!(body["data"]["context"]["per_model"], json!({}));
+
+        // Passing a preloaded routing row avoids issuing any model_routing.get query.
+        store.calls.lock().unwrap().clear();
+        let (st, pre_body) = read_json_resp(
+            handle_get_with_model_routing(
+                &routes,
+                &Method::GET,
+                "/api/v4/server-config",
+                Some(&personal_admin),
+                "r-preloaded",
+                Some(&store.row),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(store.calls.lock().unwrap().is_empty());
+        assert_eq!(pre_body["data"]["context"]["per_model"]["alpha"], 128_000);
     }
 }

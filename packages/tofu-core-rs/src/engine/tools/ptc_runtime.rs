@@ -17,6 +17,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
 use std::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(test)]
 use std::sync::Mutex;
 
 mod builtins;
@@ -201,16 +202,29 @@ impl PtcExecutionResult {
                 "tool_calls": self.stats.tool_calls,
             }),
         );
+        let gaps: Vec<_> = self
+            .child_calls
+            .iter()
+            .enumerate()
+            .filter_map(|(index, call)| {
+                let signal = call.get("sourceSignal")?.as_str()?;
+                Some(json!({"index":index,"signal":signal}))
+            })
+            .collect();
+        if !gaps.is_empty() {
+            model_payload.insert("incompleteSources".into(), Value::Array(gaps));
+        }
         if is_error {
             let completed: Vec<Value> = self
                 .child_calls
                 .iter()
-                .filter(|c| c["is_error"] == false)
-                .map(|c| json!({"call_id":c["call_id"], "name":c["name"]}))
+                .enumerate()
+                .filter(|(_, c)| c["is_error"] == false)
+                .map(|(i, c)| json!({"call_id":c["call_id"], "name":c["name"], "index":i}))
                 .collect();
             if !completed.is_empty() {
                 model_payload.insert("completedCalls".into(), Value::Array(completed));
-                model_payload.insert("recovery".into(), json!("Completed calls were not rolled back. Verify uncertain outcomes before further writes. Do not repeat completed actions."));
+                model_payload.insert("recovery".into(), json!("Completed calls were not rolled back. Use tools.result({ref}) for retained snapshots. Verify uncertain effects before further writes. Do not repeat completed actions."));
             }
             let failed_calls: Vec<Value> = self
                 .child_calls
@@ -1337,7 +1351,7 @@ enum Expr {
     Call {
         construct: bool,
         callee: Box<Expr>,
-        args: Vec<Expr>,
+        args: Vec<ArrayItem>,
     },
     Await(Box<Expr>),
     PostfixUpdate {
@@ -2043,6 +2057,25 @@ impl Parser {
         }
     }
 
+    fn parse_items(&mut self, end: Token) -> Result<Vec<ArrayItem>, String> {
+        let mut items = Vec::new();
+        while self.peek() != &end {
+            let item = if matches!(self.peek(), Token::DotDotDot) {
+                self.pos += 1;
+                ArrayItem::Spread(self.parse_expr()?)
+            } else {
+                ArrayItem::Expr(self.parse_expr()?)
+            };
+            items.push(item);
+            if !matches!(self.peek(), Token::Comma) {
+                break;
+            }
+            self.pos += 1;
+        }
+        self.expect(&end)?;
+        Ok(items)
+    }
+
     fn parse_postfix(&mut self, mut construct: bool) -> Result<Expr, String> {
         let mut expr = self.parse_primary()?;
         loop {
@@ -2092,14 +2125,7 @@ impl Parser {
                 }
                 Token::LParen => {
                     self.pos += 1;
-                    let mut args = Vec::new();
-                    while !matches!(self.peek(), Token::RParen | Token::Eof) {
-                        args.push(self.parse_expr()?);
-                        if matches!(self.peek(), Token::Comma) {
-                            self.pos += 1;
-                        }
-                    }
-                    self.expect(&Token::RParen)?;
+                    let args = self.parse_items(Token::RParen)?;
                     expr = Expr::Call {
                         construct: std::mem::take(&mut construct),
                         callee: Box::new(expr),
@@ -2166,22 +2192,7 @@ impl Parser {
                 self.expect(&Token::RParen)?;
                 Ok(e)
             }
-            Token::LBracket => {
-                let mut items = Vec::new();
-                while !matches!(self.peek(), Token::RBracket | Token::Eof) {
-                    if matches!(self.peek(), Token::DotDotDot) {
-                        self.pos += 1;
-                        items.push(ArrayItem::Spread(self.parse_expr()?));
-                    } else {
-                        items.push(ArrayItem::Expr(self.parse_expr()?));
-                    }
-                    if matches!(self.peek(), Token::Comma) {
-                        self.pos += 1;
-                    }
-                }
-                self.expect(&Token::RBracket)?;
-                Ok(Expr::Array(items))
-            }
+            Token::LBracket => Ok(Expr::Array(self.parse_items(Token::RBracket)?)),
             Token::LBrace => {
                 let mut items = Vec::new();
                 while !matches!(self.peek(), Token::RBrace | Token::Eof) {
@@ -2257,7 +2268,7 @@ struct Vm<'a> {
     directory_queries: usize,
     output_bytes: usize,
     truncated_results: usize,
-    child_receipts: Mutex<Vec<Value>>,
+    child_receipts: Vec<Value>,
     kept: Vec<Value>,
     kept_bytes: usize,
     regex_cache: HashMap<(String, String), Regex>,
@@ -2281,7 +2292,7 @@ impl<'a> Vm<'a> {
             directory_queries: 0,
             output_bytes: 0,
             truncated_results: 0,
-            child_receipts: Mutex::new(Vec::new()),
+            child_receipts: Vec::new(),
             kept: Vec::new(),
             kept_bytes: 0,
             regex_cache: HashMap::new(),
@@ -2820,41 +2831,7 @@ impl<'a> Vm<'a> {
                 Self::check_global(name)?;
                 Ok(self.lookup(name))
             }
-            Expr::Array(items) => {
-                let mut out = Vec::with_capacity(items.len());
-                let mut total = 0usize;
-                for item in items {
-                    match item {
-                        ArrayItem::Expr(e) => {
-                            let val = self.eval_expr(e)?;
-                            self.add_value_bytes(&val, &mut total, "Array literal")?;
-                            out.push(val);
-                        }
-                        ArrayItem::Spread(e) => match self.eval_expr(e)? {
-                            JsValue::Array(a) => {
-                                for val in a {
-                                    self.tick()?;
-                                    self.add_value_bytes(&val, &mut total, "Array spread")?;
-                                    out.push(val);
-                                }
-                            }
-                            JsValue::Set(set) => {
-                                set.for_each_value(|val| {
-                                    self.tick()?;
-                                    self.add_value_bytes(&val, &mut total, "Array spread")?;
-                                    out.push(val);
-                                    Ok(())
-                                })?;
-                            }
-                            other => {
-                                self.add_value_bytes(&other, &mut total, "Array spread")?;
-                                out.push(other);
-                            }
-                        },
-                    }
-                }
-                Ok(JsValue::Array(out))
-            }
+            Expr::Array(items) => self.eval_items(items, true).map(JsValue::Array),
             Expr::Object(items) => {
                 let mut map = BTreeMap::new();
                 let limit = self.max_value_bytes();
@@ -2961,10 +2938,7 @@ impl<'a> Vm<'a> {
             } => {
                 if let (true, Expr::Ident(name)) = (construct, callee.as_ref()) {
                     if let JsValue::HostObject(kind @ ("Date" | "Set")) = self.lookup(name) {
-                        let args = args
-                            .iter()
-                            .map(|arg| self.eval_expr(arg))
-                            .collect::<EvalResult<Vec<_>>>()?;
+                        let args = self.eval_arguments(args)?;
                         return builtins::construct(kind, args, &mut || self.tick());
                     }
                 }
@@ -3231,64 +3205,46 @@ impl<'a> Vm<'a> {
         self.host.on_child_start(name, args, idx);
         let outcome = self.host.invoke_tool(name, args, idx);
         self.host.on_child_finish(&outcome, idx);
+        self.settle_child(mode, outcome)
+    }
+
+    /// The VM owns all receipts. Worker threads return their outcomes to this
+    /// single writer in request order, including siblings after a failed invoke.
+    fn settle_child(&mut self, mode: PendingMode, outcome: PtcChildOutcome) -> EvalResult<JsValue> {
         self.output_bytes = self.output_bytes.saturating_add(outcome.output.len());
-        if !outcome.is_error {
-            self.successful_tool_calls += 1;
-        }
-        match mode {
-            PendingMode::Call => {
-                if output_is_truncated(&outcome.output) {
-                    self.truncated_results += 1;
-                }
-                let receipt = json!({
-                    "call_id": outcome.call_id,
-                    "name": outcome.name,
-                    "status": if outcome.is_error { "error" } else { "ok" },
-                    "is_error": outcome.is_error,
-                    "output": outcome.output,
-                });
-                let js = JsValue::from_serde(&receipt);
-                if let Ok(mut list) = self.child_receipts.lock() {
-                    list.push(receipt);
-                }
-                Ok(js)
-            }
+        self.successful_tool_calls += usize::from(!outcome.is_error);
+        let mut receipt = json!({
+            "call_id": outcome.call_id,
+            "name": outcome.name,
+            "status": if outcome.is_error { "error" } else { "ok" },
+            "is_error": outcome.is_error,
+        });
+        // Move the complete result into the receipt. Do not clone a potentially
+        // large string just to serialize it back into a JSON value.
+        receipt["output"] = Value::String(outcome.output);
+        let output = receipt["output"].as_str().unwrap_or_default();
+        let (result, signal) = match mode {
+            PendingMode::Call => (Ok(JsValue::from_serde(&receipt)), raw_source_signal(output)),
+            PendingMode::Invoke if outcome.is_error => (
+                Err(EvalSignal::Fatal(format!(
+                    "Child tool '{}' failed: {}",
+                    outcome.name, output
+                ))),
+                raw_source_signal(output),
+            ),
             PendingMode::Invoke => {
-                if outcome.is_error {
-                    if output_is_truncated(&outcome.output) {
-                        self.truncated_results += 1;
-                    }
-                    let err_msg =
-                        format!("Child tool '{}' failed: {}", outcome.name, outcome.output);
-                    let receipt = json!({
-                        "call_id": outcome.call_id,
-                        "name": outcome.name,
-                        "status": "error",
-                        "is_error": true,
-                        "output": outcome.output,
-                    });
-                    if let Ok(mut list) = self.child_receipts.lock() {
-                        list.push(receipt);
-                    }
-                    return Err(EvalSignal::Fatal(err_msg));
-                }
-                let (js, truncated) = decode_tool_output_with_truncation(&outcome.output);
-                if truncated {
-                    self.truncated_results += 1;
-                }
-                let receipt = json!({
-                    "call_id": outcome.call_id,
-                    "name": outcome.name,
-                    "status": "ok",
-                    "is_error": false,
-                    "output": outcome.output,
-                });
-                if let Ok(mut list) = self.child_receipts.lock() {
-                    list.push(receipt);
-                }
-                Ok(js)
+                let (value, signal) = decode_tool_output_with_signal(output);
+                (Ok(value), signal)
             }
+        };
+        self.truncated_results += usize::from(signal == Some("truncated"));
+        if let Some(signal) = signal.filter(|_| !outcome.is_error) {
+            // Derived from a host result only. Keep it out of tools.call's guest
+            // receipt and never infer a complete source from an absent flag.
+            receipt["sourceSignal"] = json!(signal);
         }
+        self.child_receipts.push(receipt);
+        result
     }
 
     fn resolve_pending(&mut self, val: JsValue) -> EvalResult<JsValue> {
@@ -3377,73 +3333,17 @@ impl<'a> Vm<'a> {
                     })
                     .collect()
             });
-            let mut first_invoke_error: Option<String> = None;
+            let mut first_error = None;
             for (pos, mode, outcome) in results {
-                self.output_bytes = self.output_bytes.saturating_add(outcome.output.len());
-                if !outcome.is_error {
-                    self.successful_tool_calls += 1;
-                }
-                match mode {
-                    PendingMode::Call => {
-                        if output_is_truncated(&outcome.output) {
-                            self.truncated_results += 1;
-                        }
-                        let receipt = json!({
-                            "call_id": outcome.call_id,
-                            "name": outcome.name,
-                            "status": if outcome.is_error { "error" } else { "ok" },
-                            "is_error": outcome.is_error,
-                            "output": outcome.output,
-                        });
-                        slots[pos] = Some(JsValue::from_serde(&receipt));
-                        if let Ok(mut list) = self.child_receipts.lock() {
-                            list.push(receipt);
-                        }
-                    }
-                    PendingMode::Invoke => {
-                        if outcome.is_error {
-                            if output_is_truncated(&outcome.output) {
-                                self.truncated_results += 1;
-                            }
-                            if first_invoke_error.is_none() {
-                                first_invoke_error = Some(format!(
-                                    "Child tool '{}' failed: {}",
-                                    outcome.name, outcome.output
-                                ));
-                            }
-                            let receipt = json!({
-                                "call_id": outcome.call_id,
-                                "name": outcome.name,
-                                "status": "error",
-                                "is_error": true,
-                                "output": outcome.output,
-                            });
-                            if let Ok(mut list) = self.child_receipts.lock() {
-                                list.push(receipt);
-                            }
-                        } else {
-                            let (js, truncated) =
-                                decode_tool_output_with_truncation(&outcome.output);
-                            if truncated {
-                                self.truncated_results += 1;
-                            }
-                            slots[pos] = Some(js);
-                            let receipt = json!({
-                                "call_id": outcome.call_id,
-                                "name": outcome.name,
-                                "status": "ok",
-                                "is_error": false,
-                                "output": outcome.output,
-                            });
-                            if let Ok(mut list) = self.child_receipts.lock() {
-                                list.push(receipt);
-                            }
-                        }
+                match self.settle_child(mode, outcome) {
+                    Ok(value) => slots[pos] = Some(value),
+                    Err(error) => {
+                        first_error.get_or_insert(error);
                     }
                 }
             }
-            if let Some(err) = first_invoke_error {
-                return Err(EvalSignal::Fatal(err));
+            if let Some(error) = first_error {
+                return Err(error);
             }
             return Ok(JsValue::Array(
                 slots
@@ -3512,7 +3412,51 @@ impl<'a> Vm<'a> {
         Ok(())
     }
 
-    fn eval_call(&mut self, callee: &Expr, arg_exprs: &[Expr]) -> EvalResult<JsValue> {
+    // Evaluate a spread just once at its position, with the same accounting
+    // for arrays and calls. A failed iteration must stop later effects.
+    fn eval_items(&mut self, items: &[ArrayItem], account_list: bool) -> EvalResult<Vec<JsValue>> {
+        let mut out = Vec::with_capacity(items.len());
+        let mut total = 0usize;
+        for item in items {
+            let spread = match item {
+                ArrayItem::Expr(e) => {
+                    let val = self.eval_expr(e)?;
+                    if account_list {
+                        self.add_value_bytes(&val, &mut total, "Array literal")?;
+                    }
+                    out.push(val);
+                    continue;
+                }
+                ArrayItem::Spread(e) => self.eval_expr(e)?,
+            };
+            let mut push = |v| {
+                self.tick()?;
+                self.add_value_bytes(&v, &mut total, "Array spread")?;
+                out.push(v);
+                Ok(())
+            };
+            match spread {
+                JsValue::Array(a) => a.into_iter().try_for_each(push)?,
+                JsValue::Set(s) => s.for_each_value(&mut push)?,
+                JsValue::String(s) => s
+                    .chars()
+                    .try_for_each(|c| push(JsValue::String(c.into())))?,
+                _ => {
+                    return Err(EvalSignal::Throw(JsValue::String(
+                        "TypeError: spread requires an iterable".into(),
+                    )))
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn eval_arguments(&mut self, args: &[ArrayItem]) -> EvalResult<Vec<JsValue>> {
+        let expanded = args.iter().any(|arg| matches!(arg, ArrayItem::Spread(_)));
+        self.eval_items(args, expanded)
+    }
+
+    fn eval_call(&mut self, callee: &Expr, arg_exprs: &[ArrayItem]) -> EvalResult<JsValue> {
         // Member call: `recv.method(args...)`
         if let Expr::Member {
             object,
@@ -3524,10 +3468,7 @@ impl<'a> Vm<'a> {
             if *optional && matches!(recv, JsValue::Null | JsValue::Undefined) {
                 return Ok(JsValue::Undefined);
             }
-            let mut args = Vec::with_capacity(arg_exprs.len());
-            for a in arg_exprs {
-                args.push(self.eval_expr(a)?);
-            }
+            let args = self.eval_arguments(arg_exprs)?;
             // If `recv` is an ordinary object storing a closure property, call it.
             if let JsValue::Object(ref map) = recv {
                 if let Some(JsValue::Function(f)) = map.get(prop) {
@@ -3541,10 +3482,7 @@ impl<'a> Vm<'a> {
         if let Expr::Ident(name) = callee {
             // Resolve the capability before evaluating effectful arguments.
             Self::check_global(name)?;
-            let mut args = Vec::with_capacity(arg_exprs.len());
-            for a in arg_exprs {
-                args.push(self.eval_expr(a)?);
-            }
+            let args = self.eval_arguments(arg_exprs)?;
             match name.as_str() {
                 "String" => {
                     let s = match args.first() {
@@ -3638,20 +3576,14 @@ impl<'a> Vm<'a> {
             }
             let key = self.eval_expr(index)?;
             if matches!(recv, JsValue::HostObject("tools")) {
-                let args = arg_exprs
-                    .iter()
-                    .map(|arg| self.eval_expr(arg))
-                    .collect::<EvalResult<Vec<_>>>()?;
+                let args = self.eval_arguments(arg_exprs)?;
                 return self.eval_tools_method(&key.to_js_string(), args);
             }
             self.get_prop(&recv, &key.to_js_string())
         } else {
             self.eval_expr(callee)?
         };
-        let mut args = Vec::with_capacity(arg_exprs.len());
-        for a in arg_exprs {
-            args.push(self.eval_expr(a)?);
-        }
+        let args = self.eval_arguments(arg_exprs)?;
         if let JsValue::Function(f) = func_val {
             self.call_user_fn(&f, args)
         } else {
@@ -3670,6 +3602,7 @@ impl<'a> Vm<'a> {
     ) -> EvalResult<JsValue> {
         match recv {
             JsValue::HostObject("tools") => self.eval_tools_method(method, args),
+            JsValue::Number(n) if method == "toFixed" => builtins::to_fixed(n, args.first()),
             JsValue::HostObject("catalog") => match method {
                 "search" => {
                     let payload = args
@@ -4288,6 +4221,17 @@ impl<'a> Vm<'a> {
                 Ok(result)
             }
             JsValue::String(s) => match method {
+                "charCodeAt" => {
+                    let index = args.first().map_or(0.0, JsValue::to_number).trunc();
+                    let code = if index < 0.0 || index >= s.len() as f64 {
+                        f64::NAN
+                    } else {
+                        s.encode_utf16()
+                            .nth(index as usize)
+                            .map_or(f64::NAN, f64::from)
+                    };
+                    Ok(JsValue::Number(code))
+                }
                 "trim" => Ok(JsValue::String(s.trim().to_owned())),
                 "trimStart" => Ok(JsValue::String(s.trim_start().to_owned())),
                 "trimEnd" => Ok(JsValue::String(s.trim_end().to_owned())),
@@ -4773,40 +4717,66 @@ impl<'a> Vm<'a> {
     }
 }
 
-fn output_is_truncated(output: &str) -> bool {
-    let trimmed = output.trim();
-    if trimmed.starts_with('{') && trimmed.contains("\"truncated\"") {
-        if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(trimmed) {
-            if map.get("truncated").and_then(Value::as_bool) == Some(true) {
-                return true;
-            }
-        }
+fn source_signal(flag: impl Fn(&str) -> bool) -> Option<&'static str> {
+    if flag("truncated") {
+        Some("truncated")
+    } else if flag("partial") {
+        Some("partial")
+    } else if flag("has_more") || flag("hasMore") {
+        Some("more")
+    } else {
+        None
     }
-    false
 }
 
-fn exact_json_is_truncated(exact: &ExactJson) -> bool {
-    match exact {
-        ExactJson::Object(entries) => entries
-            .iter()
-            .any(|(k, v)| k == "truncated" && matches!(v, ExactJson::Bool(true))),
+fn raw_source_signal(output: &str) -> Option<&'static str> {
+    let text = output.trim_start();
+    if !text.starts_with('{') {
+        return None;
+    }
+    // Deserialization skips row bodies and unrelated values. Inspect only the
+    // actual top-level booleans, never substrings in user or provider text.
+    #[derive(serde::Deserialize)]
+    struct Flags {
+        #[serde(default)]
+        truncated: Value,
+        #[serde(default)]
+        partial: Value,
+        #[serde(default)]
+        has_more: Value,
+        #[serde(default, rename = "hasMore")]
+        camel_more: Value,
+    }
+    let flags: Flags = serde_json::from_str(text).ok()?;
+    source_signal(|name| match name {
+        "truncated" => flags.truncated == true,
+        "partial" => flags.partial == true,
+        "has_more" => flags.has_more == true,
+        "hasMore" => flags.camel_more == true,
         _ => false,
-    }
+    })
 }
 
-fn decode_tool_output_with_truncation(output: &str) -> (JsValue, bool) {
+fn decode_tool_output_with_signal(output: &str) -> (JsValue, Option<&'static str>) {
     let trimmed = output.trim();
     if trimmed.starts_with('{') || trimmed.starts_with('[') {
         if let Ok(exact) = parse_exact_json(trimmed) {
-            let truncated = exact_json_is_truncated(&exact);
-            return (JsValue::from_exact_json_owned(exact), truncated);
+            let signal = match &exact {
+                ExactJson::Object(entries) => source_signal(|name| {
+                    entries
+                        .iter()
+                        .any(|(k, v)| k == name && matches!(v, ExactJson::Bool(true)))
+                }),
+                _ => None,
+            };
+            return (JsValue::from_exact_json_owned(exact), signal);
         }
     }
-    (JsValue::String(output.to_owned()), false)
+    (JsValue::String(output.to_owned()), None)
 }
 
 fn decode_tool_output_to_js(output: &str) -> JsValue {
-    decode_tool_output_with_truncation(output).0
+    decode_tool_output_with_signal(output).0
 }
 
 fn cmp_values(l: &JsValue, r: &JsValue, pred: impl FnOnce(std::cmp::Ordering) -> bool) -> bool {
@@ -4971,10 +4941,7 @@ pub fn execute_ptc_program(source: &str, host: &dyn PtcHostBridge) -> PtcExecuti
 
     let mut vm = Vm::new(host);
     let outcome = vm.exec_stmts(&stmts);
-    let child_calls = vm
-        .child_receipts
-        .into_inner()
-        .unwrap_or_else(|e| e.into_inner());
+    let child_calls = vm.child_receipts;
     let tool_calls = child_calls.len();
     let stats_base = |outcome_label: &str, result_bytes: usize| PtcExecutionStats {
         engine: "tofu_ptc_rust",
@@ -5305,6 +5272,44 @@ mod tests {
     }
 
     #[test]
+    fn ptc_selected_results_keep_host_coverage_without_leaking_source_rows() {
+        let result = execute_ptc_program(
+            r#"
+                const data = await Promise.all([
+                  tools.invoke("project",{body:{items:["private"],has_more:true}}),
+                  tools.call("project",{body:{hasMore:true}}),
+                  tools.invoke("project",{body:{items:[{has_more:true}],partial:false}}),
+                  tools.call("project",{body:{partial:"true"}})
+                ]);
+                await tools.invoke("project",{body:{truncated:true}});
+                await tools.call("project",{body:{partial:true}});
+                return {count:data[0].items.length, has_more:true};
+            "#,
+            &MockBridge,
+        );
+        let payload = result.model_payload();
+        assert_eq!(payload["status"], "ok", "{payload}");
+        assert_eq!(payload["result"]["count"], 1);
+        assert_eq!(
+            payload["incompleteSources"],
+            json!([
+                {"index":0,"signal":"more"},
+                {"index":1,"signal":"more"},
+                {"index":4,"signal":"truncated"},
+                {"index":5,"signal":"partial"}
+            ]),
+            "{payload}"
+        );
+        assert!(!payload.to_string().contains("private"));
+        assert_eq!(result.stats.tool_calls, 6);
+        let local = execute_ptc_program(
+            r#"await tools.invoke("project",{body:{has_more:false}});return {has_more:true};"#,
+            &MockBridge,
+        );
+        assert!(local.model_payload().get("incompleteSources").is_none());
+    }
+
+    #[test]
     fn ptc_workflow_receipts_keep_success_and_invoke_still_stops() {
         let result = execute_ptc_program(
             r#"
@@ -5401,6 +5406,13 @@ mod tests {
 
         fn invoke_tool(&self, tool_name: &str, args: &Value, call_index: usize) -> PtcChildOutcome {
             match tool_name {
+                "project" => PtcChildOutcome {
+                    call_id: format!("c{call_index}"),
+                    name: tool_name.into(),
+                    output: args["body"].to_string(),
+                    is_error: false,
+                    read_only: true,
+                },
                 "fetch_orders" => PtcChildOutcome {
                     call_id: format!("c{call_index}"),
                     name: tool_name.into(),

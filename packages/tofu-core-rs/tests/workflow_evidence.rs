@@ -301,3 +301,156 @@ fn exact_reconciliation_is_order_independent_and_plan_replacement_is_atomic() {
     assert_eq!(clear["result"]["total"], 0);
     assert!(clear.get("workflow").is_none());
 }
+
+#[test]
+fn failed_program_exposes_only_live_child_handles_in_source_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut port = ProductionToolPort::new(dir.path().into(), 3, "one", None, None);
+    let secret = "private-content".repeat(400);
+    std::fs::write(dir.path().join("private"), &secret).unwrap();
+    let error = program(
+        &port,
+        "script",
+        r#"
+        await tools.invoke("read_file",{path:"private"});
+        await tools.call("read_file",{path:"absent"});
+        await tools.invoke("read_file",{path:"private"});
+        await tools.invoke("read_file",{path:"other-absent"});
+    "#,
+    );
+    assert_eq!(error["status"], "error", "{error}");
+    assert_eq!(error["failedIndexes"], json!([1, 3]));
+    let complete = error["completedCalls"].as_array().unwrap();
+    assert_eq!(complete.len(), 2);
+    assert_eq!(complete[0]["index"], 0);
+    assert!(complete[0].get("ref").is_none(), "stale snapshot");
+    assert_eq!(complete[1]["index"], 2);
+    let handle = complete[1]["ref"].as_str().unwrap();
+    assert!(!error.to_string().contains("private-content"));
+    std::fs::remove_file(dir.path().join("private")).unwrap();
+    let read = format!("return tools.result({{ref:'{handle}'}}).includes('private-content');");
+    let reuse = program(&port, "reuse", &read);
+    assert_eq!(reuse["result"], true, "{reuse}");
+    assert_eq!(reuse["stats"]["tool_calls"], 0);
+    port.disabled_tools.insert("read_file".into());
+    let revoked = program(&port, "revoked", &read);
+    assert_eq!(revoked["status"], "error");
+    assert_eq!(
+        program(&port, "inspect", "return tools.status();")["result"]["operations"],
+        json!([])
+    );
+}
+
+#[test]
+fn handled_failures_report_positions_and_status_counts_distinct_arguments_without_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let port = ProductionToolPort::new(dir.path().into(), 3, "one", None, None);
+    std::fs::write(dir.path().join("secret"), "raw").unwrap();
+    let result = program(
+        &port,
+        "partial",
+        r#"
+        await tools.call("read_file",{path:"secret"});
+        await tools.call("read_file",{path:"missing"});
+        await tools.call("read_file",{path:"missing"});
+        return tools.status();
+    "#,
+    );
+    assert_eq!(result["status"], "ok", "{result}");
+    assert_eq!(result["failedIndexes"], json!([1, 2]));
+    assert_eq!(
+        result["result"]["operations"],
+        json!([{
+            "name":"read_file", "latest":"failed", "attempts":3,
+            "confirmed":1,"failed":1,"unknown":0,"snapshots":0
+        }])
+    );
+    assert_eq!(result["result"]["historyIncomplete"], false);
+    assert!(!result.to_string().contains("secret"));
+    assert!(!result.to_string().contains("No such file"));
+    std::fs::write(dir.path().join("missing"), "ok").unwrap();
+    let ok = program(
+        &port,
+        "retry",
+        r#"await tools.invoke("read_file",{path:"missing"});return tools.status();"#,
+    );
+    assert_eq!(ok["result"]["operations"][0]["failed"], 0);
+    assert_eq!(ok["result"]["operations"][0]["confirmed"], 2);
+    assert_eq!(ok["result"]["operations"][0]["latest"], "confirmed");
+    assert!(ok.get("failedIndexes").is_none());
+}
+
+#[test]
+fn spread_arguments_are_ordered_metered_and_use_the_same_tool_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let port = ProductionToolPort::new(dir.path().into(), 3, "one", None, None);
+    std::fs::write(dir.path().join("entry"), "sample").unwrap();
+    let out = program(
+        &port,
+        "spread",
+        r#"
+        const input=["read_file",{path:"entry"}];
+        const item = await tools["invoke"](...input);
+        const a=[1,3], b=new Set([4,2]);
+        const sum=(x,y,z)=>x+y+z;
+        const values=[];
+        values.push(0,...a,...b,5);
+        return [item.includes("sample"),values,sum(...a,4), Math.max(...a,...b),
+                new Date(...[2024,1,29]).getUTCDate(),[..."a😀"], String(...["ok"])];
+    "#,
+    );
+    assert_eq!(
+        out["result"],
+        json!([true, [0, 1, 3, 4, 2, 5], 8, 4, 29, ["a", "😀"], "ok"]),
+        "{out}"
+    );
+    assert_eq!(out["stats"]["tool_calls"], 1);
+    for expr in [
+        r#"Math.max(...{},await tools.invoke("read_file",{path:"entry"}))"#,
+        r#"require(...[await tools.invoke("read_file",{path:"entry"})])"#,
+    ] {
+        let rejected = program(&port, "bad", &format!("return {expr};"));
+        assert_eq!(rejected["status"], "error");
+        assert_eq!(rejected["stats"]["tool_calls"], 0);
+    }
+    let large = program(
+        &port,
+        "meter",
+        r#"const text="x".repeat(1000);for(let i=0;i<51;i++){String(...text);}"#,
+    );
+    assert!(
+        large["error"].as_str().unwrap().contains("step ceiling"),
+        "{large}"
+    );
+    let amplified = program(&port, "size", r#"return String(..."x".repeat(50001));"#);
+    assert!(
+        amplified["error"].as_str().unwrap().contains("size limit"),
+        "{amplified}"
+    );
+}
+
+#[test]
+fn report_formatting_matches_decimal_ties_and_utf16_code_units() {
+    let dir = tempfile::tempdir().unwrap();
+    let port = ProductionToolPort::new(dir.path().into(), 3, "one", None, None);
+    let out = program(
+        &port,
+        "numbers",
+        r#"
+        return [(2.5).toFixed(), (-2.5).toFixed(0), (0.125).toFixed(2),
+          (1.005).toFixed(2), (2.55).toFixed(1), (-0.0).toFixed(2),
+          (-0.01).toFixed(1), (1e21).toFixed(0), (123.5).toFixed(100).length,
+          "a😀".charCodeAt(1), "a😀".charCodeAt(2), isNaN("a".charCodeAt(-1))];
+    "#,
+    );
+    assert_eq!(
+        out["result"],
+        json!(["3", "-3", "0.13", "1.00", "2.5", "0.00", "-0.0", "1e+21", 104, 55357, 56832, true]),
+        "{out}"
+    );
+    let escaped = program(&port, "precision", r#"return (1).toFixed(101);"#);
+    assert!(
+        escaped["error"].as_str().unwrap().contains("RangeError"),
+        "{escaped}"
+    );
+}

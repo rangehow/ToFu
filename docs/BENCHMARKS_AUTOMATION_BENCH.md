@@ -184,6 +184,27 @@ The [workflow contract](contracts/TOOL_SEARCH_EXECUTION_GATEWAY.md#task-local-ev
 
 Offline replay matched child names, arguments, order and call counts for 546 of 595 baseline programs. All 479 previously successful returns matched exactly. Three UTC conversions and two scalar mappings newly succeeded. The remaining 49 programs lacked a complete match and were excluded. Program recoveries and end-to-end task passes are distinct measures.
 
+### 4.5 December 18 task evidence and script execution
+
+Both builds started from `e2d4714ae`. The server SHA-256 prefixes were `203eebe6b32f` (baseline) and `c5fbc6247d16` (candidate). This experiment used the same 30 public workflows, upstream revision, enterprise catalog, provider, execution limits and isolation as §4.4. The models were `muse-ember-1.1` at max and `deepseek-v4.1-flash` at low. The candidate changes [task-local evidence and script execution](contracts/TOOL_SEARCH_EXECUTION_GATEWAY.md#task-local-evidence-and-action-reconciliation). The grader and benchmark runner were unchanged. The initial `execute` definition matched within all 60 primary pairs and 30 replication pairs.
+
+| Run and build | Final state | On time | Timeouts | Mean partial | Guardrails | Mean seconds | Mean gateway seconds | Failed execute / observed | Go at grading | Go including late receipts |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Muse baseline | 21/30 | 21/30 | 0 | 93.01% | 707/717 | 53.75 | 46.75 | 3/261 | 0.149896 | 0.149896 |
+| Muse candidate | 20/30 | 20/30 | 0 | 93.80% | 712/717 | 68.89 | 43.31 | 8/271 | 0.142531 | 0.142531 |
+| DeepSeek baseline | 17/30 | 12/30 | 18 | 61.06% | 715/717 | 271.56 | 224.03 | 42/548 | 0.653398 | 0.698933 |
+| DeepSeek candidate | 19/30 | 13/30 | 17 | 65.77% | 717/717 | 263.24 | 216.12 | 39/555 | 0.678235 | 0.712506 |
+| Muse replication baseline | 21/30 | 21/30 | 0 | 94.74% | 710/717 | 56.25 | 43.84 | 2/248 | 0.146193 | 0.146193 |
+| Muse replication candidate | 22/30 | 22/30 | 0 | 95.04% | 711/717 | 61.16 | 47.43 | 5/303 | 0.161673 | 0.161673 |
+
+Each graded attempt counted once. Four MCP setup requests returned HTTP 502 before any model request or grade, one in the primary run and three in the replication. Only ungraded work resumed. The Go columns measure recorded subscription usage. The last column includes 16 additional DeepSeek baseline responses and 13 candidate responses observed after grading. The gateway column uses latencies recorded by grading time.
+
+The primary runs were sequential by build. In the replication each build ran first in three of six domains, followed by the other build. Muse gained four passes and lost five in the primary run, then gained four and lost three. Both builds passed 42 of 60 observations over the same 30 tasks. DeepSeek gained four final-state passes and lost two. All 11 remaining candidate failures timed out, with no positive check met in ten. Six other timeouts satisfied the grader. These small paired differences and the varying shared-host latency limit conclusions about general improvements. There was no concurrent full-set Pi or OpenCode arm.
+
+For Muse, mean time inside MCP calls rose from 2.75 to 14.79 seconds per task in the primary run and from 5.06 to 5.84 seconds in the replication. These measurements use the union of completed MCP intervals within each task. Median individual call latency was 50 vs 220 ms in the first run and 84 ms on both builds in the replication. The candidate took longer end to end in both runs.
+
+Replay checked child names, arguments, order and counts without dispatch. Of 608 baseline scripts, 549 matched. All 509 successful returns in the matched set were identical. One additional script succeeded with `toFixed`. The other 59 scripts lacked a complete match. In the primary candidate runs, failed programs exposed 21 retained result references for Muse and 38 for DeepSeek. The runtime surfaced 7 and 10 incomplete-source signals respectively. Availability of evidence alone does not establish whether the model used it.
+
 ## 5. Reproducible Evaluation Guide
 
 > **Rust-only repository rule**: Zero `.py` files are committed to this repository. `scripts/bench_automation_bench.mjs` is pure zero-dependency Node.js that synthesizes its ephemeral AutomationBench MCP server + programmatic grader strictly inside `$TMPDIR` and cleans up automatically on exit.

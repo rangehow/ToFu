@@ -18,9 +18,9 @@ const ts = require('typescript');
 const repositoryRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const runtimeRoot = path.join(repositoryRoot, 'frontend/src/runtime');
 const manifestPath = path.join(runtimeRoot, 'sections/manifest.json');
-/* 2588: assignment to a const import alias is a click-time TypeError in a
- * lazy retained runtime, not a build error. Keep it in the binding audit. */
-const unresolvedDiagnosticCodes = new Set([2304, 2503, 2552, 2580, 2591, 2588]);
+/* 2448/2454: block-scoped TDZ and use-before-assign; 2588: assignment to a
+ * const import alias. All surface as runtime errors rather than build errors. */
+const unresolvedDiagnosticCodes = new Set([2304, 2448, 2454, 2503, 2552, 2580, 2588, 2591]);
 
 function lazyOutputPaths() {
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
@@ -28,13 +28,19 @@ function lazyOutputPaths() {
     throw new Error('runtime-section manifest does not declare lazy bundles');
   }
   const prefix = runtimeRoot.endsWith(path.sep) ? runtimeRoot : `${runtimeRoot}${path.sep}`;
-  return manifest.lazyBundles.map((bundle) => {
+  const bundles = manifest.lazyBundles.map((bundle) => {
     const output = path.resolve(repositoryRoot, String(bundle.output || ''));
     if (!output.startsWith(prefix) || !output.endsWith('.js')) {
       throw new Error(`unsafe lazy runtime output: ${String(bundle.output)}`);
     }
     return { name: String(bundle.name || ''), output };
   });
+  const eagerOutput = path.resolve(repositoryRoot, String(manifest.output || ''));
+  if (!manifest.output || !eagerOutput.startsWith(prefix) || !eagerOutput.endsWith('.js')) {
+    throw new Error(`unsafe eager runtime output: ${String(manifest.output)}`);
+  }
+  bundles.push({ name: 'app-runtime', output: eagerOutput });
+  return bundles;
 }
 
 /** Share parsed files and filesystem probes across all lazy ES-module bundles.
@@ -78,7 +84,7 @@ export function checkLazyRuntimeBindings() {
       target: ts.ScriptTarget.ES2022,
       module: ts.ModuleKind.ESNext,
       moduleResolution: ts.ModuleResolutionKind.Bundler,
-      lib: ['lib.es2022.d.ts', 'lib.dom.d.ts'],
+      lib: ['lib.es2022.d.ts', 'lib.dom.d.ts', 'lib.dom.iterable.d.ts'],
       noImplicitAny: false,
       skipLibCheck: true,
     };

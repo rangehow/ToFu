@@ -1072,6 +1072,7 @@ Include abstract, introduction, related_work, method, experiments, limitations a
                                 let mut preview_pngs = Vec::new();
                                 let mut contact_sheet = None;
                                 let mut visual_geometry_audit = Value::Null;
+                                let mut geometry_unverified = false;
                                 let venue_label_cur = brief["venue_label"].as_str().unwrap_or("");
                                 let two_col = venue::venue_is_two_column(venue_label_cur);
                                 let is_acl_rev = venue::venue_is_acl_family(venue_label_cur);
@@ -1082,15 +1083,22 @@ Include abstract, introduction, related_work, method, experiments, limitations a
                                         fail(&record, "research_document_write_failed")
                                     })?;
                                     embedded_fonts_ok = check_embedded_fonts(&pdf_path);
-                                    if let Ok(out) = std::process::Command::new("pdftotext")
-                                        .args(["-bbox-layout"])
-                                        .arg(&pdf_path)
-                                        .arg("-")
-                                        .output()
+                                    let unverified_reason = match std::process::Command::new(
+                                        "pdftotext",
+                                    )
+                                    .args(["-bbox-layout"])
+                                    .arg(&pdf_path)
+                                    .arg("-")
+                                    .output()
                                     {
-                                        if out.status.success() {
+                                        Ok(out) if out.status.success() => {
                                             let xml = String::from_utf8_lossy(&out.stdout);
-                                            if !xml.trim().is_empty() {
+                                            if xml.trim().is_empty() {
+                                                Some(
+                                                    "pdftotext -bbox-layout returned empty XML"
+                                                        .to_string(),
+                                                )
+                                            } else {
                                                 visual_geometry_audit =
                                                     document_engine::audit_pdf_visual_geometry(
                                                         &xml,
@@ -1101,8 +1109,37 @@ Include abstract, introduction, related_work, method, experiments, limitations a
                                                             is_acl_review: is_acl_rev,
                                                         },
                                                     );
+                                                None
                                             }
                                         }
+                                        Ok(out) => {
+                                            let stderr = String::from_utf8_lossy(&out.stderr);
+                                            let detail = stderr.trim();
+                                            Some(if detail.is_empty() {
+                                                format!(
+                                                    "pdftotext -bbox-layout exited with status {}",
+                                                    out.status
+                                                )
+                                            } else {
+                                                format!(
+                                                    "pdftotext -bbox-layout exited with status {}: {detail}",
+                                                    out.status
+                                                )
+                                            })
+                                        }
+                                        Err(err) => Some(format!(
+                                            "pdftotext -bbox-layout failed to execute: {err}"
+                                        )),
+                                    };
+                                    if let Some(reason) = unverified_reason {
+                                        geometry_unverified = true;
+                                        let blocker = format!("[pdf_geometry_unverified] {reason}");
+                                        visual_geometry_audit = json!({
+                                            "passed": false,
+                                            "unverified": true,
+                                            "error": reason,
+                                            "blocking_errors": [blocker],
+                                        });
                                     }
                                     preview_pngs = render_pdf_previews(
                                         &pdf_path,
@@ -1113,49 +1150,31 @@ Include abstract, introduction, related_work, method, experiments, limitations a
                                         &render_dir.join("previews").join("pages_sheet.jpg"),
                                     );
                                 }
-                                let layout_errors: Vec<String> = visual_geometry_audit
-                                    ["layout_findings"]
-                                    .as_array()
-                                    .map(|arr| {
-                                        arr.iter()
-                                            .filter(|f| f["severity"].as_str() == Some("error"))
-                                            .filter_map(|f| {
-                                                let code = f["code"].as_str().unwrap_or("layout");
-                                                let msg = f["message"].as_str().unwrap_or("");
-                                                (!msg.is_empty()).then(|| format!("[{code}] {msg}"))
-                                            })
-                                            .collect()
-                                    })
-                                    .unwrap_or_default();
-                                if attempt < 2 && !layout_errors.is_empty() {
-                                    let layout_findings =
-                                        build_layout_repair_findings(&sections, &layout_errors);
-                                    if let Ok(repaired) = revise_sections(
-                                        &session,
-                                        &writer,
-                                        &brief,
-                                        &record,
-                                        &sections,
-                                        &layout_findings,
-                                        &references_bib,
-                                        &sources_text,
-                                    ) {
-                                        sections = repaired;
-                                        advance(
-                                            &mut record,
-                                            "draft",
-                                            json!({"sections": sections.clone()}),
-                                        );
-                                        continue;
-                                    }
-                                }
-                                if !layout_errors.is_empty() {
-                                    last_render_err = Some((
-                                        "research_document_render_layout_gate",
-                                        json!({"ok":false,"errors":layout_errors,"visual_geometry_audit":visual_geometry_audit}),
-                                    ));
-                                    break;
-                                }
+                                let mut layout_errors: Vec<String> = if let Some(arr) =
+                                    visual_geometry_audit["blocking_errors"].as_array()
+                                {
+                                    arr.iter()
+                                        .filter_map(Value::as_str)
+                                        .filter(|s| !s.is_empty())
+                                        .map(str::to_string)
+                                        .collect()
+                                } else {
+                                    visual_geometry_audit["layout_findings"]
+                                        .as_array()
+                                        .map(|arr| {
+                                            arr.iter()
+                                                .filter(|f| f["severity"].as_str() == Some("error"))
+                                                .filter_map(|f| {
+                                                    let code =
+                                                        f["code"].as_str().unwrap_or("layout");
+                                                    let msg = f["message"].as_str().unwrap_or("");
+                                                    (!msg.is_empty())
+                                                        .then(|| format!("[{code}] {msg}"))
+                                                })
+                                                .collect()
+                                        })
+                                        .unwrap_or_default()
+                                };
                                 let main_tex_written = std::fs::read_to_string(
                                     src_dir.join("main.tex"),
                                 )
@@ -1183,6 +1202,55 @@ Include abstract, introduction, related_work, method, experiments, limitations a
                                     pdf_plain.as_deref(),
                                     &catalogue,
                                 );
+                                if venue_conformance["passed"].as_bool() == Some(false) {
+                                    let before_venue = layout_errors.len();
+                                    if let Some(errs) = venue_conformance["errors"].as_array() {
+                                        for err in errs
+                                            .iter()
+                                            .filter_map(Value::as_str)
+                                            .filter(|s| !s.is_empty())
+                                        {
+                                            layout_errors
+                                                .push(format!("[venue_conformance] {err}"));
+                                        }
+                                    }
+                                    if layout_errors.len() == before_venue {
+                                        layout_errors.push(
+                                            "[venue_conformance] submission failed venue conformance gate"
+                                                .to_string(),
+                                        );
+                                    }
+                                }
+                                if attempt < 2 && !geometry_unverified && !layout_errors.is_empty()
+                                {
+                                    let layout_findings =
+                                        build_layout_repair_findings(&sections, &layout_errors);
+                                    if let Ok(repaired) = revise_sections(
+                                        &session,
+                                        &writer,
+                                        &brief,
+                                        &record,
+                                        &sections,
+                                        &layout_findings,
+                                        &references_bib,
+                                        &sources_text,
+                                    ) {
+                                        sections = repaired;
+                                        advance(
+                                            &mut record,
+                                            "draft",
+                                            json!({"sections": sections.clone()}),
+                                        );
+                                        continue;
+                                    }
+                                }
+                                if !layout_errors.is_empty() {
+                                    last_render_err = Some((
+                                        "research_document_render_layout_gate",
+                                        json!({"ok":false,"errors":layout_errors,"visual_geometry_audit":visual_geometry_audit,"venue_conformance":venue_conformance}),
+                                    ));
+                                    break;
+                                }
                                 final_render = Some(json!({
                                     "ok": true,
                                     "attempts": attempt + 1,

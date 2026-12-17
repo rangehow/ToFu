@@ -6,6 +6,12 @@ import { createButton, toast } from '../ui';
 import { t } from '../i18n';
 
 export function createCoordinatorConversationId(getConversationId: () => string): HTMLButtonElement {
+  const showCopyFailed = (conversationId: string) => {
+    if (button.isConnected && getConversationId() === conversationId) {
+      toast(conversationId, { title: t('projectCoordination.referenceCopyFailed'),
+        variant: 'warning', duration: 0 });
+    }
+  };
   const button = createButton({ label: 'ID', size: 'sm', variant: 'ghost',
     title: t('sidebar.copyConvId'), onClick: async event => {
       event.stopPropagation();
@@ -13,14 +19,16 @@ export function createCoordinatorConversationId(getConversationId: () => string)
       if (!button.isConnected || !conversationId || button.disabled) return;
       button.disabled = true;
       try {
-        if (!navigator.clipboard?.writeText) throw new Error('Clipboard unavailable');
-        await navigator.clipboard.writeText(conversationId);
+        const clipboard = navigator.clipboard;
+        if (!clipboard || typeof clipboard.writeText !== 'function') {
+          showCopyFailed(conversationId);
+          return;
+        }
+        await clipboard.writeText(conversationId);
         if (button.isConnected && getConversationId() === conversationId)
           toast(t('projectCoordination.referenceCopied'), { variant: 'success' });
       } catch {
-        if (button.isConnected && getConversationId() === conversationId)
-          toast(conversationId, { title: t('projectCoordination.referenceCopyFailed'),
-            variant: 'warning', duration: 0 });
+        showCopyFailed(conversationId);
       } finally { button.disabled = false; }
     } });
   button.setAttribute('aria-label', t('sidebar.copyConvId'));

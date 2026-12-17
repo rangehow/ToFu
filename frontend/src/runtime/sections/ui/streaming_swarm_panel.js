@@ -1100,11 +1100,23 @@ function _swReconcileDocumentHidden() {
       || runtimeScope.nativeVisibility?.isHidden() === true);
 }
 
+function _swParseActiveStart(el, now) {
+  const start = +el.getAttribute('data-sw-start');
+  if (!Number.isFinite(start) || start <= 0) return 0;
+  /* Freeze zombie elapsed text at the same offline-staleness boundary. */
+  if (now - start > _SW_STALE_MS) return 0;
+  return start;
+}
+
 function _swResumeTimerTicker() {
-  if (typeof document !== 'undefined'
-      && typeof document.querySelector === 'function'
-      && document.querySelector('.sw-panel [data-sw-start]')) {
-    _swEnsureTicker();
+  if (typeof document === 'undefined'
+      || typeof document.querySelectorAll !== 'function') return;
+  const now = Date.now();
+  for (const el of document.querySelectorAll('.sw-panel [data-sw-start]')) {
+    if (_swParseActiveStart(el, now) > 0) {
+      _swEnsureTicker();
+      return;
+    }
   }
 }
 
@@ -1153,17 +1165,21 @@ function _tickSwarmTimers() {
     return;
   }
   const now = Date.now();
+  let hasActive = false;
   for (const el of els) {
-    const start = +el.getAttribute('data-sw-start');
+    const start = _swParseActiveStart(el, now);
     if (!start) continue;
-    /* Freeze zombie elapsed text at the same offline-staleness boundary. */
-    if (now - start > _SW_STALE_MS) continue;
+    hasActive = true;
     const txt = _swElapsedText(Math.floor((now - start) / 1000));
     if (el.textContent !== txt) el.textContent = txt;
   }
+  if (!hasActive) {
+    /* Every matching node is stale or invalid; stop until a fresh render re-arms. */
+    _swStopTimerTicker();
+  }
 }
 /* Lazy 1Hz ticker: armed only when rendering a live elapsed-time node and
-   stopped on its first empty DOM tick. */
+   stopped once no fresh matching nodes remain in the DOM. */
 function _swStopTimerTicker() {
   if (runtimeScope._swTimerTicker != null
       && typeof clearInterval === 'function') {

@@ -105,7 +105,7 @@
     if (!text) return;
     if (!navigator.clipboard?.writeText) {
       if (typeof showToast === 'function') {
-        showToast(_t('compactionViewer.copyFailed', { err: 'Clipboard unavailable' }), 'error');
+        showToast(_t('convLifecycle.copyFailed'), 'error');
       }
       return;
     }
@@ -149,7 +149,8 @@
           <div class="compaction-drawer-title-row">
             <h3 id="compactionViewerTitle" data-i18n="compactionViewer.title">当前上下文快照</h3>
             <button type="button" class="compaction-drawer-close" data-close
-                    aria-label="Close">
+                    aria-label="${_esc(_t('common.close'))}"
+                    data-i18n-aria-label="common.close">
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none"
                    stroke="currentColor" stroke-width="2"
                    stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -1219,7 +1220,7 @@
     const txt = JSON.stringify(compactionPostExport(
       state.activeArchive, state.activeMessages, state.postSnapshot), null, 2);
     if (!navigator.clipboard?.writeText) {
-      if (typeof showToast === 'function') showToast(_t('compactionViewer.copyFailed', { err: 'Clipboard unavailable' }), 'error');
+      if (typeof showToast === 'function') showToast(_t('convLifecycle.copyFailed'), 'error');
       return;
     }
     navigator.clipboard.writeText(txt).then(() => {

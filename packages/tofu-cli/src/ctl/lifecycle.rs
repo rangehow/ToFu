@@ -151,29 +151,16 @@ pub(super) fn cmd_start(
         return 1;
     }
 
-    let maintenance = resp.json.get("waitingForMaintenance") == Some(&Value::Bool(true))
-        || resp.json.get("observed").and_then(Value::as_str) == Some("maintenance");
     let already_running = resp.json.get("alreadyRunning") == Some(&Value::Bool(true));
     let wait_for_start = wait_explicit && wait_secs > 0.0;
 
-    let mut final_status = if maintenance || !wait_for_start || start_is_ready(&resp.json) {
+    let mut final_status = if !wait_for_start || start_is_ready(&resp.json) {
         resp.json
     } else {
         poll_until_ready(config, &project_text, wait_secs, start_is_ready).unwrap_or(resp.json)
     };
-
-    if final_status.get("observed").and_then(Value::as_str) == Some("maintenance")
-        || final_status.get("waitingForMaintenance") == Some(&Value::Bool(true))
-    {
-        if config.json {
-            println!("{}", python_pretty(&final_status));
-        } else {
-            println!("Tofu start is queued behind offline storage maintenance.");
-            print_status_human(&final_status, true);
-        }
-        return 0;
-    }
-
+    let maintenance = final_status.get("observed").and_then(Value::as_str) == Some("maintenance")
+        || final_status.get("waitingForMaintenance") == Some(&Value::Bool(true));
     let ready = !wait_for_start || start_is_ready(&final_status);
     if status_is_ready(&final_status) && already_running {
         if let Some(req_port) = doctor::requested_server_port(passthrough, &server_env) {
@@ -207,10 +194,24 @@ pub(super) fn cmd_start(
     }
 
     if config.json {
-        if let Some(output) = final_status.as_object_mut().filter(|_| !ready) {
-            output.insert("ok".into(), json!(false));
+        if let Some(output) = final_status.as_object_mut() {
+            if !ready {
+                output.insert("ok".into(), json!(false));
+            }
+            if maintenance {
+                output.insert("waitingForMaintenance".into(), json!(true));
+            }
         }
         println!("{}", python_pretty(&final_status));
+    } else if maintenance {
+        if wait_for_start {
+            eprintln!(
+                "Tofu start is still queued behind offline storage maintenance after {wait_secs}s."
+            );
+        } else {
+            println!("Tofu start is queued behind offline storage maintenance.");
+        }
+        print_status_human(&final_status, true);
     } else if ready {
         let label = if already_running {
             "already running"
@@ -695,10 +696,13 @@ pub(super) fn cmd_restart(config: &CtlConfig, args: &[String], passthrough: &[St
         return 0;
     }
 
+    let restart_is_ready = |status: &Value| {
+        status_is_ready(status)
+            || status.get("observed").and_then(Value::as_str) == Some("maintenance")
+    };
     let final_status =
-        poll_until_ready(config, &project_text, wait_secs, status_is_ready).unwrap_or(resp.json);
-    let ready = status_is_ready(&final_status)
-        || final_status.get("observed").and_then(Value::as_str) == Some("maintenance");
+        poll_until_ready(config, &project_text, wait_secs, restart_is_ready).unwrap_or(resp.json);
+    let ready = restart_is_ready(&final_status);
     if approval_id.is_some() {
         approval::append_restart_outcome_log(
             &project,

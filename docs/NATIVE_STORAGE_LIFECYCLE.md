@@ -887,7 +887,10 @@ line. Configured external engines remain under their owner's publication path.
 When preparation uses a separate committed source snapshot, preflight uses
 that snapshot's storage contract. An older engine can be kept
 only if its digest is bound to that contract by its deployment receipt or a
-passing certification record.
+passing certification record. The same proof is required to retain a serving
+engine when preparation fails. Automatic relaunch checks retention against the
+selected runtime snapshot and reruns storage preflight if that proof no longer
+matches.
 
 Cargo can replace `target/release/tofu-db` while the manager drains a worker.
 The manager checks the storage plan against the SHA-256 reported by preflight

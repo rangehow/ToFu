@@ -201,7 +201,7 @@ fn exercise(
             request["messages"].as_array().unwrap().last().unwrap()["content"],
             "Show the live owned task."
         );
-        socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
+        socket.write_all(crate::ONE_SHOT_SSE_HEAD).unwrap();
         sse_chunk(&mut socket, &sse_text(PARTIAL)).unwrap();
         if resume.lock().unwrap().recv_timeout(WATCHDOG).is_ok() {
             for delta in FOLLOWUP {
@@ -1292,7 +1292,7 @@ fn public_sqlite_chat_stream_settles_and_replays_after_client_disconnect() {
         assert_eq!(request["model"], "gpt-4.1-wire-routed");
         assert_eq!(request["stream"], true);
         observed.fetch_add(1, Ordering::SeqCst);
-        socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n").unwrap();
+        socket.write_all(crate::ONE_SHOT_SSE_HEAD).unwrap();
         sse_chunk(&mut socket, &sse_text("first ")).unwrap();
         if request["messages"][0]["content"] == "Truncate the stream." {
             socket.write_all(b"0\r\n\r\n").unwrap();
@@ -1471,7 +1471,7 @@ fn exercise_chat_stream_stop(
         let request = read_http_post_json(&mut socket);
         let paused = request["messages"][0]["content"] == "Pause after one fragment.";
         observed.fetch_add(1, Ordering::SeqCst);
-        socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n").unwrap();
+        socket.write_all(crate::ONE_SHOT_SSE_HEAD).unwrap();
         sse_chunk(&mut socket, &sse_text("first ")).unwrap();
         if paused && released.lock().unwrap().recv_timeout(WATCHDOG).is_err() {
             return;

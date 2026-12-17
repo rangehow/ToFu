@@ -1440,6 +1440,23 @@ fn tofu_engine_process_recovery_cli_matches_engine_session_golden_across_real_si
         initial.kill().unwrap();
         assert_eq!(initial.wait().unwrap().signal(), Some(libc::SIGKILL));
 
+        // No successor has run yet. The cut reply must already be durable.
+        let handoff: Value =
+            serde_json::from_slice(&std::fs::read(data_root.join("handoff.json")).unwrap())
+                .unwrap();
+        let turn = read_turn_record(
+            &daemon.client(),
+            7,
+            handoff["conversationId"].as_str().unwrap(),
+            handoff["turnId"].as_str().unwrap(),
+        )
+        .unwrap();
+        let cut = case["input"]["restartAfterRequest"].as_u64().unwrap() as usize - 1;
+        assert_eq!(
+            turn["projection"]["content"], case["input"]["requests"][cut]["text"],
+            "{name}: the crash barrier preceded the last committed text"
+        );
+
         // Phase 2: fresh resume child recovers via TofuDB and emits canonical parts.
         let mut resume = Command::new(bin)
             .args([

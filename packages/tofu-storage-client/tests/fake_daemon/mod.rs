@@ -28,7 +28,6 @@ pub enum Action {
     /// A successful response streamed in chunks of this many bytes.
     Chunked(Value, usize),
     /// A terminator arrives before the last chunk.
-    #[cfg(feature = "async")]
     Unfinished,
     Error(&'static str, &'static str, bool),
     /// Close the connection without answering.
@@ -131,7 +130,6 @@ fn serve(stream: TcpStream, connection: usize, script: Arc<Script>, seen: Arc<Mu
                 closed.send(()).unwrap();
                 return;
             }
-            #[cfg(feature = "async")]
             Action::Unfinished => {
                 let chunk = Message::ResponseChunk(ResponseChunk {
                     correlation_id: request.correlation_id,

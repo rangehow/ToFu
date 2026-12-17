@@ -466,6 +466,15 @@ fn build_selection_modes_and_remaining_ship_plan_branches() {
     assert!(full_from_slot.build.frontend);
     assert!(full_from_slot.build.tofu_db);
 
+    let mut unknown_base = live.clone();
+    unknown_base.running_revision = None;
+    let no_revision = compute_ship_plan(&graph, &[], &unknown_base, false, false, false);
+    assert_eq!(no_revision.mode, ShipMode::Full);
+    assert_eq!(
+        no_revision.build.built_roles(),
+        full_from_slot.build.built_roles()
+    );
+
     // contracts/ change builds frontend + server + engine + tofu_db (tofu-contracts dependents)
     let contract_plan = compute_ship_plan(
         &graph,

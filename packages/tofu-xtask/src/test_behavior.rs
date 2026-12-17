@@ -12,7 +12,7 @@
 //!    `scripts/deploy_*`, `tests/*.test.*`, `docs/`, `clients/typescript/`).
 //! 3. Concurrent execution across all selected tracks (Rust via `test-parallel`,
 //!    contract/doc/architecture gates, parallel frontend checks, Vitest
-//!    `--related` module-graph specs, and targeted Node/shell checks).
+//!    `related` module-graph specs, and targeted Node/shell checks).
 
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::path::Path;
@@ -327,21 +327,31 @@ fn normalize_rel_path(path: &str) -> String {
         .to_owned()
 }
 
-pub(crate) fn plan_behavior(
+fn plan_sources(
     graph: &WorkspaceGraph,
     changed_files: &[String],
     transitive_dependents: bool,
     direct_only: bool,
+    checkout: Option<&Path>,
 ) -> BehaviorPlan {
-    let mut plan = BehaviorPlan::default();
-    let mut seen_files: BTreeSet<String> = BTreeSet::new();
-    for raw in changed_files {
-        let norm = normalize_rel_path(raw);
-        if !norm.is_empty() {
-            seen_files.insert(norm);
-        }
-    }
-    plan.changed_files = seen_files.into_iter().collect();
+    // Only direct invocations from Git can disappear. A dependent gate must
+    // still run (and fail if missing) even when its test was also deleted.
+    let present = |path: &str| {
+        !checkout.is_some_and(|root| {
+            matches!(root.join(path).symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+        })
+    };
+    // Explicit CLI paths are normalized at parsing time. Git paths are literal.
+    let mut plan = BehaviorPlan {
+        changed_files: changed_files
+            .iter()
+            .filter(|p| !p.is_empty())
+            .cloned()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect(),
+        ..BehaviorPlan::default()
+    };
     let mut reasons: BTreeSet<String> = BTreeSet::new();
 
     for path in &plan.changed_files {
@@ -464,13 +474,26 @@ pub(crate) fn plan_behavior(
         }
 
         // 5. Frontend authoring sources, shell HTML, styles, i18n, and scripts.
+        // Runner and dependency changes have no importing source for Vitest
+        // to follow. Select the suites themselves.
+        if matches!(
+            path.as_str(),
+            "vitest.config.mjs" | "tsconfig.json" | "package.json" | "package-lock.json"
+        ) {
+            plan.frontend_checks.insert("test:unit".to_owned());
+            if path != "vitest.config.mjs" {
+                plan.frontend_checks.insert("typecheck".to_owned());
+            }
+            if matches!(path.as_str(), "package.json" | "package-lock.json") {
+                plan.frontend_checks.insert("check:node-tests".to_owned());
+            }
+            reasons.insert(format!("{path} -> full frontend unit suite"));
+            continue;
+        }
         if path.starts_with("frontend/src/")
             || path == "index.html"
             || path.starts_with("static/settings_panels/")
-            || matches!(
-                path.as_str(),
-                "vite.config.mjs" | "vitest.config.mjs" | "tsconfig.json" | "package.json"
-            )
+            || path == "vite.config.mjs"
         {
             if path.starts_with("frontend/src/runtime/")
                 || path == "index.html"
@@ -523,8 +546,15 @@ pub(crate) fn plan_behavior(
                     .insert("tests/vite_asset_publication.test.cjs".to_owned());
             }
             reasons.insert(format!(
-                "{path} -> frontend behavioral checks + Vitest --related"
+                "{path} -> frontend behavioral checks + Vitest related"
             ));
+            continue;
+        }
+
+        if path == "tests/fixtures/archived_turn_segments.json" {
+            plan.rust_packages
+                .extend(["tofu-tasks", "tofu-db", "tofu-sql-authority"].map(str::to_owned));
+            reasons.insert(format!("{path} -> task and storage archive reconstruction"));
             continue;
         }
 
@@ -532,14 +562,16 @@ pub(crate) fn plan_behavior(
         if (path.starts_with("tests/") || path.starts_with("frontend/unit/"))
             && (path.ends_with(".test.cjs") || path.ends_with(".test.mjs"))
         {
-            plan.node_tests.insert(path.clone());
-            reasons.insert(format!("{path} -> node --test {path}"));
+            if present(path) {
+                plan.node_tests.insert(path.clone());
+                reasons.insert(format!("{path} -> node:test {path}"));
+            }
             continue;
         }
 
         // 7. Deployment, restart, and frontend build/check scripts.
         if path.starts_with("scripts/") {
-            if path.ends_with(".sh") {
+            if path.ends_with(".sh") && present(path) {
                 plan.shell_syntax_checks.insert(path.clone());
             }
             if path.contains("deploy_")
@@ -627,6 +659,9 @@ pub(crate) fn plan_behavior(
     let full_pkgs: Vec<String> = plan.rust_packages.iter().cloned().collect();
     for pkg in full_pkgs {
         plan.rust_targets.remove(&pkg);
+    }
+    if plan.frontend_checks.contains("test:unit") {
+        plan.vitest_related.clear();
     }
 
     plan.reasons = reasons.into_iter().collect();
@@ -735,49 +770,30 @@ pub(crate) fn parse_workspace_graph(
     Ok(WorkspaceGraph::from_crates(items))
 }
 
-fn git_lines(root: &Path, args: &[&str]) -> Result<Vec<String>, String> {
-    let out = Command::new("git")
-        .current_dir(root)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|error| format!("test-behavior: failed to run git: {error}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "test-behavior: git {} failed: {}",
-            args.join(" "),
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
-    Ok(String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .map(normalize_rel_path)
-        .filter(|line| !line.is_empty())
-        .collect())
-}
-
 fn detect_changed_files(root: &Path, base: Option<&str>) -> Result<Vec<String>, String> {
-    let mut files: BTreeSet<String> = BTreeSet::new();
-    if let Some(ref_name) = base {
-        files.extend(git_lines(root, &["diff", "--name-only", ref_name])?);
-        files.extend(git_lines(
-            root,
-            &["ls-files", "--others", "--exclude-standard"],
-        )?);
-        return Ok(files.into_iter().collect());
-    }
-    files.extend(git_lines(root, &["diff", "--name-only", "HEAD"])?);
-    files.extend(git_lines(
+    use crate::git_changes::{diff, records};
+    let mut files: BTreeSet<_> = diff(root, base.unwrap_or("HEAD"))?.into_iter().collect();
+    files.extend(records(
         root,
-        &["ls-files", "--others", "--exclude-standard"],
+        &["ls-files", "-z", "--others", "--exclude-standard"],
     )?);
-    if files.is_empty() {
-        // Clean working tree: inspect the most recent commit (`HEAD~1..HEAD`).
-        if let Ok(last_commit) = git_lines(root, &["diff", "--name-only", "HEAD~1", "HEAD"]) {
-            files.extend(last_commit);
-        }
+    if base.is_none() && files.is_empty() {
+        // A clean checkout uses the last commit, including root and merge commits.
+        files.extend(records(
+            root,
+            &[
+                "diff-tree",
+                "--root",
+                "--diff-merges=first-parent",
+                "--no-commit-id",
+                "-r",
+                "-z",
+                "--name-only",
+                "--no-renames",
+                "HEAD",
+                "--",
+            ],
+        )?);
     }
     Ok(files.into_iter().collect())
 }
@@ -853,11 +869,12 @@ pub fn run(args: &[String], root: &Path) -> Result<ExitCode, String> {
     } else {
         detect_changed_files(root, opts.base.as_deref())?
     };
-    let plan = plan_behavior(
+    let plan = plan_sources(
         &graph,
         &changed,
         opts.transitive_dependents,
         opts.direct_only,
+        opts.files.is_empty().then_some(root),
     );
 
     if opts.json {
@@ -950,26 +967,43 @@ pub fn run(args: &[String], root: &Path) -> Result<ExitCode, String> {
 
         if !vitest_files.is_empty() {
             let vitest_bin = root.join("node_modules/.bin/vitest");
-            if vitest_bin.is_file() {
-                let mut v_args = vec![
-                    "run".to_owned(),
-                    "--passWithNoTests".to_owned(),
-                    "--related".to_owned(),
-                ];
-                v_args.extend(vitest_files);
-                let prog = vitest_bin.to_string_lossy().into_owned();
-                handles.push(scope.spawn(move || {
+            let mut v_args = vec![
+                "related".to_owned(),
+                "--run".to_owned(),
+                "--passWithNoTests".to_owned(),
+            ];
+            v_args.extend(vitest_files);
+            let prog = vitest_bin.to_string_lossy().into_owned();
+            handles
+                .push(scope.spawn(move || {
                     run_subprocess(root, "frontend:vitest-related", &prog, &v_args)
                 }));
-            }
         }
 
         if !node_tests.is_empty() {
-            let mut n_args = vec!["--test".to_owned()];
-            n_args.extend(node_tests);
-            handles.push(
-                scope.spawn(move || run_subprocess(root, "frontend:node-tests", "node", &n_args)),
-            );
+            handles.push(scope.spawn(move || {
+                // Node can succeed when one of several explicit patterns is absent.
+                for path in &node_tests {
+                    if !root.join(path).is_file() {
+                        return Err(format!(
+                            "frontend:node-tests: required test missing: {path}"
+                        ));
+                    }
+                }
+                // The CLI expands globs even for existing paths. The test API
+                // accepts literal files. Do not inherit --eval in test children.
+                const RUN_FILES: &str = r#"
+                    process.execArgv.length = 0;
+                    const { run } = require('node:test');
+                    const { tap } = require('node:test/reporters');
+                    const tests = run({ files: process.argv.slice(1), concurrency: true });
+                    tests.on('test:fail', () => { process.exitCode = 1; });
+                    tests.compose(tap).pipe(process.stdout);
+                "#;
+                let mut args = vec!["--eval".to_owned(), RUN_FILES.to_owned(), "--".to_owned()];
+                args.extend(node_tests);
+                run_subprocess(root, "frontend:node-tests", "node", &args)
+            }));
         }
 
         if !shell_checks.is_empty() {
@@ -1052,6 +1086,15 @@ pub fn run(args: &[String], root: &Path) -> Result<ExitCode, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn plan_behavior(
+        graph: &WorkspaceGraph,
+        files: &[String],
+        transitive: bool,
+        direct: bool,
+    ) -> BehaviorPlan {
+        plan_sources(graph, files, transitive, direct, None)
+    }
 
     fn sample_graph() -> WorkspaceGraph {
         WorkspaceGraph::from_crates(vec![
@@ -1455,6 +1498,95 @@ mod tests {
     }
 
     #[test]
+    fn frontend_configuration_checks_the_whole_affected_suite_once() {
+        for path in [
+            "vitest.config.mjs",
+            "tsconfig.json",
+            "package.json",
+            "package-lock.json",
+        ] {
+            let plan = plan_behavior(&sample_graph(), &[path.into()], false, false);
+            assert!(plan.frontend_checks.contains("test:unit"), "{path}");
+            if path != "vitest.config.mjs" {
+                assert!(plan.frontend_checks.contains("typecheck"), "{path}");
+            }
+            if path.starts_with("package") {
+                assert!(plan.frontend_checks.contains("check:node-tests"), "{path}");
+            }
+        }
+        let files = [
+            "vitest.config.mjs".to_owned(),
+            "frontend/src/api/client.ts".to_owned(),
+        ];
+        let plan = plan_behavior(&sample_graph(), &files, false, false);
+        assert!(plan.frontend_checks.contains("test:unit"));
+        assert!(plan.frontend_checks.contains("check:api-contract"));
+        assert!(plan.vitest_related.is_empty());
+    }
+
+    #[test]
+    fn changing_archived_round_fixtures_selects_all_three_assemblers() {
+        let files = ["tests/fixtures/archived_turn_segments.json".to_owned()];
+        let plan = plan_behavior(&sample_graph(), &files, false, true);
+        assert_eq!(
+            plan.rust_packages,
+            BTreeSet::from([
+                "tofu-tasks".into(),
+                "tofu-db".into(),
+                "tofu-sql-authority".into()
+            ])
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_dangling_script_link_is_a_broken_check_not_a_deletion() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = "scripts/check.sh";
+        std::fs::create_dir(dir.path().join("scripts")).unwrap();
+        std::os::unix::fs::symlink("missing", dir.path().join(path)).unwrap();
+        let plan = plan_sources(
+            &sample_graph(),
+            &[path.into()],
+            false,
+            false,
+            Some(dir.path()),
+        );
+        assert!(plan.shell_syntax_checks.contains(path));
+    }
+
+    #[test]
+    fn moves_keep_dependent_gates_but_only_invoke_surviving_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("scripts")).unwrap();
+        std::fs::create_dir_all(root.join("tests")).unwrap();
+        std::fs::write(root.join("scripts/new.sh"), "true").unwrap();
+        std::fs::write(root.join("tests/new.test.cjs"), "").unwrap();
+        let files = [
+            "scripts/deploy_old.sh".into(),
+            "scripts/new.sh".into(),
+            "tests/old.test.cjs".into(),
+            "tests/new.test.cjs".into(),
+            "tests/vite_asset_publication.test.cjs".into(),
+            "vite.config.mjs".into(),
+        ];
+        let plan = plan_sources(&sample_graph(), &files, false, false, Some(root));
+        assert_eq!(
+            plan.shell_syntax_checks,
+            BTreeSet::from(["scripts/new.sh".into()])
+        );
+        assert_eq!(
+            plan.node_tests,
+            BTreeSet::from([
+                "tests/new.test.cjs".into(),
+                "tests/vite_asset_publication.test.cjs".into(),
+            ])
+        );
+        assert!(plan.rust_targets["tofu-manager"].contains("deploy_restart_gate"));
+    }
+
+    #[test]
     fn detects_changed_files_across_committed_dirty_and_base_refs() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -1477,6 +1609,7 @@ mod tests {
         std::fs::write(root.join("a.txt"), "v1\n").unwrap();
         git(&["add", "."]);
         git(&["commit", "-qm", "c1"]);
+        assert_eq!(detect_changed_files(root, None).unwrap(), vec!["a.txt"]);
         std::fs::write(root.join("b.txt"), "v1\n").unwrap();
         git(&["add", "."]);
         git(&["commit", "-qm", "c2"]);
@@ -1493,6 +1626,27 @@ mod tests {
         // Explicit --base includes committed delta since HEAD~1 plus dirty + untracked.
         let from_base = detect_changed_files(root, Some("HEAD~1")).unwrap();
         assert_eq!(from_base, vec!["a.txt", "b.txt", "new.txt"]);
+
+        git(&["config", "core.quotePath", "true"]);
+        git(&["config", "diff.renames", "true"]);
+        std::fs::create_dir_all(root.join("packages/tofu-cli/src")).unwrap();
+        std::fs::create_dir_all(root.join("packages/tofu-manager/src")).unwrap();
+        let old = "packages/tofu-cli/src/原 文件.rs";
+        let new = "packages/tofu-manager/src/新 文件.rs";
+        let fresh = "frontend/src/中文.test.ts";
+        std::fs::write(root.join(old), "fn run() {}").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "source"]);
+        git(&["mv", old, new]);
+        std::fs::create_dir_all(root.join("frontend/src")).unwrap();
+        std::fs::write(root.join(fresh), "").unwrap();
+        let paths = detect_changed_files(root, None).unwrap();
+        assert_eq!(paths, [fresh, old, new]);
+        let plan = plan_behavior(&sample_graph(), &paths, false, true);
+        assert!(plan.vitest_related.contains(fresh));
+        assert!(plan.rust_packages.contains("tofu-cli"));
+        assert!(plan.rust_packages.contains("tofu-manager"));
+        assert!(detect_changed_files(root, Some("missing-ref")).is_err());
     }
 
     #[test]

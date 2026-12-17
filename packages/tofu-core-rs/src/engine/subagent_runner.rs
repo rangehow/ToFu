@@ -471,8 +471,6 @@ pub fn prepare_subagent_workspace(
         });
     }
 
-    std::fs::create_dir_all(worktree_root)
-        .map_err(|e| format!("cannot create subagent worktree root: {e}"))?;
     let run_short: String = run_id
         .trim_start_matches("run-")
         .chars()
@@ -486,20 +484,18 @@ pub fn prepare_subagent_workspace(
     };
     let branch = format!("swarm/{run_tag}/{}", sanitize_branch_segment(agent_id));
     let env: HashMap<String, String> = std::env::vars().collect();
-    let admin_lock = tofu_project::git_lanes_engine::repo_admin_lock(&canon_project);
-    let created = tofu_project::git_lanes_engine::lanes_create_with_admin_lock(
+    let created = tofu_project::git_lanes_engine::create_worker_lane(
         &project_path,
         &branch,
         base_ref,
-        &worktree_root.to_string_lossy(),
+        worktree_root.to_str().ok_or("invalid worktree root")?,
         &env,
-        || admin_lock.lock().unwrap_or_else(|e| e.into_inner()),
     )
     .map_err(|e| format!("failed creating isolated subagent worktree on `{project_path}`: {e}"))?;
     let wt_path = created["path"]
         .as_str()
         .map(PathBuf::from)
-        .ok_or_else(|| "missing worktree path from lanes_create_with_admin_lock".to_owned())?;
+        .ok_or_else(|| "missing worktree path from create_worker_lane".to_owned())?;
     let base_commit = created["head"].as_str().map(str::to_owned);
     Ok(PreparedSubagentWorkspace {
         project_path,
@@ -1667,6 +1663,131 @@ mod tests {
             settled_worktree_status(repo, Some("w")).unwrap(),
             (tip, vec![])
         );
+    }
+
+    #[test]
+    fn worker_registration_serializes_duplicates_and_separates_repositories() {
+        let tmp = tempfile::tempdir().unwrap();
+        let a = tmp.path().join("first");
+        let b = tmp.path().join("second");
+        init_repo(&a);
+        init_repo(&b);
+        let root = tmp.path().join("agents");
+        let barrier = std::sync::Barrier::new(3);
+        let start = |repo: &Path| {
+            barrier.wait();
+            prepare_subagent_workspace(repo, &root, "run-test", "same", true, None)
+        };
+        let (one, two, peer) = std::thread::scope(|scope| {
+            let one = scope.spawn(|| start(&a));
+            let two = scope.spawn(|| start(&a));
+            let peer = start(&b).unwrap();
+            (one.join().unwrap(), two.join().unwrap(), peer)
+        });
+        let (worker, error) = match (one, two) {
+            (Ok(w), Err(e)) | (Err(e), Ok(w)) => (w, e),
+            other => panic!("expected one exclusive registration: {other:?}"),
+        };
+        assert!(error.contains("already exists"), "{error}");
+        assert_ne!(worker.workspace, peer.workspace);
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 2);
+        for (repo, w) in [(&a, worker), (&b, peer)] {
+            assert!(w.workspace.join("shared.txt").is_file());
+            assert!(cleanup_subagent_worktree(
+                repo,
+                &root,
+                w.branch.as_deref().unwrap(),
+                Some(&w.workspace),
+                true,
+                false
+            )
+            .unwrap());
+        }
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn worker_registration_never_claims_a_peer_spare() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let peer = tmp.path().join("peer");
+        let root = tmp.path().join("agents");
+        let spare = root.join(".spare-peer");
+        init_repo(&repo);
+        git_cmd_output(tmp.path(), &["clone", "--no-hardlinks", "repo", "peer"]).unwrap();
+        git_cmd_output(
+            &peer,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                spare.to_str().unwrap(),
+                "HEAD",
+            ],
+        )
+        .unwrap();
+        let before = git_cmd_output(&peer, &["worktree", "list", "--porcelain"]).unwrap();
+        let worker =
+            prepare_subagent_workspace(&repo, &root, "run-test", "abc", true, None).unwrap();
+        assert_eq!(
+            git_cmd_output(&peer, &["worktree", "list", "--porcelain"]).unwrap(),
+            before
+        );
+        assert!(spare.join("shared.txt").is_file());
+        let common = |path: &Path| {
+            git_cmd_output(
+                path,
+                &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+            )
+            .unwrap()
+        };
+        assert_eq!(common(&worker.workspace), common(&repo));
+        assert!(cleanup_subagent_worktree(
+            &repo,
+            &root,
+            worker.branch.as_deref().unwrap(),
+            Some(&worker.workspace),
+            true,
+            false
+        )
+        .unwrap());
+        assert!(spare.join("shared.txt").is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worker_registration_rejects_a_linked_owner_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let peer = tmp.path().join("peer");
+        let root = tmp.path().join("agents");
+        init_repo(&repo);
+        std::fs::create_dir(&peer).unwrap();
+        std::os::unix::fs::symlink(&peer, &root).unwrap();
+        assert!(prepare_subagent_workspace(&repo, &root, "run-test", "abc", true, None).is_err());
+        assert_eq!(std::fs::read_dir(peer).unwrap().count(), 0);
+        assert!(git_cmd_output(&repo, &["branch", "--list", "swarm/*"])
+            .unwrap()
+            .is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worker_registration_preserves_a_dangling_sibling_link() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let root = tmp.path().join("agents");
+        init_repo(&repo);
+        std::fs::create_dir(&root).unwrap();
+        let link = root.join("swarm-test-abc");
+        std::os::unix::fs::symlink("parked-checkout", &link).unwrap();
+        let worker =
+            prepare_subagent_workspace(&repo, &root, "run-test", "abc", true, None).unwrap();
+        assert_eq!(
+            std::fs::read_link(&link).unwrap(),
+            Path::new("parked-checkout")
+        );
+        assert_ne!(worker.workspace, link);
     }
 
     #[test]

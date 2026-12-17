@@ -9,10 +9,13 @@ use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
 pub const FRONTEND_BUILD_LOCK_FILE: &str = ".frontend-build.lock";
+pub const LEGACY_GUARD_DISABLED_FILE: &str = ".tofu_guard_disabled";
 
-const CHECKOUT_CONTROL_FILES: [&str; 8] = [
+const CHECKOUT_CONTROL_FILES: &[&str] = &[
     FRONTEND_BUILD_LOCK_FILE,
+    LEGACY_GUARD_DISABLED_FILE,
     crate::manager::MANAGER_STATE_FILE,
+    crate::reload_request::RELOAD_JOURNAL_FILE,
     crate::fingerprint::BINARY_FINGERPRINTS_FILE,
     "execution-service.json",
     ".execution-service.lock",
@@ -59,7 +62,10 @@ fn is_checkout_control_entry(entry: &std::fs::DirEntry) -> bool {
     let Some(name) = file_name.to_str() else {
         return false;
     };
-    if name == crate::native_engine::KNOWN_GOOD_ENGINE_DIRECTORY {
+    let releases = Path::new(crate::deploy_receipt::RELEASES_RELATIVE).file_name();
+    if name == crate::native_engine::KNOWN_GOOD_ENGINE_DIRECTORY
+        || Some(file_name.as_os_str()) == releases
+    {
         return entry.file_type().is_ok_and(|kind| kind.is_dir());
     }
     let target = atomic_write_target(name)
@@ -233,9 +239,12 @@ mod tests {
             "native-storage-connection.json",
             ".execution-service.lock",
             "execution-service.json",
+            ".tofu_guard_disabled",
+            "manager-reload-journal.json",
         ] {
             std::fs::write(intree.join(name), b"").unwrap();
         }
+        std::fs::create_dir_all(intree.join("releases/manager")).unwrap();
         std::fs::create_dir(intree.join(crate::native_engine::KNOWN_GOOD_ENGINE_DIRECTORY))
             .unwrap();
         let mut env = Env::from([

@@ -310,6 +310,8 @@ fn source_install_auto_layout_uses_per_user_data_when_checkout_has_only_control_
     fs::create_dir(&intree).unwrap();
     fs::write(intree.join(".frontend-build.lock"), "").unwrap();
     fs::write(intree.join("server-manager-state.json"), "{}").unwrap();
+    fs::write(intree.join(".tofu_guard_disabled"), "").unwrap();
+    fs::create_dir_all(intree.join("releases/manager")).unwrap();
     let binary = project.join("tofu-db");
     write_executable_fixture(
         &binary,

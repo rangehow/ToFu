@@ -3,13 +3,13 @@
 //! from `contracts/delivery_manifest_v1.schema.json`.
 
 use std::collections::HashMap;
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 use tofu_contracts::generated_delivery_manifest::{
     DeliveryManifestV1, PostLandPolicy, CONTRACT_ID, MANIFEST_FILENAME, SCHEMA_VERSION,
 };
+use tofu_contracts::generated_storage_v2::MAX_PAYLOAD_BYTES;
 
 use crate::error::{ProjectError, ProjectResult};
 use crate::git_landing_engine::cl_git;
@@ -101,19 +101,26 @@ pub fn load_manifest(
     env: &HashMap<String, String>,
 ) -> ProjectResult<(DeliveryManifestV1, PathBuf)> {
     let path = resolve_manifest_path(checkout, explicit_path);
-    let raw = fs::read_to_string(&path).map_err(|err| {
-        if err.kind() == std::io::ErrorKind::NotFound {
-            ProjectError::not_found(format!(
-                "delivery manifest not found at {} (create {} or pass --manifest)",
-                path.display(),
-                MANIFEST_FILENAME
-            ))
-        } else {
-            ProjectError::os(format!(
-                "cannot read delivery manifest {}: {err}",
-                path.display()
-            ))
-        }
+    let bytes = crate::fs_compat::read_regular_nofollow_bounded(&path, MAX_PAYLOAD_BYTES as u64)
+        .map_err(|err| {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                ProjectError::not_found(format!(
+                    "delivery manifest not found at {} (create {} or pass --manifest)",
+                    path.display(),
+                    MANIFEST_FILENAME
+                ))
+            } else {
+                ProjectError::os(format!(
+                    "cannot read delivery manifest {}: {err}",
+                    path.display()
+                ))
+            }
+        })?;
+    let raw = String::from_utf8(bytes).map_err(|err| {
+        ProjectError::os(format!(
+            "cannot read delivery manifest {}: {err}",
+            path.display()
+        ))
     })?;
     let label = path.to_string_lossy().into_owned();
     let manifest = parse_and_validate_manifest(&raw, &label)?;
@@ -150,4 +157,72 @@ pub fn validate_manifest_report(
         "manifestPath": path,
         "manifest": manifest,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tempdir_guard::TempDirGuard;
+    use std::fs;
+
+    fn sample_manifest_json() -> Vec<u8> {
+        serde_json::to_vec(&json!({
+            "schemaVersion": 1,
+            "landBranch": "main",
+            "generators": [],
+            "verifyCmd": "true",
+            "shipCmd": "true",
+            "postLandPolicy": "coalesced_ship",
+            "cleanupWorktree": true,
+            "probes": []
+        }))
+        .expect("serialize sample manifest")
+    }
+
+    #[test]
+    fn load_manifest_accepts_valid_and_rejects_oversized() {
+        let dir = TempDirGuard::new("tofu-dm-size-").expect("tempdir");
+        let manifest_path = dir.path().join(MANIFEST_FILENAME);
+        let valid = sample_manifest_json();
+        fs::write(&manifest_path, &valid).expect("write valid manifest");
+
+        let (loaded, resolved) =
+            load_manifest(dir.path(), None, &HashMap::new()).expect("load valid manifest");
+        assert_eq!(loaded.land_branch, "main");
+        assert_eq!(resolved, manifest_path);
+
+        let mut oversized = valid;
+        oversized.resize(MAX_PAYLOAD_BYTES + 1, b' ');
+        fs::write(&manifest_path, &oversized).expect("write oversized manifest");
+        let err = load_manifest(dir.path(), None, &HashMap::new())
+            .expect_err("oversized manifest must be rejected");
+        assert!(
+            err.to_string().contains("exceeds maximum size"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_manifest_rejects_symlink() {
+        let dir = TempDirGuard::new("tofu-dm-sym-").expect("tempdir");
+        let target = dir.path().join("real.json");
+        fs::write(&target, sample_manifest_json()).expect("write target");
+        std::os::unix::fs::symlink(&target, dir.path().join(MANIFEST_FILENAME)).expect("symlink");
+        assert!(
+            load_manifest(dir.path(), None, &HashMap::new()).is_err(),
+            "symlinked manifest must be rejected"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_manifest_rejects_fifo_without_blocking() {
+        let dir = TempDirGuard::new("tofu-dm-fifo-").expect("tempdir");
+        crate::fs_compat::make_fifo(&dir.path().join(MANIFEST_FILENAME));
+        assert!(
+            load_manifest(dir.path(), None, &HashMap::new()).is_err(),
+            "FIFO manifest must be rejected without blocking"
+        );
+    }
 }

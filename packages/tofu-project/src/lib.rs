@@ -90,15 +90,19 @@ pub(crate) mod tempdir_guard {
     impl TempDirGuard {
         pub(crate) fn new(prefix: &str) -> std::io::Result<Self> {
             let pid = std::process::id();
-            loop {
+            for _ in 0..64 {
                 let seq = SEQ.fetch_add(1, Ordering::Relaxed);
                 let path = std::env::temp_dir().join(format!("{prefix}{pid}-{seq}"));
-                match std::fs::create_dir(&path) {
+                match crate::fs_compat::create_dir_private(&path) {
                     Ok(()) => return Ok(Self(path)),
                     Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
                     Err(err) => return Err(err),
                 }
             }
+            Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "failed to allocate temporary directory after 64 attempts",
+            ))
         }
 
         pub(crate) fn path(&self) -> &Path {
@@ -110,5 +114,14 @@ pub(crate) mod tempdir_guard {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_creates_private_0700_directory() {
+        let guard = TempDirGuard::new("tofu-tdg-mode-").expect("create tempdir");
+        let meta = std::fs::symlink_metadata(guard.path()).expect("symlink_metadata");
+        assert!(meta.is_dir());
+        assert_eq!(crate::fs_compat::permissions_mode(&meta) & 0o777, 0o700);
     }
 }

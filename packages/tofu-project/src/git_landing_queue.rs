@@ -1182,15 +1182,23 @@ impl LandingQueue {
     }
 
     fn dispatch_executable(dispatcher: &Path, request: &Value) -> ProjectResult<Option<Value>> {
-        let mut child = Command::new(dispatcher)
-            .stdin(Stdio::piped())
+        let payload = request.to_string();
+        let mut cmd = Command::new(dispatcher);
+        // Keep all three streams explicitly piped at the call site (also
+        // preserves `Stdio` imported by parent `git_landing_engine.rs` via
+        // `use super::*`).
+        cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .spawn()?;
-        let mut input = child.stdin.take().expect("dispatcher stdin is piped");
-        let sent = input.write_all(request.to_string().as_bytes());
-        drop(input);
-        let output = child.wait_with_output()?;
-        if sent.is_err() || !output.status.success() {
+            .stderr(Stdio::piped());
+        let output = match crate::git_lanes_engine::git_output_with_input(
+            &mut cmd,
+            Some(payload.as_bytes()),
+        ) {
+            Ok(output) => output,
+            Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => return Ok(None),
+            Err(err) => return Err(err.into()),
+        };
+        if !output.status.success() {
             return Ok(None);
         }
         Ok(serde_json::from_slice(&output.stdout).ok())
@@ -1755,5 +1763,46 @@ printf '{"commandId":"%s","disposition":"replayed"}\n' "$id"
             driven["oldestAgeSeconds"].as_u64().unwrap() >= 7200,
             "age survives the driver verdict: {driven}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dispatch_executable_normal_output_parity() {
+        let request = json!({"commandId": "cmd-1", "owner": "alice"});
+        let echoed =
+            LandingQueue::dispatch_executable(Path::new("cat"), &request).expect("dispatch cat");
+        assert_eq!(echoed, Some(request.clone()));
+
+        let failed = LandingQueue::dispatch_executable(Path::new("false"), &request)
+            .expect("dispatch false");
+        assert_eq!(failed, None);
+
+        let empty =
+            LandingQueue::dispatch_executable(Path::new("true"), &request).expect("dispatch true");
+        assert_eq!(empty, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dispatch_executable_handles_large_stdin_without_deadlock() {
+        let request = json!({
+            "commandId": "cmd-large",
+            "blob": "z".repeat(300 * 1024),
+        });
+        let echoed = LandingQueue::dispatch_executable(Path::new("cat"), &request)
+            .expect("dispatch large cat");
+        assert_eq!(echoed, Some(request));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dispatch_executable_returns_none_on_broken_pipe_exit_zero() {
+        let request = json!({
+            "commandId": "cmd-broken-pipe",
+            "blob": "b".repeat(512 * 1024),
+        });
+        let res = LandingQueue::dispatch_executable(Path::new("true"), &request)
+            .expect("dispatch true on large payload");
+        assert_eq!(res, None);
     }
 }

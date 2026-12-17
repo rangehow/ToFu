@@ -29,7 +29,7 @@ const YEAR_TOLERANCE: u64 = 1;
 const MIN_ANCHOR_CHARS: usize = 4;
 const MAX_ANCHOR_CHARS: usize = 300;
 const PDF_URL_MAX_LEN: usize = 2000;
-const AUDIT_MAX_ROWS: usize = 24;
+pub(crate) const AUDIT_MAX_ROWS: usize = 24;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BibEntry {
@@ -1262,7 +1262,7 @@ pub fn plan_insert_cite(
     key: &str,
     position: &str,
 ) -> PaperResult<Value> {
-    validate_key(key)?;
+    let key = validate_key(key)?;
     let rel = rel_path.replace('\\', "/");
     let rel = rel.trim_start_matches('/');
     let rel_lower = rel.to_ascii_lowercase();
@@ -1306,9 +1306,9 @@ pub fn plan_insert_cite(
             format!("Anchor text does not appear in {rel}"),
         ));
     };
-    let neighborhood = if pos_norm == "after" {
+    let (start, end) = if pos_norm == "after" {
         let end = slice_chars_end(tex_text, at + anchor.len(), 160);
-        &tex_text[at..end]
+        (at, end)
     } else {
         // Walk back up to 160 chars before `at`
         let start = tex_text[..at]
@@ -1317,15 +1317,18 @@ pub fn plan_insert_cite(
             .nth(159)
             .map(|(i, _)| i)
             .unwrap_or(0);
-        &tex_text[start..at + anchor.len()]
+        (start, at + anchor.len())
     };
-    let key_pat = format!(
-        r"\\cite\w*\s*(?:\[[^\]]*\])*\s*\{{[^}}]*\b{}\b",
-        regex::escape(key)
-    );
-    if Regex::new(&key_pat)
-        .map(|re| re.is_match(neighborhood))
-        .unwrap_or(false)
+    // BibTeX keys can contain punctuation. Compare complete list entries
+    // instead of treating punctuation as a word boundary.
+    static CITE: OnceLock<Regex> = OnceLock::new();
+    if CITE
+        .get_or_init(|| Regex::new(r"\\\\|\\cite\w*\*?").expect("static regex"))
+        .find_iter(&tex_text[start..end])
+        .filter(|command| command.as_str() != r"\\")
+        // A command near the anchor can have a list ending beyond the search window.
+        .filter_map(|command| citation_group(&tex_text[start + command.end()..]))
+        .any(|group| group.split(',').any(|entry| entry.trim() == key))
     {
         return Ok(json!({
             "already_cited": true,
@@ -1348,13 +1351,70 @@ pub fn plan_insert_cite(
     }))
 }
 
-/// Source-level citation/reference audit (`packages/tofu-paper/src`).
+struct DuplicateBibKey<'a> {
+    key: String,
+    other_file: Option<(&'a str, usize)>,
+}
+
+/// Keep the first definition across all files, even when a later file
+/// repeats the key locally. Frozen builds can drop each .bib after indexing.
+#[derive(Default)]
+pub(crate) struct AuditBibliography<'a> {
+    has_files: bool,
+    first: HashMap<String, (&'a str, usize)>,
+    duplicates: Vec<DuplicateBibKey<'a>>,
+}
+
+impl<'a> AuditBibliography<'a> {
+    pub(crate) fn add_file(&mut self, path: &'a str, text: &str) {
+        use std::collections::hash_map::Entry;
+
+        const MAX_DUPLICATE_WARNINGS: usize = 8;
+        self.has_files = true;
+        let mut report = |key: &str, other_file| {
+            if let Some(dup) = self.duplicates.iter_mut().find(|dup| dup.key == key) {
+                dup.other_file = dup.other_file.or(other_file);
+            } else if self.duplicates.len() < MAX_DUPLICATE_WARNINGS {
+                self.duplicates.push(DuplicateBibKey {
+                    key: key.to_owned(),
+                    other_file,
+                });
+            }
+        };
+        let (entries, repeated) = parse_bib_entries(text, MAX_BIB_ENTRIES);
+        for entry in entries {
+            match self.first.entry(entry.key) {
+                Entry::Vacant(slot) => {
+                    slot.insert((path, entry.line));
+                }
+                Entry::Occupied(slot) => report(slot.key(), Some((path, entry.line))),
+            }
+        }
+        for key in repeated {
+            report(&key, None);
+        }
+    }
+}
+
+/// Source-level citation/reference audit.
 pub fn audit_citations_from_texts(
     tex_files: &[(String, String)],
     bib_files: &[(String, String)],
     existing: &[Value],
 ) -> Vec<Value> {
-    if tex_files.is_empty() && bib_files.is_empty() {
+    let mut bibliography = AuditBibliography::default();
+    for (path, text) in bib_files {
+        bibliography.add_file(path, text);
+    }
+    audit_citations_with_bibliography(tex_files, &bibliography, existing)
+}
+
+pub(crate) fn audit_citations_with_bibliography(
+    tex_files: &[(String, String)],
+    bibliography: &AuditBibliography<'_>,
+    existing: &[Value],
+) -> Vec<Value> {
+    if tex_files.is_empty() && !bibliography.has_files {
         return Vec::new();
     }
     let mut reported: HashSet<String> = HashSet::new();
@@ -1371,8 +1431,6 @@ pub fn audit_citations_from_texts(
     let mut cites: BTreeMap<String, (String, usize)> = BTreeMap::new();
     let mut refs: BTreeMap<String, (String, usize)> = BTreeMap::new();
     let mut labels: HashSet<String> = HashSet::new();
-    let mut bib_keys: HashMap<String, (String, usize)> = HashMap::new();
-    let mut duplicates: Vec<(String, String, usize)> = Vec::new();
 
     for (path, raw) in tex_files {
         let text = strip_tex_comments(raw);
@@ -1400,23 +1458,7 @@ pub fn audit_citations_from_texts(
         }
     }
 
-    for (path, raw) in bib_files {
-        let (entries, repeated) = parse_bib_entries(raw, MAX_BIB_ENTRIES);
-        for entry in entries {
-            bib_keys
-                .entry(entry.key)
-                .or_insert_with(|| (path.clone(), entry.line));
-        }
-        for key in repeated {
-            let (first_path, first_line) = bib_keys
-                .get(&key)
-                .cloned()
-                .unwrap_or_else(|| (path.clone(), 0));
-            duplicates.push((key, first_path, first_line));
-        }
-    }
-
-    if cites.is_empty() && refs.is_empty() && bib_files.is_empty() {
+    if cites.is_empty() && refs.is_empty() && !bibliography.has_files {
         return Vec::new();
     }
 
@@ -1434,7 +1476,8 @@ pub fn audit_citations_from_texts(
         };
 
     let mut rows = Vec::new();
-    if !bib_files.is_empty() {
+    if bibliography.has_files {
+        let bib_keys = &bibliography.first;
         for (key, (path, line)) in &cites {
             if !bib_keys.contains_key(key) && key != "*" && !reported.contains(key) {
                 rows.push(make_row(
@@ -1446,13 +1489,18 @@ pub fn audit_citations_from_texts(
                 ));
             }
         }
-        for (key, path, line) in duplicates.iter().take(8) {
+        for DuplicateBibKey { key, other_file } in &bibliography.duplicates {
+            let (path, line) = bib_keys[key];
+            let mut message = format!("BibTeX key '{key}' is defined more than once");
+            if let Some((other_path, other_line)) = other_file {
+                message.push_str(&format!(" (also in {other_path}:{other_line})"));
+            }
             rows.push(make_row(
                 "warning",
                 "duplicate_bib_key",
-                format!("BibTeX key '{key}' is defined more than once"),
+                message,
                 path,
-                if *line == 0 { None } else { Some(*line) },
+                Some(line),
             ));
         }
         let unused_count = if cites.contains_key("*") {
@@ -3492,6 +3540,77 @@ mod deep_pass2_tests {
         );
         assert_eq!(missing[0]["line"], 2);
         assert!(!rows.iter().any(|row| row["code"] == "unused_bib_entries"));
+    }
+
+    #[test]
+    fn citation_insertion_compares_whole_keys_including_punctuation() {
+        let cited = |source: &str, key: &str| {
+            plan_insert_cite(source, "main.tex", "Example text", key, "after").unwrap()
+                ["already_cited"]
+                .as_bool()
+                .unwrap()
+        };
+        assert!(!cited(r"Example text\cite{smith:2024}", "smith"));
+        assert!(!cited(r"Example text\cite{pre-smith}", "smith"));
+        assert!(cited(
+            r"Example text\citep[p. 3]{first, smith:2024, final}",
+            "smith:2024"
+        ));
+        assert!(cited(r"Example text\cite{last-}", "last-"));
+        let long_list = format!(r"Example text\cite{{smith,{}}}", "other,".repeat(30));
+        assert!(cited(&long_list, "smith"));
+    }
+
+    #[test]
+    fn citation_audits_detect_the_same_key_in_separate_bibliographies() {
+        let dir = tempfile::tempdir().unwrap();
+        let tex = [("main.tex".to_owned(), r"\cite{shared}".to_owned())];
+        let bib = [
+            (
+                "a.bib".to_owned(),
+                "@comment{Example @misc{ghost,}}\n@article{shared, doi={10.1000/one}}".to_owned(),
+            ),
+            (
+                "b.bib".to_owned(),
+                "@article{shared, doi={10.1000/two}}".to_owned(),
+            ),
+            ("c.bib".to_owned(), "@misc{shared,}".to_owned()),
+        ];
+        let mut files = Vec::new();
+        for (path, text) in tex.iter().chain(&bib) {
+            std::fs::write(dir.path().join(path), text).unwrap();
+            files.push(path.clone());
+        }
+        let plan = plan_citation_audit_page(&json!({"base": dir.path(), "main_file": "main.tex"}))
+            .unwrap();
+        assert_eq!(plan["duplicates"], json!(["shared"]));
+        assert_eq!(plan["unused"], json!([]));
+        let source = audit_citations_from_texts(&tex, &bib, &[]);
+        let frozen = crate::build_runner::audit::audit_citations(dir.path(), &files, &[]).unwrap();
+        for rows in [&source, &frozen] {
+            assert_eq!(rows.len(), 1, "source: {source:?}, frozen: {frozen:?}");
+            assert_eq!(rows[0]["code"], "duplicate_bib_key");
+            assert_eq!(rows[0]["severity"], "warning");
+            assert_eq!(rows[0]["file"], "a.bib");
+            assert_eq!(rows[0]["line"], 2);
+            assert!(rows[0]["message"].as_str().unwrap().contains("b.bib:1"));
+        }
+    }
+
+    #[test]
+    fn local_duplicates_do_not_hide_a_conflicting_bibliography() {
+        let rows = audit_citations_from_texts(
+            &[("main.tex".into(), r"\cite{shared}".into())],
+            &[
+                ("a.bib".into(), "@misc{shared,}\n@misc{shared,}".into()),
+                ("b.bib".into(), "\n@article{shared,}".into()),
+            ],
+            &[],
+        );
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["file"], "a.bib");
+        assert_eq!(rows[0]["line"], 1);
+        assert!(rows[0]["message"].as_str().unwrap().contains("b.bib:2"));
     }
 
     #[test]

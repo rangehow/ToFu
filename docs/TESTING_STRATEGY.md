@@ -115,6 +115,10 @@ Vitest project phases after the parallel unit files. Concurrent worker
 startup can consume a whole layout budget while the measured process is
 descheduled. Each file still runs once with its original timing assertions.
 
+World drawer and paper showcase tests await the actual component factories
+before checking mounts. To close a drawer during loading, the fixture signals
+entry to its module factory and holds the import until after Escape.
+
 The per-test hang guard, not the assertion, owns wall-clock limits. A test that
 waits for another thread or process releases it from observed state, never from
 a shorter private timer than the work being waited for. A test that measures a

@@ -70,6 +70,11 @@ numeric sources on demand and computes derived statistics only after a direct
 match fails. This identifies candidate sources, while reviewers must still
 check which model, dataset and experimental condition each value describes.
 
+The conversation card shows linked findings alongside untested hypotheses.
+An expanded finding displays the original result text as a single quotation.
+The count comes from distinct fact IDs, even for multiline quotes. Strength
+is the author's assessment. Debug details retain the IDs for tracing.
+
 ### Revision identity
 
 A review rollback used to replace only the section list, leaving the later PDF

@@ -21,6 +21,7 @@ export async function mountPaperProgress(lang) {
     ok: true, task_id: 'fixture', stage: 'evidence', status: 'stage_failed',
     errors: [local('The second claim lacks a linked control result.', '第二条结论缺少对照实验的原始结果。')],
     claims: [{
+      strength: 'moderate', fact_ids: ['criterion-trial'],
       claim: local('Extra verification did not meet the preregistered criterion.', '额外核验未达到预注册的有效性标准。'),
       evidence: local('Only 3 of 71 clusters met the criterion.', '仅有 3/71 个任务簇达到标准。'),
     }],

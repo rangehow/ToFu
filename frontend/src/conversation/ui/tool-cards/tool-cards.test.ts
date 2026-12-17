@@ -99,6 +99,7 @@ describe('research_document', () => {
   it('separates evidence, blocked delivery and untested hypotheses on a successful lookup', () => {
     const host = render(round, 'en');
     expect(host.querySelector('summary')?.textContent).toContain('Needs correction');
+    expect(host.querySelector('.ptool-coord-summary')?.textContent).toBe('Findings 1 · Untested 1');
     const copy = primaryText(host);
     for (const value of ['Findings with evidence · 1', 'Untested hypotheses · 1', 'The second claim lacks a baseline.',
       '3/71 clusters qualified.', 'Parallel vs serial under equal budgets', 'Task accuracy', 'No improvement on held-out tasks']) {
@@ -108,6 +109,40 @@ describe('research_document', () => {
     expect(copy).not.toContain('research-doc-example');
     expect(copy).not.toContain('measured-9');
     expect(copy).not.toContain('Delivered');
+  });
+  it('binds each author rating and its literal result text to the same finding, counting links rather than lines', () => {
+    const evidence = 'Trial A\n3/71 clusters qualified.\nTrial B\n<img src=x> No gain.';
+    const claims = [result.claims[0], {
+      claim: 'No improvement in either trial.', strength: 'moderate', fact_ids: ['trial-a', 'trial-b'], evidence,
+    }];
+    const card = { ...round, toolContent: JSON.stringify({ ...result, claims }) };
+    const host = render(card, 'en');
+    const sources = host.querySelectorAll('details.ptool-coord-more');
+    expect(sources).toHaveLength(2);
+    expect(sources[0].querySelector('summary')?.textContent).toBe('View 1 result · Strong evidence (author rating)');
+    expect(sources[1].querySelector('summary')?.textContent).toBe('View 2 results · Moderate evidence (author rating)');
+    expect(sources[1].parentElement?.textContent).toContain(claims[1].claim);
+    expect(sources[1].querySelectorAll('.ptool-coord-quotes li')).toHaveLength(1);
+    expect(sources[1].querySelector('.ptool-coord-quotes')?.textContent).toBe(evidence);
+    expect(sources[1].querySelectorAll('.ptool-coord-quotes br')).toHaveLength(3);
+    expect(sources[1].querySelector('img')).toBeNull();
+    expect(primaryText(host)).not.toContain('trial-a');
+    expect([...host.querySelectorAll('.ptool-coord-debug-row code')].map(node => node.textContent))
+      .toEqual(['measured-9', 'trial-a, trial-b']);
+    const zh = presentation('zh', {}, { debugEnabled: () => false }).renderCardHtml(card, chrome);
+    expect(zh).toContain('2 项结论 · 1 个待验证假设');
+    expect(zh).toContain('查看 2 条结果原文 · 证据中等（作者标注）');
+    expect(zh).not.toContain('trial-a');
+  });
+  it('keeps older quoted findings readable without inferring a rating or result count', () => {
+    const claims = [{ claim: 'No gain.', evidence: 'A tie.\nNo gain.' }];
+    const older = { ...result, claims, experiment_requests: null };
+    const card = { ...round, toolContent: JSON.stringify(older) };
+    const host = render(card, 'en');
+    expect(host.querySelector('.ptool-coord-summary')?.textContent).toBe('Findings with evidence · 1');
+    expect(host.querySelector('.ptool-coord-more summary')?.textContent).toBe('Quoted result');
+    expect(host.querySelectorAll('.ptool-coord-quotes li')).toHaveLength(1);
+    expect(host.querySelector('.ptool-coord-debug-row')).toBeNull();
   });
   it('refuses to infer delivery from an incomplete, mismatched or spilled snapshot', () => {
     const delivered = { ...result, stage: 'done', status: 'delivered', errors: null, delivery: '/delivered' };

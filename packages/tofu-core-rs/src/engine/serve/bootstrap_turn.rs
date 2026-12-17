@@ -1845,6 +1845,17 @@ pub(super) fn settle_pending_interruption(
     }
 }
 
+fn retire_takeover_command_id(owner_user_id: u64, attempt_id: &str, fencing_token: u64) -> String {
+    let token = fencing_token.to_string();
+    let candidate = format!("retire-takeover:{attempt_id}:{token}");
+    super::execute_job::bounded_receipt_command_id(
+        "retire-takeover",
+        owner_user_id,
+        candidate,
+        &[attempt_id, &token],
+    )
+}
+
 /// Handle takeover of an already-entered `running` attempt whose owning process
 /// died (e.g., `SIGKILL` followed by lease takeover / storage epoch rotation).
 /// Fails closed if the recorded source PID is still alive.
@@ -1894,7 +1905,11 @@ pub(super) fn recover_crashed_running_attempt(
             proof: DeadProcessProof::WorkerTakeoverClaim(claim.clone()),
             cause: "server_restart".into(),
             now_ms: now,
-            command_id: format!("retire-takeover:{attempt_id}:{}", claim.fencing_token),
+            command_id: retire_takeover_command_id(
+                ctx.owner_user_id,
+                attempt_id,
+                claim.fencing_token,
+            ),
         },
     ) {
         Ok(snapshot) => snapshot,
@@ -4220,5 +4235,44 @@ mod restart_successor_reconcile_tests {
                 restart_reissue_command_id(&reordered, "continue", 4)
             );
         }
+    }
+
+    #[test]
+    fn retire_takeover_command_id_is_bounded_and_scoped() {
+        let limit = tofu_db::receipt::MAX_RECEIPT_COMMAND_ID_BYTES;
+        assert_eq!(
+            retire_takeover_command_id(7, "att-1", 9),
+            "retire-takeover:att-1:9"
+        );
+        let exact_att = "a".repeat(limit - "retire-takeover::9".len());
+        assert_eq!(
+            retire_takeover_command_id(7, &exact_att, 9),
+            format!("retire-takeover:{exact_att}:9")
+        );
+        let over_att = "a".repeat(limit - "retire-takeover::9".len() + 1);
+        let utf8_att = "测".repeat(80);
+        for bad in [
+            over_att.as_str(),
+            utf8_att.as_str(),
+            "att\r1",
+            "att\n1",
+            "att\x001",
+            "att\x7f1",
+        ] {
+            let a = retire_takeover_command_id(7, bad, 9);
+            let b = retire_takeover_command_id(7, bad, 9);
+            assert_eq!(a, b, "{bad:?}");
+            assert!(a.len() <= limit, "{bad:?}: {a}");
+            assert!(
+                !a.bytes().any(|byte| byte.is_ascii_control()),
+                "{bad:?}: {a:?}"
+            );
+            assert!(tofu_db::receipt::command_receipt_key(&a).is_ok());
+            assert_ne!(a, retire_takeover_command_id(8, bad, 9));
+            assert_ne!(a, retire_takeover_command_id(7, bad, 10));
+        }
+        let extreme = retire_takeover_command_id(u64::MAX, &"a".repeat(250), u64::MAX);
+        assert!(extreme.len() <= limit);
+        assert!(!extreme.bytes().any(|byte| byte.is_ascii_control()));
     }
 }

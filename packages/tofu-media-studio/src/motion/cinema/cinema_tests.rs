@@ -375,6 +375,41 @@ fn sheet_only_reports_missing_source_without_reserving_the_entire_timeline() {
 }
 
 #[test]
+fn directory_previews_reject_empty_sequences_and_corruption_past_the_midpoint() {
+    let dir = temp_test_dir("preview_sequence");
+    let frames = dir.join("frames");
+    std::fs::create_dir(&frames).unwrap();
+    let sheet = dir.join("preview.png");
+    let mut request = json!({
+        "base_dir": dir, "sheet_only": true,
+        "cutlist": {"version": 1, "width": 64, "height": 36, "shots": [
+            {"id": "a", "modality": "html_motion", "source_path": "frames", "frames": 1}
+        ]}
+    });
+    let preview =
+        |request: &serde_json::Value| dispatch_cinema_op("cinema_render_cutlist", request);
+    assert!(preview(&request)
+        .unwrap_err()
+        .contains("no readable frames"));
+
+    let plate = synthetic_moving_blob_frame(64, 36, 17.0, 23.0);
+    save_rgb_f32(&plate, &frames.join("00.png"), 90).unwrap();
+    let png = std::fs::read(frames.join("00.png")).unwrap();
+    let damaged = frames.join("01.png");
+    std::fs::write(&damaged, &png[..png.len() / 2]).unwrap();
+    assert_eq!(image::image_dimensions(&damaged).unwrap(), (64, 36));
+    for modality in ["frames", "html_motion", "video"] {
+        request["cutlist"]["shots"][0]["modality"] = json!(modality);
+        for output in [json!(null), json!(sheet)] {
+            request["sheet_out"] = output;
+            assert!(preview(&request).unwrap_err().contains("cannot open image"));
+        }
+    }
+    assert!(!sheet.exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn sheet_only_matches_full_render_at_odd_even_and_single_frame_midpoints() {
     let dir = temp_test_dir("sheet_midpoints");
     let sheet = dir.join("preview.png");

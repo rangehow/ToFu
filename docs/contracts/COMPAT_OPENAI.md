@@ -57,3 +57,10 @@ Settings → Extensions → Integrations & Dev (`frontend/src/features/settings/
 
 * `n > 1` is not fanned out locally; upstream support applies.
 * Cross-origin browser access requires opting in via `TOFU_CORS_ORIGINS`.
+
+A streaming request waits for an upstream success before committing the SSE
+response. If every route fails before that point, the client receives the
+ordinary HTTP error envelope. Upstream responses mapped to HTTP 502 expose
+the upstream status and omit the provider's private diagnostic text. Failover
+still classifies the original response internally. After the stream opens,
+provider error events use the selected dialect’s stream framing and a generic message.

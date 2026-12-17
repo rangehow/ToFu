@@ -2257,7 +2257,7 @@ fn public_compat_blocking_requires_provider_terminal_evidence() {
         ] {
             let body = |prompt| {
                 json!({
-                    "model": "off-1", "max_tokens": 64, "messages": [{"role": "user", "content": prompt}],
+                    "model": "gpt-4.1", "max_tokens": 64, "messages": [{"role": "user", "content": prompt}],
                 })
             };
             for prompt in ["provider error", "invalid JSON", partial] {
@@ -2472,9 +2472,23 @@ fn public_compat_sse_requires_provider_terminal_evidence() {
         }
         for mode in ["reject", "cut", "broken-transport", "error-event", "tool"] {
             let request = json!({
-                "model": "off-1", "max_tokens": 64, "stream": true,
+                "model": "gpt-4.1", "max_tokens": 64, "stream": true,
                 "messages": [{"role": "user", "content": format!("{dialect} {mode}")}],
             });
+            if mode == "reject" {
+                // No stream is committed until a route accepts the request.
+                let failure = app.request("POST", path, TOKEN, Some(request), 502);
+                assert_eq!(
+                    failure["error"]["type"],
+                    if dialect == "openai" {
+                        "upstream_error"
+                    } else {
+                        "api_error"
+                    }
+                );
+                assert!(!failure.to_string().contains(PRIVATE), "{failure}");
+                continue;
+            }
             let (task_id, mut stream) = open_completion_stream(&app, path, request);
             assert!(task_id.is_none());
             let mut body = String::new();
@@ -2517,7 +2531,7 @@ fn public_compat_sse_requires_provider_terminal_evidence() {
     );
 
     let request = json!({
-        "model": "off-1", "max_tokens": 64, "stream": true,
+        "model": "gpt-4.1", "max_tokens": 64, "stream": true,
         "messages": [{"role": "user", "content": "anthropic disconnect"}],
     });
     let (_, mut stream) = open_completion_stream(&app, "/v1/messages", request);

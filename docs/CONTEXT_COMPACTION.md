@@ -159,9 +159,12 @@ and session correctness:
   `ledger_ops::record_prefix_range` across all `CONVERSATION_SCOPED_NAMESPACES`
   (including the new O(1) `SUBFRAME_RECEIPT_NAMESPACE` point index). Dead
   `EPISODE_TERM_NAMESPACE` writes and per-append `CONVERSATION_SEARCH_DIRTY`
-  marks are removed; `tokenize` filters stopwords and splits budget fairly
-  between ASCII and CJK bigrams; `collect_passive_candidates` scans newest-first
-  via `entity_scan_reverse`; `SOFT_SEAL_MIN_GROUPS` is gated on
+  marks are removed. The passive recall index reads span text, tool names and
+  L1 arguments as separate borrowed fields. It filters stopwords and shares
+  unused slots between ASCII identifiers and non-ASCII bigrams. Once both
+  shares are full, later text cannot change the selected terms and is skipped.
+  `collect_passive_candidates` scans newest-first via `entity_scan_reverse`.
+  `SOFT_SEAL_MIN_GROUPS` is gated on
   `unsealed_tokens >= FALLBACK_EPISODE_ESTIMATE_TOKENS`; and
   `TransactionIrStep::TurnLedger` executes on the optimistic parallel lane.
 - **Single-authority runtime & process-wide pool:** `StorageLedgerPort` and

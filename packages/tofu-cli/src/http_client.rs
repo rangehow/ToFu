@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 use std::fmt;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_HEADER_OVERHEAD: usize = 32 * 1024;
@@ -496,6 +496,64 @@ impl<R: std::io::BufRead> Read for ChunkedBodyReader<R> {
     }
 }
 
+fn set_remaining_read_timeout(
+    reader: &mut std::io::BufReader<TcpStream>,
+    deadline: Instant,
+    phase: &str,
+) -> Result<(), HttpError> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(HttpError::Io(format!("SSE {phase} timed out")));
+    }
+    reader
+        .get_mut()
+        .set_read_timeout(Some(remaining))
+        .map_err(|err| HttpError::Io(err.to_string()))
+}
+
+fn read_line_before_deadline(
+    reader: &mut std::io::BufReader<TcpStream>,
+    deadline: Instant,
+    phase: &str,
+    out: &mut String,
+    remaining_bytes: &mut usize,
+) -> Result<usize, HttpError> {
+    use std::io::BufRead;
+
+    let mut raw = Vec::new();
+    loop {
+        if reader.buffer().is_empty() {
+            set_remaining_read_timeout(reader, deadline, phase)?;
+        }
+        let available = match reader.fill_buf() {
+            Ok(buf) => buf,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(HttpError::Io(err.to_string())),
+        };
+        if available.is_empty() {
+            break;
+        }
+        let newline = available.iter().position(|&b| b == b'\n');
+        let take = newline.map_or(available.len(), |idx| idx + 1);
+        if take > *remaining_bytes {
+            return Err(HttpError::Protocol(format!(
+                "SSE response headers exceed {MAX_HEADER_OVERHEAD} bytes"
+            )));
+        }
+        raw.extend_from_slice(&available[..take]);
+        *remaining_bytes -= take;
+        reader.consume(take);
+        if newline.is_some() {
+            break;
+        }
+    }
+    let len = raw.len();
+    let text = String::from_utf8(raw)
+        .map_err(|_| HttpError::Protocol("SSE response header is not valid UTF-8".into()))?;
+    out.push_str(&text);
+    Ok(len)
+}
+
 /// Stream Server-Sent Events (`text/event-stream`) line-by-line over loopback HTTP/1.1
 /// with transparent `Transfer-Encoding: chunked` support and zero whole-stream buffering.
 ///
@@ -511,12 +569,19 @@ pub fn stream_sse(
 ) -> Result<(), HttpError> {
     use std::io::{BufRead, BufReader};
 
-    let connect_dur = Duration::from_secs_f64(connect_timeout_secs.clamp(0.1, 300.0));
+    let clamped_secs = if connect_timeout_secs.is_finite() {
+        connect_timeout_secs.clamp(0.1, 300.0)
+    } else {
+        0.1
+    };
+    let connect_dur = Duration::from_secs_f64(clamped_secs);
     let mut stream = connect_host(host, port, connect_dur)?;
     let _ = stream.set_nodelay(true);
     let _ = stream.set_write_timeout(Some(connect_dur));
-    // Streaming SSE stays open indefinitely between heartbeats.
-    let _ = stream.set_read_timeout(None);
+    let handshake_deadline = Instant::now() + connect_dur;
+    stream
+        .set_read_timeout(Some(connect_dur))
+        .map_err(|err| HttpError::Io(err.to_string()))?;
 
     let host_header = if host.contains(':') && !host.starts_with('[') {
         format!("[{host}]:{port}")
@@ -545,10 +610,15 @@ pub fn stream_sse(
         .map_err(|err| HttpError::Io(err.to_string()))?;
 
     let mut reader = BufReader::new(stream);
+    let mut header_budget = MAX_HEADER_OVERHEAD;
     let mut status_line = String::new();
-    reader
-        .read_line(&mut status_line)
-        .map_err(|err| HttpError::Io(err.to_string()))?;
+    read_line_before_deadline(
+        &mut reader,
+        handshake_deadline,
+        "handshake",
+        &mut status_line,
+        &mut header_budget,
+    )?;
     let status: u16 = status_line
         .split_whitespace()
         .nth(1)
@@ -556,12 +626,21 @@ pub fn stream_sse(
         .ok_or_else(|| HttpError::Protocol("SSE response missing HTTP status code".into()))?;
 
     let mut chunked = false;
+    let mut saw_terminator = false;
     loop {
         let mut line = String::new();
-        let n = reader
-            .read_line(&mut line)
-            .map_err(|err| HttpError::Io(err.to_string()))?;
-        if n == 0 || line == "\r\n" || line == "\n" {
+        let n = read_line_before_deadline(
+            &mut reader,
+            handshake_deadline,
+            "handshake",
+            &mut line,
+            &mut header_budget,
+        )?;
+        if n == 0 {
+            break;
+        }
+        if line == "\r\n" || line == "\n" {
+            saw_terminator = true;
             break;
         }
         if let Some((name, val)) = line.split_once(':') {
@@ -572,15 +651,45 @@ pub fn stream_sse(
             }
         }
     }
+    if !saw_terminator {
+        return Err(HttpError::Protocol(
+            "SSE response ended before header terminator".into(),
+        ));
+    }
 
     if !(200..300).contains(&status) {
-        let mut err_body = String::new();
-        let _ = reader.read_to_string(&mut err_body);
+        let mut raw_body = Vec::new();
+        while raw_body.len() < MAX_RESPONSE_BYTES {
+            if reader.buffer().is_empty()
+                && set_remaining_read_timeout(&mut reader, handshake_deadline, "error body")
+                    .is_err()
+            {
+                break;
+            }
+            match reader.fill_buf() {
+                Ok([]) => break,
+                Ok(buf) => {
+                    let take = buf.len().min(MAX_RESPONSE_BYTES - raw_body.len());
+                    raw_body.extend_from_slice(&buf[..take]);
+                    reader.consume(take);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        let err_body = String::from_utf8_lossy(&raw_body);
         return Err(HttpError::Protocol(format!(
             "HTTP {status}: {}",
             err_body.trim()
         )));
     }
+
+    // Streaming SSE stays open indefinitely between heartbeats once the
+    // HTTP handshake completes with a 2xx status.
+    reader
+        .get_mut()
+        .set_read_timeout(None)
+        .map_err(|err| HttpError::Io(err.to_string()))?;
 
     let mut line_reader: Box<dyn BufRead> = if chunked {
         Box::new(BufReader::new(ChunkedBodyReader::new(reader)))
@@ -721,6 +830,123 @@ mod tests {
         assert_eq!(
             resp.json["payload"].as_str().unwrap().len(),
             MAX_RESPONSE_BYTES + 65_536
+        );
+    }
+
+    #[test]
+    fn stream_sse_times_out_when_handshake_stalls_or_trickles() {
+        use std::sync::mpsc;
+
+        // 1. Silent server never sends headers.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut req = [0u8; 512];
+            let _ = stream.read(&mut req);
+            let _ = done_rx.recv_timeout(Duration::from_secs(5));
+        });
+        let started = Instant::now();
+        let err = stream_sse("127.0.0.1", port, "/events", &[], 0.2, |_, _| true)
+            .expect_err("stalled SSE handshake must fail");
+        let elapsed = started.elapsed();
+        let _ = done_tx.send(());
+        handle.join().unwrap();
+        assert!(matches!(err, HttpError::Io(_)), "unexpected error: {err:?}");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "handshake timeout took too long: {elapsed:?}"
+        );
+
+        // 2. Trickle server sends one header byte at a time without terminating.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (stop_tx, stop_rx) = mpsc::channel::<()>();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut req = [0u8; 512];
+            let _ = stream.read(&mut req);
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\n");
+            let _ = stream.flush();
+            while stop_rx.recv_timeout(Duration::from_millis(40)).is_err() {
+                if stream.write_all(b"X").is_err() {
+                    break;
+                }
+                let _ = stream.flush();
+            }
+        });
+        let started = Instant::now();
+        let err = stream_sse("127.0.0.1", port, "/events", &[], 0.2, |_, _| true)
+            .expect_err("trickling SSE handshake must hit overall deadline");
+        let elapsed = started.elapsed();
+        let _ = stop_tx.send(());
+        handle.join().unwrap();
+        assert!(matches!(err, HttpError::Io(_)), "unexpected error: {err:?}");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "trickle handshake took too long: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn stream_sse_bounds_non_2xx_error_body_and_streams_after_200_headers() {
+        use std::sync::mpsc;
+
+        // 1. Non-2xx response with stalled body returns promptly with status.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut req = [0u8; 512];
+            let _ = stream.read(&mut req);
+            let _ = stream.write_all(b"HTTP/1.1 503 Service Unavailable\r\n\r\noverloaded");
+            let _ = stream.flush();
+            let _ = done_rx.recv_timeout(Duration::from_secs(5));
+        });
+        let started = Instant::now();
+        let err = stream_sse("127.0.0.1", port, "/events", &[], 0.2, |_, _| true)
+            .expect_err("503 must return protocol error");
+        let elapsed = started.elapsed();
+        let _ = done_tx.send(());
+        handle.join().unwrap();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "non-2xx error body took too long: {elapsed:?}"
+        );
+        assert!(
+            matches!(&err, HttpError::Protocol(msg) if msg.contains("HTTP 503") && msg.contains("overloaded")),
+            "unexpected error: {err:?}"
+        );
+
+        // 2. Once 200 headers arrive, the read timeout is cleared so a delayed event succeeds.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut req = [0u8; 512];
+            let _ = stream.read(&mut req);
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n")
+                .unwrap();
+            stream.flush().unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+            stream
+                .write_all(b"event: ready\ndata: {\"ok\":true}\n\n")
+                .unwrap();
+            stream.flush().unwrap();
+        });
+        let mut received = Vec::new();
+        stream_sse("127.0.0.1", port, "/events", &[], 0.15, |ev, data| {
+            received.push((ev.to_owned(), data.to_owned()));
+            false
+        })
+        .expect("SSE event after delayed heartbeat must succeed");
+        handle.join().unwrap();
+        assert_eq!(
+            received,
+            vec![("ready".to_owned(), "{\"ok\":true}".to_owned())]
         );
     }
 }

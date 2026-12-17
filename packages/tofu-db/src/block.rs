@@ -270,6 +270,9 @@ pub(crate) mod packed_filter_counters {
 /// and verified, so an unlocated ID is in no catalogued segment.
 #[derive(Default)]
 pub(crate) struct CarriedRecoveryLookup {
+    /// Reused only during this open. The envelope bounds one carried
+    /// payload independently of the number of records in the WAL.
+    hash_input: Vec<u8>,
     locations: BTreeMap<BlockId, (Option<(PayloadSegmentReference, u32)>, bool)>,
     complete: bool,
     /// The persisted recovery witness matched CONTROL's payload manifest:
@@ -285,6 +288,15 @@ pub(crate) struct CarriedRecoveryLookup {
 }
 
 impl CarriedRecoveryLookup {
+    fn carried_id(&mut self, payload: &[u8]) -> BlockId {
+        // A single contiguous hash lets BLAKE3 process independent chunks
+        // together, even though the domain is shorter than one chunk.
+        self.hash_input.clear();
+        self.hash_input.extend_from_slice(BlockId::DOMAIN);
+        self.hash_input.extend_from_slice(payload);
+        BlockId(*blake3::hash(&self.hash_input).as_bytes())
+    }
+
     pub(crate) fn is_witnessed(&self) -> bool {
         self.witnessed
     }
@@ -353,9 +365,11 @@ impl fmt::Debug for BlockId {
 }
 
 impl BlockId {
+    const DOMAIN: &'static [u8] = b"tofu-db:block:v1\0";
+
     pub fn for_payload(payload: &[u8]) -> Self {
         let mut hasher = blake3::Hasher::new();
-        hasher.update(b"tofu-db:block:v1\0");
+        hasher.update(Self::DOMAIN);
         hasher.update(payload);
         Self(*hasher.finalize().as_bytes())
     }
@@ -735,12 +749,14 @@ impl PendingBlocks {
         self.staged_order.remove(&id);
     }
 
-    fn insert_staged(&mut self, id: BlockId, payload: Arc<Vec<u8>>) -> bool {
-        if self.payloads.contains_key(&id) {
+    fn insert_staged(&mut self, id: BlockId, payload: DeferredBlockInput<'_>) -> bool {
+        // The same carried content may occur in many records. Let the
+        // pending map itself deduplicate before taking ownership of bytes.
+        let std::collections::btree_map::Entry::Vacant(slot) = self.payloads.entry(id) else {
             return false;
-        }
+        };
         self.staged_bytes = self.staged_bytes.saturating_add(payload.len() as u64);
-        self.payloads.insert(id, payload);
+        slot.insert(payload.into_shared());
         self.next_stage_seq = self.next_stage_seq.wrapping_add(1);
         self.staged_order.entry(id).or_insert(self.next_stage_seq);
         true
@@ -2935,6 +2951,7 @@ impl BlockStore {
         should_stop: &dyn Fn() -> bool,
     ) -> io::Result<CarriedRecoveryLookup> {
         let mut lookup = CarriedRecoveryLookup {
+            hash_input: Vec::new(),
             locations: ids.into_iter().map(|id| (id, (None, false))).collect(),
             complete: true,
             witnessed: false,
@@ -3043,6 +3060,7 @@ impl BlockStore {
         ids: BTreeSet<BlockId>,
     ) -> CarriedRecoveryLookup {
         CarriedRecoveryLookup {
+            hash_input: Vec::new(),
             locations: ids.into_iter().map(|id| (id, (None, false))).collect(),
             complete: false,
             witnessed: true,
@@ -3087,7 +3105,7 @@ impl BlockStore {
         payload: &[u8],
         lookup: &mut CarriedRecoveryLookup,
     ) -> io::Result<BlockId> {
-        let id = BlockId::for_payload(payload);
+        let id = lookup.carried_id(payload);
         // This proof is scoped to the exclusive open and to content bytes,
         // including verified historical copies. Check it before consulting
         // history: that lookup can read cold routing pages and source files.
@@ -3234,7 +3252,7 @@ impl BlockStore {
             return Ok(());
         }
         let payload_len = payload.len();
-        if pending.insert_staged(id, payload.into_shared()) {
+        if pending.insert_staged(id, payload) {
             self.sync_pending_count(&pending);
             self.blocks_staged.fetch_add(1, Ordering::Relaxed);
             self.bytes_staged.fetch_add(

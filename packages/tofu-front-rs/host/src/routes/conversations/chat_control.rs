@@ -784,6 +784,9 @@ fn autopilot_identity_contract(
     })
 }
 
+/// Creates missing managed workspace directories beneath `root`.
+/// Performs blocking `std::fs` calls and must only run inside `crate::spawn_blocking`
+/// (invoked from `handle_autopilot_kick`'s `spawn_blocking` closure below).
 fn ensure_autopilot_managed_dir(
     root: &std::path::Path,
     directory: &std::path::Path,
@@ -854,7 +857,7 @@ pub(super) async fn handle_autopilot_kick(
     let mut conv_payload = Map::new();
     conv_payload.insert("conv_id".to_owned(), Value::String(conv_id.clone()));
     conv_payload.insert("user_id".to_owned(), Value::from(owner_id));
-    conv_payload.insert("derive_messages".to_owned(), Value::Bool(true));
+    conv_payload.insert("derive_messages".to_owned(), Value::Bool(false));
     let conv_val = match routes.query("conversation.get", conv_payload).await {
         Ok(v) => v,
         Err(error) => {
@@ -869,12 +872,58 @@ pub(super) async fn handle_autopilot_kick(
             request_id,
         ));
     };
-    let messages = conv_obj
-        .get("messages")
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
-    if messages.is_empty() {
+    let metadata_count = conv_obj
+        .get("metadata")
+        .and_then(|m| m.get("msg_count").or_else(|| m.get("msgCount")))
+        .or_else(|| conv_obj.get("msgCount"))
+        .or_else(|| conv_obj.get("msg_count"))
+        .and_then(Value::as_u64);
+    let conversation_empty = match metadata_count {
+        Some(count) => count == 0,
+        None => {
+            let inline_non_empty = conv_obj
+                .get("messages")
+                .and_then(Value::as_array)
+                .is_some_and(|messages| !messages.is_empty());
+            if inline_non_empty {
+                false
+            } else {
+                // Fallback when a store omits `msg_count`: request a single-message
+                // window so emptiness is never misreported without an unwindowed read.
+                let mut probe_payload = Map::new();
+                probe_payload.insert("conv_id".to_owned(), Value::String(conv_id.clone()));
+                probe_payload.insert("user_id".to_owned(), Value::from(owner_id));
+                probe_payload.insert("derive_messages".to_owned(), Value::Bool(true));
+                probe_payload.insert("message_window".to_owned(), Value::from(1));
+                let probe_val = match routes.query("conversation.get", probe_payload).await {
+                    Ok(v) => v,
+                    Err(error) => {
+                        return Some(v4_storage_problem(method, &error, path, request_id, false));
+                    }
+                };
+                let Some(probe_obj) = probe_val.as_object() else {
+                    return Some(v4_conflict(
+                        method,
+                        "conversation_not_found",
+                        path,
+                        request_id,
+                    ));
+                };
+                let probe_count = probe_obj
+                    .get("metadata")
+                    .and_then(|m| m.get("msg_count").or_else(|| m.get("msgCount")))
+                    .or_else(|| probe_val.pointer("/message_page/total_count"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let probe_non_empty = probe_obj
+                    .get("messages")
+                    .and_then(Value::as_array)
+                    .is_some_and(|messages| !messages.is_empty());
+                probe_count == 0 && !probe_non_empty
+            }
+        }
+    };
+    if conversation_empty {
         return Some(v4_conflict(method, "conversation_empty", path, request_id));
     }
     if conversation_has_active_worker_job(routes, owner_id, &conv_id).await {
@@ -931,10 +980,7 @@ pub(super) async fn handle_autopilot_kick(
     let data_dir = routes.data_dir();
     let config_dir = routes.config_dir();
     let conv_id_clone = conv_id.clone();
-    let account_user_id = principal.account_user_id.clone();
-    let principal_tenant = principal.tenant_id.clone();
     let tenant_clone = tenant.clone();
-    let scopes: Vec<String> = principal.scopes.iter().cloned().collect();
     let has_conversations_scope = principal.has_scope("conversations");
     let has_admin_scope = principal.has_scope("admin");
 
@@ -990,36 +1036,27 @@ pub(super) async fn handle_autopilot_kick(
         for key in ["flowDefinition", "flowBuiltin", "flowId"] {
             config.remove(key);
         }
-        config.insert(
-            tofu_contracts::working_facts_records::ATTEMPT_SCOPE.to_owned(),
-            tofu_contracts::working_facts_records::capture_attempt_scope(
-                owner_id as u64,
-                principal_tenant.as_deref(),
-                &conv_id_clone,
-            ),
-        );
-        let subject_id = if account_user_id.is_empty() {
-            format!("user:{owner_id}")
-        } else {
-            account_user_id
-        };
-        let mut config = tofu_conversation_sync::execution_identity::capture_execution_identity(
-            autopilot_identity_contract(),
+        // Strip all reserved/attended-only identity keys so a synthetic autopilot
+        // continuation never inherits human attended execution authority (R9).
+        let mut config = tofu_conversation_sync::execution_identity::public_execution_fields(
             &config,
-            owner_id,
-            "user",
-            &subject_id,
-            tenant_clone.as_deref(),
-            &scopes,
-            tofu_conversation_sync::execution_identity::CapabilityIssuance::None,
-        )
-        .map_err(|_| {
-            (
-                StatusCode::SERVICE_UNAVAILABLE,
-                "execution_host_unavailable",
-                "Conversation execution scope is unavailable",
-            )
-        })?;
+            &autopilot_identity_contract().reserved_fields,
+        );
+        for key in RESERVED_EXECUTION_FIELDS {
+            config.remove(key);
+        }
+        for key in [
+            tofu_contracts::coordinator_report::ATTEMPT_SCOPE,
+            tofu_contracts::router_report_notice::ATTEMPT_DESTINATION,
+            tofu_contracts::working_facts_records::ATTEMPT_SCOPE,
+            "_automationAgentAttemptBinding",
+        ] {
+            config.remove(key);
+        }
+        config.insert(
+            "_turnPrincipalTenantId".to_owned(),
+            Value::String(tenant_clone.as_deref().unwrap_or("").to_owned()),
+        );
         if let Ok(root) = data_dir.canonicalize() {
             let tenant_root = root.join("conversation-tenants").join(
                 crate::routes::sha256_hex(tenant_clone.as_deref().unwrap_or_default().as_bytes()),
@@ -1083,16 +1120,16 @@ pub(super) async fn handle_autopilot_kick(
 
     let command_id =
         http_idempotency_command_id("autopilot.kick", owner_id, &conv_id, headers, request_id);
-    let dispatch_principal = config
-        .get("_conversationExecutionIdentity")
-        .and_then(|id| id.get("principal"))
-        .cloned()
-        .unwrap_or(Value::Null);
     let input_projection = json!({
         "role": "user",
         "content": AUTOPILOT_KICK_PROMPT,
         "timestamp": now_ms,
         "_msgId": command_id,
+        "_isVirtualUser": true,
+        "origin": {
+            "blockId": "origin",
+            "initiator": "autopilot",
+        },
         "autopilotKick": true,
     });
     let mut pair_payload = Map::new();
@@ -1100,7 +1137,10 @@ pub(super) async fn handle_autopilot_kick(
     pair_payload.insert("user_id".to_owned(), Value::from(owner_id));
     pair_payload.insert("command_id".to_owned(), Value::String(command_id.clone()));
     pair_payload.insert("lane_id".to_owned(), Value::String("main".to_owned()));
-    pair_payload.insert("input_actor".to_owned(), Value::String("human".to_owned()));
+    pair_payload.insert(
+        "input_actor".to_owned(),
+        Value::String("virtual_user".to_owned()),
+    );
     pair_payload.insert("input_kind".to_owned(), Value::String("input".to_owned()));
     pair_payload.insert(
         "output_actor".to_owned(),
@@ -1110,13 +1150,14 @@ pub(super) async fn handle_autopilot_kick(
     pair_payload.insert("input_projection".to_owned(), input_projection);
     pair_payload.insert(
         "dispatch_mode".to_owned(),
-        Value::String("conversation_executor".to_owned()),
+        Value::String(
+            tofu_contracts::conversation_dispatch::CONVERSATION_EXECUTOR_DISPATCH_MODE.to_owned(),
+        ),
     );
     pair_payload.insert("dispatch_worker".to_owned(), Value::Bool(true));
     pair_payload.insert("require_new_conversation".to_owned(), Value::Bool(false));
     pair_payload.insert("require_lane_idle".to_owned(), Value::Bool(true));
     pair_payload.insert("reject_if_human_queued".to_owned(), Value::Bool(true));
-    pair_payload.insert("dispatch_principal".to_owned(), dispatch_principal);
     if let Some(rev) = expected_revision {
         pair_payload.insert(
             "expected_conversation_revision".to_owned(),
@@ -1784,6 +1825,8 @@ mod tests {
         conversations: Map<String, Value>,
         active_jobs: Vec<Value>,
         tenant: u64,
+        strip_messages_when_underived: bool,
+        queries: Mutex<Vec<(String, Map<String, Value>)>>,
         writes: Mutex<Vec<(String, String, Map<String, Value>)>>,
     }
 
@@ -1797,10 +1840,44 @@ mod tests {
             operation: &str,
             payload: &Map<String, Value>,
         ) -> Result<Value, RouteStorageError> {
+            self.queries
+                .lock()
+                .unwrap()
+                .push((operation.to_owned(), payload.clone()));
             match operation {
                 "conversation.get" => {
+                    let derive = payload
+                        .get("derive_messages")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true);
+                    let window = payload
+                        .get("message_window")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    if derive && window == 0 {
+                        return Err(RouteStorageError::new(
+                            "database_resource_exhausted",
+                            "unwindowed derive_messages: true is forbidden",
+                            false,
+                            None,
+                            None,
+                        ));
+                    }
                     let cid = payload.get("conv_id").and_then(Value::as_str).unwrap_or("");
-                    Ok(self.conversations.get(cid).cloned().unwrap_or(Value::Null))
+                    let mut doc = self.conversations.get(cid).cloned().unwrap_or(Value::Null);
+                    if let Some(obj) = doc.as_object_mut() {
+                        if !derive && self.strip_messages_when_underived {
+                            obj.insert("messages".to_owned(), json!([]));
+                        } else if derive && window > 0 {
+                            if let Some(msgs) =
+                                obj.get_mut("messages").and_then(Value::as_array_mut)
+                            {
+                                let keep = msgs.len().saturating_sub(window as usize);
+                                msgs.drain(..keep);
+                            }
+                        }
+                    }
+                    Ok(doc)
                 }
                 "worker_job.active.list" => Ok(Value::Array(self.active_jobs.clone())),
                 other => panic!("unexpected query {other}"),
@@ -1875,14 +1952,21 @@ mod tests {
         conversations.insert(
             "conv-idle".to_owned(),
             json!({
-                "metadata": {"rev": 5, "settings": {"model": "mock-model"}},
+                "metadata": {"rev": 5, "msg_count": 1, "settings": {"model": "mock-model"}},
                 "messages": [{"role": "user", "content": "Finish the report"}],
+            }),
+        );
+        conversations.insert(
+            "conv-no-count".to_owned(),
+            json!({
+                "metadata": {"rev": 3, "settings": {"model": "mock-model", "planMode": true}},
+                "messages": [{"role": "user", "content": "Legacy row without msg_count"}],
             }),
         );
         conversations.insert(
             "conv-empty".to_owned(),
             json!({
-                "metadata": {"rev": 1, "settings": {"model": "mock-model"}},
+                "metadata": {"rev": 1, "msg_count": 0, "settings": {"model": "mock-model"}},
                 "messages": [],
             }),
         );
@@ -1891,13 +1975,36 @@ mod tests {
             conversations: conversations.clone(),
             active_jobs: Vec::new(),
             tenant: 37,
+            strip_messages_when_underived: true,
+            queries: Mutex::default(),
             writes: Mutex::default(),
         });
         let routes = NativeRoutes::with_store(store.clone()).with_data_dir(data_dir.path());
 
-        let (status, body) = post_kick(&routes, json!({"convId": "conv-idle"})).await;
+        let (status, body) = post_kick(
+            &routes,
+            json!({
+                "convId": "conv-idle",
+                "config": {
+                    "planMode": true,
+                    "_conversationExecutionIdentity": {"attended": true},
+                    "_coordinatorReportScope": {"owner": 7},
+                }
+            }),
+        )
+        .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["data"]["taskId"], "conversation-attempt:att-kick-1");
+        {
+            let queries = store.queries.lock().unwrap();
+            let conv_reads: Vec<_> = queries
+                .iter()
+                .filter(|(op, _)| op == "conversation.get")
+                .collect();
+            assert_eq!(conv_reads.len(), 1, "msg_count avoids a second read");
+            assert_eq!(conv_reads[0].1.get("derive_messages"), Some(&json!(false)));
+            assert!(conv_reads[0].1.get("message_window").is_none());
+        }
         {
             let writes = store.writes.lock().unwrap();
             assert_eq!(writes.len(), 1);
@@ -1906,17 +2013,63 @@ mod tests {
             let payload = &writes[0].2;
             assert_eq!(payload["conversation_id"], "conv-idle");
             assert_eq!(payload["user_id"], 7);
+            assert_eq!(payload["input_actor"], "virtual_user");
             assert_eq!(payload["dispatch_worker"], true);
             assert_eq!(payload["dispatch_mode"], "conversation_executor");
             assert_eq!(payload["expected_conversation_revision"], 5);
+            assert!(payload.get("dispatch_principal").is_none());
+            assert!(payload.get("queue_binding").is_none());
             assert_eq!(payload["config"]["autopilot"], true);
+            assert_eq!(payload["config"]["planMode"], false);
+            assert_eq!(payload["config"]["_turnPrincipalTenantId"], "37");
+            assert!(payload["config"]
+                .get("_conversationExecutionIdentity")
+                .is_none());
+            assert!(payload["config"]
+                .get(tofu_contracts::coordinator_report::ATTEMPT_SCOPE)
+                .is_none());
+            assert!(payload["config"]
+                .get(tofu_contracts::working_facts_records::ATTEMPT_SCOPE)
+                .is_none());
+            assert_eq!(payload["input_projection"]["_isVirtualUser"], true);
+            let origin = payload["input_projection"]["origin"]
+                .as_object()
+                .expect("origin object");
             assert_eq!(
-                payload["config"]["_conversationExecutionIdentity"]["principal"],
-                payload["dispatch_principal"]
+                origin,
+                json!({"blockId": "origin", "initiator": "autopilot"})
+                    .as_object()
+                    .unwrap()
             );
+            assert!(origin.keys().all(|k| {
+                tofu_contracts::turn_steer::VALID_ORIGIN_FIELDS.contains(&k.as_str())
+            }));
+            assert!(tofu_contracts::turn_steer::VALID_ORIGIN_INITIATORS
+                .contains(&origin["initiator"].as_str().unwrap()));
             assert!(payload["input_projection"]["content"]
                 .as_str()
                 .is_some_and(|s| !s.trim().is_empty()));
+        }
+
+        // Missing `msg_count` falls back to a bounded `message_window: 1` probe
+        // (never false-empty, never unwindowed) and clears stored `planMode: true`.
+        let (status, legacy_body) = post_kick(&routes, json!({"convId": "conv-no-count"})).await;
+        assert_eq!(status, StatusCode::OK, "{legacy_body}");
+        {
+            let queries = store.queries.lock().unwrap();
+            let probe = queries
+                .iter()
+                .filter(|(op, p)| {
+                    op == "conversation.get" && p.get("conv_id") == Some(&json!("conv-no-count"))
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(probe.len(), 2);
+            assert_eq!(probe[0].1.get("derive_messages"), Some(&json!(false)));
+            assert_eq!(probe[1].1.get("derive_messages"), Some(&json!(true)));
+            assert_eq!(probe[1].1.get("message_window"), Some(&json!(1)));
+            let writes = store.writes.lock().unwrap();
+            assert_eq!(writes[1].2["config"]["planMode"], false);
+            assert_eq!(writes[1].2["input_actor"], "virtual_user");
         }
 
         // Empty conversation -> 409 conversation_empty.
@@ -1929,6 +2082,8 @@ mod tests {
             conversations,
             active_jobs: vec![json!({"userId": 7, "conversationId": "conv-idle"})],
             tenant: 37,
+            strip_messages_when_underived: true,
+            queries: Mutex::default(),
             writes: Mutex::default(),
         });
         let busy_routes =

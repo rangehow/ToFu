@@ -15,12 +15,13 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, HashMap};
+use std::io::Write;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 mod builtins;
 use builtins::{JsDate, JsSet};
-use regex::RegexBuilder;
+use regex::{Captures, Regex, RegexBuilder};
 use serde_json::{json, Map, Value};
 
 use crate::tools_catalog::json_exact::{parse_exact_json, ExactJson};
@@ -553,6 +554,139 @@ impl JsValue {
             _ => false,
         }
     }
+
+    fn accumulate_bytes(&self, limit: usize, total: &mut usize) -> bool {
+        if *total > limit {
+            return false;
+        }
+        let slot_size = std::mem::size_of::<Self>();
+        let key_size = std::mem::size_of::<String>();
+        let mut stack = vec![self];
+        while let Some(val) = stack.pop() {
+            if !add_within(total, slot_size, limit) {
+                return false;
+            }
+            match val {
+                Self::String(s) => {
+                    if !add_within(total, s.len(), limit) {
+                        return false;
+                    }
+                }
+                Self::Array(items) => {
+                    if items
+                        .len()
+                        .checked_mul(slot_size)
+                        .is_none_or(|n| n > limit - *total)
+                    {
+                        return false;
+                    }
+                    stack.extend(items.iter());
+                }
+                Self::Object(map) => {
+                    if map
+                        .len()
+                        .checked_mul(slot_size)
+                        .is_none_or(|n| n > limit - *total)
+                    {
+                        return false;
+                    }
+                    for (k, v) in map {
+                        if !add_within(total, key_size, limit) || !add_within(total, k.len(), limit)
+                        {
+                            return false;
+                        }
+                        stack.push(v);
+                    }
+                }
+                Self::Set(set) => {
+                    if !set.accumulate_bytes(limit, total) {
+                        return false;
+                    }
+                }
+                Self::Function(f) => {
+                    if f.captured
+                        .len()
+                        .checked_mul(slot_size)
+                        .is_none_or(|n| n > limit - *total)
+                    {
+                        return false;
+                    }
+                    for (k, v) in &f.captured {
+                        if !add_within(total, key_size, limit) || !add_within(total, k.len(), limit)
+                        {
+                            return false;
+                        }
+                        stack.push(v);
+                    }
+                }
+                _ => {}
+            }
+        }
+        true
+    }
+}
+
+fn add_within(total: &mut usize, add: usize, limit: usize) -> bool {
+    match total.checked_add(add) {
+        Some(next) if next <= limit => {
+            *total = next;
+            true
+        }
+        _ => false,
+    }
+}
+
+fn object_map_bytes(
+    map: &BTreeMap<String, JsValue>,
+    skip_key: Option<&str>,
+    limit: usize,
+) -> Option<usize> {
+    let key_size = std::mem::size_of::<String>();
+    let mut total = 0usize;
+    for (k, v) in map {
+        if skip_key == Some(k.as_str()) {
+            continue;
+        }
+        if !add_within(&mut total, key_size, limit)
+            || !add_within(&mut total, k.len(), limit)
+            || !v.accumulate_bytes(limit, &mut total)
+        {
+            return None;
+        }
+    }
+    Some(total)
+}
+
+fn check_object_entry(
+    map: &BTreeMap<String, JsValue>,
+    key: &str,
+    val: &JsValue,
+    total: &mut usize,
+    limit: usize,
+) -> bool {
+    let key_size = std::mem::size_of::<String>();
+    let mut candidate = *total;
+    if add_within(&mut candidate, key_size, limit)
+        && add_within(&mut candidate, key.len(), limit)
+        && val.accumulate_bytes(limit, &mut candidate)
+    {
+        *total = candidate;
+        return true;
+    }
+    if !map.contains_key(key) {
+        return false;
+    }
+    let Some(mut fresh) = object_map_bytes(map, Some(key), limit) else {
+        return false;
+    };
+    if !add_within(&mut fresh, key_size, limit)
+        || !add_within(&mut fresh, key.len(), limit)
+        || !val.accumulate_bytes(limit, &mut fresh)
+    {
+        return false;
+    }
+    *total = fresh;
+    true
 }
 
 // ── Lexer ────────────────────────────────────────────────────────────────────
@@ -1126,6 +1260,12 @@ enum Stmt {
 }
 
 #[derive(Debug, Clone)]
+enum ParsedTemplatePart {
+    Literal(String),
+    Expr(Expr),
+}
+
+#[derive(Debug, Clone)]
 enum Expr {
     Undefined,
     Null,
@@ -1133,7 +1273,7 @@ enum Expr {
     Number(f64),
     BigInt(i128),
     Str(String),
-    Template(Vec<TemplatePart>),
+    Template(Vec<ParsedTemplatePart>),
     Regex(String, String),
     Ident(String),
     Array(Vec<ArrayItem>),
@@ -1239,11 +1379,35 @@ enum AssignOp {
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
+    depth: usize,
 }
 
 impl Parser {
     fn new(tokens: Vec<Token>) -> Self {
-        Self { tokens, pos: 0 }
+        Self::with_depth(tokens, 0)
+    }
+
+    fn with_depth(tokens: Vec<Token>, depth: usize) -> Self {
+        Self {
+            tokens,
+            pos: 0,
+            depth,
+        }
+    }
+
+    fn guard_depth<T>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<T, String>,
+    ) -> Result<T, String> {
+        if self.depth >= PTC_MAX_CALL_DEPTH {
+            return Err(format!(
+                "SyntaxError: maximum nesting depth exceeded ({PTC_MAX_CALL_DEPTH})"
+            ));
+        }
+        self.depth += 1;
+        let res = f(self);
+        self.depth -= 1;
+        res
     }
 
     fn peek(&self) -> &Token {
@@ -1384,6 +1548,10 @@ impl Parser {
     }
 
     fn parse_stmt(&mut self) -> Result<Stmt, String> {
+        self.guard_depth(Self::parse_stmt_inner)
+    }
+
+    fn parse_stmt_inner(&mut self) -> Result<Stmt, String> {
         if self.is_kw("import") || self.is_kw("export") {
             return Err(
                 "SecurityError: import/export statements are disallowed in PTC sandbox".into(),
@@ -1604,6 +1772,10 @@ impl Parser {
     }
 
     fn parse_assign(&mut self) -> Result<Expr, String> {
+        self.guard_depth(Self::parse_assign_inner)
+    }
+
+    fn parse_assign_inner(&mut self) -> Result<Expr, String> {
         if let Some(arrow) = self.try_parse_arrow()? {
             return Ok(arrow);
         }
@@ -1772,7 +1944,7 @@ impl Parser {
         let left = self.parse_unary()?;
         if matches!(self.peek(), Token::StarStar) {
             self.pos += 1;
-            let right = self.parse_power()?;
+            let right = self.guard_depth(Self::parse_power)?;
             return Ok(Expr::Binary {
                 op: BinOp::Pow,
                 left: Box::new(left),
@@ -1784,12 +1956,12 @@ impl Parser {
 
     fn parse_unary(&mut self) -> Result<Expr, String> {
         if self.eat_kw("await") {
-            return Ok(Expr::Await(Box::new(self.parse_unary()?)));
+            return Ok(Expr::Await(Box::new(self.guard_depth(Self::parse_unary)?)));
         }
         if self.eat_kw("typeof") {
             return Ok(Expr::Unary {
                 op: UnaryOp::Typeof,
-                expr: Box::new(self.parse_unary()?),
+                expr: Box::new(self.guard_depth(Self::parse_unary)?),
             });
         }
         if self.eat_kw("new") {
@@ -1800,21 +1972,21 @@ impl Parser {
                 self.pos += 1;
                 Ok(Expr::Unary {
                     op: UnaryOp::Neg,
-                    expr: Box::new(self.parse_unary()?),
+                    expr: Box::new(self.guard_depth(Self::parse_unary)?),
                 })
             }
             Token::Plus => {
                 self.pos += 1;
                 Ok(Expr::Unary {
                     op: UnaryOp::Pos,
-                    expr: Box::new(self.parse_unary()?),
+                    expr: Box::new(self.guard_depth(Self::parse_unary)?),
                 })
             }
             Token::Bang => {
                 self.pos += 1;
                 Ok(Expr::Unary {
                     op: UnaryOp::Not,
-                    expr: Box::new(self.parse_unary()?),
+                    expr: Box::new(self.guard_depth(Self::parse_unary)?),
                 })
             }
             _ => self.parse_postfix(false),
@@ -1909,7 +2081,20 @@ impl Parser {
             Token::Number(n) => Ok(Expr::Number(n)),
             Token::BigInt(b) => Ok(Expr::BigInt(b)),
             Token::Str(s) => Ok(Expr::Str(s)),
-            Token::Template(parts) => Ok(Expr::Template(parts)),
+            Token::Template(parts) => {
+                let mut parsed = Vec::with_capacity(parts.len());
+                for part in parts {
+                    match part {
+                        TemplatePart::Literal(s) => parsed.push(ParsedTemplatePart::Literal(s)),
+                        TemplatePart::Expr(src) => {
+                            let toks = tokenize(&src)?;
+                            let mut sub = Parser::with_depth(toks, self.depth);
+                            parsed.push(ParsedTemplatePart::Expr(sub.parse_expr()?));
+                        }
+                    }
+                }
+                Ok(Expr::Template(parsed))
+            }
             Token::Regex(p, f) => Ok(Expr::Regex(p, f)),
             Token::Ident(s) => match s.as_str() {
                 "true" => Ok(Expr::Bool(true)),
@@ -2021,6 +2206,8 @@ struct Vm<'a> {
     truncated_results: usize,
     child_receipts: Mutex<Vec<Value>>,
     kept: Vec<Value>,
+    kept_bytes: usize,
+    regex_cache: HashMap<(String, String), Regex>,
 }
 
 impl<'a> Vm<'a> {
@@ -2040,15 +2227,210 @@ impl<'a> Vm<'a> {
             truncated_results: 0,
             child_receipts: Mutex::new(Vec::new()),
             kept: Vec::new(),
+            kept_bytes: 0,
+            regex_cache: HashMap::new(),
         }
     }
 
     fn tick(&mut self) -> EvalResult<()> {
-        self.steps += 1;
-        if self.steps > PTC_MAX_STEPS {
+        self.charge_steps(1)
+    }
+
+    fn charge_steps(&mut self, count: usize) -> EvalResult<()> {
+        let next = self.steps.saturating_add(count);
+        if next > PTC_MAX_STEPS {
+            self.steps = PTC_MAX_STEPS.saturating_add(1);
             return Err(EvalSignal::Fatal(format!(
                 "PTC sandbox step ceiling exceeded ({PTC_MAX_STEPS} steps)"
             )));
+        }
+        self.steps = next;
+        Ok(())
+    }
+
+    fn max_value_bytes(&self) -> usize {
+        self.output_bytes.saturating_add(PTC_MAX_RESULT_BYTES)
+    }
+
+    fn range_error(&self, op: &str) -> EvalSignal {
+        EvalSignal::Throw(JsValue::String(format!(
+            "RangeError: {op} exceeds PTC sandbox size limit ({} bytes)",
+            self.max_value_bytes()
+        )))
+    }
+
+    fn check_byte_ceiling(&self, bytes: usize, op: &str) -> EvalResult<()> {
+        if bytes > self.max_value_bytes() {
+            return Err(self.range_error(op));
+        }
+        Ok(())
+    }
+
+    fn add_value_bytes(&self, val: &JsValue, total: &mut usize, op: &str) -> EvalResult<()> {
+        if !val.accumulate_bytes(self.max_value_bytes(), total) {
+            return Err(self.range_error(op));
+        }
+        Ok(())
+    }
+
+    fn check_value_bytes_iter<'b>(
+        &self,
+        values: impl IntoIterator<Item = &'b JsValue>,
+        op: &str,
+    ) -> EvalResult<()> {
+        let limit = self.max_value_bytes();
+        let mut total = 0usize;
+        for val in values {
+            if !val.accumulate_bytes(limit, &mut total) {
+                return Err(self.range_error(op));
+            }
+        }
+        Ok(())
+    }
+
+    fn push_bounded_str(&self, out: &mut String, piece: &str, op: &str) -> EvalResult<()> {
+        let next = out
+            .len()
+            .checked_add(piece.len())
+            .ok_or_else(|| self.range_error(op))?;
+        self.check_byte_ceiling(next, op)?;
+        out.push_str(piece);
+        Ok(())
+    }
+
+    fn append_js_string(&mut self, val: &JsValue, out: &mut String, op: &str) -> EvalResult<()> {
+        match val {
+            JsValue::String(s) => self.push_bounded_str(out, s, op),
+            JsValue::Array(items) => {
+                let sep_total = items.len().saturating_sub(1);
+                let next = out
+                    .len()
+                    .checked_add(sep_total)
+                    .ok_or_else(|| self.range_error(op))?;
+                self.check_byte_ceiling(next, op)?;
+                for (i, item) in items.iter().enumerate() {
+                    self.tick()?;
+                    if i > 0 {
+                        self.push_bounded_str(out, ",", op)?;
+                    }
+                    self.append_js_string(item, out, op)?;
+                }
+                Ok(())
+            }
+            other => self.push_bounded_str(out, &other.to_js_string(), op),
+        }
+    }
+
+    fn value_to_js_string(&mut self, val: &JsValue, op: &str) -> EvalResult<String> {
+        let mut out = String::new();
+        self.append_js_string(val, &mut out, op)?;
+        Ok(out)
+    }
+
+    fn concat_js_strings(&mut self, l: &JsValue, r: &JsValue, op: &str) -> EvalResult<String> {
+        if let (JsValue::String(ls), JsValue::String(rs)) = (l, r) {
+            let total = ls
+                .len()
+                .checked_add(rs.len())
+                .ok_or_else(|| self.range_error(op))?;
+            self.check_byte_ceiling(total, op)?;
+            let mut out = String::with_capacity(total);
+            out.push_str(ls);
+            out.push_str(rs);
+            return Ok(out);
+        }
+        let mut out = String::new();
+        self.append_js_string(l, &mut out, op)?;
+        self.append_js_string(r, &mut out, op)?;
+        Ok(out)
+    }
+
+    fn compile_regex(&mut self, pattern: &str, flags: &str) -> EvalResult<Regex> {
+        let key = (pattern.to_owned(), flags.to_owned());
+        if let Some(re) = self.regex_cache.get(&key) {
+            return Ok(re.clone());
+        }
+        let re = RegexBuilder::new(pattern)
+            .case_insensitive(flags.contains('i'))
+            .multi_line(flags.contains('m'))
+            .size_limit(PTC_MAX_RESULT_BYTES)
+            .dfa_size_limit(PTC_MAX_RESULT_BYTES)
+            .build()
+            .map_err(|e| EvalSignal::Throw(JsValue::String(e.to_string())))?;
+        self.regex_cache.insert(key, re.clone());
+        Ok(re)
+    }
+
+    fn expand_regex_replacement_bounded(
+        &self,
+        caps: &Captures<'_>,
+        repl: &str,
+        out: &mut String,
+        op: &str,
+    ) -> EvalResult<()> {
+        let bytes = repl.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let Some(rel_dollar) = bytes[i..].iter().position(|&b| b == b'$') else {
+                self.push_bounded_str(out, &repl[i..], op)?;
+                break;
+            };
+            let dollar = i + rel_dollar;
+            if dollar > i {
+                self.push_bounded_str(out, &repl[i..dollar], op)?;
+            }
+            if dollar + 1 >= bytes.len() {
+                self.push_bounded_str(out, "$", op)?;
+                break;
+            }
+            let next = bytes[dollar + 1];
+            if next == b'$' {
+                self.push_bounded_str(out, "$", op)?;
+                i = dollar + 2;
+                continue;
+            }
+            let (name, end) = if next == b'{' {
+                if let Some(rel_close) = bytes[dollar + 2..].iter().position(|&b| b == b'}') {
+                    let close = dollar + 2 + rel_close;
+                    let inner = &repl[dollar + 2..close];
+                    if !inner.is_empty()
+                        && inner
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                    {
+                        (inner, close + 1)
+                    } else {
+                        self.push_bounded_str(out, "$", op)?;
+                        i = dollar + 1;
+                        continue;
+                    }
+                } else {
+                    self.push_bounded_str(out, "$", op)?;
+                    i = dollar + 1;
+                    continue;
+                }
+            } else if next.is_ascii_alphanumeric() || next == b'_' {
+                let mut end = dollar + 2;
+                while end < bytes.len()
+                    && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_')
+                {
+                    end += 1;
+                }
+                (&repl[dollar + 1..end], end)
+            } else {
+                self.push_bounded_str(out, "$", op)?;
+                i = dollar + 1;
+                continue;
+            };
+            let matched = if name.bytes().all(|b| b.is_ascii_digit()) {
+                name.parse::<usize>().ok().and_then(|idx| caps.get(idx))
+            } else {
+                caps.name(name)
+            };
+            if let Some(m) = matched {
+                self.push_bounded_str(out, m.as_str(), op)?;
+            }
+            i = end;
         }
         Ok(())
     }
@@ -2236,6 +2618,23 @@ impl<'a> Vm<'a> {
                 is_in,
             } => {
                 let collection = self.eval_expr(iter)?;
+                if !*is_in {
+                    if let JsValue::String(s) = collection {
+                        for ch in s.chars() {
+                            self.tick()?;
+                            self.scopes.push(HashMap::new());
+                            self.bind_pattern(pattern, JsValue::String(ch.to_string()));
+                            let res = self.exec_stmt(body);
+                            self.scopes.pop();
+                            match res {
+                                Ok(()) | Err(EvalSignal::Continue) => {}
+                                Err(EvalSignal::Break) => break,
+                                Err(sig) => return Err(sig),
+                            }
+                        }
+                        return Ok(());
+                    }
+                }
                 let elements: Vec<JsValue> = if *is_in {
                     match collection {
                         JsValue::Object(m) => m.into_keys().map(JsValue::String).collect(),
@@ -2248,9 +2647,6 @@ impl<'a> Vm<'a> {
                     match collection {
                         JsValue::Array(a) => a,
                         JsValue::Set(set) => set.values(),
-                        JsValue::String(s) => {
-                            s.chars().map(|c| JsValue::String(c.to_string())).collect()
-                        }
                         _ => Vec::new(),
                     }
                 };
@@ -2353,13 +2749,12 @@ impl<'a> Vm<'a> {
                 let mut out = String::new();
                 for part in parts {
                     match part {
-                        TemplatePart::Literal(s) => out.push_str(s),
-                        TemplatePart::Expr(src) => {
-                            let toks = tokenize(src).map_err(EvalSignal::Fatal)?;
-                            let mut p = Parser::new(toks);
-                            let sub = p.parse_expr().map_err(EvalSignal::Fatal)?;
-                            let val = self.eval_expr(&sub)?;
-                            out.push_str(&val.to_js_string());
+                        ParsedTemplatePart::Literal(s) => {
+                            self.push_bounded_str(&mut out, s, "Template literal")?;
+                        }
+                        ParsedTemplatePart::Expr(sub) => {
+                            let val = self.eval_expr(sub)?;
+                            self.append_js_string(&val, &mut out, "Template literal")?;
                         }
                     }
                 }
@@ -2387,13 +2782,34 @@ impl<'a> Vm<'a> {
             }
             Expr::Array(items) => {
                 let mut out = Vec::with_capacity(items.len());
+                let mut total = 0usize;
                 for item in items {
                     match item {
-                        ArrayItem::Expr(e) => out.push(self.eval_expr(e)?),
+                        ArrayItem::Expr(e) => {
+                            let val = self.eval_expr(e)?;
+                            self.add_value_bytes(&val, &mut total, "Array literal")?;
+                            out.push(val);
+                        }
                         ArrayItem::Spread(e) => match self.eval_expr(e)? {
-                            JsValue::Array(a) => out.extend(a),
-                            JsValue::Set(set) => out.extend(set.values()),
-                            other => out.push(other),
+                            JsValue::Array(a) => {
+                                for val in a {
+                                    self.tick()?;
+                                    self.add_value_bytes(&val, &mut total, "Array spread")?;
+                                    out.push(val);
+                                }
+                            }
+                            JsValue::Set(set) => {
+                                set.for_each_value(|val| {
+                                    self.tick()?;
+                                    self.add_value_bytes(&val, &mut total, "Array spread")?;
+                                    out.push(val);
+                                    Ok(())
+                                })?;
+                            }
+                            other => {
+                                self.add_value_bytes(&other, &mut total, "Array spread")?;
+                                out.push(other);
+                            }
                         },
                     }
                 }
@@ -2401,15 +2817,26 @@ impl<'a> Vm<'a> {
             }
             Expr::Object(items) => {
                 let mut map = BTreeMap::new();
+                let limit = self.max_value_bytes();
+                let mut total = 0usize;
                 for item in items {
                     match item {
                         ObjectItem::Prop(k, e) => {
                             let v = self.eval_expr(e)?;
+                            if !check_object_entry(&map, k, &v, &mut total, limit) {
+                                return Err(self.range_error("Object literal"));
+                            }
                             map.insert(k.clone(), v);
                         }
                         ObjectItem::Spread(e) => {
                             if let JsValue::Object(src) = self.eval_expr(e)? {
-                                map.extend(src);
+                                for (k, v) in src {
+                                    self.tick()?;
+                                    if !check_object_entry(&map, &k, &v, &mut total, limit) {
+                                        return Err(self.range_error("Object spread"));
+                                    }
+                                    map.insert(k, v);
+                                }
                             }
                         }
                     }
@@ -2498,7 +2925,7 @@ impl<'a> Vm<'a> {
                             .iter()
                             .map(|arg| self.eval_expr(arg))
                             .collect::<EvalResult<Vec<_>>>()?;
-                        return builtins::construct(kind, args);
+                        return builtins::construct(kind, args, &mut || self.tick());
                     }
                 }
                 self.eval_call(callee, args)
@@ -2539,11 +2966,9 @@ impl<'a> Vm<'a> {
         let r = self.eval_expr(right_e)?;
         match op {
             BinOp::Add => match (&l, &r) {
-                (JsValue::String(_), _) | (_, JsValue::String(_)) => Ok(JsValue::String(format!(
-                    "{}{}",
-                    l.to_js_string(),
-                    r.to_js_string()
-                ))),
+                (JsValue::String(_), _) | (_, JsValue::String(_)) => Ok(JsValue::String(
+                    self.concat_js_strings(&l, &r, "String concatenation")?,
+                )),
                 (JsValue::BigInt(a), JsValue::BigInt(b)) => Ok(JsValue::BigInt(a.wrapping_add(*b))),
                 _ => Ok(JsValue::Number(l.to_number() + r.to_number())),
             },
@@ -2562,7 +2987,11 @@ impl<'a> Vm<'a> {
                             "Division by zero".into(),
                         )))
                     } else {
-                        Ok(JsValue::BigInt(a / b))
+                        a.checked_div(*b).map(JsValue::BigInt).ok_or_else(|| {
+                            EvalSignal::Throw(JsValue::String(
+                                "RangeError: BigInt division overflow".into(),
+                            ))
+                        })
                     }
                 }
                 _ => Ok(JsValue::Number(l.to_number() / r.to_number())),
@@ -2574,7 +3003,11 @@ impl<'a> Vm<'a> {
                             "Division by zero".into(),
                         )))
                     } else {
-                        Ok(JsValue::BigInt(a % b))
+                        a.checked_rem(*b).map(JsValue::BigInt).ok_or_else(|| {
+                            EvalSignal::Throw(JsValue::String(
+                                "RangeError: BigInt division overflow".into(),
+                            ))
+                        })
                     }
                 }
                 _ => Ok(JsValue::Number(l.to_number() % r.to_number())),
@@ -2700,22 +3133,19 @@ impl<'a> Vm<'a> {
         let (cur, location) = self.eval_location(target)?;
         let loc = location.ok_or_else(Self::invalid_target)?;
         let rhs = self.eval_expr(value)?;
-        let combine = |cur: JsValue, rhs: JsValue| -> JsValue {
-            match op {
-                AssignOp::Set => rhs,
-                AssignOp::Add => match (&cur, &rhs) {
-                    (JsValue::String(_), _) | (_, JsValue::String(_)) => {
-                        JsValue::String(format!("{}{}", cur.to_js_string(), rhs.to_js_string()))
-                    }
-                    (JsValue::BigInt(a), JsValue::BigInt(b)) => JsValue::BigInt(a.wrapping_add(*b)),
-                    _ => JsValue::Number(cur.to_number() + rhs.to_number()),
-                },
-                AssignOp::Sub => JsValue::Number(cur.to_number() - rhs.to_number()),
-                AssignOp::Mul => JsValue::Number(cur.to_number() * rhs.to_number()),
-                AssignOp::Div => JsValue::Number(cur.to_number() / rhs.to_number()),
-            }
+        let next = match op {
+            AssignOp::Set => rhs,
+            AssignOp::Add => match (&cur, &rhs) {
+                (JsValue::String(_), _) | (_, JsValue::String(_)) => {
+                    JsValue::String(self.concat_js_strings(&cur, &rhs, "String concatenation")?)
+                }
+                (JsValue::BigInt(a), JsValue::BigInt(b)) => JsValue::BigInt(a.wrapping_add(*b)),
+                _ => JsValue::Number(cur.to_number() + rhs.to_number()),
+            },
+            AssignOp::Sub => JsValue::Number(cur.to_number() - rhs.to_number()),
+            AssignOp::Mul => JsValue::Number(cur.to_number() * rhs.to_number()),
+            AssignOp::Div => JsValue::Number(cur.to_number() / rhs.to_number()),
         };
-        let next = combine(cur, rhs);
         self.write_location(&loc, next.clone())?;
         Ok((next, Some(loc)))
     }
@@ -2761,7 +3191,7 @@ impl<'a> Vm<'a> {
         self.host.on_child_start(name, args, idx);
         let outcome = self.host.invoke_tool(name, args, idx);
         self.host.on_child_finish(&outcome, idx);
-        self.output_bytes += outcome.output.len();
+        self.output_bytes = self.output_bytes.saturating_add(outcome.output.len());
         if !outcome.is_error {
             self.successful_tool_calls += 1;
         }
@@ -2859,7 +3289,7 @@ impl<'a> Vm<'a> {
             let base_idx = self
                 .child_calls_count
                 .fetch_add(pending_count, Ordering::SeqCst);
-            if base_idx + pending_count > PTC_MAX_CHILD_CALLS {
+            if base_idx.saturating_add(pending_count) > PTC_MAX_CHILD_CALLS {
                 return Err(EvalSignal::Fatal(format!(
                     "PTC child call limit exceeded (max {PTC_MAX_CHILD_CALLS} calls per program)"
                 )));
@@ -2883,22 +3313,33 @@ impl<'a> Vm<'a> {
                 let handles: Vec<_> = work
                     .into_iter()
                     .map(|(pos, name, args, mode, call_idx)| {
-                        s.spawn(move || {
-                            host.on_child_start(&name, &args, call_idx);
-                            let outcome = host.invoke_tool(&name, &args, call_idx);
+                        let task_name = name.clone();
+                        let handle = s.spawn(move || {
+                            host.on_child_start(&task_name, &args, call_idx);
+                            let outcome = host.invoke_tool(&task_name, &args, call_idx);
                             host.on_child_finish(&outcome, call_idx);
-                            (pos, mode, outcome)
-                        })
+                            outcome
+                        });
+                        (pos, name, mode, call_idx, handle)
                     })
                     .collect();
                 handles
                     .into_iter()
-                    .map(|h| h.join().expect("PTC parallel child thread panicked"))
+                    .map(|(pos, name, mode, call_idx, handle)| {
+                        let outcome = handle.join().unwrap_or_else(|_| PtcChildOutcome {
+                            call_id: format!("ptc-panic-{call_idx}"),
+                            name,
+                            output: "PTC parallel child thread panicked".into(),
+                            is_error: true,
+                            read_only: true,
+                        });
+                        (pos, mode, outcome)
+                    })
                     .collect()
             });
             let mut first_invoke_error: Option<String> = None;
             for (pos, mode, outcome) in results {
-                self.output_bytes += outcome.output.len();
+                self.output_bytes = self.output_bytes.saturating_add(outcome.output.len());
                 if !outcome.is_error {
                     self.successful_tool_calls += 1;
                 }
@@ -3034,9 +3475,11 @@ impl<'a> Vm<'a> {
             }
             match name.as_str() {
                 "String" => {
-                    return Ok(JsValue::String(
-                        args.first().map(JsValue::to_js_string).unwrap_or_default(),
-                    ));
+                    let s = match args.first() {
+                        Some(v) => self.value_to_js_string(v, "String")?,
+                        None => String::new(),
+                    };
+                    return Ok(JsValue::String(s));
                 }
                 "Number" => {
                     return Ok(JsValue::Number(
@@ -3208,12 +3651,25 @@ impl<'a> Vm<'a> {
                         .to_serde()
                         .map_err(|e| EvalSignal::Throw(JsValue::String(e)))?;
                     let indent = args.get(2).map(|v| v.to_number() as usize).unwrap_or(0);
-                    let s = if indent > 0 {
-                        serde_json::to_string_pretty(&json_v).unwrap_or_default()
-                    } else {
-                        serde_json::to_string(&json_v).unwrap_or_default()
+                    let mut writer = BoundedBytesWriter {
+                        buf: Vec::new(),
+                        limit: self.max_value_bytes(),
                     };
-                    Ok(JsValue::String(s))
+                    let write_res = if indent > 0 {
+                        serde_json::to_writer_pretty(&mut writer, &json_v)
+                    } else {
+                        serde_json::to_writer(&mut writer, &json_v)
+                    };
+                    match write_res {
+                        Ok(()) => {
+                            let s = String::from_utf8(writer.buf).map_err(|e| {
+                                EvalSignal::Fatal(format!("JSON.stringify UTF-8 error: {e}"))
+                            })?;
+                            Ok(JsValue::String(s))
+                        }
+                        Err(e) if e.is_io() => Err(self.range_error("JSON.stringify")),
+                        Err(_) => Ok(JsValue::String(String::new())),
+                    }
                 }
                 _ => Err(EvalSignal::Fatal(format!("JSON.{method} is not supported"))),
             },
@@ -3252,11 +3708,19 @@ impl<'a> Vm<'a> {
                 }
                 "fromEntries" => {
                     let mut out = BTreeMap::new();
+                    let limit = self.max_value_bytes();
+                    let mut total = 0usize;
                     if let Some(JsValue::Array(pairs)) = args.first() {
                         for pair in pairs {
+                            self.tick()?;
                             if let JsValue::Array(kv) = pair {
                                 if kv.len() >= 2 {
-                                    out.insert(kv[0].to_js_string(), kv[1].clone());
+                                    let key =
+                                        self.value_to_js_string(&kv[0], "Object.fromEntries")?;
+                                    if !check_object_entry(&out, &key, &kv[1], &mut total, limit) {
+                                        return Err(self.range_error("Object.fromEntries"));
+                                    }
+                                    out.insert(key, kv[1].clone());
                                 }
                             }
                         }
@@ -3268,9 +3732,20 @@ impl<'a> Vm<'a> {
                         Some(JsValue::Object(m)) => m.clone(),
                         _ => BTreeMap::new(),
                     };
+                    let limit = self.max_value_bytes();
+                    let mut total = if args.len() > 1 {
+                        object_map_bytes(&target, None, limit)
+                            .ok_or_else(|| self.range_error("Object.assign"))?
+                    } else {
+                        0
+                    };
                     for src in args.iter().skip(1) {
                         if let JsValue::Object(m) = src {
                             for (k, v) in m {
+                                self.tick()?;
+                                if !check_object_entry(&target, k, v, &mut total, limit) {
+                                    return Err(self.range_error("Object.assign"));
+                                }
                                 target.insert(k.clone(), v.clone());
                             }
                         }
@@ -3287,11 +3762,31 @@ impl<'a> Vm<'a> {
                     Some(JsValue::Array(_))
                 ))),
                 "from" => match args.first() {
-                    Some(JsValue::Set(set)) => Ok(JsValue::Array(set.values())),
-                    Some(JsValue::Array(a)) => Ok(JsValue::Array(a.clone())),
-                    Some(JsValue::String(s)) => Ok(JsValue::Array(
-                        s.chars().map(|c| JsValue::String(c.to_string())).collect(),
-                    )),
+                    Some(JsValue::Set(set)) => {
+                        let cap = set.len().min(PTC_MAX_STEPS.saturating_sub(self.steps));
+                        let mut out = Vec::with_capacity(cap);
+                        set.for_each_value(|v| {
+                            self.tick()?;
+                            out.push(v);
+                            Ok(())
+                        })?;
+                        Ok(JsValue::Array(out))
+                    }
+                    Some(JsValue::Array(a)) => {
+                        self.charge_steps(a.len())?;
+                        Ok(JsValue::Array(a.clone()))
+                    }
+                    Some(JsValue::String(s)) => {
+                        let mut out = Vec::new();
+                        let mut total = 0usize;
+                        for c in s.chars() {
+                            self.tick()?;
+                            let val = JsValue::String(c.to_string());
+                            self.add_value_bytes(&val, &mut total, "Array.from")?;
+                            out.push(val);
+                        }
+                        Ok(JsValue::Array(out))
+                    }
                     _ => Ok(JsValue::Array(Vec::new())),
                 },
                 _ => Err(EvalSignal::Fatal(format!(
@@ -3326,14 +3821,14 @@ impl<'a> Vm<'a> {
                         let Some(JsValue::Function(f)) = args.first() else {
                             return Err(EvalSignal::Fatal("Array.map requires a callback".into()));
                         };
-                        let mut out = Vec::with_capacity(arr.len());
+                        let cap = arr.len().min(PTC_MAX_STEPS.saturating_sub(self.steps));
+                        let mut out = Vec::with_capacity(cap);
+                        let mut total = 0usize;
                         for (i, item) in arr.iter().enumerate() {
-                            out.push(
-                                self.call_user_fn(
-                                    f,
-                                    vec![item.clone(), JsValue::Number(i as f64)],
-                                )?,
-                            );
+                            let mapped = self
+                                .call_user_fn(f, vec![item.clone(), JsValue::Number(i as f64)])?;
+                            self.add_value_bytes(&mapped, &mut total, "Array.map")?;
+                            out.push(mapped);
                         }
                         JsValue::Array(out)
                     }
@@ -3457,11 +3952,44 @@ impl<'a> Vm<'a> {
                         JsValue::Undefined
                     }
                     "flat" => {
-                        let mut out = Vec::new();
+                        let mut total_len = 0usize;
                         for item in &arr {
+                            let add = match item {
+                                JsValue::Array(inner) => inner.len(),
+                                _ => 1,
+                            };
+                            total_len = total_len
+                                .checked_add(add)
+                                .ok_or_else(|| self.range_error("Array.flat"))?;
+                        }
+                        let slot_bytes = total_len
+                            .checked_mul(std::mem::size_of::<JsValue>())
+                            .ok_or_else(|| self.range_error("Array.flat"))?;
+                        self.check_byte_ceiling(slot_bytes, "Array.flat")?;
+                        self.check_value_bytes_iter(
+                            arr.iter().flat_map(|item| match item {
+                                JsValue::Array(inner) => inner.as_slice(),
+                                other => std::slice::from_ref(other),
+                            }),
+                            "Array.flat",
+                        )?;
+                        let cap = total_len.min(PTC_MAX_STEPS.saturating_sub(self.steps));
+                        let mut out = Vec::with_capacity(cap);
+                        for item in std::mem::take(&mut arr) {
                             match item {
-                                JsValue::Array(inner) => out.extend(inner.clone()),
-                                other => out.push(other.clone()),
+                                JsValue::Array(inner) if inner.is_empty() => {
+                                    self.tick()?;
+                                }
+                                JsValue::Array(inner) => {
+                                    for elem in inner {
+                                        self.tick()?;
+                                        out.push(elem);
+                                    }
+                                }
+                                other => {
+                                    self.tick()?;
+                                    out.push(other);
+                                }
                             }
                         }
                         JsValue::Array(out)
@@ -3473,12 +4001,22 @@ impl<'a> Vm<'a> {
                             ));
                         };
                         let mut out = Vec::new();
+                        let mut total = 0usize;
                         for (i, item) in arr.iter().enumerate() {
                             match self
                                 .call_user_fn(f, vec![item.clone(), JsValue::Number(i as f64)])?
                             {
-                                JsValue::Array(inner) => out.extend(inner),
-                                other => out.push(other),
+                                JsValue::Array(inner) => {
+                                    for elem in inner {
+                                        self.tick()?;
+                                        self.add_value_bytes(&elem, &mut total, "Array.flatMap")?;
+                                        out.push(elem);
+                                    }
+                                }
+                                other => {
+                                    self.add_value_bytes(&other, &mut total, "Array.flatMap")?;
+                                    out.push(other);
+                                }
                             }
                         }
                         JsValue::Array(out)
@@ -3500,29 +4038,78 @@ impl<'a> Vm<'a> {
                         })
                     }
                     "concat" => {
-                        let mut out = arr.clone();
+                        let mut total_len = arr.len();
+                        for arg in &args {
+                            let add = match arg {
+                                JsValue::Array(a) => a.len(),
+                                _ => 1,
+                            };
+                            total_len = total_len
+                                .checked_add(add)
+                                .ok_or_else(|| self.range_error("Array.concat"))?;
+                        }
+                        let slot_bytes = total_len
+                            .checked_mul(std::mem::size_of::<JsValue>())
+                            .ok_or_else(|| self.range_error("Array.concat"))?;
+                        self.check_byte_ceiling(slot_bytes, "Array.concat")?;
+                        self.check_value_bytes_iter(
+                            arr.iter().chain(args.iter().flat_map(|arg| match arg {
+                                JsValue::Array(a) => a.as_slice(),
+                                other => std::slice::from_ref(other),
+                            })),
+                            "Array.concat",
+                        )?;
+                        let cap = total_len.min(PTC_MAX_STEPS.saturating_sub(self.steps));
+                        let mut out = Vec::with_capacity(cap);
+                        for item in std::mem::take(&mut arr) {
+                            self.tick()?;
+                            out.push(item);
+                        }
                         for arg in args {
                             match arg {
-                                JsValue::Array(a) => out.extend(a),
-                                other => out.push(other),
+                                JsValue::Array(a) => {
+                                    for item in a {
+                                        self.tick()?;
+                                        out.push(item);
+                                    }
+                                }
+                                other => {
+                                    self.tick()?;
+                                    out.push(other);
+                                }
                             }
                         }
                         JsValue::Array(out)
                     }
                     "join" => {
-                        let sep = args
-                            .first()
-                            .map(JsValue::to_js_string)
-                            .unwrap_or_else(|| ",".into());
-                        JsValue::String(
-                            arr.iter()
-                                .map(|v| match v {
-                                    JsValue::Null | JsValue::Undefined => String::new(),
-                                    other => other.to_js_string(),
-                                })
-                                .collect::<Vec<_>>()
-                                .join(&sep),
-                        )
+                        let sep = match args.first() {
+                            Some(v) => self.value_to_js_string(v, "Array.join")?,
+                            None => ",".into(),
+                        };
+                        let mut min_bytes = sep
+                            .len()
+                            .checked_mul(arr.len().saturating_sub(1))
+                            .ok_or_else(|| self.range_error("Array.join"))?;
+                        self.check_byte_ceiling(min_bytes, "Array.join")?;
+                        for v in &arr {
+                            self.tick()?;
+                            if let JsValue::String(item) = v {
+                                min_bytes = min_bytes
+                                    .checked_add(item.len())
+                                    .ok_or_else(|| self.range_error("Array.join"))?;
+                                self.check_byte_ceiling(min_bytes, "Array.join")?;
+                            }
+                        }
+                        let mut out = String::with_capacity(min_bytes);
+                        for (i, v) in arr.iter().enumerate() {
+                            if i > 0 {
+                                self.push_bounded_str(&mut out, &sep, "Array.join")?;
+                            }
+                            if !matches!(v, JsValue::Null | JsValue::Undefined) {
+                                self.append_js_string(v, &mut out, "Array.join")?;
+                            }
+                        }
+                        JsValue::String(out)
                     }
                     "includes" => {
                         let target = args.first().unwrap_or(&JsValue::Undefined);
@@ -3538,6 +4125,7 @@ impl<'a> Vm<'a> {
                         JsValue::Number(pos)
                     }
                     "push" => {
+                        self.check_value_bytes_iter(arr.iter().chain(args.iter()), "Array.push")?;
                         arr.extend(args);
                         mutated = true;
                         JsValue::Number(arr.len() as f64)
@@ -3563,6 +4151,7 @@ impl<'a> Vm<'a> {
                         if let Some(JsValue::Function(f)) = args.first() {
                             // Simple insertion sort to propagate EvalResult errors cleanly.
                             for i in 1..arr.len() {
+                                self.tick()?;
                                 let mut j = i;
                                 while j > 0 {
                                     let cmp = self
@@ -3577,7 +4166,15 @@ impl<'a> Vm<'a> {
                                 }
                             }
                         } else {
-                            arr.sort_by_key(|a| a.to_js_string());
+                            let cap = arr.len().min(PTC_MAX_STEPS.saturating_sub(self.steps));
+                            let mut keyed = Vec::with_capacity(cap);
+                            for item in arr {
+                                self.tick()?;
+                                let key = self.value_to_js_string(&item, "Array.sort")?;
+                                keyed.push((key, item));
+                            }
+                            keyed.sort_by(|a, b| a.0.cmp(&b.0));
+                            arr = keyed.into_iter().map(|(_, item)| item).collect();
                         }
                         mutated = true;
                         JsValue::Array(arr.clone())
@@ -3622,11 +4219,28 @@ impl<'a> Vm<'a> {
                     Ok(JsValue::Number(pos))
                 }
                 "split" => {
-                    let sep = args.first().map(JsValue::to_js_string);
+                    let sep = args
+                        .first()
+                        .map(|v| self.value_to_js_string(v, "String.split"))
+                        .transpose()?;
                     let parts: Vec<JsValue> = match sep.as_deref() {
                         None => vec![JsValue::String(s)],
-                        Some("") => s.chars().map(|c| JsValue::String(c.to_string())).collect(),
-                        Some(d) => s.split(d).map(|p| JsValue::String(p.to_owned())).collect(),
+                        Some("") => {
+                            let mut out = Vec::new();
+                            for c in s.chars() {
+                                self.tick()?;
+                                out.push(JsValue::String(c.to_string()));
+                            }
+                            out
+                        }
+                        Some(d) => {
+                            let mut out = Vec::new();
+                            for p in s.split(d) {
+                                self.tick()?;
+                                out.push(JsValue::String(p.to_owned()));
+                            }
+                            out
+                        }
                     };
                     Ok(JsValue::Array(parts))
                 }
@@ -3649,51 +4263,138 @@ impl<'a> Vm<'a> {
                     Ok(JsValue::String(sliced))
                 }
                 "replace" | "replaceAll" => {
-                    let repl = args.get(1).map(JsValue::to_js_string).unwrap_or_default();
+                    let op = if method == "replaceAll" {
+                        "String.replaceAll"
+                    } else {
+                        "String.replace"
+                    };
+                    let repl = match args.get(1) {
+                        Some(v) => self.value_to_js_string(v, op)?,
+                        None => String::new(),
+                    };
                     if let Some(JsValue::Object(re_obj)) = args.first() {
                         if let Some(JsValue::String(pat)) = re_obj.get("__regex_pattern") {
-                            let flags = re_obj
-                                .get("__regex_flags")
-                                .map(JsValue::to_js_string)
-                                .unwrap_or_default();
-                            let re = RegexBuilder::new(pat)
-                                .case_insensitive(flags.contains('i'))
-                                .multi_line(flags.contains('m'))
-                                .build()
-                                .map_err(|e| EvalSignal::Throw(JsValue::String(e.to_string())))?;
-                            let out = if method == "replaceAll" || flags.contains('g') {
-                                re.replace_all(&s, repl.as_str()).into_owned()
-                            } else {
-                                re.replace(&s, repl.as_str()).into_owned()
+                            let flags = match re_obj.get("__regex_flags") {
+                                Some(v) => self.value_to_js_string(v, op)?,
+                                None => String::new(),
                             };
+                            let re = self.compile_regex(pat, &flags)?;
+                            let is_all = method == "replaceAll" || flags.contains('g');
+                            if !repl.contains('$') {
+                                if !is_all {
+                                    let Some(m) = re.find(&s) else {
+                                        return Ok(JsValue::String(s));
+                                    };
+                                    let out_len = (s.len() - (m.end() - m.start()))
+                                        .checked_add(repl.len())
+                                        .ok_or_else(|| self.range_error(op))?;
+                                    self.check_byte_ceiling(out_len, op)?;
+                                    let mut out = String::with_capacity(out_len);
+                                    out.push_str(&s[..m.start()]);
+                                    out.push_str(&repl);
+                                    out.push_str(&s[m.end()..]);
+                                    return Ok(JsValue::String(out));
+                                }
+                                if repl.is_empty() {
+                                    return Ok(JsValue::String(
+                                        re.replace_all(&s, "").into_owned(),
+                                    ));
+                                }
+                                let mut out_len = s.len();
+                                for m in re.find_iter(&s) {
+                                    let mlen = m.end() - m.start();
+                                    if repl.len() >= mlen {
+                                        out_len = out_len
+                                            .checked_add(repl.len() - mlen)
+                                            .ok_or_else(|| self.range_error(op))?;
+                                        self.check_byte_ceiling(out_len, op)?;
+                                    } else {
+                                        out_len -= mlen - repl.len();
+                                    }
+                                }
+                                let mut out = String::with_capacity(out_len);
+                                let mut last = 0usize;
+                                for m in re.find_iter(&s) {
+                                    out.push_str(&s[last..m.start()]);
+                                    out.push_str(&repl);
+                                    last = m.end();
+                                }
+                                out.push_str(&s[last..]);
+                                return Ok(JsValue::String(out));
+                            }
+                            let mut out = String::new();
+                            let mut last = 0usize;
+                            for caps in re.captures_iter(&s) {
+                                let Some(m) = caps.get(0) else {
+                                    break;
+                                };
+                                self.push_bounded_str(&mut out, &s[last..m.start()], op)?;
+                                self.expand_regex_replacement_bounded(&caps, &repl, &mut out, op)?;
+                                last = m.end();
+                                if !is_all {
+                                    break;
+                                }
+                            }
+                            self.push_bounded_str(&mut out, &s[last..], op)?;
                             return Ok(JsValue::String(out));
                         }
                     }
-                    let needle = args.first().map(JsValue::to_js_string).unwrap_or_default();
+                    let needle = match args.first() {
+                        Some(v) => self.value_to_js_string(v, op)?,
+                        None => String::new(),
+                    };
                     let out = if method == "replaceAll" {
-                        s.replace(&needle, &repl)
+                        if repl.len() <= needle.len() {
+                            s.replace(&needle, &repl)
+                        } else {
+                            let delta = repl.len() - needle.len();
+                            let mut out_len = s.len();
+                            for _ in s.match_indices(&needle) {
+                                out_len = out_len
+                                    .checked_add(delta)
+                                    .ok_or_else(|| self.range_error(op))?;
+                                self.check_byte_ceiling(out_len, op)?;
+                            }
+                            let mut out = String::with_capacity(out_len);
+                            let mut last = 0usize;
+                            for (idx, matched) in s.match_indices(&needle) {
+                                out.push_str(&s[last..idx]);
+                                out.push_str(&repl);
+                                last = idx + matched.len();
+                            }
+                            out.push_str(&s[last..]);
+                            out
+                        }
                     } else {
-                        s.replacen(&needle, &repl, 1)
+                        let Some(idx) = s.find(&needle) else {
+                            return Ok(JsValue::String(s));
+                        };
+                        let out_len = (s.len() - needle.len())
+                            .checked_add(repl.len())
+                            .ok_or_else(|| self.range_error(op))?;
+                        self.check_byte_ceiling(out_len, op)?;
+                        let mut out = String::with_capacity(out_len);
+                        out.push_str(&s[..idx]);
+                        out.push_str(&repl);
+                        out.push_str(&s[idx + needle.len()..]);
+                        out
                     };
                     Ok(JsValue::String(out))
                 }
                 "match" => {
                     if let Some(JsValue::Object(re_obj)) = args.first() {
                         if let Some(JsValue::String(pat)) = re_obj.get("__regex_pattern") {
-                            let flags = re_obj
-                                .get("__regex_flags")
-                                .map(JsValue::to_js_string)
-                                .unwrap_or_default();
-                            let re = RegexBuilder::new(pat)
-                                .case_insensitive(flags.contains('i'))
-                                .multi_line(flags.contains('m'))
-                                .build()
-                                .map_err(|e| EvalSignal::Throw(JsValue::String(e.to_string())))?;
+                            let flags = match re_obj.get("__regex_flags") {
+                                Some(v) => self.value_to_js_string(v, "String.match")?,
+                                None => String::new(),
+                            };
+                            let re = self.compile_regex(pat, &flags)?;
                             if flags.contains('g') {
-                                let matches: Vec<JsValue> = re
-                                    .find_iter(&s)
-                                    .map(|m| JsValue::String(m.as_str().to_owned()))
-                                    .collect();
+                                let mut matches = Vec::new();
+                                for m in re.find_iter(&s) {
+                                    self.tick()?;
+                                    matches.push(JsValue::String(m.as_str().to_owned()));
+                                }
                                 return Ok(if matches.is_empty() {
                                     JsValue::Null
                                 } else {
@@ -3719,8 +4420,15 @@ impl<'a> Vm<'a> {
                     let count = args
                         .first()
                         .map(|v| v.to_number().max(0.0) as usize)
-                        .unwrap_or(0)
-                        .min(10_000);
+                        .unwrap_or(0);
+                    if s.is_empty() || count == 0 {
+                        return Ok(JsValue::String(String::new()));
+                    }
+                    let total = s
+                        .len()
+                        .checked_mul(count)
+                        .ok_or_else(|| self.range_error("String.repeat"))?;
+                    self.check_byte_ceiling(total, "String.repeat")?;
                     Ok(JsValue::String(s.repeat(count)))
                 }
                 other => Err(EvalSignal::Fatal(format!(
@@ -3728,20 +4436,19 @@ impl<'a> Vm<'a> {
                 ))),
             },
             JsValue::Object(ref obj) if obj.contains_key("__regex_pattern") && method == "test" => {
-                let pat = obj
-                    .get("__regex_pattern")
-                    .map(JsValue::to_js_string)
-                    .unwrap_or_default();
-                let flags = obj
-                    .get("__regex_flags")
-                    .map(JsValue::to_js_string)
-                    .unwrap_or_default();
-                let target = args.first().map(JsValue::to_js_string).unwrap_or_default();
-                let re = RegexBuilder::new(&pat)
-                    .case_insensitive(flags.contains('i'))
-                    .multi_line(flags.contains('m'))
-                    .build()
-                    .map_err(|e| EvalSignal::Throw(JsValue::String(e.to_string())))?;
+                let pat = match obj.get("__regex_pattern") {
+                    Some(v) => self.value_to_js_string(v, "RegExp.test")?,
+                    None => String::new(),
+                };
+                let flags = match obj.get("__regex_flags") {
+                    Some(v) => self.value_to_js_string(v, "RegExp.test")?,
+                    None => String::new(),
+                };
+                let target = match args.first() {
+                    Some(v) => self.value_to_js_string(v, "RegExp.test")?,
+                    None => String::new(),
+                };
+                let re = self.compile_regex(&pat, &flags)?;
                 Ok(JsValue::Bool(re.is_match(&target)))
             }
             _ => Err(EvalSignal::Fatal(format!(
@@ -3866,24 +4573,32 @@ impl<'a> Vm<'a> {
                 Ok(JsValue::from_exact_json_owned(parsed))
             }
             "keep" => {
+                if self.kept.len() >= PTC_MAX_CHILD_CALLS {
+                    return Err(EvalSignal::Fatal("tools.keep limit exceeded".into()));
+                }
                 let val = args
                     .first()
                     .map(JsValue::to_serde)
                     .transpose()
                     .map_err(EvalSignal::Fatal)?
                     .unwrap_or(Value::Null);
-                if self.kept.len() >= PTC_MAX_CHILD_CALLS {
-                    return Err(EvalSignal::Fatal("tools.keep limit exceeded".into()));
-                }
+                let remaining = PTC_MAX_RESULT_BYTES.saturating_sub(self.kept_bytes);
+                let Some(encoded_len) = json_serialized_len_bounded(&val, remaining) else {
+                    return Err(EvalSignal::Fatal(format!(
+                        "tools.keep exceeds {PTC_MAX_RESULT_BYTES} byte limit"
+                    )));
+                };
+                self.kept_bytes += encoded_len;
                 self.kept.push(val.clone());
                 Ok(JsValue::from_serde(&val))
             }
             "observe" => {
-                let reason = args
-                    .first()
-                    .map(JsValue::to_js_string)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| "model_judgment_required".into());
+                let reason = match args.first() {
+                    Some(v) => Some(self.value_to_js_string(v, "tools.observe")?),
+                    None => None,
+                }
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "model_judgment_required".into());
                 let data = args
                     .get(1)
                     .map(JsValue::to_serde)
@@ -3976,6 +4691,62 @@ fn normalize_slice_idx(idx: isize, len: isize) -> usize {
     }
 }
 
+struct CountingWriter {
+    len: usize,
+    limit: usize,
+}
+
+impl Write for CountingWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let next = self
+            .len
+            .checked_add(buf.len())
+            .filter(|&n| n <= self.limit)
+            .ok_or_else(|| std::io::Error::other("limit exceeded"))?;
+        self.len = next;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+struct BoundedBytesWriter {
+    buf: Vec<u8>,
+    limit: usize,
+}
+
+impl Write for BoundedBytesWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let next = self
+            .buf
+            .len()
+            .checked_add(buf.len())
+            .filter(|&n| n <= self.limit)
+            .ok_or_else(|| std::io::Error::other("limit exceeded"))?;
+        self.buf.extend_from_slice(&buf[..next - self.buf.len()]);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[derive(serde::Serialize)]
+struct ObservePayloadRef<'a> {
+    kind: &'static str,
+    reason: &'a str,
+    data: &'a Value,
+}
+
+fn json_serialized_len_bounded(value: &impl serde::Serialize, limit: usize) -> Option<usize> {
+    let mut writer = CountingWriter { len: 0, limit };
+    serde_json::to_writer(&mut writer, value).ok()?;
+    Some(writer.len)
+}
+
 /// Execute an async JavaScript function body inside the pure-Rust PTC sandbox.
 pub fn execute_ptc_program(source: &str, host: &dyn PtcHostBridge) -> PtcExecutionResult {
     if source.len() > PTC_MAX_SOURCE_BYTES {
@@ -4059,10 +4830,20 @@ pub fn execute_ptc_program(source: &str, host: &dyn PtcHostBridge) -> PtcExecuti
         }
         Err(EvalSignal::Return(val)) => match val.to_serde() {
             Ok(json_val) => {
-                let encoded_len = serde_json::to_string(&json_val)
-                    .map(|s| s.len())
-                    .unwrap_or(0);
-                if encoded_len > PTC_MAX_RESULT_BYTES {
+                if let Some(encoded_len) =
+                    json_serialized_len_bounded(&json_val, PTC_MAX_RESULT_BYTES)
+                {
+                    let stats = stats_base("completed", encoded_len);
+                    PtcExecutionResult {
+                        status: "ok",
+                        value: json_val,
+                        observe_reason: None,
+                        kept: vm.kept,
+                        child_calls,
+                        error: None,
+                        stats,
+                    }
+                } else {
                     let stats = stats_base("error", 0);
                     PtcExecutionResult {
                         status: "error",
@@ -4073,17 +4854,6 @@ pub fn execute_ptc_program(source: &str, host: &dyn PtcHostBridge) -> PtcExecuti
                         error: Some(format!(
                             "PTC return value exceeds {PTC_MAX_RESULT_BYTES} byte limit"
                         )),
-                        stats,
-                    }
-                } else {
-                    let stats = stats_base("completed", encoded_len);
-                    PtcExecutionResult {
-                        status: "ok",
-                        value: json_val,
-                        observe_reason: None,
-                        kept: vm.kept,
-                        child_calls,
-                        error: None,
                         stats,
                     }
                 }
@@ -4102,14 +4872,27 @@ pub fn execute_ptc_program(source: &str, host: &dyn PtcHostBridge) -> PtcExecuti
             }
         },
         Err(EvalSignal::Observe { reason, data }) => {
-            let obs_payload = json!({
-                "kind": "observation",
-                "reason": reason,
-                "data": data,
-            });
-            let result_bytes = serde_json::to_string(&obs_payload)
-                .map(|s| s.len())
-                .unwrap_or(0);
+            let obs_payload = ObservePayloadRef {
+                kind: "observation",
+                reason: &reason,
+                data: &data,
+            };
+            let Some(result_bytes) =
+                json_serialized_len_bounded(&obs_payload, PTC_MAX_RESULT_BYTES)
+            else {
+                let stats = stats_base("error", 0);
+                return PtcExecutionResult {
+                    status: "error",
+                    value: Value::Null,
+                    observe_reason: None,
+                    kept: vm.kept,
+                    child_calls,
+                    error: Some(format!(
+                        "PTC observe payload exceeds {PTC_MAX_RESULT_BYTES} byte limit"
+                    )),
+                    stats,
+                };
+            };
             let stats = stats_base("needs_model", result_bytes);
             PtcExecutionResult {
                 status: "observe",
@@ -4608,5 +5391,477 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("Uncaught exception: boom"));
+    }
+
+    struct SizedAndPanicBridge {
+        payload_bytes: usize,
+        chunk_bytes: usize,
+    }
+
+    impl PtcHostBridge for SizedAndPanicBridge {
+        fn is_read_only(&self, _tool_name: &str) -> bool {
+            true
+        }
+
+        fn invoke_tool(
+            &self,
+            tool_name: &str,
+            _args: &Value,
+            call_index: usize,
+        ) -> PtcChildOutcome {
+            match tool_name {
+                "big_text" => PtcChildOutcome {
+                    call_id: format!("c{call_index}"),
+                    name: tool_name.into(),
+                    output: "x".repeat(self.payload_bytes),
+                    is_error: false,
+                    read_only: true,
+                },
+                "chunk_text" => PtcChildOutcome {
+                    call_id: format!("c{call_index}"),
+                    name: tool_name.into(),
+                    output: "a".repeat(self.chunk_bytes),
+                    is_error: false,
+                    read_only: true,
+                },
+                "ok_tool" => PtcChildOutcome {
+                    call_id: format!("c{call_index}"),
+                    name: tool_name.into(),
+                    output: json!({"v": 42}).to_string(),
+                    is_error: false,
+                    read_only: true,
+                },
+                "boom" => panic!("simulated parallel child panic"),
+                _ => PtcChildOutcome {
+                    call_id: format!("c{call_index}"),
+                    name: tool_name.into(),
+                    output: "unknown".into(),
+                    is_error: true,
+                    read_only: true,
+                },
+            }
+        }
+
+        fn search_catalog(&self, _args: &Value) -> Value {
+            json!({"items": []})
+        }
+    }
+
+    #[test]
+    fn ptc_rejects_excessive_parser_nesting() {
+        let valid = format!("return {}1{};", "(".repeat(10), ")".repeat(10));
+        let ok = execute_ptc_program(&valid, &MockBridge);
+        assert_eq!(ok.status, "ok", "{:?}", ok.error);
+        assert_eq!(ok.value, json!(1));
+
+        for (label, src) in [
+            ("parens_4000", "(".repeat(4000) + &")".repeat(4000)),
+            (
+                "parens_500_val",
+                format!("return {}1{};", "(".repeat(500), ")".repeat(500)),
+            ),
+            (
+                "brackets_500",
+                format!("return {}1{};", "[".repeat(500), "]".repeat(500)),
+            ),
+            (
+                "blocks_500",
+                format!("{}return 1;{}", "{".repeat(500), "}".repeat(500)),
+            ),
+            (
+                "objects_500",
+                format!("return ({}1{});", "{a:".repeat(500), "}".repeat(500)),
+            ),
+            (
+                "templates_500",
+                format!("return {}1{};", "`${".repeat(500), "}`".repeat(500)),
+            ),
+            (
+                "dead_template_500",
+                format!(
+                    "if (false) {{ const x = {}1{}; }} return 1;",
+                    "`${".repeat(500),
+                    "}`".repeat(500)
+                ),
+            ),
+            ("unary_500", format!("return {}true;", "!".repeat(500))),
+            ("pow_500", format!("return {}2;", "2**".repeat(500))),
+            ("if_500", format!("{}return 1;", "if(1)".repeat(500))),
+        ] {
+            let res = execute_ptc_program(&src, &MockBridge);
+            assert_eq!(res.status, "error", "expected depth error for {label}");
+            assert!(
+                res.error
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("maximum nesting depth exceeded"),
+                "{label}: {:?}",
+                res.error
+            );
+        }
+    }
+
+    #[test]
+    fn ptc_rejects_string_repeat_and_concat_amplification() {
+        for (label, code) in [
+            (
+                "repeat_nested",
+                r#"return "a".repeat(10000).repeat(10000).length;"#,
+            ),
+            ("repeat_over_mib", r#"return "a".repeat(2000000).length;"#),
+            ("repeat_inf", r#"return "a".repeat(Infinity).length;"#),
+            (
+                "add_double",
+                r#"let s = "a"; for (let i = 0; i < 30; i++) s = s + s; return s.length;"#,
+            ),
+            (
+                "add_assign_double",
+                r#"let s = "a"; for (let i = 0; i < 30; i++) s += s; return s.length;"#,
+            ),
+            (
+                "template_double",
+                r#"let s = "a"; for (let i = 0; i < 30; i++) s = `${s}${s}`; return s.length;"#,
+            ),
+            (
+                "stringify_double",
+                r#"let s = "\\"; for (let i = 0; i < 30; i++) s = JSON.stringify(s); return s.length;"#,
+            ),
+        ] {
+            let res = execute_ptc_program(code, &MockBridge);
+            assert_eq!(res.status, "error", "expected overflow error for {label}");
+            assert!(
+                res.error.as_deref().unwrap_or("").contains("RangeError"),
+                "{label}: {:?}",
+                res.error
+            );
+        }
+
+        let ok = execute_ptc_program(
+            r#"return ["".repeat(Infinity), "a".repeat(20000).length];"#,
+            &MockBridge,
+        );
+        assert_eq!(ok.status, "ok", "{:?}", ok.error);
+        assert_eq!(ok.value, json!(["", 20000]));
+    }
+
+    #[test]
+    fn ptc_rejects_array_and_replace_all_amplification() {
+        for (label, code) in [
+            (
+                "concat_num",
+                r#"let a = [1]; for (let i = 0; i < 30; i++) a = a.concat(a); return a.length;"#,
+            ),
+            (
+                "concat_str",
+                r#"const s = "a".repeat(600000); return [s].concat([s]).length;"#,
+            ),
+            (
+                "flat_json",
+                r#"const row = "[" + "1,".repeat(4000) + "1]"; const nested = JSON.parse("[" + row + "," + row + "," + row + "]"); return nested.flat().length;"#,
+            ),
+            (
+                "join_sep",
+                r#"const a = Array.from("a".repeat(1000)); return a.join("x".repeat(2000)).length;"#,
+            ),
+            (
+                "join_items",
+                r#"const s = "a".repeat(300000); const a = [s, s, s]; return a.join("x".repeat(200000)).length;"#,
+            ),
+            (
+                "array_tree",
+                r#"let a = [1]; for (let i = 0; i < 30; i++) a = [a, a]; return a.length;"#,
+            ),
+            (
+                "array_spread",
+                r#"let a = [1]; for (let i = 0; i < 30; i++) a = [...a, ...a]; return a.length;"#,
+            ),
+            (
+                "object_tree",
+                r#"let o = {x: 1}; for (let i = 0; i < 30; i++) o = {a: o, b: o}; return o.a.x;"#,
+            ),
+            (
+                "replace_all_str",
+                r#"const s = "a".repeat(10000); return s.replaceAll("a", s).length;"#,
+            ),
+            (
+                "replace_all_empty",
+                r#"const s = "a".repeat(10000); return s.replaceAll("", "x".repeat(200)).length;"#,
+            ),
+            (
+                "replace_single_str",
+                r#"const s = "a".repeat(600000); return s.replace("a", s).length;"#,
+            ),
+            (
+                "replace_all_re",
+                r#"const s = "a".repeat(10000); return s.replace(/a/g, s).length;"#,
+            ),
+            (
+                "replace_re_backref",
+                r#"const s = "a".repeat(50000); return s.replace(/.+/, "$0".repeat(100)).length;"#,
+            ),
+        ] {
+            let res = execute_ptc_program(code, &MockBridge);
+            assert_eq!(res.status, "error", "expected overflow error for {label}");
+            assert!(
+                res.error.as_deref().unwrap_or("").contains("RangeError"),
+                "{label}: {:?}",
+                res.error
+            );
+        }
+
+        let backref_ok = execute_ptc_program(
+            r#"return ["ab".replace(/(a)(b)/, "$2-$1-$$"), "ab".replace(/(?<first>a)(b)/, "${first}-$2")];"#,
+            &MockBridge,
+        );
+        assert_eq!(backref_ok.status, "ok", "{:?}", backref_ok.error);
+        assert_eq!(backref_ok.value, json!(["b-a-$", "a-b"]));
+    }
+
+    #[test]
+    fn ptc_rejects_bigint_i128_min_div_rem_overflow() {
+        let div = execute_ptc_program(
+            r#"return BigInt("-170141183460469231731687303715884105728") / -1n;"#,
+            &MockBridge,
+        );
+        assert_eq!(div.status, "error");
+        assert!(
+            div.error
+                .as_deref()
+                .unwrap_or("")
+                .contains("RangeError: BigInt division overflow"),
+            "{:?}",
+            div.error
+        );
+
+        let rem = execute_ptc_program(
+            r#"return BigInt("-170141183460469231731687303715884105728") % -1n;"#,
+            &MockBridge,
+        );
+        assert_eq!(rem.status, "error");
+        assert!(
+            rem.error
+                .as_deref()
+                .unwrap_or("")
+                .contains("RangeError: BigInt division overflow"),
+            "{:?}",
+            rem.error
+        );
+
+        let zero = execute_ptc_program(r#"return 10n / 0n;"#, &MockBridge);
+        assert_eq!(zero.status, "error");
+        assert!(
+            zero.error
+                .as_deref()
+                .unwrap_or("")
+                .contains("Division by zero"),
+            "{:?}",
+            zero.error
+        );
+
+        let half = execute_ptc_program(
+            r#"return String(BigInt("-170141183460469231731687303715884105728") / 2n);"#,
+            &MockBridge,
+        );
+        assert_eq!(half.status, "ok", "{:?}", half.error);
+        assert_eq!(half.value, json!((i128::MIN / 2).to_string()));
+    }
+
+    #[test]
+    fn ptc_rejects_oversized_observe_and_keep_and_charges_set_steps() {
+        let bridge = SizedAndPanicBridge {
+            payload_bytes: 2 * PTC_MAX_RESULT_BYTES,
+            chunk_bytes: 600_000,
+        };
+
+        let obs = execute_ptc_program(
+            r#"try { const big = await tools.invoke("big_text", {}); tools.observe("dump", big); } catch (e) { return "caught"; }"#,
+            &bridge,
+        );
+        assert_eq!(obs.status, "error", "expected oversized observe error");
+        assert!(
+            obs.error
+                .as_deref()
+                .unwrap_or("")
+                .contains("PTC observe payload exceeds"),
+            "{:?}",
+            obs.error
+        );
+
+        let obs_wrapper =
+            execute_ptc_program(r#"tools.observe("r", "a".repeat(1048576));"#, &MockBridge);
+        assert_eq!(obs_wrapper.status, "error");
+
+        let keep_single = execute_ptc_program(
+            r#"const big = await tools.invoke("big_text", {}); tools.keep(big);"#,
+            &bridge,
+        );
+        assert_eq!(keep_single.status, "error", "expected oversized keep error");
+
+        let keep_cum = execute_ptc_program(
+            r#"const c = await tools.invoke("chunk_text", {}); tools.keep(c); tools.keep(c);"#,
+            &bridge,
+        );
+        assert_eq!(
+            keep_cum.status, "error",
+            "expected cumulative oversized keep error"
+        );
+        assert_eq!(keep_cum.kept.len(), 1);
+
+        let set_steps = execute_ptc_program(
+            r#"const c = await tools.invoke("chunk_text", {}); return new Set(c).size;"#,
+            &bridge,
+        );
+        assert_eq!(set_steps.status, "error", "expected Set(str) step error");
+        assert!(
+            set_steps
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("step ceiling"),
+            "{:?}",
+            set_steps.error
+        );
+
+        let set_small = execute_ptc_program(r#"return new Set("abca").size;"#, &MockBridge);
+        assert_eq!(set_small.status, "ok", "{:?}", set_small.error);
+        assert_eq!(set_small.value, json!(3));
+
+        let arr_from = execute_ptc_program(
+            r#"const c = await tools.invoke("chunk_text", {}); return Array.from(c).length;"#,
+            &bridge,
+        );
+        assert_eq!(arr_from.status, "error");
+
+        let split_empty = execute_ptc_program(
+            r#"const c = await tools.invoke("chunk_text", {}); return c.split("").length;"#,
+            &bridge,
+        );
+        assert_eq!(split_empty.status, "error");
+
+        let lazy_for_of = execute_ptc_program(
+            r#"const c = await tools.invoke("chunk_text", {}); let first = ""; for (const ch of c) { first = ch; break; } return first;"#,
+            &bridge,
+        );
+        assert_eq!(lazy_for_of.status, "ok", "{:?}", lazy_for_of.error);
+        assert_eq!(lazy_for_of.value, json!("a"));
+    }
+
+    #[test]
+    fn ptc_allows_large_tool_output_within_ceiling_and_blocks_amplification() {
+        let bridge = SizedAndPanicBridge {
+            payload_bytes: 2 * PTC_MAX_RESULT_BYTES,
+            chunk_bytes: 600_000,
+        };
+
+        let ok = execute_ptc_program(
+            r#"
+            const big = await tools.invoke("big_text", {});
+            const plus_one = big + "!";
+            const replaced = big.replace("x", "y").slice(0, 2);
+            const obj = { body: big };
+            const overwritten = { ...obj, ...obj };
+            return [plus_one.length, replaced, overwritten.body.length];
+            "#,
+            &bridge,
+        );
+        assert_eq!(ok.status, "ok", "{:?}", ok.error);
+        assert_eq!(
+            ok.value,
+            json!([2 * PTC_MAX_RESULT_BYTES + 1, "yx", 2 * PTC_MAX_RESULT_BYTES])
+        );
+
+        let amp = execute_ptc_program(
+            r#"const big = await tools.invoke("big_text", {}); return big.repeat(2).length;"#,
+            &bridge,
+        );
+        assert_eq!(amp.status, "error");
+        assert!(
+            amp.error.as_deref().unwrap_or("").contains("RangeError"),
+            "{:?}",
+            amp.error
+        );
+
+        let ret_big = execute_ptc_program(r#"return await tools.invoke("big_text", {});"#, &bridge);
+        assert_eq!(ret_big.status, "error");
+    }
+
+    #[test]
+    fn ptc_caches_regex_per_vm_and_enforces_size_limit() {
+        let mut vm = Vm::new(&MockBridge);
+        assert!(vm.compile_regex("foo+", "i").is_ok());
+        assert!(vm.compile_regex("foo+", "i").is_ok());
+        assert_eq!(vm.regex_cache.len(), 1);
+        assert!(vm.compile_regex("foo+", "").is_ok());
+        assert_eq!(vm.regex_cache.len(), 2);
+
+        let too_big = execute_ptc_program(
+            r#"return RegExp("\\w{5000}", "").test("abc");"#,
+            &MockBridge,
+        );
+        assert_eq!(too_big.status, "error", "expected regex size limit error");
+        assert!(
+            too_big.error.as_deref().unwrap_or("").contains("limit"),
+            "{:?}",
+            too_big.error
+        );
+    }
+
+    #[test]
+    fn ptc_charges_steps_in_array_join_concat_flat_sort() {
+        let res = execute_ptc_program(
+            r#"
+            const a = Array.from("a".repeat(2000));
+            const b = a.concat(a);
+            const c = [a, a].flat();
+            const d = a.join(",");
+            const e = a.sort();
+            return [b.length, c.length, d.length, e.length];
+            "#,
+            &MockBridge,
+        );
+        assert_eq!(res.status, "ok", "{:?}", res.error);
+        assert_eq!(res.value, json!([4000, 4000, 3999, 2000]));
+        assert!(res.stats.steps > 10_000, "steps={}", res.stats.steps);
+    }
+
+    #[test]
+    fn ptc_catches_panicking_child_thread_in_promise_all() {
+        let bridge = SizedAndPanicBridge {
+            payload_bytes: 0,
+            chunk_bytes: 0,
+        };
+
+        let call_res = execute_ptc_program(
+            r#"
+            const [a, b] = await Promise.all([
+                tools.call("ok_tool", {}),
+                tools.call("boom", {})
+            ]);
+            return [a.status, b.status, b.is_error, b.name];
+            "#,
+            &bridge,
+        );
+        assert_eq!(call_res.status, "ok", "{:?}", call_res.error);
+        assert_eq!(call_res.value, json!(["ok", "error", true, "boom"]));
+
+        let invoke_res = execute_ptc_program(
+            r#"
+            return await Promise.all([
+                tools.invoke("ok_tool", {}),
+                tools.invoke("boom", {})
+            ]);
+            "#,
+            &bridge,
+        );
+        assert_eq!(invoke_res.status, "error");
+        assert!(
+            invoke_res
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("Child tool 'boom' failed"),
+            "{:?}",
+            invoke_res.error
+        );
     }
 }

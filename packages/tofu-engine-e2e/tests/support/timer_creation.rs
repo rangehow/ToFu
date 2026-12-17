@@ -66,7 +66,7 @@ fn create_and_check(sqlite: bool, workspace_predicate: bool) {
     let provider = MockHttpServer::start(move |mut socket| {
         let body = read_http_post_json(&mut socket);
         let messages = body["messages"].as_array().unwrap();
-        let last = messages.last().unwrap();
+        let result = current_tool_result(messages);
         let phase = provider_phase.load(Ordering::Acquire);
         let timer_call_for_phase = |phase: usize| {
             let code = if phase == 1 && workspace_predicate {
@@ -87,21 +87,13 @@ fn create_and_check(sqlite: bool, workspace_predicate: bool) {
                 .to_string(),
             ) + &sse_finish("tool_calls")
         };
-        let last_tool_name = (last["role"] == "tool").then(|| {
-            messages
-                .iter()
-                .rev()
-                .find(|msg| msg["role"] == "assistant")
-                .and_then(|msg| msg["tool_calls"].as_array())
-                .and_then(|calls| calls.last())
-                .and_then(|call| call["function"]["name"].as_str())
-                .unwrap_or("")
-        });
-        let output = if phase == 4
-            || (last["role"] == "tool" && last_tool_name != Some("search_tools"))
+        let output = if trailing_unresolved_tool_failure(messages) {
+            sse_text("Timer rejection reviewed.\n\n[END_TURN: done]") + &sse_finish("stop")
+        } else if phase == 4
+            || (result.is_some() && current_tool_name(messages) != Some("search_tools"))
         {
             sse_text("Timer fixture finished.") + &sse_finish("stop")
-        } else if last["role"] == "tool" && last_tool_name == Some("search_tools") {
+        } else if let Some(last) = result {
             let discovered = last["content"]
                 .as_str()
                 .and_then(|raw| serde_json::from_str::<Value>(raw).ok())

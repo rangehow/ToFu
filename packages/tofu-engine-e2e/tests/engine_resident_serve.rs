@@ -4052,8 +4052,11 @@ fn resident_advertises_timer_management_only_for_enabled_owner_turns() {
             socket,
             "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n"
         ).unwrap();
-        let last = body["messages"].as_array().unwrap().last().unwrap();
-        let payload = if last["role"] == "tool" {
+        let messages = body["messages"].as_array().unwrap();
+        let payload = if trailing_unresolved_tool_failure(messages) {
+            sse_text("Timer management rejection reviewed.\n\n[END_TURN: done]")
+                + &sse_finish("stop")
+        } else if current_tool_result(messages).is_some() {
             sse_text("Timer test completed.") + &sse_finish("stop")
         } else {
             let advertised_count = body["tools"]

@@ -1320,16 +1320,26 @@ fn materialize_selected_spans(
     Ok(spans)
 }
 
-/// All span metadata of one frame at or above `seq_after`, grouped by
-/// `TurnGroupId`. It reads only inline rows, never a tool body.
-fn read_groups_after(
+/// Span rows are immutable during a seal. Keep one ordered snapshot from the
+/// projected boundary, including staged groups that reconciliation still needs.
+struct ActiveSpans {
+    metas: Vec<SpanMeta>,
+    groups: Vec<TurnGroupSummary>,
+}
+
+fn read_active_spans(
     store: &mut impl LedgerStore,
     owner: &LedgerOwner,
-    seq_after: SeqNo,
-) -> io::Result<Vec<TurnGroupSummary>> {
-    let metas = read_span_metas_range(store, owner, seq_after.saturating_add(1), u64::MAX)?;
+    meta: &FrameMeta,
+) -> io::Result<ActiveSpans> {
+    let metas = read_span_metas_range(
+        store,
+        owner,
+        meta.projected_sealed_seq.saturating_add(1),
+        u64::MAX,
+    )?;
     let mut groups: Vec<TurnGroupSummary> = Vec::new();
-    for meta in metas {
+    for meta in &metas {
         match groups.last_mut() {
             Some(group) if group.group_id == meta.turn_group_id => {
                 group.last_seq = meta.seq_no;
@@ -1343,7 +1353,7 @@ fn read_groups_after(
             }),
         }
     }
-    Ok(groups)
+    Ok(ActiveSpans { metas, groups })
 }
 
 // ---------------------------------------------------------------------------
@@ -1798,6 +1808,7 @@ fn store_episode(
     store: &mut impl LedgerStore,
     owner: &LedgerOwner,
     episode: &EpisodeBlock,
+    active: &ActiveSpans,
     at_ms: u64,
 ) -> io::Result<()> {
     let logical = format!(
@@ -1808,7 +1819,10 @@ fn store_episode(
     let value =
         serde_json::to_value(episode).map_err(|_| invalid_data("episode cannot be encoded"))?;
     write_doc(store, EPISODE_NAMESPACE, &logical, &value, at_ms)?;
-    mirror_episode_archive(store, owner, episode, at_ms)
+    let (start, end) = episode.covered_seq_range;
+    let first = active.metas.partition_point(|span| span.seq_no < start);
+    let past = active.metas.partition_point(|span| span.seq_no <= end);
+    mirror_episode_archive(store, owner, episode, &active.metas[first..past], at_ms)
 }
 
 fn store_era(
@@ -1853,6 +1867,7 @@ fn mirror_episode_archive(
     store: &mut impl LedgerStore,
     owner: &LedgerOwner,
     episode: &EpisodeBlock,
+    metas: &[SpanMeta],
     at_ms: u64,
 ) -> io::Result<()> {
     let archive_id = format!(
@@ -1869,12 +1884,6 @@ fn mirror_episode_archive(
     let mut user_span_count: u64 = 0;
     let mut assistant_span_count: u64 = 0;
     let mut tool_span_count: u64 = 0;
-    let metas = read_span_metas_range(
-        store,
-        owner,
-        episode.covered_seq_range.0,
-        episode.covered_seq_range.1,
-    )?;
     for span_meta in metas {
         span_count = span_count.saturating_add(1);
         raw_tokens_before = raw_tokens_before.saturating_add(u64::from(span_meta.raw_token_cost));
@@ -2043,6 +2052,7 @@ fn apply_sync_fallbacks(
     store: &mut impl LedgerStore,
     owner: &LedgerOwner,
     meta: &mut FrameMeta,
+    active: ActiveSpans,
     outcome: &ReconcileOutcome,
     archive: &mut ArchiveIndex,
     at_ms: u64,
@@ -2064,7 +2074,7 @@ fn apply_sync_fallbacks(
                 (*start_seq, *end_seq),
                 &spans,
             );
-            store_episode(store, owner, &episode, at_ms)?;
+            store_episode(store, owner, &episode, &active, at_ms)?;
             archive.episodes.push(EpisodeInfo {
                 episode_id,
                 end_seq: *end_seq,
@@ -2072,6 +2082,8 @@ fn apply_sync_fallbacks(
             });
         }
     }
+    // Era rollups and subsequent reclamation no longer need inline previews.
+    drop(active);
     let era_ranges = &outcome.sync_fallback_era_ranges;
     if !era_ranges.is_empty() {
         let first_id = meta
@@ -2266,10 +2278,10 @@ fn append_spans(
             .as_deref()
             .is_some_and(|text| !text.is_empty())
     });
-    for span in &built {
-        store_span(store, request_owner, span, at_ms)?;
+    for span in built {
+        store_span(store, request_owner, &span, at_ms)?;
         if !span.is_meta {
-            index_span_terms(store, request_owner, span)?;
+            index_span_terms(store, request_owner, &span)?;
         }
         if let SpanRole::SubFrameReceipt { child_frame } = span.role {
             record_subframe_receipt_index(store, request_owner, child_frame)?;
@@ -2280,12 +2292,12 @@ fn append_spans(
     head.next_group = head.next_group.max(group_id).saturating_add(1);
     store_head(store, request_owner, &head, at_ms)?;
 
-    let groups = read_groups_after(store, request_owner, meta.projected_sealed_seq)?;
+    let active = read_active_spans(store, request_owner, &meta)?;
     let mut archive = load_archive_index(store, request_owner, &meta)?;
     let outcome = reconcile_watermarks_on_commit(
         &mut meta,
         &rules,
-        &groups,
+        &active.groups,
         |meta| archive.breakdown(meta),
         |era_id| archive.era_end(era_id),
         b_hist_tokens,
@@ -2295,6 +2307,7 @@ fn append_spans(
         store,
         request_owner,
         &mut meta,
+        active,
         &outcome,
         &mut archive,
         at_ms,
@@ -2690,15 +2703,19 @@ impl LedgerOp {
                 {
                     return Err(stale_cas());
                 }
-                let groups =
-                    read_groups_after(store, &request.owner, request.expected_prev_sealed_seq)?;
-                let Some(first_group) = groups.first() else {
+                let active = read_active_spans(store, &request.owner, &meta)?;
+                // Only the unsealed suffix may extend the staged archive.
+                let staged = active
+                    .groups
+                    .partition_point(|group| group.last_seq <= request.expected_prev_sealed_seq);
+                let unsealed = &active.groups[staged..];
+                let Some(first_group) = unsealed.first() else {
                     return Err(stale_cas());
                 };
                 if first_group.first_seq != request.covered_seq_range.0 {
                     return Err(stale_cas());
                 }
-                let covered_end = groups
+                let covered_end = unsealed
                     .iter()
                     .find(|group| group.last_seq >= request.covered_seq_range.1)
                     .map(|group| group.last_seq)
@@ -2734,7 +2751,7 @@ impl LedgerOp {
                         request.covered_seq_range,
                     )?
                 };
-                store_episode(store, &request.owner, &episode, at_ms)?;
+                store_episode(store, &request.owner, &episode, &active, at_ms)?;
                 // Stage the completed async episode in `latest_*` without
                 // moving `projected_sealed_seq`; `reconcile_watermarks_on_commit`
                 // adopts it atomically on the next high-water sweep, hard
@@ -2747,13 +2764,11 @@ impl LedgerOp {
                     &request.owner.conversation_id,
                     request.owner.frame_id,
                 )?;
-                let remaining =
-                    read_groups_after(store, &request.owner, meta.projected_sealed_seq)?;
                 let mut archive = load_archive_index(store, &request.owner, &meta)?;
                 let outcome = reconcile_watermarks_on_commit(
                     &mut meta,
                     &rules,
-                    &remaining,
+                    &active.groups,
                     |meta| archive.breakdown(meta),
                     |era_id| archive.era_end(era_id),
                     request.b_hist_tokens,
@@ -2763,6 +2778,7 @@ impl LedgerOp {
                     store,
                     &request.owner,
                     &mut meta,
+                    active,
                     &outcome,
                     &mut archive,
                     at_ms,
@@ -3072,8 +3088,7 @@ impl LedgerOp {
                         &request.owner.conversation_id,
                         request.owner.frame_id,
                     )?;
-                    let groups =
-                        read_groups_after(store, &request.owner, meta.projected_sealed_seq)?;
+                    let groups = read_active_spans(store, &request.owner, &meta)?.groups;
                     let archive_cap = ((request.b_hist_tokens as f64)
                         * (request.policy.archive_budget_ratio as f64))
                         as u32;
@@ -3386,6 +3401,8 @@ mod tests {
         span_range_scans: usize,
         span_value_scans: usize,
         span_bytes_read: usize,
+        meta_range_scans: usize,
+        meta_bytes_read: usize,
     }
 
     impl LedgerStore for CountingByteStore {
@@ -3474,6 +3491,8 @@ mod tests {
         ) -> io::Result<Vec<(String, Vec<u8>)>> {
             if namespace == SPAN_NAMESPACE {
                 self.span_range_scans += 1;
+            } else if namespace == SPAN_META_NAMESPACE {
+                self.meta_range_scans += 1;
             }
             let mut out = Vec::new();
             for ((ns, key), (bytes, _)) in &self.raw_docs {
@@ -3498,6 +3517,8 @@ mod tests {
                 }
                 if namespace == SPAN_NAMESPACE {
                     self.span_bytes_read += bytes.len();
+                } else if namespace == SPAN_META_NAMESPACE {
+                    self.meta_bytes_read += bytes.len();
                 }
                 out.push((key.clone(), bytes.clone()));
             }
@@ -3563,6 +3584,78 @@ mod tests {
             self.inner
                 .delete_ledger_archive_mirrors(conversation_id, archive_ids)
         }
+    }
+
+    #[test]
+    fn episode_seals_read_active_metadata_once_and_mirror_only_covered_spans() {
+        let mut store = CountingByteStore::default();
+        let execute = |op, payload: Value, store: &mut CountingByteStore| {
+            parse(op, payload.as_object().unwrap(), 7)
+                .unwrap()
+                .unwrap()
+                .execute_on(store)
+                .unwrap()
+        };
+        for round in 1..=3 {
+            execute(
+                "turn.ledger.append_group",
+                json!({
+                    "conversation_id": "seals", "owner_user_id": 7, "b_hist_tokens": 120_000,
+                    "spans": [
+                        {"role": "assistant", "content_text": format!("Round {round}")},
+                        {"role": "tool_result", "tool_call_id": format!("run-{round}"),
+                         "tool_name": "run_command", "is_error": true,
+                         "content_text": format!("error: round {round}\n{}\nexit 101", ".".repeat(8192))}
+                    ]
+                }),
+                &mut store,
+            );
+        }
+        let active_bytes: usize = store
+            .raw_docs
+            .iter()
+            .filter(|((ns, _), _)| ns == SPAN_META_NAMESPACE)
+            .map(|(_, (bytes, _))| bytes.len())
+            .sum();
+        store.meta_range_scans = 0;
+        store.meta_bytes_read = 0;
+        // The second seal has both an earlier staged episode and a later live group.
+        for (round, start, end) in [(1, 1, 2), (2, 3, 4)] {
+            let result = execute(
+                "turn.compaction.seal_episode",
+                json!({
+                    "conversation_id": "seals", "owner_user_id": 7, "b_hist_tokens": 120_000,
+                    "expected_prev_sealed_seq": start - 1, "covered_seq_range": [start, end],
+                    "fallback_deterministic": round == 2,
+                    "episode_payload": {"schema_version": "tofu.episode-seal/v1",
+                        "covered_seq_start": start, "covered_seq_end": end, "objective_narrative": "First"}
+                }),
+                &mut store,
+            );
+            assert_eq!(result["projected_sealed_seq"], 0);
+            let mirror = store
+                .inner
+                .archive_mirrors()
+                .values()
+                .find(|mirror| mirror.round_num == round)
+                .unwrap();
+            let messages: Value = serde_json::from_slice(&mirror.messages_json).unwrap();
+            let receipt: Value = serde_json::from_slice(&mirror.receipt_json).unwrap();
+            assert_eq!(messages.as_array().unwrap().len(), 2);
+            assert_eq!(messages[0]["content"], format!("Round {round}"));
+            assert_eq!(receipt["covered_seq_range"], json!([start, end]));
+            assert_eq!(receipt["itemCounts"]["foldedToolRounds"], 1);
+            if round == 2 {
+                let thread = receipt["ledgerEpisode"]["unresolvedThreads"][0]
+                    .as_str()
+                    .unwrap();
+                assert!(thread.contains("error: round 2") && thread.contains("exit 101"));
+            }
+        }
+        assert_eq!(
+            (store.meta_range_scans, store.meta_bytes_read),
+            (2, 2 * active_bytes)
+        );
     }
 
     #[test]

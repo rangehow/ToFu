@@ -154,8 +154,11 @@ and session correctness:
   `LoadSlice(EpisodeSpans)` scan each contiguous run of required raw spans
   once, skipping intervening tool logs covered by inline receipts. A lone
   required span uses a point read. Missing previews and current-turn reasoning
-  signatures still trigger full reads when needed. `mirror_episode_archive`
-  also uses inline previews when available. Conversation purge uses
+  signatures still trigger full reads when needed. Episode seals read active
+  span metadata once per transaction. Validation starts after the last staged
+  seal, reconciliation includes all groups after the projected boundary, and
+  the archive mirror uses only the covered rows, including their inline
+  previews when available. Synchronous seals reuse the same rows. Conversation purge uses
   `ledger_ops::record_prefix_range` across all `CONVERSATION_SCOPED_NAMESPACES`
   (including the new O(1) `SUBFRAME_RECEIPT_NAMESPACE` point index). Dead
   `EPISODE_TERM_NAMESPACE` writes and per-append `CONVERSATION_SEARCH_DIRTY`

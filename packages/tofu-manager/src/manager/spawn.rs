@@ -565,6 +565,7 @@ mod tests {
             (json!(["--unknown"]), "unsupported server argument"),
             (json!(["--listen"]), "--listen requires a value"),
             (json!(["--listen", "bad-address"]), "socket address"),
+            (json!(["--listen", "127.0.0.1:0"]), "fixed port"),
             (json!(["--host=bad-address"]), "socket address"),
         ] {
             let result = fx.mgr.restart(Some(&args), None, "test", None, None);

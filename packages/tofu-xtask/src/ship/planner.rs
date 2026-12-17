@@ -141,6 +141,8 @@ impl BuildSelection {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct LiveSnapshot {
     pub server_up: bool,
+    pub server_pid: Option<u32>,
+    pub live_boot_id: Option<String>,
     pub manager_up: bool,
     pub running_revision: Option<String>,
     pub running_binary_sha: Option<String>,
@@ -388,11 +390,6 @@ pub(crate) fn compute_ship_plan(
         ShipMode::Full
     } else if build.any_rust() {
         ShipMode::Incremental
-    } else if build.frontend {
-        if reasons.is_empty() {
-            reasons.push("only frontend files changed -> zero-downtime frontend refresh".into());
-        }
-        ShipMode::FrontendOnly
     } else if !slot_matches_live {
         // Live server is down or serving a different binary than current slot -> republish/restart.
         build.server = !live.has_slot_server;
@@ -400,11 +397,16 @@ pub(crate) fn compute_ship_plan(
             build.engine = true;
         }
         reasons.push("live server does not match current release slot".into());
-        if build.any_rust() {
+        if build.any_rust() || build.frontend {
             ShipMode::Incremental
         } else {
             ShipMode::ReverifyOnly
         }
+    } else if build.frontend {
+        if reasons.is_empty() {
+            reasons.push("only frontend files changed -> zero-downtime frontend refresh".into());
+        }
+        ShipMode::FrontendOnly
     } else if !live.release_slot_verified || live.live_frontend_degraded || !live.live_frontend_ok {
         reasons.push(
             "binaries already match HEAD; reverifying receipt & live frontend in place".into(),

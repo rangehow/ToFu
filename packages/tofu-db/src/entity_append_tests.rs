@@ -45,6 +45,38 @@ fn verify(db: &EntityDatabase, count: u32) {
 }
 
 #[test]
+fn append_rejects_inconsistent_rightmost_child_witness() {
+    let (_, mut db) = fixture();
+    db.commit(batch(&db, 0)).unwrap();
+    let tree = db.cow_tree();
+    let root = tree.load_node(db.root.unwrap()).unwrap();
+    let RootNode::Page(Page::Internal(parent)) = &*root else {
+        panic!("multi-page batch must have an internal root");
+    };
+    let tx = batch(&db, ROWS);
+    for wrong_key in [true, false] {
+        let mut level = parent.level;
+        let mut children: Vec<_> = (0..parent.len()).map(|i| parent.child_at(i)).collect();
+        if wrong_key {
+            children.last_mut().unwrap().lower_bound.push(0);
+        } else {
+            level += 1;
+        }
+        // Valid page encoding and content ID, invalid edge to a real child.
+        let malformed = tree
+            .store(
+                &Page::Internal(InternalPage::from_children(level, children)),
+                &mut Vec::new(),
+            )
+            .unwrap();
+        let err = tree
+            .append_new_leaves(Some(malformed.block_id), &tx.writes, 2)
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+}
+
+#[test]
 fn appends_carry_each_new_value_only_once_across_internal_splits() {
     let (vfs, mut db) = fixture();
     db.commit(batch(&db, 0)).unwrap();

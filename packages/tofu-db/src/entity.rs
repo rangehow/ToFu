@@ -2627,24 +2627,14 @@ pub(crate) fn expand_entity_graph_node(
         return Ok(());
     }
     let page = Page::decode(encoded)?;
-    let first_key = page.first_key_ref()?;
-    let last_key = page.last_key()?;
-    if node
-        .expected_level
-        .is_some_and(|expected| expected != page.level())
-        || node
-            .lower_bound
-            .as_deref()
-            .is_some_and(|expected| first_key != expected)
-        || node
-            .upper_bound
-            .as_deref()
-            .is_some_and(|upper| last_key >= upper)
-    {
-        return Err(invalid_data(
-            "entity reachability level or key-range witness mismatch",
-        ));
-    }
+    check_page_witness(
+        node.expected_level,
+        node.lower_bound.as_deref(),
+        node.upper_bound.as_deref(),
+        page.level(),
+        page.first_key_ref()?,
+        page.last_key()?,
+    )?;
     if let Page::Leaf(leaf) = &page {
         for (key, _, value) in leaf.iter() {
             if let Some(value) = value {
@@ -3137,24 +3127,34 @@ where
     })
 }
 
-fn check_cached_witness(node: &ReachabilityNode, cached: &CachedSubtreeSummary) -> io::Result<()> {
-    if node
-        .expected_level
-        .is_some_and(|expected| expected != cached.level)
-        || node
-            .lower_bound
-            .as_deref()
-            .is_some_and(|expected| cached.first_key.as_slice() != expected)
-        || node
-            .upper_bound
-            .as_deref()
-            .is_some_and(|upper| cached.last_key.as_slice() >= upper)
+fn check_page_witness(
+    expected_level: Option<u8>,
+    lower_bound: Option<&[u8]>,
+    upper_bound: Option<&[u8]>,
+    level: u8,
+    first_key: &[u8],
+    last_key: &[u8],
+) -> io::Result<()> {
+    if expected_level.is_some_and(|expected| level != expected)
+        || lower_bound.is_some_and(|expected| first_key != expected)
+        || upper_bound.is_some_and(|upper| last_key >= upper)
     {
         return Err(invalid_data(
             "entity reachability level or key-range witness mismatch",
         ));
     }
     Ok(())
+}
+
+fn check_cached_witness(node: &ReachabilityNode, cached: &CachedSubtreeSummary) -> io::Result<()> {
+    check_page_witness(
+        node.expected_level,
+        node.lower_bound.as_deref(),
+        node.upper_bound.as_deref(),
+        cached.level,
+        &cached.first_key,
+        &cached.last_key,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4772,14 +4772,31 @@ impl<'a> Tree<'a> {
         let Some((first, _)) = writes.first_key_value() else {
             return Ok(None);
         };
-        let mut ancestors = Vec::new();
+        // Retain decoded ancestors without cloning the left siblings. Most
+        // overlapping writes can decline before any child vector is built.
+        let mut ancestors: Vec<Arc<RootNode>> = Vec::new();
         let mut pages = Vec::new();
         while let Some(id) = root {
             let node = self.load_node(id)?;
-            match &*node {
-                RootNode::Directory(_) if ancestors.is_empty() => return Ok(None),
-                RootNode::Directory(_) => return Err(invalid_data("entity page magic mismatch")),
-                RootNode::Page(Page::Leaf(leaf)) => {
+            let RootNode::Page(page) = &*node else {
+                if ancestors.is_empty() {
+                    return Ok(None);
+                }
+                return Err(invalid_data("entity page magic mismatch"));
+            };
+            if let Some(RootNode::Page(Page::Internal(parent))) = ancestors.last().map(Arc::as_ref)
+            {
+                check_page_witness(
+                    Some(parent.level - 1),
+                    parent.last_key(),
+                    None,
+                    page.level(),
+                    page.first_key_ref()?,
+                    page.last_key()?,
+                )?;
+            }
+            match page {
+                Page::Leaf(leaf) => {
                     if leaf.last_key().is_none_or(|last| last >= first.as_slice()) {
                         return Ok(None);
                     }
@@ -4789,16 +4806,12 @@ impl<'a> Tree<'a> {
                     });
                     break;
                 }
-                RootNode::Page(Page::Internal(internal)) => {
+                Page::Internal(internal) => {
                     if ancestors.len() == MAX_TREE_DEPTH {
                         return Err(invalid_data("entity tree depth limit reached"));
                     }
-                    let last = internal.len() - 1;
-                    root = Some(internal.block_id_at(last));
-                    ancestors.push((
-                        internal.level,
-                        (0..last).map(|i| internal.child_at(i)).collect::<Vec<_>>(),
-                    ));
+                    root = Some(internal.block_id_at(internal.len() - 1));
+                    ancestors.push(node);
                 }
             }
         }
@@ -4819,17 +4832,20 @@ impl<'a> Tree<'a> {
         }
         self.flush_leaf_frame(&mut frame, &mut pages, &mut written)?;
         let mut level = 0;
-        for (parent_level, mut prefix) in ancestors.into_iter().rev() {
-            level += 1;
-            if parent_level != level {
-                return Err(invalid_data("entity child level mismatch"));
-            }
-            prefix.append(&mut pages);
-            pages = self.pack_internal(level, prefix, &mut written)?;
+        for node in ancestors.into_iter().rev() {
+            let RootNode::Page(Page::Internal(parent)) = &*node else {
+                return Err(invalid_data("entity page magic mismatch"));
+            };
+            level = parent.level;
+            let mut children = Vec::with_capacity(parent.len() - 1 + pages.len());
+            children.extend((0..parent.len() - 1).map(|i| parent.child_at(i)));
+            children.append(&mut pages);
+            pages = self.pack_internal(level, children, &mut written)?;
         }
+        // A split produced at least two leaves, so the root must be internal.
         let root = self
             .pack_root(pages, level, &mut written)?
-            .ok_or_else(|| invalid_data("appended entity root is empty"))?;
+            .ok_or_else(|| invalid_data("empty entity internal page"))?;
         written.sort_unstable();
         written.dedup();
         Ok(Some((root, written)))

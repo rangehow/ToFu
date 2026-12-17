@@ -153,7 +153,10 @@ expanded-size check. The writer checks that the first encoded key sorts
 strictly after the last key of the tree, including any tombstone. On an
 empty tree the first batch can start with an empty user key. The writer
 keeps the previous leaves immutable and repacks only the rightmost path
-of internal pages, using the ordinary separator and depth checks.
+of internal pages. Before staging new leaves it verifies the level and
+lower bound of every rightmost child against its parent, using the same
+witness check as the reachability walk. Left sibling separators are
+copied only after the batch proves it splits a leaf.
 
 This path requires an empty overlay, no live drain driver and no directory
 root, staged references or structural changes. Smaller encoded deltas,

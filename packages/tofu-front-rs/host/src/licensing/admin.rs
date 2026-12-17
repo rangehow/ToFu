@@ -218,7 +218,7 @@ impl LicenseStore {
         Ok(Some(parsed))
     }
 
-    fn read_issued_records(&self) -> Result<Vec<IssuedLicenseRecord>, StoreError> {
+    pub(super) fn read_issued_records(&self) -> Result<Vec<IssuedLicenseRecord>, StoreError> {
         let raw = match fs::read(self.issued_registry_file()) {
             Ok(raw) => raw,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),

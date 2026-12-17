@@ -2140,7 +2140,9 @@ async fn desktop_status_offers_only_attested_rust_native_windows_zip_and_quarant
     assert_eq!(download.status, 200);
     assert_eq!(download.body, built_bytes);
 
-    // POST /api/v4/desktop/build reports honest external_workflow execution metadata.
+    // POST /api/v4/desktop/build refuses truthfully with 501 when no builder exists
+    // and never writes a phantom `queued` entry into manifest.json.
+    let manifest_before = std::fs::read_to_string(&manifest).unwrap();
     let build_start = send_body(
         srv.addr,
         "POST",
@@ -2152,14 +2154,16 @@ async fn desktop_status_offers_only_attested_rust_native_windows_zip_and_quarant
         br#"{"os":"windows"}"#,
     )
     .await;
-    assert_eq!(build_start.status, 202);
+    assert_eq!(build_start.status, 501);
     let bs = build_start.json();
-    assert_eq!(bs["data"]["state"], "queued");
-    assert_eq!(bs["data"]["execution_mode"], "external_workflow");
-    assert_eq!(bs["data"]["in_process_builder"], false);
-    assert_eq!(bs["data"]["expected_format"], "zip");
-    assert_eq!(bs["data"]["runtime_kind"], "rust-native");
-    assert!(bs["data"]["note"].as_str().unwrap().contains("desktop.yml"));
+    assert_eq!(bs["code"], "desktop_builder_unavailable");
+    assert_eq!(bs["state"], "unavailable");
+    assert_eq!(bs["execution_mode"], "external_workflow");
+    assert_eq!(bs["in_process_builder"], false);
+    assert_eq!(bs["expected_format"], "zip");
+    assert_eq!(bs["runtime_kind"], "rust-native");
+    assert!(bs["detail"].as_str().unwrap().contains("desktop.yml"));
+    assert_eq!(std::fs::read_to_string(&manifest).unwrap(), manifest_before);
 
     std::fs::remove_file(manifest).unwrap();
     let fallback = send(srv.addr, "GET", "/api/v4/desktop/status", &headers).await;

@@ -1282,10 +1282,16 @@ async fn handle_database_paths_post_with_env(
                     Ok((Some(Value::Object(root.clone())), root))
                 },
             )
-            .map_err(|err| PathValidationFailure {
-                status: StatusCode::INTERNAL_SERVER_ERROR,
-                code: "internal_error",
-                detail: format!("Failed to persist database_panel.json: {err:?}"),
+            .map_err(|err| {
+                eprintln!(
+                    "[database_panel] search_projection persist failed path={} detail={err:?}",
+                    panel_path.display()
+                );
+                PathValidationFailure {
+                    status: StatusCode::INTERNAL_SERVER_ERROR,
+                    code: "internal_error",
+                    detail: "Failed to persist database panel configuration".to_owned(),
+                }
             })?;
 
             if let Some(root) = project_root.as_ref() {
@@ -1446,10 +1452,16 @@ async fn handle_database_paths_post_with_env(
                     Ok((Some(Value::Object(root.clone())), root))
                 },
             )
-            .map_err(|err| PathValidationFailure {
-                status: StatusCode::INTERNAL_SERVER_ERROR,
-                code: "internal_error",
-                detail: format!("Failed to persist database_panel.json: {err:?}"),
+            .map_err(|err| {
+                eprintln!(
+                    "[database_panel] fast_path persist failed path={} detail={err:?}",
+                    panel_path.display()
+                );
+                PathValidationFailure {
+                    status: StatusCode::INTERNAL_SERVER_ERROR,
+                    code: "internal_error",
+                    detail: "Failed to persist database panel configuration".to_owned(),
+                }
             })?;
 
             if let Some(root) = project_root.as_ref() {
@@ -2341,5 +2353,52 @@ mod tests {
         let (st, no_root_body) = read_json(no_root_resp).await;
         assert_eq!(st, StatusCode::OK, "body={no_root_body}");
         assert!(!isolated.path().join(".env").exists());
+    }
+
+    #[tokio::test]
+    async fn database_paths_persist_failure_omits_debug_formatting() {
+        let root = tempfile::tempdir().unwrap();
+        let data_dir = root.path().join("data");
+        let routes = NativeRoutes::with_store(Arc::new(DummyDbStore))
+            .with_data_dir(&data_dir)
+            .with_project_root(root.path());
+        std::fs::create_dir_all(routes.config_dir().join("database_panel.json")).unwrap();
+        let principal = crate::auth::local_admin_context();
+        let headers = json_headers();
+        let root_str = root.path().to_string_lossy().into_owned();
+
+        for (payload, backend, req_id) in [
+            (
+                br#"{"searchProjection":{"directory":""}}"#.as_slice(),
+                "tofudb",
+                "db-err-proj",
+            ),
+            (
+                br#"{"fastPath":{"enabled":false}}"#.as_slice(),
+                "sqlite",
+                "db-err-fp",
+            ),
+        ] {
+            let env = test_env(backend);
+            let resp = handle_database_paths_post_with_env(
+                &routes,
+                &Method::POST,
+                "/api/v4/database/paths",
+                &headers,
+                payload,
+                Some(&principal),
+                req_id,
+                &env,
+            )
+            .await
+            .expect("matched database paths");
+            let (st, body) = read_json(resp).await;
+            assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR, "body={body}");
+            assert_eq!(body["code"], "internal_error");
+            let text = body.to_string();
+            assert!(!text.contains("Io("), "leaked Debug Io: {text}");
+            assert!(!text.contains("os error"), "leaked os error: {text}");
+            assert!(!text.contains(&root_str), "leaked path: {text}");
+        }
     }
 }

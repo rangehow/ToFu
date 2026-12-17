@@ -2445,11 +2445,8 @@ pub(super) fn tool_delegate_project_work(
     // - Exhausted credentials (e.g. Bailian token-plan) are skipped automatically.
     let mut worker_fallback_model: Option<String> = None;
     if !use_opencode && external_runtime_selection.is_none() && explicit_model.is_none() {
-        let effective_wc = work_class.unwrap_or_else(|| match effective_role_label {
-            "reviewer" => tofu_resource_fabric::supply::WorkClass::IndependentReview,
-            _ if effective_tier == "fast" => tofu_resource_fabric::supply::WorkClass::BulkFree,
-            _ => tofu_resource_fabric::supply::WorkClass::StandardCoding,
-        });
+        let effective_wc =
+            infer_worker_work_class(work_class, effective_role_label, effective_tier);
         let parent_family = matches!(
             effective_wc,
             tofu_resource_fabric::supply::WorkClass::IndependentReview
@@ -2468,11 +2465,30 @@ pub(super) fn tool_delegate_project_work(
         .flatten();
         let ledger =
             super::resource_brief::load_supply_health(cc.storage.client, cc.storage.owner_user_id);
+        let routing_req = json!({
+            "owner_user_id": cc.storage.owner_user_id,
+            "tenant_id": "",
+        });
+        let routing_authority = cc
+            .storage
+            .client
+            .query("model_routing.get", routing_req.as_object(), None, None)
+            .ok();
+        let known_credentials = routing_authority
+            .as_ref()
+            .filter(|val| !val.is_null())
+            .map(known_credentials_from_routing_authority);
+        let empty_authority = Value::Object(serde_json::Map::new());
         let units = super::resource_brief::collect_owner_supply_units_with_authority(
             cc.storage.client,
             cc.data_root,
             cc.storage.owner_user_id,
-            None,
+            Some(
+                routing_authority
+                    .as_ref()
+                    .filter(|val| !val.is_null())
+                    .unwrap_or(&empty_authority),
+            ),
         );
         let (planned_primary, planned_fallbacks) = select_native_supply_models(
             &units,
@@ -2480,6 +2496,7 @@ pub(super) fn tool_delegate_project_work(
             charter.strategy,
             parent_family.as_deref(),
             &ledger,
+            known_credentials.as_ref(),
             now_ms,
         );
         if matches!(
@@ -4695,12 +4712,54 @@ fn native_supply_model_id(unit: &tofu_resource_fabric::supply::SupplyUnit) -> Op
         .map(str::to_owned)
 }
 
+fn infer_worker_work_class(
+    work_class: Option<tofu_resource_fabric::supply::WorkClass>,
+    effective_role_label: &str,
+    effective_tier: &str,
+) -> tofu_resource_fabric::supply::WorkClass {
+    use tofu_resource_fabric::supply::WorkClass;
+    if let Some(explicit) = work_class {
+        return explicit;
+    }
+    if effective_role_label.eq_ignore_ascii_case("reviewer") {
+        return WorkClass::IndependentReview;
+    }
+    let trimmed_tier = effective_tier.trim();
+    if trimmed_tier.eq_ignore_ascii_case("fast") {
+        return WorkClass::BulkFree;
+    }
+    if trimmed_tier.eq_ignore_ascii_case("strong")
+        || WorkClass::parse(trimmed_tier) == Some(WorkClass::DeepReasoning)
+    {
+        return WorkClass::DeepReasoning;
+    }
+    WorkClass::StandardCoding
+}
+
+fn known_credentials_from_routing_authority(
+    authority: &Value,
+) -> std::collections::BTreeMap<String, Vec<String>> {
+    let mut known = std::collections::BTreeMap::new();
+    for provider in tofu_resource_fabric::supply::project_routing_provider_supply(authority, |_| {
+        (
+            tofu_resource_fabric::supply::RoutingProviderKind::Standalone,
+            None,
+        )
+    }) {
+        if !provider.credential_health_keys.is_empty() {
+            known.insert(provider.provider_id, provider.credential_health_keys);
+        }
+    }
+    known
+}
+
 fn select_native_supply_models(
     units: &[tofu_resource_fabric::supply::SupplyUnit],
     work_class: tofu_resource_fabric::supply::WorkClass,
     strategy: tofu_resource_fabric::supply::ResourceStrategy,
     exclude_family: Option<&str>,
     ledger: &tofu_resource_fabric::supply::SupplyHealthLedger,
+    known_credentials: Option<&std::collections::BTreeMap<String, Vec<String>>>,
     now_ms: i64,
 ) -> (Option<String>, Vec<String>) {
     let native_units: Vec<_> = units
@@ -4711,12 +4770,13 @@ fn select_native_supply_models(
     if native_units.is_empty() {
         return (None, Vec::new());
     }
-    let plan = tofu_resource_fabric::supply::plan_supply(
+    let plan = tofu_resource_fabric::supply::plan_supply_with_credentials(
         &native_units,
         work_class,
         strategy,
         exclude_family,
         ledger,
+        known_credentials,
         now_ms,
     );
     let primary = plan.primary.as_ref().and_then(native_supply_model_id);
@@ -7325,11 +7385,11 @@ pub(super) fn tool_get_conversation(cc: &CoordinationContext<'_>, args: &Value) 
         .and_then(Value::as_u64)
         .unwrap_or(20)
         .clamp(1, 100) as usize;
-    let doc = match read_conversation_doc(
+    let doc = match read_conversation_doc_window(
         cc.storage.client,
         cc.storage.owner_user_id,
         conv_id.trim(),
-        true,
+        tail,
     ) {
         Ok(d) if !d.is_null() => d,
         Ok(_) => {
@@ -7346,9 +7406,20 @@ pub(super) fn tool_get_conversation(cc: &CoordinationContext<'_>, args: &Value) 
             };
         }
     };
-    let messages = doc
-        .get("messages")
-        .and_then(Value::as_array)
+    let returned_messages = doc.get("messages").and_then(Value::as_array);
+    let total_messages = doc
+        .get("message_page")
+        .and_then(|page| page.get("total_count").or_else(|| page.get("total")))
+        .and_then(Value::as_u64)
+        .or_else(|| doc.get("total_count").and_then(Value::as_u64))
+        .or_else(|| doc.get("msg_count").and_then(Value::as_u64))
+        .or_else(|| {
+            doc.get("metadata")
+                .and_then(|m| m.get("msg_count"))
+                .and_then(Value::as_u64)
+        })
+        .unwrap_or_else(|| returned_messages.map_or(0, |arr| arr.len() as u64));
+    let messages = returned_messages
         .map(|arr| {
             let start = arr.len().saturating_sub(tail);
             arr[start..]
@@ -7371,7 +7442,7 @@ pub(super) fn tool_get_conversation(cc: &CoordinationContext<'_>, args: &Value) 
             "title": doc["title"].as_str().or_else(|| doc["metadata"]["title"].as_str()).unwrap_or(""),
             "rev": doc["rev"].as_u64().or_else(|| doc["metadata"]["rev"].as_u64()),
             "settings": doc.get("settings").or_else(|| doc["metadata"].get("settings")),
-            "total_messages": doc.get("messages").and_then(Value::as_array).map(Vec::len).unwrap_or(0),
+            "total_messages": total_messages,
             "messages": messages,
         })
         .to_string(),
@@ -10329,12 +10400,13 @@ mod supply_and_liveness_tests {
     use super::super::storage_tools::StorageToolContext;
     use super::super::tool_role_policy::SessionRole;
     use super::{
-        binding_key, enqueue_live_turn, find_assignment, merge_enqueued_assignment_doc,
+        binding_key, enqueue_live_turn, find_assignment, infer_worker_work_class,
+        known_credentials_from_routing_authority, merge_enqueued_assignment_doc,
         normalize_project_path, now_unix_ms, reconcile_orphaned_delegated_workers, record_put,
         release_dependent_assignments, router_home_path, select_native_supply_models,
-        settle_delegated_worker_attempt, tool_request_user_decision, tool_send_project_message,
-        worker_assignment_key, worker_wake_command_id, CoordinationContext,
-        COORDINATION_BINDING_NAMESPACE, WORKER_ASSIGNMENT_NAMESPACE,
+        settle_delegated_worker_attempt, tool_get_conversation, tool_request_user_decision,
+        tool_send_project_message, worker_assignment_key, worker_wake_command_id,
+        CoordinationContext, COORDINATION_BINDING_NAMESPACE, WORKER_ASSIGNMENT_NAMESPACE,
     };
 
     const TENANT_ID: u64 = 1;
@@ -10724,6 +10796,7 @@ mod supply_and_liveness_tests {
                 ResourceStrategy::FreeFirst,
                 None,
                 &ledger,
+                None,
                 1_000,
             ),
             (None, Vec::new())
@@ -10742,6 +10815,7 @@ mod supply_and_liveness_tests {
             ResourceStrategy::FreeFirst,
             None,
             &ledger,
+            None,
             1_000,
         );
         assert_eq!(primary.as_deref(), Some("qwen/qwen3:free"));
@@ -12044,5 +12118,194 @@ mod supply_and_liveness_tests {
             .1;
         assert_eq!(settled3["status"], json!("completed"));
         assert_eq!(settled3["final_answer"], json!(""));
+    }
+
+    #[test]
+    fn tool_get_conversation_uses_windowed_read_without_include_messages_and_preserves_total() {
+        let db = IsolatedDb::start("get-conv-window");
+        let proxy = FaultProxy::start(db.port);
+        let client = Arc::new(proxy.client());
+        let data_root = ScratchDir::new("get-conv-window-data");
+        let proj = data_root.0.join("repo");
+        init_repo(&proj);
+        let proj_str = normalize_project_path(&proj.to_string_lossy());
+        create_conv(&client, "conv-tail-1", &proj_str, "task_worker_l2");
+        let _ = complete_worker_turn(&client, "conv-tail-1", "msg u1", "msg a1", "tail-1");
+        let _ = complete_worker_turn(&client, "conv-tail-1", "msg u2", "msg a2", "tail-2");
+        let _ = complete_worker_turn(&client, "conv-tail-1", "msg u3", "msg a3", "tail-3");
+
+        proxy.take_recorded_payloads();
+        let st_ctx = StorageToolContext {
+            client: &client,
+            owner_user_id: OWNER_ID,
+            conversation_id: "coord-caller",
+            task_id: "task-caller",
+            turn_id: "turn-caller",
+            call_id: "call-get-conv",
+            frame_id: 0,
+            pending_subframe_folds: None,
+        };
+        let cc = CoordinationContext {
+            storage: &st_ctx,
+            workspace: &proj,
+            data_root: Some(&data_root.0),
+            role: SessionRole::ProjectCoordinatorL1,
+            registry: None,
+            human_gates: None,
+            bound_project_path: Some(&proj_str),
+            channel_outbox_wake: None,
+        };
+        let run =
+            tool_get_conversation(&cc, &json!({ "conversation_id": "conv-tail-1", "tail": 2 }));
+        let calls = proxy.take_recorded_payloads();
+        assert_bounded_reads_no_include_messages(&calls);
+        assert!(
+            calls.iter().any(|(op, p)| {
+                op == "conversation.get"
+                    && p.get("conv_id") == Some(&json!("conv-tail-1"))
+                    && p.get("derive_messages") == Some(&json!(true))
+                    && p.get("message_window") == Some(&json!(2))
+                    && p.get("include_messages").is_none()
+            }),
+            "expected windowed conversation.get(message_window=2): {calls:?}"
+        );
+        let crate::engine::types::ToolRun::Finished { output, is_error } = run else {
+            panic!("expected Finished tool output");
+        };
+        assert!(!is_error, "unexpected tool error: {output}");
+        let parsed: Value = serde_json::from_str(&output).expect("valid json");
+        assert_eq!(parsed["conversation_id"], json!("conv-tail-1"));
+        assert_eq!(parsed["total_messages"], json!(6));
+        let msgs = parsed["messages"].as_array().expect("messages array");
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0]["content"], json!("msg u3"));
+        assert_eq!(msgs[1]["content"], json!("msg a3"));
+    }
+
+    #[test]
+    fn infer_worker_work_class_maps_strong_and_deep_tiers_to_deep_reasoning() {
+        assert_eq!(
+            infer_worker_work_class(None, "implementer", "strong"),
+            WorkClass::DeepReasoning
+        );
+        assert_eq!(
+            infer_worker_work_class(None, "implementer", "deep"),
+            WorkClass::DeepReasoning
+        );
+        assert_eq!(
+            infer_worker_work_class(None, "implementer", "deep_reasoning"),
+            WorkClass::DeepReasoning
+        );
+        assert_eq!(
+            infer_worker_work_class(None, "implementer", "reasoning"),
+            WorkClass::DeepReasoning
+        );
+        assert_eq!(
+            infer_worker_work_class(None, "implementer", "flagship"),
+            WorkClass::DeepReasoning
+        );
+        assert_eq!(
+            infer_worker_work_class(None, "implementer", "fast"),
+            WorkClass::BulkFree
+        );
+        assert_eq!(
+            infer_worker_work_class(None, "implementer", "standard"),
+            WorkClass::StandardCoding
+        );
+        assert_eq!(
+            infer_worker_work_class(None, "reviewer", "strong"),
+            WorkClass::IndependentReview
+        );
+        assert_eq!(
+            infer_worker_work_class(Some(WorkClass::LocalPrivate), "implementer", "strong"),
+            WorkClass::LocalPrivate
+        );
+    }
+
+    #[test]
+    fn select_native_supply_models_preserves_provider_with_untouched_sibling_credential() {
+        let make_unit = |id: &str, tier: SupplyTier, model: &str| SupplyUnit {
+            id: id.into(),
+            label: id.into(),
+            provider: id.into(),
+            tier,
+            runtime: Some("tofu_native".into()),
+            model_id: Some(model.into()),
+            family: None,
+            local_only: false,
+            enabled: true,
+            resets_at_ms: None,
+            expires_at_ms: None,
+            used_percent: None,
+            unit_cost_usd_per_mtok: Some(0.0),
+        };
+        let units = vec![
+            make_unit(
+                "free_api:prov_a:model-a:free",
+                SupplyTier::Free,
+                "model-a:free",
+            ),
+            make_unit(
+                "free_api:prov_b:model-b:free",
+                SupplyTier::PaidByo,
+                "model-b:free",
+            ),
+        ];
+        let authority = json!({
+            "document": {
+                "providers": [
+                    { "provider_id": "prov_a", "name": "A", "enabled": true },
+                    { "provider_id": "prov_b", "name": "B", "enabled": true }
+                ],
+                "provider_accesses": [
+                    { "provider_access_id": "pa_a", "provider_id": "prov_a", "enabled": true },
+                    { "provider_access_id": "pa_b", "provider_id": "prov_b", "enabled": true }
+                ],
+                "credentials": [
+                    { "credential_id": "cred_a1", "provider_access_id": "pa_a", "kind": "api_key", "enabled": true },
+                    { "credential_id": "cred_a2", "provider_access_id": "pa_a", "kind": "api_key", "enabled": true },
+                    { "credential_id": "cred_b1", "provider_access_id": "pa_b", "kind": "api_key", "enabled": true }
+                ]
+            }
+        });
+        let known = known_credentials_from_routing_authority(&authority);
+        let mut ledger = SupplyHealthLedger::default();
+        let now_ms = 1_000_000_i64;
+        ledger.record_quota_exhausted_until(
+            SupplyHealthLedger::credential_supply_id("prov_a", "cred_a1", ""),
+            "exhausted",
+            Some(now_ms + 86_400_000),
+            now_ms,
+        );
+
+        // With known_credentials, untouched cred_a2 keeps prov_a's free unit primary.
+        let (primary_with_known, _) = select_native_supply_models(
+            &units,
+            WorkClass::BulkFree,
+            ResourceStrategy::FreeFirst,
+            None,
+            &ledger,
+            Some(&known),
+            now_ms + 1_000,
+        );
+        assert_eq!(primary_with_known.as_deref(), Some("model-a:free"));
+
+        // Once cred_a2 is also exhausted, planner skips prov_a and picks prov_b.
+        ledger.record_quota_exhausted_until(
+            SupplyHealthLedger::credential_supply_id("prov_a", "cred_a2", ""),
+            "exhausted",
+            Some(now_ms + 86_400_000),
+            now_ms,
+        );
+        let (primary_all_exhausted, _) = select_native_supply_models(
+            &units,
+            WorkClass::BulkFree,
+            ResourceStrategy::FreeFirst,
+            None,
+            &ledger,
+            Some(&known),
+            now_ms + 1_000,
+        );
+        assert_eq!(primary_all_exhausted.as_deref(), Some("model-b:free"));
     }
 }

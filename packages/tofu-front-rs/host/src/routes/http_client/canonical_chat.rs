@@ -55,6 +55,7 @@ pub(super) async fn resolve(
     } else {
         ("text", &["openai", "anthropic", "local"])
     };
+    let now = crate::routes::now_seconds();
     let options = CompileOptions {
         required_capabilities: vec![capability.into()],
         required_protocols: protocols
@@ -65,7 +66,8 @@ pub(super) async fn resolve(
         max_input_price: free_only.then_some(0.0),
         max_output_price: free_only.then_some(0.0),
         price_currency: "USD".into(),
-        now: crate::routes::now_seconds(),
+        now,
+        health_now: Some(now),
         ..CompileOptions::default()
     };
     let selections = if let Some(structured) = structured {
@@ -112,8 +114,12 @@ pub(super) async fn resolve(
             })
             .collect()
     };
+    if selections.is_empty() {
+        return Err(unavailable());
+    }
+    let mut health = routes.route_health_for_owner(owner, tenant).await;
     for selection in selections {
-        let candidates = compile_candidates(&authority, &selection, &options, None)
+        let candidates = compile_candidates(&authority, &selection, &options, Some(&mut health))
             .map_err(|_| unavailable())?;
         for candidate in candidates.candidates {
             if free_only {
@@ -300,4 +306,173 @@ pub(super) async fn resolve(
         }
     }
     Err(unavailable())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{json, Map};
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+    use tofu_resource_fabric::supply::{SupplyHealthLedger, SUPPLY_HEALTH_NAMESPACE};
+
+    struct Store {
+        records: Mutex<HashMap<(String, String), Value>>,
+    }
+
+    impl crate::routes::ApiStoragePort for Store {
+        fn query(
+            &self,
+            operation: &str,
+            payload: &Map<String, Value>,
+        ) -> Result<Value, crate::routes::RouteStorageError> {
+            if operation == "record.get" {
+                let ns = payload["namespace"].as_str().unwrap_or("").to_owned();
+                let key = payload["key"].as_str().unwrap_or("").to_owned();
+                if let Some(val) = self.records.lock().unwrap().get(&(ns.clone(), key.clone())) {
+                    return Ok(json!({ "namespace": ns, "key": key, "value": val, "version": 1 }));
+                }
+            }
+            Ok(Value::Null)
+        }
+
+        fn command(
+            &self,
+            _operation: &str,
+            _payload: &Map<String, Value>,
+            _command_id: Option<&str>,
+        ) -> Result<Value, crate::routes::RouteStorageError> {
+            Ok(json!({ "ok": true }))
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_skips_durably_exhausted_primary_credential_for_owner() {
+        let now_ms = crate::routes::now_millis();
+        let mut ledger = SupplyHealthLedger::default();
+        ledger.record_quota_exhausted_until(
+            SupplyHealthLedger::credential_supply_id("prov_a", "cred_a", ""),
+            "quota exhausted",
+            Some(now_ms + 2 * 86_400_000),
+            now_ms,
+        );
+        let mut records = HashMap::new();
+        records.insert(
+            (
+                SUPPLY_HEALTH_NAMESPACE.to_owned(),
+                SupplyHealthLedger::storage_key(1),
+            ),
+            serde_json::to_value(&ledger).unwrap(),
+        );
+        let routes = NativeRoutes::with_store(Arc::new(Store {
+            records: Mutex::new(records),
+        }));
+        let row = json!({
+            "revision": 1,
+            "document": {
+                "contract_version": "tofu.model-routing/v2",
+                "creators": [{ "creator_id": "openai", "name": "OpenAI" }],
+                "models": [{
+                    "creator_id": "openai",
+                    "model_id": "gpt-test",
+                    "capabilities": ["text"],
+                    "context_window": 128000,
+                    "quality_rank": 90
+                }],
+                "providers": [
+                    { "provider_id": "prov_a", "name": "Primary", "scope": "public" },
+                    { "provider_id": "prov_b", "name": "Backup", "scope": "public" }
+                ],
+                "provider_accesses": [
+                    { "provider_access_id": "acc_a", "provider_id": "prov_a", "enabled": true },
+                    { "provider_access_id": "acc_b", "provider_id": "prov_b", "enabled": true }
+                ],
+                "connections": [
+                    { "connection_id": "conn_a", "provider_access_id": "acc_a", "base_url": "http://127.0.0.1:19981/v1", "protocol": "openai", "enabled": true, "priority": 1 },
+                    { "connection_id": "conn_b", "provider_access_id": "acc_b", "base_url": "http://127.0.0.1:19982/v1", "protocol": "openai", "enabled": true, "priority": 2 }
+                ],
+                "credentials": [
+                    {
+                        "credential_id": "cred_a",
+                        "provider_access_id": "acc_a",
+                        "kind": "local_identity",
+                        "enabled": true,
+                        "authorization": {
+                            "connection_ids": ["conn_a"],
+                            "models": [{ "creator_id": "openai", "model_id": "gpt-test" }]
+                        }
+                    },
+                    {
+                        "credential_id": "cred_b",
+                        "provider_access_id": "acc_b",
+                        "kind": "local_identity",
+                        "enabled": true,
+                        "authorization": {
+                            "connection_ids": ["conn_b"],
+                            "models": [{ "creator_id": "openai", "model_id": "gpt-test" }]
+                        }
+                    }
+                ],
+                "offerings": [
+                    {
+                        "offering_id": "off_a",
+                        "provider_access_id": "acc_a",
+                        "identity_state": "confirmed",
+                        "model": { "creator_id": "openai", "model_id": "gpt-test" },
+                        "capabilities": ["text"],
+                        "context_window": 128000,
+                        "enabled": true,
+                        "stale": false,
+                        "priority": 1
+                    },
+                    {
+                        "offering_id": "off_b",
+                        "provider_access_id": "acc_b",
+                        "identity_state": "confirmed",
+                        "model": { "creator_id": "openai", "model_id": "gpt-test" },
+                        "capabilities": ["text"],
+                        "context_window": 128000,
+                        "enabled": true,
+                        "stale": false,
+                        "priority": 2
+                    }
+                ],
+                "deployments": [
+                    { "deployment_id": "dep_a", "offering_id": "off_a", "connection_id": "conn_a", "wire_model_id": "gpt-test", "priority": 1 },
+                    { "deployment_id": "dep_b", "offering_id": "off_b", "connection_id": "conn_b", "wire_model_id": "gpt-test", "priority": 2 }
+                ],
+                "revocation_history": []
+            }
+        });
+
+        let owner1 = resolve(
+            &routes,
+            &row,
+            1,
+            "",
+            Some("gpt-test"),
+            None,
+            None,
+            RoutePolicy::Owned,
+            "text",
+        )
+        .await
+        .expect("owner 1 falls back to prov_b");
+        assert_eq!(owner1.provider_id, "prov_b");
+
+        let owner2 = resolve(
+            &routes,
+            &row,
+            2,
+            "",
+            Some("gpt-test"),
+            None,
+            None,
+            RoutePolicy::Owned,
+            "text",
+        )
+        .await
+        .expect("owner 2 keeps prov_a");
+        assert_eq!(owner2.provider_id, "prov_a");
+    }
 }

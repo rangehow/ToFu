@@ -76,10 +76,9 @@ fn checkout_has_data(path: &Path) -> bool {
     })
 }
 
-fn absolute(raw: &str) -> PathBuf {
-    let path = PathBuf::from(raw);
+fn absolute(path: &Path) -> PathBuf {
     let joined = if path.is_absolute() {
-        path
+        path.to_path_buf()
     } else {
         std::env::current_dir().unwrap_or_default().join(path)
     };
@@ -154,7 +153,7 @@ pub fn runtime_base(project: &Path, environment: &Env) -> PathBuf {
         .map(|value| value.trim())
         .filter(|value| !value.is_empty())
     {
-        let explicit = absolute(explicit);
+        let explicit = absolute(&project.join(explicit));
         return if explicit.file_name().map(|n| n == "data").unwrap_or(false) {
             explicit.parent().map(Path::to_path_buf).unwrap_or(explicit)
         } else {
@@ -176,7 +175,7 @@ pub fn runtime_base(project: &Path, environment: &Env) -> PathBuf {
     if layout != "xdg" && checkout_has_data(&project.join("data")) {
         return project.to_path_buf();
     }
-    absolute(&per_user_base(environment).to_string_lossy())
+    absolute(&per_user_base(environment))
 }
 
 /// `worker_data_directory`: ambient, then the project's `.env`, then forwarded values.
@@ -340,6 +339,20 @@ mod tests {
             PathBuf::from("/hb/server.heartbeat")
         );
         let _ = std::fs::remove_dir_all(&project);
+    }
+
+    #[test]
+    fn relative_configured_data_directory_belongs_to_the_selected_project() {
+        let project =
+            std::env::temp_dir().join(format!("tofu-relative-data-{}", std::process::id()));
+        let env = Env::from([("TOFU_DATA_DIR".into(), "runtime/data".into())]);
+        let expected = project.join("runtime/data");
+        assert_eq!(runtime_base(&project, &env).join("data"), expected);
+        assert_eq!(
+            crate::resource_policy::persistent_data_path(&project, &env),
+            expected
+        );
+        assert_eq!(storage_data_directory(&project, &env), expected);
     }
 
     #[test]

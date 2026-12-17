@@ -9,12 +9,21 @@
  */
 
 import { escapeHtmlText } from '../../html-safety';
-import { TOOL_RESULT_SURFACES } from './tool-result-surfaces.generated';
 import type { I18nArgs, I18nKey, Translator } from '../../i18n';
 import {
   record, field, scalarText as safeText, nonNegativeInteger as safeCount,
   type UnknownRecord, type BoundedText,
 } from './tool-payload-values';
+import {
+  TOOL_INJECTION_PRESENTATION_LIMITS,
+  arrayField,
+  injectionReceiptDisplaysFullPayload,
+} from './tool-injection-receipt-policy';
+
+export {
+  TOOL_INJECTION_PRESENTATION_LIMITS,
+  injectionReceiptDisplaysFullPayload,
+};
 
 type ParsedSwarmUpdate = Readonly<{
   agentId: BoundedText;
@@ -29,29 +38,12 @@ type ParsedSwarmUpdate = Readonly<{
   pending: number | null;
 }>;
 
-const PREVIEW_ITEMS = 16;
-const AGENT_IDENTITIES = 4;
-const SENDER_BUBBLES = 3;
-const IDENTIFIER_UNITS = 512;
-const TITLE_UNITS = 512;
-const XML_INPUT_UNITS = TOOL_RESULT_SURFACES.notifications.swarm.displayScanChars;
-const MARKDOWN_UNITS = TOOL_RESULT_SURFACES.notifications.swarm.displayReportChars;
-const RAW_TEXT_UNITS = 16_384;
-const ERROR_UNITS = 4_096;
-const OUTPUT_PATH_UNITS = 4_096;
-const ROLE_UNITS = 512;
-const STATUS_UNITS = 128;
-const META_UNITS = 128;
-const STALL_TOOL_UNITS = 512;
-const STALL_PROMPT_UNITS = 32_768;
-
-export const TOOL_INJECTION_PRESENTATION_LIMITS = Object.freeze({
+const {
   previewItems: PREVIEW_ITEMS,
   agentIdentities: AGENT_IDENTITIES,
   senderBubbles: SENDER_BUBBLES,
   identifierUnits: IDENTIFIER_UNITS,
   titleUnits: TITLE_UNITS,
-  xmlInputUnits: XML_INPUT_UNITS,
   markdownUnits: MARKDOWN_UNITS,
   rawTextUnits: RAW_TEXT_UNITS,
   errorUnits: ERROR_UNITS,
@@ -61,7 +53,7 @@ export const TOOL_INJECTION_PRESENTATION_LIMITS = Object.freeze({
   metaUnits: META_UNITS,
   stallToolUnits: STALL_TOOL_UNITS,
   stallPromptUnits: STALL_PROMPT_UNITS,
-});
+} = TOOL_INJECTION_PRESENTATION_LIMITS;
 
 export type ToolInjectionPresentation = Readonly<{
   renderInjectionHtml(round: unknown): string;
@@ -77,42 +69,12 @@ export type ToolInjectionPresentationDependencies = Readonly<{
   resolveMediaUrl?: (url: string) => string;
 }>;
 
-const EMPTY_ARRAY: readonly unknown[] = Object.freeze([]);
-
 const INBOX_ICON_HTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="width:1em;height:1em"><polyline points="22 12 16 12 14 15 10 15 8 12 2 12"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/></svg>';
 const PEER_ICON_HTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="width:1em;height:1em"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>';
 const PEER_JUMP_ICON_HTML = '<svg class="sw-peer-jump" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="width:.85em;height:.85em"><path d="M7 17 17 7"/><path d="M8 7h9v9"/></svg>';
 const STEER_ICON_HTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="width:1em;height:1em"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4z"/></svg>';
 const BGCMD_ICON_HTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="width:1em;height:1em"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>';
 const STALL_ICON_HTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="width:1em;height:1em"><path d="M3 2v6h6"/><path d="M3 8a9 9 0 1 0 3-5.7L3 8"/></svg>';
-
-function arrayField(value: unknown, name: string): readonly unknown[] {
-  const candidate = field(value, name);
-  if (!Array.isArray(candidate)) return EMPTY_ARRAY;
-  try {
-    void candidate.length;
-    return candidate;
-  } catch {
-    return EMPTY_ARRAY;
-  }
-}
-
-/** Full display coverage, not merely a matching stored preview. Structured
- * inbox reports render selected fields, so cannot replace a verbatim witness.
- * Keep this beside the renderer's own item/text bounds to prevent drift.
- */
-export function injectionReceiptDisplaysFullPayload(value: unknown, lane: 'inbox' | 'peer'): boolean {
-  const previews = arrayField(value, 'previews');
-  const count = field(value, 'count');
-  if (!previews.length || previews.length > PREVIEW_ITEMS
-      || (count !== undefined && count !== previews.length)) return false;
-  return previews.every(preview => {
-    const text = field(preview, 'text');
-    if (field(preview, 'textTruncated') || typeof text !== 'string' || !text) return false;
-    if (lane === 'inbox') return text.length <= RAW_TEXT_UNITS && !field(preview, 'injectionPayload');
-    return text === text.trim() && text.length <= MARKDOWN_UNITS;
-  });
-}
 
 function boundedText(value: unknown, limit: number): BoundedText {
   const text = safeText(value);

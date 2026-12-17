@@ -3,7 +3,11 @@ import { describe, expect, it, vi } from 'vitest';
 import type { Translator } from '../../i18n';
 import { createToolApprovalPresentation } from './tool-approval-presentation';
 import { createToolHumanGuidancePresentation } from './tool-human-guidance-presentation';
-import { createToolInjectionPresentation } from './tool-injection-presentation';
+import {
+  TOOL_INJECTION_PRESENTATION_LIMITS,
+  createToolInjectionPresentation,
+  injectionReceiptDisplaysFullPayload,
+} from './tool-injection-presentation';
 
 const translate: Translator = (key, ..._args) => key;
 const approval = createToolApprovalPresentation({ translate });
@@ -76,4 +80,42 @@ it('keeps approval object coercion separate from guidance and injection scalar t
 it('approval tolerates a throwing text conversion', () => {
   const value = { toString() { throw new Error('unavailable'); } };
   expect(cases[0].text(value)).toBe(cases[0].text(''));
+});
+
+const { readFileSync } = await vi.importActual<{
+  readFileSync(path: URL, encoding: 'utf8'): string;
+}>('node:fs');
+
+describe('tool-injection receipt policy split', () => {
+  it('re-exports the exact limits and payload-coverage helper from tool-injection-receipt-policy', async () => {
+    const policy = await import('./tool-injection-receipt-policy');
+    expect(TOOL_INJECTION_PRESENTATION_LIMITS).toBe(policy.TOOL_INJECTION_PRESENTATION_LIMITS);
+    expect(Object.isFrozen(policy.TOOL_INJECTION_PRESENTATION_LIMITS)).toBe(true);
+    expect(injectionReceiptDisplaysFullPayload).toBe(policy.injectionReceiptDisplaysFullPayload);
+
+    expect(policy.injectionReceiptDisplaysFullPayload({ count: 1, previews: [{ text: 'ok' }] }, 'inbox')).toBe(true);
+    expect(policy.injectionReceiptDisplaysFullPayload(
+      { count: 1, previews: [{ text: 'ok', injectionPayload: { kind: 'swarm_update' } }] },
+      'inbox',
+    )).toBe(false);
+    expect(policy.injectionReceiptDisplaysFullPayload(
+      { count: 1, previews: [{ text: 'ok', textTruncated: true }] },
+      'inbox',
+    )).toBe(false);
+    expect(policy.injectionReceiptDisplaysFullPayload({ count: 2, previews: [{ text: 'ok' }] }, 'inbox')).toBe(false);
+    expect(policy.injectionReceiptDisplaysFullPayload({ count: 1, previews: [{ text: ' padded ' }] }, 'peer')).toBe(false);
+    expect(policy.injectionReceiptDisplaysFullPayload({ count: 1, previews: [{ text: 'trimmed' }] }, 'peer')).toBe(true);
+    expect(policy.injectionReceiptDisplaysFullPayload(
+      { previews: [{ text: 'x'.repeat(policy.TOOL_INJECTION_PRESENTATION_LIMITS.rawTextUnits + 1) }] },
+      'inbox',
+    )).toBe(false);
+    const throwing = new Proxy({}, { get() { throw new Error('unavailable'); } });
+    expect(policy.injectionReceiptDisplaysFullPayload(throwing, 'inbox')).toBe(false);
+  });
+
+  it('keeps context-note-grouping decoupled from tool-injection-presentation', () => {
+    const source = readFileSync(new URL('./context-note-grouping.ts', import.meta.url), 'utf8');
+    expect(source).not.toMatch(/(?:from|^\s*import)\s+['"]\.\/tool-injection-presentation['"]/m);
+    expect(source).toMatch(/from\s+['"]\.\/tool-injection-receipt-policy['"]/);
+  });
 });

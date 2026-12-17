@@ -540,11 +540,21 @@ pub(crate) fn has_tex_label(tex: &str) -> bool {
     label_re().is_match(&strip_tex_comments(tex))
 }
 
-fn ref_re() -> &'static Regex {
+/// Offset of the command and each label it names. Only cleveref takes a list.
+pub(crate) fn reference_targets(tex: &str) -> impl Iterator<Item = (usize, &str)> {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"\\(?:ref|eqref|pageref|autoref|cref|Cref|vref|namecref)\s*\{([^{}]+)\}")
+    let re = RE.get_or_init(|| {
+        Regex::new(r"\\(ref|eqref|pageref|autoref|cref|Cref|vref|vpageref|namecref|nameref)\*?\s*(?:\[[^\[\]]*\]\s*)?\{([^{}]+)\}")
             .expect("static regex")
+    });
+    re.captures_iter(tex).flat_map(|cap| {
+        let offset = cap.get_match().start();
+        let (_, [command, keys]) = cap.extract();
+        let list = matches!(command, "cref" | "Cref");
+        keys.split(move |ch| list && ch == ',')
+            .map(str::trim)
+            .filter(|key| !key.is_empty())
+            .map(move |key| (offset, key))
     })
 }
 
@@ -2441,14 +2451,7 @@ pub fn run_pure_source_checks(tex_files: &[(String, String)], extra_rows: &[Valu
     let mut includegraphics_sites: Vec<Value> = Vec::new();
 
     for src in &sources {
-        for caps in ref_re().captures_iter(&src.text) {
-            for k in caps[1].split(',') {
-                let t = k.trim();
-                if !t.is_empty() {
-                    referenced_keys.insert(t.to_string());
-                }
-            }
-        }
+        referenced_keys.extend(reference_targets(&src.text).map(|(_, key)| key.to_string()));
         for caps in graphicspath_re().captures_iter(&src.text) {
             for dc in graphicspath_dir_re().captures_iter(&caps[1]) {
                 graphicspath_dirs.push(dc[1].trim().to_string());

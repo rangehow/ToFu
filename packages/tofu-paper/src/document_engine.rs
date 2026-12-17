@@ -546,14 +546,7 @@ pub fn latex_syntax_audit(section_id: &str, text: &str, check_balance: bool) -> 
 
 fn label_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\\label\{([^}]+)\}").expect("static regex"))
-}
-
-fn ref_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"\\(?:ref|eqref|autoref|cref|Cref)\{([^}]+)\}").expect("static regex")
-    })
+    RE.get_or_init(|| Regex::new(r"\\label\s*\{([^{}]+)\}").expect("static regex"))
 }
 
 fn placeholder_cell_re() -> &'static Regex {
@@ -587,8 +580,8 @@ pub fn promise_table_ablation_audit(
         for cap in label_re().captures_iter(body) {
             all_labels.insert(cap[1].trim().to_string());
         }
-        for cap in ref_re().captures_iter(body) {
-            all_refs.push((sid.clone(), cap[1].trim().to_string()));
+        for (_, key) in crate::tex_diagnostics::reference_targets(body) {
+            all_refs.push((sid.clone(), key.to_string()));
         }
         if sid.contains("experiment") || sid.contains("result") || sid.contains("eval") {
             experiments_text.push_str(body);
@@ -1546,6 +1539,25 @@ Ours & Stable & 91.2 \\
 \end{tabular}";
         let ok = latex_syntax_audit("experiments", good, true);
         assert!(ok.is_empty(), "unexpected errors: {ok:?}");
+    }
+
+    #[test]
+    fn grouped_cross_references_report_only_the_missing_member() {
+        let mut sections = serde_json::Map::new();
+        sections.insert(
+            "tables".into(),
+            json!(r"\label{tab:a}\label{tab:b}\label{sec:a,b}"),
+        );
+        sections.insert("main".into(), json!(r"\cref{tab:a, tab:b} \ref{sec:a,b}"));
+
+        assert_eq!(
+            promise_table_ablation_audit(&sections, &[])["warnings"],
+            json!([])
+        );
+        sections.insert("main".into(), json!(r"\Cref* {tab:b, tab:lost, tab:a}"));
+        let warnings = promise_table_ablation_audit(&sections, &[])["warnings"].clone();
+        let message = warnings[0].as_str().unwrap();
+        assert!(message.contains("tab:lost") && !message.contains("tab:b"));
     }
 
     #[test]

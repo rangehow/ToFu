@@ -139,8 +139,13 @@ function mountSourceInspector(shell: HTMLElement, state: ActiveProjectPaperState
   let owner: HTMLButtonElement | undefined;
   let drawer: HTMLElement | undefined;
   let request: AbortController | undefined;
+  let scrollFrame: number | null = null;
   const dismiss = (restoreFocus: boolean) => {
     request?.abort();
+    if (scrollFrame !== null) {
+      if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(scrollFrame);
+      scrollFrame = null;
+    }
     drawer?.remove();
     owner?.setAttribute('aria-expanded', 'false');
     if (restoreFocus) owner?.focus();
@@ -182,10 +187,14 @@ function mountSourceInspector(shell: HTMLElement, state: ActiveProjectPaperState
     const notice = el('div', 'pfr-source-notice', box);
     notice.setAttribute('role', 'status');
     notice.textContent = t('paper.fastRead.sourceLoading');
+    let scrolledPanel = false;
     queueMicrotask(() => {
       if (current.aborted || !panel.isConnected) return;
       cancel.focus({ preventScroll: true });
-      panel.scrollIntoView?.({ block: 'nearest' });
+      if (typeof panel.scrollIntoView === 'function') {
+        panel.scrollIntoView({ block: 'nearest' });
+        scrolledPanel = true;
+      }
     });
     void fetchProjectPaperSourceText(inspection.projectPath || inspection.projectId, sourceFile, current).then(content => {
       if (current.aborted || !box.isConnected) return;
@@ -198,18 +207,40 @@ function mountSourceInspector(shell: HTMLElement, state: ActiveProjectPaperState
       if (lines.at(-1) === '') lines.pop();
       if (line && line > lines.length) notice.textContent = t('paper.fastRead.lineMissing', { line });
       else notice.remove();
+      let selected: HTMLElement | null = null;
       const frag = document.createDocumentFragment();
       for (const [index, raw] of lines.entries()) {
         const item = el('div', 'pfr-source-line');
-        if (line === index + 1) item.dataset.highlight = 'true';
+        if (line === index + 1) {
+          item.dataset.highlight = 'true';
+          selected = item;
+        }
         el('span', 'pfr-source-ln', item).textContent = String(index + 1);
         el('span', '', item).textContent = raw || ' ';
         frag.append(item);
       }
       box.append(frag);
-      const selected = box.querySelector<HTMLElement>('[data-highlight]');
-      if (selected) box.scrollTop = selected.offsetTop - (box.clientHeight - selected.offsetHeight) / 2;
-      if (panel.contains(document.activeElement)) panel.scrollIntoView?.({ block: 'nearest' });
+      const needsPanelScroll = () => !scrolledPanel
+        && panel.contains(document.activeElement)
+        && typeof panel.scrollIntoView === 'function';
+      const scrollToHighlight = () => {
+        if (current.aborted || !box.isConnected) return;
+        scrollFrame = null;
+        if (selected) {
+          box.scrollTop = selected.offsetTop - (box.clientHeight - selected.offsetHeight) / 2;
+        }
+        if (needsPanelScroll()) {
+          panel.scrollIntoView({ block: 'nearest' });
+          scrolledPanel = true;
+        }
+      };
+      if (selected || needsPanelScroll()) {
+        if (typeof requestAnimationFrame === 'function') {
+          scrollFrame = requestAnimationFrame(scrollToHighlight);
+        } else {
+          scrollToHighlight();
+        }
+      }
     });
   };
   const buttons = [...shell.querySelectorAll<HTMLButtonElement>('button[data-source-file]')];

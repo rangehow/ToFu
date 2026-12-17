@@ -769,10 +769,12 @@ async function requestDirect<T = unknown>(
       });
     }
     if (options.onError === 'null') {
-      console.warn(
-        '[Api] %s %s failed: %s [rid=%s]',
-        method, url, failure.message, failure.requestId,
-      );
+      if (!(failure.code === 'aborted' && userSignal?.aborted)) {
+        console.warn(
+          '[Api] %s %s failed: %s [rid=%s]',
+          method, url, failure.message, failure.requestId,
+        );
+      }
       return null as T;
     }
     throw failure;

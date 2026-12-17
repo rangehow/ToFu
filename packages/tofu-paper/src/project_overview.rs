@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write as _};
+use std::io::{Read, Write as _};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::OnceLock;
@@ -1800,7 +1800,7 @@ fn git_check_ignored_rel_paths(root: &Path, rel_paths: &[String]) -> Option<Hash
 
 fn read_git_pointer_line(path: &Path) -> Option<String> {
     const MAX_POINTER_BYTES: usize = 4096;
-    let file = fs::File::open(path).ok()?;
+    let file = crate::build_runner::open_regular_nofollow(path).ok()?;
     let mut buf = Vec::new();
     file.take((MAX_POINTER_BYTES + 1) as u64)
         .read_to_end(&mut buf)
@@ -1890,31 +1890,26 @@ impl RootExcludeScope {
     }
 
     fn ingest_file(&mut self, path: &Path) {
-        let file = match fs::File::open(path) {
-            Ok(file) => file,
+        let max_bytes = crate::build_runner::contract::limit("source_view_bytes");
+        let bytes = match crate::build_runner::read_regular_nofollow_bounded(path, max_bytes) {
+            Ok(bytes) => bytes,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
             Err(_) => {
+                // Symlink, non-regular file, oversize exclude file, or I/O error:
+                // fall back conservatively to `git check-ignore`.
                 self.mark_unbounded();
                 return;
             }
         };
-        let mut reader = BufReader::new(file);
-        let mut line = String::new();
-        loop {
-            line.clear();
-            match reader.read_line(&mut line) {
-                Ok(0) => break,
-                Ok(_) => {
-                    self.ingest_line(&line);
-                    if self.is_unbounded() {
-                        break;
-                    }
-                }
-                Err(_) => {
-                    // Non-UTF-8 or I/O error: fall back conservatively.
-                    self.mark_unbounded();
-                    break;
-                }
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            // Non-UTF-8: fall back conservatively.
+            self.mark_unbounded();
+            return;
+        };
+        for line in text.lines() {
+            self.ingest_line(line);
+            if self.is_unbounded() {
+                break;
             }
         }
     }
@@ -7725,5 +7720,168 @@ Body text that must never be swallowed into the title.
             safe_read_file_inside(&canon, &big).is_none(),
             "oversized file must be rejected"
         );
+    }
+
+    #[test]
+    fn root_exclude_scope_ingest_file_bounds_size_and_ignores_missing() {
+        let tmp = TempDir::new().expect("tempdir");
+        let root = tmp.path();
+
+        let mut missing = RootExcludeScope::default();
+        missing.ingest_file(&root.join(".gitignore"));
+        assert!(!missing.is_unbounded());
+
+        let limit = crate::build_runner::contract::limit("source_view_bytes") as usize;
+        let exact = root.join("exact.gitignore");
+        let mut exact_body = String::with_capacity(limit);
+        exact_body.push('#');
+        exact_body.extend(std::iter::repeat_n('a', limit - 1));
+        fs::write(&exact, &exact_body).expect("write exact");
+        let mut exact_scope = RootExcludeScope::default();
+        exact_scope.ingest_file(&exact);
+        assert!(
+            !exact_scope.is_unbounded(),
+            "comment-only .gitignore at exact source_view_bytes must stay bounded"
+        );
+
+        let over_single = root.join("over_single.gitignore");
+        let mut over_body = String::with_capacity(limit + 1);
+        over_body.push('#');
+        over_body.extend(std::iter::repeat_n('a', limit));
+        fs::write(&over_single, &over_body).expect("write oversized single-line");
+        let mut over_scope = RootExcludeScope::default();
+        over_scope.ingest_file(&over_single);
+        assert!(
+            over_scope.is_unbounded(),
+            "source_view_bytes + 1 single-line .gitignore must fall back to unbounded"
+        );
+
+        let over_multi = root.join("over_multi.gitignore");
+        let line = "/scoped/sub/\n";
+        let repeats = (limit / line.len()) + 2;
+        fs::write(&over_multi, line.repeat(repeats)).expect("write oversized multi-line");
+        let mut over_multi_scope = RootExcludeScope::default();
+        over_multi_scope.ingest_file(&over_multi);
+        assert!(
+            over_multi_scope.is_unbounded(),
+            "source_view_bytes + 1 multi-line .gitignore must fall back to unbounded"
+        );
+
+        let bad_utf8 = root.join("bad_utf8.gitignore");
+        fs::write(&bad_utf8, b"*.pyc\n\xff\xfe\n").expect("write bad utf8");
+        let mut bad_utf8_scope = RootExcludeScope::default();
+        bad_utf8_scope.ingest_file(&bad_utf8);
+        assert!(
+            bad_utf8_scope.is_unbounded(),
+            "non-UTF-8 .gitignore must fall back to unbounded"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn root_exclude_scope_ingest_file_marks_unbounded_for_symlink_and_fifo() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let tmp = TempDir::new().expect("tempdir");
+        let root = tmp.path();
+        let target = root.join("target.gitignore");
+        fs::write(&target, b"*.pyc\n").expect("write target");
+
+        let link = root.join(".gitignore");
+        std::os::unix::fs::symlink(&target, &link).expect("symlink .gitignore");
+        let link_scope = RootExcludeScope::for_repo(root);
+        assert!(
+            link_scope.is_unbounded(),
+            "symlink .gitignore must fall back to unbounded"
+        );
+
+        let dangling = root.join("dangling.gitignore");
+        std::os::unix::fs::symlink(root.join("missing.gitignore"), &dangling)
+            .expect("dangling symlink");
+        let mut dangling_scope = RootExcludeScope::default();
+        dangling_scope.ingest_file(&dangling);
+        assert!(
+            dangling_scope.is_unbounded(),
+            "dangling symlink .gitignore must fall back to unbounded"
+        );
+
+        let fifo = root.join("fifo.gitignore");
+        let status = Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("spawn mkfifo");
+        assert!(status.success(), "mkfifo failed");
+        let (tx, rx) = mpsc::channel();
+        let fifo_clone = fifo.clone();
+        let handle = std::thread::spawn(move || {
+            let mut scope = RootExcludeScope::default();
+            scope.ingest_file(&fifo_clone);
+            let _ = tx.send(scope.is_unbounded());
+        });
+        let unbounded = match rx.recv_timeout(Duration::from_secs(1)) {
+            Ok(val) => val,
+            Err(_) => {
+                let _ = rustix::fs::open(
+                    &fifo,
+                    rustix::fs::OFlags::WRONLY | rustix::fs::OFlags::NONBLOCK,
+                    rustix::fs::Mode::empty(),
+                );
+                let _ = handle.join();
+                panic!("RootExcludeScope::ingest_file blocked on FIFO");
+            }
+        };
+        let _ = handle.join();
+        assert!(unbounded, "FIFO .gitignore must fall back to unbounded");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_git_pointer_line_rejects_symlink_and_fifo() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let tmp = TempDir::new().expect("tempdir");
+        let root = tmp.path();
+        let real = root.join("real.git");
+        fs::write(&real, b"gitdir: /tmp/example-git\nextra\n").expect("write real");
+        assert_eq!(
+            read_git_pointer_line(&real).as_deref(),
+            Some("gitdir: /tmp/example-git")
+        );
+
+        let link = root.join("link.git");
+        std::os::unix::fs::symlink(&real, &link).expect("symlink");
+        assert_eq!(read_git_pointer_line(&link), None);
+
+        let dangling = root.join("dangling.git");
+        std::os::unix::fs::symlink(root.join("nope.git"), &dangling).expect("dangling");
+        assert_eq!(read_git_pointer_line(&dangling), None);
+
+        let fifo = root.join("fifo.git");
+        let status = Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("spawn mkfifo");
+        assert!(status.success(), "mkfifo failed");
+        let (tx, rx) = mpsc::channel();
+        let fifo_clone = fifo.clone();
+        let handle = std::thread::spawn(move || {
+            let _ = tx.send(read_git_pointer_line(&fifo_clone));
+        });
+        let res = match rx.recv_timeout(Duration::from_secs(1)) {
+            Ok(val) => val,
+            Err(_) => {
+                let _ = rustix::fs::open(
+                    &fifo,
+                    rustix::fs::OFlags::WRONLY | rustix::fs::OFlags::NONBLOCK,
+                    rustix::fs::Mode::empty(),
+                );
+                let _ = handle.join();
+                panic!("read_git_pointer_line blocked on FIFO");
+            }
+        };
+        let _ = handle.join();
+        assert_eq!(res, None);
     }
 }

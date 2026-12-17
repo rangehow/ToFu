@@ -1,6 +1,9 @@
 //! Paper folders CRUD/reorder and paper library CRUD/prune handlers.
 
 use super::*;
+use crate::routes::database_panel::{
+    open_regular_nofollow, read_regular_nofollow_to_string_bounded, BoundedReadError,
+};
 
 // ── Paper Folders (JSON file in <config_dir>/paper_folders.json) ──────
 
@@ -10,7 +13,7 @@ fn paper_folders_path(routes: &NativeRoutes) -> PathBuf {
 
 fn read_paper_folders(routes: &NativeRoutes) -> Vec<Value> {
     let path = paper_folders_path(routes);
-    match std::fs::read_to_string(&path) {
+    match read_regular_nofollow_to_string_bounded(&path, crate::MAX_NATIVE_JSON_BODY_BYTES) {
         Ok(text) => match serde_json::from_str::<Value>(&text) {
             Ok(Value::Array(items)) => items,
             _ => Vec::new(),
@@ -329,7 +332,7 @@ fn basename_str(raw: &str) -> String {
         .to_owned()
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 enum PaperFileState {
     Present,
     Missing,
@@ -338,32 +341,43 @@ enum PaperFileState {
 }
 
 fn paper_file_state(path: &Path) -> PaperFileState {
-    let on_error = |err: std::io::Error| {
+    let on_io_error = |err: std::io::Error| {
         if err.kind() == std::io::ErrorKind::NotFound {
             PaperFileState::Missing
         } else {
             PaperFileState::Unavailable
         }
     };
-    match std::fs::metadata(path) {
-        Ok(meta) if !meta.is_file() => PaperFileState::Missing,
-        Ok(meta) if meta.len() >= GHOST_PDF_MAX_STUB_BYTES => PaperFileState::Present,
-        Ok(_) => {
-            let mut bytes = Vec::new();
-            let result = std::fs::File::open(path)
-                .and_then(|file| file.take(GHOST_PDF_MAX_STUB_BYTES).read_to_end(&mut bytes));
-            match result {
-                Ok(_)
-                    if bytes.len() == GHOST_PDF_MAX_STUB_BYTES as usize
-                        || tofu_paper::tex_diagnostics::has_pdf_cross_reference(&bytes) =>
-                {
-                    PaperFileState::Present
-                }
-                Ok(_) => PaperFileState::InvalidStub,
-                Err(err) => on_error(err),
-            }
+    let file = match open_regular_nofollow(path) {
+        Ok(file) => file,
+        Err(
+            BoundedReadError::NotFound
+            | BoundedReadError::Symlink
+            | BoundedReadError::NotRegularFile,
+        ) => return PaperFileState::Missing,
+        Err(BoundedReadError::Io(err)) => return on_io_error(err),
+        Err(BoundedReadError::TooLarge { .. }) => return PaperFileState::Unavailable,
+    };
+    let meta = match file.metadata() {
+        Ok(meta) => meta,
+        Err(err) => return on_io_error(err),
+    };
+    if !meta.is_file() {
+        return PaperFileState::Missing;
+    }
+    if meta.len() >= GHOST_PDF_MAX_STUB_BYTES {
+        return PaperFileState::Present;
+    }
+    let mut bytes = Vec::new();
+    match file.take(GHOST_PDF_MAX_STUB_BYTES).read_to_end(&mut bytes) {
+        Ok(_)
+            if bytes.len() == GHOST_PDF_MAX_STUB_BYTES as usize
+                || tofu_paper::tex_diagnostics::has_pdf_cross_reference(&bytes) =>
+        {
+            PaperFileState::Present
         }
-        Err(err) => on_error(err),
+        Ok(_) => PaperFileState::InvalidStub,
+        Err(err) => on_io_error(err),
     }
 }
 
@@ -937,4 +951,103 @@ pub(super) async fn handle_library_prune_broken(
         &json!({"pruned": ids.len(), "ids": ids}),
         request_id,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::routes::ApiStoragePort;
+    use std::sync::Arc;
+
+    struct NoopStore;
+    impl ApiStoragePort for NoopStore {
+        fn query(
+            &self,
+            _op: &str,
+            _payload: &Map<String, Value>,
+        ) -> Result<Value, RouteStorageError> {
+            Ok(Value::Null)
+        }
+        fn command(
+            &self,
+            _op: &str,
+            _payload: &Map<String, Value>,
+            _command_id: Option<&str>,
+        ) -> Result<Value, RouteStorageError> {
+            Ok(Value::Null)
+        }
+    }
+
+    #[test]
+    fn paper_folders_and_file_state_reject_symlink_fifo_and_oversize() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let cfg_dir = data_dir.join("config");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        let routes = NativeRoutes::with_store(Arc::new(NoopStore)).with_data_dir(&data_dir);
+
+        // Missing returns empty.
+        assert!(read_paper_folders(&routes).is_empty());
+
+        // Valid regular file.
+        let folders_path = cfg_dir.join("paper_folders.json");
+        std::fs::write(&folders_path, r#"[{"id":"f1","name":"ML"}]"#).unwrap();
+        assert_eq!(read_paper_folders(&routes).len(), 1);
+
+        // Oversized file (> MAX_NATIVE_JSON_BODY_BYTES) returns empty.
+        let prefix = r#"[{"id":"f1","pad":""#;
+        let suffix = r#""}]"#;
+        let pad = "a".repeat(crate::MAX_NATIVE_JSON_BODY_BYTES + 1 - prefix.len() - suffix.len());
+        std::fs::write(&folders_path, format!("{prefix}{pad}{suffix}")).unwrap();
+        assert!(read_paper_folders(&routes).is_empty());
+
+        // paper_file_state: missing, invalid stub, large regular file.
+        let pdf_dir = tmp.path().join("pdfs");
+        std::fs::create_dir_all(&pdf_dir).unwrap();
+        assert_eq!(
+            paper_file_state(&pdf_dir.join("absent.pdf")),
+            PaperFileState::Missing
+        );
+        let stub = pdf_dir.join("stub.pdf");
+        std::fs::write(&stub, b"<html>error</html>").unwrap();
+        assert_eq!(paper_file_state(&stub), PaperFileState::InvalidStub);
+        let big = pdf_dir.join("big.pdf");
+        std::fs::write(&big, vec![b'x'; GHOST_PDF_MAX_STUB_BYTES as usize]).unwrap();
+        assert_eq!(paper_file_state(&big), PaperFileState::Present);
+
+        #[cfg(unix)]
+        {
+            let outside_folders = tmp.path().join("outside_folders.json");
+            std::fs::write(&outside_folders, r#"[{"id":"f2"}]"#).unwrap();
+            std::fs::remove_file(&folders_path).unwrap();
+            std::os::unix::fs::symlink(&outside_folders, &folders_path).unwrap();
+            assert!(read_paper_folders(&routes).is_empty());
+
+            std::fs::remove_file(&folders_path).unwrap();
+            crate::test_fs_helpers::make_fifo(&folders_path);
+            let routes_clone = Arc::clone(&routes);
+            let items = crate::test_fs_helpers::run_sync_no_fifo_block(
+                &folders_path,
+                false,
+                "read_paper_folders FIFO",
+                move || read_paper_folders(&routes_clone),
+            );
+            assert!(items.is_empty());
+
+            let link_pdf = pdf_dir.join("link.pdf");
+            std::os::unix::fs::symlink(&big, &link_pdf).unwrap();
+            assert_eq!(paper_file_state(&link_pdf), PaperFileState::Missing);
+
+            let fifo_pdf = pdf_dir.join("pipe.pdf");
+            crate::test_fs_helpers::make_fifo(&fifo_pdf);
+            let fp = fifo_pdf.clone();
+            let state = crate::test_fs_helpers::run_sync_no_fifo_block(
+                &fifo_pdf,
+                false,
+                "paper_file_state FIFO",
+                move || paper_file_state(&fp),
+            );
+            assert_eq!(state, PaperFileState::Missing);
+        }
+    }
 }

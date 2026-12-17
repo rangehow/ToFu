@@ -1157,6 +1157,35 @@ pub(super) async fn handle_build_location_inverse(
     ))
 }
 
+fn collect_layout_sources(root: &Path, sources_bytes: &[u8]) -> Vec<(String, String)> {
+    let mut sources: Vec<(String, String)> = Vec::new();
+    if let Ok(Value::Array(arr)) = serde_json::from_slice::<Value>(sources_bytes) {
+        for row in arr {
+            if sources.len() >= 64 {
+                break;
+            }
+            let (Some(rel), Some(sha)) = (
+                row.get("path").and_then(Value::as_str),
+                row.get("sha256").and_then(Value::as_str),
+            ) else {
+                continue;
+            };
+            let low = rel.to_ascii_lowercase();
+            if !(low.ends_with(".tex") || low.ends_with(".ltx")) {
+                continue;
+            }
+            let Ok(data) = read_paper_source_bytes(root, &root.join(rel), None) else {
+                continue;
+            };
+            if sha256_hex(&data) == sha {
+                sources.push((rel.to_owned(), String::from_utf8_lossy(&data).into_owned()));
+            }
+        }
+    }
+    sources.sort_by(|a, b| a.0.cmp(&b.0));
+    sources
+}
+
 pub(super) async fn handle_build_layout(
     routes: &NativeRoutes,
     document_id: &str,
@@ -1331,39 +1360,10 @@ pub(super) async fn handle_build_layout(
         let parsed = parse_synctex_raw(&raw_str);
         let pages = parsed.max_page;
 
-        let mut sources: Vec<(String, String)> = Vec::new();
-        if let (Some(root), Some(sb)) = (source_root, sources_bytes) {
-            if let Ok(Value::Array(arr)) = serde_json::from_slice::<Value>(&sb) {
-                for row in arr {
-                    if sources.len() >= 64 {
-                        break;
-                    }
-                    let (Some(rel), Some(sha)) = (
-                        row.get("path").and_then(Value::as_str),
-                        row.get("sha256").and_then(Value::as_str),
-                    ) else {
-                        continue;
-                    };
-                    let low = rel.to_ascii_lowercase();
-                    if !(low.ends_with(".tex") || low.ends_with(".ltx")) {
-                        continue;
-                    }
-                    let Ok(full) = std::fs::canonicalize(root.join(rel)) else {
-                        continue;
-                    };
-                    if !full.starts_with(&root) {
-                        continue;
-                    }
-                    let Ok(data) = std::fs::read(&full) else {
-                        continue;
-                    };
-                    if sha256_hex(&data) == sha {
-                        sources.push((rel.to_owned(), String::from_utf8_lossy(&data).into_owned()));
-                    }
-                }
-            }
-        }
-        sources.sort_by(|a, b| a.0.cmp(&b.0));
+        let sources = match (source_root, sources_bytes) {
+            (Some(root), Some(sb)) => collect_layout_sources(&root, &sb),
+            _ => Vec::new(),
+        };
 
         let mut rows: Vec<Value> = Vec::new();
         'outer: for (rel, text) in &sources {
@@ -1436,4 +1436,72 @@ pub(super) async fn handle_build_layout(
         &result,
         request_id,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn collect_layout_sources_allows_large_tex_and_rejects_symlinks_and_fifo() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap().join("proj");
+        let outside = std::fs::canonicalize(tmp.path()).unwrap().join("outside");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        // Large .tex (> 256 KiB) must NOT be truncated or refused.
+        let mut large_tex = "\\section{Intro}\n".to_owned();
+        large_tex.push_str(&"a".repeat(300 * 1024));
+        large_tex.push_str("\n\\section{End}\n");
+        let large_bytes = large_tex.as_bytes();
+        let large_sha = sha256_hex(large_bytes);
+        std::fs::write(root.join("main.tex"), large_bytes).unwrap();
+
+        let manifest = serde_json::to_vec(&json!([
+            { "path": "main.tex", "sha256": large_sha }
+        ]))
+        .unwrap();
+        let collected = collect_layout_sources(&root, &manifest);
+        assert_eq!(collected.len(), 1);
+        assert_eq!(collected[0].0, "main.tex");
+        assert_eq!(collected[0].1.len(), large_tex.len());
+        assert!(collected[0].1.ends_with("\\section{End}\n"));
+
+        #[cfg(unix)]
+        {
+            let secret = outside.join("secret.tex");
+            std::fs::write(&secret, b"\\section{Secret}\n").unwrap();
+            std::os::unix::fs::symlink(root.join("main.tex"), root.join("intra.tex")).unwrap();
+            std::os::unix::fs::symlink(&secret, root.join("outer.tex")).unwrap();
+            let sub = root.join("sub");
+            std::fs::create_dir_all(&sub).unwrap();
+            let nested = sub.join("part.tex");
+            std::fs::write(&nested, b"\\section{Part}\n").unwrap();
+            std::os::unix::fs::symlink(&sub, root.join("linked_dir")).unwrap();
+
+            let sym_manifest = serde_json::to_vec(&json!([
+                { "path": "intra.tex", "sha256": sha256_hex(large_bytes) },
+                { "path": "outer.tex", "sha256": sha256_hex(b"\\section{Secret}\n") },
+                { "path": "linked_dir/part.tex", "sha256": sha256_hex(b"\\section{Part}\n") }
+            ]))
+            .unwrap();
+            assert!(collect_layout_sources(&root, &sym_manifest).is_empty());
+
+            let fifo = root.join("pipe.tex");
+            crate::test_fs_helpers::make_fifo(&fifo);
+            let fifo_manifest = serde_json::to_vec(&json!([
+                { "path": "pipe.tex", "sha256": sha256_hex(b"") }
+            ]))
+            .unwrap();
+            let root_clone = root.clone();
+            let res = crate::test_fs_helpers::run_sync_no_fifo_block(
+                &fifo,
+                false,
+                "collect_layout_sources FIFO",
+                move || collect_layout_sources(&root_clone, &fifo_manifest),
+            );
+            assert!(res.is_empty());
+        }
+    }
 }

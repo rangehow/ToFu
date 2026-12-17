@@ -1,6 +1,7 @@
 //! Paper background-task poll, abort, PDF translate status, and artifact lookup handlers.
 
 use super::*;
+use crate::routes::database_panel::read_regular_nofollow_to_string_bounded;
 
 // ── Wave 6 Paper Poll/Abort/Lookup, PDF Translate Status & SyncTeX/Layout ──
 
@@ -491,6 +492,30 @@ pub(super) async fn handle_podcast_lookup(
     Some(v4_json_response(method, StatusCode::OK, &reply, request_id))
 }
 
+fn find_disk_video_job(jobs_dir: &Path, phash: &str, owner_id: i64) -> Option<Value> {
+    let Ok(entries) = std::fs::read_dir(jobs_dir) else {
+        return None;
+    };
+    for entry in entries.flatten() {
+        let manifest_path = entry.path().join("job.json");
+        let Ok(text) = read_regular_nofollow_to_string_bounded(
+            &manifest_path,
+            crate::MAX_NATIVE_JSON_BODY_BYTES,
+        ) else {
+            continue;
+        };
+        let Ok(Value::Object(m)) = serde_json::from_str::<Value>(&text) else {
+            continue;
+        };
+        if m.get("paper_hash").and_then(Value::as_str) == Some(phash)
+            && m.get("user_id").and_then(Value::as_i64) == Some(owner_id)
+        {
+            return Some(Value::Object(m));
+        }
+    }
+    None
+}
+
 pub(super) async fn handle_video_lookup(
     routes: &NativeRoutes,
     method: &Method,
@@ -537,28 +562,10 @@ pub(super) async fn handle_video_lookup(
         .unwrap_or_else(|| routes.data_dir().join("motion_videos"));
     let jobs_dir = motion_dir.join("jobs");
     let phash_check = phash.clone();
-    let disk_match = crate::spawn_blocking(move || {
-        let Ok(entries) = std::fs::read_dir(&jobs_dir) else {
-            return None;
-        };
-        for entry in entries.flatten() {
-            let manifest_path = entry.path().join("job.json");
-            let Ok(text) = std::fs::read_to_string(&manifest_path) else {
-                continue;
-            };
-            let Ok(Value::Object(m)) = serde_json::from_str::<Value>(&text) else {
-                continue;
-            };
-            if m.get("paper_hash").and_then(Value::as_str) == Some(phash_check.as_str())
-                && m.get("user_id").and_then(Value::as_i64) == Some(owner_id)
-            {
-                return Some(Value::Object(m));
-            }
-        }
-        None
-    })
-    .await
-    .unwrap_or(None);
+    let disk_match =
+        crate::spawn_blocking(move || find_disk_video_job(&jobs_dir, &phash_check, owner_id))
+            .await
+            .unwrap_or(None);
     if let Some(job) = disk_match {
         return Some(v4_conditional_read_response(
             method,
@@ -620,4 +627,66 @@ pub(super) async fn handle_recommend_abort(
         ));
     }
     Some(v4_not_found(method, "task not found", path, request_id))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn find_disk_video_job_scopes_owner_and_rejects_symlink_fifo_and_oversize() {
+        let tmp = tempfile::tempdir().unwrap();
+        let jobs = tmp.path().join("jobs");
+        let j_ok = jobs.join("ok");
+        let j_big = jobs.join("big");
+        let j_link = jobs.join("link");
+        let j_fifo = jobs.join("fifo");
+        for d in [&j_ok, &j_big, &j_link, &j_fifo] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let phash = "abcdef0123456789";
+
+        std::fs::write(
+            j_ok.join("job.json"),
+            json!({"id":"j1","paper_hash":phash,"user_id":7}).to_string(),
+        )
+        .unwrap();
+        assert!(find_disk_video_job(&jobs, phash, 7).is_some());
+        assert!(find_disk_video_job(&jobs, phash, 8).is_none());
+
+        let prefix = r#"{"id":"big","paper_hash":"h_big","user_id":7,"pad":""#;
+        let suffix = r#""}"#;
+        std::fs::write(
+            j_big.join("job.json"),
+            format!(
+                "{prefix}{}{suffix}",
+                "a".repeat(crate::MAX_NATIVE_JSON_BODY_BYTES + 1 - prefix.len() - suffix.len())
+            ),
+        )
+        .unwrap();
+        assert!(find_disk_video_job(&jobs, "h_big", 7).is_none());
+
+        #[cfg(unix)]
+        {
+            let outside = tmp.path().join("outside_job.json");
+            std::fs::write(
+                &outside,
+                json!({"id":"sym","paper_hash":"h_sym","user_id":7}).to_string(),
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(&outside, j_link.join("job.json")).unwrap();
+            assert!(find_disk_video_job(&jobs, "h_sym", 7).is_none());
+
+            let fifo = j_fifo.join("job.json");
+            crate::test_fs_helpers::make_fifo(&fifo);
+            let jobs_clone = jobs.clone();
+            let got = crate::test_fs_helpers::run_sync_no_fifo_block(
+                &fifo,
+                false,
+                "find_disk_video_job FIFO",
+                move || find_disk_video_job(&jobs_clone, "h_fifo", 7),
+            );
+            assert!(got.is_none());
+        }
+    }
 }

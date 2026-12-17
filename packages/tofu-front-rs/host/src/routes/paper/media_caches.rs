@@ -1,6 +1,9 @@
 //! Paper podcast script/audio/status, translation/report caches, and report export handlers.
 
 use super::*;
+use crate::routes::database_panel::{
+    open_regular_nofollow, read_regular_nofollow_bounded, read_regular_nofollow_to_string_bounded,
+};
 
 pub(super) async fn handle_podcast_script(
     routes: &NativeRoutes,
@@ -77,17 +80,20 @@ pub(super) async fn handle_podcast_script(
 }
 
 pub(in crate::routes) fn podcast_default_voice(routes: &NativeRoutes) -> String {
-    std::fs::read_to_string(routes.config_dir().join("tts.json"))
-        .ok()
-        .and_then(|body| serde_json::from_str::<Value>(&body).ok())
-        .and_then(|config| {
-            config["default_voice"]
-                .as_str()
-                .map(str::trim)
-                .filter(|voice| !voice.is_empty())
-                .map(str::to_owned)
-        })
-        .unwrap_or_else(|| "alloy".to_owned())
+    read_regular_nofollow_to_string_bounded(
+        &routes.config_dir().join("tts.json"),
+        crate::MAX_NATIVE_JSON_BODY_BYTES,
+    )
+    .ok()
+    .and_then(|body| serde_json::from_str::<Value>(&body).ok())
+    .and_then(|config| {
+        config["default_voice"]
+            .as_str()
+            .map(str::trim)
+            .filter(|voice| !voice.is_empty())
+            .map(str::to_owned)
+    })
+    .unwrap_or_else(|| "alloy".to_owned())
 }
 
 pub(in crate::routes) fn valid_podcast_variant(mode: &str, lang: &str) -> bool {
@@ -538,10 +544,8 @@ fn cached_report_image_manifest(
 ) -> Option<(PathBuf, Vec<Value>)> {
     let directory = cached_report_image_dir(routes, phash)?;
     let path = directory.join("manifest.json");
-    if !std::fs::symlink_metadata(&path).ok()?.is_file() {
-        return None;
-    }
-    let mut manifest: Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+    let raw = read_regular_nofollow_bounded(&path, crate::MAX_NATIVE_JSON_BODY_BYTES).ok()?;
+    let mut manifest: Value = serde_json::from_slice(&raw).ok()?;
     if manifest["version"] != 8
         || manifest["complete"] != true
         || manifest["selection"].get("max_images") != Some(&Value::Null)
@@ -576,10 +580,6 @@ fn cached_report_image(directory: &Path, name: &str) -> Option<PathBuf> {
         return None;
     }
     let file = directory.join(name);
-    let metadata = std::fs::symlink_metadata(&file).ok()?;
-    if !metadata.is_file() {
-        return None;
-    }
     let signature: &[u8] = match extension {
         "png" => b"\x89PNG\r\n\x1a\n",
         "jpg" | "jpeg" => b"\xff\xd8\xff",
@@ -587,7 +587,7 @@ fn cached_report_image(directory: &Path, name: &str) -> Option<PathBuf> {
     };
     let mut prefix = [0; 8];
     let prefix = &mut prefix[..signature.len()];
-    std::fs::File::open(&file).ok()?.read_exact(prefix).ok()?;
+    open_regular_nofollow(&file).ok()?.read_exact(prefix).ok()?;
     (prefix == signature).then_some(file)
 }
 
@@ -703,7 +703,9 @@ fn has_valid_image_manifest(uploads_dir: &Path, phash: &str) -> bool {
         .join("images")
         .join(phash)
         .join("manifest.json");
-    let Ok(raw) = std::fs::read_to_string(&manifest_path) else {
+    let Ok(raw) =
+        read_regular_nofollow_to_string_bounded(&manifest_path, crate::MAX_NATIVE_JSON_BODY_BYTES)
+    else {
         return false;
     };
     let Ok(Value::Object(data)) = serde_json::from_str::<Value>(&raw) else {
@@ -1188,5 +1190,120 @@ mod tests {
                 .and_then(|v| v.to_str().ok()),
             Some("nosniff")
         );
+    }
+
+    #[test]
+    fn media_caches_reads_reject_symlink_fifo_and_oversize() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let cfg_dir = data_dir.join("config");
+        let uploads_dir = tmp.path().join("uploads");
+        let phash = "abcdef0123456789";
+        let img_dir = uploads_dir.join("papers/images").join(phash);
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        std::fs::create_dir_all(&img_dir).unwrap();
+        let routes = NativeRoutes::with_store(Arc::new(ReportExportStore))
+            .with_data_dir(&data_dir)
+            .with_uploads_dir(&uploads_dir);
+        let limit = crate::MAX_NATIVE_JSON_BODY_BYTES;
+
+        // 1. tts.json
+        assert_eq!(podcast_default_voice(&routes), "alloy");
+        let tts = cfg_dir.join("tts.json");
+        std::fs::write(&tts, r#"{"default_voice":"nova"}"#).unwrap();
+        assert_eq!(podcast_default_voice(&routes), "nova");
+        let prefix = r#"{"default_voice":"nova","pad":""#;
+        let suffix = r#""}"#;
+        std::fs::write(
+            &tts,
+            format!(
+                "{prefix}{}{suffix}",
+                "a".repeat(limit + 1 - prefix.len() - suffix.len())
+            ),
+        )
+        .unwrap();
+        assert_eq!(podcast_default_voice(&routes), "alloy");
+
+        // 2. manifest.json (both cached_report_image_manifest and has_valid_image_manifest)
+        let manifest_path = img_dir.join("manifest.json");
+        let valid_manifest = r#"{"version":8,"complete":true,"selection":{"max_images":null},"images":[{"url":"/api/paper/images/abcdef0123456789/fig_001_p1.png"}]}"#;
+        std::fs::write(&manifest_path, valid_manifest).unwrap();
+        assert!(cached_report_image_manifest(&routes, phash).is_some());
+        assert!(has_valid_image_manifest(&uploads_dir, phash));
+
+        let m_prefix = r#"{"version":8,"complete":true,"selection":{"max_images":null},"images":[{"url":"/api/paper/images/abcdef0123456789/fig_001_p1.png"}],"pad":""#;
+        std::fs::write(
+            &manifest_path,
+            format!(
+                "{m_prefix}{}{suffix}",
+                "a".repeat(limit + 1 - m_prefix.len() - suffix.len())
+            ),
+        )
+        .unwrap();
+        assert!(cached_report_image_manifest(&routes, phash).is_none());
+        assert!(!has_valid_image_manifest(&uploads_dir, phash));
+
+        // 3. cached_report_image magic bytes
+        let ok_png = img_dir.join("fig_001_p1.png");
+        std::fs::write(&ok_png, b"\x89PNG\r\n\x1a\nrest").unwrap();
+        assert!(cached_report_image(&img_dir, "fig_001_p1.png").is_some());
+
+        #[cfg(unix)]
+        {
+            let outside_tts = tmp.path().join("outside_tts.json");
+            std::fs::write(&outside_tts, r#"{"default_voice":"echo"}"#).unwrap();
+            std::fs::remove_file(&tts).unwrap();
+            std::os::unix::fs::symlink(&outside_tts, &tts).unwrap();
+            assert_eq!(podcast_default_voice(&routes), "alloy");
+            std::fs::remove_file(&tts).unwrap();
+            crate::test_fs_helpers::make_fifo(&tts);
+            let r = Arc::clone(&routes);
+            let v = crate::test_fs_helpers::run_sync_no_fifo_block(
+                &tts,
+                false,
+                "podcast_default_voice FIFO",
+                move || podcast_default_voice(&r),
+            );
+            assert_eq!(v, "alloy");
+
+            let outside_manifest = tmp.path().join("outside_manifest.json");
+            std::fs::write(&outside_manifest, valid_manifest).unwrap();
+            std::fs::remove_file(&manifest_path).unwrap();
+            std::os::unix::fs::symlink(&outside_manifest, &manifest_path).unwrap();
+            assert!(cached_report_image_manifest(&routes, phash).is_none());
+            assert!(!has_valid_image_manifest(&uploads_dir, phash));
+            std::fs::remove_file(&manifest_path).unwrap();
+            crate::test_fs_helpers::make_fifo(&manifest_path);
+            let r = Arc::clone(&routes);
+            let got = crate::test_fs_helpers::run_sync_no_fifo_block(
+                &manifest_path,
+                false,
+                "cached_report_image_manifest FIFO",
+                move || cached_report_image_manifest(&r, phash).is_some(),
+            );
+            assert!(!got);
+            let u = uploads_dir.clone();
+            let got2 = crate::test_fs_helpers::run_sync_no_fifo_block(
+                &manifest_path,
+                false,
+                "has_valid_image_manifest FIFO",
+                move || has_valid_image_manifest(&u, phash),
+            );
+            assert!(!got2);
+
+            let link_png = img_dir.join("fig_002_p1.png");
+            std::os::unix::fs::symlink(&ok_png, &link_png).unwrap();
+            assert!(cached_report_image(&img_dir, "fig_002_p1.png").is_none());
+            let fifo_png = img_dir.join("fig_003_p1.png");
+            crate::test_fs_helpers::make_fifo(&fifo_png);
+            let d = img_dir.clone();
+            let got3 = crate::test_fs_helpers::run_sync_no_fifo_block(
+                &fifo_png,
+                false,
+                "cached_report_image FIFO",
+                move || cached_report_image(&d, "fig_003_p1.png").is_some(),
+            );
+            assert!(!got3);
+        }
     }
 }

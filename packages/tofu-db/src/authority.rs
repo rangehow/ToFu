@@ -155,6 +155,7 @@ pub struct AuthorityTransaction {
     tenant_id: u64,
     owner_user_id: u64,
     entity: EntityTransaction,
+    pinned_snapshot: Option<EntitySnapshot>,
     stream_appends: Vec<PendingStreamAppend>,
     stream_bytes: usize,
     staged_blob_block_ids: BTreeSet<BlockId>,
@@ -177,6 +178,14 @@ impl AuthorityTransaction {
     /// No staged entity mutation: reads see exactly the pinned committed snapshot.
     pub(crate) fn reads_committed_snapshot(&self) -> bool {
         self.entity.reads_committed_snapshot()
+    }
+
+    /// Committed snapshot pinned when this transaction began (or after commit-time
+    /// rebase). Returns `None` for historical persistent-snapshot transactions
+    /// whose snapshot is private to `EntityTransaction`, so pre-witness cache
+    /// callers bypass the shared read cache rather than reading live head.
+    pub(crate) fn pinned_snapshot(&self) -> Option<EntitySnapshot> {
+        self.pinned_snapshot
     }
 
     pub(crate) fn forget_resident_projection(&mut self, key: &EntityKey) {
@@ -2067,6 +2076,14 @@ impl AuthorityDatabase {
         owner_user_id: u64,
         additional_scope_prefixes: Vec<Vec<u8>>,
     ) -> io::Result<AuthorityTransaction> {
+        let snap_before = self.entities.current_snapshot();
+        let entity = self.entities.begin_with_additional_scope_prefixes(
+            tenant_id,
+            owner_user_id,
+            additional_scope_prefixes,
+        )?;
+        let pinned_snapshot =
+            (self.entities.current_snapshot() == snap_before).then_some(snap_before);
         Ok(AuthorityTransaction {
             prepared_blobs: self.preparation.clone(),
             conversation_notices: std::collections::BTreeMap::new(),
@@ -2074,11 +2091,8 @@ impl AuthorityDatabase {
             authority_uuid: self.entities.authority_uuid(),
             tenant_id,
             owner_user_id,
-            entity: self.entities.begin_with_additional_scope_prefixes(
-                tenant_id,
-                owner_user_id,
-                additional_scope_prefixes,
-            )?,
+            entity,
+            pinned_snapshot,
             stream_appends: Vec::new(),
             stream_bytes: 0,
             staged_blob_block_ids: BTreeSet::new(),
@@ -2175,6 +2189,7 @@ impl AuthorityDatabase {
             tenant_id,
             owner_user_id,
             entity,
+            pinned_snapshot: None,
             stream_appends: Vec::new(),
             stream_bytes: 0,
             staged_blob_block_ids: BTreeSet::new(),
@@ -3556,8 +3571,11 @@ impl AuthorityDatabase {
                 // Validate business predicates before commit-owned index/counter
                 // maintenance. Independent business writes must not conflict on
                 // the physical representation of a shared secondary index.
+                let snap_before = self.entities.current_snapshot();
                 self.entities
                     .rebase_validated_for_commit(&mut transaction.entity)?;
+                transaction.pinned_snapshot =
+                    (self.entities.current_snapshot() == snap_before).then_some(snap_before);
             }
             if !transaction.deferred_indexes.is_empty() {
                 // Backfill may read a business document staged as a private
@@ -3725,15 +3743,17 @@ impl AuthorityDatabase {
         // stream/receipt/outbox records (kinds 2-4) — the failure shape behind
         // the 2026-09-19 differential conversation.delete protocol error.
         if let Some(overlay_record) = prepared_entity.overlay_record() {
+            // A foreground merge shares the delta's authority-state update.
+            // Every staged child must survive loss of unsynced loose pages.
             builder.add_record(
                 FamilyRecordKind::EntityOverlay,
                 overlay_record,
-                std::iter::empty(),
+                prepared_entity.block_ids().iter().copied(),
             )?;
         }
         builder.add_block_references(staged_blob_block_ids)?;
         if prepared_entity.root_record().is_none()
-            && prepared_entity.overlay_record().is_none()
+            && !prepared_entity.defers_to_overlay()
             && prepared_streams.is_empty()
         {
             return Err(invalid_input(

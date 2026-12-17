@@ -143,18 +143,50 @@ impl ApiStoragePort for Wave3MockStore {
                 Ok(Value::Array(rows))
             }
             "conversation.get" => {
+                if payload.contains_key("include_messages") {
+                    return Err(RouteStorageError::new(
+                        "database_protocol_error",
+                        "conversation.get: does not accept include_messages; use derive_messages",
+                        false,
+                        None,
+                        Some("conversation.get".to_owned()),
+                    ));
+                }
                 let conv_id = payload
                     .get("conv_id")
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_owned();
-                Ok(self
+                let Some(doc) = self
                     .conversations
                     .lock()
                     .unwrap()
                     .get(&(owner, conv_id))
                     .cloned()
-                    .unwrap_or(Value::Null))
+                else {
+                    return Ok(Value::Null);
+                };
+                if let Some(window) = payload.get("message_window").and_then(Value::as_i64) {
+                    let all_msgs = doc["messages"].as_array().cloned().unwrap_or_default();
+                    let total = all_msgs.len() as i64;
+                    let end = payload
+                        .get("before_sequence")
+                        .and_then(Value::as_i64)
+                        .map(|b| b.clamp(0, total))
+                        .unwrap_or(total);
+                    let start = (end - window).max(0);
+                    let slice = all_msgs[start as usize..end as usize].to_vec();
+                    let mut out = doc;
+                    if let Some(obj) = out.as_object_mut() {
+                        obj.insert("messages".to_owned(), Value::Array(slice));
+                        obj.insert(
+                            "message_page".to_owned(),
+                            json!({"start": start, "end": end, "total_count": total}),
+                        );
+                    }
+                    return Ok(out);
+                }
+                Ok(doc)
             }
             "worker_job.active.list" => {
                 let rows: Vec<Value> = self

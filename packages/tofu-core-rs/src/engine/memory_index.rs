@@ -37,6 +37,7 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Map, Value};
+use tofu_contracts::storage_protocol::normalize_hybrid_index_query;
 use tofu_harness_index::{
     tokenize, HybridDoc, HybridIndex, HybridQuery, HybridReadCache, IndexScope, MemKv,
     TemporalBoost,
@@ -814,10 +815,10 @@ pub fn search_owner_memories_via_authority(
 ) -> Result<Vec<HybridMemoryHit>, String> {
     ensure_legacy_memories_imported(client, data_root, owner_user_id);
     let limit = top_k.max(1);
-    let trimmed = query.trim();
+    let normalized = normalize_hybrid_index_query(query);
     let project_uid = workspace_project_uid(workspace);
 
-    if trimmed.is_empty() && query_embedding.is_none() {
+    if normalized.is_empty() && query_embedding.is_none() {
         let records = load_and_sync_owner_memories(client, data_root, workspace, owner_user_id)?;
         return Ok(search_memories_hybrid_for_project(
             owner_user_id,
@@ -843,8 +844,8 @@ pub fn search_owner_memories_via_authority(
         "namespace".to_owned(),
         Value::String(MEMORY_NAMESPACE.to_owned()),
     );
-    if !trimmed.is_empty() {
-        payload.insert("query".to_owned(), Value::String(trimmed.to_owned()));
+    if !normalized.is_empty() {
+        payload.insert("query".to_owned(), Value::String(normalized.to_owned()));
     }
     if let Some(ref emb) = query_embedding {
         if !emb.is_empty() {
@@ -935,7 +936,7 @@ pub fn search_owner_memories_via_authority(
                     owner_user_id,
                     project_uid.as_deref(),
                     &local_records,
-                    trimmed,
+                    normalized,
                     query_embedding,
                     scope_filter,
                     tag_filter,
@@ -3164,7 +3165,7 @@ pub fn build_turn_tail_injection_with_memories(
     if memory_enabled && !user_text.trim().is_empty() {
         let query_emb = fetch_embedding_if_configured(data_root, user_text);
         let hits: Vec<HybridMemoryHit> = match (preloaded_memories, client) {
-            (None, Some(c)) => search_owner_memories_via_authority(
+            (None, Some(c)) => match search_owner_memories_via_authority(
                 c,
                 data_root,
                 workspace,
@@ -3175,8 +3176,16 @@ pub fn build_turn_tail_injection_with_memories(
                 None,
                 TAIL_MEMORY_TOP_K,
                 now_unix_ms(),
-            )
-            .unwrap_or_default(),
+            ) {
+                Ok(hits) => hits,
+                Err(err) => {
+                    eprintln!(
+                        "tofu-engine memory_index: hybrid_index.search failed owner_user_id={owner_user_id} query_chars={} error={err}",
+                        user_text.chars().count(),
+                    );
+                    Vec::new()
+                }
+            },
             (Some(loaded), _) => {
                 if loaded.is_empty() {
                     Vec::new()
@@ -4507,5 +4516,93 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn search_owner_memories_via_authority_clamps_long_utf8_query_on_char_boundary() {
+        use std::io::Write;
+        use std::net::TcpListener;
+        use std::sync::mpsc;
+        use tofu_contracts::storage_protocol::{
+            read_frame, write_frame, Message, Response, HYBRID_INDEX_MAX_QUERY_CHARS,
+        };
+        use tofu_storage_client::ClientConfig;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = mpsc::channel::<(String, Value)>();
+
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            loop {
+                let Ok(frame) = read_frame(&mut stream) else {
+                    break;
+                };
+                match frame {
+                    Message::Hello(hello) => {
+                        let schema_id = *hello.schema_ids.last().unwrap();
+                        let ack = Message::Response(Response {
+                            correlation_id: hello.correlation_id,
+                            schema_id,
+                            payload: Vec::new(),
+                            status: 0,
+                            error_code: None,
+                            error_message: None,
+                            retryable: false,
+                        });
+                        write_frame(&mut stream, &ack).unwrap();
+                        stream.flush().unwrap();
+                    }
+                    Message::Request(req) => {
+                        let payload: Value = serde_json::from_slice(&req.payload).unwrap();
+                        let _ = tx.send((req.operation, payload));
+                        let reply = Message::Response(Response {
+                            correlation_id: req.correlation_id,
+                            schema_id: req.schema_id,
+                            payload: serde_json::to_vec(&json!({
+                                "mode": "bm25",
+                                "count": 0,
+                                "hits": [],
+                            }))
+                            .unwrap(),
+                            status: 0,
+                            error_code: None,
+                            error_message: None,
+                            retryable: false,
+                        });
+                        write_frame(&mut stream, &reply).unwrap();
+                        stream.flush().unwrap();
+                        break;
+                    }
+                    other => panic!("unexpected storage.v2 frame: {other:?}"),
+                }
+            }
+        });
+
+        let secret = b"hybrid-index-query-clamp-test-secret-0123";
+        let client =
+            StorageV2Client::new(ClientConfig::new("127.0.0.1", port, secret, 7, Some(1))).unwrap();
+        let raw_cjk = format!("  \n{}🦀{}\t ", "中".repeat(5_000), "文".repeat(5_000));
+        let hits = search_owner_memories_via_authority(
+            &client,
+            None,
+            None,
+            7,
+            &raw_cjk,
+            None,
+            None,
+            None,
+            5,
+            1_760_000_000_000,
+        )
+        .unwrap();
+        assert!(hits.is_empty());
+
+        let (op, payload) = rx.recv().unwrap();
+        server.join().unwrap();
+        assert_eq!(op, "hybrid_index.search");
+        let sent_query = payload["query"].as_str().unwrap();
+        assert_eq!(sent_query.chars().count(), HYBRID_INDEX_MAX_QUERY_CHARS);
+        assert_eq!(sent_query, "中".repeat(HYBRID_INDEX_MAX_QUERY_CHARS));
     }
 }

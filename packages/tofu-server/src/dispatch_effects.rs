@@ -12,7 +12,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::execution_host::engine::{CommandControlClient, ControlEndpoint};
@@ -1090,10 +1090,6 @@ impl NativeDispatchEffects {
             .flatten()
     }
 
-    fn repo_lock(&self, project: &str) -> Arc<Mutex<()>> {
-        tofu_project::git_lanes_engine::repo_admin_lock(std::path::Path::new(project))
-    }
-
     fn lock_branch(&self, project: &str, branch: &str) -> FileEditGuard<'_> {
         // Logical ref key in a dedicated lock table. The final guard evicts
         // it on success, failed registration, replay and cleanup alike.
@@ -1204,14 +1200,12 @@ impl NativeDispatchEffects {
                 let _branch_guard = self.lock_branch(project, &branch);
                 // Creating a new branch is exclusive. Only a replay or
                 // competing creation needs the repository-wide inventory.
-                let repo_lock = self.repo_lock(project);
-                match tofu_project::git_lanes_engine::lanes_create_with_admin_lock(
+                match tofu_project::git_lanes_engine::create_worker_lane(
                     project,
                     &branch,
                     None,
                     root,
                     &environment,
-                    || repo_lock.lock().unwrap_or_else(|e| e.into_inner()),
                 ) {
                     Ok(created) => {
                         let head = created
@@ -1970,6 +1964,7 @@ mod tests {
     use super::*;
     use crate::execution_host::{NullEventSink, SessionLauncher, SessionReport, TaskControl};
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
     use tofu_project::write_lease_arbiter::WriteIsolationMode;
 
     struct CountingBlockingLauncher {
@@ -2200,6 +2195,13 @@ mod tests {
             .unwrap();
         assert_eq!(replay, ws_iso);
         assert_eq!(replay_branch, branch_iso);
+        // A duplicate registration must release its own empty reservation.
+        assert_eq!(
+            std::fs::read_dir(worktrees.path().join("7"))
+                .unwrap()
+                .count(),
+            1
+        );
         assert_eq!(port.branch_locks.active_entry_count(), 0);
         assert_eq!(
             replay_head.unwrap(),

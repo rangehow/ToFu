@@ -35,6 +35,15 @@ The test seam is an empty closure in production and retains real VFS calls.
 
 ## Group commit
 
+The process-wide `durability.walAppend` metric counts validated submissions
+at `ActiveLog`. A single record or a durability group adds one attempt,
+including a submission refused by the writer. This covers reference commits,
+ordinary transactions and groups equally. Counting at the ordinary transaction
+caller missed reference-based entity commits and the entire group path.
+Queued frames, physical writes and synchronizations have separate counters.
+The [isolated accounting test](../packages/tofu-db/tests/wal_accounting.rs)
+keeps other tests' appends out of its measurements.
+
 Both tiers already group commits: commits wait outside the authority mutex,
 and the barrier worker (Strict: one vectored write plus one `fdatasync`) or
 the Normal writer (one vectored write) takes every frame queued so far as
@@ -42,6 +51,33 @@ one batch. No batch size, linger timer or cap applies. The
 `wal::buffer_tests` group specifications pin it, and the measured
 commits-per-write ratio with its utilization explanation lives in
 [the performance charter](STORAGE_PERFORMANCE_CHARTER.md#tofudb-hot-paths-on-the-production-dolphinfs-client-2026-11-15).
+
+Each explicit durability group reaches the worker queue or the inline VFS as
+one submission. Submitting frames separately let a worker capture the middle
+of a group. It also let a later inline space refusal claim that nothing was
+written after an earlier record had reached the file. That claim would allow
+the authority to reuse the group's sequence numbers without reopening.
+
+The queue owns a single copy of the group and publishes its final byte offset
+under one lock. Frame metrics still count every record. With a disabled buffer
+or a failed allocation the complete group goes to one vectored-write loop.
+Only an error before **any** byte of this submission reached the file can
+carry the no-write proof. A later error fences the engine until recovery,
+which can keep a complete but unacknowledged prefix. Splitting a group across
+queue and fallback would require reconciling independent partial-write
+outcomes. The `wal_group_` tests in
+[wal_buffer_tests.rs](../packages/tofu-db/src/wal_buffer_tests.rs) cover
+both fallback modes, strict acknowledgement, byte identity and crash recovery.
+
+Borrowing a prepared batch from the sequencer required copying each encoded
+envelope into transaction history and its block IDs into the result. The
+sequencer now keeps the response channels and the byte totals from group
+admission. It hands ownership of the prepared transactions to the engine,
+which moves the buffers into their destinations after a successful WAL
+submission. The sequence order and the group totals survive the handoff.
+Reference commits also reuse the shared verified read for durable blocks
+and authority roots. They discard the handle after the check. Skipping
+the read would hide a missing or corrupt block before submission.
 
 ## Visibility follows acknowledgement
 
@@ -260,7 +296,7 @@ This prioritizes backend read/materialization analysis, not cache-lock changes.
 Identified waits still consumed 98.8% of summed sampled dispatch. The idle-loop
 fix does not solve that convoy or establish superiority over SQLite.
 
-## Borrowed single-record WAL framing
+## Borrowed WAL framing
 
 Problem: single-record append copied its already encoded transaction into a
 second full-size framing allocation under authority. Diagnostic attribution
@@ -270,7 +306,10 @@ Decision: calculate the original CRC/hash chain over the fixed header and
 borrowed payload, then submit frame prefix, payload and trailer with one
 vectored-write loop. Length twins, bounds, hash ordering, append classification,
 rotation, strict witness and acknowledgement boundaries remain unchanged.
-`encode` retains contiguous batch framing and an independent byte oracle.
+The single-record path uses three stack views. A group borrows each record's
+payload and uses three views per record, avoiding another allocation of up
+to 8 MiB of contiguous bytes for an inline write. The test-only `encode`
+retains an independent contiguous byte oracle.
 `calculate_record_hash` shares the incremental checksum implementation.
 
 RealFile retries Interrupted, advances segment views after short writes and

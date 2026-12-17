@@ -1,23 +1,30 @@
-//! Same-process engine comparison. Run the ignored test with --release --nocapture.
+//! Same-process engine comparison. Run ignored tests with --release --nocapture.
 //! Each leg uses fresh paths on the same volume, strict commits and identical
 //! binary keys. Timings are diagnostic only. Assert every returned byte.
 use rusqlite::{params, Connection, OptionalExtension};
 use std::ops::ControlFlow;
+use std::path::Path;
 use std::time::Instant;
 use tofu_db::entity::{EntityDatabase, EntityKey, ScanDirection};
 
+#[path = "embedded_kv/measurements.rs"]
+mod measurements;
+#[path = "embedded_kv/mixed.rs"]
+mod mixed;
+use measurements::Samples;
+
+#[derive(Debug, Clone, Copy)]
+enum Workload {
+    Read,
+    Mixed,
+}
+
 const BATCH: usize = 128;
 const NS: &str = "objects";
+const SELECT: &str = "SELECT v FROM objects WHERE k=?1";
 
 fn key(i: usize) -> EntityKey {
     EntityKey::new(1, 1, NS, &(i as u64).to_be_bytes()).unwrap()
-}
-
-fn timed<T>(label: &str, run: impl FnOnce() -> T) -> T {
-    let start = Instant::now();
-    let result = run();
-    println!("{label} {} ns", start.elapsed().as_nanos());
-    result
 }
 
 struct Fixture {
@@ -49,36 +56,46 @@ impl Fixture {
         assert_eq!(v, self.values[i]);
     }
 
-    fn native(&self, path: &std::path::Path) {
+    fn native(&self, path: &Path, workload: Workload, samples: &mut Samples) {
+        let lifecycle = Instant::now();
         let mut db = EntityDatabase::initialize(path).unwrap();
         assert_eq!(
             db.writer_engine_mut().unwrap().wal_durability(),
             tofu_db::wal::WalDurability::Strict
         );
-        timed("native.insert", || {
-            for (batch, values) in self.values.chunks(BATCH).enumerate() {
+        samples.batches(
+            "native.insert",
+            "native.insert_batch",
+            self.values.chunks(BATCH).enumerate(),
+            |(batch, values)| {
                 let mut tx = db.begin(1, 1).unwrap();
                 for (i, v) in values.iter().enumerate() {
                     db.put(&mut tx, self.keys[batch * BATCH + i].clone(), v.clone())
                         .unwrap();
                 }
                 db.commit(tx).unwrap();
-            }
-        });
-        timed("native.merge_overlay", || db.merge_overlay_fully().unwrap());
-        timed("native.close", || drop(db));
-        let db = timed("native.open", || EntityDatabase::open(path).unwrap());
-        timed("native.first", || {
+            },
+        );
+        samples.timed("native.merge_overlay", || db.merge_overlay_fully().unwrap());
+        samples.timed("native.close", || drop(db));
+        let reopen = Instant::now();
+        let db = samples.timed("native.open", || EntityDatabase::open(path).unwrap());
+        samples.timed("native.first", || {
             let read = db.begin_read(1, 1).unwrap();
             assert_eq!(
                 read.get(&db, &self.keys[0]).unwrap().unwrap(),
                 self.values[0]
             );
         });
+        samples.elapsed("native.open_to_first", reopen);
+        samples.elapsed("native.end_to_end", lifecycle);
+        if matches!(workload, Workload::Mixed) {
+            return self.native_mixed(db, path, samples);
+        }
         let read = db.begin_read(1, 1).unwrap();
         let (_, end) = EntityKey::prefix_range(1, 1, NS, b"").unwrap();
-        for _ in 0..=10 {
-            timed("native.point", || {
+        samples.read_windows(|samples| {
+            samples.timed("native.point", || {
                 for &i in &self.lookups {
                     let value = read.get(&db, &self.keys[i]).unwrap();
                     assert_eq!(value.as_ref(), self.values.get(i));
@@ -88,7 +105,7 @@ impl Fixture {
                 (ScanDirection::Forward, "native.forward"),
                 (ScanDirection::Reverse, "native.reverse"),
             ] {
-                timed(label, || {
+                samples.timed(label, || {
                     let mut n = 0;
                     read.scan_prefix(&db, NS, &[], direction, |k, v| {
                         self.check_row(n, direction == ScanDirection::Reverse, k, v);
@@ -100,7 +117,7 @@ impl Fixture {
                 });
             }
             // Existing owned, conflict-checked API, measured separately.
-            timed("native.transaction", || {
+            samples.timed("native.transaction", || {
                 let mut tx = db.begin(1, 1).unwrap();
                 let mut n = 0;
                 for chunk in self.values.chunks(BATCH) {
@@ -111,7 +128,7 @@ impl Fixture {
                 }
                 assert_eq!(n, self.values.len());
             });
-        }
+        });
         assert_eq!(
             db.snapshot_pin_metrics()
                 .unwrap()
@@ -120,7 +137,8 @@ impl Fixture {
         );
     }
 
-    fn sqlite(&self, path: &std::path::Path) {
+    fn sqlite(&self, path: &Path, workload: Workload, samples: &mut Samples) {
+        let lifecycle = Instant::now();
         let mut db = Connection::open(path).unwrap();
         let mode: String = db
             .query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))
@@ -135,8 +153,11 @@ impl Fixture {
             .query_row("PRAGMA synchronous", [], |r| r.get(0))
             .unwrap();
         assert_eq!(sync, 2, "SQLite synchronous must be FULL");
-        timed("sqlite.insert", || {
-            for (batch, values) in self.values.chunks(BATCH).enumerate() {
+        samples.batches(
+            "sqlite.insert",
+            "sqlite.insert_batch",
+            self.values.chunks(BATCH).enumerate(),
+            |(batch, values)| {
                 let tx = db.transaction().unwrap();
                 {
                     let mut insert = tx
@@ -149,29 +170,34 @@ impl Fixture {
                     }
                 }
                 tx.commit().unwrap();
-            }
-        });
-        timed("sqlite.checkpoint", || {
+            },
+        );
+        samples.timed("sqlite.checkpoint", || {
             let busy: i64 = db
                 .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))
                 .unwrap();
             assert_eq!(busy, 0);
         });
-        timed("sqlite.close", || db.close().unwrap());
-        let mut db = timed("sqlite.open", || {
+        samples.timed("sqlite.close", || db.close().unwrap());
+        let reopen = Instant::now();
+        let mut db = samples.timed("sqlite.open", || {
             let db = Connection::open(path).unwrap();
             db.execute_batch("PRAGMA synchronous=FULL").unwrap();
             db
         });
-        let point_sql = "SELECT v FROM objects WHERE k=?1";
-        timed("sqlite.first", || {
+        samples.timed("sqlite.first", || {
             let value: Vec<u8> = db
-                .query_row(point_sql, [self.keys[0].encoded()], |r| r.get(0))
+                .query_row(SELECT, [self.keys[0].encoded()], |r| r.get(0))
                 .unwrap();
             assert_eq!(value, self.values[0]);
         });
+        samples.elapsed("sqlite.open_to_first", reopen);
+        samples.elapsed("sqlite.end_to_end", lifecycle);
+        if matches!(workload, Workload::Mixed) {
+            return self.sqlite_mixed(db, path, samples);
+        }
         let tx = db.transaction().unwrap();
-        let mut point = tx.prepare(point_sql).unwrap();
+        let mut point = tx.prepare(SELECT).unwrap();
         let (start, end) = EntityKey::prefix_range(1, 1, NS, b"").unwrap();
         let mut forward = tx
             .prepare("SELECT k,v FROM objects WHERE k>=?1 AND k<?2 ORDER BY k")
@@ -179,8 +205,8 @@ impl Fixture {
         let mut reverse = tx
             .prepare("SELECT k,v FROM objects WHERE k>=?1 AND k<?2 ORDER BY k DESC")
             .unwrap();
-        for _ in 0..=10 {
-            timed("sqlite.point", || {
+        samples.read_windows(|samples| {
+            samples.timed("sqlite.point", || {
                 for &i in &self.lookups {
                     let value: Option<Vec<u8>> = point
                         .query_row([self.keys[i].encoded()], |r| r.get(0))
@@ -193,7 +219,7 @@ impl Fixture {
                 (&mut forward, false, "sqlite.forward"),
                 (&mut reverse, true, "sqlite.reverse"),
             ] {
-                timed(label, || {
+                samples.timed(label, || {
                     let mut rows = query
                         .query(params![start.encoded(), end.encoded()])
                         .unwrap();
@@ -207,40 +233,92 @@ impl Fixture {
                     assert_eq!(n, self.values.len());
                 });
             }
-        }
+        });
     }
 
-    fn compare(&self, native_first: bool) {
+    fn compare(&self, native_first: bool, workload: Workload) -> Samples {
         let tmp = tempfile::tempdir().unwrap();
-        let native = || self.native(&tmp.path().join("native"));
-        let sql = || self.sqlite(&tmp.path().join("sqlite.db"));
+        let mut samples = Samples::default();
+        let native = |s: &mut Samples| self.native(&tmp.path().join("native"), workload, s);
+        let sql = |s: &mut Samples| self.sqlite(&tmp.path().join("sqlite.db"), workload, s);
         if native_first {
-            native();
-            sql();
+            native(&mut samples);
+            sql(&mut samples);
         } else {
-            sql();
-            native();
+            sql(&mut samples);
+            native(&mut samples);
         }
+        samples
     }
 }
 
 #[test]
 fn embedded_binary_key_parity() {
-    Fixture::new(BATCH).compare(true);
+    let samples = Fixture::new(BATCH).compare(true, Workload::Read);
+    let stats = samples.summary();
+    for engine in ["native", "sqlite"] {
+        for phase in ["insert", "open", "first", "open_to_first", "end_to_end"] {
+            assert_eq!(stats[format!("{engine}.{phase}").as_str()].count, 1);
+        }
+        for phase in ["point", "forward", "reverse"] {
+            assert_eq!(stats[format!("{engine}.{phase}").as_str()].count, 10);
+        }
+    }
+    assert_eq!(stats["native.transaction"].count, 10);
+}
+
+#[test]
+fn mixed_changes_survive_reopen() {
+    let samples = Fixture::new(2 * BATCH).compare(false, Workload::Mixed);
+    let stats = samples.summary();
+    for engine in ["native", "sqlite"] {
+        let mixed = stats[format!("{engine}.mixed").as_str()];
+        let total = stats[format!("{engine}.mixed_to_verified").as_str()];
+        assert_eq!(mixed.count, 1);
+        for phase in ["insert_batch", "mixed_batch"] {
+            assert_eq!(stats[format!("{engine}.{phase}").as_str()].count, 2);
+        }
+        assert!(total.median_ns >= mixed.median_ns);
+    }
+}
+
+fn measure(rows: usize, workload: Workload) {
+    println!(
+        "native strict {} sqlite WAL FULL {} volume {:?} rows={rows} workload={workload:?}",
+        tofu_db::build_info()["source_sha256"],
+        rusqlite::version(),
+        std::env::temp_dir()
+    );
+    let fixture = Fixture::new(rows);
+    let mut samples = Samples::default();
+    const LEGS: usize = 6;
+    for leg in 0..LEGS {
+        println!("leg {leg}");
+        samples.record_leg(fixture.compare(leg % 2 == 0, workload));
+    }
+    for (label, stats) in samples.summary() {
+        println!(
+            "summary rows={rows} workload={workload:?} metric={label} count={} median_ns={} p95_ns={}",
+            stats.count, stats.median_ns, stats.p95_ns
+        );
+    }
+    println!("verified rows={rows} workload={workload:?} legs={LEGS}");
 }
 
 #[test]
 #[ignore = "manual same-volume timing, first window is warmup"]
 fn measure_embedded_binary_keys() {
-    println!(
-        "native strict {} sqlite WAL FULL {} volume {:?}",
-        tofu_db::build_info()["source_sha256"],
-        rusqlite::version(),
-        std::env::temp_dir()
-    );
-    let fixture = Fixture::new(8192);
-    for leg in 0..6 {
-        println!("leg {leg}");
-        fixture.compare(leg % 2 == 0);
-    }
+    measure(8_192, Workload::Read);
+}
+
+#[test]
+#[ignore = "manual sustained writes and reopens, first window is warmup"]
+fn measure_large_embedded_binary_keys() {
+    measure(65_536, Workload::Read);
+}
+
+#[test]
+#[ignore = "manual read-modify-write and reopen timing"]
+fn measure_mixed_embedded_binary_keys() {
+    measure(8_192, Workload::Mixed);
 }

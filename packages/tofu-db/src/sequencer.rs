@@ -205,39 +205,58 @@ fn first_request(shared: &Shared) -> io::Result<Option<Request>> {
     }
 }
 
-fn fill_group(shared: &Shared, group: &mut Vec<Request>, deadline: Instant) -> io::Result<()> {
-    let mut logical_bytes = group[0].transaction.logical_payload_bytes();
-    let mut wal_bytes = group[0].transaction.wal_encoded_bytes();
-    while group.len() < MAX_GROUP_TRANSACTIONS {
+// Keep response senders separate so the engine can consume every prepared
+// buffer. The admission totals also supply metrics after ownership moves.
+struct CommitGroup {
+    transactions: Vec<PreparedBatchTransaction>,
+    responses: Vec<SyncSender<Response>>,
+    logical_bytes: usize,
+    wal_bytes: usize,
+}
+
+fn fill_group(shared: &Shared, first: Request, deadline: Instant) -> io::Result<CommitGroup> {
+    let mut group = CommitGroup {
+        transactions: Vec::with_capacity(MAX_GROUP_TRANSACTIONS),
+        responses: Vec::with_capacity(MAX_GROUP_TRANSACTIONS),
+        logical_bytes: first.transaction.logical_payload_bytes(),
+        wal_bytes: first.transaction.wal_encoded_bytes(),
+    };
+    group.transactions.push(first.transaction);
+    group.responses.push(first.response);
+    while group.transactions.len() < MAX_GROUP_TRANSACTIONS {
         let mut guard = state(shared)?;
         loop {
             if let Some(next) = guard.requests.front() {
-                let next_logical =
-                    logical_bytes.saturating_add(next.transaction.logical_payload_bytes());
-                let next_wal = wal_bytes.saturating_add(next.transaction.wal_encoded_bytes());
+                let next_logical = group
+                    .logical_bytes
+                    .saturating_add(next.transaction.logical_payload_bytes());
+                let next_wal = group
+                    .wal_bytes
+                    .saturating_add(next.transaction.wal_encoded_bytes());
                 if next_logical > MAX_GROUP_ENCODED_BYTES || next_wal > MAX_GROUP_ENCODED_BYTES {
-                    return Ok(());
+                    return Ok(group);
                 }
-                logical_bytes = next_logical;
-                wal_bytes = next_wal;
                 let Some(request) = pop_front(&mut guard) else {
-                    return Ok(());
+                    return Ok(group);
                 };
-                group.push(request);
+                group.logical_bytes = next_logical;
+                group.wal_bytes = next_wal;
+                group.transactions.push(request.transaction);
+                group.responses.push(request.response);
                 break;
             }
             if guard.closed {
-                return Ok(());
+                return Ok(group);
             }
-            if group.len() >= IMMEDIATE_FILL_DEPTH {
-                return Ok(());
+            if group.transactions.len() >= IMMEDIATE_FILL_DEPTH {
+                return Ok(group);
             }
             if shared.in_flight_submissions.load(Ordering::Acquire) == 0 {
-                return Ok(());
+                return Ok(group);
             }
             let now = Instant::now();
             if now >= deadline {
-                return Ok(());
+                return Ok(group);
             }
             let (next_guard, timeout) = shared
                 .ready
@@ -245,40 +264,36 @@ fn fill_group(shared: &Shared, group: &mut Vec<Request>, deadline: Instant) -> i
                 .map_err(|_| io::Error::other("sequencer queue lock is poisoned"))?;
             guard = next_guard;
             if timeout.timed_out() && guard.requests.is_empty() {
-                return Ok(());
+                return Ok(group);
             }
         }
     }
-    Ok(())
+    Ok(group)
 }
 
-fn record_group_metrics(shared: &Shared, group: &[Request], committed: bool) {
+fn record_group_metrics(shared: &Shared, group: &CommitGroup, committed: bool) {
     if let Ok(mut state) = shared.state.lock() {
-        let logical_bytes = group
-            .iter()
-            .map(|request| request.transaction.logical_payload_bytes())
-            .sum();
-        let wal_bytes = group
-            .iter()
-            .map(|request| request.transaction.wal_encoded_bytes())
-            .sum();
         if committed {
             state.metrics.committed_transactions = state
                 .metrics
                 .committed_transactions
-                .saturating_add(group.len() as u64);
+                .saturating_add(group.responses.len() as u64);
             state.metrics.durability_groups = state.metrics.durability_groups.saturating_add(1);
-            state.metrics.largest_group_transactions =
-                state.metrics.largest_group_transactions.max(group.len());
-            state.metrics.largest_group_logical_bytes =
-                state.metrics.largest_group_logical_bytes.max(logical_bytes);
+            state.metrics.largest_group_transactions = state
+                .metrics
+                .largest_group_transactions
+                .max(group.responses.len());
+            state.metrics.largest_group_logical_bytes = state
+                .metrics
+                .largest_group_logical_bytes
+                .max(group.logical_bytes);
             state.metrics.largest_group_wal_bytes =
-                state.metrics.largest_group_wal_bytes.max(wal_bytes);
+                state.metrics.largest_group_wal_bytes.max(group.wal_bytes);
         } else {
             state.metrics.failed_transactions = state
                 .metrics
                 .failed_transactions
-                .saturating_add(group.len() as u64);
+                .saturating_add(group.responses.len() as u64);
         }
     }
 }
@@ -286,25 +301,16 @@ fn record_group_metrics(shared: &Shared, group: &[Request], committed: bool) {
 fn run_worker(mut engine: Engine, shared: &Shared) -> io::Result<()> {
     while let Some(first) = first_request(shared)? {
         let deadline = Instant::now() + shared.config.batch_delay;
-        let mut group = Vec::with_capacity(MAX_GROUP_TRANSACTIONS);
-        group.push(first);
-        fill_group(shared, &mut group, deadline)?;
-        let prepared = group
-            .iter()
-            .map(|request| &request.transaction)
-            .collect::<Vec<_>>();
-        // Prepared values are held by `group`; copying the small reference
-        // vector is bounded to 64 entries, but payloads are never cloned here.
-        let result = engine.commit_prepared_batch(&prepared);
+        let mut group = fill_group(shared, first, deadline)?;
+        let result = engine.commit_prepared_batch(std::mem::take(&mut group.transactions));
+        record_group_metrics(shared, &group, result.is_ok());
         match result {
             Ok(results) => {
-                record_group_metrics(shared, &group, true);
-                for (request, result) in group.into_iter().zip(results) {
-                    let _ = request.response.send(Ok(result));
+                for (response, result) in group.responses.into_iter().zip(results) {
+                    let _ = response.send(Ok(result));
                 }
             }
             Err(error) => {
-                record_group_metrics(shared, &group, false);
                 let snapshot = ErrorSnapshot::capture(&error);
                 // Publish a restart-required terminal state before any member
                 // of the failed group can observe its response. Otherwise a
@@ -314,8 +320,8 @@ fn run_worker(mut engine: Engine, shared: &Shared) -> io::Result<()> {
                 if restart_required {
                     close(shared, Some(snapshot.clone()));
                 }
-                for request in group {
-                    let _ = request.response.send(Err(snapshot.clone()));
+                for response in group.responses {
+                    let _ = response.send(Err(snapshot.clone()));
                 }
                 if restart_required {
                     return Ok(());
@@ -555,6 +561,15 @@ mod tests {
         assert_eq!(metrics.committed_transactions, 65);
         assert_eq!(metrics.durability_groups, 2);
         assert_eq!(metrics.largest_group_transactions, 64);
+        let first = transaction(0).prepare().unwrap();
+        assert_eq!(
+            metrics.largest_group_wal_bytes,
+            64 * first.wal_encoded_bytes()
+        );
+        assert_eq!(
+            metrics.largest_group_logical_bytes,
+            64 * first.logical_payload_bytes()
+        );
         assert_eq!(
             vfs.trace()
                 .unwrap()

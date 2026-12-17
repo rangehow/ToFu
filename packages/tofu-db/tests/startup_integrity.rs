@@ -90,9 +90,10 @@ fn recovery_report(stderr: &[u8]) -> Option<serde_json::Value> {
 fn recovery_profile_is_opt_in_and_accounts_for_the_actual_replayed_prefix() {
     let directory = tempfile::tempdir().unwrap();
     let mut engine = Engine::initialize(directory.path()).unwrap();
-    for payload in [b"one", b"two", b"tri"] {
+    for payload in [b"one", b"two"] {
         engine.commit(payload).unwrap();
     }
+    engine.commit_transaction(b"tri", &[b"carried"]).unwrap();
     drop(engine);
     let quiet = Command::new(common::native_binary())
         .args(["inspect", "--data-dir"])
@@ -115,6 +116,9 @@ fn recovery_profile_is_opt_in_and_accounts_for_the_actual_replayed_prefix() {
     assert_eq!(report["work"]["wal_records"], 3);
     assert_eq!(report["work"]["replayed_transactions"], 3);
     assert_eq!(report["work"]["sealed_wal_records"], 0);
+    // A WAL-backed store with no payload or history catalog must replay
+    // carried blocks without constructing a catalog lookup for them.
+    assert_eq!(report["work"]["selected_recovery_ids"], 0);
     assert_eq!(
         report["phases"]
             .as_array()

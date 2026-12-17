@@ -616,6 +616,52 @@ fn shape_element_from_sp(sp: &XmlNode, name: &str, bounds: [f64; 4]) -> Value {
     Value::Object(el)
 }
 
+// A stretch with an empty destination inset fills the frame with exactly
+// the source rectangle. Applying "cover" again would crop it a second time.
+fn stretched_picture_crop(fill: &XmlNode) -> Option<[f64; 4]> {
+    let stretch = fill.find_direct(&clark(NS_A, "stretch"))?;
+    let insets = |rect: Option<&XmlNode>| {
+        let side = |key| {
+            rect.and_then(|r| r.get_attr(key))
+                .unwrap_or("0")
+                .parse::<u32>()
+                .ok()
+        };
+        Some([side("l")?, side("t")?, side("r")?, side("b")?])
+    };
+    if insets(stretch.find_direct(&clark(NS_A, "fillRect")))? != [0; 4] {
+        return None;
+    }
+    let crop = insets(fill.find_direct(&clark(NS_A, "srcRect")))?;
+    let [l, t, r, b] = crop;
+    if i64::from(l) + i64::from(r) >= OOXML_FULL_SCALE
+        || i64::from(t) + i64::from(b) >= OOXML_FULL_SCALE
+    {
+        return None;
+    }
+    Some(crop.map(|v| f64::from(v) / OOXML_FULL_SCALE as f64))
+}
+
+fn picture_element(
+    name: &str,
+    bounds: [f64; 4],
+    media_name: &str,
+    fill: Option<&XmlNode>,
+) -> Value {
+    let crop = fill.and_then(stretched_picture_crop);
+    let mut picture = json!({
+        "elementId": if name.is_empty() { "image" } else { name },
+        "elementType": "image",
+        "bounds": bounds,
+        "src": format!("media/{media_name}"),
+        "fit": {"mode": if crop.is_some() { "fill" } else { "cover" }},
+    });
+    if let Some([left, top, right, bottom]) = crop.filter(|rect| *rect != [0.0; 4]) {
+        picture["crop"] = json!({"left": left, "top": top, "right": right, "bottom": bottom});
+    }
+    picture
+}
+
 fn straight_connector(connector: &XmlNode, name: &str) -> Option<Value> {
     let props = connector.find_direct(&clark(NS_P, "spPr"))?;
     let geom = props.find_direct(&clark(NS_A, "prstGeom"))?;
@@ -1054,8 +1100,8 @@ fn import_pptx_into(
                             .find_direct(&p_sp_pr)
                             .and_then(|pr| pr.find_direct(&a_xfrm)),
                     );
-                    let embed_rid = child
-                        .find_direct(&blip_fill)
+                    let fill = child.find_direct(&blip_fill);
+                    let embed_rid = fill
                         .and_then(|bf| bf.find_direct(&a_blip))
                         .and_then(|b| b.get_attr(&r_embed));
                     if let Some(rid) = embed_rid {
@@ -1087,13 +1133,12 @@ fn import_pptx_into(
                                         format!("slide{si:02}_{:02}{ext}", elements.len());
                                     let dest = media_dir.join(&media_name);
                                     if atomic_write_bytes(&dest, &blob).is_ok() {
-                                        elements.push(json!({
-                                            "elementId": if name.is_empty() { "image" } else { name },
-                                            "elementType": "image",
-                                            "bounds": bounds,
-                                            "src": format!("media/{media_name}"),
-                                            "fit": {"mode": "cover"},
-                                        }));
+                                        elements.push(picture_element(
+                                            name,
+                                            bounds,
+                                            &media_name,
+                                            fill,
+                                        ));
                                         continue;
                                     }
                                 }
@@ -1292,6 +1337,33 @@ fn pptd_theme(theme: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn picture_crops_require_a_visible_region_and_full_frame_stretch() {
+        let parse = |body: &str| {
+            let xml =
+                format!(r#"<p:blipFill xmlns:p="{NS_P}" xmlns:a="{NS_A}">{body}</p:blipFill>"#);
+            let fill = parse_xml_strict(xml.as_bytes()).unwrap();
+            picture_element("detail", [0.0; 4], "detail.png", Some(&fill))
+        };
+        let partial = parse(r#"<a:srcRect l="99999"/><a:stretch/>"#);
+        assert_eq!(
+            partial["crop"],
+            json!({"left": 0.99999, "top": 0.0, "right": 0.0, "bottom": 0.0})
+        );
+        for unsupported in [
+            r#"<a:srcRect l="30000"/><a:tile/>"#,
+            r#"<a:srcRect l="30000"/><a:stretch><a:fillRect r="1000"/></a:stretch>"#,
+            r#"<a:srcRect l="30000" r="70000"/><a:stretch/>"#,
+            r#"<a:srcRect b="4294967295" t="1"/><a:stretch/>"#,
+            r#"<a:srcRect l="-10"/><a:stretch/>"#,
+            r#"<a:srcRect t="NaN"/><a:stretch/>"#,
+        ] {
+            let picture = parse(unsupported);
+            assert_eq!(picture["fit"]["mode"], "cover", "{unsupported}");
+            assert!(picture.get("crop").is_none(), "{unsupported}");
+        }
+    }
 
     #[test]
     fn text_box_layout_ignores_unsupported_or_missing_body_properties() {

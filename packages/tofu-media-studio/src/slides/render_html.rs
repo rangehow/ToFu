@@ -808,11 +808,24 @@ fn image_div(el: &Value, deck_root: &str, theme: &Value) -> Result<String, Strin
     let mut vb = String::new();
     if let Some(crop) = el.get("crop").and_then(Value::as_object) {
         if !crop.is_empty() {
-            let t = val_f64(crop.get("top").unwrap_or(&json!(0)), 0.0) * 100.0;
-            let r = val_f64(crop.get("right").unwrap_or(&json!(0)), 0.0) * 100.0;
-            let b = val_f64(crop.get("bottom").unwrap_or(&json!(0)), 0.0) * 100.0;
-            let lf = val_f64(crop.get("left").unwrap_or(&json!(0)), 0.0) * 100.0;
-            vb = format!("object-view-box:inset({t:.2}% {r:.2}% {b:.2}% {lf:.2}%);");
+            let [l, t, r, b] = ["left", "top", "right", "bottom"]
+                .map(|key| crate::common::coerce_f64(crop.get(key)).unwrap_or(0.0) * 100.0);
+            if fit == "fill" {
+                // Move the crop origin to the frame origin, then stretch each
+                // axis independently. The outer image box clips the excess.
+                let (cw, ch) = (100.0 - l - r, 100.0 - t - b);
+                if cw > 0.0 && ch > 0.0 {
+                    vb = format!(
+                        "transform-origin:0 0;transform:scale({},{}) translate({}%,{}%);",
+                        100.0 / cw,
+                        100.0 / ch,
+                        -l,
+                        -t
+                    );
+                }
+            } else {
+                vb = format!("object-view-box:inset({t:.2}% {r:.2}% {b:.2}% {l:.2}%);");
+            }
         }
     }
     let mut style = vec![

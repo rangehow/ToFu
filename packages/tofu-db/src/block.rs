@@ -5297,7 +5297,12 @@ impl BlockStore {
         {
             return Err(invalid_data("history payload location exceeds its source"));
         }
-        let mut payload = vec![0; location.length as usize];
+        // Give BLAKE3 the whole domain-separated input in one call. Sending
+        // the short domain first forces a scalar first chunk for every page.
+        let prefix = BlockId::DOMAIN.len();
+        let mut input = vec![0; prefix + location.length as usize];
+        let (domain, payload) = input.split_at_mut(prefix);
+        domain.copy_from_slice(BlockId::DOMAIN);
         let opened = {
             let _open = crate::fsync_stats::StageTimer::diagnostic(
                 crate::fsync_stats::STAGE_BLOCK_HISTORY_SOURCE_OPEN,
@@ -5309,7 +5314,7 @@ impl BlockStore {
                 let result = handle.read_payload_slice(
                     location.source,
                     location.offset,
-                    &mut payload,
+                    payload,
                     matches!(read, HistoryRead::Point).then_some(&self.cache),
                 );
                 if let Err(error) = result {
@@ -5335,11 +5340,13 @@ impl BlockStore {
         let _verify = crate::fsync_stats::StageTimer::diagnostic(
             crate::fsync_stats::STAGE_BLOCK_CONTENT_VERIFY,
         );
-        if BlockId::for_payload(&payload) != id {
+        if blake3::hash(&input).as_bytes() != &id.0 {
             self.invalidate_history_source(location.source, location.source_bytes)?;
             return Err(invalid_data("history payload content hash mismatch"));
         }
-        Ok(payload)
+        input.copy_within(prefix.., 0);
+        input.truncate(location.length as usize);
+        Ok(input)
     }
 
     pub fn get(&self, id: BlockId) -> io::Result<Vec<u8>> {

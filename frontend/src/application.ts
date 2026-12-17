@@ -625,8 +625,24 @@ type ConvDockHandle = {
 };
 let convDockController: ConvDockHandle | null = null;
 let convDockOpen = false;
+let convDockSeq = 0;
 let convDockMountPromise: Promise<ConvDockHandle | null> | null = null;
 let convDockSyncRaf = 0;
+
+const isConvDockHiddenByWorld = (): boolean => (
+  workspaceFromPath(workspacePath()) === 'world'
+  && document.body.dataset.conversationDock !== 'chat'
+);
+
+const applyConvDockDomState = (open: boolean, syncLayout = true): void => {
+  const host = document.getElementById('convDock');
+  const backdrop = document.getElementById('convDockBackdrop');
+  document.body.classList.toggle('conv-dock-open', open);
+  if (host) host.hidden = !open;
+  if (backdrop) backdrop.hidden = !open;
+  updateConvDockToggleUi(open);
+  if (syncLayout) syncConvDockLayout();
+};
 
 const updateConvDockToggleUi = (open: boolean, badge?: number, live?: boolean): void => {
   const btn = document.getElementById('convDockToggleBtn');
@@ -648,9 +664,16 @@ const syncConvDockLayout = (): void => {
 const ensureConvDockMounted = async () => {
   if (convDockController) return convDockController;
   if (!convDockMountPromise) {
-    convDockMountPromise = loadConversationDock().then((mod) => {
+    const pending: Promise<ConvDockHandle | null> = loadConversationDock().then((mod) => {
+      if (!convDockOpen || isConvDockHiddenByWorld()) {
+        if (convDockMountPromise === pending) convDockMountPromise = null;
+        return null;
+      }
       const host = document.getElementById('convDock');
-      if (!host) return null;
+      if (!host) {
+        if (convDockMountPromise === pending) convDockMountPromise = null;
+        return null;
+      }
       const ports = mod.createRuntimeDockHostPorts(
         {
           getService: (name) => getRuntimeService(name),
@@ -664,29 +687,38 @@ const ensureConvDockMounted = async () => {
       convDockController = mod.mountConversationDock(host, ports);
       return convDockController;
     }).catch((error: unknown) => {
-      convDockMountPromise = null;
+      if (convDockMountPromise === pending) convDockMountPromise = null;
       console.warn('[conv-dock] lazy load failed:', error);
       return null;
     });
+    convDockMountPromise = pending;
   }
   return convDockMountPromise;
 };
 
 const setConversationDockOpen = async (next: boolean, persist = true): Promise<void> => {
+  const seq = ++convDockSeq;
+  if (next && isConvDockHiddenByWorld()) {
+    convDockOpen = false;
+    applyConvDockDomState(false, false);
+    if (convDockController?.isOpen()) convDockController.setOpen(false);
+    return;
+  }
   convDockOpen = next;
   if (persist) {
     try { window.localStorage.setItem(DOCK_OPEN_KEY, next ? '1' : '0'); } catch { /* ignore */ }
   }
-  const host = document.getElementById('convDock');
-  const backdrop = document.getElementById('convDockBackdrop');
-  document.body.classList.toggle('conv-dock-open', next);
-  if (host) host.hidden = !next;
-  if (backdrop) backdrop.hidden = !next;
-  updateConvDockToggleUi(next);
-  syncConvDockLayout();
+  applyConvDockDomState(next, !(isConvDockHiddenByWorld() && !next));
   if (next) {
     const ctrl = await ensureConvDockMounted();
-    if (!ctrl || !convDockOpen) return;
+    if (seq !== convDockSeq || !convDockOpen) return;
+    const hiddenByWorld = isConvDockHiddenByWorld();
+    if (!ctrl || hiddenByWorld) {
+      convDockOpen = false;
+      applyConvDockDomState(false, !hiddenByWorld);
+      if (ctrl?.isOpen()) ctrl.setOpen(false);
+      return;
+    }
     ctrl.setOpen(true);
     const model = ctrl.getModel();
     updateConvDockToggleUi(true, model.activityBadge, model.hasLiveWork);
@@ -834,14 +866,35 @@ const IDLE_PRELOAD_FALLBACK_MS = 2000;
 // Idle owners carry subscription/day notices. Routed UI features —
 // including the update/timer utility panels — load through their explicit
 // action or workspace intent instead of an unconditional idle download.
+const loadDevicesPill = lazySingleton(() => import('./features/devices-pill'));
+let devicesPillMounted = false;
+let devicesPillMountInFlight: Promise<void> | null = null;
+let classicIdleFeaturesMounted = false;
 const mountDevicesPill = (): void => {
-  import('./features/devices-pill').then(module => module.mountDevicesPill()).catch((error: unknown) => {
+  if (devicesPillMounted || devicesPillMountInFlight) return;
+  if (workspaceFromPath(workspacePath()) === 'world') {
+    classicIdleFeaturesMounted = false;
+    return;
+  }
+  const pending: Promise<void> = loadDevicesPill().then((module) => {
+    if (devicesPillMountInFlight === pending) devicesPillMountInFlight = null;
+    if (devicesPillMounted) return;
+    if (workspaceFromPath(workspacePath()) === 'world') {
+      classicIdleFeaturesMounted = false;
+      return;
+    }
+    module.mountDevicesPill();
+    devicesPillMounted = true;
+  }).catch((error: unknown) => {
+    if (devicesPillMountInFlight === pending) devicesPillMountInFlight = null;
+    if (!devicesPillMounted) classicIdleFeaturesMounted = false;
     console.warn('[modules] devices pill load failed', error);
   });
+  devicesPillMountInFlight = pending;
 };
-let classicIdleFeaturesMounted = false;
 const mountClassicIdleFeatures = (): void => {
-  if (classicIdleFeaturesMounted) return;
+  if (classicIdleFeaturesMounted || devicesPillMountInFlight) return;
+  if (workspaceFromPath(workspacePath()) === 'world') return;
   classicIdleFeaturesMounted = true;
   mountDevicesPill();
   const ensureBg = getRuntimeService('ensureBackgroundActivityRuntime');

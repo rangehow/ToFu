@@ -278,7 +278,8 @@ function isNearBottom(threshold) {
 }
 function scrollToBottom(force) {
   runtimeScope.ConversationSurfacePresentation?.followLatest?.({ force: Boolean(force) });
-  _updateScrollToBottomBtn();
+  if (force) _updateScrollToBottomBtn();
+  else _scheduleScrollToBottomBtnUpdate();
 }
 function scrollChatToBottom() {
   runtimeScope.ConversationSurfacePresentation?.followLatest?.();

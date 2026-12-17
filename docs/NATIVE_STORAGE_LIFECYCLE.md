@@ -885,6 +885,21 @@ the same engine deployment path used by rollback. The deployment is audited as
 `storage_engine.uncertified_deployed` and reports one `TOFU_ENGINE_DECISION`
 line. Configured external engines remain under their owner's publication path.
 
+Cargo can replace `target/release/tofu-db` while the manager drains a worker.
+The manager checks the storage plan against the SHA-256 reported by preflight
+and copies managed target binaries into
+`target/tofu-managed-server/storage-generations/<sha256>/`. The disposable
+probe, launch and replacement retries use that same verified copy. A mismatch
+before shutdown refuses the restart while the old worker serves. Missing
+digests and unrecognized preflight decisions cannot authorize a launch.
+For older CLI decisions of `current` or `kept`, the preflight accepts only
+the digest measured before invoking the CLI. Checking only
+the running image would let changed bytes open the authority first, so the
+manager also verifies the copy before launch. The plan keeps the deployment
+path for receipt checks and rollback. Known-good retention copies the serving
+image, and a successful restart retires unused storage slots independently
+of runtime prewarm.
+
 The manager no longer starts a background certifier, because its child
 entrypoint no longer exists. Reintroducing a background gate requires porting the
 gate checks to Rust first; spawning a missing Python module only produced a

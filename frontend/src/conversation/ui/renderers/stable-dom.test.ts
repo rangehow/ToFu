@@ -57,9 +57,17 @@ describe('setStreamingMarkdownHtml O(delta) fast paths', () => {
 
     // Frame 4: grows to 17 lines -> preserves header element, code element, Text node, and scrollLeft.
     const headerBefore = pre.querySelector('.code-header')!;
+    // The delegated toggleCodeBlock action changes the live DOM, not the Markdown.
+    const toggle = headerBefore.querySelector<HTMLButtonElement>('.code-collapse-btn')!;
+    toggle.focus();
+    pre.dataset.collapsed = 'false';
+    toggle.textContent = 'Collapse';
     const lines4 = `${lines3}\nconst line17 = 17;`;
     const html4 = `<p>Intro</p><pre class="code-long" data-collapsed="true">${header('ts · 17 lines', true)}<code class="language-ts">${lines4}</code></pre><p>After</p>`;
     expect(setStreamingMarkdownHtml(host, html4)).toBe(true);
+    expect(pre.dataset.collapsed).toBe('false');
+    expect(document.activeElement).toBe(toggle);
+    expect(toggle.textContent).toBe('Collapse');
     expect(pre.querySelector('.code-header')).toBe(headerBefore);
     expect(pre.querySelector('.code-header span')?.textContent).toBe('ts · 17 lines');
     expect(code.firstChild).toBe(textNode);
@@ -99,6 +107,43 @@ describe('setStreamingMarkdownHtml O(delta) fast paths', () => {
     const highlighted = '<pre><div class="code-header"><span>js</span><button class="copy-btn">Copy</button></div><code class="language-js hljs"><span class="hljs-keyword">const</span> x = 1;</code></pre>';
     expect(setCompletedMarkdownHtml(host, highlighted)).toBe(true);
     expect(host.querySelector('.hljs-keyword')?.textContent).toBe('const');
+  });
+
+  it('keeps an expanded fence focused through highlighting but resets it for replacement code', () => {
+    const host = makeHost();
+    const fence = (code: string, count = 16) =>
+      `<pre class="code-long" data-collapsed="true"><div class="code-header"><span>js · ${count} lines</span>`
+      + '<button class="code-collapse-btn" data-tofu-action="toggleCodeBlock(this)">Expand</button></div>'
+      + code + '</pre>';
+    const lines = 'const a = 1;\n'.repeat(16);
+    setStreamingMarkdownHtml(host, '<p>Example</p>' + fence(`<code class="language-js">${lines}</code>`));
+    const pre = host.querySelector('pre')!;
+    const code = pre.querySelector('code')!;
+    code.scrollLeft = 120;
+    const toggle = pre.querySelector('button')!;
+    toggle.focus();
+    pre.dataset.collapsed = 'false';
+    toggle.textContent = 'Collapse';
+
+    // The last line and final highlighting can arrive in a single paint.
+    const complete = lines + 'const last = 2;\n';
+    const highlighted = complete.replaceAll('const', '<span class="hljs-keyword">const</span>');
+    const final = '<p>Full example</p>'
+      + fence(`<code class="language-js hljs">${highlighted}</code>`, 17) + '<p>Done.</p>';
+    setCompletedMarkdownHtml(host, final);
+    expect(host.querySelector('pre')).toBe(pre);
+    expect(pre.dataset.collapsed).toBe('false');
+    expect(document.activeElement).toBe(toggle);
+    expect(pre.querySelector('code')).toBe(code);
+    expect(code.scrollLeft).toBe(120);
+    expect(code.querySelectorAll('.hljs-keyword')).toHaveLength(17);
+    expect(host.firstElementChild?.textContent).toBe('Full example');
+    expect(host.lastElementChild?.textContent).toBe('Done.');
+    expect(setCompletedMarkdownHtml(host, final)).toBe(false);
+
+    setCompletedMarkdownHtml(host, final.replaceAll('a = 1', 'b = 2'));
+    expect(host.querySelector('pre')?.dataset.collapsed).toBe('true');
+    expect(host.querySelector('code')?.textContent).toBe(complete.replaceAll('a = 1', 'b = 2'));
   });
 
   it('preserves unchanged leading <li> nodes and patches growing <ul>/<ol> items in place', () => {

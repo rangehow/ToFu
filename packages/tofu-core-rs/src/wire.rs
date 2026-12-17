@@ -929,10 +929,7 @@ fn to_responses(
                                 if expected.next().is_some_and(|c| {
                                     c["id"] == item["call_id"]
                                         && c["function"]["name"] == item["name"]
-                                }) =>
-                            {
-                                ()
-                            }
+                                }) => {}
                             _ => return conversion_error("invalid_persistent_output"),
                         }
                     }

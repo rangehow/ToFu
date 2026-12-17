@@ -256,7 +256,7 @@ impl HybridReadCache {
         let ranked = bm25_snap.search_ranked_terms(&query_terms, filter, limit);
         let mut hits = Vec::with_capacity(ranked.len());
         for hit in ranked {
-            let doc = &bm25_snap.docs[hit.doc_idx as usize];
+            let doc = &bm25_snap.table.docs[hit.doc_idx as usize];
             hits.push(SearchHit {
                 doc_id: doc.doc_id.clone(),
                 score: hit.score,
@@ -362,19 +362,21 @@ impl HybridReadCache {
         };
         let snapshot = self.get_or_create_snapshot(&key);
 
-        // Always load BM25 metadata for HybridIndex so both BM25 scoring and vector-hit DocMeta
-        // enrichment + predicate filtering execute completely in memory with zero KV reads.
-        let bm25_snap = snapshot.get_or_load_bm25(index.bm25(), kv)?;
-
-        // 1. BM25 retrieval leg (keeps compact term bitmasks until after RRF truncation).
+        // 1. Both legs need the same document table for filters, timestamps and hit details.
+        // Only a query with text terms needs the inverted index.
         let query_terms = match text_query {
             Some(text) => unique_query_terms(text),
             None => Vec::new(),
         };
-        let bm25_ranked = if query_terms.is_empty() {
-            Vec::new()
+        let (table, bm25_ranked) = if query_terms.is_empty() {
+            (
+                snapshot.get_or_load_documents(index.bm25(), kv)?,
+                Vec::new(),
+            )
         } else {
-            bm25_snap.search_ranked_terms(&query_terms, &filter, candidate_limit)
+            let bm25 = snapshot.get_or_load_bm25(index.bm25(), kv)?;
+            let ranked = bm25.search_ranked_terms(&query_terms, &filter, candidate_limit);
+            (Arc::clone(&bm25.table), ranked)
         };
 
         // 2. Vector retrieval leg.
@@ -388,7 +390,7 @@ impl HybridReadCache {
 
         let vec_to_bm25_opt = vec_snap_opt
             .as_ref()
-            .map(|vs| snapshot.get_or_build_vec_to_bm25(&bm25_snap, vs));
+            .map(|vs| snapshot.get_or_build_vec_to_bm25(&table, vs));
 
         let vec_ranked = match (vec_query, &vec_snap_opt, &vec_to_bm25_opt) {
             (Some(emb), Some(vec_snap), Some(vec_to_bm25)) => {
@@ -401,7 +403,7 @@ impl HybridReadCache {
                         candidate_limit,
                         |slot| match vec_to_bm25[slot as usize] {
                             Some(doc_idx) => {
-                                let doc = &bm25_snap.docs[doc_idx as usize];
+                                let doc = &table.docs[doc_idx as usize];
                                 filter.matches(&doc.namespace, &doc.metadata)
                             }
                             None => false,
@@ -501,7 +503,7 @@ impl HybridReadCache {
 
             let (doc_id_str, created_at_ms): (&str, u64) = match acc.bm25_doc_idx {
                 Some(doc_idx) => {
-                    let doc = &bm25_snap.docs[doc_idx as usize];
+                    let doc = &table.docs[doc_idx as usize];
                     (doc.doc_id.as_str(), doc.created_at_ms)
                 }
                 None => {
@@ -534,7 +536,7 @@ impl HybridReadCache {
         for (doc_id_str, score, rrf_score, acc) in ranked {
             let (namespace, metadata, created_at_ms) = match acc.bm25_doc_idx {
                 Some(doc_idx) => {
-                    let doc = &bm25_snap.docs[doc_idx as usize];
+                    let doc = &table.docs[doc_idx as usize];
                     (
                         doc.namespace.clone(),
                         doc.metadata.clone(),
@@ -569,11 +571,11 @@ impl HybridReadCache {
 
 /// Immutable compiled in-memory index snapshot for one `(IndexScope, root_fingerprint)` pair.
 ///
-/// Sub-components (`LoadedBm25`, `LoadedVector`, and their O(1) cross-index mapping) are loaded
-/// lazily on first demand so text-only queries never scan vector blobs and vector-only queries
-/// never scan BM25 postings.
+/// The document table, BM25 postings, vectors and cross-index mapping load on first demand.
+/// Text-only queries never scan vector blobs and vector-only queries never scan BM25 postings.
 #[derive(Debug)]
 pub struct LoadedBranchIndex {
+    documents: RwLock<Option<Arc<DocumentTable>>>,
     bm25: RwLock<Option<Arc<LoadedBm25>>>,
     vector: RwLock<Option<Arc<LoadedVector>>>,
     vec_to_bm25: RwLock<Option<Arc<Vec<Option<u32>>>>>,
@@ -582,6 +584,7 @@ pub struct LoadedBranchIndex {
 impl LoadedBranchIndex {
     fn new() -> Self {
         Self {
+            documents: RwLock::new(None),
             bm25: RwLock::new(None),
             vector: RwLock::new(None),
             vec_to_bm25: RwLock::new(None),
@@ -610,7 +613,7 @@ impl LoadedBranchIndex {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
-            .map(|b| b.stats.doc_count)
+            .map(|b| b.table.stats.doc_count)
     }
 
     /// Returns the loaded vector count, if the vector sub-index has been materialized.
@@ -622,25 +625,23 @@ impl LoadedBranchIndex {
             .and_then(|v| v.meta.map(|m| m.count))
     }
 
+    fn get_or_load_documents<K: KvRead + ?Sized>(
+        &self,
+        index: &Bm25Index,
+        kv: &K,
+    ) -> Result<Arc<DocumentTable>, IndexError> {
+        load_once(&self.documents, || DocumentTable::load(index, kv))
+    }
+
     fn get_or_load_bm25<K: KvRead + ?Sized>(
         &self,
         index: &Bm25Index,
         kv: &K,
     ) -> Result<Arc<LoadedBm25>, IndexError> {
-        if let Some(existing) = self.bm25.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
-            return Ok(Arc::clone(existing));
-        }
-        // Single-flight: the first caller loads under the write lock while
-        // concurrent first-callers wait and then reuse the snapshot, instead
-        // of each loading the full corpus and discarding all but one copy.
-        // The load only reads `kv`; it never re-enters this lock.
-        let mut guard = self.bm25.write().unwrap_or_else(|e| e.into_inner());
-        if let Some(existing) = guard.as_ref() {
-            return Ok(Arc::clone(existing));
-        }
-        let loaded = Arc::new(LoadedBm25::load(index, kv)?);
-        *guard = Some(Arc::clone(&loaded));
-        Ok(loaded)
+        load_once(&self.bm25, || {
+            let table = self.get_or_load_documents(index, kv)?;
+            LoadedBm25::load(index, kv, table)
+        })
     }
 
     fn get_or_load_vector<K: KvRead + ?Sized>(
@@ -648,27 +649,12 @@ impl LoadedBranchIndex {
         index: &VectorIndex,
         kv: &K,
     ) -> Result<Arc<LoadedVector>, IndexError> {
-        if let Some(existing) = self
-            .vector
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-        {
-            return Ok(Arc::clone(existing));
-        }
-        // Single-flight, as in `get_or_load_bm25`.
-        let mut guard = self.vector.write().unwrap_or_else(|e| e.into_inner());
-        if let Some(existing) = guard.as_ref() {
-            return Ok(Arc::clone(existing));
-        }
-        let loaded = Arc::new(LoadedVector::load(index, kv)?);
-        *guard = Some(Arc::clone(&loaded));
-        Ok(loaded)
+        load_once(&self.vector, || LoadedVector::load(index, kv))
     }
 
     fn get_or_build_vec_to_bm25(
         &self,
-        bm25: &LoadedBm25,
+        table: &DocumentTable,
         vec: &LoadedVector,
     ) -> Arc<Vec<Option<u32>>> {
         if let Some(existing) = self
@@ -686,11 +672,11 @@ impl LoadedBranchIndex {
             return Arc::clone(existing);
         }
         let mut map = Vec::with_capacity(vec.doc_ids.len());
-        if bm25.docs.is_empty() {
+        if table.docs.is_empty() {
             map.resize(vec.doc_ids.len(), None);
         } else {
             for doc_id in &vec.doc_ids {
-                let idx = bm25
+                let idx = table
                     .docs
                     .binary_search_by(|d| d.doc_id.as_str().cmp(doc_id.as_str()))
                     .ok()
@@ -702,6 +688,24 @@ impl LoadedBranchIndex {
         *guard = Some(Arc::clone(&built));
         built
     }
+}
+
+// First callers share a single load. Publish only complete components so a failed scan
+// can be retried. Only BM25 acquires a second lock, always BM25 then documents.
+fn load_once<T>(
+    slot: &RwLock<Option<Arc<T>>>,
+    load: impl FnOnce() -> Result<T, IndexError>,
+) -> Result<Arc<T>, IndexError> {
+    if let Some(existing) = slot.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        return Ok(Arc::clone(existing));
+    }
+    let mut guard = slot.write().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = guard.as_ref() {
+        return Ok(Arc::clone(existing));
+    }
+    let loaded = Arc::new(load()?);
+    *guard = Some(Arc::clone(&loaded));
+    Ok(loaded)
 }
 
 // ============================================================================
@@ -762,17 +766,13 @@ fn materialize_cached_terms(
 }
 
 #[derive(Debug)]
-struct LoadedBm25 {
+struct DocumentTable {
     stats: CorpusStats,
     /// Strictly sorted ascending by `doc_id` so `doc_idx` order equals `doc_id` order.
     docs: Vec<LoadedDoc>,
-    /// Precomputed exact BM25 length normalization factor `k1 * (1 - b + b * (dl / avgdl))` per doc.
-    doc_length_norms: Vec<f64>,
-    terms: HashMap<String, TermEntry>,
-    postings: Vec<CompactPosting>,
 }
 
-impl LoadedBm25 {
+impl DocumentTable {
     fn load<K: KvRead + ?Sized>(index: &Bm25Index, kv: &K) -> Result<Self, IndexError> {
         let stats = match kv.get(&index.meta_key())? {
             None => CorpusStats::default(),
@@ -782,14 +782,10 @@ impl LoadedBm25 {
             return Ok(Self {
                 stats,
                 docs: Vec::new(),
-                doc_length_norms: Vec::new(),
-                terms: HashMap::new(),
-                postings: Vec::new(),
             });
         }
 
-        // 1. Load and parse all DocMeta header records (already ordered lexicographically by doc_id),
-        // streamed and skipping `terms: Vec<String>` so the whole corpus is never materialized first.
+        // Stream the DocMeta headers without materializing the per-document term lists.
         let doc_prefix = index.doc_prefix();
         let mut docs: Vec<LoadedDoc> =
             Vec::with_capacity(usize::try_from(stats.doc_count).unwrap_or(0));
@@ -815,6 +811,34 @@ impl LoadedBm25 {
             ));
         }
 
+        Ok(Self { stats, docs })
+    }
+}
+
+#[derive(Debug)]
+struct LoadedBm25 {
+    table: Arc<DocumentTable>,
+    /// Precomputed exact BM25 length normalization factor `k1 * (1 - b + b * (dl / avgdl))` per doc.
+    doc_length_norms: Vec<f64>,
+    terms: HashMap<String, TermEntry>,
+    postings: Vec<CompactPosting>,
+}
+
+impl LoadedBm25 {
+    fn load<K: KvRead + ?Sized>(
+        index: &Bm25Index,
+        kv: &K,
+        table: Arc<DocumentTable>,
+    ) -> Result<Self, IndexError> {
+        let DocumentTable { stats, docs } = table.as_ref();
+        if stats.doc_count == 0 {
+            return Ok(Self {
+                table,
+                doc_length_norms: Vec::new(),
+                terms: HashMap::new(),
+                postings: Vec::new(),
+            });
+        }
         let n = stats.doc_count as f64;
         let avgdl = if stats.total_tokens == 0 {
             1.0
@@ -829,7 +853,7 @@ impl LoadedBm25 {
             doc_length_norms.push(BM25_K1 * (1.0 - BM25_B + BM25_B * (dl / avgdl)));
         }
 
-        // 2. Load exact document frequencies (`df/<term>`), streamed.
+        // Load exact document frequencies (`df/<term>`), streamed.
         let df_prefix = index.df_prefix();
         let mut df_map: HashMap<String, u64> = HashMap::new();
         kv.scan_prefix_each(&df_prefix, &mut |key, val| {
@@ -843,7 +867,7 @@ impl LoadedBm25 {
             Ok(())
         })?;
 
-        // 3. Single streaming pass over `post/<term>\0<doc_id>` building flat CSR postings.
+        // Single streaming pass over `post/<term>\0<doc_id>` building flat CSR postings.
         let post_prefix = index.post_all_prefix();
         let mut terms: HashMap<String, TermEntry> = HashMap::with_capacity(df_map.len());
         let mut postings: Vec<CompactPosting> = Vec::new();
@@ -927,8 +951,7 @@ impl LoadedBm25 {
         }
 
         Ok(Self {
-            stats,
-            docs,
+            table,
             doc_length_norms,
             terms,
             postings,
@@ -937,7 +960,7 @@ impl LoadedBm25 {
 
     #[inline]
     fn length_norm_for(&self, doc_idx: usize, posting_doc_len: u32, avgdl: f64) -> f64 {
-        if self.docs[doc_idx].token_len == posting_doc_len {
+        if self.table.docs[doc_idx].token_len == posting_doc_len {
             self.doc_length_norms[doc_idx]
         } else {
             let dl = f64::from(posting_doc_len);
@@ -951,15 +974,16 @@ impl LoadedBm25 {
         filter: &SearchFilter,
         limit: usize,
     ) -> Vec<Bm25RankedDoc> {
-        if limit == 0 || query_terms.is_empty() || self.stats.doc_count == 0 {
+        let DocumentTable { stats, docs } = self.table.as_ref();
+        if limit == 0 || query_terms.is_empty() || stats.doc_count == 0 {
             return Vec::new();
         }
 
-        let n = self.stats.doc_count as f64;
-        let avgdl = if self.stats.total_tokens == 0 {
+        let n = stats.doc_count as f64;
+        let avgdl = if stats.total_tokens == 0 {
             1.0
         } else {
-            self.stats.total_tokens as f64 / n
+            stats.total_tokens as f64 / n
         };
         let has_filter = !filter.is_empty();
 
@@ -998,7 +1022,7 @@ impl LoadedBm25 {
                 }
                 let doc_i = p.doc_idx as usize;
                 if has_filter {
-                    let doc = &self.docs[doc_i];
+                    let doc = &docs[doc_i];
                     if !filter.matches(&doc.namespace, &doc.metadata) {
                         continue;
                     }
@@ -1045,11 +1069,10 @@ impl LoadedBm25 {
                 term_mask: u64,
             }
 
-            let mut accums: Vec<FastAccum> =
-                Vec::with_capacity(total_postings.min(self.docs.len()));
+            let mut accums: Vec<FastAccum> = Vec::with_capacity(total_postings.min(docs.len()));
 
-            if total_postings.saturating_mul(4) >= self.docs.len() {
-                let mut doc_to_pos: Vec<u32> = vec![u32::MAX; self.docs.len()];
+            if total_postings.saturating_mul(4) >= docs.len() {
+                let mut doc_to_pos: Vec<u32> = vec![u32::MAX; docs.len()];
                 for (term_idx, idf, slice) in active_terms {
                     let bit = 1u64 << term_idx;
                     for p in slice {
@@ -1065,7 +1088,7 @@ impl LoadedBm25 {
                             acc.term_mask |= bit;
                         } else {
                             if has_filter {
-                                let doc = &self.docs[doc_i];
+                                let doc = &docs[doc_i];
                                 if !filter.matches(&doc.namespace, &doc.metadata) {
                                     continue;
                                 }
@@ -1085,7 +1108,7 @@ impl LoadedBm25 {
                 }
             } else {
                 let mut doc_to_pos: HashMap<u32, u32> =
-                    HashMap::with_capacity(total_postings.min(self.docs.len()));
+                    HashMap::with_capacity(total_postings.min(docs.len()));
                 for (term_idx, idf, slice) in active_terms {
                     let bit = 1u64 << term_idx;
                     for p in slice {
@@ -1100,7 +1123,7 @@ impl LoadedBm25 {
                         } else {
                             let doc_i = p.doc_idx as usize;
                             if has_filter {
-                                let doc = &self.docs[doc_i];
+                                let doc = &docs[doc_i];
                                 if !filter.matches(&doc.namespace, &doc.metadata) {
                                     continue;
                                 }
@@ -1154,9 +1177,9 @@ impl LoadedBm25 {
             term_indices: Vec<usize>,
         }
 
-        let mut accums: Vec<DocAccum> = Vec::with_capacity(total_postings.min(self.docs.len()));
+        let mut accums: Vec<DocAccum> = Vec::with_capacity(total_postings.min(docs.len()));
         let mut doc_to_pos: HashMap<u32, usize> =
-            HashMap::with_capacity(total_postings.min(self.docs.len()));
+            HashMap::with_capacity(total_postings.min(docs.len()));
 
         for (term_idx, idf, slice) in active_terms {
             for p in slice {
@@ -1171,7 +1194,7 @@ impl LoadedBm25 {
                 } else {
                     let doc_i = p.doc_idx as usize;
                     if has_filter {
-                        let doc = &self.docs[doc_i];
+                        let doc = &docs[doc_i];
                         if !filter.matches(&doc.namespace, &doc.metadata) {
                             continue;
                         }
@@ -2215,6 +2238,93 @@ mod tests {
 
         assert_eq!(cache.len(), 1);
         assert!(cache.hits() >= 190);
+    }
+
+    #[test]
+    fn vector_query_defers_postings_and_reuses_documents_for_text() {
+        use std::cell::Cell;
+
+        #[derive(Default)]
+        struct CountingKv {
+            inner: MemKv,
+            scanned: Cell<usize>,
+            gets: Cell<usize>,
+            fail_prefix: Option<Vec<u8>>,
+        }
+        impl KvRead for CountingKv {
+            fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, IndexError> {
+                self.gets.set(self.gets.get() + 1);
+                self.inner.get(key)
+            }
+            fn scan_prefix(&self, prefix: &[u8]) -> Result<Vec<crate::KvEntry>, IndexError> {
+                if self.fail_prefix.as_deref() == Some(prefix) {
+                    return Err(IndexError::Storage("scan failed".into()));
+                }
+                let rows = self.inner.scan_prefix(prefix)?;
+                self.scanned.set(self.scanned.get() + rows.len());
+                Ok(rows)
+            }
+        }
+
+        let mut kv = CountingKv::default();
+        let idx = HybridIndex::cosine(IndexScope::for_tenant("lazy", "mem").unwrap());
+        let text = (0..16)
+            .map(|i| format!("term{i}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        for i in (0..64).rev() {
+            idx.upsert(
+                &mut kv.inner,
+                HybridDoc {
+                    id: format!("doc_{i:02}"),
+                    text: text.clone(),
+                    embedding: Some(vec![1.0, i as f32]),
+                    namespace: format!("ns{}", i % 2),
+                    metadata: json!({"visible": i % 3 == 0}),
+                    created_at_ms: i,
+                },
+            )
+            .unwrap();
+        }
+        let root = kv.inner.root_fingerprint();
+        let cache = HybridReadCache::new();
+        let mut q = HybridQuery::vector(vec![1.0, 0.0], 5);
+        q.namespace = Some("ns0".into());
+        q.metadata_eq.insert("visible".into(), json!(true));
+        q.temporal_boost = Some(TemporalBoost {
+            reference_time_ms: 64,
+            half_life_ms: 16,
+            weight: 0.5,
+        });
+        let expected = idx.search(&kv.inner, &q).unwrap();
+        assert_eq!(expected.len(), 5);
+        for rows in [3 * 64, 0] {
+            assert_eq!(idx.search_cached(&kv, &cache, root, &q).unwrap(), expected);
+            assert_eq!(kv.scanned.replace(0), rows); // doc, vdoc and vvec
+            assert_eq!(kv.gets.get(), 2); // meta and vmeta
+        }
+
+        // A failed posting scan must leave the document table usable and BM25 retryable.
+        let mut mixed = q.clone();
+        mixed.text = Some("term1 term2".into());
+        kv.fail_prefix = Some(idx.bm25().post_all_prefix());
+        assert_eq!(
+            idx.search_cached(&kv, &cache, root, &mixed),
+            Err(IndexError::Storage("scan failed".into()))
+        );
+        assert_eq!(idx.search_cached(&kv, &cache, root, &q).unwrap(), expected);
+        assert_eq!(kv.scanned.replace(0), 16); // frequencies before the failed scan
+
+        kv.fail_prefix = None;
+        let expected = idx.search(&kv.inner, &mixed).unwrap();
+        for rows in [16 + 64 * 16, 0] {
+            assert_eq!(
+                idx.search_cached(&kv, &cache, root, &mixed).unwrap(),
+                expected
+            );
+            assert_eq!(kv.scanned.replace(0), rows); // only frequencies and postings
+            assert_eq!(kv.gets.get(), 2);
+        }
     }
 
     #[test]

@@ -149,11 +149,13 @@ and session correctness:
   first only when `total > 4` and `system` already covers `tools + system`),
   and route engine calls through `canonical::build_body_for_engine` with
   `redacted_thinking` allowed in `stream_decode`.
-- **Zero-blob L1 compilation & storage hygiene:** inline `SpanMeta` embeds a
-  bounded `SpanL1Preview` (<= `MAX_ENTITY_INLINE_VALUE_BYTES / 2`, keeping
-  `SpanMeta` strictly inline); `CompileView`, `LoadSlice(EpisodeSpans)`, and
-  `mirror_episode_archive` materialize L1/Tombstone/MicroReceipt spans from
-  `SpanMeta` without reading `SPAN_NAMESPACE` blobs. Conversation purge uses
+- **L1 compilation and storage hygiene.** `SpanMeta` embeds a `SpanL1Preview`
+  when it fits within `MAX_ENTITY_INLINE_VALUE_BYTES / 2`. `CompileView` and
+  `LoadSlice(EpisodeSpans)` scan each contiguous run of required raw spans
+  once, skipping intervening tool logs covered by inline receipts. A lone
+  required span uses a point read. Missing previews and current-turn reasoning
+  signatures still trigger full reads when needed. `mirror_episode_archive`
+  also uses inline previews when available. Conversation purge uses
   `ledger_ops::record_prefix_range` across all `CONVERSATION_SCOPED_NAMESPACES`
   (including the new O(1) `SUBFRAME_RECEIPT_NAMESPACE` point index). Dead
   `EPISODE_TERM_NAMESPACE` writes and per-append `CONVERSATION_SEARCH_DIRTY`

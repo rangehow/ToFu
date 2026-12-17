@@ -16,6 +16,8 @@ use rustfft::{num_complex::Complex, FftPlanner};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use super::compositor::FrameRate;
+
 pub const SCORE_CONTRACT_VERSION: &str = "motion-audio-v2";
 
 /// Interleaved stereo or mono floating-point audio buffer normalized to `[-1.0, 1.0]`.
@@ -2206,45 +2208,77 @@ pub struct NarrationSegmentInput {
     pub pause_after_s: f64,
 }
 
-/// Stitch synthesized speech segments into a single 48 kHz stereo WAV track, emit
-/// frame-aligned `.srt` and `.vtt` subtitle files, and return exact per-segment
-/// durations and recommended 24fps/30fps frame counts so video shots lock to voice.
-pub fn stitch_narration_segments(
+const NARRATION_SR: u32 = 48_000;
+
+/// Positions in the stitched WAV. The subtitle ends before the pause.
+pub(super) struct NarrationCue {
+    start: usize,
+    end: usize,
+    slot_end: usize,
+}
+
+pub(super) struct StitchedNarration {
+    pub(super) cues: Vec<NarrationCue>,
+    pub(super) duration_s: f64,
+    audio_qa: Value,
+}
+
+// Quantize once to the precision shared by the receipt, SRT and WebVTT.
+fn caption_seconds(samples: usize) -> f64 {
+    let sr = u128::from(NARRATION_SR);
+    let millis = (samples as u128 * 1000 + sr / 2) / sr;
+    millis as f64 / 1000.0
+}
+
+impl NarrationCue {
+    pub(super) fn start_s(&self) -> f64 {
+        caption_seconds(self.start)
+    }
+
+    pub(super) fn end_s(&self) -> f64 {
+        caption_seconds(self.end)
+    }
+
+    pub(super) fn slot_duration_s(&self) -> f64 {
+        caption_seconds(self.slot_end - self.start)
+    }
+
+    pub(super) fn shot_frames(&self, rate: FrameRate, start_frame: usize) -> usize {
+        // Every cutlist shot needs a frame, even when two boundaries land
+        // on the same frame. Later shots can absorb that extra frame.
+        rate.first_frame_at_tick(self.slot_end as u64, NARRATION_SR)
+            .saturating_sub(start_frame)
+            .max(1)
+    }
+}
+
+pub(super) fn stitch_narration_track(
     segments: &[NarrationSegmentInput],
     out_wav: &Path,
     srt_out: Option<&Path>,
     vtt_out: Option<&Path>,
     ffmpeg: Option<&Path>,
-) -> io::Result<Value> {
+) -> io::Result<StitchedNarration> {
     if segments.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "stitch_narration_segments requires at least one segment",
         ));
     }
-    const TARGET_SR: u32 = 48000;
-    let mut loaded_segs: Vec<(AudioBuffer, &NarrationSegmentInput)> =
-        Vec::with_capacity(segments.len());
-    let mut total_frames: usize = 0;
-
-    for seg in segments {
-        let buf = load_audio_file(&seg.audio_path, ffmpeg, Some(TARGET_SR))?.to_stereo();
-        let pause_frames = (seg.pause_after_s.max(0.0) * TARGET_SR as f64).round() as usize;
-        total_frames += buf.num_frames() + pause_frames;
-        loaded_segs.push((buf, seg));
-    }
-    total_frames = total_frames.max(1);
-
-    let mut stitched = vec![0.0f32; total_frames * 2];
-    let mut cursor_frames: usize = 0;
-    let mut cues: Vec<Value> = Vec::with_capacity(loaded_segs.len());
+    let mut master_buf = AudioBuffer::new(NARRATION_SR, 2, 0);
+    let mut cues = Vec::with_capacity(segments.len());
     let mut srt_buf = String::new();
     let mut vtt_buf = String::from("WEBVTT\n\n");
 
-    for (idx, (buf, seg)) in loaded_segs.iter().enumerate() {
+    for (idx, seg) in segments.iter().enumerate() {
+        let buf = load_audio_file(&seg.audio_path, ffmpeg, Some(NARRATION_SR))?.to_stereo();
         let seg_frames = buf.num_frames();
-        let start_s = cursor_frames as f64 / TARGET_SR as f64;
-        let fade = ((0.008 * TARGET_SR as f64).round() as usize).min(seg_frames / 4);
+        let pause_frames = (seg.pause_after_s.max(0.0) * NARRATION_SR as f64).round() as usize;
+        let start = master_buf.num_frames();
+        let end = start + seg_frames;
+        let slot_end = end + pause_frames;
+        master_buf.samples.resize(slot_end * 2, 0.0);
+        let fade = ((0.008 * NARRATION_SR as f64).round() as usize).min(seg_frames / 4);
         for k in 0..seg_frames {
             let mut env = 1.0f32;
             if fade > 0 && k < fade {
@@ -2253,18 +2287,18 @@ pub fn stitch_narration_segments(
             if fade > 0 && k + fade >= seg_frames {
                 env *= (seg_frames - 1 - k) as f32 / fade as f32;
             }
-            let dst = cursor_frames + k;
-            if dst < total_frames {
-                stitched[dst * 2] = buf.samples[k * 2] * env;
-                stitched[dst * 2 + 1] = buf.samples[k * 2 + 1] * env;
-            }
+            let dst = start + k;
+            master_buf.samples[dst * 2] = buf.samples[k * 2] * env;
+            master_buf.samples[dst * 2 + 1] = buf.samples[k * 2 + 1] * env;
         }
-        let dur_s = seg_frames as f64 / TARGET_SR as f64;
-        let end_s = start_s + dur_s;
-        let pause_s = seg.pause_after_s.max(0.0);
-        let slot_dur_s = dur_s + pause_s;
-        cursor_frames += seg_frames + (pause_s * TARGET_SR as f64).round() as usize;
-
+        let cue = NarrationCue {
+            start,
+            end,
+            slot_end,
+        };
+        let start_s = cue.start_s();
+        let end_s = cue.end_s();
+        cues.push(cue);
         let clean_text = seg.text.trim();
         srt_buf.push_str(&format!(
             "{}\n{} --> {}\n{}\n\n",
@@ -2280,27 +2314,11 @@ pub fn stitch_narration_segments(
             format_vtt_timestamp(end_s),
             clean_text
         ));
-
-        cues.push(json!({
-            "id": seg.id,
-            "index": idx + 1,
-            "text": clean_text,
-            "start_s": (start_s * 1000.0).round() / 1000.0,
-            "end_s": (end_s * 1000.0).round() / 1000.0,
-            "duration_s": (dur_s * 1000.0).round() / 1000.0,
-            "slot_duration_s": (slot_dur_s * 1000.0).round() / 1000.0,
-            "pause_after_s": (pause_s * 1000.0).round() / 1000.0,
-            "recommended_frames_24fps": (slot_dur_s * 24.0).ceil().max(1.0) as usize,
-            "recommended_frames_30fps": (slot_dur_s * 30.0).ceil().max(1.0) as usize,
-            "segment_path": seg.audio_path.to_string_lossy(),
-        }));
     }
 
-    let master_buf = AudioBuffer {
-        sample_rate: TARGET_SR,
-        channels: 2,
-        samples: stitched,
-    };
+    if master_buf.samples.is_empty() {
+        master_buf.samples.resize(2, 0.0);
+    }
     write_wav_file(&master_buf, out_wav)?;
 
     if let Some(sp) = srt_out {
@@ -2316,18 +2334,57 @@ pub fn stitch_narration_segments(
         std::fs::write(vp, &vtt_buf)?;
     }
 
-    let qa = compute_audio_qa(&master_buf, &[], Some(1.0));
+    Ok(StitchedNarration {
+        cues,
+        duration_s: master_buf.duration_s(),
+        audio_qa: compute_audio_qa(&master_buf, &[], Some(1.0)),
+    })
+}
+
+/// Stitch synthesized speech into a 48 kHz stereo WAV, emit SRT and WebVTT
+/// captions, and recommend shot lengths on the cumulative audio timeline.
+pub fn stitch_narration_segments(
+    segments: &[NarrationSegmentInput],
+    out_wav: &Path,
+    srt_out: Option<&Path>,
+    vtt_out: Option<&Path>,
+    ffmpeg: Option<&Path>,
+) -> io::Result<Value> {
+    let track = stitch_narration_track(segments, out_wav, srt_out, vtt_out, ffmpeg)?;
+    let rate24 = FrameRate::from_fps(24.0);
+    let rate30 = FrameRate::from_fps(30.0);
+    let (mut total24, mut total30) = (0, 0);
+    let mut cues = Vec::with_capacity(segments.len());
+    for (idx, (seg, cue)) in segments.iter().zip(&track.cues).enumerate() {
+        let frames24 = cue.shot_frames(rate24, total24);
+        let frames30 = cue.shot_frames(rate30, total30);
+        total24 += frames24;
+        total30 += frames30;
+        cues.push(json!({
+            "id": seg.id,
+            "index": idx + 1,
+            "text": seg.text.trim(),
+            "start_s": cue.start_s(),
+            "end_s": cue.end_s(),
+            "duration_s": caption_seconds(cue.end - cue.start),
+            "slot_duration_s": cue.slot_duration_s(),
+            "pause_after_s": caption_seconds(cue.slot_end - cue.end),
+            "recommended_frames_24fps": frames24,
+            "recommended_frames_30fps": frames30,
+            "segment_path": seg.audio_path.to_string_lossy(),
+        }));
+    }
     Ok(json!({
-        "ok": qa["ok"],
+        "ok": track.audio_qa["ok"],
         "output_path": out_wav.to_string_lossy(),
         "srt_path": srt_out.map(|p| p.to_string_lossy().into_owned()),
         "vtt_path": vtt_out.map(|p| p.to_string_lossy().into_owned()),
         "segment_count": cues.len(),
-        "total_duration_s": (master_buf.duration_s() * 1000.0).round() / 1000.0,
-        "recommended_total_frames_24fps": (master_buf.duration_s() * 24.0).ceil().max(1.0) as usize,
-        "recommended_total_frames_30fps": (master_buf.duration_s() * 30.0).ceil().max(1.0) as usize,
+        "total_duration_s": track.audio_qa["duration_s"],
+        "recommended_total_frames_24fps": total24,
+        "recommended_total_frames_30fps": total30,
         "timeline_cues": cues,
-        "audio_qa": qa,
+        "audio_qa": track.audio_qa,
     }))
 }
 

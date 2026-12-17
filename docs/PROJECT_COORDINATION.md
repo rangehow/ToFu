@@ -132,6 +132,11 @@ projection are checked at the same admission boundary that owns the effect.
 
 ## Board, progress and commitments
 
+Task history cursors belong to one search and status group. Changing either
+clears the previous rows, counts and cursor together so a failed search cannot
+page through unrelated results. A board refresh keeps the current results
+visible on failure. Retry rereads the loaded pages in place.
+
 The task history drawer reconciles keyed rows on each server read. Scrolling
 within the same window skips row work. Overlapping windows keep shared rows
 untouched so focus and text selection survive. Detaching every row on a jump

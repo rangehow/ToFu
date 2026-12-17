@@ -685,4 +685,122 @@ describe('Model-routing protocol projection, By-Creator/By-Provider picker & Set
     expect(isPointInSafeTriangle({ x: 520, y: 310 }, apex, target, 'right', 8)).toBe(false);
     expect(isPointInSafeTriangle({ x: 550, y: 450 }, apex, target, 'right', 8)).toBe(false);
   });
+
+  it('manages failure state via explicit showFailure API for keepCatalog false/true, open/closed, and populate recovery', () => {
+    document.body.innerHTML = `
+      <div id="presetWrapper">
+        <button id="presetToggle" aria-expanded="false">
+          <span class="ps-label">Model</span>
+          <span class="ps-arrow"></span>
+        </button>
+        <div id="presetDropdown">
+          <div id="presetDropdownSearch"><input id="presetDropdownSearchInput" /></div>
+          <div id="presetDropdownList"></div>
+        </div>
+      </div>
+    `;
+    const list = document.getElementById('presetDropdownList') as HTMLElement;
+    const searchWrap = document.getElementById('presetDropdownSearch') as HTMLElement;
+    const trigger = document.getElementById('presetToggle') as HTMLButtonElement;
+    const doc = buildRealisticRoutingDoc();
+    const models = projectModelPickerCatalog(doc, []);
+    const selected: PickerModel[] = [];
+    const selection: PickerSelection = {
+      modelId: 'muse-ember-1.1',
+      preferredProviderId: 'opencode_go',
+      modelRef: { creator_id: 'meta', model_id: 'muse-ember-1.1' },
+      externalRuntime: null,
+    };
+    const picker = createModelPicker({
+      document,
+      window,
+      list,
+      selection: () => selection,
+      hiddenModels: () => new Set(),
+      isChatModel: m => !(m.capabilities || []).includes('image_gen'),
+      groupKey: m => m.creator_id || 'other',
+      groupLabel: (_k, m) => m.creator_name || 'Other',
+      recentIds: () => [],
+      shortName: id => id,
+      brand: m => m.brand || 'generic',
+      icon: () => '<svg></svg>',
+      text: translate,
+      select: m => { selected.push(m); },
+      openSettings: () => {},
+    });
+
+    // 1. keepCatalog: false while closed clears revoked catalog, defers DOM, and drops stale pin.
+    picker.populate(models, { routingDocument: doc });
+    expect(trigger.dataset.providerPinned).toBe('true');
+    let retries = 0;
+    picker.showFailure({ keepCatalog: false, label: 'Retry loading', onRetry: () => { retries += 1; } });
+    expect(list.childElementCount).toBe(0);
+    expect(trigger.dataset.providerPinned).toBeUndefined();
+    expect(searchWrap.style.display).toBe('none');
+
+    // Group mode toggle after clearing must not resurrect revoked catalog.
+    picker.setGroupMode('by_provider');
+    picker.toggle(new MouseEvent('click'));
+    expect(list.querySelectorAll('.preset-dropdown-item')).toHaveLength(0);
+    const retryBtn = list.querySelector<HTMLButtonElement>('button.ps-dd-loading[data-i18n="toolbar.retryLoadingModels"]');
+    expect(retryBtn?.textContent).toBe('Retry loading');
+    retryBtn!.click();
+    retryBtn!.click();
+    expect(retries).toBe(1);
+
+    // 2. populate() clears failure state cleanly (while open) and restores rows + search.
+    picker.setGroupMode('by_creator');
+    picker.populate(models, { routingDocument: doc });
+    expect(list.querySelector('button.ps-dd-loading')).toBeNull();
+    const existingRow = list.querySelector<HTMLElement>('.preset-dropdown-item')!;
+    expect(existingRow).not.toBeNull();
+    expect(searchWrap.style.display).toBe('');
+
+    // 3. keepCatalog: true while open preserves existing row nodes alongside a single retry CTA.
+    let transientRetries = 0;
+    picker.showFailure({ keepCatalog: true, label: 'Retry sync', onRetry: () => { transientRetries += 1; } });
+    expect(list.querySelector('.preset-dropdown-item')).toBe(existingRow);
+    const staleTransientBtn = list.querySelector<HTMLButtonElement>('button.ps-dd-loading')!;
+    expect(staleTransientBtn.textContent).toBe('Retry sync');
+    picker.showFailure({ keepCatalog: true, label: 'Retry again', onRetry: () => { transientRetries += 10; } });
+    expect(list.querySelectorAll('button.ps-dd-loading')).toHaveLength(1);
+    staleTransientBtn.click();
+    expect(transientRetries).toBe(0);
+    list.querySelector<HTMLButtonElement>('button.ps-dd-loading')!.click();
+    expect(transientRetries).toBe(10);
+
+    // 4. keepCatalog: false while open clears rows immediately and fences stale row clicks.
+    const staleChoice = existingRow.querySelector<HTMLButtonElement>('.ps-dd-model-choice')!;
+    picker.showFailure({ keepCatalog: false, label: 'Auth expired', onRetry: () => { retries += 1; } });
+    expect(list.querySelectorAll('.preset-dropdown-item')).toHaveLength(0);
+    expect(list.querySelector('button.ps-dd-loading')?.textContent).toBe('Auth expired');
+    staleChoice.click();
+    expect(selected).toHaveLength(0);
+
+    // 5. keepCatalog: true while closed (dirty) defers both rows and retry button until open.
+    picker.close();
+    picker.populate(models, { routingDocument: doc });
+    expect(list.childElementCount).toBe(0);
+    picker.showFailure({ keepCatalog: true, label: 'Deferred retry', onRetry: () => { retries += 1; } });
+    expect(list.childElementCount).toBe(0);
+    picker.toggle(new MouseEvent('click'));
+    expect(list.querySelectorAll('.preset-dropdown-item').length).toBeGreaterThan(0);
+    expect(list.querySelector('button.ps-dd-loading')?.textContent).toBe('Deferred retry');
+
+    // 6. populate() while closed clears failure state so reopening shows only rows.
+    picker.close();
+    picker.populate(models, { routingDocument: doc });
+    expect(list.childElementCount).toBe(0);
+    picker.toggle(new MouseEvent('click'));
+    expect(list.querySelectorAll('.preset-dropdown-item').length).toBeGreaterThan(0);
+    expect(list.querySelector('button.ps-dd-loading')).toBeNull();
+
+    // 7. destroy() fences previously rendered retry button.
+    let postDestroy = 0;
+    picker.showFailure({ keepCatalog: false, onRetry: () => { postDestroy += 1; } });
+    const btnBeforeDestroy = list.querySelector<HTMLButtonElement>('button.ps-dd-loading')!;
+    picker.destroy();
+    btnBeforeDestroy.click();
+    expect(postDestroy).toBe(0);
+  });
 });

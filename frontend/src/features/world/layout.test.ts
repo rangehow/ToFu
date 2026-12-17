@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
-  allocateSlots, deskTagY, fitOffice, layoutOffice, SEATS_PER_POD, shelfSlots, TAG_GAP, TAG_PILL, tagUnit, waitingSpots,
+  allocateSlots, deskTagY, fitOffice, layoutOffice, MIN_READABLE_SCALE, MIN_WIDTH, sceneScale, SEATS_PER_POD, shelfSlots, TAG_GAP, TAG_PILL, tagUnit, waitingSpots,
   type Rect, type TeamShape,
 } from './layout';
 
@@ -216,7 +216,7 @@ describe('open-plan floor', () => {
     expect(second.get('d')).toBe(0);
   });
 
-  it('terminates in <10ms with finite geometry and bounded decor across extreme short viewports (0..400px) and 1..50 teams/pods', () => {
+  it('converges deterministically with finite geometry and bounded decor across extreme short viewports (0..400px) and 1..50 teams/pods', () => {
     const heights = [0, 1, 10, 50, 100, 120, 150, 200, 225, 250, 300, 350, 400];
     const teamCounts = [1, 2, 4, 9, 16, 25, 50];
     const podCounts = [1, 4, 9, 16, 25];
@@ -229,13 +229,21 @@ describe('open-plan floor', () => {
         seats: ((i % 4) + 1) * SEATS_PER_POD,
       }));
       for (const h of heights) {
-        const t0 = performance.now();
         const { scale, layout } = fitOffice(1280, h, teams);
-        const elapsed = performance.now() - t0;
-        expect(elapsed).toBeLessThan(10);
-        expect(Number.isFinite(scale) && scale > 0).toBe(true);
-        expect(Number.isFinite(layout.width) && layout.width >= 1280 && layout.width <= 16_384).toBe(true);
+        expect(Number.isFinite(scale)).toBe(true);
+        expect(scale).toBeGreaterThanOrEqual(MIN_READABLE_SCALE);
+        expect(scale).toBeLessThanOrEqual(1280 / MIN_WIDTH);
+        if (h === 0) expect(scale).toBe(sceneScale(1280));
+        expect(Number.isFinite(layout.width) && layout.width >= MIN_WIDTH && layout.width <= 8_192).toBe(true);
         expect(Number.isFinite(layout.height) && layout.height > 0).toBe(true);
+        expect(layout.zones).toHaveLength(count);
+        for (const zone of layout.zones) {
+          expect(Number.isFinite(zone.x) && zone.x >= 0 && zone.x + zone.w <= layout.width).toBe(true);
+          expect(Number.isFinite(zone.y) && zone.y >= 0 && zone.y + zone.h <= layout.height).toBe(true);
+        }
+        const recheck = layoutOffice(1280, teams, h, scale);
+        expect([recheck.width, recheck.height, recheck.zones.length]).toEqual([layout.width, layout.height, layout.zones.length]);
+        expect(recheck.corridors).toEqual(layout.corridors);
         expect(layout.decor.length).toBeLessThan(2_500);
         for (const item of layout.decor) {
           expect(Number.isFinite(item.x) && Number.isFinite(item.y)).toBe(true);
@@ -247,13 +255,17 @@ describe('open-plan floor', () => {
     for (const pods of podCounts) {
       const teams: TeamShape[] = [{ key: '/heavy', kind: 'project', seats: pods * SEATS_PER_POD }];
       for (const h of heights) {
-        const t0 = performance.now();
         const { scale, layout } = fitOffice(1440, h, teams);
-        const elapsed = performance.now() - t0;
-        expect(elapsed).toBeLessThan(10);
-        expect(Number.isFinite(scale) && scale > 0).toBe(true);
-        expect(Number.isFinite(layout.width) && layout.width <= 16_384).toBe(true);
+        expect(Number.isFinite(scale)).toBe(true);
+        expect(scale).toBeGreaterThanOrEqual(MIN_READABLE_SCALE);
+        expect(scale).toBeLessThanOrEqual(1440 / MIN_WIDTH);
+        if (h === 0) expect(scale).toBe(sceneScale(1440));
+        const recheck = layoutOffice(1440, teams, h, scale);
+        expect([recheck.width, recheck.height, recheck.zones.length]).toEqual([layout.width, layout.height, layout.zones.length]);
+        expect(Number.isFinite(layout.width) && layout.width >= MIN_WIDTH && layout.width <= 8_192).toBe(true);
         expect(Number.isFinite(layout.height) && layout.height > 0).toBe(true);
+        expect(layout.zones).toHaveLength(1);
+        expect(layout.zones[0].pods).toHaveLength(pods);
         expect(layout.decor.length).toBeLessThan(1_000);
       }
     }

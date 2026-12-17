@@ -4,6 +4,9 @@ use std::net::{IpAddr, Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
 use flate2::read::{DeflateDecoder, GzDecoder, ZlibDecoder};
+use tofu_core_utils::network_auth::sync_http::{
+    merge_content_length_header, read_http_line_bounded, MAX_HEADER_BYTES,
+};
 use tofu_resource_fabric::network::public_page::{is_forbidden_hostname, is_forbidden_ip};
 use tofu_resource_fabric::{
     network::public_page::PublicWebRead, workspace_execution::CommandServiceReview,
@@ -115,15 +118,22 @@ pub(super) struct ResponseHeaders {
 }
 
 pub(super) fn read_response_headers<R: BufRead>(reader: &mut R) -> io::Result<ResponseHeaders> {
+    let mut remaining = MAX_HEADER_BYTES;
     loop {
         let mut status_line = String::new();
-        let n = reader.read_line(&mut status_line)?;
+        let n = read_http_line_bounded(reader, &mut status_line, remaining)?;
         if n == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "connection closed before HTTP status line",
             ));
         }
+        remaining = remaining.checked_sub(n).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "HTTP response headers exceeded maximum length",
+            )
+        })?;
         let trimmed = status_line.trim_end_matches(['\r', '\n']);
         let mut parts = trimmed.split_whitespace();
         let version = parts.next().unwrap_or("");
@@ -156,13 +166,19 @@ pub(super) fn read_response_headers<R: BufRead>(reader: &mut R) -> io::Result<Re
                 ));
             }
             let mut line = String::new();
-            let read = reader.read_line(&mut line)?;
+            let read = read_http_line_bounded(reader, &mut line, remaining)?;
             if read == 0 {
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
                     "connection closed before end of HTTP headers",
                 ));
             }
+            remaining = remaining.checked_sub(read).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "HTTP response headers exceeded maximum length",
+                )
+            })?;
             let header = line.trim_end_matches(['\r', '\n']);
             if header.is_empty() {
                 break;
@@ -178,9 +194,7 @@ pub(super) fn read_response_headers<R: BufRead>(reader: &mut R) -> io::Result<Re
                         chunked = true;
                     }
                 } else if name.eq_ignore_ascii_case("content-length") {
-                    if let Ok(len) = value.parse::<u64>() {
-                        content_length = Some(len);
-                    }
+                    merge_content_length_header(&mut content_length, value)?;
                 } else if name.eq_ignore_ascii_case("location") {
                     location = Some(value.to_owned());
                 } else if name.eq_ignore_ascii_case("content-type") {
@@ -620,3 +634,235 @@ pub(super) fn connect_first(
 }
 
 // ── Pure-Rust HTML extraction & search result helpers ───────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::thread;
+
+    struct InfiniteRepeatingStream {
+        prefix: Vec<u8>,
+        prefix_pos: usize,
+        pattern: Vec<u8>,
+        pattern_pos: usize,
+        bytes_read: Arc<AtomicUsize>,
+    }
+
+    impl InfiniteRepeatingStream {
+        fn new(prefix: &[u8], pattern: &[u8], bytes_read: Arc<AtomicUsize>) -> Self {
+            Self {
+                prefix: prefix.to_vec(),
+                prefix_pos: 0,
+                pattern: pattern.to_vec(),
+                pattern_pos: 0,
+                bytes_read,
+            }
+        }
+    }
+
+    impl Read for InfiniteRepeatingStream {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.prefix_pos < self.prefix.len() {
+                let n = buf.len().min(self.prefix.len() - self.prefix_pos);
+                buf[..n].copy_from_slice(&self.prefix[self.prefix_pos..self.prefix_pos + n]);
+                self.prefix_pos += n;
+                self.bytes_read.fetch_add(n, Ordering::Relaxed);
+                return Ok(n);
+            }
+            for slot in buf.iter_mut() {
+                *slot = self.pattern[self.pattern_pos];
+                self.pattern_pos = (self.pattern_pos + 1) % self.pattern.len();
+            }
+            self.bytes_read.fetch_add(buf.len(), Ordering::Relaxed);
+            Ok(buf.len())
+        }
+    }
+
+    impl Write for InfiniteRepeatingStream {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct FiniteStream {
+        data: Vec<u8>,
+        pos: usize,
+    }
+
+    impl Read for FiniteStream {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = buf.len().min(self.data.len() - self.pos);
+            buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
+    impl Write for FiniteStream {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn http_wire_rejects_unbounded_headers_100_flood_and_chunked_streams() {
+        for (prefix, pattern) in [
+            (&b""[..], &b"a"[..]),
+            (&b"HTTP/1.1 200 OK\r\nX-Big: "[..], &b"a"[..]),
+            (&b""[..], &b"HTTP/1.1 100 Continue\r\n\r\n"[..]),
+        ] {
+            let count = Arc::new(AtomicUsize::new(0));
+            let mut reader = BufReader::new(InfiniteRepeatingStream::new(
+                prefix,
+                pattern,
+                Arc::clone(&count),
+            ));
+            let err = read_response_headers(&mut reader)
+                .err()
+                .expect("unbounded response headers must fail");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert!(
+                count.load(Ordering::Relaxed) <= MAX_HEADER_BYTES + 8192,
+                "read too many bytes: {}",
+                count.load(Ordering::Relaxed)
+            );
+        }
+
+        let cancel = CancelToken::new();
+        for (prefix, pattern) in [
+            (
+                &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5;"[..],
+                &b"a"[..],
+            ),
+            (
+                &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n"[..],
+                &b"X-Trailer: a\r\n"[..],
+            ),
+            (
+                &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"[..],
+                &b"\r\n"[..],
+            ),
+        ] {
+            let count = Arc::new(AtomicUsize::new(0));
+            let stream = InfiniteRepeatingStream::new(prefix, pattern, Arc::clone(&count));
+            let res = single_http_roundtrip(
+                stream,
+                b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n",
+                &cancel,
+                &mut |_hdrs, body, _| {
+                    let mut buf = [0u8; 16];
+                    body.read(&mut buf)
+                        .map_err(|err| HttpFetchError::Network(err.to_string()))
+                },
+            );
+            assert!(res.is_err(), "unbounded chunked roundtrip must fail");
+            assert!(
+                count.load(Ordering::Relaxed) <= prefix.len() + MAX_HEADER_BYTES + 8192,
+                "read too many bytes: {}",
+                count.load(Ordering::Relaxed)
+            );
+        }
+
+        // CONNECT response retains its 16 KiB MAX_HEAD ceiling.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local_addr");
+        let server = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().expect("accept");
+            let mut req = [0u8; 256];
+            let _ = sock.read(&mut req);
+            let chunk = [b'a'; 1024];
+            for _ in 0..32 {
+                if sock.write_all(&chunk).is_err() {
+                    break;
+                }
+            }
+        });
+        let mut client = TcpStream::connect(addr).expect("connect");
+        let err = establish_connect_tunnel(&mut client, "example.com:443", None, &cancel)
+            .expect_err("oversized CONNECT reply must fail");
+        assert!(
+            matches!(&err, HttpFetchError::Network(msg) if msg.contains("exceeded bound")),
+            "unexpected CONNECT error: {err:?}"
+        );
+        drop(client);
+        server.join().expect("server thread");
+    }
+
+    #[test]
+    fn http_wire_content_length_and_legitimate_framing() {
+        for raw in [
+            "HTTP/1.1 200 OK\r\nContent-Length: 10, 20\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: abc\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: +5\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: \r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nContent-Length: 20\r\n\r\n",
+        ] {
+            let Some(err) = read_response_headers(&mut io::Cursor::new(raw.as_bytes())).err()
+            else {
+                panic!("expected failure for {raw:?}");
+            };
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        }
+
+        let headers = read_response_headers(&mut io::Cursor::new(
+            &b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 5, 5\r\nContent-Length: 5\r\n\r\n"[..],
+        ))
+        .expect("100 Continue + identical Content-Length succeeds");
+        assert_eq!(headers.status, 200);
+        assert_eq!(headers.content_length, Some(5));
+
+        // Transfer-Encoding: chunked wins over valid Content-Length and streams trailers cleanly.
+        let cancel = CancelToken::new();
+        let stream = FiniteStream {
+            data: b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 2\r\n\r\n5\r\nhello\r\n0\r\nX-Trailer: ok\r\n\r\n".to_vec(),
+            pos: 0,
+        };
+        let (hdrs, body) = single_http_roundtrip(
+            stream,
+            b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n",
+            &cancel,
+            &mut |_h, reader, _| {
+                let mut text = String::new();
+                reader
+                    .read_to_string(&mut text)
+                    .map_err(|err| HttpFetchError::Network(err.to_string()))?;
+                Ok(text)
+            },
+        )
+        .expect("legitimate chunked roundtrip succeeds");
+        assert_eq!(hdrs.status, 200);
+        assert!(hdrs.chunked);
+        assert_eq!(hdrs.content_length, None);
+        assert_eq!(body.as_deref(), Some("hello"));
+
+        // Exact MAX_HEADER_BYTES succeeds; MAX_HEADER_BYTES + 1 fails.
+        let head_prefix = b"HTTP/1.1 200 OK\r\nX-Pad: ";
+        let head_suffix = b"\r\n\r\n";
+        let mut exact = Vec::with_capacity(MAX_HEADER_BYTES + 1);
+        exact.extend_from_slice(head_prefix);
+        exact.resize(MAX_HEADER_BYTES - head_suffix.len(), b'x');
+        exact.extend_from_slice(head_suffix);
+        assert_eq!(
+            read_response_headers(&mut io::Cursor::new(&exact))
+                .expect("exact head")
+                .status,
+            200
+        );
+        exact.insert(head_prefix.len(), b'x');
+        let err = read_response_headers(&mut io::Cursor::new(&exact))
+            .err()
+            .expect("head + 1 must fail");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+}

@@ -337,6 +337,25 @@ setRuntimeService('mountStudioLaunchpad', mountStudioLaunchpad);
 if (isWelcomeVisible()) {
   mountStudioLaunchpad(document.getElementById('welcomeStudioLaunchpadHost'));
 }
+/* Pre-warm `marked` + `DOMPurify` on workspaces that render markdown (`chat`,
+ * `paper`) in parallel with boot/route hydration so `#/world` downloads 0 bytes
+ * while `#/chat` and `#/paper` avoid an extra sequential waterfall. */
+const prewarmMarkdownVendors = (): Promise<void> => {
+  const ensure = getRuntimeService('ensureMarkdownVendors');
+  if (typeof ensure !== 'function') return Promise.resolve();
+  return Promise.resolve((ensure as () => Promise<void>)()).catch((error: unknown) => {
+    console.warn('[modules] markdown vendor preload failed', error);
+  });
+};
+const shouldPrewarmMarkdownForCurrentPath = (): boolean => {
+  const path = workspacePath();
+  if (!path && document.documentElement?.dataset.landing === 'world') return false;
+  const page = workspaceFromPath(path);
+  return page === 'chat' || page === 'paper';
+};
+if (shouldPrewarmMarkdownForCurrentPath()) {
+  void prewarmMarkdownVendors();
+}
 /* Composer @-mention conversation reference chips lazy-load their lit-html surface only when non-empty. */
 let convRefsLoaded = false;
 const loadConvRefs = lazySingleton(() => { convRefsLoaded = true; return import('./surfaces/conv-refs'); });
@@ -878,6 +897,9 @@ const installIntentFeaturePreload = (): void => {
   }, { capture: true, passive: true });
 };
 export function startApplication(): Promise<void> {
+  if (shouldPrewarmMarkdownForCurrentPath()) {
+    void prewarmMarkdownVendors();
+  }
   window.addEventListener('beforeinstallprompt', captureWebInstallPrompt);
   window.addEventListener('appinstalled', clearWebInstallPrompt);
   setRuntimeService('PageWakeCoordinator', getSharedPageWakeCoordinator());
@@ -958,6 +980,7 @@ export function startApplication(): Promise<void> {
     }
     installWorkspaceNavigation(async page => {
       if (page === 'chat') {
+        void prewarmMarkdownVendors();
         const exit = getFeatureBinding('exitPaperMode');
         if (typeof exit === 'function') (exit as () => void)();
         showWorkspace('chat');
@@ -991,8 +1014,13 @@ export function startApplication(): Promise<void> {
           : page === 'knowledge'
             ? '_mountKnowledgePage'
             : 'togglePaperMode';
+      const markdownReady = page === 'paper' ? prewarmMarkdownVendors() : undefined;
       await loadDomain(name);
       if (workspaceFromPath(workspacePath()) !== page) return;
+      if (markdownReady) {
+        await markdownReady;
+        if (workspaceFromPath(workspacePath()) !== page) return;
+      }
       const open = getFeatureBinding(name);
       if (typeof open === 'function') await (open as () => unknown)();
       showWorkspace(page);

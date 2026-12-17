@@ -68,7 +68,7 @@ fn re_arxiv_citation() -> &'static Regex {
 fn re_openalex_id() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?i)^(?:https?://openalex\.org/)?(W\d{1,12})$").expect("static regex")
+        Regex::new(r"(?i-u)^(?:https?://openalex\.org/)?(W[0-9]{1,12})$").expect("static regex")
     })
 }
 
@@ -570,11 +570,10 @@ pub fn bibtex_key_of(bibtex: &str) -> String {
 
 pub fn normalize_work(work: &Value) -> Value {
     let openalex_url = value_as_string(work.get("id"));
-    let openalex_id = openalex_url
-        .rsplit_once('/')
-        .map(|(_, tail)| tail)
-        .unwrap_or(&openalex_url)
-        .to_owned();
+    let openalex_id = re_openalex_id()
+        .captures(&openalex_url)
+        .map(|cap| cap[1].to_ascii_uppercase())
+        .unwrap_or_default();
 
     let raw_doi = value_as_string(work.get("doi"));
     let doi = raw_doi
@@ -954,10 +953,7 @@ pub fn classify_citation(entry: &Value, work: Option<&Value>, similarity: f64) -
         let entry_title = value_as_string(entry.get("title"));
         let returned_doi = w.get("doi").and_then(Value::as_str).and_then(citation_doi);
         let pid_ok = if entry_doi.trim().is_empty() {
-            let openalex_id = w
-                .get("id")
-                .or_else(|| w.get("openalex_id"))
-                .and_then(Value::as_str);
+            let openalex_id = normalized.get("openalex_id").and_then(Value::as_str);
             !entry_title.trim().is_empty()
                 && (returned_doi.is_some()
                     || openalex_id.is_some_and(|id| re_openalex_id().is_match(id)))
@@ -1906,6 +1902,9 @@ fn arxiv_atom_doi(id: &str) -> String {
     // The entire Atom ID must identify a work. A substring match could
     // turn a malformed URL into evidence for a different paper.
     let id = id.trim();
+    if !id.is_ascii() {
+        return String::new();
+    }
     let aid = id
         .strip_prefix("https://arxiv.org/abs/")
         .or_else(|| id.strip_prefix("http://arxiv.org/abs/"))
@@ -2885,7 +2884,12 @@ mod deep_pass2_tests {
         assert_eq!(verified["status"], "verified");
         assert_eq!(verified["evidence"]["doi"], "10.48550/arXiv.2501.00001");
 
-        for id in ["", "not-an-id", "https://arxiv.org/abs/2501.00001v2junk"] {
+        for id in [
+            "",
+            "not-an-id",
+            "https://arxiv.org/abs/2501.00001v2junk",
+            "2501.００００１",
+        ] {
             let row = parse_arxiv_verify_atom(&json!({
                 "xml": xml.replace("http://arxiv.org/abs/2501.00001v2", id),
                 "entry": {"key": "smith2025", "title": "Attention Is All & Everything"},
@@ -2989,6 +2993,22 @@ mod deep_pass2_tests {
         assert_eq!(absent["status"], "not_found");
         assert_eq!(absent["evidence"]["claimed_doi"], entry["doi"]);
         assert_eq!(absent["evidence"]["doi"], "");
+    }
+
+    #[test]
+    fn normalization_cannot_create_an_identifier_from_an_unrelated_url() {
+        let entry = json!({"key": "test", "title": "Shared Evidence"});
+        for id in [
+            "https://invalid.example/W123",
+            "https://openalex.org/extra/W123",
+            "W１２３",
+        ] {
+            let raw = json!({"display_name": "Shared Evidence", "id": id});
+            for work in [&raw, &normalize_work(&raw)] {
+                let row = classify_citation(&entry, Some(work), 1.0);
+                assert_eq!(row["status"], "mismatch", "{row}");
+            }
+        }
     }
 
     #[test]

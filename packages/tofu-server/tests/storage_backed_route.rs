@@ -1260,6 +1260,7 @@ fn licensing_routes_are_authenticated_and_reach_the_native_handlers() {
     let server = start_server("licensing", authority.port);
     for (method, path, status) in [
         ("GET", "/api/v4/licensing/status", 200),
+        ("GET", "/api/v4/licensing/workflows", 403),
         ("GET", "/api/v4/licensing/admin/overview", 200),
         ("GET", "/api/v4/licensing/admin/mint", 405),
     ] {

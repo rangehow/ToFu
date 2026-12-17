@@ -145,6 +145,50 @@ it("a deliverable push for this lead re-reads the counts and every open task; ot
   expect(reads).toHaveLength(6);
 });
 
+it.each([false, true])('retries the failed deliverables page with reports still visible (exhausted=%s)', async exhausted => {
+  const store = pages();
+  if (exhausted) store[KEY_A].nextCursor = null;
+  const older = [...store[KEY_A].items, ...(exhausted ? [] : store[`${KEY_A}:c1`].items)];
+  let offline = false;
+  const { helper, reads, handlers } = setup(undefined, async ({ task, cursor }) => {
+    if (offline && task === KEY_A) throw new Error('offline');
+    return store[cursor ? `${task}:${cursor}` : task!];
+  });
+  try {
+    await flush();
+    toggle(KEY_A)!.click();
+    await flush();
+    const region = helper.region(KEY_A);
+    const ids = () => [...region.querySelectorAll<HTMLElement>('.lead-deliverable')].map(row => row.dataset.deliverableId);
+    const button = (action: 'more' | 'retry') => [...region.querySelectorAll('button')]
+      .find(control => control.textContent === `leadDeliverables.${action}`)!;
+
+    offline = true;
+    handlers.forEach(changed => changed({ kind: 'lead_deliverable', conversationId: 'lead' }));
+    await flush();
+    expect(ids()).toEqual(['report:r2']);
+    offline = false;
+    store[KEY_A] = { ...store[KEY_A], items: [item('r3', { key: KEY_A, title: 'Resume' })], nextCursor: 'after-r3' };
+    const retryRefresh = button('retry');
+    retryRefresh.click();
+    await flush();
+    expect(reads.at(-1)).toBe(KEY_A);
+    expect(ids()).toEqual(['report:r3', 'report:r2']);
+
+    offline = true;
+    button('more').click();
+    await flush();
+    offline = false;
+    store[`${KEY_A}:after-r3`] = { ...store[KEY_A], items: older, nextCursor: null };
+    retryRefresh.click(); // The previous failure no longer owns Retry.
+    button('retry').click();
+    await flush();
+    expect(reads.slice(-2)).toEqual([`${KEY_A}:after-r3`, `${KEY_A}:after-r3`]);
+    expect(ids()).toEqual(['report:r3', ...older.map(report => report.id)]);
+    expect(region.dataset.error).toBeUndefined();
+  } finally { helper.destroy(); }
+});
+
 it('keyboard focus stays on a task toggle while its list loads and repaints the board', async () => {
   setup();
   await flush();

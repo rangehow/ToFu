@@ -57,7 +57,8 @@ interface TaskList {
   cursor: string | null;
   firstCursor: string | null | undefined;
   cursorEnd: string | null;
-  state: 'idle' | 'loading' | 'ok' | 'error';
+  // Visible items survive both a failed refresh (null cursor) and a failed older page.
+  state: 'idle' | 'loading' | 'ok' | { retryCursor: string | null; message: string };
   flight: AbortController | null;
   again: boolean;
   region: HTMLElement;
@@ -125,10 +126,11 @@ export function createTaskDeliverables(ports: TaskDeliverablesPorts, changed: ()
     return entry;
   }
 
-  async function load(key: string, first: boolean) {
+  async function load(key: string, cursor: string | null = null) {
+    if (!alive) return;
     const entry = list(key);
     if (entry.flight) {
-      if (first) entry.again = true;
+      if (cursor === null) entry.again = true;
       return;
     }
     const controller = new AbortController();
@@ -136,10 +138,9 @@ export function createTaskDeliverables(ports: TaskDeliverablesPorts, changed: ()
     entry.state = 'loading';
     paint(key);
     try {
-      const page = await ports.read({ task: key, ...(first ? {} : entry.cursor ? { cursor: entry.cursor } : {}) },
-        controller.signal);
+      const page = await ports.read({ task: key, ...(cursor === null ? {} : { cursor }) }, controller.signal);
       if (!alive || entry.flight !== controller) return;
-      if (first) {
+      if (cursor === null) {
         // A re-read first page keeps the older pages already shown; item keys never move.
         if (entry.firstCursor === undefined || entry.firstCursor !== page.nextCursor) {
           entry.cursor = page.nextCursor;
@@ -171,13 +172,12 @@ export function createTaskDeliverables(ports: TaskDeliverablesPorts, changed: ()
       adoptSummary(page);
     } catch (error) {
       if (controller.signal.aborted || entry.flight !== controller) return;
-      entry.state = 'error';
-      entry.region.dataset.error = apiFailure(error).message;
+      entry.state = { retryCursor: cursor, message: apiFailure(error).message };
     } finally {
       if (entry.flight === controller) {
         entry.flight = null;
         paint(key);
-        if (entry.again) { entry.again = false; void load(key, true); }
+        if (entry.again) { entry.again = false; void load(key); }
       }
     }
   }
@@ -198,24 +198,30 @@ export function createTaskDeliverables(ports: TaskDeliverablesPorts, changed: ()
     const status = document.createElement('p');
     status.className = 'coordinator-task-deliverables__status';
     status.setAttribute('role', 'status');
+    const failure = typeof entry.state === 'object' ? entry.state : null;
     status.textContent = entry.state === 'loading' && !entry.items.length ? t('leadDeliverables.loading')
-      : entry.state === 'error' ? t('leadDeliverables.error')
+      : failure ? t('leadDeliverables.error')
         : entry.state === 'ok' && !entry.items.length ? t('leadDeliverables.empty') : '';
     const controls: Node[] = [];
     if (entry.cursor && entry.state === 'ok') {
-      controls.push(createButton({ label: t('leadDeliverables.more'), variant: 'ghost', size: 'sm',
-        onClick: () => void load(key, false) }));
+      controls.push(createButton({
+        label: t('leadDeliverables.more'), variant: 'ghost', size: 'sm',
+        onClick: () => { if (entry.state === 'ok' && entry.cursor) void load(key, entry.cursor); },
+      }));
     }
-    if (entry.state === 'error') {
-      controls.push(createButton({ label: t('leadDeliverables.retry'), variant: 'ghost', size: 'sm',
-        onClick: () => void load(key, !entry.items.length) }));
-    }
+    if (failure) {
+      entry.region.dataset.error = failure.message;
+      controls.push(createButton({
+        label: t('leadDeliverables.retry'), variant: 'ghost', size: 'sm',
+        onClick: () => { if (entry.state === failure) void load(key, failure.retryCursor); },
+      }));
+    } else delete entry.region.dataset.error;
     entry.region.replaceChildren(rows, ...(status.textContent ? [status] : []), ...controls);
   }
 
   function refresh() {
     void readSummary();
-    for (const key of open) void load(key, true);
+    for (const key of open) void load(key);
     // A list read ahead but not open is stale now: its opening reads it again.
     for (const [key, entry] of lists) if (!open.has(key) && (entry.flight || entry.state === 'ok')) {
       entry.flight?.abort();
@@ -250,14 +256,14 @@ export function createTaskDeliverables(ports: TaskDeliverablesPorts, changed: ()
       else {
         open.add(key);
         const entry = list(key);
-        if (entry.state === 'idle' || entry.state === 'error') void load(key, true);
-        else paint(key);
+        if (entry.state === 'loading' || entry.state === 'ok') paint(key);
+        else void load(key);
       }
       changed();
     },
     prefetch(key) {
       const entry = list(key);
-      if (entry.state === 'idle') void load(key, true);
+      if (entry.state === 'idle') void load(key);
     },
     region: key => list(key).region,
     destroy() {
@@ -266,7 +272,10 @@ export function createTaskDeliverables(ports: TaskDeliverablesPorts, changed: ()
       releaseBoard?.();
       window.removeEventListener('tofu:language-change', relabel);
       summaryFlight?.abort();
-      for (const entry of lists.values()) entry.flight?.abort();
+      for (const entry of lists.values()) {
+        entry.flight?.abort();
+        entry.flight = null;
+      }
     },
   };
 }

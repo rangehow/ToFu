@@ -172,24 +172,8 @@ pub(crate) fn cl_git(
         "maintenance.auto=false",
     ]);
     cmd.args(args);
-    cmd.stdout(Stdio::piped());
-    cmd.stderr(Stdio::piped());
-    if stdin_bytes.is_some() {
-        cmd.stdin(Stdio::piped());
-    } else {
-        cmd.stdin(Stdio::null());
-    }
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| landing_err(format!("failed to spawn git: {e}")))?;
-    if let Some(bytes) = stdin_bytes {
-        if let Some(mut sin) = child.stdin.take() {
-            let _ = sin.write_all(bytes);
-        }
-    }
-    let out = child
-        .wait_with_output()
-        .map_err(|e| landing_err(format!("failed waiting on git: {e}")))?;
+    let out = git_lanes_engine::git_output_with_input(&mut cmd, stdin_bytes)
+        .map_err(|e| landing_err(format!("failed to execute git: {e}")))?;
     let code = out.status.code().unwrap_or(1);
     let go = GitOut {
         code,
@@ -1423,9 +1407,20 @@ fn cl_cat_file_batch_raw(
         true,
     )?
     .stdout;
-    let mut out = HashMap::with_capacity(unique.len());
+    let blobs = parse_blob_batch(&raw, &unique)?;
+    Ok(unique
+        .into_iter()
+        .zip(blobs)
+        .map(|(oid, bytes)| (oid.to_owned(), bytes.to_vec()))
+        .collect())
+}
+
+/// Decode ordered, binary-safe Git cat-file --batch replies. Validate every
+/// boundary and object before a publisher or rewind can touch the checkout.
+pub fn parse_blob_batch<'a>(raw: &'a [u8], oids: &[&str]) -> ProjectResult<Vec<&'a [u8]>> {
+    let mut out = Vec::with_capacity(oids.len());
     let mut cursor = 0usize;
-    for oid in unique {
+    for &oid in oids {
         let Some(rel_nl) = raw[cursor..].iter().position(|&b| b == b'\n') else {
             return Err(landing_err(format!(
                 "git cat-file --batch ended before header for {oid}"
@@ -1434,7 +1429,7 @@ fn cl_cat_file_batch_raw(
         let header = std::str::from_utf8(&raw[cursor..cursor + rel_nl])
             .map_err(|_| landing_err("git cat-file --batch header is not UTF-8"))?;
         let parts: Vec<&str> = header.split_whitespace().collect();
-        if parts.len() < 3 || parts[1] != "blob" {
+        if parts.len() != 3 || parts[0] != oid || parts[1] != "blob" {
             return Err(landing_err(format!(
                 "git cat-file --batch returned unexpected entry for {oid}: {header}"
             )));
@@ -1446,13 +1441,16 @@ fn cl_cat_file_batch_raw(
         let data_end = data_start
             .checked_add(size)
             .ok_or_else(|| landing_err("blob size overflow in cat-file --batch"))?;
-        if data_end + 1 > raw.len() || raw[data_end] != b'\n' {
+        if raw.get(data_end) != Some(&b'\n') {
             return Err(landing_err(format!(
                 "git cat-file --batch payload truncated for {oid}"
             )));
         }
-        out.insert(oid.to_owned(), raw[data_start..data_end].to_vec());
+        out.push(&raw[data_start..data_end]);
         cursor = data_end + 1;
+    }
+    if cursor != raw.len() {
+        return Err(landing_err("git cat-file --batch returned extra data"));
     }
     Ok(out)
 }
@@ -3602,6 +3600,19 @@ pub fn bl_overlap_advice() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batch_replies_preserve_binary_bytes_and_reject_partial_or_unexpected_blobs() {
+        let raw = b"a blob 3\n\0\n\xff\nb blob 0\n\n";
+        assert_eq!(
+            parse_blob_batch(raw, &["a", "b"]).unwrap(),
+            [&b"\0\n\xff"[..], &[]]
+        );
+        assert!(parse_blob_batch(raw, &["b", "a"]).is_err());
+        assert!(parse_blob_batch(raw, &["a"]).is_err());
+        assert!(parse_blob_batch(&raw[..raw.len() - 1], &["a", "b"]).is_err());
+        assert!(parse_blob_batch(b"a missing\n", &["a"]).is_err());
+    }
 
     fn git_run(dir: &Path, args: &[&str]) -> String {
         let out = Command::new("git")

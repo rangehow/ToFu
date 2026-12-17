@@ -16,7 +16,6 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -28,8 +27,6 @@ use super::fs_ops::{
     atomic_write_file, atomic_write_file_with_mode, resolve_confined_path,
     workspace_relative_display, FileEditMutex,
 };
-
-static SHADOW_INDEX_NONCE: AtomicU64 = AtomicU64::new(1);
 
 const DEFAULT_SHADOW_EXCLUDES: &str = "\
 .git
@@ -86,18 +83,13 @@ struct TreeEntry {
     is_symlink: bool,
 }
 
-fn store_locks() -> &'static Mutex<HashMap<PathBuf, Arc<Mutex<()>>>> {
-    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
-    LOCKS.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn lock_store(store_dir: &Path) -> Arc<Mutex<()>> {
-    let mut table = store_locks().lock().unwrap_or_else(|e| e.into_inner());
-    Arc::clone(
-        table
-            .entry(store_dir.to_path_buf())
-            .or_insert_with(|| Arc::new(Mutex::new(()))),
-    )
+// Separate namespace from workspace edits. The last holder/waiter evicts
+// its entry, so short-lived worker checkouts leave no resident lock behind.
+fn lock_store(store_dir: &Path) -> super::fs_ops::FileEditGuard<'static> {
+    static LOCKS: OnceLock<FileEditMutex> = OnceLock::new();
+    LOCKS
+        .get_or_init(FileEditMutex::new)
+        .lock_paths(&[store_dir.to_path_buf()])
 }
 
 /// Compute the isolated shadow-git store directory for `canonical_ws`.
@@ -113,37 +105,21 @@ pub fn shadow_store_dir(canonical_ws: &Path, store_root: Option<&Path>) -> PathB
     }
 }
 
-struct TempIndexGuard {
-    path: PathBuf,
-}
-
-impl TempIndexGuard {
-    fn new(git_dir: &Path) -> Self {
-        let pid = std::process::id();
-        let nonce = SHADOW_INDEX_NONCE.fetch_add(1, Ordering::Relaxed);
-        Self {
-            path: git_dir.join(format!("tmp-idx-{pid}-{nonce}")),
-        }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempIndexGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
-        let lock_path = PathBuf::from(format!("{}.lock", self.path.display()));
-        let _ = fs::remove_file(lock_path);
-    }
-}
-
 fn run_shadow_git(
     git_dir: &Path,
     work_tree: Option<&Path>,
     index_file: Option<&Path>,
     args: &[&str],
+) -> Result<Vec<u8>, String> {
+    shadow_git_input(git_dir, work_tree, index_file, args, None)
+}
+
+fn shadow_git_input(
+    git_dir: &Path,
+    work_tree: Option<&Path>,
+    index_file: Option<&Path>,
+    args: &[&str],
+    input: Option<&[u8]>,
 ) -> Result<Vec<u8>, String> {
     let mut cmd = Command::new("git");
     cmd.env("GIT_DIR", git_dir)
@@ -173,8 +149,7 @@ fn run_shadow_git(
         cmd.env("GIT_INDEX_FILE", idx);
     }
     cmd.args(args);
-    let output = cmd
-        .output()
+    let output = tofu_project::git_lanes_engine::git_output_with_input(&mut cmd, input)
         .map_err(|err| format!("failed to execute git: {err}"))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
@@ -187,6 +162,15 @@ fn run_shadow_git(
         ));
     }
     Ok(output.stdout)
+}
+
+fn diff_repository(canonical_ws: &Path, store_dir: &Path, live: bool) -> Result<PathBuf, String> {
+    if live {
+        ensure_shadow_repo(canonical_ws, store_dir)
+    } else {
+        // Both trees are immutable and already pinned by published refs.
+        Ok(store_dir.join("git"))
+    }
 }
 
 fn ensure_shadow_repo(canonical_ws: &Path, store_dir: &Path) -> Result<PathBuf, String> {
@@ -302,23 +286,100 @@ fn sync_shadow_excludes(
     Ok(())
 }
 
+// A previously staged file stays tracked after it becomes ignored. Discover
+// membership with an EMPTY index every time and let Git resolve attributes,
+// including nested/ignored .gitattributes, before reusing any stat entries.
+fn staging_inputs(git_dir: &Path, workspace: &Path, empty: &Path) -> Option<(Vec<u8>, Sha256)> {
+    let paths = run_shadow_git(
+        git_dir,
+        Some(workspace),
+        Some(empty),
+        &["ls-files", "-z", "--others", "--exclude-standard"],
+    )
+    .ok()?;
+    // Embedded repositories are directories in this listing, not ordinary
+    // files. A gitlink can change without its directory changing.
+    if paths.split(|b| *b == 0).any(|p| p.ends_with(b"/")) {
+        return None;
+    }
+    let attrs = shadow_git_input(
+        git_dir,
+        Some(workspace),
+        Some(empty),
+        &["check-attr", "-z", "--stdin", "--all"],
+        Some(&paths),
+    )
+    .ok()?;
+    if attrs
+        .split(|b| *b == 0)
+        .skip(1)
+        .step_by(3)
+        .any(|attr| attr == b"filter")
+    {
+        return None;
+    }
+    let mut hash = Sha256::new();
+    hash.update(Sha256::digest(&paths));
+    hash.update(Sha256::digest(attrs));
+    hash.update(Sha256::digest(fs::read(git_dir.join("config")).ok()?));
+    Some((paths, hash))
+}
+
 fn capture_workspace_tree(git_dir: &Path, canonical_ws: &Path) -> Result<String, String> {
-    let tmp_idx = TempIndexGuard::new(git_dir);
-    let _ = run_shadow_git(
+    let cached = git_dir.join("capture.index");
+    let seal = git_dir.join("capture.sha256");
+    let scratch = tempfile::tempdir_in(git_dir)
+        .map_err(|err| format!("cannot create private staging directory: {err}"))?;
+    let inputs = staging_inputs(git_dir, canonical_ws, &scratch.path().join("empty"));
+    let digest = |index: &Path| {
+        let (_, hash) = inputs.as_ref()?;
+        let bytes = fs::read(index).ok()?;
+        Some(hash.clone().chain_update(bytes).finalize())
+    };
+    // Git replaces the private name via index.lock. A hard link preserves
+    // Git's original index timestamp (including its racy-clean protection).
+    // Verify the actual linked bytes, so a torn cache pair or another process
+    // publishing a different index can only cause a cold capture.
+    let candidate = scratch.path().join("candidate");
+    let previous = fs::read(&seal).ok();
+    let warm = inputs.is_some()
+        && previous.is_some()
+        && fs::hard_link(&cached, &candidate).is_ok()
+        && digest(&candidate).is_some_and(|d| Some(&d[..]) == previous.as_deref());
+    let tmp_idx = if warm {
+        candidate
+    } else {
+        scratch.path().join("fresh")
+    };
+    run_shadow_git(
         git_dir,
         Some(canonical_ws),
-        Some(tmp_idx.path()),
+        Some(&tmp_idx),
         &["add", "-A", "--", "."],
     )?;
-    let out = run_shadow_git(
-        git_dir,
-        Some(canonical_ws),
-        Some(tmp_idx.path()),
-        &["write-tree"],
-    )?;
+    let out = run_shadow_git(git_dir, Some(canonical_ws), Some(&tmp_idx), &["write-tree"])?;
     let oid = String::from_utf8_lossy(&out).trim().to_owned();
     if oid.len() < 40 {
         return Err(format!("unexpected git write-tree output: {oid:?}"));
+    }
+    if let (Some((paths, _)), Some(next)) = (&inputs, digest(&tmp_idx)) {
+        // Bind only an index with exactly the observed membership. This
+        // catches path changes between discovery and Git's staging pass.
+        if (!warm || Some(&next[..]) != previous.as_deref())
+            && run_shadow_git(
+                git_dir,
+                Some(canonical_ws),
+                Some(&tmp_idx),
+                &["ls-files", "--cached", "-z"],
+            )
+            .is_ok_and(|actual| actual == *paths)
+            && fs::rename(&tmp_idx, cached).is_ok()
+        {
+            let pending = scratch.path().join("digest");
+            if fs::write(&pending, next).is_ok() {
+                let _ = fs::rename(pending, seal);
+            }
+        }
     }
     Ok(oid)
 }
@@ -706,11 +767,9 @@ pub fn tool_workspace_checkpoint(
         .and_then(Value::as_str)
         .unwrap_or("create");
     let store_dir = shadow_store_dir(&canonical_ws, store_root);
-    let store_lock = lock_store(&store_dir);
-    let _guard = store_lock.lock().unwrap_or_else(|e| e.into_inner());
-
     match action {
         "list" => {
+            // save_manifest atomically replaces the entire document.
             let records = load_manifest(&store_dir);
             let payload = json!({
                 "workspace": canonical_ws.to_string_lossy(),
@@ -720,6 +779,7 @@ pub fn tool_workspace_checkpoint(
             (payload.to_string(), false)
         }
         "create" => {
+            let _guard = lock_store(&store_dir);
             let label = args
                 .get("label")
                 .and_then(Value::as_str)
@@ -786,15 +846,14 @@ pub fn tool_workspace_diff(
         .filter(|s| !s.is_empty());
 
     let store_dir = shadow_store_dir(&canonical_ws, store_root);
-    let store_lock = lock_store(&store_dir);
-    let _guard = store_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let guard = to_sel.is_none().then(|| lock_store(&store_dir));
 
     let records = load_manifest(&store_dir);
     let (from_id, from_tree) = match resolve_checkpoint_tree(&records, from_sel) {
         Ok(v) => v,
         Err(err) => return (format!("Error running workspace_diff: {err}"), true),
     };
-    let git_dir = match ensure_shadow_repo(&canonical_ws, &store_dir) {
+    let git_dir = match diff_repository(&canonical_ws, &store_dir, guard.is_some()) {
         Ok(d) => d,
         Err(err) => return (format!("Error opening shadow store: {err}"), true),
     };
@@ -809,6 +868,7 @@ pub fn tool_workspace_diff(
         },
     };
 
+    drop(guard);
     let stat_out = match run_diff_tree_output(&git_dir, "--stat", &from_tree, &to_tree, &filters) {
         Ok(s) => s,
         Err(err) => return (format!("Error running workspace_diff stat: {err}"), true),
@@ -979,8 +1039,7 @@ pub fn tool_workspace_rewind_with_touched(
         .unwrap_or(false);
 
     let store_dir = shadow_store_dir(&canonical_ws, store_root);
-    let store_lock = lock_store(&store_dir);
-    let _store_guard = store_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let _store_guard = lock_store(&store_dir);
 
     let records = load_manifest(&store_dir);
     let (cp_id, target_tree) = match resolve_checkpoint_tree(&records, sel) {
@@ -1069,6 +1128,44 @@ pub fn tool_workspace_rewind_with_touched(
         return (receipt.to_string(), false, Vec::new());
     }
 
+    // Immutable blobs need no file locks. Fetch them all before acquiring
+    // any, including binary data and repeated OIDs in path order.
+    let oids: Vec<_> = to_restore
+        .iter()
+        .map(|(_, entry)| entry.oid.as_str())
+        .collect();
+    let raw = if oids.is_empty() {
+        Vec::new()
+    } else {
+        let input = oids.join("\n") + "\n";
+        match shadow_git_input(
+            &git_dir,
+            None,
+            None,
+            &["cat-file", "--batch"],
+            Some(input.as_bytes()),
+        ) {
+            Ok(raw) => raw,
+            Err(err) => {
+                return (
+                    format!("Error reading rewind blobs: {err}"),
+                    true,
+                    Vec::new(),
+                )
+            }
+        }
+    };
+    let blobs = match tofu_project::git_landing_engine::parse_blob_batch(&raw, &oids) {
+        Ok(blobs) => blobs,
+        Err(err) => {
+            return (
+                format!("Error reading rewind blobs: {err}"),
+                true,
+                Vec::new(),
+            )
+        }
+    };
+
     // Validate confinement of EVERY target & removal path before mutating a single file.
     let mut resolved_restore: Vec<(String, PathBuf, TreeEntry)> =
         Vec::with_capacity(to_restore.len());
@@ -1118,25 +1215,11 @@ pub fn tool_workspace_rewind_with_touched(
         resolved_remove.push((rel, resolved));
     }
 
-    // Acquire per-path sorted reentrant mutexes (no workspace lease).
     let _file_guard = mutex.lock_paths(&all_lock_paths);
-
-    // Pre-fetch every blob from shadow-git BEFORE touching disk.
-    let mut staged_blobs: Vec<(String, PathBuf, TreeEntry, Vec<u8>)> =
-        Vec::with_capacity(resolved_restore.len());
-    for (rel, resolved, entry) in resolved_restore {
-        let bytes = match run_shadow_git(&git_dir, None, None, &["cat-file", "blob", &entry.oid]) {
-            Ok(b) => b,
-            Err(err) => {
-                return (
-                    format!("Error reading blob {} for {rel}: {err}", entry.oid),
-                    true,
-                    Vec::new(),
-                )
-            }
-        };
+    let mut staged_blobs = Vec::with_capacity(resolved_restore.len());
+    for ((rel, resolved, entry), bytes) in resolved_restore.into_iter().zip(blobs) {
         if entry.is_symlink {
-            let target_str = String::from_utf8_lossy(&bytes);
+            let target_str = String::from_utf8_lossy(bytes);
             // Ensure restored symlink stays confined inside workspace!
             let candidate_target = if Path::new(target_str.as_ref()).is_absolute() {
                 target_str.into_owned()
@@ -1218,60 +1301,74 @@ pub fn tool_workspace_rewind_with_touched(
         touched.push((rel.clone(), path.clone()));
     }
 
-    for (rel, path, entry, bytes) in &staged_blobs {
+    // Only independent regular files can overlap their durable writes. Path
+    // aliases and symlinks retain the original ordered application semantics.
+    let independent = staged_blobs.len() > 1
+        && staged_blobs
+            .iter()
+            .all(|(rel, path, entry, _)| !entry.is_symlink && *path == canonical_ws.join(rel));
+    let restore = |path: &Path, entry: &TreeEntry, bytes: &[u8]| -> std::io::Result<()> {
         if entry.is_symlink {
             #[cfg(unix)]
             {
                 if let Some(parent) = path.parent() {
-                    if let Err(err) = fs::create_dir_all(parent) {
-                        rollback(&applied_paths, &preimages);
-                        return (
-                            format!("Error creating parent dir for {rel}: {err} (rolled back)"),
-                            true,
-                            Vec::new(),
-                        );
-                    }
+                    fs::create_dir_all(parent)?;
                 }
                 let _ = fs::remove_file(path);
-                let target_str = String::from_utf8_lossy(bytes);
-                if let Err(err) = std::os::unix::fs::symlink(target_str.as_ref(), path) {
-                    rollback(&applied_paths, &preimages);
-                    return (
-                        format!("Error restoring symlink {rel}: {err} (rolled back)"),
-                        true,
-                        Vec::new(),
-                    );
-                }
+                return std::os::unix::fs::symlink(String::from_utf8_lossy(bytes).as_ref(), path);
             }
             #[cfg(not(unix))]
-            {
-                if let Err(err) = atomic_write_file_with_mode(path, bytes, None) {
-                    rollback(&applied_paths, &preimages);
-                    return (
-                        format!("Error restoring {rel}: {err} (rolled back)"),
-                        true,
-                        Vec::new(),
-                    );
-                }
-            }
-        } else {
-            let file_mode = if (entry.mode & 0o111) != 0 {
-                0o755
-            } else {
-                0o644
-            };
-            if let Err(err) = atomic_write_file_with_mode(path, bytes, Some(file_mode)) {
-                rollback(&applied_paths, &preimages);
-                return (
-                    format!("Error restoring {rel} during rewind: {err} (rolled back)"),
-                    true,
-                    Vec::new(),
-                );
-            }
+            return atomic_write_file_with_mode(path, bytes, None);
         }
-        applied_paths.push(path.clone());
-        restored_rels.push(rel.clone());
-        touched.push((rel.clone(), path.clone()));
+        let mode = if entry.mode & 0o111 != 0 {
+            0o755
+        } else {
+            0o644
+        };
+        atomic_write_file_with_mode(path, bytes, Some(mode))
+    };
+    let failure = std::thread::scope(|scope| {
+        let writes: Vec<_> = staged_blobs
+            .iter()
+            .map(|(_, path, entry, bytes)| {
+                independent
+                    .then(|| {
+                        std::thread::Builder::new()
+                            .spawn_scoped(scope, || restore(path, entry, bytes))
+                            .ok()
+                    })
+                    .flatten()
+            })
+            .collect();
+        let mut failure = None;
+        // Join every started write before rollback, including successes after
+        // the first failure. Record receipts in the deterministic tree order.
+        for ((rel, path, entry, bytes), worker) in staged_blobs.iter().zip(writes) {
+            let outcome = match worker {
+                Some(handle) => handle
+                    .join()
+                    .unwrap_or_else(|_| Err(std::io::Error::other("rewind worker panicked"))),
+                None if failure.is_some() => continue,
+                None => restore(path, entry, bytes),
+            };
+            if let Err(err) = outcome {
+                if entry.is_symlink {
+                    applied_paths.push(path.clone());
+                }
+                failure.get_or_insert_with(|| {
+                    format!("Error restoring {rel} during rewind: {err} (rolled back)")
+                });
+                continue;
+            }
+            applied_paths.push(path.clone());
+            restored_rels.push(rel.clone());
+            touched.push((rel.clone(), path.clone()));
+        }
+        failure
+    });
+    if let Some(error) = failure {
+        rollback(&applied_paths, &preimages);
+        return (error, true, Vec::new());
     }
 
     let receipt = json!({
@@ -1483,8 +1580,7 @@ impl ShadowGitCheckpointService {
         let canonical_ws = fs::canonicalize(workspace)
             .map_err(|err| format!("workspace root unavailable: {err}"))?;
         let store_dir = shadow_store_dir(&canonical_ws, self.store_root.as_deref());
-        let store_lock = lock_store(&store_dir);
-        let _guard = store_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = lock_store(&store_dir);
         capture_checkpoint_locked(
             &canonical_ws,
             &store_dir,
@@ -1516,12 +1612,11 @@ impl ShadowGitCheckpointService {
         };
         let filters = normalize_filter_paths(workspace, &canonical_ws, raw_paths.as_ref())?;
         let store_dir = shadow_store_dir(&canonical_ws, self.store_root.as_deref());
-        let store_lock = lock_store(&store_dir);
-        let _guard = store_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = matches!(compare, DiffCompareTarget::Workspace).then(|| lock_store(&store_dir));
 
         let records = load_manifest(&store_dir);
         let target = resolve_checkpoint_record(&records, checkpoint_selector)?;
-        let git_dir = ensure_shadow_repo(&canonical_ws, &store_dir)?;
+        let git_dir = diff_repository(&canonical_ws, &store_dir, guard.is_some())?;
 
         let (from_id, from_tree, to_label, to_tree) = match compare {
             DiffCompareTarget::Parent => {
@@ -1565,6 +1660,7 @@ impl ShadowGitCheckpointService {
             }
         };
 
+        drop(guard);
         diff_trees(
             &git_dir, &from_id, &from_tree, &to_label, &to_tree, &filters,
         )
@@ -1679,8 +1775,7 @@ impl ShadowGitCheckpointService {
         let canonical_ws = fs::canonicalize(workspace)
             .map_err(|err| format!("workspace root unavailable: {err}"))?;
         let store_dir = shadow_store_dir(&canonical_ws, self.store_root.as_deref());
-        let store_lock = lock_store(&store_dir);
-        let _guard = store_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = lock_store(&store_dir);
         let records = load_manifest(&store_dir);
         let (_, target_tree) = resolve_checkpoint_tree(&records, checkpoint_selector)?;
         let git_dir = ensure_shadow_repo(&canonical_ws, &store_dir)?;
@@ -1972,8 +2067,6 @@ impl WorkspaceCheckpointPort for ShadowGitCheckpointService {
         let canonical_ws = fs::canonicalize(workspace)
             .map_err(|err| format!("workspace root unavailable: {err}"))?;
         let store_dir = shadow_store_dir(&canonical_ws, self.store_root.as_deref());
-        let store_lock = lock_store(&store_dir);
-        let _guard = store_lock.lock().unwrap_or_else(|e| e.into_inner());
         Ok(load_manifest(&store_dir))
     }
 
@@ -2128,6 +2221,125 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    #[ignore = "manual performance probe"]
+    fn bench_shadow_capture_and_rewind() {
+        let ws = tempfile::tempdir().unwrap();
+        let store = tempfile::tempdir().unwrap();
+        let service = ShadowGitCheckpointService::new(Some(store.path().to_owned()));
+        let save = || {
+            service
+                .capture_checkpoint(ws.path(), "bench", None, true)
+                .unwrap()
+        };
+        fs::write(ws.path().join(".gitattributes"), "* text=auto eol=lf\n").unwrap();
+        for n in 0..2048 {
+            fs::write(
+                ws.path().join(format!("{n}.txt")),
+                format!("{n}\n{}", "x".repeat(16384)),
+            )
+            .unwrap();
+        }
+        let first = save();
+        let start = std::time::Instant::now();
+        for _ in 0..5 {
+            assert_eq!(save().id, first.id);
+        }
+        let unchanged = start.elapsed();
+        let start = std::time::Instant::now();
+        for n in 0..5 {
+            fs::write(ws.path().join(format!("{n}.txt")), "changed\n").unwrap();
+            assert_eq!(save().changed_files, 1);
+        }
+        let changed = start.elapsed();
+        for n in 5..100 {
+            fs::write(ws.path().join(format!("{n}.txt")), "changed\n").unwrap();
+        }
+        let start = std::time::Instant::now();
+        let restored = service
+            .rewind_checkpoint(ws.path(), &first.id, &[], false)
+            .unwrap();
+        eprintln!(
+            "shadow unchanged x5 {unchanged:?}, one edit x5 {changed:?}, rewind 100 {:?}",
+            start.elapsed()
+        );
+        assert_eq!(restored.restored.len(), 100);
+        assert!(service
+            .workspace_matches_checkpoint(ws.path(), &first.id)
+            .unwrap());
+    }
+
+    #[test]
+    fn captures_match_clean_staging_after_ignore_attribute_and_same_size_changes() {
+        let ws = tempfile::tempdir().unwrap();
+        let store = tempfile::tempdir().unwrap();
+        let git = ensure_shadow_repo(ws.path(), store.path()).unwrap();
+        let check = || {
+            let tree = capture_workspace_tree(&git, ws.path()).unwrap();
+            let fresh = tempfile::tempdir().unwrap();
+            let clean = ensure_shadow_repo(ws.path(), fresh.path()).unwrap();
+            assert_eq!(tree, capture_workspace_tree(&clean, ws.path()).unwrap());
+            tree
+        };
+        let file = ws.path().join("a.txt");
+        fs::write(&file, "abc\r\n").unwrap();
+        let first = check();
+        let cached = git.join("capture.index");
+        assert!(cached.is_file());
+        fs::write(&cached, b"broken index").unwrap();
+        assert_eq!(check(), first);
+        assert_ne!(fs::read(&cached).unwrap(), b"broken index");
+        let mtime = fs::metadata(&file).unwrap().modified().unwrap();
+        fs::write(&file, "xyz\r\n").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+        assert_ne!(check(), first);
+        fs::write(ws.path().join(".gitattributes"), "*.txt text eol=lf\n").unwrap();
+        check();
+        fs::write(ws.path().join(".gitattributes"), "*.txt -text\n").unwrap();
+        check();
+        fs::write(ws.path().join(".gitignore"), "a.txt\n").unwrap();
+        check();
+        fs::remove_file(ws.path().join(".gitignore")).unwrap();
+        check();
+        fs::remove_file(ws.path().join(".gitattributes")).unwrap();
+        check();
+        fs::remove_file(&file).unwrap();
+        fs::create_dir(&file).unwrap();
+        fs::write(file.join("nested"), "value").unwrap();
+        check();
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn rewind_failure_rolls_back_siblings_and_removals() {
+        let ws = tempfile::tempdir().unwrap();
+        let store = tempfile::tempdir().unwrap();
+        let service = ShadowGitCheckpointService::new(Some(store.path().to_owned()));
+        // NAME_MAX is enough for the original but not its atomic temp name.
+        let long = "m".repeat(255);
+        for path in ["a", &long, "z"] {
+            fs::write(ws.path().join(path), "before").unwrap();
+        }
+        let first = service
+            .capture_checkpoint(ws.path(), "base", None, false)
+            .unwrap();
+        for path in ["a", &long, "z", "added"] {
+            fs::write(ws.path().join(path), "after").unwrap();
+        }
+        let err = service
+            .rewind_checkpoint(ws.path(), &first.id, &[], false)
+            .unwrap_err();
+        assert!(err.contains("rolled back"), "{err}");
+        for path in ["a", &long, "z", "added"] {
+            assert_eq!(fs::read(ws.path().join(path)).unwrap(), b"after");
+        }
     }
 
     #[test]

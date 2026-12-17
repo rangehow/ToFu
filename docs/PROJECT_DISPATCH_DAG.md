@@ -84,6 +84,26 @@ delivery latency, total model spend including retries, intervention and detected
 defects. Synthetic provider and storage fixtures measure execution behavior.
 Paid model and research quality comparisons require representative workloads.
 
+### Scheduling a wide frontier
+
+**Problem.** Pairwise write-scope comparisons grew quadratically with
+independent writers. A failed node could also trigger a whole-graph scan
+per dependency level when identifiers sorted in reverse dependency order.
+
+**Decision.** Each `pump_ready_frontier` pass builds an ordered set of
+borrowed active write prefixes and inserts each admitted writer immediately.
+Exact matches, slash-delimited ancestors and a lower-bound lookup for the
+first descendant cover the same conflicts as `decide_write_isolation`.
+The empty scope still isolates every writer. Wave, critical-path weight,
+node ID, explicit slot offers and admission keys keep their prior meaning.
+`refresh_dependency_blockers` follows reverse edges from failed or cancelled
+nodes and builds that index only when a failure exists.
+
+**Alternatives considered.** A long-lived index would need invalidation on
+every lease, retry, cancellation and revision. A worker cap would reduce
+parallelism. The per-pass index needs neither. Run the release probe with
+`cargo test --locked --offline --release -p tofu-project --lib bench_disjoint_frontier -- --ignored --nocapture`.
+
 ### Liveness, verification and worker-policy hardening (2026-12-07)
 
 **Problem:** Writable or checked DAG nodes entered `Verifying` with an `idle()`

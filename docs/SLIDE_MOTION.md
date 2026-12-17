@@ -116,6 +116,11 @@ sRGB background (`p:cSld/p:bg/p:bgPr/a:solidFill/a:srgbClr`), including
 an optional `a:alpha`. This keeps light text readable on dark slides.
 Missing, invalid or unsupported background fills still default to white.
 
+For PPTX export, an image background requires a local file under the deck
+root or a file supplied through `resolved_assets`. If the image is missing
+or unreadable, export reports the page number and stops before replacing
+the PPTX, its editable sidecar or the undo history.
+
 PPTX import and previews keep unrotated straight connectors (`p:cxnSp` with
 `line` or `straightConnector1`) as editable lines with explicit sRGB strokes,
 solid, dashed or dotted styles and triangular arrowheads. Flips preserve

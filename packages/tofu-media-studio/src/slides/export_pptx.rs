@@ -1328,52 +1328,36 @@ pub fn write_pptx_package(payload: &Value) -> RpcResult<Value> {
             if bg_type == "image" {
                 let raw_src = py_str_or_empty(bg.and_then(|b| b.get("src")));
                 let local_src = resolve_image_source(&raw_src, deck_root, &resolved_assets);
-                if !local_src.is_empty() && Path::new(&local_src).is_file() {
-                    let bg_el = json!({
-                        "bounds": [0.0, 0.0, width, height],
-                        "fit": bg.and_then(|b| b.get("fit")).cloned().unwrap_or_else(|| json!({"mode": "cover"})),
-                        "crop": bg.and_then(|b| b.get("crop")).cloned().unwrap_or_else(|| json!({})),
-                        "elementId": "__background__",
-                    });
-                    let xml = build_picture_xml(
-                        spid,
-                        &name_ph,
-                        &bg_el,
-                        &local_src,
-                        &mut media_reg,
-                        &mut rels,
-                    )
-                    .map_err(|e| {
-                        RpcError::runtime_error(format!("page {} background: {e}", pi + 1))
-                    })?;
-                    shapes.push(EmittedShape {
-                        element_id: "__background__".to_string(),
-                        spid,
-                        is_sp: false,
-                        paragraphs: Vec::new(),
-                        xml,
-                        name_placeholder: name_ph,
-                        base_name: "__background__".to_string(),
-                    });
-                } else {
-                    let fill = solid_fill_xml("#111111", 1.0);
-                    let xml = format!(
-                        "<p:sp><p:nvSpPr><p:cNvPr id=\"{spid}\" name=\"{name_ph}\"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>\
-                         <p:spPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"{}\" cy=\"{}\"/></a:xfrm>\
-                         <a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom>{fill}<a:ln><a:noFill/></a:ln></p:spPr></p:sp>",
-                        emu(width),
-                        emu(height)
-                    );
-                    shapes.push(EmittedShape {
-                        element_id: "__background__".to_string(),
-                        spid,
-                        is_sp: true,
-                        paragraphs: Vec::new(),
-                        xml,
-                        name_placeholder: name_ph,
-                        base_name: "__background__".to_string(),
-                    });
+                if local_src.is_empty() || !Path::new(&local_src).is_file() {
+                    return Err(RpcError::runtime_error(format!(
+                        "page {} background: required image is missing or could not be resolved",
+                        pi + 1
+                    )));
                 }
+                let bg_el = json!({
+                    "bounds": [0.0, 0.0, width, height],
+                    "fit": bg.and_then(|b| b.get("fit")).cloned().unwrap_or_else(|| json!({"mode": "cover"})),
+                    "crop": bg.and_then(|b| b.get("crop")).cloned().unwrap_or_else(|| json!({})),
+                    "elementId": "__background__",
+                });
+                let xml = build_picture_xml(
+                    spid,
+                    &name_ph,
+                    &bg_el,
+                    &local_src,
+                    &mut media_reg,
+                    &mut rels,
+                )
+                .map_err(|e| RpcError::runtime_error(format!("page {} background: {e}", pi + 1)))?;
+                shapes.push(EmittedShape {
+                    element_id: "__background__".to_string(),
+                    spid,
+                    is_sp: false,
+                    paragraphs: Vec::new(),
+                    xml,
+                    name_placeholder: name_ph,
+                    base_name: "__background__".to_string(),
+                });
             } else {
                 let fill = fill_xml(bg, theme, 1.0);
                 let xml = format!(

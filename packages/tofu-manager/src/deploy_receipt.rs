@@ -915,7 +915,8 @@ fn unverified(reason: String, mut trust: ReleaseTrust) -> ReleaseTrust {
 }
 
 fn read_json_object(path: &Path) -> Result<Object, String> {
-    let bytes = fs::read(path).map_err(|error| error.to_string())?;
+    let bytes = crate::json::read_regular_nofollow_bounded(path, crate::child::MAX_LOG_BYTES)
+        .map_err(|error| error.to_string())?;
     match serde_json::from_slice::<Value>(&bytes) {
         Ok(Value::Object(map)) => Ok(map),
         _ => Err("receipt is not a JSON object".to_owned()),
@@ -1143,7 +1144,7 @@ fn manager_executing(receipt: &Object) -> bool {
 }
 
 fn is_missing(path: &Path) -> bool {
-    matches!(fs::metadata(path), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+    matches!(fs::symlink_metadata(path), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
 }
 
 #[cfg(all(test, unix))]
@@ -2525,12 +2526,78 @@ supervisor.listen(Number(supervisorPort), "127.0.0.1", () => {
             serving["sha256"],
             json!(crate::certification::sha256_file(Path::new("/proc/self/exe")).unwrap())
         );
-        assert!(
-            serving["path"]
-                .as_str()
-                .unwrap_or_default()
-                .contains("target/debug"),
+        let current_exe = fs::read_link("/proc/self/exe").unwrap();
+        assert_eq!(
+            serving["path"],
+            json!(current_exe.to_string_lossy().as_ref()),
             "the projection must name the path of the image that projects it: {serving}"
         );
+        assert_eq!(
+            serving["profile"],
+            json!("debug"),
+            "this test binary is a debug build: {serving}"
+        );
+    }
+
+    #[test]
+    fn read_json_object_and_evaluate_reject_symlink_and_oversized_while_preserving_missing() {
+        let root = scratch("receipt-hardening");
+        let slot_sha = "8".repeat(64);
+        let slot = root.join(RELEASES_RELATIVE).join(&slot_sha);
+        fs::create_dir_all(&slot).unwrap();
+        std::os::unix::fs::symlink(&slot, root.join(RELEASES_RELATIVE).join(CURRENT_LINK)).unwrap();
+
+        let receipt_path = slot.join(RECEIPT_FILE);
+        // Missing receipt still reports REASON_NO_RECEIPT.
+        assert!(read_json_object(&receipt_path).is_err());
+        let missing = evaluate(&root);
+        assert_eq!(missing.trust, Trust::Unverified);
+        assert_eq!(missing.reason, REASON_NO_RECEIPT);
+
+        // Normal JSON object reads cleanly.
+        let valid = br#"{"schema":"tofu.deploy-receipt/v1","state":"verified","finishedAt":"2026-12-17T00:00:00Z","smoke":{"ran":true,"ok":true},"releaseSha256":"8888888888888888888888888888888888888888888888888888888888888888"}"#;
+        fs::write(&receipt_path, valid).unwrap();
+        assert_eq!(
+            read_json_object(&receipt_path).unwrap().str_of("state"),
+            "verified"
+        );
+        assert_eq!(evaluate(&root).trust, Trust::Verified);
+
+        // Symlinked receipt (pointing to a valid file) is rejected as unreadable.
+        let outside = root.join("outside-receipt.json");
+        fs::rename(&receipt_path, &outside).unwrap();
+        std::os::unix::fs::symlink(&outside, &receipt_path).unwrap();
+        assert!(read_json_object(&receipt_path).is_err());
+        let symlinked = evaluate(&root);
+        assert_eq!(symlinked.trust, Trust::Unverified);
+        assert!(
+            symlinked.reason.starts_with(REASON_UNREADABLE),
+            "{}",
+            symlinked.reason
+        );
+        fs::remove_file(&receipt_path).unwrap();
+
+        // Dangling symlink is rejected as unreadable rather than missing.
+        std::os::unix::fs::symlink(root.join("does-not-exist.json"), &receipt_path).unwrap();
+        let dangling = evaluate(&root);
+        assert_eq!(dangling.trust, Trust::Unverified);
+        assert!(
+            dangling.reason.starts_with(REASON_UNREADABLE),
+            "{}",
+            dangling.reason
+        );
+        fs::remove_file(&receipt_path).unwrap();
+
+        // Oversized (> MAX_LOG_BYTES) valid JSON object is rejected.
+        let mut oversized = vec![b' '; (crate::child::MAX_LOG_BYTES as usize) + 1 - valid.len()];
+        oversized.extend_from_slice(valid);
+        fs::write(&receipt_path, &oversized).unwrap();
+        let err = read_json_object(&receipt_path).unwrap_err();
+        assert!(err.contains("exceeds maximum size"), "{err}");
+        let big = evaluate(&root);
+        assert_eq!(big.trust, Trust::Unverified);
+        assert!(big.reason.starts_with(REASON_UNREADABLE), "{}", big.reason);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

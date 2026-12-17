@@ -48,6 +48,24 @@ fn approved_root(
 }
 
 #[cfg(unix)]
+fn read_mutation_body<R: std::io::Read>(
+    reader: R,
+) -> Result<tofu_resource_fabric::workspace_mutation::FileMutation, String> {
+    use std::io::Read;
+    let limit = tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES;
+    let mut buf = Vec::new();
+    reader
+        .take((limit as u64).saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|_| "The workspace mutation body was missing or incomplete.")?;
+    if buf.len() > limit {
+        return Err("The workspace mutation body exceeds the frame limit.".into());
+    }
+    serde_json::from_slice(&buf)
+        .map_err(|_| "The workspace mutation body was missing or incomplete.".into())
+}
+
+#[cfg(unix)]
 fn execute(
     kind: &str,
     id: &str,
@@ -141,8 +159,7 @@ fn execute(
         }
         let url = format!("{base}{STREAM_PREFIX}{id}");
         let response = crate::http::get_workspace_stream(&url, credential)?;
-        let operation = serde_json::from_reader(BufReader::new(response.into_reader()))
-            .map_err(|_| "The workspace mutation body was missing or incomplete.")?;
+        let operation = read_mutation_body(response.into_reader())?;
         approved_root(
             node,
             &command.root_id,
@@ -499,5 +516,53 @@ mod tests {
         assert!(
             approved_root("test", &outside.root_id, &outside.root_path, &shares, false).is_err()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_mutation_body_rejects_oversized_without_reading_past_limit_plus_one() {
+        use std::io::{self, Cursor, Read};
+        struct CountingReader<'a, R> {
+            inner: R,
+            read: &'a mut usize,
+        }
+        impl<R: Read> Read for CountingReader<'_, R> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let n = self.inner.read(buf)?;
+                *self.read += n;
+                Ok(n)
+            }
+        }
+
+        let limit = tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES;
+        let prefix = r#"{"kind":"write","content":""#;
+        let suffix = r#"","append":false,"overwrite":true}"#;
+
+        let mut exact = Vec::with_capacity(limit);
+        exact.extend_from_slice(prefix.as_bytes());
+        exact.resize(limit - suffix.len(), b'a');
+        exact.extend_from_slice(suffix.as_bytes());
+        assert_eq!(exact.len(), limit);
+        let mut read_exact = 0usize;
+        assert!(read_mutation_body(CountingReader {
+            inner: Cursor::new(&exact),
+            read: &mut read_exact,
+        })
+        .is_ok());
+        assert_eq!(read_exact, limit);
+
+        let mut oversized = Vec::with_capacity(limit + 4096);
+        oversized.extend_from_slice(prefix.as_bytes());
+        oversized.resize(limit + 4096 - suffix.len(), b'a');
+        oversized.extend_from_slice(suffix.as_bytes());
+        let mut read_over = 0usize;
+        let Err(err) = read_mutation_body(CountingReader {
+            inner: Cursor::new(&oversized),
+            read: &mut read_over,
+        }) else {
+            panic!("oversized mutation body must fail");
+        };
+        assert_eq!(read_over, limit + 1);
+        assert!(err.contains("exceeds"), "expected limit error, got: {err}");
     }
 }

@@ -211,17 +211,28 @@ fn response(result: Result<ureq::Response, ureq::Error>) -> Result<ureq::Respons
     }
 }
 
+fn read_bounded_bytes<R: Read>(reader: R, max_bytes: usize) -> Result<Vec<u8>, HttpError> {
+    let mut body = Vec::new();
+    reader
+        .take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut body)
+        .map_err(|e| {
+            if e.kind() == io::ErrorKind::TimedOut {
+                HttpError::Timeout
+            } else {
+                HttpError::Unreachable(e.to_string())
+            }
+        })?;
+    if body.len() > max_bytes {
+        return Err(HttpError::Unreachable("response body exceeds limit".into()));
+    }
+    Ok(body)
+}
+
 fn finish(result: Result<ureq::Response, ureq::Error>) -> Result<Response, HttpError> {
     let response = response(result)?;
     let status = response.status();
-    let mut body = Vec::new();
-    response.into_reader().read_to_end(&mut body).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::TimedOut {
-            HttpError::Timeout
-        } else {
-            HttpError::Unreachable(e.to_string())
-        }
-    })?;
+    let body = read_bounded_bytes(response.into_reader(), crate::relay::MAX_BODY)?;
     Ok(Response { status, body })
 }
 
@@ -556,6 +567,52 @@ mod tests {
         assert_eq!(
             split_host("https://[::1]:9/x"),
             ("https".into(), "::1".into(), Some(9))
+        );
+    }
+
+    #[test]
+    fn read_bounded_bytes_allows_exact_limit_and_stops_at_limit_plus_one() {
+        struct CountingReader<'a, R> {
+            inner: R,
+            read: &'a mut usize,
+        }
+        impl<R: Read> Read for CountingReader<'_, R> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let n = self.inner.read(buf)?;
+                *self.read += n;
+                Ok(n)
+            }
+        }
+
+        let limit = crate::relay::MAX_BODY;
+        let exact = vec![b'x'; limit];
+        let mut read_exact = 0usize;
+        let body = read_bounded_bytes(
+            CountingReader {
+                inner: io::Cursor::new(&exact),
+                read: &mut read_exact,
+            },
+            limit,
+        )
+        .expect("exact MAX_BODY succeeds");
+        assert_eq!(body.len(), limit);
+        assert_eq!(read_exact, limit);
+
+        let oversized = vec![b'x'; limit + 4096];
+        let mut read_over = 0usize;
+        let Err(err) = read_bounded_bytes(
+            CountingReader {
+                inner: io::Cursor::new(&oversized),
+                read: &mut read_over,
+            },
+            limit,
+        ) else {
+            panic!("oversized body must fail");
+        };
+        assert_eq!(read_over, limit + 1);
+        assert!(
+            matches!(err, HttpError::Unreachable(ref msg) if msg == "response body exceeds limit"),
+            "expected HttpError::Unreachable limit error, got {err:?}"
         );
     }
 }

@@ -1,7 +1,8 @@
 // @ts-check
 
 // Temporary toolbar seam; delete with retained model action composition.
-import { createModelPicker, projectExternalRuntimeCatalog, projectModelPickerCatalog } from '../application-shell/model-picker';
+import { projectExternalRuntimeCatalog, projectModelPickerCatalog } from '../application-shell/model-picker/catalog';
+import { createLazyModelPicker } from '../application-shell/model-picker/lazy';
 
 // Temporary boot seam; remove when retained application initialization migrates.
 import { installApplicationInteractions, installViewportHeightGuard } from '../application-shell/interactions';

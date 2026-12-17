@@ -1,7 +1,8 @@
 // @ts-check
 
 // Temporary toolbar seam; delete with retained model action composition.
-import { createModelPicker, projectExternalRuntimeCatalog, projectModelPickerCatalog } from '../application-shell/model-picker';
+import { projectExternalRuntimeCatalog, projectModelPickerCatalog } from '../application-shell/model-picker/catalog';
+import { createLazyModelPicker } from '../application-shell/model-picker/lazy';
 
 // Temporary boot seam; remove when retained application initialization migrates.
 import { installApplicationInteractions, installViewportHeightGuard } from '../application-shell/interactions';
@@ -12422,7 +12423,7 @@ let _extRuntimes = [];
 const _extWarmedSubs = new Set();
 function _getModelPickerUi(list = document.getElementById('presetDropdownList') || document.getElementById('presetDropdown')) {
   if (_modelPickerUi) return _modelPickerUi;
-  _modelPickerUi = createModelPicker({
+  _modelPickerUi = createLazyModelPicker({
     window, document, list,
     selection: () => ({
       modelId: config.model || serverModel,
@@ -14257,12 +14258,37 @@ function _applyModelUI(modelId) {
    * so the same token count maps to a different fill % and zone. */
   if (typeof runtimeScope.updateContextBar === 'function') runtimeScope.updateContextBar();
 }
+/** Zero-layout visibility check for the composer so hidden workspaces and
+ *  paper reading mode never force synchronous layout via `offsetParent` or
+ *  `getComputedStyle`. */
+function _isComposerHidden() {
+  if (typeof document === 'undefined') return true;
+  if (typeof _worldHidesClassicChrome === 'function' && _worldHidesClassicChrome()) return true;
+  const ws = document.body?.dataset?.workspace;
+  if (ws === 'devices' || ws === 'knowledge' || ws === 'paper') return true;
+  const area = document.querySelector('.input-area');
+  if (area) {
+    if (area.hidden || area.style.display === 'none') return true;
+    const wrapper = area.closest('.chat-wrapper');
+    if (wrapper && (wrapper.hidden || wrapper.style.display === 'none')) return true;
+    if (area.closest('.paper-preview-open[data-paper-preview-reading="true"]')) return true;
+  } else if (document.querySelector('.paper-preview-open[data-paper-preview-reading="true"]')) {
+    return true;
+  }
+  return false;
+}
+
 /* _scheduleReflow: coalesce multiple _reflowToolbar requests into a single
  * rAF callback.  Without this, rapid UI changes (e.g. _resetToolsToDefaults
  * calling _applyModelUI + _applyImageGenUI) would each schedule their own
  * _reflowToolbar, causing 2-3× redundant forced-layout cycles per frame. */
 let _reflowPending = false;
+let _reflowDeferredWhileHidden = false;
 function _scheduleReflow() {
+  if (_isComposerHidden()) {
+    _reflowDeferredWhileHidden = true;
+    return;
+  }
   if (_reflowPending) return;
   _reflowPending = true;
   requestAnimationFrame(() => {
@@ -14285,6 +14311,10 @@ function _scheduleReflow() {
 let _lastToolbarReflowSig = '';
 
 function _reflowToolbar() {
+  if (_isComposerHidden()) {
+    _reflowDeferredWhileHidden = true;
+    return;
+  }
   const inputBox = document.querySelector('.input-box');
   const isIgMode = inputBox && inputBox.classList.contains('ig-active');
   const bar = document.querySelector(isIgMode ? '.ig-toolbar' : '.input-actions');
@@ -14292,13 +14322,17 @@ function _reflowToolbar() {
   const inputInner = document.querySelector('.input-inner');
   if (!inputInner) return;
 
-  /* Bail if the input area is hidden (e.g. Paper Reading Mode sets
-   * .input-area display:none). While hidden, every child's
+  /* Bail if the input area is still hidden by CSS (e.g. narrow-viewport
+   * media queries). While hidden, every child's
    * getBoundingClientRect() returns width 0, so the measured sum collapses
    * and we'd write the Math.max(480) floor → a scrunched toolbar that
-   * persists after returning to chat. Skip entirely; exitPaperMode()
-   * re-runs the reflow once the area is visible again. */
-  if (inputInner.offsetParent === null) return;
+   * persists after returning to chat. Skip entirely; becoming visible again
+   * re-runs the reflow via _mirrorRailGeometry() / exitPaperMode(). */
+  if (inputInner.offsetParent === null) {
+    _reflowDeferredWhileHidden = true;
+    return;
+  }
+  _reflowDeferredWhileHidden = false;
 
   /* Skip the 9999px blow-out + forced synchronous layout when neither the
    * toolbar's visible child structure/labels nor viewport/theme/font status
@@ -14411,18 +14445,14 @@ function _reflowToolbar() {
  * may need more space. */
 if (document.fonts && document.fonts.ready) {
   document.fonts.ready.then(() => {
-    /* Suppress the .input-inner max-width .4s transition for THIS re-snap.
-     * With preload the metrics usually already match (no-op), but on a cold
-     * cache the glyph widths still change here — without this guard the width
-     * delta animates as a visible 0.4s "settle". Restore the transition on the
-     * next frame so genuine user-driven width changes still animate. */
-    const inner = document.querySelector('.input-inner');
-    const prev = inner ? inner.style.transition : null;
-    if (inner) inner.style.transition = 'none';
-    _reflowToolbar();
-    if (inner) {
-      requestAnimationFrame(() => { inner.style.transition = prev || ''; });
+    if (_isComposerHidden()) {
+      _reflowDeferredWhileHidden = true;
+      return;
     }
+    /* Route through _scheduleReflow() so hidden boots never mutate
+     * .input-inner transition or force layout synchronously; _reflowToolbar()
+     * suppresses and restores the transition whenever it re-measures. */
+    _scheduleReflow();
   });
 }
 /* _mirrorRailGeometry: copy the rail grant (--rail-w/--rail-gap) from
@@ -14463,7 +14493,13 @@ function _adaptiveRailWidth(paneW, msgMeasure) {
   return Math.min(Math.max(floor, surplus), _RAIL_CAP);
 }
 
-function _mirrorRailGeometry() {
+let _lastRailPaneWidth = 0;
+function _mirrorRailGeometry(entries) {
+  const hasEntry = Array.isArray(entries) && entries.length > 0;
+  if (!hasEntry && _isComposerHidden()) {
+    _lastRailPaneWidth = 0;
+    return;
+  }
   const chatInner = document.querySelector('.chat-inner');
   const inputInner = document.querySelector('.input-inner');
   const cont = document.querySelector('.chat-container');
@@ -14478,28 +14514,49 @@ function _mirrorRailGeometry() {
    * SAME drawer margin-right, so the two bands always share one width and
    * one grant). .chat-inner's inline value overrides the stylesheet's 232px
    * fallback; clearing it (no rail) restores the stylesheet default. */
-  const paneW = cont ? cont.clientWidth : 0;
+  const entryWidth = hasEntry ? entries[0]?.contentRect?.width : undefined;
+  const paneW = typeof entryWidth === 'number' ? entryWidth : (cont ? cont.clientWidth : 0);
+  if (paneW <= 0) {
+    _lastRailPaneWidth = 0;
+    return;
+  }
+  const wasHidden = _lastRailPaneWidth === 0;
+  _lastRailPaneWidth = paneW;
   const dockOpen = document.body.classList.contains('conv-dock-open');
-  const msgMeasure = parseFloat(
-    getComputedStyle(chatInner).getPropertyValue('--msg-measure')) || 820;
-  const granted = dockOpen ? 0 : _adaptiveRailWidth(paneW, msgMeasure);
+  let granted = 0;
+  if (!dockOpen && paneW >= _RAIL_MIN_PANE) {
+    const msgMeasure = parseFloat(
+      getComputedStyle(chatInner).getPropertyValue('--msg-measure')) || 820;
+    granted = _adaptiveRailWidth(paneW, msgMeasure);
+  }
   const rw = granted > 0 ? granted + 'px' : '';
   const rg = granted > 0 ? _RAIL_GAP + 'px' : '';
   /* Skip the write when unchanged — a no-op setProperty still invalidates
-   * style, and the RO fires per frame during the drawer/sidebar animation. */
-  if (chatInner.style.getPropertyValue('--rail-w') !== rw)
-    chatInner.style.setProperty('--rail-w', rw);
-  if (chatInner.style.getPropertyValue('--rail-gap') !== rg)
-    chatInner.style.setProperty('--rail-gap', rg);
-  const outRW = granted > 0 ? granted + 'px' : '0px';
-  const outRG = granted > 0 ? _RAIL_GAP + 'px' : '0px';
-  if (inputInner.style.getPropertyValue('--rail-w') !== outRW)
-    inputInner.style.setProperty('--rail-w', outRW);
-  if (inputInner.style.getPropertyValue('--rail-gap') !== outRG)
-    inputInner.style.setProperty('--rail-gap', outRG);
+   * style, and the RO fires per frame during the drawer/sidebar animation.
+   * 02-composer-geometry.css already defaults .input-inner's --rail-w and
+   * --rail-gap to 0px, so remove inline properties when granted === 0 instead
+   * of writing '0px' onto .input-inner right before sibling ROs run. */
+  const syncVar = (el, name, value) => {
+    if (el.style.getPropertyValue(name) === value) return;
+    if (value) el.style.setProperty(name, value);
+    else el.style.removeProperty(name);
+  };
+  syncVar(chatInner, '--rail-w', rw);
+  syncVar(chatInner, '--rail-gap', rg);
+  syncVar(inputInner, '--rail-w', rw);
+  syncVar(inputInner, '--rail-gap', rg);
+  if (wasHidden && _reflowDeferredWhileHidden) {
+    _reflowDeferredWhileHidden = false;
+    _scheduleReflow();
+  }
 }
 function _installRailGeometryMirror() {
-  _mirrorRailGeometry();
+  if (_isComposerHidden()) {
+    _lastRailPaneWidth = 0;
+    _reflowDeferredWhileHidden = true;
+  } else {
+    _mirrorRailGeometry();
+  }
   const cont = document.querySelector('.chat-container');
   if (cont && typeof ResizeObserver === 'function') {
     try { new ResizeObserver(_mirrorRailGeometry).observe(cont); }

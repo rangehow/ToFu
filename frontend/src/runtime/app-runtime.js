@@ -14366,6 +14366,62 @@ function _scheduleReflow() {
  */
 let _lastToolbarReflowSig = '';
 let _lastToolbarReflowAtFloor = false;
+let _cachedToolbarViewportWidth = 0;
+/* Matches the widest `@container composer-box (max-width:880px)` rule in
+ * frontend/src/styles/application/05-paper-report-media.css; above this
+ * content-box width, blowing `--toolbar-w` out to 9999px cannot alter
+ * container-query visibility, gap, or padding. */
+const _COMPOSER_BOX_CQ_MAX_WIDTH = 880;
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+  window.addEventListener('resize', () => {
+    _cachedToolbarViewportWidth = 0;
+  }, { passive: true });
+}
+
+function _hasInlineHiddenAncestor(el) {
+  for (let node = el; node; node = node.parentElement) {
+    if (node.hidden || (node.style && node.style.display === 'none')) return true;
+  }
+  return false;
+}
+
+function _measureToolbarContentWidth(bar, barStyle) {
+  let w = 0;
+  let visibleKids = 0;
+  for (const ch of bar.children) {
+    if (ch.classList.contains('ig-flex')) continue;
+    const cs = getComputedStyle(ch);
+    if (cs.display === 'none') continue;
+    const rect = ch.getBoundingClientRect();
+    if (rect.width === 0) continue;
+    /* Only add explicit (non-auto) margins — auto margins distribute
+     * free space and are NOT part of the element's intrinsic size.
+     * getComputedStyle resolves auto to "auto" (string) in some browsers,
+     * or to the used pixel value (huge at 9999px) in others.
+     * Guard both: check for "auto" string AND cap at a sane maximum. */
+    const mlRaw = cs.marginLeft;
+    const mrRaw = cs.marginRight;
+    const ml = (mlRaw === 'auto' || parseFloat(mlRaw) > 50) ? 0 : (parseFloat(mlRaw) || 0);
+    const mr = (mrRaw === 'auto' || parseFloat(mrRaw) > 50) ? 0 : (parseFloat(mrRaw) || 0);
+    w += rect.width + ml + mr;
+    visibleKids++;
+  }
+  const style = barStyle || getComputedStyle(bar);
+  const gap = parseFloat(style.gap) || parseFloat(style.columnGap) || 0;
+  const padL = parseFloat(style.paddingLeft) || 0;
+  const padR = parseFloat(style.paddingRight) || 0;
+  return w + gap * Math.max(0, visibleKids - 1) + padL + padR;
+}
+
+function _writeToolbarWidth(inputInner, nextToolbarW, currentToolbarW) {
+  if (nextToolbarW === currentToolbarW) return;
+  inputInner.style.transition = 'none';
+  inputInner.style.setProperty('--toolbar-w', nextToolbarW);
+  /* Re-enable transition after a frame so the initial set is instant */
+  requestAnimationFrame(() => {
+    inputInner.style.transition = '';
+  });
+}
 
 function _reflowToolbar() {
   if (_isComposerHidden()) {
@@ -14379,31 +14435,53 @@ function _reflowToolbar() {
   const inputInner = document.querySelector('.input-inner');
   if (!inputInner) return;
 
+  /* Zero-layout visibility guard for detached or inline-hidden nodes so
+   * hidden states never trigger offsetParent layout before the signature check. */
+  if (inputInner.isConnected === false || bar.isConnected === false
+      || _hasInlineHiddenAncestor(inputInner) || _hasInlineHiddenAncestor(bar)) {
+    _reflowDeferredWhileHidden = true;
+    return;
+  }
+
+  /* Check the pure-DOM/state signature BEFORE any layout read (offsetParent,
+   * documentElement.clientWidth, scrollWidth, getComputedStyle, or
+   * getBoundingClientRect) so repeated calls when neither the toolbar nor the
+   * viewport changed perform 0 layout reads and 0 style writes. */
+  const theme = document.documentElement.getAttribute('data-theme') || '';
+  const fontStatus = (document.fonts && document.fonts.status) || '';
+  let domSig = (isIgMode ? '1' : '0') + '|' + theme + '|' + fontStatus;
+  for (const ch of bar.children) {
+    if (ch.classList.contains('ig-flex')) continue;
+    domSig += '|' + ch.className + ':' + (ch.hidden ? 'h' : '') + ':'
+      + (ch.style && ch.style.display || '') + ':' + (ch.textContent || '').trim();
+  }
+  const existingToolbarW = inputInner.style.getPropertyValue('--toolbar-w').trim();
+  if (_cachedToolbarViewportWidth > 0) {
+    const cachedSig = _cachedToolbarViewportWidth + '|' + domSig;
+    if (cachedSig === _lastToolbarReflowSig && (existingToolbarW || _lastToolbarReflowAtFloor)) {
+      _reflowDeferredWhileHidden = false;
+      return;
+    }
+  }
+
   /* Bail if the input area is still hidden by CSS (e.g. narrow-viewport
-   * media queries). While hidden, every child's
+   * media queries). Checked only on signature miss / after resize so unchanged
+   * repeated calls never force synchronous layout. While hidden, every child's
    * getBoundingClientRect() returns width 0, so the measured sum collapses
-   * and we'd write the Math.max(480) floor → a scrunched toolbar that
-   * persists after returning to chat. Skip entirely; becoming visible again
-   * re-runs the reflow via _mirrorRailGeometry() / exitPaperMode(). */
+   * and we'd write the floor → a scrunched toolbar that persists after
+   * returning to chat. Skip entirely; becoming visible again re-runs the
+   * reflow via _mirrorRailGeometry() / exitPaperMode(). */
   if (inputInner.offsetParent === null) {
     _reflowDeferredWhileHidden = true;
     return;
   }
   _reflowDeferredWhileHidden = false;
 
-  /* Skip the 9999px blow-out + forced synchronous layout when neither the
-   * toolbar's visible child structure/labels nor viewport/theme/font status
-   * changed since the last settled measurement. */
-  const vw = document.documentElement.clientWidth;
-  const theme = document.documentElement.getAttribute('data-theme') || '';
-  const fontStatus = (document.fonts && document.fonts.status) || '';
-  let sig = (isIgMode ? '1' : '0') + '|' + vw + '|' + theme + '|' + fontStatus;
-  for (const ch of bar.children) {
-    if (ch.classList.contains('ig-flex')) continue;
-    sig += '|' + ch.className + ':' + (ch.hidden ? 'h' : '') + ':'
-      + (ch.style && ch.style.display || '') + ':' + (ch.textContent || '').trim();
-  }
-  const existingToolbarW = inputInner.style.getPropertyValue('--toolbar-w').trim();
+  const vw = _cachedToolbarViewportWidth > 0
+    ? _cachedToolbarViewportWidth
+    : document.documentElement.clientWidth;
+  if (vw > 0) _cachedToolbarViewportWidth = vw;
+  const sig = vw + '|' + domSig;
   if (sig === _lastToolbarReflowSig && (existingToolbarW || _lastToolbarReflowAtFloor)) return;
 
   const maxW = vw - 48; /* 24px padding each side */
@@ -14444,15 +14522,51 @@ function _reflowToolbar() {
    * using CSS's default fallback or already pinned to `clampedFloor`), skip
    * the 9999px write-read-write blow-out completely. An existing oversized
    * `--toolbar-w` (`existingToolbarW !== '' && existingToolbarW !== clampedFloor`)
-   * still runs the expansion so removing or shrinking a button can collapse it. */
+   * still runs measurement so removing or shrinking a button can collapse it. */
   if (barClientW > 0 && barScrollW <= barClientW
       && (!existingToolbarW || existingToolbarW === clampedFloor)) {
     _lastToolbarReflowSig = sig;
     _lastToolbarReflowAtFloor = !existingToolbarW;
     return;
   }
+  /* When the viewport cap is already at or below the reading floor, the final
+   * clamped width is unconditionally `clampedFloor` regardless of child width. */
+  if (readingFloor >= maxW) {
+    _lastToolbarReflowSig = sig;
+    _lastToolbarReflowAtFloor = false;
+    _writeToolbarWidth(inputInner, clampedFloor, existingToolbarW);
+    return;
+  }
+  /* When an expanded single-row toolbar already fits without overflow above the
+   * widest composer-box container query breakpoint, measure in place inside the
+   * same read phase (0 writes). If slack remains (no flex-shrink compression),
+   * skip the 9999px blow-out and skip writing `--toolbar-w` when unchanged. */
+  if (!isIgMode && inputBox && boxCs && barClientW > 0 && barScrollW <= barClientW) {
+    const boxContentW = inputBox.clientWidth
+      - (parseFloat(boxCs.paddingLeft) || 0)
+      - (parseFloat(boxCs.paddingRight) || 0);
+    if (boxContentW > _COMPOSER_BOX_CQ_MAX_WIDTH) {
+      const barStyle = getComputedStyle(bar);
+      const isSingleRow = (barStyle.flexDirection === 'row' || barStyle.flexDirection === 'row-reverse')
+        && barStyle.flexWrap === 'nowrap';
+      if (isSingleRow) {
+        const barBorderX = (parseFloat(barStyle.borderLeftWidth) || 0)
+          + (parseFloat(barStyle.borderRightWidth) || 0);
+        const barInnerW = bar.getBoundingClientRect().width - barBorderX;
+        const naturalInPlace = Math.ceil(_measureToolbarContentWidth(bar, barStyle)) + 1;
+        if (naturalInPlace <= barInnerW) {
+          const nextToolbarW = (Math.min(Math.max(naturalInPlace, readingFloor), maxW) + boxBorder) + 'px';
+          _lastToolbarReflowSig = sig;
+          _lastToolbarReflowAtFloor = false;
+          _writeToolbarWidth(inputInner, nextToolbarW, existingToolbarW);
+          return;
+        }
+      }
+    }
+  }
 
-  /* 1. Blow out max-width so toolbar lays out naturally */
+  /* 1. Blow out max-width so a constrained, overflowing, wrapped, or IG-mode
+   *    toolbar lays out naturally */
   inputInner.style.transition = 'none';
   inputInner.style.setProperty('--toolbar-w', '9999px');
 
@@ -14463,48 +14577,24 @@ function _reflowToolbar() {
    *    Skip .ig-flex spacer — it has flex:1 so at 9999px it expands
    *    to fill all available space, inflating the sum enormously.
    *    Include horizontal margins — they sit outside the border box
-   *    but consume space in flex layout on top of gap.
-   *    IMPORTANT: Skip margin-left/right = 'auto' — getComputedStyle
-   *    resolves auto margins to the USED value (the pixel amount of
-   *    distributed free space). At --toolbar-w: 9999px, an auto margin
-   *    resolves to thousands of px, grossly inflating the measurement. */
-  let w = 0;
-  let visibleKids = 0;
-  for (const ch of bar.children) {
-    if (ch.classList.contains('ig-flex')) continue;
-    const cs = getComputedStyle(ch);
-    if (cs.display === 'none') continue;
-    const rect = ch.getBoundingClientRect();
-    if (rect.width === 0) continue;
-    /* Only add explicit (non-auto) margins — auto margins distribute
-     * free space and are NOT part of the element's intrinsic size.
-     * getComputedStyle resolves auto to "auto" (string) in some browsers,
-     * or to the used pixel value (huge at 9999px) in others.
-     * Guard both: check for "auto" string AND cap at a sane maximum. */
-    const mlRaw = cs.marginLeft;
-    const mrRaw = cs.marginRight;
-    const ml = (mlRaw === 'auto' || parseFloat(mlRaw) > 50) ? 0 : (parseFloat(mlRaw) || 0);
-    const mr = (mrRaw === 'auto' || parseFloat(mrRaw) > 50) ? 0 : (parseFloat(mrRaw) || 0);
-    w += rect.width + ml + mr;
-    visibleKids++;
-  }
-  const style = getComputedStyle(bar);
-  const gap = parseFloat(style.gap) || parseFloat(style.columnGap) || 0;
-  const padL = parseFloat(style.paddingLeft) || 0;
-  const padR = parseFloat(style.paddingRight) || 0;
-  w += gap * Math.max(0, visibleKids - 1) + padL + padR;
+   *    but consume space in flex layout on top of gap. */
+  const measured = _measureToolbarContentWidth(bar);
 
   /* 3. Clamp to viewport and apply.
    *    Round up (ceil) so sub-pixel fractions don't cause compression.
    *    Add 1px safety margin to absorb any remaining rounding in
    *    browser's gap/margin computation that getBoundingClientRect
-   *    might not perfectly capture. */
-  w = Math.ceil(w) + 1;
-  w = Math.min(Math.max(w, readingFloor), maxW) + boxBorder;
+   *    might not perfectly capture.
+   *    Always restore the resolved value unless it is literally `9999px`,
+   *    because step 1 temporarily overwrote `--toolbar-w` with `9999px`. */
+  const w = Math.min(Math.max(Math.ceil(measured) + 1, readingFloor), maxW) + boxBorder;
+  const nextToolbarW = w + 'px';
 
   _lastToolbarReflowSig = sig;
   _lastToolbarReflowAtFloor = false;
-  inputInner.style.setProperty('--toolbar-w', w + 'px');
+  if (nextToolbarW !== '9999px') {
+    inputInner.style.setProperty('--toolbar-w', nextToolbarW);
+  }
 
   /* Re-enable transition after a frame so the initial set is instant */
   requestAnimationFrame(() => {

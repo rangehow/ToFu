@@ -137,6 +137,11 @@ export function disposeLiveStatusAnimation(node: HTMLElement): void {
     liveStatusAnimCleanups.delete(node);
     cleanup();
   }
+  waitTickStates.delete(node);
+  elapsedTickStates.delete(node);
+  if (waitTickDoc && !hasTrackedWaitTickNodes(waitTickDoc)) {
+    teardownWaitTick();
+  }
 }
 
 export function renderBackgroundCompletion(
@@ -525,6 +530,50 @@ const waitTickStates = new WeakMap<HTMLElement, WaitTickState>();
 /* Live-status node -> backend epoch-ms start of the call it reports. */
 const elapsedTickStates = new WeakMap<HTMLElement, number>();
 let waitTickTimer: ReturnType<typeof setInterval> | null = null;
+let waitTickDoc: Document | null = null;
+let waitTickWatchCleanup: (() => void) | null = null;
+let waitTickObservingWorkspace = false;
+
+function isWaitTickDocumentHidden(doc: Document): boolean {
+  return doc.hidden === true || doc.visibilityState === 'hidden';
+}
+
+function isWaitTickChatColumnHidden(doc: Document): boolean {
+  const ws = doc.body?.dataset?.workspace;
+  if (ws === 'world') return doc.body?.dataset?.conversationDock !== 'chat';
+  if (ws && ws !== 'chat') return true;
+  return !ws && doc.documentElement?.dataset?.landing === 'world';
+}
+
+function isWaitTickPaused(doc: Document, canObserveWorkspace: boolean): boolean {
+  return isWaitTickDocumentHidden(doc)
+    || (canObserveWorkspace && isWaitTickChatColumnHidden(doc));
+}
+
+function hasTrackedWaitTickNodes(doc: Document): boolean {
+  const nodes = doc.querySelectorAll<HTMLElement>('.conversation-block--live-status');
+  for (const node of Array.from(nodes)) {
+    if (elapsedTickStates.has(node) && node.querySelector('.stream-phase-elapsed')) return true;
+    if (waitTickStates.has(node) && node.querySelector('.stream-phase-text')) return true;
+  }
+  return false;
+}
+
+function stopWaitTickInterval(): void {
+  if (waitTickTimer != null) {
+    clearInterval(waitTickTimer);
+    waitTickTimer = null;
+  }
+}
+
+function teardownWaitTick(): void {
+  stopWaitTickInterval();
+  const cleanup = waitTickWatchCleanup;
+  waitTickWatchCleanup = null;
+  waitTickDoc = null;
+  waitTickObservingWorkspace = false;
+  cleanup?.();
+}
 
 function elapsedSince(startedAt: number): string {
   return formatDuration((Date.now() - startedAt) / 1000);
@@ -550,44 +599,102 @@ function waitTickEligible(block: Extract<ConversationBlockViewModel, { kind: 'li
  * that name be ticked instead of the counter. */
 const ELAPSED_MARKER = '\uE000';
 
-function ensureWaitTickTimer(): void {
-  if (waitTickTimer != null) return;
-  waitTickTimer = setInterval(() => {
-    /* The WeakMap is not iterable; scan live nodes each second. There is at
-     * most one live-status block per active turn, so this stays trivial. */
-    const nodes = document.querySelectorAll<HTMLElement>('.conversation-block--live-status');
-    if (nodes.length === 0) {
-      if (waitTickTimer != null) {
-        clearInterval(waitTickTimer);
-        waitTickTimer = null;
-      }
-      return;
-    }
-    let anyActiveTick = false;
-    for (const node of Array.from(nodes)) {
-      const startedAt = elapsedTickStates.get(node);
-      const clock = startedAt == null ? null : node.querySelector<HTMLElement>('.stream-phase-elapsed');
-      if (clock && startedAt != null) {
-        anyActiveTick = true;
-        const elapsed = elapsedSince(startedAt);
-        if (clock.textContent !== elapsed) clock.textContent = elapsed;
-      }
-      const state = waitTickStates.get(node);
-      if (!state) continue;
-      const target = node.querySelector<HTMLElement>('.stream-phase-text');
-      if (!target) continue;
+function tickWaitNodes(doc: Document): boolean {
+  /* The WeakMap is not iterable; scan live nodes each second. There is at
+   * most one live-status block per active turn, so this stays trivial. */
+  const nodes = doc.querySelectorAll<HTMLElement>('.conversation-block--live-status');
+  if (nodes.length === 0) return false;
+  let anyActiveTick = false;
+  for (const node of Array.from(nodes)) {
+    const startedAt = elapsedTickStates.get(node);
+    const clock = startedAt == null ? null : node.querySelector<HTMLElement>('.stream-phase-elapsed');
+    if (clock && startedAt != null) {
       anyActiveTick = true;
-      const elapsed = state.anchor + Math.floor((Date.now() - state.at) / 1000);
-      const next = state.prefix + elapsed + state.suffix;
-      if (target.textContent !== next) target.textContent = next;
+      const elapsed = elapsedSince(startedAt);
+      if (clock.textContent !== elapsed) clock.textContent = elapsed;
     }
-    if (!anyActiveTick && waitTickTimer != null) {
-      clearInterval(waitTickTimer);
-      waitTickTimer = null;
-    }
-  }, 1000);
+    const state = waitTickStates.get(node);
+    if (!state) continue;
+    const target = node.querySelector<HTMLElement>('.stream-phase-text');
+    if (!target) continue;
+    anyActiveTick = true;
+    const elapsed = state.anchor + Math.floor((Date.now() - state.at) / 1000);
+    const next = state.prefix + elapsed + state.suffix;
+    if (target.textContent !== next) target.textContent = next;
+  }
+  return anyActiveTick;
+}
+
+function startWaitTickInterval(): void {
+  if (waitTickTimer != null) return;
+  waitTickTimer = setInterval(syncWaitTick, 1000);
   /* Do not keep the event loop alive just for the tick (browser no-op). */
   (waitTickTimer as unknown as { unref?: () => void }).unref?.();
+}
+
+function syncWaitTick(): void {
+  const doc = waitTickDoc;
+  if (!doc) {
+    teardownWaitTick();
+    return;
+  }
+  if (isWaitTickPaused(doc, waitTickObservingWorkspace)) {
+    stopWaitTickInterval();
+    if (!hasTrackedWaitTickNodes(doc)) teardownWaitTick();
+    return;
+  }
+  if (!tickWaitNodes(doc)) {
+    teardownWaitTick();
+    return;
+  }
+  startWaitTickInterval();
+}
+
+function ensureWaitTickWatcher(doc: Document): void {
+  if (waitTickWatchCleanup) return;
+  const view = doc.defaultView;
+  const onVisibility = (): void => { syncWaitTick(); };
+  const onPageHide = (event: PageTransitionEvent): void => {
+    if (!event.persisted) teardownWaitTick();
+  };
+  doc.addEventListener('visibilitychange', onVisibility);
+  view?.addEventListener('pagehide', onPageHide);
+  const ObserverCtor = view?.MutationObserver
+    ?? (typeof MutationObserver === 'function' ? MutationObserver : undefined);
+  let observer: MutationObserver | null = null;
+  if (typeof ObserverCtor === 'function') {
+    observer = new ObserverCtor(onVisibility);
+    if (doc.body) {
+      observer.observe(doc.body, {
+        attributes: true,
+        attributeFilter: ['data-workspace', 'data-conversation-dock'],
+      });
+    }
+    if (doc.documentElement) {
+      observer.observe(doc.documentElement, {
+        attributes: true,
+        attributeFilter: ['data-landing'],
+      });
+    }
+  }
+  waitTickObservingWorkspace = observer !== null;
+  waitTickWatchCleanup = () => {
+    doc.removeEventListener('visibilitychange', onVisibility);
+    view?.removeEventListener('pagehide', onPageHide);
+    observer?.disconnect();
+    waitTickObservingWorkspace = false;
+  };
+}
+
+function ensureWaitTickTimer(doc: Document): void {
+  if (waitTickDoc && waitTickDoc !== doc) teardownWaitTick();
+  waitTickDoc = doc;
+  ensureWaitTickWatcher(doc);
+  if (isWaitTickPaused(doc, waitTickObservingWorkspace)) {
+    stopWaitTickInterval();
+    return;
+  }
+  startWaitTickInterval();
 }
 
 export function renderLiveStatusBlock(
@@ -663,7 +770,7 @@ export function renderLiveStatusBlock(
         prefix: marked.slice(0, at),
         suffix: marked.slice(at + ELAPSED_MARKER.length),
       });
-      ensureWaitTickTimer();
+      ensureWaitTickTimer(document);
     } else {
       waitTickStates.delete(node);
     }
@@ -689,9 +796,13 @@ export function renderLiveStatusBlock(
     clock.textContent = elapsedSince(startedAt);
     textNode.appendChild(clock);
     elapsedTickStates.set(node, startedAt);
-    ensureWaitTickTimer();
+    ensureWaitTickTimer(document);
   } else {
     elapsedTickStates.delete(node);
+  }
+  if (waitTickDoc === document && !waitTickStates.has(node) && !elapsedTickStates.has(node)
+      && !hasTrackedWaitTickNodes(document)) {
+    teardownWaitTick();
   }
   const dots = document.createElement('span');
   dots.className = 'stream-phase-dots';

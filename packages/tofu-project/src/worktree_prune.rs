@@ -782,7 +782,7 @@ fn resolve_repo_roots(
     Ok((main_checkout, git_common_dir, entries))
 }
 
-fn current_caller_cwd() -> Option<PathBuf> {
+pub(crate) fn current_caller_cwd() -> Option<PathBuf> {
     if let Ok(cwd) = std::env::current_dir() {
         return Some(canonicalize_lossy(&cwd));
     }
@@ -825,7 +825,7 @@ fn active_cwd_reason(
     }
 }
 
-fn live_process_cwds() -> Result<Vec<PathBuf>, &'static str> {
+pub(crate) fn live_process_cwds() -> Result<Vec<PathBuf>, &'static str> {
     #[cfg(target_os = "linux")]
     {
         let mut cwds = Vec::new();
@@ -1553,9 +1553,9 @@ enum Classification {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct ExpectedWorktreeTarget<'a> {
-    branch_ref: Option<&'a str>,
-    detached_oid: Option<&'a str>,
+pub(crate) struct ExpectedWorktreeTarget<'a> {
+    pub(crate) branch_ref: Option<&'a str>,
+    pub(crate) detached_oid: Option<&'a str>,
 }
 
 impl ExpectedWorktreeTarget<'_> {
@@ -1569,22 +1569,22 @@ impl ExpectedWorktreeTarget<'_> {
     }
 }
 
-struct PreRemovalContext<'a> {
-    raw_path: &'a Path,
-    wt_real: &'a Path,
-    main_checkout: &'a Path,
-    git_common_dir: &'a Path,
-    required_root: Option<&'a Path>,
-    also_accept_candidate_ref: bool,
-    expected_target: Option<ExpectedWorktreeTarget<'a>>,
-    env: Option<&'a HashMap<String, String>>,
+pub(crate) struct PreRemovalContext<'a> {
+    pub(crate) raw_path: &'a Path,
+    pub(crate) wt_real: &'a Path,
+    pub(crate) main_checkout: &'a Path,
+    pub(crate) git_common_dir: &'a Path,
+    pub(crate) required_root: Option<&'a Path>,
+    pub(crate) also_accept_candidate_ref: bool,
+    pub(crate) expected_target: Option<ExpectedWorktreeTarget<'a>>,
+    pub(crate) env: Option<&'a HashMap<String, String>>,
 }
 
 struct VerifiedWorktreeState {
     branch: Option<String>,
 }
 
-enum LinkedWorktreeRemoval {
+pub(crate) enum LinkedWorktreeRemoval {
     Removed {
         reclaimed_target_bytes: u64,
         verified_branch: Option<String>,
@@ -1697,7 +1697,7 @@ where
     recheck_worktree_metadata_and_activity(ctx, caller_cwd, proc_cwds_provider)
 }
 
-fn reclaim_verified_linked_worktree<F>(
+pub(crate) fn reclaim_verified_linked_worktree<F>(
     ctx: &PreRemovalContext<'_>,
     caller_cwd: Option<&Path>,
     proc_cwds_provider: &mut F,

@@ -57,6 +57,7 @@ function makeSyntheticCheckout(root) {
     "desktop/tofu.desktop",
     "desktop/install-linux.sh",
     "desktop/windows/README-Windows.txt",
+    "desktop/windows/Tofu.iss",
     "desktop/windows/Create-Tofu-Shortcut.ps1",
   ]) {
     fs.copyFileSync(path.join(REPO_ROOT, rel), path.join(root, rel));
@@ -308,7 +309,7 @@ test("stage_native_bundle.sh deduplicates Windows .exe aliases and preserves Lin
   }
 });
 
-test("build_desktop_bundle.sh emits zero-duplicate Windows ZIP and valid Linux tarball", () => {
+test("build_desktop_bundle.sh builds a Windows installer, deduplicated portable ZIP and Linux tarball", () => {
   const work = fs.mkdtempSync(path.join(os.tmpdir(), "tofu-bundle-pkg-"));
   try {
     const repo = path.join(work, "repo");
@@ -367,8 +368,38 @@ fs.writeFileSync(sha, digest + "  " + name + "\\n");
       { mode: 0o755 },
     );
 
+    const setupOut = path.join(work, "setup output");
+    // Exercise the Windows compiler boundary separately from the portable ZIP.
+    fs.writeFileSync(path.join(shimDir, "ISCC.exe"), `#!/usr/bin/env node
+const fs = require("node:fs");
+const path = require("node:path");
+const args = process.argv.slice(2);
+const opt = prefix => args.find(arg => arg.startsWith(prefix)).slice(prefix.length);
+if (!fs.existsSync(args.at(-1))) process.exit(2);
+const stage = opt("/DStageDir=");
+if (!fs.existsSync(path.join(stage, ".tofu-prebuilt")) || !fs.existsSync(path.join(stage, "bin/tofu-fabric.exe"))) process.exit(3);
+if (opt("/DAppVersion=") !== "0.20.0" || opt("/DTargetArch=") !== "x64compatible") process.exit(4);
+fs.copyFileSync(path.join(stage, "Tofu.exe"), path.join(opt("/O"), opt("/F") + ".exe"));
+`, { mode: 0o755 });
+    const setupArgs = [buildScript, "--skip-build", "--bin-dir", winBins, "--out", setupOut];
+    const options = { env: { ...process.env, PATH: shimDir + ":" + process.env.PATH } };
+    execFileSync("bash", setupArgs, options);
+    const setup = path.join(setupOut, "Tofu-0.20.0-windows-x86_64.exe");
+    assert.ok(fs.existsSync(setup));
+    assert.ok(!fs.existsSync(setup.replace(/\.exe$/, ".zip")));
+    const meta = JSON.parse(fs.readFileSync(setup + ".attestation.json", "utf8"));
+    assert.equal(meta.filename, path.basename(setup));
+    assert.equal(meta.format, "exe");
+    assert.equal(meta.runtime_kind, "rust-native");
+    assert.equal(meta.sha256, sha256File(setup));
+    assert.equal(meta.size, fs.statSync(setup).size);
+    assert.equal(fs.readFileSync(setup + ".sha256", "utf8").trim(), meta.sha256 + "  " + meta.filename);
+    fs.writeFileSync(path.join(shimDir, "ISCC.exe"), "#!/usr/bin/env bash\nexit 1\n");
+    assert.notEqual(spawnSync("bash", setupArgs, options).status, 0);
+    assert.ok(!fs.existsSync(setup + ".attestation.json"));
+
     const winOut = path.join(work, "win-out");
-    execFileSync("bash", [buildScript, "--skip-build", "--bin-dir", winBins, "--out", winOut], {
+    execFileSync("bash", [buildScript, "--portable-zip", "--skip-build", "--bin-dir", winBins, "--out", winOut], {
       env: { ...process.env, PATH: `${shimDir}:${process.env.PATH}` },
     });
 
@@ -459,7 +490,7 @@ fs.writeFileSync(sha, digest + "  " + name + "\\n");
       writeFakeBin(winBinsMulticall, `${name}.exe`, Math.min(sz, 4096), name, false);
     }
     const winOutMulticall = path.join(work, "win-out-multicall");
-    execFileSync("bash", [buildScript, "--skip-build", "--bin-dir", winBinsMulticall, "--out", winOutMulticall], {
+    execFileSync("bash", [buildScript, "--portable-zip", "--skip-build", "--bin-dir", winBinsMulticall, "--out", winOutMulticall], {
       env: { ...process.env, PATH: `${shimDir}:${process.env.PATH}` },
     });
     const unpackedMulticall = path.join(work, "unpacked-multicall");

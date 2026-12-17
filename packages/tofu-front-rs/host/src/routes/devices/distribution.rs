@@ -19,6 +19,13 @@ pub(super) const RUNTIME_KIND_RUST_NATIVE: &str = "rust-native";
 pub(super) fn builder_attestation(path: &Path, bundle: &str) -> Option<Value> {
     let raw = super::desktop_release::read_bounded_dist_json(path).ok()?;
     let entry: Value = serde_json::from_slice(&raw).ok()?;
+    check_builder_entry(&entry, bundle)?;
+    Some(entry)
+}
+
+// An explicit manifest can pin a digest, but cannot turn an old EXE into
+// a native setup program by adding only a runtime_kind field.
+fn check_builder_entry(entry: &Value, bundle: &str) -> Option<()> {
     let version = entry["version"].as_str()?;
     parse_semver(version)?;
     let os = entry["os"].as_str()?;
@@ -36,7 +43,7 @@ pub(super) fn builder_attestation(path: &Path, bundle: &str) -> Option<Value> {
         && tree.len() == 12
         && tree.bytes().all(|b| b.is_ascii_hexdigit())
         && bundle == format!("Tofu-{version}-{os}-{arch}.{format}"))
-    .then_some(entry)
+    .then_some(())
 }
 
 #[derive(Clone, Debug)]
@@ -90,6 +97,8 @@ fn infer_supported_format(filename: &str) -> Option<&'static str> {
     let lower = filename.to_ascii_lowercase();
     if lower.ends_with(".tar.gz") {
         Some("tar.gz")
+    } else if lower.ends_with(".exe") {
+        Some("exe")
     } else if lower.ends_with(".zip") {
         Some("zip")
     } else if lower.ends_with(".dmg") {
@@ -104,7 +113,7 @@ fn infer_supported_format(filename: &str) -> Option<&'static str> {
 fn format_allowed_for_os(os: &str, format: &str) -> bool {
     matches!(
         (os, format),
-        ("windows", "zip") | ("macos", "dmg") | ("linux", "tar.gz" | "deb")
+        ("windows", "exe" | "zip") | ("macos", "dmg") | ("linux", "tar.gz" | "deb")
     )
 }
 
@@ -124,6 +133,28 @@ fn validate_archive_magic(path: &Path, format: &str, size: u64) -> bool {
     let mut header = [0u8; 8];
     let read_len = file.read(&mut header).unwrap_or(0);
     match format {
+        "exe" if header.starts_with(b"MZ") => {
+            // IMAGE_DOS_HEADER.e_lfanew locates the PE signature. The setup
+            // loader can be PE32 even when the installed payload is PE32+.
+            let mut offset = [0; 4];
+            if file.seek(SeekFrom::Start(0x3c)).is_err() || file.read_exact(&mut offset).is_err() {
+                return false;
+            }
+            let pe = u64::from(u32::from_le_bytes(offset));
+            let mut coff = [0; 26];
+            if pe < 0x40
+                || file.seek(SeekFrom::Start(pe)).is_err()
+                || file.read_exact(&mut coff).is_err()
+            {
+                return false;
+            }
+            let optional_size = u16::from_le_bytes([coff[20], coff[21]]);
+            let flags = u16::from_le_bytes([coff[22], coff[23]]);
+            &coff[..4] == b"PE\0\0"
+                && flags & 0x2002 == 0x0002 // executable, not a DLL
+                && optional_size >= 2 && pe + 24 + u64::from(optional_size) <= size
+                && matches!(u16::from_le_bytes([coff[24], coff[25]]), 0x10b | 0x20b)
+        }
         "zip" => read_len >= 4 && (&header[..4] == b"PK\x03\x04" || &header[..4] == b"PK\x05\x06"),
         "tar.gz" => read_len >= 2 && header[0] == 0x1f && header[1] == 0x8b,
         "deb" => read_len >= 8 && &header[..8] == b"!<arch>\n",
@@ -206,30 +237,23 @@ pub(super) fn validate_manifest_artifact(
     };
 
     let lower_name = filename.to_ascii_lowercase();
-    let is_legacy_exe = lower_name.ends_with(".exe");
-    let runtime_kind = entry
-        .get("runtime_kind")
-        .and_then(Value::as_str)
-        .map(str::trim);
-    if runtime_kind != Some(RUNTIME_KIND_RUST_NATIVE) {
+    if lower_name.ends_with(".exe") && check_builder_entry(entry, filename).is_none() {
         return Err(ArtifactRejection {
-            code: if is_legacy_exe {
-                "legacy_pre_rust_installer"
-            } else {
-                "unattested_runtime"
-            },
+            code: "legacy_pre_rust_installer",
+            legacy: true,
+        });
+    }
+    if entry["runtime_kind"].as_str().map(str::trim) != Some(RUNTIME_KIND_RUST_NATIVE) {
+        return Err(ArtifactRejection {
+            code: "unattested_runtime",
             legacy: true,
         });
     }
 
     let Some(inferred_format) = infer_supported_format(filename) else {
         return Err(ArtifactRejection {
-            code: if is_legacy_exe {
-                "legacy_pre_rust_installer"
-            } else {
-                "unsupported_format"
-            },
-            legacy: is_legacy_exe,
+            code: "unsupported_format",
+            legacy: false,
         });
     };
     if let Some(declared_format) = entry.get("format").and_then(Value::as_str) {

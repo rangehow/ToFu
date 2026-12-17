@@ -125,9 +125,17 @@ pub(super) fn load_desktop_dist_manifest(dist_dir: &Path) -> Map<String, Value> 
     manifest
 }
 
+fn expected_build_format(os: &str) -> &'static str {
+    if os == "windows" {
+        "exe"
+    } else {
+        "tar.gz"
+    }
+}
+
 fn build_execution_note(os: &str) -> &'static str {
     if os == "windows" {
-        "tofu-server does not compile Windows binaries in-process; build the native Rust portable ZIP via GitHub Actions (.github/workflows/desktop.yml) or scripts/build_desktop_bundle.sh on Windows."
+        "tofu-server does not compile Windows binaries in-process; build the native Windows EXE installer via GitHub Actions (.github/workflows/desktop.yml) or scripts/build_desktop_bundle.sh on Windows."
     } else {
         "tofu-server does not build desktop bundles in-process; run scripts/build_desktop_bundle.sh on this host or GitHub Actions (.github/workflows/desktop.yml) to produce an attested native Rust bundle."
     }
@@ -152,7 +160,7 @@ fn desktop_builder_unavailable_problem(
     );
     extensions.insert(
         "expected_format".to_owned(),
-        json!(if os == "windows" { "zip" } else { "tar.gz" }),
+        json!(expected_build_format(os)),
     );
     v4_problem_with_extensions(
         method,
@@ -175,7 +183,7 @@ fn enrich_build_descriptor(mut value: Value, os: &str) -> Value {
         obj.entry("runtime_kind".to_owned())
             .or_insert_with(|| json!(distribution::RUNTIME_KIND_RUST_NATIVE));
         obj.entry("expected_format".to_owned())
-            .or_insert_with(|| json!(if os == "windows" { "zip" } else { "tar.gz" }));
+            .or_insert_with(|| json!(expected_build_format(os)));
         if obj.get("state").and_then(Value::as_str) == Some("queued") {
             obj.entry("note".to_owned())
                 .or_insert_with(|| json!(build_execution_note(os)));
@@ -789,7 +797,7 @@ mod tests {
 
     #[tokio::test]
     async fn builder_unavailable_problem_is_501_with_truthful_extensions() {
-        for (os, expected_fmt) in [("windows", "zip"), ("linux", "tar.gz")] {
+        for (os, expected_fmt) in [("windows", "exe"), ("linux", "tar.gz")] {
             let resp = desktop_builder_unavailable_problem(
                 &Method::POST,
                 os,
@@ -833,7 +841,7 @@ mod tests {
         assert_eq!(enriched["state"], "idle");
         assert_eq!(enriched["execution_mode"], "external_workflow");
         assert_eq!(enriched["in_process_builder"], false);
-        assert_eq!(enriched["expected_format"], "zip");
+        assert_eq!(enriched["expected_format"], "exe");
         assert!(enriched.get("note").is_none());
     }
 

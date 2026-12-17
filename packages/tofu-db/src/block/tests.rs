@@ -294,6 +294,41 @@ fn interleaved_history_chunks_share_the_byte_budget_and_recheck_the_source() {
 }
 
 #[test]
+fn loose_encoding_preserves_every_frame_and_falls_back_on_expansion() {
+    // Exercise a full incompressible frame, a compressible one and a short
+    // tail. The first frame may expand even when the block as a whole wins.
+    let mut noise = vec![0; V2_CHUNK_BYTES];
+    blake3::Hasher::new().finalize_xof().fill(&mut noise);
+    let mut mixed = noise.clone();
+    mixed.resize(V2_CHUNK_BYTES * 2, 0);
+    mixed.extend_from_slice(b"partial frame");
+    for (payload, version) in [(&mixed, COMPRESSED_BLOCK_VERSION), (&noise, FORMAT_VERSION)] {
+        let id = BlockId::for_payload(payload);
+        let mut expected = MAGIC.to_vec();
+        expected.extend_from_slice(&version.to_le_bytes());
+        expected.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        if version == FORMAT_VERSION {
+            expected.extend_from_slice(payload);
+        } else {
+            let count = payload.len().div_ceil(V2_CHUNK_BYTES);
+            expected.extend_from_slice(&(count as u32).to_le_bytes());
+            let mut ends = Vec::new();
+            let mut encoder = zstd::bulk::Compressor::new(1).unwrap();
+            for frame in payload.chunks(V2_CHUNK_BYTES) {
+                expected.extend_from_slice(&encoder.compress(frame).unwrap());
+                ends.push((expected.len() - V2_HEADER_BYTES) as u32);
+            }
+            for end in ends {
+                expected.extend_from_slice(&end.to_le_bytes());
+            }
+        }
+        expected.extend_from_slice(&crc32c::crc32c(&expected).to_le_bytes());
+        expected.extend_from_slice(&id.0);
+        assert_eq!(encoded_block(id, payload).unwrap(), expected);
+    }
+}
+
+#[test]
 fn seekable_v2_loose_block_compresses_history_source_and_supports_random_access() {
     let directory = tempfile::tempdir().unwrap();
     let store = BlockStore::initialize(directory.path()).unwrap();

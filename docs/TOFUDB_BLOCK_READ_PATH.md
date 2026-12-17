@@ -61,7 +61,7 @@ payload still checks its offset/length bound and exact content ID. Truncation,
 read errors and corruption invalidate the cached source handle; routing still
 verifies published source membership and alternative-copy fallback.
 
-Loose blocks at or above 4 KiB may be written as `TDBBLK01` version 2 seekable
+Eligible loose blocks may be written as `TDBBLK01` version 2 seekable
 64 KiB chunked Zstd files with a trailing seek table, and packed payload
 segments as `TDBSEG01` version 2 with per-entry Zstd level-1 compression
 (bit 31 length flag, skipping already-compressed `TDBHLP01` and nested
@@ -69,6 +69,16 @@ segments as `TDBSEG01` version 2 with per-entry Zstd level-1 compression
 random sub-range reads by decompressing only the intersecting 64 KiB chunk(s)
 while keeping exact BLAKE3/CRC32C verification and full backward compatibility
 with v1 loose blocks and v1 payload segments.
+
+Building a vector per compressed frame and then copying the combined frames
+into a second file buffer doubled the live compressed bytes during publication.
+The encoder now reserves the sum of Zstd's frame bounds plus the exact
+format overhead and writes each frame directly after the previous one.
+Each seek offset remains relative to the frame area. Testing individual
+frames for expansion would discard blocks with a compressible suffix.
+Only when the accumulated bytes plus the full table already reach the v1
+size, or compression fails, does the writer reuse the allocation for v1.
+Both layouts use the same final CRC and content-ID footer.
 
 Consecutive tree pages can point into interleaved regions of the same history
 source. Ordinary reads share decompressed v2 chunks under the existing block

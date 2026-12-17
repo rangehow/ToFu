@@ -2090,7 +2090,7 @@ fn decompress_block_chunk(compressed: &[u8], expected_len: usize) -> io::Result<
     Ok(decompressed)
 }
 
-fn try_encode_v2_seekable_block(id: BlockId, payload: &[u8]) -> Option<Vec<u8>> {
+fn try_encode_v2_seekable_block(payload: &[u8], bytes: &mut Vec<u8>) -> Option<()> {
     let should_compress = (payload.starts_with(b"TDBHIS01") && payload.len() >= 256)
         || (payload.len() >= V2_CHUNK_BYTES
             && !payload.starts_with(b"TDBHLP01")
@@ -2099,40 +2099,41 @@ fn try_encode_v2_seekable_block(id: BlockId, payload: &[u8]) -> Option<Vec<u8>> 
         return None;
     }
     let chunk_count = payload.len().div_ceil(V2_CHUNK_BYTES);
-    let mut comp_buf = Vec::with_capacity(payload.len() / 2);
+    let frame_bytes: usize = payload
+        .chunks(V2_CHUNK_BYTES)
+        .map(|chunk| zstd::zstd_safe::compress_bound(chunk.len()))
+        .sum();
+    let table_bytes = chunk_count * size_of::<u32>();
+    bytes.reserve_exact(V2_HEADER_BYTES + frame_bytes + table_bytes + FOOTER_BYTES);
+    bytes.extend_from_slice(MAGIC);
+    bytes.extend_from_slice(&COMPRESSED_BLOCK_VERSION.to_le_bytes());
+    bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(&(chunk_count as u32).to_le_bytes());
     let mut chunk_ends = Vec::with_capacity(chunk_count);
-    let ok = BLOCK_COMPRESSOR.with(|cell| {
+    BLOCK_COMPRESSOR.with(|cell| {
         let mut slot = cell.borrow_mut();
         if slot.is_none() {
             *slot = zstd::bulk::Compressor::new(1).ok();
         }
         let comp = slot.as_mut()?;
         for chunk in payload.chunks(V2_CHUNK_BYTES) {
-            let compressed = comp.compress(chunk).ok()?;
-            comp_buf.extend_from_slice(&compressed);
-            chunk_ends.push(u32::try_from(comp_buf.len()).ok()?);
+            // Cursor exposes only the unfilled tail of the final file
+            // allocation, including room for a frame that expands.
+            let start = bytes.len();
+            let mut output = io::Cursor::new(&mut *bytes);
+            output.set_position(start as u64);
+            comp.compress_to_buffer(chunk, &mut output).ok()?;
+            if bytes.len() + table_bytes >= HEADER_BYTES + payload.len() {
+                return None;
+            }
+            chunk_ends.push(u32::try_from(bytes.len() - V2_HEADER_BYTES).ok()?);
         }
         Some(())
-    });
-    ok?;
-    let v2_total = V2_HEADER_BYTES + comp_buf.len() + chunk_count * 4 + FOOTER_BYTES;
-    let v1_total = HEADER_BYTES + payload.len() + FOOTER_BYTES;
-    if v2_total >= v1_total {
-        return None;
-    }
-    let mut bytes = Vec::with_capacity(v2_total);
-    bytes.extend_from_slice(MAGIC);
-    bytes.extend_from_slice(&COMPRESSED_BLOCK_VERSION.to_le_bytes());
-    bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-    bytes.extend_from_slice(&(chunk_count as u32).to_le_bytes());
-    bytes.extend_from_slice(&comp_buf);
+    })?;
     for end in chunk_ends {
         bytes.extend_from_slice(&end.to_le_bytes());
     }
-    let crc = crc32c::crc32c(&bytes);
-    bytes.extend_from_slice(&crc.to_le_bytes());
-    bytes.extend_from_slice(&id.0);
-    Some(bytes)
+    Some(())
 }
 
 fn encoded_block(id: BlockId, payload: &[u8]) -> io::Result<Vec<u8>> {
@@ -2142,20 +2143,21 @@ fn encoded_block(id: BlockId, payload: &[u8]) -> io::Result<Vec<u8>> {
             "block exceeds 4 MiB",
         ));
     }
-    if let Some(compressed) = try_encode_v2_seekable_block(id, payload) {
-        return Ok(compressed);
+    let mut bytes = Vec::new();
+    if try_encode_v2_seekable_block(payload, &mut bytes).is_none() {
+        // Reuse the attempted v2 allocation on expansion or encoder error.
+        bytes.clear();
+        bytes.reserve_exact(HEADER_BYTES + payload.len() + FOOTER_BYTES);
+        bytes.extend_from_slice(MAGIC);
+        bytes.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
+        bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(payload);
     }
-    let mut bytes = Vec::with_capacity(HEADER_BYTES + payload.len() + FOOTER_BYTES);
-    bytes.extend_from_slice(MAGIC);
-    bytes.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
-    bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-    bytes.extend_from_slice(payload);
     let crc = crc32c::crc32c(&bytes);
     bytes.extend_from_slice(&crc.to_le_bytes());
     bytes.extend_from_slice(&id.0);
     Ok(bytes)
 }
-
 /// Staged-payload snapshot for checkpoint materialization: every staged
 /// payload paired with its block ID, plus the fsync-only recovery marks.
 type PendingCheckpointSnapshot = (Vec<(BlockId, Arc<Vec<u8>>)>, Vec<BlockId>);

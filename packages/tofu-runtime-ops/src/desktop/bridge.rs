@@ -31,18 +31,24 @@ pub const OP_NAMES: &[&str] = &[
     "desktop_bridge_settle_lost_claims_plan",
 ];
 
-fn protocol_features() -> &'static Map<String, Value> {
-    static FEATURES: OnceLock<Map<String, Value>> = OnceLock::new();
-    FEATURES.get_or_init(|| {
+fn registration_properties() -> &'static Map<String, Value> {
+    static PROPERTIES: OnceLock<Map<String, Value>> = OnceLock::new();
+    PROPERTIES.get_or_init(|| {
         let contract: Value = serde_json::from_str(include_str!(
             "../../../../contracts/desktop_bridge_v3.schema.json"
         ))
         .expect("desktop bridge contract is valid JSON");
-        contract["$defs"]["AgentRegistration"]["properties"]["protocol_features"]["properties"]
+        contract["$defs"]["AgentRegistration"]["properties"]
             .as_object()
-            .expect("desktop bridge contract declares protocol features")
+            .expect("desktop bridge contract declares agent registration properties")
             .clone()
     })
+}
+
+fn protocol_features() -> &'static Map<String, Value> {
+    registration_properties()["protocol_features"]["properties"]
+        .as_object()
+        .expect("desktop bridge contract declares protocol features")
 }
 
 pub use tofu_contracts::desktop_device_waits::fold_selector as py_casefold;
@@ -977,6 +983,12 @@ fn register_agent_merge(payload: &Value) -> OpsResult<Value> {
         Some("server") => Value::String("server".into()),
         _ => prev.get("kind").cloned().unwrap_or(Value::Null),
     };
+    let route = meta.get("route").filter(|route| {
+        registration_properties()["route"]["enum"]
+            .as_array()
+            .expect("desktop bridge contract declares route values")
+            .contains(route)
+    });
     let registered_at = prev
         .get("registered_at")
         .and_then(Value::as_f64)
@@ -999,6 +1011,7 @@ fn register_agent_merge(payload: &Value) -> OpsResult<Value> {
         "share_roots": share_roots,
         "system": system,
         "kind": kind,
+        "route": route,
         "user_id": owner,
         "key_id": key_id,
         "registered_at": registered_at,

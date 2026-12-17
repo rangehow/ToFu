@@ -294,6 +294,20 @@ remote-worktree UX but cannot weaken bridge authority.
 
 ## Client execution and connection lifecycle
 
+The Resource Center surfaces recovery beside the connection status in a paired
+device's drawer. For a temporarily offline node, start its app or node process
+and check its saved Home connection. The drawer offers **Connect through this
+tab** when its last route used the browser relay. A current registry read shows
+when the device reconnects, needs confirmation, reports an identity conflict,
+or has been removed. For a removed device, **Pair device again** opens the
+pairing wizard. When the registry read is stale, the drawer offers a refresh
+and waits for current evidence before showing re-pairing controls. These
+actions reuse the existing relay and pairing flows.
+The Home keeps each admitted poll's contract-validated route in the same
+in-memory bridge record as its heartbeat. The registry includes the last
+route when that heartbeat expires. Revocation or a Home restart clears the
+record, and the next admitted poll supplies the current route.
+
 `packages/tofu-node/` owns link start/stop/restart: the native desktop app (`tofu-cli` launcher plus this tray) and the headless CLI (`tofu node [--join <link>]`) keep one polling worker per joined server, plus a local link with the process capability to the packaged app's own server. Remote links get status, route repair over the attachment's own candidate routes and a per-link browser relay (its origin gate admits only that server, so a signed-in page finds exactly its own relay); the local link never discovers remote destinations. A worker alive after the stop join stays tracked. A Tofu `401` on a remote link means its credential was revoked: the link stops and the attachment is marked `revoked` until the owner joins again.
 
 Rejoining an already-running server replaces only that attachment's worker;

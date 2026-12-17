@@ -183,6 +183,11 @@ mod tests {
             operation: &str,
             payload: &Map<String, Value>,
         ) -> Result<Value, RouteStorageError> {
+            let picked_credential = *self.key.lock().unwrap();
+            if operation == "credential.list" {
+                assert_eq!(payload["owner_user_id"], 1);
+                return Ok(json!([{"id": picked_credential, "scopes": ["agents:bridge"]}]));
+            }
             assert_eq!(payload["user_id"], 1);
             if operation == "conversation.get" {
                 assert_eq!(payload["derive_messages"], false);
@@ -191,12 +196,16 @@ mod tests {
                     "desktopControlEnabled":payload["conv_id"]!="legacy"
                 }}}));
             }
+            let node = json!({"version":1,"owner":1,"nodeId":"gpu-01","state":"active",
+                "credentialId": picked_credential,"name":"GPU","kind":"computer"});
+            if operation == "record.list" {
+                assert_eq!(payload["namespace"], super::super::NODE_REGISTRY_NAMESPACE);
+                return Ok(json!([{"key":"1:gpu-01","version":1,"value":node}]));
+            }
             assert_eq!(operation, "record.get");
             match payload["namespace"].as_str().unwrap() {
                 super::super::NODE_REGISTRY_NAMESPACE => Ok(json!({
-                    "version": 1,
-                    "value": {"version":1,"owner":1,"nodeId":"gpu-01","state":"active",
-                        "credentialId": *self.key.lock().unwrap(),"name":"GPU","kind":"computer"}
+                    "version": 1, "value": node
                 })),
                 super::super::DEVICE_POLICY_NAMESPACE => {
                     let mut policy = super::super::empty_policy_record(1);
@@ -272,6 +281,48 @@ mod tests {
             String::from_utf8_lossy(&bytes)
         );
         serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn offline_pairing_keeps_its_last_route_and_refreshes_it_on_reconnect() {
+        let routes = NativeRoutes::with_store(Arc::new(PollStore {
+            key: Mutex::new("key-1"),
+            gui: false.into(),
+        }));
+        let principal = principal("key-1", "tenant-1");
+        let register = |route, at| {
+            let frame = json!({
+                "agent_id": "gpu-01", "protocol_version": 3, "execution_slots": 0,
+                "active_command_ids": [], "route": route,
+            });
+            let routes = &routes;
+            let principal = &principal;
+            async move {
+                poll_device(
+                    routes,
+                    principal,
+                    frame.as_object().unwrap(),
+                    Some((&[], &[])),
+                    at,
+                )
+                .await
+                .unwrap();
+            }
+        };
+        let presence = || super::super::read_desktop_presence(&routes, 1, "tenant-1");
+        let now = now_seconds();
+        register(
+            "browser_relay",
+            now - crate::desktop_domain::config::connected_window_s() - 1.0,
+        )
+        .await;
+        let offline = presence().await.unwrap();
+        assert_eq!(offline.nodes[0]["online"], false);
+        assert_eq!(offline.nodes[0]["route"], "browser_relay");
+        register("direct", now).await;
+        let online = presence().await.unwrap();
+        assert_eq!(online.nodes[0]["online"], true);
+        assert_eq!(online.nodes[0]["route"], "direct");
     }
 
     #[tokio::test]

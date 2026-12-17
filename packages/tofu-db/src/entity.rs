@@ -1216,6 +1216,8 @@ pub struct EntityTransaction {
     mounted_ranges: Vec<RangeMount>,
     staged_reference_blocks: Vec<BlockId>,
     writes: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+    overlay_delta_bytes: usize,
+    staged_deletes: usize,
     snapshot_pin: SnapshotPin,
 }
 
@@ -1233,8 +1235,8 @@ pub(crate) struct EntityCommitShape {
 }
 
 /// The EntityOverlay delta must fit the 256 KiB family inline bound
-/// alongside the envelope's other records. `overlay_delta_bytes` matches
-/// encode_overlay_delta byte for byte; the reserve leaves 64 KiB for
+/// alongside the envelope's other records. `overlay_delta_bytes` includes
+/// the existing extra u32 allowance per delete. The reserve leaves 64 KiB for
 /// receipt (≤7 KiB inline), outbox and stream records.
 fn delta_fits_overlay_envelope(delta_bytes: usize) -> bool {
     delta_bytes + OVERLAY_ENVELOPE_RESERVE_BYTES <= crate::transaction::MAX_INLINE_BYTES
@@ -1260,28 +1262,56 @@ impl EntityTransaction {
     }
 
     fn overlay_delta_fits_envelope(&self) -> bool {
-        delta_fits_overlay_envelope(self.overlay_delta_bytes())
+        delta_fits_overlay_envelope(self.overlay_delta_bytes)
     }
 
-    fn overlay_delta_bytes(&self) -> usize {
-        4 + self
-            .writes
-            .iter()
-            .map(|(key, value)| overlay_write_bytes(key.len(), value.as_ref().map(Vec::len)))
-            .sum::<usize>()
+    /// One entry lookup owns both admission and replacement. A failed pin
+    /// reservation cannot change the write set or its cached shape.
+    fn stage_write(&mut self, key: EntityKey, value: Option<Vec<u8>>) -> io::Result<()> {
+        use std::collections::btree_map::Entry;
+        if self.writes.len() == u32::MAX as usize && !self.writes.contains_key(&key.0) {
+            return Err(invalid_input(
+                "entity overlay write count exceeds its u32 representation",
+            ));
+        }
+        self.discard_point_read(key.encoded());
+        let entry = self.writes.entry(key.0);
+        let previous = match &entry {
+            Entry::Occupied(existing) => Some(existing.get()),
+            Entry::Vacant(_) => None,
+        };
+        let key = entry.key().as_slice();
+        let old_bytes = previous.map_or(0, |old| write_reservation_bytes(key, old.as_deref()));
+        let new_bytes = write_reservation_bytes(key, value.as_deref());
+        if new_bytes > old_bytes {
+            self.snapshot_pin
+                .reserve_transaction_bytes(new_bytes - old_bytes)?;
+        }
+        let previous_delta = previous.map_or(0, |old| {
+            overlay_write_bytes(key.len(), old.as_ref().map(Vec::len))
+        });
+        self.overlay_delta_bytes = self.overlay_delta_bytes - previous_delta
+            + overlay_write_bytes(key.len(), value.as_ref().map(Vec::len));
+        self.staged_deletes = self.staged_deletes - usize::from(matches!(previous, Some(None)))
+            + usize::from(value.is_none());
+        entry.insert_entry(value);
+        if old_bytes > new_bytes {
+            self.snapshot_pin
+                .release_transaction_bytes(old_bytes - new_bytes);
+        }
+        Ok(())
     }
 
     /// Delta bytes this transaction can still add and commit as one
     /// rebaseable overlay write instead of the structural tree path.
     pub(crate) fn overlay_delta_room(&self) -> usize {
         crate::transaction::MAX_INLINE_BYTES
-            .saturating_sub(OVERLAY_ENVELOPE_RESERVE_BYTES + self.overlay_delta_bytes())
+            .saturating_sub(OVERLAY_ENVELOPE_RESERVE_BYTES + self.overlay_delta_bytes)
     }
 
-    /// Read-only: the facts `prepare_commit` decides this commit's path from,
-    /// from one pass over the write set.
+    /// The admission facts maintained by `stage_write`.
     pub(crate) fn commit_shape(&self) -> EntityCommitShape {
-        let delta_bytes = self.overlay_delta_bytes();
+        let delta_bytes = self.overlay_delta_bytes;
         EntityCommitShape {
             writes: self.writes.len(),
             delta_bytes,
@@ -5961,6 +5991,8 @@ impl EntityDatabase {
             mounted_ranges: Vec::new(),
             staged_reference_blocks: Vec::new(),
             writes: BTreeMap::new(),
+            overlay_delta_bytes: size_of::<u32>(),
+            staged_deletes: 0,
             // Replica transactions lease the one root pin registered at
             // build; inline cache-only reads are bounded by the publication
             // read guard and need no registry lock; writer transactions
@@ -6651,28 +6683,7 @@ impl EntityDatabase {
                 "entity value exceeds 8 KiB; use a blob reference",
             ));
         }
-        if !transaction.writes.contains_key(&key.0)
-            && u32::try_from(transaction.writes.len()).is_ok_and(|count| count == u32::MAX)
-        {
-            return Err(invalid_input(
-                "entity overlay write count exceeds its u32 representation",
-            ));
-        }
-        transaction.discard_point_read(key.encoded());
-        let previous_bytes = transaction.writes.get(&key.0).map_or(0, |previous| {
-            write_reservation_bytes(&key.0, previous.as_deref())
-        });
-        let next_bytes = write_reservation_bytes(&key.0, Some(&value));
-        if next_bytes > previous_bytes {
-            transaction.reserve_transaction_bytes(next_bytes - previous_bytes)?;
-        }
-        transaction.writes.insert(key.0, Some(value));
-        if previous_bytes > next_bytes {
-            transaction
-                .snapshot_pin
-                .release_transaction_bytes(previous_bytes - next_bytes);
-        }
-        Ok(())
+        transaction.stage_write(key, Some(value))
     }
 
     pub fn delete(&self, transaction: &mut EntityTransaction, key: EntityKey) -> io::Result<()> {
@@ -6694,28 +6705,7 @@ impl EntityDatabase {
         {
             return Err(invalid_input("entity write overlaps a retired range"));
         }
-        if !transaction.writes.contains_key(&key.0)
-            && u32::try_from(transaction.writes.len()).is_ok_and(|count| count == u32::MAX)
-        {
-            return Err(invalid_input(
-                "entity overlay write count exceeds its u32 representation",
-            ));
-        }
-        transaction.discard_point_read(key.encoded());
-        let previous_bytes = transaction.writes.get(&key.0).map_or(0, |previous| {
-            write_reservation_bytes(&key.0, previous.as_deref())
-        });
-        let next_bytes = write_reservation_bytes(&key.0, None);
-        if next_bytes > previous_bytes {
-            transaction.reserve_transaction_bytes(next_bytes - previous_bytes)?;
-        }
-        transaction.writes.insert(key.0, None);
-        if previous_bytes > next_bytes {
-            transaction
-                .snapshot_pin
-                .release_transaction_bytes(previous_bytes - next_bytes);
-        }
-        Ok(())
+        transaction.stage_write(key, None)
     }
 
     pub fn retire_range(
@@ -6794,16 +6784,27 @@ impl EntityDatabase {
         let mut encoded = None;
         if self.overlay_enabled
             && transaction.has_plain_writes()
+            && transaction.staged_deletes == 0
+            && transaction.overlay_delta_bytes > PAGE_PACK_TARGET_BYTES
+            && transaction.overlay_delta_fits_envelope()
             && transaction.replacement_ranges.is_empty()
             && transaction.staged_reference_blocks.is_empty()
             && !self.overlay_drain.driver_alive()
             && transaction.snapshot == self.current_snapshot()
             && !self.overlay_has_entries()?
-            && transaction.overlay_delta_fits_envelope()
-            && transaction.writes.values().all(Option::is_some)
         {
             self.ensure_transaction_instance(&transaction)?;
-            let delta = crate::entity_overlay::encode_overlay_delta(&transaction.writes);
+            let raw = crate::entity_overlay::raw_overlay_delta(
+                &transaction.writes,
+                transaction.overlay_delta_bytes,
+            );
+            let skip =
+                crate::entity_overlay::compressed_delta_exceeds(&raw, PAGE_PACK_TARGET_BYTES);
+            let delta = if skip {
+                raw
+            } else {
+                crate::entity_overlay::finish_overlay_delta(raw)
+            };
             if delta.len() > PAGE_PACK_TARGET_BYTES {
                 let engine = self.writer_engine()?;
                 engine.require_write_admission()?;
@@ -6815,7 +6816,13 @@ impl EntityDatabase {
                     return self.publish_atomic_root_commit(Some(root), &ids, sequence);
                 }
             }
-            encoded = Some(delta);
+            // An overlap, mounted tree or unsplit leaf still needs the
+            // original compressed WAL representation.
+            encoded = Some(if skip {
+                crate::entity_overlay::finish_overlay_delta(delta)
+            } else {
+                delta
+            });
         }
         let prepared = self.prepare_commit(transaction)?;
         if let Some(overlay_record) = encoded.or_else(|| prepared.overlay_record()) {

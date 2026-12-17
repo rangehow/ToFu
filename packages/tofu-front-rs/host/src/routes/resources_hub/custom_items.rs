@@ -315,6 +315,13 @@ pub(super) async fn handle_create_item(
         Ok(v) => v,
         Err(msg) => return v4_bad_request(method, &msg, path, request_id),
     };
+    if let Some(raw_mount) = mount_path.as_deref() {
+        if let Err((status, code, msg)) =
+            cloud_ops::validate_local_mount_path(routes, principal, owner, raw_mount).await
+        {
+            return v4_problem_with_code(method, status, code, &msg, path, request_id);
+        }
+    }
     let region = match clean_optional_text(
         "region",
         payload.get("region").and_then(Value::as_str),
@@ -519,10 +526,18 @@ pub(super) async fn handle_patch_item(
         }
     }
     if payload.contains_key("mount_path") {
-        match clean_mount_path(payload.get("mount_path").and_then(Value::as_str)) {
-            Ok(v) => record.mount_path = v,
+        let cleaned = match clean_mount_path(payload.get("mount_path").and_then(Value::as_str)) {
+            Ok(v) => v,
             Err(msg) => return v4_bad_request(method, &msg, path, request_id),
+        };
+        if let Some(raw_mount) = cleaned.as_deref() {
+            if let Err((status, code, msg)) =
+                cloud_ops::validate_local_mount_path(routes, principal, owner, raw_mount).await
+            {
+                return v4_problem_with_code(method, status, code, &msg, path, request_id);
+            }
         }
+        record.mount_path = cleaned;
     }
     if payload.contains_key("region") {
         match clean_optional_text(
@@ -683,7 +698,7 @@ pub(super) async fn handle_probe_all(
         records.into_iter().filter(|(rec, _)| rec.enabled).collect();
     let futures: Vec<_> = enabled_records
         .iter()
-        .map(|(rec, _)| cloud_ops::probe_custom_record(routes, owner, rec))
+        .map(|(rec, _)| cloud_ops::probe_custom_record(routes, principal, owner, rec))
         .collect();
     let probes = futures_util::future::join_all(futures).await;
 
@@ -746,7 +761,7 @@ pub(super) async fn handle_probe_item(
         return v4_not_found(method, "Resource item not found.", path, request_id);
     };
 
-    let probe = cloud_ops::probe_custom_record(routes, owner, &record).await;
+    let probe = cloud_ops::probe_custom_record(routes, principal, owner, &record).await;
 
     record.last_probe = Some(probe.clone());
     record.updated_at_ms = now_millis();

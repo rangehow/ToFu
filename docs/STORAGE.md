@@ -50,6 +50,14 @@ execution host use the same configured `TOFUDB_OWNER_ID` for that check and
 for compatible legacy documents. A directly launched execution engine reads
 its owner from its connection document.
 
+External storage admission binds the connection-file path and the validated
+backend, owner and tenant. Replacing the endpoint or credentials at that
+path keeps the same admission. A scope change requires an explicit start
+or restart. The API and supervised execution hosts check the binding when
+opening the document, including after launch preparation. A recovery record
+written before scope binding cannot authorize automatic recovery of an
+external connection. An explicit start or restart records its current scope.
+
 In personal open mode backed by TofuDB, the HTTP auth gate binds its local
 administrator to the selected authority's owner. This allows the startup
 probe and the application to read owner-scoped records when the authority is

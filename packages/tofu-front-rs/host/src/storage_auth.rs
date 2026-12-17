@@ -363,6 +363,15 @@ impl Drop for InflightGuard {
 /// `ConversationSse` (read-only `turn.sync.changes`/`event.list`/`conversation_watch`)
 /// so the front door holds one session pool per host.
 pub fn open_storage_client(path: &Path, owner_id: u64) -> Result<Arc<StorageV2Client>, AuthError> {
+    open_storage_client_for_admission(path, owner_id, None)
+}
+
+/// Open the selected authority with an optional scope pinned by the manager.
+pub fn open_storage_client_for_admission(
+    path: &Path,
+    owner_id: u64,
+    admitted_scope: Option<&str>,
+) -> Result<Arc<StorageV2Client>, AuthError> {
     if path.as_os_str().is_empty() {
         return Err(AuthError::Connection("empty path".to_string()));
     }
@@ -371,8 +380,9 @@ pub fn open_storage_client(path: &Path, owner_id: u64) -> Result<Arc<StorageV2Cl
             "TOFUDB_OWNER_ID must be positive".to_string(),
         ));
     }
-    let config = tofu_storage_client::read_connection_file_for_owner(path, Some(owner_id))
-        .map_err(AuthError::Connection)?;
+    let config =
+        tofu_storage_client::read_admitted_connection_file(path, Some(owner_id), admitted_scope)
+            .map_err(AuthError::Connection)?;
     let client = Arc::new(
         StorageV2Client::new(config).map_err(|error| AuthError::Storage(error.code.clone()))?,
     );

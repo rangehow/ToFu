@@ -1,6 +1,5 @@
 //! Serving worker generation spawn.
 
-use super::storage_selection::configured_scope_id;
 use super::{merge, obj, value_text, Inner, LifecycleManager, Prepared, SpawnError};
 use crate::envpolicy;
 use crate::json::{Object, ObjectExt};
@@ -133,7 +132,7 @@ impl LifecycleManager {
         let data_dir = crate::resource_policy::persistent_data_path(&self.project, &env);
         Self::remember_replacement_data_directory(s, &data_dir);
         let storage_selection = match self
-            .prepare_storage_selection(&mut env, Self::storage_selection_for_recovery(s))
+            .verify_recovery_storage_selection(&mut env, Self::storage_selection_for_recovery(s))
         {
             Ok(selection) => selection,
             Err(error) => return self.refuse_recovery_storage_selection(s, source, &error),
@@ -143,20 +142,8 @@ impl LifecycleManager {
             &storage_selection.fingerprint,
             Some(storage_selection.local_lease),
         );
-        if prepared.is_none() {
-            if let Some(connection) = crate::resource_policy::configured_storage_connection(&env) {
-                let path = self.project.join(connection);
-                let validation = configured_scope_id(&env, "TOFUDB_OWNER_ID").and_then(|owner| {
-                    tofu_storage_client::validate_connection_file_for_owner(&path, owner)
-                });
-                if let Err(error) = validation {
-                    return self.refuse_recovery_storage_selection(
-                        s,
-                        source,
-                        &format!("external storage connection {}: {error}", path.display()),
-                    );
-                }
-            } else if let Err(error) = self.storage.check_cold_storage_authority(&env, &data_dir) {
+        if prepared.is_none() && storage_selection.local_lease {
+            if let Err(error) = self.storage.check_cold_storage_authority(&env, &data_dir) {
                 return self.refuse_recovery_storage_selection(s, source, &error);
             }
         }
@@ -231,7 +218,10 @@ impl LifecycleManager {
         }
         let retry_inputs = prepared.clone();
         let prepared = match prepared {
-            Some(prepared) => prepared,
+            Some(mut prepared) => {
+                prepared.environment = env;
+                prepared
+            }
             None => match self.prepare_resident_services(
                 &env,
                 execution_enabled,
@@ -471,6 +461,13 @@ mod tests {
     #[test]
     fn installer_storage_mismatch_leaves_the_supervisor_stopped() {
         let fx = ScratchManager::new("installer-storage-mismatch");
+        for connection in ["manager.json", "installer.json"] {
+            std::fs::write(
+                fx.dir.join(connection),
+                json!({"port": 18443, "ownerId": 1, "token": "a".repeat(32)}).to_string(),
+            )
+            .unwrap();
+        }
         std::fs::write(
             fx.dir.join(".env"),
             "TOFU_DATA_LAYOUT=intree\nTOFU_STORAGE_CONNECTION_FILE=manager.json\n",
@@ -508,22 +505,18 @@ mod tests {
         use std::process::{Command, Stdio};
 
         let fx = ScratchManager::new("installer-legacy-selection");
-        let connection = fx.dir.join("external.json");
         std::fs::write(
             fx.dir.join(".env"),
-            "TOFU_DATA_LAYOUT=intree\nTOFU_STORAGE_CONNECTION_FILE=external.json\n",
+            "TOFU_DATA_LAYOUT=intree\nTOFU_PERSONAL_STORAGE_BACKEND=tofudb\n",
         )
         .unwrap();
-        let mut environment = Env::from([(
-            "TOFU_STORAGE_CONNECTION_FILE".into(),
-            "external.json".into(),
-        )]);
+        let mut environment =
+            Env::from([("TOFU_PERSONAL_STORAGE_BACKEND".into(), "tofudb".into())]);
         let binding = crate::manager::bind_install_storage(&fx.dir, &mut environment).unwrap();
         let selection = select_storage(&fx.dir, &mut environment).unwrap();
-        let legacy = hex::encode(Sha256::digest(format!(
-            r#"{{"version":1,"backend":null,"connectionFile":{},"owner":1,"tenant":null}}"#,
-            json!(connection),
-        )));
+        let legacy = hex::encode(Sha256::digest(
+            br#"{"version":1,"backend":"tofudb","connectionFile":null,"owner":1,"tenant":1}"#,
+        ));
         assert_ne!(selection.fingerprint, legacy);
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -657,6 +650,169 @@ mod tests {
         assert!(
             result.str_of("message").contains("missing-server"),
             "{result:?}"
+        );
+    }
+
+    #[test]
+    fn external_storage_selection_binds_scope_across_document_refreshes() {
+        use crate::manager::storage_selection::select_storage;
+
+        let project = ScratchManager::new("external-scope");
+        let path = project.dir.as_path().join("authority.json");
+        let selection = |document: Value| {
+            std::fs::write(&path, document.to_string()).unwrap();
+            let mut environment = Env::from([
+                (
+                    "TOFU_STORAGE_CONNECTION_FILE".into(),
+                    "authority.json".into(),
+                ),
+                ("TOFUDB_OWNER_ID".into(), "7".into()),
+            ]);
+            select_storage(project.dir.as_path(), &mut environment)
+                .unwrap()
+                .fingerprint
+        };
+        let admitted = selection(json!({
+            "port": 18443, "tenantId": 1, "token": "a".repeat(32),
+        }));
+        let refreshed = selection(json!({
+            "host": "::1", "port": 18444, "owner_user_id": 7, "tenant_id": 1,
+            "backend": "tofudb", "protocol": "storage.v2", "token": "b".repeat(32),
+        }));
+        assert_eq!(refreshed, admitted);
+
+        let changed_tenant = selection(json!({
+            "port": 18444, "ownerId": 7, "tenantId": 2, "token": "b".repeat(32),
+        }));
+        assert_ne!(changed_tenant, admitted, "external tenant changed");
+
+        let without_tenant = selection(json!({
+            "port": 18444, "ownerId": 7, "token": "b".repeat(32),
+        }));
+        let changed_backend = selection(json!({
+            "port": 18444, "ownerId": 7,
+            "backend": "sqlite", "protocol": "storage.v1", "token": "b".repeat(32),
+        }));
+        assert_ne!(changed_backend, without_tenant, "external backend changed");
+    }
+
+    #[test]
+    fn recovery_rejects_a_changed_external_scope_after_manager_reload() {
+        let project = ScratchManager::new("recover-external-scope");
+        std::fs::write(
+            project.dir.join(".env"),
+            format!(
+                "TOFU_DATA_LAYOUT=intree\nTOFU_PROCESS_ROLE=api\nTOFUDB_OWNER_ID=7\nTOFU_STORAGE_CONNECTION_FILE=authority.json\nTOFU_SERVER_BINARY={}\n",
+                project.dir.join("missing-server").display(),
+            ),
+        )
+        .unwrap();
+        let write_connection = |tenant, port, token: &str| {
+            std::fs::write(
+                project.dir.join("authority.json"),
+                json!({"port": port, "tenantId": tenant, "token": token.repeat(32)}).to_string(),
+            )
+            .unwrap();
+        };
+        write_connection(1, 18443, "a");
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let initial = project.mgr.start(
+            None,
+            Some(&json!({"PORT": port.to_string()})),
+            "manual-start",
+            true,
+        );
+        assert!(
+            initial.str_of("message").contains("runtime preparation"),
+            "{initial:?}"
+        );
+        let fingerprint =
+            project.mgr.state_snapshot()["replacementRetry"]["storageSelectionSha256"].clone();
+        assert!(fingerprint
+            .as_str()
+            .is_some_and(crate::certification::is_sha256));
+
+        write_connection(2, 18444, "b");
+        let resumed = LifecycleManager::new(&project.dir, project.dir.clone()).unwrap();
+        let recovery = resumed.start(None, None, "automatic-recovery", false);
+        assert!(
+            recovery
+                .str_of("message")
+                .contains("storage authority selection changed"),
+            "{recovery:?}"
+        );
+        let parked = resumed.state_snapshot();
+        assert_eq!(parked["observed"], "conflict");
+        assert_eq!(parked["consecutiveFailures"], 0);
+        assert_eq!(
+            parked["replacementRetry"]["storageSelectionSha256"],
+            fingerprint
+        );
+
+        write_connection(1, 18445, "c");
+        let refreshed = resumed.start(None, None, "automatic-recovery", false);
+        assert!(
+            refreshed.str_of("message").contains("runtime preparation"),
+            "{refreshed:?}"
+        );
+        assert_eq!(
+            resumed.state_snapshot()["replacementRetry"]["storageSelectionSha256"],
+            fingerprint
+        );
+
+        write_connection(2, 18444, "b");
+        {
+            let mut state = resumed.lock();
+            let environment = resumed
+                .verified_recovery_worker_environment(&state)
+                .unwrap_err();
+            assert!(environment.contains("storage authority selection changed"));
+            let prepared = Prepared {
+                environment: Env::from([
+                    (
+                        "TOFU_STORAGE_CONNECTION_FILE".into(),
+                        "authority.json".into(),
+                    ),
+                    ("TOFUDB_OWNER_ID".into(), "7".into()),
+                ]),
+                storage_plan: None,
+                execution_plan: None,
+                server: None,
+                runtime: None,
+            };
+            let result = resumed.start_locked(
+                &mut state,
+                None,
+                None,
+                "prepared-restart",
+                true,
+                StartPreparation {
+                    prepared: Some(prepared),
+                    admitted_storage_selection: Some(&fingerprint),
+                    ..StartPreparation::default()
+                },
+            );
+            assert!(
+                result
+                    .str_of("message")
+                    .contains("storage authority selection changed"),
+                "{result:?}"
+            );
+            assert_eq!(
+                state.state["replacementRetry"]["storageSelectionSha256"],
+                fingerprint
+            );
+        }
+        let explicit = resumed.start(None, None, "manual-start", true);
+        assert!(
+            explicit.str_of("message").contains("runtime preparation"),
+            "{explicit:?}"
+        );
+        assert_ne!(
+            resumed.state_snapshot()["replacementRetry"]["storageSelectionSha256"],
+            fingerprint
         );
     }
 
@@ -1137,6 +1293,11 @@ mod tests {
     fn external_connection_start_ignores_local_lease_and_preserves_retry_identity() {
         let fx = ScratchManager::new("external-connection-local-lease");
         let original = fx.dir.join("original.json");
+        std::fs::write(
+            &original,
+            json!({"port": 18443, "ownerId": 1, "token": "a".repeat(32)}).to_string(),
+        )
+        .unwrap();
         let data = fx.dir.join("data");
         let lock_file = OpenOptions::new()
             .create(true)

@@ -25,6 +25,7 @@ use std::time::Instant;
 pub(super) struct StartPreparation<'a> {
     pub(super) prepared: Option<Prepared>,
     pub(super) installation_binding: Option<&'a str>,
+    pub(super) admitted_storage_selection: Option<&'a Value>,
 }
 
 struct BoundInstallLaunch {
@@ -133,6 +134,7 @@ impl LifecycleManager {
             StartPreparation {
                 prepared: None,
                 installation_binding: Some(installation_binding),
+                ..StartPreparation::default()
             },
         )
     }
@@ -352,10 +354,10 @@ impl LifecycleManager {
         if !launcher_alive {
             self.settle_departed_worker(s);
         }
-        if explicit {
-            Self::clear_failure_budget(s);
-        }
         if launcher_alive {
+            if explicit {
+                Self::clear_failure_budget(s);
+            }
             Self::remember_installation_worker_selection(s, installation_worker_selection);
             Self::set_observed(s, "starting", "");
             self.save_logged(s);
@@ -367,26 +369,36 @@ impl LifecycleManager {
                 self.status_locked(s, false),
             );
         }
-        Self::remember_replacement_data_directory(s, &launch_data_dir);
-        let expected = Self::storage_selection_for_recovery(s);
+        let expected = preparation.admitted_storage_selection.or_else(|| {
+            if explicit {
+                None
+            } else {
+                Self::storage_selection_for_recovery(s)
+            }
+        });
+        let select = |environment: &mut Env| {
+            if explicit {
+                self.prepare_storage_selection(environment, expected)
+            } else {
+                self.verify_recovery_storage_selection(environment, expected)
+            }
+        };
         let (selection, launch) = if let Some(prepared) = &mut prepared {
-            (
-                self.prepare_storage_selection(&mut prepared.environment, expected),
-                None,
-            )
+            (select(&mut prepared.environment), None)
         } else {
             let (mut composition, argv, selection) =
                 cold_launch.expect("a new start without prepared inputs has a cold launch");
-            let selection = selection.map_or_else(
-                || self.prepare_storage_selection(&mut composition.environment, expected),
-                Ok,
-            );
+            let selection = selection.map_or_else(|| select(&mut composition.environment), Ok);
             (selection, Some((composition, argv)))
         };
         let selection = match selection {
             Ok(selection) => selection,
             Err(error) => return self.refuse_recovery_storage_selection(s, source, &error),
         };
+        if explicit {
+            Self::clear_failure_budget(s);
+        }
+        Self::remember_replacement_data_directory(s, &launch_data_dir);
         Self::remember_replacement_storage_selection(
             s,
             &selection.fingerprint,
@@ -926,25 +938,7 @@ impl LifecycleManager {
         {
             return self.refuse_restart(&mut self.lock(), "validation", &error, Object::new());
         }
-        let operation = format!("manager {source} before shutdown");
-        let preparation_started = Instant::now();
-        self.record_restart_preparation("compiling", started);
-        let runtime = match crate::runtime_binaries::prepare(
-            &self.project,
-            &self.source_root,
-            &composition.environment,
-        ) {
-            Ok(runtime) => runtime,
-            Err(error) => {
-                return self.refuse_restart(
-                    &mut self.lock(),
-                    "server preparation",
-                    &error,
-                    Object::new(),
-                );
-            }
-        };
-        let mut preparation_environment = runtime.apply(&composition.environment);
+        let mut preparation_environment = composition.environment;
         let storage_selection =
             match self.prepare_storage_selection(&mut preparation_environment, None) {
                 Ok(selection) => selection,
@@ -957,6 +951,26 @@ impl LifecycleManager {
                     )
                 }
             };
+        let admitted_storage_selection = json!(storage_selection.fingerprint);
+        let operation = format!("manager {source} before shutdown");
+        let preparation_started = Instant::now();
+        self.record_restart_preparation("compiling", started);
+        let runtime = match crate::runtime_binaries::prepare(
+            &self.project,
+            &self.source_root,
+            &preparation_environment,
+        ) {
+            Ok(runtime) => runtime,
+            Err(error) => {
+                return self.refuse_restart(
+                    &mut self.lock(),
+                    "server preparation",
+                    &error,
+                    Object::new(),
+                );
+            }
+        };
+        preparation_environment = runtime.apply(&preparation_environment);
         let server = runtime.server.clone();
         let server_prepared = Instant::now();
         self.record_restart_preparation("validating", started);
@@ -1088,6 +1102,11 @@ impl LifecycleManager {
                 "Worker lifecycle changed during restart preparation; retry against current state.",
                 Object::new(),
             );
+        }
+        if let Err(error) = self
+            .prepare_storage_selection(&mut prepared.environment, Some(&admitted_storage_selection))
+        {
+            return self.refuse_restart(&mut s, "storage selection", &error, Object::new());
         }
         let mut refusal =
             envpolicy::production_environment_error(&self.project, &prepared.environment);
@@ -1237,7 +1256,12 @@ impl LifecycleManager {
         if let Some(directory) = outgoing_lease_dir {
             self.wait_for_stopped_sidecar_release_at(&directory);
         }
-        Self::clear_failure_budget(&mut s);
+        Self::remember_replacement_data_directory(&mut s, &target_data_dir);
+        Self::remember_replacement_storage_selection(
+            &mut s,
+            &storage_selection.fingerprint,
+            Some(storage_selection.local_lease),
+        );
         let args = s.state.get("serverArgs").cloned().unwrap_or(json!([]));
         let env = s.state.get("serverEnv").cloned().unwrap_or(json!({}));
         let mut result = self.start_locked(
@@ -1248,6 +1272,7 @@ impl LifecycleManager {
             true,
             StartPreparation {
                 prepared: Some(prepared),
+                admitted_storage_selection: Some(&admitted_storage_selection),
                 ..StartPreparation::default()
             },
         );

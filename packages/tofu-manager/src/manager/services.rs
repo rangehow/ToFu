@@ -305,21 +305,45 @@ mod tests {
 
     #[test]
     fn external_selection_allows_refreshing_the_connection_document() {
+        use sha2::Digest;
+
         let fx = ScratchManager::new("connection-refresh");
         let file = fx.dir.join("connection.json");
-        std::fs::write(&file, r#"{"token":"first-fixture-token"}"#).unwrap();
+        std::fs::write(
+            &file,
+            json!({"port": 18443, "tenantId": 1, "token": "a".repeat(32)}).to_string(),
+        )
+        .unwrap();
         let mut env = Env::from([(
             "TOFU_STORAGE_CONNECTION_FILE".into(),
             "connection.json".into(),
         )]);
+        assert!(fx
+            .mgr
+            .verify_recovery_storage_selection(&mut env, None)
+            .unwrap_err()
+            .contains("no admitted scope"));
         let selection = fx.mgr.prepare_storage_selection(&mut env, None).unwrap();
         assert!(!selection.local_lease);
         let admitted = json!(selection.fingerprint);
-        std::fs::write(&file, r#"{"token":"next-fixture-token"}"#).unwrap();
+        let old_path_only = json!(hex::encode(sha2::Sha256::digest(
+            json!({"backend": null, "connectionFile": file, "owner": 1, "tenant": null, "version": 1})
+                .to_string().as_bytes()
+        )));
+        assert!(fx
+            .mgr
+            .verify_recovery_storage_selection(&mut env, Some(&old_path_only))
+            .is_err());
+        std::fs::write(
+            &file,
+            json!({"port": 18444, "ownerId": 1, "tenantId": 1, "token": "b".repeat(32)})
+                .to_string(),
+        )
+        .unwrap();
         env.insert("TOFU_PERSONAL_STORAGE_BACKEND".into(), "sqlite".into());
         let refreshed = fx
             .mgr
-            .prepare_storage_selection(&mut env, Some(&admitted))
+            .verify_recovery_storage_selection(&mut env, Some(&admitted))
             .unwrap();
         assert!(!refreshed.local_lease);
         assert_eq!(admitted, json!(refreshed.fingerprint));

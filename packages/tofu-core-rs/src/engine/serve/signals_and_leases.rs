@@ -11,8 +11,10 @@ pub(super) struct StorageAuthority {
 pub(super) fn load_storage_config(
     path: &Path,
     expected_owner: Option<u64>,
+    admitted_scope: Option<&str>,
 ) -> Result<StorageAuthority, String> {
-    let config = tofu_storage_client::read_connection_file_for_owner(path, expected_owner)?;
+    let config =
+        tofu_storage_client::read_admitted_connection_file(path, expected_owner, admitted_scope)?;
     let owner_user_id = config.owner_id;
     let backend = config.backend;
     let client = Arc::new(
@@ -40,21 +42,27 @@ mod storage_config_tests {
         )
         .unwrap();
 
-        let authority = load_storage_config(&path, Some(7)).expect("managed legacy connection");
+        let authority =
+            load_storage_config(&path, Some(7), None).expect("managed legacy connection");
         assert_eq!(authority.owner_user_id, 7);
         assert_eq!(authority.client.owner_id(), 7);
-        assert!(load_storage_config(&path, None).is_err());
+        assert!(load_storage_config(&path, None, None).is_err());
 
         fs::write(
             &path,
             json!({"port": 15888, "token": "a".repeat(32), "ownerId": 8}).to_string(),
         )
         .unwrap();
-        let error = load_storage_config(&path, Some(7))
+        let error = load_storage_config(&path, Some(7), None)
             .err()
             .expect("different managed owner");
         assert!(error.contains("owner does not match"));
-        assert_eq!(load_storage_config(&path, None).unwrap().owner_user_id, 8);
+        assert_eq!(
+            load_storage_config(&path, None, None)
+                .unwrap()
+                .owner_user_id,
+            8
+        );
     }
 }
 

@@ -1190,6 +1190,7 @@ For weak or none include "experiment":{"comparison":"intervention vs matched con
                                     "pdf_sha256":pdf.map(|(_,bytes)|sha256_bytes(bytes)),
                                     "official_venue_kit_used": written["official_venue_kit_used"],
                                     "generated_figures": written["generated_figures"],
+                                    "figure_sha256": written["figure_sha256"],
                                     "figure_audit": written["figure_audit"],
                                     "table_audit": written["table_audit"],
                                     "compile_qa": compile_qa,
@@ -1549,26 +1550,7 @@ For weak or none include "experiment":{"comparison":"intervention vs matched con
                     return Err(fail(&record, "research_document_deliver_gate"));
                 }
                 let delivered_dir = workdir.join("delivered");
-                deliver_revision(&workdir, &record["artifacts"], &references_bib)
-                    .map_err(|_| fail(&record, "research_document_revision_delivery_failed"))?;
                 let pc_review = &record["artifacts"]["pc_review"];
-                if pc_review.is_object() {
-                    std::fs::write(
-                        delivered_dir.join("simulated_pc_review.json"),
-                        serde_json::to_vec_pretty(pc_review).unwrap_or_default(),
-                    )
-                    .map_err(|_| fail(&record, "research_document_write_failed"))?;
-                    std::fs::write(
-                        delivered_dir.join("simulated_pc_review.md"),
-                        render_pc_review_markdown(
-                            brief["title"].as_str().unwrap_or("Untitled"),
-                            brief["venue_label"].as_str().unwrap_or("CCF-A"),
-                            pc_review,
-                        ),
-                    )
-                    .map_err(|_| fail(&record, "research_document_write_failed"))?;
-                }
-
                 let manifest = json!({
                     "task_id": task,
                     "title": brief["title"],
@@ -1576,13 +1558,6 @@ For weak or none include "experiment":{"comparison":"intervention vs matched con
                     "venue_label": brief["venue_label"],
                     "status": "delivered",
                     "evidence": record["artifacts"]["evidence"],
-                    "artifacts": [
-                        "main.pdf",
-                        "main.tex",
-                        "refs.bib",
-                        "simulated_pc_review.json",
-                        "simulated_pc_review.md"
-                    ],
                     "render": record["artifacts"]["render"],
                     "blind": record["artifacts"]["blind"],
                     "pc_review": {
@@ -1594,11 +1569,8 @@ For weak or none include "experiment":{"comparison":"intervention vs matched con
                     "citation_audit": citation_audit,
                     "ablation_audit": ablation_audit
                 });
-                std::fs::write(
-                    delivered_dir.join("manifest.json"),
-                    serde_json::to_vec_pretty(&manifest).unwrap_or_default(),
-                )
-                .map_err(|_| fail(&record, "research_document_write_failed"))?;
+                deliver_revision(&workdir, &record["artifacts"], &references_bib, manifest)
+                    .map_err(|_| fail(&record, "research_document_revision_delivery_failed"))?;
                 advance(
                     &mut record,
                     "deliver",
@@ -1704,8 +1676,15 @@ fn restore_reviewed_draft(artifacts: &mut Value) -> bool {
 }
 
 /// The selected draft, build and on-disk bytes must describe the same edition.
-/// Only the selected PDF is copied out of the per-revision render directory.
-fn deliver_revision(workdir: &Path, artifacts: &Value, bib: &str) -> std::io::Result<()> {
+/// Publish one complete bundle. A retry after the rename but before the
+/// run record was saved must never overwrite an existing user's edits.
+fn deliver_revision(
+    workdir: &Path,
+    artifacts: &Value,
+    bib: &str,
+    mut manifest: Value,
+) -> std::io::Result<()> {
+    use std::fs;
     use std::io::{Error, ErrorKind};
     let mismatch = || Error::new(ErrorKind::InvalidData, "document revision changed");
     let sections = artifacts["draft"]["sections"]
@@ -1719,21 +1698,95 @@ fn deliver_revision(workdir: &Path, artifacts: &Value, bib: &str) -> std::io::Re
     let root = workdir.join("renders").join(id);
     let source = root.join("src");
     let dest = workdir.join("delivered");
-    let tex = std::fs::read(source.join("main.tex"))?;
-    let pdf = std::fs::read(root.join("main.pdf"))?;
+    let tex = fs::read(source.join("main.tex"))?;
+    let pdf = fs::read(root.join("main.pdf"))?;
     if render["tex_sha256"] != sha256_bytes(&tex)
         || render["pdf_sha256"] != sha256_bytes(&pdf)
-        || std::fs::read(source.join("refs.bib"))? != bib.as_bytes()
+        || fs::read(source.join("refs.bib"))? != bib.as_bytes()
     {
         return Err(mismatch());
     }
-    std::fs::create_dir_all(&dest)?;
-    if source.join("figures").is_dir() {
-        copy_dir_recursive(&source.join("figures"), &dest.join("figures"))?;
+    let review = &artifacts["pc_review"];
+    if !review.is_object() {
+        return Err(mismatch());
     }
-    std::fs::write(dest.join("main.tex"), tex)?;
-    std::fs::write(dest.join("refs.bib"), bib)?;
-    std::fs::write(dest.join("main.pdf"), pdf)
+    let mut files = vec![
+        ("main.pdf".to_owned(), pdf),
+        ("main.tex".to_owned(), tex),
+        ("refs.bib".to_owned(), bib.as_bytes().to_vec()),
+        (
+            "simulated_pc_review.json".to_owned(),
+            serde_json::to_vec_pretty(review)?,
+        ),
+        (
+            "simulated_pc_review.md".to_owned(),
+            render_pc_review_markdown(
+                manifest["title"].as_str().unwrap_or("Untitled"),
+                manifest["venue_label"].as_str().unwrap_or("CCF-A"),
+                review,
+            )
+            .into_bytes(),
+        ),
+    ];
+    let names = render["generated_figures"]
+        .as_array()
+        .ok_or_else(mismatch)?;
+    // Earlier receipts recorded the list alone. An explicitly empty list
+    // still has no figure bytes to authenticate.
+    let empty = serde_json::Map::new();
+    let hashes = match render.get("figure_sha256") {
+        None if names.is_empty() => &empty,
+        Some(value) => value.as_object().ok_or_else(mismatch)?,
+        None => return Err(mismatch()),
+    };
+    let mut seen = HashSet::new();
+    for name in names {
+        let name = name.as_str().ok_or_else(mismatch)?;
+        if !seen.insert(name) || !name.ends_with(".tex") || !name.chars().all(figure_name_char) {
+            return Err(mismatch());
+        }
+        let relative = format!("figures/{name}");
+        let bytes = fs::read(source.join(&relative))?;
+        if hashes
+            .get(name)
+            .and_then(Value::as_str)
+            .ok_or_else(mismatch)?
+            != sha256_bytes(&bytes)
+        {
+            return Err(mismatch());
+        }
+        files.push((relative, bytes));
+    }
+    if seen.len() != hashes.len() {
+        return Err(mismatch());
+    }
+    manifest["artifacts"] = json!(files.iter().map(|(name, _)| name).collect::<Vec<_>>());
+    files.push((
+        "manifest.json".to_owned(),
+        serde_json::to_vec_pretty(&manifest)?,
+    ));
+
+    let stage = tempfile::Builder::new()
+        .prefix(".delivery-")
+        .tempdir_in(workdir)?;
+    if !names.is_empty() {
+        fs::create_dir(stage.path().join("figures"))?;
+    }
+    for (name, bytes) in &files {
+        fs::write(stage.path().join(name), bytes)?;
+    }
+    match fs::rename(stage.path(), &dest) {
+        Ok(()) => Ok(()),
+        Err(_) if dest.is_dir() => {
+            for (name, bytes) in files {
+                if fs::read(dest.join(name))? != bytes {
+                    return Err(mismatch());
+                }
+            }
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
 }
 
 fn dossier_sources(brief: &Value) -> HashMap<String, String> {
@@ -2721,6 +2774,10 @@ fn recent_neighbors(brief: &Value) -> Vec<Value> {
     out
 }
 
+fn figure_name_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')
+}
+
 fn write_sources(
     src_dir: &Path,
     brief: &Value,
@@ -2745,7 +2802,6 @@ fn write_sources(
         if let Ok(tex) = figures::render_figure_spec_json(fig1_spec) {
             if !tex.trim().is_empty() {
                 let fname = "fig_overview.tex".to_string();
-                let _ = std::fs::write(figures_dir.join(&fname), &tex);
                 generated_figures.push((fname.clone(), tex));
                 let cap = outline["figure1_caption"]
                     .as_str()
@@ -2797,14 +2853,13 @@ fn write_sources(
                 .unwrap_or_else(|| format!("fig_spec_{}.tex", idx + 1));
             let safe_name = raw_name
                 .chars()
-                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+                .filter(|&c| figure_name_char(c))
                 .collect::<String>();
             let fname = if safe_name.ends_with(".tex") {
                 safe_name
             } else {
                 format!("{safe_name}.tex")
             };
-            let _ = std::fs::write(figures_dir.join(&fname), &tex);
             generated_figures.push((fname.clone(), tex));
             let kind = spec_val["kind"].as_str().unwrap_or("");
             let default_wide = matches!(
@@ -2850,7 +2905,6 @@ fn write_sources(
         });
         if let Some(tex) = chart {
             let fname = "fig_results.tex".to_string();
-            let _ = std::fs::write(figures_dir.join(&fname), &tex);
             generated_figures.push((fname.clone(), tex));
             let cap = figures::tex_escape_math_aware(
                 brief["figure_caption"]
@@ -3024,6 +3078,21 @@ fn write_sources(
         )
     };
 
+    // Write after the venue kit, once per unique output. Never let two
+    // different floats silently refer to whichever file was written last.
+    let mut figure_sha256 = serde_json::Map::new();
+    for (name, tex) in &generated_figures {
+        if figure_sha256
+            .insert(name.clone(), json!(sha256_bytes(tex.as_bytes())))
+            .is_some()
+        {
+            return Err("research_document_duplicate_figure_filename".into());
+        }
+    }
+    for (name, tex) in &generated_figures {
+        std::fs::write(figures_dir.join(name), tex)
+            .map_err(|_| "research_document_write_failed".to_string())?;
+    }
     std::fs::write(src_dir.join("main.tex"), main_tex)
         .map_err(|_| "research_document_write_failed".to_string())?;
     std::fs::write(src_dir.join("refs.bib"), references_bib)
@@ -3032,6 +3101,7 @@ fn write_sources(
     Ok(json!({
         "official_venue_kit_used": official_venue_kit_used,
         "generated_figures": generated_figures.iter().map(|(n, _)| n).collect::<Vec<_>>(),
+        "figure_sha256": figure_sha256,
         "figure_audit": figure_audit,
         "table_audit": table_audit
     }))
@@ -3585,13 +3655,44 @@ fn render_pc_review_markdown(title: &str, venue_label: &str, report: &Value) -> 
 #[cfg(test)]
 mod tests {
     #[test]
+    fn generated_figure_receipts_bind_the_written_tex_and_reject_name_collisions() {
+        let task = tempfile::tempdir().unwrap();
+        let write = |brief: &Value| {
+            write_sources(
+                task.path(),
+                brief,
+                &Value::Null,
+                &Value::Null,
+                &Value::Null,
+                &[],
+                "bib",
+            )
+        };
+        let brief = json!({"results_csv": "x,y\n1,2\n3,4\n"});
+        let meta = write(&brief).unwrap();
+        let chart = task.path().join("figures/fig_results.tex");
+        assert_eq!(meta["generated_figures"], json!(["fig_results.tex"]));
+        assert_eq!(
+            meta["figure_sha256"]["fig_results.tex"],
+            sha256_bytes(&std::fs::read(&chart).unwrap())
+        );
+        let spec = json!({"kind":"bar","categories":["A"],"ylabel":"Metric","series":[{"name":"run","values":[1.0]}]});
+        assert!(figures::render_figure_spec_json(&spec).is_ok());
+        let mut conflicting = brief.clone();
+        conflicting["figures_spec"] = json!([{"filename":"fig_results","spec":spec}]);
+        assert!(write(&conflicting).is_err());
+        std::fs::remove_file(&chart).unwrap();
+        std::fs::create_dir(&chart).unwrap();
+        assert!(
+            write(&brief).is_err(),
+            "failed chart writes must stop the build"
+        );
+    }
+
+    #[test]
     fn selected_draft_retains_its_own_pdf_sources_and_review_or_refuses_delivery() {
-        let root = std::env::temp_dir().join(format!(
-            "document-test-{}-{}",
-            std::process::id(),
-            now_unix_ms()
-        ));
-        std::fs::create_dir(&root).unwrap();
+        let task = tempfile::tempdir().unwrap();
+        let root = task.path().to_owned();
         let mut artifacts = json!({"draft":{"sections":[{"latex":"first"}]},"pc_review":{"decision":"first"},"blind":{"order_a_final":true}});
         let sections = artifacts["draft"]["sections"].as_array().unwrap();
         let id = revision_id(sections);
@@ -3600,24 +3701,80 @@ mod tests {
         std::fs::write(render.join("src/main.tex"), "source A").unwrap();
         std::fs::write(render.join("src/refs.bib"), "bib A").unwrap();
         std::fs::write(render.join("main.pdf"), "first PDF").unwrap();
-        artifacts["render"] = json!({"revision":id,"pdf_sha256":sha256_bytes(b"first PDF"),"tex_sha256":sha256_bytes(b"source A")});
+        let figures = render.join("src/figures");
+        std::fs::create_dir(&figures).unwrap();
+        std::fs::write(figures.join("fig.tex"), "wrong chart").unwrap();
+        std::fs::write(figures.join("old.tex"), "leftover").unwrap();
+        artifacts["render"] = json!({"revision":id,"pdf_sha256":sha256_bytes(b"first PDF"),"tex_sha256":sha256_bytes(b"source A"),
+            "generated_figures":["fig.tex"], "figure_sha256":{"fig.tex":sha256_bytes(b"chart A")}});
         let best = reviewed_draft(&artifacts);
         artifacts["draft"]["sections"][0]["latex"] = json!("second");
         artifacts["pc_review"]["decision"] = json!("second");
         artifacts["blind"] = json!({});
         artifacts["pc_best_draft"] = best;
-        assert!(deliver_revision(&root, &artifacts, "bib A").is_err());
+        let deliver = |artifacts: &Value| {
+            deliver_revision(
+                &root,
+                artifacts,
+                "bib A",
+                json!({"title":"Study", "render":artifacts["render"]}),
+            )
+        };
+        assert!(deliver(&artifacts).is_err());
         assert!(restore_reviewed_draft(&mut artifacts));
         assert_eq!(artifacts["pc_review"]["decision"], "first");
         assert_eq!(artifacts["blind"]["order_a_final"], true);
-        deliver_revision(&root, &artifacts, "bib A").unwrap();
+        assert!(
+            deliver(&artifacts).is_err(),
+            "the chart changed after compilation"
+        );
+        assert!(!root.join("delivered").exists());
+        std::fs::write(figures.join("fig.tex"), "chart A").unwrap();
+        let mut missing = artifacts.clone();
+        missing["render"]["figure_sha256"] = json!({});
+        assert!(deliver(&missing).is_err());
+        missing["render"]["generated_figures"] = json!(["../main.tex"]);
+        missing["render"]["figure_sha256"] = json!({"../main.tex":sha256_bytes(b"source A")});
+        assert!(deliver(&missing).is_err());
+        assert!(!root.join("delivered").exists());
+        let delivered = root.join("delivered");
+        std::fs::write(&delivered, "occupied").unwrap();
+        assert!(deliver(&artifacts).is_err());
+        assert_eq!(std::fs::read(&delivered).unwrap(), b"occupied");
+        assert_eq!(
+            std::fs::read_dir(&root).unwrap().count(),
+            2,
+            "failed staging must clean up"
+        );
+        std::fs::remove_file(&delivered).unwrap();
+        deliver(&artifacts).unwrap();
+        let manifest: Value =
+            serde_json::from_slice(&std::fs::read(delivered.join("manifest.json")).unwrap())
+                .unwrap();
+        let inventory = manifest["artifacts"].as_array().unwrap();
+        assert!(inventory.contains(&json!("figures/fig.tex")));
+        assert!(inventory
+            .iter()
+            .all(|file| delivered.join(file.as_str().unwrap()).is_file()));
+        assert_eq!(
+            std::fs::read(root.join("delivered/figures/fig.tex")).unwrap(),
+            b"chart A"
+        );
+        assert!(!root.join("delivered/figures/old.tex").exists());
+        deliver(&artifacts).unwrap();
+        std::fs::write(root.join("delivered/figures/fig.tex"), "user edit").unwrap();
+        assert!(deliver(&artifacts).is_err());
+        assert_eq!(
+            std::fs::read(root.join("delivered/figures/fig.tex")).unwrap(),
+            b"user edit"
+        );
         assert_eq!(
             std::fs::read(root.join("delivered/main.pdf")).unwrap(),
             b"first PDF"
         );
+        std::fs::write(root.join("delivered/figures/fig.tex"), "chart A").unwrap();
         std::fs::write(render.join("main.pdf"), "other PDF").unwrap();
-        assert!(deliver_revision(&root, &artifacts, "bib A").is_err());
-        std::fs::remove_dir_all(root).unwrap();
+        assert!(deliver(&artifacts).is_err());
     }
     use super::*;
 

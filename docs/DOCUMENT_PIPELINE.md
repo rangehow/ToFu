@@ -57,6 +57,21 @@ Qualitative comparison figures reflow into stacked responses in narrow columns
 using the actual TeX line width. Shrinking a full-width graphic also shrank
 the labels. The visual fixture compiles both arrangements.
 
+Previously the export copied the entire figures directory, so a stale file
+could enter the bundle and a changed chart could differ from the reviewed
+PDF. Generation now rejects filename collisions and failed writes. The render
+receipt binds each generated TeX figure to its SHA-256 digest. Delivery reads
+only the named sources, checks their bytes and derives the manifest inventory
+from the files being published. Older renders with figures need a fresh render
+to supply these digests. An explicitly empty figure list needs no new proof.
+
+The engine stages the manuscript, figures, bibliography, simulated review and
+manifest in a temporary directory under the same task. One directory rename
+makes the complete set visible. If the worker exits after publication and
+before saving the run record, a retry accepts identical files. A conflict
+leaves the published files untouched. This protects visibility during a
+running system's failures, without claiming power-loss durability.
+
 > **Status (2026-12-15): ACL main-conference publication-grade pure-Rust Paper Studio,
 > 12-archetype pure-vector visual engine, quantitative PDF/PNG visual self-audit, and
 > autonomous document pipeline; historical Python paths below remain retired.**

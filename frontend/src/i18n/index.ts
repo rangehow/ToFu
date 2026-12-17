@@ -55,6 +55,49 @@ const loading = new Map<UiLanguage, Promise<Messages>>();
 const loadingDomains = new Map<string, Promise<Messages>>();
 // Fallback verification queue for unexpected lookups against unloaded domains.
 const pendingDomainLookups = new Map<I18nDomain, Set<string>>();
+// Per-`(language, domain)` transient fallback-load failures. Prevents tight
+// fetch loops while offline without arbitrary backoff timers; cleared on
+// browser `online`, backend availability recovery, language switch, or an
+// explicit `ensureI18nDomains()` call.
+const failedDomains = new Set<string>();
+let onlineRecoveryArmed = false;
+
+function handleOnlineRecovery(): void {
+  onlineRecoveryArmed = false;
+  failedDomains.clear();
+}
+
+function armOnlineRecovery(): void {
+  if (onlineRecoveryArmed || typeof window === 'undefined') return;
+  onlineRecoveryArmed = true;
+  window.addEventListener('online', handleOnlineRecovery, { once: true });
+}
+
+function disarmOnlineRecoveryIfIdle(): void {
+  if (!onlineRecoveryArmed || failedDomains.size > 0 || typeof window === 'undefined') return;
+  onlineRecoveryArmed = false;
+  window.removeEventListener('online', handleOnlineRecovery);
+}
+
+function clearFailedDomainsForLanguage(language: UiLanguage): void {
+  const prefix = `${language}:`;
+  for (const key of [...failedDomains]) {
+    if (key.startsWith(prefix)) failedDomains.delete(key);
+  }
+  disarmOnlineRecoveryIfIdle();
+}
+
+/**
+ * Clear recorded transient lazy-domain fetch failures so subsequent lookups
+ * retry cleanly (e.g. after backend availability recovery). Returns `true`
+ * when at least one failed domain entry was cleared.
+ */
+export function clearFailedI18nDomains(): boolean {
+  if (failedDomains.size === 0) return false;
+  failedDomains.clear();
+  disarmOnlineRecoveryIfIdle();
+  return true;
+}
 // The latest picker choice wins even when an earlier catalog arrives later.
 let latestLanguageRequest = 0;
 
@@ -179,7 +222,9 @@ async function fetchDomainChunk(language: UiLanguage, domain: I18nDomain): Promi
   const request = fetchCatalogWithReload(language, url, `${domain} domain catalog`);
   loadingDomains.set(cacheKey, request);
   try {
-    return await request;
+    const chunk = await request;
+    if (failedDomains.delete(cacheKey)) disarmOnlineRecoveryIfIdle();
+    return chunk;
   } finally {
     if (loadingDomains.get(cacheKey) === request) loadingDomains.delete(cacheKey);
   }
@@ -210,6 +255,8 @@ export async function ensureI18nDomains(...domains: readonly I18nDomain[]): Prom
     const loadedSet = loadedDomains.get(language);
     const needed = domains.filter((domain) => !loadedSet?.has(domain));
     if (!needed.length && loaded.has(language)) return;
+    for (const domain of needed) failedDomains.delete(`${language}:${domain}`);
+    disarmOnlineRecoveryIfIdle();
     const [catalog, chunks] = await Promise.all([
       loadLanguage(language),
       Promise.all(needed.map(async (domain) => [domain, await fetchDomainChunk(language, domain)] as const)),
@@ -234,6 +281,11 @@ function retainOnlyActiveCatalog(): void {
   for (const language of [...loadedDomains.keys()]) {
     if (language !== _i18nLang) loadedDomains.delete(language);
   }
+  const activePrefix = `${_i18nLang}:`;
+  for (const key of [...failedDomains]) {
+    if (!key.startsWith(activePrefix)) failedDomains.delete(key);
+  }
+  disarmOnlineRecoveryIfIdle();
 }
 
 const I18N_ATTR_SELECTOR = '[data-i18n],[data-i18n-html],[data-i18n-placeholder],[data-i18n-title],[data-i18n-aria-label]';
@@ -298,6 +350,11 @@ function lookupMessage(key: string): string | undefined {
     const domain = domainForKey(key);
     const activeLoaded = loadedDomains.get(_i18nLang);
     if (domain && !activeLoaded?.has(domain)) {
+      const requestedLanguage = _i18nLang;
+      const failureKey = `${requestedLanguage}:${domain}`;
+      if (failedDomains.has(failureKey)) {
+        return undefined;
+      }
       let queued = pendingDomainLookups.get(domain);
       const shouldFetch = !queued;
       if (!queued) {
@@ -306,12 +363,14 @@ function lookupMessage(key: string): string | undefined {
       }
       queued.add(key);
       if (shouldFetch) {
+        const batch = queued;
         void ensureI18nDomains(domain).then(() => {
-          const keys = pendingDomainLookups.get(domain);
-          pendingDomainLookups.delete(domain);
+          if (pendingDomainLookups.get(domain) === batch) {
+            pendingDomainLookups.delete(domain);
+          }
           const current = loaded.get(_i18nLang);
-          if (keys && current) {
-            for (const candidate of keys) {
+          if (current && loadedDomains.get(_i18nLang)?.has(domain)) {
+            for (const candidate of batch) {
               if (current[candidate] === undefined) reportMissingKey(candidate);
             }
           }
@@ -319,11 +378,19 @@ function lookupMessage(key: string): string | undefined {
           window.dispatchEvent(new CustomEvent('tofu:i18n-domain-loaded', {
             detail: { language: _i18nLang, domain },
           }));
-        }).catch(() => {
-          const keys = pendingDomainLookups.get(domain);
-          pendingDomainLookups.delete(domain);
-          if (keys) {
-            for (const candidate of keys) reportMissingKey(candidate);
+        }).catch((error: unknown) => {
+          if (pendingDomainLookups.get(domain) === batch) {
+            pendingDomainLookups.delete(domain);
+          }
+          // Never poison `missing` on a transient fetch/network error; report
+          // missing keys only after the owning domain dictionary loads.
+          if (_i18nLang === requestedLanguage && !loadedDomains.get(requestedLanguage)?.has(domain)) {
+            if (!failedDomains.has(failureKey)) {
+              failedDomains.add(failureKey);
+              armOnlineRecovery();
+              const detail = error instanceof Error ? error.message : String(error);
+              console.warn(`[i18n] domain load failed; will retry on recovery (${failureKey}): ${detail}`);
+            }
           }
         });
       }
@@ -356,6 +423,7 @@ export const t: Translator = <K extends I18nKey>(
 export async function setLanguage(language: string): Promise<void> {
   if (!isUiLanguage(language)) return;
   const request = ++latestLanguageRequest;
+  clearFailedDomainsForLanguage(language);
   const domainsSnapshot = [...activeDomains];
   const [catalog, initialChunks] = await Promise.all([
     loadLanguage(language),

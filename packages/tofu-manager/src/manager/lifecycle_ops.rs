@@ -11,6 +11,7 @@ use crate::lockstatus::port_accepts;
 use crate::mlog;
 use crate::preparation::{self, Parts};
 use crate::procfs::{self, hostname};
+use crate::server_binary;
 use crate::timing::{now, sleep, Deadline};
 use serde_json::{json, Value};
 use std::time::Instant;
@@ -680,6 +681,12 @@ impl LifecycleManager {
                 );
             }
         };
+        // Retrying the same invalid command after draining cannot recover.
+        if let Err(error) =
+            server_binary::worker_argv(&composition.environment, launch_port, &preparation_args)
+        {
+            return self.refuse_restart(&mut self.lock(), "validation", &error, Object::new());
+        }
         let operation = format!("manager {source} before shutdown");
         let preparation_started = Instant::now();
         self.record_restart_preparation("compiling", started);

@@ -246,12 +246,7 @@ impl LifecycleManager {
             "sourceRevision": prepared_server.and_then(|server| server.source_revision.as_deref()),
             "releaseVerification": release_trust.status_projection(),
         }));
-        let listen = server_binary::listen(
-            env.get("BIND_HOST").map(String::as_str),
-            self.port(s),
-            &args,
-        );
-        let argv = match server_binary::serve_argv(&listen, &args) {
+        let argv = match server_binary::worker_argv(&env, port, &args) {
             Ok(argv) => argv,
             Err(error) => {
                 return self.replacement_failed(
@@ -463,6 +458,70 @@ mod tests {
             .unwrap_or("")
             .contains("PYTEST_CURRENT_TEST"));
         assert!(s.worker_process.is_none());
+    }
+
+    #[test]
+    fn restart_refuses_invalid_worker_arguments_before_runtime_preparation() {
+        let fx = ScratchManager::new("restart-args");
+        // A missing pin makes reaching runtime preparation observable without
+        // discovering or launching any installed binaries.
+        std::fs::write(
+            fx.dir.join(".env"),
+            format!(
+                "TOFU_DATA_LAYOUT=intree\nTOFU_SERVER_BINARY={}/missing-server\n",
+                fx.dir.display()
+            ),
+        )
+        .unwrap();
+        {
+            let mut s = fx.mgr.lock();
+            s.state.insert("desired".into(), json!("running"));
+            s.state.insert("observed".into(), json!("running"));
+            s.state.insert("serverArgs".into(), json!(["--no-tls"]));
+            s.state.insert("consecutiveFailures".into(), json!(2));
+        }
+        for (args, reason) in [
+            (json!(["--certfile", "cert.pem"]), "requests TLS"),
+            (json!(["--unknown"]), "unsupported server argument"),
+            (json!(["--listen"]), "--listen requires a value"),
+            (json!(["--listen", "bad-address"]), "socket address"),
+            (json!(["--host=bad-address"]), "socket address"),
+        ] {
+            let result = fx.mgr.restart(Some(&args), None, "test", None, None);
+            let state = crate::json::read_object(&fx.mgr.state_path);
+            assert!(!result.truthy("ok"));
+            assert!(result.str_of("message").contains(reason), "{result:?}");
+            assert_eq!(state["lastRestart"]["outcome"], "refused");
+            assert_eq!(state["lastRestart"]["stage"], "validation");
+            assert_eq!(state["observed"], "running");
+            assert_eq!(state["serverArgs"], json!(["--no-tls"]));
+            assert_eq!(state["consecutiveFailures"], 2);
+            assert!(!state.truthy("replacementRetry"));
+        }
+
+        for (name, value) in [
+            ("TOFU_TLS", " HtTpS "),
+            ("TLS_CERTFILE", "cert.pem"),
+            ("TLS_KEYFILE", "key.pem"),
+        ] {
+            let env = json!({(name): value});
+            let result = fx.mgr.restart(None, Some(&env), "test", None, None);
+            let state = crate::json::read_object(&fx.mgr.state_path);
+            assert!(!result.truthy("ok"));
+            assert!(result.str_of("message").contains(name), "{result:?}");
+            assert_eq!(state["lastRestart"]["stage"], "validation");
+            assert_eq!(state["observed"], "running");
+            assert_eq!(state["consecutiveFailures"], 2);
+            assert!(!state.truthy("replacementRetry"));
+        }
+
+        // An explicit native listener overrides the legacy host.
+        let args = json!(["--host=bad-address", "--listen", "[::1]:18765"]);
+        let result = fx.mgr.restart(Some(&args), None, "test", None, None);
+        assert!(
+            result.str_of("message").contains("missing-server"),
+            "{result:?}"
+        );
     }
 
     #[test]

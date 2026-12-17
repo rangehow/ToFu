@@ -1641,3 +1641,805 @@ fn subtree_mark_store_persists_across_restart_and_recovers_fail_closed_on_corrup
         assert!(vfs.metadata(&idx_path).is_ok());
     }
 }
+
+type RemoveHook = Box<dyn Fn(&Path) + Send + Sync>;
+
+#[derive(Default)]
+struct RecordedSliceOps {
+    reads: Mutex<Vec<(PathBuf, u64, usize)>>,
+    writes: Mutex<Vec<(PathBuf, u64, usize)>>,
+    on_remove: Mutex<Option<RemoveHook>>,
+}
+
+struct RecordingSliceVfs {
+    inner: Arc<DeterministicVfs>,
+    ops: Arc<RecordedSliceOps>,
+}
+
+impl RecordingSliceVfs {
+    fn new() -> Arc<Self> {
+        let inner = Arc::new(DeterministicVfs::new(None));
+        inner.create_dir(Path::new("/data")).unwrap();
+        inner.sync_directory(Path::new("/")).unwrap();
+        Arc::new(Self {
+            inner,
+            ops: Arc::new(RecordedSliceOps::default()),
+        })
+    }
+
+    fn clear_ops(&self) {
+        self.ops.reads.lock().unwrap().clear();
+        self.ops.writes.lock().unwrap().clear();
+    }
+
+    fn set_on_remove(&self, hook: Option<RemoveHook>) {
+        *self.ops.on_remove.lock().unwrap() = hook;
+    }
+
+    fn reads_for(&self, file_name: &str) -> Vec<(u64, usize)> {
+        self.ops
+            .reads
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(path, _, _)| path.file_name().and_then(|n| n.to_str()) == Some(file_name))
+            .map(|(_, offset, len)| (*offset, *len))
+            .collect()
+    }
+
+    fn writes_for(&self, file_name: &str) -> Vec<(u64, usize)> {
+        self.ops
+            .writes
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(path, _, _)| path.file_name().and_then(|n| n.to_str()) == Some(file_name))
+            .map(|(_, offset, len)| (*offset, *len))
+            .collect()
+    }
+}
+
+struct RecordingSliceFile {
+    path: PathBuf,
+    inner: Box<dyn VfsFile>,
+    ops: Arc<RecordedSliceOps>,
+}
+
+impl VfsFile for RecordingSliceFile {
+    fn len(&self) -> io::Result<u64> {
+        self.inner.len()
+    }
+
+    fn read_all(&mut self, maximum: usize) -> io::Result<Vec<u8>> {
+        let bytes = self.inner.read_all(maximum)?;
+        self.ops
+            .reads
+            .lock()
+            .unwrap()
+            .push((self.path.clone(), 0, bytes.len()));
+        Ok(bytes)
+    }
+
+    fn read_exact_at(&mut self, offset: u64, bytes: &mut [u8]) -> io::Result<()> {
+        self.ops
+            .reads
+            .lock()
+            .unwrap()
+            .push((self.path.clone(), offset, bytes.len()));
+        self.inner.read_exact_at(offset, bytes)
+    }
+
+    fn write_all_at(&mut self, offset: u64, bytes: &[u8]) -> io::Result<()> {
+        self.ops
+            .writes
+            .lock()
+            .unwrap()
+            .push((self.path.clone(), offset, bytes.len()));
+        self.inner.write_all_at(offset, bytes)
+    }
+
+    fn set_len(&mut self, length: u64) -> io::Result<()> {
+        self.inner.set_len(length)
+    }
+
+    fn sync_data(&mut self) -> io::Result<()> {
+        self.inner.sync_data()
+    }
+
+    fn sync_all(&mut self) -> io::Result<()> {
+        self.inner.sync_all()
+    }
+
+    fn try_lock_exclusive(&mut self) -> io::Result<()> {
+        self.inner.try_lock_exclusive()
+    }
+}
+
+impl Vfs for RecordingSliceVfs {
+    fn open(&self, path: &Path, request: OpenRequest) -> io::Result<Box<dyn VfsFile>> {
+        Ok(Box::new(RecordingSliceFile {
+            path: path.to_path_buf(),
+            inner: self.inner.open(path, request)?,
+            ops: Arc::clone(&self.ops),
+        }))
+    }
+
+    fn create_dir(&self, path: &Path) -> io::Result<()> {
+        self.inner.create_dir(path)
+    }
+
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        self.inner.rename(from, to)
+    }
+
+    fn remove_file(&self, path: &Path) -> io::Result<()> {
+        if let Some(hook) = self.ops.on_remove.lock().unwrap().as_ref() {
+            hook(path);
+        }
+        self.inner.remove_file(path)
+    }
+
+    fn metadata(&self, path: &Path) -> io::Result<FileKind> {
+        self.inner.metadata(path)
+    }
+
+    fn read_directory(&self, path: &Path) -> io::Result<Vec<PathBuf>> {
+        self.inner.read_directory(path)
+    }
+
+    fn read_directory_bounded(
+        &self,
+        path: &Path,
+        maximum: usize,
+    ) -> io::Result<BoundedDirectoryEntries> {
+        self.inner.read_directory_bounded(path, maximum)
+    }
+
+    fn match_directory_prefix_bounded(
+        &self,
+        path: &Path,
+        prefix: &str,
+        maximum: usize,
+        matches: usize,
+    ) -> io::Result<BoundedDirectoryMatches> {
+        self.inner
+            .match_directory_prefix_bounded(path, prefix, maximum, matches)
+    }
+
+    fn sync_directory(&self, path: &Path) -> io::Result<()> {
+        self.inner.sync_directory(path)
+    }
+}
+
+fn synthetic_block_id(tag: u64, index: u64) -> BlockId {
+    let mut input = [0_u8; 16];
+    input[..8].copy_from_slice(&tag.to_le_bytes());
+    input[8..16].copy_from_slice(&index.to_le_bytes());
+    BlockId(*blake3::hash(&input).as_bytes())
+}
+
+fn create_subtree_cache_root(vfs: &dyn Vfs, name: &str) -> (PathBuf, PathBuf) {
+    let cache_root = Path::new("/data").join(name);
+    let runs_dir = cache_root.join("gc-runs");
+    vfs.create_dir(&cache_root).unwrap();
+    vfs.create_dir(&runs_dir).unwrap();
+    vfs.sync_directory(&cache_root).unwrap();
+    vfs.sync_directory(Path::new("/data")).unwrap();
+    (cache_root, runs_dir)
+}
+
+#[test]
+fn subtree_mark_store_streams_large_index_and_rejects_corrupt_before_decoding() {
+    let chunk_limit = subtree_cache::SUBTREE_COALESCE_READ_BYTES;
+    let vfs = RecordingSliceVfs::new();
+    let (cache_root, runs_dir) = create_subtree_cache_root(vfs.as_ref(), "stream-idx");
+    let idx_path = runs_dir.join(subtree_cache::SUBTREE_INDEX_FILE_NAME);
+    let mark_path = runs_dir.join(subtree_cache::SUBTREE_SPILL_FILE_NAME);
+
+    let mut store = SubtreeMarkStore::initialize(&cache_root, vfs.clone()).unwrap();
+    // 256 leaf entries with 12 KiB first/last keys each produces a ~6.0 MiB
+    // subtree.idx (> 2 MiB SUBTREE_COALESCE_READ_BYTES) spanning multiple chunk
+    // boundaries, plus an internal node covering both `Some` and `None` tallies.
+    let leaf_count = 256_u64;
+    let key_len = 12 * 1024;
+    let mut pending = Vec::with_capacity(leaf_count as usize);
+    let mut expected_leaves = Vec::with_capacity(leaf_count as usize);
+    let mut active_leaves = HashSet::new();
+    for i in 0..leaf_count {
+        let root = synthetic_block_id(1, i);
+        let child_block = synthetic_block_id(2, i);
+        let discover = i % 2 == 1;
+        let mut first_key = vec![(i & 0xff) as u8; key_len];
+        first_key[..8].copy_from_slice(&i.to_be_bytes());
+        let mut last_key = first_key.clone();
+        last_key[key_len - 1] ^= 0x5a;
+        let pin_tally = if i % 3 == 0 {
+            crate::entity::PinCatalogTally::from_parts(Some(4), 1).unwrap()
+        } else {
+            crate::entity::PinCatalogTally::default()
+        };
+        let summary = crate::entity::CachedSubtreeSummary {
+            block_id: root,
+            discover_persistent_roots: discover,
+            level: (i % 2) as u8,
+            first_key,
+            last_key,
+            page_count: i + 1,
+            pin_tally,
+            discovered_roots: if discover {
+                vec![synthetic_block_id(3, i)]
+            } else {
+                Vec::new()
+            },
+        };
+        let mut block_ids = vec![root, child_block];
+        block_ids.sort_unstable();
+        block_ids.dedup();
+        active_leaves.insert(SubtreeCacheKey {
+            root,
+            discover_persistent_roots: discover,
+        });
+        expected_leaves.push((root, discover, summary.clone(), block_ids.clone()));
+        pending.push(PendingSubtreeWrite {
+            summary,
+            block_ids,
+            raw_references: 2,
+        });
+    }
+    store.append_batch(pending).unwrap();
+
+    let internal_root = synthetic_block_id(99, 0);
+    let mut internal_first = vec![0xaa_u8; key_len];
+    internal_first[..8].copy_from_slice(&0_u64.to_be_bytes());
+    let internal_summary = crate::entity::CachedSubtreeSummary {
+        block_id: internal_root,
+        discover_persistent_roots: false,
+        level: 2,
+        first_key: internal_first,
+        last_key: vec![0xbb_u8; 64],
+        page_count: leaf_count,
+        pin_tally: crate::entity::PinCatalogTally::from_parts(Some(8), 2).unwrap(),
+        discovered_roots: vec![synthetic_block_id(99, 1)],
+    };
+    let children: Vec<SubtreeCacheKey> = expected_leaves
+        .iter()
+        .take(4)
+        .map(|(root, discover, _, _)| SubtreeCacheKey {
+            root: *root,
+            discover_persistent_roots: *discover,
+        })
+        .collect();
+    let mut active_internals = HashSet::new();
+    store.insert_internals(
+        vec![PendingInternalNode {
+            summary: internal_summary.clone(),
+            children,
+        }],
+        &active_leaves,
+        &mut active_internals,
+    );
+
+    vfs.clear_ops();
+    store.persist_index().unwrap();
+    let tmp_writes = vfs.writes_for(".run-new-subtree-idx.tmp");
+    assert!(
+        tmp_writes.len() >= 2,
+        "persist_index must flush a >{chunk_limit}-byte index in multiple chunks, got {tmp_writes:?}"
+    );
+    let max_write = tmp_writes.iter().map(|(_, len)| *len).max().unwrap_or(0);
+    assert!(
+        max_write <= chunk_limit,
+        "persist_index issued single write of {max_write} bytes > {chunk_limit}"
+    );
+    let idx_bytes = vfs
+        .inner
+        .open(
+            &idx_path,
+            OpenRequest {
+                read: true,
+                ..OpenRequest::default()
+            },
+        )
+        .unwrap()
+        .read_all(usize::MAX)
+        .unwrap();
+    let mark_bytes = vfs
+        .inner
+        .open(
+            &mark_path,
+            OpenRequest {
+                read: true,
+                ..OpenRequest::default()
+            },
+        )
+        .unwrap()
+        .read_all(usize::MAX)
+        .unwrap();
+    assert!(
+        idx_bytes.len() > chunk_limit,
+        "fixture subtree.idx must exceed {chunk_limit} bytes, got {}",
+        idx_bytes.len()
+    );
+    let footer_start = idx_bytes.len() - 40;
+    assert_eq!(&idx_bytes[..8], b"TDBSUBIX");
+    assert_eq!(&idx_bytes[footer_start + 32..], b"TDBSUB01");
+    assert_eq!(
+        blake3::hash(&idx_bytes[..footer_start]).as_bytes(),
+        &idx_bytes[footer_start..footer_start + 32]
+    );
+    drop(store);
+
+    // Round-trip load must stream in <= SUBTREE_COALESCE_READ_BYTES slices.
+    vfs.clear_ops();
+    let reopened = SubtreeMarkStore::initialize(&cache_root, vfs.clone()).unwrap();
+    let idx_reads = vfs.reads_for(subtree_cache::SUBTREE_INDEX_FILE_NAME);
+    let max_read = idx_reads.iter().map(|(_, len)| *len).max().unwrap_or(0);
+    assert!(
+        max_read > 0 && max_read <= chunk_limit,
+        "load_persisted issued single read of {max_read} bytes (limit {chunk_limit})"
+    );
+    assert_eq!(reopened.entry_count(), leaf_count as usize);
+    assert_eq!(reopened.internal_entry_count(), 1);
+    assert_eq!(
+        reopened.lookup(internal_root, false).map(|(_, s)| s),
+        Some(internal_summary)
+    );
+    for (root, discover, summary, expected_ids) in &expected_leaves {
+        assert_eq!(
+            reopened.lookup(*root, *discover).map(|(_, s)| s),
+            Some(summary.clone())
+        );
+        let (read, raw_refs) = reopened
+            .active_read(SubtreeCacheKey {
+                root: *root,
+                discover_persistent_roots: *discover,
+            })
+            .unwrap();
+        assert_eq!(raw_refs, 2);
+        let mut seen = Vec::new();
+        reopened
+            .visit_subtrees(&[read], |id| {
+                seen.push(id);
+                Ok(true)
+            })
+            .unwrap();
+        assert_eq!(&seen, expected_ids);
+    }
+    drop(reopened);
+
+    // Helper to restore valid bytes and apply a mutation to `subtree.idx`.
+    let restore = |mutated_idx: &[u8]| {
+        let mut idx_f = vfs
+            .inner
+            .open(
+                &idx_path,
+                OpenRequest {
+                    write: true,
+                    create: true,
+                    truncate: true,
+                    ..OpenRequest::default()
+                },
+            )
+            .unwrap();
+        idx_f.write_all_at(0, mutated_idx).unwrap();
+        idx_f.sync_all().unwrap();
+        let mut mark_f = vfs
+            .inner
+            .open(
+                &mark_path,
+                OpenRequest {
+                    write: true,
+                    create: true,
+                    truncate: true,
+                    ..OpenRequest::default()
+                },
+            )
+            .unwrap();
+        mark_f.write_all_at(0, &mark_bytes).unwrap();
+        mark_f.sync_all().unwrap();
+    };
+
+    // Header, version, second-chunk body, footer digest, and footer magic
+    // bit-flips must all be rejected in Pass 1 (reading at most `idx_len`
+    // bytes) with no chunk exceeding `chunk_limit`.
+    for (label, offset) in [
+        ("header-magic", 0_usize),
+        ("header-version", 8_usize),
+        ("body-chunk-2", 16 + chunk_limit + 17),
+        ("footer-digest", idx_bytes.len() - 20),
+        ("footer-magic", idx_bytes.len() - 1),
+    ] {
+        let mut corrupted = idx_bytes.clone();
+        corrupted[offset] ^= 0xff;
+        restore(&corrupted);
+        vfs.clear_ops();
+        let empty = SubtreeMarkStore::initialize(&cache_root, vfs.clone()).unwrap();
+        assert_eq!(empty.entry_count(), 0, "must reject {label}");
+        assert_eq!(empty.internal_entry_count(), 0, "must reject {label}");
+        let reads = vfs.reads_for(subtree_cache::SUBTREE_INDEX_FILE_NAME);
+        let max_r = reads.iter().map(|(_, len)| *len).max().unwrap_or(0);
+        let total_r: usize = reads.iter().map(|(_, len)| *len).sum();
+        assert!(
+            max_r <= chunk_limit,
+            "{label}: read slice {max_r} > {chunk_limit}"
+        );
+        assert!(
+            total_r <= corrupted.len(),
+            "{label}: corrupt index should fail in pass 1 without decoding (read {total_r} > {})",
+            corrupted.len()
+        );
+        if label == "header-magic" || label == "footer-magic" {
+            assert_eq!(
+                total_r,
+                16 + 40,
+                "{label}: magic mismatch must fail before reading index body"
+            );
+        }
+    }
+
+    // Corrupt `subtree.mark` alongside a valid `subtree.idx` so Pass 2 decodes
+    // the maps and then fails verification: must reclaim allocator memory.
+    restore(&idx_bytes);
+    {
+        let mut mark_f = vfs
+            .inner
+            .open(
+                &mark_path,
+                OpenRequest {
+                    read: true,
+                    write: true,
+                    ..OpenRequest::default()
+                },
+            )
+            .unwrap();
+        let mut byte = [0_u8; 1];
+        mark_f.read_exact_at(0, &mut byte).unwrap();
+        byte[0] ^= 0xff;
+        mark_f.write_all_at(0, &byte).unwrap();
+        mark_f.sync_all().unwrap();
+    }
+    let before_load_err = crate::allocator_reclaim_generation_for_test();
+    let empty_after_spill_err = SubtreeMarkStore::initialize(&cache_root, vfs.clone()).unwrap();
+    let after_load_err = crate::allocator_reclaim_generation_for_test();
+    assert_eq!(empty_after_spill_err.entry_count(), 0);
+    assert!(
+        after_load_err > before_load_err,
+        "load_persisted dropping decoded maps on error must reclaim allocator memory \
+         (before={before_load_err}, after={after_load_err})"
+    );
+    // BLAKE3: must fail in Pass 1 before decoding/allocating any map.
+    let mut huge_counts = idx_bytes.clone();
+    huge_counts[40..44].copy_from_slice(&u32::MAX.to_le_bytes());
+    huge_counts[44..48].copy_from_slice(&u32::MAX.to_le_bytes());
+    restore(&huge_counts);
+    vfs.clear_ops();
+    let empty = SubtreeMarkStore::initialize(&cache_root, vfs.clone()).unwrap();
+    assert_eq!(empty.entry_count(), 0);
+    let total_r: usize = vfs
+        .reads_for(subtree_cache::SUBTREE_INDEX_FILE_NAME)
+        .iter()
+        .map(|(_, len)| *len)
+        .sum();
+    assert!(
+        total_r <= huge_counts.len(),
+        "huge corrupt counts must be rejected before pass 2 (read {total_r} > {})",
+        huge_counts.len()
+    );
+
+    // Single field larger than `SUBTREE_COALESCE_READ_BYTES` must also stream
+    // strictly within `chunk_limit` slices on both write and read.
+    let (big_root_dir, _) = create_subtree_cache_root(vfs.as_ref(), "stream-big-key");
+    let mut big_store = SubtreeMarkStore::initialize(&big_root_dir, vfs.clone()).unwrap();
+    let big_id = synthetic_block_id(500, 0);
+    let big_key = vec![0x3c_u8; chunk_limit + 123];
+    let big_summary = crate::entity::CachedSubtreeSummary {
+        block_id: big_id,
+        discover_persistent_roots: false,
+        level: 0,
+        first_key: big_key.clone(),
+        last_key: big_key,
+        page_count: 1,
+        pin_tally: crate::entity::PinCatalogTally::default(),
+        discovered_roots: Vec::new(),
+    };
+    big_store
+        .append_batch(vec![PendingSubtreeWrite {
+            summary: big_summary.clone(),
+            block_ids: vec![big_id],
+            raw_references: 1,
+        }])
+        .unwrap();
+    vfs.clear_ops();
+    big_store.persist_index().unwrap();
+    let max_big_write = vfs
+        .writes_for(".run-new-subtree-idx.tmp")
+        .iter()
+        .map(|(_, len)| *len)
+        .max()
+        .unwrap_or(0);
+    assert!(max_big_write <= chunk_limit);
+    drop(big_store);
+    vfs.clear_ops();
+    let reopened_big = SubtreeMarkStore::initialize(&big_root_dir, vfs.clone()).unwrap();
+    let max_big_read = vfs
+        .reads_for(subtree_cache::SUBTREE_INDEX_FILE_NAME)
+        .iter()
+        .map(|(_, len)| *len)
+        .max()
+        .unwrap_or(0);
+    assert!(max_big_read <= chunk_limit);
+    assert_eq!(
+        reopened_big.lookup(big_id, false).map(|(_, s)| s),
+        Some(big_summary)
+    );
+}
+
+#[test]
+fn subtree_mark_store_append_batch_writes_oversized_record_directly() {
+    let chunk_limit = subtree_cache::SUBTREE_COALESCE_READ_BYTES;
+    let vfs = RecordingSliceVfs::new();
+    let (cache_root, _) = create_subtree_cache_root(vfs.as_ref(), "append-direct");
+    let mut store = SubtreeMarkStore::initialize(&cache_root, vfs.clone()).unwrap();
+
+    let make_item = |tag: u64, count: usize| {
+        let root = synthetic_block_id(tag, 0);
+        let mut block_ids = Vec::with_capacity(count);
+        for i in 0..count as u64 {
+            let mut bytes = [0_u8; 32];
+            bytes[..8].copy_from_slice(&tag.to_be_bytes());
+            bytes[8..16].copy_from_slice(&i.to_be_bytes());
+            block_ids.push(BlockId(bytes));
+        }
+        let summary = crate::entity::CachedSubtreeSummary {
+            block_id: root,
+            discover_persistent_roots: false,
+            level: 0,
+            first_key: vec![tag as u8],
+            last_key: vec![tag as u8, 1],
+            page_count: 1,
+            pin_tally: crate::entity::PinCatalogTally::default(),
+            discovered_roots: Vec::new(),
+        };
+        (
+            root,
+            block_ids.clone(),
+            PendingSubtreeWrite {
+                summary,
+                block_ids,
+                raw_references: count as u64,
+            },
+        )
+    };
+
+    let huge_ids_count = crate::backup_gc::IDS_PER_RUN + 1;
+    let huge_encoded_len = 16 + huge_ids_count * 32 + 32;
+    let small_encoded_len = 16 + 4 * 32 + 32;
+    assert!(huge_encoded_len > chunk_limit);
+
+    // Solo oversized record: must write directly without allocating chunk_buf.
+    let (solo_root, solo_ids, solo_item) = make_item(10, huge_ids_count);
+    vfs.clear_ops();
+    store.append_batch(vec![solo_item]).unwrap();
+    assert_eq!(
+        store.last_append_chunk_buf_capacity_for_test(),
+        0,
+        "solo oversized record must bypass chunk_buf completely"
+    );
+    assert_eq!(
+        vfs.writes_for(subtree_cache::SUBTREE_SPILL_FILE_NAME),
+        vec![(0, huge_encoded_len)]
+    );
+
+    // Mixed `[small, huge, small]`: flush small, write huge directly, flush small,
+    // without growing chunk_buf to fit `huge`.
+    let (small_a_root, small_a_ids, small_a) = make_item(11, 4);
+    let (huge_root, huge_ids, huge) = make_item(12, huge_ids_count);
+    let (small_b_root, small_b_ids, small_b) = make_item(13, 4);
+    vfs.clear_ops();
+    store.append_batch(vec![small_a, huge, small_b]).unwrap();
+    assert!(
+        store.last_append_chunk_buf_capacity_for_test() < chunk_limit,
+        "mixed batch with oversized record bloated chunk_buf capacity to {}",
+        store.last_append_chunk_buf_capacity_for_test()
+    );
+    let base = huge_encoded_len as u64;
+    assert_eq!(
+        vfs.writes_for(subtree_cache::SUBTREE_SPILL_FILE_NAME),
+        vec![
+            (base, small_encoded_len),
+            (base + small_encoded_len as u64, huge_encoded_len),
+            (
+                base + small_encoded_len as u64 + huge_encoded_len as u64,
+                small_encoded_len
+            ),
+        ]
+    );
+
+    // Verify full round-trip including index persist & reopen.
+    store.persist_index().unwrap();
+    drop(store);
+    let reopened = SubtreeMarkStore::initialize(&cache_root, vfs).unwrap();
+    assert_eq!(reopened.entry_count(), 4);
+    for (root, expected) in [
+        (solo_root, solo_ids),
+        (small_a_root, small_a_ids),
+        (huge_root, huge_ids),
+        (small_b_root, small_b_ids),
+    ] {
+        let (read, _) = reopened
+            .active_read(SubtreeCacheKey {
+                root,
+                discover_persistent_roots: false,
+            })
+            .unwrap();
+        let mut actual = Vec::new();
+        reopened
+            .visit_subtrees(&[read], |id| {
+                actual.push(id);
+                Ok(true)
+            })
+            .unwrap();
+        assert_eq!(actual, expected);
+    }
+}
+
+#[test]
+fn subtree_mark_store_invalidate_and_retain_only_reclaim_outside_lock() {
+    let vfs = RecordingSliceVfs::new();
+    let (cache_root, runs_dir) = create_subtree_cache_root(vfs.as_ref(), "reclaim-cache");
+    let (marks_root, _) = create_subtree_cache_root(vfs.as_ref(), "reclaim-marks");
+    let mut store = SubtreeMarkStore::initialize(&cache_root, vfs.clone()).unwrap();
+
+    let mut keys = Vec::new();
+    let mut pending = Vec::new();
+    for i in 0..128_u64 {
+        let root = synthetic_block_id(70, i);
+        keys.push(SubtreeCacheKey {
+            root,
+            discover_persistent_roots: false,
+        });
+        pending.push(PendingSubtreeWrite {
+            summary: crate::entity::CachedSubtreeSummary {
+                block_id: root,
+                discover_persistent_roots: false,
+                level: 0,
+                first_key: i.to_be_bytes().to_vec(),
+                last_key: i.to_be_bytes().to_vec(),
+                page_count: 1,
+                pin_tally: crate::entity::PinCatalogTally::default(),
+                discovered_roots: Vec::new(),
+            },
+            block_ids: vec![root],
+            raw_references: 1,
+        });
+    }
+    store.append_batch(pending).unwrap();
+    store.persist_index().unwrap();
+
+    // Shrinking a non-empty map in `retain_only` must trigger allocator reclaim.
+    let mut keep_one = HashSet::new();
+    keep_one.insert(keys[0]);
+    let before_shrink = crate::allocator_reclaim_generation_for_test();
+    store.retain_only(&keep_one, &HashSet::new()).unwrap();
+    let after_shrink = crate::allocator_reclaim_generation_for_test();
+    assert!(
+        after_shrink > before_shrink,
+        "retain_only shrink must bump allocator reclaim generation \
+         (before={before_shrink}, after={after_shrink})"
+    );
+    assert_eq!(store.entry_count(), 1);
+    store.persist_index().unwrap();
+
+    // `invalidate_shared_cache` (triggered via corrupt `subtree.mark` read in
+    // `EpochMarks::live_for_shard`) must drop & unlink outside `cache_slot.lock()`
+    // and bump the allocator reclaim generation.
+    let (active_read, _) = store.active_read(keys[0]).unwrap();
+    let spill_path = store.path().to_path_buf();
+    let idx_path = runs_dir.join(subtree_cache::SUBTREE_INDEX_FILE_NAME);
+    let cache_slot = Arc::new(Mutex::new(Some(store)));
+    let saw_unlocked = Arc::new(AtomicBool::new(false));
+    let saw_locked = Arc::new(AtomicBool::new(false));
+    {
+        let slot_ref = Arc::clone(&cache_slot);
+        let unlocked_ref = Arc::clone(&saw_unlocked);
+        let locked_ref = Arc::clone(&saw_locked);
+        vfs.set_on_remove(Some(Box::new(move |path| {
+            let name = path.file_name().and_then(|n| n.to_str());
+            if name == Some(subtree_cache::SUBTREE_INDEX_FILE_NAME)
+                || name == Some(subtree_cache::SUBTREE_SPILL_FILE_NAME)
+            {
+                if slot_ref.try_lock().is_ok() {
+                    unlocked_ref.store(true, Ordering::SeqCst);
+                } else {
+                    locked_ref.store(true, Ordering::SeqCst);
+                }
+            }
+        })));
+    }
+    {
+        let mut spill = vfs
+            .inner
+            .open(
+                &spill_path,
+                OpenRequest {
+                    read: true,
+                    write: true,
+                    ..OpenRequest::default()
+                },
+            )
+            .unwrap();
+        let mut byte = [0_u8; 1];
+        spill.read_exact_at(0, &mut byte).unwrap();
+        byte[0] ^= 0xff;
+        spill.write_all_at(0, &byte).unwrap();
+        spill.sync_all().unwrap();
+    }
+    let mut delta = SpillMarkSet::initialize(&marks_root, vfs.clone()).unwrap();
+    delta.finish().unwrap();
+    let marks = EpochMarks::new(
+        delta,
+        None,
+        Some(spill_path.clone()),
+        Some(vfs.clone()),
+        vec![active_read],
+        [0_u8; 32],
+        1,
+        0,
+        Some(Arc::clone(&cache_slot)),
+    );
+    let before_invalidate = crate::allocator_reclaim_generation_for_test();
+    assert!(marks.live_for_shard(keys[0].root.0[0]).is_err());
+    let after_invalidate = crate::allocator_reclaim_generation_for_test();
+    vfs.set_on_remove(None);
+    assert!(cache_slot.lock().unwrap().is_none());
+    assert!(
+        saw_unlocked.load(Ordering::SeqCst) && !saw_locked.load(Ordering::SeqCst),
+        "invalidate_shared_cache must release cache_slot lock before discarding \
+         (unlocked={}, locked={})",
+        saw_unlocked.load(Ordering::SeqCst),
+        saw_locked.load(Ordering::SeqCst)
+    );
+    assert!(
+        after_invalidate > before_invalidate,
+        "invalidate_shared_cache must bump allocator reclaim generation \
+         (before={before_invalidate}, after={after_invalidate})"
+    );
+    assert_eq!(
+        vfs.metadata(&idx_path).unwrap_err().kind(),
+        io::ErrorKind::NotFound
+    );
+    assert_eq!(
+        vfs.metadata(&spill_path).unwrap_err().kind(),
+        io::ErrorKind::NotFound
+    );
+
+    // Discarding all remaining entries via `retain_only` with empty active sets
+    // must also bump allocator reclaim generation.
+    let mut store2 = SubtreeMarkStore::initialize(&cache_root, vfs).unwrap();
+    store2
+        .append_batch(vec![PendingSubtreeWrite {
+            summary: crate::entity::CachedSubtreeSummary {
+                block_id: keys[1].root,
+                discover_persistent_roots: false,
+                level: 0,
+                first_key: vec![1],
+                last_key: vec![1],
+                page_count: 1,
+                pin_tally: crate::entity::PinCatalogTally::default(),
+                discovered_roots: Vec::new(),
+            },
+            block_ids: vec![keys[1].root],
+            raw_references: 1,
+        }])
+        .unwrap();
+    let before_discard = crate::allocator_reclaim_generation_for_test();
+    store2
+        .retain_only(&HashSet::new(), &HashSet::new())
+        .unwrap();
+    let after_discard = crate::allocator_reclaim_generation_for_test();
+    assert!(
+        after_discard > before_discard,
+        "retain_only discarding all entries must bump allocator reclaim generation \
+         (before={before_discard}, after={after_discard})"
+    );
+}

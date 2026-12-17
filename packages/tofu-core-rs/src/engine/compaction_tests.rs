@@ -449,3 +449,122 @@ fn cost_guards_cap_long_context_price_cliff_and_dispatch_coordinators() {
     let output_tight = AdmissionBudget::resolve_with_cost_guards(1_000_000, 900_000, false);
     assert_eq!(output_tight.hard_ceiling, 100_000);
 }
+
+#[test]
+fn degenerate_zero_room_budgets_and_failed_zero_output_are_refused() {
+    let cred_failure = CompactionResult::Kept {
+        failure: Some(SummaryFailure::CredentialsUnavailable.code().to_owned()),
+    };
+    let empty_failure = CompactionResult::Kept {
+        failure: Some(SummaryFailure::Empty.code().to_owned()),
+    };
+    for budget in [
+        AdmissionBudget::resolve(100, 100),
+        AdmissionBudget::resolve(100, 200),
+        AdmissionBudget::resolve(0, 0),
+        AdmissionBudget::resolve(0, 10),
+        AdmissionBudget::resolve(1, 0),
+        AdmissionBudget::resolve_with_pricing_cliff(200_000, 32_000, false, Some(1)),
+    ] {
+        assert_eq!(
+            budget.hard_ceiling, 0,
+            "expected zero ceiling for {budget:?}"
+        );
+        for tokens in [0u64, 1] {
+            let prompt = measured(tokens, 0);
+            assert!(
+                matches!(
+                    admit(prompt, &budget),
+                    Admission::Refuse(Refusal::ToolSchemaFloor { .. })
+                ),
+                "admit must refuse zero-room budget {budget:?} at {tokens} tokens"
+            );
+            assert!(
+                matches!(
+                    admit_after_compaction(prompt, &budget, &CompactionResult::Adopted),
+                    Admission::Refuse(Refusal::StillOverCeiling { .. })
+                ),
+                "Adopted must refuse zero-room budget {budget:?} at {tokens} tokens"
+            );
+            assert!(
+                matches!(
+                    admit_after_compaction(
+                        prompt,
+                        &budget,
+                        &CompactionResult::Kept { failure: None }
+                    ),
+                    Admission::Refuse(Refusal::StillOverCeiling { .. })
+                ),
+                "Kept(None) must refuse zero-room budget {budget:?} at {tokens} tokens"
+            );
+            assert_eq!(
+                admit_after_compaction(prompt, &budget, &cred_failure),
+                Admission::Refuse(Refusal::SummaryCredentialsUnavailable {
+                    total_tokens: tokens,
+                }),
+                "credential failure must stay typed on zero-room budget {budget:?}"
+            );
+            assert_eq!(
+                admit_after_compaction(prompt, &budget, &empty_failure),
+                Admission::Refuse(Refusal::CompactionFailed {
+                    reason: "summary_empty".into(),
+                    total_tokens: tokens,
+                }),
+                "compaction failure must stay typed on zero-room budget {budget:?}"
+            );
+        }
+    }
+
+    // Even if a caller manually passes a clamped `hard_ceiling: 1` or overflowing `output_tokens`,
+    // `admit_after_compaction` must refuse without admitting or wrapping on addition.
+    for budget in [
+        AdmissionBudget {
+            context_window: 100,
+            window_safety: 63,
+            output_tokens: 100,
+            hard_ceiling: 1,
+        },
+        AdmissionBudget {
+            context_window: 100,
+            window_safety: 0,
+            output_tokens: 10,
+            hard_ceiling: 1,
+        },
+        AdmissionBudget {
+            context_window: 100,
+            window_safety: 63,
+            output_tokens: u64::MAX,
+            hard_ceiling: 1,
+        },
+    ] {
+        assert!(matches!(
+            admit_after_compaction(measured(1, 0), &budget, &CompactionResult::Adopted),
+            Admission::Refuse(Refusal::StillOverCeiling {
+                total_tokens: 1,
+                ..
+            })
+        ));
+        assert!(matches!(
+            admit_after_compaction(measured(1, 0), &budget, &empty_failure),
+            Admission::Refuse(Refusal::CompactionFailed {
+                total_tokens: 1,
+                ..
+            })
+        ));
+    }
+
+    // Zero output reservation cannot defer a failed compaction, though an adopted
+    // prompt that fits the positive prompt ceiling still admits.
+    let zero_output = AdmissionBudget::resolve(200_000, 0);
+    assert_eq!(
+        admit_after_compaction(measured(1_000, 0), &zero_output, &CompactionResult::Adopted),
+        Admission::Admit
+    );
+    assert_eq!(
+        admit_after_compaction(measured(1_000, 0), &zero_output, &empty_failure),
+        Admission::Refuse(Refusal::CompactionFailed {
+            reason: "summary_empty".into(),
+            total_tokens: 1_000,
+        })
+    );
+}

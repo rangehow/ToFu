@@ -10,8 +10,16 @@ use std::io::Write;
 use std::path::Path;
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
+use tofu_contracts::generated_storage_v2::MAX_PAYLOAD_BYTES;
 
+use crate::fs_compat::read_regular_nofollow_bounded;
 use crate::shlex_compat;
+use crate::worktree_prune::MAX_GIT_POINTER_BYTES;
+
+fn read_regular_utf8_bounded(path: &Path, max_bytes: u64) -> Option<String> {
+    let bytes = read_regular_nofollow_bounded(path, max_bytes).ok()?;
+    String::from_utf8(bytes).ok()
+}
 
 // ═══════════════════════════════════════════════════════
 //  Integration Radar (`integration_radar`)
@@ -42,7 +50,9 @@ pub fn radar_checkout_key(root: &str) -> String {
 }
 
 pub fn radar_trunk_ref(common_dir: &str) -> String {
-    let Ok(text) = fs::read_to_string(Path::new(common_dir).join("HEAD")) else {
+    let Some(text) =
+        read_regular_utf8_bounded(&Path::new(common_dir).join("HEAD"), MAX_GIT_POINTER_BYTES)
+    else {
         return String::new();
     };
     text.trim()
@@ -52,10 +62,19 @@ pub fn radar_trunk_ref(common_dir: &str) -> String {
 }
 
 pub fn radar_resolve_ref(common_dir: &str, r#ref: &str) -> String {
-    if let Ok(text) = fs::read_to_string(Path::new(common_dir).join(r#ref)) {
-        return text.trim().to_owned();
+    match read_regular_nofollow_bounded(&Path::new(common_dir).join(r#ref), MAX_GIT_POINTER_BYTES) {
+        Ok(bytes) => {
+            return String::from_utf8(bytes)
+                .map(|text| text.trim().to_owned())
+                .unwrap_or_default();
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return String::new(),
     }
-    let Ok(packed) = fs::read_to_string(Path::new(common_dir).join("packed-refs")) else {
+    let Some(packed) = read_regular_utf8_bounded(
+        &Path::new(common_dir).join("packed-refs"),
+        MAX_PAYLOAD_BYTES as u64,
+    ) else {
         return String::new();
     };
     let needle = format!(" {ref}");
@@ -68,7 +87,9 @@ pub fn radar_resolve_ref(common_dir: &str, r#ref: &str) -> String {
 }
 
 pub fn radar_head_of(git_dir: &str, common_dir: &str) -> String {
-    let Ok(text) = fs::read_to_string(Path::new(git_dir).join("HEAD")) else {
+    let Some(text) =
+        read_regular_utf8_bounded(&Path::new(git_dir).join("HEAD"), MAX_GIT_POINTER_BYTES)
+    else {
         return String::new();
     };
     let trimmed = text.trim();
@@ -80,7 +101,9 @@ pub fn radar_head_of(git_dir: &str, common_dir: &str) -> String {
 }
 
 pub fn radar_branch_of(git_dir: &str) -> String {
-    let Ok(text) = fs::read_to_string(Path::new(git_dir).join("HEAD")) else {
+    let Some(text) =
+        read_regular_utf8_bounded(&Path::new(git_dir).join("HEAD"), MAX_GIT_POINTER_BYTES)
+    else {
         return String::new();
     };
     text.trim()
@@ -90,7 +113,7 @@ pub fn radar_branch_of(git_dir: &str) -> String {
 }
 
 pub fn radar_parse_record(file_path: &str) -> Option<Value> {
-    let text = fs::read_to_string(file_path).ok()?;
+    let text = read_regular_utf8_bounded(Path::new(file_path), MAX_PAYLOAD_BYTES as u64)?;
     let data: Value = serde_json::from_str(&text).ok()?;
     let obj = data.as_object()?;
     if obj
@@ -239,7 +262,7 @@ pub fn radar_take_notices(common_dirs: &[String], writer: &str) -> Vec<String> {
         if fs::rename(&path, &claimed).is_err() {
             continue;
         }
-        if let Ok(content) = fs::read_to_string(&claimed) {
+        if let Some(content) = read_regular_utf8_bounded(&claimed, MAX_PAYLOAD_BYTES as u64) {
             for line in content.lines() {
                 if let Ok(item) = serde_json::from_str::<Value>(line) {
                     if let Some(t) = item.get("text").and_then(Value::as_str) {
@@ -935,5 +958,170 @@ mod tests {
             q[0].contains("elapsed=12s attempts=2") && q[0].contains("a.rs, b.rs"),
             "{q:?}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlinks_and_fifos_in_radar_reads() {
+        use crate::fs_compat::make_fifo;
+        use crate::state_file::run_nonblocking_fifo;
+        use std::os::unix::fs::symlink;
+
+        let dir = TempDirGuard::new("radar-nf-").unwrap();
+        let common = dir.path().join(".git");
+        fs::create_dir_all(common.join("refs/heads")).unwrap();
+        fs::create_dir_all(common.join("tofu-radar/notices")).unwrap();
+        let common_s = common.to_string_lossy().into_owned();
+        let sha = "a".repeat(40);
+        fs::write(
+            common.join("packed-refs"),
+            format!("{sha} refs/heads/packed\n"),
+        )
+        .unwrap();
+
+        let real_head = dir.path().join("real-head");
+        fs::write(&real_head, "ref: refs/heads/packed\n").unwrap();
+        symlink(&real_head, common.join("HEAD")).unwrap();
+        assert_eq!(radar_trunk_ref(&common_s), "");
+        assert_eq!(radar_head_of(&common_s, &common_s), "");
+        assert_eq!(radar_branch_of(&common_s), "");
+        fs::remove_file(common.join("HEAD")).unwrap();
+
+        let head_fifo = common.join("HEAD");
+        make_fifo(&head_fifo);
+        let c1 = common_s.clone();
+        assert_eq!(
+            run_nonblocking_fifo(&head_fifo, "radar HEAD", move || (
+                radar_trunk_ref(&c1),
+                radar_head_of(&c1, &c1),
+                radar_branch_of(&c1),
+            )),
+            (String::new(), String::new(), String::new())
+        );
+
+        let real_ref = dir.path().join("real-ref");
+        fs::write(&real_ref, format!("{sha}\n")).unwrap();
+        let loose_packed = common.join("refs/heads/packed");
+        symlink(&real_ref, &loose_packed).unwrap();
+        assert_eq!(radar_resolve_ref(&common_s, "refs/heads/packed"), "");
+        fs::remove_file(&loose_packed).unwrap();
+
+        let loose_fifo = common.join("refs/heads/fifo");
+        make_fifo(&loose_fifo);
+        let c2 = common_s.clone();
+        assert_eq!(
+            run_nonblocking_fifo(&loose_fifo, "radar loose ref", move || {
+                radar_resolve_ref(&c2, "refs/heads/fifo")
+            }),
+            ""
+        );
+
+        let real_packed = dir.path().join("real-packed");
+        fs::write(&real_packed, format!("{sha} refs/heads/packed\n")).unwrap();
+        fs::remove_file(common.join("packed-refs")).unwrap();
+        symlink(&real_packed, common.join("packed-refs")).unwrap();
+        assert_eq!(radar_resolve_ref(&common_s, "refs/heads/packed"), "");
+        fs::remove_file(common.join("packed-refs")).unwrap();
+
+        let packed_fifo = common.join("packed-refs");
+        make_fifo(&packed_fifo);
+        let c3 = common_s.clone();
+        assert_eq!(
+            run_nonblocking_fifo(&packed_fifo, "radar packed-refs", move || {
+                radar_resolve_ref(&c3, "refs/heads/packed")
+            }),
+            ""
+        );
+
+        let real_rec = dir.path().join("real-rec.json");
+        fs::write(
+            &real_rec,
+            json!({"version": 1, "checkout": "/repo", "paths": {"a.rs": 1}}).to_string(),
+        )
+        .unwrap();
+        let sym_rec = dir.path().join("sym-rec.json");
+        symlink(&real_rec, &sym_rec).unwrap();
+        assert_eq!(radar_parse_record(&sym_rec.to_string_lossy()), None);
+        let fifo_rec = dir.path().join("fifo-rec.json");
+        make_fifo(&fifo_rec);
+        let fr = fifo_rec.to_string_lossy().into_owned();
+        assert_eq!(
+            run_nonblocking_fifo(&fifo_rec, "radar_parse_record", move || {
+                radar_parse_record(&fr)
+            }),
+            None
+        );
+
+        let real_notice = dir.path().join("real-notice.jsonl");
+        let notice_body = json!({"at": 1, "text": "secret"}).to_string() + "\n";
+        fs::write(&real_notice, &notice_body).unwrap();
+        let notice_path = common.join("tofu-radar/notices/conv-s.jsonl");
+        symlink(&real_notice, &notice_path).unwrap();
+        assert!(radar_take_notices(std::slice::from_ref(&common_s), "conv-s").is_empty());
+        assert_eq!(fs::read_to_string(&real_notice).unwrap(), notice_body);
+
+        let notice_fifo = common.join("tofu-radar/notices/conv-f.jsonl");
+        make_fifo(&notice_fifo);
+        let c4 = common_s.clone();
+        assert!(
+            run_nonblocking_fifo(&notice_fifo, "radar_take_notices", move || {
+                radar_take_notices(&[c4], "conv-f")
+            })
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn rejects_oversized_radar_files() {
+        use crate::worktree_prune::MAX_GIT_POINTER_BYTES;
+        use tofu_contracts::generated_storage_v2::MAX_PAYLOAD_BYTES;
+
+        let dir = TempDirGuard::new("radar-sz-").unwrap();
+        let common = dir.path().join(".git");
+        fs::create_dir_all(common.join("refs/heads")).unwrap();
+        fs::create_dir_all(common.join("tofu-radar/notices")).unwrap();
+        let common_s = common.to_string_lossy().into_owned();
+        let ptr_over = MAX_GIT_POINTER_BYTES as usize + 1;
+        let pay_over = MAX_PAYLOAD_BYTES + 1;
+        let sha = "b".repeat(40);
+        fs::write(common.join("refs/heads/main"), format!("{sha}\n")).unwrap();
+
+        let mut head = b"ref: refs/heads/main".to_vec();
+        head.resize(ptr_over, b' ');
+        fs::write(common.join("HEAD"), &head).unwrap();
+        assert_eq!(radar_trunk_ref(&common_s), "");
+        assert_eq!(radar_head_of(&common_s, &common_s), "");
+        assert_eq!(radar_branch_of(&common_s), "");
+
+        let mut loose = sha.as_bytes().to_vec();
+        loose.resize(ptr_over, b' ');
+        fs::write(common.join("refs/heads/main"), &loose).unwrap();
+        assert_eq!(radar_resolve_ref(&common_s, "refs/heads/main"), "");
+
+        let tail = format!("\n{sha} refs/heads/packed\n");
+        let mut big = vec![b' '; pay_over - tail.len()];
+        big[0] = b'#';
+        big.extend_from_slice(tail.as_bytes());
+        fs::write(common.join("packed-refs"), &big).unwrap();
+        assert_eq!(radar_resolve_ref(&common_s, "refs/heads/packed"), "");
+
+        let rec = dir.path().join("big-rec.json");
+        big.clear();
+        big.extend_from_slice(
+            json!({"version": 1, "checkout": "/repo", "paths": {"a.rs": 1}})
+                .to_string()
+                .as_bytes(),
+        );
+        big.resize(pay_over, b' ');
+        fs::write(&rec, &big).unwrap();
+        assert_eq!(radar_parse_record(&rec.to_string_lossy()), None);
+
+        let notice = common.join("tofu-radar/notices/conv-big.jsonl");
+        big.clear();
+        big.extend_from_slice(json!({"at": 1, "text": "too-big"}).to_string().as_bytes());
+        big.resize(pay_over - 1, b' ');
+        big.push(b'\n');
+        fs::write(&notice, &big).unwrap();
+        assert!(radar_take_notices(&[common_s], "conv-big").is_empty());
     }
 }

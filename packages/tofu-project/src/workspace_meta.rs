@@ -12,9 +12,17 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::path::Path;
 use std::sync::OnceLock;
+use tofu_contracts::generated_storage_v2::MAX_PAYLOAD_BYTES;
 
 use crate::error::{ProjectError, ProjectResult};
+use crate::fs_compat::read_regular_nofollow_bounded;
 use crate::shlex_compat;
+use crate::worktree_prune::MAX_GIT_POINTER_BYTES;
+
+fn read_regular_utf8_bounded(path: &Path, max_bytes: u64) -> Option<String> {
+    let bytes = read_regular_nofollow_bounded(path, max_bytes).ok()?;
+    String::from_utf8(bytes).ok()
+}
 
 // ═══════════════════════════════════════════════════════
 //  Workspace Binding (`workspace_binding`)
@@ -36,10 +44,7 @@ pub fn binding_common_dir(canonical: &str, home: Option<&str>) -> Option<String>
     if mp.is_dir() {
         return Some(shlex_compat::posix_realpath(&marker));
     }
-    if !mp.is_file() {
-        return None;
-    }
-    let text = fs::read_to_string(mp).ok()?;
+    let text = read_regular_utf8_bounded(mp, MAX_GIT_POINTER_BYTES)?;
     let trimmed = text.trim();
     let rest = trimmed.strip_prefix("gitdir:")?.trim();
     let expanded_git = shlex_compat::expanduser_env(rest, home);
@@ -49,9 +54,12 @@ pub fn binding_common_dir(canonical: &str, home: Option<&str>) -> Option<String>
         shlex_compat::posix_realpath(&shlex_compat::posix_join(&checkpoint, &expanded_git))
     };
     let common_file = shlex_compat::posix_join(&git_dir, "commondir");
-    let Ok(common_txt) = fs::read_to_string(&common_file) else {
-        return Some(git_dir);
-    };
+    let common_txt =
+        match read_regular_nofollow_bounded(Path::new(&common_file), MAX_GIT_POINTER_BYTES) {
+            Ok(bytes) => String::from_utf8(bytes).ok()?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(git_dir),
+            Err(_) => return None,
+        };
     let common = common_txt.trim();
     if common.starts_with('/') {
         Some(common.to_owned())
@@ -237,7 +245,7 @@ fn binding_files(canonical: &str, home: Option<&str>) -> Vec<std::path::PathBuf>
 pub fn binding_for_root(canonical: &str, root: &str, home: Option<&str>) -> Option<Value> {
     let target = expand_resolve(root, home);
     for p in binding_files(canonical, home) {
-        let Ok(txt) = fs::read_to_string(&p) else {
+        let Some(txt) = read_regular_utf8_bounded(&p, MAX_PAYLOAD_BYTES as u64) else {
             continue;
         };
         let Ok(val) = serde_json::from_str::<Value>(&txt) else {
@@ -261,7 +269,7 @@ pub fn binding_for_root(canonical: &str, root: &str, home: Option<&str>) -> Opti
 pub fn binding_bound_roots(canonical: &str, excluding: &str, home: Option<&str>) -> Vec<String> {
     let mut roots: BTreeSet<String> = BTreeSet::new();
     for p in binding_files(canonical, home) {
-        let Ok(txt) = fs::read_to_string(&p) else {
+        let Some(txt) = read_regular_utf8_bounded(&p, MAX_PAYLOAD_BYTES as u64) else {
             continue;
         };
         let Ok(val) = serde_json::from_str::<Value>(&txt) else {
@@ -287,7 +295,7 @@ pub fn binding_clear_path_bindings(canonical: &str, root: &str, home: Option<&st
     let target = expand_resolve(root, home);
     let mut removed = 0usize;
     for p in binding_files(canonical, home) {
-        let Ok(txt) = fs::read_to_string(&p) else {
+        let Some(txt) = read_regular_utf8_bounded(&p, MAX_PAYLOAD_BYTES as u64) else {
             continue;
         };
         let Ok(val) = serde_json::from_str::<Value>(&txt) else {
@@ -342,7 +350,7 @@ fn wt_admin_dirs(common_dir: &str) -> ProjectResult<Vec<std::path::PathBuf>> {
 }
 
 fn wt_recorded_checkout(admin: &Path) -> Option<String> {
-    let bytes = fs::read(admin.join("gitdir")).ok()?;
+    let bytes = read_regular_nofollow_bounded(&admin.join("gitdir"), MAX_GIT_POINTER_BYTES).ok()?;
     let mut recorded = String::from_utf8_lossy(&bytes).trim_end().to_owned();
     if let Some(stripped) = recorded.strip_suffix(DOT_GIT) {
         recorded = stripped.to_owned();
@@ -414,7 +422,7 @@ pub fn wt_is_registered(common_dir: &str, path: &str) -> ProjectResult<bool> {
 }
 
 fn wt_symbolic_ref(head: &Path) -> Option<String> {
-    let bytes = fs::read(head).ok()?;
+    let bytes = read_regular_nofollow_bounded(head, MAX_GIT_POINTER_BYTES).ok()?;
     let text = String::from_utf8_lossy(&bytes);
     text.strip_prefix("ref:").map(|rest| rest.trim().to_owned())
 }
@@ -545,7 +553,7 @@ pub fn disc_ancestors_in(path: &str, paths: &HashSet<String>) -> Vec<String> {
 /// layout belongs to another layout: it is renamed aside (quarantined) instead
 /// of deleted, and the load reports an empty journal.
 pub fn disc_journal_load(path: &str, expected_header: &Value) -> ProjectResult<Value> {
-    let data = match fs::read(path) {
+    let data = match read_regular_nofollow_bounded(Path::new(path), MAX_PAYLOAD_BYTES as u64) {
         Ok(data) => data,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(json!({})),
         Err(e) => return Err(ProjectError::from(e)),
@@ -1581,5 +1589,265 @@ mod tests {
             "src/a.rs",
             Some(&head)
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlinks_and_fifos_in_meta_and_journal_reads() {
+        use crate::fs_compat::make_fifo;
+        use crate::state_file::run_nonblocking_fifo;
+        use crate::tempdir_guard::TempDirGuard;
+        use std::os::unix::fs::symlink;
+
+        let dir = TempDirGuard::new("ws-meta-nf-").unwrap();
+        let common = dir.path().join("common");
+        let gitdir = common.join("worktrees/w1");
+        let standalone_gitdir = dir.path().join("standalone-git");
+        fs::create_dir_all(&gitdir).unwrap();
+        fs::create_dir_all(&standalone_gitdir).unwrap();
+
+        let standalone_co = dir.path().join("standalone-co");
+        fs::create_dir_all(&standalone_co).unwrap();
+        fs::write(
+            standalone_co.join(".git"),
+            format!("gitdir: {}\n", standalone_gitdir.display()),
+        )
+        .unwrap();
+        assert_eq!(
+            binding_common_dir(&standalone_co.to_string_lossy(), None).as_deref(),
+            Some(standalone_gitdir.to_string_lossy().as_ref())
+        );
+
+        let real_git_ptr = dir.path().join("real-git-ptr");
+        fs::write(&real_git_ptr, format!("gitdir: {}\n", gitdir.display())).unwrap();
+        let co_sym = dir.path().join("co-sym");
+        fs::create_dir_all(&co_sym).unwrap();
+        symlink(&real_git_ptr, co_sym.join(".git")).unwrap();
+        assert_eq!(binding_common_dir(&co_sym.to_string_lossy(), None), None);
+
+        let co_fifo = dir.path().join("co-fifo");
+        fs::create_dir_all(&co_fifo).unwrap();
+        let git_fifo = co_fifo.join(".git");
+        make_fifo(&git_fifo);
+        let cf = co_fifo.to_string_lossy().into_owned();
+        assert_eq!(
+            run_nonblocking_fifo(&git_fifo, "binding_common_dir .git", move || {
+                binding_common_dir(&cf, None)
+            }),
+            None
+        );
+
+        let co_cd = dir.path().join("co-cd");
+        fs::create_dir_all(&co_cd).unwrap();
+        fs::write(
+            co_cd.join(".git"),
+            format!("gitdir: {}\n", gitdir.display()),
+        )
+        .unwrap();
+        let real_cd = dir.path().join("real-cd");
+        fs::write(&real_cd, format!("{}\n", common.display())).unwrap();
+        symlink(&real_cd, gitdir.join("commondir")).unwrap();
+        assert_eq!(binding_common_dir(&co_cd.to_string_lossy(), None), None);
+        fs::remove_file(gitdir.join("commondir")).unwrap();
+        let cd_fifo = gitdir.join("commondir");
+        make_fifo(&cd_fifo);
+        let ccd = co_cd.to_string_lossy().into_owned();
+        assert_eq!(
+            run_nonblocking_fifo(&cd_fifo, "binding_common_dir commondir", move || {
+                binding_common_dir(&ccd, None)
+            }),
+            None
+        );
+
+        // Binding record symlink and FIFO
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(repo.join(".git/tofu-workspaces")).unwrap();
+        let wt = dir.path().join("wt");
+        fs::create_dir_all(&wt).unwrap();
+        let repo_s = repo.to_string_lossy().into_owned();
+        let wt_s = wt.to_string_lossy().into_owned();
+        let real_bind = dir.path().join("real-bind.json");
+        let rec_path = binding_record_path(&repo_s, "conv-x", None).unwrap();
+        fs::write(
+            &real_bind,
+            json!({
+                "version": 1,
+                "conversation": "conv-x",
+                "canonical": repo_s,
+                "root": wt_s,
+                "branch": "feat/x"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        symlink(&real_bind, &rec_path).unwrap();
+        assert_eq!(binding_for_root(&repo_s, &wt_s, None), None);
+        assert!(binding_bound_roots(&repo_s, "", None).is_empty());
+        assert_eq!(binding_clear_path_bindings(&repo_s, &wt_s, None), 0);
+        assert!(fs::symlink_metadata(&rec_path).is_ok());
+        fs::remove_file(&rec_path).unwrap();
+
+        let bind_fifo = Path::new(&rec_path).to_path_buf();
+        make_fifo(&bind_fifo);
+        let (r1, w1) = (repo_s.clone(), wt_s.clone());
+        assert_eq!(
+            run_nonblocking_fifo(&bind_fifo, "binding_for_root", move || {
+                binding_for_root(&r1, &w1, None)
+            }),
+            None
+        );
+        let r2 = repo_s.clone();
+        assert!(
+            run_nonblocking_fifo(&bind_fifo, "binding_bound_roots", move || {
+                binding_bound_roots(&r2, "", None)
+            })
+            .is_empty()
+        );
+        let (r3, w3) = (repo_s.clone(), wt_s.clone());
+        assert_eq!(
+            run_nonblocking_fifo(&bind_fifo, "binding_clear_path_bindings", move || {
+                binding_clear_path_bindings(&r3, &w3, None)
+            }),
+            0
+        );
+
+        // Worktree registry gitdir & HEAD symlink/FIFO
+        let wt_admin = repo.join(".git/worktrees/w1");
+        fs::create_dir_all(&wt_admin).unwrap();
+        let real_gd = dir.path().join("real-gd");
+        fs::write(&real_gd, format!("{wt_s}/.git\n")).unwrap();
+        let real_head = dir.path().join("real-head");
+        fs::write(&real_head, "ref: refs/heads/feat\n").unwrap();
+        symlink(&real_gd, wt_admin.join("gitdir")).unwrap();
+        let git_s = repo.join(".git").to_string_lossy().into_owned();
+        assert_eq!(
+            wt_registered_worktrees(&git_s).unwrap(),
+            vec![repo_s.clone()]
+        );
+        fs::remove_file(wt_admin.join("gitdir")).unwrap();
+        let gd_fifo = wt_admin.join("gitdir");
+        make_fifo(&gd_fifo);
+        let g1 = git_s.clone();
+        assert_eq!(
+            run_nonblocking_fifo(&gd_fifo, "wt_registered_worktrees", move || {
+                wt_registered_worktrees(&g1).unwrap()
+            }),
+            vec![repo_s.clone()]
+        );
+        fs::remove_file(&gd_fifo).unwrap();
+        fs::write(wt_admin.join("gitdir"), format!("{wt_s}/.git\n")).unwrap();
+        symlink(&real_head, wt_admin.join("HEAD")).unwrap();
+        assert_eq!(
+            wt_worktree_with_branch(&git_s, "refs/heads/feat").unwrap(),
+            None
+        );
+        fs::remove_file(wt_admin.join("HEAD")).unwrap();
+        let head_fifo = wt_admin.join("HEAD");
+        make_fifo(&head_fifo);
+        let g2 = git_s.clone();
+        assert_eq!(
+            run_nonblocking_fifo(&head_fifo, "wt_worktree_with_branch", move || {
+                wt_worktree_with_branch(&g2, "refs/heads/feat").unwrap()
+            }),
+            None
+        );
+
+        // Discovery journal symlink and FIFO
+        let header = json!({"v": 1});
+        let real_j = dir.path().join("real.jsonl");
+        fs::write(&real_j, format!("{header}\n")).unwrap();
+        let sym_j = dir.path().join("sym.jsonl");
+        symlink(&real_j, &sym_j).unwrap();
+        assert!(disc_journal_load(&sym_j.to_string_lossy(), &header).is_err());
+        let fifo_j = dir.path().join("fifo.jsonl");
+        make_fifo(&fifo_j);
+        let fj = fifo_j.to_string_lossy().into_owned();
+        assert!(run_nonblocking_fifo(&fifo_j, "disc_journal_load", move || {
+            disc_journal_load(&fj, &json!({"v": 1}))
+        })
+        .is_err());
+    }
+
+    #[test]
+    fn rejects_oversized_meta_and_journal_files() {
+        use crate::tempdir_guard::TempDirGuard;
+        use crate::worktree_prune::MAX_GIT_POINTER_BYTES;
+        use tofu_contracts::generated_storage_v2::MAX_PAYLOAD_BYTES;
+
+        let dir = TempDirGuard::new("ws-meta-sz-").unwrap();
+        let ptr_over = MAX_GIT_POINTER_BYTES as usize + 1;
+        let pay_over = MAX_PAYLOAD_BYTES + 1;
+
+        let common = dir.path().join("common");
+        let gitdir = common.join("worktrees/w1");
+        fs::create_dir_all(&gitdir).unwrap();
+        let co = dir.path().join("co");
+        fs::create_dir_all(&co).unwrap();
+
+        let mut ptr = format!("gitdir: {}", gitdir.display()).into_bytes();
+        ptr.resize(ptr_over, b' ');
+        fs::write(co.join(".git"), &ptr).unwrap();
+        assert_eq!(binding_common_dir(&co.to_string_lossy(), None), None);
+
+        fs::write(co.join(".git"), format!("gitdir: {}\n", gitdir.display())).unwrap();
+        let mut cd = common.to_string_lossy().as_bytes().to_vec();
+        cd.resize(ptr_over, b' ');
+        fs::write(gitdir.join("commondir"), &cd).unwrap();
+        assert_eq!(binding_common_dir(&co.to_string_lossy(), None), None);
+
+        let repo = dir.path().join("repo");
+        let wt_admin = repo.join(".git/worktrees/w1");
+        fs::create_dir_all(&wt_admin).unwrap();
+        fs::create_dir_all(repo.join(".git/tofu-workspaces")).unwrap();
+        let wt = dir.path().join("wt");
+        fs::create_dir_all(&wt).unwrap();
+        let repo_s = repo.to_string_lossy().into_owned();
+        let wt_s = wt.to_string_lossy().into_owned();
+        let git_s = repo.join(".git").to_string_lossy().into_owned();
+
+        let mut gd = format!("{wt_s}/.git").into_bytes();
+        gd.resize(ptr_over, b' ');
+        fs::write(wt_admin.join("gitdir"), &gd).unwrap();
+        assert_eq!(
+            wt_registered_worktrees(&git_s).unwrap(),
+            vec![repo_s.clone()]
+        );
+
+        fs::write(wt_admin.join("gitdir"), format!("{wt_s}/.git\n")).unwrap();
+        let mut head = b"ref: refs/heads/feat".to_vec();
+        head.resize(ptr_over, b' ');
+        fs::write(wt_admin.join("HEAD"), &head).unwrap();
+        assert_eq!(
+            wt_worktree_with_branch(&git_s, "refs/heads/feat").unwrap(),
+            None
+        );
+
+        let rec_path = binding_record_path(&repo_s, "conv-big", None).unwrap();
+        let mut big = json!({
+            "version": 1,
+            "conversation": "conv-big",
+            "canonical": repo_s,
+            "root": wt_s,
+            "branch": "feat/big"
+        })
+        .to_string()
+        .into_bytes();
+        big.resize(pay_over, b' ');
+        fs::write(&rec_path, &big).unwrap();
+        assert_eq!(binding_for_root(&repo_s, &wt_s, None), None);
+        assert!(binding_bound_roots(&repo_s, "", None).is_empty());
+        assert_eq!(binding_clear_path_bindings(&repo_s, &wt_s, None), 0);
+
+        let header = json!({"v": 1});
+        let journal = dir.path().join("big.jsonl");
+        big.clear();
+        big.extend_from_slice(header.to_string().as_bytes());
+        big.resize(pay_over - 1, b' ');
+        big.push(b'\n');
+        fs::write(&journal, &big).unwrap();
+        assert!(disc_journal_load(&journal.to_string_lossy(), &header)
+            .unwrap_err()
+            .to_string()
+            .contains("exceeds maximum size"));
     }
 }

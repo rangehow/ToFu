@@ -18,6 +18,7 @@ pub mod toolchain;
 #[cfg(test)]
 mod tests;
 
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::ChildStdout;
 use std::sync::{Arc, OnceLock};
@@ -164,8 +165,6 @@ pub(crate) fn read_regular_nofollow_bounded(
     path: &Path,
     max_bytes: u64,
 ) -> std::io::Result<Vec<u8>> {
-    use std::io::Read as _;
-
     let (file, meta) = open_regular_nofollow_with_meta(path)?;
     if meta.len() > max_bytes {
         return Err(std::io::Error::new(
@@ -363,6 +362,44 @@ pub struct ExplicitBuildResult {
     pub aux_labels: String,
 }
 
+fn read_verified_artifact(path: &Path, row: &Value) -> Outcome<Vec<u8>> {
+    let mut file = compiler::open_artifact_nofollow(path)?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    if bytes.is_empty() {
+        return Err(Fault::build(
+            "output_path",
+            "Paper artifact must be a nonempty regular file",
+        ));
+    }
+    if &compiler::artifact_metadata_from_bytes(path, &bytes) != row {
+        return Err(Fault::build(
+            "artifact_changed",
+            "Paper artifact changed before transfer",
+        ));
+    }
+    Ok(bytes)
+}
+
+fn read_aux_labels(aux: &Path) -> Outcome<String> {
+    let mut file = match open_regular_nofollow(aux) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
+        Err(err) => return Err(err.into()),
+    };
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    let mut aux_labels = String::new();
+    for line in String::from_utf8_lossy(&bytes)
+        .lines()
+        .filter(|line| line.starts_with(r"\newlabel{"))
+    {
+        aux_labels.push_str(line);
+        aux_labels.push('\n');
+    }
+    Ok(aux_labels)
+}
+
 pub fn build_project_explicit(
     project_root: &Path,
     main_file: &str,
@@ -398,13 +435,7 @@ pub fn build_project_explicit(
         check_cancelled(cancel)?;
         let name = row["name"].as_str().unwrap_or("");
         let path = build.directory.join(name);
-        if &compiler::artifact_metadata(&path)? != row {
-            return Err(Fault::build(
-                "artifact_changed",
-                "Paper artifact changed before transfer",
-            ));
-        }
-        let bytes = std::fs::read(&path)?;
+        let bytes = read_verified_artifact(&path, row)?;
         artifacts.push((name.to_owned(), bytes));
     }
     let mut aux_labels = String::new();
@@ -417,16 +448,7 @@ pub fn build_project_explicit(
             .join("output")
             .join(name)
             .with_extension("aux");
-        if aux.symlink_metadata().is_ok_and(|m| m.is_file()) {
-            let bytes = std::fs::read(aux)?;
-            for line in String::from_utf8_lossy(&bytes)
-                .lines()
-                .filter(|line| line.starts_with(r"\newlabel{"))
-            {
-                aux_labels.push_str(line);
-                aux_labels.push('\n');
-            }
-        }
+        aux_labels = read_aux_labels(&aux)?;
     }
     Ok(ExplicitBuildResult {
         receipt: Value::Object(build.receipt),
@@ -524,5 +546,141 @@ mod nofollow_tests {
             ErrorKind::AlreadyExists
         );
         assert_eq!(std::fs::read(&real).expect("read real"), b"keep");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_verified_artifact_and_aux_labels_reject_symlink_and_fifo() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+
+        // Regular artifact larger than source_view_bytes is read completely (no arbitrary cap).
+        let large_len = contract::limit("source_view_bytes") as usize + 64;
+        let large_bytes = vec![b'P'; large_len];
+        let pdf = root.join("document.pdf");
+        std::fs::write(&pdf, &large_bytes).expect("write pdf");
+        let row = compiler::artifact_metadata(&pdf).expect("artifact_metadata");
+        assert_eq!(
+            read_verified_artifact(&pdf, &row).expect("read pdf"),
+            large_bytes
+        );
+
+        let mut wrong_row = row.clone();
+        wrong_row["sha256"] = json!("0".repeat(64));
+        assert_eq!(
+            read_verified_artifact(&pdf, &wrong_row)
+                .expect_err("mismatch")
+                .code(),
+            Some("artifact_changed")
+        );
+
+        let empty = root.join("empty.pdf");
+        std::fs::write(&empty, b"").expect("write empty");
+        assert_eq!(
+            read_verified_artifact(&empty, &row)
+                .expect_err("empty")
+                .code(),
+            Some("output_path")
+        );
+
+        let pdf_link = root.join("link.pdf");
+        std::os::unix::fs::symlink(&pdf, &pdf_link).expect("symlink pdf");
+        assert_eq!(
+            read_verified_artifact(&pdf_link, &row)
+                .expect_err("symlink pdf")
+                .code(),
+            Some("output_path")
+        );
+
+        let dangling = root.join("dangling.pdf");
+        std::os::unix::fs::symlink(root.join("nope.pdf"), &dangling).expect("dangling");
+        assert_eq!(
+            read_verified_artifact(&dangling, &row)
+                .expect_err("dangling pdf")
+                .code(),
+            Some("output_path")
+        );
+
+        let fifo = root.join("pipe");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("spawn mkfifo");
+        assert!(status.success(), "mkfifo failed");
+        let (tx, rx) = mpsc::channel();
+        let fifo_clone = fifo.clone();
+        let row_clone = row.clone();
+        let handle = std::thread::spawn(move || {
+            let _ = tx.send(read_verified_artifact(&fifo_clone, &row_clone));
+        });
+        let fifo_pdf_err = match rx.recv_timeout(Duration::from_secs(1)) {
+            Ok(res) => res.expect_err("fifo pdf"),
+            Err(_) => {
+                let _ = rustix::fs::open(
+                    &fifo,
+                    rustix::fs::OFlags::WRONLY | rustix::fs::OFlags::NONBLOCK,
+                    rustix::fs::Mode::empty(),
+                );
+                let _ = handle.join();
+                panic!("read_verified_artifact blocked on FIFO");
+            }
+        };
+        let _ = handle.join();
+        assert_eq!(fifo_pdf_err.code(), Some("output_path"));
+
+        // Regular .aux larger than source_view_bytes is read completely (no arbitrary cap).
+        let aux = root.join("main.aux");
+        let mut aux_body = format!("{}\n", "%".repeat(large_len));
+        aux_body.push_str(r"\newlabel{sec:a}{{1}{1}}");
+        aux_body.push('\n');
+        aux_body.push_str(r"\@writefile{toc}{ignored}");
+        aux_body.push('\n');
+        aux_body.push_str(r"\newlabel{sec:b}{{2}{3}}");
+        aux_body.push('\n');
+        std::fs::write(&aux, &aux_body).expect("write aux");
+        assert_eq!(
+            read_aux_labels(&aux).expect("read aux"),
+            "\\newlabel{sec:a}{{1}{1}}\n\\newlabel{sec:b}{{2}{3}}\n"
+        );
+        assert_eq!(
+            read_aux_labels(&root.join("missing.aux")).expect("missing aux"),
+            ""
+        );
+
+        let aux_link = root.join("link.aux");
+        std::os::unix::fs::symlink(&aux, &aux_link).expect("symlink aux");
+        assert!(
+            read_aux_labels(&aux_link).is_err(),
+            "symlink .aux must be refused"
+        );
+        let aux_dangling = root.join("dangling.aux");
+        std::os::unix::fs::symlink(root.join("nope.aux"), &aux_dangling).expect("dangling aux");
+        assert!(
+            read_aux_labels(&aux_dangling).is_err(),
+            "dangling symlink .aux must be refused"
+        );
+
+        let (tx, rx) = mpsc::channel();
+        let fifo_clone = fifo.clone();
+        let handle = std::thread::spawn(move || {
+            let _ = tx.send(read_aux_labels(&fifo_clone));
+        });
+        let fifo_aux = match rx.recv_timeout(Duration::from_secs(1)) {
+            Ok(res) => res,
+            Err(_) => {
+                let _ = rustix::fs::open(
+                    &fifo,
+                    rustix::fs::OFlags::WRONLY | rustix::fs::OFlags::NONBLOCK,
+                    rustix::fs::Mode::empty(),
+                );
+                let _ = handle.join();
+                panic!("read_aux_labels blocked on FIFO");
+            }
+        };
+        let _ = handle.join();
+        assert!(fifo_aux.is_err(), "FIFO .aux must be refused");
     }
 }

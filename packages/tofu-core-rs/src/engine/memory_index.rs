@@ -756,9 +756,7 @@ pub fn load_and_sync_owner_memories(
     Ok(out)
 }
 
-/// Matches `tofu_db::receipt::MAX_RECEIPT_COMMAND_ID_BYTES` and SQL authority's
-/// 200-char receipt `command_id` limit (stricter than storage.v2's 256-byte wire limit).
-const MAX_RECEIPT_COMMAND_ID_BYTES: usize = 200;
+use super::process_recovery::MAX_RECEIPT_COMMAND_ID_BYTES;
 
 fn flat_memory_import_command_id(
     owner_user_id: u64,
@@ -780,12 +778,13 @@ fn flat_memory_import_command_id(
         _ => Value::Null,
     };
     let candidate = format!("mem-import-flat:{owner_user_id}:{id}:{}", &digest[..16]);
-    let cmd_id =
-        if candidate.len() <= MAX_RECEIPT_COMMAND_ID_BYTES && !candidate.as_bytes().contains(&0) {
-            candidate
-        } else {
-            format!("mem-import-flat:{owner_user_id}:{digest}")
-        };
+    let cmd_id = if candidate.len() <= MAX_RECEIPT_COMMAND_ID_BYTES
+        && !candidate.bytes().any(|b| b.is_ascii_control())
+    {
+        candidate
+    } else {
+        format!("mem-import-flat:{owner_user_id}:{digest}")
+    };
     (put_payload, cmd_id)
 }
 
@@ -4711,8 +4710,23 @@ mod tests {
         assert!(long_cmd1.chars().count() <= 200);
         assert!(!long_cmd1.as_bytes().contains(&0));
 
-        let (_, nul_cmd) = flat_memory_import_command_id(7, "mem\0bad", p1);
+        let (_, nul_cmd) = flat_memory_import_command_id(7, "mem\0bad", p1.clone());
         assert!(nul_cmd.len() <= 200);
         assert!(!nul_cmd.as_bytes().contains(&0));
+
+        for ctrl in ["mem\r1", "mem\n1", "mem\x001", "mem\x7f1"] {
+            let (_, cmd) = flat_memory_import_command_id(7, ctrl, p1.clone());
+            assert!(cmd.len() <= 200, "{ctrl:?}: {cmd}");
+            assert!(
+                !cmd.bytes().any(|b| b.is_ascii_control()),
+                "{ctrl:?}: {cmd:?}"
+            );
+            assert!(
+                cmd.starts_with("mem-import-flat:7:")
+                    && cmd.len() == "mem-import-flat:7:".len() + 64,
+                "{ctrl:?}: expected hashed fallback, got {cmd:?}"
+            );
+            assert!(tofu_db::receipt::command_receipt_key(&cmd).is_ok());
+        }
     }
 }

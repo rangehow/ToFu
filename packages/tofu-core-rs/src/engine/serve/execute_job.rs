@@ -4,9 +4,11 @@ use super::*;
 
 const TURN_PRINCIPAL_TENANT_ID_KEY: &str = "_turnPrincipalTenantId";
 
-/// Matches `tofu_db::receipt::MAX_RECEIPT_COMMAND_ID_BYTES` and SQL authority's
-/// 200-char receipt `command_id` limit (stricter than storage.v2's 256-byte wire limit).
-pub(super) const MAX_RECEIPT_COMMAND_ID_BYTES: usize = 200;
+/// Re-exported from `engine::process_recovery` (single `pub(in crate::engine)`
+/// definition; `serve.rs` keeps `mod execute_job` private).
+pub(super) use super::super::process_recovery::{
+    bounded_receipt_command_id, MAX_RECEIPT_COMMAND_ID_BYTES,
+};
 
 pub(super) fn record_put_command_id(
     owner_user_id: u64,
@@ -409,6 +411,21 @@ fn execute_coordinator_deadline_job(ctx: &ServeContext, task_id: &str, claim: &W
     }
 }
 
+fn router_report_delivery_command_id(
+    owner_user_id: u64,
+    task_id: &str,
+    fencing_token: u64,
+) -> String {
+    let token = fencing_token.to_string();
+    let candidate = format!("{task_id}:delivery:{token}");
+    bounded_receipt_command_id(
+        "router-report-delivery",
+        owner_user_id,
+        candidate,
+        &[task_id, &token],
+    )
+}
+
 fn execute_router_report_notice_job(
     ctx: &ServeContext,
     job: &Value,
@@ -433,7 +450,8 @@ fn execute_router_report_notice_job(
         quiet_until_ms,
     };
     let payload = serde_json::to_value(&delivery).expect("serialize Router report delivery");
-    let command_id = format!("{task_id}:delivery:{}", claim.fencing_token);
+    let command_id =
+        router_report_delivery_command_id(ctx.owner_user_id, task_id, claim.fencing_token);
     match ctx.client.command(
         tofu_contracts::router_report_notice::DELIVER_OPERATION,
         payload.as_object(),
@@ -8744,7 +8762,8 @@ mod tenant_scope_tests {
 mod command_id_hygiene_tests {
     use super::{
         channel_outbox_seq_command_id, coordinator_deadline_command_id,
-        scoped_record_put_command_id, MAX_RECEIPT_COMMAND_ID_BYTES,
+        router_report_delivery_command_id, scoped_record_put_command_id,
+        MAX_RECEIPT_COMMAND_ID_BYTES,
     };
     use serde_json::{json, Map, Value};
 
@@ -8921,6 +8940,62 @@ mod command_id_hygiene_tests {
         let (_, q_extreme) =
             channel_outbox_seq_command_id(u64::MAX, &"i".repeat(250), u32::MAX, p1);
         assert!(q_extreme.len() <= MAX_RECEIPT_COMMAND_ID_BYTES);
+    }
+
+    #[test]
+    fn router_report_delivery_command_id_is_bounded_and_scoped() {
+        let limit = tofu_db::receipt::MAX_RECEIPT_COMMAND_ID_BYTES;
+        assert_eq!(MAX_RECEIPT_COMMAND_ID_BYTES, limit);
+
+        // Short clean candidate is preserved verbatim.
+        assert_eq!(
+            router_report_delivery_command_id(7, "task-1", 42),
+            "task-1:delivery:42"
+        );
+
+        // Exact 200-byte candidate is preserved verbatim.
+        let exact_task = "t".repeat(limit - ":delivery:42".len());
+        assert_eq!(
+            router_report_delivery_command_id(7, &exact_task, 42),
+            format!("{exact_task}:delivery:42")
+        );
+
+        // 201-byte, multi-byte UTF-8, and ASCII control bytes hash deterministically.
+        let over_task = "t".repeat(limit - ":delivery:42".len() + 1);
+        let utf8_task = "测".repeat(80);
+        for bad in [
+            over_task.as_str(),
+            utf8_task.as_str(),
+            "task\r1",
+            "task\n1",
+            "task\x001",
+            "task\x7f1",
+        ] {
+            let a = router_report_delivery_command_id(7, bad, 42);
+            let b = router_report_delivery_command_id(7, bad, 42);
+            assert_eq!(a, b, "{bad:?}");
+            assert!(a.len() <= limit, "{bad:?}: {a}");
+            assert!(
+                !a.bytes().any(|byte| byte.is_ascii_control()),
+                "{bad:?}: {a:?}"
+            );
+            assert!(tofu_db::receipt::command_receipt_key(&a).is_ok());
+            assert_ne!(a, router_report_delivery_command_id(8, bad, 42));
+            assert_ne!(a, router_report_delivery_command_id(7, bad, 43));
+        }
+
+        // A 1-digit token keeps `over_task` at exact 200 bytes (verbatim); 2-digit hashes per owner.
+        assert_eq!(
+            router_report_delivery_command_id(7, &over_task, 1),
+            format!("{over_task}:delivery:1")
+        );
+        assert_ne!(
+            router_report_delivery_command_id(7, &over_task, 10),
+            router_report_delivery_command_id(8, &over_task, 10)
+        );
+        let extreme = router_report_delivery_command_id(u64::MAX, &"z".repeat(250), u64::MAX);
+        assert!(extreme.len() <= limit);
+        assert!(!extreme.bytes().any(|byte| byte.is_ascii_control()));
     }
 }
 

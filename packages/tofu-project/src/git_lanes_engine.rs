@@ -17,6 +17,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod integration;
+mod worker_cleanup;
 pub(crate) use integration::linear_checkpoint;
 pub(crate) use integration::refresh_managed_exclude;
 pub use integration::{
@@ -27,6 +28,7 @@ pub use integration::{
     CandidateTransaction, CheckpointPin, IntegrationRefAction, ManagedFolderOptions,
     ManagedReferences,
 };
+pub use worker_cleanup::{reclaim_worker_lane, WorkerCleanup};
 
 use crate::delivery_verify_core::{
     gom_format_counts, gom_format_report, gom_parse_object_counts, gom_remove_unused_commit_graph,

@@ -161,20 +161,25 @@ fn isolation_for(
     if !scopes.iter().any(|path| path.is_empty() || overlaps(path)) {
         WriteIsolationMode::SharedCheckoutDisjoint
     } else {
-        let sanitized: String = candidate_node_id
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || c == '-' {
-                    c
-                } else {
-                    '-'
-                }
-            })
-            .collect();
         WriteIsolationMode::IsolatedTaskWorktree {
-            lane_branch: format!("tofu-dag-r{dag_revision}-{sanitized}"),
+            lane_branch: dag_lane_branch(dag_revision, candidate_node_id),
         }
     }
+}
+
+/// Shared by allocation and verified retirement of an isolated node.
+pub fn dag_lane_branch(dag_revision: u64, candidate_node_id: &str) -> String {
+    let sanitized: String = candidate_node_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    format!("tofu-dag-r{dag_revision}-{sanitized}")
 }
 
 #[cfg(test)]

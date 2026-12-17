@@ -11,7 +11,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
+#[cfg(test)]
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Map, Value};
 use tofu_paper::build_runner::toolchain::subprocess_output_max_bytes;
@@ -130,6 +132,7 @@ pub const SUBAGENT_ALLOWED_WRITABLE_TOOLS: &[&str] = &[
     "project_memory",
 ];
 
+#[cfg(test)]
 fn now_unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -718,68 +721,20 @@ pub fn cleanup_subagent_worktree(
     if !branch.starts_with("swarm/") {
         return Err(format!("Refusing to clean non-swarm branch `{branch}`"));
     }
-    if let Some(ws) = workspace {
-        let canon_root =
-            std::fs::canonicalize(worktree_root).unwrap_or_else(|_| worktree_root.to_path_buf());
-        let canon_ws = std::fs::canonicalize(ws).unwrap_or_else(|_| ws.to_path_buf());
-        if !canon_ws.starts_with(&canon_root) {
-            return Err(format!(
-                "Refusing to delete path outside managed swarm worktree root: {}",
-                ws.display()
-            ));
-        }
-        if !force && ws.is_dir() {
-            let dirty = worktree_dirty_files(ws);
-            if !dirty.is_empty() {
-                return Err(format!(
-                    "Worktree has {} uncommitted file(s); pass force=true to discard",
-                    dirty.len()
-                ));
-            }
-        }
-    }
-    let canon_project =
-        std::fs::canonicalize(project_path).unwrap_or_else(|_| project_path.to_path_buf());
-    let env: HashMap<String, String> = std::env::vars().collect();
-    let admin_lock = tofu_project::git_lanes_engine::repo_admin_lock(&canon_project);
-    let _ = tofu_project::git_lanes_engine::lanes_remove_with_admin_lock(
-        &canon_project.to_string_lossy(),
+    let Some(workspace) = workspace else {
+        return Ok(false);
+    };
+    tofu_project::git_lanes_engine::reclaim_worker_lane(
+        project_path,
+        worktree_root,
         branch,
-        &worktree_root.to_string_lossy(),
-        &[],
-        delete_branch,
-        &env,
-        || admin_lock.lock().unwrap_or_else(|e| e.into_inner()),
-    );
-    if let Some(ws) = workspace {
-        if ws.exists() {
-            let staged = ws.parent().and_then(|parent| {
-                let name = ws.file_name()?.to_str()?;
-                let dst = parent.join(format!(".removing-{name}-{}", now_unix_ms()));
-                std::fs::rename(ws, &dst).ok().map(|()| dst)
-            });
-            {
-                let _guard = admin_lock.lock().unwrap_or_else(|e| e.into_inner());
-                if staged.is_none() {
-                    let ws_str = ws.to_string_lossy().into_owned();
-                    let _ =
-                        git_cmd_output(&canon_project, &["worktree", "remove", "--force", &ws_str]);
-                }
-                let _ = git_cmd_output(&canon_project, &["worktree", "prune"]);
-                if delete_branch {
-                    let flag = if force { "-D" } else { "-d" };
-                    let _ = git_cmd_output(&canon_project, &["branch", flag, branch]);
-                }
-            }
-            if let Some(dst) = staged {
-                let _ = std::fs::remove_dir_all(&dst);
-            } else if ws.exists() {
-                let _ = std::fs::remove_dir_all(ws);
-            }
-        }
-        return Ok(!ws.exists());
-    }
-    Ok(true)
+        tofu_project::git_lanes_engine::WorkerCleanup::Swarm {
+            workspace,
+            delete_branch,
+            force,
+        },
+    )
+    .map_err(|err| err.to_string())
 }
 
 // ── Storage-Optional Sub-Agent Runner ────────────────────────────────────────
@@ -1639,6 +1594,101 @@ mod tests {
         std::fs::write(dir.join("shared.txt"), "header\nbase_line\n").unwrap();
         git_cmd_output(dir, &["add", "shared.txt"]).unwrap();
         git_cmd_output(dir, &["commit", "-m", "initial"]).unwrap();
+    }
+
+    #[test]
+    fn swarm_cleanup_checks_identity_before_touching_any_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let root = tmp.path().join("agents");
+        init_repo(&repo);
+        let make =
+            |name| prepare_subagent_workspace(&repo, &root, "run-test", name, true, None).unwrap();
+        let a = make("a");
+        let b = make("b");
+        let branch = a.branch.as_deref().unwrap();
+        let cleanup = |ws: &Path, force| {
+            cleanup_subagent_worktree(&repo, &root, branch, Some(ws), true, force)
+        };
+        std::fs::write(a.workspace.join("keep"), b"untracked").unwrap();
+        assert!(cleanup(&a.workspace, false).is_err());
+        assert!(cleanup(&repo, true).is_err());
+        assert!(
+            cleanup(&b.workspace, false).is_err(),
+            "a sibling is never this branch's workspace"
+        );
+        assert!(cleanup(&b.workspace, true).is_err());
+        assert!(b.workspace.join("shared.txt").is_file());
+        assert_eq!(
+            std::fs::read(a.workspace.join("keep")).unwrap(),
+            b"untracked"
+        );
+        std::fs::remove_file(a.workspace.join("keep")).unwrap();
+        assert!(cleanup(&a.workspace, false).unwrap());
+        assert!(!a.workspace.exists());
+        assert!(git_cmd_output(&repo, &["rev-parse", "--verify", branch]).is_err());
+    }
+
+    #[test]
+    fn swarm_cleanup_keep_branch_and_explicit_discard_are_distinct() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let root = tmp.path().join("agents");
+        init_repo(&repo);
+        for (name, delete) in [("keep", false), ("discard", true)] {
+            let w = prepare_subagent_workspace(&repo, &root, "run-test", name, true, None).unwrap();
+            let branch = w.branch.as_deref().unwrap();
+            if delete {
+                std::fs::write(w.workspace.join("dirty"), b"discard").unwrap();
+            }
+            assert!(cleanup_subagent_worktree(
+                &repo,
+                &root,
+                branch,
+                Some(&w.workspace),
+                delete,
+                delete
+            )
+            .unwrap());
+            assert!(!w.workspace.exists());
+            assert_eq!(
+                git_cmd_output(&repo, &["rev-parse", "--verify", branch]).is_err(),
+                delete
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "manual cleanup performance probe in a private repository"]
+    fn bench_worker_cleanup() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let root = tmp.path().join("agents");
+        init_repo(&repo);
+        let workers = (0..12)
+            .map(|i| {
+                prepare_subagent_workspace(&repo, &root, "run-test", &format!("w{i}"), true, None)
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+        let start = std::time::Instant::now();
+        for w in &workers {
+            assert!(cleanup_subagent_worktree(
+                &repo,
+                &root,
+                w.branch.as_deref().unwrap(),
+                Some(&w.workspace),
+                true,
+                false
+            )
+            .unwrap());
+            assert!(!w.workspace.exists());
+        }
+        eprintln!("cleaned 12 workers in {} us", start.elapsed().as_micros());
+        assert_eq!(
+            git_cmd_output(&repo, &["branch", "--list", "swarm/*"]).unwrap(),
+            ""
+        );
     }
 
     #[test]

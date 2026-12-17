@@ -25,6 +25,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
 use serde_json::{json, Map, Value};
+use tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES;
 use tofu_core_rs::engine::agent_runner::{
     infer_protocol, parse_reasoning_effort, AgentRunner, StandaloneRunConfig,
     VALID_REASONING_EFFORTS,
@@ -1078,7 +1079,7 @@ pub fn serve_acp_stdio<R: BufRead, W: Write + Send + 'static>(
     let mut line = String::new();
     loop {
         line.clear();
-        match reader.read_line(&mut line) {
+        match crate::http_client::read_line_bounded(&mut reader, &mut line, MAX_FRAME_BODY_BYTES) {
             Ok(0) => break,
             Ok(_) => {}
             Err(_) => break,
@@ -2233,5 +2234,98 @@ mod tests {
 
         drop(c2s_tx2);
         assert_eq!(server_thread2.join().unwrap(), 0);
+    }
+
+    #[test]
+    fn w28_serve_acp_stdio_rejects_oversize_json_rpc_line() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct RepeatCountingReader {
+            fill_len: usize,
+            suffix: &'static [u8],
+            pos: usize,
+            consumed: Arc<AtomicUsize>,
+            chunk: [u8; 8192],
+        }
+
+        impl Read for RepeatCountingReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let avail = self.fill_buf()?;
+                let n = avail.len().min(buf.len());
+                buf[..n].copy_from_slice(&avail[..n]);
+                self.consume(n);
+                Ok(n)
+            }
+        }
+
+        impl BufRead for RepeatCountingReader {
+            fn fill_buf(&mut self) -> io::Result<&[u8]> {
+                if self.pos < self.fill_len {
+                    let rem = (self.fill_len - self.pos).min(self.chunk.len());
+                    Ok(&self.chunk[..rem])
+                } else {
+                    let soff = self.pos - self.fill_len;
+                    Ok(self.suffix.get(soff..).unwrap_or(&[]))
+                }
+            }
+
+            fn consume(&mut self, amt: usize) {
+                self.pos = self.pos.saturating_add(amt);
+                self.consumed.fetch_add(amt, Ordering::Relaxed);
+            }
+        }
+
+        struct SharedWriter(Arc<Mutex<Vec<u8>>>);
+        impl Write for SharedWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = AcpServerConfig {
+            default_cwd: dir.path().to_path_buf(),
+            model: "test-model".to_owned(),
+            provider_url: "http://127.0.0.1:1".to_owned(),
+            api_key_env: None,
+            protocol_override: Some("openai".to_owned()),
+            profile: ToolProfile::MinimalCoding,
+            reasoning_effort: None,
+            require_approval: true,
+            sessions_dir: dir.path().join("sessions"),
+            checkpoint_store_root: Some(dir.path().join("cp")),
+            mcp_config_paths: Vec::new(),
+            hooks_config_path: None,
+            disable_auto_hooks: true,
+        };
+        let consumed = Arc::new(AtomicUsize::new(0));
+        let reader = RepeatCountingReader {
+            fill_len: MAX_FRAME_BODY_BYTES + 4096,
+            suffix: b"\n{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1}}\n",
+            pos: 0,
+            consumed: Arc::clone(&consumed),
+            chunk: [b'x'; 8192],
+        };
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let code = serve_acp_stdio(cfg, reader, SharedWriter(Arc::clone(&output)));
+        assert_eq!(code, 0);
+        let read_bytes = consumed.load(Ordering::Relaxed);
+        assert!(
+            read_bytes <= MAX_FRAME_BODY_BYTES + 1,
+            "consumed {read_bytes} bytes past MAX_FRAME_BODY_BYTES"
+        );
+        let written = output.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(
+            written.is_empty(),
+            "expected no JSON-RPC reply after oversized frame, got {}",
+            String::from_utf8_lossy(&written)
+        );
     }
 }

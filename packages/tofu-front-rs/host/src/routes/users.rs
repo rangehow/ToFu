@@ -22,10 +22,10 @@ use crate::routes::fernet::{hash_password_pbkdf2, verify_password_pbkdf2};
 use crate::routes::owner_auth::{self, OwnerAuthState, OwnerLoginCheck};
 use crate::routes::{
     now_seconds, optional_list_str, optional_str, parse_json_body, percent_decode_segment,
-    query_param, random_hex, require_owner_id, require_str, sha256_hex, v4_bad_request,
-    v4_conditional_read_response, v4_conflict, v4_forbidden, v4_internal_error, v4_json_response,
-    v4_not_found, v4_problem_with_code, v4_storage_problem, v4_unauthorized, NativeRoutes,
-    RouteStorageError,
+    query_param, random_hex, read_json_file_bounded, require_owner_id, require_str, sha256_hex,
+    v4_bad_request, v4_conditional_read_response, v4_conflict, v4_forbidden, v4_internal_error,
+    v4_json_response, v4_not_found, v4_problem_with_code, v4_storage_problem, v4_unauthorized,
+    NativeRoutes, RouteStorageError,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
@@ -939,21 +939,7 @@ fn model_relay_enabled(routes: &NativeRoutes) -> bool {
             );
         }
     }
-    let relay_path = routes.config_dir().join("relay.json");
-    if let Ok(text) = std::fs::read_to_string(relay_path) {
-        if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&text) {
-            if let Some(val) = map.get("model_relay_enabled") {
-                return match val {
-                    Value::Bool(b) => *b,
-                    Value::Number(n) => n.as_i64().is_some_and(|v| v != 0),
-                    Value::String(s) => !s.is_empty(),
-                    Value::Null => false,
-                    _ => true,
-                };
-            }
-        }
-    }
-    true
+    relay_bool_field(&read_relay_config(routes), "model_relay_enabled", true)
 }
 
 fn parse_py_int_or_default(value: Option<&Value>, default: i64) -> Result<i64, String> {
@@ -1225,10 +1211,13 @@ fn valid_email(email: &str) -> bool {
 
 fn read_relay_config(routes: &NativeRoutes) -> Map<String, Value> {
     let relay_path = routes.config_dir().join("relay.json");
-    std::fs::read_to_string(relay_path)
+    read_json_file_bounded(&relay_path)
         .ok()
         .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-        .and_then(|v| v.as_object().cloned())
+        .and_then(|v| match v {
+            Value::Object(map) => Some(map),
+            _ => None,
+        })
         .unwrap_or_default()
 }
 
@@ -2177,5 +2166,170 @@ mod tests {
         )
         .await;
         assert_eq!(resp_stale.status(), StatusCode::CONFLICT);
+    }
+
+    struct NoopRelayStore;
+
+    impl crate::routes::ApiStoragePort for NoopRelayStore {
+        fn query(
+            &self,
+            _operation: &str,
+            _payload: &Map<String, Value>,
+        ) -> Result<Value, RouteStorageError> {
+            Ok(Value::Null)
+        }
+
+        fn command(
+            &self,
+            _operation: &str,
+            _payload: &Map<String, Value>,
+            _command_id: Option<&str>,
+        ) -> Result<Value, RouteStorageError> {
+            Ok(Value::Null)
+        }
+    }
+
+    #[test]
+    fn relay_config_reads_reject_symlink_and_oversized_and_preserve_defaults() {
+        let env_unset = std::env::var_os("TOFU_RELAY_MODEL").is_none();
+        let make_routes = |dir: &std::path::Path| {
+            NativeRoutes::with_store(std::sync::Arc::new(NoopRelayStore)).with_data_dir(dir)
+        };
+
+        // Missing relay.json preserves empty config and default `true` for model relay.
+        let tmp_missing = tempfile::tempdir().unwrap();
+        let routes_missing = make_routes(tmp_missing.path());
+        assert!(read_relay_config(&routes_missing).is_empty());
+        if env_unset {
+            assert!(model_relay_enabled(&routes_missing));
+        }
+
+        // Normal regular relay.json is read faithfully.
+        let tmp_ok = tempfile::tempdir().unwrap();
+        let cfg_ok = tmp_ok.path().join("config");
+        std::fs::create_dir_all(&cfg_ok).unwrap();
+        std::fs::write(
+            cfg_ok.join("relay.json"),
+            r#"{"signup_enabled":true,"model_relay_enabled":false}"#,
+        )
+        .unwrap();
+        let routes_ok = make_routes(tmp_ok.path());
+        assert_eq!(
+            read_relay_config(&routes_ok).get("signup_enabled"),
+            Some(&Value::Bool(true))
+        );
+        if env_unset {
+            assert!(!model_relay_enabled(&routes_ok));
+        }
+
+        // Oversized (> MAX_NATIVE_JSON_BODY_BYTES) valid JSON is rejected.
+        let tmp_big = tempfile::tempdir().unwrap();
+        let cfg_big = tmp_big.path().join("config");
+        std::fs::create_dir_all(&cfg_big).unwrap();
+        let prefix = r#"{"signup_enabled":true,"model_relay_enabled":false,"pad":""#;
+        let suffix = r#""}"#;
+        let pad = "a".repeat(crate::MAX_NATIVE_JSON_BODY_BYTES + 1 - prefix.len() - suffix.len());
+        std::fs::write(cfg_big.join("relay.json"), format!("{prefix}{pad}{suffix}")).unwrap();
+        let routes_big = make_routes(tmp_big.path());
+        assert!(
+            read_relay_config(&routes_big).is_empty(),
+            "read_relay_config must reject oversized relay.json"
+        );
+        if env_unset {
+            assert!(
+                model_relay_enabled(&routes_big),
+                "model_relay_enabled must ignore oversized relay.json"
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            let tmp_link = tempfile::tempdir().unwrap();
+            let cfg_link = tmp_link.path().join("config");
+            std::fs::create_dir_all(&cfg_link).unwrap();
+            let target = tmp_link.path().join("outside-relay.json");
+            std::fs::write(
+                &target,
+                r#"{"signup_enabled":true,"model_relay_enabled":false}"#,
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(&target, cfg_link.join("relay.json")).unwrap();
+            let routes_link = make_routes(tmp_link.path());
+            assert!(
+                read_relay_config(&routes_link).is_empty(),
+                "read_relay_config must reject symlinked relay.json"
+            );
+            if env_unset {
+                assert!(
+                    model_relay_enabled(&routes_link),
+                    "model_relay_enabled must ignore symlinked relay.json"
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relay_config_reads_reject_fifo_without_blocking() {
+        use rustix::fs::{open, Mode, OFlags};
+        use std::time::Duration;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = tmp.path().join("config");
+        std::fs::create_dir_all(&cfg).unwrap();
+        let fifo = cfg.join("relay.json");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mkfifo failed");
+
+        let routes =
+            NativeRoutes::with_store(std::sync::Arc::new(NoopRelayStore)).with_data_dir(tmp.path());
+        let env_unset = std::env::var_os("TOFU_RELAY_MODEL").is_none();
+
+        let (tx_cfg, rx_cfg) = std::sync::mpsc::channel();
+        let routes_cfg = std::sync::Arc::clone(&routes);
+        let handle_cfg = std::thread::spawn(move || {
+            let _ = tx_cfg.send(read_relay_config(&routes_cfg));
+        });
+        match rx_cfg.recv_timeout(Duration::from_secs(2)) {
+            Ok(map) => {
+                let _ = handle_cfg.join();
+                assert!(map.is_empty(), "FIFO relay.json must yield empty map");
+            }
+            Err(_) => {
+                let _ = open(
+                    &fifo,
+                    OFlags::WRONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                    Mode::empty(),
+                );
+                let _ = handle_cfg.join();
+                panic!("read_relay_config blocked on FIFO");
+            }
+        }
+
+        if env_unset {
+            let (tx_en, rx_en) = std::sync::mpsc::channel();
+            let routes_en = std::sync::Arc::clone(&routes);
+            let handle_en = std::thread::spawn(move || {
+                let _ = tx_en.send(model_relay_enabled(&routes_en));
+            });
+            match rx_en.recv_timeout(Duration::from_secs(2)) {
+                Ok(enabled) => {
+                    let _ = handle_en.join();
+                    assert!(enabled, "FIFO relay.json must yield default true");
+                }
+                Err(_) => {
+                    let _ = open(
+                        &fifo,
+                        OFlags::WRONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                        Mode::empty(),
+                    );
+                    let _ = handle_en.join();
+                    panic!("model_relay_enabled blocked on FIFO");
+                }
+            }
+        }
     }
 }

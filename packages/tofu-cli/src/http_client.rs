@@ -6,12 +6,12 @@
 
 use serde_json::{json, Value};
 use std::fmt;
-use std::io::{Read, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
-const MAX_HEADER_OVERHEAD: usize = 32 * 1024;
+pub(crate) const MAX_HEADER_OVERHEAD: usize = 32 * 1024;
 
 #[derive(Clone, Debug)]
 pub struct HttpResponse {
@@ -38,6 +38,45 @@ impl fmt::Display for HttpError {
 }
 
 impl std::error::Error for HttpError {}
+
+/// Read a single `\n`-terminated line (or until EOF) of at most `max_bytes`
+/// bytes into `out`, appending to `out` to match [`BufRead::read_line`].
+///
+/// Consumes at most `max_bytes + 1` bytes from `reader`. If more than
+/// `max_bytes` bytes are read before `\n` or EOF, returns
+/// [`io::ErrorKind::InvalidData`] (`"line exceeds maximum length"`) before
+/// UTF-8 decoding so a multi-byte UTF-8 sequence split at the boundary is
+/// reported as oversize rather than invalid UTF-8. Returns `Ok(0)` at EOF
+/// without modifying `out`.
+pub(crate) fn read_line_bounded<R: BufRead>(
+    reader: &mut R,
+    out: &mut String,
+    max_bytes: usize,
+) -> io::Result<usize> {
+    let mut buf = Vec::new();
+    reader
+        .by_ref()
+        .take((max_bytes as u64).saturating_add(1))
+        .read_until(b'\n', &mut buf)?;
+    if buf.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "line exceeds maximum length",
+        ));
+    }
+    if buf.is_empty() {
+        return Ok(0);
+    }
+    let text = String::from_utf8(buf).map_err(|err| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("stream did not contain valid UTF-8: {err}"),
+        )
+    })?;
+    let len = text.len();
+    out.push_str(&text);
+    Ok(len)
+}
 
 /// RFC 3986 percent-encoding for URL query values.
 pub fn percent_encode(input: &str) -> String {
@@ -447,7 +486,7 @@ impl<R: std::io::BufRead> ChunkedBodyReader<R> {
         let mut line = String::new();
         loop {
             line.clear();
-            let n = self.inner.read_line(&mut line)?;
+            let n = read_line_bounded(&mut self.inner, &mut line, MAX_HEADER_OVERHEAD)?;
             if n == 0 {
                 self.eof = true;
                 return Ok(0);
@@ -518,8 +557,6 @@ fn read_line_before_deadline(
     out: &mut String,
     remaining_bytes: &mut usize,
 ) -> Result<usize, HttpError> {
-    use std::io::BufRead;
-
     let mut raw = Vec::new();
     loop {
         if reader.buffer().is_empty() {
@@ -567,7 +604,7 @@ pub fn stream_sse(
     connect_timeout_secs: f64,
     mut on_event: impl FnMut(&str, &str) -> bool,
 ) -> Result<(), HttpError> {
-    use std::io::{BufRead, BufReader};
+    use std::io::BufReader;
 
     let clamped_secs = if connect_timeout_secs.is_finite() {
         connect_timeout_secs.clamp(0.1, 300.0)
@@ -699,12 +736,18 @@ pub fn stream_sse(
 
     let mut event_name = String::new();
     let mut data_lines: Vec<String> = Vec::new();
+    let mut data_bytes: usize = 0;
     let mut line = String::new();
     loop {
         line.clear();
-        let n = line_reader
-            .read_line(&mut line)
-            .map_err(|err| HttpError::Io(err.to_string()))?;
+        let n =
+            read_line_bounded(&mut line_reader, &mut line, MAX_RESPONSE_BYTES).map_err(|err| {
+                if err.kind() == io::ErrorKind::InvalidData {
+                    HttpError::Protocol(err.to_string())
+                } else {
+                    HttpError::Io(err.to_string())
+                }
+            })?;
         if n == 0 {
             break;
         }
@@ -720,6 +763,7 @@ pub fn stream_sse(
                 let keep_going = on_event(ev, &joined);
                 event_name.clear();
                 data_lines.clear();
+                data_bytes = 0;
                 if !keep_going {
                     break;
                 }
@@ -734,7 +778,15 @@ pub fn stream_sse(
         if let Some(rest) = trimmed.strip_prefix("event:") {
             event_name = rest.trim().to_owned();
         } else if let Some(rest) = trimmed.strip_prefix("data:") {
-            data_lines.push(rest.strip_prefix(' ').unwrap_or(rest).to_owned());
+            let payload = rest.strip_prefix(' ').unwrap_or(rest);
+            let sep = usize::from(!data_lines.is_empty());
+            data_bytes = data_bytes.saturating_add(sep).saturating_add(payload.len());
+            if data_bytes > MAX_RESPONSE_BYTES {
+                return Err(HttpError::Protocol(format!(
+                    "SSE event data exceeds {MAX_RESPONSE_BYTES} bytes"
+                )));
+            }
+            data_lines.push(payload.to_owned());
         }
     }
     Ok(())
@@ -948,5 +1000,231 @@ mod tests {
             received,
             vec![("ready".to_owned(), "{\"ok\":true}".to_owned())]
         );
+    }
+
+    struct CountingReader {
+        prefix: Vec<u8>,
+        fill_byte: u8,
+        fill_len: usize,
+        suffix: Vec<u8>,
+        pos: usize,
+        consumed: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        scratch: [u8; 1024],
+    }
+
+    impl CountingReader {
+        fn repeating(
+            prefix: &[u8],
+            fill_byte: u8,
+            fill_len: usize,
+            suffix: &[u8],
+        ) -> (Self, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+            let consumed = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            (
+                Self {
+                    prefix: prefix.to_vec(),
+                    fill_byte,
+                    fill_len,
+                    suffix: suffix.to_vec(),
+                    pos: 0,
+                    consumed: std::sync::Arc::clone(&consumed),
+                    scratch: [fill_byte; 1024],
+                },
+                consumed,
+            )
+        }
+    }
+
+    impl Read for CountingReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let avail = self.fill_buf()?;
+            let n = avail.len().min(buf.len());
+            buf[..n].copy_from_slice(&avail[..n]);
+            self.consume(n);
+            Ok(n)
+        }
+    }
+
+    impl std::io::BufRead for CountingReader {
+        fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+            let fill_end = self.prefix.len().saturating_add(self.fill_len);
+            if self.pos < self.prefix.len() {
+                Ok(&self.prefix[self.pos..])
+            } else if self.pos < fill_end {
+                let rem = (fill_end - self.pos).min(self.scratch.len());
+                self.scratch[..rem].fill(self.fill_byte);
+                Ok(&self.scratch[..rem])
+            } else {
+                let soff = self.pos - fill_end;
+                if soff < self.suffix.len() {
+                    Ok(&self.suffix[soff..])
+                } else {
+                    Ok(&[])
+                }
+            }
+        }
+
+        fn consume(&mut self, amt: usize) {
+            self.pos = self.pos.saturating_add(amt);
+            self.consumed
+                .fetch_add(amt, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn w28_chunked_header_over_limit_is_rejected_without_overread() {
+        let (reader, consumed) =
+            CountingReader::repeating(b"", b'a', MAX_HEADER_OVERHEAD + 512, b"\r\n");
+        let mut chunked = ChunkedBodyReader::new(reader);
+        let mut buf = [0u8; 8];
+        let err = chunked
+            .read(&mut buf)
+            .expect_err("oversized chunk header must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(
+            consumed.load(std::sync::atomic::Ordering::Relaxed) <= MAX_HEADER_OVERHEAD + 1,
+            "reader consumed {} bytes",
+            consumed.load(std::sync::atomic::Ordering::Relaxed)
+        );
+    }
+
+    #[test]
+    fn w28_stream_sse_rejects_oversize_line_and_cumulative_data() {
+        // 1. Single SSE line longer than MAX_RESPONSE_BYTES.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut req = [0u8; 512];
+            let _ = stream.read(&mut req);
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n");
+            let _ = stream.write_all(b"data: ");
+            let chunk = [b'a'; 8192];
+            let mut rem = MAX_RESPONSE_BYTES;
+            while rem > 0 {
+                let n = rem.min(chunk.len());
+                if stream.write_all(&chunk[..n]).is_err() {
+                    return;
+                }
+                rem -= n;
+            }
+            let _ = stream.write_all(b"\n\n");
+        });
+        let mut called = false;
+        let err = stream_sse("127.0.0.1", port, "/events", &[], 2.0, |_, _| {
+            called = true;
+            false
+        })
+        .expect_err("oversized single SSE line must fail");
+        assert!(!called, "callback must not fire for oversized SSE line");
+        assert!(
+            matches!(err, HttpError::Protocol(_)),
+            "expected protocol error, got {err:?}"
+        );
+        handle.join().unwrap();
+
+        // 2. Cumulative multi-line `data:` event exceeding MAX_RESPONSE_BYTES.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut req = [0u8; 512];
+            let _ = stream.read(&mut req);
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n");
+            let line = format!("data: {}\n", "b".repeat(1024));
+            for _ in 0..4097 {
+                if stream.write_all(line.as_bytes()).is_err() {
+                    return;
+                }
+            }
+            let _ = stream.write_all(b"\n");
+        });
+        let mut called = false;
+        let err = stream_sse("127.0.0.1", port, "/events", &[], 2.0, |_, _| {
+            called = true;
+            false
+        })
+        .expect_err("cumulative oversized SSE data event must fail");
+        assert!(!called, "callback must not fire for oversized SSE event");
+        assert!(
+            matches!(&err, HttpError::Protocol(msg) if msg.contains("exceeds")),
+            "expected protocol size error, got {err:?}"
+        );
+        handle.join().unwrap();
+
+        // 3. Separate events reset cumulative byte accounting after dispatch.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let payload_len = (MAX_RESPONSE_BYTES / 2) + 1024;
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut req = [0u8; 512];
+            let _ = stream.read(&mut req);
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n");
+            let ev = format!("data: {}\n\n", "c".repeat(payload_len));
+            stream.write_all(ev.as_bytes()).unwrap();
+            stream.write_all(ev.as_bytes()).unwrap();
+        });
+        let mut sizes = Vec::new();
+        stream_sse("127.0.0.1", port, "/events", &[], 2.0, |_, data| {
+            sizes.push(data.len());
+            true
+        })
+        .expect("consecutive events under MAX_RESPONSE_BYTES each must succeed");
+        handle.join().unwrap();
+        assert_eq!(sizes, vec![payload_len, payload_len]);
+    }
+
+    #[test]
+    fn w28_read_line_bounded_enforces_limit_and_utf8_boundary() {
+        use std::sync::atomic::Ordering;
+
+        // Exact max_bytes (including newline) succeeds and appends to `out`.
+        let (mut reader, consumed) = CountingReader::repeating(b"hell\nrest", 0, 0, b"");
+        let mut out = "pre:".to_owned();
+        assert_eq!(read_line_bounded(&mut reader, &mut out, 5).unwrap(), 5);
+        assert_eq!(out, "pre:hell\n");
+        assert_eq!(consumed.load(Ordering::Relaxed), 5);
+
+        // Next line at EOF returns exact bytes, then 0 without modifying `out`.
+        out.clear();
+        assert_eq!(read_line_bounded(&mut reader, &mut out, 5).unwrap(), 4);
+        assert_eq!(out, "rest");
+        assert_eq!(read_line_bounded(&mut reader, &mut out, 5).unwrap(), 0);
+        assert_eq!(out, "rest");
+
+        // `max_bytes + 1` rejects without consuming past `max_bytes + 1`.
+        let (mut reader, consumed) = CountingReader::repeating(b"", b'x', 4096, b"\n");
+        out.clear();
+        let err = read_line_bounded(&mut reader, &mut out, 16).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("exceeds maximum length"), "{err}");
+        assert_eq!(consumed.load(Ordering::Relaxed), 17);
+        assert!(out.is_empty());
+
+        // Multi-byte UTF-8 char split at the `max_bytes + 1` boundary reports
+        // oversize rather than invalid UTF-8.
+        let utf8_line = "abcde界\n"; // 5 ASCII + 3-byte '界' + 1-byte '\n'
+        let (mut reader, consumed) = CountingReader::repeating(utf8_line.as_bytes(), 0, 0, b"");
+        let err = read_line_bounded(&mut reader, &mut out, 5).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("exceeds maximum length"), "{err}");
+        assert_eq!(consumed.load(Ordering::Relaxed), 6);
+
+        // Invalid UTF-8 strictly within `max_bytes` still reports InvalidData.
+        let (mut reader, _) = CountingReader::repeating(&[0xff, 0xfe, b'\n'], 0, 0, b"");
+        let err = read_line_bounded(&mut reader, &mut out, 8).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("UTF-8"), "{err}");
+
+        // `max_bytes == 0` returns Ok(0) at EOF and rejects any non-empty byte.
+        let (mut empty, _) = CountingReader::repeating(b"", 0, 0, b"");
+        assert_eq!(read_line_bounded(&mut empty, &mut out, 0).unwrap(), 0);
+        let (mut one, consumed) = CountingReader::repeating(b"\n", 0, 0, b"");
+        assert_eq!(
+            read_line_bounded(&mut one, &mut out, 0).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(consumed.load(Ordering::Relaxed), 1);
     }
 }

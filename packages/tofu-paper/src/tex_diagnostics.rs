@@ -1750,13 +1750,14 @@ fn read_pdf_mediabox_pt(pdf_path: &Path) -> Option<(f64, f64)> {
             opt_regex(r"/MediaBox\s*\[\s*([-0-9.]+)\s+([-0-9.]+)\s+([-0-9.]+)\s+([-0-9.]+)\s*\]")
         })
         .as_ref()?;
-    let meta = std::fs::symlink_metadata(pdf_path).ok()?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return None;
-    }
-    let mut file = std::fs::File::open(pdf_path).ok()?;
+    let mut file = crate::build_runner::open_regular_nofollow(pdf_path).ok()?;
+    let file_len = file.metadata().ok()?.len();
     let slice_len = 16 * 1024usize;
-    let mut head = Vec::with_capacity((meta.len() as usize).min(slice_len));
+    let mut head = Vec::with_capacity(
+        usize::try_from(file_len)
+            .unwrap_or(slice_len)
+            .min(slice_len),
+    );
     (&mut file)
         .take(slice_len as u64)
         .read_to_end(&mut head)
@@ -1775,8 +1776,8 @@ fn read_pdf_mediabox_pt(pdf_path: &Path) -> Option<(f64, f64)> {
     if let Some(dim) = scan(&head) {
         return Some(dim);
     }
-    if meta.len() as usize > slice_len {
-        file.seek(SeekFrom::Start(meta.len().saturating_sub(slice_len as u64)))
+    if file_len > slice_len as u64 {
+        file.seek(SeekFrom::Start(file_len.saturating_sub(slice_len as u64)))
             .ok()?;
         let mut tail = Vec::with_capacity(slice_len);
         file.take(slice_len as u64).read_to_end(&mut tail).ok()?;
@@ -4058,16 +4059,17 @@ pub fn find_compile_root_in_dir(workdir: &str) -> PaperResult<Value> {
             if p.extension()
                 .map(|e| e.to_string_lossy().eq_ignore_ascii_case("tex"))
                 .unwrap_or(false)
-                && p.is_file()
+                && entry.file_type().is_ok_and(|ft| ft.is_file())
             {
                 tex_files.push(p);
             }
         }
     }
     tex_files.sort();
+    let max_bytes = crate::project_overview::MAX_SYNCTEX_DECOMPRESSED_BYTES as u64;
     let mut candidates: Vec<std::path::PathBuf> = Vec::new();
     for tex in tex_files {
-        if let Ok(bytes) = std::fs::read(&tex) {
+        if let Ok(bytes) = crate::build_runner::read_regular_nofollow_bounded(&tex, max_bytes) {
             let text = String::from_utf8_lossy(&bytes);
             if text.contains("\\documentclass") {
                 candidates.push(tex);
@@ -4162,62 +4164,16 @@ pub fn has_pdf_cross_reference(bytes: &[u8]) -> bool {
 }
 
 fn read_pdf_file_bounded(path: &Path) -> PaperResult<Vec<u8>> {
-    use std::io::Read;
-
     let limit = crate::project_overview::MAX_SYNCTEX_DECOMPRESSED_BYTES;
-    #[cfg(unix)]
-    let file = {
-        use rustix::fs::{open, Mode, OFlags};
-        let fd = open(
-            path,
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .map_err(|e| PaperError::build_error("pdf_path", format!("Cannot read PDF safely: {e}")))?;
-        std::fs::File::from(fd)
-    };
-    #[cfg(not(unix))]
-    let file = {
-        let meta = std::fs::symlink_metadata(path).map_err(|e| {
+    crate::build_runner::read_regular_nofollow_bounded(path, limit as u64).map_err(|e| {
+        if e.raw_os_error().is_none() && e.kind() == std::io::ErrorKind::InvalidData {
+            PaperError::build_error("pdf_limit", format!("PDF exceeds {limit}-byte limit"))
+        } else if e.raw_os_error().is_none() && e.kind() == std::io::ErrorKind::InvalidInput {
+            PaperError::build_error("pdf_path", "PDF input must be a regular file")
+        } else {
             PaperError::build_error("pdf_path", format!("Cannot read PDF safely: {e}"))
-        })?;
-        if !meta.file_type().is_file() {
-            return Err(PaperError::build_error(
-                "pdf_path",
-                "PDF input must be a regular file",
-            ));
         }
-        std::fs::File::open(path).map_err(|e| {
-            PaperError::build_error("pdf_path", format!("Cannot read PDF safely: {e}"))
-        })?
-    };
-    let meta = file
-        .metadata()
-        .map_err(|e| PaperError::build_error("pdf_path", format!("Cannot read PDF safely: {e}")))?;
-    if !meta.file_type().is_file() {
-        return Err(PaperError::build_error(
-            "pdf_path",
-            "PDF input must be a regular file",
-        ));
-    }
-    let limit_u64 = limit as u64;
-    if meta.len() > limit_u64 {
-        return Err(PaperError::build_error(
-            "pdf_limit",
-            format!("PDF exceeds {limit}-byte limit"),
-        ));
-    }
-    let mut buf = Vec::new();
-    file.take(limit_u64.saturating_add(1))
-        .read_to_end(&mut buf)
-        .map_err(|e| PaperError::build_error("pdf_path", format!("Cannot read PDF safely: {e}")))?;
-    if buf.len() > limit {
-        return Err(PaperError::build_error(
-            "pdf_limit",
-            format!("PDF exceeds {limit}-byte limit"),
-        ));
-    }
-    Ok(buf)
+    })
 }
 
 fn count_pdf_pages_in_bytes(bytes: &[u8]) -> Option<usize> {
@@ -4481,17 +4437,38 @@ pub fn finalize_section_page_map_end(payload: &Value) -> PaperResult<Value> {
     Ok(Value::Object(end))
 }
 
+fn confine_path_in_workdir(canon_wd: &Path, raw: &str) -> PaperResult<PathBuf> {
+    let raw_path = Path::new(raw);
+    let _ = crate::build_runner::sources::contained_path(canon_wd, raw_path).map_err(|_| {
+        PaperError::build_error("source_path", "Source must exist inside the project root")
+    })?;
+    Ok(if raw_path.is_absolute() {
+        raw_path.to_path_buf()
+    } else {
+        canon_wd.join(raw_path)
+    })
+}
+
 /// Op: `section_page_map_from_dir`
 pub fn section_page_map_from_dir(payload: &Value) -> PaperResult<Value> {
     let workdir = payload.get("workdir").and_then(Value::as_str).unwrap_or("");
     let wd = std::path::Path::new(workdir);
+    let canon_wd = crate::build_runner::sources::canonical(wd)
+        .map_err(|_| PaperError::build_error("source_path", "Source root is unavailable"))?;
     let root_arg = payload
         .get("root")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty());
 
     let root_path = if let Some(r) = root_arg {
-        wd.join(r)
+        let candidate = confine_path_in_workdir(&canon_wd, r)?;
+        let _ = crate::build_runner::open_regular_nofollow(&candidate).map_err(|_| {
+            PaperError::build_error(
+                "source_path",
+                "Source must be a regular file inside the project root",
+            )
+        })?;
+        candidate
     } else {
         let found = find_compile_root_in_dir(workdir)?;
         if !found.get("found").and_then(Value::as_bool).unwrap_or(false) {
@@ -4502,7 +4479,7 @@ pub fn section_page_map_from_dir(payload: &Value) -> PaperResult<Value> {
                     .unwrap_or("no .tex with \\documentclass"),
             ));
         }
-        std::path::PathBuf::from(found["path"].as_str().unwrap_or(""))
+        confine_path_in_workdir(&canon_wd, found["path"].as_str().unwrap_or(""))?
     };
     let root_name = root_path
         .file_name()
@@ -4527,14 +4504,19 @@ pub fn section_page_map_from_dir(payload: &Value) -> PaperResult<Value> {
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .unwrap_or(&root_name);
-    let source_path = wd.join(source_rel);
-    let Ok(source_bytes) = std::fs::read(&source_path) else {
-        return Ok(json!({
-            "error": format!("cannot read source {source_rel}"),
-            "sections": [],
-            "end": Value::Null,
-        }));
-    };
+    let source_path = confine_path_in_workdir(&canon_wd, source_rel)?;
+    let max_bytes = crate::project_overview::MAX_SYNCTEX_DECOMPRESSED_BYTES as u64;
+    let source_bytes = crate::build_runner::read_regular_nofollow_bounded(&source_path, max_bytes)
+        .map_err(|e| {
+            if e.raw_os_error().is_none() && e.kind() == std::io::ErrorKind::InvalidData {
+                PaperError::build_error("source_limit", "Paper input exceeds the file byte limit")
+            } else {
+                PaperError::build_error(
+                    "source_path",
+                    "Source must be a regular file inside the project root",
+                )
+            }
+        })?;
     let text = String::from_utf8_lossy(&source_bytes).into_owned();
 
     let mut tags = parsed.tags_for_label(source_rel);
@@ -4542,10 +4524,13 @@ pub fn section_page_map_from_dir(payload: &Value) -> PaperResult<Value> {
         tags = parsed.tags_for_label(&root_name);
     }
 
-    let log_text = std::fs::read(wd.join(format!("{stem}.log")))
-        .ok()
-        .map(|b| String::from_utf8_lossy(&b).into_owned());
-    let pdf_path = wd.join(format!("{stem}.pdf"));
+    let log_text = crate::build_runner::read_regular_nofollow_bounded(
+        &canon_wd.join(format!("{stem}.log")),
+        max_bytes,
+    )
+    .ok()
+    .map(|b| String::from_utf8_lossy(&b).into_owned());
+    let pdf_path = canon_wd.join(format!("{stem}.pdf"));
     let pdf_bytes = read_pdf_file_bounded(&pdf_path).ok();
 
     let mut pages = pages_from_log_text(log_text.as_deref());
@@ -4721,15 +4706,10 @@ fn scan_tex_sources_dir_inner(
             return;
         }
         let remaining = budget_bytes.saturating_sub(*used_bytes).saturating_add(1);
-        if meta.len() as usize > remaining {
-            return;
-        }
-        let Ok(data) = std::fs::read(&resolved) else {
+        let Ok(data) = crate::build_runner::read_regular_nofollow_bounded(path, remaining as u64)
+        else {
             return;
         };
-        if data.len() > remaining {
-            return;
-        }
         *used_bytes += data.len();
         let relative = resolved
             .strip_prefix(canon_root)
@@ -5633,6 +5613,201 @@ Short bridge sentence between the two narrow tables.
         );
         assert_eq!(vga["passed"], false);
         assert!(vga["layout_findings"].as_array().unwrap().len() >= 3);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn section_page_map_and_scans_enforce_containment_and_nofollow() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        fn finish_within<T: Send + 'static>(
+            label: &str,
+            f: impl FnOnce() -> T + Send + 'static,
+        ) -> T {
+            let (tx, rx) = mpsc::channel();
+            let handle = std::thread::spawn(move || {
+                let _ = tx.send(f());
+            });
+            let value = rx
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap_or_else(|_| panic!("{label} blocked past 2s timeout"));
+            let _ = handle.join();
+            value
+        }
+
+        fn mkfifo(path: &Path) {
+            let status = std::process::Command::new("mkfifo")
+                .arg(path)
+                .status()
+                .expect("spawn mkfifo");
+            assert!(status.success(), "mkfifo failed for {}", path.display());
+        }
+
+        let outer = tempfile::tempdir().expect("tempdir");
+        let wd = outer.path().join("paper");
+        std::fs::create_dir(&wd).expect("mkdir paper");
+        let wd_str = wd.to_string_lossy().into_owned();
+
+        let escape = outer.path().join("escape.tex");
+        std::fs::write(&escape, "\\section{Secret}\n").expect("write escape.tex");
+        let main_tex = wd.join("main.tex");
+        std::fs::write(
+            &main_tex,
+            "\\documentclass{article}\n\\begin{document}\n\\section{Intro}\n\\end{document}\n",
+        )
+        .expect("write main.tex");
+
+        // Reject traversal and absolute escape in both `root` and `file`.
+        for bad in ["../escape.tex", "/etc/passwd"] {
+            let root_err = section_page_map_from_dir(&json!({
+                "workdir": wd_str,
+                "root": bad,
+                "synctex_raw": "",
+            }))
+            .expect_err(&format!("root={bad} must be rejected"));
+            assert_eq!(root_err.code.as_deref(), Some("source_path"));
+
+            let file_err = section_page_map_from_dir(&json!({
+                "workdir": wd_str,
+                "root": "main.tex",
+                "file": bad,
+                "synctex_raw": "",
+            }))
+            .expect_err(&format!("file={bad} must be rejected"));
+            assert_eq!(file_err.code.as_deref(), Some("source_path"));
+        }
+
+        // Reject in-root and out-of-root symlinks and FIFO for `.tex`.
+        let in_link = wd.join("in_link.tex");
+        std::os::unix::fs::symlink(&main_tex, &in_link).expect("symlink in_link");
+        let out_link = wd.join("out_link.tex");
+        std::os::unix::fs::symlink(&escape, &out_link).expect("symlink out_link");
+        for sym in ["in_link.tex", "out_link.tex"] {
+            let root_err = section_page_map_from_dir(&json!({
+                "workdir": wd_str,
+                "root": sym,
+                "synctex_raw": "",
+            }))
+            .expect_err(&format!("root symlink {sym} must be rejected"));
+            assert_eq!(root_err.code.as_deref(), Some("source_path"));
+
+            let file_err = section_page_map_from_dir(&json!({
+                "workdir": wd_str,
+                "root": "main.tex",
+                "file": sym,
+                "synctex_raw": "",
+            }))
+            .expect_err(&format!("file symlink {sym} must be rejected"));
+            assert_eq!(file_err.code.as_deref(), Some("source_path"));
+        }
+
+        let fifo_tex = wd.join("fifo.tex");
+        mkfifo(&fifo_tex);
+        let wd_clone = wd_str.clone();
+        let fifo_root_err = finish_within("section_page_map root=fifo.tex", move || {
+            section_page_map_from_dir(&json!({
+                "workdir": wd_clone,
+                "root": "fifo.tex",
+                "synctex_raw": "",
+            }))
+        })
+        .expect_err("root fifo.tex must be rejected");
+        assert_eq!(fifo_root_err.code.as_deref(), Some("source_path"));
+
+        let wd_clone = wd_str.clone();
+        let fifo_file_err = finish_within("section_page_map file=fifo.tex", move || {
+            section_page_map_from_dir(&json!({
+                "workdir": wd_clone,
+                "root": "main.tex",
+                "file": "fifo.tex",
+                "synctex_raw": "",
+            }))
+        })
+        .expect_err("file fifo.tex must be rejected");
+        assert_eq!(fifo_file_err.code.as_deref(), Some("source_path"));
+
+        // Symlink `.log` must not be read (page count stays null, not 42).
+        let secret_log = outer.path().join("secret.log");
+        std::fs::write(
+            &secret_log,
+            "Output written on main.pdf (42 pages, 12345 bytes).\n",
+        )
+        .expect("write secret.log");
+        let main_log = wd.join("main.log");
+        std::os::unix::fs::symlink(&secret_log, &main_log).expect("symlink main.log");
+        let res_sym_log = section_page_map_from_dir(&json!({
+            "workdir": wd_str,
+            "root": "main.tex",
+            "synctex_raw": "",
+        }))
+        .expect("valid main.tex with symlink main.log succeeds without reading symlink");
+        assert_eq!(res_sym_log["report"]["pages"], Value::Null);
+        assert_eq!(res_sym_log["report"]["sections"][0]["title"], "Intro");
+
+        // FIFO `.log` must not block and yields null pages.
+        std::fs::remove_file(&main_log).expect("rm main.log");
+        mkfifo(&main_log);
+        let wd_clone = wd_str.clone();
+        let res_fifo_log = finish_within("section_page_map main.log=fifo", move || {
+            section_page_map_from_dir(&json!({
+                "workdir": wd_clone,
+                "root": "main.tex",
+                "synctex_raw": "",
+            }))
+        })
+        .expect("valid main.tex with FIFO main.log succeeds without blocking");
+        assert_eq!(res_fifo_log["report"]["pages"], Value::Null);
+
+        // Regular `.log` works as expected.
+        std::fs::remove_file(&main_log).expect("rm fifo main.log");
+        std::fs::write(
+            &main_log,
+            "Output written on main.pdf (7 pages, 9999 bytes).\n",
+        )
+        .expect("write main.log");
+        let res_ok = section_page_map_from_dir(&json!({
+            "workdir": wd_str,
+            "root": "main.tex",
+            "synctex_raw": "",
+        }))
+        .expect("valid regular main.tex + main.log");
+        assert_eq!(res_ok["report"]["pages"], 7);
+
+        // scan_tex_sources_dir_inner skips FIFO without blocking.
+        let wd_path = wd.clone();
+        let (scanned_tex, _) = finish_within("scan_tex_sources_dir_inner(fifo)", move || {
+            scan_tex_sources_dir_inner(&wd_path, 1024 * 1024)
+        })
+        .expect("scan succeeds");
+        assert_eq!(scanned_tex.len(), 1);
+        assert_eq!(scanned_tex[0].0, "main.tex");
+
+        // find_compile_root_in_dir ignores symlink-only root.
+        let sym_only = outer.path().join("sym_only");
+        std::fs::create_dir(&sym_only).expect("mkdir sym_only");
+        std::os::unix::fs::symlink(&main_tex, sym_only.join("main.tex")).expect("symlink main");
+        let found =
+            find_compile_root_in_dir(&sym_only.to_string_lossy()).expect("find_compile_root");
+        assert_eq!(found["found"], false);
+
+        // read_pdf_mediabox_pt rejects symlink and FIFO PDF without blocking.
+        let real_pdf = outer.path().join("fig.pdf");
+        std::fs::write(&real_pdf, b"%PDF-1.4\n/MediaBox [0 0 200 100]\n%%EOF\n")
+            .expect("write fig.pdf");
+        assert_eq!(read_pdf_mediabox_pt(&real_pdf), Some((200.0, 100.0)));
+        let link_pdf = wd.join("fig_link.pdf");
+        std::os::unix::fs::symlink(&real_pdf, &link_pdf).expect("symlink fig.pdf");
+        assert_eq!(read_pdf_mediabox_pt(&link_pdf), None);
+        let fifo_pdf = wd.join("fig_fifo.pdf");
+        mkfifo(&fifo_pdf);
+        let fifo_pdf_clone = fifo_pdf.clone();
+        assert_eq!(
+            finish_within("read_pdf_mediabox_pt(fifo)", move || {
+                read_pdf_mediabox_pt(&fifo_pdf_clone)
+            }),
+            None
+        );
     }
 
     #[test]

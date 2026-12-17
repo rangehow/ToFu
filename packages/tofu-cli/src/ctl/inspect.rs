@@ -1,7 +1,6 @@
 use crate::bounded_exec;
 use crate::http_client::{self, percent_encode};
 use serde_json::{json, Value};
-use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -150,6 +149,18 @@ pub(super) fn inspect_environment(project: &Path) -> Env {
     environment
 }
 
+fn read_inspect_log_tail<R: Read + Seek>(reader: &mut R, length: u64) -> Vec<u8> {
+    if length > INSPECT_LOG_TAIL_BYTES {
+        let _ = reader.seek(SeekFrom::Start(length - INSPECT_LOG_TAIL_BYTES));
+    }
+    let mut raw = Vec::new();
+    let _ = reader
+        .by_ref()
+        .take(INSPECT_LOG_TAIL_BYTES)
+        .read_to_end(&mut raw);
+    raw
+}
+
 pub(super) fn inspect_logs(project: &Path, options: &InspectOptions) -> Value {
     if options.no_logs || options.lines == 0 {
         return json!([]);
@@ -170,8 +181,7 @@ pub(super) fn inspect_logs(project: &Path, options: &InspectOptions) -> Value {
                 .is_some_and(|ext| ext == "log" || ext == "jsonl")
         })
         .map(|path| {
-            let modified = path
-                .metadata()
+            let modified = std::fs::symlink_metadata(&path)
                 .and_then(|meta| meta.modified())
                 .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
             (modified, path)
@@ -186,15 +196,14 @@ pub(super) fn inspect_logs(project: &Path, options: &InspectOptions) -> Value {
         if matches.len() >= options.lines {
             break;
         }
-        let Ok(mut file) = File::open(&path) else {
+        let Ok(mut file) = crate::companion::open_regular_nofollow(&path) else {
             continue;
         };
-        let length = file.metadata().map(|meta| meta.len()).unwrap_or(0);
-        if length > INSPECT_LOG_TAIL_BYTES {
-            let _ = file.seek(SeekFrom::Start(length - INSPECT_LOG_TAIL_BYTES));
-        }
-        let mut text = String::new();
-        let _ = file.read_to_string(&mut text);
+        let Ok(length) = file.metadata().map(|meta| meta.len()) else {
+            continue;
+        };
+        let raw = read_inspect_log_tail(&mut file, length);
+        let text = String::from_utf8_lossy(&raw);
         let name = path
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
@@ -691,5 +700,79 @@ mod tests {
         assert!(parse_api_origin("http://[::ffff:1.1.1.1]:15000").is_err());
         assert!(parse_api_origin("http://[::ffff:10.0.0.1]:15000").is_err());
         assert!(parse_api_origin("http://[::127.0.0.1]:15000").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn w28_inspect_logs_skips_symlink_and_fifo_and_caps_tail() {
+        use std::io::Write;
+        use std::os::unix::fs::symlink;
+        use std::sync::mpsc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let logs_dir = dir.path().join("logs");
+        std::fs::create_dir_all(&logs_dir).unwrap();
+
+        let outside = dir.path().join("secret.log");
+        std::fs::write(&outside, "2026-12-17 conv-secret-11111111\n").unwrap();
+        symlink(&outside, logs_dir.join("link.log")).unwrap();
+
+        let fifo = logs_dir.join("hang.log");
+        let status = Command::new("mkfifo").arg(&fifo).status().unwrap();
+        assert!(status.success(), "mkfifo failed: {status}");
+
+        let make_opts = |conv_id: &str| InspectOptions {
+            conv_id: conv_id.to_owned(),
+            db: None,
+            api_url: None,
+            api_token_env: None,
+            user_id: None,
+            json: false,
+            raw: false,
+            full: false,
+            tools: false,
+            lines: 10,
+            no_logs: false,
+            logs_dir: Some(logs_dir.clone()),
+        };
+
+        let root_clone = dir.path().to_path_buf();
+        let opts = make_opts("conv-secret-11111111");
+        let (tx, rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let _ = tx.send(inspect_logs(&root_clone, &opts));
+        });
+        let found = match rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(val) => val,
+            Err(_) => {
+                let _ = std::fs::OpenOptions::new().write(true).open(&fifo);
+                let _ = handle.join();
+                panic!("inspect_logs blocked on FIFO");
+            }
+        };
+        handle.join().unwrap();
+        assert_eq!(found, json!([]), "symlink target must not be read: {found}");
+
+        let big = logs_dir.join("big.log");
+        let mut f = std::fs::File::create(&big).unwrap();
+        f.write_all(b"conv-old-22222222\n").unwrap();
+        let pad = vec![b'x'; INSPECT_LOG_TAIL_BYTES as usize + 1024];
+        f.write_all(&pad).unwrap();
+        f.write_all(b"\nconv-new-33333333\n").unwrap();
+        drop(f);
+
+        assert_eq!(
+            inspect_logs(dir.path(), &make_opts("conv-old-22222222")),
+            json!([])
+        );
+        let tail_hits = inspect_logs(dir.path(), &make_opts("conv-new-33333333"));
+        assert_eq!(tail_hits.as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn w28_read_inspect_log_tail_caps_growing_reader() {
+        let mut cursor = std::io::Cursor::new(vec![b'x'; INSPECT_LOG_TAIL_BYTES as usize + 512]);
+        let raw = read_inspect_log_tail(&mut cursor, 0);
+        assert_eq!(raw.len(), INSPECT_LOG_TAIL_BYTES as usize);
     }
 }

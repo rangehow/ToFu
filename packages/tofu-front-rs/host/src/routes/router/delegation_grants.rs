@@ -1,8 +1,9 @@
 use crate::auth::AuthContext;
 use crate::routes::{
-    is_strict_int, now_seconds, parse_json_body, require_owner_id, update_json_file_atomic,
-    v4_bad_request, v4_conditional_read_response, v4_forbidden, v4_json_response,
-    v4_problem_with_code, v4_storage_problem, v4_unauthorized, JsonFileError, NativeRoutes,
+    is_strict_int, now_seconds, parse_json_body, read_json_file_bounded, require_owner_id,
+    update_json_file_atomic, v4_bad_request, v4_conditional_read_response, v4_forbidden,
+    v4_json_response, v4_problem_with_code, v4_storage_problem, v4_unauthorized, JsonFileError,
+    NativeRoutes,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
@@ -81,7 +82,7 @@ pub(crate) async fn allows_project_follow_up(
 
 pub(super) fn read_approvals_doc_in(data_dir: &Path) -> Result<Map<String, Value>, String> {
     let path = data_dir.join("lifecycle_approvals.json");
-    let text = match std::fs::read_to_string(&path) {
+    let text = match read_json_file_bounded(&path) {
         Ok(t) => t,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             let mut empty = Map::new();
@@ -189,7 +190,7 @@ pub(super) fn process_boot_id() -> &'static str {
 }
 
 pub(super) fn read_manager_state_in(data_dir: &Path) -> Value {
-    std::fs::read_to_string(data_dir.join("server-manager-state.json"))
+    read_json_file_bounded(&data_dir.join("server-manager-state.json"))
         .ok()
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())
         .unwrap_or(Value::Null)
@@ -761,4 +762,170 @@ pub(super) async fn handle_owner_delegation_post(
         }),
         request_id,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn approvals_and_manager_state_reads_reject_symlink_and_oversized() {
+        // Missing files preserve empty records and Value::Null.
+        let tmp_missing = tempfile::tempdir().unwrap();
+        let empty = read_approvals_doc_in(tmp_missing.path()).unwrap();
+        assert_eq!(empty.get("records"), Some(&json!([])));
+        assert_eq!(read_manager_state_in(tmp_missing.path()), Value::Null);
+
+        // Normal regular files load faithfully.
+        let tmp_ok = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp_ok.path().join("lifecycle_approvals.json"),
+            r#"{"records":[{"id":"r1"}]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            tmp_ok.path().join("server-manager-state.json"),
+            r#"{"workerReadyLoggedAt":42}"#,
+        )
+        .unwrap();
+        let doc = read_approvals_doc_in(tmp_ok.path()).unwrap();
+        assert_eq!(doc.get("records"), Some(&json!([{"id": "r1"}])));
+        assert_eq!(
+            read_manager_state_in(tmp_ok.path()),
+            json!({"workerReadyLoggedAt": 42})
+        );
+
+        // Corrupt JSON fails closed.
+        let tmp_bad = tempfile::tempdir().unwrap();
+        std::fs::write(tmp_bad.path().join("lifecycle_approvals.json"), "{bad").unwrap();
+        std::fs::write(tmp_bad.path().join("server-manager-state.json"), "{bad").unwrap();
+        assert!(read_approvals_doc_in(tmp_bad.path()).is_err());
+        assert_eq!(read_manager_state_in(tmp_bad.path()), Value::Null);
+
+        // Oversized (> MAX_NATIVE_JSON_BODY_BYTES) valid JSON fails closed.
+        let tmp_big = tempfile::tempdir().unwrap();
+        let suffix = r#""}"#;
+        let app_prefix = r#"{"records":[{"id":"r1"}],"pad":""#;
+        let app_pad =
+            "a".repeat(crate::MAX_NATIVE_JSON_BODY_BYTES + 1 - app_prefix.len() - suffix.len());
+        std::fs::write(
+            tmp_big.path().join("lifecycle_approvals.json"),
+            format!("{app_prefix}{app_pad}{suffix}"),
+        )
+        .unwrap();
+        let mgr_prefix = r#"{"workerReadyLoggedAt":42,"pad":""#;
+        let mgr_pad =
+            "a".repeat(crate::MAX_NATIVE_JSON_BODY_BYTES + 1 - mgr_prefix.len() - suffix.len());
+        std::fs::write(
+            tmp_big.path().join("server-manager-state.json"),
+            format!("{mgr_prefix}{mgr_pad}{suffix}"),
+        )
+        .unwrap();
+        assert!(
+            read_approvals_doc_in(tmp_big.path()).is_err(),
+            "oversized lifecycle_approvals.json must fail closed"
+        );
+        assert_eq!(
+            read_manager_state_in(tmp_big.path()),
+            Value::Null,
+            "oversized server-manager-state.json must fail closed"
+        );
+
+        #[cfg(unix)]
+        {
+            let tmp_link = tempfile::tempdir().unwrap();
+            let app_target = tmp_link.path().join("outside-approvals.json");
+            let mgr_target = tmp_link.path().join("outside-manager.json");
+            std::fs::write(&app_target, r#"{"records":[{"id":"r1"}]}"#).unwrap();
+            std::fs::write(&mgr_target, r#"{"workerReadyLoggedAt":42}"#).unwrap();
+            let app_link = tmp_link.path().join("lifecycle_approvals.json");
+            let mgr_link = tmp_link.path().join("server-manager-state.json");
+            std::os::unix::fs::symlink(&app_target, &app_link).unwrap();
+            std::os::unix::fs::symlink(&mgr_target, &mgr_link).unwrap();
+            assert!(
+                read_approvals_doc_in(tmp_link.path()).is_err(),
+                "symlinked lifecycle_approvals.json must fail closed"
+            );
+            assert_eq!(
+                read_manager_state_in(tmp_link.path()),
+                Value::Null,
+                "symlinked server-manager-state.json must fail closed"
+            );
+
+            // Dangling symlink must fail closed rather than look like NotFound.
+            std::fs::remove_file(&app_link).unwrap();
+            std::os::unix::fs::symlink(tmp_link.path().join("missing.json"), &app_link).unwrap();
+            assert!(
+                read_approvals_doc_in(tmp_link.path()).is_err(),
+                "dangling symlink lifecycle_approvals.json must fail closed"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn approvals_and_manager_state_reads_reject_fifo_without_blocking() {
+        use rustix::fs::{open, Mode, OFlags};
+        use std::time::Duration;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let app_fifo = tmp.path().join("lifecycle_approvals.json");
+        let mgr_fifo = tmp.path().join("server-manager-state.json");
+        for fifo in [&app_fifo, &mgr_fifo] {
+            let status = std::process::Command::new("mkfifo")
+                .arg(fifo)
+                .status()
+                .unwrap();
+            assert!(status.success(), "mkfifo failed");
+        }
+
+        let dir_a = tmp.path().to_path_buf();
+        let (tx_a, rx_a) = std::sync::mpsc::channel();
+        let h_a = std::thread::spawn(move || {
+            let _ = tx_a.send(read_approvals_doc_in(&dir_a));
+        });
+        match rx_a.recv_timeout(Duration::from_secs(2)) {
+            Ok(res) => {
+                let _ = h_a.join();
+                assert!(
+                    res.is_err(),
+                    "FIFO lifecycle_approvals.json must fail closed"
+                );
+            }
+            Err(_) => {
+                let _ = open(
+                    &app_fifo,
+                    OFlags::WRONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                    Mode::empty(),
+                );
+                let _ = h_a.join();
+                panic!("read_approvals_doc_in blocked on FIFO");
+            }
+        }
+
+        let dir_m = tmp.path().to_path_buf();
+        let (tx_m, rx_m) = std::sync::mpsc::channel();
+        let h_m = std::thread::spawn(move || {
+            let _ = tx_m.send(read_manager_state_in(&dir_m));
+        });
+        match rx_m.recv_timeout(Duration::from_secs(2)) {
+            Ok(val) => {
+                let _ = h_m.join();
+                assert_eq!(
+                    val,
+                    Value::Null,
+                    "FIFO server-manager-state.json must fail closed"
+                );
+            }
+            Err(_) => {
+                let _ = open(
+                    &mgr_fifo,
+                    OFlags::WRONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                    Mode::empty(),
+                );
+                let _ = h_m.join();
+                panic!("read_manager_state_in blocked on FIFO");
+            }
+        }
+    }
 }

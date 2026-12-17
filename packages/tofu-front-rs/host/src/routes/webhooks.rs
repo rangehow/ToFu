@@ -10,9 +10,9 @@
 use crate::auth::AuthContext;
 use crate::routes::{
     now_millis, now_seconds, optional_str, parse_json_body, percent_decode_segment, query_param,
-    random_hex, require_owner_id, require_str, v4_bad_request, v4_conditional_read_response,
-    v4_forbidden, v4_internal_error, v4_json_response, v4_not_found, v4_storage_problem,
-    v4_unauthorized, NativeRoutes, RouteStorageError,
+    random_hex, read_json_file_bounded, require_owner_id, require_str, v4_bad_request,
+    v4_conditional_read_response, v4_forbidden, v4_internal_error, v4_json_response, v4_not_found,
+    v4_storage_problem, v4_unauthorized, NativeRoutes, RouteStorageError,
 };
 use crate::webhooks_engine::deliver_single_webhook;
 use crate::BoxBody;
@@ -548,10 +548,7 @@ async fn maybe_import_legacy_webhooks_file(routes: &NativeRoutes) {
     }
     let legacy_path = legacy_store_path_for(&routes.config_dir());
     let imported_subs = crate::spawn_blocking(move || {
-        if !legacy_path.is_file() {
-            return None;
-        }
-        let text = std::fs::read_to_string(&legacy_path).ok()?;
+        let text = read_json_file_bounded(&legacy_path).ok()?;
         let doc: Value = serde_json::from_str(&text).ok()?;
         let subs = stored_subs(&doc);
         let migrated_path = legacy_path.with_extension("json.migrated");
@@ -1033,5 +1030,151 @@ mod webhook_url_tests {
                 "validate_public_webhook_url must fail closed for {blocked}"
             );
         }
+    }
+
+    struct CountingWebhookStore {
+        puts: std::sync::atomic::AtomicUsize,
+    }
+
+    impl crate::routes::ApiStoragePort for CountingWebhookStore {
+        fn query(
+            &self,
+            _operation: &str,
+            _payload: &Map<String, Value>,
+        ) -> Result<Value, RouteStorageError> {
+            Ok(Value::Null)
+        }
+
+        fn command(
+            &self,
+            operation: &str,
+            _payload: &Map<String, Value>,
+            _command_id: Option<&str>,
+        ) -> Result<Value, RouteStorageError> {
+            if operation == "record.put" {
+                self.puts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            Ok(json!({ "version": 1 }))
+        }
+    }
+
+    fn make_routes(
+        dir: &Path,
+    ) -> (
+        std::sync::Arc<CountingWebhookStore>,
+        std::sync::Arc<NativeRoutes>,
+    ) {
+        let store = std::sync::Arc::new(CountingWebhookStore {
+            puts: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let routes =
+            NativeRoutes::with_store(std::sync::Arc::clone(&store) as _).with_data_dir(dir);
+        (store, routes)
+    }
+
+    #[tokio::test]
+    async fn legacy_webhooks_import_rejects_symlink_and_oversized_and_preserves_normal() {
+        use std::sync::atomic::Ordering;
+
+        // Missing file: no import, no migrated artifact.
+        let tmp_missing = tempfile::tempdir().unwrap();
+        let (store_missing, routes_missing) = make_routes(tmp_missing.path());
+        maybe_import_legacy_webhooks_file(&routes_missing).await;
+        assert_eq!(store_missing.puts.load(Ordering::SeqCst), 0);
+
+        // Normal file: imports subscription and renames to `.json.migrated`.
+        let tmp_ok = tempfile::tempdir().unwrap();
+        let cfg_ok = tmp_ok.path().join("config");
+        std::fs::create_dir_all(&cfg_ok).unwrap();
+        let legacy_ok = cfg_ok.join("webhooks.json");
+        std::fs::write(
+            &legacy_ok,
+            r#"{"subs":[{"id":"sub-1","owner_user_id":1,"url":"https://example.com/hook"}]}"#,
+        )
+        .unwrap();
+        let (store_ok, routes_ok) = make_routes(tmp_ok.path());
+        maybe_import_legacy_webhooks_file(&routes_ok).await;
+        assert_eq!(store_ok.puts.load(Ordering::SeqCst), 1);
+        assert!(cfg_ok.join("webhooks.json.migrated").is_file());
+        assert!(!legacy_ok.exists());
+
+        // Oversized valid JSON: ignored and left untouched.
+        let tmp_big = tempfile::tempdir().unwrap();
+        let cfg_big = tmp_big.path().join("config");
+        std::fs::create_dir_all(&cfg_big).unwrap();
+        let legacy_big = cfg_big.join("webhooks.json");
+        let prefix = r#"{"subs":[{"id":"sub-big","owner_user_id":1,"url":"https://example.com/hook"}],"pad":""#;
+        let suffix = r#""}"#;
+        let pad = "a".repeat(crate::MAX_NATIVE_JSON_BODY_BYTES + 1 - prefix.len() - suffix.len());
+        std::fs::write(&legacy_big, format!("{prefix}{pad}{suffix}")).unwrap();
+        let (store_big, routes_big) = make_routes(tmp_big.path());
+        maybe_import_legacy_webhooks_file(&routes_big).await;
+        assert_eq!(
+            store_big.puts.load(Ordering::SeqCst),
+            0,
+            "oversized legacy webhooks.json must not be imported"
+        );
+        assert!(legacy_big.exists());
+        assert!(!cfg_big.join("webhooks.json.migrated").exists());
+
+        #[cfg(unix)]
+        {
+            let tmp_link = tempfile::tempdir().unwrap();
+            let cfg_link = tmp_link.path().join("config");
+            std::fs::create_dir_all(&cfg_link).unwrap();
+            let target = tmp_link.path().join("outside-webhooks.json");
+            std::fs::write(
+                &target,
+                r#"{"subs":[{"id":"sub-link","owner_user_id":1,"url":"https://example.com/hook"}]}"#,
+            )
+            .unwrap();
+            let legacy_link = cfg_link.join("webhooks.json");
+            std::os::unix::fs::symlink(&target, &legacy_link).unwrap();
+            let (store_link, routes_link) = make_routes(tmp_link.path());
+            maybe_import_legacy_webhooks_file(&routes_link).await;
+            assert_eq!(
+                store_link.puts.load(Ordering::SeqCst),
+                0,
+                "symlinked legacy webhooks.json must not be imported"
+            );
+            assert!(std::fs::symlink_metadata(&legacy_link).is_ok());
+            assert!(std::fs::symlink_metadata(cfg_link.join("webhooks.json.migrated")).is_err());
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn legacy_webhooks_import_rejects_fifo_without_blocking() {
+        use rustix::fs::{open, Mode, OFlags};
+        use std::sync::atomic::Ordering;
+        use std::time::Duration;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = tmp.path().join("config");
+        std::fs::create_dir_all(&cfg).unwrap();
+        let fifo = cfg.join("webhooks.json");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mkfifo failed");
+        let (store, routes) = make_routes(tmp.path());
+        if tokio::time::timeout(
+            Duration::from_secs(2),
+            maybe_import_legacy_webhooks_file(&routes),
+        )
+        .await
+        .is_err()
+        {
+            let _ = open(
+                &fifo,
+                OFlags::WRONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::empty(),
+            );
+            panic!("maybe_import_legacy_webhooks_file blocked on FIFO");
+        }
+        assert_eq!(store.puts.load(Ordering::SeqCst), 0);
+        assert!(std::fs::symlink_metadata(&fifo).is_ok());
+        assert!(std::fs::symlink_metadata(cfg.join("webhooks.json.migrated")).is_err());
     }
 }

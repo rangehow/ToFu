@@ -111,6 +111,103 @@ pub fn now_seconds() -> f64 {
         .unwrap_or(0.0)
 }
 
+fn open_regular_nofollow_with_meta(
+    path: &Path,
+) -> std::io::Result<(std::fs::File, std::fs::Metadata)> {
+    #[cfg(unix)]
+    let file = {
+        use rustix::fs::{open, Mode, OFlags};
+        let fd = open(
+            path,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(std::io::Error::from)?;
+        std::fs::File::from(fd)
+    };
+    #[cfg(not(unix))]
+    let file = {
+        let meta = std::fs::symlink_metadata(path)?;
+        if meta.file_type().is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing to follow symbolic link",
+            ));
+        }
+        if !meta.file_type().is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "path is not a regular file",
+            ));
+        }
+        std::fs::File::open(path)?
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "path is not a regular file",
+        ));
+    }
+    Ok((file, meta))
+}
+
+/// Open an existing regular file without following a final symlink or blocking
+/// on FIFOs/devices.
+pub(crate) fn open_regular_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
+    open_regular_nofollow_with_meta(path).map(|(file, _)| file)
+}
+
+/// Open an existing regular file via [`open_regular_nofollow`] and read at most
+/// `max_bytes` without blindly pre-allocating `max_bytes`.
+pub(crate) fn read_regular_nofollow_bounded(
+    path: &Path,
+    max_bytes: u64,
+) -> std::io::Result<Vec<u8>> {
+    use std::io::Read as _;
+
+    let (file, meta) = open_regular_nofollow_with_meta(path)?;
+    if meta.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("file exceeds maximum size of {max_bytes} bytes"),
+        ));
+    }
+    let mut buf = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)?;
+    if (buf.len() as u64) > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("file exceeds maximum size of {max_bytes} bytes"),
+        ));
+    }
+    Ok(buf)
+}
+
+/// Exclusively create a new owner-only (`0o600`) temporary file without
+/// following symlinks.
+pub(crate) fn create_private_temp_file(path: &Path) -> std::io::Result<std::fs::File> {
+    #[cfg(unix)]
+    {
+        use rustix::fs::{open, Mode, OFlags};
+        let fd = open(
+            path,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        )
+        .map_err(std::io::Error::from)?;
+        Ok(std::fs::File::from(fd))
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+    }
+}
+
 pub(crate) fn base64_encode(bytes: &[u8]) -> String {
     use base64::Engine as _;
     base64::engine::general_purpose::STANDARD.encode(bytes)
@@ -336,4 +433,96 @@ pub fn build_project_explicit(
         artifacts,
         aux_labels,
     })
+}
+
+#[cfg(test)]
+mod nofollow_tests {
+    use super::*;
+    use std::io::{ErrorKind, Write as _};
+
+    #[test]
+    fn read_regular_nofollow_bounded_enforces_exact_and_sparse_limits() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let empty = dir.path().join("empty");
+        std::fs::write(&empty, b"").expect("write empty");
+        assert_eq!(
+            read_regular_nofollow_bounded(&empty, 0).expect("empty"),
+            b""
+        );
+
+        let exact = dir.path().join("exact");
+        std::fs::write(&exact, b"abcd").expect("write exact");
+        assert_eq!(
+            read_regular_nofollow_bounded(&exact, 4).expect("exact limit"),
+            b"abcd"
+        );
+        let over = read_regular_nofollow_bounded(&exact, 3).expect_err("limit + 1");
+        assert_eq!(over.kind(), ErrorKind::InvalidData);
+        assert!(over.raw_os_error().is_none());
+
+        let sparse = dir.path().join("sparse");
+        let file = std::fs::File::create(&sparse).expect("create sparse");
+        file.set_len(64 * 1024 * 1024).expect("set_len");
+        let sparse_err = read_regular_nofollow_bounded(&sparse, 1024).expect_err("sparse");
+        assert_eq!(sparse_err.kind(), ErrorKind::InvalidData);
+
+        let dir_err = open_regular_nofollow(dir.path()).expect_err("directory");
+        assert_eq!(dir_err.kind(), ErrorKind::InvalidInput);
+        assert!(dir_err.raw_os_error().is_none());
+
+        let missing_err = open_regular_nofollow(&dir.path().join("missing")).expect_err("missing");
+        assert_eq!(missing_err.kind(), ErrorKind::NotFound);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_and_create_private_temp_file_reject_symlinks_and_fifo() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let real = dir.path().join("real.txt");
+        std::fs::write(&real, b"keep").expect("write real");
+
+        let link = dir.path().join("link.txt");
+        std::os::unix::fs::symlink(&real, &link).expect("symlink");
+        assert!(open_regular_nofollow(&link).is_err());
+
+        let dangling = dir.path().join("dangling.txt");
+        std::os::unix::fs::symlink(dir.path().join("nope"), &dangling).expect("dangling");
+        assert!(open_regular_nofollow(&dangling).is_err());
+
+        let fifo = dir.path().join("pipe");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("spawn mkfifo");
+        assert!(status.success(), "mkfifo failed");
+        let fifo_err = open_regular_nofollow(&fifo).expect_err("fifo");
+        assert_eq!(fifo_err.kind(), ErrorKind::InvalidInput);
+        assert!(fifo_err.raw_os_error().is_none());
+
+        // create_private_temp_file sets mode 0o600 and refuses existing file / symlinks.
+        let tmp = dir.path().join("private.tmp");
+        let mut f = create_private_temp_file(&tmp).expect("create private");
+        f.write_all(b"secret").expect("write");
+        drop(f);
+        let mode = std::fs::metadata(&tmp).expect("stat").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        assert_eq!(
+            create_private_temp_file(&tmp).expect_err("existing").kind(),
+            ErrorKind::AlreadyExists
+        );
+        assert_eq!(
+            create_private_temp_file(&link).expect_err("symlink").kind(),
+            ErrorKind::AlreadyExists
+        );
+        assert_eq!(
+            create_private_temp_file(&dangling)
+                .expect_err("dangling symlink")
+                .kind(),
+            ErrorKind::AlreadyExists
+        );
+        assert_eq!(std::fs::read(&real).expect("read real"), b"keep");
+    }
 }

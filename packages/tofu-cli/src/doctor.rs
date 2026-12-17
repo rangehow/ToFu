@@ -16,7 +16,7 @@ use serde_json::{json, Map, Value};
 use std::collections::{BTreeSet, HashSet};
 #[cfg(unix)]
 use std::ffi::CString;
-use std::fs::{self, File};
+use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 #[cfg(unix)]
@@ -1120,6 +1120,22 @@ fn parse_clf_timestamp(raw: &str) -> Option<f64> {
     Some((base - sign * (oh * 3600 + om * 60)) as f64)
 }
 
+const ACCESS_LOG_TAIL_BYTES: u64 = 2 * 1024 * 1024;
+
+fn read_access_log_tail<R: Read + Seek>(
+    reader: &mut R,
+    len: u64,
+) -> std::io::Result<(u64, Vec<u8>)> {
+    let start = len.saturating_sub(ACCESS_LOG_TAIL_BYTES);
+    reader.seek(SeekFrom::Start(start))?;
+    let mut buf = Vec::new();
+    reader
+        .by_ref()
+        .take(ACCESS_LOG_TAIL_BYTES)
+        .read_to_end(&mut buf)?;
+    Ok((start, buf))
+}
+
 /// Detect last non-headless browser load of `/` in `logs/access.log` (up to last 2 MiB).
 pub fn client_ui_load_state(project: &Path, status: Option<&Value>) -> (Option<f64>, bool) {
     let access_log = project.join("logs/access.log");
@@ -1127,35 +1143,34 @@ pub fn client_ui_load_state(project: &Path, status: Option<&Value>) -> (Option<f
         .and_then(|s| s.get("processStartedAt"))
         .and_then(Value::as_f64)
         .unwrap_or(0.0);
-    let last = File::open(&access_log).ok().and_then(|mut f| {
-        let len = f.seek(SeekFrom::End(0)).ok()?;
-        let start = len.saturating_sub(2 * 1024 * 1024);
-        f.seek(SeekFrom::Start(start)).ok()?;
-        let mut buf = Vec::new();
-        f.read_to_end(&mut buf).ok()?;
-        let text = String::from_utf8_lossy(&buf);
-        let body = if start > 0 {
-            text.split_once('\n').map(|(_, rest)| rest).unwrap_or(&text)
-        } else {
-            &text
-        };
-        for line in body.lines().rev() {
-            if !line.contains("\"GET / ") && !line.contains("\"GET /?") {
-                continue;
-            }
-            if !line.contains("Mozilla/") || line.contains("HeadlessChrome") {
-                continue;
-            }
-            let Some(lb) = line.find('[') else { continue };
-            let Some(rb) = line[lb + 1..].find(']') else {
-                continue;
+    let last = crate::companion::open_regular_nofollow(&access_log)
+        .ok()
+        .and_then(|mut f| {
+            let len = f.metadata().ok()?.len();
+            let (start, buf) = read_access_log_tail(&mut f, len).ok()?;
+            let text = String::from_utf8_lossy(&buf);
+            let body = if start > 0 {
+                text.split_once('\n').map(|(_, rest)| rest).unwrap_or(&text)
+            } else {
+                &text
             };
-            if let Some(ts) = parse_clf_timestamp(&line[lb + 1..lb + 1 + rb]) {
-                return Some(ts);
+            for line in body.lines().rev() {
+                if !line.contains("\"GET / ") && !line.contains("\"GET /?") {
+                    continue;
+                }
+                if !line.contains("Mozilla/") || line.contains("HeadlessChrome") {
+                    continue;
+                }
+                let Some(lb) = line.find('[') else { continue };
+                let Some(rb) = line[lb + 1..].find(']') else {
+                    continue;
+                };
+                if let Some(ts) = parse_clf_timestamp(&line[lb + 1..lb + 1 + rb]) {
+                    return Some(ts);
+                }
             }
-        }
-        None
-    });
+            None
+        });
     let stale = started > 0.0 && last.is_some_and(|t| t < started);
     (last, stale)
 }
@@ -2792,5 +2807,74 @@ mod tests {
         let tdb = tofudb_backup_status(root, &data_dir, &empty, &empty);
         assert_eq!(tdb["fresh"], true, "{tdb}");
         assert_eq!(tdb["durableSequence"], 42, "{tdb}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn w28_client_ui_load_state_rejects_symlink_and_fifo_and_caps_tail() {
+        use std::io::Write;
+        use std::os::unix::fs::symlink;
+        use std::sync::mpsc;
+
+        let clf = "127.0.0.1 - - [17/Dec/2026:12:00:00 +0000] \"GET / HTTP/1.1\" 200 10 \"-\" \"Mozilla/5.0\"\n";
+
+        // 1. Symlink access.log is rejected.
+        let dir = tempfile::tempdir().unwrap();
+        let logs = dir.path().join("logs");
+        fs::create_dir_all(&logs).unwrap();
+        let outside = dir.path().join("outside.log");
+        fs::write(&outside, clf).unwrap();
+        symlink(&outside, logs.join("access.log")).unwrap();
+        assert_eq!(client_ui_load_state(dir.path(), None), (None, false));
+
+        // 2. FIFO access.log does not block and returns (None, false).
+        let fifo_dir = tempfile::tempdir().unwrap();
+        let fifo_logs = fifo_dir.path().join("logs");
+        fs::create_dir_all(&fifo_logs).unwrap();
+        let fifo = fifo_logs.join("access.log");
+        let status = Command::new("mkfifo").arg(&fifo).status().unwrap();
+        assert!(status.success(), "mkfifo failed: {status}");
+        let fifo_root = fifo_dir.path().to_path_buf();
+        let (tx, rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let _ = tx.send(client_ui_load_state(&fifo_root, None));
+        });
+        let state = match rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(val) => val,
+            Err(_) => {
+                let _ = fs::OpenOptions::new().write(true).open(&fifo);
+                let _ = handle.join();
+                panic!("client_ui_load_state blocked on FIFO");
+            }
+        };
+        handle.join().unwrap();
+        assert_eq!(state, (None, false));
+
+        // 3. Regular file larger than 2 MiB only inspects the trailing 2 MiB.
+        let big_dir = tempfile::tempdir().unwrap();
+        let big_logs = big_dir.path().join("logs");
+        fs::create_dir_all(&big_logs).unwrap();
+        let mut f = fs::File::create(big_logs.join("access.log")).unwrap();
+        f.write_all(clf.as_bytes()).unwrap();
+        f.write_all(&vec![b'x'; ACCESS_LOG_TAIL_BYTES as usize + 1024])
+            .unwrap();
+        f.write_all(b"\n").unwrap();
+        drop(f);
+        assert_eq!(client_ui_load_state(big_dir.path(), None), (None, false));
+        let mut f = fs::OpenOptions::new()
+            .append(true)
+            .open(big_logs.join("access.log"))
+            .unwrap();
+        f.write_all(clf.as_bytes()).unwrap();
+        drop(f);
+        assert!(client_ui_load_state(big_dir.path(), None).0.is_some());
+    }
+
+    #[test]
+    fn w28_read_access_log_tail_caps_growing_reader() {
+        let mut cursor = std::io::Cursor::new(vec![b'x'; ACCESS_LOG_TAIL_BYTES as usize + 512]);
+        let (start, buf) = read_access_log_tail(&mut cursor, 0).expect("read tail");
+        assert_eq!(start, 0);
+        assert_eq!(buf.len(), ACCESS_LOG_TAIL_BYTES as usize);
     }
 }

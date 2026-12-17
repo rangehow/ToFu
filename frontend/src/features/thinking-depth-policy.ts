@@ -17,11 +17,13 @@ export const THINKING_DEPTH_LABELS: Record<string, string> = {
   xhigh: 'xHigh',
   max: 'Max',
   ultra: 'Ultra',
+  persistent: 'Persistent',
 };
 export type ReasoningControl = ReasoningControls;
 export interface DepthOptions {
   levels: readonly ThinkingDepth[];
   visible?: boolean;
+  persistent?: boolean;
   defaultDepth?: string | null;
   available?: boolean;
   notice?: string;
@@ -61,6 +63,7 @@ export function projectReasoningControl(
   return {
     levels: [...new Set<ThinkingDepth>(['default', ...levels])],
     visible: row?.support !== 'unsupported' && !!(ref?.model_id || ref?.offering_id || row),
+    persistent: row?.support === 'supported' && row.availability !== 'no_route' && row.persistent === true,
     restoration: row?.restoration,
     defaultDepth: row?.default_depth,
     available: row?.support === 'supported' && row.availability !== 'no_route',
@@ -106,6 +109,11 @@ export function effectiveThinkingDepth(
   depth: string | null | undefined,
   capable: boolean | DepthOptions,
 ): string | null | undefined {
+  // Persistent needs a positive route declaration, including on older servers.
+  if (depth === 'persistent') {
+    if (typeof capable !== 'boolean' && capable.persistent) return depth;
+    depth = 'default';
+  }
   if (typeof capable === 'boolean') return capable ? displayThinkingDepth(depth) : depth;
   return paintedRung(depth || 'default', selectableLevels([...new Set(capable.levels)]),
     capable.defaultDepth, capable.restoration);

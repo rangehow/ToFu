@@ -3185,15 +3185,26 @@ impl Loop<'_> {
             }
 
             // 2b. Optional composable `HarnessHook::before_tool` interception before effect entry.
-            if let Some(reason) =
-                self.runtime
-                    .hooks
-                    .iter()
-                    .find_map(|hook| match hook.before_tool(round, call) {
-                        HookDecision::Continue => None,
-                        HookDecision::Refuse { reason } => Some(reason),
-                    })
-            {
+            let mut hook_refusal: Option<String> = None;
+            if !cancel.is_cancelled() {
+                for hook in &self.runtime.hooks {
+                    match hook.before_tool(round, call, cancel) {
+                        HookDecision::Continue => {}
+                        HookDecision::Refuse { reason } => {
+                            hook_refusal = Some(reason);
+                            break;
+                        }
+                    }
+                    if cancel.is_cancelled() {
+                        break;
+                    }
+                }
+            }
+            if cancel.is_cancelled() {
+                settled[index] = Some((planned.effect, ToolRun::Cancelled { entered: false }));
+                continue;
+            }
+            if let Some(reason) = hook_refusal {
                 rejections[index] = Some(Value::Object(build_rejection_map(
                     "hook_refused",
                     &call.name,
@@ -3854,13 +3865,25 @@ impl Loop<'_> {
         }
         self.emit("tool_complete", Value::Object(complete_obj));
         let mut meta_notes: Vec<String> = Vec::new();
-        for hook in &self.runtime.hooks {
-            if let Some(feedback) = hook.after_tool(round, call, &result, is_error) {
-                let trimmed = feedback.trim();
-                if !trimmed.is_empty() {
-                    meta_notes.push(trimmed.to_owned());
+        if !self.cancel.is_cancelled() {
+            for hook in &self.runtime.hooks {
+                if let Some(feedback) = hook.after_tool(round, call, &result, is_error, self.cancel)
+                {
+                    if self.cancel.is_cancelled() {
+                        break;
+                    }
+                    let trimmed = feedback.trim();
+                    if !trimmed.is_empty() {
+                        meta_notes.push(trimmed.to_owned());
+                    }
+                }
+                if self.cancel.is_cancelled() {
+                    break;
                 }
             }
+        }
+        if self.cancel.is_cancelled() {
+            meta_notes.clear();
         }
         let result_is_interrupted = is_error
             && (result.contains("interrupted")
@@ -5692,7 +5715,12 @@ mod streaming_delta_tests {
             fn intercepts_readonly_speculation(&self) -> bool {
                 true
             }
-            fn before_tool(&self, _round: u32, call: &ToolCall) -> HookDecision {
+            fn before_tool(
+                &self,
+                _round: u32,
+                call: &ToolCall,
+                _cancel: &CancelToken,
+            ) -> HookDecision {
                 if call.name == "forbidden_tool" {
                     HookDecision::Refuse {
                         reason: "permission denied: blocked by policy hook".into(),
@@ -5707,6 +5735,7 @@ mod streaming_delta_tests {
                 call: &ToolCall,
                 _result: &str,
                 is_error: bool,
+                _cancel: &CancelToken,
             ) -> Option<String> {
                 self.after_seen
                     .lock()
@@ -6210,6 +6239,7 @@ mod streaming_delta_tests {
                 _call: &ToolCall,
                 _result: &str,
                 _is_error: bool,
+                _cancel: &CancelToken,
             ) -> Option<String> {
                 self.after_count.fetch_add(1, Ordering::SeqCst);
                 None
@@ -6230,7 +6260,12 @@ mod streaming_delta_tests {
             fn intercepts_readonly_speculation(&self) -> bool {
                 true
             }
-            fn before_tool(&self, _round: u32, call: &ToolCall) -> HookDecision {
+            fn before_tool(
+                &self,
+                _round: u32,
+                call: &ToolCall,
+                _cancel: &CancelToken,
+            ) -> HookDecision {
                 if call.name == "blocked_read" {
                     HookDecision::Refuse {
                         reason: "blocked by readonly-intercepting hook".into(),

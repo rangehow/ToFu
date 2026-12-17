@@ -192,7 +192,7 @@ pub struct SubagentToolAllowlistHook {
 }
 
 impl HarnessHook for SubagentToolAllowlistHook {
-    fn before_tool(&self, _round: u32, call: &ToolCall) -> HookDecision {
+    fn before_tool(&self, _round: u32, call: &ToolCall, _cancel: &CancelToken) -> HookDecision {
         let allowed = if self.writable {
             SUBAGENT_ALLOWED_WRITABLE_TOOLS
         } else {

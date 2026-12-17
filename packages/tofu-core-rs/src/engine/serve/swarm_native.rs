@@ -84,7 +84,7 @@ struct SubagentProgressToolHook {
 }
 
 impl HarnessHook for SubagentProgressToolHook {
-    fn before_tool(&self, round: u32, call: &ToolCall) -> HookDecision {
+    fn before_tool(&self, round: u32, call: &ToolCall, cancel: &CancelToken) -> HookDecision {
         let allowed = if self.writable {
             SUBAGENT_ALLOWED_WRITABLE_TOOLS
         } else {
@@ -105,19 +105,21 @@ impl HarnessHook for SubagentProgressToolHook {
                 },
             };
         }
-        if let Some(ref swarms) = self.swarms {
-            swarms.update_member_progress(
-                self.owner_user_id,
-                &self.swarm_key,
-                &self.run_id,
-                &self.agent_id,
-                Some("running"),
-                None,
-                None,
-                None,
-                Some(round),
-                Some(&call.name),
-            );
+        if !cancel.is_cancelled() {
+            if let Some(ref swarms) = self.swarms {
+                swarms.update_member_progress(
+                    self.owner_user_id,
+                    &self.swarm_key,
+                    &self.run_id,
+                    &self.agent_id,
+                    Some("running"),
+                    None,
+                    None,
+                    None,
+                    Some(round),
+                    Some(&call.name),
+                );
+            }
         }
         HookDecision::Continue
     }
@@ -2575,7 +2577,7 @@ mod tests {
             arguments: r#"{"path":"x.txt","content":"bad"}"#.into(),
         };
         assert!(matches!(
-            hook.before_tool(1, &write_call),
+            hook.before_tool(1, &write_call, &cancel),
             HookDecision::Refuse { .. }
         ));
         let read_call = ToolCall {
@@ -2583,7 +2585,10 @@ mod tests {
             name: "read_file".into(),
             arguments: r#"{"path":"notes.txt"}"#.into(),
         };
-        assert_eq!(hook.before_tool(1, &read_call), HookDecision::Continue);
+        assert_eq!(
+            hook.before_tool(1, &read_call, &cancel),
+            HookDecision::Continue
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2857,5 +2862,50 @@ mod tests {
         );
         assert_eq!(calls[0].1["derive_messages"], false);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn subagent_progress_hook_skips_progress_update_when_cancelled() {
+        let swarms = SwarmSessionRegistry::new();
+        let cancel = CancelToken::new();
+        swarms.register(SwarmSessionState {
+            owner_user_id: 7,
+            swarm_id: "sw-cancel".into(),
+            swarm_run_id: "run-1".into(),
+            task_aliases: Vec::new(),
+            active: true,
+            terminated: false,
+            awaiting_continue: false,
+            cancel: cancel.clone(),
+            agents: vec![SwarmAgentState {
+                agent_id: "a-1".into(),
+                role: "researcher".into(),
+                status: "pending".into(),
+                cancel: cancel.clone(),
+            }],
+        });
+        let hook = SubagentProgressToolHook {
+            writable: false,
+            swarms: Some(Arc::clone(&swarms)),
+            owner_user_id: 7,
+            swarm_key: "sw-cancel".into(),
+            run_id: "run-1".into(),
+            agent_id: "a-1".into(),
+        };
+        cancel.cancel("user_stop");
+        let read_call = ToolCall {
+            id: "c-r".into(),
+            name: "read_file".into(),
+            arguments: r#"{"path":"notes.txt"}"#.into(),
+        };
+        assert_eq!(
+            hook.before_tool(2, &read_call, &cancel),
+            HookDecision::Continue
+        );
+        let status = swarms.status_owned(7, "sw-cancel").expect("swarm status");
+        let agent = &status["agents"][0];
+        assert_eq!(agent["status"], "pending");
+        assert!(agent.get("rounds_used").is_none());
+        assert!(agent.get("last_tool").is_none());
     }
 }

@@ -41,7 +41,12 @@ fn prose_only_view(latex: &str) -> String {
         Regex::new(r"(?s)\\begin\{(?:equation|align|gather|multline|flalign|eqnarray)\*?\}.*?\\end\{(?:equation|align|gather|multline|flalign|eqnarray)\*?\}")
             .expect("valid static regex: math_env")
     });
-    let step1 = re_env.replace_all(&no_comments, " ");
+    // Labels are metadata even when the whole main.tex is passed as one section.
+    static RE_LABEL: OnceLock<Regex> = OnceLock::new();
+    let no_labels = RE_LABEL
+        .get_or_init(|| Regex::new(r"\\label\s*\{[^{}]*\}").expect("valid label regex"))
+        .replace_all(&no_comments, " ");
+    let step1 = re_env.replace_all(&no_labels, " ");
 
     static RE_DISPLAY_MATH: OnceLock<Regex> = OnceLock::new();
     let re_disp = RE_DISPLAY_MATH
@@ -764,6 +769,7 @@ pub fn audit_manuscript_depth(
     let mut section_words: serde_json::Map<String, Value> = serde_json::Map::new();
     let mut total_body_words = 0usize;
     let mut method_equations = 0usize;
+    let mut method_identified = false;
     let mut all_body = String::new();
 
     static RE_EQ: OnceLock<Regex> = OnceLock::new();
@@ -796,6 +802,7 @@ pub fn audit_manuscript_depth(
             all_body.push('\n');
         }
         if sid == "method" || sid.contains("method") || sid.contains("approach") {
+            method_identified = true;
             method_equations += re_eq.find_iter(latex).count();
         }
         if sid == "abstract" && !(80..=300).contains(&wc) {
@@ -813,9 +820,9 @@ pub fn audit_manuscript_depth(
         ));
     }
 
-    if method_equations == 0 {
+    if method_identified && method_equations == 0 {
         warnings.push(
-            "method section has 0 display equations (Best Paper median: 12); formalize the core mechanism with numbered \\begin{equation} blocks".to_string(),
+            "method section has 0 display equations. If a mathematical operation is central to the claim, check whether a displayed formula would clarify it.".to_string(),
         );
     }
 
@@ -887,6 +894,17 @@ pub fn audit_manuscript_depth(
     })
 }
 
+/// Editorial advice only. Scale may itself be the contribution.
+pub fn title_scope_advice(main_tex: &str) -> Option<&'static str> {
+    let tex = strip_tex_comments_only(main_tex);
+    let cmd = opt_re(r"\\title\b")?.find(&tex)?;
+    let (title, _) = next_brace_arg(&tex, cmd.end())?;
+    let inventory = opt_re(
+        r"(?i)\b\d+(?:\.\d+)?\s*[bm]\s*(?:--?|–|—|to)\s*\d+(?:\.\d+)?\s*[bm]\s+(?:study|analysis|evaluation|investigation|experiment[s]?)\b",
+    )?;
+    inventory.is_match(title).then_some("Does performance change across the model sizes in the title? If scale only describes coverage, move it into the setup and name the measured contrast in the title.")
+}
+
 /// Authoritative CCF-A section writing blueprint calibrated against high-citation
 /// NeurIPS/ICML/ICLR/CVPR/ACL LaTeX papers.
 pub fn section_writing_blueprint(section_id: &str, venue_label: &str) -> String {
@@ -896,11 +914,14 @@ pub fn section_writing_blueprint(section_id: &str, venue_label: &str) -> String 
         venue_label.trim()
     };
     let body = match section_id.trim().to_lowercase().as_str() {
+        "title" => {
+            "Propose a finding-led title and a question-led title. Name the measured behavior. A proxy needs an argument before it can stand for a latent ability. Keep a number when it changes the claim or describes the resource contributed. Move a run inventory to the setup. For each candidate name the supporting result, the closest prior claim and the case where this wording would mislead. Preserve the author's title until they choose."
+        }
         "abstract" => {
-            "Write a self-contained paragraph. Open with the specific problem or observation. NEVER start with \"In recent years\". Name the obstacle and the change that addresses it. State the decisive comparison, its scope and its direction, including a null or adverse result. Only report efficiency when measured."
+            "Write a self-contained paragraph. Open with the specific problem or observation. NEVER start with \"In recent years\". Give the reader one decisive comparison in the same setting and units. Say what changed, what was held fixed, and which interpretation survives. Avoid stitching extrema across devices or datasets into one effect. Put a reversal or partial replication next to the claim it limits. Leave run inventories to Methods. End with a consequence for the reader. Only report efficiency when measured."
         }
         "introduction" => {
-            "Start where an informed reader expects one outcome and the evidence or a worked example gives another. Explain why the discrepancy matters. Give the closest approach its strongest case with \\citep{...} and identify the assumption at issue. Trace the consequence through the opening visual when supplied. Introduce the smallest change that resolves the tension and the experiment that could disprove it. Let the argument determine paragraph breaks. Avoid a stock contribution list."
+            "Start where an informed reader expects one outcome and the evidence or a worked example gives another. Develop the failed prediction instead of repeating the abstract. Give the closest approach its strongest case with \\citep{...} and identify the assumption at issue. For a phenomenon, trace the contrast in the first plot. For a method, follow one input through both paths. For an evaluation, show what counts as success on one item. A definition or counterexample may carry a proof better. Introduce the smallest change and the experiment that could disprove it. Let the argument determine paragraph breaks. Avoid a stock contribution list."
         }
         "related_work" => {
             "Organize by the competing explanations or operations, using descriptive \\paragraph{...} headings where useful. Compare what the closest cited methods hold fixed and what they change. Identify where they succeed and what remains unresolved. Separate incompatible metrics and budgets. Treat missing comparisons as unknown."
@@ -1057,6 +1078,20 @@ mod tests {
     }
 
     #[test]
+    fn title_advice_distinguishes_a_run_inventory_from_a_scale_result() {
+        assert!(title_scope_advice(r"\title{Stored but Not Extractable: A 0.6B–3B Study of bf16 Master-Weight Rounding in Knowledge Injection}").is_some());
+        assert!(title_scope_advice(
+            r"\title{Scaling Reverses Transfer Between 0.6B and 3B Parameters}"
+        )
+        .is_none());
+        assert!(title_scope_advice(
+            "% \\title{A 1B--7B Study of A}\n\\title{Mapping 1,000+ Language Models}"
+        )
+        .is_none());
+        assert!(section_writing_blueprint("title", "ACL").contains("proxy"));
+    }
+
+    #[test]
     fn blueprints_emit_section_specific_latex_structure_and_venue_fallback() {
         let expected_directives: &[(&str, &str)] = &[
             ("abstract", "NEVER start with \"In recent years\""),
@@ -1132,6 +1167,23 @@ mod tests {
             "{:?}",
             lint_academic_prose("experiments", &clean)
         );
+    }
+
+    #[test]
+    fn review_source_distinguishes_visible_prose_and_unknown_section_structure() {
+        let text = r"\section{Mechanism} \[w'=w+u\] \label{tofu-pipeline-body-end}";
+        let feedback = lint_academic_prose("main", text);
+        assert!(
+            !feedback.iter().any(|msg| msg.contains("internal pipeline")),
+            "{feedback:?}"
+        );
+        let audit = audit_manuscript_depth(&[json!({"id":"main", "latex":text})], 8, &[]);
+        assert!(!audit["warnings"]
+            .to_string()
+            .contains("0 display equations"));
+        assert!(lint_academic_prose("main", "Generated by tofu-pipeline.")
+            .iter()
+            .any(|msg| msg.contains("internal pipeline")));
     }
 
     #[test]

@@ -436,7 +436,7 @@ fn diagnostics_from_lines<'a>(lines: impl Iterator<Item = &'a str>, max_bytes: u
         let formatted = format!("L{number}: {}\n", utf8_prefix_by_bytes(line, 240));
         let remaining = max_bytes.saturating_sub(out.len());
         out.push_str(utf8_prefix_by_bytes(&formatted, remaining));
-        formatted.len() <= remaining
+        formatted.len() < remaining
     };
 
     let mut previous = "";
@@ -738,6 +738,21 @@ mod tests {
         let expected = format!("L1: {header}\nL2: Trace");
         assert_eq!(diagnostics_from_lines(lines, expected.len()), expected);
         assert_eq!(visited, 2);
+    }
+
+    #[test]
+    fn diagnostics_stop_reading_when_the_window_exactly_fills_the_budget() {
+        let mut visited = 0;
+        let lines = ["error", "two", "three", "四"]
+            .into_iter()
+            .chain(std::iter::repeat_n("quiet", 256))
+            .inspect(|_| visited += 1);
+        let formatted = "L1: error\nL2: two\nL3: three\nL4: 四\n";
+        assert_eq!(
+            diagnostics_from_lines(lines, formatted.len()),
+            formatted.trim_end()
+        );
+        assert_eq!(visited, 4);
     }
 
     #[test]

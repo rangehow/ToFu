@@ -3079,11 +3079,10 @@ writing stale server fields. General local controls remain interactive.
 publishes config/pricing only from the current request/session. Its pending
 record retires inside the read before resolving waiters. Export uses a separate
 raw read and can finish after close without altering the active editor.
-`client-downloads.ts` owns readonly desktop/mobile markup and version projection;
-late failures cannot hide a later card, and unavailable iOS links return to an
-inert coming-soon row. Browser architecture probing shares one page-lifetime
-promise; it affects display only. The existing API facade forwards cancellation
-without changing endpoints, timeout/retry policy or backend authority.
+`client-downloads.ts` projects desktop and mobile availability independently.
+Session identity and the active platform request protect against late replies.
+Browser architecture probing shares one page-lifetime promise and only affects
+recommendations for the visitor's OS.
 
 Alternatives rejected: checking only the modal's open class accepts old results
 after reopen; only checking DOM presence does not distinguish reused elements;
@@ -3091,13 +3090,24 @@ clearing or aborting the shared routing owner on close can disrupt accepted
 writes; per-tab config caches duplicate authority. The common read session
 leaves specialized form/write lifetimes with their existing owners.
 
-### Desktop installer download layout
+### Device setup in Settings and Resources
 
-Desktop installer links share the mobile card styling, but put version, size
-and the recommendation below the installer name. The grid fits columns to
-available card width and lets installer details wrap without clipping them or
-the localized download action. The Chromium specification is
-the owning crate's test suite.
+An absent installer used to hide phone access or direct users to a guessed
+Windows archive. General keeps web access, phone QR and computer pairing
+available even when package discovery fails. The buttons enter the existing
+`resources`, `resources/remote` and `resources/add` routes. The add-device
+wizard links back to the desktop card through the `desktop-downloads` Settings
+jump. Only the wizard's explicit next step requests a pairing code.
+
+Desktop rows require a native package for the selected OS and use the
+proxy-aware authenticated download route. Blocked filenames stay in a
+collapsed disclosure. The release index alone proves no package availability.
+Android and iOS use individual health links. The remote access dialog offers
+web and Android connection codes on LAN even without a public tunnel or APK.
+It reads the APK link on demand when the app tab opens. Settings uses its own
+surface and ink tokens in every theme. Focused browser specs live in
+`settings/client-downloads.test.ts`, `devices/wizard.test.ts` and
+`devices/remote_access.test.ts` under `frontend/src/features/`.
 
 ### Settings save input and feedback ownership
 

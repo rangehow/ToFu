@@ -171,10 +171,10 @@ impl ToolProfile {
 /// for headless coding sessions (`SessionRole::Unspecified` + `SurfaceProfile::Headless`).
 /// Strictly static and byte-immutable across every turn of a session.
 pub const MINIMAL_HEADLESS_CODING_PROMPT: &str = "\
-Work directly in the workspace. Read named files with read_file (ranges for large files). If the API is unclear, check call sites and examples before choosing a signature.
-Make focused edits early with edit_file (path, target, replacement or edits) or write_file. Skip redundant exploration.
-Run required checks with run_command. For custom tests, use small independent examples and boundary cases. Check complexity before scaling up. Inspect only relevant lines of spilled output.
-Once verified, stop immediately. Report changes, actual test results and any gaps briefly.";
+Read relevant files together with read_file. Resolve API details from call sites and tests.
+Make focused changes with edit_file (path, target, replacement or edits) or write_file.
+When safe, send the edit then run_command verification in the same response. Commands wait for edits. Check both results.
+Run required checks. Use small independent boundary cases before scaling up. Skip redundant exploration. Once verified, stop immediately. Report changes, evidence and gaps briefly.";
 
 /// Whether `config` explicitly enables multi-node workspace placement
 /// (`workspace_candidates` parameter on `run_command`).
@@ -694,6 +694,36 @@ pub fn all_tool_specifications() -> BTreeMap<String, Value> {
 
 const STATIC_TOOL_SPECS_JSON: &str = include_str!("tool_specifications.json");
 
+pub(in crate::engine) const MINIMAL_CODING_TOOLS: &[&str] =
+    &["read_file", "write_file", "edit_file", "run_command"];
+
+// Deserialize only the static file operations. Serde skips the remaining
+// values without allocating their object trees. The command schema depends
+// on the workspace and continues to be composed at advertisement time.
+fn file_tool_specifications_ref() -> &'static BTreeMap<String, Value> {
+    #[derive(serde::Deserialize)]
+    struct Files {
+        read_file: Value,
+        write_file: Value,
+        edit_file: Value,
+    }
+    static FILES: std::sync::OnceLock<BTreeMap<String, Value>> = std::sync::OnceLock::new();
+    FILES.get_or_init(|| {
+        let files: Files = serde_json::from_str(STATIC_TOOL_SPECS_JSON)
+            .expect("static coding file specifications");
+        [files.read_file, files.write_file, files.edit_file]
+            .into_iter()
+            .map(|spec| {
+                let name = spec["function"]["name"].as_str().expect("file tool name");
+                (
+                    name.to_owned(),
+                    crate::schema::inline_tool_definition_defs(&spec),
+                )
+            })
+            .collect()
+    })
+}
+
 fn build_all_tool_specifications() -> BTreeMap<String, Value> {
     let mut specs: BTreeMap<String, Value> = serde_json::from_str(STATIC_TOOL_SPECS_JSON)
         .expect("valid static tool_specifications.json");
@@ -1073,7 +1103,12 @@ pub fn advertise_role_tools_with_profile(
     profile: ToolProfile,
     has_multi_node_resources: bool,
 ) {
-    let catalog = all_tool_specifications_ref();
+    let catalog = if opts.role == SessionRole::Unspecified && profile == ToolProfile::MinimalCoding
+    {
+        file_tool_specifications_ref()
+    } else {
+        all_tool_specifications_ref()
+    };
     let disabled = disabled_tool_set(opts.config);
     let code_exec = bool_toggle(opts.config, "codeExecEnabled", "code_exec_enabled", true);
     let memory_on = bool_toggle(opts.config, "memoryEnabled", "memory_enabled", true);
@@ -1086,7 +1121,7 @@ pub fn advertise_role_tools_with_profile(
 
     if opts.role == SessionRole::Unspecified && profile.is_lean_coding() {
         let allowed: &[&str] = match profile {
-            ToolProfile::MinimalCoding => &["read_file", "write_file", "edit_file", "run_command"],
+            ToolProfile::MinimalCoding => MINIMAL_CODING_TOOLS,
             ToolProfile::CodingWithSearch => &[
                 "read_file",
                 "write_file",
@@ -2173,6 +2208,16 @@ pub fn is_direct_execution_tool(name: &str) -> bool {
 mod tests {
     use super::*;
     use crate::engine::context::estimate_tool_schemas_tokens;
+
+    #[test]
+    fn minimal_static_file_tools_are_byte_identical_to_the_full_catalog() {
+        let minimal = file_tool_specifications_ref();
+        let full = all_tool_specifications_ref();
+        assert_eq!(minimal.len(), 3);
+        for key in ["read_file", "edit_file", "write_file"] {
+            assert_eq!(minimal[key].to_string(), full[key].to_string());
+        }
+    }
 
     #[test]
     fn resolve_reasoning_config_reads_top_level_composer_keys() {

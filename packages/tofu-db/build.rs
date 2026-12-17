@@ -184,12 +184,6 @@ fn closure(crate_dir: &Path, relative: PathBuf, crates: &mut BTreeMap<PathBuf, P
 }
 
 fn main() {
-    // Late allocator TLS destructors retain executable code through teardown.
-    if env::var_os("CARGO_FEATURE_EMBEDDED_MIMALLOC").is_some()
-        && env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux")
-    {
-        println!("cargo:rustc-link-arg-cdylib=-Wl,-z,nodelete");
-    }
     let root = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
     let mut crates = BTreeMap::new();
     closure(&root, PathBuf::new(), &mut crates);

@@ -250,12 +250,12 @@ policy, process-kill cookie persistence or on-device intent delivery.
 
 **Problem:** a floating latest link and a source-version badge can describe
 unrelated APKs; a public debug signing key lets anyone forge an update.
-**Decision:** keep `rangehow/tofu-android` separate from desktop releases and
-advertise only `android/published-release.json` through
-`packages/tofu-front-rs/host/src/routes/mobile.rs` and `/api/health`. Settings → General → About &
-Update uses that asset's version-pinned URL and matching badge. Health reads the
-local receipt once per process; it makes no release-service requests and never
-promotes a new receipt automatically.
+**Decision.** Keep `rangehow/tofu-android` separate from desktop releases.
+`packages/tofu-front-rs/host/src/routes/mobile.rs` publishes the configured
+distribution URL or the local release download page through `/api/health`.
+Settings → General → About & Update and the Resource Center use this result.
+The server performs no release-service lookup. The publication receipt is
+historical evidence and never enables a download on its own.
 
 The receipt currently names **legacy 0.1.15 / build 16**:
 
@@ -270,19 +270,21 @@ advance without changing this download. Publication requires separate signing,
 asset verification and receipt promotion; an asset URL alone is not byte or
 signature evidence.
 
-`TOFU_MOBILE_CLIENT_URL` overrides the Android asset. An alternate URL gets no
-badge unless explicitly paired with `TOFU_MOBILE_CLIENT_VERSION`; a version-only
-override cannot relabel the default artifact. Empty, invalid or credential-
-bearing URLs disable downloads. iOS remains in development until a real signed
-distribution is supplied through `TOFU_IOS_CLIENT_URL`.
+`TOFU_MOBILE_CLIENT_URL` overrides the Android asset. Invalid or credential-
+bearing URLs are withheld. Pair a custom URL or `TOFU_ANDROID_APK_PATH` with
+`TOFU_MOBILE_CLIENT_VERSION` for a badge. Only the default local
+`app/build/outputs/apk/release/app-release.apk` can inherit the Gradle version.
+Supply a separate signed iOS distribution through `TOFU_IOS_CLIENT_URL`.
 
-Authenticated `/api/v4/mobile/android` and `/api/v4/mobile/android/apk` also
-serve the operator's configured local APK (`TOFU_ANDROID_APK_PATH`). No browser
-credential enters a download URL or QR; the phone signs in independently. Local
-delivery does not inspect the APK signature/manifest on each request: validate
-it before configuring that file. JSON links retain a configured ASGI root_path;
-behind a stripping gateway, the scan page derives the exact prefix from browser
-location and sends the same-host root explicitly as `base`.
+The authenticated `/api/v4/mobile/android` page uses the same local APK
+check as `/api/v4/mobile/android/apk`. Validate the signer and manifest
+before serving a file. The runtime checks readability and the ZIP header.
+When the file is unavailable, `/api/v4/mobile/android/link` reports
+`available: false` and issues no download token or QR. For an available APK,
+an administrator can generate a QR with a short-lived `mobile:apk` token.
+The phone signs in independently. Server connection codes remain available
+without an APK. Behind a stripping gateway, the download page sends its
+same-host root including the prefix as `base`.
 
 **Alternatives rejected:** floating latest links can change the artifact;
 source badges are not publication evidence; retaining public-key update
@@ -856,10 +858,8 @@ retry cooldown, successful checks a six-hour cooldown, and changed server URLs
 or restored connectivity after a failure can retry. Only a started, visible
 list runs the retry timer. Changed/deleted server sets fence old probe results.
 
-Advertisements describe the published artifact, not an unbuilt source bump:
-`published-release.json` currently records **0.1.15 / build 16**. The receipt-backed
-backend metadata is independent of the local source's `BuildConfig` version;
-source version 0.1.18/build 19 is not proof that such an APK was published.
+See [Distribution](#distribution) for the health fields and version selection.
+Rebuild the default local release APK after changing its Gradle version.
 
 ## Performance, compatibility & localization
 
@@ -1041,10 +1041,8 @@ mechanism is removed):**
    verify signature/certificate and manifest, and perform device install/update
    checks. Merely finding an asset name is not signature evidence.
 5. Only then promote the receipt into `android/published-release.json` in a
-   reviewed commit. The receipt is included by the native bundle staging script;
-   normal operator restart/redeployment is needed for health to advertise the
-   new artifact.
-   Publication alone cannot change the pinned download.
+   reviewed commit. Configure the verified asset URL and version or deploy
+   the verified APK locally. Check the download on `/api/health` after deployment.
 
 Local release validation checks APK signatures and manifests directly. A receipt
 from the SDK's real `apksigner` and `aapt` is evidence of the local APK, not proof

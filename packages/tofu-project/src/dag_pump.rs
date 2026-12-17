@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::topology_tracker::{BlockerReason, DagTaskNode, TaskNodeState};
 use crate::write_lease_arbiter::{
-    decide_write_isolation, normalize_scope_prefix, scope_sets_intersect, WriteIsolationMode,
+    normalize_scope_prefix, scope_sets_intersect, ActiveWriteScopes, WriteIsolationMode,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -388,18 +388,22 @@ pub fn refresh_dependency_blockers(nodes: &mut BTreeMap<String, DagTaskNode>) {
         .map(|n| n.node_id.clone())
         .collect();
 
-    loop {
-        let mut grew = false;
+    if !poisoned_ids.is_empty() {
+        // Follow outgoing edges once even if node IDs sort in reverse
+        // dependency order. The usual all-healthy pass needs no reverse map.
+        let mut children: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
         for n in nodes.values() {
-            if !poisoned_ids.contains(&n.node_id)
-                && n.depends_on.iter().any(|d| poisoned_ids.contains(d))
-            {
-                poisoned_ids.insert(n.node_id.clone());
-                grew = true;
+            for dep in &n.depends_on {
+                children.entry(dep).or_default().push(&n.node_id);
             }
         }
-        if !grew {
-            break;
+        let mut queue: VecDeque<_> = poisoned_ids.iter().cloned().collect();
+        while let Some(parent) = queue.pop_front() {
+            for child in children.remove(parent.as_str()).into_iter().flatten() {
+                if poisoned_ids.insert(child.to_owned()) {
+                    queue.push_back(child.to_owned());
+                }
+            }
         }
     }
 
@@ -456,64 +460,52 @@ pub fn pump_ready_frontier(
     now_ms: i64,
 ) -> Vec<SpawnWorkerCommand> {
     let mut active_slots = 0usize;
-    let mut active_writers: Vec<(String, Vec<String>)> = Vec::new();
+    let mut active_writers = ActiveWriteScopes::default();
+    let mut ready = Vec::new();
 
-    for node in nodes.values() {
+    for node in nodes.values_mut() {
         if node.state.holds_worker_slot() {
             active_slots += 1;
-            if !node.write_scopes.is_empty() {
-                active_writers.push((node.node_id.clone(), node.write_scopes.clone()));
-            }
+            active_writers.extend(&node.write_scopes);
+        } else if node.unmet_deps_count == 0
+            && matches!(
+                &node.state,
+                TaskNodeState::Blocked { blocker }
+                    if !matches!(
+                        blocker,
+                        BlockerReason::WaitRedlineDecision { .. }
+                            | BlockerReason::WaitFailedUpstream { .. }
+                    )
+            )
+        {
+            ready.push(node);
         }
     }
 
-    let mut ready_ids: Vec<String> = nodes
-        .values()
-        .filter(|n| {
-            n.unmet_deps_count == 0
-                && matches!(
-                    &n.state,
-                    TaskNodeState::Blocked { blocker }
-                        if !matches!(
-                            blocker,
-                            BlockerReason::WaitRedlineDecision { .. }
-                                | BlockerReason::WaitFailedUpstream { .. }
-                        )
-                )
-        })
-        .map(|n| n.node_id.clone())
-        .collect();
-
-    ready_ids.sort_by(|a, b| {
-        let na = &nodes[a];
-        let nb = &nodes[b];
+    ready.sort_unstable_by(|na, nb| {
         na.wave_index
             .cmp(&nb.wave_index)
             .then_with(|| nb.critical_path_weight.cmp(&na.critical_path_weight))
-            .then_with(|| a.cmp(b))
+            .then_with(|| na.node_id.cmp(&nb.node_id))
     });
 
-    let mut commands = Vec::new();
-    for id in ready_ids {
+    let mut commands = Vec::with_capacity(
+        ready
+            .len()
+            .min(max_parallel_slots.saturating_sub(active_slots)),
+    );
+    for node in ready {
         if active_slots >= max_parallel_slots {
-            if let Some(node) = nodes.get_mut(&id) {
-                node.state = TaskNodeState::Blocked {
-                    blocker: BlockerReason::WaitWorkerSlotQuota {
-                        active_workers: active_slots,
-                        max_parallel_slots,
-                    },
-                };
-            }
+            node.state = TaskNodeState::Blocked {
+                blocker: BlockerReason::WaitWorkerSlotQuota {
+                    active_workers: active_slots,
+                    max_parallel_slots,
+                },
+            };
             continue;
         }
 
-        let node = nodes.get_mut(&id).expect("ready node exists");
-        let isolation = decide_write_isolation(
-            node.dag_revision,
-            &node.node_id,
-            &node.write_scopes,
-            &active_writers,
-        );
+        let isolation = active_writers.admit(node.dag_revision, &node.node_id, &node.write_scopes);
         let idem_key = compute_spawn_idempotency_key(
             project_path,
             node.dag_revision,
@@ -536,9 +528,6 @@ pub fn pump_ready_frontier(
             spawn_idempotency_key: idem_key.clone(),
         };
         active_slots += 1;
-        if !node.write_scopes.is_empty() {
-            active_writers.push((node.node_id.clone(), node.write_scopes.clone()));
-        }
 
         commands.push(SpawnWorkerCommand {
             spawn_idempotency_key: idem_key,
@@ -1455,6 +1444,66 @@ mod tests {
             compute_spawn_idempotency_key("/repo", 1, "n", 0),
             compute_spawn_idempotency_key("/repo", 1, "n", 1)
         );
+    }
+
+    #[test]
+    fn frontier_matches_pairwise_arbitration_across_slot_boundaries() {
+        let scopes = [
+            "lib/file",
+            "lib.d",
+            "lib",
+            "lib/a",
+            "liberties",
+            "lib.d/file",
+            "lib/a",
+            "",
+            "docs",
+        ];
+        let specs = scopes
+            .iter()
+            .enumerate()
+            .map(|(i, path)| {
+                let mut n = spec(&format!("n{i}"), vec![], vec![], vec![path]);
+                n.allow_repo_wide_write = path.is_empty();
+                n
+            })
+            .chain([spec("read", vec![], vec![], vec![])])
+            .collect();
+        let mut nodes = compile_dag_plan(4, None, specs).unwrap();
+        let mut writers = vec![];
+        for slots in [2, 5, nodes.len()] {
+            for cmd in pump_ready_frontier("/repo", &mut nodes, slots, 0) {
+                assert_eq!(
+                    cmd.isolation,
+                    crate::write_lease_arbiter::decide_write_isolation(
+                        4,
+                        &cmd.node_id,
+                        &cmd.write_scopes,
+                        &writers
+                    ),
+                    "{}",
+                    cmd.node_id
+                );
+                writers.push((cmd.node_id, cmd.write_scopes));
+            }
+            assert_eq!(writers.len(), slots);
+        }
+    }
+
+    #[test]
+    #[ignore = "manual performance probe"]
+    fn bench_disjoint_frontier() {
+        let specs = (0..4096)
+            .map(|i| spec(&format!("n{i}"), vec![], vec![], vec![&format!("src/m{i}")]))
+            .collect();
+        let mut nodes = compile_dag_plan(1, None, specs).unwrap();
+        let start = std::time::Instant::now();
+        let commands = pump_ready_frontier("/repo", &mut nodes, usize::MAX, 0);
+        eprintln!("disjoint frontier {} {:?}", commands.len(), start.elapsed());
+        assert_eq!(commands.len(), nodes.len());
+        assert!(commands
+            .iter()
+            .all(|c| c.isolation == WriteIsolationMode::SharedCheckoutDisjoint));
     }
 
     #[test]

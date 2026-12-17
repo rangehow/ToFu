@@ -366,6 +366,39 @@ impl ControlFile {
         Ok(newest)
     }
 
+    /// A complete slot can be visible after a writer dies between writing it
+    /// and syncing it. A present predecessor leaves that outcome ambiguous.
+    /// Re-establish the barrier before retiring it or admitting successor writes.
+    pub(crate) fn confirm_rotation_on_reopen(
+        &mut self,
+        data_dir: &Path,
+        vfs: &dyn Vfs,
+        state: &ControlState,
+    ) -> io::Result<()> {
+        if state.active_log_generation <= 1 || state.sealed_log.is_some() {
+            return Ok(());
+        }
+        // Both selectable slots already require this successor. A predecessor
+        // can only have been durably retired after the first slot was synced.
+        if self
+            .fallback
+            .as_ref()
+            .and_then(Option::as_ref)
+            .is_some_and(|older| {
+                older.active_log_generation == state.active_log_generation
+                    && older.sealed_log.is_none()
+            })
+        {
+            return Ok(());
+        }
+        let predecessor = crate::wal::active_log_path(data_dir, state.active_log_generation - 1)?;
+        match vfs.metadata(&predecessor) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+            Ok(_) => sync_all_barrier(self.file.as_mut()),
+        }
+    }
+
     pub fn publish(&mut self, next: &ControlState) -> io::Result<()> {
         let current = match &self.current {
             Some(state) => state.clone(),

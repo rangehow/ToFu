@@ -71,16 +71,19 @@ cargo test --release --locked --offline -p tofu-engine-e2e --test embedded_kv --
 ```
 
 Ordinary tests check read parity on 128 rows, updates and deletions across
-two commits on 256 rows, and warmup exclusion and percentile arithmetic.
+two commits on 256 rows, full checkpoints and repeated reopens on 256 rows,
+file size accounting, warmup exclusion and percentile arithmetic.
 For timings, set `TMPDIR` to a private directory on the volume under test.
-Run all three manual tests above or select one with
+Run all five manual tests above or select one with
 `-- --ignored --exact <test_name> --test-threads=1 --nocapture`.
 
-| Manual test | Rows | Operations after the initial load and reopen |
+| Manual test | Rows | Operations after the initial load |
 |---|---:|---|
 | `measure_embedded_binary_keys` | 8,192 | Mixed hits and misses, ordered scans |
 | `measure_large_embedded_binary_keys` | 65,536 | Same operations after 512 strict insert batches |
 | `measure_mixed_embedded_binary_keys` | 8,192 | Read, update or delete, read again within each transaction, reopen and verify all keys |
+| `measure_checkpointed_embedded_binary_keys` | 8,192 | Full checkpoint before close, first ordered scan, ten more reopens |
+| `measure_large_checkpointed_embedded_binary_keys` | 65,536 | Same checkpoint and reopen sequence after 512 strict insert batches |
 
 Each test alternates engine order across six legs. Every leg starts with
 fresh databases. The header identifies the Tofu-DB source digest, SQLite
@@ -91,9 +94,10 @@ Summary lines give sample count, median and nearest-rank P95 in nanoseconds.
 The final `verified` line requires all six legs to finish every assertion.
 
 * `insert` covers the entire load. `insert_batch` measures each transaction
-  through commit, giving 384 or 3,072 samples. Overlay materialization and
-  SQLite checkpointing do different work. Their separate timers precede
-  close, reopen and the first correct read. `open_to_first` includes both
+  through commit, giving 384 or 3,072 samples. In `Read` and `Mixed`, native
+  overlay materialization and SQLite checkpointing do different work.
+  Their separate timers precede close, reopen and the first correct read.
+  `open_to_first` includes both
   reopen and the first read. `end_to_end` starts before database creation
   and ends after that read. These intervals overlap. For six-sample
   lifecycle metrics P95 is the observed maximum.
@@ -108,6 +112,30 @@ The final `verified` line requires all six legs to finish every assertion.
   checks the original and staged values for 128 keys. `mixed_to_verified`
   also includes normal close, reopen without an explicit pre-close drain,
   and a read of every affected key against the expected final state.
+
+The two `Checkpoint` tests time a complete checkpoint on each side before
+the first close. Native `checkpoint` includes draining the overlay. The
+test checks for an empty active WAL before close and compares the returned
+sequence with the checkpoint and durable head on reopen. SQLite runs
+`PRAGMA wal_checkpoint(TRUNCATE)` and requires the result `(0, 0, 0)`
+for busy status, WAL frames and checkpointed frames. SQLite may also
+checkpoint during inserts. Compare the whole lifecycle to account for
+this work.
+
+* `end_to_end` still ends at the first correct read. `first_scan` then times
+  the first ordered scan, including setup and checking every key and value.
+  `total` runs from database creation through that scan and close.
+* After the scan, each leg opens the same store ten more times. `warm_open`,
+  `warm_open_to_first` and `warm_reopen` end after opening, verifying the
+  first key, and closing, respectively. Each has 60 samples across six legs.
+  `repeated_total` includes creation through all ten additional cycles.
+  Filesystem caches remain intact throughout.
+* `footprint` sums file lengths in each store's private directory after
+  the final close, including retained history and any sidecars. The walk
+  runs outside all timers. Raw sizes use `bytes`, with `median_bytes` and
+  `p95_bytes` in the summary. Allocated disk blocks and cumulative write
+  traffic are separate quantities. The repeated 8-byte pattern in each
+  128-byte value makes this corpus highly compressible.
 
 This is a local single-reader comparison. It excludes the application
 protocol, remote volumes, full-text search, concurrent writers, large

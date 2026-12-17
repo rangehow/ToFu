@@ -95,6 +95,7 @@ describe('remote access panel mobile UX', () => {
   it('resolves Android APK page href via subpath-aware resolvePath / window.apiUrl', async () => {
     (window as unknown as { apiUrl?: (p: string) => string }).apiUrl = (path: string) => `/subpath/tofu${path}`;
     const client = {
+      home: vi.fn(async () => ({state: 'ok', value: {androidUrl: '/api/v4/mobile/android'}})),
       remoteAccessStatus: vi.fn(async () => makeStatus()),
       mintMobileLink: vi.fn(async () => ({
         url: 'http://mac-studio.tailnet.ts.net:15000/?token=tofu_admin_test',
@@ -120,6 +121,28 @@ describe('remote access panel mobile UX', () => {
     const apkLink = document.querySelector<HTMLAnchorElement>('a.rh-colab__ext-link');
     expect(apkLink).toBeTruthy();
     expect(apkLink!.getAttribute('href')).toBe('/subpath/tofu/api/v4/mobile/android');
+    close();
+  });
+
+  it('offers both LAN QR codes without an APK, public tunnel or implicit credential', async () => {
+    const lan = {url: 'http://lan.test', ip: '192.0.2.1', deep_link: 'tofu://connect?url=http://lan.test',
+      web_qr: 'data:image/png;base64,d2Vi', app_qr: 'data:image/png;base64,YXBw'};
+    const client = {
+      home: vi.fn(async () => ({state: 'ok', value: {}})),
+      remoteAccessStatus: vi.fn(async () => makeStatus({connect: null, lan})),
+      mintMobileLink: vi.fn(),
+    } as unknown as DevicesClient;
+    const close = openRemoteAccess(client, () => {});
+    await settle();
+    const image = () => document.querySelector<HTMLImageElement>('.rh-remote__qr-card img')?.src;
+    expect(image()).toBe(lan.web_qr);
+    expect(client.home).not.toHaveBeenCalled();
+    [...document.querySelectorAll('button')].find(b => b.textContent === 'devicesPage.remote.tabAppQr')!.click();
+    await settle();
+    expect(image()).toBe(lan.app_qr);
+    expect(document.querySelector('.rh-remote__qr-card a')).toBeNull();
+    expect(document.body.textContent).toContain('devicesPage.remote.noApk');
+    expect(client.mintMobileLink).not.toHaveBeenCalled();
     close();
   });
 

@@ -5,13 +5,15 @@ use std::time::Instant;
 #[derive(Debug, Copy, Clone, PartialEq)]
 pub(super) struct Stats {
     pub count: usize,
-    pub median_ns: f64,
-    pub p95_ns: u128,
+    pub median: f64,
+    pub p95: u128,
+    pub unit: &'static str,
 }
 
 struct Sample {
     label: &'static str,
-    elapsed_ns: u128,
+    value: u128,
+    unit: &'static str,
     warmup: bool,
 }
 
@@ -22,7 +24,17 @@ impl Samples {
     fn push(&mut self, label: &'static str, elapsed_ns: u128) {
         self.0.push(Sample {
             label,
-            elapsed_ns,
+            value: elapsed_ns,
+            unit: "ns",
+            warmup: false,
+        });
+    }
+
+    pub fn bytes(&mut self, label: &'static str, bytes: u64) {
+        self.0.push(Sample {
+            label,
+            value: u128::from(bytes),
+            unit: "bytes",
             warmup: false,
         });
     }
@@ -66,36 +78,42 @@ impl Samples {
     pub fn record_leg(&mut self, leg: Self) {
         // Output stays outside the measured intervals, including end-to-end time.
         for sample in &leg.0 {
-            println!("{} {} ns", sample.label, sample.elapsed_ns);
+            println!("{} {} {}", sample.label, sample.value, sample.unit);
         }
         self.0.extend(leg.0);
     }
 
     pub fn summary(&self) -> BTreeMap<&'static str, Stats> {
-        let mut groups = BTreeMap::<_, Vec<_>>::new();
+        let mut groups = BTreeMap::new();
         for sample in &self.0 {
             if !sample.warmup {
-                groups
+                let (unit, readings) = groups
                     .entry(sample.label)
-                    .or_default()
-                    .push(sample.elapsed_ns);
+                    .or_insert_with(|| (sample.unit, Vec::new()));
+                assert_eq!(
+                    *unit, sample.unit,
+                    "inconsistent units for {}",
+                    sample.label
+                );
+                readings.push(sample.value);
             }
         }
         groups
             .into_iter()
-            .map(|(label, mut readings)| {
+            .map(|(label, (unit, mut readings))| {
                 readings.sort_unstable();
                 let count = readings.len();
                 let lower = readings[(count - 1) / 2];
                 let upper = readings[count / 2];
-                let median_ns = (lower + upper) as f64 / 2.0;
-                let p95_ns = readings[(count * 95).div_ceil(100) - 1];
+                let median = (lower + upper) as f64 / 2.0;
+                let p95 = readings[(count * 95).div_ceil(100) - 1];
                 (
                     label,
                     Stats {
                         count,
-                        median_ns,
-                        p95_ns,
+                        median,
+                        p95,
+                        unit,
                     },
                 )
             })
@@ -117,16 +135,18 @@ fn summaries_use_order_statistics_and_exclude_each_legs_warmup() {
         stats["read"],
         Stats {
             count: 60,
-            median_ns: 30.5,
-            p95_ns: 57
+            median: 30.5,
+            p95: 57,
+            unit: "ns",
         }
     );
     assert_eq!(
         stats["open"],
         Stats {
             count: 6,
-            median_ns: 3.5,
-            p95_ns: 6
+            median: 3.5,
+            p95: 6,
+            unit: "ns",
         }
     );
 }

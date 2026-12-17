@@ -1937,6 +1937,43 @@ mod tests {
     }
 
     #[test]
+    fn audit_v9_replays_legacy_support_against_the_current_observation_contract() {
+        let (protocol, mut payload, mut receipt) =
+            sample_protocol_and_observation(&[0.9, 0.91], &[0.7, 0.72], "r1");
+        let mut program = json!({"protocol": protocol});
+        let deps = dependency_digests(&program).unwrap();
+        payload["scientific_observations"]["samples"]["failed_seeds"] = json!([1]);
+        receipt["result_excerpt"] = json!(payload.to_string());
+        let run = json!({
+            "id":"run-1","task_id":"exp-task-1","execution_status":"completed",
+            "protocol_digest":deps.protocol_digest,"hypothesis_digest":deps.hypothesis_digest,
+            "scientific_outcome":"supported","artifact_ref":"r1","tool_receipts":[receipt],
+        });
+        let mut history = empty_history(&program).unwrap();
+        history["head"] = json!("a".repeat(64));
+        history["count"] = json!(1);
+        let mut legacy = history.clone();
+        legacy["audit_version"] = json!(8);
+        legacy["outcomes"]["supported"] = json!(1);
+        program["history"] = legacy;
+        let stale = summary_for_program(&program).unwrap();
+        assert_eq!(stale["outcomes"]["inconclusive"], 1);
+        assert_eq!(stale["outcomes"]["supported"], 0);
+        aggregate_observation(&mut history, &run, &program).unwrap();
+        assert_eq!(history["outcomes"], stale["outcomes"]);
+        assert_eq!(history["audit_failures"], stale["audit_failures"]);
+        assert_eq!(history["head"], stale["head"]);
+        let schema: Value = serde_json::from_str(include_str!(
+            "../../../../contracts/research_program_v1.schema.json"
+        ))
+        .unwrap();
+        assert_eq!(
+            schema["$defs"]["history"]["properties"]["audit_version"]["enum"],
+            json!((0..=OBSERVATION_AUDIT_VERSION).collect::<Vec<_>>())
+        );
+    }
+
+    #[test]
     fn test_normalize_source_path_confinement() {
         assert_eq!(
             normalize_source_path(&json!("sections/intro.tex")),

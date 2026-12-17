@@ -1136,14 +1136,21 @@ pub struct BlockStore {
     /// there after the shard directory. The durable mark is the shard's
     /// directory under `overflow_root`, which open lists.
     overflowed_shards: [AtomicBool; 256],
-    /// Overflow leaves (`shard << 8 | leaf`) whose names this store made durable.
-    published_overflow_leaves: Mutex<HashSet<u16>>,
+    published_overflow: Mutex<PublishedOverflow>,
     /// Per hash shard, the overflow leaves holding renames or unlinks that no
     /// directory barrier covers yet (`sync_block_shard`, `sync_copy_shard`).
     unbarriered_overflow_leaves: [Mutex<UnbarrieredLeaves>; 256],
     /// Monotonic O(1) store-format watermark (`<data_dir>/store-format.v1`)
     /// shared with `PayloadSegmentStore`.
     store_format: Arc<crate::store_format::StoreFormatTracker>,
+}
+
+#[derive(Default)]
+struct PublishedOverflow {
+    /// A barrier on blocks-overflow has covered every shard found at open.
+    inherited_shards: bool,
+    /// Overflow leaves (`shard << 8 | leaf`) whose names this store made durable.
+    leaves: HashSet<u16>,
 }
 
 /// Overflow leaves of one hash shard awaiting a directory barrier. Each note
@@ -2053,7 +2060,7 @@ impl BlockStore {
             unpublished_shards: [const { Mutex::new(false) }; 256],
             overflow_root: data_dir.join(OVERFLOW_DIRECTORY),
             overflowed_shards,
-            published_overflow_leaves: Mutex::new(HashSet::new()),
+            published_overflow: Mutex::new(PublishedOverflow::default()),
             unbarriered_overflow_leaves: [const { Mutex::new(UnbarrieredLeaves::new()) }; 256],
             store_format,
         })
@@ -2159,7 +2166,7 @@ impl BlockStore {
             unpublished_shards: [const { Mutex::new(false) }; 256],
             overflow_root: data_dir.join(OVERFLOW_DIRECTORY),
             overflowed_shards,
-            published_overflow_leaves: Mutex::new(HashSet::new()),
+            published_overflow: Mutex::new(PublishedOverflow::default()),
             unbarriered_overflow_leaves: [const { Mutex::new(UnbarrieredLeaves::new()) }; 256],
             store_format,
         })
@@ -2262,6 +2269,7 @@ impl BlockStore {
         self.publish_overflow_directory(&self.overflow_root, data_dir)?;
         let shard_overflow = self.overflow_root.join(format!("{shard:02x}"));
         self.publish_overflow_directory(&shard_overflow, &self.overflow_root)?;
+        self.overflow_publication()?.inherited_shards = true;
         if !self.overflowed_shards[usize::from(shard)].swap(true, Ordering::AcqRel) {
             crate::engine_log::warn(
                 "block_store",
@@ -2291,21 +2299,26 @@ impl BlockStore {
         sync_directory_barrier(self.vfs.as_ref(), parent)
     }
 
+    fn overflow_publication(&self) -> io::Result<std::sync::MutexGuard<'_, PublishedOverflow>> {
+        self.published_overflow
+            .lock()
+            .map_err(|_| io::Error::other("block overflow publication lock poisoned"))
+    }
+
     fn ensure_overflow_leaf(&self, id: BlockId) -> io::Result<PathBuf> {
         let leaf = self.overflow_leaf(id);
         let key = u16::from_be_bytes([id.0[0], id.0[1]]);
-        let published = |leaves: &Mutex<HashSet<u16>>| {
-            leaves
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .contains(&key)
-        };
-        if !published(&self.published_overflow_leaves) {
+        let mut published = self.overflow_publication()?;
+        if !published.inherited_shards {
+            // A failed first overflow can leave <xx> visible on reopen.
+            // Publish its name before a leaf can depend on that directory.
+            sync_directory_barrier(self.vfs.as_ref(), &self.overflow_root)?;
+            published.inherited_shards = true;
+        }
+        if !published.leaves.contains(&key) {
+            drop(published);
             self.publish_overflow_directory(&leaf, leaf.parent().expect("a leaf has its shard"))?;
-            self.published_overflow_leaves
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .insert(key);
+            self.overflow_publication()?.leaves.insert(key);
         }
         Ok(leaf)
     }

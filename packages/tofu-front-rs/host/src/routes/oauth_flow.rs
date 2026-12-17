@@ -5,16 +5,18 @@ use super::execution::OAuthTokenExchangeRequest;
 use super::model_routing::{
     empty_model_routing_document, model_routing_boundary, validate_stored_document,
 };
+use super::oauth_local_tokens::token_expiry;
 use super::storage_port::RouteStore;
 use super::{now_millis, now_seconds, oauth_codex_store, random_hex, NativeRoutes};
-use crate::auth::AuthContext;
+use crate::auth::{AuthContext, PERSONAL_USER_ID};
+use crate::auth_mode::AuthMode;
 use crate::push::hub::PushHub;
 use http::StatusCode;
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::time::{Duration, UNIX_EPOCH};
 use tofu_oauth::accounts::{accounts_bind_local_cli, accounts_complete_oauth, ACCOUNT_FIELD};
 use tofu_oauth::cloaking::{codex_tier_models, managed_specs_json};
 use tofu_oauth::codex_native::{
@@ -23,14 +25,18 @@ use tofu_oauth::codex_native::{
 use tofu_oauth::flow_manager::{
     project_oauth_status, render_relay_html, validate_callback_exchange,
 };
-use tofu_oauth::jwt::account_fingerprint;
+use tofu_oauth::jwt::{
+    account_fingerprint, codex_access_token_account_id, decode_jwt_exp, parse_codex_jwt_claims,
+};
 use tofu_oauth::providers::{
-    build_claude_token_data, build_codex_token_data, claude_build_auth_url, codex_build_auth_url,
-    explain_exchange_failure, parse_callback_input, CLAUDE_CALLBACK_PORT, CLAUDE_CLIENT_ID,
-    CODEX_CALLBACK_PORT, CODEX_CLIENT_ID, CODEX_DEVICE_FLOW_TIMEOUT,
+    build_claude_token_data, build_codex_token_data, claude_apply_refresh_success,
+    claude_build_auth_url, codex_apply_refresh_success, codex_build_auth_url,
+    codex_refresh_error_code, explain_exchange_failure, invalidate_refresh_token_record,
+    is_terminal_codex_refresh_error, parse_callback_input, CLAUDE_CALLBACK_PORT, CLAUDE_CLIENT_ID,
+    CODEX_CALLBACK_PORT, CODEX_CLIENT_ID, CODEX_DEVICE_FLOW_TIMEOUT, TOKEN_REFRESH_BUFFER_SECS,
 };
 use tofu_oauth::token_store::{
-    codex_snapshot_expiry, read_codex_login_witness, read_owned_codex_record,
+    codex_snapshot_expiry, owned_codex_snapshot, read_codex_login_witness, read_owned_codex_record,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -1124,7 +1130,567 @@ async fn seal_and_put_secret_with_store(
     Ok(())
 }
 
-async fn seal_and_put_secret(
+pub(super) fn oauth_record_is_borrowed(record: &Map<String, Value>) -> bool {
+    record
+        .get("codex_shared_reference")
+        .is_some_and(|v| !v.is_null())
+        || matches!(
+            record.get("credential_source").and_then(Value::as_str),
+            Some("local_codex" | "desktop_codex")
+        )
+}
+
+fn oauth_access_token_str(record: &Map<String, Value>) -> &str {
+    record
+        .get("access_token")
+        .or_else(|| record.get("accessToken"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+}
+
+fn oauth_refresh_token_str(record: &Map<String, Value>) -> &str {
+    record
+        .get("refresh_token")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+}
+
+fn flag_is_set(record: &Map<String, Value>, key: &str) -> bool {
+    record
+        .get(key)
+        .is_some_and(|v| !v.is_null() && v.as_f64() != Some(0.0) && v.as_bool() != Some(false))
+}
+
+pub(super) fn oauth_record_expiry(record: &Map<String, Value>, provider: &str) -> f64 {
+    let stored = token_expiry(record);
+    if provider == "codex" {
+        let access = oauth_access_token_str(record);
+        if !access.is_empty() {
+            if let Some(jwt) = decode_jwt_exp(access).filter(|f| f.is_finite() && *f > 0.0) {
+                return if stored > 0.0 { stored.min(jwt) } else { jwt };
+            }
+        }
+    }
+    stored
+}
+
+pub(super) fn oauth_record_is_expired(
+    record: &Map<String, Value>,
+    provider: &str,
+    now: f64,
+) -> bool {
+    if flag_is_set(record, "access_invalidated_at") {
+        return true;
+    }
+    if oauth_access_token_str(record).is_empty() {
+        return true;
+    }
+    let expiry = oauth_record_expiry(record, provider);
+    expiry > 0.0 && now >= expiry
+}
+
+pub(super) fn oauth_record_needs_refresh(
+    record: &Map<String, Value>,
+    provider: &str,
+    now: f64,
+) -> bool {
+    if flag_is_set(record, "access_invalidated_at") {
+        return true;
+    }
+    if oauth_access_token_str(record).is_empty() {
+        return true;
+    }
+    let expiry = oauth_record_expiry(record, provider);
+    expiry > 0.0 && now >= expiry - TOKEN_REFRESH_BUFFER_SECS
+}
+
+type FrontRefreshScope = (i64, String, String, String);
+type FrontRefreshLocks = HashMap<FrontRefreshScope, Arc<tokio::sync::Mutex<()>>>;
+
+struct FrontRefreshGate {
+    scope: FrontRefreshScope,
+    lock: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl FrontRefreshGate {
+    fn locks() -> &'static Mutex<FrontRefreshLocks> {
+        static ACTIVE: LazyLock<Mutex<FrontRefreshLocks>> =
+            LazyLock::new(|| Mutex::new(HashMap::new()));
+        &ACTIVE
+    }
+
+    fn for_scope(owner: i64, tenant: &str, provider: &str, secret_ref: Option<&str>) -> Self {
+        let scope = (
+            owner,
+            tenant.to_owned(),
+            provider.to_owned(),
+            secret_ref.unwrap_or("__host__").to_owned(),
+        );
+        let mut active = Self::locks().lock().unwrap_or_else(PoisonError::into_inner);
+        let lock = Arc::clone(active.entry(scope.clone()).or_default());
+        Self { scope, lock }
+    }
+}
+
+impl Drop for FrontRefreshGate {
+    fn drop(&mut self) {
+        let mut active = Self::locks().lock().unwrap_or_else(PoisonError::into_inner);
+        if Arc::strong_count(&self.lock) == 2 {
+            active.remove(&self.scope);
+        }
+    }
+}
+
+fn read_host_provider_map_sync(
+    config: &Path,
+    owner: i64,
+    tenant: &str,
+    provider: &str,
+) -> Option<Map<String, Value>> {
+    if provider == "codex" {
+        let personal = (owner == PERSONAL_USER_ID && tenant.is_empty()).then_some(owner);
+        let (stored, _) = read_owned_codex_record(config, owner, tenant, personal)?;
+        return stored.as_object().cloned();
+    }
+    if !matches!(provider, "claude" | "kimi") {
+        return None;
+    }
+    let path = config.join("oauth").join(format!("{provider}.json"));
+    let text = std::fs::read_to_string(path).ok()?;
+    let val: Value = serde_json::from_str(&text).ok()?;
+    let obj = val.as_object()?.clone();
+    if oauth_record_is_borrowed(&obj) {
+        return None;
+    }
+    if let Some(rec_owner) = obj.get("owner_user_id").and_then(Value::as_i64) {
+        if rec_owner != owner {
+            return None;
+        }
+    }
+    Some(obj)
+}
+
+fn host_file_matches_account(existing: &Map<String, Value>, candidate_account_id: &str) -> bool {
+    if oauth_record_is_borrowed(existing) {
+        return false;
+    }
+    let existing_acct = existing
+        .get("account_id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    existing_acct.is_empty()
+        || candidate_account_id.trim().is_empty()
+        || existing_acct == candidate_account_id.trim()
+}
+
+/// Shared front-host OAuth refresh boundary for service-owned `codex` and `claude`
+/// credentials. Reuses `TaskExecutionPort::oauth_token_exchange`, `tofu_oauth`
+/// refresh/CAS helpers, `seal_and_put_secret`, and `oauth_codex_store` advisory
+/// locks (`*.refresh.lock` before `*.lock`). Borrowed `local_codex` /
+/// `desktop_codex` records (including `~/.codex/auth.json`) are never mutated.
+pub(super) async fn refresh_service_oauth_token(
+    routes: &NativeRoutes,
+    owner: i64,
+    tenant: &str,
+    provider: &str,
+    secret_ref: Option<&str>,
+    sync_host_file: bool,
+    initial: &Map<String, Value>,
+) -> Option<Map<String, Value>> {
+    if !matches!(provider, "codex" | "claude") {
+        return None;
+    }
+    if oauth_record_is_borrowed(initial) || flag_is_set(initial, "refresh_invalidated_at") {
+        return None;
+    }
+    if oauth_refresh_token_str(initial).is_empty() {
+        return None;
+    }
+    let execution = routes.task_execution()?.clone();
+    let gate = FrontRefreshGate::for_scope(owner, tenant, provider, secret_ref);
+    let _in_proc = gate.lock.lock().await;
+
+    let config_dir = routes.config_dir();
+    let host_refresh_lock = if sync_host_file {
+        let cfg = config_dir.clone();
+        let prov = provider.to_owned();
+        crate::spawn_blocking(move || {
+            let dir = cfg.join("oauth");
+            if !dir.join(format!("{prov}.json")).is_file() {
+                return None;
+            }
+            oauth_codex_store::lock_file(&dir.join(format!("{prov}.json.refresh.lock")))
+        })
+        .await
+        .ok()
+        .flatten()
+    } else {
+        None
+    };
+
+    let now = now_seconds();
+    // Re-read authoritative state after acquiring locks so followers reuse a
+    // concurrent refresh without issuing duplicate token-endpoint calls.
+    let current = if let Some(reference) = secret_ref {
+        match super::oauth_live_quota::read_stored_oauth_secret_json(
+            routes, owner, tenant, reference,
+        )
+        .await
+        {
+            Some(latest) => latest,
+            None => initial.clone(),
+        }
+    } else if sync_host_file {
+        let cfg = config_dir.clone();
+        let t = tenant.to_owned();
+        let p = provider.to_owned();
+        crate::spawn_blocking(move || read_host_provider_map_sync(&cfg, owner, &t, &p))
+            .await
+            .ok()
+            .flatten()?
+    } else {
+        initial.clone()
+    };
+
+    if oauth_record_is_borrowed(&current) {
+        drop(host_refresh_lock);
+        return None;
+    }
+    if !oauth_record_needs_refresh(&current, provider, now) {
+        drop(host_refresh_lock);
+        return Some(current);
+    }
+    if flag_is_set(&current, "refresh_invalidated_at") {
+        drop(host_refresh_lock);
+        return None;
+    }
+    let failed_rt = oauth_refresh_token_str(&current).to_owned();
+    if failed_rt.is_empty() {
+        drop(host_refresh_lock);
+        return None;
+    }
+
+    let request = match provider {
+        "codex" => {
+            let client_id = current
+                .get("client_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(CODEX_CLIENT_ID);
+            let form = url::form_urlencoded::Serializer::new(String::new())
+                .append_pair("grant_type", "refresh_token")
+                .append_pair("refresh_token", &failed_rt)
+                .append_pair("client_id", client_id)
+                .finish()
+                .into_bytes();
+            OAuthTokenExchangeRequest::CodexForm { form }
+        }
+        "claude" => {
+            let client_id = current
+                .get("client_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(CLAUDE_CLIENT_ID);
+            let mut body_obj = json!({
+                "grant_type": "refresh_token",
+                "refresh_token": failed_rt,
+                "client_id": client_id,
+            });
+            if let Some(cs) = current
+                .get("client_secret")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            {
+                body_obj["client_secret"] = json!(cs);
+            }
+            OAuthTokenExchangeRequest::ClaudeJson {
+                body: serde_json::to_vec(&body_obj).unwrap_or_default(),
+            }
+        }
+        _ => {
+            drop(host_refresh_lock);
+            return None;
+        }
+    };
+
+    let (status, payload) = match execution.oauth_token_exchange(owner, request).await {
+        Ok(reply) => reply,
+        Err(_) => {
+            drop(host_refresh_lock);
+            return None;
+        }
+    };
+    let done_now = now_seconds();
+
+    if status == StatusCode::OK {
+        let mut applied = match provider {
+            "codex" => {
+                let claims =
+                    parse_codex_jwt_claims(payload["id_token"].as_str().unwrap_or(""), false);
+                codex_apply_refresh_success(
+                    payload.as_object()?,
+                    Some(&current),
+                    &failed_rt,
+                    &claims.email,
+                    &claims.account_id,
+                    &claims.plan_type,
+                    done_now,
+                )
+            }
+            "claude" => claude_apply_refresh_success(
+                payload.as_object()?,
+                Some(&current),
+                &failed_rt,
+                done_now,
+            ),
+            _ => return None,
+        };
+        if applied.get("ok").and_then(Value::as_bool) != Some(true) {
+            drop(host_refresh_lock);
+            return None;
+        }
+        let mut updated_val = applied["stored"].take();
+        if let Some(obj) = updated_val.as_object_mut() {
+            obj.remove("access_invalidated_at");
+            obj.remove("refresh_invalidated_at");
+            obj.remove("refresh_invalidated_reason");
+            if provider == "codex"
+                && obj
+                    .get("account_id")
+                    .and_then(Value::as_str)
+                    .is_none_or(|s| s.trim().is_empty())
+            {
+                let derived = codex_access_token_account_id(oauth_access_token_str(obj));
+                if !derived.is_empty() {
+                    obj.insert("account_id".to_owned(), Value::String(derived));
+                }
+            }
+            if oauth_record_expiry(obj, provider) <= 0.0 && provider == "codex" {
+                if let Some(jwt_exp) = decode_jwt_exp(oauth_access_token_str(obj)) {
+                    obj.insert("expire".to_owned(), json!(jwt_exp));
+                }
+            }
+        }
+        let updated_map = updated_val.as_object()?.clone();
+        if let Some(reference) = secret_ref {
+            let _ = seal_and_put_secret(routes, owner, tenant, reference, &updated_val).await;
+        }
+        if sync_host_file {
+            let cfg = config_dir.clone();
+            let prov = provider.to_owned();
+            let t = tenant.to_owned();
+            let write_val = updated_val.clone();
+            let acct_id = updated_map
+                .get("account_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let _ = crate::spawn_blocking(move || {
+                let directory = cfg.join("oauth");
+                if !directory.join(format!("{prov}.json")).is_file() {
+                    return None;
+                }
+                let _record_lock =
+                    oauth_codex_store::lock_file(&directory.join(format!("{prov}.json.lock")))?;
+                let existing = read_host_provider_map_sync(&cfg, owner, &t, &prov)?;
+                if !host_file_matches_account(&existing, &acct_id) {
+                    return None;
+                }
+                if prov == "codex" {
+                    let personal = (owner == PERSONAL_USER_ID && t.is_empty()).then_some(owner);
+                    let mut candidate = existing.clone();
+                    for key in [
+                        "access_token",
+                        "refresh_token",
+                        "id_token",
+                        "expire",
+                        "expires_in",
+                        "last_refresh",
+                        "email",
+                        "account_id",
+                        "plan_type",
+                    ] {
+                        if let Some(val) = write_val.get(key) {
+                            if matches!(key, "refresh_token" | "id_token")
+                                && val.as_str().is_none_or(|s| s.trim().is_empty())
+                            {
+                                continue;
+                            }
+                            candidate.insert(key.to_owned(), val.clone());
+                        }
+                    }
+                    candidate.remove("access_invalidated_at");
+                    candidate.remove("refresh_invalidated_at");
+                    candidate.remove("refresh_invalidated_reason");
+                    let merged_val = Value::Object(candidate);
+                    let _ = owned_codex_snapshot(&merged_val, owner, &t, personal)?;
+                    return oauth_codex_store::write_provider_record(
+                        &directory,
+                        &prov,
+                        &merged_val,
+                        done_now,
+                    );
+                }
+                let mut merged = existing;
+                for key in [
+                    "access_token",
+                    "refresh_token",
+                    "id_token",
+                    "expire",
+                    "expires_in",
+                    "last_refresh",
+                    "email",
+                    "account_id",
+                    "plan_type",
+                ] {
+                    if let Some(val) = write_val.get(key) {
+                        if matches!(key, "refresh_token" | "id_token")
+                            && val.as_str().is_none_or(|s| s.trim().is_empty())
+                        {
+                            continue;
+                        }
+                        merged.insert(key.to_owned(), val.clone());
+                    }
+                }
+                merged.remove("access_invalidated_at");
+                merged.remove("refresh_invalidated_at");
+                merged.remove("refresh_invalidated_reason");
+                oauth_codex_store::write_provider_record(
+                    &directory,
+                    &prov,
+                    &Value::Object(merged),
+                    done_now,
+                )
+            })
+            .await;
+        }
+        drop(host_refresh_lock);
+        return Some(updated_map);
+    }
+
+    let err_code = codex_refresh_error_code(Some(&payload));
+    let is_terminal = status == StatusCode::UNAUTHORIZED
+        || status == StatusCode::FORBIDDEN
+        || is_terminal_codex_refresh_error(&err_code)
+        || matches!(err_code.as_str(), "unauthorized_client" | "access_denied");
+    if is_terminal {
+        let reason = if err_code.is_empty() {
+            format!("http_{}", status.as_u16())
+        } else {
+            err_code
+        };
+        // CAS re-read: preserve and return a concurrently rotated refresh_token
+        // instead of wiping it.
+        if let Some(reference) = secret_ref {
+            if let Some(latest) = super::oauth_live_quota::read_stored_oauth_secret_json(
+                routes, owner, tenant, reference,
+            )
+            .await
+            {
+                let latest_rt = oauth_refresh_token_str(&latest);
+                if !latest_rt.is_empty() && latest_rt != failed_rt {
+                    drop(host_refresh_lock);
+                    return (!oauth_record_is_expired(&latest, provider, done_now))
+                        .then_some(latest);
+                }
+            }
+        }
+        if sync_host_file {
+            let cfg = config_dir.clone();
+            let prov = provider.to_owned();
+            let t = tenant.to_owned();
+            let failed_rt_owned = failed_rt.clone();
+            let reason_owned = reason.clone();
+            let acct_id = current
+                .get("account_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let rotated_host = crate::spawn_blocking(move || -> Option<Map<String, Value>> {
+                let directory = cfg.join("oauth");
+                if !directory.join(format!("{prov}.json")).is_file() {
+                    return None;
+                }
+                let _record_lock =
+                    oauth_codex_store::lock_file(&directory.join(format!("{prov}.json.lock")))?;
+                let existing = read_host_provider_map_sync(&cfg, owner, &t, &prov)?;
+                if !host_file_matches_account(&existing, &acct_id) {
+                    return None;
+                }
+                let existing_rt = oauth_refresh_token_str(&existing);
+                if !existing_rt.is_empty() && existing_rt != failed_rt_owned {
+                    return Some(existing);
+                }
+                let expected_rt = existing
+                    .get("refresh_token")
+                    .and_then(Value::as_str)
+                    .filter(|raw| raw.trim() == failed_rt_owned)?;
+                let cas = invalidate_refresh_token_record(
+                    Some(&existing),
+                    expected_rt,
+                    &reason_owned,
+                    done_now,
+                );
+                if cas.get("changed").and_then(Value::as_bool) == Some(true) {
+                    if let Some(mut inv) = cas.get("stored").cloned() {
+                        if let Some(obj) = inv.as_object_mut() {
+                            obj.insert("expire".to_owned(), json!(0.0));
+                        }
+                        let _ = oauth_codex_store::write_provider_record(
+                            &directory, &prov, &inv, done_now,
+                        );
+                    }
+                }
+                None
+            })
+            .await
+            .ok()
+            .flatten();
+            if let Some(rotated) = rotated_host {
+                drop(host_refresh_lock);
+                return (!oauth_record_is_expired(&rotated, provider, done_now)).then_some(rotated);
+            }
+        }
+        if let Some(reference) = secret_ref {
+            if let Some(latest) = super::oauth_live_quota::read_stored_oauth_secret_json(
+                routes, owner, tenant, reference,
+            )
+            .await
+            {
+                if let Some(expected_rt) = latest
+                    .get("refresh_token")
+                    .and_then(Value::as_str)
+                    .filter(|raw| raw.trim() == failed_rt)
+                {
+                    let cas = invalidate_refresh_token_record(
+                        Some(&latest),
+                        expected_rt,
+                        &reason,
+                        done_now,
+                    );
+                    if cas.get("changed").and_then(Value::as_bool) == Some(true) {
+                        if let Some(mut inv) = cas.get("stored").cloned() {
+                            if let Some(obj) = inv.as_object_mut() {
+                                obj.insert("expire".to_owned(), json!(0.0));
+                            }
+                            let _ =
+                                seal_and_put_secret(routes, owner, tenant, reference, &inv).await;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    drop(host_refresh_lock);
+    None
+}
+
+pub(super) async fn seal_and_put_secret(
     routes: &NativeRoutes,
     owner: i64,
     tenant_id: &str,
@@ -1176,7 +1742,13 @@ pub(crate) async fn sync_oauth_provider_in_routing(
     account_id_override: Option<&str>,
     reauth: bool,
 ) -> (bool, Vec<String>) {
-    sync_oauth_provider_with_store(
+    let allow_host_files = owner == PERSONAL_USER_ID
+        && tenant_id.is_empty()
+        && matches!(
+            routes.auth_mode_state().mode,
+            AuthMode::Open | AuthMode::Private
+        );
+    sync_oauth_provider_inner(
         &routes.store,
         &routes.config_dir(),
         routes.push_hub.as_deref(),
@@ -1188,6 +1760,7 @@ pub(crate) async fn sync_oauth_provider_in_routing(
         account_method,
         account_id_override,
         reauth,
+        allow_host_files,
     )
     .await
 }
@@ -1204,6 +1777,41 @@ pub(crate) async fn sync_oauth_provider_with_store(
     account_method: &str,
     account_id_override: Option<&str>,
     reauth: bool,
+) -> (bool, Vec<String>) {
+    let allow_host_files = owner == PERSONAL_USER_ID
+        && tenant_id.is_empty()
+        && matches!(AuthMode::current(), AuthMode::Open | AuthMode::Private);
+    sync_oauth_provider_inner(
+        store,
+        config_dir,
+        push_hub,
+        owner,
+        tenant_id,
+        provider,
+        token_data,
+        credential_source,
+        account_method,
+        account_id_override,
+        reauth,
+        allow_host_files,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn sync_oauth_provider_inner(
+    store: &RouteStore,
+    config_dir: &Path,
+    push_hub: Option<&PushHub>,
+    owner: i64,
+    tenant_id: &str,
+    provider: &str,
+    token_data: &Value,
+    credential_source: &str,
+    account_method: &str,
+    account_id_override: Option<&str>,
+    reauth: bool,
+    allow_host_files: bool,
 ) -> (bool, Vec<String>) {
     if !matches!(provider, "codex" | "claude") {
         return (false, Vec::new());
@@ -1387,7 +1995,7 @@ pub(crate) async fn sync_oauth_provider_with_store(
     if existing_offerings_count == 0 {
         let model_list: Vec<ProvisionedModelSpec> = if provider == "codex" {
             let plan = token_data["plan_type"].as_str().unwrap_or("pro");
-            load_codex_provision_models(config_dir, plan)
+            load_codex_provision_models(config_dir, plan, allow_host_files)
         } else {
             spec["models"]
                 .as_array()
@@ -1813,132 +2421,310 @@ fn derive_oauth_account_secret_ref(existing_row: Option<&Value>, account_id: &st
     )
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct CodexCatalogStatus {
+    pub(super) model_count: usize,
+    pub(super) visible_model_count: usize,
+    pub(super) source: &'static str,
+    pub(super) updated_at: Value,
+    pub(super) etag: Value,
+}
+
+fn host_codex_models_cache_path() -> Option<PathBuf> {
+    std::env::var("CODEX_HOME")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var("HOME")
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .map(|h| PathBuf::from(h).join(".codex"))
+        })
+        .map(|dir| dir.join("models_cache.json"))
+}
+
+/// Candidate Codex model cache files ordered newest-first (with the app-owned
+/// `codex_models_cache.json` preferred on identical timestamps).
+fn codex_cache_candidates(
+    config_dir: &Path,
+    allow_host_files: bool,
+) -> Vec<(PathBuf, &'static str)> {
+    let host_cache = allow_host_files
+        .then(host_codex_models_cache_path)
+        .flatten();
+    codex_cache_candidates_with_host(config_dir, host_cache)
+}
+
+fn codex_cache_candidates_with_host(
+    config_dir: &Path,
+    host_cache: Option<PathBuf>,
+) -> Vec<(PathBuf, &'static str)> {
+    let mut entries: Vec<(u128, u8, PathBuf, &'static str)> = Vec::new();
+    let app_cache = config_dir.join("oauth").join("codex_models_cache.json");
+    if let Ok(meta) = std::fs::metadata(&app_cache) {
+        if meta.is_file() {
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_nanos());
+            entries.push((mtime, 0, app_cache.clone(), "remote_cache"));
+        }
+    }
+    if let Some(host_cache) = host_cache {
+        if host_cache != app_cache {
+            if let Ok(meta) = std::fs::metadata(&host_cache) {
+                if meta.is_file() {
+                    let mtime = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                        .map_or(0, |d| d.as_nanos());
+                    entries.push((mtime, 1, host_cache, "local_cli_cache"));
+                }
+            }
+        }
+    }
+    entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    entries
+        .into_iter()
+        .map(|(_, _, path, source)| (path, source))
+        .collect()
+}
+
+fn format_unix_secs_iso_z(secs: i64) -> Value {
+    chrono::DateTime::<chrono::Utc>::from_timestamp(secs, 0)
+        .map(|dt| Value::String(dt.format("%Y-%m-%dT%H:%M:%SZ").to_string()))
+        .unwrap_or(Value::Null)
+}
+
+/// Inspect the newest populated Codex model cache (`config_dir/oauth/codex_models_cache.json`
+/// or, when `allow_host_files` is true, `$CODEX_HOME/models_cache.json` / `~/.codex/models_cache.json`).
+pub(super) fn read_codex_catalog_status_sync(
+    config_dir: &Path,
+    allow_host_files: bool,
+) -> Option<CodexCatalogStatus> {
+    read_codex_catalog_status_from_candidates(codex_cache_candidates(config_dir, allow_host_files))
+}
+
+fn read_codex_catalog_status_from_candidates(
+    candidates: Vec<(PathBuf, &'static str)>,
+) -> Option<CodexCatalogStatus> {
+    for (cache_path, source) in candidates {
+        let Ok(bytes) = std::fs::read(&cache_path) else {
+            continue;
+        };
+        let Ok(parsed) = serde_json::from_slice::<Value>(&bytes) else {
+            continue;
+        };
+        let Some(cache_obj) = parsed.as_object() else {
+            continue;
+        };
+        let Some(raw_models) = cache_obj.get("models").and_then(Value::as_array) else {
+            continue;
+        };
+        if raw_models.is_empty() {
+            continue;
+        }
+        let visible_model_count = raw_models
+            .iter()
+            .filter(|entry| {
+                entry.as_object().is_some_and(|obj| {
+                    obj.get("supported_in_api").and_then(Value::as_bool) != Some(false)
+                        && obj
+                            .get("visibility")
+                            .and_then(Value::as_str)
+                            .is_none_or(|v| v == "list")
+                })
+            })
+            .count();
+        let updated_at = cache_obj
+            .get("fetched_at")
+            .or_else(|| cache_obj.get("updated_at"))
+            .filter(|v| !v.is_null() && v.as_str() != Some(""))
+            .cloned()
+            .or_else(|| {
+                cache_obj
+                    .get("fetched_at_unix")
+                    .and_then(|v| {
+                        v.as_f64()
+                            .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+                    })
+                    .filter(|ts| ts.is_finite() && *ts > 0.0)
+                    .map(|ts| format_unix_secs_iso_z(ts as i64))
+            })
+            .or_else(|| {
+                std::fs::metadata(&cache_path)
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| format_unix_secs_iso_z(d.as_secs() as i64))
+            })
+            .unwrap_or(Value::Null);
+        let etag = cache_obj
+            .get("etag")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| Value::String(s.to_owned()))
+            .unwrap_or(Value::Null);
+        return Some(CodexCatalogStatus {
+            model_count: raw_models.len(),
+            visible_model_count,
+            source,
+            updated_at,
+            etag,
+        });
+    }
+    None
+}
+
 /// Load real Codex model metadata (`context_window`, `display_name`,
 /// `supported_reasoning_levels`, `default_reasoning_level`, `input_modalities`)
-/// from `config_dir/oauth/codex_models_cache.json` when available, falling back
-/// cleanly to `codex_tier_models(plan)`.
-fn load_codex_provision_models(config_dir: &Path, plan: &str) -> Vec<ProvisionedModelSpec> {
-    let cache_path = config_dir.join("oauth").join("codex_models_cache.json");
-    if let Ok(bytes) = std::fs::read(&cache_path) {
-        if let Ok(parsed) = serde_json::from_slice::<Value>(&bytes) {
-            if let Some(raw_models) = parsed.get("models").and_then(Value::as_array) {
-                let mut rows: Vec<(i64, ProvisionedModelSpec)> = Vec::new();
-                for entry in raw_models {
-                    let Some(slug) = entry
-                        .get("slug")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    else {
-                        continue;
-                    };
-                    if entry.get("supported_in_api").and_then(Value::as_bool) == Some(false) {
-                        continue;
-                    }
-                    if entry.get("visibility").and_then(Value::as_str) == Some("hide") {
-                        continue;
-                    }
-                    let display_name = entry
-                        .get("display_name")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or(slug)
-                        .to_owned();
-                    let context_window = entry
-                        .get("context_window")
-                        .and_then(Value::as_u64)
-                        .filter(|&w| w > 0)
-                        .unwrap_or(272_000);
-                    let efforts: Vec<String> = entry
-                        .get("supported_reasoning_levels")
-                        .and_then(Value::as_array)
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(|lvl| {
-                                    lvl.get("effort")
-                                        .and_then(Value::as_str)
-                                        .or_else(|| lvl.as_str())
-                                        .map(str::trim)
-                                        .filter(|s| !s.is_empty())
-                                        .map(str::to_owned)
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    let default_effort = entry
-                        .get("default_reasoning_level")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_owned)
-                        .or_else(|| efforts.first().cloned());
-                    let mut capabilities = vec!["text".to_owned()];
-                    if let Some(mods) = entry.get("input_modalities").and_then(Value::as_array) {
-                        for m in mods.iter().filter_map(Value::as_str) {
-                            match m.to_ascii_lowercase().as_str() {
-                                "image" if !capabilities.iter().any(|c| c == "vision") => {
-                                    capabilities.push("vision".to_owned());
+/// from `config_dir/oauth/codex_models_cache.json` and (when `allow_host_files`
+/// is true) host `$CODEX_HOME/models_cache.json` / `~/.codex/models_cache.json`
+/// (newest first), falling back cleanly to `codex_tier_models(plan)`.
+fn load_codex_provision_models(
+    config_dir: &Path,
+    plan: &str,
+    allow_host_files: bool,
+) -> Vec<ProvisionedModelSpec> {
+    load_codex_provision_models_from_candidates(
+        codex_cache_candidates(config_dir, allow_host_files),
+        plan,
+    )
+}
+
+fn load_codex_provision_models_from_candidates(
+    candidates: Vec<(PathBuf, &'static str)>,
+    plan: &str,
+) -> Vec<ProvisionedModelSpec> {
+    for (cache_path, _) in candidates {
+        if let Ok(bytes) = std::fs::read(&cache_path) {
+            if let Ok(parsed) = serde_json::from_slice::<Value>(&bytes) {
+                if let Some(raw_models) = parsed.get("models").and_then(Value::as_array) {
+                    let mut rows: Vec<(i64, ProvisionedModelSpec)> = Vec::new();
+                    for entry in raw_models {
+                        let Some(slug) = entry
+                            .get("slug")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        else {
+                            continue;
+                        };
+                        if entry.get("supported_in_api").and_then(Value::as_bool) == Some(false) {
+                            continue;
+                        }
+                        if entry.get("visibility").and_then(Value::as_str) == Some("hide") {
+                            continue;
+                        }
+                        let display_name = entry
+                            .get("display_name")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(slug)
+                            .to_owned();
+                        let context_window = entry
+                            .get("context_window")
+                            .and_then(Value::as_u64)
+                            .filter(|&w| w > 0)
+                            .unwrap_or(272_000);
+                        let efforts: Vec<String> = entry
+                            .get("supported_reasoning_levels")
+                            .and_then(Value::as_array)
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|lvl| {
+                                        lvl.get("effort")
+                                            .and_then(Value::as_str)
+                                            .or_else(|| lvl.as_str())
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty())
+                                            .map(str::to_owned)
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let default_effort = entry
+                            .get("default_reasoning_level")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                            .or_else(|| efforts.first().cloned());
+                        let mut capabilities = vec!["text".to_owned()];
+                        if let Some(mods) = entry.get("input_modalities").and_then(Value::as_array)
+                        {
+                            for m in mods.iter().filter_map(Value::as_str) {
+                                match m.to_ascii_lowercase().as_str() {
+                                    "image" if !capabilities.iter().any(|c| c == "vision") => {
+                                        capabilities.push("vision".to_owned());
+                                    }
+                                    "audio" if !capabilities.iter().any(|c| c == "audio_chat") => {
+                                        capabilities.push("audio_chat".to_owned());
+                                    }
+                                    "video" if !capabilities.iter().any(|c| c == "video") => {
+                                        capabilities.push("video".to_owned());
+                                    }
+                                    _ => {}
                                 }
-                                "audio" if !capabilities.iter().any(|c| c == "audio_chat") => {
-                                    capabilities.push("audio_chat".to_owned());
-                                }
-                                "video" if !capabilities.iter().any(|c| c == "video") => {
-                                    capabilities.push("video".to_owned());
-                                }
-                                _ => {}
                             }
                         }
-                    }
-                    if !efforts.is_empty() {
-                        capabilities.push("thinking".to_owned());
-                    }
-                    let max_output_tokens = entry
-                        .get("max_output_tokens")
-                        .and_then(Value::as_u64)
-                        .filter(|&w| w > 0);
-                    let inference_profile = if !efforts.is_empty() {
-                        let can_disable = efforts.iter().any(|e| e == "none");
-                        let mut reasoning = json!({
-                            "support": "supported",
-                            "wire_format": "reasoning_effort",
-                            "can_disable": can_disable,
-                            "supported_efforts": efforts,
-                        });
-                        if let Some(def) = default_effort {
-                            reasoning["default_effort"] = json!(def);
+                        if !efforts.is_empty() {
+                            capabilities.push("thinking".to_owned());
                         }
-                        if can_disable {
-                            reasoning["disabled_effort"] = json!("none");
-                        }
-                        Some(json!({
-                            "reasoning": reasoning,
-                            "responses": {"feature_profile": "codex"},
-                            "source": "configured",
-                        }))
-                    } else {
-                        Some(json!({
-                            "responses": {"feature_profile": "codex"},
-                            "source": "configured",
-                        }))
-                    };
-                    let prio = entry.get("priority").and_then(Value::as_i64).unwrap_or(100);
-                    rows.push((
-                        prio,
-                        ProvisionedModelSpec {
-                            model_id: slug.to_owned(),
-                            display_name,
-                            capabilities,
-                            context_window,
-                            max_output_tokens,
-                            inference_profile,
-                            metadata_provenance: Some("upstream_reported"),
-                        },
-                    ));
-                }
-                if !rows.is_empty() {
-                    rows.sort_by_key(|(prio, _)| *prio);
-                    return rows.into_iter().map(|(_, spec)| spec).collect();
+                        let max_output_tokens = entry
+                            .get("max_output_tokens")
+                            .and_then(Value::as_u64)
+                            .filter(|&w| w > 0);
+                        let inference_profile = if !efforts.is_empty() {
+                            let can_disable = efforts.iter().any(|e| e == "none");
+                            let mut reasoning = json!({
+                                "support": "supported",
+                                "wire_format": "reasoning_effort",
+                                "can_disable": can_disable,
+                                "supported_efforts": efforts,
+                            });
+                            if let Some(def) = default_effort {
+                                reasoning["default_effort"] = json!(def);
+                            }
+                            if can_disable {
+                                reasoning["disabled_effort"] = json!("none");
+                            }
+                            Some(json!({
+                                "reasoning": reasoning,
+                                "responses": {"feature_profile": "codex"},
+                                "source": "configured",
+                            }))
+                        } else {
+                            Some(json!({
+                                "responses": {"feature_profile": "codex"},
+                                "source": "configured",
+                            }))
+                        };
+                        let prio = entry.get("priority").and_then(Value::as_i64).unwrap_or(100);
+                        rows.push((
+                            prio,
+                            ProvisionedModelSpec {
+                                model_id: slug.to_owned(),
+                                display_name,
+                                capabilities,
+                                context_window,
+                                max_output_tokens,
+                                inference_profile,
+                                metadata_provenance: Some("upstream_reported"),
+                            },
+                        ));
+                    }
+                    if !rows.is_empty() {
+                        rows.sort_by_key(|(prio, _)| *prio);
+                        return rows.into_iter().map(|(_, spec)| spec).collect();
+                    }
                 }
             }
         }
@@ -2028,7 +2814,7 @@ mod oauth_flow_unit_tests {
         )
         .unwrap();
 
-        let models = load_codex_provision_models(&tmp, "pro");
+        let models = load_codex_provision_models(&tmp, "pro", false);
         let _ = std::fs::remove_dir_all(&tmp);
         assert_eq!(models.len(), 1);
         assert_eq!(models[0].model_id, "gpt-6.2-sol");
@@ -2049,5 +2835,80 @@ mod oauth_flow_unit_tests {
             json!(["low", "medium", "high", "xhigh", "max", "ultra"])
         );
         assert_eq!(prof["responses"]["feature_profile"], "codex");
+    }
+
+    #[test]
+    fn codex_provision_and_catalog_status_prefer_newest_cache_and_respect_host_flag() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = tmp.path().join("config");
+        let oauth_dir = cfg.join("oauth");
+        let host_dir = tmp.path().join("codex-home");
+        std::fs::create_dir_all(&oauth_dir).unwrap();
+        std::fs::create_dir_all(&host_dir).unwrap();
+
+        let app_cache = oauth_dir.join("codex_models_cache.json");
+        let host_cache = host_dir.join("models_cache.json");
+        let older = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let newer = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+
+        let write_with_mtime = |path: &Path, doc: Value, mtime| {
+            let file = std::fs::File::create(path).unwrap();
+            serde_json::to_writer(&file, &doc).unwrap();
+            file.set_modified(mtime).unwrap();
+        };
+
+        write_with_mtime(
+            &app_cache,
+            json!({
+                "fetched_at": "2026-12-01T00:00:00Z",
+                "etag": "\"app-v1\"",
+                "models": [
+                    {"slug": "gpt-app-old", "visibility": "list", "supported_in_api": true},
+                    {"slug": "gpt-app-hidden", "visibility": "hide", "supported_in_api": true}
+                ]
+            }),
+            older,
+        );
+        write_with_mtime(
+            &host_cache,
+            json!({
+                "fetched_at": "2026-12-10T00:00:00Z",
+                "etag": "\"host-v2\"",
+                "models": [
+                    {"slug": "gpt-host-new-1", "visibility": "list", "supported_in_api": true},
+                    {"slug": "gpt-host-new-2", "visibility": "list", "supported_in_api": true},
+                    {"slug": "gpt-host-noapi", "visibility": "list", "supported_in_api": false}
+                ]
+            }),
+            newer,
+        );
+
+        let with_host = codex_cache_candidates_with_host(&cfg, Some(host_cache.clone()));
+        let status_host = read_codex_catalog_status_from_candidates(with_host.clone()).unwrap();
+        assert_eq!(status_host.source, "local_cli_cache");
+        assert_eq!(status_host.model_count, 3);
+        assert_eq!(status_host.visible_model_count, 2);
+        assert_eq!(status_host.updated_at, json!("2026-12-10T00:00:00Z"));
+        assert_eq!(status_host.etag, json!("\"host-v2\""));
+        let models_host = load_codex_provision_models_from_candidates(with_host, "pro");
+        assert_eq!(models_host[0].model_id, "gpt-host-new-1");
+
+        // Disabling host files keeps the app-owned cache even when older.
+        let without_host = codex_cache_candidates_with_host(&cfg, None);
+        let status_app = read_codex_catalog_status_from_candidates(without_host.clone()).unwrap();
+        assert_eq!(status_app.source, "remote_cache");
+        assert_eq!(status_app.model_count, 2);
+        assert_eq!(status_app.visible_model_count, 1);
+        assert_eq!(status_app.etag, json!("\"app-v1\""));
+        let models_app = load_codex_provision_models_from_candidates(without_host, "pro");
+        assert_eq!(models_app[0].model_id, "gpt-app-old");
+
+        // When host cache is missing and app cache is only present on host, host supplies it.
+        std::fs::remove_file(&app_cache).unwrap();
+        let host_only = codex_cache_candidates_with_host(&cfg, Some(host_cache));
+        assert_eq!(
+            load_codex_provision_models_from_candidates(host_only, "pro")[0].model_id,
+            "gpt-host-new-1"
+        );
     }
 }

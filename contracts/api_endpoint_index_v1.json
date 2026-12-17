@@ -2861,7 +2861,9 @@
       ],
       "scope": "",
       "public": false,
-      "requiredScopes": null,
+      "requiredScopes": [
+        "admin"
+      ],
       "documented": true,
       "owner": "packages/tofu-front-rs/host/src/routes/browser.rs",
       "handler": "browser_open_extensions",
@@ -9859,7 +9861,9 @@
       ],
       "scope": null,
       "public": false,
-      "requiredScopes": null,
+      "requiredScopes": [
+        "admin"
+      ],
       "documented": false,
       "owner": "packages/tofu-front-rs/host/src/routes/config_surface.rs",
       "handler": "test_network_proxy",
@@ -16968,7 +16972,9 @@
       ],
       "scope": null,
       "public": false,
-      "requiredScopes": null,
+      "requiredScopes": [
+        "admin"
+      ],
       "documented": false,
       "owner": "packages/tofu-front-rs/host/src/routes/config_surface.rs",
       "handler": "save_server_config",
@@ -17007,7 +17013,9 @@
       ],
       "scope": "",
       "public": false,
-      "requiredScopes": null,
+      "requiredScopes": [
+        "admin"
+      ],
       "documented": true,
       "owner": "packages/tofu-front-rs/host/src/routes/site_packs.rs",
       "handler": "install_site_pack",
@@ -17026,7 +17034,9 @@
       ],
       "scope": "",
       "public": false,
-      "requiredScopes": null,
+      "requiredScopes": [
+        "admin"
+      ],
       "documented": true,
       "owner": "packages/tofu-front-rs/host/src/routes/site_packs.rs",
       "handler": "delete_site_pack",

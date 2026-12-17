@@ -358,7 +358,7 @@ pub(super) const ROUTES: &[RouteRegistration] = &[
         tags: &["capabilities"],
         scope: Some(""),
         public: Some(false),
-        required_scopes: None,
+        required_scopes: Some(&["admin"]),
         bridge: false,
         documented: true,
         owner: "packages/tofu-front-rs/host/src/routes/browser.rs",

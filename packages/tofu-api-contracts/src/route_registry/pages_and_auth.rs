@@ -304,7 +304,7 @@ pub(super) const ROUTES: &[RouteRegistration] = &[
         tags: &["v4"],
         scope: None,
         public: Some(false),
-        required_scopes: None,
+        required_scopes: Some(&["admin"]),
         bridge: false,
         documented: false,
         owner: "packages/tofu-front-rs/host/src/routes/config_surface.rs",

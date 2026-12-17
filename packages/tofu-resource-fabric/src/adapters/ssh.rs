@@ -225,13 +225,13 @@ impl RemoteOp {
 
 pub(crate) struct PinnedHost {
     pub(crate) access: SshAccess,
-    _trust: tempfile::NamedTempFile,
+    _trust_dir: tempfile::TempDir,
 }
 
 /// Liveness polling cadence matching `tofu-core-rs` `tools::command::COMMAND_POLL_MS`.
 const CHILD_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(10);
 /// Bounded post-kill reap/drain grace matching `tofu-core-rs` `tools::command::REAP_GRACE_MS`.
-const CHILD_REAP_GRACE: std::time::Duration = std::time::Duration::from_millis(200);
+pub(crate) const CHILD_REAP_GRACE: std::time::Duration = std::time::Duration::from_millis(200);
 
 /// POSIX `sockaddr_un.sun_path` capacity including the trailing NUL byte.
 #[cfg(all(unix, target_os = "linux"))]
@@ -254,12 +254,14 @@ const MAX_CONTROL_DIR_BYTES: usize = UNIX_SUN_PATH_MAX_BYTES
     - OPENSSH_CONTROL_TEMP_SUFFIX_BYTES;
 
 fn wait_child_reap_bounded(child: &mut std::process::Child) {
-    let deadline = std::time::Instant::now() + CHILD_REAP_GRACE;
+    let started = std::time::Instant::now();
     loop {
         match child.try_wait() {
             Ok(Some(_)) | Err(_) => return,
             Ok(None) => {
-                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                let Some(remaining) = CHILD_REAP_GRACE.checked_sub(started.elapsed()) else {
+                    return;
+                };
                 if remaining.is_zero() {
                     return;
                 }
@@ -269,7 +271,10 @@ fn wait_child_reap_bounded(child: &mut std::process::Child) {
     }
 }
 
-fn read_bounded_and_drain(mut reader: impl std::io::Read, max_bytes: usize) -> (Vec<u8>, bool) {
+fn read_bounded_and_drain(
+    mut reader: impl std::io::Read,
+    max_bytes: usize,
+) -> std::io::Result<(Vec<u8>, bool)> {
     let mut out = Vec::new();
     let mut truncated = false;
     let mut buf = [0u8; 4096];
@@ -286,10 +291,403 @@ fn read_bounded_and_drain(mut reader: impl std::io::Read, max_bytes: usize) -> (
                 }
             }
             Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
+            Err(err) => return Err(err),
         }
     }
-    (out, truncated)
+    Ok((out, truncated))
+}
+
+fn read_unbounded(mut reader: impl std::io::Read) -> std::io::Result<(Vec<u8>, bool)> {
+    let mut out = Vec::new();
+    reader.read_to_end(&mut out)?;
+    Ok((out, false))
+}
+
+/// RAII guard that kills and boundedly reaps a spawned child on early return,
+/// error, or drop unless it has already been waited to completion.
+pub(crate) struct KillOnDropChild {
+    child: Option<std::process::Child>,
+}
+
+impl KillOnDropChild {
+    pub(crate) fn new(child: std::process::Child) -> Self {
+        Self { child: Some(child) }
+    }
+
+    pub(crate) fn take_stdin(&mut self) -> Option<std::process::ChildStdin> {
+        self.child.as_mut().and_then(|child| child.stdin.take())
+    }
+
+    pub(crate) fn take_stdout(&mut self) -> Option<std::process::ChildStdout> {
+        self.child.as_mut().and_then(|child| child.stdout.take())
+    }
+
+    pub(crate) fn take_stderr(&mut self) -> Option<std::process::ChildStderr> {
+        self.child.as_mut().and_then(|child| child.stderr.take())
+    }
+
+    pub(crate) fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        match self.child.as_mut() {
+            Some(child) => {
+                let status = child.try_wait()?;
+                if status.is_some() {
+                    self.child = None;
+                }
+                Ok(status)
+            }
+            None => Err(std::io::Error::other("child process already reaped")),
+        }
+    }
+
+    pub(crate) fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        let mut child = self
+            .child
+            .take()
+            .ok_or_else(|| std::io::Error::other("child process already reaped"))?;
+        match child.wait() {
+            Ok(status) => Ok(status),
+            Err(err) => {
+                let _ = child.kill();
+                wait_child_reap_bounded(&mut child);
+                Err(err)
+            }
+        }
+    }
+
+    pub(crate) fn wait_timeout(
+        &mut self,
+        timeout: Option<std::time::Duration>,
+    ) -> std::io::Result<std::process::ExitStatus> {
+        let Some(timeout) = timeout else {
+            return self.wait();
+        };
+        let started = std::time::Instant::now();
+        loop {
+            match self.try_wait() {
+                Ok(Some(status)) => return Ok(status),
+                Ok(None) => {
+                    let remaining = timeout.checked_sub(started.elapsed());
+                    let Some(remaining) = remaining.filter(|dur| !dur.is_zero()) else {
+                        self.kill_and_reap();
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "subprocess timed out",
+                        ));
+                    };
+                    std::thread::sleep(remaining.min(CHILD_POLL_INTERVAL));
+                }
+                Err(err) => {
+                    self.kill_and_reap();
+                    return Err(err);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn kill_and_reap(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            wait_child_reap_bounded(&mut child);
+        }
+    }
+}
+
+impl Drop for KillOnDropChild {
+    fn drop(&mut self) {
+        self.kill_and_reap();
+    }
+}
+
+/// Concurrent reader that drains a child pipe to EOF (retaining at most
+/// `max_bytes` when bounded) and joins with a bounded grace deadline so a
+/// lingering grandchild holding the descriptor open cannot stall the caller.
+pub(crate) struct PipeDrain {
+    rx: std::sync::mpsc::Receiver<std::io::Result<(Vec<u8>, bool)>>,
+    handle: std::thread::JoinHandle<()>,
+}
+
+impl PipeDrain {
+    pub(crate) fn spawn(
+        reader: impl std::io::Read + Send + 'static,
+        max_bytes: Option<usize>,
+    ) -> std::io::Result<Self> {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let handle = std::thread::Builder::new()
+            .name("tofu-pipe-drain".into())
+            .spawn(move || {
+                let result = match max_bytes {
+                    Some(limit) => read_bounded_and_drain(reader, limit),
+                    None => read_unbounded(reader),
+                };
+                let _ = tx.send(result);
+            })?;
+        Ok(Self { rx, handle })
+    }
+
+    pub(crate) fn finish_by(
+        self,
+        deadline: std::time::Instant,
+    ) -> std::io::Result<(Vec<u8>, bool)> {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        match self.rx.recv_timeout(remaining) {
+            Ok(result) => {
+                let _ = self.handle.join();
+                result
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "subprocess output pipe did not close within grace window",
+            )),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(std::io::Error::other(
+                "subprocess output reader exited unexpectedly",
+            )),
+        }
+    }
+
+    pub(crate) fn finish_best_effort_by(self, deadline: std::time::Instant) {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if self.rx.recv_timeout(remaining).is_ok() {
+            let _ = self.handle.join();
+        }
+    }
+}
+
+pub(crate) enum StdinSource {
+    Null,
+    Bytes(Vec<u8>),
+    #[cfg(unix)]
+    Stdio(Stdio),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StreamCapture {
+    Null,
+    Bounded(usize),
+    Unbounded,
+}
+
+impl StreamCapture {
+    fn stdio(self) -> Stdio {
+        match self {
+            Self::Null => Stdio::null(),
+            Self::Bounded(_) | Self::Unbounded => Stdio::piped(),
+        }
+    }
+
+    fn limit(self) -> Option<Option<usize>> {
+        match self {
+            Self::Null => None,
+            Self::Bounded(limit) => Some(Some(limit)),
+            Self::Unbounded => Some(None),
+        }
+    }
+}
+
+pub(crate) struct BoundedOutput {
+    pub(crate) status: std::process::ExitStatus,
+    pub(crate) stdout: Vec<u8>,
+    pub(crate) stdout_truncated: bool,
+    pub(crate) stderr: Vec<u8>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) stderr_truncated: bool,
+    pub(crate) stdin_error: Option<std::io::Error>,
+}
+
+pub(crate) enum BoundedRunError {
+    Spawn(std::io::Error),
+    Wait(std::io::Error),
+}
+
+impl BoundedRunError {
+    pub(crate) fn into_io(self) -> std::io::Error {
+        match self {
+            Self::Spawn(err) | Self::Wait(err) => err,
+        }
+    }
+}
+
+fn finish_stdin_best_effort(
+    feeder: Option<(
+        std::sync::mpsc::Receiver<Option<std::io::Error>>,
+        std::thread::JoinHandle<()>,
+    )>,
+    deadline: std::time::Instant,
+) {
+    if let Some((rx, handle)) = feeder {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if rx.recv_timeout(remaining).is_ok() {
+            let _ = handle.join();
+        }
+    }
+}
+
+pub(crate) fn run_command_bounded(
+    mut command: Command,
+    stdin: StdinSource,
+    stdout_capture: StreamCapture,
+    stderr_capture: StreamCapture,
+    timeout: Option<std::time::Duration>,
+) -> std::result::Result<BoundedOutput, BoundedRunError> {
+    let stdin_body = match stdin {
+        StdinSource::Null => {
+            command.stdin(Stdio::null());
+            None
+        }
+        StdinSource::Bytes(body) if body.is_empty() => {
+            command.stdin(Stdio::null());
+            None
+        }
+        StdinSource::Bytes(body) => {
+            command.stdin(Stdio::piped());
+            Some(body)
+        }
+        #[cfg(unix)]
+        StdinSource::Stdio(stdio) => {
+            command.stdin(stdio);
+            None
+        }
+    };
+    command
+        .stdout(stdout_capture.stdio())
+        .stderr(stderr_capture.stdio());
+
+    let spawned = command.spawn();
+    // Drop `command` immediately so any attached `Stdio` descriptor (such as an
+    // upstream sender's stdout pipe) closes in the parent right after spawn.
+    drop(command);
+    let mut child = KillOnDropChild::new(spawned.map_err(BoundedRunError::Spawn)?);
+
+    let stdout_drain = match stdout_capture.limit() {
+        Some(limit) => {
+            let stdout = child.take_stdout().ok_or_else(|| {
+                BoundedRunError::Wait(std::io::Error::other("subprocess stdout pipe unavailable"))
+            })?;
+            Some(PipeDrain::spawn(stdout, limit).map_err(BoundedRunError::Wait)?)
+        }
+        None => None,
+    };
+    let stderr_drain = match stderr_capture.limit() {
+        Some(limit) => {
+            let stderr = match child.take_stderr() {
+                Some(stderr) => stderr,
+                None => {
+                    child.kill_and_reap();
+                    if let Some(drain) = stdout_drain {
+                        drain.finish_best_effort_by(std::time::Instant::now() + CHILD_REAP_GRACE);
+                    }
+                    return Err(BoundedRunError::Wait(std::io::Error::other(
+                        "subprocess stderr pipe unavailable",
+                    )));
+                }
+            };
+            match PipeDrain::spawn(stderr, limit) {
+                Ok(drain) => Some(drain),
+                Err(err) => {
+                    child.kill_and_reap();
+                    if let Some(drain) = stdout_drain {
+                        drain.finish_best_effort_by(std::time::Instant::now() + CHILD_REAP_GRACE);
+                    }
+                    return Err(BoundedRunError::Wait(err));
+                }
+            }
+        }
+        None => None,
+    };
+    let stdin_feeder = match stdin_body {
+        Some(body) => {
+            let pipe = match child.take_stdin() {
+                Some(pipe) => pipe,
+                None => {
+                    child.kill_and_reap();
+                    let deadline = std::time::Instant::now() + CHILD_REAP_GRACE;
+                    if let Some(drain) = stdout_drain {
+                        drain.finish_best_effort_by(deadline);
+                    }
+                    if let Some(drain) = stderr_drain {
+                        drain.finish_best_effort_by(deadline);
+                    }
+                    return Err(BoundedRunError::Wait(std::io::Error::other(
+                        "subprocess stdin pipe unavailable",
+                    )));
+                }
+            };
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            let handle = match std::thread::Builder::new()
+                .name("tofu-pipe-write".into())
+                .spawn(move || {
+                    let mut pipe = pipe;
+                    let err = pipe.write_all(&body).and_then(|()| pipe.flush()).err();
+                    drop(pipe);
+                    let _ = tx.send(err);
+                }) {
+                Ok(handle) => handle,
+                Err(err) => {
+                    child.kill_and_reap();
+                    let deadline = std::time::Instant::now() + CHILD_REAP_GRACE;
+                    if let Some(drain) = stdout_drain {
+                        drain.finish_best_effort_by(deadline);
+                    }
+                    if let Some(drain) = stderr_drain {
+                        drain.finish_best_effort_by(deadline);
+                    }
+                    return Err(BoundedRunError::Wait(err));
+                }
+            };
+            Some((rx, handle))
+        }
+        None => None,
+    };
+
+    let status = match child.wait_timeout(timeout) {
+        Ok(status) => status,
+        Err(err) => {
+            let deadline = std::time::Instant::now() + CHILD_REAP_GRACE;
+            if let Some(drain) = stdout_drain {
+                drain.finish_best_effort_by(deadline);
+            }
+            if let Some(drain) = stderr_drain {
+                drain.finish_best_effort_by(deadline);
+            }
+            finish_stdin_best_effort(stdin_feeder, deadline);
+            return Err(BoundedRunError::Wait(err));
+        }
+    };
+
+    let deadline = std::time::Instant::now() + CHILD_REAP_GRACE;
+    let stdin_error = match stdin_feeder {
+        Some((rx, handle)) => {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            match rx.recv_timeout(remaining) {
+                Ok(err) => {
+                    let _ = handle.join();
+                    err
+                }
+                Err(_) => Some(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "subprocess stdin pipe did not close within grace window",
+                )),
+            }
+        }
+        None => None,
+    };
+    let stdout_res = stdout_drain.map(|drain| drain.finish_by(deadline));
+    let stderr_res = stderr_drain.map(|drain| drain.finish_by(deadline));
+    let (stdout, stdout_truncated) = match stdout_res {
+        Some(res) => res.map_err(BoundedRunError::Wait)?,
+        None => (Vec::new(), false),
+    };
+    let (stderr, stderr_truncated) = match stderr_res {
+        Some(res) => res.map_err(BoundedRunError::Wait)?,
+        None => (Vec::new(), false),
+    };
+    Ok(BoundedOutput {
+        status,
+        stdout,
+        stdout_truncated,
+        stderr,
+        stderr_truncated,
+        stdin_error,
+    })
 }
 
 fn run_ssh_keygen_lookup(
@@ -300,81 +698,51 @@ fn run_ssh_keygen_lookup(
     max_bytes: usize,
 ) -> std::io::Result<Vec<u8>> {
     use std::io;
-    use std::time::Instant;
 
-    let mut child = Command::new(program)
-        .args(["-F", host_pattern, "-f", known_hosts])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()?;
-    let Some(stdout) = child.stdout.take() else {
-        let _ = child.kill();
-        wait_child_reap_bounded(&mut child);
-        return Err(io::Error::other("ssh-keygen stdout pipe unavailable"));
-    };
-    let (tx, rx) = std::sync::mpsc::sync_channel(1);
-    let reader = std::thread::spawn(move || {
-        let _ = tx.send(read_bounded_and_drain(stdout, max_bytes));
-    });
-
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Ok(status),
-            Ok(None) => {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    let _ = child.kill();
-                    wait_child_reap_bounded(&mut child);
-                    break Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "ssh-keygen lookup timed out",
-                    ));
-                }
-                std::thread::sleep(remaining.min(CHILD_POLL_INTERVAL));
-            }
-            Err(err) => {
-                let _ = child.kill();
-                wait_child_reap_bounded(&mut child);
-                break Err(err);
-            }
-        }
-    };
-
-    let status = match status {
-        Ok(status) => status,
-        Err(err) => {
-            if rx.recv_timeout(CHILD_REAP_GRACE).is_ok() {
-                let _ = reader.join();
-            }
-            return Err(err);
-        }
-    };
-
-    let (bytes, truncated) = match rx.recv_timeout(CHILD_REAP_GRACE) {
-        Ok(result) => {
-            let _ = reader.join();
-            result
-        }
-        Err(_) => {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "ssh-keygen stdout did not close within grace window",
-            ));
-        }
-    };
-    if truncated {
+    let mut command = Command::new(program);
+    command.args(["-F", host_pattern, "-f", known_hosts]);
+    let output = run_command_bounded(
+        command,
+        StdinSource::Null,
+        StreamCapture::Bounded(max_bytes),
+        StreamCapture::Null,
+        Some(timeout),
+    )
+    .map_err(BoundedRunError::into_io)?;
+    if output.stdout_truncated {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "ssh-keygen output exceeded byte limit",
         ));
     }
-    match status.code() {
+    match output.status.code() {
         // OpenSSH `ssh-keygen -F` exits 0 when a host entry matches and 1 when absent.
-        Some(0 | 1) => Ok(bytes),
+        Some(0 | 1) => Ok(output.stdout),
         _ => Err(io::Error::other("ssh-keygen failed reading known_hosts")),
     }
+}
+
+#[cfg(unix)]
+fn create_private_trust_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use rustix::fs::{fchmod, open, Mode, OFlags};
+
+    let mode = Mode::RUSR | Mode::WUSR;
+    let fd = open(
+        path,
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        mode,
+    )
+    .map_err(std::io::Error::from)?;
+    fchmod(&fd, mode).map_err(std::io::Error::from)?;
+    Ok(std::fs::File::from(fd))
+}
+
+#[cfg(not(unix))]
+fn create_private_trust_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
 }
 
 // Use a file containing only the exact registered key. Strict host checking
@@ -411,9 +779,6 @@ pub(crate) fn pin_host(mut access: SshAccess) -> std::result::Result<PinnedHost,
     .map_err(|_| TransportError::Refused {
         detail: "Could not read the registered SSH trust file".into(),
     })?;
-    let mut pinned = tempfile::NamedTempFile::new().map_err(|_| TransportError::Refused {
-        detail: "Could not prepare the SSH trust file".into(),
-    })?;
     let public_keys = String::from_utf8_lossy(&keys_stdout);
     if public_keys
         .lines()
@@ -440,15 +805,31 @@ pub(crate) fn pin_host(mut access: SshAccess) -> std::result::Result<PinnedHost,
         .ok_or_else(|| TransportError::Refused {
             detail: "The registered SSH fingerprint is missing from the trust file".into(),
         })?;
+    let mut dir_builder = tempfile::Builder::new();
+    dir_builder.prefix("tofu-ssh-trust-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        dir_builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    let trust_dir = dir_builder.tempdir().map_err(|_| TransportError::Refused {
+        detail: "Could not prepare the SSH trust file".into(),
+    })?;
+    let known_hosts_path = trust_dir.path().join("known_hosts");
+    let mut pinned =
+        create_private_trust_file(&known_hosts_path).map_err(|_| TransportError::Refused {
+            detail: "Could not prepare the SSH trust file".into(),
+        })?;
     writeln!(pinned, "{host_pattern} {} {}", matching.0, matching.1).map_err(|_| {
         TransportError::Refused {
             detail: "Could not pin the SSH host key".into(),
         }
     })?;
-    access.known_hosts = pinned.path().to_string_lossy().into_owned();
+    drop(pinned);
+    access.known_hosts = known_hosts_path.to_string_lossy().into_owned();
     Ok(PinnedHost {
         access,
-        _trust: pinned,
+        _trust_dir: trust_dir,
     })
 }
 
@@ -472,8 +853,13 @@ fn discover_registered(
     name: &str,
     roots: &[RootProjection],
 ) -> std::result::Result<crate::NodeManifest, TransportError> {
-    let required_root = RootPath::parse("/").expect("valid discovery root");
-    let discovery_id = ResourceId::parse("ssh.discovery").expect("valid discovery resource ID");
+    let required_root = RootPath::parse("/").map_err(|error| TransportError::Refused {
+        detail: error.message,
+    })?;
+    let discovery_id =
+        ResourceId::parse("ssh.discovery").map_err(|error| TransportError::Refused {
+            detail: error.message,
+        })?;
     let transport = SshTransport::new(access, required_root, node_id, discovery_id, "discovery")
         .map_err(|error| TransportError::Refused {
             detail: error.message,
@@ -956,43 +1342,53 @@ impl SshTransport {
         .map_err(|error| TransportError::Refused {
             detail: error.message,
         })?;
-        let mut child = Command::new("ssh")
-            .args(&command.argv)
-            .stdin(if stdin.is_some() {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            })
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|error| TransportError::NotSent {
-                detail: format!("could not start ssh: {error}"),
+        let (stdout_capture, reject_stdout_truncation, timeout) = run_policy(op);
+        let mut cmd = Command::new("ssh");
+        cmd.args(&command.argv);
+        let stdin_source = match command.stdin {
+            Some(body) => StdinSource::Bytes(body),
+            None => StdinSource::Null,
+        };
+        let output = run_command_bounded(
+            cmd,
+            stdin_source,
+            stdout_capture,
+            StreamCapture::Bounded(crate::workspace_file::HARD_READ_MAX_BYTES),
+            timeout,
+        )
+        .map_err(|error| match error {
+            BoundedRunError::Spawn(err) => TransportError::NotSent {
+                detail: format!("could not start ssh: {err}"),
                 retryable: true,
-            })?;
-        if let Some(body) = stdin {
-            let mut pipe = child.stdin.take().ok_or_else(|| TransportError::NotSent {
-                detail: "ssh stdin is unavailable".into(),
-                retryable: true,
-            })?;
-            if let Err(error) = pipe.write_all(body) {
-                return Err(TransportError::Unknown {
-                    detail: format!("sending the write body failed: {error}"),
-                });
-            }
-        }
-        let output = child
-            .wait_with_output()
-            .map_err(|error| TransportError::Unknown {
-                detail: format!("ssh exited without a readable result: {error}"),
-            })?;
+            },
+            BoundedRunError::Wait(err) => TransportError::Unknown {
+                detail: format!("ssh exited without a readable result: {err}"),
+            },
+        })?;
         let code = output
             .status
             .code()
             .ok_or_else(|| TransportError::Unknown {
                 detail: "ssh was terminated by a signal".into(),
             })?;
-        let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+        if let Some(error) = output.stdin_error {
+            // Preserve typed remote refusals (e.g. version conflict before
+            // reading the body); any other incomplete write stays `Unknown`.
+            if !matches!(
+                code,
+                EXIT_VERSION_CONFLICT | EXIT_NOT_FOUND | EXIT_BAD_ARGUMENT
+            ) {
+                return Err(TransportError::Unknown {
+                    detail: format!("sending the write body failed: {error}"),
+                });
+            }
+        }
+        if reject_stdout_truncation && output.stdout_truncated {
+            return Err(TransportError::Unknown {
+                detail: "ssh stdout exceeded byte limit".into(),
+            });
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
         Ok((code, output.stdout, stderr))
     }
 
@@ -1025,6 +1421,30 @@ impl SshTransport {
             generation: None,
             authority: VersionAuthority::Ssh,
         })
+    }
+}
+
+/// Return `(stdout_capture, reject_stdout_truncation, timeout)` for each SSH op.
+///
+/// Short control/metadata ops are bounded by `PAGE_REQUEST_TIMEOUT` and
+/// `HARD_READ_MAX_BYTES` (failing closed on truncated structured output).
+/// `ReadFile` keeps stdout unbounded so legitimate `> 1 MiB` file reads are not
+/// truncated, `WriteFile` sends the full stdin body while bounding its single-line
+/// version reply, and `ReadFile`/`WriteFile`/`Run` omit a wall-clock timeout
+/// because callers supply no execution timeout (SSH `ConnectTimeout` still applies).
+fn run_policy(op: &RemoteOp) -> (StreamCapture, bool, Option<std::time::Duration>) {
+    let cap = StreamCapture::Bounded(crate::workspace_file::HARD_READ_MAX_BYTES);
+    let control_timeout = Some(crate::network::public_page::PAGE_REQUEST_TIMEOUT);
+    match op {
+        RemoteOp::StatFile { .. }
+        | RemoteOp::ListDir { .. }
+        | RemoteOp::FindFiles { .. }
+        | RemoteOp::Grep { .. }
+        | RemoteOp::Discover {}
+        | RemoteOp::DiscoverStorage { .. } => (cap, true, control_timeout),
+        RemoteOp::WriteFile { .. } => (cap, true, None),
+        RemoteOp::ReadFile { .. } => (StreamCapture::Unbounded, false, None),
+        RemoteOp::Run { .. } => (cap, false, None),
     }
 }
 
@@ -2013,5 +2433,341 @@ mod tests {
             4096,
         )
         .is_err());
+    }
+
+    #[cfg(unix)]
+    fn pinned_test_access(dir: &std::path::Path) -> SshAccess {
+        use base64::engine::general_purpose::STANDARD_NO_PAD;
+        use sha2::{Digest, Sha256};
+
+        const PUBKEY_B64: &str =
+            "AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let raw_key = BASE64.decode(PUBKEY_B64).unwrap();
+        let fp = format!(
+            "SHA256:{}",
+            STANDARD_NO_PAD.encode(Sha256::digest(&raw_key))
+        );
+        let known = dir.join("known_hosts");
+        std::fs::write(
+            &known,
+            format!("[gpu.example.com]:2222 ssh-ed25519 {PUBKEY_B64}\n"),
+        )
+        .unwrap();
+        let mut cfg = access();
+        cfg.known_hosts = known.to_string_lossy().into_owned();
+        cfg.host_key_sha256 = fp;
+        cfg.control_persist_s = Some(0);
+        cfg
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pin_host_creates_private_0700_dir_and_0600_known_hosts_removed_on_drop() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pinned = pin_host(pinned_test_access(dir.path())).unwrap();
+        let known_path = std::path::PathBuf::from(&pinned.access.known_hosts);
+        assert_eq!(
+            known_path.file_name().and_then(|n| n.to_str()),
+            Some("known_hosts")
+        );
+        let trust_dir = known_path.parent().unwrap().to_path_buf();
+        assert!(
+            trust_dir
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("tofu-ssh-trust-"),
+            "unexpected trust dir {}",
+            trust_dir.display()
+        );
+        let dir_meta = std::fs::symlink_metadata(&trust_dir).unwrap();
+        assert!(dir_meta.is_dir());
+        assert_eq!(dir_meta.permissions().mode() & 0o7777, 0o700);
+        let file_meta = std::fs::symlink_metadata(&known_path).unwrap();
+        assert!(file_meta.is_file());
+        assert!(!file_meta.file_type().is_symlink());
+        assert_eq!(file_meta.permissions().mode() & 0o7777, 0o600);
+
+        drop(pinned);
+        assert!(!known_path.exists());
+        assert!(!trust_dir.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ssh_transport_run_drains_output_concurrently_with_large_stdin() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Duration;
+
+        const CHILD_ENV: &str = "TOFU_TEST_SSH_RUN_BIDIR_CHILD";
+        const OUT_BYTES: usize = 128 * 1024;
+        const IN_BYTES: usize = 512 * 1024;
+
+        if std::env::var_os(CHILD_ENV).is_some() {
+            let dir = tempfile::tempdir().unwrap();
+            let transport = SshTransport::new(
+                pinned_test_access(dir.path()),
+                RootPath::parse("/registered").unwrap(),
+                NodeId::parse("gpu").unwrap(),
+                ResourceId::parse("workspace").unwrap(),
+                "gpu:workspace",
+            )
+            .unwrap();
+            let body = vec![b'x'; IN_BYTES];
+            let (code, stdout, stderr) = transport
+                .run(
+                    &RemoteOp::WriteFile {
+                        path: "/registered/big.bin".into(),
+                        expected_sha256: None,
+                    },
+                    Some(&body),
+                )
+                .expect("bidirectional ssh run must succeed without deadlock");
+            assert_eq!(code, 0);
+            assert_eq!(stdout.len(), OUT_BYTES);
+            assert_eq!(stderr.len(), OUT_BYTES);
+            return;
+        }
+
+        let shim_dir = tempfile::tempdir().unwrap();
+        let pid_file = shim_dir.path().join("ssh.pid");
+        let shim = shim_dir.path().join("ssh");
+        std::fs::write(
+            &shim,
+            format!(
+                "#!/bin/sh\necho $$ > '{}'\ndd if=/dev/zero bs=1024 count=128 2>/dev/null | tr '\\0' 'o'\ndd if=/dev/zero bs=1024 count=128 2>/dev/null | tr '\\0' 'e' >&2\ncat >/dev/null\n",
+                pid_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let mut paths = vec![shim_dir.path().to_path_buf()];
+        paths.extend(std::env::split_paths(
+            &std::env::var_os("PATH").unwrap_or_default(),
+        ));
+        let module = module_path!().split_once("::").unwrap().1;
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .env(CHILD_ENV, "1")
+            .env("PATH", std::env::join_paths(paths).unwrap())
+            .args([
+                "--exact",
+                &format!("{module}::ssh_transport_run_drains_output_concurrently_with_large_stdin"),
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break Some(status);
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Ok(raw) = std::fs::read_to_string(&pid_file) {
+                    if let Ok(pid) = raw.trim().parse::<i32>() {
+                        if let Some(pid) = rustix::process::Pid::from_raw(pid) {
+                            let _ =
+                                rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+                        }
+                    }
+                }
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let status = status.expect("SshTransport::run deadlocked on large stdin + stdout/stderr");
+        assert!(status.success(), "child test exited with {status}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_runner_handles_large_stdin_timeout_reap_and_runaway_output() {
+        use std::time::Duration;
+
+        // 1. Concurrent echo of 512 KiB (> Linux 64 KiB pipe buffer) never deadlocks.
+        let payload = vec![b'z'; 512 * 1024];
+        let cat = Command::new("cat");
+        let echoed = run_command_bounded(
+            cat,
+            StdinSource::Bytes(payload.clone()),
+            StreamCapture::Unbounded,
+            StreamCapture::Bounded(4096),
+            Some(Duration::from_secs(5)),
+        )
+        .map_err(BoundedRunError::into_io)
+        .unwrap();
+        assert!(echoed.status.success());
+        assert_eq!(echoed.stdout, payload);
+        assert!(!echoed.stdout_truncated);
+        assert!(echoed.stdin_error.is_none());
+
+        // 2. Timeout kills AND reaps the child while this parent is still alive.
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("sleep.pid");
+        let mut hang = Command::new("sh");
+        hang.args([
+            "-c",
+            &format!("echo $$ > '{}'; exec sleep 30", pid_file.display()),
+        ]);
+        let err = run_command_bounded(
+            hang,
+            StdinSource::Null,
+            StreamCapture::Bounded(4096),
+            StreamCapture::Bounded(4096),
+            Some(Duration::from_millis(250)),
+        )
+        .err()
+        .expect("hanging child must time out")
+        .into_io();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        let raw_pid = std::fs::read_to_string(&pid_file).unwrap();
+        let pid = rustix::process::Pid::from_raw(raw_pid.trim().parse::<i32>().unwrap()).unwrap();
+        assert_eq!(
+            rustix::process::test_kill_process(pid),
+            Err(rustix::io::Errno::SRCH),
+            "timed-out child pid {} was left alive or un-reaped",
+            pid.as_raw_nonzero()
+        );
+
+        // 3. Runaway stdout and stderr are capped and drained without OOM.
+        let mut flood = Command::new("sh");
+        flood.args([
+            "-c",
+            "dd if=/dev/zero bs=1024 count=256 2>/dev/null; dd if=/dev/zero bs=1024 count=256 >&2 2>/dev/null",
+        ]);
+        let capped = run_command_bounded(
+            flood,
+            StdinSource::Null,
+            StreamCapture::Bounded(4096),
+            StreamCapture::Bounded(4096),
+            Some(Duration::from_secs(5)),
+        )
+        .map_err(BoundedRunError::into_io)
+        .unwrap();
+        assert!(capped.status.success());
+        assert_eq!(capped.stdout.len(), 4096);
+        assert!(capped.stdout_truncated);
+        assert_eq!(capped.stderr.len(), 4096);
+        assert!(capped.stderr_truncated);
+
+        // 4. KillOnDropChild kills and reaps on drop without waiting for sleep.
+        let drop_pid_file = dir.path().join("drop.pid");
+        let mut sleeper = Command::new("sh");
+        sleeper.args([
+            "-c",
+            &format!("echo $$ > '{}'; exec sleep 30", drop_pid_file.display()),
+        ]);
+        let guard = KillOnDropChild::new(
+            sleeper
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let wait_pid_deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let drop_pid = loop {
+            if let Ok(raw) = std::fs::read_to_string(&drop_pid_file) {
+                if let Ok(n) = raw.trim().parse::<i32>() {
+                    if let Some(pid) = rustix::process::Pid::from_raw(n) {
+                        break pid;
+                    }
+                }
+            }
+            assert!(std::time::Instant::now() < wait_pid_deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        drop(guard);
+        assert_eq!(
+            rustix::process::test_kill_process(drop_pid),
+            Err(rustix::io::Errno::SRCH)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ssh_transport_preserves_version_conflict_on_large_write_and_rejects_oversized_stat() {
+        use std::os::unix::fs::PermissionsExt;
+
+        const CHILD_ENV: &str = "TOFU_TEST_SSH_RUN_POLICY_CHILD";
+        const MODE_ENV: &str = "TOFU_TEST_SSH_RUN_POLICY_MODE";
+
+        if let Some(mode) = std::env::var_os(CHILD_ENV).and_then(|_| std::env::var(MODE_ENV).ok()) {
+            let dir = tempfile::tempdir().unwrap();
+            let transport = SshTransport::new(
+                pinned_test_access(dir.path()),
+                RootPath::parse("/registered").unwrap(),
+                NodeId::parse("gpu").unwrap(),
+                ResourceId::parse("workspace").unwrap(),
+                "gpu:workspace",
+            )
+            .unwrap();
+            match mode.as_str() {
+                "conflict" => {
+                    let body = vec![b'y'; 512 * 1024];
+                    let err = transport
+                        .write("/registered/a.txt", None, &body)
+                        .unwrap_err();
+                    assert!(matches!(
+                        err,
+                        TransportError::VersionConflict {
+                            current_digest: Some(ref d)
+                        } if d == "deadbeef"
+                    ));
+                }
+                "oversized-stat" => {
+                    let err = transport.stat("/registered/a.txt").unwrap_err();
+                    assert!(matches!(
+                        err,
+                        TransportError::Unknown { ref detail } if detail.contains("byte limit")
+                    ));
+                }
+                other => panic!("unexpected mode {other}"),
+            }
+            return;
+        }
+
+        let module = module_path!().split_once("::").unwrap().1;
+        let test_name = format!(
+            "{module}::ssh_transport_preserves_version_conflict_on_large_write_and_rejects_oversized_stat"
+        );
+        let kib = (crate::workspace_file::HARD_READ_MAX_BYTES / 1024) + 16;
+        for (mode, script) in [
+            (
+                "conflict",
+                "#!/bin/sh\nprintf 'version_conflict deadbeef' >&2\nexit 42\n".to_string(),
+            ),
+            (
+                "oversized-stat",
+                format!("#!/bin/sh\ndd if=/dev/zero bs=1024 count={kib} 2>/dev/null\n"),
+            ),
+        ] {
+            let shim_dir = tempfile::tempdir().unwrap();
+            let shim = shim_dir.path().join("ssh");
+            std::fs::write(&shim, script).unwrap();
+            std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let mut paths = vec![shim_dir.path().to_path_buf()];
+            paths.extend(std::env::split_paths(
+                &std::env::var_os("PATH").unwrap_or_default(),
+            ));
+            let output = Command::new(std::env::current_exe().unwrap())
+                .env(CHILD_ENV, "1")
+                .env(MODE_ENV, mode)
+                .env("PATH", std::env::join_paths(paths).unwrap())
+                .args(["--exact", &test_name])
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "mode {mode} failed:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
     }
 }

@@ -6,10 +6,13 @@ use super::{
 use crate::{
     access::SshAccess,
     adapters::{
-        ssh::{fixed_command, pin_host, PinnedHost},
+        ssh::{
+            fixed_command, pin_host, run_command_bounded, BoundedRunError, KillOnDropChild,
+            PinnedHost, PipeDrain, StdinSource, StreamCapture, CHILD_REAP_GRACE,
+        },
         TransportError,
     },
-    workspace_file::{validate_limit, WorkspaceReadOperation},
+    workspace_file::{validate_limit, WorkspaceReadOperation, HARD_READ_MAX_BYTES},
     workspace_mutation::{
         apply_remote_mutation, apply_remote_upload, seal_remote_mutation, MutationTicket,
         RemoteMutation, RemoteUpload,
@@ -17,9 +20,11 @@ use crate::{
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use std::{
+    ffi::OsStr,
     io::{self, BufReader, BufWriter, Read, Write},
     path::Path,
-    process::{Command, ExitStatus, Stdio},
+    process::{ChildStdin, ChildStdout, Command, ExitStatus, Stdio},
+    time::{Duration, Instant},
 };
 
 pub const WORKSPACE_TRANSPORT: &str = "workspace-transport-v1";
@@ -57,11 +62,122 @@ pub fn endpoint_version(root: &Path, access: Option<&SshAccess>) -> io::Result<T
         return tree_version(root);
     };
     let pinned = pin(access)?;
-    let reply = remote(&pinned, Operation::Version, root, None)?
-        .stdin(Stdio::null())
-        .output()?;
+    let command = remote(&pinned, Operation::Version, root, None)?;
+    run_version_command(
+        command,
+        Duration::from_secs(u64::from(access.connect_timeout_s)),
+    )
+}
+
+fn run_version_command(command: Command, timeout: Duration) -> io::Result<TreeVersion> {
+    let cap = StreamCapture::Bounded(HARD_READ_MAX_BYTES);
+    let reply = run_command_bounded(command, StdinSource::Null, cap, cap, Some(timeout))
+        .map_err(BoundedRunError::into_io)?;
     check_status(reply.status)?;
+    if reply.stdout_truncated {
+        return Err(conflict(
+            "The SSH workspace version reply exceeded the size limit.",
+        ));
+    }
     parse_version(&reply.stdout)
+}
+
+fn spawn_receiver_with_drains(
+    mut command: Command,
+) -> io::Result<(KillOnDropChild, ChildStdin, PipeDrain, PipeDrain)> {
+    let mut receiver = KillOnDropChild::new(
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?,
+    );
+    let stdout = receiver
+        .take_stdout()
+        .ok_or_else(|| io::Error::other("piped workspace output unavailable"))?;
+    let stdout_drain = PipeDrain::spawn(stdout, Some(HARD_READ_MAX_BYTES))?;
+    let stderr = match receiver.take_stderr() {
+        Some(stderr) => stderr,
+        None => {
+            receiver.kill_and_reap();
+            stdout_drain.finish_best_effort_by(Instant::now() + CHILD_REAP_GRACE);
+            return Err(io::Error::other("piped workspace stderr unavailable"));
+        }
+    };
+    let stderr_drain = match PipeDrain::spawn(stderr, Some(HARD_READ_MAX_BYTES)) {
+        Ok(drain) => drain,
+        Err(err) => {
+            receiver.kill_and_reap();
+            stdout_drain.finish_best_effort_by(Instant::now() + CHILD_REAP_GRACE);
+            return Err(err);
+        }
+    };
+    let stdin = match receiver.take_stdin() {
+        Some(stdin) => stdin,
+        None => {
+            receiver.kill_and_reap();
+            let deadline = Instant::now() + CHILD_REAP_GRACE;
+            stdout_drain.finish_best_effort_by(deadline);
+            stderr_drain.finish_best_effort_by(deadline);
+            return Err(io::Error::other("piped workspace input unavailable"));
+        }
+    };
+    Ok((receiver, stdin, stdout_drain, stderr_drain))
+}
+
+fn spawn_sender_with_stderr_drain(
+    mut command: Command,
+) -> io::Result<(KillOnDropChild, ChildStdout, PipeDrain)> {
+    let mut sender = KillOnDropChild::new(
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?,
+    );
+    let stderr = sender
+        .take_stderr()
+        .ok_or_else(|| io::Error::other("piped workspace stderr unavailable"))?;
+    let stderr_drain = PipeDrain::spawn(stderr, Some(HARD_READ_MAX_BYTES))?;
+    let stdout = match sender.take_stdout() {
+        Some(stdout) => stdout,
+        None => {
+            sender.kill_and_reap();
+            stderr_drain.finish_best_effort_by(Instant::now() + CHILD_REAP_GRACE);
+            return Err(io::Error::other("piped workspace output unavailable"));
+        }
+    };
+    Ok((sender, stdout, stderr_drain))
+}
+
+fn collect_receiver_reply(
+    mut receiver: KillOnDropChild,
+    stdout_drain: PipeDrain,
+    stderr_drain: PipeDrain,
+) -> io::Result<(ExitStatus, Vec<u8>, bool)> {
+    let status = match receiver.wait() {
+        Ok(status) => status,
+        Err(err) => {
+            let deadline = Instant::now() + CHILD_REAP_GRACE;
+            stdout_drain.finish_best_effort_by(deadline);
+            stderr_drain.finish_best_effort_by(deadline);
+            return Err(err);
+        }
+    };
+    let deadline = Instant::now() + CHILD_REAP_GRACE;
+    let stdout_res = stdout_drain.finish_by(deadline);
+    stderr_drain.finish_best_effort_by(deadline);
+    let (stdout, stdout_truncated) = stdout_res?;
+    Ok((status, stdout, stdout_truncated))
+}
+
+fn wait_sender_with_drain(
+    mut sender: KillOnDropChild,
+    stderr_drain: PipeDrain,
+) -> io::Result<ExitStatus> {
+    let status = sender.wait();
+    stderr_drain.finish_best_effort_by(Instant::now() + CHILD_REAP_GRACE);
+    status
 }
 
 /// Holds the exact registered host key for a workspace operation.
@@ -145,77 +261,95 @@ pub fn transfer_verified(
         Err(error) => return Err(error),
     }
 
-    let installed = match (source_ssh, target_ssh) {
-        (None, Some(access)) => {
-            let source = source.canonicalize()?;
-            let pinned = pin(access)?;
-            let mut receiver = remote(&pinned, Operation::Receive, target, Some(expected))?
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .spawn()?;
-            let sent = export_tree(
-                &source,
-                expected,
-                BufWriter::new(receiver.stdin.take().expect("piped workspace input")),
-            );
-            let reply = receiver.wait_with_output()?;
-            if reply.status.code() == Some(44) {
-                return Err(io::Error::from(io::ErrorKind::NotFound));
-            }
-            if let Err(error) = &sent {
-                if error.kind() == io::ErrorKind::InvalidData {
-                    return Err(conflict("The source workspace changed during transfer."));
+    let installed =
+        match (source_ssh, target_ssh) {
+            (None, Some(access)) => {
+                let source = source.canonicalize()?;
+                let pinned = pin(access)?;
+                let (receiver, receiver_stdin, stdout_drain, stderr_drain) =
+                    spawn_receiver_with_drains(remote(
+                        &pinned,
+                        Operation::Receive,
+                        target,
+                        Some(expected),
+                    )?)?;
+                let sent = export_tree(&source, expected, BufWriter::new(receiver_stdin));
+                let (status, stdout, stdout_truncated) =
+                    collect_receiver_reply(receiver, stdout_drain, stderr_drain)?;
+                if status.code() == Some(44) {
+                    return Err(io::Error::from(io::ErrorKind::NotFound));
                 }
-            }
-            check_status(reply.status)?;
-            sent?;
-            parse_version(&reply.stdout)?
-        }
-        (Some(access), None) => {
-            let target_parent = target.parent().ok_or_else(bad_request)?.canonicalize()?;
-            let target = target_parent.join(target.file_name().ok_or_else(bad_request)?);
-            let pinned = pin(access)?;
-            let mut sender = remote(&pinned, Operation::Send, source, Some(expected))?
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .spawn()?;
-            let installed = import_tree(
-                &target,
-                expected,
-                BufReader::new(sender.stdout.take().expect("piped workspace output")),
-            );
-            let status = sender.wait()?;
-            match installed {
-                Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
-                    check_status(status)?;
-                    return Err(io::Error::new(
-                        io::ErrorKind::BrokenPipe,
-                        "The SSH workspace stream ended early.",
-                    ));
+                if let Err(error) = &sent {
+                    if error.kind() == io::ErrorKind::InvalidData {
+                        return Err(conflict("The source workspace changed during transfer."));
+                    }
                 }
-                result => result?,
-            }
-        }
-        (Some(source_access), Some(target_access)) => {
-            let source_host = pin(source_access)?;
-            let target_host = pin(target_access)?;
-            let mut receiver = remote(&target_host, Operation::Receive, target, Some(expected))?;
-            let mut sender = remote(&source_host, Operation::Send, source, Some(expected))?
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .spawn()?;
-            let stream = sender.stdout.take().expect("piped workspace output");
-            let reply = receiver.stdin(stream).output();
-            let status = sender.wait()?;
-            let reply = reply?;
-            if !status.success() && reply.status.code() == Some(75) {
                 check_status(status)?;
+                sent?;
+                if stdout_truncated {
+                    return Err(conflict("The SSH workspace reply exceeded the size limit."));
+                }
+                parse_version(&stdout)?
             }
-            check_status(reply.status)?;
-            parse_version(&reply.stdout)?
-        }
-        (None, None) => unreachable!("mounted copy uses its own fast path"),
-    };
+            (Some(access), None) => {
+                let target_parent = target.parent().ok_or_else(bad_request)?.canonicalize()?;
+                let target = target_parent.join(target.file_name().ok_or_else(bad_request)?);
+                let pinned = pin(access)?;
+                let (sender, sender_stdout, stderr_drain) = spawn_sender_with_stderr_drain(
+                    remote(&pinned, Operation::Send, source, Some(expected))?,
+                )?;
+                let installed = import_tree(&target, expected, BufReader::new(sender_stdout));
+                let status = wait_sender_with_drain(sender, stderr_drain)?;
+                match installed {
+                    Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
+                        check_status(status)?;
+                        return Err(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            "The SSH workspace stream ended early.",
+                        ));
+                    }
+                    result => result?,
+                }
+            }
+            (Some(source_access), Some(target_access)) => {
+                let source_host = pin(source_access)?;
+                let target_host = pin(target_access)?;
+                let receiver = remote(&target_host, Operation::Receive, target, Some(expected))?;
+                let (mut sender, stream, sender_stderr) = spawn_sender_with_stderr_drain(remote(
+                    &source_host,
+                    Operation::Send,
+                    source,
+                    Some(expected),
+                )?)?;
+                let cap = StreamCapture::Bounded(HARD_READ_MAX_BYTES);
+                let reply = match run_command_bounded(
+                    receiver,
+                    StdinSource::Stdio(Stdio::from(stream)),
+                    cap,
+                    cap,
+                    None,
+                )
+                .map_err(BoundedRunError::into_io)
+                {
+                    Ok(reply) => reply,
+                    Err(err) => {
+                        sender.kill_and_reap();
+                        sender_stderr.finish_best_effort_by(Instant::now() + CHILD_REAP_GRACE);
+                        return Err(err);
+                    }
+                };
+                let status = wait_sender_with_drain(sender, sender_stderr)?;
+                if !status.success() && reply.status.code() == Some(75) {
+                    check_status(status)?;
+                }
+                check_status(reply.status)?;
+                if reply.stdout_truncated {
+                    return Err(conflict("The SSH workspace reply exceeded the size limit."));
+                }
+                parse_version(&reply.stdout)?
+            }
+            (None, None) => unreachable!("mounted copy uses its own fast path"),
+        };
     if &installed != expected {
         return Err(conflict(
             "The receiving node reported a different workspace version.",
@@ -234,16 +368,12 @@ pub fn stream_workspace_from(
         return export_tree(&source.canonicalize()?, expected, BufWriter::new(stream));
     };
     let pinned = pin(ssh)?;
-    let mut sender = remote(&pinned, Operation::Send, source, Some(expected))?
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .spawn()?;
-    let copied = io::copy(
-        &mut sender.stdout.take().expect("piped workspace output"),
-        &mut stream,
-    );
+    let (sender, mut sender_stdout, stderr_drain) =
+        spawn_sender_with_stderr_drain(remote(&pinned, Operation::Send, source, Some(expected))?)?;
+    let copied = io::copy(&mut sender_stdout, &mut stream);
+    drop(sender_stdout);
     drop(stream);
-    let status = sender.wait()?;
+    let status = wait_sender_with_drain(sender, stderr_drain)?;
     copied?;
     check_status(status)
 }
@@ -260,18 +390,18 @@ pub fn stream_workspace_to(
         return import_tree(&target, expected, BufReader::new(stream));
     };
     let pinned = pin(ssh)?;
-    let mut receiver = remote(&pinned, Operation::Receive, target, Some(expected))?
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()?;
-    let copied = io::copy(
-        &mut stream,
-        &mut receiver.stdin.take().expect("piped workspace input"),
-    );
-    let output = receiver.wait_with_output()?;
-    check_status(output.status)?;
+    let (receiver, mut receiver_stdin, stdout_drain, stderr_drain) =
+        spawn_receiver_with_drains(remote(&pinned, Operation::Receive, target, Some(expected))?)?;
+    let copied = io::copy(&mut stream, &mut receiver_stdin);
+    drop(receiver_stdin);
+    let (status, stdout, stdout_truncated) =
+        collect_receiver_reply(receiver, stdout_drain, stderr_drain)?;
+    check_status(status)?;
     copied?;
-    parse_version(&output.stdout)
+    if stdout_truncated {
+        return Err(conflict("The SSH workspace reply exceeded the size limit."));
+    }
+    parse_version(&stdout)
 }
 
 fn pin(access: &SshAccess) -> io::Result<PinnedHost> {
@@ -330,6 +460,21 @@ pub fn run_workspace_transport(arguments: Vec<String>) -> std::process::ExitCode
 }
 
 fn run_helper(arguments: Vec<String>) -> io::Result<()> {
+    let home = std::env::var_os("HOME");
+    run_helper_with_io(
+        arguments,
+        home.as_deref(),
+        io::stdin().lock(),
+        io::stdout().lock(),
+    )
+}
+
+fn run_helper_with_io(
+    arguments: Vec<String>,
+    home: Option<&OsStr>,
+    input: impl Read,
+    output: impl Write,
+) -> io::Result<()> {
     let decode = |arg: &str| STANDARD.decode(arg).map_err(|_| bad_request());
     let [op, path, remaining @ ..] = arguments.as_slice() else {
         return Err(bad_request());
@@ -340,8 +485,7 @@ fn run_helper(arguments: Vec<String>) -> io::Result<()> {
     if !root.is_absolute() {
         return Err(bad_request());
     }
-    let input = io::stdin().lock();
-    let mut output = BufWriter::new(io::stdout().lock());
+    let mut output = BufWriter::new(output);
     let version = match (op.as_slice(), remaining) {
         (b"version", []) => transport_tree_version(root)?,
         (b"read" | b"list", [request]) => {
@@ -367,17 +511,23 @@ fn run_helper(arguments: Vec<String>) -> io::Result<()> {
             import_tree(root, &expected, input)?
         }
         (b"mutate" | b"upload-file" | b"seal-mutation", [operand]) => {
-            let home = std::env::var_os("HOME")
+            let home = home
                 .filter(|home| Path::new(home).is_absolute())
                 .ok_or_else(|| {
                     io::Error::other("The SSH account has no absolute home directory.")
                 })?;
-            let directory = Path::new(&home).join(".tofu-workspace-mutations");
+            let directory = Path::new(home).join(".tofu-workspace-mutations");
             let operand = decode(operand)?;
             let receipt = if op == b"mutate" {
                 let request = serde_json::from_slice(&operand).map_err(|_| bad_request())?;
-                let operation =
-                    serde_json::from_reader(BufReader::new(input)).map_err(|_| bad_request())?;
+                let mut payload = Vec::new();
+                input
+                    .take(HARD_READ_MAX_BYTES as u64 + 1)
+                    .read_to_end(&mut payload)?;
+                if payload.len() > HARD_READ_MAX_BYTES {
+                    return Err(bad_request());
+                }
+                let operation = serde_json::from_slice(&payload).map_err(|_| bad_request())?;
                 apply_remote_mutation(&directory, root, &request, operation)
                     .map_err(io::Error::other)?
             } else if op == b"upload-file" {
@@ -488,5 +638,268 @@ mod tests {
                 .kind(),
             io::ErrorKind::InvalidData
         );
+    }
+
+    #[test]
+    fn run_helper_mutate_rejects_payload_exceeding_hard_read_max_bytes() {
+        use crate::workspace_file::HARD_READ_MAX_BYTES;
+        use crate::workspace_mutation::FileMutation;
+
+        const CHILD_ENV: &str = "TOFU_TEST_TRANSFER_MUTATE_CHILD";
+        const ROOT_ENV: &str = "TOFU_TEST_TRANSFER_MUTATE_ROOT";
+
+        if std::env::var_os(CHILD_ENV).is_some() {
+            let root = std::env::var(ROOT_ENV).unwrap();
+            let request = RemoteMutation {
+                ticket: MutationTicket {
+                    stream: "a".repeat(32),
+                    sequence: 1,
+                },
+                relative: "note.txt".into(),
+            };
+            let operand = serde_json::to_vec(&request).unwrap();
+            let err = run_helper(vec![
+                STANDARD.encode("mutate"),
+                STANDARD.encode(root),
+                STANDARD.encode(operand),
+            ])
+            .expect_err("oversized mutate JSON must be rejected");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let root = dir.path().join("root");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&root).unwrap();
+
+        let oversized = serde_json::to_vec(&FileMutation::Write {
+            content: "x".repeat(HARD_READ_MAX_BYTES + 128),
+            append: false,
+            overwrite: true,
+        })
+        .unwrap();
+        assert!(oversized.len() > HARD_READ_MAX_BYTES);
+
+        let module = module_path!().split_once("::").unwrap().1;
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .env(CHILD_ENV, "1")
+            .env(ROOT_ENV, &root)
+            .env("HOME", &home)
+            .args([
+                "--exact",
+                &format!(
+                    "{module}::run_helper_mutate_rejects_payload_exceeding_hard_read_max_bytes"
+                ),
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let writer = std::thread::spawn(move || {
+            let _ = stdin.write_all(&oversized);
+        });
+        let output = child.wait_with_output().unwrap();
+        let _ = writer.join();
+        assert!(
+            output.status.success(),
+            "mutate child failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!root.join("note.txt").exists());
+    }
+
+    #[test]
+    fn endpoint_version_times_out_and_reaps_hanging_ssh_child() {
+        use base64::engine::general_purpose::STANDARD_NO_PAD;
+        use sha2::{Digest, Sha256};
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Duration;
+
+        const CHILD_ENV: &str = "TOFU_TEST_TRANSFER_VERSION_TIMEOUT_CHILD";
+        const PID_ENV: &str = "TOFU_TEST_TRANSFER_VERSION_TIMEOUT_PID";
+        const PUBKEY_B64: &str =
+            "AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
+        if std::env::var_os(CHILD_ENV).is_some() {
+            let dir = tempfile::tempdir().unwrap();
+            let known = dir.path().join("known_hosts");
+            std::fs::write(&known, format!("hang.test ssh-ed25519 {PUBKEY_B64}\n")).unwrap();
+            let raw_key = STANDARD.decode(PUBKEY_B64).unwrap();
+            let fp = format!(
+                "SHA256:{}",
+                STANDARD_NO_PAD.encode(Sha256::digest(&raw_key))
+            );
+            let access = SshAccess {
+                host: "hang.test".into(),
+                port: 22,
+                user: "dev".into(),
+                known_hosts: known.to_string_lossy().into_owned(),
+                identity: None,
+                host_key_sha256: fp,
+                connect_timeout_s: 1,
+                proxy_jump: None,
+                control_persist_s: Some(0),
+            };
+            let err = endpoint_version(Path::new("/srv/ws"), Some(&access))
+                .expect_err("hanging endpoint_version must time out");
+            assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+            // Verify reaping BEFORE this child process exits (so PID 1 cannot
+            // mask an unreaped zombie).
+            let pid_file = std::env::var(PID_ENV).unwrap();
+            let raw_pid = std::fs::read_to_string(&pid_file).unwrap();
+            let pid =
+                rustix::process::Pid::from_raw(raw_pid.trim().parse::<i32>().unwrap()).unwrap();
+            assert_eq!(
+                rustix::process::test_kill_process(pid),
+                Err(rustix::io::Errno::SRCH),
+                "hanging ssh child pid {} was not killed and reaped",
+                pid.as_raw_nonzero()
+            );
+            return;
+        }
+
+        let shim_dir = tempfile::tempdir().unwrap();
+        let pid_file = shim_dir.path().join("hang.pid");
+        let shim = shim_dir.path().join("ssh");
+        std::fs::write(
+            &shim,
+            format!(
+                "#!/bin/sh\necho $$ > '{}'\nexec sleep 30\n",
+                pid_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let mut paths = vec![shim_dir.path().to_path_buf()];
+        paths.extend(std::env::split_paths(
+            &std::env::var_os("PATH").unwrap_or_default(),
+        ));
+        let module = module_path!().split_once("::").unwrap().1;
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .env(CHILD_ENV, "1")
+            .env(PID_ENV, &pid_file)
+            .env("PATH", std::env::join_paths(paths).unwrap())
+            .args([
+                "--exact",
+                &format!("{module}::endpoint_version_times_out_and_reaps_hanging_ssh_child"),
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break Some(status);
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Ok(raw) = std::fs::read_to_string(&pid_file) {
+                    if let Ok(pid) = raw.trim().parse::<i32>() {
+                        if let Some(pid) = rustix::process::Pid::from_raw(pid) {
+                            let _ =
+                                rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+                        }
+                    }
+                }
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let status = status.expect("endpoint_version hung past connect_timeout_s");
+        assert!(status.success(), "child test exited with {status}");
+    }
+
+    #[test]
+    fn run_helper_mutate_enforces_exact_hard_read_max_bytes_boundary() {
+        use crate::workspace_mutation::FileMutation;
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let root = dir.path().join("root");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&root).unwrap();
+
+        let make_args = |sequence: u64, relative: &str| {
+            let request = RemoteMutation {
+                ticket: MutationTicket {
+                    stream: "b".repeat(32),
+                    sequence,
+                },
+                relative: relative.into(),
+            };
+            vec![
+                STANDARD.encode("mutate"),
+                STANDARD.encode(root.to_string_lossy().as_bytes()),
+                STANDARD.encode(serde_json::to_vec(&request).unwrap()),
+            ]
+        };
+
+        // Valid JSON padded with whitespace to HARD_READ_MAX_BYTES + 1 is rejected.
+        let mut padded = serde_json::to_vec(&FileMutation::Write {
+            content: "hi".into(),
+            append: false,
+            overwrite: true,
+        })
+        .unwrap();
+        padded.resize(HARD_READ_MAX_BYTES + 1, b' ');
+        let mut out = Vec::new();
+        let err = run_helper_with_io(
+            make_args(1, "padded.txt"),
+            Some(home.as_os_str()),
+            padded.as_slice(),
+            &mut out,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(!root.join("padded.txt").exists());
+
+        // Exact HARD_READ_MAX_BYTES payload is accepted.
+        padded.truncate(HARD_READ_MAX_BYTES);
+        let mut out = Vec::new();
+        run_helper_with_io(
+            make_args(2, "exact.txt"),
+            Some(home.as_os_str()),
+            padded.as_slice(),
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(root.join("exact.txt")).unwrap(), b"hi");
+    }
+
+    #[test]
+    fn run_version_command_rejects_oversized_stdout_and_receiver_drains_concurrently() {
+        let kib = (HARD_READ_MAX_BYTES / 1024) + 16;
+        let mut cmd = Command::new("sh");
+        cmd.args([
+            "-c",
+            &format!("dd if=/dev/zero bs=1024 count={kib} 2>/dev/null"),
+        ]);
+        let err = run_version_command(cmd, Duration::from_secs(5)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        // Receiver emits 128 KiB to stdout and stderr before reading 512 KiB stdin:
+        // concurrent PipeDrain avoids deadlock and reports truncation only when over cap.
+        let mut receiver_cmd = Command::new("sh");
+        receiver_cmd.args([
+            "-c",
+            "dd if=/dev/zero bs=1024 count=128 2>/dev/null; dd if=/dev/zero bs=1024 count=128 >&2 2>/dev/null; cat >/dev/null",
+        ]);
+        let (receiver, mut stdin, stdout_drain, stderr_drain) =
+            spawn_receiver_with_drains(receiver_cmd).unwrap();
+        stdin.write_all(&vec![b'm'; 512 * 1024]).unwrap();
+        drop(stdin);
+        let (status, stdout, truncated) =
+            collect_receiver_reply(receiver, stdout_drain, stderr_drain).unwrap();
+        assert!(status.success());
+        assert_eq!(stdout.len(), 128 * 1024);
+        assert!(!truncated);
     }
 }

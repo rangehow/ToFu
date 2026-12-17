@@ -270,6 +270,7 @@ impl Server {
     fn route_post(self: &Arc<Self>, request: &Request) -> (u16, Value) {
         if ![
             "/start",
+            "/start-prepared",
             "/stop",
             "/restart",
             "/reload",
@@ -358,6 +359,24 @@ impl Server {
                 &source("http"),
                 true,
             )),
+            "/start-prepared" => {
+                let Some(binding) = body
+                    .get("storageBindingSha256")
+                    .and_then(Value::as_str)
+                    .filter(|binding| crate::certification::is_sha256(binding))
+                else {
+                    return (
+                        400,
+                        json!({"ok": false, "message": "storageBindingSha256 must be a SHA-256 digest"}),
+                    );
+                };
+                status_of(manager.start_installation(
+                    body.get("serverArgs").filter(|v| !v.is_null()),
+                    body.get("serverEnv").filter(|v| !v.is_null()),
+                    &source("http"),
+                    binding,
+                ))
+            }
             "/restart" => {
                 // The trigger holds while live attempts are registered: a
                 // landing-driven deploy must not silently discard a working

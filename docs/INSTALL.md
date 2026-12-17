@@ -118,7 +118,11 @@ starts the native SQL Sidecar for selected local SQLite deployments and opens
 the existing database at the configured data root. Setting
 `TOFU_STORAGE_CONNECTION_FILE` selects an existing authority. The installer
 skips local engine preparation and initialization, then uses `tofu ctl start`
-and the runtime healthcheck to verify launch. A positive `tofu ctl start --wait`
+and the runtime healthcheck to verify launch. On an installer launch, the
+manager verifies a digest of the prepared data directory and authority
+selection before starting or accepting an existing worker. Configure the
+selected authority in the project's `.env` when the installer and supervisor
+run in different environments. A positive `tofu ctl start --wait`
 waits for application readiness and for the same worker to report storage
 ready. A timed-out JSON reply carries `ok: false`, the application readiness,
 and the last reported storage state and error. The manager waits for a local

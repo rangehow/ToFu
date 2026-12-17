@@ -1,5 +1,6 @@
 //! Public lifecycle operations (`start`, `stop`, `restart`, `status`) and worker termination.
 
+use super::storage_selection::{installation_binding, select_storage, StorageSelection};
 use super::{
     env_from_value, env_value, merge, obj, value_text, Inner, LifecycleManager, Prepared,
     DEFAULT_WORKER_SHUTDOWN_HARD_SECS, RESTART_IN_PROGRESS, WORKER_TERMINATE_TIMEOUT_MARGIN,
@@ -11,12 +12,27 @@ use crate::lockstatus::port_accepts;
 use crate::mlog;
 use crate::preparation::{self, Parts};
 use crate::procfs::{self, hostname};
-use crate::resource_policy::persistent_data_path;
+use crate::resource_policy::{persistent_data_path, Composition};
 use crate::server_binary;
 use crate::timing::{now, sleep, Deadline};
 use serde_json::{json, Value};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
+
+#[derive(Default)]
+pub(super) struct StartPreparation<'a> {
+    pub(super) prepared: Option<Prepared>,
+    pub(super) installation_binding: Option<&'a str>,
+}
+
+struct BoundInstallLaunch {
+    composition: Composition,
+    selection: StorageSelection,
+    data_directory: PathBuf,
+}
+
+const INSTALL_STORAGE_MISMATCH: &str =
+    "storage selection differs from the source installation; use the same project storage settings for preparation and launch";
 
 /// The identity of a restart this manager is performing.
 ///
@@ -81,7 +97,35 @@ impl LifecycleManager {
         explicit: bool,
     ) -> Object {
         let mut s = self.lock();
-        self.start_locked(&mut s, server_args, server_env, source, explicit, None)
+        self.start_locked(
+            &mut s,
+            server_args,
+            server_env,
+            source,
+            explicit,
+            StartPreparation::default(),
+        )
+    }
+
+    pub(crate) fn start_installation(
+        &self,
+        server_args: Option<&Value>,
+        server_env: Option<&Value>,
+        source: &str,
+        installation_binding: &str,
+    ) -> Object {
+        let mut s = self.lock();
+        self.start_locked(
+            &mut s,
+            server_args,
+            server_env,
+            source,
+            true,
+            StartPreparation {
+                prepared: None,
+                installation_binding: Some(installation_binding),
+            },
+        )
     }
 
     pub(super) fn start_locked(
@@ -91,8 +135,9 @@ impl LifecycleManager {
         server_env: Option<&Value>,
         source: &str,
         explicit: bool,
-        mut prepared: Option<Prepared>,
+        preparation: StartPreparation<'_>,
     ) -> Object {
+        let mut prepared = preparation.prepared;
         if server_args.is_some_and(|args| !args.is_array()) {
             return obj(json!({"ok": false, "message": "serverArgs must be a JSON array"}));
         }
@@ -105,6 +150,23 @@ impl LifecycleManager {
             return obj(json!({"ok": false, "message": environment_error}));
         }
         let status = self.lock_status(s);
+        let mut bound_install = None;
+        if let Some(expected) = preparation.installation_binding {
+            if status.truthy("running") || Self::launcher_is_alive(s) {
+                let worker = Self::worker(s);
+                let locked_worker_matches =
+                    !status.truthy("running") || worker.get("pid") == status.get("pid");
+                if !locked_worker_matches || !self.worker_matches_installation(s, &worker, expected)
+                {
+                    return obj(json!({"ok": false, "message": INSTALL_STORAGE_MISMATCH}));
+                }
+            } else {
+                match self.bind_install_launch(&forwarded, self.port(s), expected) {
+                    Ok(launch) => bound_install = Some(launch),
+                    Err(error) => return obj(json!({"ok": false, "message": error})),
+                }
+            }
+        }
         if status.truthy("running") {
             let identity_error = self.identity_error(s, &status);
             if identity_error.is_none() {
@@ -173,7 +235,9 @@ impl LifecycleManager {
         if server_args.is_some() || server_env.is_some() {
             self.refresh_port(s);
         }
-        let launch_data_dir = if let Some(prepared) = &prepared {
+        let launch_data_dir = if let Some(launch) = &bound_install {
+            launch.data_directory.clone()
+        } else if let Some(prepared) = &prepared {
             persistent_data_path(&self.project, &prepared.environment)
         } else if explicit || server_env.is_some() {
             crate::datapaths::storage_data_directory(&self.project, &Self::server_env(s))
@@ -217,7 +281,15 @@ impl LifecycleManager {
         }
         Self::remember_replacement_data_directory(s, &launch_data_dir);
         let expected = Self::storage_selection_for_recovery(s);
-        let (selection, composition) = if let Some(launch) = &mut prepared {
+        let (selection, composition) = if let Some(mut launch) = bound_install {
+            if !forwarded.contains_key("PORT") {
+                launch
+                    .composition
+                    .environment
+                    .insert("PORT".into(), self.port(s).to_string());
+            }
+            (Ok(launch.selection), Some(launch.composition))
+        } else if let Some(launch) = &mut prepared {
             (
                 self.prepare_storage_selection(&mut launch.environment, expected),
                 None,
@@ -257,6 +329,25 @@ impl LifecycleManager {
         }
         let prepare_engine = explicit && prepared.is_none();
         self.spawn_with_composition(s, source, prepared, explicit, prepare_engine, composition)
+    }
+
+    fn bind_install_launch(
+        &self,
+        forwarded: &Env,
+        port: u16,
+        expected: &str,
+    ) -> Result<BoundInstallLaunch, String> {
+        let mut composition = self.composition(forwarded, port)?;
+        let data_directory = persistent_data_path(&self.project, &composition.environment);
+        let selection = select_storage(&self.project, &mut composition.environment)?;
+        if installation_binding(&data_directory, &selection.fingerprint) != expected {
+            return Err(INSTALL_STORAGE_MISMATCH.into());
+        }
+        Ok(BoundInstallLaunch {
+            composition,
+            selection,
+            data_directory,
+        })
     }
 
     fn set_server_environment(s: &mut Inner, project: Env, forwarded: &Env) {
@@ -1080,7 +1171,10 @@ impl LifecycleManager {
             Some(&env),
             source,
             true,
-            Some(prepared),
+            StartPreparation {
+                prepared: Some(prepared),
+                ..StartPreparation::default()
+            },
         );
         let outcome = self.settle_restart_start_outcome(&mut s, &result);
         let elapsed = started.elapsed().as_secs_f64();

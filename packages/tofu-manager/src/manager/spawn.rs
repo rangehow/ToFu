@@ -441,6 +441,7 @@ impl LifecycleManager {
 mod tests {
     use super::*;
     use crate::envpolicy::Env;
+    use crate::manager::lifecycle_ops::StartPreparation;
     use crate::server_binary::PreparedServer;
     use std::fs::OpenOptions;
     use std::path::PathBuf;
@@ -449,6 +450,38 @@ mod tests {
     struct ScratchManager {
         dir: PathBuf,
         mgr: Arc<LifecycleManager>,
+    }
+
+    #[test]
+    fn installer_storage_mismatch_leaves_the_supervisor_stopped() {
+        let fx = ScratchManager::new("installer-storage-mismatch");
+        std::fs::write(
+            fx.dir.join(".env"),
+            "TOFU_DATA_LAYOUT=intree\nTOFU_STORAGE_CONNECTION_FILE=manager.json\n",
+        )
+        .unwrap();
+        let before = fx.mgr.state_snapshot();
+        for (data, connection) in [
+            (fx.dir.join("data"), "installer.json"),
+            (fx.dir.join("separate/data"), "manager.json"),
+        ] {
+            let mut installer = Env::from([
+                ("TOFU_DATA_DIR".into(), data.to_string_lossy().into_owned()),
+                ("TOFU_STORAGE_CONNECTION_FILE".into(), connection.into()),
+            ]);
+            let binding = crate::manager::bind_install_storage(&fx.dir, &mut installer).unwrap();
+            let result = fx.mgr.start_installation(
+                Some(&json!(["--port", "15642"])),
+                Some(&json!({"TOFU_DATA_DIR": fx.dir.join("data")})),
+                "source-install",
+                &binding,
+            );
+            assert_eq!(result["ok"], false);
+            assert!(result
+                .str_of("message")
+                .contains("storage selection differs"));
+            assert_eq!(fx.mgr.state_snapshot(), before);
+        }
     }
 
     impl ScratchManager {
@@ -762,9 +795,17 @@ mod tests {
             )),
             runtime: None,
         };
-        let start = fx
-            .mgr
-            .start_locked(&mut s, None, None, "manual-start", true, Some(prepared));
+        let start = fx.mgr.start_locked(
+            &mut s,
+            None,
+            None,
+            "manual-start",
+            true,
+            StartPreparation {
+                prepared: Some(prepared),
+                ..StartPreparation::default()
+            },
+        );
         assert!(start.i64_of("launcherPid").is_some(), "{start:?}");
         assert!(!start.truthy("waitingForMaintenance"), "{start:?}");
         assert_eq!(fx.mgr.storage.record()["state"], "stopped");

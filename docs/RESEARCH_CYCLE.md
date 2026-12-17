@@ -1586,6 +1586,13 @@ a successful retry. Keeping only successful attempts would select results by
 execution status. Failed attempts grant no evidence or artifact references.
 Setup failures without scientific results allow an ordinary retry.
 
+Failed commands can leave a scientific result inside a shell transcript or
+behind an error prefix. Capture and replay inspect stdout separately from the
+command header, stderr and exit trailer. A damaged report with a scientific
+field is retained as incomplete even when the field falls beyond the saved
+log preview. Ignoring a failed JSON parse would let a retry hide that result.
+Historical receipts can expose only the bytes actually retained.
+
 Audit version 9 applies the closed objects in the
 [`scientificObservations` contract](../contracts/research_program_v1.schema.json)
 to generated and directly reported comparisons. Extra fields inside a

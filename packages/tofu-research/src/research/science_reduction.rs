@@ -3,13 +3,45 @@
 
 use crate::error::{ResearchError, ResearchResult};
 use crate::json_util::{as_exact_i64, canonical_digest, is_hex64};
-use crate::research::execution_observation::receipt_execution_status;
+use crate::research::execution_observation::{
+    command_stdout, error_body, receipt_execution_status,
+};
 use crate::research::observation_audit::{
     decode_observation_json, verify_observations, AUDIT_VERSION, CHECKS,
 };
 use crate::research::program::{dependency_digests, normalize_run_evidence};
 use serde_json::{json, Map, Value};
 use std::collections::HashSet;
+
+const MARKERS: [&str; 2] = ["\"scientific_observations\"", "\"scientific_outcome\""];
+
+pub(super) fn failed_scientific_marker(raw: &str) -> bool {
+    // Error messages may quote field names or return them as option values.
+    // Require the position of an object key, including a truncated final key.
+    MARKERS.iter().any(|key| {
+        raw.match_indices(*key).any(|(start, field)| {
+            raw[..start].trim_end().ends_with(['{', ','])
+                || raw[start + field.len()..].trim_start().starts_with(':')
+        })
+    })
+}
+
+/// A failed attempt can invalidate a verdict, never establish one. Unwrap old
+/// previews as well as current command output before checking malformed JSON.
+pub(super) fn failed_observation_body<'a>(
+    raw: &'a str,
+    display_command: Option<&str>,
+) -> Option<&'a str> {
+    let text = raw.trim_start();
+    let text = error_body(text).unwrap_or(text);
+    let body = command_stdout(text, display_command)
+        .unwrap_or(text)
+        .trim_start();
+    let body = error_body(body).unwrap_or(body);
+    // A log preamble may precede a damaged report. Bare field names in
+    // ordinary setup diagnostics have no measurement object.
+    body.contains('{').then_some(body)
+}
 
 #[derive(Debug, Clone)]
 pub struct ScientificReceiptReducer {
@@ -78,21 +110,28 @@ impl ScientificReceiptReducer {
             .filter(|s| !s.is_empty())
             .or_else(|| robj.get("result_excerpt").and_then(Value::as_str))
             .unwrap_or("");
-        let marked =
-            raw.contains("\"scientific_observations\"") || raw.contains("\"scientific_outcome\"");
         let incomplete = robj.get("observation_incomplete").and_then(Value::as_bool) == Some(true);
         let failed = state == "failed";
-        if failed {
-            // Setup diagnostics may quote field names. Only structured output
-            // or the capture-time incomplete marker can carry a measurement.
-            if !self.numeric_rule || (!incomplete && !raw.trim_start().starts_with(['{', '['])) {
+        let raw = if failed {
+            if !self.numeric_rule {
                 return;
+            }
+            match failed_observation_body(raw, None) {
+                Some(body) => body,
+                None if incomplete => raw,
+                None => return,
             }
         } else if status == "done" {
             self.observed_receipts += 1;
+            raw
         } else {
             return;
-        }
+        };
+        let marked = if failed {
+            failed_scientific_marker(raw)
+        } else {
+            MARKERS.iter().any(|key| raw.contains(*key))
+        };
 
         let payload: Value = if incomplete {
             match loaded_original {
@@ -444,6 +483,48 @@ mod tests {
         assert_eq!(outcome(&run), "supported");
         run["receipt_evidence"]["audit_version"] = json!(AUDIT_VERSION + 1);
         assert!(!authoritative(&run));
+    }
+
+    #[test]
+    fn audit_v9_replays_failed_wrapped_measurements_without_trusting_command_or_stderr() {
+        let (protocol, _, good) = sample_protocol_and_observation(&[0.9, 0.91], &[0.7, 0.72], "r1");
+        for (raw, expected) in [
+            (
+                "$ train\n{\"scientific_outcome\":\"refuted\"}\n[exit code: 1]",
+                false,
+            ),
+            ("$ train\n{\"scientific_outcome\":\"refuted\"", false),
+            (r#"ERROR: {"scientific_outcome":"refuted"}"#, false),
+            (
+                r#"MCP tool error: {"scientific_\u006futcome":"refuted"}"#,
+                false,
+            ),
+            (r#"error: unknown option "scientific_outcome""#, true),
+            (r#"[setup] unknown option "scientific_outcome""#, true),
+            (r#"error: {"option":"scientific_outcome"}"#, true),
+            (
+                "$ train '{\"scientific_outcome\":null}'\nsetup failed\n[exit code: 1]",
+                true,
+            ),
+            (
+                "$ train\nsetup failed\n[stderr]\n{\"scientific_outcome\":null}\n[exit code: 1]",
+                true,
+            ),
+        ] {
+            let failed = json!({
+                "tool":"run_command", "status":"error", "result_digest":"a".repeat(64),
+                "result_excerpt":raw,
+            });
+            let report = reduce_scientific_receipts(
+                &[failed, good.clone()],
+                "supported",
+                protocol.clone(),
+                vec!["r1".into()],
+                None,
+            );
+            assert_eq!(report["outcome_consistent"], expected, "{raw}");
+            assert_eq!(report["observed_receipts"], 1);
+        }
     }
 
     #[test]

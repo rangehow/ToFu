@@ -5,6 +5,44 @@ use crate::error::{ResearchError, ResearchResult};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 
+/// Read the producer's stdout only. Older receipts retain the command's display
+/// header but lack a separate copy of the command text.
+pub(super) fn command_stdout<'a>(
+    content: &'a str,
+    display_command: Option<&str>,
+) -> Option<&'a str> {
+    let command = content.strip_prefix("$ ")?;
+    let mut body = match display_command {
+        Some(display) => command.strip_prefix(display)?.strip_prefix('\n')?,
+        None => command.split_once('\n')?.1,
+    };
+    if let Some((stdout, _)) = body.rsplit_once("\n[exit code: ") {
+        body = stdout;
+    }
+    if let Some((stdout, _)) = body.split_once("\n[stderr]\n") {
+        body = stdout;
+    }
+    Some(body)
+}
+
+pub(super) fn error_body(content: &str) -> Option<&str> {
+    [
+        "error:",
+        "error ",
+        "mcp tool error:",
+        "unknown tool:",
+        "failed:",
+        "failure:",
+    ]
+    .iter()
+    .find_map(|prefix| {
+        content
+            .get(..prefix.len())?
+            .eq_ignore_ascii_case(prefix)
+            .then(|| content[prefix.len()..].trim_start())
+    })
+}
+
 pub fn map_raw_state(raw: &str) -> Option<&'static str> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "planned" => Some("planned"),

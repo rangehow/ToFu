@@ -1,16 +1,32 @@
-//! Shared pure-`std` local filesystem mount confinement policy.
+//! Shared local filesystem mount confinement policy and descriptor-confined I/O.
 //!
 //! Single authority reused by the HTTP Resource Hub routes (`tofu-front-host`)
 //! and the resident engine's resource tools (`tofu-core-rs`) so mount-root
 //! validation, protected server directory overlap checks (`config`, `data`,
-//! `logs`, `uploads`), and enterprise `TOFU_TENANT_MOUNTS_ROOT` default-deny
-//! confinement cannot drift.
+//! `logs`, `uploads`), enterprise `TOFU_TENANT_MOUNTS_ROOT` default-deny
+//! confinement, and descriptor-confined directory/file operations (Unix
+//! `openat`/`statat`/`fstat`/`O_NOFOLLOW`/`O_NONBLOCK` via `rustix`, with
+//! `symlink_metadata` fallback on `#[cfg(not(unix))]`) cannot drift.
 
-use std::ffi::OsString;
+#[cfg(unix)]
+use rustix::fs::{
+    fchmod, fcntl_getfl, fcntl_setfl, fstat, mkdirat, open, openat, renameat, statat, unlinkat,
+    AtFlags, Dir, FileType, Mode, OFlags,
+};
+#[cfg(unix)]
+use rustix::io::Errno;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
-use std::fs;
-use std::io;
+#[cfg(not(unix))]
+use std::fs::OpenOptions;
+use std::fs::{self, File};
+use std::io::{self, Write as _};
+#[cfg(unix)]
+use std::os::fd::OwnedFd;
+#[cfg(unix)]
+use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Environment variable naming the root directory under which multi-tenant
 /// callers may mount host-local paths (`<root>/<tenant_id>/u<owner_user_id>`).
@@ -23,6 +39,10 @@ pub const MOUNT_FORBIDDEN_MULTITENANT_MSG: &str =
 pub const MOUNT_INVALID_TENANT_MSG: &str = "Invalid tenant scope for local filesystem mount.";
 pub const MOUNT_MULTITENANT_DISABLED_MSG: &str =
     "Host-local filesystem mounts are disabled in multi-tenant deployments unless confined under TOFU_TENANT_MOUNTS_ROOT.";
+pub const SYMLINK_FORBIDDEN_MSG: &str =
+    "Symlink traversal is not permitted inside mounted directories.";
+pub const NON_REGULAR_FILE_MSG: &str =
+    "Only regular files can be accessed inside mounted directories.";
 
 /// Outcome of validating a candidate local mount root against tenant and
 /// protected-server-directory policy before opening it.
@@ -406,6 +426,843 @@ where
     out
 }
 
+static CONFINED_TMP_NONCE: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(unix)]
+const DIR_OFLAGS: OFlags = OFlags::RDONLY
+    .union(OFlags::DIRECTORY)
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::CLOEXEC)
+    .union(OFlags::NONBLOCK);
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const ANCESTOR_DIR_OFLAGS: OFlags = OFlags::PATH
+    .union(OFlags::DIRECTORY)
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::CLOEXEC);
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+const ANCESTOR_DIR_OFLAGS: OFlags = DIR_OFLAGS;
+
+/// Typed error for descriptor-confined local mount operations.
+#[derive(Debug)]
+pub enum ConfinedFsError {
+    Escaped(&'static str),
+    NotFound,
+    NotADirectory,
+    IsADirectory,
+    Io(io::Error),
+}
+
+impl fmt::Display for ConfinedFsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Escaped(msg) => f.write_str(msg),
+            Self::NotFound => f.write_str("No such file or directory."),
+            Self::NotADirectory => f.write_str("Not a directory."),
+            Self::IsADirectory => f.write_str("Is a directory."),
+            Self::Io(err) => fmt::Display::fmt(err, f),
+        }
+    }
+}
+
+impl std::error::Error for ConfinedFsError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+/// File type accepted by confined mount operations (symlinks and special files
+/// such as FIFOs, sockets, and devices are always rejected).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConfinedEntryKind {
+    Directory,
+    RegularFile,
+}
+
+/// Non-following metadata for an entry inside a [`ConfinedDir`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConfinedMetadata {
+    pub kind: ConfinedEntryKind,
+    pub size_bytes: u64,
+}
+
+/// One regular file or subdirectory observed by [`ConfinedDir::read_dir`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConfinedDirEntry {
+    pub name: OsString,
+    pub kind: ConfinedEntryKind,
+    pub size_bytes: u64,
+}
+
+/// Parse a mount-relative path into validated single normal path segments,
+/// rejecting NUL bytes, `..`, and non-normal components (such as Windows prefixes).
+pub fn parse_confined_segments(raw_rel: &str) -> Result<Vec<String>, ConfinedFsError> {
+    let trimmed = raw_rel.trim();
+    if trimmed.contains('\0') {
+        return Err(ConfinedFsError::Escaped("Path contains invalid null byte."));
+    }
+    if trimmed.is_empty() || trimmed == "." || trimmed == "/" {
+        return Ok(Vec::new());
+    }
+    let rel_str = trimmed.trim_start_matches(['/', '\\']);
+    let mut segments = Vec::new();
+    for piece in rel_str.split(['/', '\\']) {
+        if piece.is_empty() || piece == "." {
+            continue;
+        }
+        validate_segment(OsStr::new(piece))?;
+        segments.push(piece.to_owned());
+    }
+    Ok(segments)
+}
+
+fn validate_segment(name: &OsStr) -> Result<(), ConfinedFsError> {
+    if name.is_empty() || name == "." || name == ".." {
+        return Err(ConfinedFsError::Escaped(
+            "Path escapes mounted directory root.",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        let bytes = name.as_bytes();
+        if bytes.contains(&0) {
+            return Err(ConfinedFsError::Escaped("Path contains invalid null byte."));
+        }
+        if bytes.contains(&b'/') || bytes.contains(&b'\\') {
+            return Err(ConfinedFsError::Escaped(
+                "Path escapes mounted directory root.",
+            ));
+        }
+    }
+    #[cfg(not(unix))]
+    if let Some(text) = name.to_str() {
+        if text.contains('\0') {
+            return Err(ConfinedFsError::Escaped("Path contains invalid null byte."));
+        }
+        if text.contains('/') || text.contains('\\') {
+            return Err(ConfinedFsError::Escaped(
+                "Path escapes mounted directory root.",
+            ));
+        }
+    }
+    let mut comps = Path::new(name).components();
+    match (comps.next(), comps.next()) {
+        (Some(Component::Normal(_)), None) => Ok(()),
+        _ => Err(ConfinedFsError::Escaped(
+            "Path escapes mounted directory root.",
+        )),
+    }
+}
+
+fn next_temp_name(leaf: &OsStr) -> String {
+    let pid = std::process::id();
+    loop {
+        let nonce = CONFINED_TMP_NONCE.fetch_add(1, Ordering::Relaxed);
+        let candidate = format!(".tofu-mount-tmp.{pid}.{nonce}");
+        if OsStr::new(&candidate) != leaf {
+            return candidate;
+        }
+    }
+}
+
+/// Pinned local directory handle that confines every descendant lookup, stat,
+/// read, atomic write, and directory creation beneath the opened mount root.
+///
+/// On Unix, wraps an `OwnedFd` and performs component-by-component `*at` calls
+/// with `O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK` and `AT_SYMLINK_NOFOLLOW`.
+/// On non-Unix targets, falls back to `fs::symlink_metadata` checks.
+#[derive(Debug)]
+pub struct ConfinedDir {
+    #[cfg(unix)]
+    fd: OwnedFd,
+    #[cfg(not(unix))]
+    path: PathBuf,
+}
+
+#[cfg(unix)]
+struct UnixEntryInfo {
+    meta: ConfinedMetadata,
+    mode: Mode,
+}
+
+#[cfg(unix)]
+fn classify_root_open_err(path: &Path, err: Errno) -> ConfinedFsError {
+    match err {
+        Errno::NOENT => ConfinedFsError::NotFound,
+        Errno::LOOP => ConfinedFsError::Escaped(SYMLINK_FORBIDDEN_MSG),
+        Errno::NOTDIR => match fs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                ConfinedFsError::Escaped(SYMLINK_FORBIDDEN_MSG)
+            }
+            Ok(_) => ConfinedFsError::NotADirectory,
+            Err(io_err) if io_err.kind() == io::ErrorKind::NotFound => ConfinedFsError::NotFound,
+            Err(io_err) => ConfinedFsError::Io(io_err),
+        },
+        other => ConfinedFsError::Io(other.into()),
+    }
+}
+
+#[cfg(unix)]
+fn classify_dir_open_err(parent: &OwnedFd, name: &OsStr, err: Errno) -> ConfinedFsError {
+    match err {
+        Errno::NOENT => ConfinedFsError::NotFound,
+        Errno::LOOP => ConfinedFsError::Escaped(SYMLINK_FORBIDDEN_MSG),
+        Errno::NOTDIR => match statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(st) if FileType::from_raw_mode(st.st_mode) == FileType::Symlink => {
+                ConfinedFsError::Escaped(SYMLINK_FORBIDDEN_MSG)
+            }
+            Ok(_) => ConfinedFsError::NotADirectory,
+            Err(Errno::NOENT) => ConfinedFsError::NotFound,
+            Err(stat_err) => ConfinedFsError::Io(stat_err.into()),
+        },
+        other => match statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(st) if FileType::from_raw_mode(st.st_mode) == FileType::Symlink => {
+                ConfinedFsError::Escaped(SYMLINK_FORBIDDEN_MSG)
+            }
+            _ => ConfinedFsError::Io(other.into()),
+        },
+    }
+}
+
+#[cfg(unix)]
+fn classify_file_open_err(parent: &OwnedFd, name: &OsStr, err: Errno) -> ConfinedFsError {
+    match err {
+        Errno::NOENT => ConfinedFsError::NotFound,
+        Errno::LOOP => ConfinedFsError::Escaped(SYMLINK_FORBIDDEN_MSG),
+        Errno::ISDIR => ConfinedFsError::IsADirectory,
+        Errno::NXIO => ConfinedFsError::Escaped(NON_REGULAR_FILE_MSG),
+        Errno::NOTDIR => classify_dir_open_err(parent, name, err),
+        other => match statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(st) if FileType::from_raw_mode(st.st_mode) == FileType::Symlink => {
+                ConfinedFsError::Escaped(SYMLINK_FORBIDDEN_MSG)
+            }
+            Ok(st)
+                if !matches!(
+                    FileType::from_raw_mode(st.st_mode),
+                    FileType::RegularFile | FileType::Directory
+                ) =>
+            {
+                ConfinedFsError::Escaped(NON_REGULAR_FILE_MSG)
+            }
+            _ => ConfinedFsError::Io(other.into()),
+        },
+    }
+}
+
+#[cfg(unix)]
+fn inspect_unix_entry(parent: &OwnedFd, name: &OsStr) -> Result<UnixEntryInfo, ConfinedFsError> {
+    let st = statat(parent, name, AtFlags::SYMLINK_NOFOLLOW).map_err(|err| match err {
+        Errno::NOENT => ConfinedFsError::NotFound,
+        Errno::NOTDIR => ConfinedFsError::NotADirectory,
+        Errno::LOOP => ConfinedFsError::Escaped(SYMLINK_FORBIDDEN_MSG),
+        other => ConfinedFsError::Io(other.into()),
+    })?;
+    let size_bytes = u64::try_from(st.st_size).unwrap_or(0);
+    let kind = match FileType::from_raw_mode(st.st_mode) {
+        FileType::Directory => ConfinedEntryKind::Directory,
+        FileType::RegularFile => ConfinedEntryKind::RegularFile,
+        FileType::Symlink => return Err(ConfinedFsError::Escaped(SYMLINK_FORBIDDEN_MSG)),
+        _ => return Err(ConfinedFsError::Escaped(NON_REGULAR_FILE_MSG)),
+    };
+    Ok(UnixEntryInfo {
+        meta: ConfinedMetadata { kind, size_bytes },
+        // Preserve ordinary rwx bits only; never carry setuid/setgid/sticky bits.
+        mode: Mode::from_bits_truncate(st.st_mode & 0o777),
+    })
+}
+
+#[cfg(unix)]
+fn clear_nonblock(file: &File) -> io::Result<()> {
+    let flags = fcntl_getfl(file).map_err(io::Error::from)?;
+    if flags.contains(OFlags::NONBLOCK) {
+        fcntl_setfl(file, flags.difference(OFlags::NONBLOCK)).map_err(io::Error::from)?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+struct StagedTempFile<'a> {
+    dir: &'a OwnedFd,
+    name: String,
+    published: bool,
+}
+
+#[cfg(unix)]
+impl Drop for StagedTempFile<'_> {
+    fn drop(&mut self) {
+        if !self.published {
+            let _ = unlinkat(self.dir, &self.name, AtFlags::empty());
+        }
+    }
+}
+
+#[cfg(not(unix))]
+struct StagedTempFile {
+    path: PathBuf,
+    published: bool,
+}
+
+#[cfg(not(unix))]
+impl Drop for StagedTempFile {
+    fn drop(&mut self) {
+        if !self.published {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn inspect_std_entry(path: &Path) -> Result<ConfinedMetadata, ConfinedFsError> {
+    let meta = fs::symlink_metadata(path).map_err(|err| {
+        if err.kind() == io::ErrorKind::NotFound {
+            ConfinedFsError::NotFound
+        } else {
+            ConfinedFsError::Io(err)
+        }
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(ConfinedFsError::Escaped(SYMLINK_FORBIDDEN_MSG));
+    }
+    if meta.is_dir() {
+        Ok(ConfinedMetadata {
+            kind: ConfinedEntryKind::Directory,
+            size_bytes: meta.len(),
+        })
+    } else if meta.is_file() {
+        Ok(ConfinedMetadata {
+            kind: ConfinedEntryKind::RegularFile,
+            size_bytes: meta.len(),
+        })
+    } else {
+        Err(ConfinedFsError::Escaped(NON_REGULAR_FILE_MSG))
+    }
+}
+
+impl ConfinedDir {
+    /// Open and pin an already-canonicalized absolute mount root directory,
+    /// refusing any symlink in the root path or non-directory leaf.
+    pub fn open_root(canonical_root: &Path) -> Result<Self, ConfinedFsError> {
+        #[cfg(unix)]
+        {
+            let tail = canonical_root.strip_prefix("/").map_err(|_| {
+                ConfinedFsError::Escaped("Mounted directory root must be an absolute path.")
+            })?;
+            let mut names = Vec::new();
+            for component in tail.components() {
+                let Component::Normal(name) = component else {
+                    return Err(ConfinedFsError::Escaped(
+                        "Mounted directory root contains an invalid component.",
+                    ));
+                };
+                names.push(name);
+            }
+            let Some((last, ancestors)) = names.split_last() else {
+                let fd = open("/", DIR_OFLAGS, Mode::empty())
+                    .map_err(|err| classify_root_open_err(Path::new("/"), err))?;
+                return Ok(Self { fd });
+            };
+            let mut current = open("/", ANCESTOR_DIR_OFLAGS, Mode::empty())
+                .map_err(|err| classify_root_open_err(Path::new("/"), err))?;
+            for name in ancestors {
+                current = openat(&current, *name, ANCESTOR_DIR_OFLAGS, Mode::empty())
+                    .map_err(|err| classify_dir_open_err(&current, name, err))?;
+            }
+            let fd = openat(&current, *last, DIR_OFLAGS, Mode::empty())
+                .map_err(|err| classify_dir_open_err(&current, last, err))?;
+            Ok(Self { fd })
+        }
+        #[cfg(not(unix))]
+        {
+            if !canonical_root.is_absolute() {
+                return Err(ConfinedFsError::Escaped(
+                    "Mounted directory root must be an absolute path.",
+                ));
+            }
+            let meta = inspect_std_entry(canonical_root)?;
+            if meta.kind != ConfinedEntryKind::Directory {
+                return Err(ConfinedFsError::NotADirectory);
+            }
+            Ok(Self {
+                path: canonical_root.to_path_buf(),
+            })
+        }
+    }
+
+    fn walk_segments<S: AsRef<OsStr>>(
+        &self,
+        segments: &[S],
+        create: bool,
+    ) -> Result<Self, ConfinedFsError> {
+        for seg in segments {
+            validate_segment(seg.as_ref())?;
+        }
+        #[cfg(unix)]
+        {
+            let mut current = openat(&self.fd, ".", DIR_OFLAGS, Mode::empty())
+                .map_err(|err| ConfinedFsError::Io(err.into()))?;
+            let dir_mode = Mode::RWXU | Mode::RGRP | Mode::XGRP | Mode::ROTH | Mode::XOTH;
+            for seg in segments {
+                let name = seg.as_ref();
+                current = match openat(&current, name, DIR_OFLAGS, Mode::empty()) {
+                    Ok(next) => next,
+                    Err(Errno::NOENT) if create => {
+                        match mkdirat(&current, name, dir_mode) {
+                            Ok(()) | Err(Errno::EXIST) => {}
+                            Err(err) => return Err(classify_dir_open_err(&current, name, err)),
+                        }
+                        openat(&current, name, DIR_OFLAGS, Mode::empty())
+                            .map_err(|err| classify_dir_open_err(&current, name, err))?
+                    }
+                    Err(err) => return Err(classify_dir_open_err(&current, name, err)),
+                };
+            }
+            Ok(Self { fd: current })
+        }
+        #[cfg(not(unix))]
+        {
+            let mut current = self.path.clone();
+            for seg in segments {
+                current.push(seg.as_ref());
+                match inspect_std_entry(&current) {
+                    Ok(meta) if meta.kind == ConfinedEntryKind::Directory => {}
+                    Ok(_) => return Err(ConfinedFsError::NotADirectory),
+                    Err(ConfinedFsError::NotFound) if create => {
+                        match fs::create_dir(&current) {
+                            Ok(()) => {}
+                            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+                            Err(err) => return Err(ConfinedFsError::Io(err)),
+                        }
+                        let meta = inspect_std_entry(&current)?;
+                        if meta.kind != ConfinedEntryKind::Directory {
+                            return Err(ConfinedFsError::NotADirectory);
+                        }
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+            Ok(Self { path: current })
+        }
+    }
+
+    /// Open a descendant directory by mount-relative string path.
+    pub fn open_dir(&self, rel_path: &str) -> Result<Self, ConfinedFsError> {
+        let segments = parse_confined_segments(rel_path)?;
+        self.open_dir_segments(&segments)
+    }
+
+    /// Open a descendant directory by pre-split path segments.
+    pub fn open_dir_segments<S: AsRef<OsStr>>(
+        &self,
+        segments: &[S],
+    ) -> Result<Self, ConfinedFsError> {
+        self.walk_segments(segments, false)
+    }
+
+    /// Open a direct child directory by single path segment without following symlinks.
+    pub fn open_child_dir(&self, name: &OsStr) -> Result<Self, ConfinedFsError> {
+        validate_segment(name)?;
+        #[cfg(unix)]
+        {
+            let fd = openat(&self.fd, name, DIR_OFLAGS, Mode::empty())
+                .map_err(|err| classify_dir_open_err(&self.fd, name, err))?;
+            Ok(Self { fd })
+        }
+        #[cfg(not(unix))]
+        {
+            let child = self.path.join(name);
+            let meta = inspect_std_entry(&child)?;
+            if meta.kind != ConfinedEntryKind::Directory {
+                return Err(ConfinedFsError::NotADirectory);
+            }
+            Ok(Self { path: child })
+        }
+    }
+
+    /// Create a descendant directory and any missing intermediate directories inside `self`.
+    pub fn mkdir(&self, rel_path: &str) -> Result<Self, ConfinedFsError> {
+        let segments = parse_confined_segments(rel_path)?;
+        self.mkdir_segments(&segments)
+    }
+
+    /// Create a descendant directory (and missing parents) by pre-split segments.
+    pub fn mkdir_segments<S: AsRef<OsStr>>(&self, segments: &[S]) -> Result<Self, ConfinedFsError> {
+        self.walk_segments(segments, true)
+    }
+
+    /// Inspect metadata for this pinned directory itself.
+    pub fn stat_self(&self) -> Result<ConfinedMetadata, ConfinedFsError> {
+        #[cfg(unix)]
+        {
+            let st = fstat(&self.fd).map_err(|err| ConfinedFsError::Io(err.into()))?;
+            Ok(ConfinedMetadata {
+                kind: ConfinedEntryKind::Directory,
+                size_bytes: u64::try_from(st.st_size).unwrap_or(0),
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            let meta = inspect_std_entry(&self.path)?;
+            if meta.kind != ConfinedEntryKind::Directory {
+                return Err(ConfinedFsError::NotADirectory);
+            }
+            Ok(meta)
+        }
+    }
+
+    /// Inspect a direct child entry without following symlinks.
+    pub fn stat_child(&self, name: &OsStr) -> Result<ConfinedMetadata, ConfinedFsError> {
+        validate_segment(name)?;
+        #[cfg(unix)]
+        {
+            inspect_unix_entry(&self.fd, name).map(|info| info.meta)
+        }
+        #[cfg(not(unix))]
+        {
+            inspect_std_entry(&self.path.join(name))
+        }
+    }
+
+    /// Inspect a descendant path without following symlinks.
+    pub fn stat(&self, rel_path: &str) -> Result<ConfinedMetadata, ConfinedFsError> {
+        let segments = parse_confined_segments(rel_path)?;
+        self.stat_segments(&segments)
+    }
+
+    /// Inspect a descendant path by pre-split segments without following symlinks.
+    pub fn stat_segments<S: AsRef<OsStr>>(
+        &self,
+        segments: &[S],
+    ) -> Result<ConfinedMetadata, ConfinedFsError> {
+        let Some((leaf, parent_segs)) = segments.split_last() else {
+            return self.stat_self();
+        };
+        validate_segment(leaf.as_ref())?;
+        if parent_segs.is_empty() {
+            return self.stat_child(leaf.as_ref());
+        }
+        let parent = self.walk_segments(parent_segs, false)?;
+        parent.stat_child(leaf.as_ref())
+    }
+
+    /// List sorted direct child names (excluding `.` and `..`) using a fresh
+    /// directory cursor so repeated calls on the same handle never race or
+    /// observe an exhausted offset.
+    pub fn read_dir_names(&self) -> Result<Vec<OsString>, ConfinedFsError> {
+        #[cfg(unix)]
+        {
+            let listing_fd = openat(&self.fd, ".", DIR_OFLAGS, Mode::empty())
+                .map_err(|err| ConfinedFsError::Io(err.into()))?;
+            let mut iter =
+                Dir::read_from(&listing_fd).map_err(|err| ConfinedFsError::Io(err.into()))?;
+            let mut names = Vec::new();
+            while let Some(entry) = iter.read() {
+                let entry = entry.map_err(|err| ConfinedFsError::Io(err.into()))?;
+                let raw = entry.file_name().to_bytes();
+                if matches!(raw, b"." | b"..") {
+                    continue;
+                }
+                names.push(OsStr::from_bytes(raw).to_os_string());
+            }
+            names.sort();
+            Ok(names)
+        }
+        #[cfg(not(unix))]
+        {
+            let mut names = Vec::new();
+            for entry in fs::read_dir(&self.path).map_err(ConfinedFsError::Io)? {
+                let entry = entry.map_err(ConfinedFsError::Io)?;
+                names.push(entry.file_name());
+            }
+            names.sort();
+            Ok(names)
+        }
+    }
+
+    /// Read sorted regular-file and subdirectory entries inside `self`,
+    /// skipping symlinks, special files (FIFOs/sockets/devices), and
+    /// concurrently removed entries without following links.
+    pub fn read_dir(&self) -> Result<Vec<ConfinedDirEntry>, ConfinedFsError> {
+        let mut out = Vec::new();
+        for name in self.read_dir_names()? {
+            let Ok(meta) = self.stat_child(&name) else {
+                continue;
+            };
+            out.push(ConfinedDirEntry {
+                name,
+                kind: meta.kind,
+                size_bytes: meta.size_bytes,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Open a descendant regular file for reading without following symlinks
+    /// or blocking on FIFOs/special files.
+    pub fn open_read(&self, rel_path: &str) -> Result<File, ConfinedFsError> {
+        let segments = parse_confined_segments(rel_path)?;
+        self.open_read_segments(&segments)
+    }
+
+    /// Open a descendant regular file for reading by pre-split segments.
+    pub fn open_read_segments<S: AsRef<OsStr>>(
+        &self,
+        segments: &[S],
+    ) -> Result<File, ConfinedFsError> {
+        let Some((leaf, parent_segs)) = segments.split_last() else {
+            return Err(ConfinedFsError::IsADirectory);
+        };
+        let leaf = leaf.as_ref();
+        validate_segment(leaf)?;
+        let owned_parent;
+        let parent = if parent_segs.is_empty() {
+            self
+        } else {
+            owned_parent = self.walk_segments(parent_segs, false)?;
+            &owned_parent
+        };
+        #[cfg(unix)]
+        {
+            match inspect_unix_entry(&parent.fd, leaf)? {
+                UnixEntryInfo {
+                    meta:
+                        ConfinedMetadata {
+                            kind: ConfinedEntryKind::RegularFile,
+                            ..
+                        },
+                    ..
+                } => {}
+                UnixEntryInfo {
+                    meta:
+                        ConfinedMetadata {
+                            kind: ConfinedEntryKind::Directory,
+                            ..
+                        },
+                    ..
+                } => return Err(ConfinedFsError::IsADirectory),
+            }
+            let fd = openat(
+                &parent.fd,
+                leaf,
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|err| classify_file_open_err(&parent.fd, leaf, err))?;
+            let file = File::from(fd);
+            let meta = file.metadata().map_err(ConfinedFsError::Io)?;
+            if meta.is_dir() {
+                return Err(ConfinedFsError::IsADirectory);
+            }
+            if !meta.is_file() {
+                return Err(ConfinedFsError::Escaped(NON_REGULAR_FILE_MSG));
+            }
+            clear_nonblock(&file).map_err(ConfinedFsError::Io)?;
+            Ok(file)
+        }
+        #[cfg(not(unix))]
+        {
+            match inspect_std_entry(&parent.path.join(leaf))? {
+                ConfinedMetadata {
+                    kind: ConfinedEntryKind::RegularFile,
+                    ..
+                } => {}
+                ConfinedMetadata {
+                    kind: ConfinedEntryKind::Directory,
+                    ..
+                } => return Err(ConfinedFsError::IsADirectory),
+            }
+            let file = File::open(parent.path.join(leaf)).map_err(|err| {
+                if err.kind() == io::ErrorKind::NotFound {
+                    ConfinedFsError::NotFound
+                } else {
+                    ConfinedFsError::Io(err)
+                }
+            })?;
+            let meta = file.metadata().map_err(ConfinedFsError::Io)?;
+            if meta.is_dir() {
+                return Err(ConfinedFsError::IsADirectory);
+            }
+            if !meta.is_file() {
+                return Err(ConfinedFsError::Escaped(NON_REGULAR_FILE_MSG));
+            }
+            Ok(file)
+        }
+    }
+
+    /// Atomically create or replace a descendant regular file (creating missing
+    /// intermediate directories inside `self`), refusing directories, symlinks,
+    /// and FIFOs/non-regular files without leaving staging files behind on error.
+    pub fn write_atomic(&self, rel_path: &str, bytes: &[u8]) -> Result<(), ConfinedFsError> {
+        let segments = parse_confined_segments(rel_path)?;
+        self.write_atomic_segments(&segments, bytes)
+    }
+
+    /// Atomically create or replace a descendant regular file by pre-split segments.
+    pub fn write_atomic_segments<S: AsRef<OsStr>>(
+        &self,
+        segments: &[S],
+        bytes: &[u8],
+    ) -> Result<(), ConfinedFsError> {
+        let Some((leaf, parent_segs)) = segments.split_last() else {
+            return Err(ConfinedFsError::IsADirectory);
+        };
+        let leaf = leaf.as_ref();
+        validate_segment(leaf)?;
+        let owned_parent;
+        let parent = if parent_segs.is_empty() {
+            self
+        } else {
+            owned_parent = self.walk_segments(parent_segs, true)?;
+            &owned_parent
+        };
+        #[cfg(unix)]
+        {
+            let existing_mode = match inspect_unix_entry(&parent.fd, leaf) {
+                Ok(UnixEntryInfo {
+                    meta:
+                        ConfinedMetadata {
+                            kind: ConfinedEntryKind::RegularFile,
+                            ..
+                        },
+                    mode,
+                }) => Some(mode),
+                Ok(UnixEntryInfo {
+                    meta:
+                        ConfinedMetadata {
+                            kind: ConfinedEntryKind::Directory,
+                            ..
+                        },
+                    ..
+                }) => return Err(ConfinedFsError::IsADirectory),
+                Err(ConfinedFsError::NotFound) => None,
+                Err(err) => return Err(err),
+            };
+            let mode =
+                existing_mode.unwrap_or_else(|| Mode::RUSR | Mode::WUSR | Mode::RGRP | Mode::ROTH);
+            let (mut file, mut staged) = loop {
+                let tmp_name = next_temp_name(leaf);
+                match openat(
+                    &parent.fd,
+                    &tmp_name,
+                    OFlags::WRONLY
+                        | OFlags::CREATE
+                        | OFlags::EXCL
+                        | OFlags::NOFOLLOW
+                        | OFlags::CLOEXEC,
+                    mode,
+                ) {
+                    Ok(fd) => {
+                        let staged = StagedTempFile {
+                            dir: &parent.fd,
+                            name: tmp_name,
+                            published: false,
+                        };
+                        break (File::from(fd), staged);
+                    }
+                    Err(Errno::EXIST) => continue,
+                    Err(err) => {
+                        return Err(classify_file_open_err(
+                            &parent.fd,
+                            OsStr::new(&tmp_name),
+                            err,
+                        ));
+                    }
+                }
+            };
+            if existing_mode.is_some() {
+                fchmod(&file, mode).map_err(|err| ConfinedFsError::Io(err.into()))?;
+            }
+            file.write_all(bytes).map_err(ConfinedFsError::Io)?;
+            file.sync_all().map_err(ConfinedFsError::Io)?;
+            drop(file);
+            match inspect_unix_entry(&parent.fd, leaf) {
+                Ok(UnixEntryInfo {
+                    meta:
+                        ConfinedMetadata {
+                            kind: ConfinedEntryKind::RegularFile,
+                            ..
+                        },
+                    ..
+                })
+                | Err(ConfinedFsError::NotFound) => {}
+                Ok(UnixEntryInfo {
+                    meta:
+                        ConfinedMetadata {
+                            kind: ConfinedEntryKind::Directory,
+                            ..
+                        },
+                    ..
+                }) => return Err(ConfinedFsError::IsADirectory),
+                Err(err) => return Err(err),
+            }
+            renameat(&parent.fd, &staged.name, &parent.fd, leaf).map_err(|err| match err {
+                Errno::ISDIR | Errno::NOTEMPTY | Errno::EXIST => ConfinedFsError::IsADirectory,
+                Errno::NOENT => ConfinedFsError::NotFound,
+                other => ConfinedFsError::Io(other.into()),
+            })?;
+            staged.published = true;
+            Ok(())
+        }
+        #[cfg(not(unix))]
+        {
+            let target = parent.path.join(leaf);
+            match inspect_std_entry(&target) {
+                Ok(ConfinedMetadata {
+                    kind: ConfinedEntryKind::RegularFile,
+                    ..
+                })
+                | Err(ConfinedFsError::NotFound) => {}
+                Ok(ConfinedMetadata {
+                    kind: ConfinedEntryKind::Directory,
+                    ..
+                }) => return Err(ConfinedFsError::IsADirectory),
+                Err(err) => return Err(err),
+            }
+            let (mut file, mut staged) = loop {
+                let tmp_path = parent.path.join(next_temp_name(leaf));
+                match OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&tmp_path)
+                {
+                    Ok(file) => {
+                        break (
+                            file,
+                            StagedTempFile {
+                                path: tmp_path,
+                                published: false,
+                            },
+                        );
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(err) => return Err(ConfinedFsError::Io(err)),
+                }
+            };
+            file.write_all(bytes).map_err(ConfinedFsError::Io)?;
+            file.sync_all().map_err(ConfinedFsError::Io)?;
+            drop(file);
+            match inspect_std_entry(&target) {
+                Ok(ConfinedMetadata {
+                    kind: ConfinedEntryKind::RegularFile,
+                    ..
+                })
+                | Err(ConfinedFsError::NotFound) => {}
+                Ok(ConfinedMetadata {
+                    kind: ConfinedEntryKind::Directory,
+                    ..
+                }) => return Err(ConfinedFsError::IsADirectory),
+                Err(err) => return Err(err),
+            }
+            fs::rename(&staged.path, &target).map_err(ConfinedFsError::Io)?;
+            staged.published = true;
+            Ok(())
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -615,5 +1472,199 @@ mod tests {
                 PathBuf::from("/opt/instance/uploads"),
             ]
         );
+    }
+
+    #[test]
+    fn parse_confined_segments_rejects_traversal_and_nul() {
+        assert!(parse_confined_segments("").unwrap().is_empty());
+        assert!(parse_confined_segments("  .  ").unwrap().is_empty());
+        assert!(parse_confined_segments("/").unwrap().is_empty());
+        assert_eq!(
+            parse_confined_segments("/Papers/./notes.md").unwrap(),
+            vec!["Papers", "notes.md"]
+        );
+        for bad in ["..", "/..", "a/../b", "a/../../b", "bad\0name", r"a\..\b"] {
+            assert!(
+                matches!(
+                    parse_confined_segments(bad),
+                    Err(ConfinedFsError::Escaped(_))
+                ),
+                "expected Escaped for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn confined_dir_supports_roundtrip_and_refuses_escape_and_special_files() {
+        use std::io::Read as _;
+
+        let base = tempfile::tempdir().unwrap();
+        let canon_base = fs::canonicalize(base.path()).unwrap();
+        let mount = canon_base.join("mount");
+        let outside = canon_base.join("outside");
+        fs::create_dir_all(&mount).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let outside_file = outside.join("secret.txt");
+        fs::write(&outside_file, b"outside-secret").unwrap();
+
+        assert!(matches!(
+            ConfinedDir::open_root(Path::new("relative/path")),
+            Err(ConfinedFsError::Escaped(_))
+        ));
+        assert!(matches!(
+            ConfinedDir::open_root(&outside_file),
+            Err(ConfinedFsError::NotADirectory)
+        ));
+        assert!(matches!(
+            ConfinedDir::open_root(&canon_base.join("missing")),
+            Err(ConfinedFsError::NotFound)
+        ));
+
+        let root = ConfinedDir::open_root(&mount).unwrap();
+        assert_eq!(root.stat(".").unwrap().kind, ConfinedEntryKind::Directory);
+        assert!(matches!(
+            root.stat("missing"),
+            Err(ConfinedFsError::NotFound)
+        ));
+
+        root.mkdir("a/b").unwrap();
+        root.write_atomic("a/b/hello.txt", b"hello-world").unwrap();
+        let mut buf = String::new();
+        root.open_read("a/b/hello.txt")
+            .unwrap()
+            .read_to_string(&mut buf)
+            .unwrap();
+        assert_eq!(buf, "hello-world");
+
+        // Overwrite truncates cleanly and preserves ordinary rwx mode bits on Unix.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(
+                mount.join("a/b/hello.txt"),
+                fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
+        }
+        root.write_atomic("a/b/hello.txt", b"hi").unwrap();
+        assert_eq!(fs::read(mount.join("a/b/hello.txt")).unwrap(), b"hi");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::symlink_metadata(mount.join("a/b/hello.txt"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o755);
+        }
+
+        // Reject reading/writing a directory.
+        assert!(matches!(
+            root.open_read("a/b"),
+            Err(ConfinedFsError::IsADirectory)
+        ));
+        assert!(matches!(
+            root.write_atomic("a/b", b"x"),
+            Err(ConfinedFsError::IsADirectory)
+        ));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{symlink, FileTypeExt as _};
+
+            let link_root = canon_base.join("link-root");
+            symlink(&mount, &link_root).unwrap();
+            assert!(matches!(
+                ConfinedDir::open_root(&link_root),
+                Err(ConfinedFsError::Escaped(_))
+            ));
+            let inner = mount.join("real");
+            fs::create_dir_all(&inner).unwrap();
+            assert!(matches!(
+                ConfinedDir::open_root(&link_root.join("real")),
+                Err(ConfinedFsError::Escaped(_))
+            ));
+
+            symlink(&outside_file, mount.join("sym_file")).unwrap();
+            symlink(&outside, mount.join("sym_dir")).unwrap();
+            symlink(outside.join("dangling.txt"), mount.join("sym_dangling")).unwrap();
+
+            assert!(matches!(
+                root.stat("sym_file"),
+                Err(ConfinedFsError::Escaped(_))
+            ));
+            assert!(matches!(
+                root.stat("sym_dir"),
+                Err(ConfinedFsError::Escaped(_))
+            ));
+            assert!(matches!(
+                root.open_dir("sym_dir"),
+                Err(ConfinedFsError::Escaped(_))
+            ));
+            assert!(matches!(
+                root.open_read("sym_file"),
+                Err(ConfinedFsError::Escaped(_))
+            ));
+            assert!(matches!(
+                root.write_atomic("sym_file", b"bad"),
+                Err(ConfinedFsError::Escaped(_))
+            ));
+            assert!(matches!(
+                root.write_atomic("sym_dangling", b"bad"),
+                Err(ConfinedFsError::Escaped(_))
+            ));
+            assert!(matches!(
+                root.mkdir("sym_dir/sub"),
+                Err(ConfinedFsError::Escaped(_))
+            ));
+            assert_eq!(fs::read(&outside_file).unwrap(), b"outside-secret");
+            assert!(!outside.join("dangling.txt").exists());
+            assert!(!outside.join("sub").exists());
+
+            let fifo = mount.join("pipe");
+            let status = std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap();
+            assert!(status.success(), "mkfifo failed");
+            assert!(matches!(
+                root.stat("pipe"),
+                Err(ConfinedFsError::Escaped(_))
+            ));
+            assert!(matches!(
+                root.open_read("pipe"),
+                Err(ConfinedFsError::Escaped(_))
+            ));
+            assert!(matches!(
+                root.write_atomic("pipe", b"bad"),
+                Err(ConfinedFsError::Escaped(_))
+            ));
+            assert!(fs::symlink_metadata(&fifo).unwrap().file_type().is_fifo());
+
+            // Calling `read_dir` twice yields the same sorted, filtered entries (no symlinks/FIFOs).
+            let first: Vec<OsString> = root
+                .read_dir()
+                .unwrap()
+                .into_iter()
+                .map(|e| e.name)
+                .collect();
+            let second: Vec<OsString> = root
+                .read_dir()
+                .unwrap()
+                .into_iter()
+                .map(|e| e.name)
+                .collect();
+            assert_eq!(first, vec![OsString::from("a"), OsString::from("real")]);
+            assert_eq!(first, second);
+        }
+
+        // No leftover `.tofu-mount-tmp.*` files remain after writes/refusals.
+        for entry in root.read_dir_names().unwrap() {
+            assert!(
+                !entry.to_string_lossy().starts_with(".tofu-mount-tmp."),
+                "leftover temp file: {entry:?}"
+            );
+        }
     }
 }

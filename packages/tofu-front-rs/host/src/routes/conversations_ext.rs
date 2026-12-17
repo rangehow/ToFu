@@ -781,7 +781,12 @@ pub(super) async fn abort_attempt(
             ("queue_id".into(), json!(queue_id)),
             ("user_id".into(), json!(owner)),
         ]);
-        let command_id = format!("turn-queue-cancel:{conversation_id}:{queue_id}");
+        let command_id = crate::routes::wire_helpers::bounded_receipt_command_id(
+            "turn-queue-cancel",
+            owner,
+            format!("turn-queue-cancel:{conversation_id}:{queue_id}"),
+            &[conversation_id, queue_id],
+        );
         let result = match routes
             .command("turn.queue.cancel", payload, Some(command_id))
             .await
@@ -812,6 +817,7 @@ pub(super) async fn abort_attempt(
         let query_clone = query.clone();
         async move {
             let now = now_millis();
+            let now_str = now.to_string();
             for batch in 0..16usize {
                 let payload = Map::from_iter([
                     ("user_id".into(), json!(owner)),
@@ -819,7 +825,13 @@ pub(super) async fn abort_attempt(
                     ("created_before_ms".into(), json!(created_before_ms)),
                     ("exclude_task_ids".into(), json!([])),
                 ]);
-                let cmd_id = format!("attempt-orphan-recover:{owner}:{attempt_id}:{now}:{batch}");
+                let batch_str = batch.to_string();
+                let cmd_id = crate::routes::wire_helpers::bounded_receipt_command_id(
+                    "attempt-orphan-recover",
+                    owner,
+                    format!("attempt-orphan-recover:{owner}:{attempt_id}:{now}:{batch}"),
+                    &[attempt_id, now_str.as_str(), batch_str.as_str()],
+                );
                 let Ok(reply) = routes.command("turn.recover", payload, Some(cmd_id)).await else {
                     break;
                 };
@@ -875,7 +887,13 @@ pub(super) async fn abort_attempt(
             ("now_ms".into(), json!(now)),
             ("reason".into(), json!("attempt_stopped_by_user")),
         ]);
-        let command_id = format!("turn-worker-cancel:{owner}:{attempt_id}:{now}");
+        let now_str = now.to_string();
+        let command_id = crate::routes::wire_helpers::bounded_receipt_command_id(
+            "turn-worker-cancel",
+            owner,
+            format!("turn-worker-cancel:{owner}:{attempt_id}:{now}"),
+            &[attempt_id, now_str.as_str()],
+        );
         match routes
             .command("worker_job.request_cancel", payload, Some(command_id))
             .await
@@ -993,6 +1011,7 @@ impl NativeRoutes {
         let recoveries = owners.into_iter().map(|owner| async move {
             let mut total_recovered = 0usize;
             let mut err_out: Option<crate::routes::RouteStorageError> = None;
+            let boot_ms_str = boot_ms.to_string();
             for batch in 0..128usize {
                 let payload = Map::from_iter([
                     ("user_id".into(), json!(owner)),
@@ -1000,7 +1019,13 @@ impl NativeRoutes {
                     ("created_before_ms".into(), json!(boot_ms)),
                     ("exclude_task_ids".into(), json!([])),
                 ]);
-                let cmd_id = format!("server-boot-turn-recover:{owner}:{boot_ms}:{batch}");
+                let batch_str = batch.to_string();
+                let cmd_id = crate::routes::wire_helpers::bounded_receipt_command_id(
+                    "server-boot-turn-recover",
+                    owner,
+                    format!("server-boot-turn-recover:{owner}:{boot_ms}:{batch}"),
+                    &[boot_ms_str.as_str(), batch_str.as_str()],
+                );
                 match self.command("turn.recover", payload, Some(cmd_id)).await {
                     Ok(reply) => {
                         let recovered = reply["recovered"].as_u64().unwrap_or(0) as usize;
@@ -1313,5 +1338,124 @@ mod tests {
             .map(|(owner, res)| (owner, res.unwrap()))
             .collect();
         assert_eq!(summary, vec![(10, 1), (20, 2), (30, 3)]);
+    }
+
+    #[tokio::test]
+    async fn abort_attempt_and_boot_recovery_bound_command_ids() {
+        use crate::routes::wire_helpers::MAX_RECEIPT_COMMAND_ID_BYTES;
+
+        struct CaptureStore {
+            attempt: Value,
+            commands: Mutex<Vec<(String, String)>>,
+        }
+
+        impl ApiStoragePort for CaptureStore {
+            fn query(
+                &self,
+                operation: &str,
+                _payload: &Map<String, Value>,
+            ) -> Result<Value, RouteStorageError> {
+                match operation {
+                    "turn.attempt.get" => Ok(self.attempt.clone()),
+                    "tenant.user.list" => Ok(json!([])),
+                    other => panic!("unexpected query {other}"),
+                }
+            }
+
+            fn command(
+                &self,
+                operation: &str,
+                _payload: &Map<String, Value>,
+                command_id: Option<&str>,
+            ) -> Result<Value, RouteStorageError> {
+                self.commands.lock().unwrap().push((
+                    operation.to_owned(),
+                    command_id.expect("command_id present").to_owned(),
+                ));
+                Ok(match operation {
+                    "turn.queue.cancel" => json!({"cancelled": true, "deletedTurnIds": []}),
+                    "worker_job.request_cancel" => json!({"accepted": true}),
+                    "turn.recover" => json!({"recovered": 0, "remaining": 0}),
+                    other => panic!("unexpected command {other}"),
+                })
+            }
+        }
+
+        let long_id = "a".repeat(220);
+        let ctrl_id = "att\r\n1";
+        let cases = [
+            (
+                "turn-queue-cancel:7:",
+                long_id.as_str(),
+                json!({"status": "pending", "conversationId": long_id, "queueBinding": {"queueId": "q-1"}}),
+            ),
+            (
+                "turn-queue-cancel:7:",
+                ctrl_id,
+                json!({"status": "pending", "conversationId": "conv", "queueBinding": {"queueId": ctrl_id}}),
+            ),
+            (
+                "turn-worker-cancel:7:",
+                long_id.as_str(),
+                json!({"status": "running", "conversationId": "conv", "taskId": format!("conversation-attempt:{long_id}")}),
+            ),
+            (
+                "turn-worker-cancel:7:",
+                ctrl_id,
+                json!({"status": "running", "conversationId": "conv", "taskId": format!("conversation-attempt:{ctrl_id}")}),
+            ),
+            (
+                "attempt-orphan-recover:7:",
+                long_id.as_str(),
+                json!({"status": "running", "conversationId": "conv", "taskId": ""}),
+            ),
+            (
+                "attempt-orphan-recover:7:",
+                ctrl_id,
+                json!({"status": "running", "conversationId": "conv", "taskId": ""}),
+            ),
+        ];
+
+        for (prefix, attempt_id, attempt) in cases {
+            let store = Arc::new(CaptureStore {
+                attempt,
+                commands: Mutex::default(),
+            });
+            let exec = Arc::new(RecordingAbortExec {
+                aborted: Mutex::default(),
+            });
+            let routes = NativeRoutes::with_store(store.clone()).with_task_execution(exec);
+            let _ = abort_attempt(
+                &routes,
+                7,
+                attempt_id,
+                &Method::POST,
+                "/api/v4/attempts/x/abort",
+                "req",
+                AttemptAbortView::Attempt,
+            )
+            .await;
+            let cmds = store.commands.lock().unwrap();
+            assert_eq!(cmds.len(), 1, "{prefix}");
+            let cmd = &cmds[0].1;
+            assert!(cmd.len() <= MAX_RECEIPT_COMMAND_ID_BYTES, "{cmd:?}");
+            assert!(!cmd.bytes().any(|b| b.is_ascii_control()), "{cmd:?}");
+            let rest = cmd
+                .strip_prefix(prefix)
+                .unwrap_or_else(|| panic!("expected {prefix}, got {cmd:?}"));
+            assert_eq!(rest.len(), 64, "expected 64-hex digest, got {cmd:?}");
+        }
+
+        let boot_store = Arc::new(CaptureStore {
+            attempt: Value::Null,
+            commands: Mutex::default(),
+        });
+        let boot_routes = NativeRoutes::with_store(boot_store.clone());
+        let _ = boot_routes.recover_orphaned_turns_on_boot(Some(7)).await;
+        let cmds = boot_store.commands.lock().unwrap();
+        assert_eq!(cmds.len(), 1);
+        assert!(cmds[0].1.len() <= MAX_RECEIPT_COMMAND_ID_BYTES);
+        assert!(!cmds[0].1.bytes().any(|b| b.is_ascii_control()));
+        assert!(cmds[0].1.starts_with("server-boot-turn-recover:7:"));
     }
 }

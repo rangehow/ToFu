@@ -82,7 +82,12 @@ pub(super) async fn handle_chat_queue_remove(
     cmd_payload.insert("conv_id".to_owned(), Value::String(conv_id.to_owned()));
     cmd_payload.insert("queue_id".to_owned(), Value::String(queue_id.to_owned()));
     cmd_payload.insert("user_id".to_owned(), Value::from(owner_id));
-    let cmd_id = Some(format!("queue-remove:{conv_id}:{queue_id}"));
+    let cmd_id = Some(crate::routes::wire_helpers::bounded_receipt_command_id(
+        "queue-remove",
+        owner_id,
+        format!("queue-remove:{conv_id}:{queue_id}"),
+        &[conv_id, queue_id],
+    ));
     let result = match routes.command("queue.remove", cmd_payload, cmd_id).await {
         Ok(val) => val,
         Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, false)),
@@ -156,7 +161,15 @@ pub(super) async fn handle_chat_queue_clear(
     let mut cmd_payload = Map::new();
     cmd_payload.insert("conv_id".to_owned(), Value::String(conv_id.to_owned()));
     cmd_payload.insert("user_id".to_owned(), Value::from(owner_id));
-    let cmd_id = Some(format!("queue-clear:{conv_id}:{}", queue_ids.join(",")));
+    let mut scope_parts = Vec::with_capacity(queue_ids.len() + 1);
+    scope_parts.push(conv_id);
+    scope_parts.extend(queue_ids.iter().copied());
+    let cmd_id = Some(crate::routes::wire_helpers::bounded_receipt_command_id(
+        "queue-clear",
+        owner_id,
+        format!("queue-clear:{conv_id}:{}", queue_ids.join(",")),
+        &scope_parts,
+    ));
     let result = match routes.command("queue.clear", cmd_payload, cmd_id).await {
         Ok(val) => val,
         Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, false)),
@@ -566,7 +579,13 @@ pub(super) async fn handle_create_lane_v3(
         "expected_projection_revision".to_owned(),
         Value::from(expected),
     );
-    let cmd_id = format!("turn-branch:{turn_id}:{expected}");
+    let expected_str = expected.to_string();
+    let cmd_id = crate::routes::wire_helpers::bounded_receipt_command_id(
+        "turn-branch",
+        owner_id,
+        format!("turn-branch:{turn_id}:{expected}"),
+        &[conv_id, turn_id, expected_str.as_str()],
+    );
 
     let mut result = match routes
         .command("turn.branch.create", payload, Some(cmd_id))
@@ -666,7 +685,12 @@ pub(super) async fn handle_queue_cancel_v3(
     );
     payload.insert("queue_id".to_owned(), Value::String(queue_id.to_owned()));
     payload.insert("user_id".to_owned(), Value::from(owner_id));
-    let cmd_id = format!("turn-queue-cancel:{conv_id}:{queue_id}");
+    let cmd_id = crate::routes::wire_helpers::bounded_receipt_command_id(
+        "turn-queue-cancel",
+        owner_id,
+        format!("turn-queue-cancel:{conv_id}:{queue_id}"),
+        &[conv_id, queue_id],
+    );
 
     let mut result = match routes
         .command("turn.queue.cancel", payload, Some(cmd_id))
@@ -794,4 +818,260 @@ pub(super) fn scheduled_compaction_selector(conv_id: &str, owner_id: i64) -> Map
         ("conversation_id".to_owned(), Value::from(conv_id)),
         ("user_id".to_owned(), Value::from(owner_id)),
     ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::routes::wire_helpers::MAX_RECEIPT_COMMAND_ID_BYTES;
+    use crate::routes::{ApiStoragePort, RouteStorageError};
+    use std::sync::{Arc, Mutex};
+
+    struct QueueBranchStore {
+        queue_rows: Value,
+        commands: Mutex<Vec<(String, String)>>,
+    }
+
+    impl ApiStoragePort for QueueBranchStore {
+        fn query(
+            &self,
+            operation: &str,
+            _payload: &Map<String, Value>,
+        ) -> Result<Value, RouteStorageError> {
+            match operation {
+                "queue.list" => Ok(self.queue_rows.clone()),
+                other => panic!("unexpected query {other}"),
+            }
+        }
+
+        fn command(
+            &self,
+            operation: &str,
+            _payload: &Map<String, Value>,
+            command_id: Option<&str>,
+        ) -> Result<Value, RouteStorageError> {
+            self.commands.lock().unwrap().push((
+                operation.to_owned(),
+                command_id.expect("command_id present").to_owned(),
+            ));
+            Ok(match operation {
+                "queue.remove" => json!({"removed": true}),
+                "queue.clear" => json!({"cleared": 1}),
+                "turn.branch.create" => json!({"ok": true}),
+                "turn.queue.cancel" => json!({"ok": true, "cancelled": true}),
+                other => panic!("unexpected command {other}"),
+            })
+        }
+    }
+
+    fn test_principal(owner: i64) -> AuthContext {
+        AuthContext {
+            key_id: "test".to_owned(),
+            name: "test".to_owned(),
+            scopes: ["chat", "conversations"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            rate_limit_rpm: 0,
+            rate_limit_tpd: 0,
+            via_open_mode: false,
+            owner_user_id: Some(owner),
+            account_user_id: owner.to_string(),
+            tenant_id: Some("default".to_owned()),
+        }
+    }
+
+    fn assert_bounded_clean(cmd_id: &str) {
+        assert!(
+            cmd_id.len() <= MAX_RECEIPT_COMMAND_ID_BYTES,
+            "command_id exceeded {MAX_RECEIPT_COMMAND_ID_BYTES} bytes (len={}): {cmd_id:?}",
+            cmd_id.len()
+        );
+        assert!(
+            !cmd_id.bytes().any(|b| b.is_ascii_control()),
+            "command_id contained ASCII control byte: {cmd_id:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn queue_clear_with_many_uuids_is_bounded_and_deterministic() {
+        let rows: Vec<Value> = (0..24)
+            .map(|i| json!({"queueId": format!("00000000-0000-4000-8000-{i:012}")}))
+            .collect();
+        let store = Arc::new(QueueBranchStore {
+            queue_rows: Value::Array(rows),
+            commands: Mutex::default(),
+        });
+        let routes = NativeRoutes::with_store(store.clone());
+        let p7 = test_principal(7);
+        let p8 = test_principal(8);
+
+        for principal in [&p7, &p7, &p8] {
+            let resp = handle_chat_queue_clear(
+                &routes,
+                "conv-1",
+                &Method::DELETE,
+                "/api/v4/chat/queue/conv-1",
+                Some(principal),
+                "req-1",
+            )
+            .await
+            .expect("handled");
+            assert_eq!(resp.status(), StatusCode::OK);
+        }
+
+        let cmds = store.commands.lock().unwrap();
+        assert_eq!(cmds.len(), 3);
+        assert_eq!(cmds[0].0, "queue.clear");
+        assert_eq!(cmds[0].1, cmds[1].1);
+        assert_bounded_clean(&cmds[0].1);
+        assert!(cmds[0].1.starts_with("queue-clear:7:"));
+        assert_bounded_clean(&cmds[2].1);
+        assert!(cmds[2].1.starts_with("queue-clear:8:"));
+        assert_ne!(cmds[0].1, cmds[2].1);
+
+        // Short single item retains legacy format.
+        let short_store = Arc::new(QueueBranchStore {
+            queue_rows: json!([{"queueId": "q-1"}]),
+            commands: Mutex::default(),
+        });
+        let short_routes = NativeRoutes::with_store(short_store.clone());
+        let resp = handle_chat_queue_clear(
+            &short_routes,
+            "conv-1",
+            &Method::DELETE,
+            "/api/v4/chat/queue/conv-1",
+            Some(&p7),
+            "req-2",
+        )
+        .await
+        .expect("handled");
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            short_store.commands.lock().unwrap()[0].1,
+            "queue-clear:conv-1:q-1"
+        );
+
+        // Overflowing comma-separated queue IDs remain distinct as JSON-array elements.
+        let pad = "p".repeat(200);
+        let store_a = Arc::new(QueueBranchStore {
+            queue_rows: json!([{"queueId": pad}, {"queueId": "a,b"}, {"queueId": "c"}]),
+            commands: Mutex::default(),
+        });
+        let store_b = Arc::new(QueueBranchStore {
+            queue_rows: json!([{"queueId": pad}, {"queueId": "a"}, {"queueId": "b,c"}]),
+            commands: Mutex::default(),
+        });
+        for st in [&store_a, &store_b] {
+            let r = NativeRoutes::with_store(st.clone());
+            let resp = handle_chat_queue_clear(
+                &r,
+                "conv-1",
+                &Method::DELETE,
+                "/api/v4/chat/queue/conv-1",
+                Some(&p7),
+                "req-3",
+            )
+            .await
+            .expect("handled");
+            assert_eq!(resp.status(), StatusCode::OK);
+        }
+        assert_ne!(
+            store_a.commands.lock().unwrap()[0].1,
+            store_b.commands.lock().unwrap()[0].1
+        );
+    }
+
+    #[tokio::test]
+    async fn queue_remove_branch_create_and_queue_cancel_bound_command_ids() {
+        let long_id = "q".repeat(220);
+        let ctrl_id = "id\r\n1";
+        let store = Arc::new(QueueBranchStore {
+            queue_rows: json!([
+                {"queueId": long_id},
+                {"queueId": ctrl_id},
+                {"queueId": "q-1"}
+            ]),
+            commands: Mutex::default(),
+        });
+        let routes = NativeRoutes::with_store(store.clone());
+        let p7 = test_principal(7);
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            http::header::CONTENT_TYPE,
+            "application/json".parse().unwrap(),
+        );
+
+        for (conv, qid, expected_legacy) in [
+            ("conv-1", "q-1", Some("queue-remove:conv-1:q-1")),
+            ("conv-1", long_id.as_str(), None),
+            ("conv-1", ctrl_id, None),
+        ] {
+            let resp = handle_chat_queue_remove(
+                &routes,
+                conv,
+                qid,
+                &Method::DELETE,
+                "/api/v4/chat/queue/x/y",
+                Some(&p7),
+                "req",
+            )
+            .await
+            .expect("handled");
+            assert_eq!(resp.status(), StatusCode::OK);
+            let cmd = store.commands.lock().unwrap().last().unwrap().1.clone();
+            assert_bounded_clean(&cmd);
+            if let Some(exact) = expected_legacy {
+                assert_eq!(cmd, exact);
+            } else {
+                assert!(cmd.starts_with("queue-remove:7:"));
+            }
+        }
+
+        for (turn_id, expected_legacy) in [
+            ("t-1", Some("turn-branch:t-1:3")),
+            (long_id.as_str(), None),
+            (ctrl_id, None),
+        ] {
+            let resp = handle_create_lane_v3(
+                &routes,
+                "conv-1",
+                turn_id,
+                &Method::POST,
+                &headers,
+                br#"{"expectedProjectionRevision":3}"#,
+                Some(&p7),
+                "req",
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let cmd = store.commands.lock().unwrap().last().unwrap().1.clone();
+            assert_bounded_clean(&cmd);
+            if let Some(exact) = expected_legacy {
+                assert_eq!(cmd, exact);
+            } else {
+                assert!(cmd.starts_with("turn-branch:7:"));
+            }
+        }
+
+        for (qid, expected_legacy) in [
+            ("q-1", Some("turn-queue-cancel:conv-1:q-1")),
+            (long_id.as_str(), None),
+            (ctrl_id, None),
+        ] {
+            let resp =
+                handle_queue_cancel_v3(&routes, "conv-1", qid, &Method::DELETE, Some(&p7), "req")
+                    .await
+                    .expect("handled");
+            assert_eq!(resp.status(), StatusCode::OK);
+            let cmd = store.commands.lock().unwrap().last().unwrap().1.clone();
+            assert_bounded_clean(&cmd);
+            if let Some(exact) = expected_legacy {
+                assert_eq!(cmd, exact);
+            } else {
+                assert!(cmd.starts_with("turn-queue-cancel:7:"));
+            }
+        }
+    }
 }

@@ -923,11 +923,11 @@ import { mountArtifactReview } from '../rich-response/artifact-review';
     }
     // Audit: best-effort, fire and forget.
     try {
-      Api.clientError.report({
-        message: "[debugLog][info] artifact_scripts_allowed id=" + _activeId,
+      Promise.resolve(Api.clientError.report({
+        message: "[debugLog][info] artifact_scripts_allowed id=" + id,
         url: location.href,
-        extra: { artifactId: _activeId },
-      });
+        extra: { artifactId: id },
+      })).catch(() => {});
     } catch (e) {
       console.debug("[Artifacts] consent log build failed:", e);
     }

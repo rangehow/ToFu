@@ -2060,6 +2060,49 @@
     }
 
     #[test]
+    fn prepared_batch_transfers_encoded_envelopes_and_result_ids() {
+        let (_vfs, mut engine) = initialized_simulated_engine();
+        let prepared = BatchTransaction {
+            inline_payload: b"prepared".to_vec(),
+            block_payloads: vec![b"carried".to_vec()],
+        }.prepare().unwrap();
+        let bytes = prepared.encoded_envelope.as_ptr();
+        let ids = prepared.block_ids.as_ptr();
+        let results = engine.commit_prepared_batch(vec![prepared]).unwrap();
+        let committed = &engine.committed_transactions()[0];
+        assert_eq!(committed.encoded_envelope.as_ptr(), bytes);
+        assert_eq!(results[0].block_ids.as_ptr(), ids);
+        assert_eq!(committed.envelope.block_ids, results[0].block_ids);
+        assert_eq!(committed.sequence, results[0].sequence);
+    }
+
+    #[test]
+    fn durable_reference_checks_reject_missing_and_corrupt_block_or_root_before_wal() {
+        for is_root in [false, true] {
+            let (vfs, mut engine) = initialized_simulated_engine();
+            let id = BlockId::for_payload(b"verified");
+            let commit = |engine: &mut Engine| if is_root {
+                engine.commit_references_with_authority_state(b"root", &[], Some(id))
+            } else {
+                engine.commit_references(b"block", &[id])
+            };
+            assert_eq!(commit(&mut engine).unwrap_err().kind(), io::ErrorKind::NotFound);
+            assert_eq!(engine.blocks.put_loose(b"verified").unwrap(), id);
+            assert_eq!(commit(&mut engine).unwrap().sequence, 1);
+            assert_eq!(commit(&mut engine).unwrap().sequence, 2);
+            let len = engine.wal_len();
+            let mut file = vfs.open(&indexed_block_path(id), crate::vfs::OpenRequest {
+                write: true, ..Default::default()
+            }).unwrap();
+            file.write_all_at(0, b"X").unwrap();
+            engine.blocks.set_cache_capacity_bytes(0).unwrap();
+            assert_eq!(commit(&mut engine).unwrap_err().kind(), io::ErrorKind::InvalidData);
+            assert_eq!(engine.wal_len(), len);
+            assert_eq!(engine.state().durable_sequence, 2);
+        }
+    }
+
+    #[test]
     fn sixty_four_transactions_share_one_wal_barrier_without_control() {
         let (vfs, mut engine) = initialized_simulated_engine();
         let initial_generation = engine.state().generation;

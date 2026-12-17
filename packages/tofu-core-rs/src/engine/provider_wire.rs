@@ -2656,6 +2656,70 @@ fn connect_tcp_bounded(
     Err(last_err.unwrap_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "connect timed out")))
 }
 
+fn connect_tcp_with_cancel(
+    host: &str,
+    port: u16,
+    timeout: Duration,
+    cancel: &CancelToken,
+) -> Result<TcpStream, DialFailure> {
+    connect_tcp_with_cancel_using(host, port, timeout, cancel, |h, p, t, c| {
+        connect_tcp_bounded(&h, p, t, || c.is_cancelled())
+    })
+}
+
+fn connect_tcp_with_cancel_using(
+    host: &str,
+    port: u16,
+    timeout: Duration,
+    cancel: &CancelToken,
+    dial: impl FnOnce(String, u16, Duration, CancelToken) -> io::Result<TcpStream> + Send + 'static,
+) -> Result<TcpStream, DialFailure> {
+    if cancel.is_cancelled() {
+        return Err(DialFailure::Cancelled);
+    }
+    if timeout.is_zero() {
+        return Err(DialFailure::Network(TransportFailure::Dropped(
+            "connect failed: timed out".into(),
+        )));
+    }
+    let deadline = Instant::now() + timeout;
+    let host_owned = host.to_owned();
+    let cancel_bg = cancel.clone();
+    let task = super::tools::command_background::JoinableTask::spawn(move || {
+        dial(host_owned, port, timeout, cancel_bg)
+    });
+    let Some(result) = task.join_with_cancel_or_deadline(
+        Some(deadline),
+        Duration::ZERO,
+        cancel,
+        "provider_wire",
+        "tcp_connect",
+    ) else {
+        return Err(if cancel.is_cancelled() {
+            DialFailure::Cancelled
+        } else {
+            DialFailure::Network(TransportFailure::Dropped(
+                "connect failed: timed out".into(),
+            ))
+        });
+    };
+    match result {
+        Ok(stream) => {
+            if cancel.is_cancelled() {
+                let _ = stream.shutdown(Shutdown::Both);
+                Err(DialFailure::Cancelled)
+            } else {
+                Ok(stream)
+            }
+        }
+        Err(err) => Err(if cancel.is_cancelled() {
+            DialFailure::Cancelled
+        } else {
+            DialFailure::Network(TransportFailure::Dropped(format!("connect failed: {err}")))
+        }),
+    }
+}
+
 fn target_is_loopback(host: &str) -> bool {
     let normalized = host
         .trim()
@@ -3768,13 +3832,31 @@ impl HttpStreamingTransport {
         proxy: Option<&ParsedProxy>,
         cancel: &CancelToken,
     ) -> Result<(TcpStream, CancelGuard), DialFailure> {
+        self.connect_tcp_and_proxy_tunnel_with_timeout(
+            target,
+            proxy,
+            super::tools::web::DEFAULT_HTTP_TIMEOUT,
+            cancel,
+        )
+    }
+
+    fn connect_tcp_and_proxy_tunnel_with_timeout(
+        &self,
+        target: &ParsedHttpUrl,
+        proxy: Option<&ParsedProxy>,
+        connect_timeout: Duration,
+        cancel: &CancelToken,
+    ) -> Result<(TcpStream, CancelGuard), DialFailure> {
+        if cancel.is_cancelled() {
+            return Err(DialFailure::Cancelled);
+        }
+        let deadline = Instant::now() + connect_timeout;
         let (connect_host, connect_port) = match proxy {
             Some(proxy) => (proxy.host.as_str(), proxy.port),
             None => (target.host.as_str(), target.port),
         };
-        let mut stream = TcpStream::connect((connect_host, connect_port)).map_err(|err| {
-            DialFailure::Network(TransportFailure::Dropped(format!("connect failed: {err}")))
-        })?;
+        let mut stream =
+            connect_tcp_with_cancel(connect_host, connect_port, connect_timeout, cancel)?;
         let _ = stream.set_nodelay(true);
         let cancel_socket = stream.try_clone().map_err(|err| {
             DialFailure::Internal(TransportFailure::Internal(format!(
@@ -3788,28 +3870,46 @@ impl HttpStreamingTransport {
             return Err(DialFailure::Cancelled);
         }
         if let Some(proxy) = proxy {
-            match &proxy.protocol {
-                ProxyProtocol::Http { authorization } => {
-                    if target.scheme == HttpScheme::Https {
-                        establish_http_connect_tunnel(
-                            &mut stream,
-                            &target.authority(),
-                            authorization.as_deref(),
-                            cancel,
-                        )?;
-                    }
+            let needs_tunnel = match &proxy.protocol {
+                ProxyProtocol::Http { .. } => target.scheme == HttpScheme::Https,
+                ProxyProtocol::Socks5 { .. } => true,
+            };
+            if needs_tunnel {
+                let tunnel_timeout = deadline.saturating_duration_since(Instant::now());
+                if tunnel_timeout.is_zero() {
+                    return Err(if cancel.is_cancelled() {
+                        DialFailure::Cancelled
+                    } else {
+                        DialFailure::Network(TransportFailure::Dropped(
+                            "connect failed: timed out before proxy tunnel".into(),
+                        ))
+                    });
                 }
-                ProxyProtocol::Socks5 { username, password } => {
-                    establish_socks5_tunnel(
+                let _ = stream.set_read_timeout(Some(tunnel_timeout));
+                let _ = stream.set_write_timeout(Some(tunnel_timeout));
+                let tunnel_res = match &proxy.protocol {
+                    ProxyProtocol::Http { authorization } => establish_http_connect_tunnel(
+                        &mut stream,
+                        &target.authority(),
+                        authorization.as_deref(),
+                        cancel,
+                    ),
+                    ProxyProtocol::Socks5 { username, password } => establish_socks5_tunnel(
                         &mut stream,
                         &target.host,
                         target.port,
                         username.as_deref(),
                         password.as_deref(),
                         cancel,
-                    )?;
-                }
+                    ),
+                };
+                let _ = stream.set_read_timeout(None);
+                let _ = stream.set_write_timeout(None);
+                tunnel_res?;
             }
+        }
+        if cancel.is_cancelled() {
+            return Err(DialFailure::Cancelled);
         }
         Ok((stream, guard))
     }
@@ -10168,5 +10268,193 @@ mod context_overflow_classification_tests {
         assert!(msg.contains("prov_primary (400 geo_blocked)"), "{msg}");
         assert!(msg.contains("prov_secondary (404 not_found)"), "{msg}");
         assert!(!msg.contains("{\"error\""), "{msg}");
+    }
+}
+
+#[cfg(test)]
+mod connect_tcp_tests {
+    use super::*;
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+
+    #[test]
+    fn connect_tcp_and_proxy_tunnel_returns_cancelled_before_dialing() {
+        let transport = HttpStreamingTransport::new().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_addr = listener.local_addr().unwrap();
+        drop(listener);
+        let target = ParsedHttpUrl::parse(&format!("http://{closed_addr}/v1/chat")).unwrap();
+        let cancel = CancelToken::new();
+        cancel.cancel("planned_restart");
+        let res = transport.connect_tcp_and_proxy_tunnel(&target, None, &cancel);
+        assert!(
+            matches!(res, Err(DialFailure::Cancelled)),
+            "pre-cancelled connect must return DialFailure::Cancelled without dialing"
+        );
+    }
+
+    #[test]
+    fn connect_tcp_and_proxy_tunnel_honors_mid_dial_cancel_and_timeout() {
+        // 1. Mid-dial cancel returns promptly even when DNS/SYN blocks.
+        {
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            let (done_tx, done_rx) = mpsc::channel();
+            let cancel = CancelToken::new();
+            let cancel_trigger = cancel.clone();
+            let canceller = std::thread::spawn(move || {
+                entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                std::thread::sleep(Duration::from_millis(25));
+                let _ = cancel_trigger.cancel("planned_restart");
+            });
+            let started = Instant::now();
+            let res = connect_tcp_with_cancel_using(
+                "blocked.invalid",
+                443,
+                Duration::from_secs(5),
+                &cancel,
+                move |_, _, _, _| {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv();
+                    let _ = done_tx.send(());
+                    Err(io::Error::new(io::ErrorKind::TimedOut, "late"))
+                },
+            );
+            let elapsed = started.elapsed();
+            canceller.join().unwrap();
+            let _ = release_tx.send(());
+            done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(matches!(res, Err(DialFailure::Cancelled)));
+            assert!(
+                elapsed < Duration::from_secs(1),
+                "mid-dial cancel stalled for {elapsed:?}"
+            );
+        }
+
+        // 2. Short caller timeout bounds a stalled dial without cancel.
+        {
+            let (release_tx, release_rx) = mpsc::channel();
+            let (done_tx, done_rx) = mpsc::channel();
+            let cancel = CancelToken::new();
+            let timeout = Duration::from_millis(60);
+            let started = Instant::now();
+            let res = connect_tcp_with_cancel_using(
+                "blocked.invalid",
+                443,
+                timeout,
+                &cancel,
+                move |_, _, _, _| {
+                    let _ = release_rx.recv();
+                    let _ = done_tx.send(());
+                    Err(io::Error::new(io::ErrorKind::Other, "late"))
+                },
+            );
+            let elapsed = started.elapsed();
+            let _ = release_tx.send(());
+            done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(
+                matches!(
+                    res,
+                    Err(DialFailure::Network(TransportFailure::Dropped(ref msg)))
+                        if msg.contains("timed out")
+                ),
+                "expected timed out DialFailure::Network"
+            );
+            assert!(
+                elapsed >= Duration::from_millis(40) && elapsed < Duration::from_secs(1),
+                "timeout elapsed {elapsed:?} outside expected range"
+            );
+        }
+
+        // 3. Zero timeout fails immediately without invoking the dialer.
+        {
+            let invoked = Arc::new(AtomicBool::new(false));
+            let invoked_bg = Arc::clone(&invoked);
+            let res = connect_tcp_with_cancel_using(
+                "blocked.invalid",
+                443,
+                Duration::ZERO,
+                &CancelToken::new(),
+                move |_, _, _, _| {
+                    invoked_bg.store(true, Ordering::SeqCst);
+                    Err(io::Error::new(io::ErrorKind::TimedOut, "unexpected"))
+                },
+            );
+            assert!(matches!(res, Err(DialFailure::Network(_))));
+            assert!(!invoked.load(Ordering::SeqCst));
+        }
+
+        // 4. Silent loopback HTTP CONNECT proxy honors both short timeout and cancel.
+        {
+            let transport = HttpStreamingTransport::new().unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let proxy_addr = listener.local_addr().unwrap();
+            let (stop_tx, stop_rx) = mpsc::channel();
+            let server = std::thread::spawn(move || {
+                let mut held = Vec::new();
+                for _ in 0..2 {
+                    if let Ok((sock, _)) = listener.accept() {
+                        held.push(sock);
+                    }
+                }
+                let _ = stop_rx.recv_timeout(Duration::from_secs(5));
+                drop(held);
+            });
+            let target = ParsedHttpUrl::parse("https://example.invalid/v1/chat").unwrap();
+            let proxy = ParsedProxy::parse_http(&format!("http://{proxy_addr}")).unwrap();
+
+            let started = Instant::now();
+            let timed = transport.connect_tcp_and_proxy_tunnel_with_timeout(
+                &target,
+                Some(&proxy),
+                Duration::from_millis(80),
+                &CancelToken::new(),
+            );
+            assert!(matches!(timed, Err(DialFailure::Network(_))));
+            assert!(
+                started.elapsed() < Duration::from_secs(1),
+                "silent proxy timeout stalled for {:?}",
+                started.elapsed()
+            );
+
+            let cancel = CancelToken::new();
+            let cancel_trigger = cancel.clone();
+            let canceller = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(25));
+                let _ = cancel_trigger.cancel("planned_restart");
+            });
+            let cancel_started = Instant::now();
+            let cancelled = transport.connect_tcp_and_proxy_tunnel_with_timeout(
+                &target,
+                Some(&proxy),
+                Duration::from_secs(5),
+                &cancel,
+            );
+            canceller.join().unwrap();
+            assert!(matches!(cancelled, Err(DialFailure::Cancelled)));
+            assert!(
+                cancel_started.elapsed() < Duration::from_secs(1),
+                "silent proxy cancel stalled for {:?}",
+                cancel_started.elapsed()
+            );
+            let _ = stop_tx.send(());
+            server.join().unwrap();
+        }
+
+        // 5. Healthy loopback TCP connect succeeds and leaves streaming timeouts unset.
+        {
+            let transport = HttpStreamingTransport::new().unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let target = ParsedHttpUrl::parse(&format!("http://{addr}/v1/chat")).unwrap();
+            let Ok((stream, _guard)) =
+                transport.connect_tcp_and_proxy_tunnel(&target, None, &CancelToken::new())
+            else {
+                panic!("expected loopback connect to succeed");
+            };
+            assert_eq!(stream.read_timeout().unwrap(), None);
+            assert_eq!(stream.write_timeout().unwrap(), None);
+        }
     }
 }

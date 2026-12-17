@@ -1,22 +1,6 @@
-//! Pure storage retry and observed-service deadline decisions.
-//!
-//! Python remains the authority for every table here:
-//! - `packages/tofu-storage-client/src`: `TRANSIENT_STORAGE_CODES`,
-//!   `DEFAULT_TRANSIENT_DELAYS_S` and the bounded transient-retry loop.
-//! - `packages/tofu-storage-client/src`: the bounded service-time window,
-//!   its nearest-rank quantile, and `storage_write_deadline`.
-//! - The attempt-classification table shared by the storage clients
-//!   (`packages/tofu-storage-client/src`, `_native.run_storage_retry_loop` and
-//!   `packages/tofu-storage-client/src`): transient code + retryable flag,
-//!   command replay only with a pre-dispatch proof, the 50 ms default hint,
-//!   the 0.05 s remaining-budget floor, and the busy/availability growth.
-//!
-//! This module is decision-only: it owns no clock, no sleeping, no RNG and no
-//! I/O. Callers supply the attempt index, the remaining aggregate budget and
-//! the jitter fraction, which keeps every branch replayable by
-//! `packages/tofu-storage-client/tests` and by the crate's own
-//! unit tests. It adds no Python binding, backend selector or runtime cutover;
-//! Python stays the authority for every table.
+//! Storage retry and service-time policy. Callers supply elapsed time,
+//! attempt number and jitter. The classic bounded policy and the storage.v2
+//! receipt-aware replay policy have different command safety rules.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Mutex, MutexGuard};
@@ -367,16 +351,24 @@ pub fn jittered_pause(delay_seconds: f64, jitter_fraction: f64) -> f64 {
     delay_seconds + jitter_fraction * (delay_seconds * 0.25).min(1.0)
 }
 
-/// `lib.storage.deadline_policy._nearest_rank`: the observed sample at the
-/// nearest rank of `quantile`. `None` for an empty window.
+/// Zero-based nearest rank in a nonempty sample.
+fn rank_index(len: usize, quantile: f64) -> usize {
+    ((len as f64 * quantile).ceil() as usize).clamp(1, len) - 1
+}
+
 pub fn nearest_rank(samples: &[f64], quantile: f64) -> Option<f64> {
     if samples.is_empty() {
         return None;
     }
-    let mut ordered = samples.to_vec();
-    ordered.sort_by(f64::total_cmp);
-    let rank = (ordered.len() as f64 * quantile).ceil() as usize;
-    Some(ordered[rank.clamp(1, ordered.len()) - 1])
+    let rank = rank_index(samples.len(), quantile);
+    if rank == samples.len() - 1 {
+        return samples.iter().copied().max_by(f64::total_cmp);
+    }
+    Some(select_rank(samples.to_vec(), rank))
+}
+
+fn select_rank(mut values: Vec<f64>, rank: usize) -> f64 {
+    *values.select_nth_unstable_by(rank, f64::total_cmp).1
 }
 
 struct ObservationState {
@@ -387,12 +379,7 @@ struct ObservationState {
     order: VecDeque<(String, String)>,
 }
 
-/// `lib.storage.deadline_policy.StorageServiceObservations`: a bounded
-/// recent-sample record of completed authority calls.
-///
-/// Python keeps one module-level instance. Rust callers own the window
-/// explicitly (the storage client holds one), so independent clients and
-/// tests never share samples.
+/// Per-client windows of completed calls, by operation and pooled by kind.
 pub struct StorageServiceObservations {
     state: Mutex<ObservationState>,
 }
@@ -439,16 +426,19 @@ impl StorageServiceObservations {
             operation
         };
         let mut state = self.lock();
-        let is_new = !state
+        let window = state.window;
+        if let Some(samples) = state
             .operations
-            .get(kind)
-            .is_some_and(|operations| operations.contains_key(operation));
-        if is_new {
+            .get_mut(kind)
+            .and_then(|ops| ops.get_mut(operation))
+        {
+            push_bounded(samples, seconds, window);
+        } else {
             state
                 .operations
                 .entry(kind.to_owned())
                 .or_default()
-                .insert(operation.to_owned(), VecDeque::new());
+                .insert(operation.to_owned(), VecDeque::from([seconds]));
             state
                 .order
                 .push_back((kind.to_owned(), operation.to_owned()));
@@ -463,44 +453,39 @@ impl StorageServiceObservations {
                 }
             }
         }
-        let window = state.window;
-        if let Some(samples) = state
-            .operations
-            .get_mut(kind)
-            .and_then(|operations| operations.get_mut(operation))
-        {
+        if let Some(samples) = state.kinds.get_mut(kind) {
             push_bounded(samples, seconds, window);
+        } else {
+            state
+                .kinds
+                .insert(kind.to_owned(), VecDeque::from([seconds]));
         }
-        push_bounded(
-            state.kinds.entry(kind.to_owned()).or_default(),
-            seconds,
-            window,
-        );
     }
 
     /// The observed service time for one operation, or `None` when neither
     /// its own window nor its kind's pooled window holds enough samples.
     pub fn estimate(&self, kind: &str, operation: &str) -> Option<f64> {
         let state = self.lock();
-        let own: Vec<f64> = state
+        let samples = state
             .operations
             .get(kind)
-            .and_then(|operations| operations.get(operation))
-            .map(|samples| samples.iter().copied().collect())
-            .unwrap_or_default();
-        let pooled: Vec<f64> = state
-            .kinds
-            .get(kind)
-            .map(|samples| samples.iter().copied().collect())
-            .unwrap_or_default();
+            .and_then(|ops| ops.get(operation))
+            .filter(|s| s.len() >= OPERATION_MINIMUM_SAMPLES)
+            .or_else(|| {
+                state
+                    .kinds
+                    .get(kind)
+                    .filter(|s| s.len() >= OPERATION_MINIMUM_SAMPLES)
+            })?;
+        let rank = rank_index(samples.len(), QUANTILE);
+        // The nearest rank is the maximum for every default window. Scan
+        // the deque in place, including both halves after it wraps.
+        if rank == samples.len() - 1 {
+            return samples.iter().copied().max_by(f64::total_cmp);
+        }
+        let values = samples.iter().copied().collect();
         drop(state);
-        if own.len() >= OPERATION_MINIMUM_SAMPLES {
-            return nearest_rank(&own, QUANTILE);
-        }
-        if pooled.len() >= OPERATION_MINIMUM_SAMPLES {
-            return nearest_rank(&pooled, QUANTILE);
-        }
-        None
+        Some(select_rank(values, rank))
     }
 
     /// Drop every recorded sample.

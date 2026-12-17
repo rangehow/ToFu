@@ -1,7 +1,41 @@
 // Use the same dialog host, translations and card registry as an owner chat.
-import { setLanguage, t } from '../../frontend/src/i18n/index.ts';
+import { ensureI18nDomains, setLanguage, t } from '../../frontend/src/i18n/index.ts';
+import { ensureSettingsModalMounted } from '../../frontend/src/features/settings/modal-mount.ts';
+import { filterSettingsTabs } from '../../frontend/src/features/settings/tab-filter.ts';
 import { openMemoryDialog, closeMemoryDialog } from '../../frontend/src/surfaces/memory-dialog/index.ts';
 import { createToolCardPresentation } from '../../frontend/src/conversation/ui/tool-cards/index.ts';
+import { createDesktopControl } from '../../frontend/src/conversation/ui/desktop-control.ts';
+import { ensureTemplateMounted } from '../../frontend/src/application-shell/template-mount.ts';
+
+// The real controller sees a local receipt only. No desktop or settings RPC.
+export async function mountDesktopControl(lang, loseReceipt) {
+  await setLanguage(lang);
+  ensureTemplateMounted('mobileSheet', 'mobileSheetTemplate', document);
+  const chat = { id: 'fixture', desktopEnabled: true, desktopControlEnabled: true };
+  const unexpected = () => { throw new Error('Revoke fixture cannot grant access'); };
+  const controller = createDesktopControl({
+    document, current: () => chat, eligible: () => false, checkpoint: () => () => true, t,
+    confirm: unexpected, create: unexpected, adopt: unexpected,
+    patch: async (id, patch) => {
+      if (id !== chat.id || patch.desktopControlEnabled !== false) unexpected();
+      if (!loseReceipt) return { ok: true };
+      loseReceipt = false;
+      return null;
+    },
+    changed() {}, warn() {},
+  });
+  controller.paint();
+  if (loseReceipt) await controller.toggle(true);
+}
+
+export async function mountSettings(lang) {
+  await setLanguage(lang);
+  await ensureI18nDomains('settings');
+  ensureSettingsModalMounted();
+  const modal = document.getElementById('settingsModal');
+  filterSettingsTabs(modal.querySelector('.settings-tabs'), '');
+  modal.classList.add('open');
+}
 
 export async function mountMemory(lang) {
   await setLanguage(lang);
@@ -21,6 +55,7 @@ export async function mountPaperProgress(lang) {
     ok: true, task_id: 'fixture', stage: 'evidence', status: 'stage_failed',
     errors: [local('The second claim lacks a linked control result.', '第二条结论缺少对照实验的原始结果。')],
     claims: [{
+      strength: 'moderate', fact_ids: ['criterion-trial'],
       claim: local('Extra verification did not meet the preregistered criterion.', '额外核验未达到预注册的有效性标准。'),
       evidence: local('Only 3 of 71 clusters met the criterion.', '仅有 3/71 个任务簇达到标准。'),
     }],

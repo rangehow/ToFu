@@ -52,6 +52,12 @@ boundary guard the decision.
 
 ## WAL generation-bound acknowledgements
 
+For standalone Rust projects, [embedded checkpoints](TOFUDB_ROTATION_WINDOW.md#embedded-checkpoints)
+explain the distinction between overlay drain, indexed publication through
+`EntityDatabase::checkpoint()` and raw engine checkpointing. The
+[embedded comparison](STORAGE_PERFORMANCE_CHARTER.md#embedded-binary-keys)
+measures the complete lifecycle against SQLite.
+
 Problem: a background flush can finish after checkpoint installation changes the active WAL. A bare byte offset can falsely credit the old flush to new bytes, or strand an old response waiting for the successor to reach its offset. Decision: capture path/generation plus length while holding the authority mutex, then wait outside it. A flush updates only its captured generation. Installing a successor occurs only after synchronizing the complete old WAL and durably publishing its checkpoint or sealed ownership in CONTROL. This covers old witnesses and wakes them; it never covers successor writes. A late open/flush error for the retired path cannot poison the successor. Current generation failures remain latched and fail closed. Reattachment to the same path preserves progress. Alternatives rejected: holding the authority lock through fsync destroys group commit; retaining every historical generation would grow an unnecessary registry. `wal::tests` deterministically orders an old flush after rotation and crashes the simulated filesystem, verifying that the successor is acknowledged only after its own durability barrier.
 
 Online rotation owns carried payload bytes through indexed immutable history. `history_payload.rs` records block IDs and exact offsets using the canonical transaction parser; it checks the carried bytes against each content ID. Before encoding an online prefix, the engine synchronizes its exact tip and publishes version-3 CONTROL with one sealed-predecessor descriptor and an empty successor WAL. New writes enter only that successor. The driver durably writes the predecessor segment, offset index, sorted routing pages, routing root and version-3 history manifest, then publishes the prefix checkpoint through CONTROL before retiring the predecessor. Successor transactions remain WAL-owned and keep their active buffer. An existing CONTROL publisher may defer checkpoint installation without fencing successor appends. Active WAL length follows accepted durable work; the rotation threshold is a maintenance signal, never an aggregate byte quota. Manual engine checkpoints retain the complete-prefix path. A second generation handover waits until the sealed prefix is installed and prior retirement finishes.
@@ -1118,6 +1124,18 @@ copy first; transient I/O failures still propagate. Nonempty WAL recovery keeps
 its complete validation and bounded lookup.
 
 `payload_hints.rs` owns optional positive block-ID → segment-UUID hints learned from successful reads and the already-required verification of newly packed indexes. This also covers pages packed during clean shutdown, before their first disk read. Every hit must intersect the current CONTROL-selected catalog and pass the ordinary segment metadata, CRC and content-hash checks. A hint cannot prove absence. Missing, stale, checksum-invalid or unreadable hints fall back to the canonical lookup. Engine teardown atomically replaces one bounded `payload-read-hints.cache`, with one bounded scratch file; cache publication failure never changes CONTROL/WAL or fails shutdown. This derived file needs no fsync and is neither backup data nor a recovery authority. Admission is FIFO, at most 65,536 entries, using 1/16 of the probe-sized routing budget at a conservative 192 bytes per entry. The encoded file is at most 3,145,772 bytes; the launch budget can shrink admission to zero or grow it and reload saved entries. No worker or persistent user-data format is added.
+
+**Checkpoint hint lookup.** A newly packed segment supplies hints in increasing
+block-ID order. Building a search tree one insertion at a time used to dominate
+reopening an embedded store with an empty WAL. After verifying the file length,
+entry count and checksum, the loader proves strict ID order and keeps the
+admitted suffix in a contiguous queue for binary search. Sorting arbitrary
+cache entries would change FIFO eviction. Unsorted caches, duplicate IDs and
+new admissions therefore follow ordinary FIFO insertion with a hash map for
+lookup. Updates preserve the original admission position. A hit uses the same
+verified segment read as a catalog lookup. It takes no cache write lock and
+cannot overwrite a newer hint learned during that read. The cache format,
+eligibility rules and budget stay unchanged.
 
 On the affected FUSE authority in a private write overlay, checkpointed engine open took 0.007 s without a payload-segment read; application-authority open without learned hints took 0.934 s. Opening and reading the first conversation catalog took 4.831 s while learning its locations, then 0.392/0.121 s on two reopens with saved hints (95 segment opens, 20.23 MB index/payload reads versus 4,093 opens and 956.82 MB). With hints also learned during pack publication, the first reopen after normal checkpointing opened the authority in 0.033 s and read the catalog in 0.123 s total; the following reopen/read took 0.111 s. Existing interrupted Turn/task recovery still took 7.852 s including open. These are storage/first-read measurements with OS caches uncontrolled, not complete application readiness or cold-device claims. **Alternatives considered:** skipping WAL checks weakens durability; moving all work after a ready signal hides first-use latency; authoritative cached negative results could conceal live blocks after publication. Positive verified hints improve repeated startup while retaining conservative cold-cache reads.
 

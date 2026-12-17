@@ -5,6 +5,8 @@ import { resetProjectPaperBridgeMemory, setActiveProjectPaper } from './project-
 import { clearPaperProjectOverviewCaches, type PaperManuscriptOverview, type PaperProjectOverview } from './project-overview-client';
 import { destroyPaperQA, sendPaperQuestion } from './qa';
 import { resetAllReportViews } from './report-task-transport';
+import { generatePaperReport } from './report-runtime';
+import { bindProjectManuscript } from './library';
 import { leavePaperWorkbench, mountPaperWorkbench, renderPaperWorkbench } from './workbench';
 
 const state = featureRegistry as Record<string, unknown>;
@@ -63,6 +65,59 @@ describe('project manuscript isolation', () => {
     document.body.replaceChildren();
     for (const key of Object.keys(state)) if (!(key in savedState)) delete state[key];
     Object.assign(state, savedState);
+  });
+
+  it('requests a review by authorized manuscript and hash, never retrying with the project synopsis', async () => {
+    const ms = manuscript('first');
+    ms.venue_hint = 'ACL';
+    ms.check_health.paper_hash = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+    setActiveProjectPaper({ ...project, manuscripts: [ms] });
+    bindProjectManuscript(ms);
+    expect(state._paperReviewVenue).toBe('acl');
+    const reportStart = vi.fn().mockRejectedValue({ status: 400, code: 'paper_source_required' });
+    state.Api = { paper: { reportStart } };
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const view = { kind: 'review', containerId: 'review-content', langKey: () => 'review:acl:en', model: 'muse-ember-1.1' };
+    await generatePaperReport(false, view);
+    expect(reportStart).toHaveBeenCalledOnce();
+    expect(reportStart.mock.calls[0][0]).toMatchObject({
+      lang: 'review:acl:en', model: 'muse-ember-1.1', project_id: project.project_id,
+      manuscript_id: ms.id, paper_hash: ms.check_health.paper_hash,
+    });
+    expect(reportStart.mock.calls[0][0]).not.toHaveProperty('paper_text');
+    ms.pdf_is_stale = true;
+    await generatePaperReport(false, view);
+    expect(reportStart).toHaveBeenCalledOnce();
+  });
+
+  it('compares only explicit ratings from two versions of the same manuscript and venue', () => {
+    const ms = manuscript('first');
+    ms.venue_hint = 'ACL';
+    ms.check_health.paper_hash = '1111111111111111';
+    const review = {
+      venue: 'ACL', revision_plan: 'Test a matched control <img src=x>',
+      axes: { oa: { score: 3.5, reason: 'See Table 1' }, novelty: { score: 3, reason: 'Shared baseline' } },
+    };
+    ms.check_health.simulated_review = review;
+    setActiveProjectPaper({ ...project, manuscripts: [ms] });
+    renderPaperWorkbench();
+    const panel = () => document.querySelector<HTMLElement>('.pfr-assessment')!;
+    expect(panel().textContent).toContain('3.5');
+    expect(panel().textContent).toContain('See Table 1');
+    expect(panel().querySelector('img')).toBeNull();
+    panel().querySelector<HTMLButtonElement>('[data-pin-review]')!.click();
+    review.axes.oa.score = 4;
+    renderPaperWorkbench();
+    expect(panel().textContent).not.toContain('+0.5');
+    ms.check_health.paper_hash = '2222222222222222';
+    renderPaperWorkbench();
+    expect(panel().textContent).toContain('+0.5');
+    review.venue = 'EMNLP';
+    renderPaperWorkbench();
+    expect(panel().textContent).not.toContain('+0.5');
+    ms.pdf_is_stale = true;
+    renderPaperWorkbench();
+    expect(panel().textContent).not.toContain('See Table 1');
   });
 
   it('retires all source-specific state when the guide selects a different paper', () => {

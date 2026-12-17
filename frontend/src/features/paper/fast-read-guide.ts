@@ -21,12 +21,14 @@ import {
   type PaperManuscriptOverview,
   type PaperProjectOverview,
   type PaperVisualAsset,
+  type ReviewAxis,
 } from './project-overview-client';
 import {
   closeActiveProjectSource,
   getActiveProjectManuscript,
   getActiveProjectPaper,
   openActiveProjectSource,
+  pinnedReviews,
   refreshActiveProjectPaper,
   selectActiveProjectManuscript,
   setActiveFastReadSubTab,
@@ -260,7 +262,7 @@ function renderProjectBanner(
   if (ms.pdf_is_stale) {
     el('span', 'pfr-stale-pill', metrics).textContent = t('paper.showcase.staleBadge');
   }
-  if (ms.check_health.review_score) {
+  if (!ms.pdf_is_stale && !ms.check_health.simulated_review && ms.check_health.review_score) {
     const chip = el('span', 'pfr-metric', metrics);
     chip.textContent = ms.check_health.review_venue
       ? `${ms.check_health.review_venue} ${ms.check_health.review_score}`
@@ -278,6 +280,94 @@ function renderProjectBanner(
   if (ms.compile_status === 'source_only' && !ms.pdf_url) {
     el('div', 'pfr-source-only-notice', banner).textContent = t('paper.fastRead.sourceOnlyBanner');
   }
+}
+
+function renderAssessment(
+  shell: HTMLElement, project: string, ms: PaperManuscriptOverview, rerender: () => void,
+): void {
+  const panel = el('section', 'pfr-assessment', shell);
+  const top = el('div', 'pfr-assessment-row', panel);
+  const hash = !ms.pdf_is_stale && ms.check_health.paper_hash;
+  const review = hash ? ms.check_health.simulated_review : undefined;
+  const venue = review?.venue || ms.venue_hint;
+  const heading = el('strong', 'pfr-assessment-heading', top);
+  heading.textContent = [venue, review ? t('paper.assess.simulated') : t('paper.assess.pending')].filter(Boolean).join(' · ');
+  if (!hash) {
+    el('span', 'pfr-assessment-note', panel).textContent = t('paper.assess.rebuild');
+    return;
+  }
+  const open = createButton({
+    label: review ? t('paper.tabReview') : t('paper.assess.start'), size: 'sm', variant: 'secondary',
+    onClick: () => {
+      const target = featureRegistry as { _switchPaperTab?: (tab: string) => void };
+      target._switchPaperTab?.('review');
+    },
+  });
+  top.append(open);
+  if (!review) {
+    el('span', 'pfr-assessment-note', panel).textContent = t('paper.assess.source');
+    return;
+  }
+  const labels: Record<ReviewAxis, string> = {
+    oa: 'OA', soundness: t('paper.assess.soundness'), excitement: t('paper.assess.excitement'),
+    novelty: t('paper.assess.novelty'), reproducibility: t('paper.assess.reproducibility'),
+    confidence: t('paper.assess.confidence'),
+  };
+  const key = JSON.stringify([project, ms.main_tex_path || ms.pdf_rel_path || ms.id, review.venue]);
+  const baseline = pinnedReviews.get(key);
+  const current: Record<string, number> = {};
+  const grid = el('div', 'pfr-assessment-grid', panel);
+  const detail = el('details', 'pfr-assessment-detail', panel);
+  el('summary', '', detail).textContent = t('paper.assess.reason');
+  for (const axis of Object.keys(labels) as ReviewAxis[]) {
+    const row = review.axes[axis];
+    if (!row) continue;
+    current[axis] = row.score;
+    const cell = el('div', 'pfr-assessment-cell', grid);
+    el('span', '', cell).textContent = labels[axis];
+    el('strong', '', cell).textContent = row.score + ' / 5';
+    if (baseline && baseline.hash !== hash && axis in baseline.scores) {
+      const delta = row.score - baseline.scores[axis];
+      el('small', '', cell).textContent = (delta > 0 ? '+' : '') + delta;
+    }
+    if (row.reason) {
+      const line = el('p', '', detail);
+      el('strong', '', line).textContent = labels[axis] + ' · ';
+      line.append(row.reason);
+    }
+  }
+  const oa = current.oa;
+  const band = oa === 3.5 ? t('paper.assess.borderline') : oa === 3 ? 'Findings'
+    : oa === 4 ? t('paper.assess.conference') : '';
+  if (band) heading.append(' · ' + band);
+  const plan = review.revision_plan.trim();
+  if (plan) {
+    const next = el('p', 'pfr-assessment-next', panel);
+    el('strong', '', next).textContent = t('paper.assess.next') + ' · ';
+    next.append(plan.split('\n')[0].replace(/^(?:[-*]|\d+[.)])\s*/, '').replaceAll('**', ''));
+    if (plan.includes('\n')) el('p', 'pfr-assessment-plan', detail).textContent = plan;
+    panel.insertBefore(next, detail);
+  }
+  detail.hidden = !detail.querySelector('p');
+  if (!grid.childElementCount) {
+    grid.remove();
+    if (!plan) el('span', 'pfr-assessment-note', panel).textContent = t('paper.assess.unrated');
+    return;
+  }
+  const foot = el('div', 'pfr-assessment-row', panel);
+  el('span', 'pfr-assessment-note', foot).textContent = baseline
+    ? baseline.hash === hash ? t('paper.assess.same') : t('paper.assess.delta')
+    : t('paper.assess.note');
+  const pin = createButton({
+    label: baseline ? t('paper.assess.clear') : t('paper.assess.pin'), size: 'sm', variant: 'ghost',
+    onClick: () => {
+      if (baseline) pinnedReviews.delete(key);
+      else pinnedReviews.set(key, { hash, scores: current });
+      rerender();
+    },
+  });
+  pin.dataset.pinReview = '';
+  foot.append(pin);
 }
 
 function renderProjectSubTabs(
@@ -691,7 +781,7 @@ function renderChecksView(
   onRerender: () => void,
 ): void {
   const summary = el('div', 'pfr-checks-summary', parent);
-  if (ms.check_health.review_score) {
+  if (!ms.pdf_is_stale && ms.check_health.review_score) {
     const scoreChip = el('span', 'pfr-metric', summary);
     scoreChip.textContent = ms.check_health.review_venue
       ? `${ms.check_health.review_venue} · ${ms.check_health.review_score}`
@@ -817,6 +907,7 @@ export function renderProjectFastReadGuide(
     },
   );
 
+  if (active.activeSubTab === 'roadmap') renderAssessment(shell, active.overview.project_id, ms, callbacks.onRerender);
   renderProjectSubTabs(shell, active, ms, issues.length, callbacks.onRerender);
 
   if (active.activeSubTab === 'roadmap') {

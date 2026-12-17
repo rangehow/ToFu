@@ -5,6 +5,7 @@
  * depends on the i18n and Paper API ports.
  */
 import { paperSourceRetryRequired } from './source-start';
+import { getActiveProjectManuscript, getActiveProjectPaper } from './project-bridge';
 import { ensurePaperHeadlessSession } from './headless-session';
 import { html, safeLitRender } from './lit-render';
 import { makeReportStreamState } from './report-events';
@@ -270,10 +271,17 @@ export async function loadOrGenerateReport(
 
   let resolved: LooseObject | null = null;
   try {
+    const manuscript = view.kind === 'review' ? getActiveProjectManuscript() : null;
+    if (manuscript && (!manuscript.check_health.paper_hash || manuscript.pdf_is_stale)) {
+      if (container) safeLitRender(html`<p class="paper-report-empty">${translatePaper(
+        'paper.assess.rebuild', 'Compile a current PDF with readable text and refresh.',
+      )}</p>`, container);
+      return;
+    }
     resolved = await paperApi()?.reportResolve(
-      activePaperHash(),
+      manuscript ? manuscript.check_health.paper_hash || '' : activePaperHash(),
       langKey,
-      String(target._paperParsedText || ''),
+      manuscript ? '' : String(target._paperParsedText || ''),
     ) ?? null;
   } catch (error: unknown) {
     console.warn('[Paper:Report] fused lookup failed:', error);
@@ -414,11 +422,16 @@ export async function generatePaperReport(
       || String(target._paperPdfFilename || '').replace(/^\d+_/, ''),
     );
     if (clientTitle) clientTitle = clientTitle.replace(/\.pdf$/i, '').trim();
-    const paperText = String(target._paperParsedText || '');
-    const offeredPaperHash = activePaperHash();
+    const project = view.kind === 'review' ? getActiveProjectPaper()?.overview : null;
+    const ms = project ? getActiveProjectManuscript() : null;
+    const paperText = project ? '' : String(target._paperParsedText || '');
+    const offeredPaperHash = project ? ms?.check_health.paper_hash || '' : activePaperHash();
     const paperHash = /^[a-f0-9]{8,64}$/.test(offeredPaperHash)
       ? offeredPaperHash
       : '';
+    if (project && (!ms || ms.pdf_is_stale || !paperHash)) {
+      throw new Error(translatePaper('paper.assess.rebuild', 'Compile a current PDF with readable text and refresh.'));
+    }
     const conversationId = ensurePaperHeadlessSession(paperHash || startPaperId);
     const startBody: LooseObject = {
       lang: langKey,
@@ -426,6 +439,7 @@ export async function generatePaperReport(
       force: Boolean(force),
       title: clientTitle,
       filename: String(target._paperPdfFilename || ''),
+      ...(project ? { project_id: project.project_id, project_path: project.project_path, manuscript_id: ms?.id } : {}),
       ...(conversationId ? { conversation_id: conversationId } : {}),
     };
     if (paperHash) startBody.paper_hash = paperHash;
@@ -452,7 +466,7 @@ export async function generatePaperReport(
       );
       data = await api.reportStart({
         ...startBody,
-        paper_text: paperText.slice(0, PAPER_REPORT_SOURCE_MAX_CHARS),
+        paper_text: view.kind === 'review' ? paperText : paperText.slice(0, PAPER_REPORT_SOURCE_MAX_CHARS),
       }) as LooseObject;
     }
     if (!reportStartIsCurrent(

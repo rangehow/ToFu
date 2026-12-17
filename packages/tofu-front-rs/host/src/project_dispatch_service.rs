@@ -2809,35 +2809,43 @@ pub(crate) async fn run_bounded_scheduler_shell(
             format!("Refused dangerous scheduled command ({rule})"),
         );
     }
-    let mut cmd = tokio::process::Command::new("/bin/sh");
-    cmd.arg("-c")
-        .arg(command)
-        .current_dir(cwd)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true);
-    // Scrub sensitive server/credential environment variables before spawning.
-    cmd.env_clear();
-    for (k, v) in std::env::vars() {
-        let upper = k.to_ascii_uppercase();
-        let sensitive = upper.contains("SECRET")
-            || upper.contains("TOKEN")
-            || upper.contains("PASSWORD")
-            || upper.contains("API_KEY")
-            || upper.contains("PRIVATE_KEY")
-            || upper.starts_with("TOFU_STORAGE_");
-        if !sensitive {
-            cmd.env(k, v);
+    let command = command.to_owned();
+    let cwd = cwd.to_path_buf();
+    let timeout = Duration::from_secs(timeout_secs.clamp(5, 300));
+    let output = match crate::spawn_blocking(move || {
+        let mut cmd = std::process::Command::new("/bin/sh");
+        cmd.arg("-c")
+            .arg(command)
+            .current_dir(cwd)
+            .stdin(std::process::Stdio::null());
+        // Scrub sensitive server/credential environment variables before spawning.
+        cmd.env_clear();
+        for (k, v) in std::env::vars() {
+            let upper = k.to_ascii_uppercase();
+            let sensitive = upper.contains("SECRET")
+                || upper.contains("TOKEN")
+                || upper.contains("PASSWORD")
+                || upper.contains("API_KEY")
+                || upper.contains("PRIVATE_KEY")
+                || upper.starts_with("TOFU_STORAGE_");
+            if !sensitive {
+                cmd.env(k, v);
+            }
         }
-    }
-    match tokio::time::timeout(
-        std::time::Duration::from_secs(timeout_secs.clamp(5, 300)),
-        cmd.output(),
-    )
+        tofu_paper::build_runner::toolchain::run_command_bounded(
+            &mut cmd,
+            timeout,
+            crate::MAX_NATIVE_JSON_BODY_BYTES,
+            "project_dispatch_service::scheduler_shell",
+        )
+    })
     .await
     {
-        Ok(Ok(output)) => {
+        Ok(res) => res,
+        Err(error) => Err(std::io::Error::other(error)),
+    };
+    match output {
+        Ok(output) => {
             let stdout = String::from_utf8_lossy(&output.stdout);
             let stderr = String::from_utf8_lossy(&output.stderr);
             let combined = if stderr.trim().is_empty() {
@@ -2869,8 +2877,10 @@ pub(crate) async fn run_bounded_scheduler_shell(
                 )
             }
         }
-        Ok(Err(error)) => (false, format!("spawn failed: {error}")),
-        Err(_) => (false, format!("timed out after {timeout_secs}s")),
+        Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
+            (false, format!("timed out after {timeout_secs}s"))
+        }
+        Err(error) => (false, format!("spawn failed: {error}")),
     }
 }
 
@@ -7499,5 +7509,173 @@ mod tests {
             assert!(fb_ts_nul.len() <= MAX_RECEIPT_COMMAND_ID_BYTES);
             assert!(!fb_ts_nul.bytes().any(|b| b.is_ascii_control()));
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_bounded_scheduler_shell_bounds_output_scrubs_env_and_preserves_contract() {
+        struct EnvGuard(Vec<(&'static str, Option<std::ffi::OsString>)>);
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                for (k, prev) in self.0.drain(..).rev() {
+                    match prev {
+                        Some(v) => std::env::set_var(k, v),
+                        None => std::env::remove_var(k),
+                    }
+                }
+            }
+        }
+
+        let vars = [
+            ("TOFU_W25_SCHED_TEST_SECRET", "s1"),
+            ("TOFU_W25_SCHED_TEST_TOKEN", "s2"),
+            ("TOFU_W25_SCHED_TEST_PASSWORD", "s3"),
+            ("TOFU_W25_SCHED_TEST_API_KEY", "s4"),
+            ("TOFU_W25_SCHED_TEST_PRIVATE_KEY", "s5"),
+            ("TOFU_STORAGE_W25_SCHED_TEST", "s6"),
+            ("TOFU_W25_SCHED_TEST_PUBLIC", "visible"),
+        ];
+        let _guard = EnvGuard(
+            vars.iter()
+                .map(|&(k, v)| {
+                    let prev = std::env::var_os(k);
+                    std::env::set_var(k, v);
+                    (k, prev)
+                })
+                .collect(),
+        );
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let canon_cwd = std::fs::canonicalize(tmp.path()).expect("canonical cwd");
+
+        // Normal stdout, empty stdout, combined stdout/stderr, stdin=/dev/null, cwd, exit codes.
+        assert_eq!(
+            run_bounded_scheduler_shell("printf ' hello world \\n'", tmp.path(), 5).await,
+            (true, "hello world".to_owned())
+        );
+        assert_eq!(
+            run_bounded_scheduler_shell("cat", tmp.path(), 5).await,
+            (true, "exit 0".to_owned())
+        );
+        assert_eq!(
+            run_bounded_scheduler_shell("printf 'out\\n'; printf 'err\\n' >&2", tmp.path(), 5)
+                .await,
+            (true, "out\nerr".to_owned())
+        );
+        assert_eq!(
+            run_bounded_scheduler_shell("printf 'boom\\n' >&2; exit 7", tmp.path(), 5).await,
+            (false, "exit 7: boom".to_owned())
+        );
+        assert_eq!(
+            run_bounded_scheduler_shell("exit 3", tmp.path(), 5).await,
+            (false, "exit 3".to_owned())
+        );
+        assert_eq!(
+            run_bounded_scheduler_shell("pwd -P", tmp.path(), 5).await,
+            (true, canon_cwd.display().to_string())
+        );
+
+        // Sensitive env vars are scrubbed while non-sensitive ones pass through.
+        let (ok, env_out) = run_bounded_scheduler_shell(
+            "printf '%s|%s|%s|%s|%s|%s|%s' \"$TOFU_W25_SCHED_TEST_SECRET\" \"$TOFU_W25_SCHED_TEST_TOKEN\" \"$TOFU_W25_SCHED_TEST_PASSWORD\" \"$TOFU_W25_SCHED_TEST_API_KEY\" \"$TOFU_W25_SCHED_TEST_PRIVATE_KEY\" \"$TOFU_STORAGE_W25_SCHED_TEST\" \"$TOFU_W25_SCHED_TEST_PUBLIC\"",
+            tmp.path(),
+            5,
+        )
+        .await;
+        assert!(ok);
+        assert_eq!(env_out, "||||||visible");
+
+        // Runaway stdout (> MAX_NATIVE_JSON_BODY_BYTES) is drained and truncated to 4000 chars.
+        let pad_bytes = crate::MAX_NATIVE_JSON_BODY_BYTES + 262_144;
+        let (ok, big_out) = run_bounded_scheduler_shell(
+            &format!("head -c {pad_bytes} /dev/zero | tr '\\0' 'x'"),
+            tmp.path(),
+            10,
+        )
+        .await;
+        assert!(ok);
+        assert_eq!(big_out, "x".repeat(4000));
+
+        // Bytes past MAX_NATIVE_JSON_BODY_BYTES are never buffered prior to trim/truncation.
+        let (ok, ws_out) = run_bounded_scheduler_shell(
+            &format!("head -c {pad_bytes} /dev/zero | tr '\\0' ' '; printf 'AFTER_CAP'"),
+            tmp.path(),
+            10,
+        )
+        .await;
+        assert!(ok);
+        assert_eq!(
+            ws_out, "exit 0",
+            "expected stdout past MAX_NATIVE_JSON_BODY_BYTES to be discarded before trim"
+        );
+
+        // Concurrent runaway stderr alongside normal stdout does not deadlock.
+        let (ok, mixed_out) = run_bounded_scheduler_shell(
+            &format!("head -c {pad_bytes} /dev/zero | tr '\\0' 'e' >&2; printf 'ok\\n'"),
+            tmp.path(),
+            10,
+        )
+        .await;
+        assert!(ok);
+        assert!(mixed_out.starts_with("ok\n"));
+        assert_eq!(mixed_out.chars().count(), 4000);
+
+        // Spawn error (missing cwd) retains the `spawn failed:` prefix.
+        let missing_cwd = tmp.path().join("no-such-dir");
+        let (ok, err_out) = run_bounded_scheduler_shell("echo hi", &missing_cwd, 5).await;
+        assert!(!ok);
+        assert!(
+            err_out.starts_with("spawn failed: "),
+            "unexpected spawn error: {err_out}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_bounded_scheduler_shell_times_out_and_kills_process_group() {
+        fn pid_is_alive(pid: u32) -> bool {
+            std::process::Command::new("kill")
+                .args(["-0", &pid.to_string()])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        }
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let pid_file = tmp.path().join("grandchild.pid");
+        let cmd = format!(
+            "sleep 15 & echo $! > \"{pid}.tmp\" && mv \"{pid}.tmp\" \"{pid}\"; wait",
+            pid = pid_file.display()
+        );
+        let started = tokio::time::Instant::now();
+        // timeout_secs=1 clamps to 5s while preserving the caller-visible format string.
+        let (ok, msg) = run_bounded_scheduler_shell(&cmd, tmp.path(), 1).await;
+        let elapsed = started.elapsed();
+        assert!(!ok);
+        assert_eq!(msg, "timed out after 1s");
+        assert!(
+            elapsed >= Duration::from_secs(4) && elapsed < Duration::from_secs(10),
+            "expected clamped 5s timeout, got {elapsed:?}"
+        );
+        let grandchild_pid: u32 = std::fs::read_to_string(&pid_file)
+            .expect("grandchild pid recorded")
+            .trim()
+            .parse()
+            .expect("numeric pid");
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+        while pid_is_alive(grandchild_pid) && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let alive = pid_is_alive(grandchild_pid);
+        if alive {
+            let _ = std::process::Command::new("kill")
+                .args(["-9", &grandchild_pid.to_string()])
+                .status();
+        }
+        assert!(
+            !alive,
+            "scheduler shell timeout left grandchild pid {grandchild_pid} alive"
+        );
     }
 }

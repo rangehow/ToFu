@@ -11,21 +11,31 @@
 //! HMAC-SHA256 webhook signature verification (`X-Tofu-Signature-256`).
 
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
-use std::thread::{self, JoinHandle};
+use std::thread::{self, JoinHandle, ThreadId};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
+use tofu_contracts::generated_storage_v2::{MAX_ACCEPT_POLL_MILLISECONDS, MAX_FRAME_BODY_BYTES};
 
-use crate::channels::contracts::{negotiate_version, supported_versions};
+use crate::channels::contracts::{negotiate_version, protocol_error_code, supported_versions};
 use crate::error::RpcError;
 
 /// Core features announced during `initialize`.
 pub const CORE_FEATURES: &[&str] = &["quotedMessages", "structuredCards"];
+
+/// Bounded grace wait for the adapter's reply to the `shutdown` RPC during
+/// teardown. Normal requests carry no timeout of their own per
+/// `contracts/channel_protocol_v1.schema.json` (`x-methods.description`) and
+/// `docs/CHANNEL_PROTOCOL.md`. Reuses
+/// `tofu_contracts::generated_storage_v2::MAX_ACCEPT_POLL_MILLISECONDS`
+/// (`packages/tofu-contracts/src/generated_storage_v2.rs:69`).
+const SHUTDOWN_WAIT: Duration = Duration::from_millis(MAX_ACCEPT_POLL_MILLISECONDS);
 
 // ── Strict wire types matching contracts/channel_protocol_v1.schema.json ───
 
@@ -398,6 +408,7 @@ pub struct StdioAdapterHost {
     next_id: AtomicI64,
     child: Mutex<Option<Child>>,
     reader_thread: Mutex<Option<JoinHandle<()>>>,
+    reader_thread_id: ThreadId,
 }
 
 impl StdioAdapterHost {
@@ -415,7 +426,7 @@ impl StdioAdapterHost {
         for (k, v) in &config.secret_env {
             cmd.env(k, v);
         }
-        let mut child = cmd.spawn().map_err(|err| {
+        let mut child_guard = ChildCleanupGuard::new(cmd.spawn().map_err(|err| {
             RpcError::protocol(
                 -32004,
                 format!(
@@ -424,14 +435,12 @@ impl StdioAdapterHost {
                 ),
                 None,
             )
-        })?;
-        let child_stdin = child
-            .stdin
-            .take()
+        })?);
+        let child_stdin = child_guard
+            .take_stdin()
             .ok_or_else(|| RpcError::protocol(-32004, "Adapter stdin unavailable", None))?;
-        let child_stdout = child
-            .stdout
-            .take()
+        let child_stdout = child_guard
+            .take_stdout()
             .ok_or_else(|| RpcError::protocol(-32004, "Adapter stdout unavailable", None))?;
 
         let stdin = Arc::new(Mutex::new(Some(child_stdin)));
@@ -451,6 +460,7 @@ impl StdioAdapterHost {
                     None,
                 )
             })?;
+        let reader_thread_id = reader_thread.thread().id();
 
         let mut host = Self {
             channel: config.channel.clone(),
@@ -490,8 +500,9 @@ impl StdioAdapterHost {
             stdin,
             pending,
             next_id: AtomicI64::new(1),
-            child: Mutex::new(Some(child)),
+            child: Mutex::new(child_guard.into_inner()),
             reader_thread: Mutex::new(Some(reader_thread)),
+            reader_thread_id,
         };
 
         let offered = supported_versions();
@@ -647,25 +658,50 @@ impl StdioAdapterHost {
     }
 
     pub fn shutdown(&self) {
-        let _ = self.call_raw("shutdown", json!({}));
-        // Close stdin to signal clean EOF to child.
-        if let Ok(mut guard) = self.stdin.lock() {
-            guard.take();
-        }
-        if let Ok(mut guard) = self.child.lock() {
-            if let Some(mut child) = guard.take() {
-                let _ = child.kill();
-                let _ = child.wait();
+        let on_reader = thread::current().id() == self.reader_thread_id;
+        if let Ok((id, rx)) = self.send_request("shutdown", json!({})) {
+            // Skip waiting on the reader thread because it delivers replies itself.
+            if on_reader || rx.recv_timeout(SHUTDOWN_WAIT).is_err() {
+                self.pending
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .remove(&id);
             }
         }
-        if let Ok(mut guard) = self.reader_thread.lock() {
-            if let Some(handle) = guard.take() {
+        self.teardown();
+    }
+
+    fn teardown(&self) {
+        // Recover from poisoned mutexes so teardown never leaks the child or
+        // leaves pending callers stranded. Release each guard before blocking
+        // on child reaping or joining the reader thread.
+        let stdin = self.stdin.lock().unwrap_or_else(|p| p.into_inner()).take();
+        drop(stdin);
+        let child = self.child.lock().unwrap_or_else(|p| p.into_inner()).take();
+        if let Some(mut child) = child {
+            terminate_and_reap(&mut child);
+        }
+        fail_pending(
+            &self.pending,
+            &RpcError::protocol(-32004, "Adapter host shut down before answering", None),
+        );
+        let handle = self
+            .reader_thread
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        if let Some(handle) = handle {
+            if handle.thread().id() != thread::current().id() {
                 let _ = handle.join();
             }
         }
     }
 
-    fn call_raw(&self, method: &str, params: Value) -> Result<Value, RpcError> {
+    fn send_request(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> Result<(i64, mpsc::Receiver<Result<Value, RpcError>>), RpcError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel();
         {
@@ -683,6 +719,12 @@ impl StdioAdapterHost {
             map.remove(&id);
             return Err(err);
         }
+        Ok((id, rx))
+    }
+
+    fn call_raw(&self, method: &str, params: Value) -> Result<Value, RpcError> {
+        // Normal requests carry no timeout per contracts/channel_protocol_v1.schema.json.
+        let (_, rx) = self.send_request(method, params)?;
         rx.recv().map_err(|_| {
             RpcError::protocol(
                 -32004,
@@ -695,21 +737,141 @@ impl StdioAdapterHost {
 
 impl Drop for StdioAdapterHost {
     fn drop(&mut self) {
-        if let Ok(mut guard) = self.stdin.lock() {
-            guard.take();
-        }
-        if let Ok(mut guard) = self.child.lock() {
-            if let Some(mut child) = guard.take() {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
-        }
-        if let Ok(mut guard) = self.reader_thread.lock() {
-            if let Some(handle) = guard.take() {
-                let _ = handle.join();
-            }
+        self.teardown();
+    }
+}
+
+/// RAII guard for a freshly spawned adapter child before ownership moves into
+/// `StdioAdapterHost`, preventing leaked or zombie processes on setup error.
+struct ChildCleanupGuard {
+    child: Option<Child>,
+}
+
+impl ChildCleanupGuard {
+    fn new(child: Child) -> Self {
+        Self { child: Some(child) }
+    }
+
+    fn take_stdin(&mut self) -> Option<ChildStdin> {
+        self.child.as_mut().and_then(|child| child.stdin.take())
+    }
+
+    fn take_stdout(&mut self) -> Option<ChildStdout> {
+        self.child.as_mut().and_then(|child| child.stdout.take())
+    }
+
+    fn into_inner(mut self) -> Option<Child> {
+        self.child.take()
+    }
+}
+
+impl Drop for ChildCleanupGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            terminate_and_reap(&mut child);
         }
     }
+}
+
+fn terminate_and_reap(child: &mut Child) {
+    if !matches!(child.try_wait(), Ok(Some(_))) {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+fn fail_pending(pending: &PendingMap, err: &RpcError) {
+    let mut map = pending.lock().unwrap_or_else(|p| p.into_inner());
+    for (_, tx) in map.drain() {
+        let _ = tx.send(Err(err.clone()));
+    }
+}
+
+/// Read one newline-delimited UTF-8 frame bounded by `max_bytes` payload bytes
+/// (accepting an exact `max_bytes` line terminated by `\n`, stripping trailing
+/// `\n` and optional preceding `\r`). Rejects lines exceeding `max_bytes`
+/// without reading past `max_bytes + 1` bytes.
+fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<Option<String>, RpcError> {
+    let mut buf = Vec::new();
+    let limit = (max_bytes as u64).saturating_add(1);
+    let read = reader
+        .by_ref()
+        .take(limit)
+        .read_until(b'\n', &mut buf)
+        .map_err(|err| {
+            RpcError::protocol(-32004, format!("Adapter stdout read failed: {err}"), None)
+        })?;
+    if read == 0 {
+        return Ok(None);
+    }
+    if buf.last() == Some(&b'\n') {
+        buf.pop();
+        if buf.last() == Some(&b'\r') {
+            buf.pop();
+        }
+    }
+    if buf.len() > max_bytes {
+        return Err(RpcError::protocol(
+            -32004,
+            format!("Adapter stdout line exceeded maximum frame size of {max_bytes} bytes"),
+            None,
+        ));
+    }
+    String::from_utf8(buf).map(Some).map_err(|err| {
+        RpcError::protocol(
+            -32004,
+            format!("Adapter stdout line contained invalid UTF-8: {err}"),
+            None,
+        )
+    })
+}
+
+/// Validate and decode a JSON-RPC 2.0 response payload for a pending request.
+///
+/// Per `docs/CHANNEL_PROTOCOL.md` ("Wire binding") and
+/// `contracts/channel_protocol_v1.schema.json` (`$defs.JsonRpcResponse`),
+/// `error` must be an object with an integer `code` and optional `data` of
+/// JSON type `object` (omitted is allowed; `null` and other non-object values
+/// are rejected). Malformed error responses fail only their own request with
+/// `internalError` (`-32603`) so the binding keeps answering.
+fn decode_rpc_response(msg: &Value) -> Result<Value, RpcError> {
+    let Some(raw_error) = msg.get("error") else {
+        return Ok(msg.get("result").cloned().unwrap_or(Value::Null));
+    };
+    let internal_error = protocol_error_code("internalError");
+    let Some(err) = raw_error.as_object() else {
+        return Err(RpcError::protocol(
+            internal_error,
+            "Malformed adapter error response: error must be an object",
+            None,
+        ));
+    };
+    let Some(code) = err.get("code").and_then(Value::as_i64) else {
+        return Err(RpcError::protocol(
+            internal_error,
+            "Malformed adapter error response: error.code must be an integer",
+            None,
+        ));
+    };
+    let data = match err.get("data") {
+        None => None,
+        Some(val) if val.is_object() => Some(val.clone()),
+        Some(_) => {
+            return Err(RpcError::protocol(
+                internal_error,
+                "Malformed adapter error response: error.data must be an object",
+                None,
+            ));
+        }
+    };
+    let message = err
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or("adapter error");
+    Err(RpcError::protocol(code, message, data))
 }
 
 fn write_json_line(stdin: &Arc<Mutex<Option<ChildStdin>>>, frame: &Value) -> Result<(), RpcError> {
@@ -729,16 +891,53 @@ fn write_json_line(stdin: &Arc<Mutex<Option<ChildStdin>>>, frame: &Value) -> Res
         .map_err(|err| RpcError::protocol(-32004, format!("Adapter write failed: {err}"), None))
 }
 
-fn run_stdout_reader(
-    stdout: std::process::ChildStdout,
+struct ReaderShutdownGuard<'a> {
+    stdin: &'a Arc<Mutex<Option<ChildStdin>>>,
+    pending: &'a PendingMap,
+    exit_error: RpcError,
+}
+
+impl Drop for ReaderShutdownGuard<'_> {
+    fn drop(&mut self) {
+        // Close stdin before draining pending callers so concurrent writers
+        // cannot enqueue new requests after the reader stops.
+        let pipe = self.stdin.lock().unwrap_or_else(|p| p.into_inner()).take();
+        drop(pipe);
+        fail_pending(self.pending, &self.exit_error);
+    }
+}
+
+fn run_stdout_reader<R: Read>(
+    stdout: R,
     stdin: Arc<Mutex<Option<ChildStdin>>>,
     pending: PendingMap,
     callbacks: Arc<dyn ProtocolCallbacks>,
 ) {
-    let reader = BufReader::new(stdout);
-    for line_res in reader.lines() {
-        let Ok(line) = line_res else {
-            break;
+    let mut exit_guard = ReaderShutdownGuard {
+        stdin: &stdin,
+        pending: &pending,
+        exit_error: RpcError::protocol(
+            -32004,
+            "Adapter stdout reader exited before answering",
+            None,
+        ),
+    };
+    let mut reader = BufReader::new(stdout);
+    loop {
+        // Reuse `tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES`
+        // (`packages/tofu-contracts/src/generated_storage_v2.rs:4`).
+        let line = match read_bounded_line(&mut reader, MAX_FRAME_BODY_BYTES) {
+            Ok(Some(line)) => line,
+            Ok(None) => {
+                exit_guard.exit_error =
+                    RpcError::protocol(-32004, "Adapter stdout closed before answering", None);
+                break;
+            }
+            Err(err) => {
+                // Exit immediately so the unread tail is never parsed as a JSON-RPC line.
+                exit_guard.exit_error = err;
+                break;
+            }
         };
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -810,31 +1009,9 @@ fn run_stdout_reader(
                 .unwrap_or_else(|p| p.into_inner())
                 .remove(&id);
             if let Some(tx) = waiter {
-                if let Some(err) = msg.get("error").and_then(Value::as_object) {
-                    let code = err.get("code").and_then(Value::as_i64).unwrap_or(-32004);
-                    let message = err
-                        .get("message")
-                        .and_then(Value::as_str)
-                        .unwrap_or("adapter error");
-                    let data = err.get("data").cloned();
-                    let _ = tx.send(Err(RpcError::protocol(code, message, data)));
-                } else {
-                    let result = msg.get("result").cloned().unwrap_or(Value::Null);
-                    let _ = tx.send(Ok(result));
-                }
+                let _ = tx.send(decode_rpc_response(&msg));
             }
         }
-    }
-
-    // Adapter pipe closed: fail all remaining in-flight requests immediately so
-    // any in-flight `send` settles as `ReceiptStatus::Unknown`.
-    let mut map = pending.lock().unwrap_or_else(|p| p.into_inner());
-    for (_, tx) in map.drain() {
-        let _ = tx.send(Err(RpcError::protocol(
-            -32004,
-            "Adapter stdout closed before answering",
-            None,
-        )));
     }
 }
 
@@ -1026,5 +1203,350 @@ mod tests {
         ));
         assert!(!verify_feishu_verification_token("", ""));
         assert!(!verify_feishu_verification_token("vtok-secret", ""));
+    }
+
+    struct TestNoopCallbacks;
+
+    impl ProtocolCallbacks for TestNoopCallbacks {
+        fn on_events(&self, _batch: EventBatch) -> Result<EventBatchAck, RpcError> {
+            Ok(EventBatchAck {
+                results: Vec::new(),
+            })
+        }
+
+        fn on_health(&self, _health: Health) {}
+    }
+
+    fn poison_mutex<T>(mutex: &Mutex<T>) {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = mutex.lock().expect("lock before poisoning");
+            panic!("intentional poison for teardown test");
+        }));
+        assert!(mutex.is_poisoned());
+    }
+
+    fn spawn_replying_non_exiting_host() -> (StdioAdapterHost, u32) {
+        let script = r#"
+const rl = require('readline').createInterface({ input: process.stdin });
+setInterval(() => {}, 10000);
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: {
+        protocolVersion: 1,
+        adapter: { name: 'poison-mock', version: String(process.pid) },
+        capabilities: {
+          channel: msg.params.channel,
+          threadKinds: ['uid'],
+          commandChat: true,
+          inbound: { mode: 'push', senderKinds: ['user'], mentions: false, quotes: false, edits: false, recalls: false, attachments: [], echoes: false },
+          history: { read: false, threads: false, byMessageId: false },
+          outbound: { lookup: false, idempotentResend: 'none', requiresInboundFirst: false, replyWindows: null },
+          identities: {
+            bot: { notifiesOwner: true, formats: ['plain'], maxTextBytes: 4096, quoteReply: false, markers: false, attachments: {}, rateLimits: [] }
+          }
+        }
+      }
+    }) + '\n');
+  } else if (msg.method === 'shutdown') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} }) + '\n');
+    // Stay alive after answering shutdown so teardown must kill and reap us.
+  }
+});
+"#;
+        let host = StdioAdapterHost::spawn(
+            StdioAdapterConfig {
+                channel: "feishu".to_owned(),
+                program: "node".to_owned(),
+                args: vec!["-e".to_owned(), script.to_owned()],
+                account_config: Map::new(),
+                secret_env: HashMap::new(),
+            },
+            Arc::new(TestNoopCallbacks),
+        )
+        .expect("spawn poison-test adapter");
+        let pid: u32 = host.adapter_meta().version.parse().expect("child pid");
+        (host, pid)
+    }
+
+    #[test]
+    fn shutdown_recovers_from_poisoned_mutexes_fails_pending_and_reaps_child() {
+        let (host, pid) = spawn_replying_non_exiting_host();
+        let (waiter_tx, waiter_rx) = mpsc::channel();
+        host.pending.lock().unwrap().insert(999, waiter_tx);
+
+        poison_mutex(&host.stdin);
+        poison_mutex(&host.child);
+        poison_mutex(&host.pending);
+        poison_mutex(&host.reader_thread);
+
+        host.shutdown();
+
+        let child_remaining = host.child.lock().unwrap_or_else(|p| p.into_inner()).take();
+        if let Some(mut leaked) = child_remaining {
+            let _ = leaked.kill();
+            let _ = leaked.wait();
+            panic!("shutdown() skipped child teardown when child mutex was poisoned");
+        }
+        assert!(
+            host.stdin
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_none(),
+            "shutdown() must close stdin even when mutex is poisoned"
+        );
+        assert!(
+            host.reader_thread
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_none(),
+            "shutdown() must join reader_thread even when mutex is poisoned"
+        );
+        let waiter_err = waiter_rx
+            .try_recv()
+            .expect("pending waiter must be woken on shutdown")
+            .expect_err("pending waiter must receive an error on shutdown");
+        assert_eq!(waiter_err.code(), Some("-32004"));
+        #[cfg(target_os = "linux")]
+        assert!(
+            !std::path::Path::new(&format!("/proc/{pid}")).exists(),
+            "child {pid} must be reaped after poisoned shutdown()"
+        );
+    }
+
+    #[test]
+    fn drop_recovers_from_poisoned_mutexes_fails_pending_and_reaps_child() {
+        let (host, pid) = spawn_replying_non_exiting_host();
+        let (waiter_tx, waiter_rx) = mpsc::channel();
+        host.pending.lock().unwrap().insert(1000, waiter_tx);
+
+        poison_mutex(&host.stdin);
+        poison_mutex(&host.child);
+        poison_mutex(&host.pending);
+        poison_mutex(&host.reader_thread);
+
+        drop(host);
+
+        #[cfg(target_os = "linux")]
+        let still_exists = std::path::Path::new(&format!("/proc/{pid}")).exists();
+        #[cfg(not(target_os = "linux"))]
+        let still_exists = false;
+        if still_exists {
+            let _ = Command::new("kill").args(["-9", &pid.to_string()]).status();
+            panic!("Drop skipped child teardown when child mutex was poisoned (pid {pid})");
+        }
+        let waiter_err = waiter_rx
+            .try_recv()
+            .expect("pending waiter must be woken on Drop")
+            .expect_err("pending waiter must receive an error on Drop");
+        assert_eq!(waiter_err.code(), Some("-32004"));
+    }
+
+    #[test]
+    fn bounded_line_reader_enforces_frame_limit_and_strips_line_endings() {
+        use std::io::Cursor;
+
+        let mut empty = Cursor::new(b"".as_slice());
+        assert_eq!(read_bounded_line(&mut empty, 5).unwrap(), None);
+
+        let mut lf_and_crlf = Cursor::new(b"abc\ndef\r\nghi\r\r\n\n\r\n".as_slice());
+        assert_eq!(
+            read_bounded_line(&mut lf_and_crlf, 5).unwrap().as_deref(),
+            Some("abc")
+        );
+        assert_eq!(
+            read_bounded_line(&mut lf_and_crlf, 5).unwrap().as_deref(),
+            Some("def")
+        );
+        assert_eq!(
+            read_bounded_line(&mut lf_and_crlf, 5).unwrap().as_deref(),
+            Some("ghi\r")
+        );
+        assert_eq!(
+            read_bounded_line(&mut lf_and_crlf, 5).unwrap().as_deref(),
+            Some("")
+        );
+        assert_eq!(
+            read_bounded_line(&mut lf_and_crlf, 5).unwrap().as_deref(),
+            Some("")
+        );
+        assert_eq!(read_bounded_line(&mut lf_and_crlf, 5).unwrap(), None);
+
+        // Exact max + '\n' is accepted and leaves the following line aligned.
+        let mut exact_lf = Cursor::new(b"12345\nnext\n".as_slice());
+        assert_eq!(
+            read_bounded_line(&mut exact_lf, 5).unwrap().as_deref(),
+            Some("12345")
+        );
+        assert_eq!(
+            read_bounded_line(&mut exact_lf, 5).unwrap().as_deref(),
+            Some("next")
+        );
+
+        // Exact max at EOF without '\n' is accepted.
+        let mut exact_eof = Cursor::new(b"12345".as_slice());
+        assert_eq!(
+            read_bounded_line(&mut exact_eof, 5).unwrap().as_deref(),
+            Some("12345")
+        );
+
+        // max - 1 + "\r\n" fits within max + 1 bytes and strips "\r\n".
+        let mut crlf_fit = Cursor::new(b"1234\r\n".as_slice());
+        assert_eq!(
+            read_bounded_line(&mut crlf_fit, 5).unwrap().as_deref(),
+            Some("1234")
+        );
+
+        // max + 1 bytes before '\n' (including max + "\r\n") is rejected without reading further.
+        let mut exact_crlf_over = Cursor::new(b"12345\r\n".as_slice());
+        assert!(read_bounded_line(&mut exact_crlf_over, 5)
+            .unwrap_err()
+            .message
+            .contains("exceeded"));
+        assert_eq!(exact_crlf_over.position(), 6);
+
+        let mut over_with_lf = Cursor::new(b"123456789\n".as_slice());
+        assert!(read_bounded_line(&mut over_with_lf, 5)
+            .unwrap_err()
+            .message
+            .contains("exceeded"));
+        assert_eq!(over_with_lf.position(), 6);
+
+        let mut over_no_lf = Cursor::new(b"123456".as_slice());
+        assert!(read_bounded_line(&mut over_no_lf, 5)
+            .unwrap_err()
+            .message
+            .contains("exceeded"));
+        assert_eq!(over_no_lf.position(), 6);
+
+        // Zero-byte limit accepts only empty lines.
+        let mut zero_empty = Cursor::new(b"\n".as_slice());
+        assert_eq!(
+            read_bounded_line(&mut zero_empty, 0).unwrap().as_deref(),
+            Some("")
+        );
+        let mut zero_nonempty = Cursor::new(b"a".as_slice());
+        assert!(read_bounded_line(&mut zero_nonempty, 0).is_err());
+
+        // Invalid UTF-8 fails cleanly without panicking.
+        let mut bad_utf8 = Cursor::new(b"\xff\xfe\n".as_slice());
+        let utf8_err = read_bounded_line(&mut bad_utf8, 5).unwrap_err();
+        assert_eq!(utf8_err.code(), Some("-32004"));
+        assert!(utf8_err.message.contains("UTF-8"));
+
+        // Contract MAX_FRAME_BODY_BYTES boundary checks.
+        let mut exact_max_lf = vec![b'a'; MAX_FRAME_BODY_BYTES];
+        exact_max_lf.push(b'\n');
+        let mut cursor_exact = Cursor::new(exact_max_lf);
+        let read_exact = read_bounded_line(&mut cursor_exact, MAX_FRAME_BODY_BYTES)
+            .expect("exact MAX_FRAME_BODY_BYTES + \\n must succeed")
+            .expect("line present");
+        assert_eq!(read_exact.len(), MAX_FRAME_BODY_BYTES);
+        assert_eq!(
+            read_bounded_line(&mut cursor_exact, MAX_FRAME_BODY_BYTES).unwrap(),
+            None
+        );
+
+        let over_max_no_lf = vec![b'b'; MAX_FRAME_BODY_BYTES + 1];
+        let mut cursor_over_no_lf = Cursor::new(over_max_no_lf);
+        assert!(
+            read_bounded_line(&mut cursor_over_no_lf, MAX_FRAME_BODY_BYTES)
+                .unwrap_err()
+                .message
+                .contains("exceeded")
+        );
+
+        let mut over_max_lf = vec![b'c'; MAX_FRAME_BODY_BYTES + 1];
+        over_max_lf.extend_from_slice(b"\ntrailing\n");
+        let mut cursor_over_lf = Cursor::new(over_max_lf);
+        assert!(read_bounded_line(&mut cursor_over_lf, MAX_FRAME_BODY_BYTES)
+            .unwrap_err()
+            .message
+            .contains("exceeded"));
+        assert_eq!(cursor_over_lf.position(), (MAX_FRAME_BODY_BYTES + 1) as u64);
+    }
+
+    #[test]
+    fn run_stdout_reader_exits_on_oversized_and_invalid_utf8_without_parsing_tail() {
+        use std::io::Cursor;
+
+        // Oversized line whose tail starts with a valid JSON-RPC response right after MAX_FRAME_BODY_BYTES + 1.
+        let mut payload = vec![b'x'; MAX_FRAME_BODY_BYTES + 1];
+        payload.extend_from_slice(br#"{"jsonrpc":"2.0","id":1,"result":{"ok":true}}"#);
+        payload.push(b'\n');
+        let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
+        let (tx, rx) = mpsc::channel();
+        pending.lock().unwrap().insert(1, tx);
+        let stdin = Arc::new(Mutex::new(None));
+        run_stdout_reader(
+            Cursor::new(payload),
+            stdin,
+            Arc::clone(&pending),
+            Arc::new(TestNoopCallbacks),
+        );
+        let err = rx.try_recv().unwrap().unwrap_err();
+        assert_eq!(err.code(), Some("-32004"));
+        assert!(err.message.contains("exceeded"), "got {err:?}");
+        assert!(pending.lock().unwrap().is_empty());
+
+        // Invalid UTF-8 exits the reader loop and fails pending requests without parsing later lines.
+        let mut bad = b"\xff\xfe\n".to_vec();
+        bad.extend_from_slice(br#"{"jsonrpc":"2.0","id":2,"result":{"ok":true}}"#);
+        bad.push(b'\n');
+        let (tx2, rx2) = mpsc::channel();
+        pending.lock().unwrap().insert(2, tx2);
+        run_stdout_reader(
+            Cursor::new(bad),
+            Arc::new(Mutex::new(None)),
+            Arc::clone(&pending),
+            Arc::new(TestNoopCallbacks),
+        );
+        let err2 = rx2.try_recv().unwrap().unwrap_err();
+        assert_eq!(err2.code(), Some("-32004"));
+        assert!(err2.message.contains("UTF-8"), "got {err2:?}");
+        assert!(pending.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn child_cleanup_guard_kills_and_reaps_on_drop_and_disarms_cleanly() {
+        let child = Command::new("node")
+            .args(["-e", "setInterval(() => {}, 10000)"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn child for drop guard test");
+        let pid = child.id();
+        #[cfg(target_os = "linux")]
+        assert!(std::path::Path::new(&format!("/proc/{pid}")).exists());
+        {
+            let _guard = ChildCleanupGuard::new(child);
+        }
+        #[cfg(target_os = "linux")]
+        assert!(
+            !std::path::Path::new(&format!("/proc/{pid}")).exists(),
+            "ChildCleanupGuard drop must kill and reap pid {pid}"
+        );
+        let _ = pid;
+
+        let child2 = Command::new("node")
+            .args(["-e", "setInterval(() => {}, 10000)"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn child for disarm test");
+        let guard = ChildCleanupGuard::new(child2);
+        let mut owned = guard.into_inner().expect("disarmed guard returns child");
+        assert!(
+            matches!(owned.try_wait(), Ok(None)),
+            "disarming ChildCleanupGuard must leave child running"
+        );
+        terminate_and_reap(&mut owned);
+        assert!(matches!(owned.try_wait(), Ok(Some(_))));
     }
 }

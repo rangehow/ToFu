@@ -755,3 +755,478 @@ rl.on('line', (line) => {
     assert_eq!(crashed.status, ReceiptStatus::Unknown);
     assert_eq!(crashed.intent_id, "ob-stdio-crash");
 }
+
+struct NoopCallbacks;
+
+impl ProtocolCallbacks for NoopCallbacks {
+    fn on_events(&self, _batch: EventBatch) -> Result<EventBatchAck, RpcError> {
+        Ok(EventBatchAck {
+            results: Vec::new(),
+        })
+    }
+
+    fn on_health(&self, _health: Health) {}
+}
+
+struct HealthTriggerCallbacks {
+    on_health_fn: Box<dyn Fn(Health) + Send + Sync + 'static>,
+}
+
+impl ProtocolCallbacks for HealthTriggerCallbacks {
+    fn on_events(&self, _batch: EventBatch) -> Result<EventBatchAck, RpcError> {
+        Ok(EventBatchAck {
+            results: Vec::new(),
+        })
+    }
+
+    fn on_health(&self, health: Health) {
+        (self.on_health_fn)(health);
+    }
+}
+
+fn minimal_init_capabilities_js() -> &'static str {
+    r#"{
+      channel: msg.params.channel,
+      threadKinds: ['uid'],
+      commandChat: true,
+      inbound: { mode: 'push', senderKinds: ['user'], mentions: false, quotes: false, edits: false, recalls: false, attachments: [], echoes: false },
+      history: { read: false, threads: false, byMessageId: false },
+      outbound: { lookup: true, idempotentResend: 'none', requiresInboundFirst: false, replyWindows: null },
+      identities: {
+        bot: { notifiesOwner: true, formats: ['plain'], maxTextBytes: 4096, quoteReply: false, markers: false, attachments: {}, rateLimits: [] }
+      }
+    }"#
+}
+
+fn spawn_node_adapter(script: String, callbacks: Arc<dyn ProtocolCallbacks>) -> StdioAdapterHost {
+    StdioAdapterHost::spawn(
+        StdioAdapterConfig {
+            channel: "feishu".to_string(),
+            program: "node".to_string(),
+            args: vec!["-e".to_string(), script],
+            secret_env: HashMap::new(),
+            account_config: Map::new(),
+        },
+        callbacks,
+    )
+    .expect("spawn node test adapter")
+}
+
+fn force_kill_pid(pid: u32) {
+    let _ = std::process::Command::new("kill")
+        .args(["-9", &pid.to_string()])
+        .status();
+}
+
+#[cfg(target_os = "linux")]
+fn proc_entry_exists(pid: u32) -> bool {
+    std::path::Path::new(&format!("/proc/{pid}")).exists()
+}
+
+#[test]
+fn stdio_adapter_host_rejects_malformed_error_responses_with_internal_error_and_stays_alive() {
+    let caps = minimal_init_capabilities_js();
+    let script = format!(
+        r#"
+const rl = require('readline').createInterface({{ input: process.stdin }});
+function write(obj) {{ process.stdout.write(JSON.stringify(obj) + '\n'); }}
+rl.on('line', (line) => {{
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {{
+    write({{ jsonrpc: '2.0', id: msg.id, result: {{ protocolVersion: 1, adapter: {{ name: 'err-mock', version: '0.1.0' }}, capabilities: {caps} }} }});
+    return;
+  }}
+  if (msg.method === 'lookup') {{
+    const key = msg.params.intentId;
+    if (key === 'code-string') write({{ jsonrpc: '2.0', id: msg.id, error: {{ code: 'oops', message: 'bad code' }} }});
+    else if (key === 'code-float') write({{ jsonrpc: '2.0', id: msg.id, error: {{ code: 1.5, message: 'float code' }} }});
+    else if (key === 'code-float-whole') process.stdout.write('{{"jsonrpc":"2.0","id":' + msg.id + ',"error":{{"code":1.0,"message":"whole float code"}}}}\n');
+    else if (key === 'code-bool') write({{ jsonrpc: '2.0', id: msg.id, error: {{ code: true, message: 'bool code' }} }});
+    else if (key === 'code-null') write({{ jsonrpc: '2.0', id: msg.id, error: {{ code: null, message: 'null code' }} }});
+    else if (key === 'code-missing') write({{ jsonrpc: '2.0', id: msg.id, error: {{ message: 'missing code' }} }});
+    else if (key === 'data-array') write({{ jsonrpc: '2.0', id: msg.id, error: {{ code: -32004, message: 'arr data', data: [1] }} }});
+    else if (key === 'data-string') write({{ jsonrpc: '2.0', id: msg.id, error: {{ code: -32004, message: 'str data', data: 'str' }} }});
+    else if (key === 'data-null') write({{ jsonrpc: '2.0', id: msg.id, error: {{ code: -32004, message: 'null data', data: null }} }});
+    else if (key === 'data-number') write({{ jsonrpc: '2.0', id: msg.id, error: {{ code: -32004, message: 'num data', data: 42 }} }});
+    else if (key === 'data-bool') write({{ jsonrpc: '2.0', id: msg.id, error: {{ code: -32004, message: 'bool data', data: false }} }});
+    else if (key === 'error-string') write({{ jsonrpc: '2.0', id: msg.id, error: 'not-an-object' }});
+    else if (key === 'error-null') write({{ jsonrpc: '2.0', id: msg.id, error: null }});
+    else if (key === 'valid-no-data') write({{ jsonrpc: '2.0', id: msg.id, error: {{ code: -32005, message: 'owned' }} }});
+    else if (key === 'valid-obj-data') write({{ jsonrpc: '2.0', id: msg.id, error: {{ code: -32004, message: 'rate', data: {{ code: 'rate_limited' }} }} }});
+    else if (key === 'ok-after-errors') write({{ jsonrpc: '2.0', id: msg.id, result: {{ found: true, platformMessageId: 'pm-9' }} }});
+  }}
+}});
+"#
+    );
+
+    let host = spawn_node_adapter(script, Arc::new(NoopCallbacks));
+    let make_query = |intent_id: &str| LookupQuery {
+        intent_id: intent_id.to_owned(),
+        idempotency_key: intent_id.to_owned(),
+        thread: ThreadRef {
+            kind: "uid".to_owned(),
+            id: "u1".to_owned(),
+            title: None,
+        },
+        identity: "bot".to_owned(),
+        attempted_at_ms: 1_734_000_000_000,
+        client_id: None,
+    };
+
+    for case in [
+        "code-string",
+        "code-float",
+        "code-float-whole",
+        "code-bool",
+        "code-null",
+        "code-missing",
+        "data-array",
+        "data-string",
+        "data-null",
+        "data-number",
+        "data-bool",
+        "error-string",
+        "error-null",
+    ] {
+        let err = host
+            .lookup(&make_query(case))
+            .expect_err(&format!("case {case} must fail with internalError"));
+        assert_eq!(err.error_type, "ProtocolError", "case={case} err={err:?}");
+        assert_eq!(
+            err.code(),
+            Some("-32603"),
+            "case={case} must fail with -32603 (internalError), got {err:?}"
+        );
+        assert!(err.data().is_none(), "case={case} err={err:?}");
+    }
+
+    let valid_no_data = host.lookup(&make_query("valid-no-data")).unwrap_err();
+    assert_eq!(valid_no_data.code(), Some("-32005"));
+    assert_eq!(valid_no_data.message, "owned");
+    assert!(valid_no_data.data().is_none());
+
+    let valid_obj_data = host.lookup(&make_query("valid-obj-data")).unwrap_err();
+    assert_eq!(valid_obj_data.code(), Some("-32004"));
+    assert_eq!(
+        valid_obj_data.data(),
+        Some(&json!({"code": "rate_limited"}))
+    );
+
+    // Binding must remain alive and keep answering subsequent requests.
+    let ok = host
+        .lookup(&make_query("ok-after-errors"))
+        .expect("binding must stay alive after malformed error responses");
+    assert!(ok.found);
+    assert_eq!(ok.platform_message_id.as_deref(), Some("pm-9"));
+}
+
+#[test]
+fn stdio_adapter_host_shutdown_bounds_hanging_adapter_and_reaps_child() {
+    let caps = minimal_init_capabilities_js();
+    let script = format!(
+        r#"
+const rl = require('readline').createInterface({{ input: process.stdin }});
+setInterval(() => {{}}, 10000);
+rl.on('line', (line) => {{
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {{
+    process.stdout.write(JSON.stringify({{
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: {{ protocolVersion: 1, adapter: {{ name: 'hang-mock', version: String(process.pid) }}, capabilities: {caps} }}
+    }}) + '\n');
+  }}
+  // Deliberately ignore 'shutdown' and never exit.
+}});
+"#
+    );
+
+    let host = Arc::new(spawn_node_adapter(script, Arc::new(NoopCallbacks)));
+    let pid: u32 = host
+        .adapter_meta()
+        .version
+        .parse()
+        .expect("adapter pid in version");
+    #[cfg(target_os = "linux")]
+    assert!(proc_entry_exists(pid), "child {pid} should be running");
+
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let host_for_shutdown = Arc::clone(&host);
+    let started = std::time::Instant::now();
+    std::thread::spawn(move || {
+        host_for_shutdown.shutdown();
+        let _ = done_tx.send(());
+    });
+
+    if done_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .is_err()
+    {
+        force_kill_pid(pid);
+        panic!("shutdown() hung past 5s on a non-responsive adapter");
+    }
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_secs(5),
+        "shutdown() took unexpectedly long: {elapsed:?}"
+    );
+    #[cfg(target_os = "linux")]
+    assert!(
+        !proc_entry_exists(pid),
+        "child {pid} must be killed and reaped (no zombie) after shutdown()"
+    );
+}
+
+#[test]
+fn stdio_adapter_host_shutdown_from_reader_thread_does_not_deadlock() {
+    let caps = minimal_init_capabilities_js();
+    let script = format!(
+        r#"
+const rl = require('readline').createInterface({{ input: process.stdin }});
+setInterval(() => {{}}, 10000);
+rl.on('line', (line) => {{
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {{
+    process.stdout.write(JSON.stringify({{
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: {{ protocolVersion: 1, adapter: {{ name: 'reentrant-mock', version: String(process.pid) }}, capabilities: {caps} }}
+    }}) + '\n');
+  }} else if (msg.method === 'identity') {{
+    process.stdout.write(JSON.stringify({{
+      jsonrpc: '2.0',
+      method: 'health',
+      params: {{ state: 'disconnected', code: 'transport_lost', atMs: 1734000000000 }}
+    }}) + '\n');
+    // Never reply to identity or shutdown.
+  }}
+}});
+"#
+    );
+
+    let host_slot: Arc<Mutex<Option<Arc<StdioAdapterHost>>>> = Arc::new(Mutex::new(None));
+    let slot_for_cb = Arc::clone(&host_slot);
+    let (cb_done_tx, cb_done_rx) = std::sync::mpsc::channel();
+    let callbacks = Arc::new(HealthTriggerCallbacks {
+        on_health_fn: Box::new(move |_health| {
+            let maybe_host = slot_for_cb.lock().unwrap_or_else(|p| p.into_inner()).take();
+            if let Some(h) = maybe_host {
+                h.shutdown();
+            }
+            let _ = cb_done_tx.send(());
+        }),
+    });
+
+    let host = Arc::new(spawn_node_adapter(script, callbacks));
+    let pid: u32 = host
+        .adapter_meta()
+        .version
+        .parse()
+        .expect("adapter pid in version");
+    *host_slot.lock().unwrap() = Some(Arc::clone(&host));
+
+    let (call_tx, call_rx) = std::sync::mpsc::channel();
+    let host_for_call = Arc::clone(&host);
+    std::thread::spawn(move || {
+        let _ = call_tx.send(host_for_call.identity());
+    });
+
+    if cb_done_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .is_err()
+    {
+        force_kill_pid(pid);
+        panic!("shutdown() called from reader thread deadlocked");
+    }
+    let call_res = call_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap_or_else(|_| {
+            force_kill_pid(pid);
+            panic!("pending request was not failed after reader-thread shutdown()");
+        });
+    let err = call_res.expect_err("pending identity must fail on shutdown");
+    assert_eq!(err.code(), Some("-32004"));
+    #[cfg(target_os = "linux")]
+    assert!(
+        !proc_entry_exists(pid),
+        "child {pid} must be killed and reaped after reader-thread shutdown()"
+    );
+}
+
+#[test]
+fn stdio_adapter_host_fails_pending_request_on_oversized_stdout_line_without_parsing_tail() {
+    let caps = minimal_init_capabilities_js();
+    let limit = tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES;
+    let script = format!(
+        r#"
+const rl = require('readline').createInterface({{ input: process.stdin }});
+setInterval(() => {{}}, 10000);
+rl.on('line', (line) => {{
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {{
+    process.stdout.write(JSON.stringify({{
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: {{ protocolVersion: 1, adapter: {{ name: 'bigline-mock', version: String(process.pid) }}, capabilities: {caps} }}
+    }}) + '\n');
+  }} else if (msg.method === 'identity') {{
+    const oversized = 'x'.repeat({limit} + 1);
+    const spoofed = JSON.stringify({{ jsonrpc: '2.0', id: msg.id, result: {{ id: 'should-never-parse' }} }});
+    process.stdout.write(oversized + '\n' + spoofed + '\n');
+  }}
+}});
+"#
+    );
+
+    let host = Arc::new(spawn_node_adapter(script, Arc::new(NoopCallbacks)));
+    let pid: u32 = host
+        .adapter_meta()
+        .version
+        .parse()
+        .expect("adapter pid in version");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let host_for_call = Arc::clone(&host);
+    std::thread::spawn(move || {
+        let _ = tx.send(host_for_call.identity());
+    });
+
+    let res = rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap_or_else(|_| {
+            force_kill_pid(pid);
+            panic!("identity() did not fail promptly on oversized stdout line");
+        });
+    let err = res.expect_err("oversized stdout line must fail pending request and skip tail");
+    assert_eq!(err.error_type, "ProtocolError");
+    assert!(
+        err.message.contains("exceeded"),
+        "expected descriptive frame-size error, got: {err:?}"
+    );
+    drop(host);
+}
+
+#[test]
+fn stdio_adapter_host_fails_promptly_on_newline_less_oversized_stdout_line() {
+    let caps = minimal_init_capabilities_js();
+    let limit = tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES;
+    let script = format!(
+        r#"
+const rl = require('readline').createInterface({{ input: process.stdin }});
+setInterval(() => {{}}, 10000);
+rl.on('line', (line) => {{
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {{
+    process.stdout.write(JSON.stringify({{
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: {{ protocolVersion: 1, adapter: {{ name: 'nonl-bigline', version: String(process.pid) }}, capabilities: {caps} }}
+    }}) + '\n');
+  }} else if (msg.method === 'identity') {{
+    // Write MAX_FRAME_BODY_BYTES + 1 bytes with NO trailing newline and stay open.
+    process.stdout.write('y'.repeat({limit} + 1));
+  }}
+}});
+"#
+    );
+
+    let host = Arc::new(spawn_node_adapter(script, Arc::new(NoopCallbacks)));
+    let pid: u32 = host
+        .adapter_meta()
+        .version
+        .parse()
+        .expect("adapter pid in version");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let host_for_call = Arc::clone(&host);
+    std::thread::spawn(move || {
+        let _ = tx.send(host_for_call.identity());
+    });
+
+    let res = rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap_or_else(|_| {
+            force_kill_pid(pid);
+            panic!("identity() waited for newline/EOF on oversized stdout line");
+        });
+    let err = res.expect_err("newline-less oversized line must fail pending request");
+    assert_eq!(err.code(), Some("-32004"));
+    assert!(err.message.contains("exceeded"), "got {err:?}");
+    drop(host);
+}
+
+#[test]
+fn stdio_adapter_host_drop_from_reader_thread_does_not_deadlock() {
+    let caps = minimal_init_capabilities_js();
+    let script = format!(
+        r#"
+const rl = require('readline').createInterface({{ input: process.stdin }});
+setInterval(() => {{}}, 10000);
+rl.on('line', (line) => {{
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {{
+    process.stdout.write(JSON.stringify({{
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: {{ protocolVersion: 1, adapter: {{ name: 'drop-reentrant', version: String(process.pid) }}, capabilities: {caps} }}
+    }}) + '\n');
+  }} else if (msg.method === 'start') {{
+    process.stdout.write(JSON.stringify({{ jsonrpc: '2.0', id: msg.id, result: {{}} }}) + '\n');
+    setTimeout(() => {{
+      process.stdout.write(JSON.stringify({{
+        jsonrpc: '2.0',
+        method: 'health',
+        params: {{ state: 'disconnected', code: 'transport_lost', atMs: 1734000000000 }}
+      }}) + '\n');
+    }}, 50);
+  }}
+}});
+"#
+    );
+
+    let host_slot: Arc<Mutex<Option<Arc<StdioAdapterHost>>>> = Arc::new(Mutex::new(None));
+    let slot_for_cb = Arc::clone(&host_slot);
+    let (main_dropped_tx, main_dropped_rx) = std::sync::mpsc::channel();
+    let main_dropped_rx = Arc::new(Mutex::new(main_dropped_rx));
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let callbacks = Arc::new(HealthTriggerCallbacks {
+        on_health_fn: Box::new(move |_health| {
+            let _ = main_dropped_rx
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .recv_timeout(std::time::Duration::from_secs(5));
+            // Drop the final Arc<StdioAdapterHost> directly on the reader thread.
+            let last_ref = slot_for_cb.lock().unwrap_or_else(|p| p.into_inner()).take();
+            drop(last_ref);
+            let _ = done_tx.send(());
+        }),
+    });
+
+    let host = Arc::new(spawn_node_adapter(script, callbacks));
+    let pid: u32 = host
+        .adapter_meta()
+        .version
+        .parse()
+        .expect("adapter pid in version");
+    *host_slot.lock().unwrap() = Some(Arc::clone(&host));
+    host.start(None).expect("start adapter");
+    drop(host);
+    let _ = main_dropped_tx.send(());
+
+    if done_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .is_err()
+    {
+        force_kill_pid(pid);
+        panic!("Drop on reader thread deadlocked");
+    }
+    #[cfg(target_os = "linux")]
+    assert!(
+        !proc_entry_exists(pid),
+        "child {pid} must be killed and reaped when dropped on reader thread"
+    );
+}

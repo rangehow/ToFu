@@ -2120,7 +2120,7 @@ function _bridgeComposedUpdate(conv, state, transientState, presentationState, r
   return { ...repaint, update: { ...u, previousState: prev.presentationState } };
 }
 function _renderConversationSurfaceState(conv, state, repaint) {
-  _pageCrashJournal.noteContext();
+  _debugBootBridge.noteContext?.();
 
   // The reducer receipt (store-driven renders only) lets both observers skip
   // Turns a transition did not write.

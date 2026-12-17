@@ -107,4 +107,48 @@ describe('submitTurnIntent', () => {
     expect(peekPendingComposerIntent()).toBeNull();
     expect(document.getElementById('composerTurnIntentChip')).toBeNull();
   });
+
+  it('mounts intent chip before .input-row (below .conv-status-strip) with split prefix/value, icon, tooltip, and dismiss', () => {
+    document.body.innerHTML = [
+      '<div class="input-box">',
+      '  <div class="conv-status-strip" id="convStatusStrip"></div>',
+      '  <div class="input-row"><textarea id="userInput"></textarea></div>',
+      '  <div class="input-actions"></div>',
+      '</div>',
+    ].join('');
+
+    attachPendingComposerIntent(
+      {
+        intent: 'browser.site_pack.capture',
+        params: { packId: 'xiaohongshu', packName: '小红书', domains: ['xiaohongshu.com', 'xhslink.com'] },
+        displayLabel: 'Site Pack: 小红书',
+      },
+      { doc: document },
+    );
+
+    const chip = document.getElementById('composerTurnIntentChip')!;
+    const strip = document.getElementById('convStatusStrip')!;
+    const inputRow = document.querySelector('.input-row')!;
+    expect(chip).not.toBeNull();
+    expect(chip.previousElementSibling).toBe(strip);
+    expect(chip.nextElementSibling).toBe(inputRow);
+    expect(chip.title).toBe('Site Pack: 小红书 · xiaohongshu.com, xhslink.com');
+    expect(chip.querySelector('.composer-intent-chip__icon svg')).not.toBeNull();
+    expect(chip.querySelector('.composer-intent-chip__prefix')?.textContent).toBe('Site Pack');
+    expect(chip.querySelector('.composer-intent-chip__value')?.textContent).toBe('小红书');
+    expect(chip.textContent).toBe('Site Pack: 小红书');
+
+    // Updating to a plain label without a colon drops the prefix cleanly.
+    attachPendingComposerIntent(
+      { intent: 'devices.gdrive.use', displayLabel: 'Google Drive' },
+      { doc: document },
+    );
+    expect(chip.querySelector('.composer-intent-chip__prefix')).toBeNull();
+    expect(chip.querySelector('.composer-intent-chip__value')?.textContent).toBe('Google Drive');
+    expect(chip.title).toBe('Google Drive');
+
+    chip.querySelector<HTMLButtonElement>('.composer-intent-chip__dismiss')!.click();
+    expect(peekPendingComposerIntent()).toBeNull();
+    expect(document.getElementById('composerTurnIntentChip')).toBeNull();
+  });
 });

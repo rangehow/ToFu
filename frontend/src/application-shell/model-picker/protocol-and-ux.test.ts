@@ -15,6 +15,11 @@ import {
   type PickerSelection,
 } from './index';
 import { planModelPicker } from './plan';
+import {
+  computePopoverPlacement,
+  computeSubmenuPlacement,
+  isPointInSafeTriangle,
+} from './position';
 
 const TRANSLATIONS: Record<string, string> = {
   'modelPicker.groupByCreator': '按模型厂商',
@@ -23,6 +28,9 @@ const TRANSLATIONS: Record<string, string> = {
   'modelPicker.filterDirect': '直连 API·订阅',
   'modelPicker.filterFree': '免费',
   'modelPicker.filterThinking': '推理',
+  'modelCapability.vision': '视觉',
+  'modelCapability.thinking': '思考',
+  'pm.clear': '清空',
   'modelPicker.autoProvider': '自动服务商',
   'modelPicker.autoProviderSummary': '自动 · {provider} +{more}',
   'modelPicker.channelApi': 'API直连',
@@ -469,5 +477,209 @@ describe('Model-routing protocol projection, By-Creator/By-Provider picker & Set
     expect(toggleProviderOfferingEnabled(doc, 'opencode_go', 'off_ocgo_disabled', false)).toBe(true);
     expect(doc.offerings.find(o => o.offering_id === 'off_ocgo_disabled')?.enabled).toBe(false);
     expect(doc.offerings.find(o => o.offering_id === 'off_ocgo_disabled')?.enablement_source).toBe('owner_explicit');
+  });
+
+  it('supports keyboard ArrowRight/ArrowLeft provider submenu, multi-token search, clear button, vision toggle, active checkmark and narrow inline accordion', () => {
+    document.body.innerHTML = `
+      <div id="presetWrapper">
+        <button id="presetToggle" aria-expanded="false">
+          <span class="ps-icon"></span>
+          <span class="ps-label">Model</span>
+          <span class="ps-arrow"></span>
+        </button>
+        <div id="presetDropdown">
+          <div id="presetDropdownSearch"><input id="presetDropdownSearchInput" /></div>
+          <div id="presetDropdownList"></div>
+        </div>
+      </div>
+    `;
+    const list = document.getElementById('presetDropdownList') as HTMLElement;
+    const dropdown = document.getElementById('presetDropdown') as HTMLElement;
+    const wrapper = document.getElementById('presetWrapper') as HTMLElement;
+    const trigger = document.getElementById('presetToggle') as HTMLButtonElement;
+    const search = document.getElementById('presetDropdownSearchInput') as HTMLInputElement;
+    let selection: PickerSelection = {
+      modelId: 'muse-ember-1.1',
+      preferredProviderId: 'opencode_go',
+      modelRef: { creator_id: 'meta', model_id: 'muse-ember-1.1' },
+      externalRuntime: null,
+    };
+    const doc = buildRealisticRoutingDoc();
+    const models = projectModelPickerCatalog(doc, []);
+    const picker = createModelPicker({
+      document,
+      window,
+      list,
+      selection: () => selection,
+      hiddenModels: () => new Set(),
+      isChatModel: m => !(m.capabilities || []).includes('image_gen'),
+      groupKey: m => m.creator_id || 'other',
+      groupLabel: (_k, m) => m.creator_name || 'Other',
+      recentIds: () => [],
+      shortName: id => id,
+      brand: m => m.brand || 'generic',
+      icon: () => '<svg></svg>',
+      text: translate,
+      select: m => {
+        selection = {
+          modelId: m.model_id,
+          preferredProviderId: m.provider_id || '',
+          modelRef: { creator_id: m.creator_id, model_id: m.model_id, offering_id: m.offering_id },
+          externalRuntime: null,
+        };
+      },
+      openSettings: () => {},
+    });
+
+    picker.populate(models, { routingDocument: doc });
+    expect(trigger.getAttribute('aria-haspopup')).toBe('listbox');
+    expect(list.getAttribute('role')).toBe('listbox');
+    expect(trigger.title).toContain('Muse Ember 1.1');
+    expect(trigger.title).toContain('OpenCode Go');
+
+    // Only the active row renders the checkmark and aria-selected="true", plus formatted 1M context window.
+    const activeRows = list.querySelectorAll('.preset-dropdown-item.active');
+    expect(activeRows).toHaveLength(1);
+    expect(activeRows[0].getAttribute('aria-selected')).toBe('true');
+    expect(activeRows[0].querySelector('.ps-dd-row-check svg')).not.toBeNull();
+    expect(activeRows[0].querySelector('.ps-dd-ctx')?.textContent).toBe('1M');
+    expect(activeRows[0].querySelector('button.ps-dd-provider-chip')?.getAttribute('data-pinned')).toBe('true');
+
+    // Open and verify clicking a section header never dismisses the picker.
+    picker.toggle(new MouseEvent('click'));
+    expect(wrapper.classList.contains('open')).toBe(true);
+    const header = list.querySelector<HTMLElement>('.ps-dd-section-label')!;
+    header.click();
+    expect(wrapper.classList.contains('open')).toBe(true);
+    expect(header.textContent).toContain('(1)');
+
+    // Multi-token + punctuation-normalized search updates count and clear button, and survives mode toggle.
+    search.value = 'deepseek opencode';
+    search.dispatchEvent(new Event('input', { bubbles: true }));
+    const countEl = document.querySelector<HTMLElement>('.ps-dd-search-count')!;
+    const clearBtn = document.querySelector<HTMLButtonElement>('.ps-dd-search-clear')!;
+    expect(countEl.hidden).toBe(false);
+    expect(countEl.textContent).toBe('1/3');
+    expect(clearBtn.hidden).toBe(false);
+
+    document.querySelector<HTMLButtonElement>('.ps-dd-mode-btn[data-group-mode="by_provider"]')!.click();
+    expect(search.value).toBe('deepseek opencode');
+    expect(document.querySelector<HTMLElement>('.ps-dd-search-count')?.textContent).toBe('1/4');
+    document.querySelector<HTMLButtonElement>('.ps-dd-mode-btn[data-group-mode="by_creator"]')!.click();
+
+    clearBtn.click();
+    expect(search.value).toBe('');
+    expect(clearBtn.hidden).toBe(true);
+    expect(countEl.hidden).toBe(true);
+    expect(document.activeElement).toBe(search);
+
+    // Vision quick filter toggles on and toggles back to all when clicked again.
+    const visionPill = document.querySelector<HTMLButtonElement>('.ps-dd-filter-pill[data-quick-filter="vision"]')!;
+    visionPill.click();
+    const visVision = Array.from(list.querySelectorAll<HTMLElement>('.preset-dropdown-item'))
+      .filter(el => el.style.display !== 'none')
+      .map(el => el.dataset.value);
+    expect(visVision).toEqual(['deepseek-v4.1-flash']);
+    visionPill.click();
+    expect(document.querySelector('.ps-dd-filter-pill[data-quick-filter="all"]')?.classList.contains('active')).toBe(true);
+
+    // Keyboard navigation sets keyboard modality & aria-activedescendant, skipping headers.
+    search.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }));
+    expect(dropdown.classList.contains('is-keyboard-nav')).toBe(true);
+    const museChoice = list.querySelector<HTMLButtonElement>('.preset-dropdown-item[data-value="muse-ember-1.1"] .ps-dd-model-choice')!;
+    museChoice.focus();
+    expect(list.getAttribute('aria-activedescendant')).toBe(museChoice.closest('.preset-dropdown-item')?.id);
+
+    // ArrowRight opens provider submenu; ArrowLeft closes it and returns focus to the choice button without closing picker.
+    museChoice.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true }));
+    const submenu = document.getElementById('psProviderMenu')!;
+    expect(submenu).not.toBeNull();
+    expect(submenu.classList.contains('ps-dd-provider-menu--inline')).toBe(false);
+    expect(submenu.textContent).toContain('1M');
+    const focusedOption = document.activeElement as HTMLElement;
+    expect(submenu.contains(focusedOption)).toBe(true);
+    focusedOption.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true, cancelable: true }));
+    expect(document.getElementById('psProviderMenu')).toBeNull();
+    expect(document.activeElement).toBe(museChoice);
+    expect(wrapper.classList.contains('open')).toBe(true);
+
+    // Escape closes picker and returns focus to trigger.
+    museChoice.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    expect(wrapper.classList.contains('open')).toBe(false);
+    expect(document.activeElement).toBe(trigger);
+
+    // Narrow viewport opens the provider submenu as an inline accordion right beneath the row.
+    const origWidth = window.innerWidth;
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 390 });
+    try {
+      picker.toggle(new MouseEvent('click'));
+      const chip = list.querySelector<HTMLButtonElement>('.preset-dropdown-item[data-value="muse-ember-1.1"] button.ps-dd-provider-chip')!;
+      chip.click();
+      const inlineMenu = document.getElementById('psProviderMenu')!;
+      expect(inlineMenu).not.toBeNull();
+      expect(inlineMenu.classList.contains('ps-dd-provider-menu--inline')).toBe(true);
+      expect(list.contains(inlineMenu)).toBe(true);
+      expect(inlineMenu.previousElementSibling).toBe(chip.closest('.preset-dropdown-item'));
+    } finally {
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: origWidth });
+    }
+
+    picker.destroy();
+  });
+
+  it('clamps popover and submenu inside viewport bounds and keeps diagonal pointer travel in the safe triangle', () => {
+    // 1280x720 composer at bottom-left opens above and stays within safeTop below a 48px topbar.
+    const above = computePopoverPlacement({
+      anchor: { top: 660, left: 40, right: 180, bottom: 688, width: 140, height: 28 },
+      viewport: { width: 1280, height: 720 },
+      preferredWidth: 448,
+      preferredMaxHeight: 580,
+      minHeight: 260,
+      gap: 6,
+      edge: 8,
+      safeTop: 56,
+    });
+    expect(above.placement).toBe('above');
+    expect(above.bottom).toBe(66);
+    expect(above.maxHeight).toBeLessThanOrEqual(720 - 66 - 56);
+    expect(above.left).toBe(40);
+
+    // Near top of viewport flips below automatically.
+    const below = computePopoverPlacement({
+      anchor: { top: 90, left: 1000, right: 1240, bottom: 118, width: 240, height: 28 },
+      viewport: { width: 1280, height: 720 },
+      preferredWidth: 448,
+      preferredMaxHeight: 580,
+      minHeight: 260,
+      gap: 6,
+      edge: 8,
+      safeTop: 56,
+    });
+    expect(below.placement).toBe('below');
+    expect(below.top).toBe(124);
+    expect(below.left + below.width).toBeLessThanOrEqual(1280 - 8);
+    expect(below.top! + below.maxHeight).toBeLessThanOrEqual(720 - 8);
+
+    // Submenu flips left when near right edge of viewport.
+    const panelRect = { top: 200, left: 820, right: 1268, bottom: 650, width: 448, height: 450 };
+    const anchor = { top: 300, left: 1120, right: 1240, bottom: 322, width: 120, height: 22 };
+    const subLeft = computeSubmenuPlacement({
+      anchor,
+      panelRect,
+      menuSize: { width: 240, height: 140 },
+      viewport: { width: 1280, height: 720 },
+      gap: 4,
+      edge: 8,
+    });
+    expect(subLeft.side).toBe('left');
+    expect(subLeft.left).toBe(576);
+    expect(subLeft.left).toBeGreaterThanOrEqual(8);
+
+    // Safe triangle accepts diagonal travel toward submenu and rejects backtracking left.
+    const target = { top: 260, left: 600, right: 840, bottom: 420, width: 240, height: 160 };
+    const apex = { x: 540, y: 310 };
+    expect(isPointInSafeTriangle({ x: 575, y: 350 }, apex, target, 'right', 8)).toBe(true);
+    expect(isPointInSafeTriangle({ x: 520, y: 310 }, apex, target, 'right', 8)).toBe(false);
+    expect(isPointInSafeTriangle({ x: 550, y: 450 }, apex, target, 'right', 8)).toBe(false);
   });
 });

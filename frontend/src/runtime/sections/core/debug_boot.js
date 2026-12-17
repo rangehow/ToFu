@@ -79,6 +79,9 @@
         })));
     };
     bridge.onBootReady = _sendPendingPageCrashes;
+    bridge.noteContext = () => {
+      _pageCrashJournal?.noteContext?.();
+    };
 
     bridge.disposeResponsiveness = () => {
       _disposePageCrashInputs?.();

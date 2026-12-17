@@ -106,11 +106,22 @@ function appendPackRow(
 
   const main = makeElement('div', 'site-pack-main');
   const layer = String(row.layer ?? 'core');
-  const title = `${String(row.name ?? packId)} · ${packId}`;
-  main.append(
+  const displayName = String(row.name ?? packId);
+  const head = makeElement('div', 'site-pack-head');
+  head.append(
     makeElement('span', `site-pack-layer ${layer}`, layerLabel(layer)),
-    makeElement('span', 'site-pack-name', title),
+    makeElement('span', 'site-pack-name', displayName),
   );
+  if (packId && packId !== displayName) {
+    head.append(makeElement('code', 'site-pack-id', packId));
+  }
+  const domains = Array.isArray(row.domains)
+    ? row.domains.map((domain) => String(domain ?? '').trim()).filter(Boolean)
+    : [];
+  if (domains.length > 0) {
+    head.append(makeElement('span', 'site-pack-domains', domains.join(', ')));
+  }
+  main.append(head);
   const operations = Array.isArray(row.operations) ? row.operations : [];
   const summary = operations
     .map((op) => `${String(op.name ?? '')}${op.access === 'write' ? ' ✎' : ''}`)
@@ -120,16 +131,17 @@ function appendPackRow(
     main.append(makeElement('span', 'site-pack-ops', summary));
   }
 
-  const actions = makeElement('div', 'site-pack-actions');
+  rowElement.append(main);
   if (row.writable) {
+    const actions = makeElement('div', 'site-pack-actions');
     const remove = makeElement(
       'button', 'site-pack-btn danger',
       translate('settings.sitePackRemove', '移除'));
     remove.type = 'button';
     scope.listen(remove, 'click', () => sitePackRemove(packId));
     actions.append(remove);
+    rowElement.append(actions);
   }
-  rowElement.append(main, actions);
   box.append(rowElement);
 }
 

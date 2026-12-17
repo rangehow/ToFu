@@ -1278,7 +1278,8 @@ fn replace_and_delete(db: &mut AuthorityDatabase) -> io::Result<u64> {
 
 #[test]
 fn foreground_merge_and_new_writes_share_one_durable_sequence() {
-    for count in [8, 256] {
+    // The initial slice consumes at most 64 positions, then adds three.
+    for (count, pending) in [(8, 3), (256, 195)] {
         let (vfs, mut db) = pending_prefix(count);
         let before = scan_all(&db, "items");
         let reader = db.build_read_replica().unwrap();
@@ -1298,6 +1299,7 @@ fn foreground_merge_and_new_writes_share_one_durable_sequence() {
             "a forced merge must share the caller's WAL append"
         );
         assert_eq!(scan_all(&reader, "items"), before);
+        assert_eq!(db.entity_overlay_entries_for_test(), pending);
         assert_eq!(
             db.commit(conflict).unwrap_err().kind(),
             io::ErrorKind::WouldBlock
@@ -1314,10 +1316,73 @@ fn foreground_merge_and_new_writes_share_one_durable_sequence() {
             }
             let mut recovered = reopen(&Arc::new(vfs.fork_durable().unwrap()));
             assert_eq!(scan_all(&recovered, "items"), after);
+            assert_eq!(recovered.entity_overlay_entries_for_test(), pending);
             recovered.merge_entity_overlay_fully().unwrap();
             assert_eq!(scan_all(&recovered, "items"), after);
         }
     }
+}
+
+#[test]
+fn foreground_merge_replays_with_blob_after_deferred_spill() {
+    use crate::engine::SpillDeferralScope;
+    use crate::transaction::MAX_CARRIED_PAYLOAD_BYTES;
+
+    // Leave room for the blob metadata but less than the 64 existing values.
+    let mut blob = vec![0; MAX_CARRIED_PAYLOAD_BYTES - 4096];
+    blake3::Hasher::new().finalize_xof().fill(&mut blob);
+    let stage = |db: &AuthorityDatabase| {
+        let mut tx = db.begin(TENANT, OWNER).unwrap();
+        let reference = db
+            .stage_blob(&mut tx, &mut blob.as_slice(), blob.len() as u64)
+            .unwrap();
+        db.entity_put(
+            &mut tx,
+            entity_key("attachments", b"k"),
+            reference.manifest_block_id.0.to_vec(),
+        )
+        .unwrap();
+        (tx, reference)
+    };
+    // The blob by itself fits in a single carried transaction.
+    let (_, mut control) = overlay_authority();
+    {
+        let _scope = SpillDeferralScope::allow();
+        control.commit(stage(&control).0).unwrap();
+    }
+    let (vfs, mut db) = pending_prefix(64);
+    let before = scan_all(&db, "items");
+    let head = db.writer_engine().unwrap().state().clone();
+    let wal_len = db.writer_engine().unwrap().wal_len();
+    let deferred = {
+        let scope = SpillDeferralScope::allow();
+        let err = db.commit(stage(&db).0).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+        scope.take_deferred().unwrap()
+    };
+    assert_eq!(db.writer_engine().unwrap().state(), &head);
+    assert_eq!(db.writer_engine().unwrap().wal_len(), wal_len);
+    assert_eq!(db.entity_overlay_entries_for_test(), 64);
+    assert_eq!(scan_all(&db, "items"), before);
+    assert_eq!(get(&db, "attachments", b"k"), None);
+    db.block_store_shared()
+        .publish_deferred_spill(&deferred)
+        .unwrap();
+    let (tx, reference) = stage(&db);
+    let committed = db.commit(tx).unwrap();
+    assert_eq!(committed.transaction_sequence, head.durable_sequence + 1);
+    let recovered = reopen(&Arc::new(vfs.fork_durable().unwrap()));
+    assert_eq!(recovered.entity_overlay_entries_for_test(), 1);
+    assert_eq!(scan_all(&recovered, "items"), before);
+    assert_eq!(
+        get(&recovered, "attachments", b"k"),
+        Some(reference.manifest_block_id.0.to_vec())
+    );
+    let mut reader = recovered.blob_reader(TENANT, OWNER, reference).unwrap();
+    for chunk in blob.chunks(crate::blob::BLOB_CHUNK_BYTES) {
+        assert_eq!(reader.next_chunk().unwrap().unwrap().as_slice(), chunk);
+    }
+    assert!(reader.next_chunk().unwrap().is_none());
 }
 
 #[test]

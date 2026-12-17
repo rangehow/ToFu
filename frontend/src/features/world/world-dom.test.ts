@@ -13,6 +13,8 @@ const lazyState = vi.hoisted(() => ({
   showcaseCreates: [] as Array<{ projectPath: string; variant: string; destroyed: boolean }>,
   drawerModuleLoads: 0,
   drawerCreates: 0,
+  drawerCreated: () => {},
+  showcaseCreated: () => {},
 }));
 
 vi.mock('./office', () => ({
@@ -31,6 +33,7 @@ vi.mock('../paper/project-paper-showcase', () => {
     createProjectPaperShowcase: (opts: { projectPath: string; variant: string }) => {
       const record = { projectPath: opts.projectPath, variant: opts.variant, destroyed: false };
       lazyState.showcaseCreates.push(record);
+      lazyState.showcaseCreated();
       const el = document.createElement('section');
       el.className = 'paper-project-showcase';
       el.dataset.projectPath = opts.projectPath;
@@ -52,6 +55,7 @@ vi.mock('./drawers', async importOriginal => {
     ...actual,
     createOfficeDrawer: (...args: Parameters<typeof actual.createOfficeDrawer>) => {
       lazyState.drawerCreates += 1;
+      lazyState.drawerCreated();
       return actual.createOfficeDrawer(...args);
     },
   };
@@ -129,17 +133,21 @@ describe('mountWorld lazy panel showcase and drawer loading', () => {
       expect(placeholder.childElementCount).toBe(0);
 
       // Opening payroll loads and instantiates the drawer on demand without loading the paper showcase.
+      const drawerCreated = new Promise<void>(resolve => { lazyState.drawerCreated = resolve; });
       lazyState.openTarget!({ kind: 'facility', facility: 'payroll' });
       paint();
-      await vi.waitFor(() => expect(lazyState.drawerCreates).toBe(1));
+      await drawerCreated;
+      expect(lazyState.drawerCreates).toBe(1);
       expect(lazyState.drawerModuleLoads).toBe(1);
       expect(root.querySelector<HTMLElement>('.w-drawer')!.hidden).toBe(false);
       expect(lazyState.showcaseModuleLoads).toBe(0);
 
       // Opening a project person's brief loads and mounts the paper showcase lazily.
+      const showcaseCreated = new Promise<void>(resolve => { lazyState.showcaseCreated = resolve; });
       lazyState.openTarget!({ kind: 'person', id: LEAD });
       paint();
-      await vi.waitFor(() => expect(lazyState.showcaseCreates).toHaveLength(1));
+      await showcaseCreated;
+      expect(lazyState.showcaseCreates).toHaveLength(1);
       expect(lazyState.showcaseModuleLoads).toBe(1);
       const mounted = root.querySelector<HTMLElement>('.w-brief .paper-project-showcase');
       expect(mounted).not.toBeNull();

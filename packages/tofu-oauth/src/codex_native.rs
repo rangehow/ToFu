@@ -7,7 +7,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 #[cfg(unix)]
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
 use serde_json::{json, Map, Value};
 
@@ -705,23 +705,40 @@ pub(crate) fn read_private_file(
     expected_uid: Option<u32>,
     is_windows: bool,
 ) -> Result<Vec<u8>, &'static str> {
-    let link_meta = fs::symlink_metadata(path).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::NotFound {
-            "codex_not_signed_in"
-        } else {
-            "codex_credentials_unreadable"
+    #[cfg(unix)]
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|e| {
+            if matches!(e.raw_os_error(), Some(libc::ELOOP | libc::ENXIO)) {
+                "codex_credentials_unreadable"
+            } else if e.kind() == std::io::ErrorKind::NotFound {
+                "codex_not_signed_in"
+            } else {
+                "codex_credentials_unreadable"
+            }
+        })?;
+    #[cfg(not(unix))]
+    let file = {
+        let link_meta = fs::symlink_metadata(path).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                "codex_not_signed_in"
+            } else {
+                "codex_credentials_unreadable"
+            }
+        })?;
+        if link_meta.file_type().is_symlink() || !link_meta.is_file() {
+            return Err("codex_credentials_unreadable");
         }
-    })?;
-    if link_meta.file_type().is_symlink() || !link_meta.is_file() {
-        return Err("codex_credentials_unreadable");
-    }
-    let file = fs::File::open(path).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::NotFound {
-            "codex_not_signed_in"
-        } else {
-            "codex_credentials_unreadable"
-        }
-    })?;
+        fs::File::open(path).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                "codex_not_signed_in"
+            } else {
+                "codex_credentials_unreadable"
+            }
+        })?
+    };
     let info = file
         .metadata()
         .map_err(|_| "codex_credentials_unreadable")?;
@@ -730,9 +747,6 @@ pub(crate) fn read_private_file(
     }
     #[cfg(unix)]
     if !is_windows {
-        if (link_meta.dev(), link_meta.ino()) != (info.dev(), info.ino()) {
-            return Err("codex_credentials_unreadable");
-        }
         if let Some(uid) = expected_uid {
             if info.uid() != uid {
                 return Err("codex_credentials_unreadable");
@@ -1391,5 +1405,73 @@ mod tests {
         );
         assert_eq!(pub_dec["clear_verified"], true);
         assert_eq!(pub_dec["close_session"], true);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_private_file_rejects_symlink_and_fifo_without_blocking() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = std::env::temp_dir().join(format!(
+            "tofu-oauth-codex-private-file-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let regular = dir.join("auth.json");
+        fs::write(&regular, b"{\"ok\":true}").unwrap();
+        fs::set_permissions(&regular, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            read_private_file(&regular, None, false),
+            Ok(b"{\"ok\":true}".to_vec())
+        );
+
+        let writable = dir.join("group_writable.json");
+        fs::write(&writable, b"{}").unwrap();
+        fs::set_permissions(&writable, fs::Permissions::from_mode(0o620)).unwrap();
+        assert_eq!(
+            read_private_file(&writable, None, false),
+            Err("codex_credentials_unreadable")
+        );
+
+        assert_eq!(
+            read_private_file(&dir.join("missing.json"), None, false),
+            Err("codex_not_signed_in")
+        );
+
+        let link = dir.join("auth-link.json");
+        symlink(&regular, &link).unwrap();
+        assert_eq!(
+            read_private_file(&link, None, false),
+            Err("codex_credentials_unreadable")
+        );
+
+        let dangling = dir.join("dangling-link.json");
+        symlink(dir.join("does-not-exist"), &dangling).unwrap();
+        assert_eq!(
+            read_private_file(&dangling, None, false),
+            Err("codex_credentials_unreadable")
+        );
+
+        let fifo = dir.join("auth.fifo");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mkfifo failed: {status:?}");
+        let (tx, rx) = mpsc::channel();
+        let fifo_clone = fifo.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(read_private_file(&fifo_clone, None, false));
+        });
+        let res = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("read_private_file blocked on FIFO");
+        assert_eq!(res, Err("codex_credentials_unreadable"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

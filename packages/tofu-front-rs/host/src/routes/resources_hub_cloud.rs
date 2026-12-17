@@ -44,6 +44,14 @@ use tofu_resource_fabric::hub::{
     HubDiscoveryCandidate, HubHealthStatus, HubMetric, HubProbeSnapshot, HubResourceItem,
     HubSourceKind, HUB_SECRET_PURPOSE,
 };
+#[cfg(test)]
+use tofu_resource_fabric::mount_confinement::{
+    canonicalize_for_policy, MOUNT_FORBIDDEN_MSG, MOUNT_FORBIDDEN_MULTITENANT_MSG,
+};
+use tofu_resource_fabric::mount_confinement::{
+    expand_tilde, resolve_allowed_mount_path, validate_tenant_mount_scope, MountPolicyError,
+    ResolvedMountPath,
+};
 
 const DEFAULT_PREVIEW_BYTES: usize = 65_536;
 const MAX_PREVIEW_BYTES: usize = 262_144;
@@ -54,10 +62,6 @@ const UNSUPPORTED_KNOWLEDGE_FORMAT_MSG: &str = "This document format has no nati
 const SYMLINK_FORBIDDEN_MSG: &str =
     "Symlink traversal is not permitted inside mounted directories.";
 const NON_REGULAR_FILE_MSG: &str = "Only regular files can be accessed inside mounted directories.";
-const MOUNT_FORBIDDEN_MSG: &str =
-    "Mounted storage resources cannot access restricted Tofu server directories.";
-const MOUNT_FORBIDDEN_MULTITENANT_MSG: &str =
-    "Mounted directory is outside the caller's tenant storage root.";
 const PROBE_MOUNT_FORBIDDEN_DETAIL: &str = "Mount path is not permitted by server policy";
 
 #[cfg(unix)]
@@ -180,20 +184,6 @@ async fn build_drive_config(
     }
 }
 
-fn expand_tilde(raw: &str) -> PathBuf {
-    let trimmed = raw.trim();
-    if let Some(rest) = trimmed.strip_prefix("~/") {
-        if let Ok(home) = std::env::var("HOME") {
-            return PathBuf::from(home).join(rest);
-        }
-    } else if trimmed == "~" {
-        if let Ok(home) = std::env::var("HOME") {
-            return PathBuf::from(home);
-        }
-    }
-    PathBuf::from(trimmed)
-}
-
 fn stat_disk_bytes(dir: &LocalDirHandle) -> Option<(u64, u64)> {
     #[cfg(unix)]
     {
@@ -258,57 +248,6 @@ fn format_upload_ceiling_error(max_bytes: usize) -> String {
         )
     } else {
         format!("File exceeds maximum knowledge upload size ({max_bytes} bytes)")
-    }
-}
-
-/// Resolve a policy path (protected server directories `config_dir`,
-/// `data_dir`, `logs_dir`, `uploads_dir`, or a candidate local mount root) to
-/// its canonical path, falling back to its deepest existing ancestor ONLY when
-/// the missing suffix genuinely does not exist. Any unexpected error
-/// (including `EACCES`, `ELOOP`, `ENOTDIR`, dangling symlinks, or `..` above a
-/// missing segment) returns `Err` so callers fail closed.
-fn canonicalize_for_policy(path: &Path) -> io::Result<PathBuf> {
-    let abs = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir()?.join(path)
-    };
-    let mut cur = abs.as_path();
-    let mut tail: Vec<OsString> = Vec::new();
-    loop {
-        match std::fs::canonicalize(cur) {
-            Ok(mut base) => {
-                for part in tail.into_iter().rev() {
-                    base.push(part);
-                }
-                return Ok(base);
-            }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                match std::fs::symlink_metadata(cur) {
-                    Ok(_) => {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            "Protected server directory contains a dangling symlink.",
-                        ));
-                    }
-                    Err(meta_err) if meta_err.kind() != io::ErrorKind::NotFound => {
-                        return Err(meta_err);
-                    }
-                    Err(_) => {}
-                }
-                match (cur.components().next_back(), cur.parent()) {
-                    (Some(Component::Normal(name)), Some(parent)) => {
-                        tail.push(name.to_os_string());
-                        cur = parent;
-                    }
-                    (Some(Component::CurDir), Some(parent)) => {
-                        cur = parent;
-                    }
-                    _ => return Err(err),
-                }
-            }
-            Err(err) => return Err(err),
-        }
     }
 }
 
@@ -843,10 +782,12 @@ fn open_confined_import_target(
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum ResolvedMountPath {
-    Existing(PathBuf),
-    Missing,
+fn mount_policy_http_error(err: MountPolicyError) -> (StatusCode, &'static str, String) {
+    (
+        StatusCode::FORBIDDEN,
+        err.error_code(),
+        err.message().to_owned(),
+    )
 }
 
 fn resolve_allowed_mount_path_blocking(
@@ -854,59 +795,11 @@ fn resolve_allowed_mount_path_blocking(
     protected_dirs: &[(&'static str, PathBuf)],
     tenant_scope: Option<&Path>,
 ) -> Result<ResolvedMountPath, (StatusCode, &'static str, String)> {
-    let scope_err = || {
-        if tenant_scope.is_some() {
-            (
-                StatusCode::FORBIDDEN,
-                "mount_forbidden_multitenant",
-                MOUNT_FORBIDDEN_MULTITENANT_MSG.to_owned(),
-            )
-        } else {
-            (
-                StatusCode::FORBIDDEN,
-                "mount_forbidden",
-                MOUNT_FORBIDDEN_MSG.to_owned(),
-            )
-        }
-    };
-    let (policy_root, exists) = match std::fs::canonicalize(expanded) {
-        Ok(canonical) => (canonical, true),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            let resolved = canonicalize_for_policy(expanded).map_err(|_| scope_err())?;
-            (resolved, false)
-        }
-        Err(_) => return Err(scope_err()),
-    };
-    // Enforce tenant confinement before server-directory boundaries so a
-    // multi-tenant caller receives an identical forbidden response for every
-    // path outside `<TOFU_TENANT_MOUNTS_ROOT>/<tenant_id>/u<owner>`.
-    if let Some(scoped_root) = tenant_scope {
-        let canonical_tenant_root = std::fs::canonicalize(scoped_root).map_err(|_| scope_err())?;
-        if !policy_root.starts_with(&canonical_tenant_root) {
-            return Err(scope_err());
-        }
-    }
-    for (_label, protected_raw) in protected_dirs {
-        let protected = canonicalize_for_policy(protected_raw).map_err(|_| {
-            (
-                StatusCode::FORBIDDEN,
-                "mount_forbidden",
-                MOUNT_FORBIDDEN_MSG.to_owned(),
-            )
-        })?;
-        if policy_root.starts_with(&protected) || protected.starts_with(&policy_root) {
-            return Err((
-                StatusCode::FORBIDDEN,
-                "mount_forbidden",
-                MOUNT_FORBIDDEN_MSG.to_owned(),
-            ));
-        }
-    }
-    Ok(if exists {
-        ResolvedMountPath::Existing(policy_root)
-    } else {
-        ResolvedMountPath::Missing
-    })
+    let protected: Vec<&Path> = protected_dirs
+        .iter()
+        .map(|(_, path)| path.as_path())
+        .collect();
+    resolve_allowed_mount_path(expanded, &protected, tenant_scope).map_err(mount_policy_http_error)
 }
 
 fn open_mount_root_blocking(
@@ -973,45 +866,10 @@ async fn open_local_mount_path(
     // paths are permitted only for single-tenant personal requests unless the
     // deployment explicitly configures `TOFU_TENANT_MOUNTS_ROOT` and confines
     // the mount within `<TOFU_TENANT_MOUNTS_ROOT>/<tenant_id>/u<owner>`.
-    let tenant_scope = if let Some(tenant_id) = principal
-        .and_then(|ctx| ctx.tenant_id.as_deref())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let valid_tenant = !tenant_id.contains('/')
-            && !tenant_id.contains('\\')
-            && tenant_id != "."
-            && tenant_id != ".."
-            && tenant_id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
-        if !valid_tenant {
-            return Err((
-                StatusCode::FORBIDDEN,
-                "mount_forbidden",
-                "Invalid tenant scope for local filesystem mount.".into(),
-            ));
-        }
-        let Some(base_root) = std::env::var("TOFU_TENANT_MOUNTS_ROOT")
-            .ok()
-            .map(|v| v.trim().to_owned())
-            .filter(|v| !v.is_empty())
-        else {
-            return Err((
-                StatusCode::FORBIDDEN,
-                "mount_forbidden_multitenant",
-                "Host-local filesystem mounts are disabled in multi-tenant deployments unless confined under TOFU_TENANT_MOUNTS_ROOT."
-                    .into(),
-            ));
-        };
-        Some(
-            PathBuf::from(base_root)
-                .join(tenant_id)
-                .join(format!("u{owner}")),
-        )
-    } else {
-        None
-    };
+    let tenant_id = principal.and_then(|ctx| ctx.tenant_id.as_deref());
+    let owner_u64 = u64::try_from(owner).unwrap_or(0);
+    let tenant_scope =
+        validate_tenant_mount_scope(tenant_id, owner_u64).map_err(mount_policy_http_error)?;
     crate::spawn_blocking(move || {
         open_mount_root_blocking(
             &expanded,

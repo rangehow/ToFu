@@ -5,8 +5,10 @@
 //! - Strictly scoped to the authenticated owner (`ctx.verify_owner()`).
 //! - Reads only enabled items in `resource_hub.items.v1` belonging to the owner.
 //! - Never reads or exposes `secret_sealed`.
-//! - Confines every path strictly inside the canonicalized `mount_path` and refuses
-//!   any overlap with Tofu's own `config` directory.
+//! - Confines every path strictly inside the canonicalized `mount_path`, refuses
+//!   any overlap with Tofu's protected server directories (`config`, `data`,
+//!   `logs`, `uploads`), and enforces `TOFU_TENANT_MOUNTS_ROOT` default-deny
+//!   confinement whenever a non-empty `tenant_id` is active.
 //! - Enforces `access_mode` (`read_only` refuses writes; `read_write` allows atomic writes).
 
 use super::super::fs_ops::{atomic_write_file, looks_binary, resolve_confined_path};
@@ -20,7 +22,7 @@ use crate::engine::{
 use serde_json::{json, Value};
 use std::fs;
 use std::io::Read as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tofu_resource_fabric::{
     cloud_drive::CloudDriveDriver,
@@ -30,6 +32,10 @@ use tofu_resource_fabric::{
         AUTHORIZATION_NAMESPACE as GDRIVE_AUTH_NAMESPACE, SECRET_PURPOSE as GDRIVE_SECRET_PURPOSE,
     },
     hub::{CustomResourceRecord, HubAccessMode, HUB_ITEMS_NAMESPACE, HUB_SECRET_PURPOSE},
+    mount_confinement::{
+        expand_tilde, resolve_allowed_mount_path, resolve_protected_dirs,
+        validate_tenant_mount_scope, ResolvedMountPath,
+    },
 };
 
 pub const NAME: &str = "resource_storage";
@@ -95,20 +101,6 @@ pub fn specification() -> Value {
             "parameters": schema()
         }
     })
-}
-
-fn expand_mount_path(raw: &str) -> PathBuf {
-    let trimmed = raw.trim();
-    if let Some(rest) = trimmed.strip_prefix("~/") {
-        if let Ok(home) = std::env::var("HOME") {
-            return PathBuf::from(home).join(rest);
-        }
-    } else if trimmed == "~" {
-        if let Ok(home) = std::env::var("HOME") {
-            return PathBuf::from(home);
-        }
-    }
-    PathBuf::from(trimmed)
 }
 
 fn find_owner_item(
@@ -445,6 +437,8 @@ pub(in crate::engine::tools) fn execute(
     ctx: &StorageToolContext<'_>,
     args: &Value,
     config_dir: Option<&Path>,
+    data_root: Option<&Path>,
+    tenant_id: Option<&str>,
     mcp_host: Option<&McpHostClient>,
     cancel: &CancelToken,
 ) -> ToolRun {
@@ -530,38 +524,43 @@ pub(in crate::engine::tools) fn execute(
         };
     };
 
-    let mount_path = expand_mount_path(raw_mount);
-    let canonical_root = match fs::canonicalize(&mount_path) {
-        Ok(path) if path.is_dir() => path,
-        Ok(_) => {
-            return ToolRun::Finished {
-                output: format!(
-                    "Mounted resource '{}' path '{}' is not a directory.",
-                    item.name, raw_mount
-                ),
-                is_error: true,
-            }
-        }
+    let mount_path = expand_tilde(raw_mount);
+    let protected_dirs = resolve_protected_dirs(config_dir, data_root);
+    let tenant_scope = match validate_tenant_mount_scope(tenant_id, ctx.owner_user_id) {
+        Ok(scope) => scope,
         Err(err) => {
-            return ToolRun::Finished {
-                output: format!(
-                    "Mounted resource '{}' is unavailable at '{}': {err}",
-                    item.name, raw_mount
-                ),
-                is_error: true,
-            }
-        }
-    };
-
-    if let Some(cfg) = config_dir.and_then(|p| fs::canonicalize(p).ok()) {
-        if canonical_root.starts_with(&cfg) || cfg.starts_with(&canonical_root) {
             return ToolRun::RefusedBeforeEntry {
-                reason:
-                    "Mounted storage resources cannot access Tofu server configuration directories."
-                        .into(),
+                reason: err.message().into(),
             };
         }
-    }
+    };
+    let canonical_root =
+        match resolve_allowed_mount_path(&mount_path, &protected_dirs, tenant_scope.as_deref()) {
+            Ok(ResolvedMountPath::Existing(path)) if path.is_dir() => path,
+            Ok(ResolvedMountPath::Existing(_)) => {
+                return ToolRun::Finished {
+                    output: format!(
+                        "Mounted resource '{}' path '{}' is not a directory.",
+                        item.name, raw_mount
+                    ),
+                    is_error: true,
+                };
+            }
+            Ok(ResolvedMountPath::Missing) => {
+                return ToolRun::Finished {
+                    output: format!(
+                        "Mounted resource '{}' is unavailable at '{}'.",
+                        item.name, raw_mount
+                    ),
+                    is_error: true,
+                };
+            }
+            Err(err) => {
+                return ToolRun::RefusedBeforeEntry {
+                    reason: err.message().into(),
+                };
+            }
+        };
 
     let raw_rel_input = args["path"]
         .as_str()
@@ -885,5 +884,451 @@ pub(in crate::engine::tools) fn execute(
             output: format!("Unknown resource_storage action '{other}'."),
             is_error: true,
         },
+    }
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::*;
+    use std::ffi::OsString;
+    use std::io::{BufRead, BufReader};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::thread::{self, JoinHandle};
+
+    pub(in super::super) static MOUNT_ENV_LOCK: Mutex<()> = Mutex::new(());
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    const SECRET: &[u8] = b"storage-tool-confinement-secret-01234";
+
+    pub(in super::super) struct EnvGuard {
+        key: &'static str,
+        prev: Option<OsString>,
+    }
+
+    impl EnvGuard {
+        pub(in super::super) fn set(key: &'static str, val: impl AsRef<std::ffi::OsStr>) -> Self {
+            let prev = std::env::var_os(key);
+            std::env::set_var(key, val);
+            Self { key, prev }
+        }
+
+        pub(in super::super) fn remove(key: &'static str) -> Self {
+            let prev = std::env::var_os(key);
+            std::env::remove_var(key);
+            Self { key, prev }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            match &self.prev {
+                Some(v) => std::env::set_var(self.key, v),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
+    struct TestDb {
+        root: PathBuf,
+        lease: Option<std::io::PipeWriter>,
+        worker: Option<JoinHandle<()>>,
+        port: u16,
+        owner_id: u64,
+    }
+
+    impl TestDb {
+        fn start(label: &str, owner_id: u64) -> Self {
+            use tofu_db::daemon::{serve_supervised, DaemonConfig};
+            use tofu_db::engine::Engine;
+
+            let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+            let root = std::env::temp_dir().join(format!(
+                "tofu-storage-confine-{label}-{}-{seq}",
+                std::process::id()
+            ));
+            let db_dir = root.join("db");
+            fs::create_dir_all(&root).unwrap();
+            drop(Engine::initialize(&db_dir).unwrap());
+            let config =
+                DaemonConfig::new(&db_dir, owner_id, Some(1), &mut SECRET.to_vec()).unwrap();
+            let (reader, lease) = std::io::pipe().unwrap();
+            let (ready, mut writer) = std::io::pipe().unwrap();
+            let worker = thread::spawn(move || {
+                serve_supervised(config, reader, &mut writer).unwrap();
+            });
+            let mut line = String::new();
+            BufReader::new(ready).read_line(&mut line).unwrap();
+            let readiness: Value = serde_json::from_str(&line).unwrap();
+            Self {
+                root,
+                lease: Some(lease),
+                worker: Some(worker),
+                port: readiness["port"].as_u64().unwrap() as u16,
+                owner_id,
+            }
+        }
+
+        fn client(&self) -> Arc<tofu_storage_client::StorageV2Client> {
+            use tofu_storage_client::{ClientConfig, KnownCredentialRedactor, StorageV2Client};
+            let client = Arc::new(
+                StorageV2Client::new(ClientConfig::new(
+                    "127.0.0.1",
+                    self.port,
+                    SECRET,
+                    self.owner_id,
+                    Some(1),
+                ))
+                .unwrap(),
+            );
+            client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
+            client
+        }
+    }
+
+    impl Drop for TestDb {
+        fn drop(&mut self) {
+            self.lease.take();
+            if let Some(worker) = self.worker.take() {
+                let _ = worker.join();
+            }
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn seed_mount(
+        client: &tofu_storage_client::StorageV2Client,
+        owner: u64,
+        id: &str,
+        mount_path: &Path,
+    ) {
+        use tofu_resource_fabric::hub::HubCategory;
+        let record = CustomResourceRecord {
+            id: id.to_owned(),
+            category: HubCategory::Storage,
+            subtype: "local_folder".to_owned(),
+            name: format!("Mount {id}"),
+            provider: None,
+            endpoint: None,
+            mount_path: Some(mount_path.to_string_lossy().into_owned()),
+            region: None,
+            access_mode: Some(HubAccessMode::ReadWrite),
+            linked_subscription: None,
+            tags: Vec::new(),
+            notes: None,
+            enabled: true,
+            sealed_secret: None,
+            last_probe: None,
+            created_at_ms: 1_700_000_000_000,
+            updated_at_ms: 1_700_000_000_000,
+        };
+        let key = CustomResourceRecord::storage_key(owner as i64, id);
+        let value = serde_json::to_value(&record).unwrap();
+        client
+            .command(
+                "record.put",
+                json!({
+                    "namespace": HUB_ITEMS_NAMESPACE,
+                    "key": key,
+                    "user_id": owner,
+                    "value": value,
+                    "expected_version": 0,
+                })
+                .as_object(),
+                None,
+                None,
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn resource_storage_refuses_protected_server_directories() {
+        let _lock = MOUNT_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _g_data = EnvGuard::remove("TOFU_DATA_DIR");
+        let _g_cfg = EnvGuard::remove("TOFU_CONFIG_DIR");
+        let _g_logs = EnvGuard::remove("TOFU_LOGS_DIR");
+        let _g_uploads = EnvGuard::remove("TOFU_UPLOADS_DIR");
+        let _g_tenants = EnvGuard::remove("TOFU_TENANT_MOUNTS_ROOT");
+
+        let db = TestDb::start("protected", 7);
+        let client = db.client();
+        let data_dir = db.root.join("srv").join("data");
+        let config_dir = data_dir.join("config");
+        let logs_dir = db.root.join("srv").join("logs");
+        let uploads_dir = db.root.join("srv").join("uploads");
+        let ok_dir = db.root.join("vault");
+        let data_nested = data_dir.join("nested");
+        for dir in [&config_dir, &data_nested, &logs_dir, &uploads_dir, &ok_dir] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::write(ok_dir.join("note.md"), "hello").unwrap();
+
+        let ctx = StorageToolContext {
+            client: &client,
+            owner_user_id: 7,
+            conversation_id: "conv-s",
+            task_id: "t-s",
+            turn_id: "turn-s",
+            call_id: "call-s",
+            frame_id: 0,
+            pending_subframe_folds: None,
+        };
+        let cancel = CancelToken::new();
+
+        for (id, path) in [
+            ("cfg", config_dir.clone()),
+            ("data", data_dir.clone()),
+            ("data-nested", data_nested),
+            ("data-sub", data_dir.join("absent")),
+            ("logs", logs_dir.clone()),
+            ("uploads", uploads_dir.clone()),
+            ("ancestor", db.root.join("srv")),
+        ] {
+            seed_mount(&client, 7, id, &path);
+            let run = execute(
+                &ctx,
+                &json!({"resource_id": id, "action": "list"}),
+                Some(&config_dir),
+                None,
+                None,
+                None,
+                &cancel,
+            );
+            assert!(
+                matches!(run, ToolRun::RefusedBeforeEntry { .. }),
+                "expected RefusedBeforeEntry for {id} ({}), got {run:?}",
+                path.display()
+            );
+            // Also rejected when config_dir is absent (no Colab wiring) and only data_root is set.
+            let run_data_only = execute(
+                &ctx,
+                &json!({"resource_id": id, "action": "list"}),
+                None,
+                Some(&data_dir),
+                None,
+                None,
+                &cancel,
+            );
+            assert!(
+                matches!(run_data_only, ToolRun::RefusedBeforeEntry { .. }),
+                "expected RefusedBeforeEntry via data_root for {id}, got {run_data_only:?}"
+            );
+        }
+
+        seed_mount(&client, 7, "ok", &ok_dir);
+        let ok_run = execute(
+            &ctx,
+            &json!({"resource_id": "ok", "action": "list"}),
+            Some(&config_dir),
+            Some(&data_dir),
+            None,
+            None,
+            &cancel,
+        );
+        assert!(
+            matches!(
+                ok_run,
+                ToolRun::Finished {
+                    is_error: false,
+                    ..
+                }
+            ),
+            "expected allowed sibling mount to succeed, got {ok_run:?}"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(data_dir.join("new-secret.txt"), ok_dir.join("hop_b")).unwrap();
+            symlink(ok_dir.join("hop_b"), ok_dir.join("hop_a")).unwrap();
+            let esc = execute(
+                &ctx,
+                &json!({"resource_id": "ok", "action": "write", "path": "hop_a", "content": "x"}),
+                Some(&config_dir),
+                Some(&data_dir),
+                None,
+                None,
+                &cancel,
+            );
+            assert!(
+                matches!(esc, ToolRun::Finished { is_error: true, .. }),
+                "expected chained dangling symlink write to fail, got {esc:?}"
+            );
+            assert!(!data_dir.join("new-secret.txt").exists());
+        }
+    }
+
+    #[test]
+    fn resource_storage_enforces_tenant_mounts_root_fail_closed() {
+        use tofu_resource_fabric::mount_confinement::{
+            MOUNT_FORBIDDEN_MSG, MOUNT_FORBIDDEN_MULTITENANT_MSG, MOUNT_INVALID_TENANT_MSG,
+            MOUNT_MULTITENANT_DISABLED_MSG, TENANT_MOUNTS_ROOT_ENV,
+        };
+
+        let _lock = MOUNT_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _g_data = EnvGuard::remove("TOFU_DATA_DIR");
+        let _g_cfg = EnvGuard::remove("TOFU_CONFIG_DIR");
+        let _g_logs = EnvGuard::remove("TOFU_LOGS_DIR");
+        let _g_uploads = EnvGuard::remove("TOFU_UPLOADS_DIR");
+
+        let db = TestDb::start("tenant", 7);
+        let client = db.client();
+        let data_dir = db.root.join("srv").join("data");
+        let config_dir = data_dir.join("config");
+        let outside = db.root.join("outside");
+        let tenants = db.root.join("tenants");
+        let my_drive = tenants.join("acme").join("u7").join("drive");
+        let other_owner = tenants.join("acme").join("u8").join("drive");
+        let other_tenant = tenants.join("beta").join("u7").join("drive");
+        for dir in [
+            &config_dir,
+            &outside,
+            &my_drive,
+            &other_owner,
+            &other_tenant,
+        ] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        seed_mount(&client, 7, "mine", &my_drive);
+        seed_mount(&client, 7, "other-owner", &other_owner);
+        seed_mount(&client, 7, "other-tenant", &other_tenant);
+        seed_mount(&client, 7, "outside", &outside);
+        seed_mount(&client, 7, "data", &data_dir);
+        seed_mount(&client, 7, "data-absent", &data_dir.join("absent"));
+
+        let ctx = StorageToolContext {
+            client: &client,
+            owner_user_id: 7,
+            conversation_id: "conv-t",
+            task_id: "t-t",
+            turn_id: "turn-t",
+            call_id: "call-t",
+            frame_id: 0,
+            pending_subframe_folds: None,
+        };
+        let cancel = CancelToken::new();
+
+        // Without TOFU_TENANT_MOUNTS_ROOT, even the caller's own tenant drive is refused.
+        {
+            let _unset = EnvGuard::remove(TENANT_MOUNTS_ROOT_ENV);
+            let run = execute(
+                &ctx,
+                &json!({"resource_id": "mine", "action": "list"}),
+                Some(&config_dir),
+                Some(&data_dir),
+                Some("acme"),
+                None,
+                &cancel,
+            );
+            assert_eq!(
+                run,
+                ToolRun::RefusedBeforeEntry {
+                    reason: MOUNT_MULTITENANT_DISABLED_MSG.into(),
+                }
+            );
+        }
+
+        let _set = EnvGuard::set(TENANT_MOUNTS_ROOT_ENV, &tenants);
+        for bad_tenant in ["..", ".", "acme/sub", r"acme\sub"] {
+            let run = execute(
+                &ctx,
+                &json!({"resource_id": "mine", "action": "list"}),
+                Some(&config_dir),
+                Some(&data_dir),
+                Some(bad_tenant),
+                None,
+                &cancel,
+            );
+            assert_eq!(
+                run,
+                ToolRun::RefusedBeforeEntry {
+                    reason: MOUNT_INVALID_TENANT_MSG.into(),
+                }
+            );
+        }
+
+        for id in [
+            "other-owner",
+            "other-tenant",
+            "outside",
+            "data",
+            "data-absent",
+        ] {
+            let run = execute(
+                &ctx,
+                &json!({"resource_id": id, "action": "list"}),
+                Some(&config_dir),
+                Some(&data_dir),
+                Some("acme"),
+                None,
+                &cancel,
+            );
+            assert_eq!(
+                run,
+                ToolRun::RefusedBeforeEntry {
+                    reason: MOUNT_FORBIDDEN_MULTITENANT_MSG.into(),
+                },
+                "expected uniform tenant refusal for {id}"
+            );
+        }
+
+        let ok = execute(
+            &ctx,
+            &json!({"resource_id": "mine", "action": "list"}),
+            Some(&config_dir),
+            Some(&data_dir),
+            Some("acme"),
+            None,
+            &cancel,
+        );
+        assert!(
+            matches!(
+                ok,
+                ToolRun::Finished {
+                    is_error: false,
+                    ..
+                }
+            ),
+            "expected own tenant drive to succeed, got {ok:?}"
+        );
+
+        // Single-tenant personal caller (`tenant_id: None`) remains unrestricted outside
+        // protected server dirs even when TOFU_TENANT_MOUNTS_ROOT is set.
+        let personal_ok = execute(
+            &ctx,
+            &json!({"resource_id": "outside", "action": "list"}),
+            Some(&config_dir),
+            Some(&data_dir),
+            None,
+            None,
+            &cancel,
+        );
+        assert!(matches!(
+            personal_ok,
+            ToolRun::Finished {
+                is_error: false,
+                ..
+            }
+        ));
+
+        // A protected dir inside the tenant root is still blocked with MOUNT_FORBIDDEN_MSG.
+        let nested_data = tenants.join("acme").join("u7").join("data");
+        fs::create_dir_all(&nested_data).unwrap();
+        seed_mount(&client, 7, "nested-data", &nested_data);
+        let nested_refused = execute(
+            &ctx,
+            &json!({"resource_id": "nested-data", "action": "list"}),
+            None,
+            Some(&nested_data),
+            Some("acme"),
+            None,
+            &cancel,
+        );
+        assert_eq!(
+            nested_refused,
+            ToolRun::RefusedBeforeEntry {
+                reason: MOUNT_FORBIDDEN_MSG.into(),
+            }
+        );
     }
 }

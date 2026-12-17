@@ -41,8 +41,34 @@ pub(super) fn question_confirm_refusal(
     None
 }
 
+fn owner_question_command_id(owner_id: i64, key: &str, version: i64, digest: &str) -> String {
+    let version_str = version.to_string();
+    crate::routes::wire_helpers::bounded_receipt_command_id(
+        "owner-question",
+        owner_id,
+        format!("owner-question:{key}:{version}:{digest}"),
+        &[key, version_str.as_str(), digest],
+    )
+}
+
+fn turn_projection_command_id(
+    owner_id: i64,
+    conversation_id: &str,
+    turn_id: &str,
+    expected_rev: i64,
+) -> String {
+    let expected_str = expected_rev.to_string();
+    crate::routes::wire_helpers::bounded_receipt_command_id(
+        "turn-projection",
+        owner_id,
+        format!("turn-projection:{turn_id}:{expected_rev}"),
+        &[conversation_id, turn_id, expected_str.as_str()],
+    )
+}
+
 pub(super) async fn question_record_cas(
     routes: &NativeRoutes,
+    owner_id: i64,
     key: &str,
     mut value: Map<String, Value>,
     mut version: i64,
@@ -63,7 +89,7 @@ pub(super) async fn question_record_cas(
         put_payload.insert("key".to_owned(), Value::String(key.to_owned()));
         put_payload.insert("value".to_owned(), Value::Object(updated.clone()));
         put_payload.insert("expected_version".to_owned(), Value::from(version));
-        let cmd_id = format!("owner-question:{key}:{version}:{digest}");
+        let cmd_id = owner_question_command_id(owner_id, key, version, digest);
         match routes
             .command("record.put", put_payload, Some(cmd_id))
             .await
@@ -216,18 +242,19 @@ pub(super) async fn handle_confirm_default(
             if card_answered {
                 let ans_ordinal = turn_obj.get("ordinal").and_then(is_strict_int);
                 let now_ans = now_millis();
-                let _ = question_record_cas(routes, &key, row_val.clone(), row_ver, |val| {
-                    if json_truthy(val.get("answeredAt")) {
-                        return None;
-                    }
-                    let mut next = val.clone();
-                    next.insert("answeredAt".to_owned(), Value::from(now_ans));
-                    if let Some(ord) = ans_ordinal {
-                        next.insert("answeredOrdinal".to_owned(), Value::from(ord));
-                    }
-                    Some(next)
-                })
-                .await;
+                let _ =
+                    question_record_cas(routes, owner_id, &key, row_val.clone(), row_ver, |val| {
+                        if json_truthy(val.get("answeredAt")) {
+                            return None;
+                        }
+                        let mut next = val.clone();
+                        next.insert("answeredAt".to_owned(), Value::from(now_ans));
+                        if let Some(ord) = ans_ordinal {
+                            next.insert("answeredOrdinal".to_owned(), Value::from(ord));
+                        }
+                        Some(next)
+                    })
+                    .await;
                 return v4_problem_with_code(
                     method,
                     StatusCode::CONFLICT,
@@ -241,7 +268,7 @@ pub(super) async fn handle_confirm_default(
     }
 
     let at = now_millis();
-    let stored = match question_record_cas(routes, &key, row_val, row_ver, |val| {
+    let stored = match question_record_cas(routes, owner_id, &key, row_val, row_ver, |val| {
         if json_truthy(val.get("answeredAt")) || json_truthy(val.get("withdrawnAt")) {
             return None;
         }
@@ -381,7 +408,8 @@ pub(super) async fn handle_confirm_default(
                 Value::from(expected_rev),
             );
             upd_payload.insert("preserve_activity".to_owned(), Value::Bool(false));
-            let cmd_id = format!("turn-projection:{stored_turn_id}:{expected_rev}");
+            let cmd_id =
+                turn_projection_command_id(owner_id, coordinator_id, stored_turn_id, expected_rev);
             match routes
                 .command("turn.projection.update", upd_payload, Some(cmd_id))
                 .await
@@ -427,4 +455,114 @@ pub(super) async fn handle_confirm_default(
         }),
         request_id,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::routes::wire_helpers::MAX_RECEIPT_COMMAND_ID_BYTES;
+    use crate::routes::ApiStoragePort;
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn proactive_question_command_ids_preserve_short_and_bound_overflow_or_control() {
+        assert_eq!(
+            owner_question_command_id(7, "7:c1:g1", 3, "0123456789abcdef"),
+            "owner-question:7:c1:g1:3:0123456789abcdef"
+        );
+        assert_eq!(
+            turn_projection_command_id(7, "c1", "t1", 2),
+            "turn-projection:t1:2"
+        );
+
+        let long_ascii = "q".repeat(220);
+        let long_utf8 = "问".repeat(80);
+        for val in [long_ascii.as_str(), long_utf8.as_str()] {
+            let q7 = owner_question_command_id(7, val, 1, "0123456789abcdef");
+            let q8 = owner_question_command_id(8, val, 1, "0123456789abcdef");
+            let q_ver = owner_question_command_id(7, val, 2, "0123456789abcdef");
+            let t7 = turn_projection_command_id(7, "c1", val, 1);
+            let t8 = turn_projection_command_id(8, "c1", val, 1);
+            let t_rev = turn_projection_command_id(7, "c1", val, 2);
+            let t_conv = turn_projection_command_id(7, "c2", val, 1);
+            assert_eq!(q7, owner_question_command_id(7, val, 1, "0123456789abcdef"));
+            assert_eq!(t7, turn_projection_command_id(7, "c1", val, 1));
+            assert_ne!(q7, q8);
+            assert_ne!(q7, q_ver);
+            assert_ne!(t7, t8);
+            assert_ne!(t7, t_rev);
+            assert_ne!(t7, t_conv);
+            assert_ne!(q7, t7);
+            for id in [&q7, &q8, &t7, &t8] {
+                assert!(id.len() <= MAX_RECEIPT_COMMAND_ID_BYTES, "{id:?}");
+                assert!(!id.bytes().any(|b| b.is_ascii_control()), "{id:?}");
+            }
+        }
+
+        for bad in ["k\r1", "k\n1", "k\x001"] {
+            let q = owner_question_command_id(7, bad, 1, "0123456789abcdef");
+            let t = turn_projection_command_id(7, "c1", bad, 1);
+            for id in [&q, &t] {
+                assert!(id.len() <= MAX_RECEIPT_COMMAND_ID_BYTES, "{id:?}");
+                assert!(!id.bytes().any(|b| b.is_ascii_control()), "{id:?}");
+            }
+            assert_ne!(q, t);
+        }
+    }
+
+    #[tokio::test]
+    async fn question_record_cas_passes_owner_scoped_bounded_command_id() {
+        struct CasStore {
+            command_ids: Mutex<Vec<Option<String>>>,
+        }
+        impl ApiStoragePort for CasStore {
+            fn query(
+                &self,
+                _operation: &str,
+                _payload: &Map<String, Value>,
+            ) -> Result<Value, RouteStorageError> {
+                Ok(Value::Null)
+            }
+            fn command(
+                &self,
+                _operation: &str,
+                _payload: &Map<String, Value>,
+                command_id: Option<&str>,
+            ) -> Result<Value, RouteStorageError> {
+                self.command_ids
+                    .lock()
+                    .unwrap()
+                    .push(command_id.map(str::to_owned));
+                Ok(json!({"version": 2}))
+            }
+        }
+
+        let store = Arc::new(CasStore {
+            command_ids: Mutex::new(Vec::new()),
+        });
+        let routes = NativeRoutes::with_store(store.clone());
+        let long_key = "k".repeat(220);
+        let initial = Map::new();
+        let _ = question_record_cas(&routes, 7, &long_key, initial.clone(), 1, |_| {
+            let mut next = Map::new();
+            next.insert("answeredAt".into(), json!(1));
+            Some(next)
+        })
+        .await
+        .unwrap();
+        let _ = question_record_cas(&routes, 8, &long_key, initial, 1, |_| {
+            let mut next = Map::new();
+            next.insert("answeredAt".into(), json!(1));
+            Some(next)
+        })
+        .await
+        .unwrap();
+
+        let ids = store.command_ids.lock().unwrap();
+        let id7 = ids[0].as_deref().expect("owner 7 command_id");
+        let id8 = ids[1].as_deref().expect("owner 8 command_id");
+        assert!(id7.len() <= MAX_RECEIPT_COMMAND_ID_BYTES, "{id7:?}");
+        assert!(id8.len() <= MAX_RECEIPT_COMMAND_ID_BYTES, "{id8:?}");
+        assert_ne!(id7, id8);
+    }
 }

@@ -437,6 +437,22 @@ async fn mirror_memory_to_storage(routes: &NativeRoutes, owner_id: i64, record: 
     let _ = routes.command("record.put", put_p, Some(cmd_id)).await;
 }
 
+fn flat_memory_delete_command_id(
+    owner_id: i64,
+    memory_id: &str,
+    idx: usize,
+    now_ms: u64,
+) -> String {
+    let idx_str = idx.to_string();
+    let now_ms_str = now_ms.to_string();
+    crate::routes::wire_helpers::bounded_receipt_command_id(
+        "front-mem-del",
+        owner_id,
+        format!("front-mem-del:{owner_id}:{memory_id}:{idx}:{now_ms}"),
+        &[memory_id, idx_str.as_str(), now_ms_str.as_str()],
+    )
+}
+
 async fn mirror_memory_delete_from_storage(routes: &NativeRoutes, owner_id: i64, memory_id: &str) {
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -450,7 +466,7 @@ async fn mirror_memory_delete_from_storage(routes: &NativeRoutes, owner_id: i64,
             Value::String(OWNER_MEMORY_NAMESPACE.to_owned()),
         );
         del_p.insert("key".to_owned(), Value::String(candidate_key.to_owned()));
-        let cmd_id = format!("front-mem-del:{owner_id}:{memory_id}:{idx}:{now_ms}");
+        let cmd_id = flat_memory_delete_command_id(owner_id, memory_id, idx, now_ms);
         let _ = routes.command("record.delete", del_p, Some(cmd_id)).await;
     }
 }
@@ -2809,5 +2825,40 @@ mod search_query_tests {
         let (_, nul_cmd) = flat_memory_sync_command_id(7, "mem\0bad", ts, p1);
         assert!(nul_cmd.len() <= 200);
         assert!(!nul_cmd.as_bytes().contains(&0));
+    }
+
+    #[test]
+    fn flat_memory_delete_command_id_preserves_short_and_bounds_overflow_or_control() {
+        let max_len = crate::routes::wire_helpers::MAX_RECEIPT_COMMAND_ID_BYTES;
+        let ts = 1_765_967_755_118u64;
+        assert_eq!(
+            flat_memory_delete_command_id(7, "mem-1", 0, ts),
+            "front-mem-del:7:mem-1:0:1765967755118"
+        );
+        assert_eq!(
+            flat_memory_delete_command_id(7, "mem-1", 1, ts),
+            "front-mem-del:7:mem-1:1:1765967755118"
+        );
+
+        let long_ascii = "m".repeat(220);
+        let long_utf8 = "记".repeat(80);
+        for val in [long_ascii.as_str(), long_utf8.as_str()] {
+            let id0 = flat_memory_delete_command_id(7, val, 0, ts);
+            let id1 = flat_memory_delete_command_id(7, val, 1, ts);
+            let id_owner = flat_memory_delete_command_id(8, val, 0, ts);
+            let id_ts = flat_memory_delete_command_id(7, val, 0, ts + 1);
+            assert_eq!(id0, flat_memory_delete_command_id(7, val, 0, ts));
+            assert_ne!(id0, id1);
+            assert_ne!(id0, id_owner);
+            assert_ne!(id0, id_ts);
+            assert!(id0.len() <= max_len, "{id0:?}");
+            assert!(!id0.bytes().any(|b| b.is_ascii_control()), "{id0:?}");
+        }
+
+        for bad in ["mem\r1", "mem\n1", "mem\x001"] {
+            let id = flat_memory_delete_command_id(7, bad, 0, ts);
+            assert!(id.len() <= max_len, "{id:?}");
+            assert!(!id.bytes().any(|b| b.is_ascii_control()), "{id:?}");
+        }
     }
 }

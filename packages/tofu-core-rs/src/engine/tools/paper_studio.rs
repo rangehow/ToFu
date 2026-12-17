@@ -278,6 +278,31 @@ fn load_paper_meta(project_dir: &Path) -> Value {
         .unwrap_or_else(|| json!({}))
 }
 
+fn manuscript_visual_mode(
+    meta: &Value,
+    venue_label: &str,
+    stage: &str,
+    main: &str,
+) -> (bool, document_engine::PdfVisualMode) {
+    let imported_review = venue_label.trim().is_empty() && venue::uses_acl_review_layout(main);
+    let two_column = meta["two_column"]
+        .as_bool()
+        .unwrap_or_else(|| imported_review || venue::venue_is_two_column(venue_label));
+    let acl = imported_review || venue::venue_is_acl_family(venue_label);
+    let is_acl_review =
+        acl && !stage.eq_ignore_ascii_case("camera_ready") && !stage.eq_ignore_ascii_case("final");
+    let margin_pt = if acl { 65.0 } else { 50.0 };
+    (
+        two_column,
+        document_engine::PdfVisualMode::ManuscriptPage {
+            two_column,
+            margin_left_pt: margin_pt,
+            margin_right_pt: margin_pt,
+            is_acl_review,
+        },
+    )
+}
+
 fn render_pdf_pages(pdf_path: &Path, out_dir: &Path, dpi: u32) -> Vec<PathBuf> {
     let _ = std::fs::create_dir_all(out_dir);
     // Clean stale page PNGs from prior shorter/longer builds so the contact sheet is exact.
@@ -1446,31 +1471,12 @@ fn run_paper_compile(
     let venue_label = meta["venue"].as_str().unwrap_or("");
     let stage = meta["stage"].as_str().unwrap_or("submission");
     let paper_type = meta["paper_type"].as_str().unwrap_or("long");
-    let two_column = meta["two_column"]
-        .as_bool()
-        .unwrap_or_else(|| venue::venue_is_two_column(venue_label));
-    let is_acl_review = venue::venue_is_acl_family(venue_label)
-        && !stage.eq_ignore_ascii_case("camera_ready")
-        && !stage.eq_ignore_ascii_case("final");
-    // Exact geometry margins (ACL A4: 2.5cm = 70.87pt; fallback letter/ICML: 0.78in = 56pt).
-    let margin_pt = if venue::venue_is_acl_family(venue_label) {
-        65.0
-    } else {
-        50.0
-    };
+    let main_tex_str = std::fs::read_to_string(project_dir.join(main_file)).unwrap_or_default();
+    let (two_column, visual_mode) =
+        manuscript_visual_mode(&meta, venue_label, stage, &main_tex_str);
     let visual_geometry_audit = if pdf_out_path.is_file() {
         run_pdftotext_bbox(&pdf_out_path)
-            .map(|xml| {
-                document_engine::audit_pdf_visual_geometry(
-                    &xml,
-                    document_engine::PdfVisualMode::ManuscriptPage {
-                        two_column,
-                        margin_left_pt: margin_pt,
-                        margin_right_pt: margin_pt,
-                        is_acl_review,
-                    },
-                )
-            })
+            .map(|xml| document_engine::audit_pdf_visual_geometry(&xml, visual_mode))
             .unwrap_or(Value::Null)
     } else {
         Value::Null
@@ -1480,7 +1486,6 @@ fn run_paper_compile(
         .enumerate()
         .filter_map(|(i, p)| audit_page_preview_png(p, i + 1, total_pages, two_column))
         .collect();
-    let main_tex_str = std::fs::read_to_string(project_dir.join(main_file)).unwrap_or_default();
     let mut section_pairs: Vec<(String, String)> = Vec::new();
     if let Ok(entries) = std::fs::read_dir(project_dir.join("sections")) {
         for e in entries.flatten() {
@@ -1917,27 +1922,9 @@ fn run_paper_audit(workspace: &Path, args: &Value) -> Result<String, String> {
     };
 
     let visual_geometry_audit = if main_pdf_path.is_file() {
-        let two_column = meta["two_column"]
-            .as_bool()
-            .unwrap_or_else(|| venue::venue_is_two_column(venue_label));
-        let is_acl_review = venue::venue_is_acl_family(venue_label)
-            && !stage.eq_ignore_ascii_case("camera_ready")
-            && !stage.eq_ignore_ascii_case("final");
-        let margin_pt = if venue::venue_is_acl_family(venue_label) {
-            65.0
-        } else {
-            50.0
-        };
+        let (_, visual_mode) = manuscript_visual_mode(&meta, venue_label, stage, &main_tex_str);
         if let Some(xml) = run_pdftotext_bbox(&main_pdf_path) {
-            let vga = document_engine::audit_pdf_visual_geometry(
-                &xml,
-                document_engine::PdfVisualMode::ManuscriptPage {
-                    two_column,
-                    margin_left_pt: margin_pt,
-                    margin_right_pt: margin_pt,
-                    is_acl_review,
-                },
-            );
+            let vga = document_engine::audit_pdf_visual_geometry(&xml, visual_mode);
             if vga["total_text_overlaps"].as_u64().unwrap_or(0) > 0 {
                 errors.push(format!(
                     "pdf.visual-overlap: {} colliding text bounding-box pair(s) detected in compiled main.pdf",

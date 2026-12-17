@@ -41,6 +41,10 @@ other column. When lineno reports a failed line reference after resolving
 cross-references, Paper Studio typesets with the resulting column map
 before checking geometry. A persistent warning fails the build before
 publication. Checking an earlier PDF can put line numbers over body text.
+An imported manuscript can lack frame metadata. In that case an active
+ACL review package in the preamble identifies the two-column geometry
+and review-number gutters for compilation and audit. It does not assign
+a conference year or a submission decision.
 
 **Problem.** A project synopsis could reach the ordinary report writer
 under a review key. A cached primary review could then appear on sibling

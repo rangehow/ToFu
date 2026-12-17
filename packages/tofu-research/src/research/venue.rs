@@ -1560,6 +1560,28 @@ fn strip_tex_comments_for_conformance(src: &str) -> String {
     out
 }
 
+fn acl_package_options(clean: &str) -> Option<&str> {
+    static RE_ACL_OPT: OnceLock<Regex> = OnceLock::new();
+    let re_acl = RE_ACL_OPT.get_or_init(|| {
+        Regex::new(r"\\usepackage\s*(?:\[([^\]]*)\])?\s*\{acl\}")
+            .expect("valid static regex: acl_opt")
+    });
+    let preamble = clean
+        .split_once(r"\begin{document}")
+        .map_or(clean, |(p, _)| p);
+    let cap = re_acl.captures(preamble)?;
+    Some(cap.get(1).map_or("", |m| m.as_str()))
+}
+
+/// Layout evidence for imported projects without a ToFu frame or venue metadata.
+pub fn uses_acl_review_layout(source: &str) -> bool {
+    let clean = strip_tex_comments_for_conformance(source);
+    acl_package_options(&clean).is_some_and(|options| {
+        let mut tokens = options.split(',').map(str::trim);
+        tokens.clone().any(|t| t == "review") && !tokens.any(|t| matches!(t, "final" | "preprint"))
+    })
+}
+
 fn resolve_catalog_edition_for_label(venue_label: &str, catalogue: &Value) -> Option<Value> {
     let lc = venue_label.to_lowercase();
     let venue_key = if lc
@@ -1797,13 +1819,7 @@ pub fn audit_venue_conformance(
     // 4. ACL review option & double-blind anonymity hard gate
     if is_submission && double_blind {
         if uses_acl_sty {
-            static RE_ACL_OPT: OnceLock<Regex> = OnceLock::new();
-            let re_acl = RE_ACL_OPT.get_or_init(|| {
-                Regex::new(r"\\usepackage(?:\[([^\]]*)\])?\{acl\}")
-                    .expect("valid static regex: acl_opt")
-            });
-            if let Some(cap) = re_acl.captures(&main_clean) {
-                let opts = cap.get(1).map(|m| m.as_str()).unwrap_or("");
+            if let Some(opts) = acl_package_options(&main_clean) {
                 let opt_tokens: Vec<&str> = opts.split(',').map(str::trim).collect();
                 if opt_tokens.contains(&"final") || opt_tokens.contains(&"preprint") {
                     errors.push(format!(
@@ -2228,6 +2244,23 @@ mod tests {
             "{acl}"
         );
         assert!(!acl.contains("\\geometry"), "{acl}");
+    }
+
+    #[test]
+    fn imported_acl_layout_is_inferred_only_from_the_active_review_preamble() {
+        assert!(uses_acl_review_layout(
+            r"\usepackage [review, hyperref] {acl}"
+        ));
+        assert!(!uses_acl_review_layout(
+            "% \\usepackage[review]{acl}\n\\usepackage[final]{acl}"
+        ));
+        assert!(!uses_acl_review_layout(r"\usepackage[preview]{acl}"));
+        assert!(!uses_acl_review_layout(
+            r"\usepackage[review,preprint]{acl}"
+        ));
+        assert!(!uses_acl_review_layout(
+            r"\begin{document} Example \usepackage[review]{acl}"
+        ));
     }
 
     #[test]

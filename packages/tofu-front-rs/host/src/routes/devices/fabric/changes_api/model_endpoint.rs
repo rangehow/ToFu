@@ -170,7 +170,10 @@ async fn review(
         _ => return Err(Failure::Missing),
     };
     cutover.apply(&mut document).map_err(Failure::Refused)?;
-    catalog_candidates(&document, &cutover)?;
+    let mut health = routes
+        .route_health_for_owner(i64::try_from(record.owner).unwrap_or(0), tenant)
+        .await;
+    catalog_candidates(&document, &cutover, &mut health)?;
     record.base_revision = revision;
     record.settlement = Settlement::ModelEndpoint {
         change: ModelEndpointChange::Reviewed {
@@ -332,6 +335,7 @@ fn now() -> f64 {
 fn catalog_candidates(
     document: &Value,
     cutover: &ModelCutover,
+    health: &mut tofu_model_routing::health::HealthTable,
 ) -> Result<Vec<CompiledCandidate>, Failure> {
     let existing_formats = document["connections"]
         .as_array()
@@ -363,6 +367,7 @@ fn catalog_candidates(
         }),
         preferred_provider_id: String::new(),
     };
+    let now_s = now();
     let options = CompileOptions {
         excluded_deployment_ids: document["deployments"]
             .as_array()
@@ -372,10 +377,11 @@ fn catalog_candidates(
             .filter(|id| *id != cutover.deployment)
             .map(str::to_owned)
             .collect(),
-        now: now(),
+        now: now_s,
+        health_now: Some(now_s),
         ..CompileOptions::default()
     };
-    let candidates: Vec<_> = compile_candidates(&authority, &selection, &options, None)
+    let candidates: Vec<_> = compile_candidates(&authority, &selection, &options, Some(health))
         .map_err(|error| Failure::Refused(error.message))?
         .candidates
         .into_iter()
@@ -406,7 +412,10 @@ async fn verify_catalog(
         .resource_endpoint_probe
         .as_ref()
         .ok_or(Failure::Unavailable)?;
-    let candidates = catalog_candidates(document, cutover)?;
+    let mut health = routes
+        .route_health_for_owner(i64::try_from(owner).unwrap_or(0), tenant)
+        .await;
+    let candidates = catalog_candidates(document, cutover, &mut health)?;
     for candidate in candidates {
         let credential = &candidate.credential;
         let secret = credential["secret_reference"].as_str().unwrap_or_default();

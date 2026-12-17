@@ -1091,7 +1091,7 @@ mod tests {
             via_open_mode: true,
             owner_user_id: Some(owner_id),
             account_user_id: format!("acct_{owner_id}"),
-            tenant_id: Some("t1".to_owned()),
+            tenant_id: None,
         }
     }
 
@@ -1147,11 +1147,11 @@ mod tests {
             std::fs::write(root.join("member-workflows.json"), serde_json::to_vec(&json!({
                 "revision":"r1",
                 "workflows":[{"title":"Review", "prompt":"Check figures"}],
-                "grants":[{"license_id":license_id,"owner_user_id":31,"tenant_id":"t1","account_user_id":"acct_31"}]
+                "grants":[{"license_id":license_id,"owner_user_id":31,"tenant_id":null,"account_user_id":"acct_31"}]
             })).unwrap()).unwrap();
         };
         assert_eq!(get(member.clone()).await.status(), StatusCode::NOT_FOUND);
-        store.activate("31", Some("t1"), &paid.token, now).unwrap();
+        store.activate("31", None, &paid.token, now).unwrap();
         publish(&trial.license_id);
         std::fs::write(root.join("revoked.json"), "[]").unwrap();
         assert_eq!(get(member.clone()).await.status(), StatusCode::FORBIDDEN);
@@ -1159,7 +1159,7 @@ mod tests {
         use crate::licensing::workflows::WorkflowAccess;
         let access = |store: &LicenseStore, time| {
             store
-                .subscriber_workflows(31, "acct_31", Some("t1"), time)
+                .subscriber_workflows(31, "acct_31", None, time)
                 .unwrap()
         };
         assert!(matches!(

@@ -1,8 +1,7 @@
 //! Entitlements on the merchant's authenticated service. Only the operator can
 //! publish the catalog and bind a verified purchase to a service account.
-use super::{
-    verify_and_evaluate, CommercialTier, LicenseStatus, LicenseStore, LicenseSubject, StoreError,
-};
+use super::crypto::{normalize_tenant, verify_and_evaluate_for_tenant};
+use super::{CommercialTier, LicenseStatus, LicenseStore, LicenseSubject, StoreError};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{collections::HashSet, fs, io};
@@ -67,13 +66,14 @@ impl LicenseStore {
             )
             .into());
         }
+        let normalized_tenant = normalize_tenant(tenant);
         let eligible: HashSet<_> = catalog
             .grants
             .iter()
             .filter(|grant| {
                 grant.owner_user_id == owner
                     && grant.account_user_id == account
-                    && grant.tenant_id.as_deref() == tenant
+                    && normalize_tenant(grant.tenant_id.as_deref()) == normalized_tenant
             })
             .map(|grant| grant.license_id.as_str())
             .collect();
@@ -98,12 +98,15 @@ impl LicenseStore {
             {
                 continue;
             }
-            let report = verify_and_evaluate(
+            let mut expected_subject = LicenseSubject::personal(owner.to_string());
+            expected_subject.tenant_id = normalized_tenant.map(str::to_owned);
+            let report = verify_and_evaluate_for_tenant(
                 Some(&item.token),
                 &refs,
                 &revoked,
                 now,
-                LicenseSubject::personal(owner.to_string()),
+                normalized_tenant,
+                expected_subject,
             );
             if report.status == LicenseStatus::Active
                 && matches!(
@@ -113,6 +116,7 @@ impl LicenseStore {
                 && report.expires_at.is_some_and(|end| now < end)
                 && report.license_id.as_deref() == Some(item.license_id.as_str())
                 && report.key_id.as_deref() == Some(item.key_id.as_str())
+                && normalize_tenant(report.subject.tenant_id.as_deref()) == normalized_tenant
             {
                 return Ok(WorkflowAccess::Granted(
                     json!({"revision":catalog.revision,"workflows":catalog.workflows}),
@@ -120,5 +124,135 @@ impl LicenseStore {
             }
         }
         Ok(WorkflowAccess::Denied)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::licensing::{LicensePayload, SigningKeypair, LICENSE_PAYLOAD_SCHEMA};
+
+    fn setup_workflow_fixture(
+        license_id: &str,
+        token_tenant: Option<&str>,
+        grant_tenant: Option<&str>,
+        now: u64,
+    ) -> (tempfile::TempDir, LicenseStore) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let kp = SigningKeypair::generate().expect("keygen");
+        let token = kp
+            .sign_license(&LicensePayload {
+                schema: LICENSE_PAYLOAD_SCHEMA.to_owned(),
+                license_id: license_id.to_owned(),
+                issuer: "tofu.studio".to_owned(),
+                subject: LicenseSubject {
+                    owner_user_id: "31".to_owned(),
+                    tenant_id: token_tenant.map(str::to_owned),
+                    display_name: None,
+                    billing_email: None,
+                },
+                tier: CommercialTier::Pro,
+                seats: 1,
+                max_devices: Some(5),
+                issued_at: now - 10,
+                expires_at: Some(now + 3600),
+                grace_until: None,
+                extra_features: vec![],
+                denied_features: vec![],
+                order_ref: Some("ord_wf".to_owned()),
+            })
+            .expect("sign");
+        let root = dir.path().join("licensing");
+        fs::create_dir_all(&root).expect("mkdir");
+        fs::write(root.join("revoked.json"), "[]").expect("revoked");
+        fs::write(
+            root.join("issued.json"),
+            serde_json::to_vec(&json!({
+                "schema": "tofu.license-issued-registry/v1",
+                "items": [{
+                    "license_id": license_id,
+                    "key_id": kp.key_id(),
+                    "tier": "pro",
+                    "owner_user_id": "31",
+                    "seats": 1,
+                    "max_devices": 5,
+                    "issued_at": now - 10,
+                    "expires_at": now + 3600,
+                    "order_ref": "ord_wf",
+                    "payment": {"currency": "CNY", "amount_minor": 19900},
+                    "payment_source": "manual",
+                    "token": token,
+                    "revoked": false
+                }]
+            }))
+            .expect("serialize issued"),
+        )
+        .expect("write issued");
+        fs::write(
+            root.join("member-workflows.json"),
+            serde_json::to_vec(&json!({
+                "revision": "r1",
+                "workflows": [{"title": "Review", "prompt": "Check"}],
+                "grants": [{
+                    "license_id": license_id,
+                    "owner_user_id": 31,
+                    "tenant_id": grant_tenant,
+                    "account_user_id": "acct_31"
+                }]
+            }))
+            .expect("serialize catalog"),
+        )
+        .expect("write catalog");
+        let store = LicenseStore::new(dir.path(), vec![kp.public_key_b64()]);
+        (dir, store)
+    }
+
+    #[test]
+    fn subscriber_workflows_requires_token_tenant_to_match_caller_tenant() {
+        let now = 1_710_000_000;
+
+        // Cross-tenant token rejected even when the catalog grant matches caller tenant.
+        let (_d1, s1) = setup_workflow_fixture("lic_1", Some("other"), Some("acme"), now);
+        assert!(matches!(
+            s1.subscriber_workflows(31, "acct_31", Some("acme"), now)
+                .expect("eval"),
+            WorkflowAccess::Denied
+        ));
+
+        // Personal token rejected for tenant-scoped caller.
+        let (_d2, s2) = setup_workflow_fixture("lic_2", None, Some("acme"), now);
+        assert!(matches!(
+            s2.subscriber_workflows(31, "acct_31", Some("acme"), now)
+                .expect("eval"),
+            WorkflowAccess::Denied
+        ));
+
+        // Tenant-bound token rejected for personal callers (None and blank).
+        let (_d3, s3) = setup_workflow_fixture("lic_3", Some("acme"), None, now);
+        for personal in [None, Some(""), Some("  ")] {
+            assert!(matches!(
+                s3.subscriber_workflows(31, "acct_31", personal, now)
+                    .expect("eval"),
+                WorkflowAccess::Denied
+            ));
+        }
+
+        // Matching tenant token granted.
+        let (_d4, s4) = setup_workflow_fixture("lic_4", Some("acme"), Some("acme"), now);
+        assert!(matches!(
+            s4.subscriber_workflows(31, "acct_31", Some("acme"), now)
+                .expect("eval"),
+            WorkflowAccess::Granted(_)
+        ));
+
+        // Matching personal token granted for None and empty-string callers.
+        let (_d5, s5) = setup_workflow_fixture("lic_5", None, None, now);
+        for personal in [None, Some("")] {
+            assert!(matches!(
+                s5.subscriber_workflows(31, "acct_31", personal, now)
+                    .expect("eval"),
+                WorkflowAccess::Granted(_)
+            ));
+        }
     }
 }

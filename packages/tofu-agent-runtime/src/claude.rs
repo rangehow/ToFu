@@ -10,8 +10,10 @@ use crate::contracts::{
     RuntimeModel, RuntimeProbe, RuntimeSession, RuntimeTurnResult, RuntimeUsage, TurnRequest,
     TurnStatus,
 };
+#[cfg(unix)]
+use crate::process::safe_process_group_id;
 use crate::process::{
-    ensure_executable_dir_in_path, resolve_cli_executable, DEFAULT_MAX_LINE_BYTES,
+    ensure_executable_dir_in_path, resolve_cli_executable, ChildGroupGuard, DEFAULT_MAX_LINE_BYTES,
     TOOLCHAIN_ENV_VARS,
 };
 use crate::scope::{stop_unit, unit_was_oom_killed, wrap_scoped_command, ScopeEnvironment};
@@ -22,12 +24,9 @@ use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 pub const DRIVER: &str = "claude_code";
 const PROTOCOL: &str = "claude-stream-json-v1";
-const TERMINATE_GRACE: Duration = Duration::from_millis(1000);
-const TERMINATE_POLL: Duration = Duration::from_millis(10);
 
 const CHILD_ENV: &[&str] = &[
     "HOME",
@@ -141,10 +140,12 @@ impl ClaudeCancelHandle {
     pub fn request_cancel(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
         #[cfg(unix)]
-        if let Some(pid) = *self.child_pid.lock().unwrap_or_else(|e| e.into_inner()) {
-            // SAFETY: caller stops its own spawned child's process group.
+        if let Some(pgid) = (*self.child_pid.lock().unwrap_or_else(|e| e.into_inner()))
+            .and_then(safe_process_group_id)
+        {
+            // SAFETY: caller stops its own spawned child's process group (> 1).
             unsafe {
-                libc::kill(-(pid as i32), libc::SIGTERM);
+                libc::kill(-pgid, libc::SIGTERM);
             }
         }
     }
@@ -416,31 +417,33 @@ impl ClaudeRuntime {
             command.process_group(0);
         }
 
-        let mut child = command
+        let child = command
             .spawn()
             .map_err(|_| RuntimeError::unavailable("claude_spawn_failed"))?;
-        *self.active_pid.lock().unwrap_or_else(|e| e.into_inner()) = Some(child.id());
+        let mut active_child = ActiveClaudeChild::new(
+            child,
+            scoped.unit.as_deref(),
+            &scope_env,
+            Arc::clone(&self.active_pid),
+            Arc::clone(&self.active_stdin),
+            Arc::clone(&self.steering_active),
+        );
 
         if steerable {
-            let mut stdin = child
-                .stdin
-                .take()
+            let mut stdin = active_child
+                .child_mut()
+                .and_then(|c| c.stdin.take())
                 .ok_or_else(|| RuntimeError::unavailable("claude_stdin_missing"))?;
-            if let Err(error) = write_stream_json_user_frame(&mut stdin, &request.text) {
-                drop(stdin);
-                cleanup_child(&mut child, scoped.unit.as_deref(), &scope_env);
-                *self.active_pid.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                return Err(error);
-            }
+            write_stream_json_user_frame(&mut stdin, &request.text)?;
             *self.active_stdin.lock().unwrap_or_else(|e| e.into_inner()) = Some(stdin);
             self.steering_active.store(true, Ordering::SeqCst);
         } else {
             self.steering_active.store(false, Ordering::SeqCst);
         }
 
-        let stdout = child
-            .stdout
-            .take()
+        let stdout = active_child
+            .child_mut()
+            .and_then(|c| c.stdout.take())
             .ok_or_else(|| RuntimeError::unavailable("claude_stdout_missing"))?;
 
         let mut external_session_id = resume_session
@@ -607,14 +610,7 @@ impl ClaudeRuntime {
             }
         }
 
-        self.steering_active.store(false, Ordering::SeqCst);
-        let _ = self
-            .active_stdin
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
-        cleanup_child(&mut child, scoped.unit.as_deref(), &scope_env);
-        *self.active_pid.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        drop(active_child);
 
         if self.cancelled.load(Ordering::SeqCst) {
             return Err(RuntimeError::Cancelled);
@@ -796,34 +792,59 @@ fn read_bounded_ndjson_line(
     Ok(Some(line))
 }
 
-fn cleanup_child(child: &mut Child, unit: Option<&str>, scope_env: &ScopeEnvironment) {
-    #[cfg(unix)]
-    {
-        let pid = child.id() as i32;
-        if !matches!(child.try_wait(), Ok(Some(_))) {
-            unsafe {
-                libc::kill(-pid, libc::SIGTERM);
-            }
-            for _ in 0..(TERMINATE_GRACE.as_millis() / TERMINATE_POLL.as_millis()) {
-                if matches!(child.try_wait(), Ok(Some(_))) {
-                    break;
-                }
-                std::thread::sleep(TERMINATE_POLL);
-            }
-            if !matches!(child.try_wait(), Ok(Some(_))) {
-                unsafe {
-                    libc::kill(-pid, libc::SIGKILL);
-                }
-            }
+/// RAII owner for an active Claude CLI subprocess. Clears active steering/PID
+/// handles, terminates and reaps the child's process group, and stops any
+/// transient systemd scope on every exit path (including setup errors).
+struct ActiveClaudeChild<'a> {
+    child: Option<ChildGroupGuard>,
+    unit: Option<&'a str>,
+    scope_env: &'a ScopeEnvironment,
+    active_pid: Arc<Mutex<Option<u32>>>,
+    active_stdin: Arc<Mutex<Option<ChildStdin>>>,
+    steering_active: Arc<AtomicBool>,
+}
+
+impl<'a> ActiveClaudeChild<'a> {
+    fn new(
+        child: Child,
+        unit: Option<&'a str>,
+        scope_env: &'a ScopeEnvironment,
+        active_pid: Arc<Mutex<Option<u32>>>,
+        active_stdin: Arc<Mutex<Option<ChildStdin>>>,
+        steering_active: Arc<AtomicBool>,
+    ) -> Self {
+        let guard = ChildGroupGuard::new(child);
+        *active_pid.lock().unwrap_or_else(|e| e.into_inner()) = guard.id();
+        Self {
+            child: Some(guard),
+            unit,
+            scope_env,
+            active_pid,
+            active_stdin,
+            steering_active,
         }
     }
-    #[cfg(not(unix))]
-    {
-        let _ = child.kill();
+
+    fn child_mut(&mut self) -> Option<&mut Child> {
+        self.child.as_mut().and_then(ChildGroupGuard::child_mut)
     }
-    let _ = child.wait();
-    if let Some(unit) = unit {
-        stop_unit(unit, scope_env);
+}
+
+impl Drop for ActiveClaudeChild<'_> {
+    fn drop(&mut self) {
+        self.steering_active.store(false, Ordering::SeqCst);
+        let _ = self
+            .active_stdin
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        // Clear `active_pid` before reaping so a concurrent cancel handle
+        // cannot signal a recycled PID after `wait()` completes.
+        *self.active_pid.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        drop(self.child.take());
+        if let Some(unit) = self.unit {
+            stop_unit(unit, self.scope_env);
+        }
     }
 }
 
@@ -1060,5 +1081,88 @@ echo '{{"type":"result","subtype":"success","is_error":false,"session_id":"cl-st
         assert_eq!(stdin_lines[0]["message"]["content"], "Start initial task");
         assert_eq!(stdin_lines[1]["type"], "user");
         assert_eq!(stdin_lines[1]["message"]["content"], "Switch to tests");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn active_claude_child_drop_clears_active_pid_and_reaps_group_on_setup_error() {
+        use std::os::unix::process::CommandExt;
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        let grandchild_file = dir.path().join("grandchild.pid");
+        let script = format!(
+            "sleep 60 </dev/null >/dev/null 2>&1 & echo $! > '{}' && exec sleep 60",
+            grandchild_file.display()
+        );
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", &script])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0);
+
+        let scope_env = ScopeEnvironment {
+            systemd_run: None,
+            systemctl: None,
+            runtime_dir: None,
+        };
+        let active_pid = Arc::new(Mutex::new(None));
+        let active_stdin = Arc::new(Mutex::new(None));
+        let steering_active = Arc::new(AtomicBool::new(false));
+
+        let child = command.spawn().expect("spawn test child");
+        let leader_pid = child.id() as libc::pid_t;
+        let grandchild_pid: libc::pid_t = {
+            let mut active = ActiveClaudeChild::new(
+                child,
+                None,
+                &scope_env,
+                Arc::clone(&active_pid),
+                Arc::clone(&active_stdin),
+                Arc::clone(&steering_active),
+            );
+            assert_eq!(*active_pid.lock().unwrap(), Some(leader_pid as u32));
+            let stdin = active.child_mut().and_then(|c| c.stdin.take()).unwrap();
+            *active_stdin.lock().unwrap() = Some(stdin);
+            steering_active.store(true, Ordering::SeqCst);
+
+            let wait_for_file = Instant::now() + Duration::from_secs(2);
+            loop {
+                if let Ok(raw) = std::fs::read_to_string(&grandchild_file) {
+                    if let Ok(pid) = raw.trim().parse::<libc::pid_t>() {
+                        break pid;
+                    }
+                }
+                assert!(Instant::now() < wait_for_file);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            // Simulate early error return when `stdout.take()` is `None` (drops `active`).
+        };
+
+        assert_eq!(*active_pid.lock().unwrap(), None);
+        assert!(active_stdin.lock().unwrap().is_none());
+        assert!(!steering_active.load(Ordering::SeqCst));
+
+        let mut status: libc::c_int = 0;
+        // SAFETY: waitpid with WNOHANG verifies the leader is already reaped.
+        let waited = unsafe { libc::waitpid(leader_pid, &mut status, libc::WNOHANG) };
+        assert_eq!(waited, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+
+        let wait_dead = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < wait_dead {
+            // SAFETY: signal 0 probes existence only.
+            if unsafe { libc::kill(grandchild_pid, 0) != 0 } {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // SAFETY: signal 0 probes existence only.
+        assert_ne!(unsafe { libc::kill(grandchild_pid, 0) }, 0);
     }
 }

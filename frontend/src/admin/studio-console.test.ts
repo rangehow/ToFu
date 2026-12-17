@@ -9,6 +9,7 @@ import {
   type IssuedLicenseRecord,
   type StudioConsolePorts,
 } from './studio-console';
+import { subscriptionLedger } from './subscriptions';
 
 function sampleRecord(revoked = false): IssuedLicenseRecord {
   return {
@@ -250,5 +251,52 @@ describe('subscription operations', () => {
     expect(root.querySelectorAll('[data-order-action="delivered"]')).toHaveLength(52);
     expect(root.querySelector('tbody')?.textContent).toContain('order53');
     expect(root.querySelector('tbody')?.textContent).not.toContain('order54');
+  });
+
+  it('treats only non-revoked, non-refunded renewals as blocking predecessors', () => {
+    const base: IssuedLicenseRecord = {
+      ...paid,
+      license_id: 'lic_prev',
+      revoked: false,
+      refunded_at: null,
+      renewed_from: null,
+    };
+    const stateFor = (successor: Partial<IssuedLicenseRecord>) => {
+      const ledger = subscriptionLedger({
+        ...sampleOverview(true, [
+          base,
+          { ...paid, license_id: 'lic_unrelated', order_ref: 'AFD-UNREL' },
+          {
+            ...paid,
+            license_id: 'lic_next',
+            order_ref: 'AFD-002',
+            renewed_from: base.license_id,
+            revoked: false,
+            refunded_at: null,
+            ...successor,
+          },
+        ]),
+        as_of: 1_700_000_100,
+      });
+      return ledger.rows.find(row => row.record.license_id === base.license_id)!.state;
+    };
+
+    const withActive = stateFor({ revoked: false, refunded_at: null });
+    expect(withActive.canRefund).toBe(false);
+    expect(withActive.canRenew).toBe(false);
+    expect(withActive.active).toBe(false);
+    expect(withActive.status).toBe('已续期');
+
+    const withRevoked = stateFor({ revoked: true, refunded_at: null });
+    expect(withRevoked.canRefund).toBe(true);
+    expect(withRevoked.canRenew).toBe(true);
+    expect(withRevoked.active).toBe(true);
+    expect(withRevoked.status).toBe('生效中');
+
+    const withRefunded = stateFor({ revoked: false, refunded_at: 1_700_000_050 });
+    expect(withRefunded.canRefund).toBe(true);
+    expect(withRefunded.canRenew).toBe(true);
+    expect(withRefunded.active).toBe(true);
+    expect(withRefunded.status).toBe('生效中');
   });
 });

@@ -445,7 +445,7 @@ fn boundary_payload(owner_user_id: i64, tenant_id: &str) -> Map<String, Value> {
     payload
 }
 
-fn operator_key_payload(
+pub(super) fn operator_key_payload(
     routes: &NativeRoutes,
     principal: Option<&AuthContext>,
     payload: Map<String, Value>,

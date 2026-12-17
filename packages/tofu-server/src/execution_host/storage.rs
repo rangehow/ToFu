@@ -288,6 +288,7 @@ impl LazyCompactionSpec {
                     circuit_breaker: None,
                     wire_extras: None,
                     oauth_manager: None,
+                    owner_user_id: self.identity.owner_user_id,
                 }),
             )
         } else {
@@ -1171,6 +1172,7 @@ impl NativeEnginePortsFactory {
                 circuit_breaker: None,
                 wire_extras,
                 oauth_manager: None,
+                owner_user_id: task.identity.owner_user_id,
             }),
             lifecycle_projection,
             primary_inference_profile,

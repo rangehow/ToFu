@@ -14185,7 +14185,8 @@ function _applyModelUI(modelId) {
     ? _matchedRow.display_name
     : _modelShortName(modelId);
   const isThinking = _isThinkingCapable(modelId);
-  const depth = _composerDepthIntent(config.thinkingDepth);
+  const depth = config.thinkingDepth === 'persistent'
+    ? _routeThinkingDepth(config.thinkingDepth) : _composerDepthIntent(config.thinkingDepth);
   const _modelPaintKey = `${modelId}|${_extRuntime?.subscription || ''}|${shortName}`;
   const paintBadge = () => {
     const modelBadge = document.getElementById("modelBadge");
@@ -14510,7 +14511,7 @@ function _installRailGeometryMirror() {
 function selectThinkingDepth(depth) {
 
   const controls = _composerReasoningOptions();
-  if (controls && !controls.levels.includes(depth)) return;
+  if (depth === 'persistent' ? !controls?.persistent : controls && !controls.levels.includes(depth)) return;
   config.thinkingDepth = depth;
   /* The legacy compatibility toggle is server-derived from thinkingDepth at
    * submission; no client-side enabled mirror is kept. */

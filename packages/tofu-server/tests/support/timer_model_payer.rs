@@ -1270,6 +1270,7 @@ fn read_provider_response(
         circuit_breaker: None,
         wire_extras: None,
         oauth_manager: None,
+        owner_user_id: 0,
     };
     let (outcome, attempts) = provider.stream_metered_chat_with_stats(
         &ProviderRequest::new(

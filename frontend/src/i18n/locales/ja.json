@@ -2965,6 +2965,8 @@
   "mobile.knowledgeDesc": "ローカルの情報源を管理・検索",
   "mobile.low": "低",
   "mobile.lowest": "最低",
+  "mobile.persistent": "継続推論",
+  "mobile.persistentHint": "最長24時間。使用量が増える場合があります。",
   "mobile.max": "最大",
   "mobile.medium": "中",
   "mobile.modeChatDesc": "万能アシスタント（既定）",

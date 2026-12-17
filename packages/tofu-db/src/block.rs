@@ -443,6 +443,17 @@ struct BlockPayloadCache {
     next_generation: u64,
     resident_bytes: usize,
     capacity_bytes: usize,
+    /// Recently decoded entity B+Tree pages evicted from `entries` upon
+    /// admission into `DecodedPageCache`, bounded by
+    /// `MAX_PERSISTED_PAYLOAD_HINTS`. Resolved against `CatalogLocationTable`
+    /// during `save_read_hints` (never a durability or dedupe witness).
+    decoded_entity_pages: VecDeque<BlockId>,
+    decoded_entity_pages_set: HashSet<BlockId>,
+    /// Boot-critical block IDs (roots and `trash_migration_check` descent
+    /// pages) pinned to the newest end of `payload-read-hints.cache` on save,
+    /// bounded by `MAX_PERSISTED_PAYLOAD_HINTS`.
+    boot_priority_pages: VecDeque<BlockId>,
+    boot_priority_pages_set: HashSet<BlockId>,
 }
 
 struct CacheEntry {
@@ -466,7 +477,95 @@ impl BlockPayloadCache {
             next_generation: 0,
             resident_bytes: 0,
             capacity_bytes,
+            decoded_entity_pages: VecDeque::new(),
+            decoded_entity_pages_set: HashSet::new(),
+            boot_priority_pages: VecDeque::new(),
+            boot_priority_pages_set: HashSet::new(),
         }
+    }
+
+    fn note_decoded_entity_page(&mut self, id: BlockId) {
+        if self.decoded_entity_pages_set.insert(id) {
+            self.decoded_entity_pages.push_back(id);
+            while self.decoded_entity_pages.len()
+                > crate::generated_tofudb_ir::MAX_PERSISTED_PAYLOAD_HINTS
+            {
+                if let Some(oldest) = self.decoded_entity_pages.pop_front() {
+                    self.decoded_entity_pages_set.remove(&oldest);
+                }
+            }
+        }
+    }
+
+    fn note_boot_priority_pages(&mut self, ids: &[BlockId]) {
+        for &id in ids {
+            if !self.boot_priority_pages_set.insert(id) {
+                if let Some(position) = self
+                    .boot_priority_pages
+                    .iter()
+                    .position(|entry| *entry == id)
+                {
+                    self.boot_priority_pages.remove(position);
+                }
+            }
+            self.boot_priority_pages.push_back(id);
+            while self.boot_priority_pages.len()
+                > crate::generated_tofudb_ir::MAX_PERSISTED_PAYLOAD_HINTS
+            {
+                if let Some(oldest) = self.boot_priority_pages.pop_front() {
+                    self.boot_priority_pages_set.remove(&oldest);
+                }
+            }
+        }
+    }
+
+    /// Snapshots deterministic, bounded hint-seeding candidates in
+    /// highest-priority-first (newest-first) order:
+    /// `(boot_priority, decoded_entity_pages, cached_payloads)`.
+    fn snapshot_hint_candidates(&self, limit: usize) -> (Vec<BlockId>, Vec<BlockId>, Vec<BlockId>) {
+        let cap = limit.min(crate::generated_tofudb_ir::MAX_PERSISTED_PAYLOAD_HINTS);
+        if cap == 0 {
+            return (Vec::new(), Vec::new(), Vec::new());
+        }
+        let boot = self
+            .boot_priority_pages
+            .iter()
+            .rev()
+            .take(cap)
+            .copied()
+            .collect();
+        let decoded = self
+            .decoded_entity_pages
+            .iter()
+            .rev()
+            .take(cap)
+            .copied()
+            .collect();
+        let mut referenced = Vec::new();
+        let mut unreferenced = Vec::new();
+        for (key, generation) in self.clock.iter().rev() {
+            if referenced.len().saturating_add(unreferenced.len()) >= cap {
+                break;
+            }
+            let BlockCacheKey::Payload(id) = *key else {
+                continue;
+            };
+            let Some(entry) = self
+                .entries
+                .get(key)
+                .filter(|entry| entry.generation == *generation)
+            else {
+                continue;
+            };
+            if entry.referenced.load(Ordering::Relaxed) {
+                referenced.push(id);
+            } else {
+                unreferenced.push(id);
+            }
+        }
+        let remaining = cap.saturating_sub(referenced.len());
+        referenced.extend(unreferenced.into_iter().take(remaining));
+        (boot, decoded, referenced)
     }
 
     fn get(&self, id: BlockId) -> Option<Arc<Vec<u8>>> {
@@ -1748,6 +1847,12 @@ enum PublishedCatalogAnswer<T> {
 #[cfg(test)]
 thread_local! {
     static CATALOG_LOCATIONS_DISABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static HISTORY_LOOKUP_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn take_history_lookup_calls_for_test() -> u64 {
+    HISTORY_LOOKUP_CALLS.with(|count| count.replace(0))
 }
 
 /// Makes this thread skip catalog location tables, a traversal reader's own
@@ -5092,6 +5197,8 @@ impl BlockStore {
         id: BlockId,
         read: HistoryRead<'_>,
     ) -> io::Result<Option<Vec<u8>>> {
+        #[cfg(test)]
+        HISTORY_LOOKUP_CALLS.with(|count| count.set(count.get() + 1));
         let _resolve = crate::fsync_stats::StageTimer::diagnostic(
             crate::fsync_stats::STAGE_BLOCK_HISTORY_RESOLVE,
         );
@@ -5811,7 +5918,111 @@ impl BlockStore {
     /// probe as well. Content addressing makes the segment and loose
     /// copies interchangeable — both paths verify the payload hash on
     /// read.
+    fn has_published_catalog_locations(&self) -> bool {
+        !catalog_locations_disabled()
+            && self
+                .catalog_locations
+                .read()
+                .ok()
+                .is_some_and(|published| published.is_some())
+    }
+
+    fn try_read_loose_block(&self, id: BlockId) -> io::Result<Option<Vec<u8>>> {
+        match self.loose_metadata(id)? {
+            Some((path, FileKind::File)) => match self.read_loose_block(id, &path) {
+                Ok(payload) => Ok(Some(payload)),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::InvalidData | io::ErrorKind::NotFound
+                    ) =>
+                {
+                    Ok(None)
+                }
+                Err(error) => Err(error),
+            },
+            Some((_, FileKind::Directory)) => Ok(None), // The packed copy may still be valid.
+            None => Ok(None),
+        }
+    }
+
+    /// Reads `id` strictly via bounded O(1)/indexed copies (pending, cache,
+    /// published `CatalogLocationTable`, read hint, loose file, or history
+    /// only when `CatalogLocationTable` is already resident), returning
+    /// `NotFound` rather than scanning unindexed payload segments. Used on
+    /// shutdown to trace boot-critical B+Tree paths for hint seeding.
+    pub(crate) fn get_without_catalog_scan(&self, id: BlockId) -> io::Result<Arc<Vec<u8>>> {
+        if let Some(payload) = self.pending_payload(id)? {
+            return Ok(payload);
+        }
+        if let Some(payload) = self
+            .cache
+            .read()
+            .ok()
+            .and_then(|cache| cache.peek_shared(id))
+        {
+            return Ok(payload);
+        }
+        if let PublishedCatalogAnswer::Held(payload) = self.locate_in_published_catalog(id) {
+            return Ok(Arc::new(payload));
+        }
+        if let Some(payload) = self.get_from_read_hint(id) {
+            return Ok(Arc::new(payload));
+        }
+        if let Some(payload) = self.try_read_loose_block(id)? {
+            return Ok(Arc::new(payload));
+        }
+        if self.has_published_catalog_locations() {
+            if let Some(payload) = self.get_from_history_with_lookup(id, HistoryRead::Uncached)? {
+                return Ok(Arc::new(payload));
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!(
+                "content block {} is not located without catalog scan",
+                id.to_hex()
+            ),
+        ))
+    }
+
     fn get_uncached(&self, id: BlockId, read: HistoryRead<'_>) -> io::Result<Vec<u8>> {
+        let mut hint_checked = false;
+        let mut cold_loose_checked = false;
+        if matches!(read, HistoryRead::Point) && !self.has_published_catalog_locations() {
+            let has_history = self
+                .history_payloads
+                .read()
+                .ok()
+                .is_some_and(|catalog| catalog.is_some());
+            if has_history {
+                // Before the published catalog location table is built, probing
+                // a verified read hint (and, while the packed filter is unbuilt,
+                // a verified loose copy) avoids loading multi-MiB cold history
+                // routing pages for blocks already located locally. Every copy
+                // is immutable and verified against `id`.
+                hint_checked = true;
+                if let Some(payload) = self.get_from_read_hint(id) {
+                    return Ok(payload);
+                }
+                let filter_built = self
+                    .packed_filter
+                    .read()
+                    .map_err(|_| io::Error::other("packed block filter lock was poisoned"))?
+                    .built;
+                if !filter_built {
+                    match self.try_read_loose_block(id) {
+                        Ok(Some(payload)) => return Ok(payload),
+                        Ok(None) => cold_loose_checked = true,
+                        // Defer non-missing/non-corrupt loose errors so a
+                        // readable history copy still answers and
+                        // `get_uncached_materialized_inner` reports them only
+                        // if no copy succeeds.
+                        Err(_) => {}
+                    }
+                }
+            }
+        }
         match self.get_from_history_with_lookup(id, read) {
             Ok(Some(payload)) => return Ok(payload),
             Ok(None) => {}
@@ -5821,14 +6032,25 @@ impl BlockStore {
                     io::ErrorKind::NotFound | io::ErrorKind::InvalidData
                 ) =>
             {
-                return self.get_uncached_materialized(id).or(Err(error));
+                return self
+                    .get_uncached_materialized_inner(id, hint_checked, cold_loose_checked)
+                    .or(Err(error));
             }
             Err(error) => return Err(error),
         }
-        self.get_uncached_materialized(id)
+        self.get_uncached_materialized_inner(id, hint_checked, cold_loose_checked)
     }
 
     fn get_uncached_materialized(&self, id: BlockId) -> io::Result<Vec<u8>> {
+        self.get_uncached_materialized_inner(id, false, false)
+    }
+
+    fn get_uncached_materialized_inner(
+        &self,
+        id: BlockId,
+        hint_checked: bool,
+        cold_loose_checked: bool,
+    ) -> io::Result<Vec<u8>> {
         let _resolve = crate::fsync_stats::StageTimer::diagnostic(
             crate::fsync_stats::STAGE_BLOCK_MATERIALIZED_RESOLVE,
         );
@@ -5839,31 +6061,25 @@ impl BlockStore {
             }
             PublishedCatalogAnswer::Unknown => {}
         }
-        if let Some(payload) = self.get_from_read_hint(id) {
-            return Ok(payload);
+        if !hint_checked {
+            if let Some(payload) = self.get_from_read_hint(id) {
+                return Ok(payload);
+            }
         }
         // A clean open has not traversed the packed catalog. Recent roots and
         // checkpoint manifests are usually loose; resolve them directly before
         // considering a segment scan. A corrupt loose duplicate still falls
         // through to the existing verified packed-copy path.
-        let filter_built = self
-            .packed_filter
-            .read()
-            .map_err(|_| io::Error::other("packed block filter lock was poisoned"))?
-            .built;
-        if !filter_built {
-            match self.loose_metadata(id)? {
-                Some((path, FileKind::File)) => match self.read_loose_block(id, &path) {
-                    Ok(payload) => return Ok(payload),
-                    Err(error)
-                        if matches!(
-                            error.kind(),
-                            io::ErrorKind::InvalidData | io::ErrorKind::NotFound
-                        ) => {}
-                    Err(error) => return Err(error),
-                },
-                Some((_, FileKind::Directory)) => {} // The packed copy may still be valid.
-                None => {}
+        if !cold_loose_checked {
+            let filter_built = self
+                .packed_filter
+                .read()
+                .map_err(|_| io::Error::other("packed block filter lock was poisoned"))?
+                .built;
+            if !filter_built {
+                if let Some(payload) = self.try_read_loose_block(id)? {
+                    return Ok(payload);
+                }
             }
         }
         let excluded_at = self.packed_filter_excludes(id)?;
@@ -6013,6 +6229,19 @@ impl BlockStore {
     pub(crate) fn evict_cached_block(&self, id: BlockId) {
         if let Ok(mut cache) = self.cache.write() {
             cache.remove(id);
+            cache.note_decoded_entity_page(id);
+        }
+    }
+
+    /// Records boot-critical block IDs (such as authority roots and
+    /// `trash_migration_check` descent pages) so `save_read_hints` resolves
+    /// and writes them at the newest end of `payload-read-hints.cache`.
+    pub(crate) fn note_boot_priority_blocks(&self, ids: &[BlockId]) {
+        if ids.is_empty() {
+            return;
+        }
+        if let Ok(mut cache) = self.cache.write() {
+            cache.note_boot_priority_pages(ids);
         }
     }
 
@@ -6892,12 +7121,178 @@ impl BlockStore {
             .map(|(_, payload)| payload)
     }
 
-    pub(crate) fn save_read_hints(&self) -> io::Result<()> {
+    fn resolve_hint_segment_in_catalog(
+        store: Option<&PayloadSegmentStore>,
+        published: Option<&PublishedCatalogLocations>,
+        live_segments: &HashSet<Uuid>,
+        id: BlockId,
+        verify_single_candidate: bool,
+    ) -> Option<Uuid> {
+        let (store, published) = (store?, published?);
+        let mut first: Option<(&PayloadSegmentReference, u32)> = None;
+        let mut multiple = false;
+        let mut verified = None;
+        for (_ordinal, reference, position) in published.table.candidates(id) {
+            if !live_segments.contains(&reference.segment_id) || !reference.may_contain(id) {
+                continue;
+            }
+            if verify_single_candidate {
+                if matches!(store.located_entry_names(reference, position, id), Ok(true)) {
+                    return Some(reference.segment_id);
+                }
+                continue;
+            }
+            match first {
+                None => first = Some((reference, position)),
+                Some((prev_ref, prev_pos)) => {
+                    if !multiple {
+                        multiple = true;
+                        if matches!(store.located_entry_names(prev_ref, prev_pos, id), Ok(true)) {
+                            verified = Some(prev_ref.segment_id);
+                            break;
+                        }
+                    }
+                    if matches!(store.located_entry_names(reference, position, id), Ok(true)) {
+                        verified = Some(reference.segment_id);
+                        break;
+                    }
+                }
+            }
+        }
+        if multiple {
+            verified
+        } else {
+            first.map(|(reference, _)| reference.segment_id)
+        }
+    }
+
+    /// Resolves boot-priority, recently decoded entity-page, cached payload,
+    /// and stale existing hint IDs against the live manifest and resident
+    /// `CatalogLocationTable` without holding two store locks simultaneously.
+    /// Places highest-priority entries at the newest (trailing) end of
+    /// `read_hints` so they survive narrow initial-open loads and FIFO eviction.
+    fn seed_read_hints_before_save(&self) {
+        let Some((capacity, existing_ordered)) = self
+            .read_hints
+            .read()
+            .ok()
+            .map(|hints| (hints.capacity(), hints.snapshot_ordered()))
+        else {
+            return;
+        };
+        if capacity == 0 {
+            return;
+        }
+        let Ok((Some(manifest), captured_publication)) = self.payload_catalog_snapshot() else {
+            return;
+        };
+        if captured_publication == 0 {
+            return;
+        }
+        let live_segments: HashSet<Uuid> = manifest
+            .segments
+            .iter()
+            .map(|reference| reference.segment_id)
+            .collect();
+        let published = self
+            .catalog_locations
+            .read()
+            .ok()
+            .and_then(|published| published.clone());
+        let (boot_priority, decoded_pages, cached_payloads) = self
+            .cache
+            .read()
+            .map(|cache| cache.snapshot_hint_candidates(capacity))
+            .unwrap_or_default();
+        let existing_live: HashMap<BlockId, Uuid> = existing_ordered
+            .iter()
+            .copied()
+            .filter(|(_, segment_id)| live_segments.contains(segment_id))
+            .collect();
+        let reserve = boot_priority
+            .len()
+            .saturating_add(decoded_pages.len())
+            .saturating_add(cached_payloads.len())
+            .saturating_add(existing_ordered.len())
+            .min(capacity);
+        let mut selected = Vec::with_capacity(reserve);
+        let mut seen = HashSet::with_capacity(reserve);
+        let store = self.payload_segments.as_ref();
+        let mut admit = |id: BlockId, verify_single: bool| -> bool {
+            if selected.len() >= capacity {
+                return false;
+            }
+            if !seen.insert(id) {
+                return true;
+            }
+            let resolved = if verify_single && published.is_some() {
+                Self::resolve_hint_segment_in_catalog(
+                    store,
+                    published.as_ref(),
+                    &live_segments,
+                    id,
+                    true,
+                )
+                .or_else(|| existing_live.get(&id).copied())
+            } else {
+                existing_live.get(&id).copied().or_else(|| {
+                    Self::resolve_hint_segment_in_catalog(
+                        store,
+                        published.as_ref(),
+                        &live_segments,
+                        id,
+                        verify_single,
+                    )
+                })
+            };
+            if let Some(segment_id) = resolved {
+                selected.push((id, segment_id));
+            }
+            selected.len() < capacity
+        };
+        for id in boot_priority {
+            if !admit(id, true) {
+                break;
+            }
+        }
+        for id in decoded_pages {
+            if !admit(id, false) {
+                break;
+            }
+        }
+        for id in cached_payloads {
+            if !admit(id, false) {
+                break;
+            }
+        }
+        for (id, _) in existing_ordered.into_iter().rev() {
+            if !admit(id, false) {
+                break;
+            }
+        }
+        selected.reverse();
+        if self
+            .installed_payload_catalog_publication
+            .load(Ordering::Acquire)
+            != captured_publication
+        {
+            return;
+        }
         if let Ok(mut hints) = self.read_hints.write() {
-            hints.save(
-                self.root.parent().expect("blocks have an authority parent"),
-                self.vfs.as_ref(),
-            )?;
+            hints.replace_ordered(selected);
+        }
+    }
+
+    pub(crate) fn save_read_hints(&self) -> io::Result<()> {
+        let authority_root = self.root.parent().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "blocks root has no authority parent",
+            )
+        })?;
+        self.seed_read_hints_before_save();
+        if let Ok(mut hints) = self.read_hints.write() {
+            hints.save(authority_root, self.vfs.as_ref())?;
         }
         Ok(())
     }
@@ -7087,15 +7482,41 @@ impl BlockStore {
         // evicts only IDs that no segment added by the same catalog holds: a
         // full-catalog adoption merge re-homes every block of the segment it
         // replaces. Any uncertainty keeps the original whole-cache clear.
-        if !dropped_segments.is_empty()
-            && self
-                .evict_payloads_of_dropped_segments(&dropped_segments, &added_segments)
+        if !dropped_segments.is_empty() {
+            let dropped_ids: HashSet<Uuid> = dropped_segments
+                .iter()
+                .map(|reference| reference.segment_id)
+                .collect();
+            let mut hinted_dropped = if added_segments.is_empty() {
+                HashSet::new()
+            } else {
+                self.read_hints
+                    .read()
+                    .map(|hints| hints.ids_in_segments(&dropped_ids))
+                    .unwrap_or_default()
+            };
+            let mut remapped_hints = Vec::new();
+            if self
+                .evict_payloads_of_dropped_segments(
+                    &dropped_segments,
+                    &added_segments,
+                    &mut hinted_dropped,
+                    &mut remapped_hints,
+                )
                 .is_err()
-        {
-            self.cache
-                .write()
-                .map_err(|_| io::Error::other("block cache lock was poisoned"))?
-                .clear();
+            {
+                self.cache
+                    .write()
+                    .map_err(|_| io::Error::other("block cache lock was poisoned"))?
+                    .clear();
+            }
+            if !remapped_hints.is_empty() {
+                if let Ok(mut hints) = self.read_hints.write() {
+                    for (id, segment_id) in remapped_hints {
+                        hints.remap_existing_from(id, &dropped_ids, segment_id);
+                    }
+                }
+            }
         }
         if let Some(store) = self.payload_segments.as_ref() {
             store.retain_read_handles(&referenced_segments);
@@ -7106,21 +7527,50 @@ impl BlockStore {
     }
 
     /// Evicts every cached payload of the dropped segments that is absent from
-    /// all added segments. Both sides use verified indexes without admitting
-    /// segments into `OpenSegmentCache` or building throwaway Bloom filters;
-    /// dropped files are still present because retirement parks them only
-    /// after installation.
+    /// all added segments, and remaps any `read_hints` entries still naming a
+    /// dropped segment onto the added segment that now holds them. Both sides
+    /// use verified indexes without admitting segments into `OpenSegmentCache`
+    /// or building throwaway Bloom filters; dropped files are still present
+    /// because retirement parks them only after installation.
     fn evict_payloads_of_dropped_segments(
         &self,
         dropped: &[PayloadSegmentReference],
         added: &[PayloadSegmentReference],
+        hinted_dropped: &mut HashSet<BlockId>,
+        remapped_hints: &mut Vec<(BlockId, Uuid)>,
     ) -> io::Result<()> {
-        if self
+        let cache_empty = self
             .cache
             .read()
             .map_err(|_| io::Error::other("block cache lock was poisoned"))?
-            .is_empty()
-        {
+            .is_empty();
+        if cache_empty {
+            if hinted_dropped.is_empty() || added.is_empty() {
+                return Ok(());
+            }
+            let Some(store) = self.payload_segments.as_ref() else {
+                return Ok(());
+            };
+            let Some(min_hint) = hinted_dropped.iter().copied().min() else {
+                return Ok(());
+            };
+            let Some(max_hint) = hinted_dropped.iter().copied().max() else {
+                return Ok(());
+            };
+            for reference in added {
+                if hinted_dropped.is_empty() {
+                    break;
+                }
+                if reference.last_block_id < min_hint || reference.first_block_id > max_hint {
+                    continue;
+                }
+                // Optional hint remapping never fails an install on a read fault.
+                let _ = store.visit_verified_index_block_ids(reference, |block_id| {
+                    if hinted_dropped.remove(&block_id) {
+                        remapped_hints.push((block_id, reference.segment_id));
+                    }
+                });
+            }
             return Ok(());
         }
         let store = self.payload_segment_store()?;
@@ -7132,6 +7582,9 @@ impl BlockStore {
         for reference in added {
             store.visit_verified_index_block_ids(reference, |block_id| {
                 survivors.insert(block_id);
+                if !hinted_dropped.is_empty() && hinted_dropped.remove(&block_id) {
+                    remapped_hints.push((block_id, reference.segment_id));
+                }
             })?;
         }
         let mut evicted = Vec::new();
@@ -7280,12 +7733,24 @@ impl BlockStore {
             }
         }
         drop(_timer);
-        // Publication already verifies this newly packed index. Retain its
-        // positive locations now so the first post-checkpoint open does not
-        // have to rediscover pages that were previously only WAL-staged.
+        // Publication already verifies this newly packed index. For an exact
+        // union merge, remap existing hints of the merged-away base segment in
+        // place so unrelated hints are not evicted, and seed only the newly
+        // added chunk; otherwise retain the segment's newly packed IDs so the
+        // first post-checkpoint open avoids rediscovering them.
         if let Ok(mut hints) = self.read_hints.write() {
-            for id in segment.block_ids() {
-                hints.remember(id, reference.segment_id);
+            match extension {
+                Some((base_reference, _, added)) => {
+                    hints.remap_segment(base_reference.segment_id, reference.segment_id);
+                    for &id in added {
+                        hints.remember(id, reference.segment_id);
+                    }
+                }
+                None => {
+                    for id in segment.block_ids() {
+                        hints.remember(id, reference.segment_id);
+                    }
+                }
             }
         }
         Ok(())

@@ -310,7 +310,10 @@ pub(crate) async fn handle(
             let ledger = super::load_owner_supply_health(routes, owner_user_id).await;
             let mut providers = Map::new();
             for (supply_id, rec) in &ledger.entries {
-                let provider_key = super::parse_credential_supply_id(supply_id)
+                let provider_key =
+                    tofu_resource_fabric::supply::SupplyHealthLedger::parse_credential_supply_id(
+                        supply_id,
+                    )
                     .map(|(provider, _, _)| provider)
                     .unwrap_or_else(|| supply_id.split(':').next().unwrap_or(supply_id))
                     .to_owned();

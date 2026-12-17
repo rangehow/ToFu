@@ -255,6 +255,7 @@ impl LazyCompactionSummarizer {
                     circuit_breaker: Some(Arc::clone(&self.circuit_breaker)),
                     wire_extras: None,
                     oauth_manager: Some(Arc::clone(&self.oauth_manager)),
+                    owner_user_id: self.owner_user_id,
                 });
                 let owner = self.owner_user_id;
                 let usage_client = Arc::clone(&self.client);
@@ -1635,6 +1636,7 @@ pub(super) fn build_provider_with_routing_store(
             circuit_breaker: Some(Arc::clone(&ctx.circuit_breaker)),
             wire_extras,
             oauth_manager: Some(Arc::clone(&ctx.oauth_manager)),
+            owner_user_id: ctx.owner_user_id,
         },
         context,
     ))

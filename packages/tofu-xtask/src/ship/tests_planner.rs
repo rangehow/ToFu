@@ -73,6 +73,8 @@ pub(super) fn sample_graph() -> WorkspaceGraph {
 pub(super) fn healthy_live() -> LiveSnapshot {
     LiveSnapshot {
         server_up: true,
+        server_pid: Some(4242),
+        live_boot_id: Some("boot-healthy-1".into()),
         manager_up: true,
         running_revision: Some("a".repeat(40)),
         running_binary_sha: Some("1".repeat(64)),
@@ -594,4 +596,46 @@ fn ship_plan_flags_unpublished_or_path_replaced_manager_as_drifted_when_slot_exi
     let no_slot_plan = compute_ship_plan(&graph, &[], &no_slot, false, false, false);
     assert_eq!(no_slot_plan.mode, ShipMode::NoOp);
     assert!(!no_slot_plan.activate_manager);
+}
+
+#[test]
+fn ship_plan_requires_matching_live_slot_before_frontend_only() {
+    let graph = sample_graph();
+    let live = healthy_live();
+    let fe_only = vec!["frontend/src/features/world/app.ts".to_owned()];
+
+    // Server down + frontend-only change must NOT pick FrontendOnly; it must
+    // rebuild the frontend and republish/restart via Incremental.
+    let mut down = live.clone();
+    down.server_up = false;
+    let down_plan = compute_ship_plan(&graph, &fe_only, &down, false, false, false);
+    assert_eq!(down_plan.mode, ShipMode::Incremental);
+    assert!(down_plan.build.frontend && !down_plan.build.any_rust());
+
+    // Live binary differs from current slot + frontend-only change -> Incremental, not FrontendOnly.
+    let mut mismatch = live.clone();
+    mismatch.running_binary_sha = Some("9".repeat(64));
+    let mismatch_plan = compute_ship_plan(&graph, &fe_only, &mismatch, false, false, false);
+    assert_eq!(mismatch_plan.mode, ShipMode::Incremental);
+    assert!(mismatch_plan.build.frontend && !mismatch_plan.build.any_rust());
+
+    // Live reachable without a reported binary digest + frontend-only change -> not FrontendOnly.
+    let mut missing_sha = live.clone();
+    missing_sha.running_binary_sha = None;
+    let missing_sha_plan = compute_ship_plan(&graph, &fe_only, &missing_sha, false, false, false);
+    assert_eq!(missing_sha_plan.mode, ShipMode::Incremental);
+    assert!(missing_sha_plan.build.frontend && !missing_sha_plan.build.any_rust());
+
+    // Matching live slot + unverified receipt + frontend-only change STILL picks
+    // FrontendOnly (which runs reverify after refreshing the frontend).
+    let mut unverified = live.clone();
+    unverified.release_slot_verified = false;
+    let unverified_plan = compute_ship_plan(&graph, &fe_only, &unverified, false, false, false);
+    assert_eq!(unverified_plan.mode, ShipMode::FrontendOnly);
+    assert!(unverified_plan.build.frontend && !unverified_plan.build.any_rust());
+
+    // Explicit --frontend-only still overrides automatic planning even when down.
+    let forced = compute_ship_plan(&graph, &fe_only, &down, false, true, false);
+    assert_eq!(forced.mode, ShipMode::FrontendOnly);
+    assert!(forced.build.frontend);
 }

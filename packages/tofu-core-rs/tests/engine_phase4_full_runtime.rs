@@ -302,6 +302,7 @@ fn make_resilient(
         circuit_breaker: breaker,
         wire_extras: None,
         oauth_manager: None,
+        owner_user_id: 0,
     }
 }
 

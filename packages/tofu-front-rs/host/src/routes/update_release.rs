@@ -3,7 +3,7 @@
 //! (non-git) Tofu installations.
 //!
 //! All outbound HTTP/HTTPS requests flow through Tofu's shared network client
-//! (`http_client::request_bytes` and `http_client::shared_reqwest_client_for_url`).
+//! (`http_client::request_bytes` and `http_client::shared_reqwest_client_for_url_async`).
 //! Local `file://` URLs are supported for air-gapped mirrors and deterministic
 //! integration tests.
 
@@ -21,7 +21,7 @@ use tofu_core_utils::self_update::{
 use tokio::io::AsyncWriteExt;
 
 use crate::push::hub::PushHub;
-use crate::routes::http_client::{request_bytes, shared_reqwest_client_for_url};
+use crate::routes::http_client::{request_bytes, shared_reqwest_client_for_url_async};
 
 const MANIFEST_TIMEOUT_SECS: u64 = 15;
 const MANIFEST_MAX_BYTES: usize = 2 * 1024 * 1024;
@@ -113,7 +113,7 @@ async fn fetch_small_bytes(url: &str, max_bytes: usize) -> Result<Vec<u8>, Strin
         let meta = tokio::fs::metadata(&path)
             .await
             .map_err(|e| format!("{}: {e}", path.display()))?;
-        if meta.len() as usize > max_bytes {
+        if meta.len() > max_bytes as u64 {
             return Err(format!("{} exceeds {max_bytes}-byte bound", path.display()));
         }
         return tokio::fs::read(&path)
@@ -332,7 +332,7 @@ async fn download_streaming_resumable(
                 continue;
             }
         };
-        let client = match shared_reqwest_client_for_url(&parsed, true) {
+        let client = match shared_reqwest_client_for_url_async(&parsed, true).await {
             Ok(c) => c,
             Err(err) => {
                 errors.push(format!("{url}: {}", err.detail));
@@ -1122,5 +1122,16 @@ mod tests {
 
         std::env::remove_var("TOFU_RELEASE_PUBLIC_KEYS");
         std::env::remove_var("TOFU_RELEASE_MANIFEST_URL");
+    }
+
+    #[tokio::test]
+    async fn fetch_small_bytes_enforces_exact_byte_bound() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("manifest.json");
+        fs::write(&path, b"12345").unwrap();
+        let url = format!("file://{}", path.display());
+        assert_eq!(fetch_small_bytes(&url, 5).await.unwrap(), b"12345");
+        let err = fetch_small_bytes(&url, 4).await.unwrap_err();
+        assert!(err.contains("exceeds 4-byte bound"), "{err}");
     }
 }

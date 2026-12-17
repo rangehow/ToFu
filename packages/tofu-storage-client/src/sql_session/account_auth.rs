@@ -12,6 +12,7 @@ use crate::session::{TransportError, TransportResult, WireResponse};
 use super::connector::SqlSession;
 use super::refusal;
 
+#[cfg_attr(test, derive(Default))]
 pub(super) struct AccountAuthScope {
     pub(super) account_patch: Option<AccountPatch>,
     pub(super) operator_key: Option<OperatorKeyMutation>,
@@ -321,42 +322,7 @@ impl SqlSession {
         payload: &Map<String, Value>,
         auth: &AccountAuthScope,
     ) -> Result<Option<&'static str>, WireResponse> {
-        let admin_user_key_mint = &auth.admin_user_key_mint;
-        let password_session_mint = &auth.password_session_mint;
-        let operator_key = &auth.operator_key;
-        let owned_credential_operation = match operation {
-            "credential.get" | "credential.list" => Some("query"),
-            "credential.create" | "credential.revoke" => Some("command"),
-            _ => None,
-        };
-        if owned_credential_operation.is_some()
-            && admin_user_key_mint.is_none()
-            && password_session_mint.is_none()
-            && operator_key.is_none()
-            && (payload.get("owner_user_id").and_then(Value::as_u64) != Some(self.owner)
-                || payload.get("tenant_id").is_some_and(|tenant| tenant != ""))
-        {
-            return Err(refusal(
-                "database_forbidden",
-                "Credential request escaped the configured owner",
-            ));
-        }
-        if operation == "credential.create"
-            && admin_user_key_mint.is_none()
-            && password_session_mint.is_none()
-            && operator_key.is_none()
-            && (payload.get("scopes") != Some(&json!(["agents:bridge"]))
-                || !payload
-                    .get("metadata")
-                    .and_then(Value::as_object)
-                    .is_some_and(Map::is_empty))
-        {
-            return Err(refusal(
-                "database_forbidden",
-                "SQLite credential creation requires a bridge token",
-            ));
-        }
-        Ok(owned_credential_operation)
+        evaluate_owned_credential_for_owner(self.owner, operation, payload, auth)
     }
 
     pub(super) fn sign_account_proof(
@@ -414,5 +380,262 @@ impl SqlSession {
             );
         }
         Ok(())
+    }
+}
+
+/// Matches `APK_DOWNLOAD_TOKEN_TTL_SECS` in
+/// `packages/tofu-front-rs/host/src/routes/mobile.rs`.
+const MOBILE_APK_DOWNLOAD_TOKEN_TTL_SECS: f64 = 3600.0;
+
+fn is_bounded_mobile_apk_ttl(created_at: f64, expires_at: f64) -> bool {
+    let ttl = expires_at - created_at;
+    created_at.is_finite()
+        && expires_at.is_finite()
+        && ttl.is_finite()
+        && ttl > 0.0
+        && ttl <= MOBILE_APK_DOWNLOAD_TOKEN_TTL_SECS
+}
+
+fn is_open_mode_owned_credential(payload: &Map<String, Value>) -> bool {
+    let Some(metadata) = payload.get("metadata").and_then(Value::as_object) else {
+        return false;
+    };
+    let scopes = payload.get("scopes");
+    if scopes == Some(&json!(["agents:bridge"])) {
+        return metadata.is_empty();
+    }
+    if scopes == Some(&json!(["mobile:apk"])) {
+        let valid_metadata = metadata.len() == 1
+            && metadata.get("kind").and_then(Value::as_str) == Some("mobile_apk_download");
+        let valid_ttl = match (
+            payload.get("created_at").and_then(Value::as_f64),
+            payload.get("expires_at").and_then(Value::as_f64),
+        ) {
+            (Some(created_at), Some(expires_at)) => {
+                is_bounded_mobile_apk_ttl(created_at, expires_at)
+            }
+            _ => false,
+        };
+        return valid_metadata && valid_ttl;
+    }
+    false
+}
+
+fn evaluate_owned_credential_for_owner(
+    owner: u64,
+    operation: &str,
+    payload: &Map<String, Value>,
+    auth: &AccountAuthScope,
+) -> Result<Option<&'static str>, WireResponse> {
+    let admin_user_key_mint = &auth.admin_user_key_mint;
+    let password_session_mint = &auth.password_session_mint;
+    let operator_key = &auth.operator_key;
+    let owned_credential_operation = match operation {
+        "credential.get" | "credential.list" => Some("query"),
+        "credential.create" | "credential.revoke" => Some("command"),
+        _ => None,
+    };
+    if owned_credential_operation.is_some()
+        && admin_user_key_mint.is_none()
+        && password_session_mint.is_none()
+        && operator_key.is_none()
+        && (payload.get("owner_user_id").and_then(Value::as_u64) != Some(owner)
+            || payload.get("tenant_id").is_some_and(|tenant| tenant != ""))
+    {
+        return Err(refusal(
+            "database_forbidden",
+            "Credential request escaped the configured owner",
+        ));
+    }
+    if operation == "credential.create"
+        && admin_user_key_mint.is_none()
+        && password_session_mint.is_none()
+        && operator_key.is_none()
+        && !is_open_mode_owned_credential(payload)
+    {
+        return Err(refusal(
+            "database_forbidden",
+            "SQLite credential creation requires a bridge or bounded mobile APK token",
+        ));
+    }
+    Ok(owned_credential_operation)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn eval(payload: Value) -> Result<Option<&'static str>, WireResponse> {
+        let map = payload.as_object().expect("payload object");
+        evaluate_owned_credential_for_owner(
+            7,
+            "credential.create",
+            map,
+            &AccountAuthScope::default(),
+        )
+    }
+
+    fn assert_forbidden(payload: Value, label: &str) {
+        let err = eval(payload).expect_err(label);
+        assert_eq!(
+            err.error_code.as_deref(),
+            Some("database_forbidden"),
+            "{label}"
+        );
+    }
+
+    fn mobile_apk_payload() -> Value {
+        json!({
+            "owner_user_id": 7,
+            "tenant_id": "",
+            "scopes": ["mobile:apk"],
+            "metadata": { "kind": "mobile_apk_download" },
+            "created_at": 1_700_000_000.0,
+            "expires_at": 1_700_003_600.0,
+        })
+    }
+
+    #[test]
+    fn open_mode_credential_create_admits_bridge_and_bounded_mobile_apk_only() {
+        // Existing bridge policy remains intact.
+        assert_eq!(
+            eval(json!({
+                "owner_user_id": 7,
+                "tenant_id": "",
+                "scopes": ["agents:bridge"],
+                "metadata": {},
+            }))
+            .expect("bridge token admitted"),
+            Some("command")
+        );
+        assert_forbidden(
+            json!({
+                "owner_user_id": 7,
+                "tenant_id": "",
+                "scopes": ["agents:bridge"],
+                "metadata": { "kind": "mobile_apk_download" },
+            }),
+            "bridge token rejects non-empty metadata",
+        );
+
+        // Bounded mobile:apk tokens are admitted (exact 3600s, shorter, integer, absent tenant_id).
+        assert_eq!(
+            eval(mobile_apk_payload()).expect("exact 3600s mobile:apk admitted"),
+            Some("command")
+        );
+        let mut short = mobile_apk_payload();
+        short["expires_at"] = json!(1_700_000_060.5);
+        assert_eq!(
+            eval(short).expect("short TTL mobile:apk admitted"),
+            Some("command")
+        );
+
+        let mut int_times = mobile_apk_payload();
+        int_times["created_at"] = json!(1_700_000_000_u64);
+        int_times["expires_at"] = json!(1_700_003_600_u64);
+        assert_eq!(
+            eval(int_times).expect("integer timestamps admitted"),
+            Some("command")
+        );
+
+        let mut omitted_tenant = mobile_apk_payload();
+        omitted_tenant.as_object_mut().unwrap().remove("tenant_id");
+        assert_eq!(
+            eval(omitted_tenant).expect("omitted tenant_id admitted"),
+            Some("command")
+        );
+
+        // Owner and tenant boundary checks remain enforced.
+        let mut wrong_owner = mobile_apk_payload();
+        wrong_owner["owner_user_id"] = json!(8);
+        assert_forbidden(wrong_owner, "wrong owner rejected");
+
+        for bad_tenant in [json!("acme"), json!(null), json!(1)] {
+            let mut p = mobile_apk_payload();
+            p["tenant_id"] = bad_tenant.clone();
+            assert_forbidden(p, &format!("non-empty tenant_id {bad_tenant} rejected"));
+        }
+
+        // Missing / non-expiring / non-numeric timestamps rejected.
+        for field in ["created_at", "expires_at"] {
+            let mut missing = mobile_apk_payload();
+            missing.as_object_mut().unwrap().remove(field);
+            assert_forbidden(missing, &format!("missing {field} rejected"));
+
+            for bad_val in [json!(null), json!("1700000000"), json!(true), json!({})] {
+                let mut p = mobile_apk_payload();
+                p[field] = bad_val.clone();
+                assert_forbidden(p, &format!("invalid {field}={bad_val} rejected"));
+            }
+        }
+
+        // Zero, negative, oversized, and overflow TTLs rejected.
+        for (created, expires, label) in [
+            (1000.0, 1000.0, "expires_at == created_at"),
+            (1000.0, 999.0, "expires_at < created_at"),
+            (1000.0, 4600.001, "ttl > 3600.0"),
+            (1_700_000_000.0, 1_700_003_601.0, "ttl 3601s"),
+            (-1.0e308, 1.0e308, "overflow ttl"),
+        ] {
+            let mut p = mobile_apk_payload();
+            p["created_at"] = json!(created);
+            p["expires_at"] = json!(expires);
+            assert_forbidden(p, label);
+        }
+
+        // Wrong, missing, or extra metadata keys rejected.
+        for bad_meta in [
+            json!({}),
+            json!({ "kind": "other" }),
+            json!({ "kind": 1 }),
+            json!({ "kind": "mobile_apk_download", "extra": true }),
+            json!(null),
+            json!("mobile_apk_download"),
+        ] {
+            let mut p = mobile_apk_payload();
+            p["metadata"] = bad_meta.clone();
+            assert_forbidden(p, &format!("bad metadata {bad_meta} rejected"));
+        }
+        let mut missing_meta = mobile_apk_payload();
+        missing_meta.as_object_mut().unwrap().remove("metadata");
+        assert_forbidden(missing_meta, "missing metadata rejected");
+
+        // Any other scope or scope combination rejected.
+        for bad_scopes in [
+            json!([]),
+            json!(["conversations"]),
+            json!(["admin"]),
+            json!(["*"]),
+            json!(["mobile:apk", "conversations"]),
+            json!(["agents:bridge", "mobile:apk"]),
+            json!("mobile:apk"),
+        ] {
+            let mut p = mobile_apk_payload();
+            p["scopes"] = bad_scopes.clone();
+            assert_forbidden(p, &format!("bad scopes {bad_scopes} rejected"));
+        }
+    }
+
+    #[test]
+    fn bounded_mobile_apk_ttl_rejects_non_finite_and_out_of_range_values() {
+        assert!(is_bounded_mobile_apk_ttl(1000.0, 1000.0 + 1.0));
+        assert!(is_bounded_mobile_apk_ttl(1000.0, 4600.0));
+        for (created, expires) in [
+            (f64::NAN, 1000.0),
+            (1000.0, f64::NAN),
+            (f64::INFINITY, f64::INFINITY),
+            (f64::NEG_INFINITY, 0.0),
+            (0.0, f64::INFINITY),
+            (1000.0, f64::NEG_INFINITY),
+            (-1.0e308, 1.0e308),
+            (1000.0, 1000.0),
+            (1000.0, 999.999),
+            (1000.0, 4600.001),
+        ] {
+            assert!(
+                !is_bounded_mobile_apk_ttl(created, expires),
+                "expected ({created}, {expires}) to be rejected"
+            );
+        }
     }
 }

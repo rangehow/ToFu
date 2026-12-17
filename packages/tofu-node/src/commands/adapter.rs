@@ -236,6 +236,14 @@ fn resolve_release(version: &str) -> Result<(String, Vec<Value>), String> {
     Ok((tag, assets))
 }
 
+/// Ensure a release asset name is a single relative path segment before joining
+/// it onto a staging directory.
+fn is_single_segment_asset_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    let drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    !name.is_empty() && name != "." && name != ".." && !drive && !name.contains(['/', '\\', '\0'])
+}
+
 /// The release asset for an OS (`std::env::consts::OS`) and architecture.
 fn asset_for(os: &str, arch: &str, assets: &[Value]) -> Result<(String, String), String> {
     let arch = if arch == "aarch64" || arch == "arm64" {
@@ -251,6 +259,9 @@ fn asset_for(os: &str, arch: &str, assets: &[Value]) -> Result<(String, String),
     for asset in assets {
         let name = asset["name"].as_str().unwrap_or("");
         if name.ends_with(&want) && !name.contains("no-plugin") {
+            if !is_single_segment_asset_name(name) {
+                return Err(format!("unsafe release asset name: {name:?}"));
+            }
             let url = asset["browser_download_url"].as_str().unwrap_or("");
             return Ok((name.to_string(), url.to_string()));
         }
@@ -356,9 +367,31 @@ fn install_binary_stream(
     result.map(|_| dst)
 }
 
+/// Fails closed as soon as the sentinel byte beyond `limit` is read.
+struct CheckedTake<R> {
+    inner: std::io::Take<R>,
+}
+
+impl<R: Read> Read for CheckedTake<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if self.inner.limit() == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "adapter archive exceeds the safe decompressed size limit",
+            ));
+        }
+        Ok(n)
+    }
+}
+
 fn extract_tar_gz(archive: &Path, dest_dir: &Path) -> Result<PathBuf, String> {
     let file = File::open(archive).map_err(|e| e.to_string())?;
-    let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(file));
+    let bounded = CheckedTake {
+        inner: flate2::read::GzDecoder::new(file)
+            .take(MAX_ADAPTER_DOWNLOAD_BYTES.saturating_add(1)),
+    };
+    let mut tar = tar::Archive::new(bounded);
     for (index, entry) in tar.entries().map_err(|e| e.to_string())?.enumerate() {
         if index + 1 > MAX_ADAPTER_ARCHIVE_MEMBERS {
             return Err("adapter archive has too many members".into());
@@ -386,15 +419,17 @@ fn extract_tar_gz(archive: &Path, dest_dir: &Path) -> Result<PathBuf, String> {
 }
 
 fn le16(bytes: &[u8], at: usize) -> Result<u64, String> {
+    let end = at.checked_add(2).ok_or("truncated zip structure")?;
     bytes
-        .get(at..at + 2)
+        .get(at..end)
         .map(|b| u64::from(u16::from_le_bytes([b[0], b[1]])))
         .ok_or_else(|| "truncated zip structure".to_string())
 }
 
 fn le32(bytes: &[u8], at: usize) -> Result<u64, String> {
+    let end = at.checked_add(4).ok_or("truncated zip structure")?;
     bytes
-        .get(at..at + 4)
+        .get(at..end)
         .map(|b| u64::from(u32::from_le_bytes([b[0], b[1], b[2], b[3]])))
         .ok_or_else(|| "truncated zip structure".to_string())
 }
@@ -405,26 +440,64 @@ fn extract_zip(archive: &Path, dest_dir: &Path) -> Result<PathBuf, String> {
     const EOCD: &[u8] = b"PK\x05\x06";
     let mut file = File::open(archive).map_err(|e| e.to_string())?;
     let len = file.metadata().map_err(|e| e.to_string())?.len();
+    if len < 22 {
+        return Err("File is not a zip file".into());
+    }
     let tail_len = len.min(22 + 65535);
-    file.seek(SeekFrom::Start(len - tail_len))
+    let tail_start = len - tail_len;
+    file.seek(SeekFrom::Start(tail_start))
         .map_err(|e| e.to_string())?;
     let mut tail = Vec::new();
     (&mut file)
         .take(tail_len)
         .read_to_end(&mut tail)
         .map_err(|e| e.to_string())?;
-    let at = (0..tail.len().saturating_sub(21))
+    if tail.len() < 22 || tail.len() as u64 != tail_len {
+        return Err("File is not a zip file".into());
+    }
+    let at = (0..=tail.len() - 22)
         .rev()
-        .find(|&i| &tail[i..i + 4] == EOCD)
+        .find(|&i| {
+            tail.get(i..i + 4) == Some(EOCD)
+                && le16(&tail, i + 20)
+                    .ok()
+                    .and_then(|c| usize::try_from(c).ok())
+                    .and_then(|c| i.checked_add(22)?.checked_add(c))
+                    == Some(tail.len())
+        })
         .ok_or("File is not a zip file")?;
+    let eocd_offset = tail_start
+        .checked_add(at as u64)
+        .ok_or("truncated zip structure")?;
+    let disk = le16(&tail, at + 4)?;
+    let cd_disk = le16(&tail, at + 6)?;
+    let disk_entries = le16(&tail, at + 8)?;
     let total = le16(&tail, at + 10)?;
     let cd_size = le32(&tail, at + 12)?;
     let cd_offset = le32(&tail, at + 16)?;
-    if total == 0xFFFF || cd_offset == 0xFFFF_FFFF {
+    if disk == 0xFFFF
+        || cd_disk == 0xFFFF
+        || disk_entries == 0xFFFF
+        || total == 0xFFFF
+        || cd_size == 0xFFFF_FFFF
+        || cd_offset == 0xFFFF_FFFF
+    {
         return Err("zip64 adapter archives are not supported".into());
+    }
+    if disk != 0 || cd_disk != 0 || disk_entries != total {
+        return Err("multi-disk zip adapter archives are not supported".into());
     }
     if total as usize > MAX_ADAPTER_ARCHIVE_MEMBERS {
         return Err("adapter archive has too many members".into());
+    }
+    if cd_size > MAX_ADAPTER_DOWNLOAD_BYTES {
+        return Err("adapter archive central directory exceeds the safe size limit".into());
+    }
+    if !cd_offset
+        .checked_add(cd_size)
+        .is_some_and(|end| end <= eocd_offset)
+    {
+        return Err("zip central directory points outside the archive".into());
     }
     file.seek(SeekFrom::Start(cd_offset))
         .map_err(|e| e.to_string())?;
@@ -433,8 +506,15 @@ fn extract_zip(archive: &Path, dest_dir: &Path) -> Result<PathBuf, String> {
         .take(cd_size)
         .read_to_end(&mut cd)
         .map_err(|e| e.to_string())?;
+    if cd.len() as u64 != cd_size {
+        return Err("truncated zip structure".into());
+    }
     let mut pos = 0usize;
     for _ in 0..total {
+        let header_end = pos
+            .checked_add(46)
+            .filter(|&end| end <= cd.len())
+            .ok_or("truncated zip structure")?;
         if cd.get(pos..pos + 4) != Some(b"PK\x01\x02") {
             return Err("bad zip central directory".into());
         }
@@ -447,11 +527,17 @@ fn extract_zip(archive: &Path, dest_dir: &Path) -> Result<PathBuf, String> {
         let comment_len = le16(&cd, pos + 32)? as usize;
         let external = le32(&cd, pos + 38)?;
         let local = le32(&cd, pos + 42)?;
-        let name_bytes = cd
-            .get(pos + 46..pos + 46 + name_len)
+        let name_end = header_end
+            .checked_add(name_len)
+            .filter(|&end| end <= cd.len())
             .ok_or("truncated zip structure")?;
-        let name = String::from_utf8_lossy(name_bytes).into_owned();
-        pos += 46 + name_len + extra_len + comment_len;
+        let next_pos = name_end
+            .checked_add(extra_len)
+            .and_then(|n| n.checked_add(comment_len))
+            .filter(|&end| end <= cd.len())
+            .ok_or("truncated zip structure")?;
+        let name = String::from_utf8_lossy(&cd[header_end..name_end]).into_owned();
+        pos = next_pos;
         if !safe_archive_name(&name) {
             return Err(format!("unsafe adapter archive path: {name:?}"));
         }
@@ -511,6 +597,9 @@ fn install_binary(version: &str) -> Result<String, String> {
         let expected = parse_checksums(&sums)
             .remove(&name)
             .ok_or_else(|| format!("{name} not listed in checksums.txt"))?;
+        if !is_single_segment_asset_name(&name) {
+            return Err(format!("unsafe release asset name: {name:?}"));
+        }
         let archive = tmpdir.join(&name);
         log::info(&format!("[Adapter] downloading {name} ({tag})"));
         let response = gh_get(&url, GH_ARCHIVE_TIMEOUT)?;
@@ -596,12 +685,7 @@ fn write_config(policy: &Map<String, Value>) -> Result<PathBuf, String> {
         &policy_text(policy, "api_key"),
         &auth_dir.to_string_lossy().replace('\\', "/"),
     );
-    fs::write(&config, content).map_err(|e| e.to_string())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&config, fs::Permissions::from_mode(0o600));
-    }
+    crate::config::write_atomic(&config, content.as_bytes()).map_err(|e| e.to_string())?;
     Ok(config)
 }
 
@@ -1296,5 +1380,209 @@ mod tests {
         assert!(extract_binary(&archive, &dest)
             .unwrap_err()
             .contains("unsafe"));
+    }
+
+    #[test]
+    fn asset_for_rejects_non_single_segment_names() {
+        assert!(is_single_segment_asset_name(
+            "CLIProxyAPI_1.0_linux_amd64.tar.gz"
+        ));
+        for bad in ["", ".", "..", "a/b", "a\\b", "a\0b", "C:a"] {
+            assert!(!is_single_segment_asset_name(bad), "{bad:?}");
+        }
+        for bad in [
+            "../../evil_linux_amd64.tar.gz",
+            "sub/evil_linux_amd64.tar.gz",
+            "sub\\evil_linux_amd64.tar.gz",
+            "evil\0_linux_amd64.tar.gz",
+            "/evil_linux_amd64.tar.gz",
+        ] {
+            let assets =
+                vec![json!({"name": bad, "browser_download_url": "https://example.test/x"})];
+            assert!(
+                asset_for("linux", "x86_64", &assets).is_err(),
+                "expected rejection for asset name {bad:?}"
+            );
+        }
+        let win_assets = vec![json!({
+            "name": "C:evil_windows_amd64.zip",
+            "browser_download_url": "https://example.test/x"
+        })];
+        assert!(asset_for("windows", "x86_64", &win_assets).is_err());
+    }
+
+    #[test]
+    fn tar_extract_rejects_oversized_decompressed_stream() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("bomb_linux_amd64.tar.gz");
+        let dest = dir.path().join("dest");
+        fs::create_dir_all(&dest).unwrap();
+        let existing = dest.join(binary_name());
+        fs::write(&existing, b"keep-existing").unwrap();
+
+        let file = File::create(&archive).unwrap();
+        let encoder = flate2::write::GzEncoder::new(file, flate2::Compression::fast());
+        let mut builder = tar::Builder::new(encoder);
+
+        let padding_len = MAX_ADAPTER_DOWNLOAD_BYTES + 1024;
+        let mut pad_header = tar::Header::new_gnu();
+        pad_header.set_entry_type(tar::EntryType::Regular);
+        pad_header.set_size(padding_len);
+        pad_header.set_mode(0o644);
+        pad_header.set_cksum();
+        builder
+            .append_data(
+                &mut pad_header,
+                "padding.bin",
+                std::io::repeat(0).take(padding_len),
+            )
+            .unwrap();
+
+        let mut bin_header = tar::Header::new_gnu();
+        bin_header.set_entry_type(tar::EntryType::Regular);
+        bin_header.set_size(2);
+        bin_header.set_mode(0o755);
+        bin_header.set_cksum();
+        builder
+            .append_data(&mut bin_header, "cliproxyapi", &b"ok"[..])
+            .unwrap();
+        builder.into_inner().unwrap().finish().unwrap();
+
+        let err = extract_binary(&archive, &dest)
+            .expect_err("oversized gzip-tar stream must be rejected");
+        assert!(!err.is_empty());
+        assert_eq!(fs::read(&existing).unwrap(), b"keep-existing");
+    }
+
+    #[test]
+    fn zip_extract_rejects_malformed_eocd_multidisk_zip64_cd_size_and_oob() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("a_windows_amd64.zip");
+        let dest = dir.path().join("dest");
+        let crc = crc32fast::hash(b"exe");
+        let base = zip_stored("cliproxyapi.exe", b"exe", 0o100755, crc);
+        let eocd = base.len() - 22;
+        let cd_size = u32::from_le_bytes(base[eocd + 12..eocd + 16].try_into().unwrap());
+        let cd_offset = u32::from_le_bytes(base[eocd + 16..eocd + 20].try_into().unwrap()) as usize;
+
+        let check_err = |label: &str, bytes: &[u8]| {
+            fs::write(&archive, bytes).unwrap();
+            assert!(
+                extract_binary(&archive, &dest).is_err(),
+                "expected zip rejection for {label}"
+            );
+        };
+
+        // Multi-disk: disk != 0, cd_disk != 0, disk_entries != total.
+        let mut disk = base.clone();
+        disk[eocd + 4..eocd + 6].copy_from_slice(&1u16.to_le_bytes());
+        check_err("disk != 0", &disk);
+
+        let mut cd_disk = base.clone();
+        cd_disk[eocd + 6..eocd + 8].copy_from_slice(&1u16.to_le_bytes());
+        check_err("cd_disk != 0", &cd_disk);
+
+        let mut disk_entries = base.clone();
+        disk_entries[eocd + 8..eocd + 10].copy_from_slice(&0u16.to_le_bytes());
+        check_err("disk_entries != total", &disk_entries);
+
+        // Zip64 sentinel in cd_size.
+        let mut zip64_cd = base.clone();
+        zip64_cd[eocd + 12..eocd + 16].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        check_err("cd_size == 0xFFFF_FFFF", &zip64_cd);
+
+        // Out-of-bounds cd_offset + cd_size > len and overlapping EOCD.
+        let mut oob_len = base.clone();
+        oob_len[eocd + 12..eocd + 16].copy_from_slice(&((base.len() as u32) + 100).to_le_bytes());
+        check_err("cd_offset + cd_size > len", &oob_len);
+
+        let mut overlap_eocd = base.clone();
+        overlap_eocd[eocd + 12..eocd + 16].copy_from_slice(&(cd_size + 1).to_le_bytes());
+        check_err("cd overlaps EOCD", &overlap_eocd);
+
+        // EOCD comment_len mismatch and trailing garbage.
+        let mut bad_comment = base.clone();
+        bad_comment[eocd + 20..eocd + 22].copy_from_slice(&5u16.to_le_bytes());
+        check_err("EOCD comment_len mismatch", &bad_comment);
+
+        let mut trailing = base.clone();
+        trailing.extend_from_slice(b"junk");
+        check_err("trailing garbage after EOCD", &trailing);
+
+        // CD entry extra_len overflows cd.len() on the last entry.
+        let mut bad_extra = base.clone();
+        bad_extra[cd_offset + 30..cd_offset + 32].copy_from_slice(&500u16.to_le_bytes());
+        check_err("CD entry extra_len past cd.len()", &bad_extra);
+
+        // Valid EOCD comment containing a decoy PK\x05\x06 whose comment_len does not reach EOF.
+        let mut with_decoy_comment = base;
+        with_decoy_comment[eocd + 20..eocd + 22].copy_from_slice(&23u16.to_le_bytes());
+        with_decoy_comment.extend_from_slice(b"PK\x05\x06");
+        with_decoy_comment.extend_from_slice(&[0u8; 18]);
+        with_decoy_comment.push(b'!');
+        fs::write(&archive, &with_decoy_comment).unwrap();
+        let installed = extract_binary(&archive, &dest).unwrap();
+        assert_eq!(fs::read(&installed).unwrap(), b"exe");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_config_is_atomic_and_mode_0600() {
+        use std::os::unix::fs::PermissionsExt;
+
+        const ISOLATED: &str = "TOFU_NODE_TEST_ISOLATED_ADAPTER_CONFIG";
+        if std::env::var_os(ISOLATED).is_none() {
+            let dir = tempfile::tempdir().unwrap();
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "commands::adapter::tests::write_config_is_atomic_and_mode_0600",
+                ])
+                .env(ISOLATED, "1")
+                .env("TOFU_DESKTOP_CONFIG", dir.path().join("node.json"))
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{result:?}");
+            assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
+            return;
+        }
+
+        let root = adapter_root();
+        let config_path = root.join("config.yaml");
+        let outside = root.join("outside.yaml");
+        fs::write(&outside, "keep-me").unwrap();
+        std::os::unix::fs::symlink(&outside, &config_path).unwrap();
+
+        let mut policy = Map::new();
+        policy.insert("port".into(), json!(8317));
+        policy.insert("mgmt_secret".into(), json!("sec-1"));
+        policy.insert("api_key".into(), json!("key-1"));
+        let written = write_config(&policy).unwrap();
+        assert_eq!(written, config_path);
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "keep-me");
+        let meta = fs::symlink_metadata(&written).unwrap();
+        assert!(meta.file_type().is_file());
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+
+        fs::set_permissions(&written, fs::Permissions::from_mode(0o644)).unwrap();
+        let old_link = root.join("old-config.yaml");
+        fs::hard_link(&written, &old_link).unwrap();
+
+        policy.insert("api_key".into(), json!("key-2"));
+        write_config(&policy).unwrap();
+        assert!(fs::read_to_string(&old_link).unwrap().contains("key-1"));
+        assert!(!fs::read_to_string(&old_link).unwrap().contains("key-2"));
+        let new_content = fs::read_to_string(&written).unwrap();
+        assert!(new_content.contains("key-2"));
+        assert_eq!(
+            fs::symlink_metadata(&written).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let leftovers: Vec<_> = fs::read_dir(&root)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
     }
 }

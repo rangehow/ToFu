@@ -27,7 +27,8 @@
 //! - Saves owner-scoped assets to disk and records spend in `ledger.jsonl`.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::io::{Read as _, Write as _};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -2921,10 +2922,235 @@ pub(crate) async fn try_execute_legacy_image_generate(
     )
 }
 
+fn reject_symlink_ancestors(path: &Path) -> Result<(), String> {
+    let mut prefix = PathBuf::new();
+    for comp in path.components() {
+        prefix.push(comp.as_os_str());
+        if !matches!(comp, Component::Normal(_)) {
+            continue;
+        }
+        match std::fs::symlink_metadata(&prefix) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(format!(
+                    "refusing to traverse symlink '{}'",
+                    prefix.display()
+                ));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(e) => {
+                return Err(format!(
+                    "failed to inspect path '{}': {e}",
+                    prefix.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn ensure_dir_no_symlinks(dir: &Path) -> Result<(), String> {
+    if dir.as_os_str().is_empty() {
+        return Ok(());
+    }
+    let mut prefix = PathBuf::new();
+    for comp in dir.components() {
+        prefix.push(comp.as_os_str());
+        if !matches!(comp, Component::Normal(_)) {
+            continue;
+        }
+        match std::fs::symlink_metadata(&prefix) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "refusing to traverse symlink directory '{}'",
+                        prefix.display()
+                    ));
+                }
+                if !meta.file_type().is_dir() {
+                    return Err(format!(
+                        "expected directory, found non-directory '{}'",
+                        prefix.display()
+                    ));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                match std::fs::create_dir(&prefix) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                        let meta = std::fs::symlink_metadata(&prefix).map_err(|se| {
+                            format!("failed to inspect directory '{}': {se}", prefix.display())
+                        })?;
+                        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                            return Err(format!(
+                                "refusing to use non-directory or symlink '{}'",
+                                prefix.display()
+                            ));
+                        }
+                    }
+                    Err(err) => {
+                        return Err(format!(
+                            "failed to create directory '{}': {err}",
+                            prefix.display()
+                        ));
+                    }
+                }
+            }
+            Err(e) => {
+                return Err(format!(
+                    "failed to inspect directory '{}': {e}",
+                    prefix.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn reject_symlink_destination(path: &Path) -> Result<(), String> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        reject_symlink_ancestors(parent)?;
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "refusing to write through symlink '{}'",
+                    path.display()
+                ));
+            }
+            if !meta.file_type().is_file() {
+                return Err(format!(
+                    "refusing to overwrite non-regular file '{}'",
+                    path.display()
+                ));
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!(
+            "failed to inspect destination '{}': {e}",
+            path.display()
+        )),
+    }
+}
+
+fn write_file_no_symlinks(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        ensure_dir_no_symlinks(parent)?;
+    }
+    reject_symlink_destination(path)?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use rustix::fs::OFlags;
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32);
+    }
+    let mut file = opts.open(path).map_err(|e| {
+        #[cfg(unix)]
+        if e.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) {
+            return format!("refusing to write through symlink '{}'", path.display());
+        }
+        format!("failed to open '{}' for writing: {e}", path.display())
+    })?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("failed to inspect '{}': {e}", path.display()))?;
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "refusing to write to non-regular file '{}'",
+            path.display()
+        ));
+    }
+    if meta.len() > 0 {
+        file.set_len(0)
+            .map_err(|e| format!("failed to truncate '{}': {e}", path.display()))?;
+    }
+    file.write_all(bytes)
+        .map_err(|e| format!("failed to write '{}': {e}", path.display()))?;
+    Ok(())
+}
+
 /// Read a local workspace image file into a data URI for unified adapter input.
 fn local_image_file_to_data_uri(path: &Path) -> Result<String, String> {
-    let bytes = std::fs::read(path)
+    local_image_file_to_data_uri_with_limit(path, MAX_MEDIA_ASSET_BYTES)
+}
+
+fn local_image_file_to_data_uri_with_limit(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<String, String> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        reject_symlink_ancestors(parent)?;
+    }
+    let lmeta = std::fs::symlink_metadata(path)
         .map_err(|e| format!("failed to read media input '{}': {e}", path.display()))?;
+    if lmeta.file_type().is_symlink() {
+        return Err(format!(
+            "media input must not be a symlink: {}",
+            path.display()
+        ));
+    }
+    if !lmeta.file_type().is_file() {
+        return Err(format!(
+            "media input must be a regular file: {}",
+            path.display()
+        ));
+    }
+    let limit = max_bytes as u64;
+    if lmeta.len() > limit {
+        return Err(format!(
+            "media input '{}' exceeds maximum size of {} bytes (got {} bytes)",
+            path.display(),
+            max_bytes,
+            lmeta.len()
+        ));
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use rustix::fs::OFlags;
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32);
+    }
+    let file = opts.open(path).map_err(|e| {
+        #[cfg(unix)]
+        if e.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) {
+            return format!("media input must not be a symlink: {}", path.display());
+        }
+        format!("failed to read media input '{}': {e}", path.display())
+    })?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("failed to inspect media input '{}': {e}", path.display()))?;
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "media input must be a regular file: {}",
+            path.display()
+        ));
+    }
+    if meta.len() > limit {
+        return Err(format!(
+            "media input '{}' exceeds maximum size of {} bytes (got {} bytes)",
+            path.display(),
+            max_bytes,
+            meta.len()
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("failed to read media input '{}': {e}", path.display()))?;
+    if bytes.len() > max_bytes {
+        return Err(format!(
+            "media input '{}' exceeds maximum size of {} bytes",
+            path.display(),
+            max_bytes
+        ));
+    }
     let (mime, _) = sniff_media_mime_ext(&bytes, MediaModality::Image, None);
     Ok(format!("data:{mime};base64,{}", STANDARD.encode(&bytes)))
 }
@@ -3187,11 +3413,39 @@ async fn execute_tool_speech_generation(
     );
     let out_dir = out_path
         .parent()
+        .filter(|p| !p.as_os_str().is_empty())
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
-    std::fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
     let cache_dir = out_dir.join(".tts_cache");
-    std::fs::create_dir_all(&cache_dir).map_err(|e| e.to_string())?;
+    let srt_path = args
+        .get("srt_path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| out_path.with_extension("srt"));
+    let vtt_path = args
+        .get("vtt_path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| out_path.with_extension("vtt"));
+    let out_dir_for_create = out_dir.clone();
+    let cache_dir_for_create = cache_dir.clone();
+    let out_path_for_check = out_path.clone();
+    let srt_for_check = srt_path.clone();
+    let vtt_for_check = vtt_path.clone();
+    crate::spawn_blocking(move || -> Result<(), String> {
+        ensure_dir_no_symlinks(&out_dir_for_create)?;
+        ensure_dir_no_symlinks(&cache_dir_for_create)?;
+        reject_symlink_destination(&out_path_for_check)?;
+        reject_symlink_destination(&srt_for_check)?;
+        reject_symlink_destination(&vtt_for_check)?;
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("failed to join speech output directory setup: {e}"))??;
 
     let mut stitched_inputs: Vec<NarrationSegmentInput> = Vec::with_capacity(seg_reqs.len());
     let mut cache_hits = 0usize;
@@ -3216,12 +3470,35 @@ async fn execute_tool_speech_generation(
 
         let cached_wav = cache_dir.join(format!("{key}.wav"));
         let cached_mp3 = cache_dir.join(format!("{key}.mp3"));
-        let seg_path = if cached_wav.is_file() {
+        let cached_path = crate::spawn_blocking(move || -> Result<Option<PathBuf>, String> {
+            for candidate in [cached_wav, cached_mp3] {
+                match std::fs::symlink_metadata(&candidate) {
+                    Ok(meta) if meta.file_type().is_file() && !meta.file_type().is_symlink() => {
+                        return Ok(Some(candidate));
+                    }
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        return Err(format!(
+                            "refusing to read symlinked speech cache file '{}'",
+                            candidate.display()
+                        ));
+                    }
+                    Ok(_) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        return Err(format!(
+                            "failed to inspect speech cache file '{}': {e}",
+                            candidate.display()
+                        ));
+                    }
+                }
+            }
+            Ok(None)
+        })
+        .await
+        .map_err(|e| format!("failed to join speech cache lookup: {e}"))??;
+        let seg_path = if let Some(cached) = cached_path {
             cache_hits += 1;
-            cached_wav
-        } else if cached_mp3.is_file() {
-            cache_hits += 1;
-            cached_mp3
+            cached
         } else {
             let mut params = Map::new();
             if !seg.voice.is_empty() {
@@ -3259,7 +3536,10 @@ async fn execute_tool_speech_generation(
             );
             let ext = ext_with_dot.trim_start_matches('.');
             let target = cache_dir.join(format!("{key}.{ext}"));
-            std::fs::write(&target, &bytes).map_err(|e| e.to_string())?;
+            let target_for_write = target.clone();
+            crate::spawn_blocking(move || write_file_no_symlinks(&target_for_write, &bytes))
+                .await
+                .map_err(|e| format!("failed to join speech cache write: {e}"))??;
             last_job = Some(settled);
             target
         };
@@ -3272,22 +3552,12 @@ async fn execute_tool_speech_generation(
         });
     }
 
-    let srt_path = args
-        .get("srt_path")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| out_path.with_extension("srt"));
-    let vtt_path = args
-        .get("vtt_path")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| out_path.with_extension("vtt"));
-    let ffmpeg = resolve_binary(None, "TOFU_FFMPEG_PATH", "ffmpeg");
-
     let out_path_clone = out_path.clone();
-    let mut receipt = crate::spawn_blocking(move || {
+    let mut receipt = crate::spawn_blocking(move || -> Result<Value, String> {
+        reject_symlink_destination(&out_path_clone)?;
+        reject_symlink_destination(&srt_path)?;
+        reject_symlink_destination(&vtt_path)?;
+        let ffmpeg = resolve_binary(None, "TOFU_FFMPEG_PATH", "ffmpeg");
         stitch_narration_segments(
             &stitched_inputs,
             &out_path_clone,
@@ -3295,10 +3565,10 @@ async fn execute_tool_speech_generation(
             Some(&vtt_path),
             ffmpeg.as_deref(),
         )
+        .map_err(|e| format!("failed to stitch synthesized narration segments: {e}"))
     })
     .await
-    .map_err(|e| format!("failed to join narration stitching: {e}"))?
-    .map_err(|e| format!("failed to stitch synthesized narration segments: {e}"))?;
+    .map_err(|e| format!("failed to join narration stitching: {e}"))??;
 
     if let Some(obj) = receipt.as_object_mut() {
         obj.insert(
@@ -3398,24 +3668,47 @@ pub async fn execute_tool_media_generation(
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
 
-    let mut input_refs = Vec::new();
+    let mut raw_inputs: Vec<(MediaInputRole, String)> = Vec::new();
     let has_first_frame = args
         .get("first_frame_path")
         .and_then(Value::as_str)
         .is_some_and(|s| !s.trim().is_empty());
     if let Some(ff) = args.get("first_frame_path").and_then(Value::as_str) {
-        push_tool_media_input_ref(&mut input_refs, MediaInputRole::FirstFrame, ff)?;
+        raw_inputs.push((MediaInputRole::FirstFrame, ff.to_owned()));
     }
     if let Some(lf) = args.get("last_frame_path").and_then(Value::as_str) {
-        push_tool_media_input_ref(&mut input_refs, MediaInputRole::LastFrame, lf)?;
+        raw_inputs.push((MediaInputRole::LastFrame, lf.to_owned()));
     }
     if let Some(refs) = args.get("reference_images").and_then(Value::as_array) {
         for r in refs {
             if let Some(raw) = r.as_str() {
-                push_tool_media_input_ref(&mut input_refs, MediaInputRole::ReferenceImage, raw)?;
+                raw_inputs.push((MediaInputRole::ReferenceImage, raw.to_owned()));
             }
         }
     }
+    let out_path = args
+        .get("output_path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let out_path_for_check = out_path.clone();
+    let input_refs = if raw_inputs.is_empty() && out_path_for_check.is_none() {
+        Vec::new()
+    } else {
+        crate::spawn_blocking(move || -> Result<Vec<MediaInputRef>, String> {
+            if let Some(ref dest) = out_path_for_check {
+                reject_symlink_destination(dest)?;
+            }
+            let mut refs = Vec::with_capacity(raw_inputs.len());
+            for (role, raw) in raw_inputs {
+                push_tool_media_input_ref(&mut refs, role, &raw)?;
+            }
+            Ok(refs)
+        })
+        .await
+        .map_err(|e| format!("failed to join media input preparation: {e}"))??
+    };
 
     let mut params = Map::new();
     for key in [
@@ -3466,24 +3759,21 @@ pub async fn execute_tool_media_generation(
         run_unified_generation_and_wait(routes, owner_user_id, tenant_id, req).await?;
     let first = &settled.assets[0];
 
-    let output_path_str = if let Some(out_str) = args
-        .get("output_path")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let out_path = PathBuf::from(out_str);
-        if let Some(parent) = out_path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("failed to create output directory for {tool_name}: {e}"))?;
-        }
-        std::fs::write(&out_path, &bytes).map_err(|e| {
-            format!(
-                "failed to write {tool_name} output '{}': {e}",
-                out_path.display()
-            )
-        })?;
-        Some(out_path.to_string_lossy().into_owned())
+    let byte_len = bytes.len();
+    let output_path_str = if let Some(out_path) = out_path {
+        let out_path_display = out_path.to_string_lossy().into_owned();
+        let tool_label = tool_name.to_owned();
+        crate::spawn_blocking(move || {
+            write_file_no_symlinks(&out_path, &bytes).map_err(|e| {
+                format!(
+                    "failed to write {tool_label} output '{}': {e}",
+                    out_path.display()
+                )
+            })
+        })
+        .await
+        .map_err(|e| format!("failed to join {tool_name} output write: {e}"))??;
+        Some(out_path_display)
     } else {
         None
     };
@@ -3494,7 +3784,7 @@ pub async fn execute_tool_media_generation(
     receipt.insert("provider".into(), json!(settled.provider_id));
     receipt.insert("model".into(), json!(settled.model_id));
     receipt.insert("wire_model".into(), json!(settled.wire_model_id));
-    receipt.insert("bytes".into(), json!(bytes.len()));
+    receipt.insert("bytes".into(), json!(byte_len));
     receipt.insert("mime".into(), json!(first.mime_type));
     receipt.insert("prompt".into(), json!(prompt));
     receipt.insert("request_id".into(), json!(settled.provider_task_id));
@@ -5581,6 +5871,131 @@ mod tests {
             primary_hits.load(Ordering::SeqCst),
             before_primary,
             "exhausted primary in SupplyHealthLedger must not be attempted before healthy overflow"
+        );
+    }
+
+    #[test]
+    fn local_image_file_to_data_uri_rejects_symlink_directory_and_oversized_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let regular = tmp.path().join("ok.png");
+        std::fs::write(&regular, b"\x89PNG\r\n\x1a\n12345678").unwrap();
+        let dir = tmp.path().join("dir");
+        std::fs::create_dir(&dir).unwrap();
+
+        assert!(local_image_file_to_data_uri(&regular)
+            .unwrap()
+            .starts_with("data:"));
+        let dir_err = local_image_file_to_data_uri(&dir).expect_err("directory must be rejected");
+        assert!(
+            dir_err.contains("regular file"),
+            "unexpected directory error: {dir_err}"
+        );
+
+        #[cfg(unix)]
+        {
+            let link = tmp.path().join("link.png");
+            std::os::unix::fs::symlink(&regular, &link).unwrap();
+            let err = local_image_file_to_data_uri(&link).expect_err("symlink must be rejected");
+            assert!(err.contains("symlink"), "unexpected symlink error: {err}");
+        }
+
+        let err = local_image_file_to_data_uri_with_limit(&regular, 8)
+            .expect_err("oversized file must be rejected");
+        assert!(err.contains("exceeds"), "unexpected size error: {err}");
+
+        let sparse = tmp.path().join("sparse.png");
+        let sparse_file = std::fs::File::create(&sparse).unwrap();
+        sparse_file
+            .set_len((MAX_MEDIA_ASSET_BYTES + 1) as u64)
+            .unwrap();
+        drop(sparse_file);
+        let sparse_err = local_image_file_to_data_uri(&sparse)
+            .expect_err("file above MAX_MEDIA_ASSET_BYTES must be rejected");
+        assert!(
+            sparse_err.contains("exceeds"),
+            "unexpected sparse error: {sparse_err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn tool_media_fs_helpers_reject_symlink_ancestors_and_destinations() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let target_file = outside.path().join("secret.bin");
+        std::fs::write(&target_file, b"keep-me").unwrap();
+
+        let nested = tmp.path().join("a").join("b").join("out.bin");
+        write_file_no_symlinks(&nested, b"first").unwrap();
+        assert_eq!(std::fs::read(&nested).unwrap(), b"first");
+        write_file_no_symlinks(&nested, b"second").unwrap();
+        assert_eq!(std::fs::read(&nested).unwrap(), b"second");
+
+        let file_link = tmp.path().join("link.bin");
+        std::os::unix::fs::symlink(&target_file, &file_link).unwrap();
+        let err = write_file_no_symlinks(&file_link, b"overwrite").unwrap_err();
+        assert!(err.contains("symlink"), "unexpected error: {err}");
+        assert_eq!(std::fs::read(&target_file).unwrap(), b"keep-me");
+
+        let dangling_target = outside.path().join("created.bin");
+        let dangling_link = tmp.path().join("dangling.bin");
+        std::os::unix::fs::symlink(&dangling_target, &dangling_link).unwrap();
+        let err = write_file_no_symlinks(&dangling_link, b"nope").unwrap_err();
+        assert!(err.contains("symlink"), "unexpected error: {err}");
+        assert!(!dangling_target.exists());
+
+        let dir_link = tmp.path().join("dir_link");
+        std::os::unix::fs::symlink(outside.path(), &dir_link).unwrap();
+        let via_dir_link = dir_link.join("sub").join("out.bin");
+        let err = write_file_no_symlinks(&via_dir_link, b"nope").unwrap_err();
+        assert!(err.contains("symlink"), "unexpected error: {err}");
+        assert!(!outside.path().join("sub").exists());
+
+        let store = Arc::new(FakeRoutingStore { doc: json!({}) });
+        let routes = NativeRoutes::with_store(store).with_data_dir(tmp.path());
+        let img_err = execute_tool_media_generation(
+            &routes,
+            1,
+            "default",
+            "generate_image",
+            &json!({
+                "prompt": "test",
+                "output_path": file_link.to_string_lossy()
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert!(img_err.contains("symlink"), "unexpected error: {img_err}");
+
+        let ref_err = execute_tool_media_generation(
+            &routes,
+            1,
+            "default",
+            "generate_image",
+            &json!({
+                "prompt": "test",
+                "reference_images": [file_link.to_string_lossy()]
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert!(ref_err.contains("symlink"), "unexpected error: {ref_err}");
+
+        let speech_err = execute_tool_media_generation(
+            &routes,
+            1,
+            "default",
+            "generate_speech",
+            &json!({
+                "text": "hello",
+                "output_path": via_dir_link.to_string_lossy()
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            speech_err.contains("symlink"),
+            "unexpected error: {speech_err}"
         );
     }
 }

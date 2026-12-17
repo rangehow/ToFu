@@ -991,14 +991,25 @@ pub(super) enum ExternalRunOutcome {
 }
 
 fn worktree_porcelain_status(cwd: &str) -> String {
+    worktree_porcelain_status_with(
+        "git",
+        cwd,
+        crate::engine::tools::domain_cli::DEFAULT_DOMAIN_CLI_TIMEOUT,
+    )
+}
+
+fn worktree_porcelain_status_with(program: &str, cwd: &str, timeout: Duration) -> String {
     if cwd.trim().is_empty() || !Path::new(cwd).is_dir() {
         return String::new();
     }
-    let Ok(output) = std::process::Command::new("git")
-        .args(["status", "--porcelain"])
-        .current_dir(cwd)
-        .output()
-    else {
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(["status", "--porcelain"]).current_dir(cwd);
+    let Ok(output) = super::trading_replay::run_bounded_command(
+        &mut cmd,
+        timeout,
+        crate::engine::tools::command_background::PIPE_CAPTURE_MAX_BYTES,
+        "antigravity::git_status",
+    ) else {
         return String::new();
     };
     if !output.status.success() {
@@ -2001,5 +2012,59 @@ printf '{{"type":"result","subtype":"success","is_error":false,"session_id":"%s"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worktree_porcelain_status_times_out_hanging_stub() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("git-hang.pid");
+        let stub = dir.path().join("hang-git.sh");
+        let content = format!(
+            "#!/bin/sh\necho $$ > '{}'\nexec sleep 30\n",
+            pid_file.display()
+        );
+        let mut writer = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                r#"tmp="$1.tmp.$$"; cat > "$tmp" && chmod 755 "$tmp" && mv -f "$tmp" "$1""#,
+                "_",
+                stub.to_str().unwrap(),
+            ])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        writer
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(content.as_bytes())
+            .unwrap();
+        assert!(writer.wait().unwrap().success());
+
+        let cwd = dir.path().to_str().unwrap().to_owned();
+        let program = stub.to_str().unwrap().to_owned();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let handle = thread::spawn(move || {
+            let _ = tx.send(worktree_porcelain_status_with(
+                &program,
+                &cwd,
+                Duration::from_millis(150),
+            ));
+        });
+        let outcome = rx.recv_timeout(Duration::from_secs(2));
+        if outcome.is_err() {
+            if let Ok(pid) = fs::read_to_string(&pid_file) {
+                let _ = std::process::Command::new("kill")
+                    .args(["-9", pid.trim()])
+                    .status();
+            }
+            let _ = handle.join();
+            panic!("worktree_porcelain_status_with did not time out hanging stub promptly");
+        }
+        let _ = handle.join();
+        assert_eq!(outcome.unwrap(), "");
     }
 }

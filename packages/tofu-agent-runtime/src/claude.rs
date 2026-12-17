@@ -221,6 +221,10 @@ impl ClaudeRuntime {
     /// Passive probe: resolves the executable and runs `claude --version`
     /// without opening a session, loading MCP servers, or triggering login.
     pub fn probe(&self) -> RuntimeProbe {
+        self.probe_with_timeout(crate::acp::ACP_CONNECT_LIVENESS_DEADLINE)
+    }
+
+    fn probe_with_timeout(&self, timeout: std::time::Duration) -> RuntimeProbe {
         let mut env = self.child_environment();
         let Some(executable) = resolve_cli_executable(&self.binding.executable, "claude", &env)
         else {
@@ -235,22 +239,23 @@ impl ClaudeRuntime {
         };
         ensure_executable_dir_in_path(&executable, &mut env);
         let mut command = Command::new(&executable);
-        command
-            .arg("--version")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .env_clear()
-            .envs(&env);
-        let Ok(output) = command.output() else {
-            return RuntimeProbe {
-                state: "unavailable".to_string(),
-                driver: DRIVER.to_string(),
-                capabilities: Some(self.capabilities()),
-                models: Vec::new(),
-                account: BTreeMap::new(),
-                issue: "claude_version_failed".to_string(),
-            };
+        command.arg("--version").env_clear().envs(&env);
+        let output = match run_bounded_version_probe(&mut command, timeout) {
+            Ok(output) => output,
+            Err(err) => {
+                let issue = match err {
+                    VersionProbeError::SpawnFailed => "claude_version_failed",
+                    VersionProbeError::TimedOut => "claude_version_timeout",
+                };
+                return RuntimeProbe {
+                    state: "unavailable".to_string(),
+                    driver: DRIVER.to_string(),
+                    capabilities: Some(self.capabilities()),
+                    models: Vec::new(),
+                    account: BTreeMap::new(),
+                    issue: issue.to_string(),
+                };
+            }
         };
         if !output.status.success() {
             return RuntimeProbe {
@@ -766,6 +771,111 @@ fn resolve_cwd(binding: &RuntimeBinding, request: &TurnRequest) -> Result<PathBu
     Ok(candidate)
 }
 
+enum VersionProbeError {
+    SpawnFailed,
+    TimedOut,
+}
+
+fn read_stdout_bounded_and_drain<R: Read>(mut reader: R, max_bytes: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                let remaining = max_bytes.saturating_sub(out.len());
+                if remaining > 0 {
+                    out.extend_from_slice(&buf[..n.min(remaining)]);
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    out
+}
+
+fn run_bounded_version_probe(
+    command: &mut Command,
+    timeout: std::time::Duration,
+) -> Result<std::process::Output, VersionProbeError> {
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    // Mirrors `crate::process::TERMINATE_POLL` (module-private in `process.rs`).
+    const EXIT_POLL: Duration = Duration::from_millis(10);
+
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let child = command
+        .spawn()
+        .map_err(|_| VersionProbeError::SpawnFailed)?;
+    let mut guard = ChildGroupGuard::new(child);
+    let stdout = guard
+        .child_mut()
+        .and_then(|c| c.stdout.take())
+        .ok_or(VersionProbeError::SpawnFailed)?;
+    let (tx, rx) = mpsc::sync_channel(1);
+    let reader = std::thread::spawn(move || {
+        let _ = tx.send(read_stdout_bounded_and_drain(
+            stdout,
+            DEFAULT_MAX_LINE_BYTES,
+        ));
+    });
+    let deadline = Instant::now() + timeout;
+    let stdout_bytes = match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(bytes) => {
+            let _ = reader.join();
+            bytes
+        }
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            // Terminate the process group and detach the reader so a descendant
+            // that escaped the group cannot block cleanup on an open pipe.
+            drop(guard);
+            drop(reader);
+            return Err(VersionProbeError::TimedOut);
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            drop(guard);
+            let _ = reader.join();
+            return Err(VersionProbeError::SpawnFailed);
+        }
+    };
+    let status = loop {
+        let Some(child) = guard.child_mut() else {
+            return Err(VersionProbeError::SpawnFailed);
+        };
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    drop(guard);
+                    return Err(VersionProbeError::TimedOut);
+                }
+                std::thread::sleep(remaining.min(EXIT_POLL));
+            }
+            Err(_) => {
+                drop(guard);
+                return Err(VersionProbeError::SpawnFailed);
+            }
+        }
+    };
+    let _ = guard.into_inner();
+    Ok(std::process::Output {
+        status,
+        stdout: stdout_bytes,
+        stderr: Vec::new(),
+    })
+}
+
 fn read_bounded_ndjson_line(
     reader: &mut BufReader<std::process::ChildStdout>,
     max: usize,
@@ -1164,5 +1274,63 @@ echo '{{"type":"result","subtype":"success","is_error":false,"session_id":"cl-st
         }
         // SAFETY: signal 0 probes existence only.
         assert_ne!(unsafe { libc::kill(grandchild_pid, 0) }, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_times_out_hanging_stub_and_reads_fast_stub() {
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let fast = write_fixture_script(dir.path(), "echo '1.2.3 (Claude Code)'");
+        let fast_binding = RuntimeBinding {
+            runtime_instance_id: "claude-probe-fast".to_string(),
+            driver: DRIVER.to_string(),
+            environment_id: "local".to_string(),
+            executable: fast.to_string_lossy().into_owned(),
+            cwd: dir.path().to_string_lossy().into_owned(),
+            model_provider: "anthropic".to_string(),
+            options: BTreeMap::new(),
+        };
+        let fast_rt = ClaudeRuntime::new(fast_binding).unwrap();
+        let fast_probe = fast_rt.probe_with_timeout(Duration::from_secs(5));
+        assert_eq!(fast_probe.state, "ready");
+        assert_eq!(
+            fast_probe.account.get("cli_version"),
+            Some(&json!("1.2.3 (Claude Code)"))
+        );
+
+        let hang_dir = tempfile::tempdir().unwrap();
+        let pid_file = hang_dir.path().join("claude-hang.pid");
+        let hang = write_fixture_script(
+            hang_dir.path(),
+            &format!("echo $$ > '{}'\nexec sleep 30", pid_file.display()),
+        );
+        let hang_binding = RuntimeBinding {
+            runtime_instance_id: "claude-probe-hang".to_string(),
+            driver: DRIVER.to_string(),
+            environment_id: "local".to_string(),
+            executable: hang.to_string_lossy().into_owned(),
+            cwd: hang_dir.path().to_string_lossy().into_owned(),
+            model_provider: "anthropic".to_string(),
+            options: BTreeMap::new(),
+        };
+        let hang_rt = ClaudeRuntime::new(hang_binding).unwrap();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let handle = std::thread::spawn(move || {
+            let _ = tx.send(hang_rt.probe_with_timeout(Duration::from_millis(150)));
+        });
+        let outcome = rx.recv_timeout(Duration::from_secs(2));
+        if outcome.is_err() {
+            if let Ok(pid) = std::fs::read_to_string(&pid_file) {
+                let _ = Command::new("kill").args(["-9", pid.trim()]).status();
+            }
+            let _ = handle.join();
+            panic!("probe_with_timeout did not time out hanging stub promptly");
+        }
+        let _ = handle.join();
+        let probe = outcome.unwrap();
+        assert_eq!(probe.state, "unavailable");
+        assert_eq!(probe.issue, "claude_version_timeout");
     }
 }

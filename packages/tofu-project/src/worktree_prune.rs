@@ -221,6 +221,10 @@ fn read_small_regular_file(path: &Path, max_bytes: u64) -> Option<String> {
 /// Resolve the Git common directory (`<repo>/.git` or bare repo dir) from a
 /// linked worktree's `.git` `gitdir:` pointer file without spawning `git`.
 fn worktree_git_common_dir(wt_dir: &Path) -> Option<PathBuf> {
+    common_from_admin(&worktree_git_dir_from_file(wt_dir)?)
+}
+
+fn worktree_git_dir_from_file(wt_dir: &Path) -> Option<PathBuf> {
     let text = read_small_regular_file(&wt_dir.join(".git"), MAX_GIT_POINTER_BYTES)?;
     let raw_gitdir = text
         .lines()
@@ -235,6 +239,10 @@ fn worktree_git_common_dir(wt_dir: &Path) -> Option<PathBuf> {
     } else {
         canonicalize_lossy(&wt_dir.join(gitdir_path))
     };
+    Some(resolved_gitdir)
+}
+
+fn common_from_admin(resolved_gitdir: &Path) -> Option<PathBuf> {
     if let Some(common_raw) =
         read_small_regular_file(&resolved_gitdir.join("commondir"), MAX_GIT_POINTER_BYTES)
     {
@@ -832,7 +840,9 @@ fn active_cwd_reason(
 pub(crate) fn live_process_cwds() -> Result<Vec<PathBuf>, &'static str> {
     #[cfg(target_os = "linux")]
     {
-        let mut cwds = Vec::new();
+        // Sibling workers frequently share a checkout. Resolve each physical
+        // directory once within this probe, never across cleanup decisions.
+        let mut cwds = HashSet::new();
         let self_pid = std::process::id();
         let entries = fs::read_dir("/proc").map_err(|_| "active_process_probe_failed")?;
         for entry in entries.flatten() {
@@ -847,14 +857,13 @@ pub(crate) fn live_process_cwds() -> Result<Vec<PathBuf>, &'static str> {
                 continue;
             }
             if let Ok(target) = fs::read_link(entry.path().join("cwd")) {
-                let canon = canonicalize_lossy(&target);
-                if canon != target {
-                    cwds.push(target);
+                if !cwds.contains(&target) {
+                    cwds.insert(canonicalize_lossy(&target));
+                    cwds.insert(target);
                 }
-                cwds.push(canon);
             }
         }
-        Ok(cwds)
+        Ok(cwds.into_iter().collect())
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -968,6 +977,12 @@ fn resolve_worktree_git_dir(
     {
         return Err("git_dir_probe_failed");
     }
+    verify_worktree_backlink(wt_real, &git_dir_canon)?;
+    Ok(git_dir_canon)
+}
+
+fn verify_worktree_backlink(wt_real: &Path, git_dir_canon: &Path) -> Result<(), &'static str> {
+    let dot_git = wt_real.join(".git");
     let back_raw = read_small_regular_file(&git_dir_canon.join("gitdir"), MAX_GIT_POINTER_BYTES)
         .ok_or("git_dir_probe_failed")?;
     let back_trimmed = back_raw.trim();
@@ -985,7 +1000,66 @@ fn resolve_worktree_git_dir(
     if back_canon != dot_git_canon {
         return Err("git_dir_probe_failed");
     }
-    Ok(git_dir_canon)
+    Ok(())
+}
+
+/// Worker cleanup already knows one branch and one authorized parent. Check
+/// both directions of Git registration without scanning sibling worktrees.
+pub(crate) fn check_worker_checkout(
+    workspace: &Path,
+    root: &Path,
+    project: &Path,
+    common: &Path,
+    branch_ref: &str,
+    cwds: &[PathBuf],
+) -> Result<PathBuf, &'static str> {
+    if !fs::symlink_metadata(workspace).is_ok_and(|meta| meta.is_dir()) {
+        return Err("missing or linked worker path");
+    }
+    let real = fs::canonicalize(workspace).map_err(|_| "path_unreadable")?;
+    if real.parent() != Some(root)
+        || real == project
+        || real
+            .file_name()
+            .is_some_and(|n| n.as_encoded_bytes().starts_with(SPARE_PREFIX.as_bytes()))
+    {
+        return Err("outside managed worker root");
+    }
+    let admin = worktree_git_dir_from_file(&real).ok_or("git_dir_probe_failed")?;
+    if admin.parent() != Some(common.join("worktrees").as_path())
+        || common_from_admin(&admin).as_deref() != Some(common)
+    {
+        return Err("different worker repository");
+    }
+    verify_worktree_backlink(&real, &admin)?;
+    let head = read_small_regular_file(&admin.join("HEAD"), MAX_GIT_POINTER_BYTES)
+        .ok_or("missing_head")?;
+    if head.trim_end().strip_prefix("ref: ") != Some(branch_ref) {
+        return Err("worker branch changed");
+    }
+    if git_dir_is_locked(&admin)? || check_marker_exists(&admin.join("index.lock"))? {
+        return Err("locked");
+    }
+    // Git can retain REBASE_HEAD after a successful rebase --continue.
+    // HEAD is attached to the recorded branch above. Both active rebase
+    // backends have their own state directory, checked even for discard.
+    if git_dir_has_operation_state(&admin)? || check_marker_exists(&admin.join("sequencer"))? {
+        return Err("in_progress_git_operation");
+    }
+    if let Some(reason) = active_integration_lease_reason(common, workspace, Some(&real)) {
+        return Err(reason);
+    }
+
+    if let Some(reason) = active_cwd_reason(
+        None,
+        current_caller_cwd().as_deref(),
+        Ok(cwds),
+        workspace,
+        &real,
+    ) {
+        return Err(reason);
+    }
+    Ok(real)
 }
 
 fn git_dir_is_locked(git_dir: &Path) -> Result<bool, &'static str> {
@@ -994,9 +1068,12 @@ fn git_dir_is_locked(git_dir: &Path) -> Result<bool, &'static str> {
 }
 
 fn git_dir_has_in_progress_operation(git_dir: &Path) -> Result<bool, &'static str> {
+    Ok(check_marker_exists(&git_dir.join("REBASE_HEAD"))? || git_dir_has_operation_state(git_dir)?)
+}
+
+fn git_dir_has_operation_state(git_dir: &Path) -> Result<bool, &'static str> {
     const MARKERS: &[&str] = &[
         "MERGE_HEAD",
-        "REBASE_HEAD",
         "CHERRY_PICK_HEAD",
         "REVERT_HEAD",
         "BISECT_LOG",

@@ -118,8 +118,12 @@ no native Rust scheduler caller.
 **Decision:**
 - `settle_dag_worker` invokes `DispatchEffectPort::verify_node` after committing
   `Verifying`: pure scoped writable nodes auto-land through `git_landing_engine::publication::land`
-  and clean up their worktree without a Coordinator LLM turn; nodes with semantic
-  `acceptanceChecks` emit `CoordinatorWakeSignal::NodeAwaitingVerification`; and
+  and retire their clean worktree without a Coordinator LLM turn. Only the
+  node's generated branch (or its legacy owner/attempt branch) at the verified
+  checkpoint qualifies. Cleanup refusal preserves the successful landing.
+  Sending an abort can leave the resident worker running until it observes
+  cancellation, so abort never authorizes removal. Nodes with semantic
+  `acceptanceChecks` emit `CoordinatorWakeSignal::NodeAwaitingVerification` and
   `sweep_stalled_workers` reaps stalled `Verifying` nodes past `DEFAULT_WORKER_LEASE_TTL_MS`.
 - `TaskControl` tracks `last_activity_at_ms`; `probe_worker` reports
   `WorkerProbe::Stalled` past `DEFAULT_WORKER_LEASE_TTL_MS` and never exempts an

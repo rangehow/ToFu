@@ -293,7 +293,8 @@ reads the head and tail from opposite ends of the log. It divides overlapping
 windows for failed tools and keeps terminal line suffixes within the existing
 byte limits. A single forward pass merges diagnostic windows in source order.
 Tracebacks that share a frame share its conclusion, avoiding a suffix scan per
-header. Clipping a diagnostic line ends that pass without affecting the tail.
+header. The pass stops when a diagnostic line is clipped or exactly fills
+the byte budget, including its newline. The tail remains independent.
 Gap markers count toward the same byte budget and are omitted when no part
 of the next numbered line fits.
 The reader also accepts earlier receipts without a tail. It uses only stored

@@ -1282,7 +1282,7 @@ fn exercise_public_resident_await_device(
                 &json!({"query": "await_device"}).to_string(),
             ) + &sse_finish("tool_calls")
         };
-        write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
+        socket.write_all(crate::ONE_SHOT_SSE_HEAD).unwrap();
         sse_chunk(&mut socket, &(events + "data: [DONE]\n\n")).unwrap();
         socket.write_all(b"0\r\n\r\n").unwrap();
         socket.flush().unwrap();

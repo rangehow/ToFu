@@ -243,7 +243,7 @@ make test-server
 make test-contracts
 ```
 
-The resident background command and handoff fixtures serve one SSE response
+The resident mock providers share a header for serving one SSE response
 per HTTP/1.1 connection. They send `Connection: close` so the next model round
 opens a fresh socket even if the previous peer's FIN has yet to arrive.
 

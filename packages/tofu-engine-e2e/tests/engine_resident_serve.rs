@@ -506,9 +506,23 @@ fn read_http_post_json_with_target(socket: &mut TcpStream, expected: Option<&str
     serde_json::from_slice(&body).unwrap()
 }
 
+// MockHttpServer hands each socket to one request handler. Its peer must
+// know the connection ends with this reply even if FIN is still in flight.
+const ONE_SHOT_SSE_HEAD: &[u8] = b"HTTP/1.1 200 OK\r\n\
+    Content-Type: text/event-stream\r\n\
+    Transfer-Encoding: chunked\r\n\
+    Connection: close\r\n\r\n";
+
 fn sse_chunk(socket: &mut TcpStream, payload: &str) -> std::io::Result<()> {
     write!(socket, "{:x}\r\n{}\r\n", payload.len(), payload)?;
     socket.flush()
+}
+
+fn send_sse_response(socket: &mut TcpStream, payload: String) {
+    socket.write_all(ONE_SHOT_SSE_HEAD).unwrap();
+    sse_chunk(socket, &(payload + "data: [DONE]\n\n")).unwrap();
+    socket.write_all(b"0\r\n\r\n").unwrap();
+    socket.flush().unwrap();
 }
 
 fn sse_text(text: &str) -> String {
@@ -638,11 +652,7 @@ fn resident_records_provider_summary_usage_before_reply_or_compaction_failure() 
             (true, true) => ("Truncated fixture summary.", "length", 210, 31),
             (false, _) => ("Reply after compaction.", "stop", 90, 10),
         };
-        write!(
-            socket,
-            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n"
-        )
-        .unwrap();
+        socket.write_all(ONE_SHOT_SSE_HEAD).unwrap();
         let end = format!(
             "data: {}\n\ndata: [DONE]\n\n",
             json!({
@@ -828,7 +838,7 @@ fn conversation_stop_fences_admission_and_worker_entry_without_stopping_the_next
             .unwrap()
             .iter()
             .any(|message| { message["content"] == "Next send" }));
-        socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
+        socket.write_all(ONE_SHOT_SSE_HEAD).unwrap();
         sse_chunk(
             &mut socket,
             &(sse_text("Next reply") + &sse_finish("stop") + "data: [DONE]\n\n"),
@@ -921,7 +931,7 @@ fn resident_serve_settles_durable_cancellation_before_entry_and_mid_stream() {
             request["messages"][0]["content"],
             "Stop after the first delta."
         );
-        socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
+        socket.write_all(ONE_SHOT_SSE_HEAD).unwrap();
         sse_chunk(&mut socket, &sse_text(partial)).unwrap();
         let _ = release_rx.lock().unwrap().recv_timeout(WATCHDOG);
     });
@@ -1035,11 +1045,7 @@ fn resident_serve_end_to_end_turn_live_controls_steer_abort_and_sigterm_drain() 
                 .any(|m| m["role"] == "tool" && m["tool_call_id"] == call_id)
         };
 
-        write!(
-            socket,
-            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n"
-        )
-        .unwrap();
+        socket.write_all(ONE_SHOT_SSE_HEAD).unwrap();
 
         if first_user.contains("ABORT_ME") {
             let _ = sse_chunk(&mut socket, &sse_text("Partial before abort"));
@@ -1304,11 +1310,7 @@ fn resident_serve_sigkill_mid_turn_recovers_via_engine_recovery_on_restart() {
         let body = read_http_post_json(&mut socket);
         let messages = body["messages"].as_array().unwrap();
         let has_tool_result = messages.iter().any(|m| m["role"] == "tool");
-        write!(
-            socket,
-            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n"
-        )
-        .unwrap();
+        socket.write_all(ONE_SHOT_SSE_HEAD).unwrap();
 
         if !has_tool_result {
             let call = sse_tool_call(
@@ -1467,7 +1469,7 @@ fn resident_serve_does_not_resume_a_stopped_attempt_after_worker_sigkill() {
     let provider = MockHttpServer::start(move |mut socket| {
         read_http_post_json(&mut socket);
         let request = observed.fetch_add(1, Ordering::Relaxed);
-        socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
+        socket.write_all(ONE_SHOT_SSE_HEAD).unwrap();
         sse_chunk(&mut socket, &sse_text(partial)).unwrap();
         if request == 0 {
             let release = release_rx.lock().unwrap().take().unwrap();
@@ -1569,11 +1571,7 @@ fn resident_serve_concurrent_jobs_run_without_pool_cap() {
         entered_srv.fetch_add(1, Ordering::SeqCst);
         // Only proceeds once ALL 3 jobs are simultaneously executing in parallel threads.
         barrier_srv.wait();
-        write!(
-            socket,
-            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n"
-        )
-        .unwrap();
+        socket.write_all(ONE_SHOT_SSE_HEAD).unwrap();
         let _ = sse_chunk(
             &mut socket,
             &(sse_text(&format!("done:{prompt}")) + &sse_finish("stop") + "data: [DONE]\n\n"),
@@ -1639,11 +1637,7 @@ fn resident_serve_sigterm_drains_live_turn_saves_checkpoint_and_exits_zero() {
 
     let provider = MockHttpServer::start(move |mut socket| {
         let _ = read_http_post_json(&mut socket);
-        write!(
-            socket,
-            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n"
-        )
-        .unwrap();
+        socket.write_all(ONE_SHOT_SSE_HEAD).unwrap();
         let _ = sse_chunk(&mut socket, &sse_text("Streaming before SIGTERM"));
         if let Some(tx) = entered_tx.lock().unwrap().take() {
             let _ = tx.send(());
@@ -1827,11 +1821,7 @@ fn resident_serve_manager_supervision_state_file_lease_and_pipe_eof_drain() {
 
     let provider = MockHttpServer::start(move |mut socket| {
         let _ = read_http_post_json(&mut socket);
-        write!(
-            socket,
-            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n"
-        )
-        .unwrap();
+        socket.write_all(ONE_SHOT_SSE_HEAD).unwrap();
         let _ = sse_chunk(&mut socket, &sse_text("Streaming until manager EOF"));
         if let Some(tx) = entered_tx.lock().unwrap().take() {
             let _ = tx.send(());
@@ -2249,11 +2239,7 @@ fn resident_serve_storage_provider_routing_and_credential_redaction() {
         }
         let messages = body["messages"].as_array().unwrap();
         let has_tool_result = messages.iter().any(|m| m["role"] == "tool");
-        write!(
-            socket,
-            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n"
-        )
-        .unwrap();
+        socket.write_all(ONE_SHOT_SSE_HEAD).unwrap();
         if !has_tool_result {
             let call = sse_tool_call(
                 "call-echo-secret",
@@ -2475,11 +2461,7 @@ fn resident_serve_builtin_tools_and_effect_intent_barriers() {
                 tool_msgs_srv.lock().unwrap().push(msg.clone());
             }
         }
-        write!(
-            socket,
-            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n"
-        )
-        .unwrap();
+        socket.write_all(ONE_SHOT_SSE_HEAD).unwrap();
 
         match round {
             0 => {
@@ -2687,7 +2669,7 @@ fn resident_client_tool_callback_resumes_only_the_owned_pending_call() {
                     + &sse_finish("tool_calls")
             }
         };
-        write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
+        socket.write_all(ONE_SHOT_SSE_HEAD).unwrap();
         sse_chunk(&mut socket, &(payload + "data: [DONE]\n\n")).unwrap();
         socket.write_all(b"0\r\n\r\n").unwrap();
     });
@@ -2786,7 +2768,7 @@ fn resident_human_guidance_persists_the_owned_answer_before_resuming() {
                 r#"{"question":"Which target?","response_type":"choice","options":["Client","Server"]}"#,
             ) + &sse_finish("tool_calls")
         };
-        write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
+        socket.write_all(ONE_SHOT_SSE_HEAD).unwrap();
         sse_chunk(&mut socket, &(payload + "data: [DONE]\n\n")).unwrap();
         socket.write_all(b"0\r\n\r\n").unwrap();
     });
@@ -2862,24 +2844,10 @@ fn resident_human_guidance_persists_the_owned_answer_before_resuming() {
     fs::remove_dir_all(root).unwrap();
 }
 
-fn send_background_response(mut socket: TcpStream, payload: String) {
-    // Each handler serves one POST. The next round can start before the peer sees FIN.
-    socket
-        .write_all(
-            b"HTTP/1.1 200 OK\r\n\
-              Content-Type: text/event-stream\r\n\
-              Transfer-Encoding: chunked\r\n\
-              Connection: close\r\n\r\n",
-        )
-        .unwrap();
-    sse_chunk(&mut socket, &(payload + "data: [DONE]\n\n")).unwrap();
-    socket.write_all(b"0\r\n\r\n").unwrap();
-}
-
 #[test]
-fn background_provider_declares_connection_close() {
+fn one_shot_provider_declares_connection_close() {
     let provider =
-        MockHttpServer::start(|socket| send_background_response(socket, sse_finish("stop")));
+        MockHttpServer::start(|mut socket| send_sse_response(&mut socket, sse_finish("stop")));
     let mut response = String::new();
     TcpStream::connect(provider.addr)
         .unwrap()
@@ -2998,7 +2966,7 @@ fn exercise_resident_handoff_stop(sqlite: bool) {
             sse_tool_call("handoff-command", "run_command", &args.to_string())
                 + &sse_finish("tool_calls")
         };
-        send_background_response(socket, payload);
+        send_sse_response(&mut socket, payload);
     });
     let control = root.join("control.json");
     let child = ResidentChild::spawn(
@@ -3284,7 +3252,7 @@ fn exercise_resident_local_background(
             sse_tool_call("explicit-background", "run_command", &args.to_string())
                 + &sse_finish("tool_calls")
         };
-        send_background_response(socket, payload);
+        send_sse_response(&mut socket, payload);
     });
     let mut child = ResidentChild::spawn(
         &storage,
@@ -3975,7 +3943,7 @@ fn split_resident_stdin_reaches_the_command_and_model() {
             sse_tool_call("read-remote", "run_command", &args.to_string())
                 + &sse_finish("tool_calls")
         };
-        write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
+        socket.write_all(ONE_SHOT_SSE_HEAD).unwrap();
         sse_chunk(&mut socket, &(payload + "data: [DONE]\n\n")).unwrap();
         socket.write_all(b"0\r\n\r\n").unwrap();
     });
@@ -4046,14 +4014,6 @@ fn split_resident_stdin_reaches_the_command_and_model() {
     fs::remove_dir_all(root).unwrap();
 }
 
-// Each timer provider reads one POST per connection.
-fn send_timer_stream(socket: &mut TcpStream, payload: String) {
-    socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n").unwrap();
-    sse_chunk(socket, &(payload + "data: [DONE]\n\n")).unwrap();
-    socket.write_all(b"0\r\n\r\n").unwrap();
-    socket.flush().unwrap();
-}
-
 fn timer_tool_provider(
     name: &'static str,
     call: impl Fn() -> Option<(String, Value)> + Send + Sync + 'static,
@@ -4065,38 +4025,58 @@ fn timer_tool_provider(
         let result = current_tool_result(messages);
         // The disabled and invalid cases deliberately provoke a refusal. Acknowledge
         // it explicitly so the model never treats a failure nudge as a new request.
-        let finish = || sse_text("Timer result reviewed.\n\n[END_TURN: done]") + &sse_finish("stop");
+        let finish =
+            || sse_text("Timer result reviewed.\n\n[END_TURN: done]") + &sse_finish("stop");
         let Some((id, args)) = call() else {
-            return send_timer_stream(&mut socket, finish());
+            return send_sse_response(&mut socket, finish());
         };
         if trailing_unresolved_tool_failure(messages)
             || (result.is_some() && current_tool_name(messages) != Some("search_tools"))
         {
-            return send_timer_stream(&mut socket, finish());
+            return send_sse_response(&mut socket, finish());
         }
 
         let count = if let Some(result) = result {
-            let search = serde_json::from_str::<Value>(result["content"].as_str().unwrap_or_default());
-            match search.as_ref().ok().and_then(|page| page["items"].as_array()) {
+            let search =
+                serde_json::from_str::<Value>(result["content"].as_str().unwrap_or_default());
+            match search
+                .as_ref()
+                .ok()
+                .and_then(|page| page["items"].as_array())
+            {
                 Some(items) => Ok(items.iter().filter(|item| item["name"] == name).count()),
                 None => Err(format!("invalid search_tools response: {result}")),
             }
         } else {
-            let visible = |tool: &str| body["tools"].as_array().into_iter().flatten()
-                .filter(|spec| spec["function"]["name"] == tool).count();
+            let visible = |tool: &str| {
+                body["tools"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|spec| spec["function"]["name"] == tool)
+                    .count()
+            };
             if visible("search_tools") > 0 {
                 if visible(name) != 0 {
-                    reported.send(Err(format!("{name} must be deferred behind search_tools"))).unwrap();
+                    reported
+                        .send(Err(format!("{name} must be deferred behind search_tools")))
+                        .unwrap();
                 }
-                let search = sse_tool_call(&format!("discover-{id}"), "search_tools",
-                    &json!({"query":name}).to_string()) + &sse_finish("tool_calls");
-                return send_timer_stream(&mut socket, search);
+                let search = sse_tool_call(
+                    &format!("discover-{id}"),
+                    "search_tools",
+                    &json!({"query":name}).to_string(),
+                ) + &sse_finish("tool_calls");
+                return send_sse_response(&mut socket, search);
             }
             Ok(visible(name))
         };
         // Even when hidden, attempt the call to exercise the execution gate.
         reported.send(count).unwrap();
-        send_timer_stream(&mut socket, sse_tool_call(&id, name, &args.to_string()) + &sse_finish("tool_calls"));
+        send_sse_response(
+            &mut socket,
+            sse_tool_call(&id, name, &args.to_string()) + &sse_finish("tool_calls"),
+        );
     });
     (provider, advertised)
 }
@@ -4116,17 +4096,31 @@ fn expect_timer_tool_turn(
             .unwrap_or_else(|error| panic!("{label} read failed: {error:?}"));
         for count in advertised.try_iter() {
             let count = count.unwrap_or_else(|error| panic!("{label}: {error}"));
-            assert!(observed.replace(count).is_none(), "{label} repeated a timer call: {}", row["projection"]["toolRounds"]);
+            assert!(
+                observed.replace(count).is_none(),
+                "{label} repeated a timer call: {}",
+                row["projection"]["toolRounds"]
+            );
         }
         match row["status"].as_str() {
             Some("pending" | "running") => None,
             Some("completed") => Some(row),
-            _ => panic!("{label} ended with {}: {}", row["status"], row["settlement"]),
+            _ => panic!(
+                "{label} ended with {}: {}",
+                row["status"], row["settlement"]
+            ),
         }
     });
-    assert_eq!(observed, Some(usize::from(enabled)), "{label} tool visibility");
-    row["projection"]["toolRounds"].as_array().and_then(|rounds| rounds.last())
-        .unwrap_or_else(|| panic!("{label} missing timer tool result")).clone()
+    assert_eq!(
+        observed,
+        Some(usize::from(enabled)),
+        "{label} tool visibility"
+    );
+    row["projection"]["toolRounds"]
+        .as_array()
+        .and_then(|rounds| rounds.last())
+        .unwrap_or_else(|| panic!("{label} missing timer tool result"))
+        .clone()
 }
 #[test]
 fn resident_advertises_timer_management_only_for_enabled_owner_turns() {
@@ -4155,7 +4149,10 @@ fn resident_advertises_timer_management_only_for_enabled_owner_turns() {
         .unwrap();
 
     let (provider, advertised) = timer_tool_provider("timer_manage", || {
-        Some(("timer-cancel".into(), json!({"action":"cancel","timer_id":"managed-timer"})))
+        Some((
+            "timer-cancel".into(),
+            json!({"action":"cancel","timer_id":"managed-timer"}),
+        ))
     });
     let child = ResidentChild::spawn(
         &storage_cfg,
@@ -4181,9 +4178,14 @@ fn resident_advertises_timer_management_only_for_enabled_owner_turns() {
             config,
             suffix,
         );
-        let result = expect_timer_tool_turn(&client, "timer-manage", &turn, suffix, &advertised, enabled);
+        let result =
+            expect_timer_tool_turn(&client, "timer-manage", &turn, suffix, &advertised, enabled);
         assert_eq!(result["toolName"], "timer_manage", "{result}");
-        assert_eq!(result["status"], if enabled { "done" } else { "rejected" }, "{result}");
+        assert_eq!(
+            result["status"],
+            if enabled { "done" } else { "rejected" },
+            "{result}"
+        );
         let row = client
             .query("timer.get", timer.as_object(), None, None)
             .unwrap();
@@ -4276,7 +4278,7 @@ fn timer_delivery_commits_one_worker_and_keeps_busy_timers_active() {
     let provider = MockHttpServer::start(move |mut socket| {
         let request = read_http_post_json(&mut socket);
         let _ = calls.send(request);
-        send_timer_stream(&mut socket, sse_text("Timer ran.") + &sse_finish("stop"));
+        send_sse_response(&mut socket, sse_text("Timer ran.") + &sse_finish("stop"));
     });
     let child = ResidentChild::spawn(
         &storage,
@@ -4890,7 +4892,7 @@ fn orchestration_role_resident_uses_owner_model_and_recovers_without_reissuing()
             .unwrap()
             .ends_with("Interrupted draft");
         let _ = calls.send(request);
-        socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
+        socket.write_all(ONE_SHOT_SSE_HEAD).unwrap();
         if interrupted {
             let _ = released.lock().unwrap().recv_timeout(WATCHDOG);
             return;
@@ -5098,7 +5100,7 @@ fn public_browser_references_reach_the_model_from_owner_storage() {
     let (sent, requests) = mpsc::channel();
     let provider = MockHttpServer::start(move |mut socket| {
         sent.send(read_http_post_json(&mut socket)).unwrap();
-        write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
+        socket.write_all(ONE_SHOT_SSE_HEAD).unwrap();
         let events = sse_text("Read the reference.") + &sse_finish("stop") + "data: [DONE]\n\n";
         sse_chunk(&mut socket, &events).unwrap();
         socket.write_all(b"0\r\n\r\n").unwrap();
@@ -5207,7 +5209,7 @@ fn public_browser_reply_quotes_reach_the_resident_model_and_regenerate() {
     let (sent, requests) = mpsc::channel();
     let provider = MockHttpServer::start(move |mut socket| {
         sent.send(read_http_post_json(&mut socket)).unwrap();
-        write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
+        socket.write_all(ONE_SHOT_SSE_HEAD).unwrap();
         let events = sse_text("Quote received.") + &sse_finish("stop") + "data: [DONE]\n\n";
         sse_chunk(&mut socket, &events).unwrap();
         socket.write_all(b"0\r\n\r\n").unwrap();
@@ -5360,7 +5362,7 @@ fn resident_regenerates_an_owned_reply_from_its_original_input_without_a_checkpo
     let (calls, requests) = mpsc::channel();
     let provider = MockHttpServer::start(move |mut socket| {
         calls.send(read_http_post_json(&mut socket)).unwrap();
-        write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
+        socket.write_all(ONE_SHOT_SSE_HEAD).unwrap();
         let events =
             sse_text("Fresh regenerated reply.") + &sse_finish("stop") + "data: [DONE]\n\n";
         sse_chunk(&mut socket, &events).unwrap();
@@ -5467,7 +5469,7 @@ fn follow_up_turn_after_edited_regenerate_never_replays_replaced_ledger_spans() 
             "Discarded ledger reply."
         };
         calls.send(request).unwrap();
-        write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
+        socket.write_all(ONE_SHOT_SSE_HEAD).unwrap();
         let events = sse_text(reply) + &sse_finish("stop") + "data: [DONE]\n\n";
         sse_chunk(&mut socket, &events).unwrap();
         socket.write_all(b"0\r\n\r\n").unwrap();
@@ -5688,7 +5690,7 @@ fn atomic_turn_admission_survives_caller_loss_and_replay() {
     let provider = MockHttpServer::start(move |mut socket| {
         let request = read_http_post_json(&mut socket);
         let _ = calls.send(request);
-        write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
+        socket.write_all(ONE_SHOT_SSE_HEAD).unwrap();
         let payload = sse_text("Schedule ran.") + &sse_finish("stop") + "data: [DONE]\n\n";
         sse_chunk(&mut socket, &payload).unwrap();
         socket.write_all(b"0\r\n\r\n").unwrap();
@@ -5878,7 +5880,7 @@ fn sql_orchestration_role_executes_once_and_recovers_publicly_after_worker_death
             .any(|(name, value)| name.eq_ignore_ascii_case("authorization")
                 && value == &format!("Bearer {SQL_MOCK_API_KEY}")));
         let prompt = request["messages"][1]["content"].as_str().unwrap();
-        socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
+        socket.write_all(ONE_SHOT_SSE_HEAD).unwrap();
         started.send(prompt.to_owned()).unwrap();
         if prompt.ends_with("Interrupted SQL draft") {
             let _ = finish.lock().unwrap().recv_timeout(WATCHDOG);
@@ -7066,7 +7068,7 @@ fn public_durable_orchestration_negotiates_resident_and_replays_after_api_reopen
         assert!(request["tools"].is_null() || request["tools"] == json!([]));
         let prompt = request["messages"][1]["content"].as_str().unwrap();
         entered.send(prompt.to_owned()).unwrap();
-        socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
+        socket.write_all(ONE_SHOT_SSE_HEAD).unwrap();
         if prompt.ends_with("Stopped draft") {
             let _ = finish.lock().unwrap().recv_timeout(WATCHDOG);
         } else {
@@ -8304,7 +8306,7 @@ fn public_checklist_tool_role_preserves_effects_after_stop_and_reopen(
                 + "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":4,\"total_tokens\":16}}\n\n"
                 + "data: [DONE]\n\n"
         };
-        socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
+        socket.write_all(ONE_SHOT_SSE_HEAD).unwrap();
         if names.is_empty() {
             assert!(
                 branched && scenario.contains("Prepare branch context"),
@@ -8665,7 +8667,7 @@ fn public_role_chain_preserves_one_run_across_stop_and_worker_recovery(sqlite: b
         let prompt = request["messages"][1]["content"].as_str().unwrap();
         let polish = prompt.contains("Polish the draft");
         started.send((polish, prompt.to_owned())).unwrap();
-        socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
+        socket.write_all(ONE_SHOT_SSE_HEAD).unwrap();
         if polish && !prompt.contains("normal") {
             let _ = finish.lock().unwrap().recv_timeout(WATCHDOG);
         } else {
@@ -9145,7 +9147,7 @@ fn responsibility_publication_and_manual_run_use_the_same_durable_grant() {
             );
             assert!(request["tools"].is_null() || request["tools"] == json!([]));
             observed.fetch_add(1, Ordering::SeqCst);
-            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
+            socket.write_all(ONE_SHOT_SSE_HEAD).unwrap();
             sse_chunk(&mut socket, &sse_text("The project is ready")).unwrap();
             sse_chunk(&mut socket, "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":4,\"total_tokens\":16}}\n\n").unwrap();
             sse_chunk(&mut socket, &(sse_finish("stop") + "data: [DONE]\n\n")).unwrap();
@@ -9701,7 +9703,7 @@ fn public_ephemeral_orchestration_uses_owned_headless_execution_and_replays_usag
             .unwrap()
             .ends_with("Cancel this draft")
         {
-            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
+            socket.write_all(ONE_SHOT_SSE_HEAD).unwrap();
             cancel_entered.send(()).unwrap();
             cancel_released
                 .lock()
@@ -9716,7 +9718,7 @@ fn public_ephemeral_orchestration_uses_owned_headless_execution_and_replays_usag
             request["messages"][1]["content"],
             "Summarize the draft\n\n## Context\nOwner's draft"
         );
-        socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
+        socket.write_all(ONE_SHOT_SSE_HEAD).unwrap();
         sse_chunk(&mut socket, &sse_text("A concise summary")).unwrap();
         sse_chunk(&mut socket, "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":4,\"total_tokens\":16}}\n\n").unwrap();
         sse_chunk(&mut socket, &(sse_finish("stop") + "data: [DONE]\n\n")).unwrap();
@@ -10217,7 +10219,7 @@ fn exercise_fenced_project_consultation(
             socket.write_all(b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
             return;
         }
-        socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
+        socket.write_all(ONE_SHOT_SSE_HEAD).unwrap();
         sse_chunk(&mut socket, &sse_text("Bounded answer")).unwrap();
         sse_chunk(&mut socket, "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":4,\"total_tokens\":16}}\n\n").unwrap();
         sse_chunk(&mut socket, &(sse_finish("stop") + "data: [DONE]\n\n")).unwrap();
@@ -11103,9 +11105,7 @@ fn resident_serve_interrupts_a_previously_queued_project_dispatch_before_provide
         let request = read_http_post_json(&mut socket);
         let prompt = request["messages"][0]["content"].clone();
         observed.lock().unwrap().push(prompt);
-        socket.write_all(
-            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n",
-        ).unwrap();
+        socket.write_all(ONE_SHOT_SSE_HEAD).unwrap();
         sse_chunk(&mut socket, &sse_text("ordinary answer")).unwrap();
         sse_chunk(&mut socket, &sse_finish("stop")).unwrap();
         socket.write_all(b"0\r\n\r\n").unwrap();

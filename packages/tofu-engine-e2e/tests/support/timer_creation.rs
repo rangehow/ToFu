@@ -156,7 +156,11 @@ fn create_and_check(sqlite: bool, workspace_predicate: bool) {
         let turn_id = attempt["turnId"].as_str().unwrap();
         let result = expect_timer_tool_turn(&client, target, turn_id, label, &calls, enabled);
         assert_eq!(result["toolName"], "timer_create", "{result}");
-        assert_eq!(result["status"], if count == 0 { "rejected" } else { "done" }, "{result}");
+        assert_eq!(
+            result["status"],
+            if count == 0 { "rejected" } else { "done" },
+            "{result}"
+        );
         assert_eq!(read_timers().as_array().unwrap().len(), count, "{label}");
         if label == "valid" {
             source = Some(attempt.clone());

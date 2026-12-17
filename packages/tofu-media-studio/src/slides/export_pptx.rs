@@ -2713,6 +2713,164 @@ mod tests {
     }
 
     #[test]
+    fn grouped_heading_survives_import_and_page_preview() {
+        use super::super::{
+            import_pptx::{import_pptx, import_pptx_preview},
+            pptx_qa::inspect_pptx_package,
+            render_html::render_page_html,
+        };
+
+        let dir = temp_dir("grouped-heading");
+        let source = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/golden_documents/inputs/public/pptx_cjk_tables_charts_zenodo5089075.pptx"
+        );
+        let root = dir.to_str().unwrap();
+        let preview = import_pptx_preview(source, root, 3).unwrap();
+        let imported = import_pptx(source, root, "", None).unwrap();
+        // Of 28 grouped headings, only the one on slide 8 is rotated.
+        let headings = imported["pages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|p| p["data"]["elements"].as_array().unwrap().windows(2))
+            .filter(|pair| {
+                pair[0]["shapeName"] == "roundRect"
+                    && pair[1]["elementType"] == "text"
+                    && matches!(pair[1]["elementId"].as_str(), Some("矩形 9" | "矩形 14"))
+            })
+            .count();
+        assert_eq!(headings, 27);
+        let skipped = imported["skipped"].as_array().unwrap();
+        let on_slide = |n: usize| {
+            skipped.iter().find(|s| s["slide"] == n).unwrap()["shapes"]
+                .as_array()
+                .unwrap()
+        };
+        assert!(on_slide(8).contains(&json!("组合 7(GROUP)")));
+        assert_eq!(
+            on_slide(9)
+                .iter()
+                .filter(|v| v.as_str().unwrap().ends_with("(custom geometry)"))
+                .count(),
+            62
+        );
+        let page = &preview["pages"][0]["data"];
+        assert_eq!(page, &imported["pages"][2]["data"]);
+        assert_eq!(preview["skipped"], json!([]));
+        // The background spans the entire group. The text is inset in child coordinates.
+        let background = &page["elements"][0];
+        assert_eq!(background["shapeName"], "roundRect");
+        assert_eq!(background["bounds"], json!([31.17, 14.92, 231.47, 60.88]));
+        let heading = &page["elements"][1];
+        assert_eq!(heading["bounds"], json!([35.74, 26.3, 209.89, 37.98]));
+        assert!(heading["content"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("先行研究"));
+        let rendered = render_page_html(
+            960,
+            540,
+            root,
+            &preview["theme"],
+            page,
+            &HashMap::new(),
+            "MiSans",
+            "",
+        );
+        let html = rendered["html"].as_str().unwrap();
+        assert!(html.contains("left:35.74px;top:26.3px;width:209.89px;height:37.98px"));
+        assert!(html.contains("先行研究"));
+
+        // Editing the heading must leave its backing shape in place.
+        let mut edited = page.clone();
+        edited["elements"][1]["content"]["text"] = json!("Updated title");
+        let out = dir.join("roundtrip.pptx");
+        write_pptx_package(&json!({
+            "out_path": out, "deck": {"width": 960, "height": 540, "pages": [edited]}
+        }))
+        .unwrap();
+        let path = out.to_str().unwrap();
+        let qa = inspect_pptx_package(path, Some(1));
+        let roundtrip = import_pptx_preview(path, root, 1).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(qa["ok"], true, "{qa}");
+        let elements = &roundtrip["pages"][0]["data"]["elements"];
+        assert_eq!(elements[0]["bounds"], background["bounds"]);
+        assert_eq!(elements[1]["bounds"], heading["bounds"]);
+        assert!(elements[1]["content"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Updated title"));
+    }
+
+    #[test]
+    fn nested_groups_project_small_coordinates_and_preserve_paint_order() {
+        use super::super::{
+            import_pptx::import_pptx_preview,
+            ooxml::{NS_A, NS_P, NS_R, NS_REL},
+        };
+
+        let mut zip = ZipWriter::new();
+        let mut add = |name: &str, xml: String| zip.add_file(name, xml.as_bytes()).unwrap();
+        add(
+            "ppt/presentation.xml",
+            format!(
+                r#"<p:presentation xmlns:p="{NS_P}" xmlns:r="{NS_R}">
+                <p:sldIdLst><p:sldId r:id="a"/></p:sldIdLst></p:presentation>"#
+            ),
+        );
+        add(
+            "ppt/_rels/presentation.xml.rels",
+            format!(
+                r#"<Relationships xmlns="{NS_REL}">
+                <Relationship Id="a" Type="{NS_R}/slide" Target="slide.xml"/></Relationships>"#
+            ),
+        );
+        let inner = r#"<p:grpSp><p:nvGrpSpPr><p:cNvPr name="inner"/></p:nvGrpSpPr>
+            <p:grpSpPr><a:xfrm><a:off x="102" y="201"/><a:ext cx="8" cy="6"/>
+                <a:chOff x="3" y="-2"/><a:chExt cx="4" cy="2"/></a:xfrm></p:grpSpPr>
+            <p:sp><p:nvSpPr><p:cNvPr name="box"/></p:nvSpPr><p:spPr>
+                <a:xfrm><a:off x="4" y="-1"/><a:ext cx="2" cy="1"/></a:xfrm>
+                <a:prstGeom prst="rect"/></p:spPr></p:sp>
+            <p:cxnSp><p:spPr><a:xfrm flipH="1"><a:off x="3" y="-2"/><a:ext cx="4" cy="0"/></a:xfrm>
+                <a:prstGeom prst="line"/><a:ln w="25400"><a:solidFill><a:srgbClr val="112233"/>
+                </a:solidFill></a:ln></p:spPr></p:cxnSp></p:grpSp>"#;
+        let rotated = inner.replacen("<a:xfrm>", r#"<a:xfrm rot="5400000">"#, 1);
+        let collapsed = inner.replace("<a:chExt cx=\"4\"", "<a:chExt cx=\"0\"");
+        let hidden = inner.replace("name=\"inner\"", "hidden=\"1\"");
+        add(
+            "ppt/slide.xml",
+            format!(
+                r#"<p:sld xmlns:p="{NS_P}" xmlns:a="{NS_A}"><p:cSld><p:spTree>
+            <p:grpSp><p:grpSpPr><a:xfrm><a:off x="127000" y="254000"/><a:ext cx="508000" cy="381000"/>
+                <a:chOff x="100" y="200"/><a:chExt cx="20" cy="10"/></a:xfrm></p:grpSpPr>
+                {inner}{rotated}{collapsed}{hidden}
+                <p:sp><p:nvSpPr><p:cNvPr name="box"/></p:nvSpPr><p:spPr>
+                    <a:xfrm><a:off x="101" y="205"/><a:ext cx="6" cy="2"/></a:xfrm>
+                    <a:prstGeom prst="ellipse"/></p:spPr></p:sp>
+            </p:grpSp></p:spTree></p:cSld></p:sld>"#
+            ),
+        );
+        let dir = temp_dir("nested-groups");
+        let path = dir.join("source.pptx");
+        std::fs::write(&path, zip.finish().unwrap()).unwrap();
+        let deck = import_pptx_preview(path.to_str().unwrap(), dir.to_str().unwrap(), 1).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let elements = deck["pages"][0]["data"]["elements"].as_array().unwrap();
+        assert_eq!(elements.len(), 3);
+        assert_eq!(elements[0]["bounds"], json!([18.0, 32.0, 8.0, 9.0]));
+        assert_eq!(elements[1]["bounds"], json!([14.0, 22.0, 16.0, 2.0]));
+        assert_eq!(elements[1]["points"], "16,1 0,1");
+        assert_eq!(elements[2]["elementId"], "box-2");
+        assert_eq!(elements[2]["bounds"], json!([12.0, 35.0, 12.0, 6.0]));
+        assert_eq!(
+            deck["skipped"][0]["shapes"],
+            json!(["inner(GROUP)", "inner(GROUP)"])
+        );
+    }
+
+    #[test]
     fn placeholder_bounds_survive_import_and_page_preview() {
         use super::super::{
             import_pptx::{import_pptx, import_pptx_preview},

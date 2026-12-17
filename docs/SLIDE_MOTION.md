@@ -124,6 +124,13 @@ the slide master supplies bounds by placeholder role. Re-export writes
 the resolved bounds on the editable text box. Template text stays out of
 the slide.
 
+PPTX import and single-page previews flatten unrotated, unflipped groups
+(`p:grpSp`) in drawing order. Nested groups map their child origin and
+extent (`a:chOff`, `a:chExt`) into the parent frame before rounding to
+points. Re-export keeps supported members individually editable and
+does not recreate the group. Rotated, flipped or incomplete group
+transforms and grouped freeform paths appear in `skipped`.
+
 PPTX import and single-page previews preserve each slide’s explicit solid
 sRGB background (`p:cSld/p:bg/p:bgPr/a:solidFill/a:srgbClr`), including
 an optional `a:alpha`. This keeps light text readable on dark slides.

@@ -9,7 +9,22 @@ import type {
 } from '../api/project-coordination.generated';
 
 type Status = CoordinatorProgressTask['status'];
+type Blocker = NonNullable<CoordinatorProgressTask['blocker']>;
 type ProgressEvidenceRow = NonNullable<CoordinatorProgressState['progressEvidence']>[number];
+
+/** A terminal limit: the external resource cannot be obtained now. It is never a wait. */
+export function coordinatorTaskLimit(blocker?: Blocker): boolean {
+  return blocker?.kind === 'needs_external_resource' && 'unavailable' in blocker && blocker.unavailable === true;
+}
+
+/** Board rows, history and summaries share the same display status. */
+export function coordinatorTaskStatus(
+  status: Status, reason?: string, blocker?: Blocker,
+): Status | 'waiting' | 'limited' {
+  if (coordinatorTaskLimit(blocker)) return 'limited';
+  if (status !== 'pending') return status;
+  return reason || blocker ? 'waiting' : status;
+}
 
 /** Phases that positively prove an in-progress row has no live Worker acting on it. */
 export const STALLED_IN_PROGRESS_PHASES: ReadonlySet<string> = new Set([
@@ -36,9 +51,7 @@ export function classifyPendingTask(
   const blocker = task.blocker;
   if (blocker) {
     if (blocker.kind === 'needs_external_resource') {
-      return 'unavailable' in blocker && blocker.unavailable === true
-        ? 'terminal_limit'
-        : 'external_resource';
+      return coordinatorTaskLimit(blocker) ? 'terminal_limit' : 'external_resource';
     }
     if (blocker.kind === 'needs_owner_decision') {
       if (evidence?.phase === 'dangling_decision') return 'dangling_decision';
@@ -113,47 +126,44 @@ export function coordinatorProgressTally(
   progressEvidence?: CoordinatorProgressState['progressEvidence'],
   taskKeys?: readonly string[],
 ) {
-  const count = (status: Status) => board.tasks.filter(task => task.status === status).length;
-  const limit = (task: CoordinatorProgressTask) => task.blocker?.kind === 'needs_external_resource'
-    && 'unavailable' in task.blocker && task.blocker.unavailable === true;
-  const waiting = board.tasks.filter(task => task.status === 'pending' && task.reason && !limit(task)).length;
+  const counts = { in_progress: 0, pending: 0, waiting: 0, limited: 0, completed: 0, cancelled: 0 };
+  const byKey = progressEvidence && taskKeys?.length === board.tasks.length
+    ? new Map(progressEvidence.map(row => [row.taskKey, row]))
+    : null;
+  const positional = progressEvidence?.length === board.tasks.length ? progressEvidence : undefined;
   let stalled = 0;
   let orphaned = 0;
-  if (progressEvidence) {
-    const byKey = taskKeys && taskKeys.length === board.tasks.length
-      ? new Map(progressEvidence.map(row => [row.taskKey, row]))
-      : null;
-    const positional = !byKey && progressEvidence.length === board.tasks.length;
-    if (byKey || positional) {
-      board.tasks.forEach((task, index) => {
-        if (task.status !== 'in_progress') return;
-        const row = byKey ? byKey.get(taskKeys![index]) : progressEvidence[index];
-        if (!row) return;
-        if (row.phase === 'orphaned' || row.live === false) {
-          orphaned += 1;
-          stalled += 1;
-        } else if (STALLED_IN_PROGRESS_PHASES.has(row.phase)) {
-          stalled += 1;
-        }
-      });
+  board.tasks.forEach((task, index) => {
+    const status = coordinatorTaskStatus(task.status, task.reason, task.blocker);
+    counts[status]++;
+    if (status !== 'in_progress') return;
+    const row = byKey ? byKey.get(taskKeys![index]) : positional?.[index];
+    if (!row) return;
+    if (row.phase === 'orphaned' || row.live === false) {
+      orphaned += 1;
+      stalled += 1;
+    } else if (STALLED_IN_PROGRESS_PHASES.has(row.phase)) {
+      stalled += 1;
     }
-  }
+  });
   return {
-    active: Math.max(0, count('in_progress') - stalled),
+    active: counts.in_progress - stalled,
     ...(stalled > 0 ? { stalled } : {}),
     ...(orphaned > 0 ? { orphaned } : {}),
-    pending: count('pending') - waiting,
-    waiting,
-    finished: count('completed') + count('cancelled'),
+    pending: counts.pending,
+    waiting: counts.waiting,
+    ...(counts.limited > 0 ? { limited: counts.limited } : {}),
+    finished: counts.completed + counts.cancelled,
     total: board.tasks.length,
   };
 }
 
-/** One-line state for the sidebar entry; null when the board says nothing yet. */
+/** The sidebar shows the leading group. The board also lists each remaining open group. */
 export function coordinatorProgressHeadline(
   board: CoordinatorProgressBoard | null,
   progressEvidence?: CoordinatorProgressState['progressEvidence'],
   taskKeys?: readonly string[],
+  surface: 'sidebar' | 'board' = 'sidebar',
 ): string | null {
   if (!board || board.tasks.length === 0) return null;
   const tally = coordinatorProgressTally(board, progressEvidence, taskKeys);
@@ -164,10 +174,11 @@ export function coordinatorProgressHeadline(
   if (tally.active > 0) parts.push(t('coordinatorProgress.sidebar.active', { count: tally.active }));
   if (orphaned > 0) parts.push(t('coordinatorProgress.sidebar.orphaned', { count: orphaned }));
   if (otherStalled > 0) parts.push(t('coordinatorProgress.sidebar.stalled', { count: otherStalled }));
-  if (parts.length > 0) return parts.join(' · ');
-  if (tally.waiting > 0) return t('coordinatorProgress.sidebar.waiting', { count: tally.waiting });
-  if (tally.pending > 0) return t('coordinatorProgress.sidebar.pending', { count: tally.pending });
-  return t('coordinatorProgress.sidebar.allDone');
+  const showNext = () => surface === 'board' || parts.length === 0;
+  if (tally.waiting && showNext()) parts.push(t('coordinatorProgress.sidebar.waiting', { count: tally.waiting }));
+  if (tally.pending && showNext()) parts.push(t('coordinatorProgress.sidebar.pending', { count: tally.pending }));
+  if (tally.limited && showNext()) parts.push(t('coordinatorProgress.limitsHeading', { count: tally.limited }));
+  return parts.length ? parts.join(' · ') : t('coordinatorProgress.sidebar.allDone');
 }
 
 /** A board text as shown: its display translation when the board carries one. */

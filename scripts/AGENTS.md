@@ -45,6 +45,11 @@ add Python scripts.
   `package_extension.sh`, `verify_macos_dmg.sh`, `native-lifecycle-cli.sh`,
   `bootstrap_rootless_qemu.sh`, `rootless_egress_bridge.c`.
 
+- **Benchmark runners** share `bench_wire.mjs` for prefix hashing and conversion
+  of completion JSON to SSE. AutomationBench and Harbor also share its wire
+  proxy. Their entry points own the listener and request policy. Run each of
+  the three runners with `--self-test` to check the offline fixtures.
+
 ## Boundaries
 
 - Generators are deterministic and support a check mode wired into `package.json`

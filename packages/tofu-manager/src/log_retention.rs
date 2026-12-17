@@ -187,7 +187,13 @@ fn flock_best_effort(fd: RawFd, operation: libc::c_int) {
 }
 
 #[cfg(unix)]
-struct FlockGuard(RawFd);
+pub(crate) fn flock_exclusive_guard(fd: RawFd) -> FlockGuard {
+    flock_best_effort(fd, libc::LOCK_EX);
+    FlockGuard(fd)
+}
+
+#[cfg(unix)]
+pub(crate) struct FlockGuard(RawFd);
 
 #[cfg(unix)]
 impl Drop for FlockGuard {

@@ -9,6 +9,16 @@ conversation, Turn and attempt identity, runs zero or more model/tool rounds,
 and settles through the same durable event path on success, refusal,
 cancellation or crash.
 
+## Usage in benchmark exports
+
+Receiving partial output before cancellation can leave a round without
+provider usage. The ATIF exporter carries the engine's existing estimate
+marker into `final_metrics.extra.estimated` when any round in those totals
+was estimated. The counts stay identical to the recorded turn totals.
+Interruption alone cannot identify an estimate. A process can stop while
+waiting for its next response with only confirmed usage from earlier rounds.
+Older exports lack this marker and cannot establish counting precision.
+
 ## Current owners
 
 | Concern | Owner |
@@ -28,6 +38,16 @@ cancellation or crash.
 The public task wire is generated from `contracts/api_v1.yaml`. Event and
 Turn vocabulary is generated from `contracts/events_v1.json` and
 `contracts/conversation_sync_v3.yaml`; do not hand-write a second vocabulary.
+
+## Source navigation
+
+The engine's `tools/repo_map.rs` indexes documentation for every symbol in a
+changed source file. Splitting the entire file per symbol made that work grow
+with the product of file size and symbol count. Indexing borrows one line
+table per file and drops it after the pass, avoiding a persistent cache.
+`tools/ast_parser.rs` shares comment extraction with hover and ranks enclosing
+symbols by span, callable status and source order. Byte ranges exclude their
+end, while line ranges include it.
 
 ## Execution flow
 
@@ -100,6 +120,15 @@ live `run_command` to the background uses `tofu-server`'s command registry
 claim the process, the accepted transfer returns a background command id, and
 the process remains under server shutdown supervision. A composition without
 that registry returns a typed refusal; it never fabricates a background id.
+
+For interactive Linux commands, a child can write a prompt and block on
+stdin before either output reader has run. On observing that read, the engine
+captures the queued stdout and stderr byte counts once. Each pipe has one
+reader. It waits for readability outside the preview lock and updates the
+preview under the same lock as the read. The foreground loop remains
+cancellable until both readers reach the observed bytes or close.
+`stdin_request` can then publish the prompt. Silent reads proceed immediately
+and later writes cannot delay that request.
 
 ## Reading command logs
 

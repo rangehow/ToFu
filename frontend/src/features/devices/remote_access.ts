@@ -43,6 +43,7 @@ export interface TunnelRuntimeSnapshot {
   auth_qr?: string | null;
   last_error?: string | null;
   last_error_code?: string | null;
+  serve_enable_url?: string | null;
   egress_mode?: string | null;
   recent_logs?: string[];
 }
@@ -204,6 +205,26 @@ function isRateLimitedRuntime(rt: TunnelRuntimeSnapshot | undefined): boolean {
   );
 }
 
+function isTailscaleServeError(rt: TunnelRuntimeSnapshot | undefined): boolean {
+  if (!rt || rt.state !== 'error') return false;
+  return rt.last_error_code === 'tailscale_serve_not_enabled'
+    || rt.last_error_code === 'tailscale_serve_failed';
+}
+
+function safeTailscaleServeEnableUrl(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith('https://login.tailscale.com/')) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:' || parsed.hostname !== 'login.tailscale.com') return null;
+    if (parsed.username || parsed.password) return null;
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
 export function openRemoteAccess(
   client: DevicesClient,
   closed: () => void,
@@ -351,7 +372,7 @@ export function openRemoteAccess(
         ...(customUrlInput.trim() ? { custom_public_url: customUrlInput.trim() } : {}),
       };
       const res = await client.startRemoteAccess(startPayload);
-      if (res.runtime.public_url) {
+      if (res.runtime.state === 'running' && res.runtime.public_url) {
         toast(t('devicesPage.remote.startedToast'), { variant: 'success' });
       } else if (res.runtime.state === 'needs_auth' && res.runtime.auth_url) {
         toast(t('devicesPage.remote.tailscaleAuthToast'), { variant: 'info' });
@@ -537,7 +558,7 @@ export function openRemoteAccess(
   function renderHeroStatusCard(st: RemoteAccessStatus): HTMLElement {
     const rt = st.runtime;
     const rateLimited = isRateLimitedRuntime(rt);
-    const liveUrl = st.connect?.url || rt.public_url || '';
+    const liveUrl = isTailscaleServeError(rt) ? '' : (st.connect?.url || rt.public_url || '');
     const visualState = rateLimited
       ? 'rate_limited'
       : rt.state === 'running' && liveUrl
@@ -698,6 +719,9 @@ export function openRemoteAccess(
           : t('devicesPage.remote.rateLimitExplain'),
       ),
     );
+    if (st.runtime.last_error?.trim()) {
+      card.append(el('p', 'devices-muted rh-remote__rate-limit-detail', st.runtime.last_error.trim()));
+    }
 
     const actions = el('div', 'rh-remote__recovery-actions');
     actions.append(
@@ -749,6 +773,45 @@ export function openRemoteAccess(
       }),
     );
     card.append(actions);
+    return card;
+  }
+
+  function renderTailscaleServeErrorCard(rt: TunnelRuntimeSnapshot): HTMLElement {
+    const zh = isZhUi();
+    const enableUrl = safeTailscaleServeEnableUrl(rt.serve_enable_url);
+    const card = el('section', 'ui-alert ui-alert--error rh-remote__serve-error-card');
+    card.setAttribute('role', 'alert');
+    card.append(
+      el('strong', 'ui-alert__title', rt.last_error || t('devicesPage.remote.tunnelErrorFallback')),
+    );
+    if (enableUrl) {
+      card.append(
+        el(
+          'p',
+          'devices-muted',
+          zh
+            ? '请在 Tailscale 管理页面启用 Serve，然后返回点击重试。'
+            : 'Enable Serve in the Tailscale admin console, then return here and retry.',
+        ),
+      );
+      const actions = el('div', 'rh-colab__actions');
+      const link = document.createElement('a');
+      link.href = enableUrl;
+      link.target = '_blank';
+      link.rel = 'noopener noreferrer';
+      link.className = 'rh-colab__ext-link rh-remote__serve-enable-link';
+      link.textContent = zh ? '启用 Tailscale Serve ↗' : 'Enable Tailscale Serve ↗';
+      actions.append(
+        link,
+        createButton({
+          label: t('devicesPage.wizard.copy'),
+          variant: 'secondary',
+          size: 'sm',
+          onClick: () => copyWithToast(enableUrl),
+        }),
+      );
+      card.append(actions);
+    }
     return card;
   }
 
@@ -894,7 +957,11 @@ export function openRemoteAccess(
       box.append(el('p', 'rh-colab__lead', t('devicesPage.remote.tailscaleDesc')));
       const tsInfo = el('div', 'rh-colab__meta-line devices-muted');
       const tsBin = st.binaries.tailscale;
-      if (st.tailscale.running) {
+      if (isTailscaleServeError(st.runtime)) {
+        tsInfo.textContent = isZhUi()
+          ? 'Tailscale Serve 转发尚未启用，当前地址暂不可访问。'
+          : 'Tailscale Serve forwarding is not enabled yet; the tailnet address cannot be reached until Serve is enabled.';
+      } else if (st.tailscale.running) {
         tsInfo.append(
           el('span', '', t('devicesPage.remote.tailscaleReady')),
           el('code', '', st.tailscale.suggested_url || st.tailscale.tailscale_ip || ''),
@@ -1262,7 +1329,7 @@ export function openRemoteAccess(
   }
 
   function renderMobileConnect(st: RemoteAccessStatus): HTMLElement | null {
-    const publicUrl = st.connect?.url || st.runtime.public_url;
+    const publicUrl = isTailscaleServeError(st.runtime) ? null : (st.connect?.url || st.runtime.public_url);
     if (!publicUrl && !st.lan && !lanQrFocused) return null;
     const zh = isZhUi();
 
@@ -1537,15 +1604,20 @@ export function openRemoteAccess(
     if (rateLimitCard) {
       body.append(rateLimitCard);
     } else if (status.runtime.state === 'error' && !error) {
-      body.append(
-        createAlert({
-          variant: 'error',
-          title: status.runtime.last_error || t('devicesPage.remote.tunnelErrorFallback'),
-        }).el,
-      );
+      if (isTailscaleServeError(status.runtime)) {
+        body.append(renderTailscaleServeErrorCard(status.runtime));
+      } else {
+        body.append(
+          createAlert({
+            variant: 'error',
+            title: status.runtime.last_error || t('devicesPage.remote.tunnelErrorFallback'),
+          }).el,
+        );
+      }
     }
 
-    const hasLivePublicUrl = Boolean(status.connect?.url || status.runtime.public_url);
+    const hasLivePublicUrl = !isTailscaleServeError(status.runtime)
+      && Boolean(status.connect?.url || status.runtime.public_url);
     const mobileCard = renderMobileConnect(status);
 
     // When a public link is live (or user explicitly clicked LAN QR), put Step 2 QR card

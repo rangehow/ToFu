@@ -16,14 +16,14 @@ use super::head::{
 use super::normalize::py_json_dumps;
 use super::patch::{apply_projection_patch, build_projection_patch, is_text_projection_patch};
 use super::segments::projection_with_stable_segments;
-use super::taskevents::append_event_row;
 use super::trace::merge_client_trace_evidence;
-use super::worker::{require_publication_claim, starts_tool_effect};
 use super::write::{model_projection_for_context, preserve_guidance_answers};
 use crate::attempt_event_metrics;
 use crate::codec::{dump, dump_param, load, py_eq};
 use crate::error::{fail, Failure, OpResult};
 use crate::json::truthy;
+use crate::ops::core::events::append_carried_event;
+use crate::ops::worker_jobs::{starts_tool_effect, AfterCancel, Publication};
 use crate::params;
 use crate::payload::{get, integer, required_text, Payload};
 use crate::session::{Row, Session, SqlValue};
@@ -236,15 +236,23 @@ fn record_with_scope(
     {
         return fail("database_conflict", "Steer delivery requires its live main-lane Worker");
     }
-    require_publication_claim(
+    let scope = if owner_only { Publication::OwnerTurn } else { Publication::Turn };
+    let after_cancel = if starts_effect {
+        AfterCancel::Deny
+    } else if terminal {
+        AfterCancel::Settle
+    } else if steer_delivery.is_none() {
+        AfterCancel::DrainEntered
+    } else {
+        AfterCancel::Deny
+    };
+    scope.check(
         session,
         if flow_root.is_empty() { &attempt_id } else { &flow_root },
         &claim_task,
         user_id,
         get(payload, "worker_claim"),
-        terminal && !starts_effect,
-        !starts_effect && steer_delivery.is_none(),
-        owner_only,
+        after_cancel,
     )?;
     let now = payload_now(payload)?;
     let old_revision = turn.int("projection_revision")?;
@@ -758,9 +766,9 @@ fn record_with_scope(
         let Value::Object(carrier) = task_event else {
             return fail("database_protocol_error", "Invalid task event carrier");
         };
-        let preceding = match carrier.get("preceding_events") {
-            None => vec![],
-            Some(Value::Array(rows)) if rows.len() < PROGRESS_BATCH_MAX_FRAMES => rows.clone(),
+        let preceding: &[Value] = match carrier.get("preceding_events") {
+            None => &[],
+            Some(Value::Array(rows)) if rows.len() < PROGRESS_BATCH_MAX_FRAMES => rows,
             Some(_) => return fail("database_protocol_error", "Invalid progress event batch size"),
         };
         if !preceding.is_empty() {
@@ -800,11 +808,11 @@ fn record_with_scope(
             if wire_bytes > PROGRESS_BATCH_MAX_WIRE_BYTES {
                 return fail("database_protocol_error", "Progress event batch exceeds wire budget");
             }
-            for row in &preceding {
-                append_event_row(session, &as_obj(row))?;
+            for row in preceding {
+                append_carried_event(session, row.as_object().expect("validated progress event"))?;
             }
         }
-        task_event_result = append_event_row(session, carrier)?;
+        task_event_result = append_carried_event(session, carrier)?;
         task_event_count = preceding.len() + 1;
     }
     if let Some(cache) = cache {
@@ -1167,9 +1175,9 @@ fn iterable(value: &Value) -> OpResult<Vec<Value>> {
 }
 
 /// `_validate_turn_event_batch`.
-fn validate_turn_event_batch(payload: &Payload) -> OpResult<Vec<Value>> {
+fn validate_turn_event_batch(payload: &Payload) -> OpResult<&[Value]> {
     let entries = match payload.get("entries") {
-        Some(Value::Array(entries)) if !entries.is_empty() => entries.clone(),
+        Some(Value::Array(entries)) if !entries.is_empty() => entries,
         _ => return fail("database_protocol_error", "Invalid turn event batch"),
     };
     let user_id = integer(payload, "user_id", None, Some(1), None)?;
@@ -1177,7 +1185,7 @@ fn validate_turn_event_batch(payload: &Payload) -> OpResult<Vec<Value>> {
     let mut previous_sequence = -1i64;
     let mut rows = 0usize;
     let mut wire_bytes = 0usize;
-    for entry in &entries {
+    for entry in entries {
         let Value::Object(entry) = entry else {
             return fail("database_protocol_error", "Invalid turn event batch entry");
         };
@@ -1213,9 +1221,9 @@ fn validate_turn_event_batch(payload: &Payload) -> OpResult<Vec<Value>> {
         }
         identity = Some(entry_identity);
         let carrier = task_event.as_object().expect("carrier");
-        let preceding = match carrier.get("preceding_events") {
-            None => vec![],
-            Some(Value::Array(rows)) => rows.clone(),
+        let preceding: &[Value] = match carrier.get("preceding_events") {
+            None => &[],
+            Some(Value::Array(rows)) => rows,
             Some(_) => return fail("database_protocol_error", "Invalid progress event batch size"),
         };
         for row in preceding.iter().chain(std::iter::once(task_event)) {
@@ -1247,14 +1255,15 @@ fn validate_turn_event_batch(payload: &Payload) -> OpResult<Vec<Value>> {
 pub fn turn_event_record_batch(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let entries = validate_turn_event_batch(payload)?;
     let user_id = integer(payload, "user_id", None, Some(1), None)?;
-    let attempt_id = text(get(&as_obj(&entries[entries.len() - 1]), "attempt_id"));
-    let mut results: Vec<Value> = Vec::new();
+    let attempt_id = text(&entries[entries.len() - 1]["attempt_id"]);
+    let mut results: Vec<Value> = Vec::with_capacity(entries.len());
     let owner_only = get(payload, "_nativeOwnerScope") == &Value::Bool(true);
     let outcome = (|| -> OpResult<()> {
-        for entry in &entries {
-            let result = record_with_scope(session, &as_obj(entry), false, owner_only)?;
+        for entry in entries {
+            let result =
+                record_with_scope(session, entry.as_object().expect("validated batch entry"), false, owner_only)?;
             if let Some(first) = results.first() {
-                if truthy(get(&as_obj(&result), "applied")) != truthy(get(&as_obj(first), "applied")) {
+                if truthy(&result["applied"]) != truthy(&first["applied"]) {
                     return fail("database_conflict", "Turn event batch entries diverged inside one transaction");
                 }
             }
@@ -1284,6 +1293,31 @@ pub fn turn_event_record_batch(session: &Session<'_>, payload: &Payload) -> OpRe
 #[cfg(test)]
 mod unbound_fence_tests {
     use super::*;
+
+    #[test]
+    fn carried_and_standalone_events_share_replay_but_keep_distinct_claim_checks() {
+        let connection = rusqlite::Connection::open_in_memory().unwrap();
+        let session = Session::new(&connection, "test", None, true);
+        crate::schema::initialize_schema(&session).unwrap();
+        let mut event = json!({
+            "task_id": "conversation-attempt:a", "sequence": 1,
+            "event": {"type":"delta","content":"x".repeat(70000),"usage":{"tokens":1,"_wire_fp":"private"}}
+        });
+        let row = event.as_object_mut().unwrap();
+        let standalone = crate::ops::core::events::event_append(&session, row).unwrap();
+        assert_eq!(standalone["rejected"], "worker_claim_stale");
+        // The caller of the carried writer has already checked the enclosing Turn's claim.
+        assert_eq!(append_carried_event(&session, row).unwrap()["inserted"], true);
+        row["event"]["usage"]["_wire_fp"] = json!("changed");
+        assert_eq!(append_carried_event(&session, row).unwrap()["inserted"], false);
+        row["event"]["content"] = json!("conflict");
+        assert!(
+            matches!(append_carried_event(&session, row), Err(Failure::Storage(e)) if e.code == "database_conflict")
+        );
+        let version: i64 =
+            connection.query_row("SELECT append_version FROM storage_event_read_guards", [], |row| row.get(0)).unwrap();
+        assert_eq!(version, 1);
+    }
 
     #[test]
     fn startup_failure_fence_rejects_invalid_markers_and_bound_attempts() {

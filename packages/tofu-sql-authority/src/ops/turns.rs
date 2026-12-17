@@ -31,7 +31,7 @@ pub(crate) mod recover;
 mod replay;
 mod router_report_notice;
 mod segments;
-mod taskevents;
+pub(super) use segments::projection_with_stable_segments;
 mod trace;
 mod visible;
 mod worker;

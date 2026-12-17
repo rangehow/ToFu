@@ -1226,11 +1226,59 @@ pub fn audit_pdf_visual_geometry(xml: &str, mode: PdfVisualMode) -> Value {
         }
     }
 
+    let mut blocking_errors: Vec<String> = Vec::with_capacity(
+        text_overlaps.len() + margin_overflows.len() + tiny_font_words.len() + layout_error_count,
+    );
+    for ov in &text_overlaps {
+        let page = ov.get("page").and_then(Value::as_u64).unwrap_or(0);
+        let word_a = ov.get("word_a").and_then(Value::as_str).unwrap_or("");
+        let word_b = ov.get("word_b").and_then(Value::as_str).unwrap_or("");
+        let ratio = ov
+            .get("overlap_ratio")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+        blocking_errors.push(format!(
+            "[text_overlap] page {page}: overlapping words {word_a:?} and {word_b:?} (overlap_ratio={ratio:.2})"
+        ));
+    }
+    for mo in &margin_overflows {
+        let page = mo.get("page").and_then(Value::as_u64).unwrap_or(0);
+        let side = mo.get("side").and_then(Value::as_str).unwrap_or("margin");
+        let word = mo.get("word").and_then(Value::as_str).unwrap_or("");
+        let overflow_pt = mo.get("overflow_pt").and_then(Value::as_f64).unwrap_or(0.0);
+        blocking_errors.push(format!(
+            "[margin_overflow] page {page}: word {word:?} overflows {side} margin by {overflow_pt:.1}pt"
+        ));
+    }
+    for tw in &tiny_font_words {
+        let page = tw.get("page").and_then(Value::as_u64).unwrap_or(0);
+        let word = tw.get("word").and_then(Value::as_str).unwrap_or("");
+        let eff_pt = tw
+            .get("effective_height_pt")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+        blocking_errors.push(format!(
+            "[tiny_font] page {page}: word {word:?} rendered at {eff_pt:.2}pt (below {MIN_LEGIBLE_FONT_PT:.1}pt floor)"
+        ));
+    }
+    for finding in &layout_findings {
+        if finding.get("severity").and_then(Value::as_str) == Some("error") {
+            let code = finding
+                .get("code")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("layout");
+            let msg = finding.get("message").and_then(Value::as_str).unwrap_or("");
+            if msg.is_empty() {
+                blocking_errors.push(format!("[{code}] blocking layout error"));
+            } else {
+                blocking_errors.push(format!("[{code}] {msg}"));
+            }
+        }
+    }
+
     let total_text_overlaps = text_overlaps.len();
-    let passed = total_text_overlaps == 0
-        && margin_overflows.is_empty()
-        && tiny_font_words.is_empty()
-        && layout_error_count == 0;
+    let passed = blocking_errors.is_empty();
 
     json!({
         "passed": passed,
@@ -1240,6 +1288,7 @@ pub fn audit_pdf_visual_geometry(xml: &str, mode: PdfVisualMode) -> Value {
         "tiny_font_words": tiny_font_words,
         "margin_overflows": margin_overflows,
         "layout_findings": layout_findings,
+        "blocking_errors": blocking_errors,
         "warnings": warnings,
         "pages": page_metrics,
     })
@@ -1594,6 +1643,119 @@ Ours & Stable & 91.2 \\
                 .as_array()
                 .is_some_and(|a| !a.is_empty()),
             "must detect tiny 3.8pt rendered word: {report}"
+        );
+        let blocking: Vec<&str> = report["blocking_errors"]
+            .as_array()
+            .expect("blocking_errors array")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(
+            blocking.iter().any(|e| e.starts_with("[text_overlap]")),
+            "expected [text_overlap] in blocking_errors: {blocking:?}"
+        );
+        assert!(
+            blocking.iter().any(|e| e.starts_with("[margin_overflow]")),
+            "expected [margin_overflow] in blocking_errors: {blocking:?}"
+        );
+        assert!(
+            blocking.iter().any(|e| e.starts_with("[tiny_font]")),
+            "expected [tiny_font] in blocking_errors: {blocking:?}"
+        );
+    }
+
+    #[test]
+    fn audit_pdf_visual_geometry_blocking_errors_match_passed_predicate() {
+        let mode = PdfVisualMode::ManuscriptPage {
+            two_column: false,
+            margin_left_pt: 50.0,
+            margin_right_pt: 50.0,
+            is_acl_review: false,
+        };
+
+        // Clean single page passes with empty blocking_errors.
+        let clean = r#"<doc><page width="612" height="792">
+          <line><word xMin="60" yMin="100" xMax="120" yMax="110">Clean</word></line>
+        </page></doc>"#;
+        let clean_report = audit_pdf_visual_geometry(clean, mode);
+        assert_eq!(clean_report["passed"], true, "{clean_report}");
+        assert_eq!(clean_report["blocking_errors"], json!([]));
+
+        // Single-cause text overlap.
+        let overlap = r#"<doc><page width="612" height="792">
+          <line><word xMin="100" yMin="100" xMax="140" yMax="110">Alpha</word></line>
+          <line><word xMin="110" yMin="102" xMax="150" yMax="112">Beta</word></line>
+        </page></doc>"#;
+        let overlap_report = audit_pdf_visual_geometry(overlap, mode);
+        assert_eq!(overlap_report["passed"], false);
+        assert_eq!(
+            overlap_report["blocking_errors"].as_array().unwrap().len(),
+            1
+        );
+        assert!(overlap_report["blocking_errors"][0]
+            .as_str()
+            .unwrap()
+            .starts_with("[text_overlap]"));
+
+        // Single-cause margin overflow.
+        let margin = r#"<doc><page width="612" height="792">
+          <line><word xMin="540" yMin="100" xMax="590" yMax="110">WideToken</word></line>
+        </page></doc>"#;
+        let margin_report = audit_pdf_visual_geometry(margin, mode);
+        assert_eq!(margin_report["passed"], false);
+        assert_eq!(
+            margin_report["blocking_errors"].as_array().unwrap().len(),
+            1
+        );
+        assert!(margin_report["blocking_errors"][0]
+            .as_str()
+            .unwrap()
+            .starts_with("[margin_overflow]"));
+
+        // Single-cause tiny font.
+        let tiny = r#"<doc><page width="612" height="792">
+          <line><word xMin="100" yMin="100" xMax="140" yMax="103.5">MicroText</word></line>
+        </page></doc>"#;
+        let tiny_report = audit_pdf_visual_geometry(tiny, mode);
+        assert_eq!(tiny_report["passed"], false);
+        assert_eq!(tiny_report["blocking_errors"].as_array().unwrap().len(), 1);
+        assert!(tiny_report["blocking_errors"][0]
+            .as_str()
+            .unwrap()
+            .starts_with("[tiny_font]"));
+
+        // Layout finding with severity == "error" (deferred_body_figures) with zero overlaps/margins/tiny words.
+        let mut deferred_xml = String::from("<doc>\n<page width=\"612\" height=\"792\">\n");
+        for i in 0..45 {
+            let y = 70.0 + (i as f64) * 14.0;
+            deferred_xml.push_str(&format!(
+                "<line>\n<word xMin=\"60\" yMin=\"{y}\" xMax=\"120\" yMax=\"{y2}\">Normal</word>\n</line>\n",
+                y2 = y + 9.0
+            ));
+        }
+        deferred_xml.push_str(
+            "<line>\n<word xMin=\"60\" yMin=\"710\" xMax=\"130\" yMax=\"720\">References</word>\n</line>\n</page>\n",
+        );
+        deferred_xml.push_str("<page width=\"612\" height=\"792\">\n");
+        deferred_xml.push_str(
+            "<line>\n<word xMin=\"60\" yMin=\"700\" xMax=\"95\" yMax=\"710\">Figure</word>\n<word xMin=\"100\" yMin=\"700\" xMax=\"110\" yMax=\"710\">1.</word>\n<word xMin=\"115\" yMin=\"700\" xMax=\"300\" yMax=\"710\">Deferred</word>\n</line>\n</page>\n</doc>",
+        );
+        let deferred_report = audit_pdf_visual_geometry(&deferred_xml, mode);
+        assert_eq!(deferred_report["passed"], false, "{deferred_report}");
+        assert_eq!(deferred_report["total_text_overlaps"], 0);
+        assert_eq!(deferred_report["margin_overflows"], json!([]));
+        assert_eq!(deferred_report["tiny_font_words"], json!([]));
+        let deferred_blocking: Vec<&str> = deferred_report["blocking_errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(
+            deferred_blocking
+                .iter()
+                .any(|e| e.starts_with("[deferred_body_figures]")),
+            "expected [deferred_body_figures] in blocking_errors: {deferred_blocking:?}"
         );
     }
 

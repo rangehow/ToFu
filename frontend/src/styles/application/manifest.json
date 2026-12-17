@@ -848,6 +848,11 @@
       "featureEntry": "frontend/src/features/tool-rounds-runtime.ts"
     },
     {
+      "path": "17-compaction-drawer.css",
+      "responsibility": "Compaction viewer right-side drawer, context snapshot, summary and history tabs",
+      "featureEntry": "frontend/src/features/compaction-viewer.ts"
+    },
+    {
       "path": "14-selection-popup.css",
       "responsibility": "Selection actions and composer quote previews",
       "featureEntry": "frontend/src/selection-popup.ts"

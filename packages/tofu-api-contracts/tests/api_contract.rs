@@ -139,29 +139,30 @@ fn operations_table_is_a_complete_route_registration_table() {
 
 #[test]
 fn operations_match_the_route_registry() {
-    use tofu_api_contracts::generated_api_v1::{Transport, OPERATIONS};
     use tofu_api_contracts::route_registry::ROUTES;
-    assert_eq!(ROUTES.len(), OPERATIONS.len());
-    for route in ROUTES {
-        let operation = OPERATIONS
-            .iter()
-            .find(|operation| {
-                operation.method.eq_ignore_ascii_case(route.method)
-                    && operation.rule == route.rule
-                    && matches!(
-                        (operation.transport, route.transport),
-                        (Transport::Http, Transport::Http)
-                            | (Transport::Websocket, Transport::Websocket)
-                    )
-            })
-            .unwrap_or_else(|| panic!("{} {} not in OPERATIONS", route.method, route.rule));
-        assert_eq!(operation.owner, route.owner, "{} owner", route.rule);
-        assert_eq!(operation.handler, route.handler, "{} handler", route.rule);
-        assert_eq!(
-            operation.required_scopes, route.required_scopes,
-            "{} scopes",
-            route.rule
-        );
+
+    // Match the generator's full sort key, including HTTP before WebSocket.
+    let mut routes: Vec<_> = ROUTES.iter().collect();
+    routes.sort_by_key(|r| (r.rule, r.method, r.transport == Transport::Websocket));
+    assert_eq!(routes.len(), OPERATIONS.len());
+    for (route, operation) in routes.into_iter().zip(OPERATIONS) {
+        let expected = api::Operation {
+            method: route.method,
+            path: route.path,
+            rule: route.rule,
+            operation_id: route.operation_id,
+            transport: route.transport,
+            response_contract: route.response_contract,
+            raw_success: route.raw_success,
+            scope: route.scope,
+            public: route.public,
+            required_scopes: route.required_scopes,
+            bridge: route.bridge,
+            documented: route.documented,
+            owner: route.owner,
+            handler: route.handler,
+        };
+        assert_eq!(*operation, expected, "{} {}", route.method, route.rule);
     }
 }
 

@@ -2196,8 +2196,11 @@ runtimeScope.renderAuthoritativeConversationSurface = function (conversationId, 
 runtimeScope.requestAuthoritativeConversationRender = function (
   conversationId, repaint,
 ) {
+  const skipHydrate = repaint?.hydrate === false;
+  const surfaceRepaint = skipHydrate ? { ...repaint } : (repaint || {});
+  if (skipHydrate) delete surfaceRepaint.hydrate;
   if (runtimeScope.renderAuthoritativeConversationSurface(
-    conversationId, repaint || {},
+    conversationId, surfaceRepaint,
   )) return true;
   const service = runtimeScope.ConversationTurnStore;
   const conv = service?.findConversation?.(conversationId)
@@ -2207,8 +2210,8 @@ runtimeScope.requestAuthoritativeConversationRender = function (
   const store = service.ensureRuntimeStore(conversationId);
   const state = store?.getState?.();
   const rendered = state
-    ? _renderConversationSurfaceState(conv, state, repaint || {}) : false;
-  if (store?._snapshotLoaded || conv._localOnly) return Boolean(rendered);
+    ? _renderConversationSurfaceState(conv, state, surfaceRepaint) : false;
+  if (skipHydrate || store?._snapshotLoaded || conv._localOnly) return Boolean(rendered);
   if (!service.hydrateConversation) return Boolean(rendered);
   Promise.resolve(service.hydrateConversation(conv)).catch((error) => {
     console.warn(
@@ -2418,11 +2421,16 @@ runtimeScope.requestAuthoritativeConversationRender = function (
       console.warn('[ConversationSync] snapshot recovery failed for turn',
                    turnId, error?.message || error);
     },
-    onHealth(conversationId) {
-      if (typeof renderConversationList === 'function') renderConversationList();
+    onHealth(conversationId, health) {
+      if (typeof requestConversationListRender === 'function') requestConversationListRender();
       if (conversationId === activeConvId) {
+        const state = health?.state;
+        const passiveHealth = state === 'recovering' || state === 'offline' || state === 'connecting';
         runtimeScope.requestAuthoritativeConversationRender?.(
-          conversationId, { force: false, forceScroll: false },
+          conversationId,
+          passiveHealth
+            ? { force: false, forceScroll: false, hydrate: false }
+            : { force: false, forceScroll: false },
         );
       }
     },

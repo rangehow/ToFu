@@ -343,15 +343,29 @@ struct SubMeta {
     stream_client_id: String,
 }
 
+/// Sequence hints have no epoch. Their ordering is only valid for this
+/// subscription scope until the next explicit invalidation.
+#[derive(Clone, Debug, Default)]
+struct ScopeSubscriptions {
+    ids: BTreeSet<u64>,
+    latest_sequence: Option<i64>,
+}
+
+impl ScopeSubscriptions {
+    fn invalidate(&mut self, targets: &mut Vec<u64>) {
+        self.latest_sequence = None;
+        targets.extend(self.ids.iter().copied());
+    }
+}
+
 /// Complete broker subscription routing, principal tracking, sequence dedup,
 /// invalidation target selection, and owner-generation LRU admission state.
 #[derive(Clone, Debug)]
 pub struct BrokerState {
     tracker: OwnerGenerationTracker,
-    subs_by_scope: HashMap<(String, String), BTreeSet<u64>>,
+    subs_by_scope: HashMap<(String, String), ScopeSubscriptions>,
     subs_by_principal: HashMap<String, BTreeSet<u64>>,
     sub_meta: HashMap<u64, SubMeta>,
-    latest_sequence: HashMap<(String, String), i64>,
 }
 
 impl BrokerState {
@@ -361,7 +375,6 @@ impl BrokerState {
             subs_by_scope: HashMap::new(),
             subs_by_principal: HashMap::new(),
             sub_meta: HashMap::new(),
-            latest_sequence: HashMap::new(),
         }
     }
 
@@ -394,6 +407,7 @@ impl BrokerState {
             self.subs_by_scope
                 .entry(scope.clone())
                 .or_default()
+                .ids
                 .insert(subscription_id);
             self.subs_by_principal
                 .entry(principal_key.to_owned())
@@ -415,11 +429,10 @@ impl BrokerState {
         let Some(meta) = self.sub_meta.remove(&subscription_id) else {
             return;
         };
-        if let Some(set) = self.subs_by_scope.get_mut(&meta.scope) {
-            set.remove(&subscription_id);
-            if set.is_empty() {
+        if let Some(scope) = self.subs_by_scope.get_mut(&meta.scope) {
+            scope.ids.remove(&subscription_id);
+            if scope.ids.is_empty() {
                 self.subs_by_scope.remove(&meta.scope);
-                self.latest_sequence.remove(&meta.scope);
             }
         }
         if let Some(set) = self.subs_by_principal.get_mut(&meta.principal_key) {
@@ -467,12 +480,14 @@ impl BrokerState {
         }
     }
 
-    pub fn invalidate_targets(&self, scopes: Option<&[Value]>) -> Vec<u64> {
+    /// Retire the selected scopes' hint watermarks before dispatching the
+    /// invalidation. A watch gap or epoch change invalidates every scope.
+    pub fn invalidate_targets(&mut self, scopes: Option<&[Value]>) -> Vec<u64> {
         let mut out = Vec::new();
         match scopes {
             None => {
-                for set in self.subs_by_scope.values() {
-                    out.extend(set.iter().copied());
+                for scope in self.subs_by_scope.values_mut() {
+                    scope.invalidate(&mut out);
                 }
             }
             Some(list) => {
@@ -495,8 +510,8 @@ impl BrokerState {
                     };
                     let key = (uid, cid);
                     if seen_scopes.insert(key.clone()) {
-                        if let Some(set) = self.subs_by_scope.get(&key) {
-                            out.extend(set.iter().copied());
+                        if let Some(scope) = self.subs_by_scope.get_mut(&key) {
+                            scope.invalidate(&mut out);
                         }
                     }
                 }
@@ -505,6 +520,8 @@ impl BrokerState {
         out
     }
 
+    /// A wake without a sequence always reaches subscribers. It neither
+    /// acknowledges a sequence nor invalidates the current ordering.
     pub fn wake_targets(
         &mut self,
         user_id: &str,
@@ -512,16 +529,16 @@ impl BrokerState {
         sequence: Option<i64>,
     ) -> Vec<u64> {
         let key = (user_id.to_owned(), conversation_id.to_owned());
-        let Some(set) = self.subs_by_scope.get(&key) else {
+        let Some(scope) = self.subs_by_scope.get_mut(&key) else {
             return Vec::new();
         };
         if let Some(seq) = sequence {
-            if seq <= self.latest_sequence.get(&key).copied().unwrap_or(-1) {
+            if seq <= scope.latest_sequence.unwrap_or(-1) {
                 return Vec::new();
             }
-            self.latest_sequence.insert(key, seq);
+            scope.latest_sequence = Some(seq);
         }
-        set.iter().copied().collect()
+        scope.ids.iter().copied().collect()
     }
 
     pub fn snapshot(&self) -> Value {
@@ -688,6 +705,59 @@ mod tests {
         assert_eq!(t.register("p", "c2", "cli2", 1, 13), (false, None));
         assert_eq!(t.register("p", "c3", "cli3", 1, 14), (false, None));
         assert_eq!(t.history_len(), 2);
+    }
+
+    #[test]
+    fn epoch_invalidation_rearms_live_scopes_across_overlapping_subscriptions() {
+        let mut broker = BrokerState::new(4);
+        broker.subscribe("7", "c1", "owner:7", "browser", 1, 10);
+        broker.subscribe("8", "c1", "owner:8", "browser", 1, 20);
+        assert_eq!(broker.wake_targets("7", "c1", Some(10)), vec![10]);
+        assert_eq!(broker.wake_targets("8", "c1", Some(10)), vec![20]);
+        assert_eq!(
+            broker.subscribe("7", "c1", "owner:7", "browser", 2, 11),
+            (false, Some(10))
+        );
+
+        let old = json!({"epoch":"old", "change":10});
+        let response = json!({"cursor":{"epoch":"new", "change":1}, "conversations":[]});
+        assert_eq!(
+            observe_watch_cursor(Some(&old), &response)["action"],
+            "invalidate_all"
+        );
+        let mut targets = broker.invalidate_targets(None);
+        targets.sort_unstable();
+        assert_eq!(targets, vec![10, 11, 20]);
+        broker.unsubscribe(10);
+        assert_eq!(
+            broker.subscribe("7", "c1", "owner:7", "browser", 1, 12),
+            (true, None)
+        );
+        assert_eq!(broker.wake_targets("7", "c1", Some(1)), vec![11]);
+        assert!(broker.wake_targets("7", "c1", Some(1)).is_empty());
+        assert_eq!(broker.wake_targets("8", "c1", Some(10)), vec![20]);
+    }
+
+    #[test]
+    fn scoped_invalidation_rearms_only_the_named_owner_and_conversation() {
+        let mut broker = BrokerState::new(4);
+        for (owner, conversation, id) in [("7", "c1", 10), ("7", "c2", 11), ("8", "c1", 12)] {
+            broker.subscribe(owner, conversation, owner, "", 0, id);
+            assert_eq!(broker.wake_targets(owner, conversation, Some(12)), vec![id]);
+        }
+        // A sequence-free wake is a hint to read, without a reset boundary.
+        assert_eq!(broker.wake_targets("7", "c1", None), vec![10]);
+        assert!(broker.wake_targets("7", "c1", Some(12)).is_empty());
+        let scopes = [
+            json!({"userId":7, "conversationId":"c1"}),
+            json!({"userId":"7", "conversationId":"c1"}),
+        ];
+        assert_eq!(broker.invalidate_targets(Some(&scopes)), vec![10]);
+        assert_eq!(broker.wake_targets("7", "c1", Some(2)), vec![10]);
+        assert!(broker.wake_targets("7", "c1", Some(1)).is_empty());
+        assert!(broker.wake_targets("7", "c2", Some(12)).is_empty());
+        assert!(broker.wake_targets("8", "c1", Some(12)).is_empty());
+        assert_eq!(broker.wake_targets("7", "c1", Some(3)), vec![10]);
     }
 
     #[test]

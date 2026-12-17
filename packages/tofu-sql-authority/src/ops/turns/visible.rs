@@ -17,10 +17,10 @@ use super::head::{advance_unchanged_revision, delete_checkpoint, projection_map}
 use super::normalize::{normalize_projection_document, py_strip};
 use super::patch::build_projection_patch;
 use super::segments::{execution_identity, execution_llm_round, projection_with_stable_segments};
-use super::worker::require_conversation_publication_claim;
 use crate::codec::{dump_param, load, py_eq};
 use crate::error::{fail, internal, OpResult};
 use crate::json::{python_str, truthy};
+use crate::ops::worker_jobs::{AfterCancel, Publication};
 use crate::params;
 use crate::payload::{get, integer, required_text, Payload};
 use crate::session::{Row, Session, SqlValue};
@@ -846,14 +846,13 @@ pub fn turn_visible_sync(session: &Session<'_>, payload: &Payload) -> OpResult<V
         return Ok(Value::Null);
     }
     let root_base = root.opt_int("projection_revision").unwrap_or(0);
-    require_conversation_publication_claim(
+    Publication::Turn.check(
         session,
         &attempt_id,
         &text(&attempt.get("task_id").to_json()?),
         user_id,
         get(payload, "worker_claim"),
-        !live,
-        true,
+        if live { AfterCancel::DrainEntered } else { AfterCancel::Settle },
     )?;
     let root_before = projection_map(session, &root)?;
     let now = now_ms();

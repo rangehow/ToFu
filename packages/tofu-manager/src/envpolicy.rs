@@ -344,15 +344,126 @@ pub fn operator_overrides(server_env: &Env, project_environment: &Env) -> Env {
         .collect()
 }
 
+const FNM_MULTISHELLS_SEGMENT: &str = "fnm_multishells";
+
+/// Non-secret toolchain directory env vars consulted when repairing an
+/// inherited daemon `PATH` (matches `packages/tofu-agent-runtime/src/process.rs`).
+pub const TOOLCHAIN_ENV_VARS: &[&str] = &[
+    "XDG_DATA_HOME",
+    "FNM_DIR",
+    "NVM_DIR",
+    "PNPM_HOME",
+    "VOLTA_HOME",
+    "BUN_INSTALL",
+];
+
+fn env_dir<'a>(env: &'a Env, key: &str) -> Option<&'a Path> {
+    env.get(key)
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+        .map(Path::new)
+}
+
+fn stable_toolchain_bin_dirs(env: &Env) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    let home = env_dir(env, "HOME");
+    let xdg_data = env_dir(env, "XDG_DATA_HOME");
+    if let Some(h) = home {
+        candidates.push(h.join(".local/bin"));
+    }
+    if let Some(fnm) = env_dir(env, "FNM_DIR") {
+        candidates.push(fnm.join("aliases/default/bin"));
+    }
+    if let Some(xdg) = xdg_data {
+        candidates.push(xdg.join("fnm/aliases/default/bin"));
+    }
+    if let Some(h) = home {
+        candidates.push(h.join(".local/share/fnm/aliases/default/bin"));
+        candidates.push(h.join(".fnm/aliases/default/bin"));
+    }
+    if let Some(pnpm) = env_dir(env, "PNPM_HOME") {
+        candidates.push(pnpm.to_path_buf());
+    }
+    if let Some(xdg) = xdg_data {
+        candidates.push(xdg.join("pnpm"));
+    }
+    if let Some(h) = home {
+        candidates.push(h.join(".local/share/pnpm"));
+    }
+    if let Some(nvm) = env_dir(env, "NVM_DIR") {
+        candidates.push(nvm.join("current/bin"));
+    } else if let Some(h) = home {
+        candidates.push(h.join(".nvm/current/bin"));
+    }
+    if let Some(volta) = env_dir(env, "VOLTA_HOME") {
+        candidates.push(volta.join("bin"));
+    } else if let Some(h) = home {
+        candidates.push(h.join(".volta/bin"));
+    }
+    if let Some(h) = home {
+        candidates.push(h.join(".npm-global/bin"));
+        candidates.push(h.join(".opencode/bin"));
+    }
+    if let Some(bun) = env_dir(env, "BUN_INSTALL") {
+        candidates.push(bun.join("bin"));
+    } else if let Some(h) = home {
+        candidates.push(h.join(".bun/bin"));
+    }
+    candidates
+}
+
+/// Sanitize a `PATH` string against `env`:
+/// - drops any segment containing `fnm_multishells` whose path does not exist,
+/// - preserves live/other segments while deduplicating in first-seen order,
+/// - appends standard stable user/toolchain `bin` directories (derived strictly
+///   from `HOME` and [`TOOLCHAIN_ENV_VARS`]) only when they exist as directories.
+pub fn sanitize_path(raw_path: Option<&str>, env: &Env) -> Option<String> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
+    if let Some(raw) = raw_path {
+        for segment in std::env::split_paths(raw) {
+            if segment.as_os_str().is_empty() {
+                continue;
+            }
+            if segment.to_string_lossy().contains(FNM_MULTISHELLS_SEGMENT) && !segment.exists() {
+                continue;
+            }
+            if seen.insert(segment.clone()) {
+                out.push(segment);
+            }
+        }
+    }
+    for dir in stable_toolchain_bin_dirs(env) {
+        if dir.is_dir() && seen.insert(dir.clone()) {
+            out.push(dir);
+        }
+    }
+    if raw_path.is_none() && out.is_empty() {
+        return None;
+    }
+    std::env::join_paths(&out)
+        .ok()
+        .map(|joined| joined.to_string_lossy().into_owned())
+}
+
+pub fn sanitize_environment_path(env: &mut Env) {
+    let sanitized = sanitize_path(env.get("PATH").map(String::as_str), env);
+    if let Some(path) = sanitized {
+        env.insert("PATH".to_owned(), path);
+    }
+}
+
 pub fn process_environment() -> Env {
-    std::env::vars_os()
+    let mut env: Env = std::env::vars_os()
         .map(|(key, value)| {
             (
                 key.to_string_lossy().into_owned(),
                 value.to_string_lossy().into_owned(),
             )
         })
-        .collect()
+        .collect();
+    sanitize_environment_path(&mut env);
+    env
 }
 
 #[cfg(test)]
@@ -422,5 +533,78 @@ mod tests {
         assert!(!dotenv_cache().lock().unwrap().contains_key(&env_path));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sanitize_path_drops_dead_fnm_multishells_preserves_live_dedupes_and_appends_existing_stable_dirs(
+    ) {
+        let root = std::env::temp_dir().join(format!("tofu-sanitize-path-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let home = root.join("home");
+        let fnm_dir = root.join("custom-fnm");
+        let live_multishell = root.join("run/fnm_multishells/live_123/bin");
+        let dead_multishell = root.join("run/fnm_multishells/dead_999/bin");
+        let custom_bin = root.join("custom/bin");
+        let local_bin = home.join(".local/bin");
+        let fnm_default = fnm_dir.join("aliases/default/bin");
+        let pnpm_bin = home.join(".local/share/pnpm");
+        let opencode_bin = home.join(".opencode/bin");
+        let bun_bin = home.join(".bun/bin");
+
+        for dir in [
+            &live_multishell,
+            &custom_bin,
+            &local_bin,
+            &fnm_default,
+            &pnpm_bin,
+            &opencode_bin,
+            &bun_bin,
+        ] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        // Leave dead_multishell, .nvm/current/bin, .volta/bin, .npm-global/bin absent.
+
+        let mut env = Env::new();
+        env.insert("HOME".into(), home.to_string_lossy().into_owned());
+        env.insert("FNM_DIR".into(), fnm_dir.to_string_lossy().into_owned());
+        let raw = std::env::join_paths([
+            &dead_multishell,
+            &custom_bin,
+            &local_bin,
+            &custom_bin,
+            &live_multishell,
+            &dead_multishell,
+        ])
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+        env.insert("PATH".into(), raw);
+
+        sanitize_environment_path(&mut env);
+        let result: Vec<PathBuf> = std::env::split_paths(env.get("PATH").unwrap()).collect();
+
+        assert!(!result.contains(&dead_multishell));
+        assert_eq!(result[0], custom_bin);
+        assert_eq!(result[1], local_bin);
+        assert_eq!(result[2], live_multishell);
+        assert_eq!(result.iter().filter(|p| *p == &custom_bin).count(), 1);
+        assert_eq!(result.iter().filter(|p| *p == &local_bin).count(), 1);
+        assert!(result.contains(&fnm_default));
+        assert!(result.contains(&pnpm_bin));
+        assert!(result.contains(&opencode_bin));
+        assert!(result.contains(&bun_bin));
+        assert!(!result.contains(&home.join(".nvm/current/bin")));
+        assert!(!result.contains(&home.join(".volta/bin")));
+        assert!(!result.contains(&home.join(".npm-global/bin")));
+
+        // Missing PATH with no existing toolchain dirs stays None.
+        let mut empty_env = Env::new();
+        empty_env.insert(
+            "HOME".into(),
+            root.join("no-home").to_string_lossy().into_owned(),
+        );
+        assert_eq!(sanitize_path(None, &empty_env), None);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -30,7 +30,6 @@ use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use sha2::Sha256;
 use std::collections::{BTreeMap, HashSet};
-use std::path::Path;
 
 const MICRO_PER_CREDIT: f64 = 1_000_000.0;
 const MAX_AMOUNT_MICRO: i64 = 10_000_000_000_000;
@@ -718,33 +717,6 @@ async fn handle_payments(
 }
 
 // ── Billing write helpers & handlers ───────────────────────────────────
-
-pub(super) fn billing_enabled(data_dir: &Path) -> bool {
-    if let Ok(raw) = std::env::var("TOFU_RELAY_BILLING") {
-        if !raw.is_empty() {
-            return matches!(
-                raw.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes" | "on"
-            );
-        }
-    }
-    let relay_path = data_dir.join("config").join("relay.json");
-    if let Ok(raw) = std::fs::read_to_string(relay_path) {
-        if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(&raw) {
-            if let Some(val) = obj.get("billing_enabled") {
-                return match val {
-                    Value::Bool(b) => *b,
-                    Value::Number(n) => n.as_f64().is_some_and(|f| f != 0.0),
-                    Value::String(s) => !s.is_empty(),
-                    Value::Null => false,
-                    Value::Array(a) => !a.is_empty(),
-                    Value::Object(o) => !o.is_empty(),
-                };
-            }
-        }
-    }
-    true
-}
 
 fn billing_disabled_response(method: &Method, path: &str, request_id: &str) -> Response<BoxBody> {
     v4_not_found(

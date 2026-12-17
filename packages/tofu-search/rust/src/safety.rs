@@ -637,7 +637,7 @@ pub fn ip_is_blocked(ip: IpAddr) -> bool {
 pub fn ip_str_is_blocked(ip_str: &str) -> bool {
     let trimmed = ip_str.trim().trim_matches(['[', ']']);
     let Ok(ip) = trimmed.parse::<IpAddr>() else {
-        return false;
+        return true;
     };
     ip_is_blocked(ip)
 }
@@ -1507,6 +1507,19 @@ mod tests {
                 resolved_ips_are_safe([ip]),
                 "expected resolved allow: {allowed}"
             );
+        }
+    }
+
+    #[test]
+    fn ip_str_is_blocked_fails_closed_on_unparseable_and_covers_special_ranges() {
+        for bad in ["", "   ", "not-an-ip", "127.0.0.1%eth0", "0177.0.0.1", "[]"] {
+            assert!(
+                ip_str_is_blocked(bad),
+                "expected fail-closed block for unparseable input {bad:?}"
+            );
+        }
+        for blocked in ["0.1.2.3", "198.18.0.1", "240.0.0.1", "2001:10::1"] {
+            assert!(ip_str_is_blocked(blocked), "expected block for {blocked}");
         }
     }
 

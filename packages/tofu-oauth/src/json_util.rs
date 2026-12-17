@@ -11,35 +11,7 @@ pub use tofu_bytes_util::sha256_hex;
 /// Constant-time byte-slice comparison (timing-safe for CSRF state & digests).
 pub use tofu_bytes_util::constant_time_eq;
 
-/// Python-like `str.isprintable()` check matching Python behavior across ASCII & Unicode.
-pub fn py_is_printable(s: &str) -> bool {
-    for c in s.chars() {
-        let cp = c as u32;
-        if cp < 0x20 || cp == 0x7f || (0x80..=0x9f).contains(&cp) {
-            return false;
-        }
-        if matches!(cp, 0x00a0 | 0x2028 | 0x2029 | 0xfeff) {
-            return false;
-        }
-    }
-    true
-}
-
-/// Exact integer extraction (rejecting bools and floats).
-pub fn as_exact_i64(v: &Value) -> Option<i64> {
-    let n = v.as_number()?;
-    if n.is_f64() && !n.is_i64() && !n.is_u64() {
-        return None;
-    }
-    n.as_i64()
-}
-
-/// Finite `f64` extraction from a JSON number (rejecting bools and non-finite).
-pub fn as_finite_f64(v: &Value) -> Option<f64> {
-    let n = v.as_number()?;
-    let f = n.as_f64()?;
-    f.is_finite().then_some(f)
-}
+pub use tofu_model_routing::json_util::{as_exact_i64, as_finite_f64, py_is_printable};
 
 /// Parse a bounded integer (`low..=high`), rejecting booleans and floats.
 pub fn bounded_int(v: Option<&Value>, low: i64, high: Option<i64>) -> Option<i64> {

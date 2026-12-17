@@ -45,6 +45,14 @@ fn tofu_bin() -> &'static str {
     env!("CARGO_BIN_EXE_tofu")
 }
 
+// Siblings take precedence over a project's target directory. Keep the
+// workspace's compiled binaries out of fixture dispatch and inventory.
+fn isolated_tofu_bin(project: &Path) -> PathBuf {
+    let binary = project.join("tofu");
+    copy_executable_fixture(Path::new(tofu_bin()), &binary);
+    binary
+}
+
 // Author executables in a child so concurrent libtest forks cannot inherit
 // a writable descriptor and keep the next exec from starting.
 fn write_executable_fixture(path: &Path, script: &str, mode: u32) {
@@ -1196,10 +1204,6 @@ fn doctor_and_ctl_health_probe_live_endpoints_locks_and_binary_inventory() {
     fs::write(canonical.join("data/tofu.db"), b"unrelated SQLite").unwrap();
     let sql_bin = canonical.join("target/release/tofu-sql-authority");
     fs::create_dir_all(sql_bin.parent().unwrap()).unwrap();
-    // Dispatch prefers executable siblings. Keep Cargo's other build products
-    // out of the inventory and exercise the installed pair in this fixture.
-    let cli = sql_bin.with_file_name("tofu");
-    copy_executable_fixture(Path::new(tofu_bin()), &cli);
     write_executable_fixture(
         &sql_bin,
         "#!/bin/sh\nprintf 'started' > \"${0%/*}/../../data/sql-authority-status-started\"\n",
@@ -1249,7 +1253,8 @@ fn doctor_and_ctl_health_probe_live_endpoints_locks_and_binary_inventory() {
     fs::write(managed_data.join(".storage-sidecar.lock"), b"").unwrap();
 
     // 1. `tofu doctor --json`
-    let out = Command::new(&cli)
+    let isolated_tofu = isolated_tofu_bin(&canonical);
+    let out = Command::new(&isolated_tofu)
         .args([
             "doctor",
             "--project",
@@ -1325,7 +1330,7 @@ fn doctor_and_ctl_health_probe_live_endpoints_locks_and_binary_inventory() {
     );
 
     // 2. `tofu ctl health --json` against healthy server -> exit 0
-    let out = Command::new(&cli)
+    let out = Command::new(&isolated_tofu)
         .args([
             "ctl",
             "health",
@@ -1360,7 +1365,7 @@ fn doctor_and_ctl_health_probe_live_endpoints_locks_and_binary_inventory() {
         )
     });
     let (_socket, closed) = offline_port();
-    let out = Command::new(&cli)
+    let out = Command::new(&isolated_tofu)
         .args([
             "ctl",
             "health",
@@ -1435,10 +1440,7 @@ fn dispatch_fails_closed_when_missing_and_execs_when_present() {
     let scratch = TempDir::new("dispatch");
     init_fake_project(scratch.path());
 
-    // Run an isolated copy so sibling binaries built beside the test executable
-    // cannot satisfy the dispatch lookup.
-    let isolated_tofu = scratch.path().join("tofu");
-    copy_executable_fixture(Path::new(tofu_bin()), &isolated_tofu);
+    let isolated_tofu = isolated_tofu_bin(scratch.path());
 
     // Missing `tofu-fabric` in isolated PATH and temp project -> fail closed (exit 127).
     let missing = Command::new(&isolated_tofu)

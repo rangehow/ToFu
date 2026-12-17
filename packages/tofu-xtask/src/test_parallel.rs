@@ -4,8 +4,8 @@
 //! Standard `cargo test` compiles crates in parallel but waits for the whole
 //! build before running test binaries strictly one after another, leaving most
 //! cores idle and serializing `fsync`-heavy tests on disk-backed `$TMPDIR`.
-//! This runner preserves `cargo test` semantics (`CARGO_MANIFEST_DIR`, crate
-//! working directory, `CARGO_BIN_EXE_*`, `--no-fail-fast`, and pass-through
+//! This runner preserves `cargo test` semantics (`CARGO_MANIFEST_DIR`, `CARGO_PKG_NAME`,
+//! crate working directory, `CARGO_BIN_EXE_*`, `--no-fail-fast`, and pass-through
 //! `--` libtest arguments) while:
 //! - streaming each test executable onto worker threads as soon as Cargo emits
 //!   its `compiler-artifact` line;
@@ -56,6 +56,7 @@ struct ParsedArgs {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct TestInvocation {
+    pkg_name: String,
     label: String,
     executable: PathBuf,
     manifest_dir: PathBuf,
@@ -249,6 +250,7 @@ fn caller_sets_test_threads(test_args: &[String]) -> bool {
 
 #[derive(Default)]
 struct PackageBinReadiness {
+    names_by_id: HashMap<String, String>,
     /// Required `[[bin]]` target names per package manifest directory.
     required_by_dir: HashMap<PathBuf, HashSet<String>>,
     produced_bins: HashSet<String>,
@@ -260,9 +262,8 @@ impl PackageBinReadiness {
     fn from_map(required_by_dir: HashMap<PathBuf, HashSet<String>>) -> Self {
         Self {
             required_by_dir,
-            produced_bins: HashSet::new(),
-            waiting_by_dir: HashMap::new(),
             metadata_loaded: true,
+            ..Self::default()
         }
     }
 
@@ -349,7 +350,11 @@ fn load_package_bins(root: &Path, cargo: &std::ffi::OsStr) -> PackageBinReadines
         return PackageBinReadiness::default();
     };
     let mut map = HashMap::new();
+    let mut names = HashMap::new();
     for pkg in packages {
+        if let (Some(id), Some(name)) = (pkg["id"].as_str(), pkg["name"].as_str()) {
+            names.insert(id.to_owned(), name.to_owned());
+        }
         let Some(manifest_path) = pkg.get("manifest_path").and_then(Value::as_str) else {
             continue;
         };
@@ -372,7 +377,9 @@ fn load_package_bins(root: &Path, cargo: &std::ffi::OsStr) -> PackageBinReadines
         }
         map.insert(normalize_manifest_dir(dir), bins);
     }
-    PackageBinReadiness::from_map(map)
+    let mut readiness = PackageBinReadiness::from_map(map);
+    readiness.names_by_id = names;
+    readiness
 }
 
 fn timings_cache_path(root: &Path) -> PathBuf {
@@ -552,7 +559,7 @@ pub fn run(args: &[String], root: &Path) -> Result<ExitCode, String> {
             for line_res in reader.lines() {
                 let line = line_res
                     .map_err(|error| format!("reading cargo JSON output failed: {error}"))?;
-                let Some(event) = parse_artifact_line(&line) else {
+                let Some(event) = parse_artifact_line(&line, &readiness.names_by_id) else {
                     continue;
                 };
                 match event {
@@ -685,6 +692,7 @@ fn execute_invocation(
     let mut cmd = Command::new(&invocation.executable);
     cmd.current_dir(&invocation.manifest_dir)
         .env("CARGO_MANIFEST_DIR", &invocation.manifest_dir)
+        .env("CARGO_PKG_NAME", &invocation.pkg_name)
         .args(&invocation.extra_args);
     if let Some(threads) = injected_test_threads {
         cmd.arg("--test-threads").arg(threads.to_string());
@@ -838,69 +846,35 @@ fn plan_invocations(
     has_ram_tmp: bool,
     ram_under_dev: bool,
 ) -> Vec<TestInvocation> {
-    if !has_ram_tmp {
-        return vec![TestInvocation {
-            label: binary.label.clone(),
-            executable: binary.executable.clone(),
-            manifest_dir: binary.manifest_dir.clone(),
-            use_ram_tmp: false,
-            extra_args: Vec::new(),
-        }];
-    }
-    if ram_under_dev && binary.label.contains("::native_routes_wave5 ") {
-        // Project folder-creation routes deliberately reject paths under `/dev`.
-        // When the tmpfs fallback lives under `/dev/shm`, keep this suite on the
-        // caller's non-`/dev` `$TMPDIR`.
-        return vec![TestInvocation {
-            label: format!("{} (disk)", binary.label),
-            executable: binary.executable.clone(),
-            manifest_dir: binary.manifest_dir.clone(),
-            use_ram_tmp: false,
-            extra_args: Vec::new(),
-        }];
-    }
-    if binary.pkg_name == "tofu-db" && is_lib_kind(&binary.kind) {
-        // `tofu-db` native fastpath deliberately refuses `tmpfs` mounts to
-        // preserve real durability certification (`packages/tofu-db/AGENTS.md`).
-        // Split `fastpath::` onto the caller's real-disk `$TMPDIR` when running
-        // the unfiltered unit suite; fall back to real disk for explicit
-        // filters so any filter matching a `fastpath::` test still succeeds.
-        if has_positional_test_filter(test_args) {
-            return vec![TestInvocation {
-                label: format!("{} (disk)", binary.label),
-                executable: binary.executable.clone(),
-                manifest_dir: binary.manifest_dir.clone(),
-                use_ram_tmp: false,
-                extra_args: Vec::new(),
-            }];
-        }
-        return vec![
-            TestInvocation {
-                label: binary.label.clone(),
-                executable: binary.executable.clone(),
-                manifest_dir: binary.manifest_dir.clone(),
-                use_ram_tmp: true,
-                extra_args: vec!["--skip".to_owned(), "fastpath::".to_owned()],
-            },
-            TestInvocation {
-                label: "tofu-db::lib::fastpath (disk)".to_owned(),
-                executable: binary.executable.clone(),
-                manifest_dir: binary.manifest_dir.clone(),
-                use_ram_tmp: false,
-                extra_args: vec!["fastpath::".to_owned()],
-            },
-        ];
-    }
-    vec![TestInvocation {
-        label: binary.label.clone(),
+    let job = |suffix: &str, use_ram_tmp, extra_args| TestInvocation {
+        pkg_name: binary.pkg_name.clone(),
+        label: format!("{}{suffix}", binary.label),
         executable: binary.executable.clone(),
         manifest_dir: binary.manifest_dir.clone(),
-        use_ram_tmp: true,
-        extra_args: Vec::new(),
-    }]
+        use_ram_tmp,
+        extra_args,
+    };
+    if !has_ram_tmp {
+        return vec![job("", false, Vec::new())];
+    }
+    // The project folder routes reject paths under /dev. TofuDB fastpath
+    // certification requires real disk, including filtered runs.
+    let db_lib = binary.pkg_name == "tofu-db" && is_lib_kind(&binary.kind);
+    if (ram_under_dev && binary.label.contains("::native_routes_wave5 "))
+        || (db_lib && has_positional_test_filter(test_args))
+    {
+        return vec![job(" (disk)", false, Vec::new())];
+    }
+    if db_lib {
+        return vec![
+            job("", true, vec!["--skip".to_owned(), "fastpath::".to_owned()]),
+            job("::fastpath (disk)", false, vec!["fastpath::".to_owned()]),
+        ];
+    }
+    vec![job("", true, Vec::new())]
 }
 
-fn parse_artifact_line(line: &str) -> Option<ArtifactEvent> {
+fn parse_artifact_line(line: &str, names: &HashMap<String, String>) -> Option<ArtifactEvent> {
     if line.trim().is_empty() {
         return None;
     }
@@ -938,9 +912,11 @@ fn parse_artifact_line(line: &str) -> Option<ArtifactEvent> {
         .and_then(|path| Path::new(path).parent())
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
-    let pkg_name = manifest_dir
-        .file_name()
-        .and_then(|name| name.to_str())
+    let pkg_name = item
+        .get("package_id")
+        .and_then(Value::as_str)
+        .and_then(|id| names.get(id).map(String::as_str))
+        .or_else(|| manifest_dir.file_name()?.to_str())
         .unwrap_or("crate")
         .to_owned();
     let kind = target_kinds.first().copied().unwrap_or("test").to_owned();
@@ -1089,10 +1065,36 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn spawned_test_receives_the_cargo_package_name_even_in_a_nested_directory() {
+        let binary = TestBinary {
+            pkg_name: "tofu-front-host".into(),
+            kind: "lib".into(),
+            label: "tofu-front-host::lib".into(),
+            executable: "/bin/sh".into(),
+            manifest_dir: std::env::current_dir().unwrap(),
+        };
+        let jobs = plan_invocations(&binary, &[], false, false);
+        let result = execute_invocation(
+            &jobs[0],
+            &["-c".into(), r#"printf %s "$CARGO_PKG_NAME""#.into()],
+            None,
+            &BTreeMap::new(),
+            None,
+            None,
+            &Mutex::new(()),
+        );
+        assert!(result.ok);
+        assert_eq!(result.stdout, binary.pkg_name.as_bytes());
+    }
+
+    #[test]
     fn parses_artifact_events_from_cargo_json_lines() {
+        let names = HashMap::from([("opaque-id".into(), "tofu-front-host".into())]);
+        let parse = |line: &str| parse_artifact_line(line, &names);
         let bin_line = "{\"reason\":\"compiler-artifact\",\"manifest_path\":\"/repo/packages/tofu-sql-authority/Cargo.toml\",\"target\":{\"name\":\"tofu-sql-authority\",\"kind\":[\"bin\"]},\"profile\":{\"test\":false},\"executable\":\"/repo/target/debug/tofu-sql-authority\"}";
         assert_eq!(
-            parse_artifact_line(bin_line),
+            parse(bin_line),
             Some(ArtifactEvent::Bin {
                 name: "tofu-sql-authority".into(),
                 executable: PathBuf::from("/repo/target/debug/tofu-sql-authority"),
@@ -1101,7 +1103,7 @@ mod tests {
 
         let lib_line = "{\"reason\":\"compiler-artifact\",\"manifest_path\":\"/repo/packages/tofu-db/Cargo.toml\",\"target\":{\"name\":\"tofu_db\",\"kind\":[\"lib\"]},\"profile\":{\"test\":true},\"executable\":\"/repo/target/debug/deps/tofu_db-111\"}";
         assert_eq!(
-            parse_artifact_line(lib_line),
+            parse(lib_line),
             Some(ArtifactEvent::Test(TestBinary {
                 pkg_name: "tofu-db".into(),
                 kind: "lib".into(),
@@ -1111,9 +1113,17 @@ mod tests {
             }))
         );
 
+        let nested = lib_line
+            .replace("tofu-db/Cargo.toml", "tofu-front-rs/host/Cargo.toml")
+            .replacen('{', r#"{"package_id":"opaque-id","#, 1);
+        let Some(ArtifactEvent::Test(host)) = parse(&nested) else {
+            panic!("expected host artifact")
+        };
+        assert_eq!(host.pkg_name, "tofu-front-host");
+
         let test_line = "{\"reason\":\"compiler-artifact\",\"manifest_path\":\"/repo/packages/tofu-sql-authority/Cargo.toml\",\"target\":{\"name\":\"pg_wire_v3\",\"kind\":[\"test\"]},\"profile\":{\"test\":true},\"executable\":\"/repo/target/debug/deps/pg_wire_v3-222\"}";
         assert_eq!(
-            parse_artifact_line(test_line),
+            parse(test_line),
             Some(ArtifactEvent::Test(TestBinary {
                 pkg_name: "tofu-sql-authority".into(),
                 kind: "test".into(),
@@ -1124,7 +1134,7 @@ mod tests {
         );
 
         assert_eq!(
-            parse_artifact_line("{\"reason\":\"build-finished\",\"success\":true}"),
+            parse("{\"reason\":\"build-finished\",\"success\":true}"),
             None
         );
     }
@@ -1222,6 +1232,7 @@ mod tests {
             estimated_ms: 0,
             seq: 0,
             invocation: TestInvocation {
+                pkg_name: "tofu-xtask".into(),
                 label: "fault-injection".into(),
                 executable: PathBuf::new(),
                 manifest_dir: PathBuf::new(),
@@ -1261,6 +1272,7 @@ mod tests {
             estimated_ms: est,
             seq,
             invocation: TestInvocation {
+                pkg_name: "tofu-xtask".into(),
                 label: label.into(),
                 executable: PathBuf::from("/bin/true"),
                 manifest_dir: PathBuf::from("/tmp"),

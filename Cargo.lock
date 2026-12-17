@@ -3449,9 +3449,9 @@ dependencies = [
  "regex",
  "rustix",
  "serde_json",
- "serde_yaml",
  "sha2 0.10.9",
  "tofu-bytes-util",
+ "tofu-memory",
  "uuid",
 ]
 
@@ -3549,6 +3549,7 @@ dependencies = [
 name = "tofu-model-routing"
 version = "0.1.0"
 dependencies = [
+ "indexmap",
  "ipnet",
  "percent-encoding",
  "regex",
@@ -3612,6 +3613,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tofu-bytes-util",
+ "tofu-model-routing",
  "url",
  "uuid",
 ]

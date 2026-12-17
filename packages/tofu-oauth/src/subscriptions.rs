@@ -2,19 +2,22 @@
 //! price catalogue, entitlement price projection, and owner tier validation.
 
 use std::collections::BTreeSet;
-use std::sync::OnceLock;
 
-use regex::Regex;
 use serde_json::{json, Map, Value};
 
 use crate::error::OAuthError;
-use crate::json_util::{as_exact_i64, as_finite_f64, py_is_printable, py_str_or_empty, round_dp};
+use crate::json_util::{as_exact_i64, as_finite_f64, py_str_or_empty, round_dp};
 
 pub const OAUTH_METHOD: &str = "oauth";
 pub const PLAN_KEY_METHOD: &str = "plan_key";
 pub const LOCAL_CLI_METHOD: &str = "local_cli";
 pub const API_CREDIT_METHOD: &str = "api_credit";
-pub const COMPANION_CREDIT_PREFIX: &str = "sub_credit_";
+pub use routing::{
+    canonical_subscription_id, channel_tier, companion_credit_provider_id, is_folded_plan_template,
+    preferred_provider_rank, primary_provider_id_for_subscription,
+    subscription_id_from_credit_provider, COMPANION_CREDIT_PREFIX, TIER_FIELD,
+};
+use tofu_model_routing::subscriptions as routing;
 
 pub const CREDENTIAL_TOFU: &str = "tofu";
 pub const CREDENTIAL_VENDOR_CLI: &str = "vendor_cli";
@@ -36,16 +39,7 @@ pub const MISSING_TIER_SELECTION_INVALID: &str = "tier_selection_invalid";
 pub const MISSING_EXCHANGE_RATE: &str = "exchange_rate_unavailable";
 pub const MISSING_ACCOUNT: &str = "account_not_connected";
 
-pub const TIER_FIELD: &str = "subscription_tiers";
 pub const PROVIDER_PATTERN: &str = r"[a-z0-9][a-z0-9_.-]{0,63}";
-const MAX_TIER_CHARS: usize = 128;
-
-fn provider_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"^[a-z0-9][a-z0-9_.-]{0,63}$").expect("valid static regex: provider_re")
-    })
-}
 
 #[derive(Clone, Copy, Debug)]
 pub struct PlanTierSpec {
@@ -534,273 +528,28 @@ pub fn subscription_prices_catalog_json() -> Value {
     Value::Object(map)
 }
 
-pub fn canonical_subscription_id(value: &str) -> String {
-    let trimmed = value.trim();
-    if trimmed.is_empty() {
-        return String::new();
-    }
-    if let Some(rest) = trimmed.strip_prefix(COMPANION_CREDIT_PREFIX) {
-        return canonical_subscription_id(rest);
-    }
-    match trimmed {
-        "oauth_codex" => "codex".to_owned(),
-        "oauth_claude" => "claude".to_owned(),
-        "oauth_kimi" | "kimi_code" => "kimi".to_owned(),
-        other => other.to_owned(),
-    }
-}
-
-pub fn is_folded_plan_template(template_key: &str) -> bool {
-    template_key.trim() == "kimi_code"
-}
-
-pub fn companion_credit_provider_id(subscription_id: &str) -> String {
-    let canonical = canonical_subscription_id(subscription_id);
-    if canonical.is_empty() {
-        String::new()
-    } else {
-        format!("{COMPANION_CREDIT_PREFIX}{canonical}")
-    }
-}
-
-pub fn subscription_id_from_credit_provider(provider_id: &str) -> Option<String> {
-    let rest = provider_id.trim().strip_prefix(COMPANION_CREDIT_PREFIX)?;
-    let canonical = canonical_subscription_id(rest);
-    if canonical.is_empty() {
-        None
-    } else {
-        Some(canonical)
-    }
-}
-
-pub fn primary_provider_id_for_subscription(subscription_id: &str) -> Option<String> {
-    match canonical_subscription_id(subscription_id).as_str() {
-        "" | "antigravity" => None,
-        "codex" => Some("oauth_codex".to_owned()),
-        "claude" => Some("oauth_claude".to_owned()),
-        "kimi" => Some("oauth_kimi".to_owned()),
-        other => Some(other.to_owned()),
-    }
-}
-
 pub fn classify_provider(
     provider_id: &str,
     plan_subscription_ids: &BTreeSet<String>,
 ) -> (&'static str, Option<String>) {
-    let trimmed = provider_id.trim();
-    if trimmed.is_empty() {
-        return ("standalone", None);
-    }
-    if let Some(sub_id) = subscription_id_from_credit_provider(trimmed) {
-        return ("subscription_api_credit", Some(sub_id));
-    }
-    if let Some(sub_id) = trimmed.strip_prefix("local_cli:").filter(|s| !s.is_empty()) {
-        let linked = match sub_id {
-            "opencode" => "opencode_go".to_owned(),
-            other => canonical_subscription_id(other),
-        };
-        return ("subscription_primary", Some(linked));
-    }
-    if matches!(trimmed, "oauth_codex" | "oauth_claude" | "oauth_kimi") {
-        return (
-            "subscription_primary",
-            Some(canonical_subscription_id(trimmed)),
-        );
-    }
-    if trimmed == "kimi_code" || plan_subscription_ids.contains(trimmed) {
-        return (
-            "subscription_primary",
-            Some(canonical_subscription_id(trimmed)),
-        );
-    }
-    ("standalone", None)
+    let (role, sub) = routing::classify_provider(provider_id, plan_subscription_ids);
+    (role.as_str(), sub)
 }
 
 pub fn companion_api_preset(subscription_id: &str) -> Value {
-    let canonical = canonical_subscription_id(subscription_id);
-    let provider_id = companion_credit_provider_id(&canonical);
-    let (label, default_url, protocol, discovery_protocol, template_key, console_url) =
-        match canonical.as_str() {
-            "codex" => (
-                "OpenAI API",
-                "https://api.openai.com/v1",
-                "openai_chat",
-                "openai",
-                "openai",
-                "https://platform.openai.com/api-keys",
-            ),
-            "claude" => (
-                "Anthropic API",
-                "https://api.anthropic.com/v1",
-                "anthropic_messages",
-                "anthropic",
-                "",
-                "https://console.anthropic.com/settings/keys",
-            ),
-            "kimi" => (
-                "Moonshot API",
-                "https://api.moonshot.cn/v1",
-                "openai_chat",
-                "openai",
-                "kimi",
-                "https://platform.moonshot.cn/console/api-keys",
-            ),
-            "antigravity" => (
-                "Google Gemini API",
-                "https://generativelanguage.googleapis.com/v1beta/openai",
-                "openai_chat",
-                "openai",
-                "gemini",
-                "https://aistudio.google.com/apikey",
-            ),
-            "ark_coding_plan" => (
-                "Volcengine Ark API",
-                "https://ark.cn-beijing.volces.com/api/v3",
-                "openai_chat",
-                "openai",
-                "doubao",
-                "https://console.volcengine.com/ark/region:ark+cn-beijing/apiKey",
-            ),
-            "bailian_coding_plan" | "bailian_token_plan" => (
-                "Alibaba DashScope API",
-                "https://dashscope.aliyuncs.com/compatible-mode/v1",
-                "openai_chat",
-                "openai",
-                "qwen",
-                "https://bailian.console.aliyun.com/?apiKey=1",
-            ),
-            "tencent_coding_plan" => (
-                "Tencent Cloud API",
-                "https://api.lkeap.cloud.tencent.com/v1",
-                "openai_chat",
-                "openai",
-                "",
-                "https://console.cloud.tencent.com/lkeap/api",
-            ),
-            "minimax_mplan" => (
-                "MiniMax API",
-                "https://api.minimax.cn/v1",
-                "openai_chat",
-                "openai",
-                "",
-                "https://platform.minimaxi.com/user-center/basic-information/interface-key",
-            ),
-            "opencode_go" => (
-                "OpenCode Zen API",
-                "https://opencode.ai/zen/v1",
-                "openai_chat",
-                "openai",
-                "",
-                "https://opencode.ai/auth",
-            ),
-            "command_code" => (
-                "Command Code API",
-                "https://api.commandcode.ai/provider/v1",
-                "openai_chat",
-                "openai",
-                "command_code",
-                "https://commandcode.ai/settings/keys",
-            ),
-            "opendesign" => (
-                "Open Design API",
-                "https://amr-link.open-design.ai/v1",
-                "openai_chat",
-                "openai",
-                "opendesign",
-                "https://open-design.ai/cloud/api-keys",
-            ),
-            "glm_coding_plan" => (
-                "Zhipu BigModel API",
-                "https://open.bigmodel.cn/api/paas/v4",
-                "openai_chat",
-                "openai",
-                "",
-                "https://open.bigmodel.cn/usercenter/proj-mgmt/apikeys",
-            ),
-            "baidu_token_plan" => (
-                "Baidu Qianfan API",
-                "https://qianfan.baidubce.com/v2",
-                "openai_chat",
-                "openai",
-                "baidu",
-                "https://console.bce.baidu.com/iam/#/iam/apikey/list",
-            ),
-            _ => ("API", "", "openai_chat", "openai", "", ""),
-        };
-    json!({
-        "subscription_id": canonical,
-        "provider_id": provider_id,
-        "label": label,
-        "default_base_url": default_url,
-        "protocol": protocol,
-        "discovery_protocol": discovery_protocol,
-        "template_key": template_key,
-        "key_console_url": console_url,
-        "requires_custom_base_url": default_url.is_empty(),
-    })
+    routing::companion_api_preset(subscription_id).into()
 }
 
 pub fn resolve_companion_base_url(
     subscription_id: &str,
     custom_base_url: Option<&str>,
 ) -> Result<String, OAuthError> {
-    let preset = companion_api_preset(subscription_id);
-    let default_url = preset
-        .get("default_base_url")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let candidate = custom_base_url
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(default_url);
-    if candidate.is_empty() {
-        return Err(OAuthError::value_error("base_url_required"));
-    }
-    if candidate.chars().count() > 2048 || candidate.bytes().any(|b| b < 32 || b == 127) {
-        return Err(OAuthError::value_error("base_url_invalid"));
-    }
-    let lowered = candidate.to_ascii_lowercase();
-    if !(lowered.starts_with("https://") || lowered.starts_with("http://")) {
-        return Err(OAuthError::value_error("base_url_scheme_invalid"));
-    }
-    let after_scheme = candidate
-        .split_once("://")
-        .map(|(_, rest)| rest)
-        .unwrap_or("");
-    let authority = after_scheme.split('/').next().unwrap_or("");
-    if authority.is_empty() || authority.contains('@') {
-        return Err(OAuthError::value_error("base_url_invalid"));
-    }
-    Ok(candidate.trim_end_matches('/').to_owned())
-}
-
-pub fn preferred_provider_rank(
-    provider_id: &str,
-    preferred_provider_id: &str,
-    plan_subscription_ids: &BTreeSet<String>,
-) -> u8 {
-    let preferred = preferred_provider_id.trim();
-    if preferred.is_empty() || provider_id == preferred {
-        return 0;
-    }
-    let (pref_role, pref_sub) = classify_provider(preferred, plan_subscription_ids);
-    let (cand_role, cand_sub) = classify_provider(provider_id, plan_subscription_ids);
-    if pref_role == "subscription_primary"
-        && cand_role == "subscription_api_credit"
-        && pref_sub.is_some()
-        && pref_sub == cand_sub
-    {
-        return 1;
-    }
-    2
-}
-
-pub fn channel_tier(provider_id: &str, plan_subscription_ids: &BTreeSet<String>) -> u8 {
-    match classify_provider(provider_id, plan_subscription_ids).0 {
-        "subscription_primary" => 0,
-        "subscription_api_credit" => 1,
-        _ => 2,
-    }
+    routing::resolve_companion_url(
+        subscription_id,
+        custom_base_url,
+        routing::BaseUrlLength::Characters,
+    )
+    .map_err(OAuthError::value_error)
 }
 
 pub fn oauth_subscription_specs_json() -> Vec<Value> {
@@ -1235,34 +984,8 @@ pub fn build_subscription_pricing(
 // ── Subscription Tiers ────────────────────────────────────────────────────
 
 pub fn normalize_subscription_tiers(value: &Value) -> Result<Map<String, Value>, OAuthError> {
-    let invalid =
-        || OAuthError::model_routing("Invalid subscription tier selection").with_field(TIER_FIELD);
-    let Some(obj) = value.as_object() else {
-        return Err(invalid());
-    };
-    let mut pairs: Vec<(String, Value)> = Vec::with_capacity(obj.len());
-    for (provider, tier) in obj {
-        if !provider_re().is_match(provider) {
-            return Err(invalid());
-        }
-        if tier.is_null() {
-            pairs.push((provider.clone(), Value::Null));
-            continue;
-        }
-        let Some(t) = tier.as_str() else {
-            return Err(invalid());
-        };
-        if t.is_empty() || t.chars().count() > MAX_TIER_CHARS || !py_is_printable(t) {
-            return Err(invalid());
-        }
-        pairs.push((provider.clone(), Value::String(t.to_owned())));
-    }
-    pairs.sort_by(|a, b| a.0.cmp(&b.0));
-    let mut out = Map::with_capacity(pairs.len());
-    for (k, v) in pairs {
-        out.insert(k, v);
-    }
-    Ok(out)
+    routing::normalize_subscription_tiers(value)
+        .map_err(|err| OAuthError::model_routing(err.message).with_field(err.field))
 }
 
 pub fn tier_selections(document: &Value) -> Map<String, Value> {
@@ -1405,6 +1128,30 @@ pub fn detect_codex_tier(subscriptions: &[Value], codex_token: Option<&Value>) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn companion_projection_keeps_aliases_roles_and_character_limit() {
+        let preset = companion_api_preset(" sub_credit_ sub_credit_oauth_codex ");
+        assert_eq!(preset["provider_id"], "sub_credit_codex");
+        assert_eq!(preset["default_base_url"], "https://api.openai.com/v1");
+        assert_eq!(
+            companion_api_preset("custom")["requires_custom_base_url"],
+            true
+        );
+        let plans = BTreeSet::new();
+        assert_eq!(
+            classify_provider("local_cli:opencode", &plans),
+            ("subscription_primary", Some("opencode_go".to_owned()))
+        );
+        assert_eq!(
+            preferred_provider_rank("sub_credit_kimi", "kimi_code", &plans),
+            1
+        );
+        let url = format!("https://x/{}", "界".repeat(2048 - "https://x/".len()));
+        assert_eq!(resolve_companion_base_url("", Some(&url)).unwrap(), url);
+        let err = resolve_companion_base_url("", Some(&format!("{url}a"))).unwrap_err();
+        assert_eq!(err.message(), "base_url_invalid");
+    }
 
     #[test]
     fn pricing_and_tier_validation_work() {

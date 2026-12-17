@@ -937,6 +937,11 @@ fn verify(sqlite: bool, confirmation: Confirmation) {
         std::fs::remove_file(&evidence).unwrap();
         std::fs::rename(&withheld, evidence).unwrap();
     }
+    let undo_endpoint =
+        || format!("/api/v4/conversations/{conversation}/turns/{turn_id}/file-changes/undo");
+    let post = move |address, endpoint: &str, request: &Value| {
+        request_with_body(address, "POST", endpoint, Some(token), &request.to_string())
+    };
     if creates {
         assert_eq!(record["existed"], false, "{record}");
         assert!(record["originalContent"].is_null(), "{record}");
@@ -946,43 +951,41 @@ fn verify(sqlite: bool, confirmation: Confirmation) {
             public_file_changes(&server, token, conversation, turn_id)["undoAvailable"],
             true
         );
-        let apply = |operation: &str, revision: &Value| {
-            let endpoint = format!(
-                "/api/v4/conversations/{conversation}/turns/{turn_id}/file-changes/{operation}"
-            );
-            let request = json!({
-                "commandId": format!("{operation}-synthetic-file-create"),
-                "expectedProjectionRevision": revision,
-            });
-            json_response(
-                &request_with_body(
-                    server.address,
-                    "POST",
-                    &endpoint,
-                    Some(token),
-                    &request.to_string(),
-                ),
-                200,
-            )
-        };
-        let created = workspace.join("synthetic-notes.txt");
-        let undone = apply("undo", &turn["projectionRevision"]);
+        let request = json!({
+            "commandId":"undo-synthetic-file-creation", "expectedProjectionRevision":turn["projectionRevision"],
+        });
+        let undone = json_response(&post(server.address, &undo_endpoint(), &request), 200);
         assert_eq!(undone["effect"]["undone"], 1, "{undone}");
         assert_eq!(
             undone["turn"]["projection"]["fileChanges"]["state"],
             "undone"
         );
         assert_eq!(
-            std::fs::symlink_metadata(&created).unwrap_err().kind(),
-            std::io::ErrorKind::NotFound
+            public_file_changes(&server, token, conversation, turn_id)["state"],
+            "undone"
         );
-        let redone = apply("redo", &undone["turn"]["projectionRevision"]);
+        assert_eq!(
+            std::fs::symlink_metadata(workspace.join("synthetic-notes.txt"))
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::NotFound,
+        );
+        let endpoint =
+            format!("/api/v4/conversations/{conversation}/turns/{turn_id}/file-changes/redo");
+        let request = json!({
+            "commandId":"redo-synthetic-file-creation",
+            "expectedProjectionRevision":undone["turn"]["projectionRevision"],
+        });
+        let redone = json_response(&post(server.address, &endpoint, &request), 200);
         assert_eq!(redone["effect"]["redone"], 1, "{redone}");
         assert_eq!(
             redone["turn"]["projection"]["fileChanges"]["state"],
             "applied"
         );
-        assert_eq!(std::fs::read(created).unwrap(), b"updated fixture line\n");
+        assert_eq!(
+            std::fs::read(workspace.join("synthetic-notes.txt")).unwrap(),
+            b"updated fixture line\n"
+        );
     }
     if matches!(
         confirmation,
@@ -994,14 +997,10 @@ fn verify(sqlite: bool, confirmation: Confirmation) {
             | Confirmation::RedoRestart
             | Confirmation::RedoUpgrade
     ) {
-        let endpoint =
-            format!("/api/v4/conversations/{conversation}/turns/{turn_id}/file-changes/undo");
+        let endpoint = undo_endpoint();
         let request = json!({
             "commandId":"undo-synthetic-file-write", "expectedProjectionRevision":turn["projectionRevision"],
         });
-        let post = move |address, endpoint: &str, request: &Value| {
-            request_with_body(address, "POST", endpoint, Some(token), &request.to_string())
-        };
         let local_file = workspace.join("synthetic-notes.txt");
         let next_write = |previous| tofu_project::file_write_journal::Replacement {
             change_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",

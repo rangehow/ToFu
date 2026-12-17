@@ -14,16 +14,14 @@ use uuid::Uuid;
 
 // ── Shared pure helpers ─────────────────────────────────────────────────────
 
-static FM_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?s)\A---\s*\n(.*?)\n---\s*\n").expect("valid FM_RE"));
 static NON_ID_CHARS_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[^\w\s-]").expect("valid NON_ID_CHARS_RE"));
 static WS_RUN_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s+").expect("valid WS_RUN_RE"));
 
-const COMMA_LIST_KEYS: &[&str] = &["tags", "keywords"];
 const MEMORY_GENERATED_ID_MAX_BYTES: usize = 192;
 
 pub use tofu_bytes_util::constant_time_eq;
+pub use tofu_memory::frontmatter::parse_frontmatter;
 
 pub fn json_truthy(val: &Value) -> bool {
     match val {
@@ -228,202 +226,19 @@ pub fn make_memory_id(name: &str) -> String {
     }
 }
 
-fn yaml_to_json(val: serde_yaml::Value) -> Value {
-    match val {
-        serde_yaml::Value::Null => Value::Null,
-        serde_yaml::Value::Bool(b) => Value::Bool(b),
-        serde_yaml::Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                Value::Number(i.into())
-            } else if let Some(u) = n.as_u64() {
-                Value::Number(u.into())
-            } else if let Some(f) = n.as_f64() {
-                serde_json::Number::from_f64(f)
-                    .map(Value::Number)
-                    .unwrap_or(Value::Null)
-            } else {
-                Value::Null
-            }
-        }
-        serde_yaml::Value::String(s) => Value::String(s),
-        serde_yaml::Value::Sequence(seq) => {
-            Value::Array(seq.into_iter().map(yaml_to_json).collect())
-        }
-        serde_yaml::Value::Mapping(map) => {
-            let mut out = Map::new();
-            for (k, v) in map {
-                let key = match k {
-                    serde_yaml::Value::String(s) => s,
-                    serde_yaml::Value::Bool(b) => (if b { "True" } else { "False" }).to_string(),
-                    serde_yaml::Value::Number(n) => n.to_string(),
-                    serde_yaml::Value::Null => "None".to_string(),
-                    other => format!("{other:?}"),
-                };
-                out.insert(key, yaml_to_json(v));
-            }
-            Value::Object(out)
-        }
-        serde_yaml::Value::Tagged(tagged) => yaml_to_json(tagged.value),
-    }
-}
-
-/// Exact port of `packages/tofu-memory/src/frontmatter.rs::parse_frontmatter`.
-pub fn parse_frontmatter(text: &str) -> (Map<String, Value>, String) {
-    let Some(cap) = FM_RE.captures(text) else {
-        return (Map::new(), text.to_string());
-    };
-    let full = cap.get(0).expect("group 0");
-    let fm_text = cap.get(1).expect("group 1").as_str();
-    let body = text[full.end()..].to_string();
-    let mut meta = Map::new();
-
-    let raw_lines: Vec<&str> = fm_text.split('\n').collect();
-    let mut i = 0;
-    while i < raw_lines.len() {
-        let raw = raw_lines[i];
-        let stripped = raw.trim();
-        if stripped.is_empty() || stripped.starts_with('#') || !raw.contains(':') {
-            i += 1;
-            continue;
-        }
-        let leading = raw.len() - raw.trim_start_matches(' ').len();
-        if leading > 0 {
-            i += 1;
-            continue;
-        }
-        let Some((key_raw, val_raw)) = raw.split_once(':') else {
-            i += 1;
-            continue;
-        };
-        let key = key_raw.trim().to_string();
-        let val = val_raw.trim();
-
-        if val == ">" || val == "|" {
-            let mut buf: Vec<&str> = Vec::new();
-            let mut j = i + 1;
-            while j < raw_lines.len() {
-                let nxt = raw_lines[j];
-                if nxt.trim().is_empty() {
-                    j += 1;
-                    continue;
-                }
-                if !nxt.starts_with(' ') && !nxt.starts_with('\t') {
-                    break;
-                }
-                buf.push(nxt.trim());
-                j += 1;
-            }
-            let joined = if val == ">" {
-                buf.join(" ")
-            } else {
-                buf.join("\n")
-            };
-            meta.insert(key, Value::String(joined));
-            i = j;
-            continue;
-        }
-
-        if val.is_empty() {
-            let mut buf: Vec<&str> = Vec::new();
-            let mut j = i + 1;
-            while j < raw_lines.len() {
-                let nxt = raw_lines[j];
-                if !nxt.trim().is_empty() && !nxt.starts_with(' ') && !nxt.starts_with('\t') {
-                    break;
-                }
-                if !nxt.trim().is_empty() {
-                    buf.push(nxt);
-                }
-                j += 1;
-            }
-            if !buf.is_empty() {
-                let block = buf.join("\n");
-                let parsed = match serde_yaml::from_str::<serde_yaml::Value>(&block) {
-                    Ok(v) => yaml_to_json(v),
-                    Err(_) => Value::String(String::new()),
-                };
-                meta.insert(key, parsed);
-                i = j;
-                continue;
-            }
-        }
-
-        if val.starts_with('{') {
-            let mut buf: Vec<&str> = vec![val];
-            let mut depth: i64 = val.matches('{').count() as i64 - val.matches('}').count() as i64;
-            let mut j = i + 1;
-            while depth > 0 && j < raw_lines.len() {
-                let nxt = raw_lines[j];
-                buf.push(nxt.trim());
-                depth += nxt.matches('{').count() as i64 - nxt.matches('}').count() as i64;
-                j += 1;
-            }
-            let joined = buf.join(" ");
-            match serde_json::from_str::<Value>(&joined) {
-                Ok(parsed) => {
-                    meta.insert(key, parsed);
-                }
-                Err(_) => {
-                    meta.insert(key, Value::String(joined));
-                }
-            }
-            i = j;
-            continue;
-        }
-
-        let lower = val.to_lowercase();
-        let value = if lower == "true" || lower == "yes" {
-            Value::Bool(true)
-        } else if lower == "false" || lower == "no" {
-            Value::Bool(false)
-        } else if val.starts_with('[') && val.ends_with(']') {
-            let inner = &val[1..val.len() - 1];
-            let list: Vec<Value> = inner
-                .split(',')
-                .filter_map(|v| {
-                    let trimmed = v.trim();
-                    if trimmed.is_empty() {
-                        None
-                    } else {
-                        Some(Value::String(
-                            trimmed.trim_matches(|c| c == '"' || c == '\'').to_string(),
-                        ))
-                    }
-                })
-                .collect();
-            Value::Array(list)
-        } else if COMMA_LIST_KEYS.contains(&key.as_str()) && val.contains(',') {
-            let list: Vec<Value> = val
-                .split(',')
-                .filter_map(|v| {
-                    let trimmed = v.trim();
-                    if trimmed.is_empty() {
-                        None
-                    } else {
-                        Some(Value::String(
-                            trimmed.trim_matches(|c| c == '"' || c == '\'').to_string(),
-                        ))
-                    }
-                })
-                .collect();
-            Value::Array(list)
-        } else if (val.starts_with('"') && val.ends_with('"') && val.len() >= 2)
-            || (val.starts_with('\'') && val.ends_with('\'') && val.len() >= 2)
-        {
-            Value::String(val[1..val.len() - 1].to_string())
-        } else {
-            Value::String(val.to_string())
-        };
-        meta.insert(key, value);
-        i += 1;
-    }
-
-    (meta, body)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn skill_metadata_keeps_yaml_paragraphs_and_final_line_breaks() {
+        let skill = "---\nmetadata:\n  notes: |+\n    one\n\n    two\n\n---\n\n# Skill\n";
+        for text in [skill.to_owned(), skill.replace('\n', "\r\n")] {
+            let (meta, body) = parse_frontmatter(&text);
+            assert_eq!(meta["metadata"]["notes"], "one\n\ntwo\n\n");
+            assert_eq!(body, text[text.find('#').unwrap()..]);
+        }
+    }
 
     #[test]
     fn test_make_memory_id_and_py_repr() {

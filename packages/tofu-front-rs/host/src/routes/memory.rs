@@ -67,8 +67,8 @@ use merge_and_projection::{
 };
 pub(crate) use merge_and_projection::{
     coerce_str_list, find_lesson_by_id, load_all_lesson_records, load_eligible_flat_memories,
-    parse_frontmatter, py_title_case, secret_findings, secret_refusal_message, utc_iso_micros_now,
-    value_as_py_str, which_binary, write_text_file_atomic,
+    parse_frontmatter, project_memory_fields, py_title_case, secret_findings,
+    secret_refusal_message, utc_iso_micros_now, value_as_py_str, write_text_file_atomic,
 };
 #[cfg(test)]
 use merge_and_projection::{
@@ -525,6 +525,33 @@ mod tests {
             Some(&json!({"source_class": "owner_stated"}))
         );
         assert_eq!(body.trim(), "Hello body.");
+    }
+
+    #[test]
+    fn flat_frontmatter_keeps_body_spacing_and_omits_empty_tags() {
+        let md = "---\r\ntags: [one, '', two]\r\n---\r\n\r\n  # Title\r\n";
+        let (meta, body) = parse_frontmatter(md).into_parts();
+        assert_eq!(meta["tags"], json!(["one", "two"]));
+        assert_eq!(body, "\r\n  # Title\r\n");
+    }
+
+    #[test]
+    fn flat_memory_uses_legacy_requirements_before_package_defaults() {
+        let md = concat!(
+            "---\nrequires_env: [TOFU_TEST_ABSENT_FLAT_MEMORY_VAR]\n",
+            "metadata:\n  openclaw:\n    requires:\n      env: [PATH]\n---\nbody"
+        );
+        let FlatFileOutcome::Ok { record, .. } =
+            project_flat_memory_file(md, Path::new("env_test.md"), "global", false, false)
+        else {
+            panic!("expected flat memory")
+        };
+        assert_eq!(
+            record["requires_env"],
+            json!(["TOFU_TEST_ABSENT_FLAT_MEMORY_VAR"])
+        );
+        assert_eq!(record["eligible"], false);
+        assert!(record.get("body").is_none());
     }
 
     #[test]

@@ -3,6 +3,8 @@
 //!
 //! Ported from `packages/tofu-model-routing/src` and `src/traversal_py.rs`.
 
+use indexmap::IndexMap;
+use std::cell::LazyCell;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -126,6 +128,15 @@ pub fn eligible_accounts_val(
     if fingerprints.is_empty() {
         return Ok(vec![(String::new(), false)]);
     }
+    let accounts = parse_accounts(rows)?;
+    Ok(candidate::eligible_accounts(
+        &accounts,
+        &fingerprints.iter().cloned().collect(),
+        now,
+    ))
+}
+
+fn parse_accounts(rows: &[Value]) -> Result<Vec<AccountRow>, RoutingError> {
     let mut extracted = Vec::with_capacity(rows.len());
     for row in rows {
         let Some(obj) = as_plain_object(row) else {
@@ -139,8 +150,7 @@ pub fn eligible_accounts_val(
             expires_at: py_float_or_zero(obj.get("expires_at"))?,
         });
     }
-    let fp_set: BTreeSet<String> = fingerprints.iter().cloned().collect();
-    Ok(candidate::eligible_accounts(&extracted, &fp_set, now))
+    Ok(extracted)
 }
 
 fn contains_str(arr: Option<&Value>, needle: &str) -> bool {
@@ -451,6 +461,10 @@ pub fn traverse_candidates(
         .map(Vec::as_slice)
         .unwrap_or(&[]);
 
+    // An unused account row must not reject an unrelated credential.
+    let subscription_accounts = LazyCell::new(|| parse_accounts(subscription_account_rows));
+    let target_model_row = target_model.as_ref().and_then(|r| authority.models.get(r));
+
     if target_offerings.is_empty() {
         inc_rejection(&mut rejections, "offering_missing");
     }
@@ -549,6 +563,16 @@ pub fn traverse_candidates(
             .map(Vec::as_slice)
             .unwrap_or(&[]);
 
+        let channel_tier =
+            subscriptions::channel_tier(&provider_id, &authority.plan_subscription_ids);
+        let offering_priority = py_int_or(off_obj.get("priority"), 100);
+        let price = LazyCell::new(|| -> Result<f64, RoutingError> {
+            let pricing = off_obj.get("actual_pricing").and_then(as_plain_object);
+            let input = py_float_or_zero(pricing.and_then(|p| p.get("input")))?;
+            let output = py_float_or_zero(pricing.and_then(|p| p.get("output")))?;
+            Ok(input + output)
+        });
+
         for deployment in deployments {
             let Some(dep_obj) = as_plain_object(deployment) else {
                 continue;
@@ -580,6 +604,23 @@ pub fn traverse_candidates(
             }
 
             let wire_model_id = py_text_or_empty(dep_obj.get("wire_model_id"));
+
+            let preferred_rank = subscriptions::preferred_provider_rank_for_protocol(
+                &provider_id,
+                preferred_provider_id,
+                &protocol,
+                &authority.plan_subscription_ids,
+            );
+            let cache_rank = u8::from(opts.cache_affinity_connection_id != connection_id);
+            let connection_priority = py_int_or(connection.get("priority"), 100);
+            let deployment_priority = py_int_or(dep_obj.get("priority"), 100);
+            let latency = LazyCell::new(|| {
+                let value = connection
+                    .get("latency_ms")
+                    .filter(|v| py_truthy(Some(v)))
+                    .or_else(|| off_obj.get("latency_ms").filter(|v| py_truthy(Some(v))));
+                py_float_or_zero(value)
+            });
 
             for credential in credentials {
                 if !py_truthy(credential.get("enabled")) {
@@ -646,11 +687,12 @@ pub fn traverse_candidates(
                     }
                 }
                 let accounts = if !account_fingerprints.is_empty() {
-                    let mut eligible = eligible_accounts_val(
-                        subscription_account_rows,
-                        &account_fingerprints,
+                    let rows = subscription_accounts.as_ref().map_err(Clone::clone)?;
+                    let mut eligible = candidate::eligible_accounts(
+                        rows,
+                        &account_fingerprints.iter().cloned().collect(),
                         opts.now,
-                    )?;
+                    );
                     if eligible.is_empty() {
                         eligible.push((String::new(), false));
                     }
@@ -666,11 +708,6 @@ pub fn traverse_candidates(
                 } else {
                     vec![(String::new(), false)]
                 };
-
-                let target_model_row = target_model
-                    .as_ref()
-                    .and_then(|r| authority.models.get(r))
-                    .cloned();
 
                 for (account_id, account_default) in accounts {
                     let scoped_account_id = if account_fingerprints.is_empty() {
@@ -701,38 +738,18 @@ pub fn traverse_candidates(
                         continue;
                     }
 
-                    let pricing = off_obj.get("actual_pricing").and_then(as_plain_object);
-                    let input_price = py_float_or_zero(pricing.and_then(|p| p.get("input")))?;
-                    let output_price = py_float_or_zero(pricing.and_then(|p| p.get("output")))?;
-                    let price_score = input_price + output_price;
-
-                    let preferred_rank = subscriptions::preferred_provider_rank_for_protocol(
-                        &provider_id,
-                        preferred_provider_id,
-                        &protocol,
-                        &authority.plan_subscription_ids,
-                    );
-                    let channel_tier =
-                        subscriptions::channel_tier(&provider_id, &authority.plan_subscription_ids);
-                    let cache_rank = if opts.cache_affinity_connection_id == connection_id {
-                        0
-                    } else {
-                        1
-                    };
-                    let latency_val = connection
-                        .get("latency_ms")
-                        .filter(|v| py_truthy(Some(v)))
-                        .or_else(|| off_obj.get("latency_ms").filter(|v| py_truthy(Some(v))));
-                    let latency = py_float_or_zero(latency_val)?;
+                    // Preserve error order, including the health and quota skips above.
+                    let price_score = (*price).clone()?;
+                    let latency = (*latency).clone()?;
 
                     let score = CandidateScore {
                         preferred_rank,
-                        offering_priority: py_int_or(off_obj.get("priority"), 100),
+                        offering_priority,
                         health_penalty,
                         channel_tier,
                         cache_rank,
-                        connection_priority: py_int_or(connection.get("priority"), 100),
-                        deployment_priority: py_int_or(dep_obj.get("priority"), 100),
+                        connection_priority,
+                        deployment_priority,
                         latency,
                         price_score,
                         provider_id: provider_id.clone(),
@@ -779,7 +796,7 @@ pub fn traverse_candidates(
                     }
 
                     candidates.push(CompiledCandidate {
-                        model: target_model_row.clone(),
+                        model: target_model_row.cloned(),
                         provider: provider.clone(),
                         provider_access: access.clone(),
                         offering: offering.clone(),
@@ -1027,21 +1044,15 @@ pub fn diversify_fallback_candidates(
     }
     let deprioritized = deprioritized_provider_id.trim();
 
-    #[derive(Clone, Copy, PartialEq, Eq)]
+    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
     enum BucketKey {
         Tier(u8),
         QualityAndTier(u64, u8),
     }
 
-    struct ProviderQueue {
-        provider_id: String,
-        items: VecDeque<CompiledCandidate>,
-    }
-
-    struct Bucket {
-        key: BucketKey,
-        providers: Vec<ProviderQueue>,
-    }
+    // Each index retains first appearance in the already ranked input.
+    type Slots = IndexMap<String, Vec<CompiledCandidate>>;
+    type Providers = IndexMap<String, Slots>;
 
     let bucket_of = |c: &CompiledCandidate| -> BucketKey {
         if group_by_channel_tier {
@@ -1057,43 +1068,6 @@ pub fn diversify_fallback_candidates(
         }
     };
 
-    let mut other_buckets: Vec<Bucket> = Vec::new();
-    let mut same_buckets: Vec<Bucket> = Vec::new();
-
-    for cand in candidates {
-        let is_same = !deprioritized.is_empty() && cand.score.provider_id == deprioritized;
-        let buckets = if is_same {
-            &mut same_buckets
-        } else {
-            &mut other_buckets
-        };
-        let key = bucket_of(&cand);
-        let bucket = match buckets.iter_mut().position(|b| b.key == key) {
-            Some(idx) => &mut buckets[idx],
-            None => {
-                buckets.push(Bucket {
-                    key,
-                    providers: Vec::new(),
-                });
-                let last = buckets.len() - 1;
-                &mut buckets[last]
-            }
-        };
-        match bucket
-            .providers
-            .iter_mut()
-            .position(|pq| pq.provider_id == cand.score.provider_id)
-        {
-            Some(idx) => bucket.providers[idx].items.push_back(cand),
-            None => {
-                let mut items = VecDeque::new();
-                let provider_id = cand.score.provider_id.clone();
-                items.push_back(cand);
-                bucket.providers.push(ProviderQueue { provider_id, items });
-            }
-        }
-    }
-
     let model_slot_key = |c: &CompiledCandidate| -> String {
         if let Some(m) = c.model.as_ref() {
             let cid = py_text_or_empty(m.get("creator_id"));
@@ -1105,33 +1079,34 @@ pub fn diversify_fallback_candidates(
         py_text_or_empty(c.offering.get("offering_id"))
     };
 
-    let mut out = Vec::new();
-    for buckets in [other_buckets, same_buckets] {
-        for mut bucket in buckets {
-            loop {
-                let mut progressed = false;
-                for pq in &mut bucket.providers {
-                    let Some(first) = pq.items.pop_front() else {
-                        continue;
-                    };
-                    let slot = model_slot_key(&first);
-                    out.push(first);
-                    // Emit adjacent deployments/credentials for the same
-                    // (provider, model) together so duplicate offerings do not
-                    // consume an extra round-robin turn.
-                    let mut deferred = VecDeque::new();
-                    while let Some(next) = pq.items.pop_front() {
-                        if model_slot_key(&next) == slot {
-                            out.push(next);
-                        } else {
-                            deferred.push_back(next);
-                        }
-                    }
-                    pq.items = deferred;
-                    progressed = true;
-                }
-                if !progressed {
-                    break;
+    let count = candidates.len();
+    let mut other = IndexMap::<BucketKey, Providers>::new();
+    let mut failed = IndexMap::<BucketKey, Providers>::new();
+    for candidate in candidates {
+        let provider = &candidate.score.provider_id;
+        let buckets = if !deprioritized.is_empty() && provider == deprioritized {
+            &mut failed
+        } else {
+            &mut other
+        };
+        buckets
+            .entry(bucket_of(&candidate))
+            .or_default()
+            .entry(provider.clone())
+            .or_default()
+            .entry(model_slot_key(&candidate))
+            .or_insert_with(|| Vec::with_capacity(1))
+            .push(candidate);
+    }
+
+    let mut out = Vec::with_capacity(count);
+    for providers in other.into_values().chain(failed.into_values()) {
+        let mut active: VecDeque<_> = providers.into_values().map(IndexMap::into_values).collect();
+        while let Some(mut slots) = active.pop_front() {
+            if let Some(group) = slots.next() {
+                out.extend(group);
+                if slots.len() > 0 {
+                    active.push_back(slots);
                 }
             }
         }
@@ -1532,6 +1507,29 @@ mod tests {
     }
 
     #[test]
+    fn unused_account_and_connection_values_are_not_validated_during_traversal() {
+        let mut auth = traversal_authority();
+        auth.document["subscription_accounts"] = json!([{"expires_at": "invalid"}]);
+        auth.connections.get_mut("c-oa").unwrap()["latency_ms"] = json!("invalid");
+        let sel = NativeModelSelection {
+            model: Some(ModelRef {
+                creator_id: "openai".into(),
+                model_id: "gpt-5".into(),
+            }),
+            provider_offering: None,
+            preferred_provider_id: String::new(),
+        };
+        let mut opts = CompileOptions::default();
+        opts.excluded_credential_ids
+            .extend(["k-oa-1".to_owned(), "k-oa-2".to_owned()]);
+        let result = traverse_candidates(&auth, &sel, &opts, None).unwrap();
+        assert_eq!(result.candidates.len(), 1);
+        assert_eq!(result.candidates[0].score.provider_id, "openrouter");
+        opts.excluded_credential_ids.clear();
+        assert!(traverse_candidates(&auth, &sel, &opts, None).is_err());
+    }
+
+    #[test]
     fn compile_candidates_and_fallbacks_enforce_preference_health_witness_and_quality_order() {
         let auth = traversal_authority();
         let sel = NativeModelSelection {
@@ -1715,6 +1713,33 @@ mod tests {
                 subscription_account_id: String::new(),
             }
         };
+
+        // A second deployment of the first model keeps the same turn even
+        // when another model of that provider intervenes in rank order.
+        let mut duplicate = make_cand("a", "first", 0, -0.0);
+        duplicate.score.deployment_id = "second-deployment".into();
+        let ranked = vec![
+            make_cand("a", "first", 0, 0.0),
+            make_cand("a", "next", 0, 0.0),
+            make_cand("b", "first", 0, 0.0),
+            make_cand("b", "different-quality", 0, 1.0),
+            duplicate,
+            make_cand("b", "last", 0, 0.0),
+        ];
+        let out = diversify_fallback_candidates(ranked, "", false);
+        assert_eq!(
+            out.iter()
+                .map(|c| c.score.deployment_id.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "d-a-first",
+                "second-deployment",
+                "d-b-first",
+                "d-a-next",
+                "d-b-last",
+                "d-b-different-quality"
+            ]
+        );
 
         let input = vec![
             make_cand("bailian_token_plan", "qwen-a", 0, 50.0),

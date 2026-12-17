@@ -51,89 +51,80 @@ fn vault_key_path(data_dir: &Path) -> PathBuf {
     data_dir.join("config").join(".credentials_vault.key")
 }
 
-#[derive(Clone)]
-pub(super) struct VaultMeta {
-    name: String,
+struct VaultMeta {
     hint: String,
     has_ct: bool,
 }
 
-fn read_vault_entries(data_dir: &Path) -> Vec<VaultMeta> {
-    let path = vault_store_path(data_dir);
-    let Ok(raw) = read_regular_nofollow_to_string_bounded(&path, crate::MAX_NATIVE_JSON_BODY_BYTES)
+fn read_vault_entries(data_dir: &Path) -> BTreeMap<String, VaultMeta> {
+    let doc = read_regular_nofollow_to_string_bounded(
+        &vault_store_path(data_dir),
+        crate::MAX_NATIVE_JSON_BODY_BYTES,
+    )
+    .ok()
+    .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
+    let Some(entries) = doc
+        .as_ref()
+        .and_then(|doc| doc.get("entries"))
+        .and_then(Value::as_object)
     else {
-        return Vec::new();
+        return BTreeMap::new();
     };
-    let Ok(doc) = serde_json::from_str::<Value>(&raw) else {
-        return Vec::new();
-    };
-    let Some(entries) = doc.get("entries").and_then(Value::as_object) else {
-        return Vec::new();
-    };
-    let mut names: Vec<&String> = entries.keys().collect();
-    names.sort();
-    let mut out = Vec::with_capacity(names.len());
-    for name in names {
-        let row = entries.get(name).and_then(Value::as_object);
-        let hint = row
-            .and_then(|r| r.get("hint"))
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("****")
-            .to_owned();
-        let has_ct = row
-            .and_then(|r| r.get("ct"))
-            .and_then(Value::as_str)
-            .is_some_and(|s| !s.is_empty());
-        out.push(VaultMeta {
-            name: name.clone(),
-            hint,
-            has_ct,
-        });
-    }
-    out
+    entries
+        .iter()
+        .map(|(name, row)| {
+            let hint = row
+                .get("hint")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("****")
+                .to_owned();
+            let has_ct = row
+                .get("ct")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty());
+            (name.clone(), VaultMeta { hint, has_ct })
+        })
+        .collect()
 }
 
-pub(super) fn vault_env_map(
-    data_dir: &Path,
-    skill_id: &str,
-    owner_user_id: i64,
-) -> BTreeMap<String, VaultMeta> {
+fn vault_env_map(data_dir: &Path, skill_id: &str, owner_user_id: i64) -> BTreeMap<String, String> {
     let entries = read_vault_entries(data_dir);
-    let prefixes = vault_read_prefixes(skill_id, owner_user_id);
     let mut out = BTreeMap::new();
     // Legacy first, owner-specific last so owner wins.
-    for prefix in prefixes.iter().rev() {
-        for meta in &entries {
-            if let Some(suffix) = meta.name.strip_prefix(prefix.as_str()) {
-                out.insert(suffix.to_ascii_uppercase(), meta.clone());
-            }
+    for prefix in vault_read_prefixes(skill_id, owner_user_id)
+        .into_iter()
+        .rev()
+    {
+        for (name, meta) in entries.range(prefix.clone()..) {
+            let Some(suffix) = name.strip_prefix(&prefix) else {
+                break;
+            };
+            out.insert(suffix.to_ascii_uppercase(), meta.hint.clone());
         }
     }
     out
 }
 
-pub(super) fn vault_has_env(
+/// One lazy metadata snapshot per discovery pass. Never retain ciphertext.
+pub(super) fn vault_env_lookup(
     data_dir: &Path,
-    skill_id: &str,
-    env_var: &str,
     owner_user_id: i64,
-) -> bool {
-    if !vault_key_path(data_dir).is_file() {
-        return false;
-    }
-    let suffix = env_var.trim().to_ascii_lowercase();
-    if suffix.is_empty() {
-        return false;
-    }
-    let entries = read_vault_entries(data_dir);
-    for prefix in vault_read_prefixes(skill_id, owner_user_id) {
-        let full = format!("{prefix}{suffix}");
-        if entries.iter().any(|e| e.name == full && e.has_ct) {
-            return true;
+) -> impl Fn(&str, &str) -> bool + '_ {
+    let entries = std::cell::LazyCell::new(move || read_vault_entries(data_dir));
+    move |skill_id, env_var| {
+        let suffix = env_var.trim().to_ascii_lowercase();
+        if suffix.is_empty() || !vault_key_path(data_dir).is_file() {
+            return false;
         }
+        vault_read_prefixes(skill_id, owner_user_id)
+            .into_iter()
+            .any(|prefix| {
+                entries
+                    .get(&(prefix + &suffix))
+                    .is_some_and(|meta| meta.has_ct)
+            })
     }
-    false
 }
 
 fn is_valid_vault_entry_name(name: &str) -> bool {
@@ -205,9 +196,8 @@ fn delete_vault_entries_for_names(data_dir: &Path, target_names: &[String]) -> R
 pub(super) fn clear_skill_vault_env(data_dir: &Path, skill_id: &str, owner_user_id: i64) {
     let prefixes = vault_read_prefixes(skill_id, owner_user_id);
     let to_remove: Vec<String> = read_vault_entries(data_dir)
-        .into_iter()
-        .filter(|m| prefixes.iter().any(|p| m.name.starts_with(p.as_str())))
-        .map(|m| m.name)
+        .into_keys()
+        .filter(|name| prefixes.iter().any(|p| name.starts_with(p.as_str())))
         .collect();
     let _ = delete_vault_entries_for_names(data_dir, &to_remove);
 }
@@ -275,7 +265,7 @@ pub(super) async fn handle_env_list(
                 "name": name,
                 "declared": true,
                 "configured": meta.is_some(),
-                "hint": meta.map(|m| m.hint.as_str()).unwrap_or(""),
+                "hint": meta.map(String::as_str).unwrap_or(""),
             }));
             seen.insert(upper);
         }
@@ -287,7 +277,7 @@ pub(super) async fn handle_env_list(
                 "name": upper,
                 "declared": false,
                 "configured": true,
-                "hint": meta.hint,
+                "hint": meta,
             }));
         }
         Outcome::Ok(json!({
@@ -568,6 +558,7 @@ pub(super) async fn handle_env_delete(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn read_vault_entries_rejects_symlink_and_oversized_and_preserves_normal() {
@@ -584,9 +575,9 @@ mod tests {
         .unwrap();
         let entries = read_vault_entries(&data);
         assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].name, "skill.u1.demo.api_key");
-        assert_eq!(entries[0].hint, "****1234");
-        assert!(entries[0].has_ct);
+        let entry = &entries["skill.u1.demo.api_key"];
+        assert_eq!(entry.hint, "****1234");
+        assert!(entry.has_ct);
 
         let big_data = tmp.path().join("big");
         std::fs::create_dir_all(big_data.join("config")).unwrap();
@@ -647,5 +638,38 @@ mod tests {
                 panic!("read_vault_entries blocked on FIFO");
             }
         }
+    }
+
+    #[test]
+    fn discovery_reads_only_configured_names_in_the_owners_namespace() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir(root.join("config")).unwrap();
+        let store = vault_store_path(root);
+        let entries = json!({"entries": {
+            "skill.u1.pkg.token": {"ct":"set", "hint":"owner"},
+            "skill.pkg.token": {"ct":"set", "hint":"legacy"},
+            "skill.pkg.legacy": {"ct":"set"},
+            "skill.u2.pkg.private": {"ct":"set"},
+            "skill.u1.pkg.empty": {"ct":""}
+        }});
+        fs::write(&store, entries.to_string()).unwrap();
+        assert!(!vault_env_lookup(root, PERSONAL_USER_ID)("pkg", "TOKEN"));
+        fs::write(vault_key_path(root), "test key").unwrap();
+        let personal = vault_env_lookup(root, PERSONAL_USER_ID);
+        assert!(personal("Pkg", " TOKEN "));
+        assert!(personal("pkg", "legacy"));
+        assert!(!personal("pkg", "private"));
+        assert!(!personal("pkg", "empty"));
+        assert!(!personal("other", "TOKEN"));
+        assert_eq!(
+            vault_env_map(root, "pkg", PERSONAL_USER_ID)["TOKEN"],
+            "owner"
+        );
+        let other = vault_env_lookup(root, 2);
+        assert!(!other("pkg", "legacy"));
+        assert!(other("pkg", "PRIVATE"));
+        fs::remove_file(&store).unwrap();
+        assert!(!vault_env_lookup(root, PERSONAL_USER_ID)("pkg", "TOKEN"));
     }
 }

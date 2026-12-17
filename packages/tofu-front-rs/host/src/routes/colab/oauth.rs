@@ -92,14 +92,7 @@ pub(super) fn problem(
     issue: Value,
 ) -> Response<BoxBody> {
     let invalid = || {
-        v4_problem_with_code(
-            method,
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "internal_error",
-            "Unable to format the Colab error.",
-            path,
-            request_id,
-        )
+        super::super::v4_internal_error(method, "Invalid Colab error response.", path, request_id)
     };
     let Value::Object(mut fields) = issue else {
         return invalid();

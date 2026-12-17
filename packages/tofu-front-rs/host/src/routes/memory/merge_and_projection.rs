@@ -2,188 +2,52 @@
 
 use super::*;
 
-pub(crate) enum FrontmatterOutcome {
-    Parsed(BTreeMap<String, Value>, String),
-    Nested(BTreeMap<String, Value>, String),
+use tofu_memory::frontmatter::{json_object_line, parse_fields};
+
+pub(crate) struct Frontmatter<'a> {
+    meta: Map<String, Value>,
+    body: &'a str,
+    nested: bool,
 }
 
-impl FrontmatterOutcome {
-    pub(crate) fn into_parts(self) -> (BTreeMap<String, Value>, String) {
-        match self {
-            Self::Parsed(meta, body) | Self::Nested(meta, body) => (meta, body),
-        }
+impl<'a> Frontmatter<'a> {
+    pub(crate) fn into_parts(self) -> (Map<String, Value>, &'a str) {
+        (self.meta, self.body)
     }
 }
 
-pub(crate) fn parse_frontmatter(text: &str) -> FrontmatterOutcome {
-    // Match `^---\s*\n(.*?)\n---\s*\n` (DOTALL).
-    let Some(after_open) = text.strip_prefix("---") else {
-        return FrontmatterOutcome::Parsed(BTreeMap::new(), text.to_owned());
+pub(crate) fn parse_frontmatter(text: &str) -> Frontmatter<'_> {
+    // Flat documents preserve empty headers and all whitespace after the fence.
+    let plain = Frontmatter {
+        meta: Map::new(),
+        body: text,
+        nested: false,
     };
-    let Some(first_nl) = after_open.find('\n') else {
-        return FrontmatterOutcome::Parsed(BTreeMap::new(), text.to_owned());
+    let Some((open, rest)) = text.split_once('\n') else {
+        return plain;
     };
-    if !after_open[..first_nl].trim().is_empty() {
-        return FrontmatterOutcome::Parsed(BTreeMap::new(), text.to_owned());
+    if open.trim_end() != "---" {
+        return plain;
     }
-    let rest = &after_open[first_nl + 1..];
-    let mut fm_end = None;
-    let mut body_start = None;
-    let mut offset = 0usize;
+    let mut offset = 0;
     for line in rest.split_inclusive('\n') {
-        let stripped = line.trim_end_matches('\n').trim_end_matches('\r');
-        if let Some(after_dashes) = stripped.strip_prefix("---") {
-            if after_dashes.trim().is_empty() && line.ends_with('\n') {
-                fm_end = Some(offset);
-                body_start = Some(offset + line.len());
-                break;
+        if line.ends_with('\n') && line.trim_end() == "---" {
+            let (mut meta, nested) = parse_fields(&rest[..offset]);
+            if !nested {
+                // Flat lists omit even explicitly quoted empty items.
+                for value in meta.values_mut().filter_map(Value::as_array_mut) {
+                    value.retain(|item| item.as_str() != Some(""));
+                }
             }
+            return Frontmatter {
+                meta,
+                nested,
+                body: &rest[offset + line.len()..],
+            };
         }
         offset += line.len();
     }
-    let (Some(fm_end), Some(body_start)) = (fm_end, body_start) else {
-        return FrontmatterOutcome::Parsed(BTreeMap::new(), text.to_owned());
-    };
-    let fm_text = rest[..fm_end].trim_end_matches('\n');
-    let body = rest[body_start..].to_owned();
-
-    let raw_lines: Vec<&str> = fm_text.split('\n').collect();
-    let mut meta: BTreeMap<String, Value> = BTreeMap::new();
-    let mut i = 0usize;
-    while i < raw_lines.len() {
-        let raw = raw_lines[i];
-        let stripped = raw.trim();
-        if stripped.is_empty() || stripped.starts_with('#') || !raw.contains(':') {
-            i += 1;
-            continue;
-        }
-        if raw.starts_with(' ') {
-            i += 1;
-            continue;
-        }
-        let Some((k, v)) = raw.split_once(':') else {
-            i += 1;
-            continue;
-        };
-        let key = k.trim();
-        let val = v.trim();
-
-        // Case A: folded / literal scalar (`>` or `|`).
-        if val == ">" || val == "|" {
-            let mut buf = Vec::new();
-            let mut j = i + 1;
-            while j < raw_lines.len() {
-                let nxt = raw_lines[j];
-                if nxt.trim().is_empty() {
-                    j += 1;
-                    continue;
-                }
-                if !nxt.starts_with(' ') && !nxt.starts_with('\t') {
-                    break;
-                }
-                buf.push(nxt.trim());
-                j += 1;
-            }
-            let joined = if val == ">" {
-                buf.join(" ")
-            } else {
-                buf.join("\n")
-            };
-            meta.insert(key.to_owned(), Value::String(joined));
-            i = j;
-            continue;
-        }
-
-        // Nested YAML uses the package metadata parser.
-        if val.is_empty() {
-            let mut has_indented = false;
-            let mut j = i + 1;
-            while j < raw_lines.len() {
-                let nxt = raw_lines[j];
-                if !nxt.trim().is_empty() && !nxt.starts_with(' ') && !nxt.starts_with('\t') {
-                    break;
-                }
-                if !nxt.trim().is_empty() {
-                    has_indented = true;
-                }
-                j += 1;
-            }
-            if has_indented {
-                let (meta, body) = tofu_memory::frontmatter::parse_frontmatter(text);
-                return FrontmatterOutcome::Nested(meta.into_iter().collect(), body);
-            }
-            meta.insert(key.to_owned(), Value::String(String::new()));
-            i = j;
-            continue;
-        }
-
-        // Case B: JSON object (single- or multi-line).
-        if val.starts_with('{') {
-            let mut buf = vec![val.to_owned()];
-            let mut depth = brace_delta(val);
-            let mut j = i + 1;
-            while depth > 0 && j < raw_lines.len() {
-                let nxt = raw_lines[j].trim();
-                buf.push(nxt.to_owned());
-                depth += brace_delta(nxt);
-                j += 1;
-            }
-            let joined = buf.join(" ");
-            match serde_json::from_str::<Value>(&joined) {
-                Ok(parsed) => {
-                    meta.insert(key.to_owned(), parsed);
-                }
-                Err(_) => {
-                    meta.insert(key.to_owned(), Value::String(joined));
-                }
-            }
-            i = j;
-            continue;
-        }
-
-        // Case C: scalar / list / boolean.
-        let lower = val.to_ascii_lowercase();
-        if lower == "true" || lower == "yes" {
-            meta.insert(key.to_owned(), Value::Bool(true));
-        } else if lower == "false" || lower == "no" {
-            meta.insert(key.to_owned(), Value::Bool(false));
-        } else if val.starts_with('[') && val.ends_with(']') {
-            let inner = &val[1..val.len() - 1];
-            let items: Vec<Value> = inner
-                .split(',')
-                .map(|part| part.trim().trim_matches(|c| c == '"' || c == '\''))
-                .filter(|part| !part.is_empty())
-                .map(|part| Value::String(part.to_owned()))
-                .collect();
-            meta.insert(key.to_owned(), Value::Array(items));
-        } else if matches!(key, "tags" | "keywords") && val.contains(',') {
-            let items: Vec<Value> = val
-                .split(',')
-                .map(|part| part.trim().trim_matches(|c| c == '"' || c == '\''))
-                .filter(|part| !part.is_empty())
-                .map(|part| Value::String(part.to_owned()))
-                .collect();
-            meta.insert(key.to_owned(), Value::Array(items));
-        } else if (val.starts_with('"') && val.ends_with('"') && val.len() >= 2)
-            || (val.starts_with('\'') && val.ends_with('\'') && val.len() >= 2)
-        {
-            meta.insert(
-                key.to_owned(),
-                Value::String(val[1..val.len() - 1].to_owned()),
-            );
-        } else {
-            meta.insert(key.to_owned(), Value::String(val.to_owned()));
-        }
-        i += 1;
-    }
-
-    FrontmatterOutcome::Parsed(meta, body)
-}
-
-fn brace_delta(line: &str) -> isize {
-    let opens = line.bytes().filter(|b| *b == b'{').count() as isize;
-    let closes = line.bytes().filter(|b| *b == b'}').count() as isize;
-    opens - closes
+    plain
 }
 
 pub(crate) fn coerce_str_list(val: Option<&Value>) -> Vec<String> {
@@ -243,7 +107,7 @@ pub(crate) fn py_title_case(raw: &str) -> String {
     out
 }
 
-pub(crate) fn which_binary(binary: &str) -> bool {
+fn which_binary(binary: &str) -> bool {
     if binary.is_empty() {
         return false;
     }
@@ -394,92 +258,20 @@ pub(super) fn project_flat_memory_file(
     include_filepath: bool,
 ) -> FlatFileOutcome {
     if !include_body && text.starts_with("---") {
-        // Mirror `_read_memory_source(..., include_body=False)` frontmatter bound.
-        if text.chars().count() > MEMORY_FRONTMATTER_READ_MAX_CHARS {
-            let prefix: String = text
-                .chars()
-                .take(MEMORY_FRONTMATTER_READ_MAX_CHARS)
-                .collect();
-            if !prefix[3..].contains("\n---") {
+        if let Some((end, _)) = text.char_indices().nth(MEMORY_FRONTMATTER_READ_MAX_CHARS) {
+            if !text[3..end].contains("\n---") {
                 return FlatFileOutcome::Skip;
             }
         }
     }
-    let parsed = parse_frontmatter(text);
-    let nested_frontmatter = matches!(&parsed, FrontmatterOutcome::Nested(..));
-    let (mut meta, body) = parsed.into_parts();
+    let Frontmatter {
+        mut meta,
+        body,
+        nested: nested_frontmatter,
+    } = parse_frontmatter(text);
 
-    let memory_id = filepath
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_owned();
-    let default_name = py_title_case(&memory_id.replace(['_', '-'], " "));
-    let name = match meta.get("name") {
-        Some(v) if !value_as_py_str(Some(v)).is_empty() => value_as_py_str(Some(v)),
-        _ => default_name,
-    };
-
-    let md_block = meta
-        .get("metadata")
-        .and_then(Value::as_object)
-        .and_then(|md| {
-            md.get("openclaw")
-                .or_else(|| md.get("clawdbot"))
-                .and_then(Value::as_object)
-        });
-    let requires = md_block
-        .and_then(|b| b.get("requires"))
-        .and_then(Value::as_object);
-    let pkg_bins = coerce_str_list(requires.and_then(|r| r.get("bins")));
-    let pkg_any_bins = coerce_str_list(requires.and_then(|r| r.get("anyBins")));
-    let pkg_env = coerce_str_list(requires.and_then(|r| r.get("env")));
-    let pkg_tools = coerce_str_list(requires.and_then(|r| r.get("tools")));
-    let pkg_os = coerce_str_list(md_block.and_then(|b| b.get("os")));
-    let pkg_homepage = md_block
-        .and_then(|b| b.get("homepage"))
-        .or_else(|| meta.get("homepage"))
-        .map(|v| value_as_py_str(Some(v)))
-        .unwrap_or_default();
-    let pkg_always = md_block
-        .and_then(|b| b.get("always"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let pkg_primary_env = md_block
-        .and_then(|b| b.get("primaryEnv"))
-        .map(|v| value_as_py_str(Some(v)))
-        .unwrap_or_default();
-    let pkg_install_specs = md_block
-        .and_then(|b| b.get("install"))
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-
-    let legacy_bins = coerce_str_list(meta.get("requires_bins"));
-    let legacy_env = coerce_str_list(meta.get("requires_env"));
-    let legacy_tools = coerce_str_list(meta.get("requires_tools"));
-
-    let requires_bins = if !legacy_bins.is_empty() {
-        legacy_bins
-    } else {
-        pkg_bins
-    };
-    let requires_env = if !legacy_env.is_empty() {
-        legacy_env
-    } else {
-        pkg_env
-    };
-    let requires_tools = if !legacy_tools.is_empty() {
-        legacy_tools
-    } else {
-        pkg_tools
-    };
-
-    let allow_implicit = meta
-        .get("allow_implicit_invocation")
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
-    let enabled = meta.get("enabled").cloned().unwrap_or(Value::Bool(true));
+    let memory_id = filepath.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+    let mut record = project_memory_fields(memory_id, scope, &meta, |_| false);
 
     // Lifecycle fields (`_lifecycle_from_meta`).
     let status_raw = value_as_py_str(meta.get("status"));
@@ -517,107 +309,6 @@ pub(super) fn project_flat_memory_file(
         })
         .unwrap_or_default();
 
-    // Eligibility check (`_check_memory_eligible`).
-    let mut reasons: Vec<String> = Vec::new();
-    if !pkg_always {
-        for bin in &requires_bins {
-            if !which_binary(bin) {
-                reasons.push(format!("binary `{bin}` not found on PATH"));
-            }
-        }
-        if !pkg_any_bins.is_empty() && !pkg_any_bins.iter().any(|bin| which_binary(bin)) {
-            reasons.push(format!(
-                "none of `{}` found on PATH",
-                pkg_any_bins.join("`/`")
-            ));
-        }
-        for var in &requires_env {
-            let present = std::env::var(var).is_ok_and(|v| !v.is_empty());
-            if !present {
-                reasons.push(format!("env var `{var}` not set"));
-            }
-        }
-        if !pkg_os.is_empty() {
-            let cur_os = std::env::consts::OS;
-            let py_os = if cur_os == "macos" {
-                "darwin"
-            } else if cur_os == "windows" {
-                "win32"
-            } else {
-                cur_os
-            };
-            if !pkg_os.iter().any(|o| o == py_os) {
-                reasons.push(format!(
-                    "requires OS {} (current: {py_os})",
-                    pkg_os.join("/")
-                ));
-            }
-        }
-    }
-    let eligible = reasons.is_empty();
-
-    let mut record = Map::new();
-    record.insert("id".to_owned(), Value::String(memory_id));
-    record.insert("name".to_owned(), Value::String(name));
-    record.insert(
-        "description".to_owned(),
-        Value::String(value_as_py_str(meta.get("description"))),
-    );
-    record.insert(
-        "trigger".to_owned(),
-        Value::String(value_as_py_str(meta.get("trigger"))),
-    );
-    record.insert("enabled".to_owned(), enabled);
-    record.insert(
-        "tags".to_owned(),
-        Value::Array(
-            coerce_str_list(meta.get("tags"))
-                .into_iter()
-                .map(Value::String)
-                .collect(),
-        ),
-    );
-    record.insert(
-        "requires_bins".to_owned(),
-        Value::Array(requires_bins.into_iter().map(Value::String).collect()),
-    );
-    record.insert(
-        "requires_any_bins".to_owned(),
-        Value::Array(pkg_any_bins.into_iter().map(Value::String).collect()),
-    );
-    record.insert(
-        "requires_env".to_owned(),
-        Value::Array(requires_env.into_iter().map(Value::String).collect()),
-    );
-    record.insert(
-        "requires_tools".to_owned(),
-        Value::Array(requires_tools.into_iter().map(Value::String).collect()),
-    );
-    record.insert(
-        "requires_os".to_owned(),
-        Value::Array(pkg_os.into_iter().map(Value::String).collect()),
-    );
-    record.insert(
-        "allow_implicit_invocation".to_owned(),
-        Value::Bool(allow_implicit),
-    );
-    record.insert("always".to_owned(), Value::Bool(pkg_always));
-    record.insert("homepage".to_owned(), Value::String(pkg_homepage));
-    record.insert("primary_env".to_owned(), Value::String(pkg_primary_env));
-    record.insert("install_specs".to_owned(), Value::Array(pkg_install_specs));
-    record.insert(
-        "created".to_owned(),
-        meta.get("created")
-            .cloned()
-            .unwrap_or_else(|| Value::String(String::new())),
-    );
-    record.insert(
-        "updated".to_owned(),
-        meta.get("updated")
-            .cloned()
-            .unwrap_or_else(|| Value::String(String::new())),
-    );
-    record.insert("scope".to_owned(), Value::String(scope.to_owned()));
     if include_filepath {
         record.insert(
             "filepath".to_owned(),
@@ -640,11 +331,6 @@ pub(super) fn project_flat_memory_file(
     record.insert("provenance".to_owned(), Value::Object(provenance));
     record.insert("sensitive".to_owned(), Value::Bool(sensitive));
     record.insert("recurrences".to_owned(), Value::Object(recurrences));
-    record.insert("eligible".to_owned(), Value::Bool(eligible));
-    record.insert(
-        "ineligible_reasons".to_owned(),
-        Value::Array(reasons.into_iter().map(Value::String).collect()),
-    );
     let unrecognized_nested_frontmatter = nested_frontmatter
         && (meta.is_empty()
             || meta.get("metadata").is_some_and(|value| !value.is_object())
@@ -675,6 +361,156 @@ pub(super) fn project_flat_memory_file(
         .collect(),
         unrecognized_nested_frontmatter,
     }
+}
+
+/// Only the skill caller can supply a lookup bound to the owner and package.
+pub(crate) fn project_memory_fields(
+    id: &str,
+    scope: &str,
+    meta: &Map<String, Value>,
+    has_secret: impl Fn(&str) -> bool,
+) -> Map<String, Value> {
+    let name = value_as_py_str(meta.get("name"));
+    let name = if name.is_empty() {
+        py_title_case(&id.replace(['_', '-'], " "))
+    } else {
+        name
+    };
+    let md_block = meta
+        .get("metadata")
+        .and_then(Value::as_object)
+        .and_then(|md| {
+            md.get("openclaw")
+                .or_else(|| md.get("clawdbot"))
+                .and_then(Value::as_object)
+        });
+    let requires = md_block
+        .and_then(|b| b.get("requires"))
+        .and_then(Value::as_object);
+    let requirement = |legacy: &str, key: &str| {
+        let list = coerce_str_list(meta.get(legacy));
+        if list.is_empty() {
+            coerce_str_list(requires.and_then(|r| r.get(key)))
+        } else {
+            list
+        }
+    };
+    let requires_bins = requirement("requires_bins", "bins");
+    let requires_env = requirement("requires_env", "env");
+    let requires_tools = requirement("requires_tools", "tools");
+    let pkg_any_bins = coerce_str_list(requires.and_then(|r| r.get("anyBins")));
+    let pkg_os = coerce_str_list(md_block.and_then(|b| b.get("os")));
+    let pkg_homepage = md_block
+        .and_then(|b| b.get("homepage"))
+        .or_else(|| meta.get("homepage"))
+        .map(|v| value_as_py_str(Some(v)))
+        .unwrap_or_default();
+    let pkg_always = md_block
+        .and_then(|b| b.get("always"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let pkg_primary_env = md_block
+        .and_then(|b| b.get("primaryEnv"))
+        .map(|v| value_as_py_str(Some(v)))
+        .unwrap_or_default();
+    let pkg_install_specs = md_block
+        .and_then(|b| b.get("install"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+
+    let allow_implicit = meta
+        .get("allow_implicit_invocation")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let enabled = meta.get("enabled").cloned().unwrap_or(Value::Bool(true));
+
+    // Eligibility check (`_check_memory_eligible`).
+    let mut reasons: Vec<String> = Vec::new();
+    if !pkg_always {
+        for bin in &requires_bins {
+            if !which_binary(bin) {
+                reasons.push(format!("binary `{bin}` not found on PATH"));
+            }
+        }
+        if !pkg_any_bins.is_empty() && !pkg_any_bins.iter().any(|bin| which_binary(bin)) {
+            reasons.push(format!(
+                "none of `{}` found on PATH",
+                pkg_any_bins.join("`/`")
+            ));
+        }
+        for var in &requires_env {
+            let present = std::env::var(var).is_ok_and(|v| !v.is_empty()) || has_secret(var);
+            if !present {
+                reasons.push(format!("env var `{var}` not set"));
+            }
+        }
+        if !pkg_os.is_empty() {
+            let cur_os = std::env::consts::OS;
+            let py_os = if cur_os == "macos" {
+                "darwin"
+            } else if cur_os == "windows" {
+                "win32"
+            } else {
+                cur_os
+            };
+            if !pkg_os.iter().any(|o| o == py_os) {
+                reasons.push(format!(
+                    "requires OS {} (current: {py_os})",
+                    pkg_os.join("/")
+                ));
+            }
+        }
+    }
+
+    let mut record = Map::new();
+    record.insert("id".to_owned(), Value::String(id.to_owned()));
+    record.insert("name".to_owned(), Value::String(name));
+    record.insert(
+        "description".to_owned(),
+        Value::String(value_as_py_str(meta.get("description"))),
+    );
+    record.insert(
+        "trigger".to_owned(),
+        Value::String(value_as_py_str(meta.get("trigger"))),
+    );
+    record.insert("enabled".to_owned(), enabled);
+    for (key, values) in [
+        ("tags", coerce_str_list(meta.get("tags"))),
+        ("requires_bins", requires_bins),
+        ("requires_any_bins", pkg_any_bins),
+        ("requires_env", requires_env),
+        ("requires_tools", requires_tools),
+        ("requires_os", pkg_os),
+    ] {
+        record.insert(
+            key.to_owned(),
+            Value::Array(values.into_iter().map(Value::String).collect()),
+        );
+    }
+    record.insert(
+        "allow_implicit_invocation".to_owned(),
+        Value::Bool(allow_implicit),
+    );
+    record.insert("always".to_owned(), Value::Bool(pkg_always));
+    record.insert("homepage".to_owned(), Value::String(pkg_homepage));
+    record.insert("primary_env".to_owned(), Value::String(pkg_primary_env));
+    record.insert("install_specs".to_owned(), Value::Array(pkg_install_specs));
+    for key in ["created", "updated"] {
+        record.insert(
+            key.to_owned(),
+            meta.get(key)
+                .cloned()
+                .unwrap_or_else(|| Value::String(String::new())),
+        );
+    }
+    record.insert("scope".to_owned(), Value::String(scope.to_owned()));
+    record.insert("eligible".to_owned(), Value::Bool(reasons.is_empty()));
+    record.insert(
+        "ineligible_reasons".to_owned(),
+        Value::Array(reasons.into_iter().map(Value::String).collect()),
+    );
+    record
 }
 
 fn collect_package_ids(dir: &Path, seen_ids: &mut HashSet<String>) {
@@ -1268,62 +1104,6 @@ pub(crate) fn secret_refusal_message(findings: &[String]) -> String {
          a placeholder in key: value form is refused too.",
         findings.join("; ")
     )
-}
-
-fn write_py_json(value: &Value, sort_keys: bool, out: &mut String) {
-    match value {
-        Value::Null => out.push_str("null"),
-        Value::Bool(true) => out.push_str("true"),
-        Value::Bool(false) => out.push_str("false"),
-        Value::Number(n) => out.push_str(&n.to_string()),
-        Value::String(s) => {
-            if let Ok(encoded) = serde_json::to_string(s) {
-                out.push_str(&encoded);
-            } else {
-                out.push_str("\"\"");
-            }
-        }
-        Value::Array(items) => {
-            out.push('[');
-            for (idx, item) in items.iter().enumerate() {
-                if idx > 0 {
-                    out.push_str(", ");
-                }
-                write_py_json(item, sort_keys, out);
-            }
-            out.push(']');
-        }
-        Value::Object(map) => {
-            out.push('{');
-            let mut keys: Vec<&String> = map.keys().collect();
-            if sort_keys {
-                keys.sort_unstable();
-            }
-            for (idx, key) in keys.into_iter().enumerate() {
-                if idx > 0 {
-                    out.push_str(", ");
-                }
-                if let Ok(encoded) = serde_json::to_string(key) {
-                    out.push_str(&encoded);
-                }
-                out.push_str(": ");
-                write_py_json(&map[key], sort_keys, out);
-            }
-            out.push('}');
-        }
-    }
-}
-
-fn json_object_line(value: &Map<String, Value>) -> String {
-    let mut parts = Vec::with_capacity(value.len());
-    for (key, item) in value {
-        let key_json = serde_json::to_string(key).unwrap_or_else(|_| "\"\"".to_owned());
-        let mut item_json = String::new();
-        write_py_json(item, false, &mut item_json);
-        let escaped = item_json.replace('{', "\\u007b").replace('}', "\\u007d");
-        parts.push(format!("{key_json}: {escaped}"));
-    }
-    format!("{{{}}}", parts.join(", "))
 }
 
 fn is_active_lesson_map(mem: &Map<String, Value>) -> bool {

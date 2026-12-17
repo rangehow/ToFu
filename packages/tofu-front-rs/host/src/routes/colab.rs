@@ -1111,36 +1111,36 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn colab_problem_preserves_typed_extensions_and_rejects_malformed_issues() {
+    async fn malformed_oauth_problems_return_an_internal_error() {
         use http_body_util::BodyExt;
-        let render = |issue| async move {
-            let response = problem(
-                &Method::GET,
-                COLLECTION,
-                "req",
-                StatusCode::BAD_REQUEST,
-                issue,
-            );
-            let status = response.status();
-            let body = response.into_body().collect().await.unwrap().to_bytes();
-            (status, serde_json::from_slice::<Value>(&body).unwrap())
-        };
-        let (status, body) = render(oauth_problem(OAuthFailure::Redirect, "loopback")).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert_eq!(body["code"], "REDIRECT_URI_MISMATCH");
-        assert_eq!(body["expected_redirect_uri"], "loopback");
         for issue in [
             Value::Null,
+            json!({"code":"bad"}),
+            json!({"code":1,"detail":"bad"}),
             json!({"code":"broken","extra":"private"}),
-            json!({"code":1,"detail":"private"}),
             json!({"code":"broken","detail":["private"]}),
         ] {
-            let (status, body) = render(issue).await;
-            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+            let response = problem(&Method::GET, COLLECTION, "req", StatusCode::CONFLICT, issue);
+            assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
             assert_eq!(body["code"], "internal_error");
             assert_eq!(body["requestId"], "req");
             assert!(!body.to_string().contains("private"));
         }
+        let issue = oauth_problem(OAuthFailure::Redirect, "loopback");
+        let response = problem(
+            &Method::GET,
+            COLLECTION,
+            "req",
+            StatusCode::BAD_REQUEST,
+            issue,
+        );
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["code"], "REDIRECT_URI_MISMATCH");
+        assert_eq!(body["expected_redirect_uri"], "loopback");
     }
 
     #[cfg(unix)]

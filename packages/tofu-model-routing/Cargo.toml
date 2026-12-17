@@ -14,6 +14,7 @@ crate-type = ["rlib"]
 [dependencies]
 tofu-bytes-util = { path = "../tofu-bytes-util" }
 tofu-contracts = { path = "../tofu-contracts", default-features = false }
+indexmap = "2"
 ipnet = "2"
 percent-encoding = "2"
 regex.workspace = true

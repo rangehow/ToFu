@@ -34,7 +34,7 @@ function writeTopInstantly(viewport: HTMLElement, top: number): void {
  * full-viewport `#/world` workspace hides classic chat chrome (no docked chat),
  * the pane is `display: none` so initial scrollTop/clientHeight are 0 without
  * forcing a style/layout flush. */
-function isHiddenByWorldWorkspace(viewport: HTMLElement): boolean {
+export function isHiddenByWorldWorkspace(viewport: HTMLElement): boolean {
   const doc = viewport.ownerDocument;
   const body = doc?.body;
   if (!body || body.dataset.conversationDock === 'chat') return false;
@@ -70,6 +70,7 @@ export function createConversationViewportPort(
   let cancelScheduled: (() => void) | null = null;
   let disposed = false;
   let layoutEpoch = 0;
+  let needsResizePin = false;
 
   const nearBottom = (distance = threshold): boolean => (
     viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight <= distance
@@ -81,7 +82,7 @@ export function createConversationViewportPort(
     try { cancel?.(); }
     catch (error) { console.warn('[ConversationViewport] layout cancellation failed', error); }
   };
-  const suspendFollow = (): void => { following = false; cancelLayout(); };
+  const suspendFollow = (): void => { following = false; needsResizePin = false; cancelLayout(); };
   const onWheel = (event: WheelEvent): void => {
     /* The context card scrolls itself and stays pinned beside the reading, so
      * a wheel over it is no intent to leave the transcript's end. Once the
@@ -116,9 +117,11 @@ export function createConversationViewportPort(
      * pane height changed, which no reader movement does either. */
     const paneResized = viewport.clientHeight !== lastClientHeight;
     lastClientHeight = viewport.clientHeight;
-    if (delta < -0.5 && !(following && (nearBottom(1) || paneResized))) suspendFollow();
+    const nearOne = delta < -0.5 && following ? nearBottom(1) : false;
+    if (delta < -0.5 && !(following && (nearOne || paneResized))) suspendFollow();
     else if (delta > 0.5 && nearBottom()
       && (options.canFollowLatest?.() ?? true)) following = true;
+    else if (delta < -0.5 && following && paneResized && !nearOne) needsResizePin = true;
     lastScrollTop = nextTop;
   };
   const onKeyDown = (event: KeyboardEvent): void => {
@@ -137,6 +140,7 @@ export function createConversationViewportPort(
 
   const writeBottom = (knownClientHeight?: number): void => {
     if (disposed || !following) return;
+    needsResizePin = false;
     const scrollHeight = viewport.scrollHeight;
     const clientHeight = typeof knownClientHeight === 'number'
       && Number.isFinite(knownClientHeight) && knownClientHeight >= 0
@@ -165,11 +169,15 @@ export function createConversationViewportPort(
     if (entries && entries.length > 0) {
       const rawHeight = entries[0]?.contentRect?.height;
       if (typeof rawHeight === 'number' && Number.isFinite(rawHeight)) {
+        const prevHeight = lastClientHeight;
         if (rawHeight <= 0) {
           lastClientHeight = 0;
+          needsResizePin = false;
           return;
         }
         lastClientHeight = rawHeight;
+        if (rawHeight === prevHeight && !needsResizePin) return;
+        needsResizePin = false;
         if (following && (options.canFollowLatest?.() ?? true)) writeBottom(rawHeight);
         return;
       }
@@ -271,7 +279,7 @@ export function createConversationViewportPort(
       /* While following the tail, restore() always re-pins to the bottom and
        * never reads the anchor, so the visible-content geometry scan is skipped for
        * the common streaming case. */
-      if (following) return { following: true, scrollTop: viewport.scrollTop };
+      if (following) return { following: true, scrollTop: lastScrollTop };
       const viewportTop = viewport.getBoundingClientRect().top;
       let anchor: HTMLElement | undefined;
       let anchorBounds: DOMRect | undefined;

@@ -22,18 +22,20 @@ PostgreSQL backends.
 - **Core & conversation/turn domains**:
   - `core.rs` + `core/` (`codecs`, `events`, `invocations`, `project`, `py`,
     `records.rs` + `records/{discovery_birth,discovery_publication,ideate_map,survey_map}.rs`).
-  - `conversations.rs` + `conversations/` (8 modules: `clone`, `diagnostic`,
-    `legacy`, `portable_import`, `search`, `segments`, `support`, `usage`).
-  - `turns.rs` + `turns/` (29 modules: `core`, `read`, `write`, `head`, `branch`,
-    `lifecycle`, `events`, `taskevents`, `segments`, `patch`, `pages`, `visible`,
+  - `conversations.rs` + `conversations/` (7 modules: `clone`, `diagnostic`,
+    `legacy`, `portable_import`, `search`, `support`, `usage`). Clone and
+    import use `turns::projection_with_stable_segments` for wire normalization.
+  - `turns.rs` + `turns/` (28 modules: `core`, `read`, `write`, `head`, `branch`,
+    `lifecycle`, `events`, `segments`, `patch`, `pages`, `visible`,
     `context`, `ledger`, `archives`, `background`, `dispatch`, `worker`, `recover`,
     `replay`, `trace`, `normalize`, `pyjson`, `automation`, `project_birth`,
     `coordinator_board`, `coordinator_deadline`, `coordinator_report`,
-    `router_report_notice`).
+    `router_report_notice`). Validated Turn carriers use `core/events.rs` for the
+    same codec, replay validation and read guards as standalone task events.
 - **Execution, workflow & scheduling domains**:
   - `archives.rs` + `archives/` (`continuation`, `invocations`,
-    `task_result_codec`, `worker_process`), `worker_jobs.rs` + `worker_jobs/process.rs`,
-    `queue.rs`.
+    `task_result_codec`), `worker_jobs.rs` + `worker_jobs/` (shared process
+    liveness in `process.rs`, publication checks in `publication.rs`), `queue.rs`.
   - `workflows.rs` + `workflows/` (8 modules: `definitions`, `goal`, `runs`,
     `swarm`, `swarm_admission`, `swarm_native`, `swarm_teardown`, `text_role`).
   - `automations.rs` + `automations/` (10 modules: `agent`, `approval`,

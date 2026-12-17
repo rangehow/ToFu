@@ -226,7 +226,8 @@ export function settingLabel(panel, elementId, catalogs) {
 }
 
 function tabLabel(shell, tabId, catalogs) {
-  const button = only([...shell.querySelectorAll('button.settings-tab[data-tab]')]
+  const root = shell.querySelector('#settingsModalTemplate')?.content ?? shell;
+  const button = only([...root.querySelectorAll('button.settings-tab[data-tab]')]
     .filter((el) => el.dataset.tab === tabId), `settings tab ${tabId}`);
   // Includes literal labels such as MCP without a separate hardcoded map.
   return localize([button], catalogs);

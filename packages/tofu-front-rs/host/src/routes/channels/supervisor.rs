@@ -17,9 +17,9 @@ use serde_json::{json, Map, Value};
 use tokio::sync::{oneshot, Mutex, Notify};
 use tokio::task::JoinHandle;
 
-use tofu_channels_router::channels::{model, outbox, platforms, registry};
+use tofu_channels_router::channels::{model, outbox, platforms, registry, runtime};
 
-use crate::routes::{now_millis, now_seconds, NativeRoutes};
+use crate::routes::{now_millis, now_seconds, NativeRoutes, RouteStorageError};
 
 use super::inbound_delivery::{
     account_binding, drain_pending_github_events, remove_outbox_active_index,
@@ -144,28 +144,123 @@ pub(crate) fn parse_account_key(key: &str) -> Option<(i64, String)> {
     }
 }
 
-async fn discover_accounts(routes: &NativeRoutes) -> Vec<DiscoveredAccount> {
+async fn discover_accounts(
+    routes: &NativeRoutes,
+    previous: &[DiscoveredAccount],
+) -> Result<Vec<DiscoveredAccount>, RouteStorageError> {
     // List keys with `include_value: false` first so channel events, threads,
     // outbox records, and audit entries are never deserialized during account
     // discovery; fetch full values ONLY for matching `u{owner}/account/{ch}` keys.
-    let Ok(keys) = store_scan_keys_with(&routes.store, "u").await else {
-        return Vec::new();
-    };
+    let keys = store_scan_keys_with(&routes.store, "u").await?;
     let mut out = Vec::new();
     for key in keys {
         let Some((owner, channel)) = parse_account_key(&key) else {
             continue;
         };
-        let Ok((Some(record), _)) = store_get_with(&routes.store, &key).await else {
-            continue;
-        };
-        out.push(DiscoveredAccount {
-            owner,
-            channel,
-            record,
-        });
+        match store_get_with(&routes.store, &key).await {
+            Ok((Some(record), _)) => out.push(DiscoveredAccount {
+                owner,
+                channel,
+                record,
+            }),
+            Ok((None, _)) => {}
+            Err(err) => {
+                // Isolate single-account read errors so one unreadable key never
+                // drops healthy accounts or terminates its still-live session.
+                let retained = previous
+                    .iter()
+                    .find(|acc| acc.owner == owner && acc.channel == channel)
+                    .cloned();
+                eprintln!(
+                    "[ChannelSupervisor] account_read_failed owner={owner} channel={channel} key={key} code={} retryable={} detail={} retained_cached={}",
+                    err.code,
+                    err.retryable,
+                    err.message,
+                    retained.is_some()
+                );
+                if let Some(prev) = retained {
+                    out.push(prev);
+                }
+            }
+        }
     }
-    out
+    Ok(out)
+}
+
+async fn refresh_all_accounts(
+    routes: &NativeRoutes,
+    current_accounts: &mut Vec<DiscoveredAccount>,
+) -> bool {
+    match discover_accounts(routes, current_accounts).await {
+        Ok(accounts) => {
+            *current_accounts = accounts;
+            true
+        }
+        Err(err) => {
+            eprintln!(
+                "[ChannelSupervisor] discover_accounts_failed code={} retryable={} detail={} retained_cached={}",
+                err.code,
+                err.retryable,
+                err.message,
+                current_accounts.len()
+            );
+            false
+        }
+    }
+}
+
+fn remove_accounts(accounts: &mut Vec<DiscoveredAccount>, keys: &[(i64, String)]) {
+    if keys.is_empty() {
+        return;
+    }
+    accounts.retain(|acc| {
+        !keys
+            .iter()
+            .any(|(owner, channel)| *owner == acc.owner && channel == &acc.channel)
+    });
+}
+
+/// Reload durable records for sessions that just exited so a bridge that wrote
+/// `needs_login` / `kicked` / `logged_out` or was disabled/deleted is never
+/// respawned from a stale `current_accounts` snapshot.
+///
+/// Fails closed on read error: an unreadable reaped account is removed from
+/// `current_accounts` so it will neither respawn nor drain until a later
+/// reconcile succeeds, while every other account stays intact.
+async fn refresh_reaped_accounts(
+    routes: &NativeRoutes,
+    reaped: &[(i64, String)],
+    current_accounts: &mut Vec<DiscoveredAccount>,
+) {
+    for (owner, channel) in reaped {
+        let key = format!("u{owner}/account/{channel}");
+        match store_get_with(&routes.store, &key).await {
+            Ok((Some(record), _)) => {
+                if let Some(existing) = current_accounts
+                    .iter_mut()
+                    .find(|acc| acc.owner == *owner && acc.channel == *channel)
+                {
+                    existing.record = record;
+                } else {
+                    current_accounts.push(DiscoveredAccount {
+                        owner: *owner,
+                        channel: channel.clone(),
+                        record,
+                    });
+                }
+            }
+            Ok((None, _)) => {
+                current_accounts.retain(|acc| !(acc.owner == *owner && acc.channel == *channel));
+            }
+            Err(err) => {
+                eprintln!(
+                    "[ChannelSupervisor] reaped_account_refresh_failed owner={owner} channel={channel} key={key} code={} retryable={} detail={} (withholding respawn until next reconcile)",
+                    err.code, err.retryable, err.message
+                );
+                current_accounts.retain(|acc| !(acc.owner == *owner && acc.channel == *channel));
+            }
+        }
+    }
 }
 
 fn account_is_terminal_stopped(account: &Map<String, Value>) -> bool {
@@ -174,7 +269,7 @@ fn account_is_terminal_stopped(account: &Map<String, Value>) -> bool {
         .and_then(|s| s.get("state"))
         .and_then(Value::as_str)
         .unwrap_or("");
-    matches!(state, "needs_login" | "kicked")
+    matches!(state, "needs_login" | "kicked" | "logged_out")
 }
 
 fn has_enabled_accounts(
@@ -208,20 +303,22 @@ async fn run_supervisor(
     outbox_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     // Immediate startup pass.
-    let mut current_accounts = discover_accounts(&routes).await;
-    reconcile_sessions(
-        &routes,
-        &overrides,
-        &current_accounts,
-        &mut sessions,
-        &mut qq_token_caches,
-        &mut feishu_token_caches,
-    )
-    .await;
+    let mut current_accounts = Vec::new();
+    if refresh_all_accounts(&routes, &mut current_accounts).await {
+        reconcile_sessions(
+            &routes,
+            &overrides,
+            &mut current_accounts,
+            &mut sessions,
+            &mut qq_token_caches,
+            &mut feishu_token_caches,
+        )
+        .await;
+    }
     let mut next_retry_at_ms = drain_all_owners(
         &routes,
         &overrides,
-        &current_accounts,
+        &mut current_accounts,
         &mut sessions,
         &mut qq_token_caches,
         &mut feishu_token_caches,
@@ -256,20 +353,10 @@ async fn run_supervisor(
 
         match trigger {
             Trigger::Reconcile => {
-                current_accounts = discover_accounts(&routes).await;
-                reconcile_sessions(
+                next_retry_at_ms = run_reconcile_pass(
                     &routes,
                     &overrides,
-                    &current_accounts,
-                    &mut sessions,
-                    &mut qq_token_caches,
-                    &mut feishu_token_caches,
-                )
-                .await;
-                next_retry_at_ms = drain_all_owners(
-                    &routes,
-                    &overrides,
-                    &current_accounts,
+                    &mut current_accounts,
                     &mut sessions,
                     &mut qq_token_caches,
                     &mut feishu_token_caches,
@@ -277,38 +364,11 @@ async fn run_supervisor(
                 .await;
             }
             Trigger::Outbox => {
-                // Reuse live `current_accounts` on periodic outbox ticks when an
-                // account is already known to be enabled; if an outbox wake arrives
-                // while `has_enabled` is still false (e.g., an account was enabled
-                // after startup and outbox woke before reconcile ran), refresh
-                // `current_accounts` immediately so delivery is never delayed.
-                let reaped = reap_finished_sessions(&mut sessions).await;
-                if !has_enabled {
-                    current_accounts = discover_accounts(&routes).await;
-                    reconcile_sessions(
-                        &routes,
-                        &overrides,
-                        &current_accounts,
-                        &mut sessions,
-                        &mut qq_token_caches,
-                        &mut feishu_token_caches,
-                    )
-                    .await;
-                } else if reaped > 0 {
-                    reconcile_sessions(
-                        &routes,
-                        &overrides,
-                        &current_accounts,
-                        &mut sessions,
-                        &mut qq_token_caches,
-                        &mut feishu_token_caches,
-                    )
-                    .await;
-                }
-                next_retry_at_ms = drain_all_owners(
+                next_retry_at_ms = run_outbox_pass(
                     &routes,
                     &overrides,
-                    &current_accounts,
+                    has_enabled,
+                    &mut current_accounts,
                     &mut sessions,
                     &mut qq_token_caches,
                     &mut feishu_token_caches,
@@ -325,6 +385,95 @@ async fn run_supervisor(
     }
 }
 
+async fn run_reconcile_pass(
+    routes: &Arc<NativeRoutes>,
+    overrides: &SupervisorOverrides,
+    current_accounts: &mut Vec<DiscoveredAccount>,
+    sessions: &mut HashMap<(i64, String), ActiveSession>,
+    qq_token_caches: &mut HashMap<i64, qq_bridge::QQTokenCache>,
+    feishu_token_caches: &mut HashMap<i64, feishu_bridge::FeishuTokenCache>,
+) -> Option<i64> {
+    let reaped = reap_finished_sessions(sessions).await;
+    // Drop reaped accounts before discovery so a per-key read error on an
+    // exited session fails closed (no respawn from stale cache) while still-live
+    // sessions retain their last-known snapshot on transient read failures.
+    remove_accounts(current_accounts, &reaped);
+    if refresh_all_accounts(routes, current_accounts).await {
+        reconcile_sessions(
+            routes,
+            overrides,
+            current_accounts,
+            sessions,
+            qq_token_caches,
+            feishu_token_caches,
+        )
+        .await;
+    }
+    drain_all_owners(
+        routes,
+        overrides,
+        current_accounts,
+        sessions,
+        qq_token_caches,
+        feishu_token_caches,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_outbox_pass(
+    routes: &Arc<NativeRoutes>,
+    overrides: &SupervisorOverrides,
+    has_enabled: bool,
+    current_accounts: &mut Vec<DiscoveredAccount>,
+    sessions: &mut HashMap<(i64, String), ActiveSession>,
+    qq_token_caches: &mut HashMap<i64, qq_bridge::QQTokenCache>,
+    feishu_token_caches: &mut HashMap<i64, feishu_bridge::FeishuTokenCache>,
+) -> Option<i64> {
+    // Reuse live `current_accounts` on periodic outbox ticks when an account is
+    // already known to be enabled; if an outbox wake arrives while `has_enabled`
+    // is still false (e.g., an account was enabled after startup and outbox woke
+    // before reconcile ran), refresh `current_accounts` immediately so delivery
+    // is never delayed. When any session exited (`!reaped.is_empty()`), reload
+    // the reaped accounts (failing closed on error) before reconciling so
+    // `needs_login` / `kicked` / `logged_out` bridges are never respawned.
+    let reaped = reap_finished_sessions(sessions).await;
+    if !has_enabled {
+        remove_accounts(current_accounts, &reaped);
+        if refresh_all_accounts(routes, current_accounts).await {
+            reconcile_sessions(
+                routes,
+                overrides,
+                current_accounts,
+                sessions,
+                qq_token_caches,
+                feishu_token_caches,
+            )
+            .await;
+        }
+    } else if !reaped.is_empty() {
+        refresh_reaped_accounts(routes, &reaped, current_accounts).await;
+        reconcile_sessions(
+            routes,
+            overrides,
+            current_accounts,
+            sessions,
+            qq_token_caches,
+            feishu_token_caches,
+        )
+        .await;
+    }
+    drain_all_owners(
+        routes,
+        overrides,
+        current_accounts,
+        sessions,
+        qq_token_caches,
+        feishu_token_caches,
+    )
+    .await
+}
+
 async fn wait_until(target_ms: Option<i64>) {
     match target_ms {
         Some(at_ms) => {
@@ -335,33 +484,39 @@ async fn wait_until(target_ms: Option<i64>) {
     }
 }
 
-async fn reap_finished_sessions(sessions: &mut HashMap<(i64, String), ActiveSession>) -> usize {
+async fn reap_finished_sessions(
+    sessions: &mut HashMap<(i64, String), ActiveSession>,
+) -> Vec<(i64, String)> {
     let finished_keys: Vec<(i64, String)> = sessions
         .iter()
         .filter(|&(_k, s)| s.task.is_finished())
         .map(|(k, _s)| k.clone())
         .collect();
-    let count = finished_keys.len();
+    let mut reaped = Vec::with_capacity(finished_keys.len());
     for key in finished_keys {
         if let Some(session) = sessions.remove(&key) {
             let _ = session.task.await;
+            reaped.push(key);
         }
     }
-    count
+    reaped
 }
 
 async fn reconcile_sessions(
     routes: &Arc<NativeRoutes>,
     overrides: &SupervisorOverrides,
-    accounts: &[DiscoveredAccount],
+    accounts: &mut Vec<DiscoveredAccount>,
     sessions: &mut HashMap<(i64, String), ActiveSession>,
     qq_token_caches: &mut HashMap<i64, qq_bridge::QQTokenCache>,
     feishu_token_caches: &mut HashMap<i64, feishu_bridge::FeishuTokenCache>,
 ) {
-    reap_finished_sessions(sessions).await;
+    let reaped = reap_finished_sessions(sessions).await;
+    if !reaped.is_empty() {
+        refresh_reaped_accounts(routes, &reaped, accounts).await;
+    }
 
     let mut desired: BTreeMap<(i64, String), &Map<String, Value>> = BTreeMap::new();
-    for acc in accounts {
+    for acc in accounts.iter() {
         // Out-of-process protocol_handles are externally managed.
         if overrides
             .protocol_handles
@@ -549,7 +704,7 @@ async fn reconcile_sessions(
 async fn drain_all_owners(
     routes: &Arc<NativeRoutes>,
     overrides: &SupervisorOverrides,
-    accounts: &[DiscoveredAccount],
+    accounts: &mut [DiscoveredAccount],
     sessions: &mut HashMap<(i64, String), ActiveSession>,
     qq_token_caches: &mut HashMap<i64, qq_bridge::QQTokenCache>,
     feishu_token_caches: &mut HashMap<i64, feishu_bridge::FeishuTokenCache>,
@@ -557,7 +712,7 @@ async fn drain_all_owners(
     let mut earliest_retry: Option<i64> = None;
     let mut github_owners = HashSet::new();
 
-    for acc in accounts {
+    for acc in accounts.iter_mut() {
         let enabled = acc
             .record
             .get("enabled")
@@ -580,7 +735,7 @@ async fn drain_all_owners(
             overrides,
             acc.owner,
             &acc.channel,
-            &acc.record,
+            &mut acc.record,
             sessions,
             qq_token_caches,
             feishu_token_caches,
@@ -601,7 +756,7 @@ async fn drain_outbox_for_channel(
     overrides: &SupervisorOverrides,
     owner: i64,
     channel: &str,
-    account: &Map<String, Value>,
+    account: &mut Map<String, Value>,
     sessions: &mut HashMap<(i64, String), ActiveSession>,
     qq_token_caches: &mut HashMap<i64, qq_bridge::QQTokenCache>,
     feishu_token_caches: &mut HashMap<i64, feishu_bridge::FeishuTokenCache>,
@@ -882,7 +1037,7 @@ async fn drain_outbox_for_channel(
                 SendOutcome::Deferred {
                     code,
                     retry_after_ms,
-                    detail: _,
+                    detail,
                 } => {
                     if let Ok(Some(mut next)) = outbox::transition_defer(
                         &Value::Object(item.clone()),
@@ -890,6 +1045,9 @@ async fn drain_outbox_for_channel(
                         now_millis(),
                         retry_after_ms,
                     ) {
+                        if !detail.is_empty() {
+                            next.insert("errorDetail".to_owned(), json!(detail));
+                        }
                         next.insert("updatedAtMs".to_owned(), json!(now_millis()));
                         if let Some(at) = next.get("notBeforeMs").and_then(Value::as_i64) {
                             earliest_retry = Some(earliest_retry.map_or(at, |prev| prev.min(at)));
@@ -905,13 +1063,17 @@ async fn drain_outbox_for_channel(
                     if let Some(session) = sessions.remove(&(owner, channel.to_owned())) {
                         session.stop_and_join().await;
                     }
+                    let moment = now_millis();
                     if let Ok(Some(mut next)) = outbox::transition_defer(
                         &Value::Object(item.clone()),
                         "not_connected",
-                        now_millis(),
+                        moment,
                         None,
                     ) {
-                        next.insert("updatedAtMs".to_owned(), json!(now_millis()));
+                        if !detail.is_empty() {
+                            next.insert("errorDetail".to_owned(), json!(&detail));
+                        }
+                        next.insert("updatedAtMs".to_owned(), json!(moment));
                         let _ = store_put_with(&routes.store, &outbox_key, next, item_ver).await;
                     }
                     let account_key = format!("u{owner}/account/{channel}");
@@ -925,6 +1087,19 @@ async fn drain_outbox_for_channel(
                         false,
                     )
                     .await;
+                    // Update the live in-memory account record immediately so the
+                    // next 1 s outbox tick neither drains nor respawns this channel
+                    // before the 30 s reconcile tick runs.
+                    let (_, updated) = runtime::set_status_apply(
+                        &Value::Object(account.clone()),
+                        "needs_login",
+                        &detail,
+                        None,
+                        moment,
+                    );
+                    if let Some(updated_map) = updated.as_object().cloned() {
+                        *account = updated_map;
+                    }
                     return earliest_retry;
                 }
                 SendOutcome::Failed { code, detail } => {
@@ -1268,5 +1443,780 @@ mod tests {
         assert_eq!(parse_account_key("u1/account/dx"), None);
         assert_eq!(parse_account_key("u1/thread/wechat:uid:abc"), None);
         assert_eq!(parse_account_key("other/account/wechat"), None);
+    }
+
+    #[derive(Default)]
+    struct FaultStoreState {
+        records: BTreeMap<(String, String), (Value, i64)>,
+        fail_scan: bool,
+        fail_get_keys: HashSet<String>,
+    }
+
+    #[derive(Default)]
+    struct FaultChannelStore {
+        state: std::sync::Mutex<FaultStoreState>,
+        changed: Arc<Notify>,
+    }
+
+    impl FaultChannelStore {
+        fn new() -> Arc<Self> {
+            Arc::new(Self::default())
+        }
+
+        fn seed(&self, key: &str, value: Value) {
+            let mut st = self.state.lock().unwrap();
+            st.records.insert(
+                (super::super::CHANNELS_NAMESPACE.to_owned(), key.to_owned()),
+                (value, 1),
+            );
+            self.changed.notify_waiters();
+        }
+
+        fn remove(&self, key: &str) {
+            let mut st = self.state.lock().unwrap();
+            st.records
+                .remove(&(super::super::CHANNELS_NAMESPACE.to_owned(), key.to_owned()));
+        }
+
+        fn get(&self, key: &str) -> Option<Value> {
+            self.state
+                .lock()
+                .unwrap()
+                .records
+                .get(&(super::super::CHANNELS_NAMESPACE.to_owned(), key.to_owned()))
+                .map(|(v, _)| v.clone())
+        }
+
+        fn set_fail_scan(&self, fail: bool) {
+            self.state.lock().unwrap().fail_scan = fail;
+        }
+
+        fn set_fail_get_keys(&self, keys: &[&str]) {
+            let mut st = self.state.lock().unwrap();
+            st.fail_get_keys = keys.iter().map(|k| (*k).to_owned()).collect();
+        }
+    }
+
+    impl crate::routes::ApiStoragePort for FaultChannelStore {
+        fn query(
+            &self,
+            operation: &str,
+            payload: &Map<String, Value>,
+        ) -> Result<Value, RouteStorageError> {
+            let st = self.state.lock().unwrap();
+            match operation {
+                "record.list" => {
+                    if st.fail_scan {
+                        return Err(RouteStorageError::new(
+                            "database_unavailable",
+                            "simulated scan outage",
+                            true,
+                            Some(100),
+                            None,
+                        ));
+                    }
+                    let ns = payload
+                        .get("namespace")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let prefix = payload.get("prefix").and_then(Value::as_str).unwrap_or("");
+                    let after = payload
+                        .get("after_key")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let include_value = payload
+                        .get("include_value")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true);
+                    let limit =
+                        payload.get("limit").and_then(Value::as_u64).unwrap_or(1000) as usize;
+                    let mut rows: Vec<Value> = st
+                        .records
+                        .iter()
+                        .filter(|((row_ns, key), _)| {
+                            row_ns == ns
+                                && key.starts_with(prefix)
+                                && (after.is_empty() || key.as_str() > after)
+                        })
+                        .map(|((_, key), (val, ver))| {
+                            if include_value {
+                                json!({ "key": key, "value": val, "version": ver })
+                            } else {
+                                json!({ "key": key, "version": ver })
+                            }
+                        })
+                        .collect();
+                    rows.truncate(limit);
+                    Ok(Value::Array(rows))
+                }
+                "record.get" => {
+                    let ns = payload
+                        .get("namespace")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let key = payload.get("key").and_then(Value::as_str).unwrap_or("");
+                    if st.fail_get_keys.contains(key) {
+                        return Err(RouteStorageError::new(
+                            "database_timeout",
+                            "simulated single-key read timeout",
+                            true,
+                            Some(50),
+                            None,
+                        ));
+                    }
+                    Ok(st
+                        .records
+                        .get(&(ns.to_owned(), key.to_owned()))
+                        .map(|(val, ver)| json!({ "key": key, "value": val, "version": ver }))
+                        .unwrap_or(Value::Null))
+                }
+                _ => Ok(Value::Null),
+            }
+        }
+
+        fn command(
+            &self,
+            operation: &str,
+            payload: &Map<String, Value>,
+            _command_id: Option<&str>,
+        ) -> Result<Value, RouteStorageError> {
+            let mut st = self.state.lock().unwrap();
+            match operation {
+                "record.put" => {
+                    let ns = payload
+                        .get("namespace")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    let key = payload
+                        .get("key")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    let expected = payload
+                        .get("expected_version")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0);
+                    let val = payload.get("value").cloned().unwrap_or(Value::Null);
+                    let cur = st
+                        .records
+                        .get(&(ns.clone(), key.clone()))
+                        .map(|(_, v)| *v)
+                        .unwrap_or(0);
+                    if cur != expected {
+                        return Err(RouteStorageError::new(
+                            "database_conflict",
+                            "version mismatch",
+                            false,
+                            None,
+                            None,
+                        ));
+                    }
+                    let next = cur + 1;
+                    st.records.insert((ns, key.clone()), (val.clone(), next));
+                    self.changed.notify_waiters();
+                    Ok(json!({ "key": key, "value": val, "version": next }))
+                }
+                "record.delete" => {
+                    let ns = payload
+                        .get("namespace")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    let key = payload
+                        .get("key")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    st.records.remove(&(ns, key));
+                    self.changed.notify_waiters();
+                    Ok(json!({ "deleted": true }))
+                }
+                _ => Ok(json!({ "ok": true })),
+            }
+        }
+    }
+
+    fn telegram_account_record(cred_name: &str, enabled: bool, state: &str) -> Value {
+        json!({
+            "channel": "telegram",
+            "enabled": enabled,
+            "appId": "@tofu_test_bot",
+            "credential": { "name": cred_name, "managed": true },
+            "status": { "state": state, "detail": "" },
+        })
+    }
+
+    fn dummy_live_session(record: &Map<String, Value>) -> ActiveSession {
+        let (stop_tx, stop_rx) = oneshot::channel();
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let task = tokio::spawn(async move {
+            let _ = stop_rx.await;
+        });
+        ActiveSession {
+            binding: account_binding(record),
+            stop_tx: Some(stop_tx),
+            stop_flag,
+            task,
+            wecom_handle: None,
+            qq_tokens: None,
+            feishu_tokens: None,
+        }
+    }
+
+    async fn dummy_finished_session(record: &Map<String, Value>) -> ActiveSession {
+        let (stop_tx, _) = oneshot::channel();
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let task = tokio::spawn(async {});
+        while !task.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        ActiveSession {
+            binding: account_binding(record),
+            stop_tx: Some(stop_tx),
+            stop_flag,
+            task,
+            wecom_handle: None,
+            qq_tokens: None,
+            feishu_tokens: None,
+        }
+    }
+
+    fn seed_queued_outbox(
+        store: &FaultChannelStore,
+        owner: i64,
+        channel: &str,
+        peer: &str,
+        id: &str,
+    ) {
+        let encoded = model::bot_encode(peer).unwrap();
+        let thread = format!("{channel}:uid:{encoded}");
+        let now = now_millis();
+        store.seed(
+            &format!("u{owner}/outbox/{id}"),
+            json!({
+                "id": id,
+                "thread": thread,
+                "state": "queued",
+                "text": "hello",
+                "queueSeq": 1,
+                "attempts": 0,
+                "createdAtMs": now,
+                "updatedAtMs": now,
+                "idempotencyKey": format!("idem-{id}"),
+            }),
+        );
+        store.seed(
+            &format!("u{owner}/outbox-active/{thread}/{:020}-{id}", 1),
+            json!({ "itemId": id }),
+        );
+    }
+
+    async fn spawn_telegram_mock<F>(handler: F) -> String
+    where
+        F: Fn(&str) -> (u16, Value) + Send + Sync + 'static,
+    {
+        use bytes::Bytes;
+        use http_body_util::Full;
+        use hyper::server::conn::http1;
+        use hyper::service::service_fn;
+        use hyper_util::rt::TokioIo;
+        use std::convert::Infallible;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handler = Arc::new(handler);
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let h = Arc::clone(&handler);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+                        let h = Arc::clone(&h);
+                        async move {
+                            let path = req.uri().path().to_owned();
+                            let (status, body) = h(&path);
+                            let bytes =
+                                serde_json::to_vec(&body).unwrap_or_else(|_| b"{}".to_vec());
+                            Ok::<_, Infallible>(
+                                hyper::Response::builder()
+                                    .status(status)
+                                    .header("content-type", "application/json")
+                                    .body(Full::new(Bytes::from(bytes)))
+                                    .unwrap(),
+                            )
+                        }
+                    });
+                    let _ = http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn discover_accounts_storage_error_retains_active_sessions_and_isolates_partial_reads() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = FaultChannelStore::new();
+        let routes =
+            NativeRoutes::with_store(Arc::clone(&store) as Arc<dyn crate::routes::ApiStoragePort>)
+                .with_data_dir(tmp.path());
+
+        store.seed(
+            "u1/account/telegram",
+            telegram_account_record("tg.u1", true, "connected"),
+        );
+        store.seed(
+            "u2/account/telegram",
+            telegram_account_record("tg.u2", true, "connected"),
+        );
+
+        let mut current = discover_accounts(&routes, &[]).await.unwrap();
+        assert_eq!(current.len(), 2);
+
+        let mut sessions = HashMap::new();
+        sessions.insert(
+            (1, "telegram".to_owned()),
+            dummy_live_session(&current[0].record),
+        );
+        sessions.insert(
+            (2, "telegram".to_owned()),
+            dummy_live_session(&current[1].record),
+        );
+        let overrides = SupervisorOverrides::default();
+        let mut qq_caches = HashMap::new();
+        let mut feishu_caches = HashMap::new();
+
+        // Full scan failure returns Err and keeps every live session & cached account intact.
+        store.set_fail_scan(true);
+        assert!(discover_accounts(&routes, &current).await.is_err());
+        run_reconcile_pass(
+            &routes,
+            &overrides,
+            &mut current,
+            &mut sessions,
+            &mut qq_caches,
+            &mut feishu_caches,
+        )
+        .await;
+        assert_eq!(current.len(), 2);
+        assert!(sessions.contains_key(&(1, "telegram".to_owned())));
+        assert!(sessions.contains_key(&(2, "telegram".to_owned())));
+        assert!(!sessions[&(1, "telegram".to_owned())]
+            .stop_flag
+            .load(Ordering::Acquire));
+        assert!(!sessions[&(2, "telegram".to_owned())]
+            .stop_flag
+            .load(Ordering::Acquire));
+
+        // Partial per-account read failure retains u1's cached record and keeps u2 fresh.
+        store.set_fail_scan(false);
+        store.set_fail_get_keys(&["u1/account/telegram"]);
+        store.seed(
+            "u2/account/telegram",
+            json!({
+                "channel": "telegram",
+                "enabled": true,
+                "appId": "@tofu_test_bot",
+                "credential": { "name": "tg.u2", "managed": true },
+                "status": { "state": "connected", "detail": "fresh" },
+            }),
+        );
+        run_reconcile_pass(
+            &routes,
+            &overrides,
+            &mut current,
+            &mut sessions,
+            &mut qq_caches,
+            &mut feishu_caches,
+        )
+        .await;
+        assert_eq!(current.len(), 2);
+        assert!(sessions.contains_key(&(1, "telegram".to_owned())));
+        assert!(sessions.contains_key(&(2, "telegram".to_owned())));
+        let u2 = current.iter().find(|a| a.owner == 2).unwrap();
+        assert_eq!(u2.record["status"]["detail"], "fresh");
+
+        for (_, s) in sessions.drain() {
+            s.stop_and_join().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn reaped_session_with_terminal_state_or_read_error_is_not_respawned_on_outbox_pass() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = FaultChannelStore::new();
+        let routes =
+            NativeRoutes::with_store(Arc::clone(&store) as Arc<dyn crate::routes::ApiStoragePort>)
+                .with_data_dir(tmp.path());
+        crate::routes::fernet::vault_set_entry(&routes.config_dir(), "tg.u1", "tok1", None)
+            .ok()
+            .expect("vault set");
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_c = Arc::clone(&hits);
+        let api_base = spawn_telegram_mock(move |_| {
+            hits_c.fetch_add(1, Ordering::SeqCst);
+            (200, json!({ "ok": true, "result": [] }))
+        })
+        .await;
+        let overrides = SupervisorOverrides {
+            telegram_endpoints: Some(telegram_bridge::TelegramEndpoints { api_base }),
+            ..Default::default()
+        };
+        let mut qq_caches = HashMap::new();
+        let mut feishu_caches = HashMap::new();
+
+        for terminal_state in ["needs_login", "kicked", "logged_out"] {
+            let stale = telegram_account_record("tg.u1", true, "connected");
+            let stale_map = stale.as_object().unwrap().clone();
+            store.seed("u1/account/telegram", stale);
+            let mut current = vec![DiscoveredAccount {
+                owner: 1,
+                channel: "telegram".to_owned(),
+                record: stale_map.clone(),
+            }];
+            let mut sessions = HashMap::new();
+            sessions.insert(
+                (1, "telegram".to_owned()),
+                dummy_finished_session(&stale_map).await,
+            );
+            // Simulate bridge persisting terminal state and exiting without notifying config_wake.
+            store.seed(
+                "u1/account/telegram",
+                telegram_account_record("tg.u1", true, terminal_state),
+            );
+
+            run_outbox_pass(
+                &routes,
+                &overrides,
+                true,
+                &mut current,
+                &mut sessions,
+                &mut qq_caches,
+                &mut feishu_caches,
+            )
+            .await;
+            assert!(
+                !sessions.contains_key(&(1, "telegram".to_owned())),
+                "session in {terminal_state} must not be respawned on outbox pass"
+            );
+            assert_eq!(current[0].record["status"]["state"], terminal_state);
+        }
+
+        // Disabled account after exit is not respawned.
+        let stale_map = telegram_account_record("tg.u1", true, "connected")
+            .as_object()
+            .unwrap()
+            .clone();
+        store.seed(
+            "u1/account/telegram",
+            telegram_account_record("tg.u1", false, "disabled"),
+        );
+        let mut current = vec![DiscoveredAccount {
+            owner: 1,
+            channel: "telegram".to_owned(),
+            record: stale_map.clone(),
+        }];
+        let mut sessions = HashMap::new();
+        sessions.insert(
+            (1, "telegram".to_owned()),
+            dummy_finished_session(&stale_map).await,
+        );
+        run_outbox_pass(
+            &routes,
+            &overrides,
+            true,
+            &mut current,
+            &mut sessions,
+            &mut qq_caches,
+            &mut feishu_caches,
+        )
+        .await;
+        assert!(sessions.is_empty());
+
+        // Read error while refreshing a reaped account fails closed (no respawn),
+        // while keeping a healthy sibling session untouched.
+        store.seed(
+            "u1/account/telegram",
+            telegram_account_record("tg.u1", true, "connected"),
+        );
+        let u2_map = telegram_account_record("tg.u2", true, "connected")
+            .as_object()
+            .unwrap()
+            .clone();
+        store.seed("u2/account/telegram", Value::Object(u2_map.clone()));
+        store.set_fail_get_keys(&["u1/account/telegram"]);
+        let mut current = vec![
+            DiscoveredAccount {
+                owner: 1,
+                channel: "telegram".to_owned(),
+                record: stale_map.clone(),
+            },
+            DiscoveredAccount {
+                owner: 2,
+                channel: "telegram".to_owned(),
+                record: u2_map.clone(),
+            },
+        ];
+        sessions.insert(
+            (1, "telegram".to_owned()),
+            dummy_finished_session(&stale_map).await,
+        );
+        sessions.insert((2, "telegram".to_owned()), dummy_live_session(&u2_map));
+        run_outbox_pass(
+            &routes,
+            &overrides,
+            true,
+            &mut current,
+            &mut sessions,
+            &mut qq_caches,
+            &mut feishu_caches,
+        )
+        .await;
+        assert!(!sessions.contains_key(&(1, "telegram".to_owned())));
+        assert!(sessions.contains_key(&(2, "telegram".to_owned())));
+        assert!(current.iter().all(|a| a.owner != 1));
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        store.set_fail_get_keys(&[]);
+        store.remove("u2/account/telegram");
+        for (_, s) in sessions.drain() {
+            s.stop_and_join().await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn supervisor_loop_does_not_respawn_bridge_after_needs_login_exit_on_outbox_wake() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = FaultChannelStore::new();
+        let routes =
+            NativeRoutes::with_store(Arc::clone(&store) as Arc<dyn crate::routes::ApiStoragePort>)
+                .with_data_dir(tmp.path());
+        crate::routes::fernet::vault_set_entry(&routes.config_dir(), "tg.loop", "bad-tok", None)
+            .ok()
+            .expect("vault set");
+        store.seed(
+            "u1/account/telegram",
+            telegram_account_record("tg.loop", true, "disconnected"),
+        );
+
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_c = Arc::clone(&hits);
+        let api_base = spawn_telegram_mock(move |_| {
+            hits_c.fetch_add(1, Ordering::SeqCst);
+            (401, json!({ "ok": false, "description": "Unauthorized" }))
+        })
+        .await;
+        let supervisor = start_with_overrides(
+            Arc::clone(&routes),
+            SupervisorOverrides {
+                telegram_endpoints: Some(telegram_bridge::TelegramEndpoints { api_base }),
+                ..Default::default()
+            },
+        );
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if store
+                    .get("u1/account/telegram")
+                    .and_then(|v| {
+                        v.pointer("/status/state")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                    })
+                    .as_deref()
+                    == Some("needs_login")
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("telegram bridge wrote needs_login after 401");
+
+        // Trigger multiple outbox wakes after the bridge exits; it must never respawn.
+        for _ in 0..3 {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            routes.channel_outbox_wake().notify_one();
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        supervisor.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn auth_failed_updates_current_accounts_and_prevents_next_tick_drain_or_respawn() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = FaultChannelStore::new();
+        let routes =
+            NativeRoutes::with_store(Arc::clone(&store) as Arc<dyn crate::routes::ApiStoragePort>)
+                .with_data_dir(tmp.path());
+        crate::routes::fernet::vault_set_entry(&routes.config_dir(), "tg.auth", "expired", None)
+            .ok()
+            .expect("vault set");
+        store.seed(
+            "u1/account/telegram",
+            telegram_account_record("tg.auth", true, "connected"),
+        );
+        seed_queued_outbox(&store, 1, "telegram", "12345", "ob-auth-1");
+
+        let send_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let send_hits_c = Arc::clone(&send_hits);
+        let api_base = spawn_telegram_mock(move |_| {
+            send_hits_c.fetch_add(1, Ordering::SeqCst);
+            (401, json!({ "ok": false, "description": "Unauthorized" }))
+        })
+        .await;
+        let overrides = SupervisorOverrides {
+            telegram_endpoints: Some(telegram_bridge::TelegramEndpoints { api_base }),
+            ..Default::default()
+        };
+
+        let mut current = discover_accounts(&routes, &[]).await.unwrap();
+        let mut sessions = HashMap::new();
+        sessions.insert(
+            (1, "telegram".to_owned()),
+            dummy_live_session(&current[0].record),
+        );
+        let mut qq_caches = HashMap::new();
+        let mut feishu_caches = HashMap::new();
+
+        let _ = drain_all_owners(
+            &routes,
+            &overrides,
+            &mut current,
+            &mut sessions,
+            &mut qq_caches,
+            &mut feishu_caches,
+        )
+        .await;
+
+        assert_eq!(send_hits.load(Ordering::SeqCst), 1);
+        assert!(
+            sessions.is_empty(),
+            "active session must be stopped on AuthFailed"
+        );
+        assert_eq!(current[0].record["status"]["state"], "needs_login");
+        assert_eq!(
+            store.get("u1/account/telegram").unwrap()["status"]["state"],
+            "needs_login"
+        );
+        let item = store.get("u1/outbox/ob-auth-1").unwrap();
+        assert_eq!(item["state"], "queued");
+        assert_eq!(item["error"], "not_connected");
+
+        // Next tick (reconcile + drain using cached `current`) must neither respawn nor re-send.
+        reconcile_sessions(
+            &routes,
+            &overrides,
+            &mut current,
+            &mut sessions,
+            &mut qq_caches,
+            &mut feishu_caches,
+        )
+        .await;
+        let _ = drain_all_owners(
+            &routes,
+            &overrides,
+            &mut current,
+            &mut sessions,
+            &mut qq_caches,
+            &mut feishu_caches,
+        )
+        .await;
+        assert!(sessions.is_empty());
+        assert_eq!(send_hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn deferred_outcome_preserves_error_detail_on_outbox_item() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = FaultChannelStore::new();
+        let routes =
+            NativeRoutes::with_store(Arc::clone(&store) as Arc<dyn crate::routes::ApiStoragePort>)
+                .with_data_dir(tmp.path());
+        store.seed(
+            "u1/account/wecom",
+            json!({
+                "channel": "wecom",
+                "enabled": true,
+                "appId": "bot-1",
+                "credential": { "name": "wecom.u1", "managed": true },
+                "status": { "state": "disconnected", "detail": "" },
+            }),
+        );
+        seed_queued_outbox(&store, 1, "wecom", "user-1", "ob-defer-wecom");
+
+        let mut current = discover_accounts(&routes, &[]).await.unwrap();
+        let mut sessions = HashMap::new();
+        let mut qq_caches = HashMap::new();
+        let mut feishu_caches = HashMap::new();
+        let _ = drain_all_owners(
+            &routes,
+            &SupervisorOverrides::default(),
+            &mut current,
+            &mut sessions,
+            &mut qq_caches,
+            &mut feishu_caches,
+        )
+        .await;
+        let wecom_item = store.get("u1/outbox/ob-defer-wecom").unwrap();
+        assert_eq!(wecom_item["state"], "queued");
+        assert_eq!(wecom_item["error"], "not_connected");
+        assert_eq!(
+            wecom_item["errorDetail"],
+            "The 企业微信 connection is not up"
+        );
+
+        // Also check HTTP 429 deferral from Telegram preserves provider detail and retry delay.
+        crate::routes::fernet::vault_set_entry(&routes.config_dir(), "tg.429", "tok-429", None)
+            .ok()
+            .expect("vault set");
+        store.seed(
+            "u2/account/telegram",
+            telegram_account_record("tg.429", true, "connected"),
+        );
+        seed_queued_outbox(&store, 2, "telegram", "999", "ob-defer-tg");
+        let api_base = spawn_telegram_mock(|_| {
+            (
+                429,
+                json!({
+                    "ok": false,
+                    "description": "Too Many Requests: retry after 3",
+                    "parameters": { "retry_after": 3 }
+                }),
+            )
+        })
+        .await;
+        let overrides = SupervisorOverrides {
+            telegram_endpoints: Some(telegram_bridge::TelegramEndpoints { api_base }),
+            ..Default::default()
+        };
+        let mut tg_accounts = discover_accounts(&routes, &[]).await.unwrap();
+        tg_accounts.retain(|a| a.owner == 2);
+        let retry_at = drain_all_owners(
+            &routes,
+            &overrides,
+            &mut tg_accounts,
+            &mut sessions,
+            &mut qq_caches,
+            &mut feishu_caches,
+        )
+        .await;
+        assert!(retry_at.is_some());
+        let tg_item = store.get("u2/outbox/ob-defer-tg").unwrap();
+        assert_eq!(tg_item["state"], "queued");
+        assert_eq!(tg_item["error"], "rate_limited");
+        assert!(
+            tg_item["errorDetail"]
+                .as_str()
+                .is_some_and(|d| !d.is_empty()),
+            "expected non-empty errorDetail on deferred outbox item, got {tg_item}"
+        );
     }
 }

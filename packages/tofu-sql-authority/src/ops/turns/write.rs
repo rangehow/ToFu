@@ -17,10 +17,10 @@ use super::lifecycle::{delete_turn_row_set, turn_deletion_closure, turn_row_is_l
 use super::normalize::{background_command_completion, normalize_projection_document};
 use super::patch::build_projection_patch;
 use super::read::{conversation_revision, prune_turn_tombstones};
-use super::worker::require_conversation_publication_claim;
 use crate::codec::{dump, dump_param, load, py_eq};
 use crate::error::{fail, internal, OpResult};
 use crate::json::{python_str, truthy};
+use crate::ops::worker_jobs::{AfterCancel, Publication};
 use crate::params;
 use crate::payload::{get, integer, required_text, Payload};
 use crate::session::{json_param, Row, Session, SqlValue};
@@ -3079,14 +3079,13 @@ pub fn turn_attempt_start(session: &Session<'_>, payload: &Payload) -> OpResult<
     {
         return Ok(Value::Null);
     }
-    require_conversation_publication_claim(
+    Publication::Turn.check(
         session,
         &attempt_id,
         &task_id,
         user_id,
         get(payload, "worker_claim"),
-        false,
-        false,
+        AfterCancel::Deny,
     )?;
     let witness = match payload.get("worker_process") {
         Some(process) => Some(execution_witness(process, get(payload, "worker_claim"))?),

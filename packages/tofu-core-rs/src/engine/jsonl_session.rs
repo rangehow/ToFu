@@ -913,6 +913,9 @@ pub fn export_atif_trajectory_with_options(
     }
 
     let mut final_metrics_extra = Map::new();
+    if totals.estimated {
+        final_metrics_extra.insert("estimated".into(), Value::Bool(true));
+    }
     final_metrics_extra.insert(
         "total_reasoning_tokens".into(),
         json!(totals.thinking_tokens),

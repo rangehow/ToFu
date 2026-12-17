@@ -3,8 +3,7 @@
 //! `_serde::segments_to_json`, `_types`,
 //! `packages/tofu-core-rs/src/tools_catalog`,
 //! `tool_round_replay::is_superseded_provider_attempt_round`).
-//! Copied from `ops/conversations/segments.rs` (shared owner: conversations);
-//! `injected_notes` is `None` at every turn call site.
+//! Shared by turn reads and writes, live conversation clones and portable imports.
 
 use std::collections::{HashMap, HashSet};
 
@@ -15,6 +14,7 @@ use crate::error::{internal, OpResult};
 use crate::json::{python_str, truthy};
 use crate::payload::get;
 
+use super::core::{text, text_or, value_in};
 use super::normalize::{normalize_projection_document, py_strip};
 
 type Obj = Map<String, Value>;
@@ -42,36 +42,9 @@ const MAX_EXECUTION_ID_CHARS: usize = 256;
 const MAX_LLM_ROUND_TEXT_CHARS: usize = 64;
 const MAX_SAFE_INTEGER: i128 = 9_007_199_254_740_991;
 
-/// `str(value or "")`.
-fn text(value: &Value) -> String {
-    if truthy(value) {
-        python_str(value)
-    } else {
-        String::new()
-    }
-}
-
-/// `str(value or default)`.
-fn text_or(value: &Value, default: &str) -> String {
-    if truthy(value) {
-        python_str(value)
-    } else {
-        default.to_owned()
-    }
-}
-
 /// `str(value or "").strip()`.
 fn stripped(value: &Value) -> String {
     py_strip(&text(value)).to_owned()
-}
-
-/// `value in frozenset(members)`: an unhashable value raises `TypeError`.
-fn value_in(value: &Value, members: &[&str]) -> OpResult<bool> {
-    match value {
-        Value::Array(_) | Value::Object(_) => internal("unhashable type"),
-        Value::String(text) => Ok(members.contains(&text.as_str())),
-        _ => Ok(false),
-    }
 }
 
 /// `isinstance(value, int) and not isinstance(value, bool)`.
@@ -1195,9 +1168,9 @@ pub fn projection_with_stable_segments(raw_projection: &Value, actor: &str, stat
     let mut projection = normalize_projection_document(raw_projection)?;
     let reserved_ids = normalize_sidecar_blocks(&mut projection)?;
     let actor = if actor.is_empty() { "assistant" } else { actor };
-    let raw_segments = get(&projection, "segments").clone();
-    let mut segments = valid_segments(&raw_segments)?;
-    let preserved = preserved_notes(&raw_segments)?;
+    let raw_segments = get(&projection, "segments");
+    let mut segments = valid_segments(raw_segments)?;
+    let preserved = preserved_notes(raw_segments)?;
     if let Some(valid) = segments.take() {
         let notes_by_id: HashMap<&str, &Obj> = preserved
             .iter()
@@ -1228,13 +1201,13 @@ pub fn projection_with_stable_segments(raw_projection: &Value, actor: &str, stat
         }
         segments = Some(normalized);
     }
-    let tool_rounds = get(&projection, "toolRounds").clone();
+    let tool_rounds = get(&projection, "toolRounds");
     if let Some(mut valid) = segments.take() {
-        if segments_missing_tool_round(&valid, &tool_rounds) {
+        if segments_missing_tool_round(&valid, tool_rounds) {
             let has_non_note = valid.iter().any(|segment| !is_type(segment, "system_note"));
             if status == "running" && has_non_note {
                 synchronize_terminal_blocks(&mut valid, &projection, actor, status, false);
-                segments = Some(append_missing_live_tool_segments(valid, &tool_rounds));
+                segments = Some(append_missing_live_tool_segments(valid, tool_rounds));
             }
         } else {
             segments = Some(valid);
@@ -1245,11 +1218,8 @@ pub fn projection_with_stable_segments(raw_projection: &Value, actor: &str, stat
         None => {
             let content = text(get(&projection, "content"));
             let thinking = text(get(&projection, "thinking"));
-            let rounds = match &tool_rounds {
-                Value::Array(rounds) => rounds.clone(),
-                _ => Vec::new(),
-            };
-            let assembled = segments_to_json(assemble_segments(&content, &thinking, &rounds)?);
+            let rounds = tool_rounds.as_array().map(Vec::as_slice).unwrap_or_default();
+            let assembled = segments_to_json(assemble_segments(&content, &thinking, rounds)?);
             let entries: Vec<Obj> = preserved
                 .iter()
                 .map(|note| {
@@ -1282,7 +1252,7 @@ pub fn projection_with_stable_segments(raw_projection: &Value, actor: &str, stat
         }
     };
     synchronize_terminal_blocks(&mut segments, &projection, actor, status, true);
-    let segments = synchronize_compacted_tool_segment_results(segments, &tool_rounds);
+    let segments = synchronize_compacted_tool_segment_results(segments, tool_rounds);
     let segments = drop_narrated_live_terminal_mirror(segments, &projection, status);
     projection.insert("segments".into(), Value::Array(stable_block_ids(segments, &reserved_ids)));
     Ok(projection)
@@ -1316,6 +1286,7 @@ mod tests {
             ("empty+running", &with_empty, "running"),
             ("missing+completed", &base, "completed"),
             ("empty+completed", &with_empty, "completed"),
+            ("empty+interrupted", &with_empty, "interrupted"),
         ] {
             let normalized = projection_with_stable_segments(input, "assistant", status).unwrap();
             let segments = normalized["segments"].as_array().unwrap();

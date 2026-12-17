@@ -1765,12 +1765,20 @@ where
                                 batch_effects,
                                 ack,
                             } => {
-                                match apply_one_transition(
-                                    user_id,
-                                    &working,
-                                    &batch_effects,
-                                    &mut transition,
-                                ) {
+                                // Sending the acknowledgement can immediately wake a
+                                // leader on another thread. Release both shared owners
+                                // before sending, including on rejection or unwind.
+                                let applied = {
+                                    let snapshot = working;
+                                    let effects = batch_effects;
+                                    apply_one_transition(
+                                        user_id,
+                                        &snapshot,
+                                        &effects,
+                                        &mut transition,
+                                    )
+                                };
+                                match applied {
                                     Ok(pair) => {
                                         last_outcome = Some(pair);
                                         let _ = ack.send(true);

@@ -54,11 +54,17 @@ export {
   viewFiles,
 };
 
+let boundPanel: HTMLElement | null = null;
+
 function ensureLifecycle(): LifecycleScope {
-  if (skillsState.viewScope && !skillsState.viewScope.signal.aborted) return skillsState.viewScope;
+  const panel = document.getElementById('settingsTab_skills');
+  if (skillsState.viewScope && !skillsState.viewScope.signal.aborted && boundPanel === panel) {
+    return skillsState.viewScope;
+  }
+  skillsState.viewScope?.destroy();
   const lifecycle = createLifecycleScope();
   skillsState.viewScope = lifecycle;
-  const panel = document.getElementById('settingsTab_skills');
+  boundPanel = panel;
   if (panel) {
     lifecycle.listen(panel, 'click', onPanelClick);
     lifecycle.listen(panel, 'change', (event) => {
@@ -82,6 +88,7 @@ export function destroySkills(): void {
   skillsState.onlineSearchPending = false;
   skillsState.viewScope?.destroy();
   skillsState.viewScope = null;
+  boundPanel = null;
   closeFiles();
 }
 

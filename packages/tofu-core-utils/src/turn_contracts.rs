@@ -463,17 +463,7 @@ pub const NON_HUMAN_INITIATORS: &[&str] = &[
     "swarm",
     "channel",
 ];
-pub const VALID_INITIATORS: &[&str] = &[
-    "human",
-    "autopilot",
-    "proactive",
-    "timer",
-    "brain",
-    "peer",
-    "operator",
-    "swarm",
-    "channel",
-];
+pub const VALID_INITIATORS: &[&str] = &tofu_contracts::turn_steer::VALID_ORIGIN_INITIATORS;
 pub const SYNTHETIC_INPUT_MARKERS: &[&str] = &[
     "_peerMessage",
     "_fromConv",

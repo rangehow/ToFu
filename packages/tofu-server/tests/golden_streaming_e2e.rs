@@ -3059,6 +3059,27 @@ fn run_scenario_7_telemetry_usage_cost_and_interrupted_accounting() -> Value {
         &abort_cancel,
     );
     assert!(abort_outcome.terminal_committed);
+    // ATIF consumers need the same distinction as the live Turn. A stopped
+    // stream can mix confirmed usage with an estimate from the final round.
+    let trajectory = |run| {
+        tofu_core_rs::engine::jsonl_session::export_atif_trajectory(
+            "usage",
+            "claude-opus-4-6",
+            "test",
+            None,
+            run,
+        )
+    };
+    let measured = trajectory(&outcome);
+    assert!(measured["final_metrics"]["extra"]
+        .get("estimated")
+        .is_none());
+    let partial = trajectory(&abort_outcome);
+    assert_eq!(partial["final_metrics"]["extra"]["estimated"], true);
+    assert_eq!(
+        partial["final_metrics"]["total_prompt_tokens"],
+        abort_outcome.usage_totals.input_tokens
+    );
     let abort_snapshot = bridge.get_sync_snapshot(abort_conv_id);
     let abort_turn = find_assistant_turn(&abort_snapshot, &abort_attempt.turn_id);
     assert_eq!(abort_turn["status"], "interrupted");

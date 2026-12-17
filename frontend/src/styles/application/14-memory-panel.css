@@ -461,6 +461,8 @@
 .memory-install-toast.is-error{background:var(--error-bg);color:var(--error-text);border-color:var(--error-border)}
 
 @media(max-width:768px){
-  .memory-modal{max-width:100%}
-  .memory-list{max-height:50dvh;max-height:calc(var(--vh100,100dvh) * 0.5)}
+  .memory-modal{width:100%;max-width:100%;height:100%;max-height:100%;border-radius:0;overflow-y:auto}
+  .memory-toolbar{flex-direction:column;align-items:stretch}
+  .memory-tabs,.memory-modal-footer{flex-wrap:wrap}
+  .memory-search-box{flex:auto;max-width:none}
 }

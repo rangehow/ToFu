@@ -26,7 +26,9 @@ use std::path::Path;
 use super::components::expand_page_components;
 use super::export_helpers::{sample_smooth_line, sample_svg_path};
 use super::motion::{build_deck_motion_plan, MORPH_NAME_PREFIX};
-use super::ooxml::{atomic_write_bytes, detect_image_ext, probe_image_size, xml_escape, ZipWriter};
+use super::ooxml::{
+    atomic_write_bytes, detect_image_ext, probe_image_size, xml_escape, ZipWriter, OOXML_FULL_SCALE,
+};
 use super::pptd::{
     cell_content, chart_series_palette, element_backdrop_color, readable_text_colors,
     resolve_color, resolve_media, shared_value_max, table_rows, table_style, text_style,
@@ -36,7 +38,6 @@ use super::richtext::parse_rich_text;
 use crate::common::{py_str_or_empty, RpcError, RpcResult};
 
 const EMU_PER_PT: f64 = 12700.0;
-const OOXML_FULL_SCALE: i64 = 100000;
 
 fn emu(v: f64) -> i64 {
     (v * EMU_PER_PT).round() as i64
@@ -76,7 +77,7 @@ fn solid_fill_xml(hex_color: &str, extra_alpha: f64) -> String {
     if eff < 0.999 {
         format!(
             "<a:solidFill><a:srgbClr val=\"{rgb}\"><a:alpha val=\"{}\"/></a:srgbClr></a:solidFill>",
-            (eff * 100000.0) as i64
+            (eff * OOXML_FULL_SCALE as f64) as i64
         )
     } else {
         format!("<a:solidFill><a:srgbClr val=\"{rgb}\"/></a:solidFill>")
@@ -2486,6 +2487,59 @@ mod tests {
             );
             assert_eq!(visible, [0, 2], "{text}");
         }
+    }
+
+    #[test]
+    fn solid_backgrounds_survive_import_and_page_preview() {
+        use super::super::{
+            import_pptx::{import_pptx, import_pptx_preview},
+            render_html::render_page_html,
+        };
+
+        let dir = temp_dir("dark-background");
+        let source = dir.join("source.pptx");
+        write_pptx_package(&json!({
+            "out_path": source,
+            "deck": {"width": 960, "height": 540, "theme": {"colors": {"bg": "#16283C"}},
+                "pages": [
+                    {"background": {"type": "solid", "color": "#F1F5F980"}, "elements": []},
+                    {"background": {"type": "solid", "color": "$bg"}, "elements": [
+                        {"elementId": "title", "elementType": "text", "bounds": [40,40,600,100],
+                         "content": {"text": "Night shift", "color": "#FFFFFF"}}
+                    ]}
+                ]}
+        }))
+        .expect("export dark slide");
+        let root = dir.to_str().unwrap();
+        let path = source.to_str().unwrap();
+        let imported = import_pptx(path, root, "", None).unwrap();
+        let report = import_pptx_preview(path, root, 2).unwrap();
+        let page = &report["pages"][0]["data"];
+        let rendered = render_page_html(
+            960,
+            540,
+            root,
+            &report["theme"],
+            page,
+            &HashMap::new(),
+            "MiSans",
+            "",
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(
+            imported["pages"][0]["data"]["background"]["color"],
+            "#F1F5F980"
+        );
+        assert_eq!(
+            imported["pages"][1]["data"]["background"]["color"],
+            "#16283C"
+        );
+        let html = rendered["html"].as_str().unwrap();
+        assert!(
+            html.contains("Night shift") && html.contains("color:#FFFFFF"),
+            "{html}"
+        );
+        assert!(html.contains("background:#16283C"), "{html}");
     }
 
     #[test]

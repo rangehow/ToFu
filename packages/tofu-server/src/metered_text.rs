@@ -38,15 +38,28 @@ pub(crate) fn verified_chat_route(
             || (uri.scheme_str() == Some("http") && trusted_loopback))
 }
 
-pub(crate) fn invoke(
+pub(crate) struct InvokeRequest<'a> {
+    pub(crate) owner_user_id: u64,
+    pub(crate) route: ResolvedProviderRoute,
+    pub(crate) output_tokens: u64,
+    pub(crate) transport: Arc<dyn StreamingTransportPort>,
+    pub(crate) lineage: &'a str,
+    pub(crate) trace_id: String,
+    pub(crate) messages: Vec<Message>,
+    pub(crate) cancel: &'a CancelToken,
+}
+
+fn build_provider(
+    owner_user_id: u64,
     route: ResolvedProviderRoute,
     output_tokens: u64,
     transport: Arc<dyn StreamingTransportPort>,
     lineage: &str,
     trace_id: String,
-    messages: Vec<Message>,
-    cancel: &CancelToken,
-) -> (ProviderOutcome, bool) {
+) -> (
+    String,
+    ResilientStreamingProvider<Arc<dyn StreamingTransportPort>>,
+) {
     let model = route.logical_model_id.clone();
     let mut target = WireEndpointTarget::from_resolved(route, output_tokens);
     // The caller reserved this cap against the verified price and context.
@@ -65,14 +78,25 @@ pub(crate) fn invoke(
         circuit_breaker: None,
         wire_extras: None,
         oauth_manager: None,
-        // Unattributed: `invoke` accepts no owner_user_id and runs without a circuit_breaker.
-        owner_user_id: 0,
+        owner_user_id,
     };
+    (model, provider)
+}
+
+pub(crate) fn invoke(request: InvokeRequest<'_>) -> (ProviderOutcome, bool) {
+    let (model, provider) = build_provider(
+        request.owner_user_id,
+        request.route,
+        request.output_tokens,
+        request.transport,
+        request.lineage,
+        request.trace_id,
+    );
     let (outcome, evidence) = provider.stream_metered_chat_with_evidence(
-        &ProviderRequest::new(model, messages, 1, true),
+        &ProviderRequest::new(model, request.messages, 1, true),
         &mut |_| {},
-        cancel,
-        output_tokens,
+        request.cancel,
+        request.output_tokens,
     );
     (outcome, evidence.entered_transport)
 }
@@ -152,5 +176,51 @@ mod tests {
         with_key.base_url = "http://[::ffff:127.0.0.1]:11434/v1".to_owned();
         with_key.api_key = "secret".to_owned();
         assert!(!verified_chat_route(&with_key, rev));
+    }
+
+    #[test]
+    fn invoke_forwards_non_zero_owner_user_id() {
+        use tofu_core_rs::engine::provider_wire::{StreamingHttpBody, TransportFailure};
+        use tofu_core_rs::engine::types::Role;
+        use tofu_core_rs::wire::SealedRequest;
+
+        struct CancelledTransport;
+        impl StreamingTransportPort for CancelledTransport {
+            fn open_stream(
+                &self,
+                _request: &SealedRequest,
+                _trace_id: &str,
+                _cancel: &CancelToken,
+            ) -> Result<StreamingHttpBody, TransportFailure> {
+                Err(TransportFailure::Cancelled)
+            }
+        }
+
+        let route = sample_local_route();
+        let transport: Arc<dyn StreamingTransportPort> = Arc::new(CancelledTransport);
+        let (model, provider) = build_provider(
+            42,
+            route.clone(),
+            128,
+            Arc::clone(&transport),
+            "metered_test",
+            "trace-owner-42".into(),
+        );
+        assert_eq!(model, "local-chat");
+        assert_eq!(provider.owner_user_id, 42);
+
+        let cancel = CancelToken::new();
+        let (outcome, entered) = invoke(InvokeRequest {
+            owner_user_id: 42,
+            route,
+            output_tokens: 128,
+            transport,
+            lineage: "metered_test",
+            trace_id: "trace-owner-42".into(),
+            messages: vec![Message::text(Role::User, "ping")],
+            cancel: &cancel,
+        });
+        assert!(entered);
+        assert!(matches!(outcome, ProviderOutcome::Cancelled { .. }));
     }
 }

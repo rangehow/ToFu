@@ -10,7 +10,7 @@ pub mod schemas;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use serde_json::{json, Value};
 
     #[test]
     fn pairing_record_passes_node_registry_schema_through_redeem_and_sweep() {
@@ -101,6 +101,30 @@ mod tests {
         assert_eq!(closed["changed"], json!(true));
         schemas::validate_device_wait(&closed["record"], "wait")
             .expect("delivered wait conforms to schema");
+    }
+
+    #[test]
+    fn bridge_registered_agent_projects_the_latest_admitted_route() {
+        let register = |meta: Value, prev: Value| {
+            bridge::dispatch(
+                "desktop_bridge_register_agent_merge",
+                &json!({
+                    "agent_id": "a1", "user_id": "7", "key_id": "k1", "now": 100.0,
+                    "meta": meta, "prev": prev,
+                }),
+            )
+            .unwrap()["record"]
+                .clone()
+        };
+        let relayed = register(json!({"route":"browser_relay"}), Value::Null);
+        assert_eq!(relayed["route"], json!("browser_relay"));
+        let direct = register(json!({"route":"direct"}), relayed);
+        assert_eq!(direct["route"], json!("direct"));
+        assert_eq!(
+            register(json!({"route":"unrecognized"}), direct.clone())["route"],
+            Value::Null
+        );
+        assert_eq!(register(json!({}), direct)["route"], Value::Null);
     }
 
     #[test]

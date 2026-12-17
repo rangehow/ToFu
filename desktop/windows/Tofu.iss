@@ -1,0 +1,36 @@
+; Compile the same checked native tree as the portable build. The stable AppId
+; lets Inno Setup upgrade in place and track only files owned by the installer.
+[Setup]
+AppId=Tofu.Native.Desktop
+AppName=Tofu
+AppVersion={#AppVersion}
+DefaultDirName={localappdata}\Programs\Tofu
+PrivilegesRequired=lowest
+ArchitecturesAllowed={#TargetArch}
+DisableDirPage=yes
+DisableProgramGroupPage=yes
+SetupIconFile={#StageDir}\static\icons\tofu.ico
+UninstallDisplayIcon={app}\Tofu.exe
+WizardStyle=modern
+SolidCompression=yes
+RestartApplications=no
+
+[Files]
+Source: "{#StageDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+
+[Icons]
+Name: "{userprograms}\Tofu"; Filename: "{app}\Tofu.exe"; WorkingDir: "{app}"
+Name: "{userdesktop}\Tofu"; Filename: "{app}\Tofu.exe"; WorkingDir: "{app}"
+
+[Run]
+Filename: "{app}\Tofu.exe"; Description: "{cm:LaunchProgram,Tofu}"; WorkingDir: "{app}"; Flags: postinstall nowait skipifsilent
+
+; First launch creates these aliases outside the installer file list.
+; Never recursively remove the installation directory. It can contain user data.
+[UninstallDelete]
+Type: files; Name: "{app}\bin\tofu.exe"
+Type: files; Name: "{app}\bin\tofu-manager.exe"
+Type: files; Name: "{app}\bin\tofu-engine.exe"
+Type: files; Name: "{app}\bin\tofu-mcp-host.exe"
+Type: files; Name: "{app}\bin\tofu-project-cli.exe"
+Type: dirifempty; Name: "{app}\bin"

@@ -1,35 +1,24 @@
-Tofu Desktop for Windows (Native Rust Portable Bundle)
-======================================================
-
-This is the standalone native Rust portable ZIP (`Tofu-<version>-windows-x86_64.zip`).
-It has ZERO Python runtime, ZERO NSIS/Inno wizard installers, and ZERO external DLL
-dependencies. Do NOT use legacy `Tofu-Setup-*.exe` installers from older releases.
+Tofu Desktop for Windows
+========================
 
 Quick Start / 快速开始
 ----------------------
-1. Extract the ENTIRE ZIP archive into a folder of your choice:
-   - Portable mode (data & logs stored beside Tofu.exe):
-     e.g. C:\Users\<YourName>\Tofu\
-   - Read-only install (e.g. C:\Program Files\Tofu\):
-     Run `.\Create-Tofu-Shortcut.ps1` once from an Administrator PowerShell so
-     the `bin\` runtime aliases are created inside the install folder; Tofu
-     automatically stores user data and logs in %LOCALAPPDATA%\Tofu\.
+Open the Windows installer, select Install and launch Tofu from the final
+screen. You can reopen it from the Start Menu or desktop shortcut.
+双击安装包，选择 Install（安装），完成后即可启动。下次可从开始菜单或桌面打开。
 
-2. Double-click `Tofu.exe`.
-   - Tofu starts the local Rust lifecycle manager, storage engine, web server,
-     and Windows system-tray icon, then opens Tofu in your default browser.
-   - Launching `Tofu.exe` a second time reuses the running instance and opens
-     its browser window instead of starting a duplicate server.
+Tofu opens in your browser. To share this computer, choose Join server.
+To exit, right-click the Tofu tray icon and choose Quit.
+Tofu 会自动打开浏览器。要共享这台电脑，请选择「加入服务器」。
+要退出，请右键点击系统托盘中的 Tofu 图标，选择「退出」。
 
-3. Windows SmartScreen Notice / SmartScreen 提示:
-   - This portable ZIP is currently unsigned (no Authenticode certificate).
-   - If Windows Defender SmartScreen prompts on first launch, click
-     "More info" (更多信息) -> "Run anyway" (仍要运行).
+Use Windows Installed apps to uninstall. This keeps your data and logs.
+可在 Windows「已安装的应用」中卸载，数据和日志会保留。
 
-4. Quit Cleanly / 安全退出:
-   - Right-click the Tofu icon in the Windows notification area (system tray)
-     and choose "Quit" (退出). This gracefully stops the server, storage
-     authority, and execution engine with zero leftover background processes.
+Portable ZIP users only / 仅限便携版
+------------------------------------
+Extract the complete archive before opening Tofu.exe.
+请先解压整个压缩包，再双击 Tofu.exe。
 
 Desktop / Start Menu Shortcuts & Login Autostart / 快捷方式与开机自启
 --------------------------------------------------------------------
@@ -44,7 +33,7 @@ From PowerShell you can also run:
 
 CLI & Diagnostics / 命令行诊断
 ------------------------------
-Each unique native binary is stored once in the ZIP (at `Tofu.exe` and under
+Each unique native binary is stored once (at `Tofu.exe` and under
 `bin\`). On first launch of `Tofu.exe` (or when running
 `Create-Tofu-Shortcut.ps1`), the multicall aliases listed in `bin\hardlinks.tsv`
 (`tofu.exe`, `tofu-engine.exe`, `tofu-mcp-host.exe`, `tofu-project-cli.exe`,
@@ -59,6 +48,6 @@ hardlinks (with automatic copy fallback on non-NTFS drives).
 Troubleshooting / 排障日志
 --------------------------
 Check `logs\desktop.log`, `logs\server-manager.log`, and `logs\server.log`
-inside your portable folder (or `%LOCALAPPDATA%\Tofu\logs\` for read-only
+in the Tofu directory (or `%LOCALAPPDATA%\Tofu\logs\` for read-only
 installs). Override the data/log root anytime with the `TOFU_DATA_DIR`
 environment variable.

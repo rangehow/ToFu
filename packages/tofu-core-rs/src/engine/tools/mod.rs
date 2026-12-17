@@ -136,6 +136,26 @@ pub use web::{
     SearchProviderKind, WebToolConfig, WEB_SEARCH_MAX_QUERY_CHARS,
 };
 
+fn receipt_capacity() -> usize {
+    const ENV: &str = "TOFU_TOOL_RESULT_CACHE_CAPACITY";
+    static DEFAULT: OnceLock<usize> = OnceLock::new();
+    std::env::var(ENV)
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or_else(|| {
+            *DEFAULT.get_or_init(|| {
+                let contract: Value = serde_json::from_str(include_str!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../contracts/resource_policy_v1.json"
+                )))
+                .expect("resource policy contract");
+                contract["launch_settings"][ENV]["defaults"]["personal"]
+                    .as_u64()
+                    .expect("tool receipt retention default") as usize
+            })
+        })
+}
+
 /// Production `ToolPort` wired into `tofu-engine serve`.
 pub type RouterProjectTool = dyn Fn(&Value) -> Result<Value, String> + Send + Sync;
 /// Owner-scoped paid media generation hook (`tool_name`, `owner_user_id`, `args`) -> JSON receipt.

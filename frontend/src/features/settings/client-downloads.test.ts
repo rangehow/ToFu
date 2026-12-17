@@ -23,6 +23,8 @@ const zip = {
   url: 'http://internal/api/v4/desktop/download/' + filename,
   version: '0.19.4', size: 89_128_960, runtime_kind: 'rust-native', format: 'zip', sha256: 'abcdef12'.repeat(8),
 };
+const exe = {...zip, format: 'exe', filename: filename.replace('.zip', '.exe'),
+  url: zip.url.replace('.zip', '.exe')};
 const blocked = {os: 'windows', filename: 'Tofu-Setup-0.19.4-win64.exe', legacy: true};
 const quarantined: DesktopStatus = {
   visitor_os: 'windows', server_version: '0.19.4', distribution_status: 'legacy_quarantined',
@@ -63,61 +65,87 @@ describe('Settings client downloads', () => {
     expect(get('settingsWebInstall')).toBeNull();
   });
 
-  it('shows a real ZIP, hash and instructions, with a separate collapsed list of withheld files', () => {
-    const html = stgDownloadLinks({...quarantined, distribution_status: 'ready', downloads: [zip]}, 'x86');
-    expect(html).toContain('/proxy/api/v4/desktop/download/' + filename);
-    expect(html).toContain('SHA-256 abcdef12…');
-    expect(html).toContain('v0.19.4');
-    expect(html).toContain('双击 Tofu.exe');
-    expect(html).toContain(blocked.filename);
-  });
-
-  it('never infers a ZIP from the server version or describes the releases index as verified', () => {
+  it('offers the Windows installer directly and hides ZIPs, metadata, withheld files and history', () => {
     const card = get('settingsDesktopRows');
-    card.innerHTML = stgDownloadLinks(quarantined, 'x86');
-    expect(card.textContent).not.toMatch(/暂无|不可用/);
-    expect(card.textContent).not.toContain(filename);
-    expect(card.textContent).not.toContain('已校验');
-    expect(card.querySelector('details')?.open).toBe(false);
-    expect(card.querySelector('details code')?.textContent).toBe(blocked.filename);
-    expect([...card.querySelectorAll('a')].map(a => a.href)).toEqual([release]);
-    document.documentElement.lang = 'en';
-    expect(stgDownloadLinks(quarantined, 'x86')).not.toContain('No Windows ZIP');
+    card.innerHTML = stgDownloadLinks({...quarantined, distribution_status: 'ready', downloads: [zip, exe]}, 'x86');
+    expect([...card.querySelectorAll('a')].map(a => a.getAttribute('href')))
+      .toEqual(['/proxy/api/v4/desktop/download/' + exe.filename]);
+    expect(card.textContent).toContain('Windows');
+    expect(card.textContent).toContain('下载');
+    expect(card.textContent).not.toMatch(/Rust|SHA-256|abcdef12|MB|发布记录|安装包详情|ZIP|解压|0\.19\.4/);
+    expect(card.innerHTML).not.toContain(blocked.filename);
+    expect(card.querySelector('details, [title]')).toBeNull();
   });
 
-  it('does not render unsafe links, unverified EXEs or unescaped rejected names', () => {
+  it('does not turn the release page or a portable archive into a Windows installer', () => {
+    const card = get('settingsDesktopRows');
+    card.innerHTML = stgDownloadLinks({...quarantined, downloads: [zip]}, 'x86');
+    expect(card.querySelector('a,details')).toBeNull();
+    expect(card.textContent).toContain('Windows');
+    expect(card.textContent).toContain('暂无');
+    expect(card.innerHTML).not.toContain(blocked.filename);
+    document.documentElement.lang = 'en';
+    expect(stgDownloadLinks(quarantined, 'x86')).toContain('Windows');
+  });
+
+  it('recognizes the native Windows ARM filename after the host normalizes the CPU', () => {
+    const filename = 'Tofu-0.19.4-windows-aarch64.exe';
+    const arm = {...exe, arch: 'arm64', filename, url: '/api/v4/desktop/download/' + filename};
+    const card = get('settingsDesktopRows');
+    card.innerHTML = stgDownloadLinks({visitor_os: 'windows', downloads: [exe, arm]}, 'arm');
+    expect(card.querySelector('a')?.pathname).toBe('/proxy' + arm.url);
+    expect(card.querySelector('a')?.textContent).toContain('推荐');
+  });
+
+  it('excludes unsafe, rejected, legacy, stale and unverified files', () => {
     const html = stgDownloadLinks({...quarantined, download_url: 'javascript:alert(1)',
-      downloads: [{...zip, filename: blocked.filename, url: '/api/v4/desktop/download/' + blocked.filename},
-        {...zip, url: 'javascript:alert(2)'}, {...zip, runtime_kind: 'legacy'}],
-      rejected_downloads: [{filename: '<img src=x>', legacy: false}], distribution_status: 'invalid_artifacts'}, 'x86');
-    expect(html).not.toMatch(/<a |<img/);
-    expect(html).toContain('未通过校验');
+      downloads: [{...exe, filename: blocked.filename, url: '/api/v4/desktop/download/' + blocked.filename},
+        {...exe, url: 'javascript:alert(2)'}, {...exe, runtime_kind: 'legacy'}, {...exe, sha256: ''},
+        {...exe, older_than_server: true}, {...exe, url: release}],
+      rejected_downloads: [{filename: '<img src=x>', legacy: false}]}, 'x86');
+    expect(html).not.toMatch(/<a |<img|javascript:|发布记录/);
+    expect(stgDownloadLinks({downloads: [exe], rejected_downloads: [{filename: exe.filename}]}, 'x86'))
+      .not.toContain('<a ');
   });
 
-  it('warns about older bundles and does not recommend them', () => {
-    document.documentElement.lang = 'en';
-    const html = stgDownloadLinks({visitor_os: 'windows', server_version: '0.20.0',
-      downloads: [{...zip, older_than_server: true}], distribution_status: 'outdated'}, 'x86');
-    expect(html).toContain('0.20.0');
-    expect(html).toContain('stg-desktop-older');
-    expect(html).not.toContain('stg-desktop-rec');
-  });
-
-  it('shows only real packages across operating systems and prefers this browser', async () => {
+  it('lists each available platform and CPU once, prioritizing the visitor and showing a missing local installer', async () => {
     const tar = 'Tofu-0.19.4-linux-x86_64.tar.gz';
-    const linux = {...zip, os: 'linux', label: 'Linux x64', filename: tar, format: 'tar.gz',
-      url: '/api/v4/desktop/download/' + tar};
-    status.mockResolvedValueOnce({...quarantined, downloads: [linux, zip]})
+    const linux = {...zip, os: 'linux', filename: tar, format: 'tar.gz', url: '/api/v4/desktop/download/' + tar};
+    const mac = (arch: string) => {
+      const filename = 'Tofu-0.19.4-macos-' + arch + '.dmg';
+      return {...zip, os: 'macos', arch, format: 'dmg', filename, url: '/api/v4/desktop/download/' + filename};
+    };
+    status.mockResolvedValueOnce({...quarantined, downloads: [linux, mac('arm64'), mac('x86_64'), exe, zip]})
       .mockResolvedValueOnce({...quarantined, downloads: [linux]});
     renderSettingsDesktopCard(beginSettingsReadSession());
-    await vi.waitFor(() => expect(document.querySelectorAll('.stg-desktop-row')).toHaveLength(2));
+    const rows = () => [...document.querySelectorAll<HTMLAnchorElement>('.stg-desktop-row[href]')];
+    await vi.waitFor(() => expect(rows()).toHaveLength(4));
     expect(status.mock.calls[0][1].os).toBe('all');
-    expect(document.querySelector('.stg-desktop-row')?.textContent).toContain('Windows');
+    expect(rows()[0].textContent).toContain('Windows');
+    expect(rows()[0].href).toContain(exe.filename);
+    expect(rows().filter(row => row.textContent?.includes('macOS')).map(row => row.textContent))
+      .toEqual(expect.arrayContaining([expect.stringContaining('Apple Silicon'), expect.stringContaining('Intel')]));
     get('settingsDesktopRefresh').click();
-    await vi.waitFor(() => expect(document.querySelectorAll('.stg-desktop-row')).toHaveLength(1));
-    expect(document.querySelector('.stg-desktop-row')?.textContent).toContain('Linux');
-    expect(document.querySelector('.stg-desktop-rec')).toBeNull();
-    expect(get('settingsDesktopCard').textContent).not.toMatch(/暂无|不可用/);
+    await vi.waitFor(() => expect(rows()).toHaveLength(1));
+    expect(rows()[0].textContent).toContain('Linux');
+    expect(rows()[0].textContent).not.toContain('推荐');
+    expect(get('settingsDesktopRows').textContent).toMatch(/Windows.*暂无/);
+    expect(get('settingsDesktopRows').textContent!.indexOf('Windows'))
+      .toBeLessThan(get('settingsDesktopRows').textContent!.indexOf('Linux'));
+  });
+
+  it('chooses the newest Linux download across formats and preserves both CPUs', () => {
+    const linux = (version: string, arch: string, format: string) => {
+      const filename = 'Tofu-' + version + '-linux-' + arch + '.' + format;
+      return {...zip, os: 'linux', arch, version, format, filename, url: '/api/v4/desktop/download/' + filename};
+    };
+    const latest = linux('0.19.10', 'x86_64', 'tar.gz');
+    const arm = linux('0.19.10', 'arm64', 'deb');
+    const card = get('settingsDesktopRows');
+    card.innerHTML = stgDownloadLinks({visitor_os: 'linux', downloads: [
+      linux('0.19.9', 'x86_64', 'tar.gz'), latest, linux('0.19.10', 'x86_64', 'deb'), arm,
+    ]}, 'arm');
+    expect([...card.querySelectorAll('a')].map(a => a.pathname)).toEqual(['/proxy' + arm.url, '/proxy' + latest.url]);
   });
 
   it('keeps pairing available on error and discards late replies after reopening', async () => {
@@ -127,9 +155,9 @@ describe('Settings client downloads', () => {
     renderSettingsDesktopCard(beginSettingsReadSession());
     renderSettingsDesktopCard(beginSettingsReadSession());
     await vi.waitFor(() => expect(get('settingsDesktopRows').textContent).toContain('读取失败'));
-    finish(quarantined);
+    finish({...quarantined, downloads: [exe]});
     await Promise.resolve();
-    expect(get('settingsDesktopRows').textContent).not.toContain(blocked.filename);
+    expect(get('settingsDesktopRows').textContent).toContain('读取失败');
     get('settingsDesktopPair').click();
     expect(closeSettings).toHaveBeenCalledOnce();
     expect(location.hash).toBe('#/resources/add');

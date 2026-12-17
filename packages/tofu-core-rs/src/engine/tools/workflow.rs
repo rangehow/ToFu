@@ -485,11 +485,7 @@ impl ProductionToolPort {
             successes: usize::from(state == "confirmed"),
             consecutive_failures: 0,
         };
-        bank.capture(
-            receipt,
-            input,
-            super::working_fact_files::receipt_capacity(),
-        );
+        bank.capture(receipt, input, super::receipt_capacity());
     }
 
     fn expected_actions(&self, actions: &Value, cancel: &CancelToken) -> Result<Vec<Key>, String> {
@@ -534,7 +530,7 @@ impl ProductionToolPort {
                         receipt: None,
                         input: Some(input),
                     },
-                    super::working_fact_files::receipt_capacity(),
+                    super::receipt_capacity(),
                 ) {
                     return Err(NO_KEEP.into());
                 }

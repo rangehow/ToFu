@@ -330,7 +330,8 @@ function replaceChangedMarkdownSuffix(node: HTMLElement, html: string, previous?
     const unchangedLength = commonPrefixLength(previous, html);
     const children = Array.from(node.children);
     const tail = node.lastElementChild;
-    hasPatchableBlock = (tail !== null && (tail.tagName === 'P' || isStreamingTable(tail)))
+    hasPatchableBlock = (tail !== null && (tail.tagName === 'P' || tail.tagName === 'OL'
+      || tail.tagName === 'UL' || isStreamingTable(tail)))
       || children.some(isExpandedCodeBlock);
     for (const child of children) {
       const serialized = child.outerHTML;
@@ -349,13 +350,13 @@ function replaceChangedMarkdownSuffix(node: HTMLElement, html: string, previous?
   template.innerHTML = html.slice(boundary);
   const appendedSingleElement = template.content.children.length === 1;
   // The last tokens can arrive with highlighting. Keep expanded fences and
-  // the reader's place in the final paragraph or table through settlement.
+  // the reader's place in the final paragraph, list or table through settlement.
   if (hasPatchableBlock) {
     let current = retained ? retained.nextElementSibling : node.firstElementChild;
     for (const next of Array.from(template.content.children)) {
       if (!current) break;
       if ((current === node.lastElementChild
-        && (patchInlinePrefix(current, next) || patchStreamingTable(current, next)))
+        && (patchInlinePrefix(current, next) || patchStreamingList(current, next) || patchStreamingTable(current, next)))
         || (isExpandedCodeBlock(current) && patchStreamingPre(current, next))) {
         while (current.previousSibling && current.previousSibling !== retained) {
           current.previousSibling.remove();

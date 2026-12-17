@@ -239,6 +239,20 @@ describe('setStreamingMarkdownHtml O(delta) fast paths', () => {
     expect(itemsAfter3[3].querySelector('strong')?.textContent).toBe('Delta');
   });
 
+  it.each(['ol', 'ul'])('keeps a focused earlier item when a %s settles with more text', tag => {
+    const host = makeHost();
+    const start = `<${tag}><li><a href="#guide">Guide</a></li>\n<li>Tw`;
+    setStreamingMarkdownHtml(host, start + `</li></${tag}>`);
+    const link = host.querySelector('a')!;
+    link.focus();
+    const completed = start + `o</li></${tag}>\n<p>Summary</p>`;
+    setCompletedMarkdownHtml(host, completed);
+    expect(host.innerHTML).toBe(completed);
+    expect(document.activeElement).toBe(link);
+    setCompletedMarkdownHtml(host, completed.replace('#guide', '#other'));
+    expect(link.isConnected).toBe(false);
+  });
+
   it('supports ordered <ol> list streaming with trailing block arrival', () => {
     const host = makeHost();
     setStreamingMarkdownHtml(host, '<ol>\n<li>One</li>\n<li>Tw</li>\n</ol>\n');

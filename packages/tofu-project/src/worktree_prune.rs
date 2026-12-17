@@ -27,9 +27,8 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use fs2::FileExt;
@@ -1149,19 +1148,15 @@ fn batch_unmerged_commits(
             cmd.env(k, v);
         }
     }
-    cmd.stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = cmd.spawn().ok()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let mut seen = HashSet::new();
-        for head in heads {
-            if seen.insert(*head) && writeln!(stdin, "{head}").is_err() {
-                break;
-            }
+    let mut seen = HashSet::with_capacity(heads.len());
+    let mut input = Vec::new();
+    for head in heads {
+        if seen.insert(*head) {
+            input.extend_from_slice(head.as_bytes());
+            input.push(b'\n');
         }
     }
-    let out = child.wait_with_output().ok()?;
+    let out = crate::git_lanes_engine::git_output_with_input(&mut cmd, Some(&input)).ok()?;
     if !out.status.success() {
         return None;
     }
@@ -3734,5 +3729,27 @@ mod tests {
         assert!(rem_dir.is_dir());
 
         assert!(live_process_cwds().is_ok());
+    }
+
+    #[test]
+    fn batch_unmerged_commits_deduplicates_and_fails_closed_on_invalid_oid() {
+        let repo = init_repo();
+        let root = repo.path();
+        let base = git(root, &["rev-parse", "HEAD"]);
+        git(root, &["checkout", "-qb", "topic"]);
+        fs::write(root.join("topic.txt"), "change\n").unwrap();
+        git(root, &["add", "topic.txt"]);
+        git(root, &["commit", "-qm", "topic"]);
+        let tip = git(root, &["rev-parse", "HEAD"]);
+        git(root, &["checkout", "-q", "main"]);
+
+        let unmerged = batch_unmerged_commits(root, &[&tip, &tip, &base, &base], None)
+            .expect("batch_unmerged_commits");
+        assert_eq!(unmerged, HashSet::from([tip]));
+
+        assert_eq!(
+            batch_unmerged_commits(root, &["not-a-valid-oid"], None),
+            None
+        );
     }
 }

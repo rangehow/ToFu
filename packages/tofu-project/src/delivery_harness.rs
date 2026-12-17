@@ -24,8 +24,7 @@
 //!    and invokes the optional configured `resolverHook` executable.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs::{File, OpenOptions};
-use std::io::Write;
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -148,6 +147,7 @@ impl SelfRebuildHooks for DefaultSelfRebuildHooks {
             cmd.env(k, v);
         }
         cmd.env(SELF_REBUILD_ENV_SENTINEL, "1");
+        cmd.stdin(Stdio::null());
         let output = cmd.output().map_err(|err| {
             ProjectError::os(format!(
                 "failed to re-exec rebuilt binary {}: {err}",
@@ -1425,10 +1425,9 @@ impl DeliveryHarness {
     }
 
     fn state_lock(&self) -> ProjectResult<StateLease> {
-        let mut opts = OpenOptions::new();
-        opts.create(true).truncate(false).write(true);
-        crate::fs_compat::set_open_mode(&mut opts, 0o600);
-        let file = opts.open(self.common.join("tofu-delivery-state.lock"))?;
+        let file = crate::fs_compat::open_lockfile_nofollow(
+            &self.common.join("tofu-delivery-state.lock"),
+        )?;
         FileExt::lock_exclusive(&file)?;
         Ok(StateLease(file))
     }
@@ -1851,24 +1850,8 @@ fn run_shell_command(
         }
         cmd.env(k, v);
     }
-    cmd.stdout(Stdio::piped());
-    cmd.stderr(Stdio::piped());
-    if stdin_bytes.is_some() {
-        cmd.stdin(Stdio::piped());
-    } else {
-        cmd.stdin(Stdio::null());
-    }
-    let mut child = cmd
-        .spawn()
-        .map_err(|err| ProjectError::os(format!("failed to spawn command {command:?}: {err}")))?;
-    if let Some(bytes) = stdin_bytes {
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(bytes);
-        }
-    }
-    let output = child.wait_with_output().map_err(|err| {
-        ProjectError::os(format!("failed waiting for command {command:?}: {err}"))
-    })?;
+    let output = crate::git_lanes_engine::git_output_with_input(&mut cmd, stdin_bytes)
+        .map_err(|err| ProjectError::os(format!("failed to run command {command:?}: {err}")))?;
     Ok(ShellOutput {
         exit_code: output.status.code().unwrap_or(1),
         stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -2105,5 +2088,94 @@ mod tests {
         assert_eq!(report["skippedReason"], Value::Null, "{report}");
         assert!(!wt_dir.exists(), "clean merged worktree should be removed");
         assert!(!target_file.exists(), "target/ cache should be removed");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn state_lock_creates_0600_and_rejects_symlink() {
+        let (_tmp, main_dir, ..) = setup_merged_worktree_with_target("lock-sym", "feat-lock-sym");
+        let harness = DeliveryHarness::open(&main_dir, None, test_env()).expect("open harness");
+        let lock_path = harness.common_dir().join("tofu-delivery-state.lock");
+
+        let lease = harness.state_lock().expect("acquire fresh state lock");
+        let meta = fs::symlink_metadata(&lock_path).expect("lock metadata");
+        assert!(meta.is_file());
+        assert_eq!(crate::fs_compat::permissions_mode(&meta) & 0o777, 0o600);
+        drop(lease);
+
+        let victim = main_dir.join("victim.txt");
+        fs::write(&victim, b"untouched").expect("write victim");
+        fs::remove_file(&lock_path).expect("remove lock");
+        std::os::unix::fs::symlink(&victim, &lock_path).expect("symlink lock");
+        assert!(
+            harness.state_lock().is_err(),
+            "state_lock must reject symlinked lockfile"
+        );
+        assert_eq!(fs::read(&victim).expect("read victim"), b"untouched");
+
+        let missing_victim = main_dir.join("missing-victim.txt");
+        fs::remove_file(&lock_path).expect("remove symlink");
+        std::os::unix::fs::symlink(&missing_victim, &lock_path).expect("dangling symlink lock");
+        assert!(
+            harness.state_lock().is_err(),
+            "state_lock must reject dangling symlink lockfile"
+        );
+        assert!(!missing_victim.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn state_lock_rejects_fifo_without_blocking() {
+        let (_tmp, main_dir, ..) = setup_merged_worktree_with_target("lock-fifo", "feat-lock-fifo");
+        let harness = DeliveryHarness::open(&main_dir, None, test_env()).expect("open harness");
+        let lock_path = harness.common_dir().join("tofu-delivery-state.lock");
+        crate::fs_compat::make_fifo(&lock_path);
+        assert!(
+            harness.state_lock().is_err(),
+            "state_lock must reject FIFO lockfile without blocking"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_shell_command_handles_large_stdin_echo_without_deadlock() {
+        let tmp = TestTempDir::new("tofu-dh-pipe-").expect("tempdir");
+        let payload = "x".repeat(300 * 1024);
+        let out = run_shell_command(tmp.path(), "cat", &test_env(), Some(payload.as_bytes()))
+            .expect("run_shell_command cat");
+        assert_eq!(out.exit_code, 0);
+        assert_eq!(out.stdout, payload);
+        assert!(out.stderr.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_shell_command_preserves_nonzero_diagnostic_on_early_exit() {
+        let tmp = TestTempDir::new("tofu-dh-early-").expect("tempdir");
+        let payload = "y".repeat(300 * 1024);
+        let out = run_shell_command(
+            tmp.path(),
+            "echo boom >&2; exit 7",
+            &test_env(),
+            Some(payload.as_bytes()),
+        )
+        .expect("run_shell_command early exit");
+        assert_eq!(out.exit_code, 7);
+        assert!(out.stderr.contains("boom"), "stderr: {}", out.stderr);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reexec_binary_detaches_stdin_to_null() {
+        let hooks = DefaultSelfRebuildHooks;
+        let res = hooks
+            .reexec_binary(
+                Path::new("sh"),
+                &["-c".to_owned(), "cat".to_owned()],
+                &test_env(),
+            )
+            .expect("reexec sh -c cat");
+        assert_eq!(res.exit_code, 0);
+        assert!(res.stdout.is_empty());
     }
 }

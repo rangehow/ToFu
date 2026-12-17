@@ -913,12 +913,25 @@ pub fn serve_supervised<R: Read + Send + 'static, W: Write>(
             )
         })?;
     }
-    let authority_uuid = authority.authority_uuid();
-    authority.configure_timer_live_capacity(config.resource_budget.timer_live_capacity)?;
-
-    let foreground_admissions = authority.foreground_admissions();
-    let canonical_json_cache = Some(authority.canonical_json_cache_observer());
-    let decoded_chunk_cache = Some(authority.decoded_chunk_cache_observer());
+    let (authority_uuid, foreground_admissions, canonical_json_cache, decoded_chunk_cache) =
+        crate::engine_log::lifecycle_step(
+            "startup_timing",
+            "configure_timer_live_capacity",
+            || {
+                let authority_uuid = authority.authority_uuid();
+                authority
+                    .configure_timer_live_capacity(config.resource_budget.timer_live_capacity)?;
+                let foreground_admissions = authority.foreground_admissions();
+                let canonical_json_cache = Some(authority.canonical_json_cache_observer());
+                let decoded_chunk_cache = Some(authority.decoded_chunk_cache_observer());
+                Ok((
+                    authority_uuid,
+                    foreground_admissions,
+                    canonical_json_cache,
+                    decoded_chunk_cache,
+                ))
+            },
+        )?;
     crate::engine_log::lifecycle_step("startup_timing", "configure_blob_codecs", || {
         authority.configure_blob_codecs(config.resource_budget.snapshot)
     })?;
@@ -1270,6 +1283,19 @@ pub fn serve_supervised<R: Read + Send + 'static, W: Write>(
         &database_for_shutdown,
         search_projection_for_shutdown.as_ref(),
     );
+    if let Some(tenant) = config.scope.tenant_id {
+        let _ =
+            crate::engine_log::lifecycle_step("shutdown_timing", "trash_migration_hints", || {
+                if let Ok(guard) = database_for_shutdown.lock() {
+                    crate::conversation_header::trash_migration::record_pending_check_page_hints(
+                        &guard,
+                        tenant,
+                        config.scope.owner_id,
+                    );
+                }
+                Ok(())
+            });
+    }
     let _barrier_result = wal_barrier_driver.stop_and_join();
     if std::env::var_os("TOFU_DB_FSYNC_STATS").is_some() {
         eprintln!("fsync_stats: {}", crate::fsync_stats::report());

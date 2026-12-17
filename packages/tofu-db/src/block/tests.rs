@@ -5549,3 +5549,427 @@ fn payload_routing_uses_compact_slots_shrinks_on_unroute_and_skips_redundant_reb
     assert!(store.get(probes[0]).is_ok());
     assert!(store.get(probes[1]).is_ok());
 }
+
+#[test]
+fn cold_reopen_read_hints_skip_catalog_scans_and_history_lookup_after_compaction() {
+    const SEGMENTS: usize = 32;
+    const BLOCKS: usize = 64;
+    // routing_budget = budget / 8; hint capacity = routing_budget / 16 / 192 = 16.
+    // A single 64-block segment verification therefore flushes older FIFO hints.
+    const HINT_CAPACITY: usize = 16;
+    const SEGMENT_CACHE_BUDGET: usize = HINT_CAPACITY * 192 * 16 * 8;
+
+    let vfs = DeterministicVfs::new(None);
+    let store = simulated_store(&vfs);
+    store
+        .set_segment_index_cache_bytes(SEGMENT_CACHE_BUDGET)
+        .unwrap();
+    let (mut references, probes) = full_range_catalog(&store, SEGMENTS, BLOCKS);
+    store
+        .install_payload_manifest(PayloadManifest::new(references.clone()).unwrap())
+        .unwrap();
+
+    // Build the published CatalogLocationTable (steady-state serving).
+    drop(store.traversal_reader(|| Ok(())).unwrap());
+
+    // Flush read_hints via a newly verified 64-block segment (> HINT_CAPACITY).
+    store
+        .verify_payload_segment(&references[SEGMENTS - 1])
+        .unwrap();
+
+    // Read page_a (oldest segment, decoded into DecodedPageCache and evicted from
+    // raw BlockPayloadCache) and page_b (stays in BlockPayloadCache) while the
+    // CatalogLocationTable is live.
+    let page_a = probes[0];
+    let page_b = probes[1];
+    let page_c = probes[2];
+    let bytes_a = store.get_shared(page_a).unwrap();
+    store.evict_cached_block(page_a);
+    let bytes_b = store.get(page_b).unwrap();
+    let bytes_c = store.get(page_c).unwrap();
+    // Drop page_c from the raw block cache and seed its pre-compaction hint so
+    // only segment-drop hint remapping can track its move to `replacement`.
+    store.cache.write().unwrap().remove(page_c);
+    store
+        .read_hints
+        .write()
+        .unwrap()
+        .remember(page_c, references[2].segment_id);
+
+    // Compact/rewrite references[2] into a replacement segment without calling
+    // verify_payload_segment and without deriving a new CatalogLocationTable.
+    let incoming_payload = b"compaction-incoming-block".to_vec();
+    let incoming_id = BlockId::for_payload(&incoming_payload);
+    let mut replacement_ids = vec![page_c, incoming_id];
+    replacement_ids.sort_unstable();
+    let replacement_segment = store
+        .payload_segment_store()
+        .unwrap()
+        .create(catalog_segment_id(SEGMENTS + 10), replacement_ids, |id| {
+            if id == page_c {
+                Ok(bytes_c.clone())
+            } else {
+                Ok(incoming_payload.clone())
+            }
+        })
+        .unwrap();
+    let replacement_ref = PayloadSegmentReference::new(
+        replacement_segment.metadata(),
+        replacement_segment.first_block_id(),
+        replacement_segment.last_block_id(),
+    )
+    .unwrap();
+    let old_seg_2 = references[2].segment_id;
+    references[2] = replacement_ref;
+    let updated_manifest = PayloadManifest::new(references).unwrap();
+    store
+        .install_payload_manifest(updated_manifest.clone())
+        .unwrap();
+    store
+        .payload_segment_store()
+        .unwrap()
+        .defer_segment_retirement(old_seg_2)
+        .unwrap();
+
+    // Also install a loose block and a history routing catalog spanning the full
+    // ID range so cold HistoryRead::Point probes expose any unnecessary history
+    // routing lookup.
+    let loose_payload = b"cold-loose-entity-page".to_vec();
+    let loose_id = store.put_loose(&loose_payload).unwrap();
+    let source_bytes = vec![0x5a_u8; 256];
+    let source_id = store.put_loose(&source_bytes).unwrap();
+    let mut history_entries = BTreeMap::new();
+    for bound in [BlockId([0x00; 32]), BlockId([0xff; 32])] {
+        history_entries.insert(
+            bound,
+            crate::history_payload::PayloadLocation {
+                source: source_id,
+                source_bytes: source_bytes.len() as u32,
+                offset: 0,
+                length: 1,
+            },
+        );
+    }
+    let sources = BTreeSet::from([source_id]);
+    let routing_root = crate::history_payload::RoutingRoot::default()
+        .append(&store, &history_entries, &sources)
+        .unwrap();
+    let routing_root_bytes = routing_root.encode().unwrap();
+    let routing_root_id = store.put_loose(&routing_root_bytes).unwrap();
+    let history_manifest = crate::history::HistoryManifest {
+        checkpoint_sequence: 1,
+        checkpoint_hash: [0; 32],
+        payload_index_root_id: Some(routing_root_id),
+        manifest_page_ids: Vec::new(),
+        segments: vec![crate::history::HistorySegmentReference {
+            block_id: source_id,
+            payload_index_block_id: Some(BlockId([0x77; 32])),
+            first_sequence: 1,
+            last_sequence: 1,
+            parent_hash: [0; 32],
+            terminal_hash: [0; 32],
+        }],
+    };
+    store.cache.write().unwrap().remove(loose_id);
+    store.cache.write().unwrap().remove(source_id);
+    store.cache.write().unwrap().remove(routing_root_id);
+
+    store.save_read_hints().unwrap();
+    drop(store);
+
+    // Cold reopen: no CatalogLocationTable, unbuilt packed_filter, empty open_cache.
+    let reopened = BlockStore::open_with_vfs(Path::new("/data"), Arc::new(vfs.clone())).unwrap();
+    reopened
+        .set_segment_index_cache_bytes(SEGMENT_CACHE_BUDGET)
+        .unwrap();
+    reopened
+        .install_recovery_payload_manifest(updated_manifest)
+        .unwrap();
+    let decoded_root = crate::history_payload::RoutingRoot::decode(
+        &reopened.get_materialized_shared(routing_root_id).unwrap(),
+    )
+    .unwrap();
+    reopened
+        .install_history_payload_catalog(&history_manifest, Some(decoded_root))
+        .unwrap();
+    assert!(reopened.published_catalog_locations_for_test().is_none());
+    assert!(!reopened.packed_filter_state_for_test().0);
+
+    crate::payload_segment::read_path_counters::take();
+    crate::payload_segment::read_path_counters::take_index_work();
+    take_history_lookup_calls_for_test();
+    vfs.arm_fault(None).unwrap();
+
+    assert_eq!(reopened.get(page_a).unwrap(), *bytes_a);
+    assert_eq!(reopened.get(page_b).unwrap(), bytes_b);
+    assert_eq!(reopened.get(page_c).unwrap(), bytes_c);
+    assert_eq!(reopened.get(loose_id).unwrap(), loose_payload);
+
+    let (witness_checks, _) = crate::payload_segment::read_path_counters::take();
+    let (index_reads, index_bytes, _) =
+        crate::payload_segment::read_path_counters::take_index_work();
+    let history_lookups = take_history_lookup_calls_for_test();
+    let opens = vfs
+        .trace()
+        .unwrap()
+        .iter()
+        .filter(|op| **op == Operation::Open)
+        .count();
+    println!(
+        "cold_reopen_read_hints history_lookups={history_lookups} witness_checks={witness_checks} \
+         index_reads={index_reads} index_bytes={index_bytes} opens={opens}"
+    );
+    assert_eq!(
+        history_lookups, 0,
+        "hinted and loose point reads on cold open must not probe history routing"
+    );
+    assert_eq!(
+        witness_checks, 3,
+        "each hinted packed page must probe only its owning segment"
+    );
+    assert_eq!(
+        index_reads, 3,
+        "each hinted packed page must verify only its owning segment index"
+    );
+    assert!(
+        opens <= 7,
+        "expected at most 2 opens per distinct hinted segment plus 1 loose open, got {opens}"
+    );
+}
+
+#[test]
+fn read_hints_merge_remaps_without_evicting_and_boot_priority_survives_narrow_load() {
+    const SEGMENTS: usize = 12;
+    const BLOCKS: usize = 32;
+    const HINT_CAPACITY: usize = 8;
+    const BUDGET: usize = HINT_CAPACITY * 192 * 16 * 8;
+    const NARROW_BUDGET: usize = 2 * 192 * 16 * 8;
+
+    let vfs = DeterministicVfs::new(None);
+    let store = simulated_store(&vfs);
+    store.set_cache_capacity_bytes(0).unwrap();
+    store.set_segment_index_cache_bytes(BUDGET).unwrap();
+    let (mut references, probes) = full_range_catalog(&store, SEGMENTS, BLOCKS);
+    store
+        .install_payload_manifest(PayloadManifest::new(references.clone()).unwrap())
+        .unwrap();
+
+    // Exact-union merge of references[0] (32 blocks > HINT_CAPACITY) plus 1 new
+    // block must remap probes[0] in place without evicting unrelated probes[1].
+    store
+        .read_hints
+        .write()
+        .unwrap()
+        .remember(probes[1], references[1].segment_id);
+    store
+        .read_hints
+        .write()
+        .unwrap()
+        .remember(probes[0], references[0].segment_id);
+    let seg_store = store.payload_segment_store().unwrap();
+    let base_ref = references[0];
+    let base_segment = seg_store.open_segment(base_ref.segment_id).unwrap();
+    let added_payload = b"merge-added-single-block".to_vec();
+    let added_id = BlockId::for_payload(&added_payload);
+    let mut merged_ids: Vec<BlockId> = base_segment.block_ids().collect();
+    merged_ids.push(added_id);
+    merged_ids.sort_unstable();
+    let (merged_ref, merged_segment) = seg_store
+        .create_verified(catalog_segment_id(SEGMENTS + 1), merged_ids, |id| {
+            if id == added_id {
+                Ok(added_payload.clone())
+            } else {
+                Ok(base_segment.get(id).unwrap().unwrap())
+            }
+        })
+        .unwrap();
+    store
+        .install_verified_merged_payload_segment(
+            &merged_ref,
+            merged_segment,
+            &base_ref,
+            &base_segment,
+            &[added_id],
+        )
+        .unwrap();
+    references[0] = merged_ref;
+    let merged_manifest = PayloadManifest::new(references.clone()).unwrap();
+    store
+        .install_payload_manifest(merged_manifest.clone())
+        .unwrap();
+    assert_eq!(
+        store
+            .read_hints
+            .read()
+            .unwrap()
+            .candidate(probes[0], &merged_manifest),
+        Some(merged_ref),
+        "merged base hint must remap to the replacement segment"
+    );
+    assert_eq!(
+        store
+            .read_hints
+            .read()
+            .unwrap()
+            .candidate(probes[1], &merged_manifest),
+        Some(references[1]),
+        "exact-union merge must not flush unrelated hints via base block churn"
+    );
+
+    // Build CatalogLocationTable, then install a replacement for references[2]
+    // with cache empty and verify empty-cache hint remapping updates probes[2]
+    // while leaving probes[1] untouched.
+    store
+        .read_hints
+        .write()
+        .unwrap()
+        .remember(probes[2], references[2].segment_id);
+    let bytes_2 = store.get(probes[2]).unwrap();
+    let extra_payload = b"empty-cache-remap-extra".to_vec();
+    let extra_id = BlockId::for_payload(&extra_payload);
+    let mut rep_ids = vec![probes[2], extra_id];
+    rep_ids.sort_unstable();
+    let rep_seg = seg_store
+        .create(catalog_segment_id(SEGMENTS + 2), rep_ids, |id| {
+            if id == probes[2] {
+                Ok(bytes_2.clone())
+            } else {
+                Ok(extra_payload.clone())
+            }
+        })
+        .unwrap();
+    let rep_ref = PayloadSegmentReference::new(
+        rep_seg.metadata(),
+        rep_seg.first_block_id(),
+        rep_seg.last_block_id(),
+    )
+    .unwrap();
+    references[2] = rep_ref;
+    let manifest_after_rep = PayloadManifest::new(references.clone()).unwrap();
+    store
+        .install_payload_manifest(manifest_after_rep.clone())
+        .unwrap();
+    assert_eq!(
+        store
+            .read_hints
+            .read()
+            .unwrap()
+            .candidate(probes[2], &manifest_after_rep),
+        Some(rep_ref)
+    );
+
+    // Publish CatalogLocationTable, flush hints with unrelated entries, then seed
+    // probes[5] and probes[6] as boot-priority blocks and inject a stale hint for
+    // probes[7] plus a deleted-block hint for a nonexistent block.
+    drop(store.traversal_reader(|| Ok(())).unwrap());
+    let deleted_id = BlockId::for_payload(b"never-in-any-segment-deleted");
+    {
+        let mut hints = store.read_hints.write().unwrap();
+        hints.remember(probes[7], Uuid::new_v4());
+        hints.remember(deleted_id, Uuid::new_v4());
+        for (idx, id) in probes.iter().enumerate().take(5) {
+            hints.remember(*id, references[idx].segment_id);
+        }
+    }
+    store.note_boot_priority_blocks(&[probes[5], probes[6]]);
+    store.save_read_hints().unwrap();
+    // Stale hint for probes[7] re-resolved; deleted hint dropped.
+    assert_eq!(
+        store
+            .read_hints
+            .read()
+            .unwrap()
+            .candidate(probes[7], &manifest_after_rep),
+        Some(references[7])
+    );
+    assert!(store
+        .read_hints
+        .read()
+        .unwrap()
+        .snapshot_ordered()
+        .iter()
+        .all(|(id, _)| *id != deleted_id));
+    drop(store);
+
+    // Narrow-budget cold load (capacity = 2) keeps the 2 boot-priority blocks at
+    // the trailing end of payload-read-hints.cache.
+    let narrow =
+        crate::payload_hints::PayloadHints::load(Path::new("/data"), &vfs, NARROW_BUDGET / 8);
+    assert_eq!(
+        narrow.snapshot_ordered(),
+        vec![
+            (probes[5], references[5].segment_id),
+            (probes[6], references[6].segment_id),
+        ]
+    );
+
+    // Also verify a corrupted loose duplicate falls through cleanly on cold
+    // HistoryRead::Point without returning corrupted bytes.
+    let reopened = BlockStore::open_with_vfs(Path::new("/data"), Arc::new(vfs.clone())).unwrap();
+    reopened.set_segment_index_cache_bytes(BUDGET).unwrap();
+    reopened
+        .install_recovery_payload_manifest(manifest_after_rep)
+        .unwrap();
+    let expected_9 = reopened.get(probes[9]).unwrap();
+    reopened.cache.write().unwrap().clear();
+    reopened
+        .read_hints
+        .write()
+        .unwrap()
+        .replace_ordered(Vec::new());
+    let loose_path = reopened.path(probes[9]);
+    let _ = reopened.put_loose(&expected_9).unwrap();
+    reopened.cache.write().unwrap().clear();
+    {
+        let mut file = vfs
+            .open(
+                &loose_path,
+                OpenRequest {
+                    read: true,
+                    write: true,
+                    ..OpenRequest::default()
+                },
+            )
+            .unwrap();
+        let mut corrupt = vec![0u8; 4];
+        file.read_exact_at(16, &mut corrupt).unwrap();
+        corrupt[0] ^= 0xff;
+        file.write_all_at(16, &corrupt).unwrap();
+    }
+    let source_bytes = vec![0x33_u8; 128];
+    let source_id = reopened.put_loose(&source_bytes).unwrap();
+    let mut history_entries = BTreeMap::new();
+    for bound in [BlockId([0x00; 32]), BlockId([0xff; 32])] {
+        history_entries.insert(
+            bound,
+            crate::history_payload::PayloadLocation {
+                source: source_id,
+                source_bytes: source_bytes.len() as u32,
+                offset: 0,
+                length: 1,
+            },
+        );
+    }
+    let routing_root = crate::history_payload::RoutingRoot::default()
+        .append(&reopened, &history_entries, &BTreeSet::from([source_id]))
+        .unwrap();
+    let routing_root_id = reopened.put_loose(&routing_root.encode().unwrap()).unwrap();
+    let history_manifest = crate::history::HistoryManifest {
+        checkpoint_sequence: 1,
+        checkpoint_hash: [0; 32],
+        payload_index_root_id: Some(routing_root_id),
+        manifest_page_ids: Vec::new(),
+        segments: vec![crate::history::HistorySegmentReference {
+            block_id: source_id,
+            payload_index_block_id: Some(BlockId([0x78; 32])),
+            first_sequence: 1,
+            last_sequence: 1,
+            parent_hash: [0; 32],
+            terminal_hash: [0; 32],
+        }],
+    };
+    reopened
+        .install_history_payload_catalog(&history_manifest, Some(routing_root))
+        .unwrap();
+    assert_eq!(reopened.get(probes[9]).unwrap(), expected_9);
+}

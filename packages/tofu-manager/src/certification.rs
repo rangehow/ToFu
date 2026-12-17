@@ -159,14 +159,14 @@ pub fn build_source_identity(binary: &Path) -> Result<String, String> {
 /// Verify one record against its own bytes (`read_record`); `Err` says why it does not certify.
 pub fn read_record(directory: &Path) -> Result<CertificationRecord, String> {
     let file = directory.join(RECORD_FILE);
-    let text = match fs::read_to_string(&file) {
-        Ok(text) => text,
+    let bytes = match crate::json::read_regular_nofollow_bounded(&file, child::MAX_LOG_BYTES) {
+        Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Err(format!("it has no {RECORD_FILE}"))
         }
         Err(error) => return Err(format!("its {RECORD_FILE} is unreadable: {error}")),
     };
-    let document: Value = serde_json::from_str(&text)
+    let document: Value = serde_json::from_slice(&bytes)
         .map_err(|error| format!("its {RECORD_FILE} is unreadable: {error}"))?;
     let Some(document) = document
         .as_object()
@@ -324,8 +324,12 @@ pub fn record_for_binary(
     record_directories(root, Some(contract))
         .into_iter()
         .find_map(|directory| {
-            let text = fs::read_to_string(directory.join(RECORD_FILE)).ok()?;
-            let document: Value = serde_json::from_str(&text).ok()?;
+            let bytes = crate::json::read_regular_nofollow_bounded(
+                &directory.join(RECORD_FILE),
+                child::MAX_LOG_BYTES,
+            )
+            .ok()?;
+            let document: Value = serde_json::from_slice(&bytes).ok()?;
             if document.get("binary_sha256").and_then(Value::as_str) != Some(binary_sha256) {
                 return None;
             }
@@ -480,6 +484,53 @@ mod tests {
             missing,
             "no certification record exists for it with storage contract dddddddddddd"
         );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn read_record_and_record_for_binary_reject_symlink_and_oversized_and_preserve_missing() {
+        let (root, directory) = fixture("hardening", SOURCE);
+        let record_path = directory.join(RECORD_FILE);
+        let original = fs::read(&record_path).unwrap();
+        let binary_sha = sha256_file(&directory.join(BINARY_NAME)).unwrap();
+
+        // Missing certification.json preserves exact NotFound message.
+        fs::remove_file(&record_path).unwrap();
+        assert_eq!(
+            read_record(&directory).unwrap_err(),
+            format!("it has no {RECORD_FILE}")
+        );
+        assert!(record_for_binary(&root, &binary_sha, CONTRACT).is_none());
+
+        // Symlinked certification.json is rejected by both readers.
+        let relocated = root.join("outside-cert.json");
+        fs::write(&relocated, &original).unwrap();
+        std::os::unix::fs::symlink(&relocated, &record_path).unwrap();
+        let symlink_err = read_record(&directory).unwrap_err();
+        assert!(
+            symlink_err.starts_with(&format!("its {RECORD_FILE} is unreadable: ")),
+            "{symlink_err}"
+        );
+        assert!(record_for_binary(&root, &binary_sha, CONTRACT).is_none());
+        fs::remove_file(&record_path).unwrap();
+
+        // Oversized (> MAX_LOG_BYTES) valid JSON is rejected by both readers.
+        let mut oversized = vec![b' '; (child::MAX_LOG_BYTES as usize) + 1 - original.len()];
+        oversized.extend_from_slice(&original);
+        fs::write(&record_path, &oversized).unwrap();
+        let size_err = read_record(&directory).unwrap_err();
+        assert!(
+            size_err.starts_with(&format!("its {RECORD_FILE} is unreadable: "))
+                && size_err.contains("exceeds maximum size"),
+            "{size_err}"
+        );
+        assert!(record_for_binary(&root, &binary_sha, CONTRACT).is_none());
+
+        // Normal file still succeeds.
+        fs::write(&record_path, &original).unwrap();
+        assert!(read_record(&directory).is_ok());
+        assert!(record_for_binary(&root, &binary_sha, CONTRACT).is_some());
+
         let _ = fs::remove_dir_all(root);
     }
 }

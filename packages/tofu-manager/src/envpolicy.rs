@@ -6,11 +6,11 @@
 //! [`crate::resource_policy`].
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::Write;
 use std::net::SocketAddr;
 #[cfg(unix)]
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::SystemTime;
@@ -86,7 +86,7 @@ fn invalidate_dotenv_cache(path: &Path) {
 /// Cached by exact file witness `(dev, ino, size, mtime)` so periodic 5s
 /// reconciliation ticks never re-open or re-parse an unchanged `.env`.
 pub fn read_dotenv(path: &Path) -> Result<Env, String> {
-    let metadata = match std::fs::metadata(path) {
+    let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             invalidate_dotenv_cache(path);
@@ -94,14 +94,25 @@ pub fn read_dotenv(path: &Path) -> Result<Env, String> {
         }
         Err(error) => return Err(error.to_string()),
     };
+    if metadata.file_type().is_symlink() {
+        invalidate_dotenv_cache(path);
+        return Err(format!(
+            "{}: refusing to read symlinked .env",
+            path.display()
+        ));
+    }
+    if !metadata.file_type().is_file() {
+        invalidate_dotenv_cache(path);
+        return Err(format!("{}: .env is not a regular file", path.display()));
+    }
     if metadata.len() > MAX_DOTENV_BYTES {
+        invalidate_dotenv_cache(path);
         return Err(format!(
             "{}: .env exceeds the {MAX_DOTENV_BYTES}-byte limit",
             path.display()
         ));
     }
-    let witness = dotenv_witness(&metadata);
-    if let Some(w) = witness {
+    if let Some(w) = dotenv_witness(&metadata) {
         let guard = dotenv_cache().lock().unwrap_or_else(|e| e.into_inner());
         if let Some((cached_witness, cached_env)) = guard.get(path) {
             if *cached_witness == w {
@@ -109,11 +120,29 @@ pub fn read_dotenv(path: &Path) -> Result<Env, String> {
             }
         }
     }
-    let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
+    let (bytes, _file, opened_metadata) =
+        match crate::json::read_regular_nofollow_bounded_file(path, MAX_DOTENV_BYTES) {
+            Ok(result) => result,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                invalidate_dotenv_cache(path);
+                return Ok(Env::new());
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
+                invalidate_dotenv_cache(path);
+                return Err(format!(
+                    "{}: .env exceeds the {MAX_DOTENV_BYTES}-byte limit",
+                    path.display()
+                ));
+            }
+            Err(error) => {
+                invalidate_dotenv_cache(path);
+                return Err(error.to_string());
+            }
+        };
     let text = String::from_utf8(bytes)
         .map_err(|_| format!("{}: .env must be valid UTF-8", path.display()))?;
     let parsed = parse_dotenv(&text);
-    if let Some(w) = witness {
+    if let Some(w) = dotenv_witness(&opened_metadata) {
         dotenv_cache()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -142,9 +171,6 @@ fn has_forbidden_dotenv_char(value: &str) -> bool {
 
 /// Exact port of `tofu_dotenv.update_dotenv_file`.
 pub fn update_dotenv_file(path: &Path, updates: &Env, remove: &[&str]) -> Result<(), String> {
-    if fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
-        return Err("Refusing to rewrite a symlinked .env".into());
-    }
     for (name, value) in updates {
         if !valid_name(name)
             || has_forbidden_dotenv_char(value)
@@ -153,14 +179,18 @@ pub fn update_dotenv_file(path: &Path, updates: &Env, remove: &[&str]) -> Result
             return Err("Configuration value cannot round-trip through dotenv".into());
         }
     }
-    let raw = match fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-        Err(err) => return Err(err.to_string()),
-    };
-    if raw.len() as u64 > MAX_DOTENV_BYTES {
-        return Err(".env exceeds its size budget".into());
-    }
+    let (raw, existing_file) =
+        match crate::json::read_regular_nofollow_bounded_file(path, MAX_DOTENV_BYTES) {
+            Ok((bytes, file, _metadata)) => (bytes, Some(file)),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => (Vec::new(), None),
+            Err(err) if err.kind() == std::io::ErrorKind::InvalidData => {
+                return Err(".env exceeds its size budget".into());
+            }
+            Err(err) if crate::json::is_symlink_open_error(&err) => {
+                return Err("Refusing to rewrite a symlinked .env".into());
+            }
+            Err(err) => return Err(err.to_string()),
+        };
     let existing = String::from_utf8(raw.clone())
         .map_err(|_| format!("{}: .env must be valid UTF-8", path.display()))?;
     let mut keys: BTreeSet<&str> = updates.keys().map(String::as_str).collect();
@@ -188,26 +218,24 @@ pub fn update_dotenv_file(path: &Path, updates: &Env, remove: &[&str]) -> Result
     if encoded.len() as u64 > MAX_DOTENV_BYTES {
         return Err(".env exceeds its size budget".into());
     }
-    if encoded == raw && path.exists() {
-        #[cfg(unix)]
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|e| e.to_string())?;
-        return Ok(());
+    if encoded == raw {
+        if let Some(file) = existing_file {
+            #[cfg(unix)]
+            file.set_permissions(fs::Permissions::from_mode(0o600))
+                .map_err(|e| e.to_string())?;
+            #[cfg(not(unix))]
+            let _ = file;
+            return Ok(());
+        }
     }
+    drop(existing_file);
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let temporary = parent.join(format!(
-        ".env-{}-{}.tmp",
-        std::process::id(),
-        (crate::timing::now() * 1e6) as u64
-    ));
+    let (mut file, temporary) =
+        crate::json::create_unique_temp_file(parent, "env", 0o600).map_err(|e| e.to_string())?;
     let write_res = (|| -> std::io::Result<()> {
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        options.mode(0o600);
-        let mut file = options.open(&temporary)?;
         file.write_all(&encoded)?;
         file.flush()?;
         file.sync_all()?;
@@ -628,5 +656,136 @@ mod tests {
         assert_eq!(sanitize_path(None, &empty_env), None);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    fn make_fifo(path: &Path) {
+        let status = std::process::Command::new("mkfifo")
+            .arg(path)
+            .status()
+            .expect("spawn mkfifo");
+        assert!(status.success(), "mkfifo failed: {status}");
+    }
+
+    #[cfg(unix)]
+    fn run_without_blocking<T, F>(fifo: &Path, work: F) -> T
+    where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+    {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let _ = tx.send(work());
+        });
+        match rx.recv_timeout(std::time::Duration::from_secs(2)) {
+            Ok(value) => {
+                let _ = handle.join();
+                value
+            }
+            Err(err) => {
+                let _ = std::fs::OpenOptions::new().write(true).open(fifo);
+                let _ = handle.join();
+                panic!("operation blocked on FIFO {}: {err}", fifo.display());
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_and_update_dotenv_reject_symlink_fifo_oversized_and_cached_symlink_swap() {
+        let dir =
+            std::env::temp_dir().join(format!("tofu-dotenv-hardening-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Cache miss on symlink is rejected.
+        let secret = dir.join("secret.env");
+        fs::write(&secret, "SECRET=top\n").unwrap();
+        let link = dir.join("link.env");
+        std::os::unix::fs::symlink(&secret, &link).unwrap();
+        assert!(read_dotenv(&link).is_err());
+
+        // update_dotenv_file rejects symlink without modifying target.
+        let mut updates = Env::new();
+        updates.insert("A".into(), "1".into());
+        assert_eq!(
+            update_dotenv_file(&link, &updates, &[]).unwrap_err(),
+            "Refusing to rewrite a symlinked .env"
+        );
+        assert_eq!(fs::read_to_string(&secret).unwrap(), "SECRET=top\n");
+
+        // Cache hit fast path rejects a cached file moved aside and replaced with a symlink
+        // pointing at the exact same inode.
+        let cached = dir.join("cached.env");
+        let relocated = dir.join("relocated.env");
+        fs::write(&cached, "PORT=15000\n").unwrap();
+        assert_eq!(
+            read_dotenv(&cached)
+                .unwrap()
+                .get("PORT")
+                .map(String::as_str),
+            Some("15000")
+        );
+        fs::rename(&cached, &relocated).unwrap();
+        std::os::unix::fs::symlink(&relocated, &cached).unwrap();
+        assert!(read_dotenv(&cached).is_err());
+        assert!(!dotenv_cache().lock().unwrap().contains_key(&cached));
+
+        // FIFO is rejected without blocking for both read and update.
+        let fifo = dir.join("pipe.env");
+        make_fifo(&fifo);
+        let fifo_read = fifo.clone();
+        assert!(run_without_blocking(&fifo, move || read_dotenv(&fifo_read)).is_err());
+        let fifo_update = fifo.clone();
+        assert!(run_without_blocking(&fifo, move || update_dotenv_file(
+            &fifo_update,
+            &Env::new(),
+            &[]
+        ))
+        .is_err());
+
+        // Directory is rejected for both read and update.
+        let subdir = dir.join("dir.env");
+        fs::create_dir(&subdir).unwrap();
+        assert!(read_dotenv(&subdir).is_err());
+        assert!(update_dotenv_file(&subdir, &Env::new(), &[]).is_err());
+
+        // Oversized (> MAX_DOTENV_BYTES) is rejected; exact limit is readable.
+        let oversized = dir.join("big.env");
+        let mut big = vec![b'#'; MAX_DOTENV_BYTES as usize];
+        big.push(b'\n');
+        fs::write(&oversized, &big).unwrap();
+        assert!(read_dotenv(&oversized).unwrap_err().contains("limit"));
+        assert_eq!(
+            update_dotenv_file(&oversized, &updates, &[]).unwrap_err(),
+            ".env exceeds its size budget"
+        );
+
+        let exact = dir.join("exact.env");
+        let mut exact_bytes = b"OK=yes\n".to_vec();
+        exact_bytes.resize(MAX_DOTENV_BYTES as usize, b' ');
+        fs::write(&exact, &exact_bytes).unwrap();
+        assert_eq!(
+            read_dotenv(&exact).unwrap().get("OK").map(String::as_str),
+            Some("yes")
+        );
+
+        // Normal update and no-op update tightening mode to 0o600.
+        let normal = dir.join("normal.env");
+        assert!(read_dotenv(&normal).unwrap().is_empty());
+        update_dotenv_file(&normal, &updates, &[]).unwrap();
+        assert_eq!(fs::read_to_string(&normal).unwrap(), "A=1\n");
+        assert_eq!(
+            fs::symlink_metadata(&normal).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        fs::set_permissions(&normal, fs::Permissions::from_mode(0o644)).unwrap();
+        update_dotenv_file(&normal, &updates, &[]).unwrap();
+        assert_eq!(
+            fs::symlink_metadata(&normal).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

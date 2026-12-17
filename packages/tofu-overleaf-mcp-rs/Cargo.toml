@@ -30,5 +30,8 @@ tokio = { workspace = true, features = ["rt-multi-thread", "macros", "process", 
 url.workspace = true
 uuid = { workspace = true, features = ["v4"] }
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
 [lints]
 workspace = true

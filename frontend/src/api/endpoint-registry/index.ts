@@ -9,9 +9,9 @@ import { createFoldersEndpoints } from './folders';
 import { createUsersEndpoints } from './users';
 import { createConversationsEndpoints } from './conversations';
 import { createActivityEndpoints } from './activity';
-import { createClientErrorEndpoints } from './client-error';
-import { createArtifactsEndpoints } from './artifacts';
-import { createMotionEndpoints } from './motion';
+import type { createClientErrorEndpoints } from './client-error';
+import type { createArtifactsEndpoints } from './artifacts';
+import type { createMotionEndpoints } from './motion';
 import type { createTranslateEndpoints } from './translate';
 import type { createChatEndpoints } from './chat';
 import type { createHealthEndpoints } from './health';
@@ -83,11 +83,6 @@ export function createEndpointRegistry(transport: ApiTransport, readLanguage: ()
     users: createUsersEndpoints(ports),
     conversations: createConversationsEndpoints(ports),
     activity: createActivityEndpoints(ports),
-    // Kept eager: artifacts.js fires Api.clientError.report() without .catch(),
-    // relying on onError: 'null' never rejecting when offline.
-    clientError: createClientErrorEndpoints(ports),
-    artifacts: createArtifactsEndpoints(ports),
-    motion: createMotionEndpoints(ports),
   };
 
   registry.tasks = createLazyAsyncDomain(registry, ports, 'tasks', () => import('./tasks').then(m => m.createTasksEndpoints));
@@ -102,6 +97,42 @@ export function createEndpointRegistry(transport: ApiTransport, readLanguage: ()
   );
   registry.health = createLazyAsyncDomain(registry, ports, 'health', () => import('./health').then(m => m.createHealthEndpoints));
   registry.clientCrash = createLazyAsyncDomain(registry, ports, 'clientCrash', () => import('./client-crash').then(m => m.createClientCrashEndpoints));
+  registry.clientError = createLazyAsyncDomain(registry, ports, 'clientError', () => import('./client-error').then(m => m.createClientErrorEndpoints));
+  // Preserve synchronous URL builders before ./artifacts loads.
+  registry.artifacts = createLazyAsyncDomain(
+    registry,
+    ports,
+    'artifacts',
+    () => import('./artifacts').then(m => m.createArtifactsEndpoints),
+    {
+      rawUrl: (id: string) => ports._resolve(`/api/artifacts/${encodeURIComponent(id)}/raw`),
+      viewUrl: (id: string) => ports._resolve(`/api/artifacts/${encodeURIComponent(id)}/view`),
+      downloadUrl: (id: string) => ports._resolve(`/api/artifacts/${encodeURIComponent(id)}/download`),
+      exportPdfUrl: (id: string) => ports._resolve(`/api/artifacts/${encodeURIComponent(id)}/export?format=pdf`),
+    },
+  );
+  // Preserve synchronous URL builders before ./motion loads.
+  registry.motion = createLazyAsyncDomain(
+    registry,
+    ports,
+    'motion',
+    () => import('./motion').then(m => m.createMotionEndpoints),
+    {
+      fileUrl: (taskId: string, part: string) =>
+        ports._resolve(`/api/v4/motion/videos/${encodeURIComponent(taskId)}/file` +
+          (part ? '?part=' + encodeURIComponent(part) : '')),
+      sceneFileUrl: (taskId: string, sceneId: string) =>
+        ports._resolve(`/api/v4/motion/videos/${encodeURIComponent(taskId)}/scenes/${encodeURIComponent(sceneId)}/file`),
+      cinemaFileUrl: (convId: string, filePath: string) =>
+        ports._resolve(`/api/v4/motion/cinema/file?conv_id=${encodeURIComponent(convId)}&path=${encodeURIComponent(filePath)}`),
+      cinemaSlidesPageHtmlUrl: (convId: string, filePath: string, page: number, rev?: number) =>
+        ports._resolve(
+          `/api/v4/slides/page-html?conv_id=${encodeURIComponent(convId)}`
+          + `&path=${encodeURIComponent(filePath)}&page=${encodeURIComponent(String(page))}`
+          + (rev ? `&v=${encodeURIComponent(String(rev))}` : ''),
+        ),
+    },
+  );
   registry.network = createLazyAsyncDomain(registry, ports, 'network', () => import('./network').then(m => m.createNetworkEndpoints));
   registry.serverConfig = createLazyAsyncDomain(registry, ports, 'serverConfig', () => import('./server-config').then(m => m.createServerConfigEndpoints));
   registry.features = createLazyAsyncDomain(registry, ports, 'features', () => import('./features').then(m => m.createFeaturesEndpoints));

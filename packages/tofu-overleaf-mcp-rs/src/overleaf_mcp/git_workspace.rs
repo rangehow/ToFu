@@ -6,9 +6,25 @@ use crate::overleaf_mcp::contract::{file_limit, write_err};
 use crate::overleaf_mcp::json_schema::{as_schema_f64, as_strict_i64, as_strict_u64};
 use base64::Engine as _;
 use serde_json::{json, Value};
-use std::fs::{self, File};
-use std::io::Write;
+use std::fs;
+use std::io::Read;
 use std::path::Path;
+
+const MAX_OWNER_MARKER_BYTES: u64 = 1024;
+
+fn read_owner_marker(path: &Path) -> std::io::Result<Vec<u8>> {
+    let file = crate::open_regular_file(path)?;
+    let mut bytes = Vec::new();
+    file.take(MAX_OWNER_MARKER_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_OWNER_MARKER_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "owner marker exceeds maximum size",
+        ));
+    }
+    Ok(bytes)
+}
 
 pub fn git_workspace_validate_alive_record(payload: &Value) -> RpcResult<Value> {
     let value = payload.get("value").unwrap_or(&Value::Null);
@@ -42,12 +58,12 @@ pub fn git_workspace_update_marker(payload: &Value) -> RpcResult<Value> {
             let value = json!({ "schema": 1, "parent": parent });
             let encoded = serde_json::to_string(&value)
                 .map_err(|e| RpcError::value_error(format!("serialize marker failed: {e}")))?;
-            fs::write(&marker, encoded)
+            crate::write_file_atomic_private(&marker, encoded.as_bytes())
                 .map_err(|e| RpcError::os_error(format!("write marker failed: {e}")))?;
             Ok(json!({ "ok": true }))
         }
         "worker" | "retire" => {
-            let bytes = fs::read(&marker)
+            let bytes = read_owner_marker(&marker)
                 .map_err(|e| RpcError::os_error(format!("read marker failed: {e}")))?;
             let mut value: Value = serde_json::from_slice(&bytes)
                 .map_err(|e| RpcError::value_error(format!("parse marker failed: {e}")))?;
@@ -63,10 +79,7 @@ pub fn git_workspace_update_marker(payload: &Value) -> RpcResult<Value> {
             }
             let encoded = serde_json::to_string(&value)
                 .map_err(|e| RpcError::value_error(format!("serialize marker failed: {e}")))?;
-            let replacement = root.join("owner.next");
-            fs::write(&replacement, encoded)
-                .map_err(|e| RpcError::os_error(format!("write marker.next failed: {e}")))?;
-            fs::rename(&replacement, &marker)
+            crate::write_file_atomic_private(&marker, encoded.as_bytes())
                 .map_err(|e| RpcError::os_error(format!("replace marker failed: {e}")))?;
             Ok(json!({ "ok": true }))
         }
@@ -102,13 +115,7 @@ pub fn git_workspace_plan_sweep(payload: &Value) -> RpcResult<Value> {
         }
         let path = entry.path();
         let marker = path.join("owner.json");
-        let Ok(lmeta) = fs::symlink_metadata(&marker) else {
-            continue;
-        };
-        if lmeta.file_type().is_symlink() || lmeta.len() > 1024 {
-            continue;
-        }
-        let Ok(raw) = fs::read(&marker) else {
+        let Ok(raw) = read_owner_marker(&marker) else {
             continue;
         };
         let Ok(value) = serde_json::from_slice::<Value>(&raw) else {
@@ -156,14 +163,12 @@ pub fn git_worker_write_result(payload: &Value) -> RpcResult<Value> {
         .and_then(as_strict_u64)
         .unwrap_or_else(|| file_limit("overleaf_git_response_bytes")) as usize;
 
-    let mut file = File::create(path)
-        .map_err(|e| RpcError::os_error(format!("open result file failed: {e}")))?;
     let encoded = serde_json::to_vec(value)
         .map_err(|e| RpcError::value_error(format!("encode result failed: {e}")))?;
     if encoded.len() > maximum {
         return Err(write_err("git_response_limit"));
     }
-    file.write_all(&encoded)
+    crate::write_file_atomic_private(Path::new(path), &encoded)
         .map_err(|e| RpcError::os_error(format!("write result failed: {e}")))?;
     Ok(json!({ "bytes": encoded.len() }))
 }
@@ -419,5 +424,229 @@ mod tests {
             }
             Guard(path)
         }
+    }
+
+    fn fresh_temp_dir(label: &str) -> (std::path::PathBuf, impl Drop) {
+        struct Guard(std::path::PathBuf);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "tofu-overleaf-ws-{label}-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        (dir.clone(), Guard(dir))
+    }
+
+    #[test]
+    fn worker_write_result_over_limit_leaves_no_file_and_preserves_existing() {
+        let (dir, _guard) = fresh_temp_dir("limit");
+        let missing = dir.join("missing.json");
+        let err = git_worker_write_result(&json!({
+            "path": missing.to_string_lossy(),
+            "value": {"blob": "x".repeat(64)},
+            "maximum": 16
+        }))
+        .unwrap_err();
+        assert_eq!(err.error_type, "WriteError");
+        assert_eq!(err.message, "git_response_limit");
+        assert!(fs::symlink_metadata(&missing).is_err());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+
+        let existing = dir.join("existing.json");
+        fs::write(&existing, br#"{"keep":1}"#).unwrap();
+        let err = git_worker_write_result(&json!({
+            "path": existing.to_string_lossy(),
+            "value": {"blob": "x".repeat(64)},
+            "maximum": 16
+        }))
+        .unwrap_err();
+        assert_eq!(err.error_type, "WriteError");
+        assert_eq!(err.message, "git_response_limit");
+        assert_eq!(fs::read(&existing).unwrap(), br#"{"keep":1}"#);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+
+        let ok = git_worker_write_result(&json!({
+            "path": existing.to_string_lossy(),
+            "value": {"ok": true},
+            "maximum": 64
+        }))
+        .unwrap();
+        assert_eq!(ok["bytes"], json!(11));
+        assert_eq!(fs::read(&existing).unwrap(), br#"{"ok":true}"#);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+
+        // Failed rename onto an existing directory cleans up its temporary sibling.
+        let as_dir = dir.join("occupied-dir");
+        fs::create_dir(&as_dir).unwrap();
+        let dir_err = git_worker_write_result(&json!({
+            "path": as_dir.to_string_lossy(),
+            "value": {"ok": true},
+            "maximum": 64
+        }));
+        assert!(dir_err.is_err());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workspace_marker_and_result_harden_symlinks_fifos_bounds_and_modes() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let mode_of = |p: &Path| fs::symlink_metadata(p).unwrap().permissions().mode() & 0o777;
+        let base_marker = r#"{"schema":1,"parent":{"pid":1,"created":1.0}}"#;
+        let padded_marker =
+            |len: usize| format!("{base_marker}{}", " ".repeat(len - base_marker.len()));
+
+        let (dir, _guard) = fresh_temp_dir("hardening");
+        let victim = dir.join("victim.json");
+        fs::write(&victim, base_marker).unwrap();
+
+        // create replaces a pre-planted symlink without following it, producing a 0o600 file.
+        let job_create = dir.join("job-create");
+        fs::create_dir(&job_create).unwrap();
+        let create_marker = job_create.join("owner.json");
+        symlink(&victim, &create_marker).unwrap();
+        git_workspace_update_marker(&json!({
+            "root": job_create.to_string_lossy(),
+            "mode": "create",
+            "parent": {"pid": 9, "created": 2.0}
+        }))
+        .unwrap();
+        assert_eq!(fs::read_to_string(&victim).unwrap(), base_marker);
+        assert!(!fs::symlink_metadata(&create_marker)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(mode_of(&create_marker), 0o600);
+        assert_eq!(fs::read_dir(&job_create).unwrap().count(), 1);
+
+        // worker and retire ignore a pre-planted symlink at fixed owner.next and keep mode 0o600.
+        let next_victim = dir.join("next-victim.json");
+        fs::write(&next_victim, "SENTINEL").unwrap();
+        symlink(&next_victim, job_create.join("owner.next")).unwrap();
+        git_workspace_update_marker(&json!({
+            "root": job_create.to_string_lossy(),
+            "mode": "worker",
+            "worker": {"pid": 10, "created": 3.0}
+        }))
+        .unwrap();
+        assert_eq!(fs::read_to_string(&next_victim).unwrap(), "SENTINEL");
+        assert_eq!(mode_of(&create_marker), 0o600);
+        assert_eq!(fs::read_dir(&job_create).unwrap().count(), 2);
+
+        git_workspace_update_marker(&json!({
+            "root": job_create.to_string_lossy(),
+            "mode": "retire"
+        }))
+        .unwrap();
+        assert_eq!(fs::read_to_string(&next_victim).unwrap(), "SENTINEL");
+        assert_eq!(mode_of(&create_marker), 0o600);
+        assert_eq!(fs::read_dir(&job_create).unwrap().count(), 2);
+
+        // worker and retire reject symlink, FIFO, and 1025-byte owner markers.
+        let job_sym = dir.join("job-sym");
+        fs::create_dir(&job_sym).unwrap();
+        symlink(&victim, job_sym.join("owner.json")).unwrap();
+        for mode in ["worker", "retire"] {
+            assert!(git_workspace_update_marker(&json!({
+                "root": job_sym.to_string_lossy(),
+                "mode": mode,
+                "worker": {"pid": 11, "created": 4.0}
+            }))
+            .is_err());
+        }
+        assert_eq!(fs::read_to_string(&victim).unwrap(), base_marker);
+
+        let job_fifo = dir.join("job-fifo");
+        fs::create_dir(&job_fifo).unwrap();
+        crate::tests::make_fifo(&job_fifo.join("owner.json"));
+        for mode in ["worker", "retire"] {
+            let root_str = job_fifo.to_string_lossy().into_owned();
+            let res = crate::tests::run_nonblocking(mode, move || {
+                git_workspace_update_marker(&json!({
+                    "root": root_str,
+                    "mode": mode,
+                    "worker": {"pid": 12, "created": 5.0}
+                }))
+            });
+            assert!(res.is_err(), "{mode} must reject FIFO owner marker");
+        }
+
+        let job_big = dir.join("job-big");
+        fs::create_dir(&job_big).unwrap();
+        fs::write(job_big.join("owner.json"), padded_marker(1025)).unwrap();
+        for mode in ["worker", "retire"] {
+            assert!(git_workspace_update_marker(&json!({
+                "root": job_big.to_string_lossy(),
+                "mode": mode,
+                "worker": {"pid": 13, "created": 6.0}
+            }))
+            .is_err());
+        }
+
+        let job_exact = dir.join("job-exact");
+        fs::create_dir(&job_exact).unwrap();
+        fs::write(job_exact.join("owner.json"), padded_marker(1024)).unwrap();
+
+        // plan_sweep includes only valid markers <= 1024 bytes and never blocks on FIFO.
+        let sweep_root = dir.to_string_lossy().into_owned();
+        let plan = crate::tests::run_nonblocking("plan_sweep", move || {
+            git_workspace_plan_sweep(&json!({"root": sweep_root}))
+        })
+        .unwrap();
+        let mut paths: Vec<String> = plan["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["path"].as_str().unwrap().to_owned())
+            .collect();
+        paths.sort();
+        let mut expected = vec![
+            job_create.to_string_lossy().into_owned(),
+            job_exact.to_string_lossy().into_owned(),
+        ];
+        expected.sort();
+        assert_eq!(paths, expected);
+
+        // Exactly 1024 bytes is also accepted by worker update.
+        git_workspace_update_marker(&json!({
+            "root": job_exact.to_string_lossy(),
+            "mode": "worker",
+            "worker": {"pid": 14, "created": 7.0}
+        }))
+        .unwrap();
+        assert_eq!(mode_of(&job_exact.join("owner.json")), 0o600);
+
+        // git_worker_write_result writes 0o600 and does not follow symlinks.
+        let res_dir = dir.join("results");
+        fs::create_dir(&res_dir).unwrap();
+        let fresh_res = res_dir.join("out.json");
+        git_worker_write_result(&json!({
+            "path": fresh_res.to_string_lossy(),
+            "value": {"ok": true},
+            "maximum": 64
+        }))
+        .unwrap();
+        assert_eq!(mode_of(&fresh_res), 0o600);
+        assert_eq!(fs::read_dir(&res_dir).unwrap().count(), 1);
+
+        let sym_res = res_dir.join("sym.json");
+        symlink(&next_victim, &sym_res).unwrap();
+        git_worker_write_result(&json!({
+            "path": sym_res.to_string_lossy(),
+            "value": {"ok": true},
+            "maximum": 64
+        }))
+        .unwrap();
+        assert_eq!(fs::read_to_string(&next_victim).unwrap(), "SENTINEL");
+        assert!(!fs::symlink_metadata(&sym_res)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(mode_of(&sym_res), 0o600);
     }
 }

@@ -98,6 +98,9 @@ SQL conversation clones and portable imports use the same Turn projection
 normalizer as reads. A live clone first freezes tool and trace status on its
 own copy. Sharing the normalizer preserves historical author origins and
 stable segment IDs when the wire rules change.
+The SQL and core projectors read the Turn origin, initiator and forwarded
+field lists from `tofu_contracts::turn_steer`. TofuDB uses the same origin
+and forwarded fields, including question, instruction and steer references.
 
 ## Paged Turn storage
 

@@ -6,6 +6,7 @@
 use regex::Regex;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use tofu_contracts::turn_steer::{ORIGIN_FORWARDED_FIELDS, VALID_ORIGIN_FIELDS, VALID_ORIGIN_INITIATORS};
 
 use super::core::{text, text_or, value_in, Obj};
 use crate::error::OpResult;
@@ -95,8 +96,6 @@ fn positive_int(value: &Value) -> Option<i64> {
     }
 }
 
-const VALID_INITIATORS: &[&str] =
-    &["autopilot", "brain", "channel", "human", "operator", "peer", "proactive", "swarm", "timer"];
 const CHANNEL_ORIGIN_FIELDS: &[&str] = &["channel", "thread", "eventIds", "title"];
 const BRAIN_FIELDS: &[&str] =
     &["epicId", "epicTitle", "originatorConv", "originatorTitle", "route", "method", "answered"];
@@ -112,20 +111,6 @@ const TRANSLATION_FIELDS: &[&str] = &[
     "sendFailure",
     "skippedReason",
 ];
-const ORIGIN_FIELDS: &[&str] = &[
-    "blockId",
-    "initiator",
-    "sourceConversationId",
-    "peerHuman",
-    "brain",
-    "autopilotRunId",
-    "boardTaskId",
-    "scheduledTaskId",
-    "channel",
-    "forwardedFrom",
-];
-const FORWARDED_FROM_FIELDS: &[&str] =
-    &["conversationId", "turnId", "steerId", "instructionId", "questionId", "question", "excerpt"];
 const COMPACTION_FIELDS: &[&str] = &[
     "blockId",
     "archiveId",
@@ -237,11 +222,11 @@ pub const PUBLIC_PROJECTION_FIELDS: &[&str] = &[
 
 fn legacy_initiator(projection: &Obj) -> OpResult<String> {
     let declared = get(projection, "_initiator");
-    if value_in(declared, VALID_INITIATORS)? {
+    if value_in(declared, &VALID_ORIGIN_INITIATORS)? {
         return Ok(python_str(declared));
     }
     let top_level = get(projection, "initiator");
-    if value_in(top_level, VALID_INITIATORS)? {
+    if value_in(top_level, &VALID_ORIGIN_INITIATORS)? {
         return Ok(python_str(top_level));
     }
     let flag = |key: &str| truthy(get(projection, key));
@@ -268,7 +253,7 @@ fn legacy_initiator(projection: &Obj) -> OpResult<String> {
 }
 
 fn normalize_origin(projection: &Obj) -> OpResult<Option<Obj>> {
-    let mut origin = copy_named(get(projection, "origin"), ORIGIN_FIELDS);
+    let mut origin = copy_named(get(projection, "origin"), &VALID_ORIGIN_FIELDS);
     let mut brain = copy_named(get(&origin, "brain"), BRAIN_FIELDS);
     let legacy_brain = copy_named(get(projection, "_brainEpic"), BRAIN_FIELDS);
     for (key, value) in legacy_brain {
@@ -301,7 +286,7 @@ fn normalize_origin(projection: &Obj) -> OpResult<Option<Obj>> {
     } else {
         origin.shift_remove("channel");
     }
-    let forwarded = copy_named(&origin.shift_remove("forwardedFrom").unwrap_or(Value::Null), FORWARDED_FROM_FIELDS);
+    let forwarded = copy_named(&origin.shift_remove("forwardedFrom").unwrap_or(Value::Null), &ORIGIN_FORWARDED_FIELDS);
     if forwarded.values().all(|value| matches!(value, Value::String(text) if !text.is_empty()))
         && forwarded.contains_key("conversationId")
         && forwarded.contains_key("turnId")
@@ -309,7 +294,7 @@ fn normalize_origin(projection: &Obj) -> OpResult<Option<Obj>> {
         origin.insert("forwardedFrom".into(), Value::Object(forwarded));
     }
     let declared = get(&origin, "initiator").clone();
-    let initiator = if value_in(&declared, VALID_INITIATORS)? {
+    let initiator = if value_in(&declared, &VALID_ORIGIN_INITIATORS)? {
         python_str(&declared)
     } else if declared.as_str().is_some_and(|raw| !raw.trim().is_empty()) {
         tofu_contracts::turn_steer::normalize_origin_initiator(declared.as_str().unwrap_or("")).to_owned()
@@ -334,7 +319,7 @@ fn normalize_origin(projection: &Obj) -> OpResult<Option<Obj>> {
     ]
     .iter()
     .any(|key| !get(projection, key).is_null())
-        || value_in(get(projection, "initiator"), VALID_INITIATORS)?;
+        || value_in(get(projection, "initiator"), &VALID_ORIGIN_INITIATORS)?;
     if initiator == "human" && origin.is_empty() && !has_legacy_origin {
         return Ok(None);
     }
@@ -1448,6 +1433,8 @@ mod forwarded_fields_tests {
                 "forwardedFrom": {
                     "conversationId": "router",
                     "turnId": "turn-1",
+                    "steerId": "steer-1",
+                    "instructionId": "instruction-1",
                     "questionId": "hg_abc123",
                     "question": "Which provider?",
                     "excerpt": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
@@ -1458,6 +1445,8 @@ mod forwarded_fields_tests {
         let normalized =
             normalize_origin(projection.as_object().expect("projection object")).expect("normalizes").expect("origin");
         let forwarded = normalized.get("forwardedFrom").and_then(Value::as_object).expect("forwardedFrom");
+        assert_eq!(forwarded["steerId"], "steer-1");
+        assert_eq!(forwarded["instructionId"], "instruction-1");
         assert_eq!(forwarded.get("questionId"), Some(&json!("hg_abc123")));
         assert_eq!(forwarded.get("question"), Some(&json!("Which provider?")));
         assert!(forwarded.contains_key("excerpt"));

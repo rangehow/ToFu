@@ -40,6 +40,13 @@ hands the API/resident executor an authenticated connection document. A
 distributed PostgreSQL deployment uses an external connection document and
 `tofu-sql-authority pg-migrate` for schema setup.
 
+The client and manager preflight use the same connection document parser.
+An omitted host defaults to loopback, and a legacy TofuDB document may omit
+the backend and use the configured owner when both owner fields are absent.
+Declared host and backend values must be strings. Declared owner IDs must be
+positive integers. When a document includes both spellings of an owner or
+tenant field, their values must agree.
+
 ## Settings database panel
 
 Settings → Database reads the selected backend, readiness, migration state and

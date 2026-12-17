@@ -683,6 +683,14 @@ mod tests {
         for (document, expected) in [
             (None, "failed reading storage config"),
             (Some("{".into()), "invalid storage config JSON"),
+            (
+                Some(json!({"port": port, "ownerId": "1", "token": "a".repeat(32)}).to_string()),
+                "requires positive owner_user_id/ownerId",
+            ),
+            (
+                Some(json!({"port": port, "ownerId": 1, "tenant_id": 2, "tenantId": 3, "token": "a".repeat(32)}).to_string()),
+                "tenant fields disagree",
+            ),
             (Some(other_owner.to_string()), "owner does not match"),
             (
                 Some(short_token.to_string()),

@@ -56,6 +56,7 @@ describe('studio commercial admin console', () => {
 
     let currentOverview = sampleOverview(false, []);
     const ports: StudioConsolePorts = {
+      fulfill: vi.fn(),
       overview: vi.fn(async () => currentOverview),
       initKey: vi.fn(async () => {
         currentOverview = sampleOverview(true, []);
@@ -125,7 +126,7 @@ describe('merchant fulfillment', () => {
     document.body.replaceChildren(root);
     const mint = vi.fn().mockResolvedValue({ minted: [sampleRecord()] });
     const overview = vi.fn(async () => sampleOverview(true));
-    const ctrl = mountStudioAdminConsole(root, { overview, mint, initKey: vi.fn(), revoke: vi.fn(), unrevoke: vi.fn() });
+    const ctrl = mountStudioAdminConsole(root, { overview, mint, fulfill: vi.fn(), initKey: vi.fn(), revoke: vi.fn(), unrevoke: vi.fn() });
     await ctrl.refresh();
     return { root, mint, overview, ctrl };
   }
@@ -185,5 +186,69 @@ describe('merchant fulfillment', () => {
     expect(kpis).toContain('3 / 1');
     expect(kpis).toContain('$99.00');
     expect(kpis).not.toContain('ARR');
+  });
+});
+
+describe('subscription operations', () => {
+  const paid: IssuedLicenseRecord = {
+    ...sampleRecord(), payment: {currency: 'CNY',amount_minor:19900}, payment_source:'afdian',
+  };
+  async function ops(issued: IssuedLicenseRecord[]) {
+    const root = document.createElement('div');
+    document.body.replaceChildren(root);
+    const overview = vi.fn(async () => ({...sampleOverview(true, issued),as_of: 1_700_000_100}));
+    const mint = vi.fn(async () => ({minted: [paid], key_id:'kid',public_key_b64:'pub'}));
+    const fulfill = vi.fn(async (_id: string, action: 'delivered'|'refunded') =>
+      ({...sampleOverview(true, [{...paid,delivered_at: 1_700_000_110,
+        ...(action === 'refunded' ? {refunded_at:1_700_000_120,revoked:true}: {})}]),as_of:1_700_000_120}));
+    const ctrl = mountStudioAdminConsole(root, { overview, mint, fulfill, initKey:vi.fn(), revoke:vi.fn(), unrevoke:vi.fn() });
+    await ctrl.refresh();
+    const click=(selector:string)=>root.querySelector<HTMLButtonElement>(selector)!.click();
+    ctrl.openOrders();
+    expect(root.querySelector('[data-studio-subtab="orders"]')?.getAttribute('data-active')).toBe('true');
+    return {root,click,fulfill,mint};
+  }
+
+  it('keeps delivery separate from copying and requires confirmation for a settled refund',async()=>{
+    const {root, click, fulfill}=await ops([paid]);
+    expect(root.textContent).toContain('待发货');
+    expect(root.textContent).toContain('剩余 365 天');
+    expect(root.querySelector('tbody tr td:first-child strong')?.textContent).toBe(paid.order_ref);
+    expect(root.querySelector('tbody details')?.textContent).toContain(paid.license_id);
+    expect(fulfill).not.toHaveBeenCalled();
+    click('[data-order-action="delivered"]');
+    expect(fulfill).not.toHaveBeenCalled();
+    click('[data-confirm-order]');
+    await vi.waitFor(()=>expect(root.querySelector('[data-order-action="delivered"]')).toBeNull());
+    expect(fulfill).toHaveBeenCalledWith('lic_pro_1','delivered');
+    expect(root.textContent).toContain('已交付');
+    click('[data-order-action="refunded"]');
+    expect(root.textContent).toContain('不会划款');
+    expect(root.querySelector('.sc-notice--ok')).toBeNull();
+    click('[data-confirm-order]');
+    await vi.waitFor(()=>expect(root.querySelector('[data-order-action="refunded"]')).toBeNull());
+    expect(root.textContent).toContain('已退款');
+    expect(root.querySelector('[data-studio-revoke-id]')).toBeNull();
+    expect(root.querySelector('[data-order-renew]')).toBeNull();
+    expect(root.querySelector('tbody')?.textContent).not.toContain('复制码');
+  });
+
+  it('renews an expired order only against a new verified payment',async()=>{
+    const {root, click, mint}=await ops([{...paid,expires_at:1_700_000_010}]);
+    expect(root.textContent).toContain('已过期');
+    click('[data-order-renew]');
+    root.querySelector<HTMLInputElement>('[name="afdian_order"]')!.value='22222222';
+    click('[data-verify-afdian]');
+    await vi.waitFor(()=>expect(mint).toHaveBeenCalledWith({afdian_order:'22222222',renew_license_id:paid.license_id}));
+  });
+
+  it('surfaces all undelivered orders and excludes refunded or superseded licenses',async()=>{
+    const {root,click}=await ops([...Array.from({length:52},(_,i)=>({...paid,license_id:'order'+i})),
+      {...paid, license_id:'order53',renewed_from:'order51'},
+      {...paid, license_id:'order54',refunded_at:1_700_000_020,revoked:true}]);
+    click('[data-order-filter="pending"]');
+    expect(root.querySelectorAll('[data-order-action="delivered"]')).toHaveLength(52);
+    expect(root.querySelector('tbody')?.textContent).toContain('order53');
+    expect(root.querySelector('tbody')?.textContent).not.toContain('order54');
   });
 });

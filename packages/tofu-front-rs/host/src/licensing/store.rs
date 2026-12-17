@@ -104,7 +104,7 @@ struct CachedOwnerReport {
     revoked_stamp: FileStamp,
     has_stored_license: bool,
     evaluated_at: u64,
-    valid_through_unix: u64,
+    next_transition_unix: u64,
     report: EntitlementReport,
 }
 
@@ -344,7 +344,7 @@ impl LicenseStore {
         snapshot
     }
 
-    fn valid_through(report: &EntitlementReport) -> u64 {
+    fn next_transition(report: &EntitlementReport) -> u64 {
         match report.status {
             LicenseStatus::Active => report.expires_at.unwrap_or(u64::MAX),
             LicenseStatus::GracePeriod => report.grace_until.or(report.expires_at).unwrap_or(0),
@@ -376,7 +376,7 @@ impl LicenseStore {
                     && entry.revoked_stamp == cfg.revoked_stamp
                     && entry.evaluated_at <= now_unix
                     && entry.report.status != LicenseStatus::Malformed
-                    && now_unix <= entry.valid_through_unix
+                    && now_unix < entry.next_transition_unix
                 {
                     return Ok(OwnerLicenseSnapshot {
                         report: entry.report.clone(),
@@ -427,7 +427,7 @@ impl LicenseStore {
             None => self_hosted_report(fallback_subject),
         };
 
-        let valid_through_unix = Self::valid_through(&report);
+        let next_transition_unix = Self::next_transition(&report);
         if let Ok(mut guard) = self.owner_cache.write() {
             guard.insert(
                 cache_key,
@@ -437,7 +437,7 @@ impl LicenseStore {
                     keys_stamp: cfg.keys_stamp,
                     revoked_stamp: cfg.revoked_stamp,
                     has_stored_license,
-                    valid_through_unix,
+                    next_transition_unix,
                     report: report.clone(),
                 },
             );
@@ -545,7 +545,7 @@ impl LicenseStore {
 
         let owner_stamp = FileStamp::read(&owner_path);
         let cache_key = Self::owner_cache_key(owner, normalized_tenant);
-        let valid_through_unix = Self::valid_through(&report);
+        let next_transition_unix = Self::next_transition(&report);
         if let Ok(mut guard) = self.owner_cache.write() {
             guard.insert(
                 cache_key,
@@ -555,7 +555,7 @@ impl LicenseStore {
                     keys_stamp: cfg.keys_stamp,
                     revoked_stamp: cfg.revoked_stamp,
                     has_stored_license: true,
-                    valid_through_unix,
+                    next_transition_unix,
                     report: report.clone(),
                 },
             );
@@ -690,6 +690,28 @@ mod tests {
         std::fs::write(store.revoked_file(), "{bad").unwrap();
         assert!(store.status("1", None, 1001).is_err());
         assert!(store.activate("1", None, &token, 1001).is_err());
+    }
+
+    #[test]
+    fn subscription_expiry_is_exclusive_even_on_a_hot_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let kp = SigningKeypair::generate().unwrap();
+        let store = LicenseStore::new(dir.path(), vec![kp.public_key_b64()]);
+        for grace in [None, Some(2000), Some(2010)] {
+            let token = make_token(&kp, CommercialTier::Pro, "1", 1000, Some(2000), grace);
+            store.activate("1", None, &token, 1999).unwrap();
+            let at_end = store.status("1", None, 2000).unwrap();
+            if grace == Some(2010) {
+                assert_eq!(at_end.report.status, LicenseStatus::GracePeriod);
+            } else {
+                assert_eq!(at_end.report.status, LicenseStatus::Expired);
+            }
+            let end = grace.unwrap_or(2000);
+            let lapsed = store.status("1", None, end).unwrap();
+            assert_eq!(lapsed.report.status, LicenseStatus::Expired);
+            assert_eq!(lapsed.report.tier, CommercialTier::Community);
+            assert!(store.activate("1", None, &token, end).is_err());
+        }
     }
 
     #[test]

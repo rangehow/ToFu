@@ -102,7 +102,7 @@ fn verified_request(reply: &Value, sku: &str, number: &str) -> Result<AdminMintR
         seats: Some(1),
         max_devices: None,
         days: Some(365),
-        grace_days: None,
+        grace_days: Some(0),
         order_ref: Some(number.to_owned()),
         note: None,
         count: Some(1),
@@ -113,6 +113,22 @@ fn verified_request(reply: &Value, sku: &str, number: &str) -> Result<AdminMintR
         }),
         payment_source: PaymentSource::Afdian,
     })
+}
+
+async fn settings(routes: &NativeRoutes) -> Option<Merchant> {
+    let mut config = billing::read_payments_settings_async(routes.config_dir()).await;
+    config
+        .remove("afdian")
+        .and_then(|value| serde_json::from_value::<Merchant>(value).ok())
+        .filter(|m| {
+            [&m.user_id, &m.token, &m.early_bird_sku]
+                .iter()
+                .all(|v| !v.trim().is_empty())
+        })
+}
+
+pub(super) async fn configured(routes: &NativeRoutes) -> bool {
+    settings(routes).await.is_some()
 }
 
 pub(super) async fn lookup(
@@ -126,20 +142,11 @@ pub(super) async fn lookup(
             "Expected one numeric Afdian order number.",
         ));
     }
-    let mut config = billing::read_payments_settings_async(routes.config_dir()).await;
-    let merchant: Merchant = config
-        .remove("afdian")
-        .and_then(|value| serde_json::from_value::<Merchant>(value).ok())
-        .filter(|m| {
-            [&m.user_id, &m.token, &m.early_bird_sku]
-                .iter()
-                .all(|v| !v.trim().is_empty())
-        })
-        .ok_or((
-            StatusCode::SERVICE_UNAVAILABLE,
-            "afdian_not_configured",
-            "Configure payments.json afdian.user_id, token and early_bird_sku on the issuer.",
-        ))?;
+    let merchant = settings(routes).await.ok_or((
+        StatusCode::SERVICE_UNAVAILABLE,
+        "afdian_not_configured",
+        "Configure payments.json afdian.user_id, token and early_bird_sku on the issuer.",
+    ))?;
     let params = json!({"out_trade_no":number}).to_string();
     let body = signed_body(&merchant, &params, now_seconds() as u64);
     let response = http_client::request_bytes(
@@ -187,6 +194,7 @@ mod tests {
         let req = verified_request(&reply, "annual", "123").unwrap();
         assert_eq!(req.tier, CommercialTier::Pro);
         assert_eq!(req.days, Some(365));
+        assert_eq!(req.grace_days, Some(0));
         assert_eq!(req.payment.unwrap().amount_minor, 19900);
         for (field, value) in [
             ("out_trade_no", json!("124")),

@@ -419,8 +419,7 @@
   -webkit-box-orient: vertical;
   overflow: hidden;
 }
-.pps-cover-sheet-authors,
-.pps-cover-sheet-abstract { display: none; }
+.pps-cover-sheet-authors { display: none; }
 
 .pps-hero-body {
   display: flex;
@@ -660,7 +659,8 @@
   cursor: pointer;
   transition: background var(--motion-fast) var(--ease-standard), border-color var(--motion-fast) var(--ease-standard);
 }
-.pps-guide-step:hover { background: var(--bg-hover); }
+.pps-guide-step:disabled { cursor: default; }
+.pps-guide-step:enabled:hover { background: var(--bg-hover); }
 .pps-guide-step:focus-visible { outline: none; box-shadow: var(--focus-ring); }
 .pps-guide-step[data-status="attention"] { border-inline-start-color: var(--error-text); }
 .pps-guide-step[data-status="clean"] { border-inline-start-color: var(--success-text); }
@@ -671,26 +671,36 @@
   font-variant-numeric: tabular-nums;
 }
 .pps-step-body {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-0-5);
+  display: block;
   min-width: 0;
 }
 .pps-step-title {
-  font-size: var(--font-size-xs);
+  margin-inline-end: var(--space-2);
+  font-size: var(--font-size-sm);
   font-weight: var(--weight-semibold);
   color: var(--text-primary);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 .pps-step-summary {
-  font-size: var(--font-size-xs);
-  line-height: 1.4;
+  font-size: var(--font-size-sm);
+  line-height: var(--leading-body);
   color: var(--text-secondary);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  white-space: normal;
+}
+.pps-guide-heading {
+  margin: var(--space-3) 0 var(--space-1);
+  color: var(--text-secondary);
+  font-size: var(--font-size-xs);
+  font-weight: var(--weight-semibold);
+}
+.pps-guide-step { align-items: start; padding-block: var(--space-2); }
+.pps-step-body .katex-display { margin-block: 0; }
+.pps-guide-step .pps-step-jump { margin-block-start: var(--space-0-5); }
+.pps-fig-thumb .pps-step-summary { padding: var(--space-2); max-width: 100%; }
+.pps-guide-step .pps-step-summary { color: var(--text-primary); }
+@container (max-width: 28rem) {
+  .pps-guide-step { grid-template-columns: auto minmax(0, 1fr); }
+  .pps-guide-step .pps-step-jump { grid-column: 2; justify-self: start; }
 }
 .pps-step-jump {
   flex-shrink: 0;

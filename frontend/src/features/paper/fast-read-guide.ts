@@ -12,6 +12,7 @@
  *    PDF outline navigation + extracted figures gallery right beside the PDF.
  */
 import { t } from '../../i18n';
+import { guideProse, mountGuideLanguage } from './guide-prose';
 import { iconHtml } from '../../icons';
 import { createButton, createDisclosureSummary } from '../../ui';
 import { featureRegistry } from '../../feature-registry';
@@ -62,7 +63,7 @@ type FigureFilter = 'all' | 'figure' | 'table';
 
 let figureFilter: FigureFilter = 'all';
 let outlineQuery = '';
-let outlineManuscriptId = '';
+let displayedManuscript = '';
 let cachedOutlineUrl = '';
 let cachedPdfOutline: OutlineItem[] = [];
 let outlineFetchGeneration = 0;
@@ -99,78 +100,130 @@ function jumpToPdfPage(page: number | null | undefined): void {
   goToPaperPage(page);
 }
 
-function renderSourceInspector(
-  parent: HTMLElement,
-  state: ActiveProjectPaperState,
-  signal: AbortSignal,
-  onClose: () => void,
-): void {
-  const inspection = state.sourceInspection;
-  if (!inspection) return;
+interface GuideLocation {
+  source_file: string;
+  line: number | null;
+  page_hint?: number | null;
+}
 
-  const drawer = el('section', 'pfr-source-drawer', parent);
-  drawer.dataset.sourceFile = inspection.sourceFile;
-
-  const head = el('div', 'pfr-source-head', drawer);
-  const label = inspection.line
-    ? `${inspection.sourceFile}:${inspection.line}`
-    : inspection.sourceFile;
-  const fileSpan = el('span', 'pfr-source-file', head);
-  fileSpan.textContent = label;
-  fileSpan.title = label;
-  head.append(
-    createButton({
-      label: t('paper.fastRead.closeSource'),
-      size: 'sm',
-      variant: 'ghost',
-      onClick: () => {
-        closeActiveProjectSource();
-        onClose();
-      },
-    }),
-  );
-
-  const codeBox = el('div', 'pfr-source-code', drawer);
-  codeBox.setAttribute('role', 'region');
-  codeBox.setAttribute('aria-label', label);
-  const loading = el('div', 'pfr-source-line', codeBox);
-  loading.textContent = t('paper.fastRead.sourceLoading');
-
-  const projectKey = inspection.projectPath || inspection.projectId;
-  const targetFile = inspection.sourceFile;
-  const targetLine = inspection.line;
-
-  void fetchProjectPaperSourceText(projectKey, targetFile, signal).then(content => {
-    if (signal.aborted || !codeBox.isConnected) return;
-    if (content == null) {
-      codeBox.replaceChildren();
-      el('div', 'pfr-source-line', codeBox).textContent = t('paper.fastRead.sourceFailed');
-      return;
-    }
-    const lines = content.split(/\r?\n/);
-    const frag = document.createDocumentFragment();
-    let highlightNode: HTMLElement | null = null;
-    lines.forEach((rawLine, idx) => {
-      const ln = idx + 1;
-      const row = document.createElement('div');
-      row.className = 'pfr-source-line';
-      if (targetLine && ln === targetLine) {
-        row.dataset.highlight = 'true';
-        highlightNode = row;
-      }
-      const num = document.createElement('span');
-      num.className = 'pfr-source-ln';
-      num.textContent = String(ln);
-      const txt = document.createElement('span');
-      txt.textContent = rawLine || ' ';
-      row.append(num, txt);
-      frag.append(row);
-    });
-    codeBox.replaceChildren(frag);
-    if (highlightNode && typeof (highlightNode as HTMLElement).scrollIntoView === 'function') {
-      (highlightNode as HTMLElement).scrollIntoView({ block: 'center', behavior: 'auto' });
-    }
+function locationActions(
+  parent: HTMLElement, loc: GuideLocation, hasPdf: boolean, compact = false,
+): HTMLButtonElement | null {
+  const actions = el('div', compact ? 'pfr-issue-actions' : 'pfr-step-actions', parent);
+  const page = hasPdf && loc.page_hint;
+  if (page && page > 0) {
+    actions.append(createButton({
+      label: t('paper.fastRead.jumpToPage', { page }), size: 'sm',
+      variant: compact ? 'ghost' : 'secondary', onClick: () => jumpToPdfPage(page),
+    }));
+  }
+  if (!isInspectableSourceFile(loc.source_file)) {
+    if (!actions.childElementCount) actions.remove();
+    return null;
+  }
+  const label = formatShortSourceLoc(loc.source_file, loc.line);
+  const button = createButton({
+    label: t('paper.fastRead.viewSource') + ' · ' + label, wrap: true,
+    size: 'sm', variant: 'ghost', title: loc.line ? loc.source_file + ':' + loc.line : loc.source_file,
   });
+  button.dataset.sourceFile = loc.source_file;
+  if (loc.line) button.dataset.line = String(loc.line);
+  button.setAttribute('aria-expanded', 'false');
+  actions.append(button);
+  return button;
+}
+
+/** One source disclosure, attached to its exact trigger. Opening or closing
+ * leaves the guide, filters, reading position and translation request intact. */
+function mountSourceInspector(shell: HTMLElement, state: ActiveProjectPaperState, signal: AbortSignal): void {
+  let owner: HTMLButtonElement | undefined;
+  let drawer: HTMLElement | undefined;
+  let request: AbortController | undefined;
+  const dismiss = (restoreFocus: boolean) => {
+    request?.abort();
+    drawer?.remove();
+    owner?.setAttribute('aria-expanded', 'false');
+    if (restoreFocus) owner?.focus();
+    owner = undefined;
+  };
+  signal.addEventListener('abort', () => dismiss(false), { once: true });
+  const close = () => {
+    closeActiveProjectSource();
+    dismiss(true);
+  };
+  const show = (trigger?: HTMLButtonElement) => {
+    const inspection = state.sourceInspection;
+    if (!inspection || signal.aborted) return;
+    dismiss(false);
+    owner = trigger;
+    owner?.setAttribute('aria-expanded', 'true');
+    request = new AbortController();
+    const current = request.signal;
+    const { sourceFile, line } = inspection;
+    const label = line ? sourceFile + ':' + line : sourceFile;
+    const panel = el('section', 'pfr-source-drawer');
+    drawer = panel;
+    const actions = trigger?.parentElement;
+    if (actions) actions.after(panel);
+    else shell.querySelector('.pfr-subtabs')?.after(panel);
+    panel.dataset.sourceFile = sourceFile;
+    panel.setAttribute('aria-label', label);
+    const head = el('div', 'pfr-source-head', panel);
+    el('span', 'pfr-source-file', head).textContent = label;
+    const cancel = createButton({ label: t('paper.fastRead.closeSource'), size: 'sm', variant: 'ghost', onClick: close });
+    head.append(cancel);
+    panel.addEventListener('keydown', event => {
+      if (event.key === 'Escape') { event.stopPropagation(); close(); }
+    });
+    const box = el('div', 'pfr-source-code', panel);
+    box.tabIndex = 0;
+    box.setAttribute('role', 'region');
+    box.setAttribute('aria-label', label);
+    const notice = el('div', 'pfr-source-notice', box);
+    notice.setAttribute('role', 'status');
+    notice.textContent = t('paper.fastRead.sourceLoading');
+    queueMicrotask(() => {
+      if (current.aborted || !panel.isConnected) return;
+      cancel.focus({ preventScroll: true });
+      panel.scrollIntoView?.({ block: 'nearest' });
+    });
+    void fetchProjectPaperSourceText(inspection.projectPath || inspection.projectId, sourceFile, current).then(content => {
+      if (current.aborted || !box.isConnected) return;
+      if (content == null) {
+        notice.textContent = t('paper.fastRead.sourceFailed');
+        notice.append(createButton({ label: t('paper.retry'), size: 'sm', onClick: () => show(trigger) }));
+        return;
+      }
+      const lines = content.split(/\r?\n/);
+      if (lines.at(-1) === '') lines.pop();
+      if (line && line > lines.length) notice.textContent = t('paper.fastRead.lineMissing', { line });
+      else notice.remove();
+      const frag = document.createDocumentFragment();
+      for (const [index, raw] of lines.entries()) {
+        const item = el('div', 'pfr-source-line');
+        if (line === index + 1) item.dataset.highlight = 'true';
+        el('span', 'pfr-source-ln', item).textContent = String(index + 1);
+        el('span', '', item).textContent = raw || ' ';
+        frag.append(item);
+      }
+      box.append(frag);
+      const selected = box.querySelector<HTMLElement>('[data-highlight]');
+      if (selected) box.scrollTop = selected.offsetTop - (box.clientHeight - selected.offsetHeight) / 2;
+      if (panel.contains(document.activeElement)) panel.scrollIntoView?.({ block: 'nearest' });
+    });
+  };
+  const buttons = [...shell.querySelectorAll<HTMLButtonElement>('button[data-source-file]')];
+  for (const button of buttons) {
+    button.addEventListener('click', () => {
+      if (signal.aborted) return;
+      if (button === owner) { close(); return; }
+      openActiveProjectSource(button.dataset.sourceFile!, Number(button.dataset.line) || null);
+      show(button);
+    });
+  }
+  const inspection = state.sourceInspection;
+  if (inspection) show(buttons.find(button => button.dataset.sourceFile === inspection.sourceFile
+    && (Number(button.dataset.line) || null) === inspection.line));
 }
 
 function renderProjectBanner(
@@ -222,7 +275,7 @@ function renderProjectBanner(
   }
 
   const title = el('h1', 'pfr-title', banner);
-  title.textContent = display.title;
+  guideProse(title, display.title, !display.isGenericTitle);
   title.title = display.pathHint ? `${display.title} — ${display.pathHint}` : display.title;
 
   const provParts = el('div', 'pfr-provenance', banner);
@@ -333,7 +386,7 @@ function renderAssessment(
     if (row.reason) {
       const line = el('p', '', detail);
       el('strong', '', line).textContent = labels[axis] + ' · ';
-      line.append(row.reason);
+      guideProse(el('span', '', line), row.reason);
     }
   }
   const oa = current.oa;
@@ -344,8 +397,8 @@ function renderAssessment(
   if (plan) {
     const next = el('p', 'pfr-assessment-next', panel);
     el('strong', '', next).textContent = t('paper.assess.next') + ' · ';
-    next.append(plan.split('\n')[0].replace(/^(?:[-*]|\d+[.)])\s*/, '').replaceAll('**', ''));
-    if (plan.includes('\n')) el('p', 'pfr-assessment-plan', detail).textContent = plan;
+    guideProse(el('span', '', next), plan.split('\n')[0].replace(/^(?:[-*]|\d+[.)])\s*/, '').replaceAll('**', ''));
+    if (plan.includes('\n')) guideProse(el('p', 'pfr-assessment-plan', detail), plan);
     panel.insertBefore(next, detail);
   }
   detail.hidden = !detail.querySelector('p');
@@ -410,61 +463,73 @@ function renderRoadmapView(
   onRerender: () => void,
 ): void {
   const total = ms.reading_guide.length;
-  const done = ms.reading_guide.filter(s => state.completedSteps.has(s.id)).length;
   const progressRow = el('div', 'pfr-progress-row', parent);
-  el('span', 'pfr-progress-label', progressRow).textContent = t('paper.fastRead.progress', { done, total });
+  el('h2', 'pfr-group-heading', progressRow).textContent = t('paper.fastRead.reading');
   const bar = el('div', 'pfr-progress-bar', progressRow);
   const fill = el('div', 'pfr-progress-fill', bar);
-  fill.style.width = `${total > 0 ? Math.round((done * 100) / total) : 0}%`;
+  const label = el('span', 'pfr-progress-label', progressRow);
+  const updateProgress = () => {
+    const done = ms.reading_guide.filter(s => state.completedSteps.has(s.id)).length;
+    label.textContent = t('paper.fastRead.progress', { done, total });
+    fill.style.width = (total ? Math.round((done * 100) / total) : 0) + '%';
+  };
+  if (total) updateProgress();
+  else progressRow.remove();
 
-  const list = el('ol', 'pfr-roadmap', parent);
+  let list = el('ol', 'pfr-roadmap', parent);
   let highlightedEl: HTMLElement | null = null;
   for (const step of ms.reading_guide) {
-    const isDone = state.completedSteps.has(step.id);
+    if (step.id === 'recent_iteration') {
+      el('h2', 'pfr-group-heading', parent).textContent = t('paper.fastRead.revision');
+      list = el('ol', 'pfr-roadmap', parent);
+      list.start = step.step;
+    }
     const presented = presentGuideStep(step, ms);
     const li = el('li', 'pfr-step-card', list);
     li.dataset.stepId = step.id;
     li.dataset.status = step.status;
-    li.dataset.done = String(isDone);
+    li.dataset.done = String(state.completedSteps.has(step.id));
     if (state.highlightedStepId === step.id) {
       li.dataset.highlighted = 'true';
       highlightedEl = li;
     }
 
     const head = el('div', 'pfr-step-head', li);
-    const checkbox = document.createElement('input');
-    checkbox.type = 'checkbox';
-    checkbox.className = 'pfr-step-check';
-    checkbox.checked = isDone;
-    checkbox.setAttribute('aria-label', `${t('paper.fastRead.markStepRead')}: ${localizedGuideStepTitle(step)}`);
-    checkbox.addEventListener('change', () => {
-      toggleFastReadStepCompleted(step.id);
-      onRerender();
-    });
-    head.append(checkbox);
-
     el('span', 'paper-workbench-number', head).textContent = String(step.step).padStart(2, '0');
     el('h3', 'pfr-step-heading', head).textContent = localizedGuideStepTitle(step);
-    if (step.page_hint && step.page_hint > 0) {
-      el('span', 'pfr-page-chip', head).textContent = t('paper.showcase.pageShort', { page: step.page_hint });
+    const checkbox = el('input', 'pfr-step-check', head);
+    checkbox.type = 'checkbox';
+    checkbox.checked = state.completedSteps.has(step.id);
+    checkbox.setAttribute('aria-label', t('paper.fastRead.markStepRead') + ' · ' + localizedGuideStepTitle(step));
+    checkbox.addEventListener('change', () => {
+      toggleFastReadStepCompleted(step.id);
+      li.dataset.done = String(checkbox.checked);
+      updateProgress();
+    });
+    if (presented.summary) guideProse(el('p', 'pfr-step-desc', li), presented.summary);
+    if (step.id === 'recent_iteration') {
+      for (const file of ms.recent_changes.changed_files) {
+        if (file.status !== 'deleted' && isInspectableSourceFile(file.path)) {
+          const action = locationActions(li, { source_file: file.path, line: null }, false);
+          if (action) action.textContent = t('paper.fastRead.viewSource') + ' · ' + file.path;
+        } else {
+          el('span', 'pfr-path-hint', li).textContent = file.path;
+        }
+      }
     }
-
-    if (presented.summary) {
-      el('p', 'pfr-step-desc', li).textContent = presented.summary;
+    if (step.id === 'open_review_items') {
+      el('div', 'pfr-step-actions', li).append(createButton({
+        label: t('paper.fastRead.subChecks'), variant: 'secondary', size: 'sm',
+        onClick: () => { setActiveFastReadSubTab('checks'); onRerender(); },
+      }));
+      continue;
     }
-
     if (presented.bullets.length) {
-      const ul = el('ul', 'pfr-step-bullets', li);
-      const visible = presented.bullets.slice(0, 5);
-      for (const bullet of visible) {
-        el('li', '', ul).textContent = bullet;
-      }
-      const extra = (presented.bullets.length - visible.length) + presented.hiddenCount;
-      if (extra > 0) {
-        el('div', 'pfr-step-more', li).textContent = t('paper.fastRead.moreItems', { count: extra });
-      }
+      const details = el('details', 'pfr-step-details', li);
+      details.append(createDisclosureSummary(document, t('paper.fastRead.details', { count: presented.bullets.length })));
+      const ul = el('ul', 'pfr-step-bullets', details);
+      for (const bullet of presented.bullets) guideProse(el('li', '', ul), bullet);
     }
-
     if (step.asset_urls.length) {
       const thumbs = el('div', 'pfr-step-thumbs', li);
       for (const rawUrl of step.asset_urls) {
@@ -476,39 +541,11 @@ function renderRoadmapView(
       }
       if (!thumbs.childElementCount) thumbs.remove();
     }
-
-    const actions = el('div', 'pfr-step-actions', li);
-    if (step.page_hint && step.page_hint > 0 && ms.pdf_url) {
-      actions.append(
-        createButton({
-          label: t('paper.fastRead.jumpToPage', { page: step.page_hint }),
-          size: 'sm',
-          variant: 'secondary',
-          onClick: () => jumpToPdfPage(step.page_hint),
-        }),
-      );
+    if (step.status !== 'empty' && step.id !== 'recent_iteration') {
+      locationActions(li, step, Boolean(ms.pdf_url));
     }
-    if (isInspectableSourceFile(step.source_file)) {
-      const shortLoc = formatShortSourceLoc(step.source_file, step.line);
-      const srcBtn = createButton({
-        label: `${t('paper.fastRead.viewSource')} (${shortLoc})`,
-        size: 'sm',
-        variant: 'ghost',
-        onClick: () => {
-          openActiveProjectSource(step.source_file, step.line);
-          onRerender();
-          queueMicrotask(() => {
-            document.querySelector('.pfr-source-drawer')?.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' });
-          });
-        },
-      });
-      srcBtn.title = step.line ? `${step.source_file}:${step.line}` : step.source_file;
-      actions.append(srcBtn);
-    }
-    if (!actions.childElementCount) actions.remove();
   }
-
-  if (highlightedEl) {
+  if (highlightedEl && !state.sourceInspection) {
     queueMicrotask(() => {
       if (highlightedEl?.isConnected && typeof highlightedEl.scrollIntoView === 'function') {
         highlightedEl.scrollIntoView({ block: 'nearest', behavior: 'auto' });
@@ -517,81 +554,49 @@ function renderRoadmapView(
   }
 }
 
-function renderOutlineView(
-  parent: HTMLElement,
-  ms: PaperManuscriptOverview,
-  onRerender: () => void,
-): void {
+function renderOutlineView(parent: HTMLElement, ms: PaperManuscriptOverview): (() => void) | undefined {
   if (!ms.sections.length) {
     el('div', 'pfr-empty', parent).textContent = t('paper.fastRead.noOutline');
     return;
   }
-  if (outlineManuscriptId !== ms.id) {
-    outlineManuscriptId = ms.id;
-    outlineQuery = '';
-  }
 
-  if (ms.sections.length > 12) {
-    const search = el('input', 'pfr-search-input', parent);
-    search.type = 'search';
-    search.placeholder = t('paper.fastRead.searchOutline');
-    search.value = outlineQuery;
-    search.setAttribute('aria-label', t('paper.fastRead.searchOutline'));
-    search.addEventListener('input', () => {
-      outlineQuery = search.value;
-      paintList();
-    });
-  }
-
-  const host = el('div', 'pfr-outline-host', parent);
-  const paintList = () => {
-    host.replaceChildren();
-    const q = outlineQuery.trim().toLowerCase();
-    const items = q
-      ? ms.sections.filter(sec => (
-          `${sec.number} ${sec.title}`.toLowerCase().includes(q)
-          || (sec.summary || '').toLowerCase().includes(q)
-        ))
-      : ms.sections;
-
-    if (!items.length) {
-      el('div', 'pfr-empty', host).textContent = t('paper.fastRead.noMatches');
-      return;
-    }
-
-    const list = el('ol', 'pfr-outline-list', host);
-    for (const sec of items) {
-      const li = el('li', 'pfr-outline-item', list);
-      const btn = el('button', 'pfr-outline-btn', li);
-      btn.type = 'button';
-      btn.dataset.level = String(Math.min(3, Math.max(1, sec.level || 1)));
-      btn.dataset.anchor = sec.anchor;
-      const main = el('span', 'pfr-outline-main', btn);
-      el('span', 'pfr-outline-title', main).textContent = `${sec.number} ${formatPaperProse(sec.title)}`.trim();
-      const summary = formatPaperProse(sec.summary);
-      if (summary) {
-        el('span', 'pfr-outline-summary', main).textContent = summary;
-      }
-      const meta = el('span', 'pfr-outline-meta', btn);
-      if (sec.word_count > 0) {
-        el('span', 'pfr-outline-words', meta).textContent = t('paper.showcase.wordsCount', {
-          count: formatCompactCount(sec.word_count),
-        });
-      }
-      if (sec.page_hint && sec.page_hint > 0) {
-        el('span', 'pfr-page-chip', meta).textContent = t('paper.showcase.pageShort', { page: sec.page_hint });
-      }
-      btn.addEventListener('click', () => {
-        if (sec.page_hint && sec.page_hint > 0 && ms.pdf_url) {
-          jumpToPdfPage(sec.page_hint);
-        } else if (isInspectableSourceFile(sec.source_file)) {
-          openActiveProjectSource(sec.source_file, sec.line);
-          onRerender();
-        }
+  const search = el('input', 'pfr-search-input', parent);
+  search.type = 'search';
+  search.placeholder = t('paper.fastRead.searchOutline');
+  search.value = outlineQuery;
+  search.setAttribute('aria-label', search.placeholder);
+  const list = el('ol', 'pfr-outline-list', parent);
+  const rows = ms.sections.map(sec => {
+    const li = el('li', 'pfr-outline-item', list);
+    const btn = el('div', 'pfr-outline-btn', li);
+    btn.dataset.level = String(Math.min(3, Math.max(1, sec.level || 1)));
+    btn.dataset.anchor = sec.anchor;
+    const main = el('span', 'pfr-outline-main', btn);
+    const title = el('span', 'pfr-outline-title', main);
+    title.append(sec.number + ' ');
+    guideProse(el('span', '', title), sec.title);
+    if (sec.summary) guideProse(el('span', 'pfr-outline-summary', main), sec.summary);
+    if (sec.word_count > 0) {
+      el('span', 'pfr-outline-words', btn).textContent = t('paper.showcase.wordsCount', {
+        count: formatCompactCount(sec.word_count),
       });
     }
+    locationActions(li, sec, Boolean(ms.pdf_url));
+    return { li, main, original: [sec.number, sec.title, sec.summary].join(' ') };
+  });
+  const empty = el('div', 'pfr-empty', parent);
+  empty.textContent = t('paper.fastRead.noMatches');
+  const filter = () => {
+    outlineQuery = search.value;
+    const q = outlineQuery.trim().toLowerCase();
+    for (const { li, main, original } of rows) {
+      li.hidden = ![original, main.textContent || ''].some(value => value.toLowerCase().includes(q));
+    }
+    empty.hidden = rows.some(({ li }) => !li.hidden);
   };
-  paintList();
+  search.addEventListener('input', filter);
+  filter();
+  return filter;
 }
 
 function renderFiguresGalleryView(
@@ -623,6 +628,7 @@ function renderFiguresGalleryView(
     btn.textContent = `${item.label} (${item.count})`;
     btn.addEventListener('click', () => {
       if (figureFilter === item.id) return;
+      closeActiveProjectSource();
       figureFilter = item.id;
       onRerender();
     });
@@ -641,7 +647,7 @@ function renderFiguresGalleryView(
     }
     const grid = el('div', 'pfr-gallery-grid', parent);
     for (const asset of figureAssets) {
-      renderVisualCard(grid, asset, hasPdf, signal, (node, start) => lazy.observe(node, start), onRerender);
+      renderVisualCard(grid, asset, hasPdf, signal, (node, start) => lazy.observe(node, start));
     }
   }
 
@@ -652,7 +658,7 @@ function renderFiguresGalleryView(
     }
     const list = el('ol', 'pfr-table-list', parent);
     for (const asset of tableAssets) {
-      renderTableIndexRow(list, asset, hasPdf, onRerender);
+      renderTableIndexRow(list, asset, hasPdf);
     }
   }
 
@@ -667,7 +673,6 @@ function renderVisualCard(
   hasPdf: boolean,
   signal: AbortSignal | undefined,
   onObserve: ((el: HTMLElement, start: () => void) => void) | undefined,
-  onRerender: () => void,
 ): void {
   const card = el('article', 'pfr-gallery-card', grid);
   card.dataset.assetKind = 'figure';
@@ -683,102 +688,34 @@ function renderVisualCard(
     signal,
     onObserve,
   });
-  mediaBtn.addEventListener('click', () => {
-    if (asset.page_hint && asset.page_hint > 0 && hasPdf) jumpToPdfPage(asset.page_hint);
-    else if (isInspectableSourceFile(asset.source_file)) {
-      openActiveProjectSource(asset.source_file, asset.line);
-      onRerender();
-    }
-  });
-
   const body = el('div', 'pfr-gallery-body', card);
-  const top = el('div', 'pfr-gallery-top', body);
-  el('span', 'pfr-gallery-label', top).textContent = label;
-  if (asset.page_hint && asset.page_hint > 0) {
-    el('span', 'pfr-page-chip', top).textContent = t('paper.showcase.pageShort', { page: asset.page_hint });
-  }
-  if (cleanCaption) {
-    el('p', 'pfr-gallery-caption', body).textContent = cleanCaption;
-  }
-  const actions = el('div', 'pfr-step-actions', body);
-  if (asset.page_hint && asset.page_hint > 0 && hasPdf) {
-    actions.append(
-      createButton({
-        label: t('paper.fastRead.jumpToPage', { page: asset.page_hint }),
-        size: 'sm',
-        variant: 'ghost',
-        onClick: () => jumpToPdfPage(asset.page_hint),
-      }),
-    );
-  }
-  if (isInspectableSourceFile(asset.source_file)) {
-    actions.append(
-      createButton({
-        label: t('paper.fastRead.viewSource'),
-        size: 'sm',
-        variant: 'ghost',
-        onClick: () => {
-          openActiveProjectSource(asset.source_file, asset.line);
-          onRerender();
-        },
-      }),
-    );
-  }
-  if (!actions.childElementCount) actions.remove();
+  el('span', 'pfr-gallery-label', body).textContent = label;
+  if (cleanCaption) guideProse(el('p', 'pfr-gallery-caption', body), asset.caption);
+  const source = locationActions(body, asset, hasPdf);
+  if (hasPdf && asset.page_hint) mediaBtn.addEventListener('click', () => jumpToPdfPage(asset.page_hint));
+  else if (source) mediaBtn.addEventListener('click', () => source.click());
+  else mediaBtn.disabled = true;
 }
 
 function renderTableIndexRow(
   list: HTMLElement,
   asset: PaperVisualAsset,
   hasPdf: boolean,
-  onRerender: () => void,
 ): void {
   const row = el('li', 'pfr-table-row', list);
   row.dataset.assetKind = 'table';
   const label = t('paper.fastRead.tableLabel', { index: asset.index });
-  const cleanCaption = formatPaperProse(asset.caption);
-
   el('span', 'pfr-table-badge', row).textContent = label;
-
   const body = el('div', 'pfr-table-body', row);
-  if (cleanCaption) {
-    el('p', 'pfr-table-caption', body).textContent = cleanCaption;
-  }
-  if (asset.section) {
-    el('span', 'pfr-table-section', body).textContent = formatPaperProse(asset.section);
-  }
-
-  const actions = el('div', 'pfr-issue-actions', row);
-  if (asset.page_hint && asset.page_hint > 0 && hasPdf) {
-    actions.append(
-      createButton({
-        label: t('paper.showcase.pageShort', { page: asset.page_hint }),
-        size: 'sm',
-        variant: 'ghost',
-        onClick: () => jumpToPdfPage(asset.page_hint),
-      }),
-    );
-  }
-  if (isInspectableSourceFile(asset.source_file)) {
-    actions.append(
-      createButton({
-        label: t('paper.fastRead.viewSource'),
-        size: 'sm',
-        variant: 'ghost',
-        onClick: () => {
-          openActiveProjectSource(asset.source_file, asset.line);
-          onRerender();
-        },
-      }),
-    );
-  }
+  if (asset.caption) guideProse(el('p', 'pfr-table-caption', body), asset.caption);
+  if (asset.section) guideProse(el('span', 'pfr-table-section', body), asset.section);
+  locationActions(row, asset, hasPdf, true);
 }
 
 function renderChecksView(
   parent: HTMLElement,
   ms: PaperManuscriptOverview,
   issues: PaperManuscriptOverview['check_health']['issues'],
-  onRerender: () => void,
 ): void {
   const summary = el('div', 'pfr-checks-summary', parent);
   if (!ms.pdf_is_stale && ms.check_health.review_score) {
@@ -810,7 +747,7 @@ function renderChecksView(
   });
 
   if (ms.check_health.review_summary) {
-    el('p', 'pfr-review-summary', parent).textContent = formatPaperProse(ms.check_health.review_summary);
+    guideProse(el('p', 'pfr-review-summary', parent), ms.check_health.review_summary);
   }
 
   if (!issues.length) {
@@ -823,40 +760,9 @@ function renderChecksView(
     const row = el('li', 'pfr-issue-row', list);
     row.dataset.severity = issue.severity;
     const textWrap = el('div', 'pfr-issue-text', row);
-    el('span', 'pfr-issue-msg', textWrap).textContent = formatPaperProse(issue.message);
-    const shortLoc = isInspectableSourceFile(issue.source_file)
-      ? formatShortSourceLoc(issue.source_file, issue.line)
-      : '';
-    const locParts = [issue.source, shortLoc].filter(Boolean);
-    if (locParts.length) {
-      const locEl = el('span', 'pfr-issue-loc', textWrap);
-      locEl.textContent = locParts.join(' · ');
-      if (issue.source_file) locEl.title = issue.line ? `${issue.source_file}:${issue.line}` : issue.source_file;
-    }
-    const actions = el('div', 'pfr-issue-actions', row);
-    if (issue.page_hint && issue.page_hint > 0 && ms.pdf_url) {
-      actions.append(
-        createButton({
-          label: t('paper.showcase.pageShort', { page: issue.page_hint }),
-          size: 'sm',
-          variant: 'ghost',
-          onClick: () => jumpToPdfPage(issue.page_hint),
-        }),
-      );
-    }
-    if (isInspectableSourceFile(issue.source_file)) {
-      actions.append(
-        createButton({
-          label: t('paper.fastRead.viewSource'),
-          size: 'sm',
-          variant: 'ghost',
-          onClick: () => {
-            openActiveProjectSource(issue.source_file, issue.line);
-            onRerender();
-          },
-        }),
-      );
-    }
+    guideProse(el('span', 'pfr-issue-msg', textWrap), issue.message);
+    if (issue.code) el('span', 'pfr-issue-loc', textWrap).textContent = issue.code;
+    locationActions(row, issue, Boolean(ms.pdf_url), true);
   }
 }
 
@@ -880,6 +786,12 @@ export function renderProjectFastReadGuide(
     return false;
   }
 
+  const manuscriptKey = JSON.stringify([active.overview.project_id, ms.id, active.overview.scanned_at_ms]);
+  if (displayedManuscript !== manuscriptKey) {
+    displayedManuscript = manuscriptKey;
+    outlineQuery = '';
+    figureFilter = 'all';
+  }
   const signal = nextRenderSignal();
   const issues = normalizeCheckIssues(ms.check_health.issues);
   const shell = el('div', 'pfr-shell');
@@ -907,20 +819,23 @@ export function renderProjectFastReadGuide(
     },
   );
 
-  if (active.activeSubTab === 'roadmap') renderAssessment(shell, active.overview.project_id, ms, callbacks.onRerender);
   renderProjectSubTabs(shell, active, ms, issues.length, callbacks.onRerender);
+  const toolbar = el('div', 'pfr-language', shell);
+  let filter: (() => void) | undefined;
 
   if (active.activeSubTab === 'roadmap') {
     renderRoadmapView(shell, active, ms, callbacks.onRerender);
+    renderAssessment(shell, active.overview.project_id, ms, callbacks.onRerender);
   } else if (active.activeSubTab === 'outline') {
-    renderOutlineView(shell, ms, callbacks.onRerender);
+    filter = renderOutlineView(shell, ms);
   } else if (active.activeSubTab === 'figures') {
     renderFiguresGalleryView(shell, ms, signal, callbacks.onRerender);
   } else {
-    renderChecksView(shell, ms, issues, callbacks.onRerender);
+    renderChecksView(shell, ms, issues);
   }
 
-  renderSourceInspector(shell, active, signal, callbacks.onRerender);
+  mountGuideLanguage(shell, toolbar, ms, signal, true, filter);
+  mountSourceInspector(shell, active, signal);
   fragment.append(shell);
   return true;
 }
@@ -1000,7 +915,6 @@ export function renderLibraryPdfQuickNav(
         Boolean(pdfUrl),
         undefined,
         undefined,
-        onRerender,
       );
     });
     fragment.append(section);

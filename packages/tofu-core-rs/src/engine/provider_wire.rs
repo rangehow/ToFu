@@ -41,7 +41,7 @@ use tofu_core_utils::network_auth::route_service::{
 };
 use tofu_core_utils::network_auth::route_specs::{ProxyEnvironment, RoutePolicyError};
 use tofu_core_utils::network_auth::sync_http::{
-    merge_content_length_header, read_http_line_bounded, MAX_HEADER_BYTES,
+    merge_content_length_header, read_http_line_bounded, MAX_ERROR_BODY_BYTES, MAX_HEADER_BYTES,
 };
 use tofu_model_routing::health::extract_provider_error_envelope;
 pub(crate) use tofu_model_routing::rate_limit::parse_rfc3339_system_time;
@@ -4917,7 +4917,8 @@ impl OpenAiBillingStreamObserver {
 ///
 /// HTTP 200 streaming responses do NOT buffer raw SSE bytes; verified billing
 /// usage and `response_id` are captured incrementally during the single pass.
-/// Non-200 error responses retain their full error body for classification.
+/// Non-200 error responses retain at most [`MAX_ERROR_BODY_BYTES`] bytes for
+/// classification and stop reading immediately once the cap is reached.
 pub fn stream_decode(
     request: &PreparedRequest,
     mut stream: StreamingHttpBody,
@@ -4945,9 +4946,14 @@ pub fn stream_decode(
                     stream_evidence: None,
                 };
             }
-            match stream.reader.read(&mut buf) {
+            let remaining = MAX_ERROR_BODY_BYTES.saturating_sub(body.len());
+            if remaining == 0 {
+                break;
+            }
+            let max_read = buf.len().min(remaining);
+            match stream.reader.read(&mut buf[..max_read]) {
                 Ok(0) => break,
-                Ok(n) => body.extend_from_slice(&buf[..n]),
+                Ok(n) => body.extend_from_slice(&buf[..n.min(max_read)]),
                 Err(err) => {
                     if cancel.is_cancelled() {
                         return ProviderReport {
@@ -4980,6 +4986,7 @@ pub fn stream_decode(
                 }
             }
         }
+        drop(stream);
         let detail = String::from_utf8_lossy(&body).into_owned();
         return ProviderReport {
             outcome: classify_http_error_outcome(status, detail),
@@ -7266,7 +7273,7 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                         tool_names: Vec::new(),
                     };
                     let create_trace = format!("{attempt_trace}-gcache");
-                    let mut stream = self
+                    let stream = self
                         .transport
                         .open_stream(&create_req, &create_trace, cancel)
                         .ok()?;
@@ -7274,7 +7281,13 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                         return None;
                     }
                     let mut body = Vec::new();
-                    if stream.reader.read_to_end(&mut body).is_err() {
+                    if stream
+                        .reader
+                        .take((MAX_HEADER_BYTES as u64).saturating_add(1))
+                        .read_to_end(&mut body)
+                        .is_err()
+                        || body.len() > MAX_HEADER_BYTES
+                    {
                         return None;
                     }
                     let created: Value = serde_json::from_slice(&body).ok()?;
@@ -11200,5 +11213,387 @@ mod http1_bounded_framing_tests {
         let mut body = String::new();
         chunked.read_to_string(&mut body).expect("chunked body");
         assert_eq!(body, "hello");
+    }
+}
+
+#[cfg(test)]
+mod bounded_body_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct CountingReader {
+        data: Vec<u8>,
+        pos: usize,
+        max_chunk: usize,
+        bytes_read: Arc<AtomicUsize>,
+        dropped: Arc<AtomicBool>,
+        cancel_after: Option<(usize, CancelToken)>,
+    }
+
+    impl CountingReader {
+        fn new(
+            data: Vec<u8>,
+            max_chunk: usize,
+            bytes_read: Arc<AtomicUsize>,
+            dropped: Arc<AtomicBool>,
+        ) -> Self {
+            Self {
+                data,
+                pos: 0,
+                max_chunk,
+                bytes_read,
+                dropped,
+                cancel_after: None,
+            }
+        }
+
+        fn with_cancel_after(mut self, after: usize, cancel: CancelToken) -> Self {
+            self.cancel_after = Some((after, cancel));
+            self
+        }
+    }
+
+    impl Read for CountingReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let remaining = self.data.len().saturating_sub(self.pos);
+            if remaining == 0 {
+                return Ok(0);
+            }
+            let n = remaining.min(buf.len()).min(self.max_chunk);
+            buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+            let total = self.bytes_read.fetch_add(n, Ordering::SeqCst) + n;
+            if let Some((after, cancel)) = &self.cancel_after {
+                if total >= *after {
+                    cancel.cancel("test-cancel");
+                }
+            }
+            Ok(n)
+        }
+    }
+
+    impl Drop for CountingReader {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn openai_prepared_request() -> PreparedRequest {
+        let req = ProviderRequest::new(
+            "gpt-5".into(),
+            vec![Message::text(super::super::types::Role::User, "hi")],
+            1,
+            false,
+        );
+        prepare(
+            &req,
+            &RequestOptions {
+                protocol: Protocol::OpenAi,
+                route: RouteSpec::plain("http://127.0.0.1:1/v1", "sk-test"),
+                max_tokens: 1024,
+                temperature: None,
+                tools: None,
+                reasoning: None,
+            },
+        )
+        .expect("prepare openai request")
+    }
+
+    #[test]
+    fn stream_decode_non_200_caps_error_body_and_honors_cancel() {
+        let prepared = openai_prepared_request();
+
+        // Huge error stream stops at MAX_ERROR_BODY_BYTES for both aligned and misaligned reads.
+        for (status, max_chunk) in [(500u16, 4096usize), (502, 1000)] {
+            let mut payload = vec![b'e'; MAX_ERROR_BODY_BYTES * 10];
+            // Place a 3-byte UTF-8 sequence ('中') straddling the cap boundary.
+            payload[MAX_ERROR_BODY_BYTES - 1..MAX_ERROR_BODY_BYTES + 2]
+                .copy_from_slice("中".as_bytes());
+            let expected = payload[..MAX_ERROR_BODY_BYTES].to_vec();
+            let bytes_read = Arc::new(AtomicUsize::new(0));
+            let dropped = Arc::new(AtomicBool::new(false));
+            let body = StreamingHttpBody {
+                status,
+                retry_after_secs: None,
+                response_meta: UpstreamResponseMeta::default(),
+                reader: Box::new(CountingReader::new(
+                    payload,
+                    max_chunk,
+                    Arc::clone(&bytes_read),
+                    Arc::clone(&dropped),
+                )),
+            };
+            let report = stream_decode(
+                &prepared,
+                body,
+                "trace-err-cap",
+                &mut |_| {},
+                &CancelToken::new(),
+            );
+            assert!(
+                dropped.load(Ordering::SeqCst),
+                "reader must be dropped on cap (status={status}, max_chunk={max_chunk})"
+            );
+            assert!(
+                bytes_read.load(Ordering::SeqCst) <= MAX_ERROR_BODY_BYTES,
+                "consumed {} > {MAX_ERROR_BODY_BYTES} (max_chunk={max_chunk})",
+                bytes_read.load(Ordering::SeqCst)
+            );
+            assert_eq!(bytes_read.load(Ordering::SeqCst), MAX_ERROR_BODY_BYTES);
+            assert_eq!(report.response.status, Some(status));
+            assert!(report.response.failure.is_none());
+            assert_eq!(report.response.body, expected);
+            assert!(
+                !matches!(
+                    report.outcome,
+                    ProviderOutcome::Cancelled { .. } | ProviderOutcome::Completed { .. }
+                ),
+                "unexpected outcome: {:?}",
+                report.outcome
+            );
+        }
+
+        // Short error body is read completely.
+        let short = b"upstream overloaded".to_vec();
+        let bytes_read = Arc::new(AtomicUsize::new(0));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let report = stream_decode(
+            &prepared,
+            StreamingHttpBody {
+                status: 503,
+                retry_after_secs: None,
+                response_meta: UpstreamResponseMeta::default(),
+                reader: Box::new(CountingReader::new(
+                    short.clone(),
+                    4096,
+                    Arc::clone(&bytes_read),
+                    Arc::clone(&dropped),
+                )),
+            },
+            "trace-err-short",
+            &mut |_| {},
+            &CancelToken::new(),
+        );
+        assert_eq!(bytes_read.load(Ordering::SeqCst), short.len());
+        assert_eq!(report.response.body, short);
+
+        // Pre-cancelled token performs zero reads.
+        let pre_cancel = CancelToken::new();
+        pre_cancel.cancel("pre");
+        let bytes_read = Arc::new(AtomicUsize::new(0));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let report = stream_decode(
+            &prepared,
+            StreamingHttpBody {
+                status: 500,
+                retry_after_secs: None,
+                response_meta: UpstreamResponseMeta::default(),
+                reader: Box::new(CountingReader::new(
+                    vec![b'x'; MAX_ERROR_BODY_BYTES * 2],
+                    4096,
+                    Arc::clone(&bytes_read),
+                    Arc::clone(&dropped),
+                )),
+            },
+            "trace-err-precancel",
+            &mut |_| {},
+            &pre_cancel,
+        );
+        assert!(matches!(report.outcome, ProviderOutcome::Cancelled { .. }));
+        assert_eq!(bytes_read.load(Ordering::SeqCst), 0);
+
+        // Cancellation mid-stream stops before reaching MAX_ERROR_BODY_BYTES.
+        let mid_cancel = CancelToken::new();
+        let bytes_read = Arc::new(AtomicUsize::new(0));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let report = stream_decode(
+            &prepared,
+            StreamingHttpBody {
+                status: 500,
+                retry_after_secs: None,
+                response_meta: UpstreamResponseMeta::default(),
+                reader: Box::new(
+                    CountingReader::new(
+                        vec![b'x'; MAX_ERROR_BODY_BYTES * 2],
+                        1024,
+                        Arc::clone(&bytes_read),
+                        Arc::clone(&dropped),
+                    )
+                    .with_cancel_after(1024, mid_cancel.clone()),
+                ),
+            },
+            "trace-err-midcancel",
+            &mut |_| {},
+            &mid_cancel,
+        );
+        assert!(matches!(report.outcome, ProviderOutcome::Cancelled { .. }));
+        assert_eq!(bytes_read.load(Ordering::SeqCst), 1024);
+
+        // Cancellation fired during the final read filling MAX_ERROR_BODY_BYTES is still honored.
+        let end_cancel = CancelToken::new();
+        let bytes_read = Arc::new(AtomicUsize::new(0));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let report = stream_decode(
+            &prepared,
+            StreamingHttpBody {
+                status: 500,
+                retry_after_secs: None,
+                response_meta: UpstreamResponseMeta::default(),
+                reader: Box::new(
+                    CountingReader::new(
+                        vec![b'x'; MAX_ERROR_BODY_BYTES * 2],
+                        4096,
+                        Arc::clone(&bytes_read),
+                        Arc::clone(&dropped),
+                    )
+                    .with_cancel_after(MAX_ERROR_BODY_BYTES, end_cancel.clone()),
+                ),
+            },
+            "trace-err-endcancel",
+            &mut |_| {},
+            &end_cancel,
+        );
+        assert!(matches!(report.outcome, ProviderOutcome::Cancelled { .. }));
+        assert_eq!(bytes_read.load(Ordering::SeqCst), MAX_ERROR_BODY_BYTES);
+    }
+
+    #[test]
+    fn gemini_cached_contents_create_bounds_response_body() {
+        struct FixedCacheBodyTransport {
+            payload: Vec<u8>,
+            bytes_read: Arc<AtomicUsize>,
+            dropped: Arc<AtomicBool>,
+        }
+
+        impl StreamingTransportPort for FixedCacheBodyTransport {
+            fn open_stream(
+                &self,
+                request: &SealedRequest,
+                _trace_id: &str,
+                _cancel: &CancelToken,
+            ) -> Result<StreamingHttpBody, TransportFailure> {
+                assert!(request.url.contains("cachedContents"), "{}", request.url);
+                Ok(StreamingHttpBody {
+                    status: 200,
+                    retry_after_secs: None,
+                    response_meta: UpstreamResponseMeta::default(),
+                    reader: Box::new(CountingReader::new(
+                        self.payload.clone(),
+                        8192,
+                        Arc::clone(&self.bytes_read),
+                        Arc::clone(&self.dropped),
+                    )),
+                })
+            }
+        }
+
+        let padded_cache_json = |name: &str, total_len: usize| -> Vec<u8> {
+            let prefix =
+                format!(r#"{{"name":"{name}","expireTime":"2099-01-01T00:00:00Z","pad":""#);
+            let suffix = r#""}"#;
+            let mut out = Vec::with_capacity(total_len);
+            out.extend_from_slice(prefix.as_bytes());
+            out.resize(total_len - suffix.len(), b'p');
+            out.extend_from_slice(suffix.as_bytes());
+            assert_eq!(out.len(), total_len);
+            out
+        };
+
+        let run_case = |payload: Vec<u8>| -> (Option<String>, usize, bool, String) {
+            let bytes_read = Arc::new(AtomicUsize::new(0));
+            let dropped = Arc::new(AtomicBool::new(false));
+            let target = WireEndpointTarget {
+                provider_id: "google".into(),
+                protocol: Protocol::Gemini,
+                base_url: "https://generativelanguage.googleapis.com/v1beta".into(),
+                api_key: "test-key".into(),
+                wire_model_id: "gemini-2.5-pro".into(),
+                credential_id: "default".into(),
+                ..WireEndpointTarget::default()
+            };
+            let mut routes = HashMap::new();
+            routes.insert("gemini-2.5-pro".into(), vec![target.clone()]);
+            let provider = ResilientStreamingProvider {
+                routes,
+                transport: FixedCacheBodyTransport {
+                    payload,
+                    bytes_read: Arc::clone(&bytes_read),
+                    dropped: Arc::clone(&dropped),
+                },
+                retry: RetryBackoffConfig::default(),
+                temperature: None,
+                tools: None,
+                reasoning: None,
+                lineage: "gcache-bound-test".into(),
+                working_dir: String::new(),
+                trace_id: "gc-bound".into(),
+                sleep_fn: Some(Arc::new(|_, _| true)),
+                circuit_breaker: None,
+                wire_extras: None,
+                oauth_manager: None,
+                owner_user_id: 0,
+            };
+            let large_sys = "You are a coding assistant.\n".repeat(800);
+            let mut sys_msg = Message::text(super::super::types::Role::System, large_sys);
+            sys_msg.cache_breakpoint = true;
+            let req = ProviderRequest::new(
+                "gemini-2.5-pro".into(),
+                vec![
+                    sys_msg,
+                    Message::text(super::super::types::Role::User, "hello"),
+                ],
+                1,
+                false,
+            );
+            let mut prepared = provider
+                .prepare_for_target(&req, &target, None, None, false, false, false, false, false)
+                .expect("prepare gemini request");
+            let registry = GeminiExplicitCacheRegistry::for_test();
+            let result = provider.maybe_apply_gemini_explicit_cache(
+                &req,
+                &target,
+                &mut prepared,
+                "gc-bound",
+                &CancelToken::new(),
+                &registry,
+            );
+            (
+                result,
+                bytes_read.load(Ordering::SeqCst),
+                dropped.load(Ordering::SeqCst),
+                String::from_utf8_lossy(&prepared.sealed.payload).into_owned(),
+            )
+        };
+
+        // Oversized response (4x MAX_HEADER_BYTES and MAX_HEADER_BYTES + 1) stops at MAX_HEADER_BYTES + 1 and returns None.
+        for total in [MAX_HEADER_BYTES * 4, MAX_HEADER_BYTES + 1] {
+            let (res, read, dropped, _) = run_case(padded_cache_json("cachedContents/big", total));
+            assert!(res.is_none(), "total={total} must be rejected");
+            assert_eq!(read, MAX_HEADER_BYTES + 1, "total={total} consumed {read}");
+            assert!(dropped, "total={total} reader must be dropped");
+        }
+
+        // Exact MAX_HEADER_BYTES valid JSON parses and rewrites payload.
+        let (res, read, dropped, rewritten) = run_case(padded_cache_json(
+            "cachedContents/exact-cap",
+            MAX_HEADER_BYTES,
+        ));
+        assert!(res.is_some(), "exact MAX_HEADER_BYTES must succeed");
+        assert_eq!(read, MAX_HEADER_BYTES);
+        assert!(dropped);
+        assert!(
+            rewritten.contains("cachedContents/exact-cap"),
+            "{rewritten}"
+        );
+
+        // Normal small JSON response succeeds.
+        let small =
+            br#"{"name":"cachedContents/small","expireTime":"2099-01-01T00:00:00Z"}"#.to_vec();
+        let small_len = small.len();
+        let (res, read, dropped, rewritten) = run_case(small);
+        assert!(res.is_some(), "small valid response must succeed");
+        assert_eq!(read, small_len);
+        assert!(dropped);
+        assert!(rewritten.contains("cachedContents/small"), "{rewritten}");
     }
 }

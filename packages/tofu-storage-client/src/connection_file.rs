@@ -1,10 +1,39 @@
 //! Manager-published connection file used by the resident storage clients.
 
+use std::fs::OpenOptions;
+use std::io::{self, Read};
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 use serde_json::Value;
 
 use crate::{ClientConfig, StorageBackend};
+
+fn read_document(path: &Path) -> io::Result<String> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC);
+    let file = options.open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "storage config is not a regular file",
+        ));
+    }
+    let mut document = String::new();
+    file.take(metadata.len().saturating_add(1))
+        .read_to_string(&mut document)?;
+    if document.len() as u64 != metadata.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "storage config changed while reading",
+        ));
+    }
+    Ok(document)
+}
 
 fn decode_hex_token(hex: &str) -> Result<Vec<u8>, String> {
     if hex.is_empty() || hex.len() & 1 != 0 {
@@ -29,7 +58,7 @@ pub fn read_connection_file_for_owner(
     path: &Path,
     expected_owner: Option<u64>,
 ) -> Result<ClientConfig, String> {
-    let raw = std::fs::read_to_string(path)
+    let raw = read_document(path)
         .map_err(|err| format!("failed reading storage config {}: {err}", path.display()))?;
     let cfg: Value =
         serde_json::from_str(&raw).map_err(|err| format!("invalid storage config JSON: {err}"))?;
@@ -108,6 +137,18 @@ pub fn read_connection_file_for_owner(
         .filter(|s| !s.is_empty())
         .map(std::path::PathBuf::from);
     Ok(config)
+}
+
+/// Check the same local connection parameters required by the runtime client.
+/// This reads the document without contacting the storage authority.
+pub fn validate_connection_file_for_owner(path: &Path, expected_owner: u64) -> Result<(), String> {
+    let config = read_connection_file_for_owner(path, Some(expected_owner))?;
+    crate::client::validate_config(&config).map_err(|error| error.message)?;
+    if config.capabilities().uses_sql_sidecar_transport {
+        crate::sql_session::SqlConnector::token_for_config(&config)
+            .map_err(|error| error.message)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -291,6 +332,44 @@ mod tests {
             let err = read_connection_file_for_owner(&path, expected_owner).unwrap_err();
             assert_eq!(err, expected_err, "case {name}");
         }
+    }
+
+    #[test]
+    fn validates_the_runtime_configuration_without_opening_a_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy = write_json(
+            dir.path(),
+            "legacy.json",
+            &json!({"port": 1000, "token": "a".repeat(32)}),
+        );
+        validate_connection_file_for_owner(&legacy, 7).unwrap();
+
+        let mut sql = json!({
+            "backend": "sqlite", "protocol": crate::sql_session::protocol(),
+            "port": 1000, "ownerId": 7, "token": "a".repeat(32)
+        });
+        let connection = write_json(dir.path(), "sql.json", &sql);
+        validate_connection_file_for_owner(&connection, 7).unwrap();
+        sql["tenantId"] = json!(1);
+        let connection = write_json(dir.path(), "scoped-sql.json", &sql);
+        let error = validate_connection_file_for_owner(&connection, 7).unwrap_err();
+        assert!(error.contains("Tenant-scoped SQL Sidecar sessions"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reads_a_symlink_to_a_regular_document_and_refuses_a_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let document = write_json(
+            dir.path(),
+            "authority.json",
+            &json!({"port": 1000, "ownerId": 1, "token": "a".repeat(32)}),
+        );
+        let link = dir.path().join("selected.json");
+        std::os::unix::fs::symlink(document, &link).unwrap();
+        validate_connection_file_for_owner(&link, 1).unwrap();
+        let error = validate_connection_file_for_owner(dir.path(), 1).unwrap_err();
+        assert!(error.contains("not a regular file"));
     }
 
     #[cfg(unix)]

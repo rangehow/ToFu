@@ -310,6 +310,13 @@ fn deferred_start_requires_a_fresh_request_to_change_storage_authority_after_rel
         let start = fx.mgr.start(None, None, "manual-start", true);
         assert!(start.truthy("waitingForMaintenance"), "{name}: {start:?}");
 
+        if name == "local-to-external" {
+            std::fs::write(
+                fx.dir.join("replacement.json"),
+                json!({"port": 18443, "ownerId": 1, "token": "a".repeat(32)}).to_string(),
+            )
+            .unwrap();
+        }
         write_environment(changed);
         let resumed = LifecycleManager::new(&fx.dir, fx.dir.clone()).unwrap();
         lock_file.unlock().unwrap();

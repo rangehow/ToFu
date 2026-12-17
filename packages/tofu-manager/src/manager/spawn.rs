@@ -1,5 +1,6 @@
 //! Serving worker generation spawn.
 
+use super::storage_selection::configured_scope_id;
 use super::{merge, obj, value_text, Inner, LifecycleManager, Prepared, SpawnError};
 use crate::envpolicy;
 use crate::json::{Object, ObjectExt};
@@ -137,6 +138,21 @@ impl LifecycleManager {
             &storage_selection.fingerprint,
             Some(storage_selection.local_lease),
         );
+        if prepared.is_none() {
+            if let Some(connection) = crate::resource_policy::configured_storage_connection(&env) {
+                let path = self.project.join(connection);
+                let validation = configured_scope_id(&env, "TOFUDB_OWNER_ID").and_then(|owner| {
+                    tofu_storage_client::validate_connection_file_for_owner(&path, owner)
+                });
+                if let Err(error) = validation {
+                    return self.refuse_recovery_storage_selection(
+                        s,
+                        source,
+                        &format!("external storage connection {}: {error}", path.display()),
+                    );
+                }
+            }
+        }
         let _ = std::fs::create_dir_all(&self.logs_dir);
         self.maintain_process_logs(s, true);
         let _ = std::fs::create_dir_all(&self.data_dir);
@@ -481,6 +497,48 @@ mod tests {
                 .str_of("message")
                 .contains("storage selection differs"));
             assert_eq!(fx.mgr.state_snapshot(), before);
+        }
+    }
+
+    #[test]
+    fn cold_start_validates_an_external_connection_before_runtime_preparation() {
+        let fx = ScratchManager::new("invalid-external-connection");
+        let connection = fx.dir.join("authority.json");
+        std::fs::write(
+            fx.dir.join(".env"),
+            format!(
+                "TOFU_DATA_LAYOUT=intree\nTOFU_PROCESS_ROLE=api\nTOFUDB_OWNER_ID=1\n\
+                 TOFU_STORAGE_CONNECTION_FILE=authority.json\nTOFU_SERVER_BINARY={}\n",
+                fx.dir.join("missing-server").display()
+            ),
+        )
+        .unwrap();
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let overrides = json!({"PORT": port.to_string()});
+        let other_owner = json!({"port": port, "ownerId": 2, "token": "a".repeat(32)});
+        let short_token = json!({"port": port, "ownerId": 1, "token": "short"});
+
+        for (document, expected) in [
+            (None, "failed reading storage config"),
+            (Some("{".into()), "invalid storage config JSON"),
+            (Some(other_owner.to_string()), "owner does not match"),
+            (
+                Some(short_token.to_string()),
+                "secret must contain 32..256 bytes",
+            ),
+        ] {
+            if let Some(document) = document {
+                std::fs::write(&connection, document).unwrap();
+            }
+            let result = fx.mgr.start(None, Some(&overrides), "manual-start", true);
+            assert_eq!(result["ok"], false);
+            assert!(result.str_of("message").contains(expected), "{result:?}");
+            let state = fx.mgr.state_snapshot();
+            assert_eq!(state["observed"], "conflict");
+            assert_eq!(state["consecutiveFailures"], 0);
+            assert!(state.obj_of("worker").is_empty());
         }
     }
 

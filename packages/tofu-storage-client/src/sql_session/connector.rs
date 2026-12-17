@@ -29,7 +29,7 @@ pub(crate) struct SqlConnector {
 }
 
 impl SqlConnector {
-    pub(crate) fn new(config: &ClientConfig) -> StorageResult<Self> {
+    pub(crate) fn token_for_config(config: &ClientConfig) -> StorageResult<&str> {
         let token = std::str::from_utf8(&config.secret).map_err(|_| {
             StorageError::new("database_protocol_error", "SQL Sidecar token must be UTF-8")
         })?;
@@ -42,6 +42,11 @@ impl SqlConnector {
                 "Tenant-scoped SQL Sidecar sessions are unavailable",
             ));
         }
+        Ok(token)
+    }
+
+    pub(crate) fn new(config: &ClientConfig) -> StorageResult<Self> {
+        let token = Self::token_for_config(config)?;
         Ok(Self {
             host: config.host.clone(),
             port: config.port,

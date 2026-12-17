@@ -10,6 +10,7 @@ use crate::contracts::RuntimeError;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
@@ -21,6 +22,149 @@ pub const DEFAULT_MAX_LINE_BYTES: usize = 1024 * 1024;
 pub const DEFAULT_NOTIFICATION_BUFFER: usize = 1024;
 const TERMINATE_GRACE: Duration = Duration::from_millis(1000);
 const TERMINATE_POLL: Duration = Duration::from_millis(10);
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn push_unique_dir(dirs: &mut Vec<PathBuf>, dir: PathBuf) {
+    if !dir.as_os_str().is_empty() && !dirs.iter().any(|existing| existing == &dir) {
+        dirs.push(dir);
+    }
+}
+
+/// Non-secret user/toolchain directory env vars consulted by [`resolve_cli_executable`]
+/// when a long-lived daemon inherits a stale ephemeral shell `PATH` (for example
+/// `fnm_multishells/<pid>/bin` after its spawning shell exits).
+pub(crate) const TOOLCHAIN_ENV_VARS: &[&str] = &[
+    "XDG_DATA_HOME",
+    "FNM_DIR",
+    "NVM_DIR",
+    "PNPM_HOME",
+    "VOLTA_HOME",
+    "BUN_INSTALL",
+];
+
+/// Single authority for locating an external agent CLI (`codex`, `claude`, `opencode`, `agy`).
+///
+/// Honors a non-empty `explicit` path strictly (never silently substituting a different binary).
+/// Otherwise searches `environment["PATH"]` first, then standard stable user and toolchain
+/// manager `bin` directories derived from `environment` (never probing unpassed host globals).
+pub(crate) fn resolve_cli_executable(
+    explicit: &str,
+    executable_name: &str,
+    environment: &BTreeMap<String, String>,
+) -> Option<PathBuf> {
+    let trimmed = explicit.trim();
+    if !trimmed.is_empty() {
+        let path = PathBuf::from(trimmed);
+        return path.is_file().then_some(path);
+    }
+
+    let env_dir = |key: &str| -> Option<&Path> {
+        environment
+            .get(key)
+            .map(|value| value.trim())
+            .filter(|value| !value.is_empty())
+            .map(Path::new)
+    };
+
+    let mut search = Vec::new();
+    if let Some(path_env) = environment.get("PATH") {
+        for dir in std::env::split_paths(path_env) {
+            push_unique_dir(&mut search, dir);
+        }
+    }
+    let home = env_dir("HOME");
+    let xdg_data = env_dir("XDG_DATA_HOME");
+    if let Some(h) = home {
+        push_unique_dir(&mut search, h.join(".local/bin"));
+        push_unique_dir(&mut search, h.join(".opencode/bin"));
+    }
+    if let Some(fnm) = env_dir("FNM_DIR") {
+        push_unique_dir(&mut search, fnm.join("aliases/default/bin"));
+    }
+    if let Some(xdg) = xdg_data {
+        push_unique_dir(&mut search, xdg.join("fnm/aliases/default/bin"));
+    }
+    if let Some(h) = home {
+        push_unique_dir(&mut search, h.join(".local/share/fnm/aliases/default/bin"));
+        push_unique_dir(&mut search, h.join(".fnm/aliases/default/bin"));
+    }
+    if let Some(pnpm) = env_dir("PNPM_HOME") {
+        push_unique_dir(&mut search, pnpm.to_path_buf());
+    }
+    if let Some(xdg) = xdg_data {
+        push_unique_dir(&mut search, xdg.join("pnpm"));
+    }
+    if let Some(h) = home {
+        push_unique_dir(&mut search, h.join(".local/share/pnpm"));
+    }
+    if let Some(volta) = env_dir("VOLTA_HOME") {
+        push_unique_dir(&mut search, volta.join("bin"));
+    } else if let Some(h) = home {
+        push_unique_dir(&mut search, h.join(".volta/bin"));
+    }
+    if let Some(nvm) = env_dir("NVM_DIR") {
+        push_unique_dir(&mut search, nvm.join("current/bin"));
+    } else if let Some(h) = home {
+        push_unique_dir(&mut search, h.join(".nvm/current/bin"));
+    }
+    if let Some(h) = home {
+        push_unique_dir(&mut search, h.join(".npm-global/bin"));
+    }
+    if let Some(bun) = env_dir("BUN_INSTALL") {
+        push_unique_dir(&mut search, bun.join("bin"));
+    } else if let Some(h) = home {
+        push_unique_dir(&mut search, h.join(".bun/bin"));
+    }
+    #[cfg(unix)]
+    push_unique_dir(&mut search, PathBuf::from("/usr/local/bin"));
+
+    search
+        .into_iter()
+        .map(|dir| dir.join(executable_name))
+        .find(|candidate| is_executable_file(candidate))
+}
+
+/// Ensure a resolved CLI executable's parent directory is present in `environment["PATH"]`
+/// so wrapper shebangs such as `#!/usr/bin/env node` find their matching sibling runtime
+/// even when the executable was recovered outside a stale daemon `PATH`.
+pub(crate) fn ensure_executable_dir_in_path(
+    executable: &Path,
+    environment: &mut BTreeMap<String, String>,
+) {
+    let Some(parent) = executable.parent().filter(|dir| dir.is_absolute()) else {
+        return;
+    };
+    let mut dirs: Vec<PathBuf> = environment
+        .get("PATH")
+        .map(|value| std::env::split_paths(value).collect())
+        .unwrap_or_default();
+    if dirs.iter().any(|dir| dir == parent) {
+        return;
+    }
+    dirs.insert(0, parent.to_path_buf());
+    if let Ok(joined) = std::env::join_paths(&dirs) {
+        if let Some(text) = joined.to_str() {
+            environment.insert("PATH".to_string(), text.to_string());
+        }
+    }
+}
 
 /// Map a vendor JSON-RPC error to a typed local error. Quota errors become
 /// `Unavailable` kinds callers can render; the raw message is discarded.
@@ -1435,5 +1579,56 @@ done
         );
         proc.request_cancel();
         assert_eq!(bg.join().unwrap(), Err(RuntimeError::Cancelled));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_cli_executable_recovers_from_stale_fnm_multishell_path_and_updates_child_path() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let fnm_bin = home.join(".local/share/fnm/aliases/default/bin");
+        std::fs::create_dir_all(&fnm_bin).unwrap();
+        let codex = fnm_bin.join("codex");
+        std::fs::write(&codex, b"#!/bin/sh\necho ok\n").unwrap();
+        std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let dead_multishell = dir.path().join("fnm_multishells/dead_12345/bin");
+        let mut env = BTreeMap::from([
+            ("HOME".into(), home.to_string_lossy().into_owned()),
+            (
+                "PATH".into(),
+                format!("{}:/usr/bin:/bin", dead_multishell.display()),
+            ),
+        ]);
+
+        // Strict explicit missing path never silently falls back.
+        let missing_explicit = dir.path().join("nope/codex");
+        assert_eq!(
+            resolve_cli_executable(missing_explicit.to_str().unwrap(), "codex", &env),
+            None
+        );
+
+        // Empty explicit path recovers from stable fnm default alias when PATH entry is dead.
+        let resolved = resolve_cli_executable("", "codex", &env).expect("resolved via fnm");
+        assert_eq!(resolved, codex);
+
+        ensure_executable_dir_in_path(&resolved, &mut env);
+        let first_dir = std::env::split_paths(env.get("PATH").unwrap())
+            .next()
+            .unwrap();
+        assert_eq!(first_dir, fnm_bin);
+        // Idempotent on second call.
+        let before = env.get("PATH").cloned().unwrap();
+        ensure_executable_dir_in_path(&resolved, &mut env);
+        assert_eq!(env.get("PATH").unwrap(), &before);
+
+        // Non-executable stray file is skipped.
+        let non_exec = home.join(".local/bin/codex");
+        std::fs::create_dir_all(non_exec.parent().unwrap()).unwrap();
+        std::fs::write(&non_exec, b"not executable").unwrap();
+        std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(resolve_cli_executable("", "codex", &env), Some(codex));
     }
 }

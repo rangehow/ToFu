@@ -10,7 +10,10 @@ use crate::contracts::{
     RuntimeModel, RuntimeProbe, RuntimeSession, RuntimeTurnResult, RuntimeUsage, TurnRequest,
     TurnStatus,
 };
-use crate::process::DEFAULT_MAX_LINE_BYTES;
+use crate::process::{
+    ensure_executable_dir_in_path, resolve_cli_executable, DEFAULT_MAX_LINE_BYTES,
+    TOOLCHAIN_ENV_VARS,
+};
 use crate::scope::{stop_unit, unit_was_oom_killed, wrap_scoped_command, ScopeEnvironment};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -217,8 +220,9 @@ impl ClaudeRuntime {
     /// Passive probe: resolves the executable and runs `claude --version`
     /// without opening a session, loading MCP servers, or triggering login.
     pub fn probe(&self) -> RuntimeProbe {
-        let env = self.child_environment();
-        let Some(executable) = resolve_executable(&self.binding, &env) else {
+        let mut env = self.child_environment();
+        let Some(executable) = resolve_cli_executable(&self.binding.executable, "claude", &env)
+        else {
             return RuntimeProbe {
                 state: "missing_cli".to_string(),
                 driver: DRIVER.to_string(),
@@ -228,6 +232,7 @@ impl ClaudeRuntime {
                 issue: "claude_command_missing".to_string(),
             };
         };
+        ensure_executable_dir_in_path(&executable, &mut env);
         let mut command = Command::new(&executable);
         command
             .arg("--version")
@@ -279,6 +284,7 @@ impl ClaudeRuntime {
             }
             if CHILD_ENV
                 .iter()
+                .chain(TOOLCHAIN_ENV_VARS.iter())
                 .any(|allowed| allowed.eq_ignore_ascii_case(&name))
             {
                 environment.insert(name, value);
@@ -322,9 +328,10 @@ impl ClaudeRuntime {
         request.validate()?;
         self.cancelled.store(false, Ordering::SeqCst);
 
-        let env = self.child_environment();
-        let executable = resolve_executable(&self.binding, &env)
+        let mut env = self.child_environment();
+        let executable = resolve_cli_executable(&self.binding.executable, "claude", &env)
             .ok_or_else(|| RuntimeError::unavailable("claude_command_missing"))?;
+        ensure_executable_dir_in_path(&executable, &mut env);
         let cwd = resolve_cwd(&self.binding, request)?;
 
         let steerable = self.steering_enabled(request);
@@ -745,23 +752,6 @@ fn default_claude_models() -> Vec<RuntimeModel> {
             hidden: false,
         },
     ]
-}
-
-fn resolve_executable(binding: &RuntimeBinding, env: &BTreeMap<String, String>) -> Option<PathBuf> {
-    if !binding.executable.trim().is_empty() {
-        let explicit = PathBuf::from(binding.executable.trim());
-        if explicit.is_file() {
-            return Some(explicit);
-        }
-    }
-    let path_env = env.get("PATH").map(String::as_str).unwrap_or_default();
-    for dir in std::env::split_paths(path_env) {
-        let candidate = dir.join("claude");
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    None
 }
 
 fn resolve_cwd(binding: &RuntimeBinding, request: &TurnRequest) -> Result<PathBuf, RuntimeError> {

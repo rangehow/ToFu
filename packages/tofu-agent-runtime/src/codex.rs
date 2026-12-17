@@ -13,7 +13,10 @@ use crate::contracts::{
     RuntimeModel, RuntimeProbe, RuntimeSession, RuntimeTurnResult, RuntimeUsage, TurnRequest,
     TurnStatus,
 };
-use crate::process::{CancelHandle, Incoming, JsonLineProcess};
+use crate::process::{
+    ensure_executable_dir_in_path, resolve_cli_executable, CancelHandle, Incoming, JsonLineProcess,
+    TOOLCHAIN_ENV_VARS,
+};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -166,20 +169,24 @@ impl CodexRuntime {
     }
 
     pub fn probe(&self) -> RuntimeProbe {
-        let environment = self.child_environment();
-        let executable = match resolve_executable(&self.binding, &environment) {
-            Some(path) => path,
-            None => {
-                return RuntimeProbe {
-                    state: "missing_cli".to_string(),
-                    driver: DRIVER.to_string(),
-                    capabilities: None,
-                    models: Vec::new(),
-                    account: BTreeMap::new(),
-                    issue: "codex_command_missing".to_string(),
+        let mut environment = self.child_environment();
+        let executable =
+            match resolve_cli_executable(&self.binding.executable, "codex", &environment) {
+                Some(path) => {
+                    ensure_executable_dir_in_path(&path, &mut environment);
+                    path
                 }
-            }
-        };
+                None => {
+                    return RuntimeProbe {
+                        state: "missing_cli".to_string(),
+                        driver: DRIVER.to_string(),
+                        capabilities: None,
+                        models: Vec::new(),
+                        account: BTreeMap::new(),
+                        issue: "codex_command_missing".to_string(),
+                    }
+                }
+            };
         if let Err(error) = self.ensure_ready(&executable, &environment) {
             return RuntimeProbe {
                 state: if matches!(error, RuntimeError::AuthRequired { .. }) {
@@ -222,6 +229,7 @@ impl CodexRuntime {
             }
             if CHILD_ENV
                 .iter()
+                .chain(TOOLCHAIN_ENV_VARS.iter())
                 .any(|allowed| allowed.eq_ignore_ascii_case(&name))
             {
                 environment.insert(name, value);
@@ -482,9 +490,10 @@ impl CodexRuntime {
         workspace: &str,
         metadata: &BTreeMap<String, Value>,
     ) -> Result<RuntimeSession, RuntimeError> {
-        let environment = self.child_environment();
-        let executable = resolve_executable(&self.binding, &environment)
+        let mut environment = self.child_environment();
+        let executable = resolve_cli_executable(&self.binding.executable, "codex", &environment)
             .ok_or_else(|| RuntimeError::unavailable("codex_command_missing"))?;
+        ensure_executable_dir_in_path(&executable, &mut environment);
         let process = self.ensure_ready(&executable, &environment)?;
         let cwd = if !workspace.trim().is_empty() {
             workspace.to_string()
@@ -955,27 +964,6 @@ impl Drop for CodexRuntime {
 
 fn crate_version() -> &'static str {
     "0.1.0"
-}
-
-fn resolve_executable(
-    binding: &RuntimeBinding,
-    environment: &BTreeMap<String, String>,
-) -> Option<PathBuf> {
-    if !binding.executable.trim().is_empty() {
-        let path = PathBuf::from(&binding.executable);
-        return if path.is_file() { Some(path) } else { None };
-    }
-    let path = environment.get("PATH")?;
-    for directory in path.split(':') {
-        if directory.is_empty() {
-            continue;
-        }
-        let candidate = Path::new(directory).join("codex");
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    None
 }
 
 fn thread_id(value: &Value) -> Result<String, RuntimeError> {

@@ -72,9 +72,10 @@ cargo test --release --locked --offline -p tofu-engine-e2e --test embedded_kv --
 
 Ordinary tests check read parity on 128 rows, updates and deletions across
 two commits on 256 rows, full checkpoints and repeated reopens on 256 rows,
+eight consecutive checkpoints with prefix scans on 1,024 rows,
 file size accounting, warmup exclusion and percentile arithmetic.
 For timings, set `TMPDIR` to a private directory on the volume under test.
-Run all ten manual tests with the command above or select one with
+Run all twelve manual tests with the command above or select one with
 `-- --ignored --exact <test_name> --test-threads=1 --nocapture`.
 
 | Manual test | Rows | Operations after the initial load |
@@ -84,6 +85,7 @@ Run all ten manual tests with the command above or select one with
 | `measure_mixed_embedded_binary_keys` | 8,192 | Read, update or delete, read again within each transaction, reopen and verify all keys |
 | `measure_checkpointed_embedded_binary_keys` | 8,192 | Full checkpoint before close, first ordered scan, ten more reopens |
 | `measure_large_checkpointed_embedded_binary_keys` | 65,536 | Same checkpoint and reopen sequence after 512 strict insert batches |
+| `measure_recurring_embedded_binary_keys` | 8,192 | Eight cycles on one store, each appending 1,024 rows before checkpoint, close, reopen and a scan of all committed rows |
 
 Each row has a second test with `pseudorandom_` immediately before
 `embedded_binary_keys` in its name. Select that set using
@@ -93,7 +95,7 @@ The original values repeat one big-endian row number sixteen times. The
 second set uses SplitMix64 on distinct consecutive word counters for
 the same 128 bytes. Both are prepared outside every timer. A short parity
 test pins the first word, checks disjoint words, identical keys, lengths
-and probes, and runs all three workloads with the second distribution.
+and probes. Both distributions cover consecutive checkpoints.
 Report the distributions separately. A compressible corpus alone can hide
 duplicate value storage in history or change how many physical pages fit.
 
@@ -125,6 +127,17 @@ The final `verified` line requires all six legs to finish every assertion.
   checks the original and staged values for 128 keys. `mixed_to_verified`
   also includes normal close, reopen without an explicit pre-close drain,
   and a read of every affected key against the expected final state.
+
+A single checkpoint on a new store misses the cost of merging existing
+routing runs. The `Recurring` tests reuse the same store for eight write
+cycles per leg so a binary carry reaches three occupied levels. Each cycle
+times `insert`, `checkpoint`, `close`, `open` and `first_scan`. The scan checks
+every key and value from the entire growing prefix, including earlier
+cycles. There are 48 samples per engine for each cycle metric. The six
+`total` samples cover creation through close after the eighth scan.
+`footprint` is measured once per leg after that close. These tests use the
+same full checkpoints and durability checks as the single publication test.
+Run just these two tests with `-- --ignored recurring --test-threads=1 --nocapture`.
 
 The `Checkpoint` tests time a complete checkpoint on each side before
 the first close. Native `checkpoint` includes draining the overlay. The

@@ -101,10 +101,14 @@ fn occurrences(counts: &[(Operation, usize)], operation: Operation) -> usize {
         .map_or(0, |(_, count)| *count)
 }
 
-fn shared_inputs(staged: &[(BlockId, Vec<u8>)]) -> Vec<(BlockId, Arc<Vec<u8>>)> {
+fn shared_inputs(staged: &[(BlockId, Vec<u8>)]) -> Vec<PreparedBlockPayload> {
     staged
         .iter()
-        .map(|(id, bytes)| (*id, Arc::new(bytes.clone())))
+        .map(|(id, bytes)| {
+            let input = PreparedBlockSource::new(bytes).unwrap().capture();
+            assert_eq!(input.id(), *id);
+            input
+        })
         .collect()
 }
 
@@ -337,7 +341,10 @@ fn put_loose_batch_checks_input_identity_and_existing_loose_bytes_even_when_pack
     let store = simulated_store(&vfs);
     let payload = Arc::new(b"physical history source".to_vec());
     let id = BlockId::for_payload(&payload);
-    let inputs = [(id, Arc::clone(&payload))];
+    let inputs = [PreparedBlockSource::capture_shared(Arc::clone(&payload)).unwrap()];
+    let mut copy = inputs[0].shared();
+    Arc::make_mut(&mut copy).clear();
+    assert_eq!(inputs[0].shared(), payload);
     let segment = store
         .payload_segment_store()
         .unwrap()
@@ -353,9 +360,13 @@ fn put_loose_batch_checks_input_identity_and_existing_loose_bytes_even_when_pack
         .install_recovery_payload_manifest(PayloadManifest::new(vec![reference]).unwrap())
         .unwrap();
     assert_eq!(store.get(id).unwrap(), *payload);
+    // Only the private test module can forge a collision.
     let invalid = [
-        (id, Arc::clone(&payload)),
-        (id, Arc::new(b"other".to_vec())),
+        inputs[0].clone(),
+        PreparedBlockPayload {
+            id,
+            bytes: Arc::new(b"other".to_vec()),
+        },
     ];
     assert_eq!(
         store.put_loose_batch(&invalid).unwrap_err().kind(),
@@ -397,7 +408,7 @@ fn put_loose_batch_shares_the_directory_barrier_and_retries_a_failed_rename_publ
     let (unrelated, _) = store.put_deferred_fresh(b"next generation").unwrap();
     let mut inputs = shared_inputs(&staged);
     inputs.push(inputs[0].clone());
-    store.ensure_shard(inputs[0].0).unwrap();
+    store.ensure_shard(inputs[0].id()).unwrap();
     vfs.arm_operation_fault(
         Operation::SyncDirectory,
         1,
@@ -417,13 +428,13 @@ fn put_loose_batch_shares_the_directory_barrier_and_retries_a_failed_rename_publ
     assert_eq!(count(Operation::Write), staged.len());
     vfs.arm_fault(None).unwrap();
     store.begin_relink_observation();
-    store.stage_pending_sync(inputs[0].0).unwrap();
+    store.stage_pending_sync(inputs[0].id()).unwrap();
     store.stage_pending_sync(unrelated).unwrap();
     store.put_loose_batch(&inputs).unwrap();
     assert_eq!(count(Operation::Write), 0);
     assert_eq!(count(Operation::SyncDirectory), 2);
     assert_eq!(count(Operation::SyncAll), 2);
-    assert!(store.any_relinked([inputs[0].0]).unwrap());
+    assert!(store.any_relinked([inputs[0].id()]).unwrap());
     store.end_relink_observation();
     assert_retired(&store, &staged);
     assert!(store.pending_payload(unrelated).unwrap().is_some());

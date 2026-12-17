@@ -25,9 +25,9 @@ Each segment index witnesses the exact carried bytes through the transaction
 decoder. Pending blocks outside that coverage and recovery sync marks still
 require materialization. The raw engine entry point retains its independent
 store guarantee. The embedded path groups loose source, index and routing
-files under the existing checkpoint materialization budget. A merge flushes
-the new run before reading it. A single manifest page can join the final
-batch. Multi-page manifests retain child-before-parent publication.
+files under the existing checkpoint materialization budget. A single
+manifest page can join the final batch. Multi-page manifests retain
+child-before-parent publication.
 
 On a VFS that supports concurrent publication, creating the empty successor
 overlaps the last batch. Both operations finish before CONTROL can switch
@@ -44,6 +44,39 @@ reopen and retry followed by power loss, process death after a later commit,
 both durability modes, history compaction and incremental restore. The
 [comparison procedure](STORAGE_PERFORMANCE_CHARTER.md#embedded-binary-keys)
 counts drain, checkpoint, reopen, reads, scan, close and retained bytes.
+
+## Indexing fresh history and merging routing pages
+
+Problem. Rotation used to parse newly encoded segments again, including a
+second transaction-chain check. A collision in the routing directory then
+forced each intermediate run to disk before the next pairwise merge read it.
+An append carrying through three occupied levels could write four runs.
+
+Decision. The segment encoder checks sequence continuity and each record hash
+as it copies the exact logged envelopes. It passes the corresponding immutable
+source slice to the indexer, which runs the canonical envelope parser, checks
+each carried block hash and reconciles offsets with the segment length.
+The prepared block binds its ID to the same immutable bytes used by the
+publication workers. A previously staged segment still passes the complete
+history decoder. Existing loose files still pass the content comparison and
+all publication barriers before CONTROL can name them.
+
+Routing now feeds sorted incoming locations and the consecutive occupied
+levels into the same streaming merge as bulk retention. It reads one page
+per input run at a time. Retired sources are skipped before resolving ties.
+The incoming location wins, then the lowest retained level. Two runs whose
+sizes fit level L fit level L+1 together. Removing duplicates or retired
+locations only shrinks the result, so the binary carry through those levels
+can be determined before writing any pages. Oversized runs from other
+producers retain the size-dependent carry after the first such level.
+The final pages share the caller's existing batch.
+
+Alternatives considered. Deriving the index from the projected in-memory
+transaction would lose carried offsets. Keeping all intermediate routing
+pages in memory would grow with retained history. The cascading append test
+compares the output with a pairwise merge and measures file publications.
+The checkpoint tests compare stored indexes with a full rebuild after
+publishing fresh history.
 
 ## Publishing a checkpoint with a lagging CONTROL slot
 

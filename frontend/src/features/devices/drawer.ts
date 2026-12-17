@@ -20,6 +20,7 @@ import { statusCell } from './page';
 export interface DrawerPorts {
   ensureRelay(): void;
   openBrowserAccess?(): Promise<void> | void;
+  openPairing?(confirmNodeId?: string): void;
   now?(): number;
 }
 
@@ -71,6 +72,7 @@ export function openDeviceDrawer(
   const drawer = createDrawer({ title: '', body, closeLabel: t('devicesPage.drawer.close') });
   drawer.el.classList.add('devices-drawer-shell');
   const titleNode = drawer.el.querySelector('.ui-dialog__title');
+  const closeButton = drawer.el.querySelector<HTMLButtonElement>('.ui-dialog__header button');
   titleNode?.classList.add('devices-drawer__title');
 
   const write = async (id: string, action: () => Promise<unknown>, done?: string) => {
@@ -97,7 +99,7 @@ export function openDeviceDrawer(
     }
   };
 
-  const header = (row: DeviceRow) => {
+  const header = (row: DeviceRow, stale: boolean) => {
     const wrap = el('div', 'devices-drawer__head ui-row ui-row--between ui-row--wrap');
     if (renaming && row.nodeId) {
       const nodeId = row.nodeId;
@@ -121,7 +123,7 @@ export function openDeviceDrawer(
       queueMicrotask(() => input.focus());
       return wrap;
     }
-    wrap.append(statusCell(row, now(), store.snapshot().disconnected));
+    wrap.append(statusCell(row, now(), stale));
     const actions = el('div', 'ui-row devices-drawer__actions');
     if (row.nodeId && (row.kind === 'computer' || row.kind === 'server')) {
       actions.append(createButton({
@@ -463,16 +465,9 @@ export function openDeviceDrawer(
 
     const details = document.createElement('details');
     details.className = 'devices-drawer__tech';
-    if (row.route === 'browser_relay' && row.state !== 'online') details.open = true;
     const summary = createDisclosureSummary(document, t('devicesPage.drawer.techDetails'));
     summary.classList.add('devices-drawer__tech-summary');
     details.append(summary, list);
-    if (row.route === 'browser_relay' && row.state !== 'online') {
-      details.append(createButton({
-        label: t('devicesPage.relay.start'), variant: 'secondary', size: 'sm',
-        onClick: () => ports.ensureRelay(),
-      }));
-    }
     return details;
   };
 
@@ -508,31 +503,78 @@ export function openDeviceDrawer(
     return el('p', 'devices-muted', t('devicesPage.drawer.removeInProcess'));
   };
 
+  const recovery = (row: DeviceRow | null, registryCurrent: boolean) => {
+    const paired = row ?? lastRow;
+    if (!paired || paired.inProcess || (paired.kind !== 'computer' && paired.kind !== 'server')) return null;
+
+    const notice = el('section', 'ui-stack');
+    notice.dataset.deviceRecovery = '';
+    const control = (label: string, onClick: () => void) => createButton({ label, onClick, variant: 'secondary', size: 'sm' });
+    let message: string;
+    let action: HTMLButtonElement | undefined;
+    if (!registryCurrent) {
+      message = t('devicesPage.recovery.stale');
+      action = control(t('devicesPage.retry'), () => { void store.refresh(); });
+    } else if (!row) {
+      message = t('devicesPage.recovery.removed');
+      if (ports.openPairing) action = control(t('devicesPage.recovery.pairAgain'), () => ports.openPairing?.());
+    } else if (row.state === 'offline' || row.state === 'never') {
+      message = t('devicesPage.recovery.offline');
+      if (row.route === 'browser_relay') action = control(t('devicesPage.relay.start'), () => ports.ensureRelay());
+    } else if (row.state === 'pending' && row.nodeId && ports.openPairing) {
+      const nodeId = row.nodeId;
+      message = t('devicesPage.abilities.pending');
+      action = control(t('devicesPage.action.review'), () => ports.openPairing?.(nodeId));
+    } else if (row.state === 'conflict' && ports.openPairing) {
+      message = t('devicesPage.abilities.conflict');
+      action = control(t('devicesPage.recovery.pairAgain'), () => ports.openPairing?.());
+    } else {
+      return null;
+    }
+    notice.append(createAlert({ title: message, variant: 'warning' }).el);
+    if (action) {
+      action.dataset.deviceRecoveryAction = '';
+      const actions = el('div', 'ui-row');
+      actions.append(action);
+      notice.append(actions);
+    }
+    return notice;
+  };
+
   const render = (snapshot: DevicesSnapshot) => {
     const row = snapshot.fleet?.rows.find(candidate => candidate.key === key) || null;
-    const focusLabel = (document.activeElement as HTMLElement | null)?.closest('label')?.textContent || '';
+    const active = document.activeElement;
+    const focusLabel = active?.closest('label')?.textContent || '';
+    const recoveryFocus = body.contains(active) && active?.hasAttribute('data-device-recovery-action');
+    const registryCurrent = !snapshot.disconnected && snapshot.sources?.nodes.state === 'ok'
+      && !snapshot.staleSources.includes('nodes');
+    const recoveryNotice = recovery(row, registryCurrent);
     const removalAlert = removalError ? createAlert({ variant: 'error', title: removalError }).el : null;
     const title = row?.name ?? lastRow?.name ?? t('devicesPage.title');
     if (titleNode) titleNode.textContent = title;
     drawer.el.setAttribute('aria-label', title);
     if (!row) {
-      body.replaceChildren(el('p', 'devices-muted', snapshot.fleet ? t('devicesPage.drawer.gone') : t('devicesPage.loading')));
+      body.replaceChildren(recoveryNotice
+        ?? el('p', 'devices-muted', snapshot.fleet ? t('devicesPage.drawer.gone') : t('devicesPage.loading')));
       if (removalAlert) body.prepend(removalAlert);
-      return;
+    } else {
+      lastRow = row;
+      body.replaceChildren(...[
+        header(row, snapshot.disconnected || (row.kind !== 'self' && row.kind !== 'browser' && !registryCurrent)),
+        recoveryNotice,
+        removalAlert,
+        overviewCards(row, snapshot),
+        folders(row),
+        capabilities(row, snapshot),
+        routing(row, snapshot),
+        homeHelp(row),
+        technicalDiagnostics(row, snapshot),
+        removal(row),
+      ].filter((node): node is HTMLElement => !!node));
     }
-    lastRow = row;
-    body.replaceChildren(...[
-      header(row),
-      removalAlert,
-      overviewCards(row, snapshot),
-      folders(row),
-      capabilities(row, snapshot),
-      routing(row, snapshot),
-      homeHelp(row),
-      technicalDiagnostics(row, snapshot),
-      removal(row),
-    ].filter((node): node is HTMLElement => !!node));
-    if (focusLabel) {
+    if (recoveryFocus) {
+      (body.querySelector<HTMLButtonElement>('[data-device-recovery-action]') ?? closeButton)?.focus();
+    } else if (focusLabel) {
       const match = [...body.querySelectorAll('label')].find(label => label.textContent === focusLabel);
       match?.querySelector('input')?.focus();
     }
